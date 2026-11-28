@@ -1,6 +1,8 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 
+#include "DeepLearning/Api/DataType.h"
 #include "DeepLearning/Api/Optimizers/AdamW.h"
 #include "DeepLearning/Api/Optimizers/Optimizer.h"
 
@@ -21,7 +23,7 @@ void bind_adamw(nb::module_ &optimizers) {
            float beta2,
            float epsilon,
            float weight_decay,
-           shared_ptr<Network> network) -> std::shared_ptr<AdamW> {
+           shared_ptr<Network> network, std::optional<DataType> state_dtype) -> std::shared_ptr<AdamW> {
             if (alpha <= 0.0f) {
                 string error_message = "AdamW builder: alpha must be > 0. alpha: " + to_string(alpha);
                 throw nb::value_error(error_message.c_str());
@@ -46,6 +48,11 @@ void bind_adamw(nb::module_ &optimizers) {
             AdamW::Builder builder;
             builder.alpha(alpha).beta1(beta1).beta2(beta2).epsilon(epsilon).weightDecay(weight_decay);
 
+            if (state_dtype.has_value() && state_dtype.value() != DataType::FP32 && state_dtype.value() != DataType::BF16) {
+                throw nb::value_error("AdamW builder: state_dtype must be thor.DataType.fp32, thor.DataType.bf16 or None.");
+            }
+            builder.stateDataType(state_dtype);
+
             if (network != nullptr)
                 builder.network(*network);
 
@@ -62,6 +69,7 @@ void bind_adamw(nb::module_ &optimizers) {
         "epsilon"_a = 1e-7f,
         "weight_decay"_a = 0.01f,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an AdamW optimizer.)nbdoc");
 
     adamw.def(
@@ -72,7 +80,7 @@ void bind_adamw(nb::module_ &optimizers) {
            float beta2,
            float epsilon,
            float weight_decay,
-           shared_ptr<Network> network) -> void {
+           shared_ptr<Network> network, std::optional<DataType> state_dtype) -> void {
             (void)self;
             (void)alpha;
             (void)beta1;
@@ -80,6 +88,7 @@ void bind_adamw(nb::module_ &optimizers) {
             (void)epsilon;
             (void)weight_decay;
             (void)network;
+            (void)state_dtype;
             // no-op: constructed in __new__
         },
         "alpha"_a = 0.001f,
@@ -88,7 +97,13 @@ void bind_adamw(nb::module_ &optimizers) {
         "epsilon"_a = 1e-7f,
         "weight_decay"_a = 0.01f,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an AdamW optimizer.)nbdoc");
+
+    adamw.def_prop_ro(
+        "state_dtype",
+        [](AdamW &self) -> std::optional<DataType> { return self.getStateDataType(); },
+        "The data type the optimizer's state is stored in, or None when it follows each parameter's weights.");
 
     adamw.attr("__doc__") = R"doc(
 AdamW optimizer.
@@ -111,6 +126,12 @@ weight_decay : float, default 0.01
     Decoupled weight decay coefficient. Set to 0.0 for Adam-equivalent behavior.
 network : thor.Network, default None
     When network is passed in, this optimizer is set as the network default optimizer.
+state_dtype : thor.DataType or None, default None
+    The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+    parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+    otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+    bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+    stochastically, and the update is computed in fp32 from the state before it is rounded.
 
 Notes
 -----

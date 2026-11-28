@@ -64,7 +64,7 @@ class NAdam : public Optimizer {
     std::optional<std::string> vFile;
 };
 
-class NAdam::Builder {
+class NAdam::Builder : public OptimizerStateDataTypeOption<NAdam::Builder> {
    public:
     virtual std::shared_ptr<NAdam> build() {
         if (!_alpha.has_value())
@@ -86,6 +86,8 @@ class NAdam::Builder {
         THOR_THROW_IF_FALSE(nadam.beta1 >= 0.0f && nadam.beta1 < 1.0f);
         THOR_THROW_IF_FALSE(nadam.beta2 >= 0.0f && nadam.beta2 < 1.0f);
         THOR_THROW_IF_FALSE(nadam.epsilon > 0.0f);
+
+        applyStateDataTypeOption(nadam);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

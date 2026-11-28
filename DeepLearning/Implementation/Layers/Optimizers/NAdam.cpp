@@ -30,8 +30,8 @@ shared_ptr<NAdam::RuntimeState> makeRuntimeState(float alpha, float beta1, float
 
 vector<CustomOptimizerStateSpec> nadamStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("m", DataType::FP32),
-        CustomOptimizerStateSpec::sameShapeAsWeights("v", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("m"),
+        CustomOptimizerStateSpec::optimizerState("v"),
     };
 }
 
@@ -185,12 +185,14 @@ void NAdam::setEpsilon(float epsilon) {
 }
 
 shared_ptr<Optimizer> NAdam::clone() const {
-    return shared_ptr<NAdam>(new NAdam(getId(),
+    shared_ptr<NAdam> copy(new NAdam(getId(),
                                        makeRuntimeState(runtimeState->alpha,
                                                         runtimeState->beta1,
                                                         runtimeState->beta2,
                                                         runtimeState->epsilon,
                                                         runtimeState->t)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

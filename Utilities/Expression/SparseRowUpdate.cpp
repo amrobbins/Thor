@@ -7,6 +7,7 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/StochasticRound.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -216,6 +217,7 @@ bool isBinaryOpSupported(ExprOp op) {
         case ExprOp::POW:
         case ExprOp::MIN:
         case ExprOp::MAX:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
             return true;
         default:
             return false;
@@ -238,6 +240,9 @@ std::string binaryExpr(ExprOp op, const std::string& lhs, const std::string& rhs
             return "fminf(" + lhs + ", " + rhs + ")";
         case ExprOp::MAX:
             return "fmaxf(" + lhs + ", " + rhs + ")";
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+            // Values here are FP32 whatever the node's output dtype; the store converts, exactly for this one.
+            return "thor_stochastic_round_bf16(" + lhs + ", " + rhs + ")";
         default:
             throw std::runtime_error("Unsupported sparse row binary expression op.");
     }
@@ -380,6 +385,10 @@ std::string vectorBinaryExpr(ExprOp op, const std::string& lhs, const std::strin
         case ExprOp::MAX:
             return "make_float4(fmaxf(" + lhs + ".x, " + rhs + ".x), fmaxf(" + lhs + ".y, " + rhs + ".y), fmaxf(" + lhs + ".z, " + rhs +
                    ".z), fmaxf(" + lhs + ".w, " + rhs + ".w))";
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+            return "make_float4(thor_stochastic_round_bf16(" + lhs + ".x, " + rhs + ".x), thor_stochastic_round_bf16(" + lhs + ".y, " +
+                   rhs + ".y), thor_stochastic_round_bf16(" + lhs + ".z, " + rhs + ".z), thor_stochastic_round_bf16(" + lhs + ".w, " +
+                   rhs + ".w))";
         default:
             throw std::runtime_error("Unsupported sparse row vector binary expression op.");
     }
@@ -548,6 +557,7 @@ std::string emitVector4KernelSource(const PhysicalOutputs& outputs,
     ss << "#include <cuda_fp16.h>\n";
     ss << "#include <cuda_bf16.h>\n";
     ss << "\n";
+    ss << kStochasticRoundBf16DeviceSource;
     ss << R"(__device__ __forceinline__ float thor_digammaf(float x) {
   constexpr float pi = 3.14159265358979323846264338327950288f;
   if (isnan(x)) return x;
@@ -756,6 +766,7 @@ std::string emitKernelSource(const PhysicalOutputs& outputs,
     ss << "#include <cuda_fp16.h>\n";
     ss << "#include <cuda_bf16.h>\n";
     ss << "\n";
+    ss << kStochasticRoundBf16DeviceSource;
     ss << "__device__ __forceinline__ float thor_sparse_load_float(const float* p, unsigned long long i) { return p[i]; }\n";
     ss << "__device__ __forceinline__ float thor_sparse_load_float(const __half* p, unsigned long long i) { return __half2float(p[i]); }\n";
     ss << "__device__ __forceinline__ float thor_sparse_load_float(const __nv_bfloat16* p, unsigned long long i) { return "
@@ -1170,6 +1181,7 @@ std::string emitSparseRowUpdateFusionHelperSource() {
     ss << "  if (lanes > 3U) p[i + 3ULL] = v.w;\n";
     ss << "}\n";
     appendTwoByteVector4Helpers(ss, /*includeMasked=*/true);
+    ss << kStochasticRoundBf16DeviceSource;
     ss << "\n";
     return ss.str();
 }

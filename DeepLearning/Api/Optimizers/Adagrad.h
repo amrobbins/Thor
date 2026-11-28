@@ -56,7 +56,7 @@ class Adagrad : public Optimizer {
     std::optional<std::string> accumulatorFile;
 };
 
-class Adagrad::Builder {
+class Adagrad::Builder : public OptimizerStateDataTypeOption<Adagrad::Builder> {
    public:
     virtual std::shared_ptr<Adagrad> build() {
         if (!_alpha.has_value())
@@ -70,6 +70,8 @@ class Adagrad::Builder {
 
         THOR_THROW_IF_FALSE(adagrad.alpha > 0.0f);
         THOR_THROW_IF_FALSE(adagrad.epsilon > 0.0f);
+
+        applyStateDataTypeOption(adagrad);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

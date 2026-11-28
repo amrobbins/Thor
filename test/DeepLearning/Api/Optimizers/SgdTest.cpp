@@ -306,13 +306,14 @@ TEST(SgdApi, BuilderCustomValuesStampAndCompilePhysicalSgdWithMomentum) {
     EXPECT_EQ(names, (std::set<std::string>{"weights", "velocity"}));
 
     std::unordered_map<std::string, float> params = physicalSgd->getAllHyperParameters();
-    ASSERT_EQ(params.size(), 6u);
+    ASSERT_EQ(params.size(), 7u);
     expectHyperParameter(params, "currentLearningRate", initialLearningRate);
     expectHyperParameter(params, "initialLearningRate", initialLearningRate);
     expectHyperParameter(params, "decay", decay);
     expectHyperParameter(params, "momentum", momentum);
     expectHyperParameter(params, "useNesterovMomentum", 1.0f);
     expectHyperParameter(params, "epoch", 0.0f);
+    expectHyperParameter(params, "stateRoundStep", 0.0f);
 }
 
 TEST(SgdApi, StampedPhysicalPlainSgdStepMatchesCpuReference) {
@@ -473,6 +474,10 @@ TEST(SgdApi, SerializeWithStateRecordsPhysicalEpoch) {
     EXPECT_FLOAT_EQ(stateJson.at("momentum").get<float>(), momentum);
     EXPECT_EQ(stateJson.at("use_nesterov").get<bool>(), useNesterovMomentum);
     EXPECT_EQ(stateJson.at("epoch").get<uint64_t>(), 7u);
+    // With momentum the velocity is saved (since 1671), with its dtype: the weights' (FP32 here).
+    ASSERT_TRUE(stateJson.contains("velocity_tensor"));
+    EXPECT_EQ(stateJson.at("velocity_tensor").get<std::string>(), "layer123_weights_sgd_velocity.tensor");
+    EXPECT_EQ(stateJson.at("velocity_dtype").get<std::string>(), "fp32");
 
     std::shared_ptr<thor_file::TarReader> archiveReader;
     std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, stateJson, nullptr);
@@ -490,4 +495,13 @@ TEST(SgdApi, SerializeWithStateRecordsPhysicalEpoch) {
     json architectureOnlyJson = sgd->serialize(architectureOnlyWriter, stream, nullptr, "", /*saveOptimizerState=*/false);
 
     EXPECT_EQ(architectureOnlyJson.at("epoch").get<uint64_t>(), 0u);
+    EXPECT_FALSE(architectureOnlyJson.contains("velocity_tensor"));
+
+    // Plain SGD has no velocity to save.
+    std::shared_ptr<Api::Sgd> plainSgd = Api::Sgd::Builder().initialLearningRate(initialLearningRate).build();
+    Impl::Tensor plainWeights(gpuPlacement, Impl::TensorDescriptor(DataType::FP32, {2, 2}));
+    std::shared_ptr<Impl::Sgd> physicalPlainSgd = stampCompileSgd(*plainSgd, plainWeights, stream);
+    thor_file::TarWriter plainWriter("sgd_api_plain_state_test");
+    json plainJson = plainSgd->serialize(plainWriter, stream, physicalPlainSgd, "layer124_weights", /*saveOptimizerState=*/true);
+    EXPECT_FALSE(plainJson.contains("velocity_tensor"));
 }

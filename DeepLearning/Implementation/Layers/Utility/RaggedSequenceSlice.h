@@ -59,6 +59,11 @@ class RaggedSequenceSlice : public MultiConnectionLayer {
 
     std::string getType() override { return "RaggedSequenceSlice"; }
 
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override {
+        // Input values on the input partition (port 1; port 2 is the output partition).
+        return packedRowsLayoutsOfPorts(featureInputs, static_cast<uint32_t>(featureInputs.size()), {PackedRowsInputPort{0, 1, inputDescriptor.getMaxTotalValues()}}, input);
+    }
+
     std::optional<Tensor> createFeatureOutputTensor() override { THOR_UNREACHABLE(); }
 
     void compileImpl() override {

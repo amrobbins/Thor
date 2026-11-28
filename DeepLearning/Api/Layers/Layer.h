@@ -7,6 +7,7 @@
 #include "Utilities/TarFile/TarWriter.h"
 
 #include "DeepLearning/Implementation/Layers/Layer.h"
+#include "Utilities/Random/SeedDerivation.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
 
@@ -14,9 +15,11 @@
 
 #include <atomic>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace ThorImplementation {
@@ -216,6 +219,17 @@ class Layer {
     bool initialized;
 
     uint64_t id;
+
+    // A seed for one of the layer's random streams (a dropout): drawn from the seed Network gives the layer just before
+    // stamp() (the network's placement seed, the layer's position in the network and the stamp; see
+    // Network::setSeed), or from the process's entropy for a layer stamped without a network. A seed the layer was
+    // given explicitly takes precedence over this; the result is non-negative.
+    [[nodiscard]] int64_t stampRandomSeed(std::string_view stream) const {
+        const uint64_t base = stampRandomSeed_.has_value() ? stampRandomSeed_.value() : ThorImplementation::entropySeed();
+        return static_cast<int64_t>(ThorImplementation::deriveSeed(base, ThorImplementation::stableNameHash(stream)) &
+                                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+    }
+    std::optional<uint64_t> stampRandomSeed_;
 
     static std::string to_snake_case(const std::string &input) {
         std::string out;

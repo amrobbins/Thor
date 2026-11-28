@@ -71,6 +71,20 @@ namespace Thor {
 
 namespace {
 
+// Sets a network's placement seed override for one placement and clears it after, also on a throw.
+class PlacementSeedOverrideScope {
+   public:
+    PlacementSeedOverrideScope(Network& network, std::optional<uint64_t> seed) : network(network) {
+        network.setPlacementSeedOverride(seed);
+    }
+    ~PlacementSeedOverrideScope() { network.setPlacementSeedOverride(std::nullopt); }
+    PlacementSeedOverrideScope(const PlacementSeedOverrideScope&) = delete;
+    PlacementSeedOverrideScope& operator=(const PlacementSeedOverrideScope&) = delete;
+
+   private:
+    Network& network;
+};
+
 constexpr const char* kThorNsightControlDirectoryEnvironment = "THOR_NSYS_CONTROL_DIR";
 
 std::atomic<bool>& nsightSystemsCaptureClaimedForProcess() {
@@ -5097,10 +5111,14 @@ NativeQueuedStartupState startNativeQueuedTrainingWithMemoryAdmissionRetry(
         bool initialModelSelectionEvaluationFailed = false;
         try {
             std::vector<Event> initDoneEvents;
-            attempt.placedNetwork = executionGraph.network->place(
-                batchSize,
-                initDoneEvents,
-                /*inferenceOnly=*/evaluateOnly);
+            {
+                // The run's seed for this placement (weights, dropout), the one the data order came from.
+                PlacementSeedOverrideScope placementSeedScope(*executionGraph.network, request.placementSeed);
+                attempt.placedNetwork = executionGraph.network->place(
+                    batchSize,
+                    initDoneEvents,
+                    /*inferenceOnly=*/evaluateOnly);
+            }
             THOR_THROW_IF_FALSE(attempt.placedNetwork->getNumStamps() == 1);
             THOR_THROW_IF_FALSE(
                 attempt.placedNetwork->getStampedNetwork(0).getGpuNum() ==

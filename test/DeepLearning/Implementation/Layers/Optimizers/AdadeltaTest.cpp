@@ -257,10 +257,11 @@ TEST(AdadeltaTest, ConstructorGettersSettersAndHyperParameters) {
     EXPECT_TRUE(updated.empty());
 
     std::unordered_map<std::string, float> all = adadelta.getAllHyperParameters();
-    ASSERT_EQ(all.size(), 3u);
+    ASSERT_EQ(all.size(), 4u);
     expectMapHasValue(all, "alpha", 0.5f);
     expectMapHasValue(all, "rho", 0.9f);
     expectMapHasValue(all, "epsilon", 1e-5f);
+    expectMapHasValue(all, "stateRoundStep", 0.0f);
 }
 
 TEST(AdadeltaTest, CompileCreatesGradientStateAndNamedOutputs) {
@@ -293,10 +294,10 @@ TEST(AdadeltaTest, CompileCreatesGradientStateAndNamedOutputs) {
 
     EXPECT_EQ(weightsOut, weights);
     EXPECT_EQ(gradientSquareAverage.getPlacement(), gpuPlacement);
-    EXPECT_EQ(gradientSquareAverage.getDataType(), DataType::FP32);
+    EXPECT_EQ(gradientSquareAverage.getDataType(), DataType::BF16);  // by the weights: FP16 weights
     EXPECT_EQ(gradientSquareAverage.getDimensions(), weights.getDimensions());
     EXPECT_EQ(updateSquareAverage.getPlacement(), gpuPlacement);
-    EXPECT_EQ(updateSquareAverage.getDataType(), DataType::FP32);
+    EXPECT_EQ(updateSquareAverage.getDataType(), DataType::BF16);  // by the weights: FP16 weights
     EXPECT_EQ(updateSquareAverage.getDimensions(), weights.getDimensions());
 
     std::vector<std::string> outputNames = adadelta.getOptimizerParameterNames();

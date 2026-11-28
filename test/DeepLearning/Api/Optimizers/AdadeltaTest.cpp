@@ -227,10 +227,11 @@ TEST(AdadeltaApi, BuilderCustomValuesStampAndCompilePhysicalAdadelta) {
     EXPECT_EQ(updateSquareAverage.getDimensions(), weights.getDimensions());
 
     std::unordered_map<std::string, float> params = physicalAdadelta->getAllHyperParameters();
-    ASSERT_EQ(params.size(), 3u);
+    ASSERT_EQ(params.size(), 4u);
     expectHyperParameter(params, "alpha", alpha);
     expectHyperParameter(params, "rho", rho);
     expectHyperParameter(params, "epsilon", epsilon);
+    expectHyperParameter(params, "stateRoundStep", 0.0f);
 }
 
 TEST(AdadeltaApi, InitializeFirstStampZerosStateParameters) {

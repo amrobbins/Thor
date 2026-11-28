@@ -31,6 +31,13 @@ class Sgd(Optimizer):
         already attached, at network stamping time. You would not pass network here when you
         want this optimizer to be specific to one or more layers, but not applied to the others
         by default.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
+        SGD's state is the momentum velocity; plain SGD (momentum 0) has none.
 
 
     Notes
@@ -77,8 +84,14 @@ class Sgd(Optimizer):
     RMSprop : RMSprop optimizer.
     """
 
-    def __init__(self, initial_learning_rate: float = 0.009999999776482582, decay: float = 0.0, momentum: float = 0.0, nesterov_momentum: bool = False, network: thor.Network | None = None) -> None:
+    def __init__(self, initial_learning_rate: float = 0.009999999776482582, decay: float = 0.0, momentum: float = 0.0, nesterov_momentum: bool = False, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an SGD optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class ASGD(Optimizer):
     """
@@ -104,6 +117,12 @@ class ASGD(Optimizer):
         Additional coupled weight decay added to the gradient update vector.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -132,8 +151,14 @@ class ASGD(Optimizer):
     Sgd : Stochastic gradient descent with optional momentum.
     """
 
-    def __init__(self, alpha: float = 0.009999999776482582, lambd: float = 9.999999747378752e-05, power: float = 0.75, t0: float = 1000000.0, weight_decay: float = 0.0, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.009999999776482582, lambd: float = 9.999999747378752e-05, power: float = 0.75, t0: float = 1000000.0, weight_decay: float = 0.0, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an ASGD optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class Adam(Optimizer):
     """
@@ -165,6 +190,14 @@ class Adam(Optimizer):
         already attached, at network stamping time. You would not pass network here when you
         want this optimizer to be specific to one or more layers, but not applied to the others
         by default.
+    state_dtype : thor.DataType or None, default None
+        The data type the moments ``m`` and ``v`` (and ``vhat``) are stored in. ``None``
+        chooses by each parameter's weights: bf16 for weights of 16 bits or fewer (fp16,
+        bf16, fp8), fp32 otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it
+        whatever the weights.
+        bf16 moments take half the memory and half the memory traffic of an update. They are
+        rounded stochastically, which keeps them unbiased, and the update itself is computed
+        in fp32 from the moments before they are rounded.
 
     Notes
     -----
@@ -206,14 +239,24 @@ class Adam(Optimizer):
 
         opt = Adam(alpha=1e-3, amsgrad=True)
 
+    fp32 moments whatever the weights::
+
+        opt = Adam(network=network, state_dtype=thor.DataType.fp32)
+
     See Also
     --------
     Sgd : Stochastic Gradient Descent optimizer (optionally with momentum / Nesterov).
     RMSprop : RMSprop optimizer.
     """
 
-    def __init__(self, alpha: float = 0.0010000000474974513, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, amsgrad: bool = False, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.0010000000474974513, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, amsgrad: bool = False, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an ADAM optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the moments are stored in, or None when it follows each parameter's weights.
+        """
 
 class AdamW(Optimizer):
     """
@@ -237,6 +280,12 @@ class AdamW(Optimizer):
         Decoupled weight decay coefficient. Set to 0.0 for Adam-equivalent behavior.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -264,8 +313,14 @@ class AdamW(Optimizer):
     Sgd : Stochastic Gradient Descent optimizer.
     """
 
-    def __init__(self, alpha: float = 0.0010000000474974513, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, weight_decay: float = 0.009999999776482582, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.0010000000474974513, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, weight_decay: float = 0.009999999776482582, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an AdamW optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class Adamax(Optimizer):
     """
@@ -286,6 +341,12 @@ class Adamax(Optimizer):
         Small constant added to the denominator for numerical stability.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -315,8 +376,14 @@ class Adamax(Optimizer):
     Sgd : Stochastic Gradient Descent optimizer.
     """
 
-    def __init__(self, alpha: float = 0.0020000000949949026, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.0020000000949949026, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an Adamax optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class NAdam(Optimizer):
     """
@@ -337,6 +404,12 @@ class NAdam(Optimizer):
         Small constant added to the denominator for numerical stability.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -367,8 +440,14 @@ class NAdam(Optimizer):
     RMSprop : RMSprop optimizer.
     """
 
-    def __init__(self, alpha: float = 0.0020000000949949026, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.0020000000949949026, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct a NAdam optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class RAdam(Optimizer):
     """
@@ -390,6 +469,12 @@ class RAdam(Optimizer):
         Small constant added to the denominator for numerical stability.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -421,8 +506,14 @@ class RAdam(Optimizer):
     AdamW : Adam with decoupled weight decay.
     """
 
-    def __init__(self, alpha: float = 0.0010000000474974513, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.0010000000474974513, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct a RAdam optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class Adagrad(Optimizer):
     """
@@ -440,6 +531,12 @@ class Adagrad(Optimizer):
         Small constant added to the denominator for numerical stability.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -467,8 +564,14 @@ class Adagrad(Optimizer):
     Sgd : Stochastic Gradient Descent optimizer.
     """
 
-    def __init__(self, alpha: float = 0.009999999776482582, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.009999999776482582, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an Adagrad optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class Adadelta(Optimizer):
     """
@@ -488,6 +591,12 @@ class Adadelta(Optimizer):
         Small constant added inside the root-mean-square terms for numerical stability.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -517,8 +626,14 @@ class Adadelta(Optimizer):
     Adam : Adaptive Moment Estimation optimizer.
     """
 
-    def __init__(self, alpha: float = 1.0, rho: float = 0.949999988079071, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 1.0, rho: float = 0.949999988079071, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an Adadelta optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class Adafactor(Optimizer):
     """
@@ -543,10 +658,22 @@ class Adafactor(Optimizer):
         Use factored second-moment state for rank-2 and higher dense tensors.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
     """
 
-    def __init__(self, alpha: float = 0.0010000000474974513, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000031710769e-30, weight_decay: float = 0.0, factor_second_moment: bool = True, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.0010000000474974513, beta2: float = 0.9990000128746033, epsilon: float = 1.0000000031710769e-30, weight_decay: float = 0.0, factor_second_moment: bool = True, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an Adafactor optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class RMSprop(Optimizer):
     """
@@ -567,6 +694,12 @@ class RMSprop(Optimizer):
         Small constant added to the denominator for numerical stability.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -595,8 +728,14 @@ class RMSprop(Optimizer):
     Sgd : Stochastic Gradient Descent optimizer.
     """
 
-    def __init__(self, alpha: float = 0.0010000000474974513, rho: float = 0.8999999761581421, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.0010000000474974513, rho: float = 0.8999999761581421, epsilon: float = 1.0000000116860974e-07, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct an RMSprop optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class Lamb(Optimizer):
     """
@@ -621,6 +760,12 @@ class Lamb(Optimizer):
         Small constant added to the trust-ratio denominator.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -653,8 +798,14 @@ class Lamb(Optimizer):
     Muon : Momentum optimizer with Newton-Schulz orthogonalized matrix updates.
     """
 
-    def __init__(self, alpha: float = 0.0010000000474974513, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 9.999999974752427e-07, weight_decay: float = 0.009999999776482582, trust_ratio_epsilon: float = 9.999999974752427e-07, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.0010000000474974513, beta1: float = 0.8999999761581421, beta2: float = 0.9990000128746033, epsilon: float = 9.999999974752427e-07, weight_decay: float = 0.009999999776482582, trust_ratio_epsilon: float = 9.999999974752427e-07, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct a LAMB optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class Lars(Optimizer):
     """
@@ -679,6 +830,12 @@ class Lars(Optimizer):
         Whether to use Nesterov momentum.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
 
     Notes
     -----
@@ -710,8 +867,14 @@ class Lars(Optimizer):
     Lamb : Adam-style optimizer with a layer-wise trust ratio.
     """
 
-    def __init__(self, alpha: float = 0.009999999776482582, momentum: float = 0.8999999761581421, weight_decay: float = 0.0, trust_coefficient: float = 0.0010000000474974513, epsilon: float = 9.99999993922529e-09, nesterov_momentum: bool = False, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.009999999776482582, momentum: float = 0.8999999761581421, weight_decay: float = 0.0, trust_coefficient: float = 0.0010000000474974513, epsilon: float = 9.99999993922529e-09, nesterov_momentum: bool = False, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct a LARS optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """
 
 class Muon(Optimizer):
     """
@@ -741,7 +904,21 @@ class Muon(Optimizer):
         AdamW is used.
     network : thor.Network, default None
         When network is passed in, this optimizer is set as the network default optimizer.
+    state_dtype : thor.DataType or None, default None
+        The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+        parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+        otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+        bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+        stochastically, and the update is computed in fp32 from the state before it is rounded.
+        Muon's choice applies to its fallback optimizer's state too (the fallback's own
+        ``state_dtype`` is not used).
     """
 
-    def __init__(self, alpha: float = 0.019999999552965164, beta: float = 0.949999988079071, epsilon: float = 9.99999993922529e-09, weight_decay: float = 0.0, nesterov: bool = True, num_iterations: int = 5, coefficient_a: float = 3.444499969482422, coefficient_b: float = -4.775000095367432, coefficient_c: float = 2.0315001010894775, transpose_tall_matrices: bool = True, fallback_optimizer: Optimizer | None = None, network: thor.Network | None = None) -> None:
+    def __init__(self, alpha: float = 0.019999999552965164, beta: float = 0.949999988079071, epsilon: float = 9.99999993922529e-09, weight_decay: float = 0.0, nesterov: bool = True, num_iterations: int = 5, coefficient_a: float = 3.444499969482422, coefficient_b: float = -4.775000095367432, coefficient_c: float = 2.0315001010894775, transpose_tall_matrices: bool = True, fallback_optimizer: Optimizer | None = None, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
         """Construct a Muon optimizer."""
+
+    @property
+    def state_dtype(self) -> thor.DataType | None:
+        """
+        The data type the optimizer's state is stored in, or None when it follows each parameter's weights.
+        """

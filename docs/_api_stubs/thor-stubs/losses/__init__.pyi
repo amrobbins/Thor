@@ -190,6 +190,10 @@ class CategoricalCrossEntropy(Loss):
 
     For ragged inputs, ``raw`` preserves the partition, ``per_example`` sums over all active tokens/classes in each logical row, and ``batch`` averages those row sums over valid logical examples. ``per_output`` is undefined for ragged input.
 
+    ``get_predictions()`` is softmax(logits) (ragged: on the logits' partition): for ``batch``, ``per_example`` and ``none`` it is
+    written by the fused loss's launch when something consumes it; for ``raw`` and ``per_output`` (a loss a class) it is a
+    Softmax of the logits beside the loss. ``get_logits()`` is the predictions input.
+
     Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and rank-1 ragged sparse targets are supported.
     """
 
@@ -199,6 +203,8 @@ class CategoricalCrossEntropy(Loss):
         """
 
     def get_predictions(self) -> object: ...
+
+    def get_logits(self) -> object: ...
 
     def get_labels(self) -> object: ...
 
@@ -231,6 +237,9 @@ class SparseCategoricalCrossEntropy(CategoricalCrossEntropy):
     mask : thor.Tensor or thor.RaggedTensor, optional keyword-only
         Dense inputs use a prefix-shaped mask. Ragged inputs require a scalar-per-token ragged mask with the exact same row partition.
         Boolean/uint8/fp16/fp32 masks are supported. Entries > 0.5 are valid; masked entries contribute zero loss and zero gradient.
+    label_smoothing : float, default 0.0, keyword-only
+        Epsilon in [0, 1]: the target is (1 - epsilon) at the class id plus epsilon / num_classes at every class. It applies to
+        the training gradient and the reported loss alike.
 
     Notes
     -----
@@ -238,12 +247,14 @@ class SparseCategoricalCrossEntropy(CategoricalCrossEntropy):
     without materializing a separate softmax tensor or a per-class raw loss tensor. The raw loss shape is
     the predictions prefix shape, e.g. predictions [B, S, V] produce raw loss [B, S].
 
-    The logits gradient is dense and equivalent to softmax(logits) - one_hot(class_id).
+    The logits gradient is dense and equivalent to softmax(logits) - one_hot(class_id) (minus the smoothed target with
+    label_smoothing). ``get_predictions()`` is softmax(logits) (ragged: on the logits' partition), written by the same kernel
+    launch when something consumes it; ``get_logits()`` is the predictions input.
     For ragged inputs, ``raw`` is one scalar per active token and preserves the prediction row partition; ``per_example`` and
     ``batch`` use ragged row reductions. ``per_output`` is undefined.
     """
 
-    def __init__(self, network: thor.Network, predictions: object, labels: object, num_classes: int, loss_data_type: thor.DataType = thor.DataType.fp32, reported_loss_shape: LossShape = LossShape.batch, *, loss_weight: float | None = None, ignore_index: int | None = None, mask: object | None = None) -> None:
+    def __init__(self, network: thor.Network, predictions: object, labels: object, num_classes: int, loss_data_type: thor.DataType = thor.DataType.fp32, reported_loss_shape: LossShape = LossShape.batch, *, loss_weight: float | None = None, ignore_index: int | None = None, mask: object | None = None, label_smoothing: float = 0.0) -> None:
         """
         Construct a dense or rank-1 ragged sparse categorical cross-entropy loss.
         """

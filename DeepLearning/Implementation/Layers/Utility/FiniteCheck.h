@@ -43,6 +43,15 @@ class FiniteCheck : public Layer {
 
     std::string getType() override { return "FiniteCheck"; }
 
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override {
+        if (!raggedConfiguration.has_value() || !featureInput.has_value() || featureInput.value() != input ||
+            !rowPartitionInput.has_value() || raggedConfiguration->maxTotalValues == 0 ||
+            input.getTotalNumElements() != raggedConfiguration->maxTotalValues * raggedConfiguration->elementsPerValue)
+            return {};
+        return {PackedRowsLayout{rowPartitionInput.value(), raggedConfiguration->maxTotalValues,
+                                 raggedConfiguration->elementsPerValue}};
+    }
+
    protected:
     void compileImpl() override;
     void infer(std::optional<Tensor> inputTensor, std::optional<Tensor> outputTensor, Stream stream) override;

@@ -68,7 +68,7 @@ class Adafactor : public Optimizer {
     std::optional<std::string> columnSecondMomentFile;
 };
 
-class Adafactor::Builder {
+class Adafactor::Builder : public OptimizerStateDataTypeOption<Adafactor::Builder> {
    public:
     virtual std::shared_ptr<Adafactor> build() {
         if (!_alpha.has_value())
@@ -93,6 +93,8 @@ class Adafactor::Builder {
         THOR_THROW_IF_FALSE(adafactor.beta2 >= 0.0f && adafactor.beta2 < 1.0f);
         THOR_THROW_IF_FALSE(adafactor.epsilon > 0.0f);
         THOR_THROW_IF_FALSE(adafactor.weightDecay >= 0.0f);
+
+        applyStateDataTypeOption(adafactor);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

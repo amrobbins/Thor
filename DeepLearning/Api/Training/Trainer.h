@@ -143,8 +143,11 @@ class Trainer {
     TrainingObserver& effectiveObserver();
     [[nodiscard]] CompiledDatasetInputBindings resolveDatasetInputsForData(
         const TrainingData& data, bool inferenceOnly) const;
+    // runSeed: the run's seed (fitWithRestartConditions): the placement's, and the source of the training data's
+    // order when its BatchPolicy gives no seed.
     void fitInternal(const TrainerFitOptions& options,
-                     const std::shared_ptr<const TrainingData>& fitTrainingData,
+                     const std::shared_ptr<const TrainingData>& configuredFitTrainingData,
+                     uint64_t runSeed,
                      TrainingObserver& observer,
                      const TrainingCancellationToken& cancellationToken,
                      const std::vector<TrainingEarlyCompletionPolicy>& additionalEarlyCompletionPolicies = {},
@@ -160,6 +163,8 @@ class Trainer {
                                   const std::set<std::string>& additionalScalarTensorsToReport = {},
                                   const InitialDeviceStartupSequencer& initialDeviceStartupSequencer = {},
                                   const TrainingRunStatusCallback& statusCallback = {});
+    // The seed of one fit call: the network's (or, with a TrainingProgram, the first phase network's), else drawn.
+    [[nodiscard]] uint64_t resolveFitSeed() const;
     void executeRequest(const TrainingRunRequest& request, TrainingObserver& observer);
     TrainingRunResult fitTrainingRun(std::string runName,
                                      const TrainerFitOptions& options,

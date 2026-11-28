@@ -193,7 +193,7 @@ void bind_attention(nb::module_& layers) {
            std::shared_ptr<Optimizer> optimizer,
            bool rope_in_place,
            float sdpa_dropout_probability,
-           int64_t sdpa_dropout_seed,
+           std::optional<int64_t> sdpa_dropout_seed,
            int64_t sdpa_dropout_offset,
            std::optional<Tensor> query_sequence_lengths,
            std::optional<Tensor> key_value_sequence_lengths,
@@ -241,9 +241,9 @@ void bind_attention(nb::module_& layers) {
                 output_dropout_probability >= 1.0f) {
                 throw nb::value_error("Attention instance: output_dropout_probability must be finite and in [0, 1).");
             }
-            int64_t effective_sdpa_dropout_seed = sdpa_dropout_seed;
+            std::optional<int64_t> effective_sdpa_dropout_seed = sdpa_dropout_seed;
             if (dropout_seed.has_value()) {
-                if (sdpa_dropout_seed != 0 && sdpa_dropout_seed != dropout_seed.value()) {
+                if (sdpa_dropout_seed.has_value() && sdpa_dropout_seed.value() != dropout_seed.value()) {
                     throw nb::value_error(
                         "Attention instance: sdpa_dropout_seed and legacy dropout_seed disagree.");
                 }
@@ -335,8 +335,10 @@ void bind_attention(nb::module_& layers) {
             }
             if (effective_sdpa_dropout_probability != 0.0f) {
                 builder.sdpaDropoutProbability(effective_sdpa_dropout_probability)
-                    .sdpaDropoutSeed(effective_sdpa_dropout_seed)
                     .sdpaDropoutOffset(effective_sdpa_dropout_offset);
+                if (effective_sdpa_dropout_seed.has_value()) {
+                    builder.sdpaDropoutSeed(effective_sdpa_dropout_seed.value());
+                }
             }
             if (output_dropout_probability != 0.0f) {
                 builder.outputDropoutProbability(output_dropout_probability);
@@ -434,7 +436,7 @@ void bind_attention(nb::module_& layers) {
         "optimizer"_a.none() = nb::none(),
         "rope_in_place"_a = false,
         "sdpa_dropout_probability"_a = 0.0f,
-        "sdpa_dropout_seed"_a = int64_t{0},
+        "sdpa_dropout_seed"_a.none() = nb::none(),
         "sdpa_dropout_offset"_a = int64_t{0},
         "query_sequence_lengths"_a.none() = nb::none(),
         "key_value_sequence_lengths"_a.none() = nb::none(),
@@ -504,9 +506,11 @@ Supported features for FP16/BF16:
   control cuDNN Philox dropout on the SDPA probability matrix. Thor advances the
   runtime offset by ``B * Hq * Sq * Skv``. The legacy ``dropout_probability``,
   ``dropout_seed``, and ``dropout_offset`` keywords remain accepted as aliases.
+* A dropout seed left as None (the default) is taken, for each stamp, from the
+  network's seed (``Network.seed``): a seeded network repeats its masks, an unseeded
+  one draws fresh ones. Layers and their two dropouts get independent seeds. A
+  given seed is kept and saved; an unset one is saved as null.
 * ``output_dropout_probability`` controls dropout after the learned output projection.
-  ``output_dropout_seed`` is optional; when omitted Thor chooses an independent seed
-  for the layer and persists that chosen seed in the serialized architecture.
   When ``residual_input`` is supplied, the exact contract is
   ``residual_input + dropout(projected_output)`` during training. Thor fuses residual
   addition into the projection GEMM when output dropout is inactive (including

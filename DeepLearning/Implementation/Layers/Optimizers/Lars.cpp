@@ -48,7 +48,7 @@ shared_ptr<Lars::RuntimeState> makeRuntimeState(float alpha,
 
 vector<CustomOptimizerStateSpec> larsStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("velocity", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("velocity"),
     };
 }
 
@@ -191,13 +191,15 @@ void Lars::setEpsilon(float epsilon) {
 void Lars::setUseNesterovMomentum(bool useNesterovMomentum) { runtimeState->useNesterovMomentum = useNesterovMomentum; }
 
 shared_ptr<Optimizer> Lars::clone() const {
-    return shared_ptr<Lars>(new Lars(getId(),
+    shared_ptr<Lars> copy(new Lars(getId(),
                                     makeRuntimeState(runtimeState->alpha,
                                                      runtimeState->momentum,
                                                      runtimeState->weightDecay,
                                                      runtimeState->trustCoefficient,
                                                      runtimeState->epsilon,
                                                      runtimeState->useNesterovMomentum)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

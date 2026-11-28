@@ -18,8 +18,10 @@ Lars::Lars(uint64_t originalId) : Optimizer(originalId) {}
 
 shared_ptr<ThorImplementation::Optimizer> Lars::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
-    return make_shared<ThorImplementation::Lars>(
+    auto physicalOptimizer = make_shared<ThorImplementation::Lars>(
         getId(), alpha, momentum, weightDecay, trustCoefficient, epsilon, useNesterovMomentum);
+    applyStateStorageOptions(*physicalOptimizer);
+    return physicalOptimizer;
 }
 
 void Lars::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
@@ -94,6 +96,7 @@ json Lars::architectureJson() const {
     j["trust_coefficient"] = trustCoefficient;
     j["epsilon"] = epsilon;
     j["use_nesterov"] = useNesterovMomentum;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -121,6 +124,8 @@ json Lars::serialize(thor_file::TarWriter& archiveWriter,
             archiveWriter.addArchiveFile(velocityFile, velocity.value());
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -144,6 +149,7 @@ shared_ptr<Optimizer> Lars::deserialize(shared_ptr<thor_file::TarReader>& archiv
         velocityFile = j.at("velocity_tensor").get<string>();
 
     Lars lars(originalId);
+    lars.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     lars.alpha = alpha;
     lars.momentum = momentum;
     lars.weightDecay = weightDecay;

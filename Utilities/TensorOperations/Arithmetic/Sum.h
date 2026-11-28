@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DeepLearning/Implementation/Tensor/DataType.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Common/Stream.h"
 
@@ -8,30 +9,22 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
-// source_d_pd[] is a device memory array of pointers to device memory
-// i.e. a variable on the host that holds the address of a device memory array of pointers to each of the device memory arrays of source
-// data. dest_d is a device memory array where the result will be stored.
+#include <cstdint>
 
-template <typename DATA_TYPE>
-void launchSum(DATA_TYPE *dest_d, DATA_TYPE *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
+namespace ThorImplementation {
 
-extern template void launchSum<half>(half *dest, half *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<__nv_bfloat16>(
-    __nv_bfloat16 *dest, __nv_bfloat16 *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<__nv_fp8_e4m3>(
-    __nv_fp8_e4m3 *dest, __nv_fp8_e4m3 *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<__nv_fp8_e5m2>(
-    __nv_fp8_e5m2 *dest, __nv_fp8_e5m2 *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<float>(float *dest, float *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<double>(double *dest, double *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<int8_t>(int8_t *dest, int8_t *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<int16_t>(int16_t *dest, int16_t *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<int32_t>(int32_t *dest, int32_t *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<int64_t>(int64_t *dest, int64_t *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<uint8_t>(uint8_t *dest, uint8_t *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<uint16_t>(
-    uint16_t *dest, uint16_t *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<uint32_t>(
-    uint32_t *dest, uint32_t *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
-extern template void launchSum<uint64_t>(
-    uint64_t *dest, uint64_t *source_d_pd[], uint32_t numInstances, uint64_t numElements, Stream stream);
+// Most tensors one launchSum adds (their addresses are passed by value as kernel parameters).
+inline constexpr uint32_t kMaxSumSources = 64;
+
+// The dtypes launchSum takes: FP16, BF16, FP8 E4M3, FP8 E5M2 and FP32, the dtypes of Thor's gradients. FP64 and
+// integer tensors carry no gradient.
+[[nodiscard]] bool isSumDataType(DataType dataType);
+
+// dest[i] = sources[0][i] + ... + sources[count - 1][i] for i < elements, every tensor of dataType. The sum is
+// accumulated in FP32 in source order and rounded once to dataType (FP8 saturates to its largest finite value, FP16
+// overflows to inf), so it is the same bits every run. One source is a copy. Device pointers; dest must not overlap a
+// source; 1 <= count <= kMaxSumSources; elements == 0 is a no-op. 16-byte loads and stores when every pointer is
+// 16-byte aligned, element by element otherwise.
+void launchSum(DataType dataType, void *dest, const void *const *sources, uint32_t count, uint64_t elements, Stream stream);
+
+}  // namespace ThorImplementation

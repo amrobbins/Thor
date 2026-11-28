@@ -39,7 +39,7 @@ shared_ptr<Muon::RuntimeState> makeRuntimeState(float alpha, float beta, float e
 }
 
 vector<CustomOptimizerStateSpec> muonStateSpecs() {
-    return {CustomOptimizerStateSpec::sameShapeAsWeights("momentum", DataType::FP32)};
+    return {CustomOptimizerStateSpec::optimizerState("momentum")};
 }
 
 CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<Muon::RuntimeState> state,
@@ -144,13 +144,15 @@ bool Muon::shouldUseMuonMatrixPath(const Tensor& weights) const {
 }
 
 shared_ptr<Optimizer> Muon::makeMuonMatrixOptimizer() const {
-    return make_shared<CustomOptimizer>(getId(),
-                                        muonStateSpecs(),
-                                        makeUpdateExpressionBuilder(runtimeState_, orthogonalizationOptions_),
-                                        makeRuntimeScalarBuilder(runtimeState_),
-                                        /*supportsSparseRowGradients=*/false,
-                                        makeHyperParameterUpdateBuilder(runtimeState_),
-                                        makeHyperParameterSnapshotBuilder(runtimeState_));
+    auto matrixOptimizer = make_shared<CustomOptimizer>(getId(),
+                                                        muonStateSpecs(),
+                                                        makeUpdateExpressionBuilder(runtimeState_, orthogonalizationOptions_),
+                                                        makeRuntimeScalarBuilder(runtimeState_),
+                                                        /*supportsSparseRowGradients=*/false,
+                                                        makeHyperParameterUpdateBuilder(runtimeState_),
+                                                        makeHyperParameterSnapshotBuilder(runtimeState_));
+    copyStateStorageOptionsTo(*matrixOptimizer);
+    return matrixOptimizer;
 }
 
 void Muon::selectOptimizerForDenseWeights(const Tensor& weights) {
@@ -171,6 +173,8 @@ void Muon::selectFallbackOptimizer() {
         return;
     }
     selectedOptimizer_ = fallbackOptimizer_->clone();
+    // Muon's state dtype governs all of its state, the fallback's included.
+    copyStateStorageOptionsTo(*selectedOptimizer_);
     usingMuonMatrixPath_ = false;
 }
 
@@ -292,15 +296,42 @@ void Muon::setWeightDecay(float weightDecay) {
 }
 void Muon::setNesterov(bool nesterov) { runtimeState_->nesterov = nesterov; }
 
+void Muon::setStateDataType(std::optional<DataType> stateDataType) {
+    Optimizer::setStateDataType(stateDataType);
+    if (selectedOptimizer_ != nullptr) {
+        selectedOptimizer_->setStateDataType(stateDataType);
+    }
+}
+
+void Muon::setStateDataTypeToWeightsDataType() {
+    Optimizer::setStateDataTypeToWeightsDataType();
+    if (selectedOptimizer_ != nullptr) {
+        selectedOptimizer_->setStateDataTypeToWeightsDataType();
+    }
+}
+
+uint32_t Muon::getStateRoundStep() const {
+    return selectedOptimizer_ != nullptr ? selectedOptimizer_->getStateRoundStep() : Optimizer::getStateRoundStep();
+}
+
+void Muon::setStateRoundStep(uint32_t step) {
+    Optimizer::setStateRoundStep(step);
+    if (selectedOptimizer_ != nullptr) {
+        selectedOptimizer_->setStateRoundStep(step);
+    }
+}
+
 shared_ptr<Optimizer> Muon::clone() const {
-    return shared_ptr<Muon>(new Muon(getId(),
-                                     makeRuntimeState(runtimeState_->alpha,
-                                                      runtimeState_->beta,
-                                                      runtimeState_->epsilon,
-                                                      runtimeState_->weightDecay,
-                                                      runtimeState_->nesterov),
-                                     orthogonalizationOptions_,
-                                     fallbackOptimizer_->clone()));
+    shared_ptr<Muon> copy(new Muon(getId(),
+                                   makeRuntimeState(runtimeState_->alpha,
+                                                    runtimeState_->beta,
+                                                    runtimeState_->epsilon,
+                                                    runtimeState_->weightDecay,
+                                                    runtimeState_->nesterov),
+                                   orthogonalizationOptions_,
+                                   fallbackOptimizer_->clone()));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

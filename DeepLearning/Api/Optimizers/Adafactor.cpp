@@ -19,7 +19,9 @@ Adafactor::Adafactor(uint64_t originalId) : Optimizer(originalId) {}
 
 shared_ptr<ThorImplementation::Optimizer> Adafactor::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
-    return make_shared<ThorImplementation::Adafactor>(getId(), alpha, beta2, epsilon, weightDecay, factorSecondMoment);
+    auto physicalOptimizer = make_shared<ThorImplementation::Adafactor>(getId(), alpha, beta2, epsilon, weightDecay, factorSecondMoment);
+    applyStateStorageOptions(*physicalOptimizer);
+    return physicalOptimizer;
 }
 
 void Adafactor::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
@@ -84,6 +86,7 @@ json Adafactor::architectureJson() const {
     j["epsilon"] = epsilon;
     j["weight_decay"] = weightDecay;
     j["factor_second_moment"] = factorSecondMoment;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -128,6 +131,7 @@ json Adafactor::serialize(thor_file::TarWriter& archiveWriter,
             if (secondMoment.has_value())
                 archiveWriter.addArchiveFile(secondMomentFile, secondMoment.value());
         }
+        writeSavedStateStorageJson(j, *selected);
     }
 
     return j;
@@ -143,6 +147,7 @@ shared_ptr<Optimizer> Adafactor::deserialize(shared_ptr<thor_file::TarReader>& a
     uint64_t originalId = j.at("id").get<uint64_t>();
 
     Adafactor adafactor(originalId);
+    adafactor.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     adafactor.alpha = j.at("alpha").get<float>();
     adafactor.beta2 = j.at("beta2").get<float>();
     adafactor.epsilon = j.at("epsilon").get<float>();

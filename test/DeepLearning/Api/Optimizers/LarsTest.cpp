@@ -180,13 +180,14 @@ TEST(LarsApi, BuilderCustomValuesStampAndCompilePhysicalLars) {
     EXPECT_EQ(velocity.getDimensions(), weights.getDimensions());
 
     std::unordered_map<std::string, float> params = physicalLars->getAllHyperParameters();
-    ASSERT_EQ(params.size(), 6u);
+    ASSERT_EQ(params.size(), 7u);
     EXPECT_FLOAT_EQ(params.at("alpha"), alpha);
     EXPECT_FLOAT_EQ(params.at("momentum"), momentum);
     EXPECT_FLOAT_EQ(params.at("weightDecay"), weightDecay);
     EXPECT_FLOAT_EQ(params.at("trustCoefficient"), trustCoefficient);
     EXPECT_FLOAT_EQ(params.at("epsilon"), epsilon);
     EXPECT_FLOAT_EQ(params.at("useNesterovMomentum"), 1.0f);
+    EXPECT_FLOAT_EQ(params.at("stateRoundStep"), 0.0f);
 }
 
 TEST(LarsApi, InitializeFirstStampZerosVelocityParameter) {

@@ -1,5 +1,6 @@
 #include "DeepLearning/Api/Data/Batch.h"
 #include "DeepLearning/Api/Layers/Activations/Softmax.h"
+#include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/RaggedCustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/CategoricalCrossEntropy.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
@@ -301,10 +302,10 @@ TEST(SoftmaxS2, OneSavedStandaloneSoftmaxAndRawLossTrainAtTwoAndSeven) {
     filesystem::remove_all(archive);
 }
 
-// CCE owns a *different* backward contract from an ordinary standalone Softmax.
-// Its dense support-layer is a physical Softmax with loss-owned backward; ragged
-// CCE feeds logits directly into a RAW loss without an API Softmax support layer.
-TEST(SoftmaxS2, DenseCceExternalBackwardAndRaggedCceLogitsNativeStaySeparate) {
+// A loss a class (RAW) of CCE is on the logits in both forms (1705): dense, a CustomLoss on the logits beside an
+// ordinary Softmax for its predictions (no loss-owned external backward any more); ragged, a RaggedCustomLoss on the
+// logits without an API Softmax support layer.
+TEST(SoftmaxS2, DenseAndRaggedCceRawLossesAreOnTheLogits) {
     Network dense("s2_dense_cce_policy");
     const Tensor logits = NetworkInput::Builder().network(dense).name("logits")
         .dimensions({kChannels}).dataType(DataType::FP32).build().getFeatureOutput().value();
@@ -314,9 +315,18 @@ TEST(SoftmaxS2, DenseCceExternalBackwardAndRaggedCceLogitsNativeStaySeparate) {
         .predictions(logits).labels(labels).reportsRawLoss().build();
     (void)NetworkOutput::Builder().network(dense).name("dense_loss")
         .inputTensor(denseLoss.getLoss()).dataType(DataType::FP32).build();
-    const auto internalSoftmax = findSoftmax(dense);
-    ASSERT_NE(internalSoftmax, nullptr);
-    EXPECT_EQ(internalSoftmax->architectureJson().at("version"), "1.0.0");
+    const auto predictionsSoftmax = findSoftmax(dense);
+    ASSERT_NE(predictionsSoftmax, nullptr);
+    EXPECT_EQ(predictionsSoftmax->getFeatureInput().value(), logits);
+    EXPECT_EQ(predictionsSoftmax->getFeatureOutput().value(), denseLoss.getPredictions());
+    uint32_t denseCustomLosses = 0;
+    for (uint32_t i = 0; i < dense.getNumLayers(); ++i) {
+        auto customLoss = dynamic_pointer_cast<CustomLoss>(dense.getLayer(i));
+        if (!customLoss) continue;
+        ++denseCustomLosses;
+        EXPECT_EQ(customLoss->getPredictions(), logits);
+    }
+    EXPECT_EQ(denseCustomLosses, 1u);
     int cudaDevices = 0;
     if (cudaGetDeviceCount(&cudaDevices) == cudaSuccess && cudaDevices > 0) {
         vector<Event> init;
@@ -324,9 +334,8 @@ TEST(SoftmaxS2, DenseCceExternalBackwardAndRaggedCceLogitsNativeStaySeparate) {
         ASSERT_NE(placed, nullptr);
         for (Event& e : init) e.synchronize();
         const auto physical = dynamic_pointer_cast<Impl::Softmax>(
-            placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(internalSoftmax->getId()));
-        ASSERT_NE(physical, nullptr);
-        EXPECT_TRUE(physical->isBackwardComputedExternally());
+            placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(predictionsSoftmax->getId()));
+        if (physical != nullptr) EXPECT_FALSE(physical->isBackwardComputedExternally());
     }
 
     Network ragged("s2_ragged_cce_policy");
@@ -338,12 +347,24 @@ TEST(SoftmaxS2, DenseCceExternalBackwardAndRaggedCceLogitsNativeStaySeparate) {
     const auto raggedLoss = CategoricalCrossEntropy::Builder().network(ragged)
         .predictions(raggedLogits).labels(raggedLabels).reportsRawLoss().build();
     EXPECT_TRUE(raggedLoss.getRaggedLoss().sharesPartitionWith(raggedLogits));
+    // The loss a class is on the logits; the predictions are a Softmax of the logits beside it (as dense inputs').
     uint32_t apiSoftmaxCount = 0;
     uint32_t rawLossCount = 0;
     for (uint32_t i = 0; i < ragged.getNumLayers(); ++i) {
-        apiSoftmaxCount += dynamic_pointer_cast<Softmax>(ragged.getLayer(i)) != nullptr;
-        rawLossCount += dynamic_pointer_cast<RaggedCustomLoss>(ragged.getLayer(i)) != nullptr;
+        auto softmax = dynamic_pointer_cast<Softmax>(ragged.getLayer(i));
+        if (softmax != nullptr) {
+            ++apiSoftmaxCount;
+            EXPECT_EQ(softmax->getFeatureInput().value(), raggedLogits.getValues());
+            EXPECT_EQ(softmax->getFeatureOutput().value(), raggedLoss.getPredictions());
+        }
+        auto customLoss = dynamic_pointer_cast<RaggedCustomLoss>(ragged.getLayer(i));
+        if (customLoss != nullptr) {
+            ++rawLossCount;
+            EXPECT_EQ(customLoss->getPredictions(), raggedLogits.getValues());
+        }
     }
-    EXPECT_EQ(apiSoftmaxCount, 0u);
+    EXPECT_EQ(apiSoftmaxCount, 1u);
     EXPECT_EQ(rawLossCount, 1u);
+    ASSERT_TRUE(raggedLoss.hasRaggedProbabilities());
+    EXPECT_TRUE(raggedLoss.getRaggedProbabilities().sharesPartitionWith(raggedLogits));
 }

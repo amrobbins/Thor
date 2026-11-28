@@ -141,6 +141,7 @@ RaggedCustomLayer::RaggedCustomLayer(DynamicExpression expression,
             }
         }
     }
+    declarePackedRowsInputs(valuesInputPorts, offsetsInputPort, fullCapacityRows);
 }
 
 void RaggedCustomLayer::prepareApplicationOutputsForDownstream(uint32_t applicationIndex) {

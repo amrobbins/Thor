@@ -166,6 +166,8 @@ class Tensor {
     // void splitInto(std::vector<Tensor> destinations);
 
     void fill(const double value, Stream stream);
+    // The bits fill(value) stores in each element of a dataType tensor, in the low bytes (element size) of the result.
+    [[nodiscard]] static uint64_t storageBitsOf(DataType dataType, double value);
 
     // The scalar is cast to the type of the argument tensor, same behavior for the other scalar operations:
     // These functions perform the operation on the source tensor and write into this tensor

@@ -174,13 +174,14 @@ TEST(LarsTest, ConstructorGettersSettersAndHyperParameters) {
     EXPECT_TRUE(lars.getUseNesterovMomentum());
 
     std::unordered_map<std::string, float> params = lars.getAllHyperParameters();
-    ASSERT_EQ(params.size(), 6u);
+    ASSERT_EQ(params.size(), 7u);
     expectMapHasValue(params, "alpha", 0.2f);
     expectMapHasValue(params, "momentum", 0.8f);
     expectMapHasValue(params, "weightDecay", 0.02f);
     expectMapHasValue(params, "trustCoefficient", 0.002f);
     expectMapHasValue(params, "epsilon", 1e-6f);
     expectMapHasValue(params, "useNesterovMomentum", 1.0f);
+    expectMapHasValue(params, "stateRoundStep", 0.0f);
 }
 
 TEST(LarsTest, DenseUpdateMatchesReferenceWithLayerTrustRatio) {

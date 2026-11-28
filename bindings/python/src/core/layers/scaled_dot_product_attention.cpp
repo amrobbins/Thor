@@ -112,7 +112,7 @@ void bind_scaled_dot_product_attention(nb::module_& layers) {
            std::optional<Tensor> query_sequence_lengths,
            std::optional<Tensor> key_value_sequence_lengths,
            float dropout_probability,
-           int64_t dropout_seed,
+           std::optional<int64_t> dropout_seed,
            int64_t dropout_offset,
            std::optional<Tensor> fp8_descale_q,
            std::optional<Tensor> fp8_descale_k,
@@ -193,7 +193,10 @@ void bind_scaled_dot_product_attention(nb::module_& layers) {
                 builder.attentionScale(attention_scale.value());
             }
             if (dropout_probability != 0.0f) {
-                builder.dropout(dropout_probability, dropout_seed, dropout_offset);
+                builder.dropoutProbability(dropout_probability).dropoutOffset(dropout_offset);
+                if (dropout_seed.has_value()) {
+                    builder.dropoutSeed(dropout_seed.value());
+                }
             }
             builder.computeDataType(compute_data_type);
             if (output_data_type.has_value()) {
@@ -248,7 +251,7 @@ void bind_scaled_dot_product_attention(nb::module_& layers) {
         "query_sequence_lengths"_a.none() = nb::none(),
         "key_value_sequence_lengths"_a.none() = nb::none(),
         "dropout_probability"_a = 0.0f,
-        "dropout_seed"_a = int64_t{0},
+        "dropout_seed"_a.none() = nb::none(),
         "dropout_offset"_a = int64_t{0},
         "fp8_descale_q"_a.none() = nb::none(),
         "fp8_descale_k"_a.none() = nb::none(),
@@ -335,7 +338,8 @@ FP16/BF16 production support:
   sequence-length metadata together with any RaggedTensor input is rejected.
 * ``dropout_probability``/``dropout_seed``/``dropout_offset`` expose cuDNN Philox
   attention dropout.  Thor advances the runtime dropout offset by
-  ``B * Hq * Sq * Skv``.
+  ``B * Hq * Sq * Skv``.  ``dropout_seed=None`` (the default) takes each stamp's seed
+  from the network's seed (``Network.seed``), so a seeded network repeats its masks.
 
 Experimental FP8 forward-only support:
 

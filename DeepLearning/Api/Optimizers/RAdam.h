@@ -64,7 +64,7 @@ class RAdam : public Optimizer {
     std::optional<std::string> vFile;
 };
 
-class RAdam::Builder {
+class RAdam::Builder : public OptimizerStateDataTypeOption<RAdam::Builder> {
    public:
     virtual std::shared_ptr<RAdam> build() {
         if (!_alpha.has_value())
@@ -86,6 +86,8 @@ class RAdam::Builder {
         THOR_THROW_IF_FALSE(radam.beta1 >= 0.0f && radam.beta1 < 1.0f);
         THOR_THROW_IF_FALSE(radam.beta2 >= 0.0f && radam.beta2 < 1.0f);
         THOR_THROW_IF_FALSE(radam.epsilon > 0.0f);
+
+        applyStateDataTypeOption(radam);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

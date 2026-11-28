@@ -281,12 +281,13 @@ TEST(NAdamTest, ConstructorGettersSettersAndHyperParameters) {
     expectMapHasValue(updated, "t", 7.0f);
 
     std::unordered_map<std::string, float> all = nadam.getAllHyperParameters();
-    ASSERT_EQ(all.size(), 5u);
+    ASSERT_EQ(all.size(), 6u);
     expectMapHasValue(all, "t", 7.0f);
     expectMapHasValue(all, "alpha", 0.01f);
     expectMapHasValue(all, "beta1", 0.8f);
     expectMapHasValue(all, "beta2", 0.95f);
     expectMapHasValue(all, "epsilon", 1e-5f);
+    expectMapHasValue(all, "stateRoundStep", 0.0f);
 }
 
 TEST(NAdamTest, CompileCreatesGradientMomentSecondMomentAndNamedOutputs) {
@@ -319,10 +320,10 @@ TEST(NAdamTest, CompileCreatesGradientMomentSecondMomentAndNamedOutputs) {
 
     EXPECT_EQ(weightsOut, weights);
     EXPECT_EQ(m.getPlacement(), gpuPlacement);
-    EXPECT_EQ(m.getDataType(), DataType::FP32);
+    EXPECT_EQ(m.getDataType(), DataType::BF16);  // by the weights: FP16 weights
     EXPECT_EQ(m.getDimensions(), weights.getDimensions());
     EXPECT_EQ(v.getPlacement(), gpuPlacement);
-    EXPECT_EQ(v.getDataType(), DataType::FP32);
+    EXPECT_EQ(v.getDataType(), DataType::BF16);  // by the weights: FP16 weights
     EXPECT_EQ(v.getDimensions(), weights.getDimensions());
 
     std::vector<std::string> outputNames = nadam.getOptimizerParameterNames();

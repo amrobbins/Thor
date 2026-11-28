@@ -61,6 +61,11 @@ class Loss : public Layer {
         return lossShaperInput;
     }
     bool reportsLoss() const { return lossShape != LossShape::NONE; }
+    // Losses on logits that also store softmax(logits) (the fused cross-entropy layers): that second output, the
+    // logits' shape and type. The graph treats it as an output of the loss only where something consumes it (the
+    // implementation loss then allocates and writes it); in an inference placement of a loaded artifact, where the loss
+    // is pruned, a Softmax of the logits produces it instead.
+    std::optional<Tensor> getProbabilitiesOutput() const { return probabilitiesTensor; }
     virtual std::optional<Tensor> getExampleWeights() const { return exampleWeightsTensor; }
     std::optional<float> getLossWeight() const { return lossWeight; }
     virtual std::vector<Tensor> getLossInputTensors() const {
@@ -84,6 +89,8 @@ class Loss : public Layer {
             return (int)ThorImplementation::Loss::ConnectionType::FORWARD_BACKWARD;
         } else if (exampleWeightsTensor.has_value() && connectingTensor == exampleWeightsTensor.value()) {
             return (int)ThorImplementation::Loss::ConnectionType::LABELS;
+        } else if (probabilitiesTensor.has_value() && connectingTensor == probabilitiesTensor.value()) {
+            return ThorImplementation::Loss::PROBABILITIES_OUTPUT_CONNECTION_TYPE;
         } else if (connectingTensor == getRawLoss()) {
             return 0;
         } else {
@@ -95,12 +102,15 @@ class Loss : public Layer {
     std::vector<Tensor> getOutputsFromInput(Tensor inputTensor) override {
         (void)inputTensor;
         if (numInputConnectionsMade == getLossInputTensors().size())
-            return {getRawLoss()};
+            return getAllOutputTensors();
         else
             return std::vector<Tensor>();
     }
 
-    std::vector<Tensor> getAllOutputTensors() const override { return {getRawLoss()}; }
+    std::vector<Tensor> getAllOutputTensors() const override {
+        if (probabilitiesTensor.has_value()) return {getRawLoss(), probabilitiesTensor.value()};
+        return {getRawLoss()};
+    }
 
     [[nodiscard]] std::optional<std::string> getInputPortName(const Tensor& inputTensor) const override {
         if (predictionsTensor.isInitialized() && inputTensor == predictionsTensor) {
@@ -119,6 +129,9 @@ class Loss : public Layer {
         if (lossShaperInput.isInitialized() && outputTensor == lossShaperInput) {
             return "raw_loss";
         }
+        if (probabilitiesTensor.has_value() && outputTensor == probabilitiesTensor.value()) {
+            return "probabilities";
+        }
         return std::nullopt;
     }
 
@@ -127,6 +140,7 @@ class Loss : public Layer {
     Tensor predictionsTensor;
     Tensor lossTensor;
     std::optional<Tensor> exampleWeightsTensor;
+    std::optional<Tensor> probabilitiesTensor;
 
     DataType lossDataType;
     std::optional<float> lossWeight;

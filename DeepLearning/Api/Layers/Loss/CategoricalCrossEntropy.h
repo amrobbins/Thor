@@ -10,11 +10,12 @@
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 
 #include "DeepLearning/Implementation/Layers/Activation/Softmax.h"
-#include "DeepLearning/Implementation/Layers/Loss/CrossEntropy.h"
+#include "DeepLearning/Implementation/Layers/Loss/CategoricalCrossEntropyWithLogits.h"
 #include "DeepLearning/Implementation/Layers/Loss/SparseCategoricalCrossEntropyWithLogits.h"
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace Thor {
@@ -38,7 +39,7 @@ class CategoricalCrossEntropy : public Loss {
         std::vector<Tensor> inputs{predictionsTensor, labelsTensor};
         if (maskTensor.has_value())
             inputs.push_back(maskTensor.value());
-        if (isRagged() && labelType == LabelType::SPARSE)
+        if (raggedTakesActiveCount())
             inputs.push_back(raggedPredictionsTensor->getRowPartitionToken());
         return inputs;
     }
@@ -46,32 +47,33 @@ class CategoricalCrossEntropy : public Loss {
     int getConnectionType(Tensor connectingTensor) const override {
         if (maskTensor.has_value() && connectingTensor == maskTensor.value())
             return ThorImplementation::SparseCategoricalCrossEntropyWithLogits::MASK_CONNECTION_TYPE;
-        if (isRagged() && labelType == LabelType::SPARSE &&
-            connectingTensor == raggedPredictionsTensor->getRowPartitionToken())
-            return ThorImplementation::SparseCategoricalCrossEntropyWithLogits::ACTIVE_COUNT_CONNECTION_TYPE;
+        if (raggedTakesActiveCount() && connectingTensor == raggedPredictionsTensor->getRowPartitionToken())
+            return labelType == LabelType::SPARSE ? ThorImplementation::SparseCategoricalCrossEntropyWithLogits::ACTIVE_COUNT_CONNECTION_TYPE
+                                                  : ThorImplementation::CategoricalCrossEntropyWithLogits::ACTIVE_COUNT_CONNECTION_TYPE;
         return Loss::getConnectionType(connectingTensor);
     }
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (isRagged() && labelType == LabelType::SPARSE &&
-            inputTensor == raggedPredictionsTensor->getRowPartitionToken())
-            return ThorImplementation::kRaggedSparseCategoricalCrossEntropyWithLogitsPartitionRequirement;
+        if (raggedTakesActiveCount() && inputTensor == raggedPredictionsTensor->getRowPartitionToken())
+            return labelType == LabelType::SPARSE ? ThorImplementation::kRaggedSparseCategoricalCrossEntropyWithLogitsPartitionRequirement
+                                                  : ThorImplementation::kRaggedCategoricalCrossEntropyWithLogitsPartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
 
     [[nodiscard]] std::optional<std::string> getInputPortName(const Tensor& inputTensor) const override {
         if (maskTensor.has_value() && inputTensor == maskTensor.value()) return "mask";
-        if (isRagged() && labelType == LabelType::SPARSE &&
-            inputTensor == raggedPredictionsTensor->getRowPartitionToken())
+        if (raggedTakesActiveCount() && inputTensor == raggedPredictionsTensor->getRowPartitionToken())
             return "active_count";
         return Loss::getInputPortName(inputTensor);
     }
 
     [[nodiscard]] bool outputTensorDimensionsIncludeBatch(const Tensor& outputTensor) const override {
-        if (isRagged() && labelType == LabelType::SPARSE && logitsNativeLossAddedToNetwork) {
+        if (isRagged() && logitsNativeLossAddedToNetwork) {
+            // Packed values on the predictions' partition (the raw loss, and the probabilities when consumed).
             THOR_THROW_IF_FALSE(raggedRawLossTensor.has_value());
-            THOR_THROW_IF_FALSE(outputTensor == raggedRawLossTensor->getValues());
+            THOR_THROW_IF_FALSE(outputTensor == raggedRawLossTensor->getValues() ||
+                                (probabilitiesTensor.has_value() && outputTensor == probabilitiesTensor.value()));
             return true;
         }
         return Layer::outputTensorDimensionsIncludeBatch(outputTensor);
@@ -81,7 +83,7 @@ class CategoricalCrossEntropy : public Loss {
         // Both the public composite loss and its internal logits-native layer
         // expose the same RAW tensor. The public layer has no featureOutput;
         // delegating to Layer would incorrectly report zero bytes.
-        if (isRagged() && labelType == LabelType::SPARSE && lossShape == LossShape::RAW) {
+        if (isRagged() && (labelType == LabelType::SPARSE || logitsNativeLossAddedToNetwork) && lossShape == LossShape::RAW) {
             THOR_THROW_IF_FALSE(raggedRawLossTensor.has_value());
             return raggedRawLossTensor->getDescriptorForPlacement(batchSize)
                 .getValuesDescriptor().getArraySizeInBytes();
@@ -93,9 +95,20 @@ class CategoricalCrossEntropy : public Loss {
     static void deserialize(const nlohmann::json &j, Network *network);
 
     [[nodiscard]] bool isRagged() const { return raggedPredictionsTensor.has_value(); }
+    // The ragged predictions input (the logits). Their softmax, the loss's probabilities output, is
+    // getRaggedProbabilities().
     [[nodiscard]] RaggedTensor getRaggedPredictions() const {
         if (!raggedPredictionsTensor.has_value()) throw std::runtime_error("CategoricalCrossEntropy predictions are dense.");
         return raggedPredictionsTensor.value();
+    }
+    [[nodiscard]] bool hasRaggedProbabilities() const { return raggedProbabilitiesTensor.has_value(); }
+    // softmax(logits) on the logits' partition: written by the fused loss's launch for the active tokens when something
+    // consumes it (sparse labels; dense labels reporting BATCH / PER_EXAMPLE / NONE), or a Softmax of the logits beside
+    // the loss a class (dense labels reporting RAW).
+    [[nodiscard]] RaggedTensor getRaggedProbabilities() const {
+        if (!raggedProbabilitiesTensor.has_value())
+            throw std::runtime_error("CategoricalCrossEntropy has no ragged probabilities output (dense inputs).");
+        return raggedProbabilitiesTensor.value();
     }
     [[nodiscard]] RaggedTensor getRaggedLabels() const {
         if (!raggedLabelsTensor.has_value()) throw std::runtime_error("CategoricalCrossEntropy labels are dense.");
@@ -112,6 +125,17 @@ class CategoricalCrossEntropy : public Loss {
         return raggedRawLossTensor.value();
     }
     [[nodiscard]] LossShape getLossShape() const { return lossShape; }
+    // Sparse labels: the label smoothing epsilon (0: none).
+    [[nodiscard]] float getLabelSmoothing() const { return labelSmoothing; }
+
+    // Dense labels run the fused loss on the logits (one loss a row; the probabilities written by the same launch when
+    // the predictions are consumed) for the batch, per-example and no-report shapes, with logits of these types.
+    // RAW and PER_OUTPUT report a loss a class (for inspection): a CustomLoss on the logits, -labels x logSoftmax, with
+    // the predictions from a Softmax of the logits beside it.
+    [[nodiscard]] static bool denseLabelsRunFused(LossShape shape, DataType logitsDataType) {
+        return shape != LossShape::RAW && shape != LossShape::PER_OUTPUT &&
+               (logitsDataType == DataType::FP16 || logitsDataType == DataType::BF16 || logitsDataType == DataType::FP32);
+    }
 
    protected:
     static void deserializeInto(const nlohmann::json &j,
@@ -120,9 +144,14 @@ class CategoricalCrossEntropy : public Loss {
                                 LabelType labelType,
                                 const std::string &expectedLayerType);
 
+    // The ragged loss that stamps a fused layer on the logits takes the partition's active count.
+    [[nodiscard]] bool raggedTakesActiveCount() const {
+        return isRagged() && (labelType == LabelType::SPARSE || logitsNativeLossAddedToNetwork);
+    }
+
     virtual bool isMultiLayer() const {
         if (isRagged()) {
-            if (labelType == LabelType::SPARSE && lossShape == LossShape::RAW && logitsNativeLossAddedToNetwork)
+            if (lossShape == LossShape::RAW && logitsNativeLossAddedToNetwork)
                 return false;
             return true;
         }
@@ -131,7 +160,7 @@ class CategoricalCrossEntropy : public Loss {
                 return true;
             return false;
         }
-        if (lossShape != LossShape::RAW || !softmaxAddedToNetwork)
+        if (lossShape != LossShape::RAW || !logitsNativeLossAddedToNetwork)
             return true;
         return false;
     }
@@ -149,57 +178,64 @@ class CategoricalCrossEntropy : public Loss {
         THOR_THROW_IF_FALSE(initialized);
         THOR_THROW_IF_FALSE(connectingApiTensor == predictionsTensor || connectingApiTensor == labelsTensor ||
                             (maskTensor.has_value() && connectingApiTensor == maskTensor.value()) ||
-                            (isRagged() && labelType == LabelType::SPARSE &&
-                             connectingApiTensor == raggedPredictionsTensor->getRowPartitionToken()));
+                            (raggedTakesActiveCount() && connectingApiTensor == raggedPredictionsTensor->getRowPartitionToken()));
+
+        // The physical ragged loss needs B for its managed active-count carrier. Recover B from the actual driving
+        // placement, never from the model.
+        auto raggedBatchSizeOfPlacement = [&](const char* layerName) -> std::optional<uint32_t> {
+            if (!isRagged()) return std::nullopt;
+            const bool structural = connectingApiTensor == raggedPredictionsTensor->getRowPartitionToken();
+            const RaggedTensor& drivingInput =
+                connectingApiTensor == labelsTensor ? raggedLabelsTensor.value() :
+                (maskTensor.has_value() && connectingApiTensor == maskTensor.value())
+                    ? raggedMaskTensor.value() : raggedPredictionsTensor.value();
+            const auto physical =
+                SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(drivingInput, drivingLayer, layerName, structural);
+            const uint64_t b = physical.getBatchSize();
+            if (b == 0 || b > std::numeric_limits<uint32_t>::max() ||
+                physical.getMaxTotalValues() != raggedPredictionsTensor->getDescriptorForPlacement(b).getMaxTotalValues()) {
+                throw std::runtime_error(std::string(layerName) + " runtime partition geometry mismatch.");
+            }
+            return static_cast<uint32_t>(b);
+        };
 
         // Softmax and LossShaper are connected during multi-layer flattening.
         if (labelType == LabelType::SPARSE && logitsNativeLossAddedToNetwork) {
-            std::optional<uint32_t> raggedBatchSize;
-            if (isRagged()) {
-                // The physical loss needs B for its managed active-count carrier.
-                // Recover B from the actual driving placement, never from the model.
-                const bool structural = connectingApiTensor == raggedPredictionsTensor->getRowPartitionToken();
-                const RaggedTensor& drivingInput =
-                    connectingApiTensor == labelsTensor ? raggedLabelsTensor.value() :
-                    (maskTensor.has_value() && connectingApiTensor == maskTensor.value())
-                        ? raggedMaskTensor.value() : raggedPredictionsTensor.value();
-                const auto physical = SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(
-                    drivingInput, drivingLayer, "SparseCategoricalCrossEntropy", structural);
-                const uint64_t b = physical.getBatchSize();
-                if (b == 0 || b > std::numeric_limits<uint32_t>::max() ||
-                    physical.getMaxTotalValues() != raggedPredictionsTensor->getDescriptorForPlacement(b).getMaxTotalValues()) {
-                    throw std::runtime_error("SparseCategoricalCrossEntropy runtime partition geometry mismatch.");
-                }
-                raggedBatchSize = static_cast<uint32_t>(b);
-            }
             return std::make_shared<ThorImplementation::SparseCategoricalCrossEntropyWithLogits>(
-                lossDataType, lossWeight, ignoreIndex, raggedBatchSize);
+                lossDataType, lossWeight, ignoreIndex, raggedBatchSizeOfPlacement("SparseCategoricalCrossEntropy"), labelSmoothing);
         }
 
-        return std::make_shared<ThorImplementation::CrossEntropy>(
-            CrossEntropyLossType::CATEGORICAL, lossDataType, labelType == LabelType::SPARSE, lossWeight);
+        // Sparse labels have only the logits-native loss above (the class-index kernel on probabilities is gone).
+        if (labelType == LabelType::SPARSE)
+            throw std::runtime_error("SparseCategoricalCrossEntropy stamps only its logits-native loss.");
+        // Dense labels on the logits: the fused loss (labels in the logits' type or FP32, converted before it). The
+        // other dense shapes are a CustomLoss in the network, never this layer.
+        THOR_THROW_IF_FALSE(logitsNativeLossAddedToNetwork);
+        return std::make_shared<ThorImplementation::CategoricalCrossEntropyWithLogits>(lossDataType, lossWeight,
+                                                                                       raggedBatchSizeOfPlacement("CategoricalCrossEntropy"));
     }
 
     std::optional<RaggedTensor> raggedPredictionsTensor;
     std::optional<RaggedTensor> raggedLabelsTensor;
     std::optional<RaggedTensor> raggedMaskTensor;
     std::optional<RaggedTensor> raggedRawLossTensor;
+    std::optional<RaggedTensor> raggedProbabilitiesTensor;
 
     LabelType labelType = LabelType::DENSE;
     uint32_t numClasses = 0;
-    bool softmaxAddedToNetwork = false;
     bool logitsNativeLossAddedToNetwork = false;
     Tensor softmaxOutput;
     std::optional<uint32_t> ignoreIndex;
     std::optional<Tensor> maskTensor;
+    float labelSmoothing = 0.0f;
 
     uint64_t getFirstInstanceMemRequirementInBytes(
         uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override {
-        if (isRagged() && labelType == LabelType::SPARSE && logitsNativeLossAddedToNetwork) {
+        if (isRagged() && logitsNativeLossAddedToNetwork) {
             (void)tensorPlacement;
             THOR_THROW_IF_FALSE(raggedRawLossTensor.has_value());
             // Inputs and the managed active-count carrier are owned by their
-            // upstream producers. The sparse CE layer owns raw-loss storage and,
+            // upstream producers. The fused CE layer (sparse or dense labels) owns raw-loss storage and,
             // for training, a dense logits-gradient buffer with prediction geometry.
             return raggedRawLossTensor->getDescriptorForPlacement(batchSize)
                        .getValuesDescriptor().getArraySizeInBytes() +
@@ -415,6 +451,12 @@ class CategoricalCrossEntropy::Builder {
         if (labelType == LabelType::DENSE) {
             THOR_THROW_IF_FALSE(predictionDimensions == labelDimensions);
             categoricalCrossEntropy.numClasses = predictionDimensions.back();
+            if (_logitsNativeLossAddedToNetwork.value_or(false)) {
+                // The fused layer takes labels in the logits' type or FP32 (the public loss converts others).
+                const DataType logitsDataType = hasDensePredictions ? _predictions.value().getDataType() : _raggedPredictions->getValuesDataType();
+                const DataType labelsDataType = hasDensePredictions ? _labels.value().getDataType() : _raggedLabels->getValuesDataType();
+                THOR_THROW_IF_FALSE(labelsDataType == logitsDataType || labelsDataType == DataType::FP32);
+            }
         } else {
             if (hasDensePredictions) {
                 THOR_THROW_IF_FALSE(sparseLabelDimensionsMatchPredictionPrefix(predictionDimensions, labelDimensions));
@@ -453,7 +495,10 @@ class CategoricalCrossEntropy::Builder {
             categoricalCrossEntropy.numClasses = sparseNumClasses.value();
         }
 
-        categoricalCrossEntropy.softmaxAddedToNetwork = _softmaxAddedToNetwork.value_or(false);
+        if (_labelSmoothing.has_value() && labelType != LabelType::SPARSE)
+            throw std::invalid_argument("CategoricalCrossEntropy: label smoothing is a sparse-label option (smooth dense labels "
+                                        "themselves).");
+        categoricalCrossEntropy.labelSmoothing = _labelSmoothing.value_or(0.0f);
         categoricalCrossEntropy.logitsNativeLossAddedToNetwork = _logitsNativeLossAddedToNetwork.value_or(false);
         categoricalCrossEntropy.ignoreIndex = _ignoreIndex;
         categoricalCrossEntropy.maskTensor = _mask;
@@ -476,8 +521,21 @@ class CategoricalCrossEntropy::Builder {
                                                 ? "SparseCategoricalCrossEntropy LossShape::PER_OUTPUT is undefined for ragged sequences."
                                                 : "CategoricalCrossEntropy LossShape::PER_OUTPUT is undefined for ragged sequences.");
         }
-        if (categoricalCrossEntropy.softmaxAddedToNetwork || categoricalCrossEntropy.logitsNativeLossAddedToNetwork)
+        if (categoricalCrossEntropy.logitsNativeLossAddedToNetwork)
             categoricalCrossEntropy.softmaxOutput = categoricalCrossEntropy.predictionsTensor;
+        if (categoricalCrossEntropy.logitsNativeLossAddedToNetwork && hasDensePredictions) {
+            // The loss on the logits also stores their softmax when something consumes it: the predictions.
+            categoricalCrossEntropy.probabilitiesTensor =
+                Tensor(categoricalCrossEntropy.predictionsTensor.getDataType(), predictionDimensions);
+            categoricalCrossEntropy.softmaxOutput = categoricalCrossEntropy.probabilitiesTensor.value();
+        } else if (categoricalCrossEntropy.logitsNativeLossAddedToNetwork) {
+            // Ragged: the same, packed on the logits' partition (the active tokens).
+            const RaggedTensor& predictions = _raggedPredictions.value();
+            categoricalCrossEntropy.probabilitiesTensor =
+                Tensor(predictions.getValuesDataType(), predictions.getValues().getDimensions());
+            categoricalCrossEntropy.raggedProbabilitiesTensor = predictions.withValues(categoricalCrossEntropy.probabilitiesTensor.value());
+            categoricalCrossEntropy.softmaxOutput = categoricalCrossEntropy.probabilitiesTensor.value();
+        }
         if (!_lossDataType.has_value()) _lossDataType = DataType::FP32;
         THOR_THROW_IF_FALSE(_lossDataType.value() == DataType::FP16 || _lossDataType.value() == DataType::FP32);
         categoricalCrossEntropy.lossDataType = _lossDataType.value();
@@ -500,7 +558,7 @@ class CategoricalCrossEntropy::Builder {
             std::vector<uint64_t> rawLossDimensions = categoricalCrossEntropy.isRagged()
                 ? std::vector<uint64_t>{categoricalCrossEntropy.raggedPredictionsTensor->getMaxValuesPerRow()}
                 : predictionDimensions;
-            if (categoricalCrossEntropy.labelType == LabelType::SPARSE && categoricalCrossEntropy.logitsNativeLossAddedToNetwork) {
+            if (categoricalCrossEntropy.logitsNativeLossAddedToNetwork) {  // one loss a row (sparse or dense labels)
                 if (categoricalCrossEntropy.isRagged()) {
                     // One scalar logical loss per token: [M]. Physical output
                     // capacity [B*M] is derived by placement, not saved here.
@@ -518,16 +576,6 @@ class CategoricalCrossEntropy::Builder {
         }
     }
 
-    /**
-     * CategoricalCrossEntropy is a softmax activation followed by a cross entropy loss.
-     * During multi-layer flattening this flag marks the internal raw cross-entropy layer whose input is already softmax output.
-     */
-    virtual CategoricalCrossEntropy::Builder &softmaxAddedToNetwork() {
-        THOR_THROW_IF_FALSE(!_softmaxAddedToNetwork.has_value());
-        _softmaxAddedToNetwork = true;
-        return *this;
-    }
-
     virtual CategoricalCrossEntropy::Builder &logitsNativeLossAddedToNetwork() {
         THOR_THROW_IF_FALSE(!_logitsNativeLossAddedToNetwork.has_value());
         _logitsNativeLossAddedToNetwork = true;
@@ -543,10 +591,10 @@ class CategoricalCrossEntropy::Builder {
     std::optional<LossShape> _lossShape;
     std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
-    std::optional<bool> _softmaxAddedToNetwork;
     std::optional<bool> _logitsNativeLossAddedToNetwork;
     std::optional<uint32_t> _ignoreIndex;
     std::optional<Tensor> _mask;
+    std::optional<float> _labelSmoothing;
 
     friend class CategoricalCrossEntropy;
     friend class SparseCategoricalCrossEntropy;
@@ -603,6 +651,19 @@ class SparseCategoricalCrossEntropy::Builder : public CategoricalCrossEntropy::B
         THOR_THROW_IF_FALSE(!this->_numClasses.has_value());
         THOR_THROW_IF_FALSE(_numClasses > 1);
         this->_numClasses = _numClasses;
+        return *this;
+    }
+
+    /**
+     * Label smoothing epsilon, 0 .. 1: the target is (1 - epsilon) at the label plus epsilon / numClasses at every class,
+     * so the loss is (1 - epsilon)(-log p[label]) + epsilon mean_c(-log p[c]). Applies to training and the reported loss
+     * alike; 0 is none. Rows the ignore index or mask skips still have no loss and no gradient.
+     */
+    virtual SparseCategoricalCrossEntropy::Builder &labelSmoothing(float epsilon) {
+        THOR_THROW_IF_FALSE(!this->_labelSmoothing.has_value());
+        if (!(epsilon >= 0.0f && epsilon <= 1.0f))
+            throw std::invalid_argument("SparseCategoricalCrossEntropy: labelSmoothing is 0 .. 1, got " + std::to_string(epsilon) + ".");
+        if (epsilon != 0.0f) this->_labelSmoothing = epsilon;
         return *this;
     }
 
@@ -664,11 +725,6 @@ class SparseCategoricalCrossEntropy::Builder : public CategoricalCrossEntropy::B
     }
 
    protected:
-    virtual SparseCategoricalCrossEntropy::Builder &softmaxAddedToNetwork() {
-        CategoricalCrossEntropy::Builder::softmaxAddedToNetwork();
-        return *this;
-    }
-
     virtual SparseCategoricalCrossEntropy::Builder &logitsNativeLossAddedToNetwork() {
         CategoricalCrossEntropy::Builder::logitsNativeLossAddedToNetwork();
         return *this;

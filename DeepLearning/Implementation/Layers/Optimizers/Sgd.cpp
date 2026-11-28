@@ -45,7 +45,7 @@ shared_ptr<Sgd::RuntimeState> makeRuntimeState(float initialLearningRate,
 vector<CustomOptimizerStateSpec> stateSpecsFor(const Sgd::RuntimeState& state) {
     vector<CustomOptimizerStateSpec> stateSpecs;
     if (state.momentum > 0.0f) {
-        stateSpecs.push_back(CustomOptimizerStateSpec::sameShapeAndDTypeAsWeights("velocity"));
+        stateSpecs.push_back(CustomOptimizerStateSpec::optimizerState("velocity"));
     }
     return stateSpecs;
 }
@@ -61,7 +61,8 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         if (state->momentum > 0.0f) {
             auto v = context.state("velocity", DataType::FP32, DataType::FP32);
             auto mu = Expression::constantScalar(state->momentum);
-            auto vNext = (mu * v - step * g).withOutputDType(weightsDType);
+            // Returned in FP32: CustomOptimizer stores it in the state's dtype (the state spec above).
+            auto vNext = mu * v - step * g;
 
             if (state->useNesterovMomentum) {
                 // v_{t+1} = mu * v_t - step * g
@@ -192,12 +193,14 @@ uint64_t Sgd::getEpoch() const { return runtimeState->currentEpoch; }
 float Sgd::getCurrentLearningRate() const { return runtimeState->currentLearningRate; }
 
 shared_ptr<Optimizer> Sgd::clone() const {
-    return make_shared<Sgd>(getId(),
-                            runtimeState->initialLearningRate,
-                            runtimeState->decay,
-                            runtimeState->momentum,
-                            runtimeState->useNesterovMomentum,
-                            runtimeState->currentEpoch);
+    auto copy = make_shared<Sgd>(getId(),
+                                 runtimeState->initialLearningRate,
+                                 runtimeState->decay,
+                                 runtimeState->momentum,
+                                 runtimeState->useNesterovMomentum,
+                                 runtimeState->currentEpoch);
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

@@ -18,7 +18,9 @@ Adagrad::Adagrad(uint64_t originalId) : Optimizer(originalId) {}
 
 shared_ptr<ThorImplementation::Optimizer> Adagrad::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
-    return make_shared<ThorImplementation::Adagrad>(getId(), alpha, epsilon);
+    auto physicalOptimizer = make_shared<ThorImplementation::Adagrad>(getId(), alpha, epsilon);
+    applyStateStorageOptions(*physicalOptimizer);
+    return physicalOptimizer;
 }
 
 void Adagrad::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
@@ -54,6 +56,7 @@ json Adagrad::architectureJson() const {
     j["id"] = getId();
     j["alpha"] = alpha;
     j["epsilon"] = epsilon;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -80,6 +83,8 @@ json Adagrad::serialize(thor_file::TarWriter& archiveWriter,
             archiveWriter.addArchiveFile(accumulatorFile, accumulator.value());
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -99,6 +104,7 @@ shared_ptr<Optimizer> Adagrad::deserialize(shared_ptr<thor_file::TarReader>& arc
         accumulatorFile = j.at("accumulator_tensor").get<string>();
 
     Adagrad adagrad(originalId);
+    adagrad.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     adagrad.alpha = alpha;
     adagrad.epsilon = epsilon;
     adagrad.archiveReader = archiveReader;

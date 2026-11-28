@@ -486,6 +486,7 @@ static bool isStageLocalCseEligibleOp(ExprOp op) {
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
 
         case ExprOp::NEG:
         case ExprOp::ABS:
@@ -1674,6 +1675,8 @@ static const char* fusedOpTag(ExprOp op) {
             return "MAX_GL";
         case ExprOp::MAX_GRAD_RIGHT:
             return "MAX_GR";
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+            return "SRND_BF16";
         case ExprOp::REDUCE_SUM:
             return "RSUM";
         case ExprOp::REDUCE_PROD:

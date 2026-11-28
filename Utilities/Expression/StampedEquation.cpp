@@ -4894,8 +4894,8 @@ StampedLayerNormBackward::StampedLayerNormBackward(
         throw std::runtime_error("LayerNorm backward row-partition binding does not match packed contract.");
     }
     // Validate shape/dtypes for both execution routes. The packed route uses
-    // LN-E1's active-only CUDA kernels; no cuDNN backward plan or workspace is
-    // necessary (and cuDNN would reduce over inactive bucket rows).
+    // Thor's active-only kernels (cuDNN would reduce over inactive bucket rows);
+    // its plan and workspace (the dScale / dBias partial rows) are made here.
     const CudnnLayerNormDescriptor descriptor = compiled->descriptorFor(input, scale, dY, dX, dScale, dBias);
     if (packed) {
         if (compiled->ragged_batch_size == 0 || compiled->normalized_feature_count == 0 ||
@@ -4903,6 +4903,15 @@ StampedLayerNormBackward::StampedLayerNormBackward(
             input.getDimensions().at(0) < compiled->packed_row_capacity) {
             throw std::runtime_error("Packed LayerNorm backward requires a valid physical outer extent.");
         }
+        packed_backward_plan = planPackedLayerNormBackward(input.getDataType(),
+                                                           input.getDimensions().at(0),
+                                                           input.getDimensions().at(1),
+                                                           static_cast<int>(input.getPlacement().getDeviceNum()));
+        ensureRmsNormExecutionWorkspace(workspace,
+                                        input.getPlacement(),
+                                        packed_backward_plan->workspaceBytes,
+                                        "layernorm_backward_packed",
+                                        "input=" + input.getDescriptor().toString());
         return;
     }
     CudnnLayerNormExecutablePlan plan = CudnnLayerNorm::instance().prepareBackward(descriptor, stream);
@@ -4962,8 +4971,12 @@ void StampedLayerNormBackward::runOn(Stream& run_stream) const {
         }
         // On zero active values the forward published a valid empty marker;
         // launch zero affine reductions without reading stale statistics/dY.
-        launchPackedLayerNormBackwardActivePrefix(input, scale, dY, state->mean, state->inv_variance,
-                                                  dX, dScale, dBias, active_outer, run_stream.getStream());
+        if (!packed_backward_plan.has_value() || !workspace.has_value()) {
+            throw std::runtime_error("Packed LayerNorm backward was not prepared.");
+        }
+        launchPackedLayerNormBackwardActivePrefix(*packed_backward_plan, input, scale, dY, state->mean,
+                                                  state->inv_variance, dX, dScale, dBias, *workspace, active_outer,
+                                                  run_stream.getStream());
         return;
     }
     const auto iter = backward_executable_plans.find(input.getDimensions().at(0));

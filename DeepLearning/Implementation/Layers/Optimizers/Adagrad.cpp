@@ -26,7 +26,7 @@ shared_ptr<Adagrad::RuntimeState> makeRuntimeState(float alpha, float epsilon) {
 
 vector<CustomOptimizerStateSpec> adagradStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("accumulator", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("accumulator"),
     };
 }
 
@@ -108,7 +108,9 @@ void Adagrad::setEpsilon(float epsilon) {
 }
 
 shared_ptr<Optimizer> Adagrad::clone() const {
-    return shared_ptr<Adagrad>(new Adagrad(getId(), makeRuntimeState(runtimeState->alpha, runtimeState->epsilon)));
+    shared_ptr<Adagrad> copy(new Adagrad(getId(), makeRuntimeState(runtimeState->alpha, runtimeState->epsilon)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

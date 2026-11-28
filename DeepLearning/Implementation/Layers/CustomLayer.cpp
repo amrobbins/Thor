@@ -521,6 +521,12 @@ CustomLayer::CustomLayer(DynamicExpression expr,
             if (!outputPartitionIsBound) {
                 throw runtime_error("CustomLayer packed-ragged output must inherit an explicitly bound values partition and semantic M.");
             }
+            // Each declared values port is packed [B*M, ...] on the partition of its offsets port (checked again at
+            // connection), which is what a fanout feeding it needs to sum only the active rows.
+            std::vector<PackedRowsInputPort> ports;
+            for (const PackedRaggedInputGeometry& input : packed.raggedInputs)
+                ports.push_back(PackedRowsInputPort{input.valuesPort, input.offsetsPort, 0});
+            declarePackedRowsInputs(ports);
         }
     }
 
@@ -3264,6 +3270,38 @@ void CustomLayer::propagateApplicationRowPartitionHostState(uint32_t application
             continue;
         RowPartitionRuntime::propagateHostState(sourceCarrier, featureOutputs[outputFlat].value());
     }
+}
+
+void CustomLayer::declarePackedRowsInputs(const std::vector<PackedRowsInputPort>& ports) {
+    THOR_THROW_IF_FALSE(!compiled);
+    for (const PackedRowsInputPort& port : ports) {
+        THOR_THROW_IF_FALSE(port.valuesPort < inputNames.size());
+        THOR_THROW_IF_FALSE(port.rowPartitionPort < inputNames.size());
+        THOR_THROW_IF_FALSE(port.valuesPort != port.rowPartitionPort);
+        bool known = false;
+        for (const PackedRowsInputPort& existing : packedRowsInputPorts) {
+            if (existing.valuesPort != port.valuesPort) continue;
+            THOR_THROW_IF_FALSE(existing.rowPartitionPort == port.rowPartitionPort);  // one partition a values port
+            known = true;
+        }
+        if (!known) packedRowsInputPorts.push_back(port);
+    }
+}
+
+void CustomLayer::declarePackedRowsInputs(const std::vector<uint32_t>& valuesInputPorts,
+                                          uint32_t rowPartitionInputPort,
+                                          std::optional<uint64_t> capacityRows) {
+    THOR_THROW_IF_FALSE(!valuesInputPorts.empty());
+    THOR_THROW_IF_FALSE(!capacityRows.has_value() || capacityRows.value() > 0);
+    std::vector<PackedRowsInputPort> ports;
+    for (uint32_t valuesPort : valuesInputPorts)
+        ports.push_back(PackedRowsInputPort{valuesPort, rowPartitionInputPort, capacityRows.value_or(0)});
+    declarePackedRowsInputs(ports);
+}
+
+std::vector<PackedRowsLayout> CustomLayer::getPackedRowsLayoutsOfInput(const Tensor& input) const {
+    if (inputNames.empty()) return {};
+    return packedRowsLayoutsOfPorts(featureInputs, static_cast<uint32_t>(inputNames.size()), packedRowsInputPorts, input);
 }
 
 void CustomLayer::forward(std::optional<Tensor> featureInput, bool validationPass, uint32_t batchSize) {

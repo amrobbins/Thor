@@ -1403,6 +1403,52 @@ void fillValue(void *params) {
 }
 
 // Note: value will be cast to the type of the tensor elements
+template <typename T>
+static uint64_t storageBitsAs(double value) {
+    static_assert(sizeof(T) <= sizeof(uint64_t));
+    const T element = castCpuTensorValue<T>(value);
+    uint64_t bits = 0;
+    std::memcpy(&bits, &element, sizeof(T));
+    return bits;
+}
+
+uint64_t Tensor::storageBitsOf(DataType dataType, double value) {
+    switch (dataType) {
+        case DataType::FP16:
+            return storageBitsAs<half>(value);
+        case DataType::BF16:
+            return storageBitsAs<__nv_bfloat16>(value);
+        case DataType::FP8_E4M3:
+            return storageBitsAs<__nv_fp8_e4m3>(value);
+        case DataType::FP8_E5M2:
+            return storageBitsAs<__nv_fp8_e5m2>(value);
+        case DataType::FP32:
+            return storageBitsAs<float>(value);
+        case DataType::FP64:
+            return storageBitsAs<double>(value);
+        case DataType::UINT8:
+            return storageBitsAs<uint8_t>(value);
+        case DataType::UINT16:
+            return storageBitsAs<uint16_t>(value);
+        case DataType::UINT32:
+            return storageBitsAs<uint32_t>(value);
+        case DataType::UINT64:
+            return storageBitsAs<uint64_t>(value);
+        case DataType::INT8:
+            return storageBitsAs<int8_t>(value);
+        case DataType::INT16:
+            return storageBitsAs<int16_t>(value);
+        case DataType::INT32:
+            return storageBitsAs<int32_t>(value);
+        case DataType::INT64:
+            return storageBitsAs<int64_t>(value);
+        case DataType::BOOLEAN:
+            return storageBitsAs<bool>(value);
+        default:
+            THOR_UNREACHABLE();
+    }
+}
+
 void Tensor::fill(double value, Stream stream) {
     DataType dataType = getDataType();
     if (getPlacement().getMemDevice() == TensorPlacement::MemDevices::CPU) {

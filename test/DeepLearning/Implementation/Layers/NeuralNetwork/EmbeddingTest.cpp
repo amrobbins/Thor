@@ -7,6 +7,7 @@
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/TensorOperations/Embedding/EmbeddingKernels.h"
+#include "Utilities/Expression/StochasticRound.h"
 #include "Utilities/TensorOperations/Embedding/EmbeddingSparseGradient.h"
 #include "Utilities/TensorOperations/Ragged/RuntimeExtent.h"
 
@@ -2140,6 +2141,90 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateWritesTwoByteWeightsExactl
     }
 }
 
+// 1684: SGD's sparse-row update of BF16 weights, through CustomOptimizer: the new weight is an FP32 value, so it is
+// stored rounded stochastically with the weights' seed. The data of the test above, at every row alignment, with a
+// step of 1/64 (1697: with the test above's 1/4, almost every new weight was a BF16 value, and none rounded away from
+// the nearest): weights up to 70 less multiples of 1/64, up to 13 significant bits, exact in FP32, and most must round.
+// The weights must equal the host's stochastic rounding of the exact value bit for bit, and some must differ from the
+// value rounded to nearest (a host model of this data: 42, 23 and 601 of them at D = 16, 7 and 258).
+TEST(EmbeddingSparseBackwardTest, FusedSparseRowSgdUpdateRoundsBf16WeightsStochastically) {
+    Stream stream(gpuPlacement);
+
+    constexpr uint64_t vocabularySize = 9;
+    constexpr uint32_t batchSize = 4;
+    constexpr float learningRate = 0.0625f;  // step = 1 / 64, exact
+    const std::vector<uint32_t> indices{1, 2, 3, 4, 2, 0, 5, 6, 7, 8, 1, 4};  // row 0 is padding and must be skipped.
+
+    uint64_t id = 2240;
+    for (uint64_t embeddingDim : {16ULL, 7ULL, 258ULL}) {
+        SCOPED_TRACE("D=" + std::to_string(embeddingDim));
+
+        std::vector<float> upstream(indices.size() * embeddingDim);
+        for (uint64_t token = 0; token < indices.size(); ++token) {
+            for (uint64_t d = 0; d < embeddingDim; ++d) {
+                upstream[token * embeddingDim + d] = static_cast<float>(token % 5 + 1) * static_cast<float>(d % 7 + 1);
+            }
+        }
+        std::vector<float> initialWeights(vocabularySize * embeddingDim);
+        for (uint64_t row = 0; row < vocabularySize; ++row) {
+            for (uint64_t d = 0; d < embeddingDim; ++d) {
+                initialWeights[row * embeddingDim + d] = static_cast<float>(row * 16 + d % 13) * 0.5f;
+            }
+        }
+
+        Tensor cpuIndices = makeCpuUint32Tensor({indices.size()}, indices);
+        Tensor cpuUpstream = makeCpuFloatTensor(DataType::FP32, {indices.size(), embeddingDim}, upstream);
+        Tensor cpuWeights = makeCpuFloatTensor(DataType::BF16, {vocabularySize, embeddingDim}, initialWeights);
+        Tensor gpuIndices = copyCpuToGpu(cpuIndices, stream);
+        Tensor gpuUpstream = copyCpuToGpu(cpuUpstream, stream);
+        Tensor weights = copyCpuToGpu(cpuWeights, stream);
+
+        Sgd sgd(id++, learningRate, /*decay=*/0.0f, /*momentum=*/0.0f, /*useNesterovMomentum=*/false);
+        SparseRowGradient gradient =
+            sgd.compileSparseRows(weights, /*maxSparseRows=*/std::min<uint64_t>(indices.size(), vocabularySize), stream);
+        SparseRowOptimizerExpression updateExpression = sgd.toSparseRowUpdateExpression(weights, gradient);
+        auto prepared = prepareEmbeddingSparseGradientWithSparseRowUpdate(gpuIndices,
+                                                                          gpuUpstream,
+                                                                          gradient,
+                                                                          updateExpression.outputs,
+                                                                          updateExpression.inputs,
+                                                                          updateExpression.indexedOutputs,
+                                                                          /*paddingIndex=*/0);
+        ASSERT_TRUE(preparedEmbeddingSparseGradientHasSparseRowUpdate(*prepared));
+
+        ASSERT_EQ(sgd.getStateRoundStep(), 0U);
+        const std::unordered_map<std::string, float> runtimeScalars = sgd.sparseRowUpdateRuntimeScalars(batchSize);
+        ASSERT_TRUE(runtimeScalars.contains(CustomOptimizer::kWeightsRoundSeedName));
+        const float seed = CustomOptimizer::weightsStochasticRoundSeed(0);
+        EXPECT_EQ(runtimeScalars.at(CustomOptimizer::kWeightsRoundSeedName), seed);
+        EXPECT_FALSE(runtimeScalars.contains(CustomOptimizer::kStateRoundSeedName));  // SGD without momentum: no state
+        EXPECT_EQ(sgd.getStateRoundStep(), 1U);
+        launchPreparedEmbeddingSparseGradientWithSparseRowUpdate(*prepared, gpuIndices, gpuUpstream, gradient, runtimeScalars, stream);
+        stream.synchronize();
+
+        std::vector<float> sums(vocabularySize * embeddingDim, 0.0f);
+        for (uint64_t token = 0; token < indices.size(); ++token) {
+            const uint64_t row = indices[token];
+            for (uint64_t d = 0; d < embeddingDim; ++d) {
+                sums[row * embeddingDim + d] += upstream[token * embeddingDim + d];
+            }
+        }
+        const float step = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+        std::vector<float> expected = readCpuFloatTensor(cpuWeights);
+        uint64_t awayFromNearest = 0;
+        for (uint64_t row = 1; row < vocabularySize; ++row) {
+            for (uint64_t d = 0; d < embeddingDim; ++d) {
+                const uint64_t i = row * embeddingDim + d;
+                const float exact = expected[i] - step * sums[i];
+                expected[i] = stochasticRoundBf16(exact, seed);
+                awayFromNearest += expected[i] != __bfloat162float(__float2bfloat16(exact)) ? 1U : 0U;
+            }
+        }
+        EXPECT_GT(awayFromNearest, 0U) << "the data must tell stochastic rounding from rounding to nearest";
+        expectAllClose(copyGpuFloatTensorToValues(weights, stream), expected, 0.0f, 0.0f, "stochastically rounded BF16 weights");
+    }
+}
+
 TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateSupportsVeryLargeVectorizedJitEmbeddingDimension) {
     Stream stream(gpuPlacement);
 
@@ -2318,6 +2403,103 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateHandlesUltraHighRunsWithou
                    1e-5f,
                    1e-5f,
                    "fused ultra-high sparse SGD should not materialize gradient values");
+}
+
+// Adam with m and v stored in BF16, through the fused reducer: one update from zero moments, where the kernel's FP32
+// moments are the host's exactly (a product each; two tokens' sum is the same in either order), so the stored moments
+// are the host's stochastic rounding of them with the first update's seed, and the weights are as with FP32 moments.
+TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateAppliesAdamWithBf16Moments) {
+    Stream stream(gpuPlacement);
+
+    constexpr uint64_t vocabularySize = 5;
+    constexpr uint64_t embeddingDim = 16;
+    constexpr uint32_t batchSize = 5;
+    constexpr float alpha = 0.01f;
+    constexpr float beta1 = 0.8f;
+    constexpr float beta2 = 0.9f;
+    constexpr float epsilon = 1e-5f;
+    const std::vector<uint32_t> indices{2, 1, 2, 0, 3, 1};
+
+    std::vector<float> upstream(indices.size() * embeddingDim);
+    for (uint64_t token = 0; token < indices.size(); ++token) {
+        for (uint64_t d = 0; d < embeddingDim; ++d) {
+            upstream[token * embeddingDim + d] = 0.0137f * static_cast<float>((token + 1) * (d + 2)) - 0.21f;
+        }
+    }
+    std::vector<float> initialWeights(vocabularySize * embeddingDim);
+    for (uint64_t i = 0; i < initialWeights.size(); ++i) initialWeights[i] = 1.0f + 0.013f * static_cast<float>(i);
+
+    Tensor cpuIndices = makeCpuUint32Tensor({indices.size()}, indices);
+    Tensor cpuUpstream = makeCpuFloatTensor(DataType::FP32, {indices.size(), embeddingDim}, upstream);
+    Tensor cpuWeights = makeCpuFloatTensor(DataType::FP32, {vocabularySize, embeddingDim}, initialWeights);
+    Tensor gpuIndices = copyCpuToGpu(cpuIndices, stream);
+    Tensor gpuUpstream = copyCpuToGpu(cpuUpstream, stream);
+    Tensor weights = copyCpuToGpu(cpuWeights, stream);
+
+    Adam adam(/*id=*/2223, alpha, beta1, beta2, epsilon, /*amsgrad=*/false, DataType::BF16);
+    SparseRowGradient gradient =
+        adam.compileSparseRows(weights, /*maxSparseRows=*/std::min<uint64_t>(indices.size(), vocabularySize), stream);
+    ASSERT_EQ(adam.getOptimizerParameterTensor("m").getDataType(), DataType::BF16);
+    ASSERT_EQ(adam.getOptimizerParameterTensor("v").getDataType(), DataType::BF16);
+
+    SparseRowOptimizerExpression updateExpression = adam.toSparseRowUpdateExpression(weights, gradient);
+    auto prepared = prepareEmbeddingSparseGradientWithSparseRowUpdate(gpuIndices,
+                                                                      gpuUpstream,
+                                                                      gradient,
+                                                                      updateExpression.outputs,
+                                                                      updateExpression.inputs,
+                                                                      updateExpression.indexedOutputs,
+                                                                      /*paddingIndex=*/0);
+    ASSERT_TRUE(preparedEmbeddingSparseGradientHasSparseRowUpdate(*prepared));
+
+    const std::unordered_map<std::string, float> runtimeScalars = adam.sparseRowUpdateRuntimeScalars(batchSize);
+    ASSERT_TRUE(runtimeScalars.contains("stateRoundSeed"));
+    const float seed = stochasticRoundSeed(0);
+    EXPECT_EQ(runtimeScalars.at("stateRoundSeed"), seed);
+    launchPreparedEmbeddingSparseGradientWithSparseRowUpdate(*prepared, gpuIndices, gpuUpstream, gradient, runtimeScalars, stream);
+    stream.synchronize();
+
+    std::vector<float> denseGrad(vocabularySize * embeddingDim, 0.0f);
+    std::vector<bool> touched(vocabularySize, false);
+    for (uint64_t token = 0; token < indices.size(); ++token) {
+        const uint64_t row = indices[token];
+        if (row == 0) continue;  // the padding row
+        touched[row] = true;
+        for (uint64_t d = 0; d < embeddingDim; ++d) denseGrad[row * embeddingDim + d] += upstream[token * embeddingDim + d];
+    }
+
+    const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+    const float alphaT = static_cast<float>(static_cast<double>(alpha) * std::sqrt(1.0 - static_cast<double>(beta2)) /
+                                            (1.0 - static_cast<double>(beta1)));
+    std::vector<float> expectedWeights = initialWeights;
+    std::vector<float> expectedM(vocabularySize * embeddingDim, 0.0f);
+    std::vector<float> expectedV(vocabularySize * embeddingDim, 0.0f);
+    for (uint64_t row = 0; row < vocabularySize; ++row) {
+        if (!touched[row]) continue;
+        for (uint64_t d = 0; d < embeddingDim; ++d) {
+            const uint64_t i = row * embeddingDim + d;
+            const float g = denseGrad[i] * invBatchLossScale;
+            const float m = (1.0f - beta1) * g;
+            const float v = (1.0f - beta2) * g * g;
+            expectedWeights[i] -= alphaT * m / (std::sqrt(v) + epsilon);
+            expectedM[i] = stochasticRoundBf16(m, seed);
+            expectedV[i] = stochasticRoundBf16(v, seed);
+        }
+    }
+
+    expectAllClose(copyGpuFloatTensorToValues(weights, stream), expectedWeights, 2e-5f, 2e-5f, "fused Adam BF16-moment weights");
+    // Within one BF16 step (2^-7 of the value) everywhere, and the untouched rows exactly zero.
+    const std::vector<float> m = copyGpuFloatTensorToValues(adam.getOptimizerParameterTensor("m"), stream);
+    const std::vector<float> v = copyGpuFloatTensorToValues(adam.getOptimizerParameterTensor("v"), stream);
+    ASSERT_EQ(m.size(), expectedM.size());
+    ASSERT_EQ(v.size(), expectedV.size());
+    uint64_t exact = 0;
+    for (uint64_t i = 0; i < m.size(); ++i) {
+        EXPECT_LE(std::fabs(m[i] - expectedM[i]), std::fabs(expectedM[i]) * 0x1.02p-7f) << "m at " << i;
+        EXPECT_LE(std::fabs(v[i] - expectedV[i]), std::fabs(expectedV[i]) * 0x1.02p-7f) << "v at " << i;
+        exact += (m[i] == expectedM[i] ? 1U : 0U) + (v[i] == expectedV[i] ? 1U : 0U);
+    }
+    EXPECT_GE(exact, 2 * m.size() - 4) << "moments equal to the host's rounding";
 }
 
 TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateReducesAndAppliesAdamWithoutMaterializingValues) {

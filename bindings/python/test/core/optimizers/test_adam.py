@@ -117,3 +117,25 @@ def test_adam_multiple_optimizers_on_same_network_throws():
 
     with pytest.raises(RuntimeError, match=r".*Multiple default optimizers.*"):
         thor.optimizers.Adam(network=n)
+
+
+def test_adam_state_dtype_defaults_to_following_the_weights():
+    assert thor.optimizers.Adam().state_dtype is None
+    assert thor.optimizers.Adam(network=_net()).state_dtype is None
+
+
+def test_adam_state_dtype_choices():
+    assert thor.optimizers.Adam(state_dtype=thor.DataType.fp32).state_dtype == thor.DataType.fp32
+    assert thor.optimizers.Adam(state_dtype=thor.DataType.bf16).state_dtype == thor.DataType.bf16
+    # None: by each parameter's weights (bf16 for weights of 16 bits or fewer, fp32 otherwise).
+    assert thor.optimizers.Adam(state_dtype=None).state_dtype is None
+    assert thor.optimizers.Adam(network=_net(), amsgrad=True, state_dtype=thor.DataType.bf16).state_dtype == thor.DataType.bf16
+
+
+def test_adam_rejects_unsupported_state_dtype():
+    with pytest.raises(ValueError, match=r"state_dtype"):
+        thor.optimizers.Adam(state_dtype=thor.DataType.fp16)
+    with pytest.raises(ValueError, match=r"state_dtype"):
+        thor.optimizers.Adam(network=_net(), state_dtype=thor.DataType.fp8_e4m3)
+    with pytest.raises(TypeError):
+        thor.optimizers.Adam(state_dtype="bf16")

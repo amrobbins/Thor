@@ -10,6 +10,7 @@
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Loss/RaggedCustomLoss.h"
+#include "DeepLearning/Implementation/Layers/Utility/TensorFanout.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "Utilities/Common/Event.h"
 #include "Utilities/Expression/DynamicExpression.h"
@@ -555,4 +556,102 @@ TEST(RaggedAdd1M, SavedAddBackpropagatesToBothValuePortsAtTwoAndSeven) {
         // Inactive storage is unspecified: never read its gradients.
     }
     filesystem::remove_all(archive);
+}
+
+// The residual-stream shape: a values tensor with a gradient feeds two ragged consumers (here Relu and Sigmoid, both
+// RaggedCustomLayer), so Network inserts a TensorFanout that sums their gradients. The consumers declare the packed
+// rows, so the fanout sums the active rows only and leaves the inactive capacity of its output untouched.
+TEST(RaggedAdd1M, FanoutOverRaggedValuesSumsOnlyActiveRows) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA device unavailable";
+    constexpr uint32_t b = 7;
+
+    Network network("add_1m_fanout_active_rows");
+    const RaggedTensor tokens = input(network);
+    const RaggedTensor targets = RaggedNetworkInput::Builder().network(network).name("targets")
+        .valuesDataType(DataType::FP32).trailingDimensions({2}).partition(tokens).build();
+    // The rivet gives the fanout an upstream that takes a gradient (the network input itself takes none).
+    const auto rivet = GradientRivet::Builder().network(network).tensor(tokens.getValues()).build();
+    const RaggedTensor x = tokens.withValues(rivet.getFeatureOutput().value());
+    const Add add = branchedAdd(network, x);
+    const auto raw = RaggedCustomLoss::Builder().network(network)
+        .predictions(add.getRaggedFeatureOutput().value()).labels(targets)
+        .lossExpression(squaredError(false)).gradientExpression(squaredError(true)).build();
+    (void)NetworkOutput::Builder().network(network).name("raw_loss")
+        .inputTensor(raw.getRaggedRawLoss().getValues()).dataType(DataType::FP32).build();
+
+    vector<Event> initialization;
+    auto placed = network.place(b, initialization, /*inferenceOnly=*/false);
+    ASSERT_NE(placed, nullptr);
+    for (auto& event : initialization) event.synchronize();
+    auto& stamp = placed->getStampedNetwork(0);
+    const uint64_t capacity = static_cast<uint64_t>(b) * 4;
+
+    auto physicalRivet = stamp.getPhysicalLayerFromApiLayer(rivet.getId());
+    ASSERT_NE(physicalRivet, nullptr);
+    ASSERT_TRUE(physicalRivet->getNextLayer().has_value());
+    auto* fanout = dynamic_cast<Impl::TensorFanout*>(physicalRivet->getNextLayer().value());
+    ASSERT_NE(fanout, nullptr);
+    EXPECT_EQ(fanout->getErrorInputs().size(), 2u);
+    EXPECT_TRUE(fanout->sumsActivePackedRowsOnly());
+    EXPECT_EQ(fanout->getPackedRowsElementsPerRow(), 2u);
+    ASSERT_EQ(fanout->getErrorOutputs().size(), 1u);
+    ASSERT_TRUE(fanout->getErrorOutputs()[0].has_value());
+    Impl::Tensor summed = fanout->getErrorOutputs()[0].value();
+    ASSERT_EQ(summed.getDimensions(), (vector<uint64_t>{capacity, 2}));
+    ASSERT_EQ(cudaMemset(summed.getMemPtr(), 0x7F, capacity * 2 * sizeof(float)), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    vector<uint64_t> offsets(b + 1, 0);
+    for (uint32_t row = 0; row < b; ++row)
+        offsets[row + 1] = offsets[row] + (row == 0 || row % 3 == 0 ? 0 : (row % 2 == 0 ? 1 : 2));
+    const uint64_t active = offsets.back();
+    ASSERT_GT(active, 0u);
+    ASSERT_LT(active, capacity);
+    const auto desc = tokens.getDescriptorForPlacement(b);
+    const auto targetDesc = targets.getDescriptorForPlacement(b);
+    Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
+    Impl::Tensor values(cpu, desc.getValuesDescriptor());
+    Impl::Tensor labels(cpu, targetDesc.getValuesDescriptor());
+    Impl::Tensor ends(cpu, desc.getOffsetsDescriptor());
+    for (uint64_t token = 0; token < capacity; ++token) {
+        for (uint32_t channel = 0; channel < 2; ++channel) {
+            const uint64_t i = 2 * token + channel;
+            values.getMemPtr<float>()[i] = token < active ? tokenValue(token, channel) : numeric_limits<float>::quiet_NaN();
+            labels.getMemPtr<float>()[i] = token < active ? expectedSum(token, channel) - expectedDifference(token, channel)
+                                                          : numeric_limits<float>::quiet_NaN();
+        }
+    }
+    for (uint32_t row = 0; row <= b; ++row) ends.getMemPtr<uint32_t>()[row] = static_cast<uint32_t>(offsets[row]);
+    Impl::RowPartitionRuntime partition(ends, desc.getRowPartition());
+    partition.setHostOffsets(offsets);
+    Batch trainingBatch;
+    trainingBatch.insert("tokens", Impl::RaggedTensor(values, partition));
+    trainingBatch.insert("targets", labels);
+    trainingBatch.setValidExampleCount(b);
+    map<string, Impl::Tensor> results;
+    map<string, Event> ready;
+    auto done = placed->submitBatch(0, trainingBatch, results, ready, false);
+    done.synchronize();
+    placed->synchronize();
+
+    // Active rows: dL/dsum (2 delta, scaled) through Relu' plus Sigmoid'. Inactive rows: still the 0x7F bytes.
+    Impl::Tensor host = summed.clone(cpu);
+    host.copyFromAsync(summed, Stream::getNextDownloadStream(summed.getPlacement().getDeviceNum()));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    const float* gradient = host.getMemPtr<float>();
+    for (uint64_t token = 0; token < active; ++token) {
+        for (uint32_t channel = 0; channel < 2; ++channel) {
+            const float xValue = tokenValue(token, channel);
+            const float sigmoid = 1.0f / (1.0f + exp(-xValue));
+            const float upstream = 2.0f * expectedDifference(token, channel) * Impl::Loss::getLossScalingFactor();
+            const float expected = upstream * ((xValue > 0.0f ? 1.0f : 0.0f) + sigmoid * (1.0f - sigmoid));
+            EXPECT_NEAR(gradient[2 * token + channel], expected, 6e-3f + 1e-3f * abs(expected))
+                << "token " << token << " channel " << channel;
+        }
+    }
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(gradient);
+    for (uint64_t byte = active * 2 * sizeof(float); byte < capacity * 2 * sizeof(float); ++byte)
+        ASSERT_EQ(bytes[byte], 0x7F) << "inactive byte " << byte << " was written";
 }

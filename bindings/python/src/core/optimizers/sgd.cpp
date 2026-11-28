@@ -1,6 +1,8 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 
+#include "DeepLearning/Api/DataType.h"
 #include "DeepLearning/Api/Optimizers/Optimizer.h"
 #include "DeepLearning/Api/Optimizers/Sgd.h"
 
@@ -15,7 +17,7 @@ void bind_sgd(nb::module_ &optimizers) {
 
     sgd.def_static(
         "__new__",
-        [](nb::handle cls, float initial_learning_rate, float decay, float momentum, bool nesterov_momentum, shared_ptr<Network> network)
+        [](nb::handle cls, float initial_learning_rate, float decay, float momentum, bool nesterov_momentum, shared_ptr<Network> network, std::optional<DataType> state_dtype)
             -> std::shared_ptr<Sgd> {
             if (initial_learning_rate <= 0.0f) {
                 string error_message =
@@ -34,6 +36,11 @@ void bind_sgd(nb::module_ &optimizers) {
             Sgd::Builder builder;
             builder.initialLearningRate(initial_learning_rate).decay(decay).momentum(momentum).useNesterovMomentum(nesterov_momentum);
 
+            if (state_dtype.has_value() && state_dtype.value() != DataType::FP32 && state_dtype.value() != DataType::BF16) {
+                throw nb::value_error("Sgd builder: state_dtype must be thor.DataType.fp32, thor.DataType.bf16 or None.");
+            }
+            builder.stateDataType(state_dtype);
+
             if (network != nullptr)
                 builder.network(*network);
 
@@ -49,12 +56,13 @@ void bind_sgd(nb::module_ &optimizers) {
         "momentum"_a = 0.0f,
         "nesterov_momentum"_a = false,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an SGD optimizer.)nbdoc");
 
     // No-op __init__ (construction happens in __new__)
     sgd.def(
         "__init__",
-        [](Sgd *self, float initial_learning_rate, float decay, float momentum, bool nesterov_momentum, shared_ptr<Network> network)
+        [](Sgd *self, float initial_learning_rate, float decay, float momentum, bool nesterov_momentum, shared_ptr<Network> network, std::optional<DataType> state_dtype)
             -> void {
             // no-op: constructed in __new__
         },
@@ -63,7 +71,13 @@ void bind_sgd(nb::module_ &optimizers) {
         "momentum"_a = 0.0f,
         "nesterov_momentum"_a = false,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an SGD optimizer.)nbdoc");
+
+    sgd.def_prop_ro(
+        "state_dtype",
+        [](Sgd &self) -> std::optional<DataType> { return self.getStateDataType(); },
+        "The data type the optimizer's state is stored in, or None when it follows each parameter's weights.");
 
     sgd.attr("__doc__") = R"doc(
 Stochastic Gradient Descent (SGD) optimizer.
@@ -91,6 +105,13 @@ network : thor.Network, default None
     already attached, at network stamping time. You would not pass network here when you
     want this optimizer to be specific to one or more layers, but not applied to the others
     by default.
+state_dtype : thor.DataType or None, default None
+    The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+    parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+    otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+    bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+    stochastically, and the update is computed in fp32 from the state before it is rounded.
+    SGD's state is the momentum velocity; plain SGD (momentum 0) has none.
 
 
 Notes

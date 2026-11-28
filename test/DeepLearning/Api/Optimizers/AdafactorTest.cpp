@@ -209,12 +209,13 @@ TEST(AdafactorApi, BuilderCustomValuesStampAndCompilePhysicalFactoredAdafactor) 
     EXPECT_EQ(columnSecondMoment.getDimensions(), (std::vector<uint64_t>{1, 3}));
 
     std::unordered_map<std::string, float> params = physicalAdafactor->getAllHyperParameters();
-    ASSERT_EQ(params.size(), 5u);
+    ASSERT_EQ(params.size(), 6u);
     expectHyperParameter(params, "alpha", alpha);
     expectHyperParameter(params, "beta2", beta2);
     expectHyperParameter(params, "epsilon", epsilon);
     expectHyperParameter(params, "weightDecay", weightDecay);
     expectHyperParameter(params, "factorSecondMoment", 1.0f);
+    expectHyperParameter(params, "stateRoundStep", 0.0f);
 }
 
 TEST(AdafactorApi, DenseVectorOrDisabledFactoringUsesUnfactoredState) {

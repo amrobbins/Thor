@@ -67,7 +67,7 @@ class AdamW : public Optimizer {
     std::optional<std::string> vFile;
 };
 
-class AdamW::Builder {
+class AdamW::Builder : public OptimizerStateDataTypeOption<AdamW::Builder> {
    public:
     virtual std::shared_ptr<AdamW> build() {
         if (!_alpha.has_value())
@@ -93,6 +93,8 @@ class AdamW::Builder {
         THOR_THROW_IF_FALSE(adamw.beta2 >= 0.0f && adamw.beta2 < 1.0f);
         THOR_THROW_IF_FALSE(adamw.epsilon > 0.0f);
         THOR_THROW_IF_FALSE(adamw.weightDecay >= 0.0f);
+
+        applyStateDataTypeOption(adamw);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

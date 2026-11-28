@@ -3,6 +3,7 @@
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Common/TensorRequirements.h"
 #include "Utilities/TensorOperations/Ragged/RowPartition.h"
+#include "Utilities/TensorOperations/Ragged/RaggedSpanCopy.cuh"
 
 #include <algorithm>
 #include <limits>
@@ -181,7 +182,7 @@ void launchValidateDenseAdapterOffsets(const Tensor& offsets,
                                        uint64_t max_length,
                                        uint64_t max_total_values,
                                        Stream& stream) {
-    validation_error_bits.fill(0.0, stream);
+    CUDA_CHECK(cudaMemsetAsync(validation_error_bits.getMemPtr(), 0, sizeof(uint32_t), stream.getStream()));
     constexpr uint32_t threads = 256;
     const uint64_t blocks64 = std::max<uint64_t>(1, (batch_size + threads - 1) / threads);
     if (blocks64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -197,124 +198,48 @@ void launchValidateDenseAdapterOffsets(const Tensor& offsets,
 }
 
 
-template <typename OffsetT>
-__global__ void denseToRaggedValuesKernel(const uint8_t* dense,
-                                          uint8_t* values,
-                                          const OffsetT* offsets,
-                                          uint64_t batch_size,
-                                          uint64_t max_length,
-                                          uint64_t bytes_per_value,
-                                          const uint32_t* validation_error_bits) {
-    if (*validation_error_bits != ROW_PARTITION_VALID) {
-        return;
-    }
-    const uint64_t row = blockIdx.x;
-    if (row >= batch_size) {
-        return;
-    }
+// The copies are span copies (RaggedSpanCopy.cuh), a span a batch row b of length L_b = offsets[b + 1] - offsets[b]:
+// dense row b holds its values at [b * max_length, b * max_length + L_b), the ragged values at [offsets[b], offsets[b +
+// 1]). raggedFromDense copies those values and nothing else (the ragged capacity past offsets[B] is untouched);
+// raggedToDense writes the whole dense row once: its values, then the padding value to max_length. A span reads the
+// validation mask with its offsets: when it is non-zero the adapters copy nothing, so raggedFromDense writes nothing
+// and raggedToDense writes padding everywhere (as a padding fill followed by a skipped copy did).
+struct DenseRows {
+    const void* offsets;
+    const uint32_t* validationErrorBits;
+    uint64_t maxLength;
+    bool offsets64;
+};
 
-    const uint64_t begin = static_cast<uint64_t>(offsets[row]);
-    const uint64_t raw_end = static_cast<uint64_t>(offsets[row + 1]);
-    if (raw_end <= begin) {
-        return;
-    }
-
-    const uint64_t row_values = raw_end - begin;
-    const uint64_t row_bytes = row_values * bytes_per_value;
-    const uint64_t dense_row_byte_offset = row * max_length * bytes_per_value;
-    const uint64_t values_byte_offset = begin * bytes_per_value;
-
-    for (uint64_t byte_idx = threadIdx.x; byte_idx < row_bytes; byte_idx += blockDim.x) {
-        values[values_byte_offset + byte_idx] = dense[dense_row_byte_offset + byte_idx];
-    }
+// L_b, or 0 when the offsets failed validation.
+__device__ __forceinline__ void denseRowOf(const DenseRows& rows, uint64_t b, uint64_t& begin, uint64_t& values) {
+    const uint32_t errors = *rows.validationErrorBits;
+    begin = RaggedSpanCopy::loadOffset(rows.offsets, rows.offsets64, b);
+    const uint64_t end = RaggedSpanCopy::loadOffset(rows.offsets, rows.offsets64, b + 1);
+    values = errors == ROW_PARTITION_VALID && end > begin ? end - begin : 0;
 }
 
-template <typename OffsetT>
-__global__ void raggedToDenseValuesKernel(const uint8_t* values,
-                                          uint8_t* dense,
-                                          const OffsetT* offsets,
-                                          uint64_t batch_size,
-                                          uint64_t max_length,
-                                          uint64_t bytes_per_value,
-                                          const uint32_t* validation_error_bits) {
-    if (*validation_error_bits != ROW_PARTITION_VALID) {
-        return;
+struct DenseToRaggedSpans {
+    static constexpr bool kFills = false;
+    DenseRows rows;
+    __device__ __forceinline__ RaggedSpanCopy::Span span(uint64_t b) const {
+        uint64_t begin;
+        uint64_t values;
+        denseRowOf(rows, b, begin, values);
+        return RaggedSpanCopy::Span{b * rows.maxLength, begin, values, 0, values};
     }
-    const uint64_t row = blockIdx.x;
-    if (row >= batch_size) {
-        return;
-    }
+};
 
-    const uint64_t begin = static_cast<uint64_t>(offsets[row]);
-    const uint64_t raw_end = static_cast<uint64_t>(offsets[row + 1]);
-    if (raw_end <= begin) {
-        return;
+struct RaggedToDenseSpans {
+    static constexpr bool kFills = true;
+    DenseRows rows;
+    __device__ __forceinline__ RaggedSpanCopy::Span span(uint64_t b) const {
+        uint64_t begin;
+        uint64_t values;
+        denseRowOf(rows, b, begin, values);
+        return RaggedSpanCopy::Span{begin, b * rows.maxLength, rows.maxLength, 0, values};
     }
-
-    const uint64_t row_values = raw_end - begin;
-    const uint64_t row_bytes = row_values * bytes_per_value;
-    const uint64_t dense_row_byte_offset = row * max_length * bytes_per_value;
-    const uint64_t values_byte_offset = begin * bytes_per_value;
-
-    for (uint64_t byte_idx = threadIdx.x; byte_idx < row_bytes; byte_idx += blockDim.x) {
-        dense[dense_row_byte_offset + byte_idx] = values[values_byte_offset + byte_idx];
-    }
-}
-
-template <typename OffsetT>
-void launchDenseToRaggedValues(const Tensor& dense,
-                               Tensor& values,
-                               const Tensor& offsets,
-                               uint64_t batch_size,
-                               uint64_t max_length,
-                               uint64_t bytes_per_value,
-                               Tensor& validation_error_bits,
-                               Stream& stream) {
-    if (batch_size == 0) {
-        return;
-    }
-    if (batch_size > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-        throw std::invalid_argument("raggedFromDense batch size exceeds CUDA gridDim.x limit.");
-    }
-    constexpr uint32_t threads = 256;
-    denseToRaggedValuesKernel<OffsetT><<<static_cast<uint32_t>(batch_size), threads, 0, stream.getStream()>>>(
-        static_cast<const uint8_t*>(dense.getMemPtr<void>()),
-        static_cast<uint8_t*>(values.getMemPtr<void>()),
-        offsets.getMemPtr<OffsetT>(),
-        batch_size,
-        max_length,
-        bytes_per_value,
-        validation_error_bits.getMemPtr<uint32_t>());
-    CUDA_CHECK(cudaGetLastError());
-}
-
-template <typename OffsetT>
-void launchRaggedToDenseValues(const RaggedTensor& ragged,
-                               Tensor& dense,
-                               uint64_t max_length,
-                               uint64_t bytes_per_value,
-                               Tensor& validation_error_bits,
-                               Stream& stream) {
-    const uint64_t batch_size = ragged.getBatchSize();
-    if (batch_size == 0) {
-        return;
-    }
-    if (batch_size > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-        throw std::invalid_argument("raggedToDense batch size exceeds CUDA gridDim.x limit.");
-    }
-    constexpr uint32_t threads = 256;
-    Tensor values = ragged.getValues();
-    Tensor offsets = ragged.getOffsets();
-    raggedToDenseValuesKernel<OffsetT><<<static_cast<uint32_t>(batch_size), threads, 0, stream.getStream()>>>(
-        static_cast<const uint8_t*>(values.getMemPtr<void>()),
-        static_cast<uint8_t*>(dense.getMemPtr<void>()),
-        offsets.getMemPtr<OffsetT>(),
-        batch_size,
-        max_length,
-        bytes_per_value,
-        validation_error_bits.getMemPtr<uint32_t>());
-    CUDA_CHECK(cudaGetLastError());
-}
+};
 
 uint64_t bytesPerValue(const Tensor& dense) {
     return checkedMul(trailingElementsFromDense(dense), elementSizeBytes(dense.getDataType()), "ragged dense adapter bytes_per_value");
@@ -339,15 +264,20 @@ RaggedTensor raggedFromDense(const Tensor& dense,
     switch (offsets.getDataType()) {
         case DataType::UINT32:
             launchValidateDenseAdapterOffsets<uint32_t>(offsets, validation_error_bits, batch_size, max_length, max_total_values, stream);
-            launchDenseToRaggedValues<uint32_t>(dense, values, offsets, batch_size, max_length, bytes_per_value, validation_error_bits, stream);
             break;
         case DataType::UINT64:
             launchValidateDenseAdapterOffsets<uint64_t>(offsets, validation_error_bits, batch_size, max_length, max_total_values, stream);
-            launchDenseToRaggedValues<uint64_t>(dense, values, offsets, batch_size, max_length, bytes_per_value, validation_error_bits, stream);
             break;
         default:
             throw std::invalid_argument("raggedFromDense offsets dtype must be UINT32 or UINT64.");
     }
+    RaggedSpanCopy::Launch<DenseToRaggedSpans> launch{};
+    launch.spans.rows = DenseRows{offsets.getMemPtr(), validation_error_bits.getMemPtr<uint32_t>(), max_length, offsets.getDataType() == DataType::UINT64};
+    launch.source = dense.getMemPtr();
+    launch.destination = values.getMemPtr();
+    launch.spanCount = batch_size;
+    launch.packetsPerValue = bytes_per_value;
+    RaggedSpanCopy::launchSpanCopy(launch, max_total_values, stream.getStream());
     return ragged;
 }
 
@@ -358,23 +288,32 @@ void raggedToDense(const RaggedTensor& ragged,
                    Stream& stream) {
     validateRaggedToDense(ragged, dense);
     validateValidationErrorBits(validation_error_bits, dense.getPlacement());
-    dense.fill(padding_value, stream);
 
+    const uint64_t batch_size = ragged.getBatchSize();
     const uint64_t max_length = dense.getDimensions()[1];
-    const uint64_t bytes_per_value = checkedMul(trailingElementsFromDense(dense), elementSizeBytes(dense.getDataType()), "raggedToDense bytes_per_value");
+    const uint64_t bytes_per_value = bytesPerValue(dense);
+    const Tensor offsets = ragged.getOffsets();
+    const Tensor values = ragged.getValues();
 
     switch (ragged.getOffsetsDataType()) {
         case DataType::UINT32:
-            launchValidateDenseAdapterOffsets<uint32_t>(ragged.getOffsets(), validation_error_bits, ragged.getBatchSize(), max_length, ragged.getMaxTotalValues(), stream);
-            launchRaggedToDenseValues<uint32_t>(ragged, dense, max_length, bytes_per_value, validation_error_bits, stream);
+            launchValidateDenseAdapterOffsets<uint32_t>(offsets, validation_error_bits, batch_size, max_length, ragged.getMaxTotalValues(), stream);
             break;
         case DataType::UINT64:
-            launchValidateDenseAdapterOffsets<uint64_t>(ragged.getOffsets(), validation_error_bits, ragged.getBatchSize(), max_length, ragged.getMaxTotalValues(), stream);
-            launchRaggedToDenseValues<uint64_t>(ragged, dense, max_length, bytes_per_value, validation_error_bits, stream);
+            launchValidateDenseAdapterOffsets<uint64_t>(offsets, validation_error_bits, batch_size, max_length, ragged.getMaxTotalValues(), stream);
             break;
         default:
             throw std::invalid_argument("raggedToDense offsets dtype must be UINT32 or UINT64.");
     }
+    // Every dense byte is written once: the row's values, then the padding (the element bits Tensor::fill stores).
+    RaggedSpanCopy::Launch<RaggedToDenseSpans> launch{};
+    launch.spans.rows = DenseRows{offsets.getMemPtr(), validation_error_bits.getMemPtr<uint32_t>(), max_length, ragged.getOffsetsDataType() == DataType::UINT64};
+    launch.source = values.getMemPtr();
+    launch.destination = dense.getMemPtr();
+    launch.spanCount = batch_size;
+    launch.packetsPerValue = bytes_per_value;
+    launch.fill = RaggedSpanCopy::fillPatternOf(Tensor::storageBitsOf(dense.getDataType(), padding_value), elementSizeBytes(dense.getDataType()));
+    RaggedSpanCopy::launchSpanCopy(launch, checkedMul(batch_size, max_length, "raggedToDense dense values"), stream.getStream());
 }
 
 }  // namespace ThorImplementation

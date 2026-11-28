@@ -1239,17 +1239,7 @@ FullyConnected FullyConnected::Builder::build() {
             _featureInputs[0].getDataType(), _weightsDataType.value(), _outputDataType.value());
     if (!_outputDropoutProbability.has_value())
         _outputDropoutProbability = 0.0f;
-    if (!_outputDropoutSeed.has_value()) {
-        if (_outputDropoutProbability.value() > 0.0f) {
-            std::random_device rd;
-            const uint64_t high = static_cast<uint64_t>(rd()) << 32U;
-            const uint64_t low = static_cast<uint64_t>(rd());
-            _outputDropoutSeed =
-                static_cast<int64_t>((high ^ low) & static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
-        } else {
-            _outputDropoutSeed = 0;
-        }
-    }
+    // An unset output dropout seed stays unset: it comes from the network's seed when the layer is stamped.
 
     verifyConfig();
 
@@ -1257,7 +1247,7 @@ FullyConnected FullyConnected::Builder::build() {
                                   _epilogueInputBindings,
                                   _raggedEpilogueInputBindings,
                                   _outputDropoutProbability.value(),
-                                  _outputDropoutSeed.value(),
+                                  _outputDropoutSeed,
                                   _residualInput,
                                   _raggedResidualInput);
     fullyConnected.additionalRaggedResidualInputs = _additionalRaggedResidualInputs;
@@ -1629,7 +1619,7 @@ std::shared_ptr<ThorImplementation::Layer> FullyConnected::stamp(ThorImplementat
                 epilogue,
                 epilogueAuxInputNames(),
                 outputDropoutProbability,
-                outputDropoutSeed,
+                resolvedOutputDropoutSeed(),
                 residualInput.has_value()),
             placement,
             physicalParameters,
@@ -1662,7 +1652,7 @@ std::shared_ptr<ThorImplementation::Layer> FullyConnected::stamp(ThorImplementat
             epilogue,
             epilogueAuxInputNames(),
             outputDropoutProbability,
-            outputDropoutSeed,
+            resolvedOutputDropoutSeed(),
             residualInput.has_value()),
         [&]() {
             std::vector<std::string> inputNames = {"feature_input"};
@@ -1708,7 +1698,11 @@ json FullyConnected::architectureJson() const {
     j["compute_data_type"] = computeDataType;
     j["output_data_type"] = outputDataType;
     j["output_dropout_probability"] = outputDropoutProbability;
-    j["output_dropout_seed"] = outputDropoutSeed;
+    // null: the seed comes from the network's seed (Network::setSeed). Older jsons always hold an integer.
+    if (outputDropoutSeed.has_value())
+        j["output_dropout_seed"] = outputDropoutSeed.value();
+    else
+        j["output_dropout_seed"] = nullptr;
     j["use_residual"] = residualInput.has_value();
     if (residualInput.has_value()) {
         if (additionalRaggedResidualInputs.empty()) {
@@ -1853,7 +1847,7 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
                                            : j.at("output_dropout_probability").get<float>() < 0.0f) ||
                            j.at("output_dropout_probability").get<float>() >= 1.0f)
                         : j.at("output_dropout_probability").get<float>() != 0.0f) ||
-                    !j.at("output_dropout_seed").is_number_integer() ||
+                    !(j.at("output_dropout_seed").is_number_integer() || j.at("output_dropout_seed").is_null()) ||
                     (hasV14ActivationSchema ? !j.at("activation").is_object() :
                      (hasV15ResidualSchema || hasV16DropoutSchema || hasV17EpilogueSchema)
                          ? (!j.at("activation").is_null() && !j.at("activation").is_object())
@@ -1948,7 +1942,11 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
     }
 
     const float outputDropoutProbability = j.value("output_dropout_probability", 0.0f);
-    const int64_t outputDropoutSeed = j.value("output_dropout_seed", int64_t{0});
+    std::optional<int64_t> outputDropoutSeed;
+    if (!j.contains("output_dropout_seed"))
+        outputDropoutSeed = 0;  // a json from before dropout was configurable
+    else if (!j.at("output_dropout_seed").is_null())
+        outputDropoutSeed = j.at("output_dropout_seed").get<int64_t>();
     std::optional<Tensor> residualInput = std::nullopt;
     std::vector<Tensor> applicationResidualValues;
     if (j.value("use_residual", false)) {

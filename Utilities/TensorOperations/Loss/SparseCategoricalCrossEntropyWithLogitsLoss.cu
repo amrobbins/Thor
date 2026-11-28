@@ -1,309 +1,470 @@
 #include "SparseCategoricalCrossEntropyWithLogitsLoss.h"
-#include "DeepLearning/Implementation/ThorError.h"
-#include "Utilities/Common/ScopedGpu.h"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <math_constants.h>
-#include <cmath>
-#include <cstdint>
+#include <cuda_runtime.h>
+
+#include <map>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <tuple>
 #include <type_traits>
 
-using namespace std;
+#include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/ScopedGpu.h"
+#include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/TensorOperations/Loss/ShortRowsCrossEntropyKernels.cuh"
+#include "Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsKernels.cuh"
 
+namespace ThorImplementation {
 namespace {
 
+using namespace SparseCrossEntropyDetail;
+using namespace ShortRowsCrossEntropyDetail;
+
+using RowsKernel = void (*)(const RowsParams);
+using ShortKernel = void (*)(const ShortRowsParams);
+
+// The short-row kernels (16-bit): sparse labels (with the probabilities, with label smoothing) and softmax alone.
 template <typename T>
-__device__ inline float toFloat(T value) {
-    return static_cast<float>(value);
+ShortKernel shortKernelOf(bool probabilities, bool smooth, bool softmaxOnly) {
+    if (softmaxOnly) return shortRowsCrossEntropy<T, T, false, false, true, false>;
+    if (smooth) return probabilities ? shortRowsCrossEntropy<T, T, false, true, true, true> : shortRowsCrossEntropy<T, T, false, true, false, true>;
+    return probabilities ? shortRowsCrossEntropy<T, T, false, true, true, false> : shortRowsCrossEntropy<T, T, false, true, false, false>;
 }
 
-template <>
-__device__ inline float toFloat<half>(half value) {
-    return __half2float(value);
+ShortKernel shortKernelFor(DataType dataType, bool probabilities, bool smooth, bool softmaxOnly) {
+    switch (dataType) {
+        case DataType::FP16:
+            return shortKernelOf<__half>(probabilities, smooth, softmaxOnly);
+        case DataType::BF16:
+            return shortKernelOf<__nv_bfloat16>(probabilities, smooth, softmaxOnly);
+        default:
+            throw std::invalid_argument("Sparse cross-entropy: the short-row form is FP16 or BF16.");
+    }
+}
+
+uint32_t logitBytes(DataType dataType) {
+    switch (dataType) {
+        case DataType::FP32:
+            return 4;
+        case DataType::FP16:
+        case DataType::BF16:
+            return 2;
+        default:
+            throw std::invalid_argument("Sparse cross-entropy: logits are FP16, BF16 or FP32.");
+    }
+}
+
+template <typename T, bool kProbabilities, bool kSmooth>
+RowsKernel kernelOf(const Layout& layout) {
+    if (layout.single) {
+        if (layout.vecs == 1) {
+            // FP32 without the probabilities or smoothing: the register-capped kernel (no uncapped one is instantiated).
+            if constexpr (!kProbabilities && !kSmooth && std::is_same_v<T, float>) return sparseCrossEntropyRowsCapped<float>;
+            else return sparseCrossEntropyRows<T, 1, true, kSingleBound, kProbabilities, kSmooth>;
+        }
+        if (layout.vecs == 2) return sparseCrossEntropyRows<T, 2, true, kSingleBound, kProbabilities, kSmooth>;
+        return sparseCrossEntropyRows<T, 4, true, kSingleBound, kProbabilities, kSmooth>;
+    }
+    return sparseCrossEntropyRows<T, 2, false, kMultiBound, kProbabilities, kSmooth>;
 }
 
 template <typename T>
-__device__ inline T fromFloat(float value) {
-    return static_cast<T>(value);
+RowsKernel lossKernelOf(const Layout& layout, bool probabilities, bool smooth) {
+    if (smooth) return probabilities ? kernelOf<T, true, true>(layout) : kernelOf<T, false, true>(layout);
+    return probabilities ? kernelOf<T, true, false>(layout) : kernelOf<T, false, false>(layout);
 }
 
-template <>
-__device__ inline half fromFloat<half>(float value) {
-    return __float2half(value);
+template <typename T>
+RowsKernel softmaxKernelOf(const Layout& layout) {
+    if (layout.single) {
+        if (layout.vecs == 1) return softmaxOfLogitsRows<T, 1, true, kSingleBound>;
+        if (layout.vecs == 2) return softmaxOfLogitsRows<T, 2, true, kSingleBound>;
+        return softmaxOfLogitsRows<T, 4, true, kSingleBound>;
+    }
+    return softmaxOfLogitsRows<T, 2, false, kMultiBound>;
 }
 
-template <typename MASK_TYPE>
-__device__ inline bool maskIsValid(const MASK_TYPE *mask, uint32_t row) {
-    return toFloat(mask[row]) > 0.5f;
-}
-
-template <typename LABEL_TYPE, typename LOGIT_TYPE, typename LOSS_TYPE, typename MASK_TYPE>
-__global__ void sparseCategoricalCrossEntropyWithLogitsKernel(uint32_t numClasses,
-                                                              uint32_t rowCapacity,
-                                                              const LABEL_TYPE *labels,
-                                                              const LOGIT_TYPE *logits,
-                                                              const MASK_TYPE *mask,
-                                                              LOSS_TYPE *loss,
-                                                              LOGIT_TYPE *gradient,
-                                                              const void *activeCount,
-                                                              bool activeCountIsUint64,
-                                                              bool computeGradient,
-                                                              float gradientScale,
-                                                              float lossScale,
-                                                              bool hasIgnoreIndex,
-                                                              uint32_t ignoreIndex,
-                                                              bool hasMask) {
-    const uint32_t row = blockIdx.x;
-    if (row >= rowCapacity)
-        return;
-
-    // This check intentionally precedes every packed-value read. In ragged
-    // mode the inactive capacity may contain poison and must remain completely
-    // outside the semantic execution domain.
-    if (activeCount != nullptr) {
-        const uint64_t activeRows = activeCountIsUint64 ? *static_cast<const uint64_t *>(activeCount)
-                                                        : *static_cast<const uint32_t *>(activeCount);
-        if (static_cast<uint64_t>(row) >= activeRows)
-            return;
-    }
-
-    __shared__ float scratch[256];
-    __shared__ float rowMaxShared;
-    __shared__ float sumExpShared;
-    __shared__ float targetLogitShared;
-    __shared__ uint32_t labelShared;
-    __shared__ bool validShared;
-
-    const uint32_t label = static_cast<uint32_t>(labels[row]);
-    if (threadIdx.x == 0) {
-        bool valid = true;
-        if (hasIgnoreIndex && label == ignoreIndex)
-            valid = false;
-        if (valid && hasMask)
-            valid = maskIsValid(mask, row);
-        if (valid && label >= numClasses)
-            valid = false;
-        labelShared = label;
-        validShared = valid;
-    }
-    __syncthreads();
-
-    const uint32_t rowOffset = row * numClasses;
-    const bool valid = validShared;
-    const uint32_t target = labelShared;
-
-    float localMax = -CUDART_INF_F;
-    for (uint32_t c = threadIdx.x; c < numClasses; c += blockDim.x) {
-        const float z = toFloat(logits[rowOffset + c]);
-        localMax = fmaxf(localMax, isfinite(z) ? z : -CUDART_INF_F);
-    }
-    scratch[threadIdx.x] = localMax;
-    __syncthreads();
-
-    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride)
-            scratch[threadIdx.x] = fmaxf(scratch[threadIdx.x], scratch[threadIdx.x + stride]);
-        __syncthreads();
-    }
-    if (threadIdx.x == 0)
-        rowMaxShared = scratch[0];
-    __syncthreads();
-
-    const float rowMax = rowMaxShared;
-    float localSum = 0.0f;
-    for (uint32_t c = threadIdx.x; c < numClasses; c += blockDim.x) {
-        const float z = toFloat(logits[rowOffset + c]);
-        localSum += expf((isfinite(z) ? z : -CUDART_INF_F) - rowMax);
-    }
-    scratch[threadIdx.x] = localSum;
-    __syncthreads();
-
-    for (uint32_t stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride)
-            scratch[threadIdx.x] += scratch[threadIdx.x + stride];
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) {
-        sumExpShared = scratch[0];
-        targetLogitShared = valid ? toFloat(logits[rowOffset + target]) : 0.0f;
-    }
-    __syncthreads();
-
-    const float sumExp = sumExpShared;
-    if (computeGradient) {
-        const float invSumExp = sumExp > 0.0f ? 1.0f / sumExp : 0.0f;
-        for (uint32_t c = threadIdx.x; c < numClasses; c += blockDim.x) {
-            float grad = 0.0f;
-            if (valid) {
-                const float z = toFloat(logits[rowOffset + c]);
-                const float softmax = expf((isfinite(z) ? z : -CUDART_INF_F) - rowMax) * invSumExp;
-                grad = softmax - (c == target ? 1.0f : 0.0f);
-                grad *= gradientScale;
-            }
-            gradient[rowOffset + c] = fromFloat<LOGIT_TYPE>(grad);
+// The kernels that also store the probabilities, and those with label smoothing, are separate ones, so a launch
+// without them runs the same code as before they existed; softmaxOnly: the label-less one.
+RowsKernel kernelFor(DataType dataType, const Layout& layout, bool probabilities, bool smooth, bool softmaxOnly = false) {
+    if (softmaxOnly) {
+        switch (dataType) {
+            case DataType::FP32:
+                return softmaxKernelOf<float>(layout);
+            case DataType::FP16:
+                return softmaxKernelOf<__half>(layout);
+            case DataType::BF16:
+                return softmaxKernelOf<__nv_bfloat16>(layout);
+            default:
+                throw std::invalid_argument("Softmax of logits: logits are FP16, BF16 or FP32.");
         }
     }
-
-    if (threadIdx.x == 0) {
-        float rowLoss = 0.0f;
-        if (valid)
-            rowLoss = (logf(sumExp) + rowMax - targetLogitShared) * lossScale;
-        loss[row] = fromFloat<LOSS_TYPE>(rowLoss);
+    switch (dataType) {
+        case DataType::FP32:
+            return lossKernelOf<float>(layout, probabilities, smooth);
+        case DataType::FP16:
+            return lossKernelOf<__half>(layout, probabilities, smooth);
+        case DataType::BF16:
+            return lossKernelOf<__nv_bfloat16>(layout, probabilities, smooth);
+        default:
+            throw std::invalid_argument("Sparse cross-entropy: logits are FP16, BF16 or FP32.");
     }
+}
+
+// Blocks of `kernel` at blockThreads the GPU runs at once.
+template <typename Kernel>
+uint32_t residentBlocksOf(Kernel kernel, uint32_t blockThreads, int gpuNum) {
+    static std::mutex mutex;
+    static std::map<std::tuple<uintptr_t, uint32_t, int>, uint32_t> known;
+    const std::lock_guard<std::mutex> lock(mutex);
+    const auto key = std::make_tuple(reinterpret_cast<uintptr_t>(kernel), blockThreads, gpuNum);
+    const auto found = known.find(key);
+    if (found != known.end()) return found->second;
+    ScopedGpu scopedGpu(gpuNum);
+    int multiprocessors = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessors, cudaDevAttrMultiProcessorCount, gpuNum));
+    int blocksPerMultiprocessor = 0;
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocksPerMultiprocessor, kernel, static_cast<int>(blockThreads), 0));
+    if (multiprocessors < 1 || blocksPerMultiprocessor < 1) {
+        throw std::runtime_error("Sparse cross-entropy kernel cannot be resident on this GPU.");
+    }
+    const uint32_t resident = static_cast<uint32_t>(multiprocessors) * static_cast<uint32_t>(blocksPerMultiprocessor);
+    known.emplace(key, resident);
+    return resident;
+}
+
+// The GPU's L2 cache size (asked of the driver once a GPU: the query is slow).
+uint64_t l2BytesOf(int gpuNum) {
+    static std::mutex mutex;
+    static std::map<int, uint64_t> known;
+    const std::lock_guard<std::mutex> lock(mutex);
+    const auto found = known.find(gpuNum);
+    if (found != known.end()) return found->second;
+    cudaDeviceProp properties;
+    CUDA_CHECK(cudaGetDeviceProperties(&properties, gpuNum));
+    const uint64_t bytes = properties.l2CacheSize > 0 ? static_cast<uint64_t>(properties.l2CacheSize) : 0;
+    known.emplace(gpuNum, bytes);
+    return bytes;
+}
+
+struct Launch {
+    RowsKernel kernel = nullptr;
+    ShortKernel shortKernel = nullptr;  // the short-row form (shape.shortRows)
+    SparseCategoricalCrossEntropyWithLogitsLaunchShape shape;
+};
+
+// softmaxOnly: launchSoftmaxOfLogits's plan (args then has no labels or loss, and the probabilities).
+Launch planOf(const SparseCategoricalCrossEntropyWithLogitsArgs& args,
+              int gpuNum,
+              const SparseCategoricalCrossEntropyWithLogitsTuning& tuning,
+              bool softmaxOnly = false) {
+    const uint32_t bytes = logitBytes(args.logitsDataType);
+    if (args.classes < 2 || args.classes > 0x7FFFFFFFull) {
+        throw std::invalid_argument("Sparse cross-entropy: classes must be 2 .. 2^31 - 1, got " + std::to_string(args.classes) + ".");
+    }
+    if (tuning.vecs != 0 && tuning.vecs != 1 && tuning.vecs != 2 && tuning.vecs != 4) {
+        throw std::invalid_argument("Sparse cross-entropy tuning: vecs is 1, 2 or 4.");
+    }
+    const uint32_t width = tuning.threadsPerRow;
+    if (width != 0 && (width > kMultiBound || (width <= 32 ? (width & (width - 1)) != 0 : width % 32 != 0))) {
+        throw std::invalid_argument("Sparse cross-entropy tuning: threadsPerRow is a power of two up to 32 or a multiple of 32 up to 1024.");
+    }
+    if (tuning.blockThreads % 32 != 0 || tuning.blockThreads > kMultiBound) {
+        throw std::invalid_argument("Sparse cross-entropy tuning: blockThreads is a multiple of 32 up to 1024.");
+    }
+    if (tuning.shortRows > kShortRowsNever) throw std::invalid_argument("Sparse cross-entropy tuning: shortRows is 0, 1 or 2.");
+    const bool smooth = !softmaxOnly && args.labelSmoothing != 0.0f;
+    const bool stores = softmaxOnly || args.gradient != nullptr || args.probabilities != nullptr;
+
+    // The short-row form (16-bit, any alignment): forced, with the tuning's threads a row as its G when given; or by its
+    // own choice where the launch stores, for rows not on an 8-byte boundary, short, when no row-kernel layout is asked
+    // for. The softmax alone and the dense-label launch with the probabilities take the same choice (the same bits).
+    const bool rowKernelAsked = tuning.vecs != 0 || tuning.threadsPerRow != 0 || tuning.blockThreads != 0 || tuning.twoPass;
+    const bool shortForced = tuning.shortRows == kShortRowsForced;
+    const ShortRowsLayout shortLayout = shortRowsLayoutFor(args.classes, shortForced ? tuning.threadsPerRow : 0, args.rows, stores);
+    const bool shortRows = tuning.shortRows != kShortRowsNever && shortRowsHoldsType(bytes) && shortLayout.fits &&
+                           (shortForced || (!rowKernelAsked && stores && shortRowsByDefault(bytes, args.classes)));
+    if (shortRows) {
+        Launch launch;
+        launch.shortKernel = shortKernelFor(args.logitsDataType, args.probabilities != nullptr, smooth, softmaxOnly);
+        launch.shape.shortRows = true;
+        launch.shape.singlePass = true;
+        launch.shape.vecs = static_cast<uint32_t>((args.classes + shortLayout.rowThreads - 1) / shortLayout.rowThreads);  // elements a lane
+        launch.shape.threadsPerRow = shortLayout.rowThreads;
+        launch.shape.rowsPerBlock = shortLayout.rowsPerBlock;
+        launch.shape.blockThreads = kShortRowsThreads;
+        launch.shape.residentBlocks = residentBlocksOf(launch.shortKernel, kShortRowsThreads, gpuNum);
+        // A block a round of rows; with a device active count one wave of blocks looping (as the row kernels).
+        uint64_t grid = (args.rows + shortLayout.rowsPerBlock - 1) / shortLayout.rowsPerBlock;
+        if (tuning.gridBlocks != 0) {
+            if (tuning.gridBlocks < grid) grid = tuning.gridBlocks;
+        } else if (args.activeRowCount != nullptr && launch.shape.residentBlocks < grid) {
+            grid = launch.shape.residentBlocks;
+        }
+        if (grid > 0x7FFFFFFFull) grid = 0x7FFFFFFFull;
+        launch.shape.gridBlocks = static_cast<uint32_t>(grid);
+        return launch;
+    }
+
+    // Rows that are not a whole number of vectors: fewer lanes a row where measured faster (narrowRowWidthFor).
+    const uint32_t ruleWidth = rowKernelAsked ? 0 : narrowRowWidthFor(bytes, args.classes, args.rows, stores, true);
+    const Layout layout = layoutFor(bytes, args.classes, tuning.vecs, ruleWidth != 0 ? ruleWidth : width, tuning.blockThreads, tuning.twoPass);
+    if (tuning.vecs != 0 && layout.vecs != tuning.vecs) {  // the two-pass kernel reads two vectors a step
+        throw std::invalid_argument("Sparse cross-entropy tuning: " + std::to_string(tuning.vecs) +
+                                    " vector(s) a thread is a single-pass choice, and this launch is two-pass (" + std::to_string(args.classes) +
+                                    " classes).");
+    }
+    Launch launch;
+    launch.shape.registerCapped =
+        args.logitsDataType == DataType::FP32 && layout.single && layout.vecs == 1 && args.probabilities == nullptr && !smooth;
+    launch.kernel = kernelFor(args.logitsDataType, layout, args.probabilities != nullptr, smooth, softmaxOnly);
+    launch.shape.singlePass = layout.single;
+    launch.shape.vecs = layout.vecs;
+    launch.shape.threadsPerRow = layout.threadsPerRow;
+    launch.shape.rowsPerBlock = layout.groups;
+    launch.shape.blockThreads = layout.blockThreads;
+    launch.shape.residentBlocks = residentBlocksOf(launch.kernel, layout.blockThreads, gpuNum);
+    // Block b takes the rounds b, b + grid, ... (a round: one row a group of the block).
+    const uint64_t rounds = (args.rows + layout.groups - 1) / layout.groups;
+    // The two-pass kernel's second read of a row (for the gradient) is only cheap while the rows in flight stay in L2
+    // beside the gradient being written: on an RTX 5090 (96 MiB of L2) 151,936-class rows ran at 1.50 / 1.47 / 1.42 /
+    // 1.27 / 1.15 TB/s with 19 / 39 / 52 / 78 / 103 MB of logits in flight. So that launch keeps them to a quarter of L2,
+    // but never under 3/8 of the blocks the GPU holds: fewer have not been shown to keep up with memory (64 of 170 did,
+    // 16-bit logits), and where L2 is small the rows are re-read from memory either way. Without a gradient there is
+    // no second read and no bound (fewer blocks only slowed it). The probabilities are stored by the second pass too, so
+    // a launch that writes them has the second read and the bound with or without a gradient.
+    uint64_t inFlight = launch.shape.residentBlocks;  // the most blocks to run at once
+    const bool secondRead = args.gradient != nullptr || args.probabilities != nullptr;
+    const uint64_t l2Bytes = !layout.single && secondRead ? l2BytesOf(gpuNum) : 0;
+    if (l2Bytes != 0) {  // 0: not reported
+        const uint64_t blockBytes = static_cast<uint64_t>(layout.groups) * args.classes * bytes;
+        const uint64_t heldByL2 = l2Bytes / 4 / blockBytes;
+        const uint64_t fewest = (static_cast<uint64_t>(launch.shape.residentBlocks) * 3 + 7) / 8;
+        const uint64_t bounded = heldByL2 > fewest ? heldByL2 : fewest;
+        if (bounded < inFlight) inFlight = bounded;
+    }
+    // A block a round where the launch knows its rounds: one wave of blocks each looping over its share of them ran up
+    // to 5% slower (1665: 4-5% at 32768 x 256 and 16-bit 8192 x 4096, 1-3% elsewhere), and spreading the rounds evenly
+    // over a wave was no better (1663). Blocks loop, one wave of them, in two cases: under the L2 bound, which is a
+    // count of blocks in flight; and with a device active count, where the rounds past it are not known here and a
+    // block for each of them is started only to exit (1667, 30% of the capacity active: the loss alone up to 17%
+    // slower than with looping blocks, train +-4% either way; the cost grows as less of the capacity is used).
+    uint64_t grid = rounds;
+    if (tuning.gridBlocks != 0) {
+        if (tuning.gridBlocks < grid) grid = tuning.gridBlocks;
+    } else if ((inFlight < launch.shape.residentBlocks || args.activeRowCount != nullptr) && inFlight < grid) {
+        grid = inFlight;
+    }
+    if (grid > 0x7FFFFFFFull) grid = 0x7FFFFFFFull;
+    launch.shape.gridBlocks = static_cast<uint32_t>(grid);
+    return launch;
 }
 
 }  // namespace
 
-template <typename LABEL_TYPE, typename LOGIT_TYPE, typename LOSS_TYPE, typename MASK_TYPE>
-void launchSparseCategoricalCrossEntropyWithLogitsImpl(void *labels_d,
-                                                       void *logits_d,
-                                                       void *mask_d,
-                                                       void *loss_d,
-                                                       void *gradient_d,
-                                                       void *activeCount_d,
-                                                       ThorImplementation::DataType activeCountDataType,
-                                                       uint32_t numClasses,
-                                                       uint32_t rowCapacity,
-                                                       bool computeGradient,
-                                                       uint32_t lossScalingFactor,
-                                                       float lossWeight,
-                                                       bool hasIgnoreIndex,
-                                                       uint32_t ignoreIndex,
-                                                       bool hasMask,
-                                                       Stream stream) {
-    if (std::is_same<LABEL_TYPE, half>::value || std::is_same<LABEL_TYPE, float>::value || std::is_same<LABEL_TYPE, bool>::value) {
-        THOR_UNREACHABLE();
+SparseCategoricalCrossEntropyWithLogitsLaunchShape sparseCategoricalCrossEntropyWithLogitsLaunchShape(
+    const SparseCategoricalCrossEntropyWithLogitsArgs& args, int gpuNum, const SparseCategoricalCrossEntropyWithLogitsTuning& tuning) {
+    return planOf(args, gpuNum, tuning).shape;
+}
+
+void launchSparseCategoricalCrossEntropyWithLogits(const SparseCategoricalCrossEntropyWithLogitsArgs& args,
+                                                   Stream stream,
+                                                   const SparseCategoricalCrossEntropyWithLogitsTuning& tuning) {
+    THOR_THROW_IF_FALSE(args.logits != nullptr);
+    THOR_THROW_IF_FALSE(args.labels != nullptr);
+    THOR_THROW_IF_FALSE(args.loss != nullptr);
+    THOR_THROW_IF_FALSE(args.labelsDataType == DataType::UINT8 || args.labelsDataType == DataType::UINT16 ||
+                        args.labelsDataType == DataType::UINT32);
+    THOR_THROW_IF_FALSE(args.lossDataType == DataType::FP16 || args.lossDataType == DataType::FP32);
+    THOR_THROW_IF_FALSE(args.mask == nullptr || args.maskDataType == DataType::BOOLEAN || args.maskDataType == DataType::UINT8 ||
+                        args.maskDataType == DataType::FP16 || args.maskDataType == DataType::FP32);
+    THOR_THROW_IF_FALSE(args.activeRowCount == nullptr || args.activeRowCountDataType == DataType::UINT32 ||
+                        args.activeRowCountDataType == DataType::UINT64);
+    if (!(args.labelSmoothing >= 0.0f && args.labelSmoothing <= 1.0f)) {
+        throw std::invalid_argument("Sparse cross-entropy: labelSmoothing is 0 .. 1, got " + std::to_string(args.labelSmoothing) + ".");
+    }
+    const Launch launch = planOf(args, stream.getGpuNum(), tuning);
+    const uint32_t bytes = logitBytes(args.logitsDataType);
+    const uintptr_t logitsAddress = reinterpret_cast<uintptr_t>(args.logits);
+    const uintptr_t gradientAddress = reinterpret_cast<uintptr_t>(args.gradient);
+    const uintptr_t probabilitiesAddress = reinterpret_cast<uintptr_t>(args.probabilities);
+    if (logitsAddress % bytes != 0 || (args.gradient != nullptr && (gradientAddress % bytes != 0 || gradientAddress % 16 != logitsAddress % 16)) ||
+        (args.probabilities != nullptr && probabilitiesAddress % 16 != logitsAddress % 16)) {
+        throw std::invalid_argument(
+            "Sparse cross-entropy: logits, gradient and probabilities must be element-aligned and at the same offset from a 16-byte boundary.");
+    }
+    if (args.rows == 0) return;
+
+    if (launch.shape.shortRows) {
+        ShortRowsParams shortParams;
+        shortParams.logits = args.logits;
+        shortParams.labels = args.labels;
+        shortParams.mask = args.mask;
+        shortParams.gradient = args.gradient;
+        shortParams.probabilities = args.probabilities;
+        shortParams.loss = args.loss;
+        shortParams.activeRows = args.activeRowCount;
+        shortParams.rows = args.rows;
+        shortParams.classes = static_cast<uint32_t>(args.classes);
+        shortParams.rowsPerBlock = launch.shape.rowsPerBlock;
+        shortParams.rowThreads = launch.shape.threadsPerRow;
+        shortParams.ignoreIndex = args.ignoreIndex.value_or(0);
+        shortParams.gradientScale = args.gradientScale;
+        shortParams.lossScale = args.lossScale;
+        shortParams.labelSmoothing = args.labelSmoothing;
+        shortParams.labelOff = args.labelSmoothing / static_cast<float>(args.classes);
+        shortParams.labelOn = (1.0f - args.labelSmoothing) + shortParams.labelOff;
+        shortParams.labelBytes = args.labelsDataType == DataType::UINT32 ? 4 : (args.labelsDataType == DataType::UINT16 ? 2 : 1);
+        shortParams.maskKind = args.mask == nullptr
+                                   ? kMaskNone
+                                   : (args.maskDataType == DataType::FP16 ? kMaskHalf : (args.maskDataType == DataType::FP32 ? kMaskFloat : kMaskByte));
+        shortParams.lossIsHalf = args.lossDataType == DataType::FP16 ? 1 : 0;
+        shortParams.hasIgnoreIndex = args.ignoreIndex.has_value() ? 1 : 0;
+        shortParams.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
+        ScopedGpu scopedGpu(stream.getGpuNum());
+        const ShortKernel kernel = launch.shortKernel;
+        kernel<<<launch.shape.gridBlocks, launch.shape.blockThreads, 0, stream.getStream()>>>(shortParams);
+        CUDA_CHECK(cudaGetLastError());
         return;
     }
-    THOR_THROW_IF_FALSE(numClasses > 1);
-    THOR_THROW_IF_FALSE(rowCapacity > 0);
-    THOR_THROW_IF_FALSE(labels_d != nullptr);
-    THOR_THROW_IF_FALSE(logits_d != nullptr);
-    THOR_THROW_IF_FALSE(loss_d != nullptr);
-    THOR_THROW_IF_FALSE(!computeGradient || gradient_d != nullptr);
-    THOR_THROW_IF_FALSE(!hasMask || mask_d != nullptr);
-    THOR_THROW_IF_FALSE(activeCount_d == nullptr || activeCountDataType == ThorImplementation::DataType::UINT32 ||
-                        activeCountDataType == ThorImplementation::DataType::UINT64);
+
+    RowsParams params;
+    params.logits = args.logits;
+    params.gradient = args.gradient;
+    params.labels = args.labels;
+    params.mask = args.mask;
+    params.loss = args.loss;
+    params.activeRows = args.activeRowCount;
+    params.rows = args.rows;
+    params.classes = static_cast<uint32_t>(args.classes);
+    params.ignoreIndex = args.ignoreIndex.value_or(0);
+    params.gradientScale = args.gradientScale;
+    params.lossScale = args.lossScale;
+    params.threadsPerRow = launch.shape.threadsPerRow;
+    params.groups = launch.shape.rowsPerBlock;
+    params.labelBytes = args.labelsDataType == DataType::UINT32 ? 4 : (args.labelsDataType == DataType::UINT16 ? 2 : 1);
+    params.maskKind = args.mask == nullptr
+                          ? kMaskNone
+                          : (args.maskDataType == DataType::FP16 ? kMaskHalf : (args.maskDataType == DataType::FP32 ? kMaskFloat : kMaskByte));
+    params.lossIsHalf = args.lossDataType == DataType::FP16 ? 1 : 0;
+    params.hasIgnoreIndex = args.ignoreIndex.has_value() ? 1 : 0;
+    params.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
+    params.probabilities = args.probabilities;
+    // Without smoothing the targets are exactly 1 and 0.
+    params.labelSmoothing = args.labelSmoothing;
+    params.labelOff = args.labelSmoothing / static_cast<float>(args.classes);
+    params.labelOn = (1.0f - args.labelSmoothing) + params.labelOff;
 
     ScopedGpu scopedGpu(stream.getGpuNum());
-
-    constexpr uint32_t blockSize = 256;
-    const float lossScale = lossWeight;
-    const float gradientScale = static_cast<float>(lossScalingFactor) * lossWeight;
-    const bool activeCountIsUint64 = activeCountDataType == ThorImplementation::DataType::UINT64;
-
-    sparseCategoricalCrossEntropyWithLogitsKernel<LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, MASK_TYPE>
-        <<<rowCapacity, blockSize, 0, stream.getStream()>>>(numClasses,
-                                                            rowCapacity,
-                                                            static_cast<const LABEL_TYPE *>(labels_d),
-                                                            static_cast<const LOGIT_TYPE *>(logits_d),
-                                                            static_cast<const MASK_TYPE *>(mask_d),
-                                                            static_cast<LOSS_TYPE *>(loss_d),
-                                                            static_cast<LOGIT_TYPE *>(gradient_d),
-                                                            activeCount_d,
-                                                            activeCountIsUint64,
-                                                            computeGradient,
-                                                            gradientScale,
-                                                            lossScale,
-                                                            hasIgnoreIndex,
-                                                            ignoreIndex,
-                                                            hasMask);
+    const RowsKernel kernel = launch.kernel;
+    kernel<<<launch.shape.gridBlocks, launch.shape.blockThreads, 0, stream.getStream()>>>(params);
+    CUDA_CHECK(cudaGetLastError());
 }
 
-template <typename LABEL_TYPE, typename LOGIT_TYPE, typename LOSS_TYPE, typename MASK_TYPE>
-void launchSparseCategoricalCrossEntropyWithLogits(void *labels_d,
-                                                   void *logits_d,
-                                                   void *mask_d,
-                                                   void *loss_d,
-                                                   void *gradient_d,
-                                                   uint32_t numClasses,
-                                                   uint32_t numRows,
-                                                   bool computeGradient,
-                                                   uint32_t lossScalingFactor,
-                                                   float lossWeight,
-                                                   bool hasIgnoreIndex,
-                                                   uint32_t ignoreIndex,
-                                                   bool hasMask,
-                                                   Stream stream) {
-    launchSparseCategoricalCrossEntropyWithLogitsImpl<LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, MASK_TYPE>(labels_d,
-                                                                                                    logits_d,
-                                                                                                    mask_d,
-                                                                                                    loss_d,
-                                                                                                    gradient_d,
-                                                                                                    nullptr,
-                                                                                                    ThorImplementation::DataType::UINT32,
-                                                                                                    numClasses,
-                                                                                                    numRows,
-                                                                                                    computeGradient,
-                                                                                                    lossScalingFactor,
-                                                                                                    lossWeight,
-                                                                                                    hasIgnoreIndex,
-                                                                                                    ignoreIndex,
-                                                                                                    hasMask,
-                                                                                                    stream);
+namespace {
+
+// The sparse-label launch's arguments that plan the softmax: no labels, no loss, no gradient.
+SparseCategoricalCrossEntropyWithLogitsArgs softmaxPlanArgsOf(const SoftmaxOfLogitsArgs& args) {
+    SparseCategoricalCrossEntropyWithLogitsArgs planArgs;
+    planArgs.logits = args.logits;
+    planArgs.logitsDataType = args.logitsDataType;
+    planArgs.probabilities = args.probabilities;
+    planArgs.activeRowCount = args.activeRowCount;
+    planArgs.activeRowCountDataType = args.activeRowCountDataType;
+    planArgs.rows = args.rows;
+    planArgs.classes = args.classes;
+    return planArgs;
 }
 
-template <typename LABEL_TYPE, typename LOGIT_TYPE, typename LOSS_TYPE, typename MASK_TYPE>
-void launchRaggedSparseCategoricalCrossEntropyWithLogits(void *labels_d,
-                                                         void *logits_d,
-                                                         void *mask_d,
-                                                         void *loss_d,
-                                                         void *gradient_d,
-                                                         void *activeCount_d,
-                                                         ThorImplementation::DataType activeCountDataType,
-                                                         uint32_t numClasses,
-                                                         uint32_t rowCapacity,
-                                                         bool computeGradient,
-                                                         uint32_t lossScalingFactor,
-                                                         float lossWeight,
-                                                         bool hasIgnoreIndex,
-                                                         uint32_t ignoreIndex,
-                                                         bool hasMask,
-                                                         Stream stream) {
-    THOR_THROW_IF_FALSE(activeCount_d != nullptr);
-    launchSparseCategoricalCrossEntropyWithLogitsImpl<LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, MASK_TYPE>(labels_d,
-                                                                                                    logits_d,
-                                                                                                    mask_d,
-                                                                                                    loss_d,
-                                                                                                    gradient_d,
-                                                                                                    activeCount_d,
-                                                                                                    activeCountDataType,
-                                                                                                    numClasses,
-                                                                                                    rowCapacity,
-                                                                                                    computeGradient,
-                                                                                                    lossScalingFactor,
-                                                                                                    lossWeight,
-                                                                                                    hasIgnoreIndex,
-                                                                                                    ignoreIndex,
-                                                                                                    hasMask,
-                                                                                                    stream);
+}  // namespace
+
+SparseCategoricalCrossEntropyWithLogitsLaunchShape softmaxOfLogitsLaunchShape(const SoftmaxOfLogitsArgs& args,
+                                                                              int gpuNum,
+                                                                              const SparseCategoricalCrossEntropyWithLogitsTuning& tuning) {
+    SparseCategoricalCrossEntropyWithLogitsArgs planArgs = softmaxPlanArgsOf(args);
+    // The plan of a launch that stores probabilities (the bound of its second pass); a placeholder where none is given.
+    int placeholder = 0;
+    if (planArgs.probabilities == nullptr) planArgs.probabilities = &placeholder;
+    return planOf(planArgs, gpuNum, tuning, true).shape;
 }
 
-#define INSTANTIATE_SPARSE_CE_WITH_LOGITS(LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, MASK_TYPE) \
-    template void launchSparseCategoricalCrossEntropyWithLogits<LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, MASK_TYPE>( \
-        void *, void *, void *, void *, void *, uint32_t, uint32_t, bool, uint32_t, float, bool, uint32_t, bool, Stream); \
-    template void launchRaggedSparseCategoricalCrossEntropyWithLogits<LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, MASK_TYPE>( \
-        void *, void *, void *, void *, void *, void *, ThorImplementation::DataType, uint32_t, uint32_t, bool, uint32_t, float, bool, uint32_t, bool, Stream)
+void launchSoftmaxOfLogits(const SoftmaxOfLogitsArgs& args, Stream stream, const SparseCategoricalCrossEntropyWithLogitsTuning& tuning) {
+    THOR_THROW_IF_FALSE(args.logits != nullptr);
+    THOR_THROW_IF_FALSE(args.probabilities != nullptr);
+    THOR_THROW_IF_FALSE(args.activeRowCount == nullptr || args.activeRowCountDataType == DataType::UINT32 ||
+                        args.activeRowCountDataType == DataType::UINT64);
+    const SparseCategoricalCrossEntropyWithLogitsArgs planArgs = softmaxPlanArgsOf(args);
+    const Launch launch = planOf(planArgs, stream.getGpuNum(), tuning, true);
+    const uint32_t bytes = logitBytes(args.logitsDataType);
+    const uintptr_t logitsAddress = reinterpret_cast<uintptr_t>(args.logits);
+    const uintptr_t probabilitiesAddress = reinterpret_cast<uintptr_t>(args.probabilities);
+    if (logitsAddress % bytes != 0 || probabilitiesAddress % 16 != logitsAddress % 16) {
+        throw std::invalid_argument("Softmax of logits: logits and probabilities must be element-aligned and at the same offset from a 16-byte boundary.");
+    }
+    if (args.rows == 0) return;
 
-#define INSTANTIATE_FOR_MASKS(LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE) \
-    INSTANTIATE_SPARSE_CE_WITH_LOGITS(LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, bool); \
-    INSTANTIATE_SPARSE_CE_WITH_LOGITS(LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, uint8_t); \
-    INSTANTIATE_SPARSE_CE_WITH_LOGITS(LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, half); \
-    INSTANTIATE_SPARSE_CE_WITH_LOGITS(LABEL_TYPE, LOGIT_TYPE, LOSS_TYPE, float)
+    if (launch.shape.shortRows) {
+        ShortRowsParams shortParams;
+        shortParams.logits = args.logits;
+        shortParams.labels = nullptr;
+        shortParams.mask = nullptr;
+        shortParams.gradient = nullptr;
+        shortParams.probabilities = args.probabilities;
+        shortParams.loss = nullptr;
+        shortParams.activeRows = args.activeRowCount;
+        shortParams.rows = args.rows;
+        shortParams.classes = static_cast<uint32_t>(args.classes);
+        shortParams.rowsPerBlock = launch.shape.rowsPerBlock;
+        shortParams.rowThreads = launch.shape.threadsPerRow;
+        shortParams.ignoreIndex = 0;
+        shortParams.gradientScale = 0.0f;
+        shortParams.lossScale = 0.0f;
+        shortParams.labelSmoothing = 0.0f;
+        shortParams.labelOn = 1.0f;
+        shortParams.labelOff = 0.0f;
+        shortParams.labelBytes = 4;
+        shortParams.maskKind = kMaskNone;
+        shortParams.lossIsHalf = 0;
+        shortParams.hasIgnoreIndex = 0;
+        shortParams.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
+        ScopedGpu scopedGpu(stream.getGpuNum());
+        const ShortKernel kernel = launch.shortKernel;
+        kernel<<<launch.shape.gridBlocks, launch.shape.blockThreads, 0, stream.getStream()>>>(shortParams);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
-#define INSTANTIATE_FOR_LOSS_TYPES(LABEL_TYPE, LOGIT_TYPE) \
-    INSTANTIATE_FOR_MASKS(LABEL_TYPE, LOGIT_TYPE, half); \
-    INSTANTIATE_FOR_MASKS(LABEL_TYPE, LOGIT_TYPE, float)
+    RowsParams params;
+    params.logits = args.logits;
+    params.gradient = nullptr;
+    params.labels = nullptr;
+    params.mask = nullptr;
+    params.loss = nullptr;
+    params.activeRows = args.activeRowCount;
+    params.rows = args.rows;
+    params.classes = static_cast<uint32_t>(args.classes);
+    params.ignoreIndex = 0;
+    params.gradientScale = 0.0f;
+    params.lossScale = 0.0f;
+    params.threadsPerRow = launch.shape.threadsPerRow;
+    params.groups = launch.shape.rowsPerBlock;
+    params.labelBytes = 4;
+    params.maskKind = kMaskNone;
+    params.lossIsHalf = 0;
+    params.hasIgnoreIndex = 0;
+    params.activeRowsIs64 = args.activeRowCountDataType == DataType::UINT64 ? 1 : 0;
+    params.probabilities = args.probabilities;
+    params.labelSmoothing = 0.0f;
+    params.labelOn = 1.0f;
+    params.labelOff = 0.0f;
 
-#define INSTANTIATE_FOR_LOGIT_TYPES(LABEL_TYPE) \
-    INSTANTIATE_FOR_LOSS_TYPES(LABEL_TYPE, half); \
-    INSTANTIATE_FOR_LOSS_TYPES(LABEL_TYPE, float)
+    ScopedGpu scopedGpu(stream.getGpuNum());
+    const RowsKernel kernel = launch.kernel;
+    kernel<<<launch.shape.gridBlocks, launch.shape.blockThreads, 0, stream.getStream()>>>(params);
+    CUDA_CHECK(cudaGetLastError());
+}
 
-INSTANTIATE_FOR_LOGIT_TYPES(uint8_t);
-INSTANTIATE_FOR_LOGIT_TYPES(uint16_t);
-INSTANTIATE_FOR_LOGIT_TYPES(uint32_t);
-
-#undef INSTANTIATE_FOR_LOGIT_TYPES
-#undef INSTANTIATE_FOR_LOSS_TYPES
-#undef INSTANTIATE_FOR_MASKS
-#undef INSTANTIATE_SPARSE_CE_WITH_LOGITS
+}  // namespace ThorImplementation

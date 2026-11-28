@@ -5,9 +5,12 @@
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Diagnostics/TrainingDiagnostics.h"
+#include "Utilities/Expression/ExpressionInternal.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/StochasticRound.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -20,8 +23,56 @@ namespace ThorImplementation {
 CustomOptimizerUpdateContext::CustomOptimizerUpdateContext(const Tensor& weights,
                                                            Expression gradient,
                                                            std::string namePrefix,
-                                                           Mode mode)
-    : weights_(weights), gradient_(std::move(gradient)), namePrefix_(std::move(namePrefix)), mode_(mode) {}
+                                                           Mode mode,
+                                                           std::unordered_map<std::string, DataType> stateDataTypes)
+    : weights_(weights),
+      gradient_(std::move(gradient)),
+      namePrefix_(std::move(namePrefix)),
+      mode_(mode),
+      stateDataTypes_(std::move(stateDataTypes)) {}
+
+DataType CustomOptimizerUpdateContext::stateDataType(const std::string& name) const {
+    auto it = stateDataTypes_.find(name);
+    if (it == stateDataTypes_.end()) {
+        throw std::invalid_argument("CustomOptimizer has no state named '" + name + "'.");
+    }
+    return it->second;
+}
+
+Expression CustomOptimizerUpdateContext::stateRoundSeed() const {
+    if (!stateRoundSeed_.has_value()) {
+        stateRoundSeed_ = runtimeScalar(CustomOptimizer::kStateRoundSeedName, DataType::FP32, DataType::FP32);
+    }
+    return stateRoundSeed_.value();
+}
+
+Expression CustomOptimizerUpdateContext::weightsRoundSeed() const {
+    if (!weightsRoundSeed_.has_value()) {
+        weightsRoundSeed_ = runtimeScalar(CustomOptimizer::kWeightsRoundSeedName, DataType::FP32, DataType::FP32);
+    }
+    return weightsRoundSeed_.value();
+}
+
+namespace {
+
+// Whether an update output is a new value the kernel computes in FP32: a fused pointwise node whose arithmetic is FP32
+// (asked for, or the default for pointwise nodes). Not a leaf (an unchanged input or a constant), not a stage
+// boundary (a matmul, a normalization: its own output policy), not a node asked to compute in 16 bits.
+bool isComputedInFp32(const Expression& expression) {
+    if (!ExpressionInternalAccess::hasRoot(expression)) {
+        return false;
+    }
+    const ExprOp op = ExpressionInternalAccess::rootOp(expression);
+    if (Expression::isLeafOp(op) || isExpressionCompilerStageBoundaryOp(op)) {
+        return false;
+    }
+    const std::optional<DataType> computeDType = ExpressionInternalAccess::rootSemantics(expression).compute_dtype;
+    return !computeDType.has_value() || computeDType.value() == DataType::FP32;
+}
+
+}  // namespace
+
+float CustomOptimizer::weightsStochasticRoundSeed(uint32_t step) { return stochasticRoundSeed(step ^ 0x5A5A5AU); }
 
 Expression CustomOptimizerUpdateContext::weights(DataType outputDType, DataType computeDType) const {
     return Expression::input(weightsInputName(), outputDType, computeDType);
@@ -94,10 +145,6 @@ std::vector<uint64_t> stateShapeForWeights(const CustomOptimizerStateSpec& spec,
     return spec.shape.value_or(weights.getDimensions());
 }
 
-DataType stateDTypeForWeights(const CustomOptimizerStateSpec& spec, const Tensor& weights) {
-    return spec.useWeightsDType ? weights.getDescriptor().getDataType() : spec.dtype;
-}
-
 }  // namespace
 
 CustomOptimizer::CustomOptimizer(uint64_t id,
@@ -150,9 +197,17 @@ void CustomOptimizer::validateReadyToBuildExpression(const Tensor& weights) cons
 void CustomOptimizer::ensureStateParameters(const Tensor& weights) {
     validateReadyToBuildExpression(weights);
 
+    const DataType weightsDType = weights.getDescriptor().getDataType();
+    const auto stateDTypeForWeights = [&](const CustomOptimizerStateSpec& spec) {
+        if (spec.followsStateDataType) {
+            return resolveStateDataType(weightsDType);
+        }
+        return spec.useWeightsDType ? weightsDType : spec.dtype;
+    };
+
     for (const CustomOptimizerStateSpec& spec : stateSpecs_) {
         const std::vector<uint64_t> stateShape = stateShapeForWeights(spec, weights);
-        const DataType stateDType = stateDTypeForWeights(spec, weights);
+        const DataType stateDType = stateDTypeForWeights(spec);
         if (!hasParameter(spec.name)) {
             auto parameter = std::make_shared<PhysicalParameter>(spec.name, false, stateShape, stateDType);
             auto initializer = std::make_shared<ZerosInitializer>();
@@ -177,14 +232,57 @@ void CustomOptimizer::ensureStateParameters(const Tensor& weights) {
         if (storage.getDimensions() != stateShape) {
             throw std::runtime_error("CustomOptimizer state '" + spec.name + "' storage shape does not match the requested shape.");
         }
-        if (storage.getDataType() != stateDType) {
+        // A state whose dtype is left to the weights keeps whichever of FP32 and BF16 its storage already has.
+        const bool eitherOfTwo = spec.followsStateDataType && !getStateDataType().has_value() && !isStateDataTypeWeightsDataType() &&
+                                 (storage.getDataType() == DataType::FP32 || storage.getDataType() == DataType::BF16);
+        if (storage.getDataType() != stateDType && !eitherOfTwo) {
             throw std::runtime_error("CustomOptimizer state '" + spec.name + "' storage dtype does not match the requested dtype.");
         }
     }
 }
 
-CustomOptimizerUpdateExpression CustomOptimizer::buildAndValidateUpdateExpression(const CustomOptimizerUpdateContext& context) const {
+bool CustomOptimizer::hasStateFollowingStateDataType() const {
+    return std::any_of(stateSpecs_.begin(), stateSpecs_.end(), [](const CustomOptimizerStateSpec& spec) { return spec.followsStateDataType; });
+}
+
+CustomOptimizerUpdateExpression CustomOptimizer::buildAndValidateUpdateExpression(const CustomOptimizerUpdateContext& context) {
     CustomOptimizerUpdateExpression updateExpression = updateExpressionBuilder_(context);
+
+    // A state that follows the state dtype option is returned in FP32; it is rounded here into its storage's dtype.
+    // The rest of the update (the weights, other states) uses the FP32 value it was computed from.
+    for (auto& [name, expression] : updateExpression.outputs) {
+        auto specIt = std::find_if(stateSpecs_.begin(), stateSpecs_.end(), [&](const CustomOptimizerStateSpec& spec) {
+            return spec.name == name;
+        });
+        if (specIt == stateSpecs_.end() || !specIt->followsStateDataType) {
+            continue;
+        }
+        const DataType storageDType = context.stateDataType(name);
+        if (storageDType == DataType::BF16 && specIt->rounding == CustomOptimizerStateRounding::Stochastic) {
+            expression = expression.stochasticRoundToBF16(context.stateRoundSeed());
+        } else if (storageDType != DataType::FP32) {
+            expression = expression.withOutputDType(storageDType);
+        }
+    }
+    if (context.usesStateRoundSeed()) {
+        roundsState_ = true;
+    }
+
+    // BF16 weights are stored rounded stochastically wherever the update computes the new weight in FP32: an update
+    // under half a BF16 step (8 significant bits: Adam's ~1e-3 steps on weights of magnitude 1/4 and up) is then kept
+    // on average instead of lost at every update. Where the new weight is not an FP32 value, it is stored as before
+    // (no FP32 stage is added to round it).
+    if (context.weightsTensor().getDataType() == DataType::BF16) {
+        for (auto& [name, expression] : updateExpression.outputs) {
+            if (name == "weights" && isComputedInFp32(expression)) {
+                expression = expression.withOutputDType(DataType::FP32).stochasticRoundToBF16(context.weightsRoundSeed());
+            }
+        }
+    }
+    if (context.usesWeightsRoundSeed()) {
+        roundsWeights_ = true;
+    }
+
     if (updateExpression.outputs.empty()) {
         throw std::runtime_error("CustomOptimizer update expression must produce at least the 'weights' output.");
     }
@@ -230,6 +328,18 @@ std::unordered_map<std::string, Tensor> CustomOptimizer::stateInputTensors(const
     return inputs;
 }
 
+std::unordered_map<std::string, DataType> CustomOptimizer::stateDataTypes() {
+    std::unordered_map<std::string, DataType> dtypes;
+    dtypes.reserve(stateSpecs_.size());
+    for (const CustomOptimizerStateSpec& spec : stateSpecs_) {
+        THOR_THROW_IF_FALSE(hasParameter(spec.name));
+        std::optional<Tensor> storage = getParameter(spec.name)->getStorage();
+        THOR_THROW_IF_FALSE(storage.has_value());
+        dtypes[spec.name] = storage.value().getDataType();
+    }
+    return dtypes;
+}
+
 std::unordered_map<std::string, Tensor> CustomOptimizer::preallocatedOutputTensors(
     const CustomOptimizerUpdateExpression& updateExpression,
     const Tensor& weights) {
@@ -266,7 +376,7 @@ void CustomOptimizer::compile(const Tensor& weights, Stream& gradientUpdateStrea
     this->weightsGradient = weights.clone();
 
     Expression gradientInput = Expression::input("gradient", DataType::FP32, DataType::FP32);
-    CustomOptimizerUpdateContext context(weights, gradientInput, "", CustomOptimizerUpdateContext::Mode::Dense);
+    CustomOptimizerUpdateContext context(weights, gradientInput, "", CustomOptimizerUpdateContext::Mode::Dense, stateDataTypes());
     CustomOptimizerUpdateExpression updateExpression = buildAndValidateUpdateExpression(context);
 
     std::unordered_map<std::string, Tensor> stampInputs;
@@ -294,7 +404,7 @@ DenseOptimizerExpression CustomOptimizer::toDenseUpdateExpression(const Tensor& 
     validateReadyToBuildExpression(weights);
     ensureStateParameters(weights);
 
-    CustomOptimizerUpdateContext context(weights, gradient, namePrefix, CustomOptimizerUpdateContext::Mode::Dense);
+    CustomOptimizerUpdateContext context(weights, gradient, namePrefix, CustomOptimizerUpdateContext::Mode::Dense, stateDataTypes());
     CustomOptimizerUpdateExpression updateExpression = buildAndValidateUpdateExpression(context);
 
     DenseOptimizerExpression result;
@@ -331,7 +441,7 @@ SparseRowOptimizerExpression CustomOptimizer::toSparseRowUpdateExpression(const 
     ensureStateParameters(weights);
 
     Expression gradientInput = Expression::input("gradient", DataType::FP32, DataType::FP32);
-    CustomOptimizerUpdateContext context(weights, gradientInput, "", CustomOptimizerUpdateContext::Mode::SparseRows);
+    CustomOptimizerUpdateContext context(weights, gradientInput, "", CustomOptimizerUpdateContext::Mode::SparseRows, stateDataTypes());
     CustomOptimizerUpdateExpression updateExpression = buildAndValidateUpdateExpression(context);
 
     SparseRowOptimizerExpression result;
@@ -399,10 +509,30 @@ SparseRowGradient CustomOptimizer::compileSparseRows(const Tensor& weights, uint
 std::unordered_map<std::string, float> CustomOptimizer::denseUpdateRuntimeScalars(uint32_t batchSize,
                                                                                   const std::string& namePrefix) {
     THOR_THROW_IF_FALSE(batchSize > 0);
-    if (!runtimeScalarBuilder_) {
-        return {};
+    std::unordered_map<std::string, float> scalars;
+    if (runtimeScalarBuilder_) {
+        scalars = runtimeScalarBuilder_(batchSize, namePrefix);
     }
-    return runtimeScalarBuilder_(batchSize, namePrefix);
+    // The seed is named only when an update expression uses it (a runtime scalar the expression does not take is an
+    // error downstream); the step advances with every update either way, so a restored step means the same thing.
+    if (hasStateFollowingStateDataType() || roundsWeights_) {
+        if (roundsState_) {
+            const std::string seedName = namePrefix + kStateRoundSeedName;
+            if (scalars.contains(seedName)) {
+                throw std::logic_error("CustomOptimizer runtime scalar '" + seedName + "' is reserved for the state's rounding seed.");
+            }
+            scalars[seedName] = stochasticRoundSeed(getStateRoundStep());
+        }
+        if (roundsWeights_) {
+            const std::string seedName = namePrefix + kWeightsRoundSeedName;
+            if (scalars.contains(seedName)) {
+                throw std::logic_error("CustomOptimizer runtime scalar '" + seedName + "' is reserved for the weights' rounding seed.");
+            }
+            scalars[seedName] = weightsStochasticRoundSeed(getStateRoundStep());
+        }
+        setStateRoundStep(getStateRoundStep() + 1U);
+    }
+    return scalars;
 }
 
 std::unordered_map<std::string, float> CustomOptimizer::sparseRowUpdateRuntimeScalars(uint32_t batchSize) {
@@ -446,17 +576,27 @@ std::unordered_map<std::string, float> CustomOptimizer::updateHyperParameters(ui
 }
 
 std::unordered_map<std::string, float> CustomOptimizer::getAllHyperParameters() {
-    if (!hyperParameterSnapshotBuilder_) {
-        return {};
+    std::unordered_map<std::string, float> hyperParameters;
+    if (hyperParameterSnapshotBuilder_) {
+        hyperParameters = hyperParameterSnapshotBuilder_();
     }
-    return hyperParameterSnapshotBuilder_();
+    // The rounding step is runtime state like an update count (under 2^24, so a float holds it exactly).
+    if (hasStateFollowingStateDataType() || roundsWeights_) {
+        hyperParameters[kStateRoundStepName] = static_cast<float>(getStateRoundStep());
+    }
+    return hyperParameters;
 }
 
 void CustomOptimizer::restoreHyperParameters(const std::unordered_map<std::string, float>& hyperParameters) {
-    if (!hyperParameterRestoreBuilder_) {
-        return;
+    if (hyperParameterRestoreBuilder_) {
+        hyperParameterRestoreBuilder_(hyperParameters);
     }
-    hyperParameterRestoreBuilder_(hyperParameters);
+    // Restored with the update count, the next update's seed is the one the source would use. A snapshot without the
+    // step (one from before it existed) leaves it.
+    if (auto it = hyperParameters.find(kStateRoundStepName); it != hyperParameters.end() && it->second >= 0.0f) {
+        setStateRoundStep(static_cast<uint32_t>(std::fmod(std::round(static_cast<double>(it->second)),
+                                                          static_cast<double>(kStochasticRoundSeedSteps))));
+    }
 }
 
 }  // namespace ThorImplementation

@@ -166,6 +166,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         THOR_THROW_IF_FALSE(!compiled);
         this->randomSeed = seed;
     }
+    [[nodiscard]] uint64_t getSeed() const { return randomSeed; }
 
     static bool nativeKernelSupportsDataType(DataType dataType) {
         return dataType == DataType::FP16 || dataType == DataType::FP32 || dataType == DataType::FP64 ||
@@ -176,6 +177,14 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     // reserve-space, and performance semantics.
     static bool usesNativeKernel(DataType dataType) { return nativeKernelSupportsDataType(dataType); }
     [[nodiscard]] bool isRagged() const { return raggedConfiguration.has_value(); }
+
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor &input) const override {
+        if (!raggedConfiguration.has_value() || !featureInput.has_value() || featureInput.value() != input ||
+            !rowPartitionInput.has_value())
+            return {};
+        return {PackedRowsLayout{rowPartitionInput.value(), raggedConfiguration->fullCapacityRows,
+                                 raggedConfiguration->elementsPerValue}};
+    }
 
     // Counter-based Philox allows backward to regenerate the forward mask from
     // (seed, sequence), so native dropout requires no per-element reserve space.

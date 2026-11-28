@@ -342,3 +342,57 @@ TEST(LossShaper, PartialBatchUsesValidExampleCountForPerOutputMean) {
     EXPECT_FLOAT_EQ(outputCpu.getMemPtr<float>()[1], 3.0f);
     LayerTestHelper::tearDownNetwork(layers);
 }
+
+// A raw loss of [batch] alone (one loss an example, from a loss on logits [batch][classes]): BATCH and PER_OUTPUT
+// average it into [1], PER_EXAMPLE keeps it.
+TEST(LossShaper, RankOneRawLossIsOneLossAnExample) {
+    EXPECT_EQ(LossShaper::getOutputDimensions({7}, LossShaper::OutputLossType::BATCH), (vector<uint64_t>{1}));
+    EXPECT_EQ(LossShaper::getOutputDimensions({7}, LossShaper::OutputLossType::PER_OUTPUT), (vector<uint64_t>{1}));
+    EXPECT_EQ(LossShaper::getOutputDimensions({7}, LossShaper::OutputLossType::PER_EXAMPLE), (vector<uint64_t>{7}));
+    EXPECT_EQ(LossShaper::getReductionAxes({7}, LossShaper::OutputLossType::BATCH), (vector<uint32_t>{0}));
+    EXPECT_EQ(LossShaper::getReductionAxes({7}, LossShaper::OutputLossType::PER_OUTPUT), (vector<uint32_t>{0}));
+    // Rank two and up: as before.
+    EXPECT_EQ(LossShaper::getOutputDimensions({7, 3}, LossShaper::OutputLossType::BATCH), (vector<uint64_t>{1, 1}));
+    EXPECT_EQ(LossShaper::getOutputDimensions({7, 3}, LossShaper::OutputLossType::PER_EXAMPLE), (vector<uint64_t>{7, 1}));
+
+    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+    const vector<uint64_t> dimensions = {7};
+    for (LossShaper::OutputLossType type : {LossShaper::OutputLossType::BATCH, LossShaper::OutputLossType::PER_OUTPUT}) {
+        Tensor rawLossCpu(cpuPlacement, TensorDescriptor(DataType::FP32, dimensions));
+        float* raw = (float*)rawLossCpu.getMemPtr();
+        float mean = 0.0f;
+        for (uint32_t b = 0; b < dimensions[0]; ++b) {
+            raw[b] = 0.25f * static_cast<float>(b + 1);
+            mean += raw[b];
+        }
+        mean /= static_cast<float>(dimensions[0]);
+
+        vector<shared_ptr<Layer>> layers;
+        shared_ptr<NetworkInput> lossInput = make_shared<NetworkInput>(gpuPlacement, DataType::FP32, dimensions);
+        layers.push_back(lossInput);
+        shared_ptr<NoOpLayer> noOpLayer1 = make_shared<NoOpLayer>();
+        layers.push_back(noOpLayer1);
+        shared_ptr<LossShaper> lossShaper = make_shared<LossShaper>(type);
+        layers.push_back(lossShaper);
+        shared_ptr<NoOpLayer> noOpLayer2 = make_shared<NoOpLayer>();
+        layers.push_back(noOpLayer2);
+        shared_ptr<NetworkOutput> lossOutput = make_shared<NetworkOutput>(gpuPlacement);
+        layers.push_back(lossOutput);
+        Stream stream = lossInput->getStream();
+        LayerTestHelper::connectTwoLayers(lossInput, noOpLayer1);
+        LayerTestHelper::connectTwoLayers(noOpLayer1, lossShaper);
+        LayerTestHelper::connectTwoLayers(lossShaper, noOpLayer2);
+        LayerTestHelper::connectTwoLayers(noOpLayer2, lossOutput);
+        LayerTestHelper::initializeNetwork(layers);
+        ASSERT_EQ(lossOutput->getFeatureOutput().value().getDimensions(), (vector<uint64_t>{1}));
+
+        lossInput->forward(rawLossCpu, false);
+        Tensor result(cpuPlacement, TensorDescriptor(DataType::FP32, {1}));
+        stream.waitEvent(lossOutput->getOutputReadyEvent());
+        result.copyFromAsync(lossOutput->getFeatureOutput().value(), stream);
+        stream.synchronize();
+        EXPECT_NEAR(*(float*)result.getMemPtr(), mean, 1e-5f);
+        LayerTestHelper::tearDownNetwork(layers);
+    }
+}

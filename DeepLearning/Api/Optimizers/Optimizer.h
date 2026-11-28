@@ -1,12 +1,15 @@
 #pragma once
 
+#include "DeepLearning/Api/DataType.h"
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
+#include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/TarFile/TarReader.h"
 #include "Utilities/TarFile/TarWriter.h"
 
 #include <nlohmann/json.hpp>
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -83,10 +86,48 @@ class Optimizer {
 
     virtual std::shared_ptr<Optimizer> clone() const = 0;
 
+    // ---- The dtype the optimizer stores its per-weight state in (moments, velocities, accumulators) ----
+    //
+    // FP32, BF16, or nullopt for "by the weights" (BF16 for weights of 16 bits or fewer: FP16, BF16, FP8; FP32
+    // otherwise), set through each optimizer's Builder::stateDataType. isStateDataTypeWeightsDataType(): the legacy
+    // choice of SGD, the weights' own dtype (getStateDataType() is then nullopt). BF16 state is rounded
+    // stochastically (see Utilities/Expression/StochasticRound.h); the update is computed in FP32 from the state
+    // before it is rounded. Saved in the json ("state_dtype", and the next rounding seed's number, "state_round_step");
+    // a json without "state_dtype" (written before the choice existed) keeps the optimizer's state as it was then.
+    [[nodiscard]] std::optional<DataType> getStateDataType() const { return stateDataType_; }
+    [[nodiscard]] bool isStateDataTypeWeightsDataType() const { return stateDataTypeIsWeightsDataType_; }
+
+    // How a json names a state dtype ("fp32", "bf16", "fp16", "fp8_e4m3", "fp8_e5m2"), and back (throws for others).
+    [[nodiscard]] static std::string stateDataTypeName(DataType dataType);
+    [[nodiscard]] static DataType stateDataTypeFromName(const std::string &name);
+
    protected:
     // Only subclasses can be instantiated
     Optimizer();
     Optimizer(uint64_t originalId);
+
+    // What a json without "state_dtype" means, and what an optimizer uses when its builder is not given one.
+    enum class StateDataTypeChoice { FP32, ByWeights, WeightsDataType };
+
+    // FP32, BF16 or nullopt (by the weights); anything else throws std::invalid_argument.
+    void setStateDataTypeOption(std::optional<DataType> stateDataType);
+    void setStateDataTypeOption(StateDataTypeChoice choice);
+    // The option and the saved rounding step onto a stamped optimizer (step 0 when the state is initialized as new).
+    void applyStateStorageOptions(ThorImplementation::Optimizer &physicalOptimizer) const;
+    // "state_dtype" ("fp32", "bf16", "auto" for by the weights, "weights" for the weights' own dtype) and
+    // "state_round_step", into an architecture json.
+    void writeStateStorageOptionsJson(nlohmann::json &j) const;
+    void readStateStorageOptionsJson(const nlohmann::json &j, StateDataTypeChoice withoutRecord);
+    // With saved state: the optimizer's rounding step, and for each "<name>_tensor" of j that names a state of
+    // stateOwner, its dtype as "<name>_dtype" (what an artifact load converts from when the destination stores the
+    // state in another dtype).
+    static void writeSavedStateStorageJson(nlohmann::json &j, ThorImplementation::Optimizer &stateOwner);
+
+    // The number of the next update's rounding seed, as saved; a stamp starts from it.
+    uint32_t stateRoundStep_ = 0;
+
+    template <typename Builder>
+    friend class OptimizerStateDataTypeOption;
 
     void addToNetwork(Network *network);
 
@@ -103,11 +144,44 @@ class Optimizer {
     friend class Network;
 
    private:
+    std::optional<DataType> stateDataType_ = std::nullopt;
+    bool stateDataTypeIsWeightsDataType_ = false;
+
     uint64_t id;
     static std::atomic<int64_t> nextId;
 
     static std::mutex originalIdMapLock;
     static std::unordered_map<uint64_t, uint64_t> orignalIdToId;
+};
+
+// The state dtype option of an optimizer's Builder (every API optimizer's Builder derives from it).
+template <typename Builder>
+class OptimizerStateDataTypeOption {
+   public:
+    virtual ~OptimizerStateDataTypeOption() = default;
+
+    // The dtype the optimizer's per-weight state (moments, velocities, accumulators) is stored in: FP32, BF16, or
+    // nullopt for by each parameter's weights (BF16 for weights of 16 bits or fewer: FP16, BF16, FP8; FP32 otherwise).
+    // Not given: by the weights. BF16 state is half the memory and half the memory traffic of an update;
+    // it is rounded stochastically, which keeps it unbiased, and the update is computed in FP32 from the state before
+    // it is rounded.
+    virtual Builder &stateDataType(std::optional<DataType> _stateDataType) {
+        THOR_THROW_IF_FALSE(!this->_stateDataType.has_value());
+        if (_stateDataType.has_value() && _stateDataType.value() != DataType::FP32 && _stateDataType.value() != DataType::BF16) {
+            throw std::invalid_argument("An optimizer's state dtype must be FP32 or BF16 (or unset, to follow the weights).");
+        }
+        this->_stateDataType = _stateDataType;
+        return static_cast<Builder &>(*this);
+    }
+
+   protected:
+    void applyStateDataTypeOption(Optimizer &optimizer) const {
+        if (_stateDataType.has_value()) {
+            optimizer.setStateDataTypeOption(_stateDataType.value());
+        }
+    }
+
+    std::optional<std::optional<DataType>> _stateDataType;
 };
 
 }  // namespace Thor

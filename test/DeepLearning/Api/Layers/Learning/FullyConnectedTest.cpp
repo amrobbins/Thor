@@ -2338,7 +2338,10 @@ TEST(FullyConnectedApi, Fp16InputsAndWeightsFp32OutputTrainWithSgd) {
     runLowPrecisionInputsFp32OutputSgd(DataType::FP16);
 }
 
-TEST(FullyConnectedApi, Bf16InputsAndWeightsFp32OutputTrainWithAdamAndFp32State) {
+// One Adam update of a fully connected layer with BF16 inputs and weights. stateOption: the Adam builder's state
+// dtype; nullopt leaves the builder's default (the state follows each parameter's storage: BF16 moments for 16-bit
+// storage, FP32 otherwise).
+void runBf16InputsAndWeightsFp32OutputAdam(std::optional<DataType> stateOption) {
     constexpr uint32_t batchSize = 3;
     constexpr uint32_t numInputFeatures = 4;
     constexpr uint32_t numOutputFeatures = 3;
@@ -2365,10 +2368,15 @@ TEST(FullyConnectedApi, Bf16InputsAndWeightsFp32OutputTrainWithAdamAndFp32State)
         0.4567f, 0.3456f, -0.6789f,
     };
 
-    shared_ptr<Api::Adam> weightsAdam =
-        Api::Adam::Builder().alpha(alpha).beta1(beta1).beta2(beta2).epsilon(epsilon).build();
-    shared_ptr<Api::Adam> biasesAdam =
-        Api::Adam::Builder().alpha(alpha).beta1(beta1).beta2(beta2).epsilon(epsilon).build();
+    const auto buildAdam = [&]() {
+        Api::Adam::Builder builder;
+        builder.alpha(alpha).beta1(beta1).beta2(beta2).epsilon(epsilon);
+        if (stateOption.has_value())
+            builder.stateDataType(stateOption);
+        return builder.build();
+    };
+    shared_ptr<Api::Adam> weightsAdam = buildAdam();
+    shared_ptr<Api::Adam> biasesAdam = buildAdam();
 
     Api::Network network("fcBf16InputsFp32OutputAdam");
     Api::NetworkInput input = Api::NetworkInput::Builder()
@@ -2441,10 +2449,23 @@ TEST(FullyConnectedApi, Bf16InputsAndWeightsFp32OutputTrainWithAdamAndFp32State)
     stream.synchronize();
     gradientStream.synchronize();
 
-    EXPECT_EQ(physicalWeightsAdam->getOptimizerParameterTensor("m").getDataType(), DataType::FP32);
-    EXPECT_EQ(physicalWeightsAdam->getOptimizerParameterTensor("v").getDataType(), DataType::FP32);
-    EXPECT_EQ(physicalBiasesAdam->getOptimizerParameterTensor("m").getDataType(), DataType::FP32);
-    EXPECT_EQ(physicalBiasesAdam->getOptimizerParameterTensor("v").getDataType(), DataType::FP32);
+    // The moments' dtype: the one asked for, or by the parameter's own storage.
+    const auto expectedStateDataType = [&](const char* parameterName) {
+        if (stateOption.has_value())
+            return stateOption.value();
+        const DataType storageDataType = fixture.physicalFc->getParameter(parameterName)->getStorage().value().getDataType();
+        return Impl::CustomOptimizerStateSpec::isNarrowWeightsDType(storageDataType) ? DataType::BF16 : DataType::FP32;
+    };
+    const DataType weightsStateDataType = expectedStateDataType("weights");
+    const DataType biasesStateDataType = expectedStateDataType("biases");
+    EXPECT_EQ(fixture.physicalFc->getParameter("weights")->getStorage().value().getDataType(), DataType::BF16);
+    if (!stateOption.has_value()) {
+        EXPECT_EQ(weightsStateDataType, DataType::BF16);
+    }
+    EXPECT_EQ(physicalWeightsAdam->getOptimizerParameterTensor("m").getDataType(), weightsStateDataType);
+    EXPECT_EQ(physicalWeightsAdam->getOptimizerParameterTensor("v").getDataType(), weightsStateDataType);
+    EXPECT_EQ(physicalBiasesAdam->getOptimizerParameterTensor("m").getDataType(), biasesStateDataType);
+    EXPECT_EQ(physicalBiasesAdam->getOptimizerParameterTensor("v").getDataType(), biasesStateDataType);
 
     const vector<float> effectiveInputs = roundToDataType(inputValues, DataType::BF16);
     const vector<float> effectiveWeights = roundToDataType(initialWeightValues, DataType::BF16);
@@ -2482,18 +2503,30 @@ TEST(FullyConnectedApi, Bf16InputsAndWeightsFp32OutputTrainWithAdamAndFp32State)
             initialBiasValues[i] - alphaT * expectedBiasesM[i] / (std::sqrt(expectedBiasesV[i]) + epsilon);
     }
 
+    // A moment stored in BF16 is one of the two BF16 values around the FP32 one: up to 2^-7 of it away.
+    const auto stateRtol = [](DataType stateDataType, float fp32Rtol) { return stateDataType == DataType::BF16 ? 1e-2f : fp32Rtol; };
+
     expectAllClose(actualForward, expectedForward, 4e-2f, 4e-2f, "bf16/fp32 Adam feature out");
-    expectAllClose(readCpuTensor(weightsMHost), expectedWeightsM, 4e-3f, 4e-3f, "bf16/fp32 Adam weights m");
-    expectAllClose(readCpuTensor(weightsVHost), expectedWeightsV, 4e-3f, 4e-3f, "bf16/fp32 Adam weights v");
+    expectAllClose(readCpuTensor(weightsMHost), expectedWeightsM, 4e-3f, stateRtol(weightsStateDataType, 4e-3f), "bf16/fp32 Adam weights m");
+    expectAllClose(readCpuTensor(weightsVHost), expectedWeightsV, 4e-3f, stateRtol(weightsStateDataType, 4e-3f), "bf16/fp32 Adam weights v");
     expectAllClose(readCpuTensor(weightsAfterHost), expectedWeightsAfter, 4e-2f, 4e-2f,
                    "bf16/fp32 Adam weights after");
-    expectAllClose(readCpuTensor(biasesMHost), expectedBiasesM, 2e-4f, 2e-4f, "bf16/fp32 Adam biases m");
-    expectAllClose(readCpuTensor(biasesVHost), expectedBiasesV, 2e-4f, 2e-4f, "bf16/fp32 Adam biases v");
+    expectAllClose(readCpuTensor(biasesMHost), expectedBiasesM, 2e-4f, stateRtol(biasesStateDataType, 2e-4f), "bf16/fp32 Adam biases m");
+    expectAllClose(readCpuTensor(biasesVHost), expectedBiasesV, 2e-4f, stateRtol(biasesStateDataType, 2e-4f), "bf16/fp32 Adam biases v");
     expectAllClose(readCpuTensor(biasesAfterHost), expectedBiasesAfter, 2e-4f, 2e-4f,
                    "bf16/fp32 Adam biases after");
 
     EXPECT_TRUE(physicalWeightsAdam->getWeightsGradient().has_value());
     EXPECT_TRUE(physicalBiasesAdam->getWeightsGradient().has_value());
+}
+
+TEST(FullyConnectedApi, Bf16InputsAndWeightsFp32OutputTrainWithAdamAndFp32State) {
+    runBf16InputsAndWeightsFp32OutputAdam(DataType::FP32);
+}
+
+// The default: the weights' moments are BF16 here, stored through the stochastic rounding by the layer's own update.
+TEST(FullyConnectedApi, Bf16InputsAndWeightsFp32OutputTrainWithAdamAndStateByTheWeights) {
+    runBf16InputsAndWeightsFp32OutputAdam(std::nullopt);
 }
 
 void runFullyConnectedAdamThreePasses(bool hasBias) {

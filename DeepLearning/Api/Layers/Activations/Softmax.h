@@ -56,6 +56,22 @@ class Softmax : public Activation {
 
     std::string getLayerType() const override { return "Softmax"; }
 
+    // The predictions of a loss's probabilities output where the loss is not stamped (the inference placement of a
+    // loaded training artifact): softmax(logits) into that same tensor, by the loss-owned implementation softmax (the
+    // same kernel and bits as the loss's output). Not added to the network's layer list: Network puts it in the graph
+    // indexes of that placement only.
+    static std::shared_ptr<Softmax> predictionsOfLogits(Tensor logits, Tensor probabilities) {
+        validateFeatureInputDataType(logits.getDataType());
+        THOR_THROW_IF_FALSE(probabilities.getDataType() == logits.getDataType());
+        THOR_THROW_IF_FALSE(probabilities.getDimensions() == logits.getDimensions());
+        std::shared_ptr<Softmax> softmax = std::make_shared<Softmax>();
+        softmax->backwardComputedExternally = true;
+        softmax->featureInput = logits;
+        softmax->featureOutput = probabilities;
+        softmax->initialized = true;
+        return softmax;
+    }
+
     static void deserialize(const nlohmann::json &j, Network *network) {
         if (j.at("version").get<std::string>() != "1.0.0" &&
             j.at("version").get<std::string>() != "1.1.0")

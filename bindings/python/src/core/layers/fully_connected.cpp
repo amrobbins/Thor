@@ -374,8 +374,8 @@ void bind_fully_connected(nb::module_ &m) {
         output_dropout_probability : float, default 0.0
             Dropout probability on the final FullyConnected branch after bias and activation.
         output_dropout_seed : int or None, default None
-            Optional deterministic Philox seed. When omitted with dropout enabled, Thor chooses an independent
-            per-layer seed and persists it in the architecture.
+            Optional Philox seed, kept and saved. When omitted, each stamp's seed comes from the network's seed
+            (``Network.seed``): a seeded network repeats its masks, an unseeded one draws fresh ones.
         residual_input : thor.Tensor, thor.RaggedTensor, or None, default None
             Optional skip tensor. The exact contract is ``residual_input + dropout(fc_output)`` during training.
             Ragged residuals must share the exact row partition of ``feature_input``.

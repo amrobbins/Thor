@@ -182,7 +182,7 @@ TEST(LambTest, ConstructorGettersSettersAndHyperParameters) {
     EXPECT_FLOAT_EQ(lamb.getTrustRatioEpsilon(), 1e-5f);
 
     std::unordered_map<std::string, float> params = lamb.getAllHyperParameters();
-    ASSERT_EQ(params.size(), 7u);
+    ASSERT_EQ(params.size(), 8u);
     expectMapHasValue(params, "t", 3.0f);
     expectMapHasValue(params, "alpha", 0.02f);
     expectMapHasValue(params, "beta1", 0.8f);
@@ -190,6 +190,7 @@ TEST(LambTest, ConstructorGettersSettersAndHyperParameters) {
     expectMapHasValue(params, "epsilon", 1e-5f);
     expectMapHasValue(params, "weightDecay", 0.02f);
     expectMapHasValue(params, "trustRatioEpsilon", 1e-5f);
+    expectMapHasValue(params, "stateRoundStep", 0.0f);
 }
 
 TEST(LambTest, DenseUpdateMatchesReferenceWithLayerTrustRatio) {

@@ -349,7 +349,12 @@ def test_categorical_cross_entropy_r11c_constructs_ragged_dense_targets_and_pres
         reported_loss_shape=thor.losses.LossShape.raw,
     )
     assert loss.is_ragged
-    assert loss.get_predictions() == predictions
+    # The predictions are softmax(logits) on the logits' partition (a Softmax beside the loss a class).
+    assert loss.get_logits() == predictions
+    probabilities = loss.get_predictions()
+    assert isinstance(probabilities, thor.RaggedTensor)
+    assert probabilities != predictions
+    assert probabilities.offsets == predictions.offsets
     assert loss.get_labels() == labels
     assert isinstance(loss.get_raw_loss(), thor.RaggedTensor)
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
@@ -443,7 +448,13 @@ def test_sparse_categorical_cross_entropy_r11c1_constructs_ragged_scalar_targets
     )
 
     assert loss.is_ragged
-    assert loss.get_predictions() == predictions
+    # The predictions are the loss's probabilities on the logits' partition; get_logits() is the input.
+    assert loss.get_logits() == predictions
+    probabilities = loss.get_predictions()
+    assert isinstance(probabilities, thor.RaggedTensor)
+    assert probabilities != predictions
+    assert probabilities.offsets == predictions.offsets
+    assert probabilities.values.get_dimensions() == predictions.values.get_dimensions()
     assert loss.get_labels() == labels
     assert isinstance(loss.get_raw_loss(), thor.RaggedTensor)
     assert isinstance(loss.get_loss(), thor.RaggedTensor)

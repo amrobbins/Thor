@@ -6,6 +6,8 @@
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Optimizers/Adam.h"
+#include "DeepLearning/Api/Optimizers/RMSprop.h"
+#include "DeepLearning/Api/Optimizers/Sgd.h"
 #include "DeepLearning/Api/Training/PhaseGraphConnector.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/Adam.h"
@@ -27,6 +29,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -171,7 +174,9 @@ std::shared_ptr<Api::Network> buildFullyConnectedPhaseNetwork(const std::string&
                                                               Impl::DataType inputDataType = kDataType,
                                                               Impl::DataType weightsDataType = kDataType,
                                                               Impl::DataType computeDataType = kDataType,
-                                                              uint32_t numOutputFeatures = kNumOutputFeatures) {
+                                                              uint32_t numOutputFeatures = kNumOutputFeatures,
+                                                              std::optional<Impl::DataType> adamStateDataType = std::nullopt,
+                                                              std::function<std::shared_ptr<Api::Optimizer>(float alpha)> makeOptimizer = {}) {
     auto network = std::make_shared<Api::Network>(networkName);
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(*network)
@@ -191,9 +196,12 @@ std::shared_ptr<Api::Network> buildFullyConnectedPhaseNetwork(const std::string&
                                                  .weightsInitializer(Api::UniformRandom::Builder().minValue(-0.01f).maxValue(0.01f).build())
                                                  .biasInitializer(Api::UniformRandom::Builder().minValue(-0.01f).maxValue(0.01f).build())
                                                  .noActivation();
-    if (attachAdamOptimizers) {
-        fcBuilder.weightsOptimizer(Api::Adam::Builder().alpha(0.002f).build());
-        fcBuilder.biasesOptimizer(Api::Adam::Builder().alpha(0.003f).build());
+    if (attachAdamOptimizers && makeOptimizer) {
+        fcBuilder.weightsOptimizer(makeOptimizer(0.002f));
+        fcBuilder.biasesOptimizer(makeOptimizer(0.003f));
+    } else if (attachAdamOptimizers) {
+        fcBuilder.weightsOptimizer(Api::Adam::Builder().alpha(0.002f).stateDataType(adamStateDataType).build());
+        fcBuilder.biasesOptimizer(Api::Adam::Builder().alpha(0.003f).stateDataType(adamStateDataType).build());
     }
 
     Api::FullyConnected fc = fcBuilder.build();
@@ -579,6 +587,7 @@ TEST(PlacedNetworkArtifactHandoff, CopyMatchingTrainingStateRestoresOptimizerNon
     std::shared_ptr<Impl::Adam> sourceWeightsAdam = std::dynamic_pointer_cast<Impl::Adam>(sourceWeights->getOptimizer());
     ASSERT_NE(sourceWeightsAdam, nullptr);
     sourceWeightsAdam->setT(41.0f);
+    sourceWeightsAdam->setStateRoundStep(4321);
     setDeviceTensor(sourceWeights->getStorage().value(), weightValues, sourceStream);
     setDeviceTensor(sourceWeights->getOptimizer()->getOptimizerParameterTensor("m"), weightsMValues, sourceStream);
     sourceStream.synchronize();
@@ -595,6 +604,7 @@ TEST(PlacedNetworkArtifactHandoff, CopyMatchingTrainingStateRestoresOptimizerNon
     std::shared_ptr<Impl::Adam> destinationWeightsAdam = std::dynamic_pointer_cast<Impl::Adam>(destinationWeights->getOptimizer());
     ASSERT_NE(destinationWeightsAdam, nullptr);
     EXPECT_FLOAT_EQ(destinationWeightsAdam->getT(), 41.0f);
+    EXPECT_EQ(destinationWeightsAdam->getStateRoundStep(), 4321u);
     expectAllClose(readDeviceTensor(destinationWeights->getStorage().value(), destinationStream), weightValues, "copied weights");
     expectAllClose(readDeviceTensor(destinationWeights->getOptimizer()->getOptimizerParameterTensor("m"), destinationStream),
                    weightsMValues,
@@ -705,6 +715,253 @@ TEST(PlacedNetworkArtifactHandoff, DirectSameNetworkArtifactLoadRestoresAcrossRe
         expectAllClose(readDeviceTensor(destinationWeights->getOptimizer()->getOptimizerParameterTensor("m"), destinationStream),
                        weightsMValues,
                        "reconstructed same-network weights Adam m");
+    } catch (...) {
+        std::filesystem::remove_all(archiveDir);
+        throw;
+    }
+    std::filesystem::remove_all(archiveDir);
+}
+
+// Adam's moments may be stored in FP32 or BF16, and every artifact from before that choice holds them in FP32. A load
+// into an optimizer that stores them in the other dtype converts them (to BF16: rounded to nearest), and the update
+// count and the rounding step come along.
+TEST(PlacedNetworkArtifactHandoff, DirectSameNetworkArtifactLoadConvertsAdamStateBetweenFp32AndBf16) {
+    const std::vector<float> weightValues = {-0.75f, 0.125f, 0.5f, 1.0f, -1.25f, 1.75f};
+    const std::vector<float> weightsMValues = {0.31f, -0.32f, 0.33f, -0.34f, 0.35f, -0.36f};
+    const std::vector<float> weightsVValues = {0.011f, 0.012f, 0.013f, 0.014f, 0.015f, 1e-9f};
+
+    const auto roundedToBf16 = [](const std::vector<float>& values) {
+        std::vector<float> rounded(values.size());
+        for (uint64_t i = 0; i < values.size(); ++i) rounded[i] = __bfloat162float(__float2bfloat16(values[i]));
+        return rounded;
+    };
+
+    struct Direction {
+        Impl::DataType sourceState;
+        Impl::DataType destinationState;
+        const char* name;
+    };
+    for (const Direction& direction : {Direction{Impl::DataType::FP32, Impl::DataType::BF16, "fp32_to_bf16"},
+                                       Direction{Impl::DataType::BF16, Impl::DataType::FP32, "bf16_to_fp32"}}) {
+        const std::filesystem::path archiveDir = makeUniqueTestArchiveDir(std::string("same_network_adam_state_") + direction.name);
+        try {
+            PlacedFcGraph source = placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork(std::string("adam_state_source_") + direction.name,
+                                                                                            /*attachAdamOptimizers=*/true,
+                                                                                            kDataType,
+                                                                                            kDataType,
+                                                                                            kDataType,
+                                                                                            kNumOutputFeatures,
+                                                                                            direction.sourceState));
+            Stream sourceStream = source.physicalFc->getStreams()[0];
+            std::shared_ptr<Impl::PhysicalParameter> sourceWeights = source.physicalFc->getParameter("weights");
+            ASSERT_NE(sourceWeights, nullptr);
+            ASSERT_TRUE(sourceWeights->getStorage().has_value());
+            std::shared_ptr<Impl::Adam> sourceWeightsAdam = std::dynamic_pointer_cast<Impl::Adam>(sourceWeights->getOptimizer());
+            ASSERT_NE(sourceWeightsAdam, nullptr);
+            ASSERT_TRUE(sourceWeightsAdam->isCompiled());
+            ASSERT_EQ(sourceWeightsAdam->getOptimizerParameterTensor("m").getDataType(), direction.sourceState);
+            sourceWeightsAdam->setT(29.0f);
+            sourceWeightsAdam->setStateRoundStep(1234);
+            setDeviceTensor(sourceWeights->getStorage().value(), weightValues, sourceStream);
+            // Written into a BF16 tensor, the values are rounded to BF16 here on the host.
+            setDeviceTensor(sourceWeightsAdam->getOptimizerParameterTensor("m"), weightsMValues, sourceStream);
+            setDeviceTensor(sourceWeightsAdam->getOptimizerParameterTensor("v"), weightsVValues, sourceStream);
+            sourceStream.synchronize();
+            source.placed->save(archiveDir.string(), /*overwrite=*/true, /*saveOptimizerState=*/true);
+
+            PlacedFcGraph destination =
+                placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork(std::string("adam_state_destination_") + direction.name,
+                                                                         /*attachAdamOptimizers=*/true,
+                                                                         kDataType,
+                                                                         kDataType,
+                                                                         kDataType,
+                                                                         kNumOutputFeatures,
+                                                                         direction.destinationState));
+            destination.placed->loadTrainingStateFromSameNetworkArtifact(archiveDir.string(), source.network->getNetworkName());
+
+            Stream destinationStream = destination.physicalFc->getStreams()[0];
+            std::shared_ptr<Impl::PhysicalParameter> destinationWeights = destination.physicalFc->getParameter("weights");
+            ASSERT_NE(destinationWeights, nullptr);
+            ASSERT_TRUE(destinationWeights->getStorage().has_value());
+            std::shared_ptr<Impl::Adam> destinationWeightsAdam =
+                std::dynamic_pointer_cast<Impl::Adam>(destinationWeights->getOptimizer());
+            ASSERT_NE(destinationWeightsAdam, nullptr);
+            ASSERT_EQ(destinationWeightsAdam->getOptimizerParameterTensor("m").getDataType(), direction.destinationState);
+            ASSERT_EQ(destinationWeightsAdam->getOptimizerParameterTensor("v").getDataType(), direction.destinationState);
+            EXPECT_FLOAT_EQ(destinationWeightsAdam->getT(), 29.0f) << direction.name;
+            EXPECT_EQ(destinationWeightsAdam->getStateRoundStep(), 1234u) << direction.name;
+
+            expectAllClose(readDeviceTensor(destinationWeights->getStorage().value(), destinationStream),
+                           weightValues,
+                           std::string(direction.name) + " weights");
+            // Either way the moments pass through BF16 once: the destination holds the BF16 value nearest to each.
+            expectAllClose(readDeviceTensor(destinationWeightsAdam->getOptimizerParameterTensor("m"), destinationStream),
+                           roundedToBf16(weightsMValues),
+                           std::string(direction.name) + " weights Adam m",
+                           /*absoluteTolerance=*/0.0f);
+            expectAllClose(readDeviceTensor(destinationWeightsAdam->getOptimizerParameterTensor("v"), destinationStream),
+                           roundedToBf16(weightsVValues),
+                           std::string(direction.name) + " weights Adam v",
+                           /*absoluteTolerance=*/0.0f);
+        } catch (...) {
+            std::filesystem::remove_all(archiveDir);
+            throw;
+        }
+        std::filesystem::remove_all(archiveDir);
+    }
+}
+
+// Another optimizer's state (RMSprop's square average), recorded in the artifact with its dtype: converted on load
+// into the dtype the destination stores it in, either way.
+TEST(PlacedNetworkArtifactHandoff, DirectSameNetworkArtifactLoadConvertsRecordedRMSpropStateBetweenFp32AndBf16) {
+    const std::vector<float> weightValues = {-0.75f, 0.125f, 0.5f, 1.0f, -1.25f, 1.75f};
+    const std::vector<float> squareAverageValues = {0.011f, 0.0123f, 0.31f, 1.7f, 2.9e-5f, 1e-9f};
+
+    const auto roundedToBf16 = [](const std::vector<float>& values) {
+        std::vector<float> rounded(values.size());
+        for (uint64_t i = 0; i < values.size(); ++i) rounded[i] = __bfloat162float(__float2bfloat16(values[i]));
+        return rounded;
+    };
+    const auto rmsprop = [](Impl::DataType stateDataType) {
+        return [stateDataType](float alpha) -> std::shared_ptr<Api::Optimizer> {
+            return Api::RMSprop::Builder().alpha(alpha).stateDataType(stateDataType).build();
+        };
+    };
+
+    struct Direction {
+        Impl::DataType sourceState;
+        Impl::DataType destinationState;
+        const char* name;
+    };
+    for (const Direction& direction : {Direction{Impl::DataType::FP32, Impl::DataType::BF16, "fp32_to_bf16"},
+                                       Direction{Impl::DataType::BF16, Impl::DataType::FP32, "bf16_to_fp32"}}) {
+        const std::filesystem::path archiveDir = makeUniqueTestArchiveDir(std::string("same_network_rmsprop_state_") + direction.name);
+        try {
+            PlacedFcGraph source =
+                placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork(std::string("rmsprop_state_source_") + direction.name,
+                                                                         /*attachAdamOptimizers=*/true,
+                                                                         kDataType,
+                                                                         kDataType,
+                                                                         kDataType,
+                                                                         kNumOutputFeatures,
+                                                                         std::nullopt,
+                                                                         rmsprop(direction.sourceState)));
+            Stream sourceStream = source.physicalFc->getStreams()[0];
+            std::shared_ptr<Impl::PhysicalParameter> sourceWeights = source.physicalFc->getParameter("weights");
+            ASSERT_NE(sourceWeights, nullptr);
+            ASSERT_TRUE(sourceWeights->getStorage().has_value());
+            std::shared_ptr<Impl::Optimizer> sourceOptimizer = sourceWeights->getOptimizer();
+            ASSERT_NE(sourceOptimizer, nullptr);
+            ASSERT_TRUE(sourceOptimizer->isCompiled());
+            ASSERT_EQ(sourceOptimizer->getOptimizerParameterTensor("square_average").getDataType(), direction.sourceState);
+            sourceOptimizer->setStateRoundStep(4321);
+            setDeviceTensor(sourceWeights->getStorage().value(), weightValues, sourceStream);
+            setDeviceTensor(sourceOptimizer->getOptimizerParameterTensor("square_average"), squareAverageValues, sourceStream);
+            sourceStream.synchronize();
+            source.placed->save(archiveDir.string(), /*overwrite=*/true, /*saveOptimizerState=*/true);
+
+            PlacedFcGraph destination =
+                placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork(std::string("rmsprop_state_destination_") + direction.name,
+                                                                         /*attachAdamOptimizers=*/true,
+                                                                         kDataType,
+                                                                         kDataType,
+                                                                         kDataType,
+                                                                         kNumOutputFeatures,
+                                                                         std::nullopt,
+                                                                         rmsprop(direction.destinationState)));
+            destination.placed->loadTrainingStateFromSameNetworkArtifact(archiveDir.string(), source.network->getNetworkName());
+
+            Stream destinationStream = destination.physicalFc->getStreams()[0];
+            std::shared_ptr<Impl::PhysicalParameter> destinationWeights = destination.physicalFc->getParameter("weights");
+            ASSERT_NE(destinationWeights, nullptr);
+            std::shared_ptr<Impl::Optimizer> destinationOptimizer = destinationWeights->getOptimizer();
+            ASSERT_NE(destinationOptimizer, nullptr);
+            ASSERT_EQ(destinationOptimizer->getOptimizerParameterTensor("square_average").getDataType(), direction.destinationState);
+            EXPECT_EQ(destinationOptimizer->getStateRoundStep(), 4321u) << direction.name;
+
+            expectAllClose(readDeviceTensor(destinationWeights->getStorage().value(), destinationStream),
+                           weightValues,
+                           std::string(direction.name) + " weights");
+            // Either way the state passes through BF16 once: the destination holds the BF16 value nearest to each.
+            expectAllClose(readDeviceTensor(destinationOptimizer->getOptimizerParameterTensor("square_average"), destinationStream),
+                           roundedToBf16(squareAverageValues),
+                           std::string(direction.name) + " weights RMSprop square average",
+                           /*absoluteTolerance=*/0.0f);
+        } catch (...) {
+            std::filesystem::remove_all(archiveDir);
+            throw;
+        }
+        std::filesystem::remove_all(archiveDir);
+    }
+}
+
+// A momentum SGD's velocity is saved with the network (it was not before 1671) and comes back through both load
+// paths: a loaded network placed anew, and a placed network's training state loaded from the artifact.
+TEST(PlacedNetworkArtifactHandoff, SavedMomentumSgdVelocityLoadsThroughNetworkLoadAndArtifactLoad) {
+    const std::vector<float> weightValues = {-0.75f, 0.125f, 0.5f, 1.0f, -1.25f, 1.75f};
+    const std::vector<float> velocityValues = {0.031f, -0.0125f, 0.5f, -1.75f, 2.5e-4f, -3.0f};
+    const auto momentumSgd = [](float alpha) -> std::shared_ptr<Api::Optimizer> {
+        return Api::Sgd::Builder().initialLearningRate(alpha).momentum(0.9f).build();
+    };
+    const auto weightsAndVelocity = [](PlacedFcGraph& graph) {
+        std::shared_ptr<Impl::PhysicalParameter> weights = graph.physicalFc->getParameter("weights");
+        EXPECT_NE(weights, nullptr);
+        std::shared_ptr<Impl::Optimizer> optimizer = weights->getOptimizer();
+        EXPECT_NE(optimizer, nullptr);
+        return std::make_pair(weights, optimizer);
+    };
+
+    const std::filesystem::path archiveDir = makeUniqueTestArchiveDir("momentum_sgd_velocity");
+    try {
+        PlacedFcGraph source = placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork("momentum_sgd_velocity_source",
+                                                                                        /*attachAdamOptimizers=*/true,
+                                                                                        kDataType,
+                                                                                        kDataType,
+                                                                                        kDataType,
+                                                                                        kNumOutputFeatures,
+                                                                                        std::nullopt,
+                                                                                        momentumSgd));
+        Stream sourceStream = source.physicalFc->getStreams()[0];
+        auto [sourceWeights, sourceOptimizer] = weightsAndVelocity(source);
+        ASSERT_NE(sourceOptimizer, nullptr);
+        ASSERT_TRUE(sourceOptimizer->hasParameter("velocity"));
+        setDeviceTensor(sourceWeights->getStorage().value(), weightValues, sourceStream);
+        setDeviceTensor(sourceOptimizer->getOptimizerParameterTensor("velocity"), velocityValues, sourceStream);
+        sourceStream.synchronize();
+        source.placed->save(archiveDir.string(), /*overwrite=*/true, /*saveOptimizerState=*/true);
+
+        {
+            auto loaded = std::make_shared<Api::Network>(source.network->getNetworkName());
+            loaded->load(archiveDir.string());
+            PlacedFcGraph placed = placeNetworkWithSingleFc(loaded);
+            auto [weights, optimizer] = weightsAndVelocity(placed);
+            ASSERT_NE(optimizer, nullptr);
+            Stream stream = placed.physicalFc->getStreams()[0];
+            expectAllClose(readDeviceTensor(weights->getStorage().value(), stream), weightValues, "network load weights");
+            expectAllClose(readDeviceTensor(optimizer->getOptimizerParameterTensor("velocity"), stream),
+                           velocityValues,
+                           "network load velocity",
+                           /*absoluteTolerance=*/0.0f);
+        }
+        {
+            PlacedFcGraph destination = placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork("momentum_sgd_velocity_destination",
+                                                                                                 /*attachAdamOptimizers=*/true,
+                                                                                                 kDataType,
+                                                                                                 kDataType,
+                                                                                                 kDataType,
+                                                                                                 kNumOutputFeatures,
+                                                                                                 std::nullopt,
+                                                                                                 momentumSgd));
+            destination.placed->loadTrainingStateFromSameNetworkArtifact(archiveDir.string(), source.network->getNetworkName());
+            auto [weights, optimizer] = weightsAndVelocity(destination);
+            ASSERT_NE(optimizer, nullptr);
+            Stream stream = destination.physicalFc->getStreams()[0];
+            expectAllClose(readDeviceTensor(weights->getStorage().value(), stream), weightValues, "artifact load weights");
+            expectAllClose(readDeviceTensor(optimizer->getOptimizerParameterTensor("velocity"), stream),
+                           velocityValues,
+                           "artifact load velocity",
+                           /*absoluteTolerance=*/0.0f);
+        }
     } catch (...) {
         std::filesystem::remove_all(archiveDir);
         throw;

@@ -27,8 +27,8 @@ shared_ptr<Adadelta::RuntimeState> makeRuntimeState(float alpha, float rho, floa
 
 vector<CustomOptimizerStateSpec> adadeltaStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("gradient_square_average", DataType::FP32),
-        CustomOptimizerStateSpec::sameShapeAsWeights("update_square_average", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("gradient_square_average"),
+        CustomOptimizerStateSpec::optimizerState("update_square_average"),
     };
 }
 
@@ -126,7 +126,9 @@ void Adadelta::setEpsilon(float epsilon) {
 }
 
 shared_ptr<Optimizer> Adadelta::clone() const {
-    return shared_ptr<Adadelta>(new Adadelta(getId(), makeRuntimeState(runtimeState->alpha, runtimeState->rho, runtimeState->epsilon)));
+    shared_ptr<Adadelta> copy(new Adadelta(getId(), makeRuntimeState(runtimeState->alpha, runtimeState->rho, runtimeState->epsilon)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

@@ -56,6 +56,10 @@ class RaggedToPaddedDense : public MultiConnectionLayer {
 
     std::string getType() override { return "RaggedToPaddedDense"; }
 
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override {
+        return packedRowsLayoutsOfPorts(featureInputs, static_cast<uint32_t>(featureInputs.size()), {PackedRowsInputPort{0, 1, inputDescriptor.getMaxTotalValues()}}, input);
+    }
+
     std::optional<Tensor> createFeatureOutputTensor() override { THOR_UNREACHABLE(); }
 
     void compileImpl() override {

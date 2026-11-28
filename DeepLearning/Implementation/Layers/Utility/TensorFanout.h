@@ -12,10 +12,14 @@
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
+#include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#include <array>
+#include <stdexcept>
+#include <string>
 #include <unordered_set>
 
 namespace ThorImplementation {
@@ -118,30 +122,15 @@ class TensorFanout : public MultiConnectionLayer {
         TensorPlacement placement = featureInputs[0].value().getPlacement();
         THOR_THROW_IF_FALSE(placement.getMemDevice() == TensorPlacement::MemDevices::GPU);
         ScopedGpu scopedGpu(featureInputs[0].value().getPlacement().getDeviceNum());
-        const uint32_t presentErrorInputCount = numPresentTensors(errorInputs);
         backwardInputReadyEvents.clear();
         backwardInputReadyEvents.resize(streams.size());
         inputReadyEvent = Event();
-        CUDA_CHECK(cudaMalloc(&errorInputArray_d, presentErrorInputCount * sizeof(void *)));
-
-        if (presentErrorInputCount > 0) {
-            THOR_THROW_IF_FALSE(!streams.empty());
-            std::vector<void *> errorInputArray(presentErrorInputCount);
-            uint32_t j = 0;
-            for (unsigned int i = 0; i < errorInputs.size(); ++i) {
-                if (errorInputs[i].has_value()) {
-                    errorInputArray[j] = errorInputs[i].value().getMemPtr();
-                    allErrorInputTensorIds.insert(errorInputs[i].value().getTensorId());
-                    ++j;
-                }
-            }
-            CUDA_CHECK(cudaMemcpyAsync(errorInputArray_d,
-                                       errorInputArray.data(),
-                                       presentErrorInputCount * sizeof(void *),
-                                       cudaMemcpyHostToDevice,
-                                       streams[0].getStream()));
-            streams[0].synchronize();
+        for (unsigned int i = 0; i < errorInputs.size(); ++i) {
+            if (errorInputs[i].has_value())
+                allErrorInputTensorIds.insert(errorInputs[i].value().getTensorId());
         }
+        requireSummableGradients();
+        resolvePackedRows();
 
         if (fusedCustomLossGradientRegisteredWithDrivingLayer &&
             !(numPresentTensors(errorInputs) == 1 && numPresentTensors(errorOutputs) == 1)) {
@@ -224,26 +213,9 @@ class TensorFanout : public MultiConnectionLayer {
             }
         }
 
-        if (compiled && errorInputArray_d != nullptr && presentErrorInputCount > 0) {
-            THOR_THROW_IF_FALSE(featureInputs.size() == 1);
-            THOR_THROW_IF_FALSE(featureInputs[0].has_value());
-            ScopedGpu scopedGpu(featureInputs[0].value().getPlacement().getDeviceNum());
-
-            THOR_THROW_IF_FALSE(!streams.empty());
-            std::vector<void *> errorInputArray(presentErrorInputCount);
-            uint32_t j = 0;
-            for (unsigned int i = 0; i < errorInputs.size(); ++i) {
-                if (errorInputs[i].has_value()) {
-                    errorInputArray[j] = errorInputs[i].value().getMemPtr();
-                    ++j;
-                }
-            }
-            CUDA_CHECK(cudaMemcpyAsync(errorInputArray_d,
-                                       errorInputArray.data(),
-                                       presentErrorInputCount * sizeof(void *),
-                                       cudaMemcpyHostToDevice,
-                                       streams[0].getStream()));
-            streams[0].synchronize();
+        if (compiled) {
+            requireSummableGradients();
+            resolvePackedRows();
         }
     }
 
@@ -254,12 +226,9 @@ class TensorFanout : public MultiConnectionLayer {
         TensorPlacement placement = featureInputs[0].value().getPlacement();
         THOR_THROW_IF_FALSE(placement.getMemDevice() == TensorPlacement::MemDevices::GPU);
         ScopedGpu scopedGpu(featureInputs[0].value().getPlacement().getDeviceNum());
-        if (errorInputArray_d != nullptr) {
-            CUDA_CHECK(cudaFree(errorInputArray_d));
-        }
-        errorInputArray_d = nullptr;
         inputReadyEvent = Event();
         backwardInputReadyEvents.clear();
+        packedRowsCarriers.clear();
     }
 
     void infer(std::optional<Tensor> inputTensor, std::optional<Tensor> outputTensor, Stream stream, unsigned int connectionNumber) override {}
@@ -340,70 +309,145 @@ class TensorFanout : public MultiConnectionLayer {
         return multiplier;
     }
 
+    // Packed ragged rows of this fanout's tensor as its gradient-sending consumers read it: when every one of them
+    // answers getPackedRowsLayoutsOfInput, backward sums only the active rows. Empty carriers: the whole tensor.
+    [[nodiscard]] bool sumsActivePackedRowsOnly() const { return !packedRowsCarriers.empty(); }
+    [[nodiscard]] uint64_t getPackedRowsElementsPerRow() const { return packedRowsElementsPerRow; }
+
    private:
     std::optional<RowPartitionDescriptor> rowPartitionDescriptorForStamp;
+    std::vector<Tensor> packedRowsCarriers;  // one per distinct structural carrier the consumers read
+    uint64_t packedRowsCapacity = 0;
+    uint64_t packedRowsElementsPerRow = 0;
     bool fusedCustomLossGradientRegisteredWithDrivingLayer = false;
     Tensor fusedCustomLossGradientPredictions;
     Loss* fusedCustomLossGradientOwner = nullptr;
 
    protected:
-    void sumErrorInputsByDType() {
-        THOR_THROW_IF_FALSE(errorOutputs.size() == 1);
-        THOR_THROW_IF_FALSE(errorOutputs[0].has_value());
-        THOR_THROW_IF_FALSE(errorInputArray_d != nullptr);
-
-        Tensor& errorOutput = errorOutputs[0].value();
-        const uint32_t presentInputCount = numPresentTensors(errorInputs);
-        const uint64_t elementCount = static_cast<uint64_t>(errorOutput.getDescriptor().getTotalNumElements());
-        switch (errorOutput.getDescriptor().getDataType()) {
-            case DataType::FP16:
-                launchSum<half>(reinterpret_cast<half*>(errorOutput.getMemPtr()),
-                                reinterpret_cast<half**>(errorInputArray_d),
-                                presentInputCount,
-                                elementCount,
-                                streams[0]);
-                break;
-            case DataType::BF16:
-                launchSum<__nv_bfloat16>(reinterpret_cast<__nv_bfloat16*>(errorOutput.getMemPtr()),
-                                         reinterpret_cast<__nv_bfloat16**>(errorInputArray_d),
-                                         presentInputCount,
-                                         elementCount,
-                                         streams[0]);
-                break;
-            case DataType::FP8_E4M3:
-                launchSum<__nv_fp8_e4m3>(reinterpret_cast<__nv_fp8_e4m3*>(errorOutput.getMemPtr()),
-                                         reinterpret_cast<__nv_fp8_e4m3**>(errorInputArray_d),
-                                         presentInputCount,
-                                         elementCount,
-                                         streams[0]);
-                break;
-            case DataType::FP8_E5M2:
-                launchSum<__nv_fp8_e5m2>(reinterpret_cast<__nv_fp8_e5m2*>(errorOutput.getMemPtr()),
-                                         reinterpret_cast<__nv_fp8_e5m2**>(errorInputArray_d),
-                                         presentInputCount,
-                                         elementCount,
-                                         streams[0]);
-                break;
-            case DataType::FP32:
-                launchSum<float>(reinterpret_cast<float*>(errorOutput.getMemPtr()),
-                                 reinterpret_cast<float**>(errorInputArray_d),
-                                 presentInputCount,
-                                 elementCount,
-                                 streams[0]);
-                break;
-            case DataType::FP64:
-                launchSum<double>(reinterpret_cast<double*>(errorOutput.getMemPtr()),
-                                  reinterpret_cast<double**>(errorInputArray_d),
-                                  presentInputCount,
-                                  elementCount,
-                                  streams[0]);
-                break;
-            default:
-                THOR_UNREACHABLE();
+    // When a gradient flows through this fanout (an upstream error tensor and at least one downstream one), every
+    // error tensor has the upstream one's dtype and element count, and that dtype is one launchSum adds: FP16, BF16,
+    // FP8 E4M3, FP8 E5M2 or FP32. FP64 and integer tensors carry no gradient in Thor, so a gradient of one is a
+    // compile-time error rather than a failure in the first backward pass.
+    void requireSummableGradients() const {
+        if (errorOutputs.empty() || !errorOutputs[0].has_value()) return;
+        const uint32_t present = numPresentTensors(errorInputs);
+        if (present == 0) return;
+        const TensorDescriptor &upstream = errorOutputs[0].value().getDescriptor();
+        if (!isSumDataType(upstream.getDataType())) {
+            throw std::runtime_error("TensorFanout: a gradient of dtype " + upstream.getElementTypeName() +
+                                     " flows through this fanout; gradients must be fp16, bf16, fp8_e4m3, fp8_e5m2 or fp32 "
+                                     "(fp64 and integer tensors carry no gradient).");
+        }
+        if (present > kMaxSumSources) {
+            throw std::runtime_error("TensorFanout: " + std::to_string(present) + " gradients to sum; at most " +
+                                     std::to_string(kMaxSumSources) + " are supported.");
+        }
+        for (const std::optional<Tensor> &errorInput : errorInputs) {
+            if (!errorInput.has_value()) continue;
+            const TensorDescriptor &downstream = errorInput.value().getDescriptor();
+            if (downstream.getDataType() != upstream.getDataType() ||
+                downstream.getTotalNumElements() != upstream.getTotalNumElements()) {
+                throw std::runtime_error("TensorFanout: a downstream gradient (" + downstream.getElementTypeName() + ", " +
+                                         std::to_string(downstream.getTotalNumElements()) +
+                                         " elements) does not match the gradient it is summed into (" +
+                                         upstream.getElementTypeName() + ", " + std::to_string(upstream.getTotalNumElements()) +
+                                         " elements).");
+            }
         }
     }
 
-    void *errorInputArray_d = nullptr;
+    // The consumers' gradients define only the active rows of a packed ragged tensor (the inactive capacity is
+    // undefined by contract, and operations that read past the active rows sanitize what they read), so the sum covers
+    // the active rows and leaves the rest of the output as it is. The row geometry and the carriers come from the
+    // consumers, never from metadata on this fanout's own tensor; one consumer that does not answer, or reads the
+    // tensor densely, keeps the whole-tensor sum. Consumers answering with different geometry is a compile error.
+    void resolvePackedRows() {
+        packedRowsCarriers.clear();
+        packedRowsCapacity = 0;
+        packedRowsElementsPerRow = 0;
+        if (errorOutputs.empty() || !errorOutputs[0].has_value() || numPresentTensors(errorInputs) == 0) return;
+        THOR_THROW_IF_FALSE(featureInputs.size() == 1 && featureInputs[0].has_value());
+        const Tensor &values = featureInputs[0].value();
+        const uint64_t totalElements = values.getTotalNumElements();
+
+        std::vector<Tensor> carriers;
+        std::unordered_set<uint64_t> carrierIds;
+        std::unordered_set<Layer *> asked;
+        uint64_t capacity = 0;
+        uint64_t elementsPerRow = 0;
+        for (uint32_t i = 0; i < errorInputs.size(); ++i) {
+            if (!errorInputs[i].has_value()) continue;
+            THOR_THROW_IF_FALSE(i < nextLayers.size() && nextLayers[i].has_value());
+            Layer *consumer = nextLayers[i].value();
+            if (!asked.insert(consumer).second) continue;
+            const std::vector<PackedRowsLayout> layouts = consumer->getPackedRowsLayoutsOfInput(values);
+            if (layouts.empty()) return;
+            for (const PackedRowsLayout &layout : layouts) {
+                THOR_THROW_IF_FALSE(layout.rowPartitionCarrier.isInitialized());
+                if (layout.capacityRows == 0 || layout.elementsPerRow == 0 ||
+                    layout.capacityRows > totalElements / layout.elementsPerRow ||
+                    layout.capacityRows * layout.elementsPerRow != totalElements ||
+                    (capacity != 0 && (layout.capacityRows != capacity || layout.elementsPerRow != elementsPerRow))) {
+                    throw std::runtime_error("TensorFanout: the consumers of a " + std::to_string(totalElements) +
+                                             "-element tensor read it as packed ragged values of different shapes (" +
+                                             std::to_string(layout.capacityRows) + " rows of " +
+                                             std::to_string(layout.elementsPerRow) + " elements against " +
+                                             std::to_string(capacity) + " of " + std::to_string(elementsPerRow) + ").");
+                }
+                capacity = layout.capacityRows;
+                elementsPerRow = layout.elementsPerRow;
+                if (carrierIds.insert(layout.rowPartitionCarrier.getTensorId()).second)
+                    carriers.push_back(layout.rowPartitionCarrier);
+            }
+        }
+        packedRowsCarriers = std::move(carriers);
+        packedRowsCapacity = capacity;
+        packedRowsElementsPerRow = elementsPerRow;
+    }
+
+    // Elements this backward sums: the active rows published for this batch on the consumers' carriers. Read at
+    // backward, when every consumer that sent a gradient has run forward, so its carrier holds this batch's extent
+    // (a managed partition carrier is forwarded after the network's ordinary inputs, possibly after this fanout's own
+    // forward). A carrier with no publication (an implementation fixture without a network) keeps the whole sum.
+    [[nodiscard]] uint64_t elementsToSum() const {
+        const uint64_t totalElements = errorOutputs[0].value().getDescriptor().getTotalNumElements();
+        if (packedRowsCarriers.empty()) return totalElements;
+        std::optional<uint64_t> activeRows;
+        for (const Tensor &carrier : packedRowsCarriers) {
+            const std::optional<uint64_t> published = RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(carrier);
+            if (!published.has_value()) return totalElements;
+            if (published.value() > packedRowsCapacity) {
+                throw std::runtime_error("TensorFanout: " + std::to_string(published.value()) +
+                                         " active packed rows published against a capacity of " +
+                                         std::to_string(packedRowsCapacity) + ".");
+            }
+            if (activeRows.has_value() && activeRows.value() != published.value()) {
+                throw std::runtime_error("TensorFanout: consumers of one packed ragged tensor read " +
+                                         std::to_string(activeRows.value()) + " and " +
+                                         std::to_string(published.value()) + " active rows in the same batch.");
+            }
+            activeRows = published;
+        }
+        return activeRows.value() * packedRowsElementsPerRow;
+    }
+
+    void sumErrorInputsByDType() {
+        THOR_THROW_IF_FALSE(errorOutputs.size() == 1);
+        THOR_THROW_IF_FALSE(errorOutputs[0].has_value());
+
+        Tensor &errorOutput = errorOutputs[0].value();
+        std::array<const void *, kMaxSumSources> sources{};
+        uint32_t count = 0;
+        for (const std::optional<Tensor> &errorInput : errorInputs) {
+            if (!errorInput.has_value()) continue;
+            THOR_THROW_IF_FALSE(count < kMaxSumSources);
+            sources[count++] = errorInput.value().getMemPtr();
+        }
+        THOR_THROW_IF_FALSE(count > 0);
+        launchSum(errorOutput.getDescriptor().getDataType(), errorOutput.getMemPtr(), sources.data(), count, elementsToSum(),
+                  streams[0]);
+    }
+
     Event inputReadyEvent;
     std::vector<Event> backwardInputReadyEvents;
     uint64_t logicalByteCountForward(uint64_t validExampleCount) override {

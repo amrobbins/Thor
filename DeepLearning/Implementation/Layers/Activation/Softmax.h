@@ -34,6 +34,8 @@ class Softmax : public Activation {
     cudnnTensorDescriptor_t cudnnTensorDescriptor;
 
     bool backwardComputedExternally;
+    uint64_t numRows = 0;      // the input's elements over its last dimension
+    uint64_t numClasses = 0;   // its last dimension
 };
 
 }  // namespace ThorImplementation

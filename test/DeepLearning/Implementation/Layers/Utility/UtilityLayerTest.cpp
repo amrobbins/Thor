@@ -12,6 +12,7 @@
 #include "DeepLearning/Implementation/Layers/Utility/Slice.h"
 #include "DeepLearning/Implementation/Layers/Utility/Split.h"
 #include "DeepLearning/Implementation/Layers/Utility/TensorFanout.h"
+#include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 
 #include <stdio.h>
 #include "cuda.h"
@@ -85,6 +86,16 @@ struct TensorFanoutSumDTypeTraits;
 template <>
 struct TensorFanoutSumDTypeTraits<__nv_bfloat16> {
     static constexpr DataType dtype = DataType::BF16;
+};
+
+template <>
+struct TensorFanoutSumDTypeTraits<__half> {
+    static constexpr DataType dtype = DataType::FP16;
+};
+
+template <>
+struct TensorFanoutSumDTypeTraits<float> {
+    static constexpr DataType dtype = DataType::FP32;
 };
 
 template <>
@@ -615,6 +626,309 @@ TEST(TensorFanout, BackwardSumsBF16Errors) { expectTensorFanoutSumsBackwardError
 TEST(TensorFanout, BackwardSumsFp8E4M3Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__nv_fp8_e4m3>(); }
 
 TEST(TensorFanout, BackwardSumsFp8E5M2Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__nv_fp8_e5m2>(); }
+
+TEST(TensorFanout, BackwardSumsFp16Errors) { expectTensorFanoutSumsBackwardErrorsForDType<__half>(); }
+
+TEST(TensorFanout, BackwardSumsFp32Errors) { expectTensorFanoutSumsBackwardErrorsForDType<float>(); }
+
+// A sink whose error tensor has a chosen dtype (every real layer clones its feature input's).
+class BackpropDtypeSinkLayer : public BackpropDescriptorSinkLayer {
+   public:
+    explicit BackpropDtypeSinkLayer(DataType errorDataType) : errorDataType(errorDataType) {}
+
+    std::optional<ThorImplementation::Tensor> connectToPreviousLayer(ThorImplementation::Layer *previousLayer,
+                                                                     std::optional<ThorImplementation::Tensor> featureInput,
+                                                                     Stream stream,
+                                                                     bool backPropagateError,
+                                                                     int loaderConnectionType = 0) override {
+        std::optional<ThorImplementation::Tensor> errorOutput = BackpropDescriptorSinkLayer::connectToPreviousLayer(
+            previousLayer, featureInput, stream, backPropagateError, loaderConnectionType);
+        if (errorOutput.has_value()) this->errorOutput = featureInput.value().clone(errorDataType);
+        return this->errorOutput;
+    }
+
+   private:
+    DataType errorDataType;
+};
+
+// NetworkInput -> NoOp -> fanout -> sinks (one per error dtype), compiled up to the fanout. Returns whether the
+// fanout's compile threw.
+bool tensorFanoutCompileThrows(DataType featureDataType, const std::vector<DataType> &sinkErrorDataTypes, bool upstreamBackprop = true) {
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+    auto input = make_shared<NetworkInput>(gpuPlacement, featureDataType, std::vector<unsigned long>{2, 4});
+    auto upstream = make_shared<NoOpLayer>();
+    auto fanout = make_shared<TensorFanout>();
+    std::vector<shared_ptr<Layer>> sinks;
+    if (upstreamBackprop) {
+        input->connectToNextLayer(upstream.get());
+        upstream->connectToNextLayer(fanout.get());
+    } else {
+        input->connectToNextLayer(fanout.get());  // a data input: no gradient flows into it
+    }
+    for (const DataType errorDataType : sinkErrorDataTypes) {
+        sinks.push_back(make_shared<BackpropDtypeSinkLayer>(errorDataType));
+        fanout->connectToNextLayer(sinks.back().get());
+    }
+    input->compile();
+    if (upstreamBackprop) upstream->compile();
+    try {
+        fanout->compile();
+    } catch (const std::runtime_error &) {
+        return true;
+    }
+    return false;
+}
+
+TEST(TensorFanout, Fp64GradientIsACompileError) {
+    EXPECT_TRUE(tensorFanoutCompileThrows(DataType::FP64, {DataType::FP64, DataType::FP64}));
+}
+
+TEST(TensorFanout, IntegerGradientIsACompileError) {
+    EXPECT_TRUE(tensorFanoutCompileThrows(DataType::INT32, {DataType::INT32, DataType::INT32}));
+    EXPECT_TRUE(tensorFanoutCompileThrows(DataType::INT32, {DataType::INT32}));  // one gradient: passed through, still one
+}
+
+TEST(TensorFanout, MismatchedGradientDtypeIsACompileError) {
+    EXPECT_TRUE(tensorFanoutCompileThrows(DataType::BF16, {DataType::BF16, DataType::FP32}));
+    EXPECT_FALSE(tensorFanoutCompileThrows(DataType::BF16, {DataType::BF16, DataType::BF16}));
+}
+
+TEST(TensorFanout, IntegerTensorWithoutGradientCompiles) {
+    EXPECT_FALSE(tensorFanoutCompileThrows(DataType::INT32, {DataType::INT32, DataType::INT32}, false));
+}
+
+// A sink that, given a layout, reads its input as packed ragged values (as RaggedCustomLayer, RaggedRMSNorm,
+// RaggedFullyConnected and ragged DropOut do); without one it reads it densely.
+class PackedRowsSinkLayer : public BackpropDescriptorSinkLayer {
+   public:
+    explicit PackedRowsSinkLayer(std::optional<PackedRowsLayout> layout) : layout(std::move(layout)) {}
+
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor &input) const override {
+        if (!layout.has_value() || !featureInput.has_value() || featureInput.value() != input) return {};
+        return {layout.value()};
+    }
+
+   private:
+    std::optional<PackedRowsLayout> layout;
+};
+
+constexpr uint64_t kPackedRows = 6;
+constexpr uint64_t kPackedRowWidth = 5;
+constexpr uint64_t kPackedElements = kPackedRows * kPackedRowWidth;
+
+Tensor packedRowsCarrier() {
+    return Tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, 0), TensorDescriptor(DataType::UINT32, {1}));
+}
+
+// Publishes a batch of two rows ending at activeRows (first row one value long).
+void publishPackedRows(Tensor carrier, uint64_t activeRows, uint64_t rowPartitionId = 0x7A000001ULL) {
+    RowPartitionRuntime::publishHostState(
+        carrier, RowPartitionDescriptor(2, kPackedRows, DataType::UINT64), rowPartitionId, {0, 1, activeRows});
+}
+
+struct PackedRowsFanout {
+    std::vector<shared_ptr<Layer>> layers;
+    shared_ptr<TensorFanout> fanout;
+};
+
+// FP32 NetworkInput [6, 5] -> NoOp -> fanout -> one PackedRowsSinkLayer per layout. Compiled and initialized.
+PackedRowsFanout makePackedRowsFanout(const std::vector<std::optional<PackedRowsLayout>> &layouts) {
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+    PackedRowsFanout result;
+    auto input = make_shared<NetworkInput>(gpuPlacement, DataType::FP32, std::vector<unsigned long>{kPackedRows, kPackedRowWidth});
+    auto upstream = make_shared<NoOpLayer>();
+    result.fanout = make_shared<TensorFanout>();
+    input->connectToNextLayer(upstream.get());
+    upstream->connectToNextLayer(result.fanout.get());
+    result.layers = {input, upstream, result.fanout};
+    for (const std::optional<PackedRowsLayout> &layout : layouts) {
+        result.layers.push_back(make_shared<PackedRowsSinkLayer>(layout));
+        result.fanout->connectToNextLayer(result.layers.back().get());
+    }
+    LayerTestHelper::initializeNetwork(result.layers);
+    return result;
+}
+
+float packedRowsGradient(uint32_t input, uint64_t element, uint32_t batch) {
+    return 0.375f * static_cast<float>(input + 1) - 0.0625f * static_cast<float>(element) + static_cast<float>(batch);
+}
+
+constexpr float kPackedRowsSentinel = -1234.5f;
+
+// Fills the fanout's output with a sentinel and every live gradient with packedRowsGradient, runs backward, and
+// returns the output.
+std::vector<float> runPackedRowsBackward(TensorFanout &fanout, uint32_t batch) {
+    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    TensorDescriptor descriptor(DataType::FP32, {kPackedRows, kPackedRowWidth});
+    std::vector<std::optional<Tensor>> errorInputs = fanout.getErrorInputs();
+    std::vector<Stream> streams = fanout.getStreams();
+    Tensor output = fanout.getErrorOutputs()[0].value();
+
+    Tensor sentinel(cpuPlacement, descriptor);
+    for (uint64_t e = 0; e < kPackedElements; ++e) sentinel.getMemPtr<float>()[e] = kPackedRowsSentinel;
+    output.copyFromAsync(sentinel, streams[0]);
+    std::vector<Tensor> gradients;
+    for (uint32_t i = 0; i < errorInputs.size(); ++i) {
+        if (!errorInputs[i].has_value()) continue;
+        gradients.emplace_back(cpuPlacement, descriptor);
+        for (uint64_t e = 0; e < kPackedElements; ++e) gradients.back().getMemPtr<float>()[e] = packedRowsGradient(i, e, batch);
+        errorInputs[i].value().copyFromAsync(gradients.back(), streams[i]);
+    }
+    try {
+        for (uint32_t i = 0; i < errorInputs.size(); ++i) {
+            if (errorInputs[i].has_value()) fanout.backward(errorInputs[i], 2);
+        }
+    } catch (...) {
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);  // the staging copies above still read the host tensors
+        throw;
+    }
+    Tensor result(cpuPlacement, descriptor);
+    result.copyFromAsync(output, streams[0]);
+    EXPECT_EQ(cudaStreamSynchronize(streams[0].getStream()), cudaSuccess);
+    return std::vector<float>(result.getMemPtr<float>(), result.getMemPtr<float>() + kPackedElements);
+}
+
+// The FP32 sum of the live gradients in connection order for the first summedRows rows, the sentinel after them.
+void expectPackedRowsSum(const std::vector<float> &actual,
+                         const std::vector<std::optional<Tensor>> &errorInputs,
+                         uint32_t batch,
+                         uint64_t summedRows) {
+    ASSERT_EQ(actual.size(), kPackedElements);
+    for (uint64_t e = 0; e < kPackedElements; ++e) {
+        float expected = kPackedRowsSentinel;
+        if (e < summedRows * kPackedRowWidth) {
+            expected = 0.0f;
+            for (uint32_t i = 0; i < errorInputs.size(); ++i)
+                if (errorInputs[i].has_value()) expected += packedRowsGradient(i, e, batch);
+        }
+        EXPECT_EQ(actual[e], expected) << "element " << e;
+    }
+}
+
+TEST(TensorFanout, SumsOnlyActivePackedRows) {
+    Tensor carrier = packedRowsCarrier();
+    const PackedRowsLayout layout{carrier, kPackedRows, kPackedRowWidth};
+    PackedRowsFanout f = makePackedRowsFanout({layout, layout});
+    EXPECT_TRUE(f.fanout->sumsActivePackedRowsOnly());
+    EXPECT_EQ(f.fanout->getPackedRowsElementsPerRow(), kPackedRowWidth);
+
+    // The active count is read each batch: 4 rows, then 3, then all 6.
+    publishPackedRows(carrier, 4);
+    expectPackedRowsSum(runPackedRowsBackward(*f.fanout, 0), f.fanout->getErrorInputs(), 0, 4);
+    publishPackedRows(carrier, 3);
+    expectPackedRowsSum(runPackedRowsBackward(*f.fanout, 1), f.fanout->getErrorInputs(), 1, 3);
+    publishPackedRows(carrier, 6);
+    expectPackedRowsSum(runPackedRowsBackward(*f.fanout, 2), f.fanout->getErrorInputs(), 2, 6);
+    LayerTestHelper::tearDownNetwork(f.layers);
+}
+
+TEST(TensorFanout, PackedRowsNeedEveryGradientConsumerToAnswer) {
+    Tensor carrier = packedRowsCarrier();
+    publishPackedRows(carrier, 4);
+    PackedRowsFanout f = makePackedRowsFanout({PackedRowsLayout{carrier, kPackedRows, kPackedRowWidth}, std::nullopt});
+    EXPECT_FALSE(f.fanout->sumsActivePackedRowsOnly());
+    expectPackedRowsSum(runPackedRowsBackward(*f.fanout, 0), f.fanout->getErrorInputs(), 0, kPackedRows);
+    LayerTestHelper::tearDownNetwork(f.layers);
+}
+
+TEST(TensorFanout, PackedRowsWithoutPublishedExtentSumWholeTensor) {
+    Tensor carrier = packedRowsCarrier();
+    const PackedRowsLayout layout{carrier, kPackedRows, kPackedRowWidth};
+    PackedRowsFanout f = makePackedRowsFanout({layout, layout});
+    EXPECT_TRUE(f.fanout->sumsActivePackedRowsOnly());
+    expectPackedRowsSum(runPackedRowsBackward(*f.fanout, 0), f.fanout->getErrorInputs(), 0, kPackedRows);
+    LayerTestHelper::tearDownNetwork(f.layers);
+}
+
+TEST(TensorFanout, PackedRowsCarriersMustAgreeOnActiveRows) {
+    Tensor firstCarrier = packedRowsCarrier();
+    Tensor secondCarrier = packedRowsCarrier();
+    PackedRowsFanout f = makePackedRowsFanout({PackedRowsLayout{firstCarrier, kPackedRows, kPackedRowWidth},
+                                               PackedRowsLayout{secondCarrier, kPackedRows, kPackedRowWidth}});
+    publishPackedRows(firstCarrier, 5);
+    publishPackedRows(secondCarrier, 5);
+    expectPackedRowsSum(runPackedRowsBackward(*f.fanout, 0), f.fanout->getErrorInputs(), 0, 5);
+    publishPackedRows(secondCarrier, 3);
+    EXPECT_THROW((void)runPackedRowsBackward(*f.fanout, 1), std::runtime_error);
+    LayerTestHelper::tearDownNetwork(f.layers);
+}
+
+TEST(TensorFanout, PackedRowsShapesMustAgreeAtCompile) {
+    auto compileThrows = [](const std::vector<PackedRowsLayout> &layouts) {
+        TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+        auto input = make_shared<NetworkInput>(gpuPlacement, DataType::FP32, std::vector<unsigned long>{kPackedRows, kPackedRowWidth});
+        auto upstream = make_shared<NoOpLayer>();
+        auto fanout = make_shared<TensorFanout>();
+        std::vector<shared_ptr<Layer>> sinks;
+        input->connectToNextLayer(upstream.get());
+        upstream->connectToNextLayer(fanout.get());
+        for (const PackedRowsLayout &layout : layouts) {
+            sinks.push_back(make_shared<PackedRowsSinkLayer>(layout));
+            fanout->connectToNextLayer(sinks.back().get());
+        }
+        input->compile();
+        upstream->compile();
+        try {
+            fanout->compile();
+        } catch (const std::runtime_error &) {
+            return true;
+        }
+        return false;
+    };
+    Tensor carrier = packedRowsCarrier();
+    const PackedRowsLayout rows{carrier, kPackedRows, kPackedRowWidth};
+    EXPECT_FALSE(compileThrows({rows, rows}));
+    EXPECT_TRUE(compileThrows({rows, PackedRowsLayout{carrier, kPackedRows / 2, kPackedRowWidth * 2}}));
+    EXPECT_TRUE(compileThrows({PackedRowsLayout{carrier, kPackedRows + 1, kPackedRowWidth}}));
+}
+
+TEST(PackedRowsLayout, PortsAnswerOnlyForDeclaredValuesPorts) {
+    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    Tensor values(cpuPlacement, TensorDescriptor(DataType::FP32, {kPackedRows, kPackedRowWidth}));
+    Tensor other(cpuPlacement, TensorDescriptor(DataType::FP32, {kPackedRows, kPackedRowWidth}));
+    Tensor carrier(cpuPlacement, TensorDescriptor(DataType::UINT32, {3}));
+    const std::vector<PackedRowsInputPort> valuesOnly{{0, 1, 0}};
+    const std::vector<PackedRowsInputPort> bothValues{{0, 1, 0}, {2, 1, kPackedRows}};
+
+    // Ports: 0 values, 1 carrier, 2 a second values port (or an ordinary dense port when undeclared).
+    std::vector<std::optional<Tensor>> inputs{values, carrier, other};
+    std::vector<PackedRowsLayout> layouts = packedRowsLayoutsOfPorts(inputs, 3, valuesOnly, values);
+    ASSERT_EQ(layouts.size(), 1U);
+    EXPECT_EQ(layouts[0].rowPartitionCarrier, carrier);
+    EXPECT_EQ(layouts[0].capacityRows, kPackedRows);
+    EXPECT_EQ(layouts[0].elementsPerRow, kPackedRowWidth);
+    EXPECT_TRUE(packedRowsLayoutsOfPorts(inputs, 3, valuesOnly, other).empty());    // read densely at port 2
+    EXPECT_TRUE(packedRowsLayoutsOfPorts(inputs, 3, valuesOnly, carrier).empty());  // the carrier has no rows
+
+    inputs = {values, carrier, values};  // the same tensor at a declared and an undeclared port
+    EXPECT_TRUE(packedRowsLayoutsOfPorts(inputs, 3, valuesOnly, values).empty());
+    EXPECT_EQ(packedRowsLayoutsOfPorts(inputs, 3, bothValues, values).size(), 2U);
+
+    // Two groups (CustomLayer applications): each values port pairs with its own group's carrier.
+    Tensor secondCarrier(cpuPlacement, TensorDescriptor(DataType::UINT32, {3}));
+    inputs = {other, carrier, other, values, secondCarrier, other};
+    layouts = packedRowsLayoutsOfPorts(inputs, 3, bothValues, values);
+    ASSERT_EQ(layouts.size(), 1U);
+    EXPECT_EQ(layouts[0].rowPartitionCarrier, secondCarrier);
+
+    // A declared capacity that does not match the leading dimension, or an unconnected carrier: no answer.
+    inputs = {values, carrier, other};
+    EXPECT_TRUE(packedRowsLayoutsOfPorts(inputs, 3, {{0, 1, kPackedRows + 1}}, values).empty());
+    inputs = {values, std::nullopt, other};
+    EXPECT_TRUE(packedRowsLayoutsOfPorts(inputs, 3, valuesOnly, values).empty());
+}
+
+TEST(TensorFanout, PrunedToOnePackedRowsGradientCopiesActiveRows) {
+    Tensor carrier = packedRowsCarrier();
+    const PackedRowsLayout layout{carrier, kPackedRows, kPackedRowWidth};
+    PackedRowsFanout f = makePackedRowsFanout({layout, layout});
+    std::vector<std::optional<Tensor>> errorInputs = f.fanout->getErrorInputs();
+    f.fanout->replaceErrorInput(errorInputs[1], std::nullopt);  // dynamic loss-root pruning after compile
+    EXPECT_TRUE(f.fanout->sumsActivePackedRowsOnly());
+    publishPackedRows(carrier, 4);
+    expectPackedRowsSum(runPackedRowsBackward(*f.fanout, 0), f.fanout->getErrorInputs(), 0, 4);
+    LayerTestHelper::tearDownNetwork(f.layers);
+}
 
 inline void computeIndex(int flatIndex, int index[], int numDimensions, long stridePerDimension[]) {
     for (int i = 0; i < numDimensions; ++i) {

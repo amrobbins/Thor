@@ -541,10 +541,12 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                                                               bool useAlibiMask,
                                                               std::optional<double> attentionScale,
                                                               float sdpaDropoutProbability,
-                                                              int64_t dropoutSeed,
+                                                              std::optional<int64_t> dropoutSeed,
                                                               int64_t dropoutOffset,
                                                               float outputDropoutProbability,
-                                                              int64_t outputDropoutSeed,
+                                                              std::optional<int64_t> outputDropoutSeed,
+                                                              std::shared_ptr<ThorImplementation::StampSeedsByDevice> sdpaDropoutStampSeeds,
+                                                              std::shared_ptr<ThorImplementation::StampSeedsByDevice> outputDropoutStampSeeds,
                                                               bool useResidual,
                                                               bool useScoreBias,
                                                               bool useSequenceLengths,
@@ -637,6 +639,8 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
          dropoutOffset,
          outputDropoutProbability,
          outputDropoutSeed,
+         sdpaDropoutStampSeeds,
+         outputDropoutStampSeeds,
          useResidual,
          useScoreBias,
          useSequenceLengths,
@@ -1389,7 +1393,11 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                 };
             };
             if (sdpaDropoutProbability > 0.0f) {
-                auto dropoutState = std::make_shared<ThorImplementation::DropOutRuntimeState>(dropoutSeed, dropoutOffset, "Attention SDPA");
+                // A given seed, or this stamp's (one stamp a GPU).
+                const int64_t seed = dropoutSeed.has_value()
+                                         ? dropoutSeed.value()
+                                         : sdpaDropoutStampSeeds->get(static_cast<int32_t>(queryInput.getPlacement().getDeviceNum()));
+                auto dropoutState = std::make_shared<ThorImplementation::DropOutRuntimeState>(seed, dropoutOffset, "Attention SDPA");
                 dropoutState->setSequenceAdvance(checkedDropoutOffsetAdvance(
                     batch,
                     numHeads,
@@ -1400,8 +1408,10 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                 appendPreForwardHook([dropoutState](Stream& runStream) { dropoutState->uploadForForward(runStream); });
             }
             if (outputDropoutProbability > 0.0f) {
-                auto outputDropoutState = std::make_shared<ThorImplementation::DropOutRuntimeState>(
-                    outputDropoutSeed, 0, "Attention output");
+                const int64_t seed = outputDropoutSeed.has_value()
+                                         ? outputDropoutSeed.value()
+                                         : outputDropoutStampSeeds->get(static_cast<int32_t>(queryInput.getPlacement().getDeviceNum()));
+                auto outputDropoutState = std::make_shared<ThorImplementation::DropOutRuntimeState>(seed, 0, "Attention output");
                 outputDropoutState->setSequenceAdvance(1);
                 tensorScalarInputs[kAttentionOutputDropoutSeedInputName] =
                     outputDropoutState->seedBinding(queryInput.getPlacement());
@@ -1483,6 +1493,15 @@ std::shared_ptr<ThorImplementation::TrainableLayer> Attention::createPhysicalLay
     std::optional<uint32_t> fixedBatchCapacity) const {
     THOR_THROW_IF_FALSE(!usesBatchValidity);
     THOR_THROW_IF_FALSE(!requiresFullBatch);
+    // Unset dropout seeds: this stamp's, from the network's seed (Layer::stampRandomSeed), for the prepare to read.
+    const int32_t stampDevice = static_cast<int32_t>(placement.getDeviceNum());
+    if (!dropoutSeed.has_value() && sdpaDropoutStampSeeds != nullptr)
+        sdpaDropoutStampSeeds->set(stampDevice, stampRandomSeed("sdpa_dropout"));
+    if (!outputDropoutSeed.has_value() && outputDropoutStampSeeds != nullptr)
+        outputDropoutStampSeeds->set(stampDevice, stampRandomSeed("output_dropout"));
+    // A ragged residual input is packed on the query partition; declared on the physical layer below so a fanout
+    // feeding it (the residual stream) sums only the active rows.
+    std::optional<ThorImplementation::PackedRowsInputPort> raggedResidualPort;
     if (raggedQueryInput.has_value()) {
         // The logical [M,features] output is packed [B*M,features] only after
         // this placement's Q partition establishes B. The physical CustomLayer
@@ -1515,6 +1534,11 @@ std::shared_ptr<ThorImplementation::TrainableLayer> Attention::createPhysicalLay
             geometry.raggedInputs.push_back({requiredPort(kAttentionKeyInputName), kvPartitionPort, mKv});
             geometry.raggedInputs.push_back({requiredPort(kAttentionValueInputName), kvPartitionPort, mKv});
         }
+        const auto residual = std::find(physicalInputNames.begin(), physicalInputNames.end(), kAttentionResidualInputName);
+        if (residual != physicalInputNames.end()) {
+            raggedResidualPort = ThorImplementation::PackedRowsInputPort{
+                static_cast<uint32_t>(std::distance(physicalInputNames.begin(), residual)), geometry.offsetsPort, 0};
+        }
         output.dimensionsIncludeBatch = false;
         output.packedRaggedByPartition = std::move(geometry);
     }
@@ -1523,18 +1547,20 @@ std::shared_ptr<ThorImplementation::TrainableLayer> Attention::createPhysicalLay
             ? std::optional<ThorImplementation::DynamicExpressionVariantId>(kAttentionEvaluationVariant)
             : std::nullopt;
 
-    return std::make_shared<ThorImplementation::Attention>(std::move(expression),
-                                                            std::move(physicalInputNames),
-                                                            std::move(physicalOutputNames),
-                                                            placement,
-                                                            physicalParameters,
-                                                            inferenceOnly,
-                                                            stampedId,
-                                                            std::move(declaredOutputDescriptors),
-                                                            deterministicTrainingVariant,
-                                                            isTrainingDropoutEnabled(),
-                                                            std::move(inputDimensionsIncludeBatch),
-                                                            fixedBatchCapacity);
+    auto physical = std::make_shared<ThorImplementation::Attention>(std::move(expression),
+                                                                     std::move(physicalInputNames),
+                                                                     std::move(physicalOutputNames),
+                                                                     placement,
+                                                                     physicalParameters,
+                                                                     inferenceOnly,
+                                                                     stampedId,
+                                                                     std::move(declaredOutputDescriptors),
+                                                                     deterministicTrainingVariant,
+                                                                     isTrainingDropoutEnabled(),
+                                                                     std::move(inputDimensionsIncludeBatch),
+                                                                     fixedBatchCapacity);
+    if (raggedResidualPort.has_value()) physical->declarePackedRowsInputs({raggedResidualPort.value()});
+    return physical;
 }
 
 void Attention::validateEpilogueShapePreserving(const ThorImplementation::ExpressionDefinition& definition) {
@@ -1922,20 +1948,9 @@ Attention Attention::Builder::build() {
     if (!_diagonalRightBound.has_value()) _diagonalRightBound = 0;
     if (!_useAlibiMask.has_value()) _useAlibiMask = false;
     if (!_sdpaDropoutProbability.has_value()) _sdpaDropoutProbability = 0.0f;
-    if (!_dropoutSeed.has_value()) _dropoutSeed = 0;
+    // Unset dropout seeds stay unset: each stamp's come from the network's seed (createPhysicalLayer).
     if (!_dropoutOffset.has_value()) _dropoutOffset = 0;
     if (!_outputDropoutProbability.has_value()) _outputDropoutProbability = 0.0f;
-    if (!_outputDropoutSeed.has_value()) {
-        if (_outputDropoutProbability.value() > 0.0f) {
-            std::random_device rd;
-            const uint64_t high = static_cast<uint64_t>(rd()) << 32U;
-            const uint64_t low = static_cast<uint64_t>(rd());
-            _outputDropoutSeed =
-                static_cast<int64_t>((high ^ low) & static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
-        } else {
-            _outputDropoutSeed = 0;
-        }
-    }
     if (!_useRope.has_value()) _useRope = false;
     if (!_ropeInPlace.has_value()) _ropeInPlace = false;
     if (!_ropeOptions.has_value()) _ropeOptions = ThorImplementation::RotaryPositionEmbeddingOptions{};
@@ -1996,6 +2011,8 @@ Attention Attention::Builder::build() {
     }
 
     Tensor output(_outputDataType.value(), {querySequenceLength, _outputFeatures.value()});
+    auto sdpaDropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
+    auto outputDropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
     Attention layer(makeAttentionExpression(querySequenceLength,
                                             keyValueSequenceLength,
                                             queryMaxSequenceLength,
@@ -2020,10 +2037,12 @@ Attention Attention::Builder::build() {
                                             _useAlibiMask.value(),
                                             _attentionScale,
                                             _sdpaDropoutProbability.value(),
-                                            _dropoutSeed.value(),
+                                            _dropoutSeed,
                                             _dropoutOffset.value(),
                                             _outputDropoutProbability.value(),
-                                            _outputDropoutSeed.value(),
+                                            _outputDropoutSeed,
+                                            sdpaDropoutStampSeeds,
+                                            outputDropoutStampSeeds,
                                             _residualInput.has_value(),
                                             useScoreBias,
                                             useSequenceLengths,
@@ -2082,10 +2101,12 @@ Attention Attention::Builder::build() {
                     _useAlibiMask.value(),
                     _attentionScale,
                     _sdpaDropoutProbability.value(),
-                    _dropoutSeed.value(),
+                    _dropoutSeed,
                     _dropoutOffset.value(),
                     _outputDropoutProbability.value(),
-                    _outputDropoutSeed.value(),
+                    _outputDropoutSeed,
+                    sdpaDropoutStampSeeds,
+                    outputDropoutStampSeeds,
                     _residualInput,
                     _raggedResidualInput,
                     _keyInput.value(),
@@ -2138,12 +2159,14 @@ json Attention::architectureJson() const {
     j["attention_scale"] = attentionScale.has_value() ? json(attentionScale.value()) : json(nullptr);
     j["sdpa_dropout_probability"] = sdpaDropoutProbability;
     j["dropout_probability"] = sdpaDropoutProbability;
-    j["sdpa_dropout_seed"] = dropoutSeed;
+    // null: the seed comes from the network's seed (Network::setSeed). Older jsons always hold integers.
+    const json sdpaSeedJson = dropoutSeed.has_value() ? json(dropoutSeed.value()) : json(nullptr);
+    j["sdpa_dropout_seed"] = sdpaSeedJson;
     j["sdpa_dropout_offset"] = dropoutOffset;
-    j["dropout_seed"] = dropoutSeed;
+    j["dropout_seed"] = sdpaSeedJson;
     j["dropout_offset"] = dropoutOffset;
     j["output_dropout_probability"] = outputDropoutProbability;
-    j["output_dropout_seed"] = outputDropoutSeed;
+    j["output_dropout_seed"] = outputDropoutSeed.has_value() ? json(outputDropoutSeed.value()) : json(nullptr);
     j["use_residual"] = residualInput.has_value();
     j["use_score_bias"] = scoreBiasInput.has_value();
     j["use_sequence_lengths"] = querySequenceLengthsInput.has_value();
@@ -2474,10 +2497,18 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         attentionScale = j.at("attention_scale").get<double>();
     }
     const float sdpaDropoutProbability = j.value("sdpa_dropout_probability", 0.0f);
-    const int64_t dropoutSeed = j.value("sdpa_dropout_seed", int64_t{0});
+    // A missing key is a json from before the seed was saved: what it ran with (0). null: from the network's seed.
+    auto optionalSeed = [&](const char* key) -> std::optional<int64_t> {
+        if (!j.contains(key))
+            return int64_t{0};
+        if (j.at(key).is_null())
+            return std::nullopt;
+        return j.at(key).get<int64_t>();
+    };
+    const std::optional<int64_t> dropoutSeed = optionalSeed("sdpa_dropout_seed");
     const int64_t dropoutOffset = j.value("sdpa_dropout_offset", int64_t{0});
     const float outputDropoutProbability = j.value("output_dropout_probability", 0.0f);
-    const int64_t outputDropoutSeed = j.value("output_dropout_seed", int64_t{0});
+    const std::optional<int64_t> outputDropoutSeed = optionalSeed("output_dropout_seed");
     const DataType weightsDataType = j.at("weights_data_type").get<DataType>();
     const DataType computeDataType = j.at("compute_data_type").get<DataType>();
     const DataType outputDataType = j.at("output_data_type").get<DataType>();
@@ -2619,6 +2650,8 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
     const bool useQueryRopePositionOffsets = queryRopePositionOffsetsInput.has_value();
     const bool useKeyRopePositionOffsets = keyRopePositionOffsetsInput.has_value();
 
+    auto sdpaDropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
+    auto outputDropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
     Attention layer(makeAttentionExpression(querySequenceLength,
                                             keyValueSequenceLength,
                                             maxQ,
@@ -2647,6 +2680,8 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
                                             dropoutOffset,
                                             outputDropoutProbability,
                                             outputDropoutSeed,
+                                            sdpaDropoutStampSeeds,
+                                            outputDropoutStampSeeds,
                                             residualInput.has_value(),
                                             useScoreBias,
                                             useSequenceLengths,
@@ -2709,6 +2744,8 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
                     dropoutOffset,
                     outputDropoutProbability,
                     outputDropoutSeed,
+                    sdpaDropoutStampSeeds,
+                    outputDropoutStampSeeds,
                     residualInput,
                     raggedResidualInput,
                     keyInput,

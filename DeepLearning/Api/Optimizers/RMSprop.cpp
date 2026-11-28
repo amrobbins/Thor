@@ -18,7 +18,9 @@ RMSprop::RMSprop(uint64_t originalId) : Optimizer(originalId) {}
 
 shared_ptr<ThorImplementation::Optimizer> RMSprop::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
-    return make_shared<ThorImplementation::RMSprop>(getId(), alpha, rho, epsilon);
+    auto physicalOptimizer = make_shared<ThorImplementation::RMSprop>(getId(), alpha, rho, epsilon);
+    applyStateStorageOptions(*physicalOptimizer);
+    return physicalOptimizer;
 }
 
 void RMSprop::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
@@ -64,6 +66,7 @@ json RMSprop::architectureJson() const {
     j["alpha"] = alpha;
     j["rho"] = rho;
     j["epsilon"] = epsilon;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -90,6 +93,8 @@ json RMSprop::serialize(thor_file::TarWriter& archiveWriter,
             archiveWriter.addArchiveFile(squareAverageFile, squareAverage.value());
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -110,6 +115,7 @@ shared_ptr<Optimizer> RMSprop::deserialize(shared_ptr<thor_file::TarReader>& arc
         squareAverageFile = j.at("square_average_tensor").get<string>();
 
     RMSprop rmsprop(originalId);
+    rmsprop.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     rmsprop.alpha = alpha;
     rmsprop.rho = rho;
     rmsprop.epsilon = epsilon;

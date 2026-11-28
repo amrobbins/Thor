@@ -12,11 +12,25 @@
 
 namespace ThorImplementation {
 
+// How a state that follows the optimizer's state dtype option is rounded when it is stored in BF16.
+enum class CustomOptimizerStateRounding {
+    // Stochastically (the default): a state updated by steps smaller than half of BF16's last place, as an
+    // exponential average with a decay near 1 is, still moves, and stays unbiased.
+    Stochastic,
+    // To nearest: for a state that never needs to creep, such as a running maximum.
+    Nearest,
+};
+
 struct CustomOptimizerStateSpec {
     std::string name;
     DataType dtype = DataType::FP32;
     std::optional<std::vector<uint64_t>> shape = std::nullopt;
     bool useWeightsDType = false;
+    // The state's dtype is the optimizer's state dtype option (Optimizer::setStateDataType), not `dtype`, and the
+    // optimizer rounds its output into that dtype (`rounding` when BF16). The update expression returns the state's
+    // new value in FP32 and uses that FP32 value for the rest of the update.
+    bool followsStateDataType = false;
+    CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Stochastic;
 
     static CustomOptimizerStateSpec sameShapeAsWeights(std::string name, DataType dtype = DataType::FP32) {
         return CustomOptimizerStateSpec{std::move(name), dtype, std::nullopt, false};
@@ -25,6 +39,18 @@ struct CustomOptimizerStateSpec {
     static CustomOptimizerStateSpec sameShapeAndDTypeAsWeights(std::string name) {
         return CustomOptimizerStateSpec{std::move(name), DataType::FP32, std::nullopt, true};
     }
+
+    // A state of the weights' shape (or `shape`) stored in the optimizer's state dtype.
+    static CustomOptimizerStateSpec optimizerState(std::string name,
+                                                   CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Stochastic,
+                                                   std::optional<std::vector<uint64_t>> shape = std::nullopt) {
+        CustomOptimizerStateSpec spec{std::move(name), DataType::FP32, std::move(shape), false};
+        spec.followsStateDataType = true;
+        spec.rounding = rounding;
+        return spec;
+    }
+
+    [[nodiscard]] static bool isNarrowWeightsDType(DataType weightsDType) { return Optimizer::isNarrowWeightsDataType(weightsDType); }
 };
 
 struct CustomOptimizerUpdateExpression {
@@ -35,7 +61,11 @@ class CustomOptimizerUpdateContext {
    public:
     enum class Mode { Dense, SparseRows };
 
-    CustomOptimizerUpdateContext(const Tensor& weights, Expression gradient, std::string namePrefix, Mode mode);
+    CustomOptimizerUpdateContext(const Tensor& weights,
+                                 Expression gradient,
+                                 std::string namePrefix,
+                                 Mode mode,
+                                 std::unordered_map<std::string, DataType> stateDataTypes = {});
 
     [[nodiscard]] const Tensor& weightsTensor() const { return weights_; }
     [[nodiscard]] const std::string& namePrefix() const { return namePrefix_; }
@@ -51,6 +81,15 @@ class CustomOptimizerUpdateContext {
     [[nodiscard]] Expression runtimeScalar(const std::string& name,
                                            DataType outputDType = DataType::FP32,
                                            DataType computeDType = DataType::FP32) const;
+    // The dtype of a state's storage (what its output is stored as).
+    [[nodiscard]] DataType stateDataType(const std::string& name) const;
+    // The seed of this update's stochastic rounding (a runtime scalar; created once per expression).
+    [[nodiscard]] Expression stateRoundSeed() const;
+    [[nodiscard]] bool usesStateRoundSeed() const { return stateRoundSeed_.has_value(); }
+    // The seed of the BF16 weights' stochastic rounding (a runtime scalar of its own, so the weights' rounding does
+    // not repeat the states'; created once per expression).
+    [[nodiscard]] Expression weightsRoundSeed() const;
+    [[nodiscard]] bool usesWeightsRoundSeed() const { return weightsRoundSeed_.has_value(); }
 
     [[nodiscard]] std::string weightsInputName() const;
     [[nodiscard]] std::string stateInputName(const std::string& name) const;
@@ -61,6 +100,9 @@ class CustomOptimizerUpdateContext {
     Expression gradient_;
     std::string namePrefix_;
     Mode mode_;
+    std::unordered_map<std::string, DataType> stateDataTypes_;
+    mutable std::optional<Expression> stateRoundSeed_;
+    mutable std::optional<Expression> weightsRoundSeed_;
 };
 
 class CustomOptimizer : public Optimizer {
@@ -110,21 +152,35 @@ class CustomOptimizer : public Optimizer {
     const std::vector<CustomOptimizerStateSpec>& getStateSpecs() const { return stateSpecs_; }
 
     std::shared_ptr<Optimizer> clone() const override {
-        return std::make_shared<CustomOptimizer>(getId(),
-                                                 stateSpecs_,
-                                                 updateExpressionBuilder_,
-                                                 runtimeScalarBuilder_,
-                                                 supportsSparseRowGradients_,
-                                                 hyperParameterUpdateBuilder_,
-                                                 hyperParameterSnapshotBuilder_,
-                                                 hyperParameterRestoreBuilder_);
+        auto copy = std::make_shared<CustomOptimizer>(getId(),
+                                                      stateSpecs_,
+                                                      updateExpressionBuilder_,
+                                                      runtimeScalarBuilder_,
+                                                      supportsSparseRowGradients_,
+                                                      hyperParameterUpdateBuilder_,
+                                                      hyperParameterSnapshotBuilder_,
+                                                      hyperParameterRestoreBuilder_);
+        copyStateStorageOptionsTo(*copy);
+        return copy;
     }
+
+    // The runtime scalar holding the stochastic rounding's seed (no optimizer's own scalar may take the name).
+    static constexpr const char* kStateRoundSeedName = "stateRoundSeed";
+    // The runtime scalar holding the BF16 weights' rounding seed.
+    static constexpr const char* kWeightsRoundSeedName = "weightsRoundSeed";
+    // The BF16 weights' rounding seed at a rounding step: the seed of the step with some of its 24 bits flipped, so it
+    // differs from the states' seed of the same update (a weight and a state holding the same value round apart).
+    [[nodiscard]] static float weightsStochasticRoundSeed(uint32_t step);
+    // The hyperparameter-snapshot entry holding the rounding step.
+    static constexpr const char* kStateRoundStepName = "stateRoundStep";
 
    private:
     void validateReadyToBuildExpression(const Tensor& weights) const;
     void ensureStateParameters(const Tensor& weights);
-    CustomOptimizerUpdateExpression buildAndValidateUpdateExpression(const CustomOptimizerUpdateContext& context) const;
+    CustomOptimizerUpdateExpression buildAndValidateUpdateExpression(const CustomOptimizerUpdateContext& context);
+    [[nodiscard]] bool hasStateFollowingStateDataType() const;
     std::unordered_map<std::string, Tensor> stateInputTensors(const std::string& namePrefix);
+    std::unordered_map<std::string, DataType> stateDataTypes();
     std::unordered_map<std::string, Tensor> preallocatedOutputTensors(const CustomOptimizerUpdateExpression& updateExpression,
                                                                       const Tensor& weights);
 
@@ -135,6 +191,11 @@ class CustomOptimizer : public Optimizer {
     HyperParameterSnapshotBuilder hyperParameterSnapshotBuilder_;
     HyperParameterRestoreBuilder hyperParameterRestoreBuilder_;
     bool supportsSparseRowGradients_ = false;
+    // Set once an update expression stores a state through the stochastic rounding: the runtime scalars then carry
+    // the seed.
+    bool roundsState_ = false;
+    // BF16 weights whose new value the update computes in FP32: stored rounded stochastically.
+    bool roundsWeights_ = false;
 };
 
 }  // namespace ThorImplementation

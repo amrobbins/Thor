@@ -1,6 +1,8 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 
+#include "DeepLearning/Api/DataType.h"
 #include "DeepLearning/Api/Optimizers/Adam.h"
 #include "DeepLearning/Api/Optimizers/Optimizer.h"
 
@@ -15,8 +17,14 @@ void bind_adam(nb::module_ &optimizers) {
 
     adam.def_static(
         "__new__",
-        [](nb::handle cls, float alpha, float beta1, float beta2, float epsilon, bool amsgrad, shared_ptr<Network> network)
-            -> std::shared_ptr<Adam> {
+        [](nb::handle cls,
+           float alpha,
+           float beta1,
+           float beta2,
+           float epsilon,
+           bool amsgrad,
+           shared_ptr<Network> network,
+           std::optional<DataType> state_dtype) -> std::shared_ptr<Adam> {
             if (alpha <= 0.0f) {
                 string error_message = "Adam builder: alpha must be > 0. alpha: " + to_string(alpha);
                 throw nb::value_error(error_message.c_str());
@@ -34,9 +42,12 @@ void bind_adam(nb::module_ &optimizers) {
                 string error_message = "Adam builder: epsilon must be > 0. epsilon: " + to_string(epsilon);
                 throw nb::value_error(error_message.c_str());
             }
+            if (state_dtype.has_value() && state_dtype.value() != DataType::FP32 && state_dtype.value() != DataType::BF16) {
+                throw nb::value_error("Adam builder: state_dtype must be thor.DataType.fp32, thor.DataType.bf16 or None.");
+            }
 
             Adam::Builder builder;
-            builder.alpha(alpha).beta1(beta1).beta2(beta2).epsilon(epsilon).amsgrad(amsgrad);
+            builder.alpha(alpha).beta1(beta1).beta2(beta2).epsilon(epsilon).amsgrad(amsgrad).stateDataType(state_dtype);
 
             if (network != nullptr)
                 builder.network(*network);
@@ -54,12 +65,20 @@ void bind_adam(nb::module_ &optimizers) {
         "epsilon"_a = 1e-7f,
         "amsgrad"_a = false,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an ADAM optimizer.)nbdoc");
 
     // No-op __init__ (construction happens in __new__)
     adam.def(
         "__init__",
-        [](Adam *self, float alpha, float beta1, float beta2, float epsilon, bool amsgrad, shared_ptr<Network> network) -> void {
+        [](Adam *self,
+           float alpha,
+           float beta1,
+           float beta2,
+           float epsilon,
+           bool amsgrad,
+           shared_ptr<Network> network,
+           std::optional<DataType> state_dtype) -> void {
             (void)self;
             (void)alpha;
             (void)beta1;
@@ -67,6 +86,7 @@ void bind_adam(nb::module_ &optimizers) {
             (void)epsilon;
             (void)amsgrad;
             (void)network;
+            (void)state_dtype;
             // no-op: constructed in __new__
         },
         "alpha"_a = 0.001f,
@@ -75,7 +95,13 @@ void bind_adam(nb::module_ &optimizers) {
         "epsilon"_a = 1e-7f,
         "amsgrad"_a = false,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an ADAM optimizer.)nbdoc");
+
+    adam.def_prop_ro(
+        "state_dtype",
+        [](Adam &self) -> std::optional<DataType> { return self.getStateDataType(); },
+        "The data type the moments are stored in, or None when it follows each parameter's weights.");
 
     adam.attr("__doc__") = R"doc(
 ADAM optimizer (Adaptive Moment Estimation).
@@ -106,6 +132,14 @@ network : thor.Network, default None
     already attached, at network stamping time. You would not pass network here when you
     want this optimizer to be specific to one or more layers, but not applied to the others
     by default.
+state_dtype : thor.DataType or None, default None
+    The data type the moments ``m`` and ``v`` (and ``vhat``) are stored in. ``None``
+    chooses by each parameter's weights: bf16 for weights of 16 bits or fewer (fp16,
+    bf16, fp8), fp32 otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it
+    whatever the weights.
+    bf16 moments take half the memory and half the memory traffic of an update. They are
+    rounded stochastically, which keeps them unbiased, and the update itself is computed
+    in fp32 from the moments before they are rounded.
 
 Notes
 -----
@@ -146,6 +180,10 @@ Custom hyperparameters::
 AMSGrad::
 
     opt = Adam(alpha=1e-3, amsgrad=True)
+
+fp32 moments whatever the weights::
+
+    opt = Adam(network=network, state_dtype=thor.DataType.fp32)
 
 See Also
 --------

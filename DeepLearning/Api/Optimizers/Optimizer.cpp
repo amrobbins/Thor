@@ -73,6 +73,112 @@ void Optimizer::updateHyperParameters(PlacedNetwork *placedNetwork, uint64_t epo
 
 string Optimizer::getVersion() const { return "1.0.0"; }
 
+string Optimizer::stateDataTypeName(DataType dataType) {
+    switch (dataType) {
+        case DataType::FP32:
+            return "fp32";
+        case DataType::BF16:
+            return "bf16";
+        case DataType::FP16:
+            return "fp16";
+        case DataType::FP8_E4M3:
+            return "fp8_e4m3";
+        case DataType::FP8_E5M2:
+            return "fp8_e5m2";
+        default:
+            throw runtime_error("An optimizer state of an unsupported dtype cannot be named in a json.");
+    }
+}
+
+DataType Optimizer::stateDataTypeFromName(const string &name) {
+    for (DataType dataType : {DataType::FP32, DataType::BF16, DataType::FP16, DataType::FP8_E4M3, DataType::FP8_E5M2}) {
+        if (name == stateDataTypeName(dataType))
+            return dataType;
+    }
+    throw runtime_error("Unsupported optimizer state dtype in a json: " + name);
+}
+
+void Optimizer::setStateDataTypeOption(std::optional<DataType> stateDataType) {
+    if (stateDataType.has_value() && stateDataType.value() != DataType::FP32 && stateDataType.value() != DataType::BF16) {
+        throw invalid_argument("An optimizer's state dtype must be FP32 or BF16 (or unset, to follow the weights).");
+    }
+    stateDataType_ = stateDataType;
+    stateDataTypeIsWeightsDataType_ = false;
+}
+
+void Optimizer::setStateDataTypeOption(StateDataTypeChoice choice) {
+    switch (choice) {
+        case StateDataTypeChoice::FP32:
+            setStateDataTypeOption(std::optional<DataType>(DataType::FP32));
+            return;
+        case StateDataTypeChoice::ByWeights:
+            setStateDataTypeOption(std::optional<DataType>(std::nullopt));
+            return;
+        case StateDataTypeChoice::WeightsDataType:
+            stateDataType_ = std::nullopt;
+            stateDataTypeIsWeightsDataType_ = true;
+            return;
+    }
+}
+
+void Optimizer::applyStateStorageOptions(ThorImplementation::Optimizer &physicalOptimizer) const {
+    if (stateDataTypeIsWeightsDataType_) {
+        physicalOptimizer.setStateDataTypeToWeightsDataType();
+    } else {
+        physicalOptimizer.setStateDataType(stateDataType_);
+    }
+    physicalOptimizer.setStateRoundStep(shouldInitializeStateAsNew() ? 0U : stateRoundStep_);
+}
+
+void Optimizer::writeStateStorageOptionsJson(json &j) const {
+    if (stateDataTypeIsWeightsDataType_) {
+        j["state_dtype"] = string("weights");
+    } else if (!stateDataType_.has_value()) {
+        j["state_dtype"] = string("auto");
+    } else {
+        j["state_dtype"] = stateDataTypeName(stateDataType_.value());
+    }
+    j["state_round_step"] = stateRoundStep_;
+}
+
+void Optimizer::readStateStorageOptionsJson(const json &j, StateDataTypeChoice withoutRecord) {
+    if (!j.contains("state_dtype")) {
+        setStateDataTypeOption(withoutRecord);
+    } else {
+        const string name = j.at("state_dtype").get<string>();
+        if (name == "auto") {
+            setStateDataTypeOption(StateDataTypeChoice::ByWeights);
+        } else if (name == "weights") {
+            setStateDataTypeOption(StateDataTypeChoice::WeightsDataType);
+        } else if (name == "fp32" || name == "bf16") {
+            setStateDataTypeOption(std::optional<DataType>(stateDataTypeFromName(name)));
+        } else {
+            throw runtime_error("Unsupported state_dtype in " + j.value("optimizer_type", string("an optimizer's")) + " json: " + name);
+        }
+    }
+    stateRoundStep_ = j.value("state_round_step", uint32_t{0});
+}
+
+void Optimizer::writeSavedStateStorageJson(json &j, ThorImplementation::Optimizer &stateOwner) {
+    static const string kTensorSuffix = "_tensor";
+    vector<pair<string, string>> dataTypes;
+    for (const auto &[key, value] : j.items()) {
+        if (!value.is_string() || key.size() <= kTensorSuffix.size() ||
+            key.compare(key.size() - kTensorSuffix.size(), kTensorSuffix.size(), kTensorSuffix) != 0) {
+            continue;
+        }
+        const string stateName = key.substr(0, key.size() - kTensorSuffix.size());
+        if (!stateOwner.hasParameter(stateName))
+            continue;
+        std::optional<ThorImplementation::Tensor> storage = stateOwner.getParameter(stateName)->getStorage();
+        if (storage.has_value())
+            dataTypes.emplace_back(stateName + "_dtype", stateDataTypeName(storage.value().getDataType()));
+    }
+    for (const auto &[key, name] : dataTypes)
+        j[key] = name;
+    j["state_round_step"] = stateOwner.getStateRoundStep();
+}
+
 unordered_map<string, Optimizer::Deserializer> &Optimizer::getRegistry() {
     static unordered_map<string, Deserializer> registry;
     return registry;

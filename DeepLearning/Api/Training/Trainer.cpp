@@ -8,6 +8,7 @@
 #include "DeepLearning/Api/Training/MetricEpochAccumulator.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Training/TrainingCheckpointRepository.h"
+#include "Utilities/Random/SeedDerivation.h"
 
 #include <algorithm>
 #include <cmath>
@@ -102,6 +103,25 @@ std::shared_ptr<const TrainingData> trainingDataForFit(
                     configuredBatching.getRandomSeed()),
         configuredTrainingData->getAccessPolicy(),
         configuredTrainingData->getDatasetName());
+}
+
+// The training data a fit opens its sessions on: as configured, but when the training split is shuffled with no seed
+// of its own, with one derived from the run's seed and the epochs already trained (so a second fit, or a resumed run,
+// does not repeat the first one's order). A seed the BatchPolicy gives is kept.
+std::shared_ptr<const TrainingData> trainingDataWithDataOrderSeed(const std::shared_ptr<const TrainingData>& data,
+                                                                  uint64_t runSeed,
+                                                                  uint64_t completedEpochs) {
+    const BatchPolicy& batching = data->getBatching();
+    if (!batching.getRandomizeTrain() || batching.getRandomSeed().has_value()) {
+        return data;
+    }
+    const uint64_t dataOrderSeed = ThorImplementation::deriveSeed(
+        ThorImplementation::deriveSeed(runSeed, ThorImplementation::stableNameHash("training data order")), completedEpochs);
+    return std::make_shared<TrainingData>(data->getDataset(),
+                                          data->getSplits(),
+                                          BatchPolicy(batching.getBatchSize(), /*randomizeTrain=*/true, dataOrderSeed),
+                                          data->getAccessPolicy(),
+                                          data->getDatasetName());
 }
 
 std::vector<std::shared_ptr<Network>> pendingOptimizerResetNetworks(
@@ -901,8 +921,30 @@ CompiledDatasetInputBindings Trainer::resolveDatasetInputsForData(
         activeInputBindingsForStep(step, *graph.network));
 }
 
+uint64_t Trainer::resolveFitSeed() const {
+    std::optional<uint64_t> configured;
+    if (network != nullptr) {
+        configured = network->getSeed();
+    } else if (trainingProgram != nullptr && trainingProgram->isInitialized()) {
+        for (const std::shared_ptr<TrainingStep>& step : trainingProgram->getSteps()) {
+            if (step == nullptr || !step->isInitialized() || !step->isEnabled()) {
+                continue;
+            }
+            for (const std::shared_ptr<TrainingPhase>& phase : step->getPhases()) {
+                if (phase != nullptr && phase->isInitialized() && phase->getNetwork() != nullptr) {
+                    configured = phase->getNetwork()->getSeed();
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    return configured.has_value() ? configured.value() : ThorImplementation::entropySeed();
+}
+
 void Trainer::fitInternal(const TrainerFitOptions& options,
-                          const std::shared_ptr<const TrainingData>& fitTrainingData,
+                          const std::shared_ptr<const TrainingData>& configuredFitTrainingData,
+                          uint64_t runSeed,
                           TrainingObserver& observer,
                           const TrainingCancellationToken& cancellationToken,
                           const std::vector<TrainingEarlyCompletionPolicy>& additionalEarlyCompletionPolicies,
@@ -910,6 +952,10 @@ void Trainer::fitInternal(const TrainerFitOptions& options,
                           const InitialDeviceStartupSequencer& initialDeviceStartupSequencer,
                           const TrainingRunStatusCallback& statusCallback) {
     validateFitOptions(options);
+    // One seed for the run: the placement's weights and dropout, and (unless the BatchPolicy has its own) the order of
+    // the training examples.
+    const std::shared_ptr<const TrainingData> fitTrainingData =
+        trainingDataWithDataOrderSeed(configuredFitTrainingData, runSeed, completedTrainingEpochs);
     std::vector<TrainingEarlyCompletionPolicy> combinedEarlyCompletionPolicies = options.earlyCompletionPolicies;
     combinedEarlyCompletionPolicies.insert(combinedEarlyCompletionPolicies.end(),
                                            additionalEarlyCompletionPolicies.begin(),
@@ -996,6 +1042,7 @@ void Trainer::fitInternal(const TrainerFitOptions& options,
     request.initialDeviceStartupSequencer = initialDeviceStartupSequencer;
     request.statusCallback = statusCallback;
     request.executionMode = TrainingRunExecutionMode::FIT;
+    request.placementSeed = runSeed;
 
     if (lastCompletedArtifactDirectory.has_value() && lastCompletedArtifactNetworkName.has_value()) {
         // Artifact handoff is the low-memory phase-transition path: a previous
@@ -1051,6 +1098,9 @@ void Trainer::fitWithRestartConditions(const TrainerFitOptions& options,
     validateFitOptions(options);
     const std::shared_ptr<const TrainingData> fitTrainingData =
         trainingDataForFit(trainingData);
+    // The fit's seed. A restart attempt after the first gets its own seed from it, so it does not replay the weights,
+    // dropout and data order of the attempt it replaces (and the seed a successful attempt used reproduces it).
+    const uint64_t fitSeed = resolveFitSeed();
 
     std::vector<TrainingRestartCondition> combinedConditions = options.restartConditions;
     combinedConditions.insert(combinedConditions.end(), additionalRestartConditions.begin(), additionalRestartConditions.end());
@@ -1074,6 +1124,7 @@ void Trainer::fitWithRestartConditions(const TrainerFitOptions& options,
     if (combinedConditions.empty()) {
         fitInternal(options,
                     fitTrainingData,
+                    fitSeed,
                     observer,
                     cancellationToken,
                     additionalEarlyCompletionPolicies,
@@ -1161,8 +1212,13 @@ void Trainer::fitWithRestartConditions(const TrainerFitOptions& options,
             attempt == 1 ? initialDeviceStartupSequencer
                          : InitialDeviceStartupSequencer{};
         try {
+            const uint64_t attemptSeed =
+                attempt == 1 ? fitSeed
+                             : ThorImplementation::deriveSeed(
+                                   fitSeed, ThorImplementation::stableNameHash("restart attempt") ^ attempt);
             attemptTrainer.fitInternal(options,
                                        fitTrainingData,
+                                       attemptSeed,
                                        attemptObserver,
                                        cancellationToken,
                                        additionalEarlyCompletionPolicies,

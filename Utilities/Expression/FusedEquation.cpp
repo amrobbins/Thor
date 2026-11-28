@@ -1493,6 +1493,7 @@ static std::vector<std::vector<uint64_t>> inferExpressionNodeDimsForOptimization
             case ExprOp::MIN_GRAD_LEFT:
             case ExprOp::MIN_GRAD_RIGHT:
             case ExprOp::MAX_GRAD_LEFT:
+            case ExprOp::STOCHASTIC_ROUND_BF16:
             case ExprOp::MAX_GRAD_RIGHT: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty()) {
@@ -4197,6 +4198,7 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDims(const Physical
             case ExprOp::MIN_GRAD_LEFT:
             case ExprOp::MIN_GRAD_RIGHT:
             case ExprOp::MAX_GRAD_LEFT:
+            case ExprOp::STOCHASTIC_ROUND_BF16:
             case ExprOp::MAX_GRAD_RIGHT: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty())
@@ -4475,6 +4477,7 @@ static uint64_t perElementSemanticFlops(ExprOp op) {
         case ExprOp::MIN_GRAD_LEFT:
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
         case ExprOp::MAX_GRAD_RIGHT:
         case ExprOp::EQUAL:
         case ExprOp::NOT_EQUAL:
@@ -4591,6 +4594,7 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDimsForReachable(co
             case ExprOp::MIN_GRAD_LEFT:
             case ExprOp::MIN_GRAD_RIGHT:
             case ExprOp::MAX_GRAD_LEFT:
+            case ExprOp::STOCHASTIC_ROUND_BF16:
             case ExprOp::MAX_GRAD_RIGHT: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty())
@@ -4893,6 +4897,7 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::MIN_GRAD_LEFT:
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
         case ExprOp::MAX_GRAD_RIGHT:
             return checkedMulU64(
                 numelFromDims(node_dims[node_idx]), perElementSemanticFlops(node.op), "computeFusedStageFlops");
@@ -7230,6 +7235,7 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
         case ExprOp::MIN_GRAD_LEFT:
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
         case ExprOp::MAX_GRAD_RIGHT:
         case ExprOp::EQUAL:
         case ExprOp::NOT_EQUAL:

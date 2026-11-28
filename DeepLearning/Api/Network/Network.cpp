@@ -17,11 +17,13 @@
 #include "DeepLearning/Api/Layers/Utility/RaggedSequenceSlice.h"
 #include "DeepLearning/Api/Layers/Utility/RaggedSequenceConcatenate.h"
 #include "DeepLearning/Api/Layers/Activations/Activation.h"
+#include "DeepLearning/Api/Layers/Activations/Softmax.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Parameter/ParameterSpecification.h"
 #include "DeepLearning/Api/Parameter/Parameterizable.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Training/DeviceStartupCoordinator.h"
+#include "Utilities/Random/SeedDerivation.h"
 #include <chrono>
 #include <cstdio>
 #include <exception>
@@ -732,6 +734,15 @@ void Network::writeCudaKernelSaveKeysToCaptureFile(
 }
 
 // Records the layers in sorted DAG order.
+// The graph is computed once, at the first placement. A loaded artifact first placed for inference has its losses and
+// label inputs pruned from it, so a training placement would stamp no loss.
+void Network::throwTrainingPlacementOfPrunedGraph() const {
+    throw std::logic_error("Network '" + networkName +
+                           "' was loaded from an archive and first placed for inference, which pruned its losses and label "
+                           "inputs from its graph; it cannot then be placed for training. Load the archive into another "
+                           "Network to train it.");
+}
+
 Network::StatusCode Network::createDagAndFreeze(bool inferenceOnly) {
     if (!frozen) {
         StatusCode status = evaluateGraph(inferenceOnly);
@@ -739,6 +750,9 @@ Network::StatusCode Network::createDagAndFreeze(bool inferenceOnly) {
             return status;
         topologicalSort();
         frozen = true;
+        frozenWithPrunedTrainingGraph = prunedTrainingGraphForInference;
+    } else if (!inferenceOnly && frozenWithPrunedTrainingGraph) {
+        throwTrainingPlacementOfPrunedGraph();
     }
 
     return StatusCode::SUCCESS;
@@ -768,6 +782,12 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
     stampedNetwork.gpuNum = gpuNum;
     stampedNetwork.floatingPointOperationsPerExampleForward = 0;
     stampedNetwork.floatingPointOperationsPerExampleBackward = 0;
+
+    // For the layers' random seeds (stampLayer, and the initializers below).
+    currentStampIndex = stampedNetworks.size();
+    layerOrdinalById.clear();
+    for (uint64_t ordinal = 0; ordinal < allLayersInNetworkList.size(); ++ordinal)
+        layerOrdinalById[allLayersInNetworkList[ordinal]->getId()] = ordinal;
 
     // FIXME: check for non-first instance to use shared weights
     // FIXME: support other gpus
@@ -1086,6 +1106,12 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
         // compile by calling replaceErrorInput() on the previous physical layer.  That must happen
         // before API-layer compile, otherwise a trainable layer can compile its backward application
         // against the unfused fanout scratch tensor and never receive the downstream loss gradient.
+        // The API layers this stamp may hold: the network's, then the Softmax layers that produce the probabilities
+        // outputs of pruned losses (inference placements of loaded artifacts; graph indexes only, not in the layer list).
+        // Appended, so the layers' ordinals (initializer seeds) are those of the network list.
+        std::vector<shared_ptr<Layer>> stampedApiLayers = allLayersInNetworkList;
+        stampedApiLayers.insert(stampedApiLayers.end(), lossProbabilitiesSoftmaxLayers.begin(), lossProbabilitiesSoftmaxLayers.end());
+
         std::unordered_set<ThorImplementation::Layer *> apiImplementationLayers;
         for (const auto &apiPhysicalLayer : stampedNetwork.apiLayerToPhysicalLayerShared) {
             if (apiPhysicalLayer.second != nullptr)
@@ -1112,7 +1138,7 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
             stampedNetwork.floatingPointOperationsPerExampleBackward += implementationLayer->floatingPointOperationsPerExampleBackward();
         }
 
-        for (const shared_ptr<Layer> &apiLayer : allLayersInNetworkList) {
+        for (const shared_ptr<Layer> &apiLayer : stampedApiLayers) {
             // It is possible for an implementation layer to have no physical layer, for example a stub layer
             if (stampedNetwork.apiLayerToPhysicalLayerShared.count(apiLayer->getId()) == 0)
                 continue;
@@ -1125,7 +1151,10 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
 
         // Now that all layers are constructed, connected and compiled, initialize all layers
         // (that in turn initialize their optimizers)
-        for (shared_ptr<Layer> layer : allLayersInNetworkList) {
+        THOR_THROW_IF_FALSE(lastPlacementSeed.has_value());
+        uint64_t layerOrdinal = 0;
+        for (shared_ptr<Layer> layer : stampedApiLayers) {
+            const uint64_t thisLayerOrdinal = layerOrdinal++;
             auto physicalLayerIt = stampedNetwork.apiLayerToPhysicalLayerShared.find(layer->getId());
             if (physicalLayerIt == stampedNetwork.apiLayerToPhysicalLayerShared.end() || physicalLayerIt->second == nullptr)
                 continue;
@@ -1136,6 +1165,16 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
                 shared_ptr<ThorImplementation::TrainableLayer> implementationTrainableLayer =
                     dynamic_pointer_cast<ThorImplementation::TrainableLayer>(implementationLayer);
                 THOR_THROW_IF_FALSE(implementationTrainableLayer != nullptr);
+                // Each parameter's initializer seed: the placement's seed, the layer's position in the network and the
+                // parameter's name (not the stamp, so every stamp starts from the same weights).
+                const uint64_t layerSeed = ThorImplementation::deriveSeed(lastPlacementSeed.value(), thisLayerOrdinal);
+                for (const std::string &parameterName : implementationTrainableLayer->listParameters()) {
+                    shared_ptr<ThorImplementation::PhysicalParameter> parameter = implementationTrainableLayer->getParameter(parameterName);
+                    if (parameter != nullptr && parameter->hasInitializer()) {
+                        parameter->getInitializer()->setSeed(
+                            ThorImplementation::deriveSeed(layerSeed, ThorImplementation::stableNameHash(parameterName)));
+                    }
+                }
                 vector<Event> layerEvents = trainableLayer->initialize(implementationTrainableLayer, true, nullptr, std::nullopt);
                 stampedNetwork.initializationDoneEvents.insert(stampedNetwork.initializationDoneEvents.end(),
                                                                layerEvents.begin(),
@@ -1231,6 +1270,9 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
         enforceCudaKernelSaveKeyCaptureForTraining();
     }
 
+    if (frozen && !inferenceOnly && frozenWithPrunedTrainingGraph) {
+        throwTrainingPlacementOfPrunedGraph();
+    }
     if (!frozen) {
         StatusCode dagStatus = connect(inferenceOnly);
         if (dagStatus != StatusCode::SUCCESS)
@@ -1272,6 +1314,12 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
         THOR_THROW_IF_FALSE(device >= 0);
         gradientUpdateStreamPools.push_back(std::make_shared<GradientUpdateStreamPool>(static_cast<uint32_t>(device)));
     }
+
+    // One seed for the whole placement, so every stamp draws the same values (see setSeed): a training run's
+    // (setPlacementSeedOverride), else the network's, else one drawn now.
+    lastPlacementSeed = placementSeedOverride.has_value() ? placementSeedOverride.value()
+                        : seed.has_value()                ? seed.value()
+                                                          : ThorImplementation::entropySeed();
 
     if (initializeOptimizersAsNew) {
         // connect() may have just distributed the default optimizer to parameters,
@@ -1369,6 +1417,8 @@ void Network::save(vector<ThorImplementation::StampedNetwork> &stampedNetworks,
     // serialization is still forced through GPU 0.
     Stream stream(0);
     json modelJson;
+    if (seed.has_value())
+        modelJson["seed"] = seed.value();
     modelJson["layers"] = json::array();
     uint32_t stampIndex = 0;
     for (const shared_ptr<Layer> &layer : allLayersInNetworkList) {
@@ -1617,6 +1667,8 @@ void Network::appendRaggedNetworkBoundaryJson(json& modelJson) const {
 
 json Network::architectureJson() const {
     json modelJson;
+    if (seed.has_value())
+        modelJson["seed"] = seed.value();
     modelJson["layers"] = json::array();
     uint32_t layerIndex = 0;
     for (const shared_ptr<Layer> &layer : allLayersInNetworkList) {
@@ -1899,6 +1951,8 @@ void Network::load(const string &directory,
 
     char *jsonStr = modelJsonStrTensor.getMemPtr<char>();  // Not null terminated.
     json modelJson = json::parse(jsonStr, jsonStr + modelJsonNumBytes);
+    if (modelJson.contains("seed"))
+        seed = modelJson.at("seed").get<uint64_t>();
     const json layers = modelJson["layers"];
     if (!layers.is_array()) {
         throw runtime_error("\"layers\" is not a JSON array");
@@ -2684,7 +2738,9 @@ std::vector<NetworkLossReference> Network::collectReportableLossesFromCurrentGra
             }
         } else {
             try {
-                predictions = loss->getPredictions();
+                // A loss on logits (its probabilities output being its predictions) is rebuilt from its logits: they
+                // are the cut point an ensemble averages (the probabilities are an output of the loss itself).
+                predictions = loss->getProbabilitiesOutput().has_value() ? loss->getFeatureInput().value() : loss->getPredictions();
                 labels = loss->getLabels();
             } catch (const std::exception&) {
                 continue;
@@ -3144,6 +3200,25 @@ void Network::pruneLoadedTrainingArtifactsForInference() {
         return;
     }
 
+    // A consumed probabilities output of a loss (its predictions) survives the loss: here a Softmax of the loss's
+    // logits produces that same tensor, so the predictions keep their consumers (and their bits) without labels.
+    for (const std::shared_ptr<Layer>& layer : network) {
+        std::shared_ptr<Loss> loss = std::dynamic_pointer_cast<Loss>(layer);
+        if (!loss || !loss->getProbabilitiesOutput().has_value()) continue;
+        const Tensor probabilities = loss->getProbabilitiesOutput().value();
+        auto driverIt = apiTensorToApiDrivingLayer.find(probabilities);
+        if (driverIt == apiTensorToApiDrivingLayer.end() || driverIt->second != loss) continue;
+        const Tensor logits = loss->getFeatureInput().value();
+        std::shared_ptr<Layer> softmax = Softmax::predictionsOfLogits(logits, probabilities);
+        lossProbabilitiesSoftmaxLayers.push_back(softmax);
+        driverIt->second = softmax;
+        std::vector<Tensor>& lossOutputs = apiLayerToApiOutputTensors[loss];
+        lossOutputs.erase(std::remove(lossOutputs.begin(), lossOutputs.end(), probabilities), lossOutputs.end());
+        apiLayerToApiOutputTensors[softmax].push_back(probabilities);
+        apiLayerToApiInputTensors[softmax].push_back(logits);
+        apiTensorToApiLoadingLayers[logits].push_back(softmax);
+    }
+
     std::set<std::shared_ptr<Layer>, Network::LayerComparator> liveLayers;
     std::set<Tensor> liveTensors;
 
@@ -3304,6 +3379,7 @@ void Network::pruneLoadedTrainingArtifactsForInference() {
 
 
     allTensors = std::move(liveTensors);
+    prunedTrainingGraphForInference = true;
 }
 
 // Determine the graph structure
@@ -3314,6 +3390,8 @@ void Network::rebuildApiGraphIndexes(bool inferenceOnly) {
     apiTensorToApiDrivingLayer.clear();
     apiLayerToApiInputTensors.clear();
     apiLayerToApiOutputTensors.clear();
+    lossProbabilitiesSoftmaxLayers.clear();
+    prunedTrainingGraphForInference = false;
 
     for (auto it = network.begin(); it != network.end(); ++it) {
         shared_ptr<Layer> layer = *it;
@@ -3484,6 +3562,20 @@ void Network::rebuildApiGraphIndexes(bool inferenceOnly) {
         apiTensorToApiLoadingLayers[inputTensor].push_back(layer);
         apiLayerToApiInputTensors[layer].push_back(inputTensor);
         apiLayerToApiOutputTensors[layer].push_back(outputTensor);
+    }
+
+    // A loss's probabilities output (the fused cross-entropy losses) is an output of the graph only where something
+    // consumes it: otherwise the loss does not write it, and it is no dangling output.
+    for (const shared_ptr<Layer>& layer : network) {
+        shared_ptr<Loss> loss = dynamic_pointer_cast<Loss>(layer);
+        if (!loss || !loss->getProbabilitiesOutput().has_value()) continue;
+        const Tensor probabilities = loss->getProbabilitiesOutput().value();
+        auto loadersIt = apiTensorToApiLoadingLayers.find(probabilities);
+        if (loadersIt == apiTensorToApiLoadingLayers.end() || loadersIt->second.empty()) continue;
+        THOR_THROW_IF_FALSE(apiTensorToApiDrivingLayer.count(probabilities) == 0);
+        allTensors.insert(probabilities);
+        apiTensorToApiDrivingLayer[probabilities] = loss;
+        apiLayerToApiOutputTensors[loss].push_back(probabilities);
     }
 
     if (inferenceOnly && loadedFromArchive) {
@@ -4550,6 +4642,15 @@ void Network::stampLayer(Tensor inputTensor,
             fflush(stdout);
         }
     } else {
+        // The layer's random streams (dropout) come from the placement's seed, the layer's position and the stamp: the
+        // same run to run for a seeded network, and different for each stamp, which trains on other examples.
+        THOR_THROW_IF_FALSE(lastPlacementSeed.has_value());
+        // (A layer outside the network's layer list falls back to its id: stable within a process only.)
+        auto ordinalIt = layerOrdinalById.find(layer->getId());
+        const uint64_t identity = ordinalIt != layerOrdinalById.end() ? ordinalIt->second : (layer->getId() | (1ULL << 63));
+        layer->stampRandomSeed_ = ThorImplementation::deriveSeed(
+            ThorImplementation::deriveSeed(lastPlacementSeed.value(), identity),
+            ThorImplementation::stableNameHash("stamp random streams") ^ currentStampIndex);
         implementationLayer = layer->stamp(placement, physicalDrivingLayer, semanticApiDrivingLayer, inputTensor, inferenceOnly);
         shared_ptr<ThorImplementation::TrainableLayer> implementationTrainableLayer =
             dynamic_pointer_cast<ThorImplementation::TrainableLayer>(implementationLayer);
@@ -4837,6 +4938,9 @@ Tensor Network::getApiTensorByOriginalId(uint64_t originalId) {
                 }
             }
             if (std::optional<Tensor> found = rememberIfMatches(loss->getRawLoss())) {
+                return *found;
+            }
+            if (std::optional<Tensor> found = rememberOptionalIfMatches(loss->getProbabilitiesOutput())) {
                 return *found;
             }
             continue;

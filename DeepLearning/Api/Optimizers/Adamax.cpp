@@ -19,6 +19,7 @@ Adamax::Adamax(uint64_t originalId) : Optimizer(originalId) {}
 shared_ptr<ThorImplementation::Optimizer> Adamax::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
     auto physicalAdamax = make_shared<ThorImplementation::Adamax>(getId(), alpha, beta1, beta2, epsilon);
+    applyStateStorageOptions(*physicalAdamax);
     physicalAdamax->setT(shouldInitializeStateAsNew() ? 0.0f : t);
     return physicalAdamax;
 }
@@ -77,6 +78,7 @@ json Adamax::architectureJson() const {
     j["beta1"] = beta1;
     j["beta2"] = beta2;
     j["epsilon"] = epsilon;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -112,6 +114,8 @@ json Adamax::serialize(thor_file::TarWriter& archiveWriter,
         j["t"] = physicalAdamax->getT();
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -138,6 +142,7 @@ shared_ptr<Optimizer> Adamax::deserialize(shared_ptr<thor_file::TarReader>& arch
     }
 
     Adamax adamax(originalId);
+    adamax.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     adamax.t = t;
     adamax.alpha = alpha;
     adamax.beta1 = beta1;

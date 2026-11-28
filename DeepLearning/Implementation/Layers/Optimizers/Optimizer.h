@@ -128,6 +128,49 @@ class Optimizer : public Parameterizable {
 
     virtual Stream getGradientUpdateStream() const { return gradientUpdateStream; }
 
+    // ---- The dtype the optimizer stores its per-weight state in (moments, velocities, accumulators) ----
+    //
+    // FP32; BF16 (half the state's memory and memory traffic; a state stored in BF16 is rounded stochastically, see
+    // Utilities/Expression/StochasticRound.h, unless the optimizer asks for round to nearest); or nullopt, by the
+    // weights: BF16 for weights of 16 bits or fewer (FP16, BF16, FP8), FP32 otherwise, the default of every optimizer.
+    // Set before compiling. A legacy fourth choice, the weights' own dtype, is what SGD's velocity used before this
+    // option existed; it is kept so that such a saved optimizer loads as it was.
+    virtual void setStateDataType(std::optional<DataType> stateDataType) {
+        THOR_THROW_IF_FALSE(!compiled);
+        if (stateDataType.has_value() && stateDataType.value() != DataType::FP32 && stateDataType.value() != DataType::BF16) {
+            throw std::invalid_argument("An optimizer's state dtype must be FP32 or BF16 (or unset, to follow the weights).");
+        }
+        stateDataType_ = stateDataType;
+        stateDataTypeIsWeightsDataType_ = false;
+    }
+    virtual void setStateDataTypeToWeightsDataType() {
+        THOR_THROW_IF_FALSE(!compiled);
+        stateDataType_ = std::nullopt;
+        stateDataTypeIsWeightsDataType_ = true;
+    }
+    [[nodiscard]] std::optional<DataType> getStateDataType() const { return stateDataType_; }
+    [[nodiscard]] bool isStateDataTypeWeightsDataType() const { return stateDataTypeIsWeightsDataType_; }
+    // The dtype a state that follows this option is stored in, for weights of this dtype.
+    [[nodiscard]] DataType resolveStateDataType(DataType weightsDataType) const {
+        if (stateDataTypeIsWeightsDataType_) {
+            return weightsDataType;
+        }
+        if (stateDataType_.has_value()) {
+            return stateDataType_.value();
+        }
+        return isNarrowWeightsDataType(weightsDataType) ? DataType::BF16 : DataType::FP32;
+    }
+    // Weights of 16 bits or fewer: the weights whose state is BF16 when the option is unset.
+    [[nodiscard]] static bool isNarrowWeightsDataType(DataType weightsDataType) {
+        return weightsDataType == DataType::FP16 || weightsDataType == DataType::BF16 || weightsDataType == DataType::FP8_E4M3 ||
+               weightsDataType == DataType::FP8_E5M2;
+    }
+
+    // The number of the next update's stochastic-rounding seed (modulo 2^24): runtime state like an update count,
+    // advanced by every update, saved and restored with the optimizer.
+    [[nodiscard]] virtual uint32_t getStateRoundStep() const { return stateRoundStep_; }
+    virtual void setStateRoundStep(uint32_t step) { stateRoundStep_ = step % (1U << 24); }
+
     uint64_t getId() const { return id; }
     bool operator==(const Optimizer &other) const { return id == other.id; }
 
@@ -195,6 +238,18 @@ class Optimizer : public Parameterizable {
 
     std::unique_ptr<StampedExecutionPlan> updateEquationStamped;
     std::unique_ptr<SparseRowUpdatePlan> sparseUpdatePlan;
+
+    // For clone(): the state dtype option and the rounding step carry over to the copy.
+    void copyStateStorageOptionsTo(Optimizer &other) const {
+        other.stateDataType_ = stateDataType_;
+        other.stateDataTypeIsWeightsDataType_ = stateDataTypeIsWeightsDataType_;
+        other.stateRoundStep_ = getStateRoundStep();
+    }
+
+    // By the weights unless chosen.
+    std::optional<DataType> stateDataType_ = std::nullopt;
+    bool stateDataTypeIsWeightsDataType_ = false;
+    uint32_t stateRoundStep_ = 0;
 
    private:
     const uint64_t id;

@@ -131,6 +131,7 @@ TEST(AdamApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(adam->getBeta2(), 0.999f);
     EXPECT_FLOAT_EQ(adam->getEpsilon(), 1e-7f);
     EXPECT_FALSE(adam->getAmsgrad());
+    EXPECT_FALSE(adam->getStateDataType().has_value());  // by the weights
     EXPECT_EQ(adam->getOriginalId(), adam->getId());
 
     adam->setAlpha(0.02f, nullptr);
@@ -153,6 +154,8 @@ TEST(AdamApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(j.at("beta2").get<float>(), 0.92f);
     EXPECT_FLOAT_EQ(j.at("epsilon").get<float>(), 1e-5f);
     EXPECT_FALSE(j.at("amsgrad").get<bool>());
+    EXPECT_EQ(j.at("state_dtype").get<std::string>(), "auto");
+    EXPECT_EQ(j.at("state_round_step").get<uint32_t>(), 0u);
 }
 
 TEST(AdamApi, BuilderCustomValuesStampAndCompilePhysicalAdam) {
@@ -203,12 +206,87 @@ TEST(AdamApi, BuilderCustomValuesStampAndCompilePhysicalAdam) {
     EXPECT_EQ(vhat.getDimensions(), weights.getDimensions());
 
     std::unordered_map<std::string, float> params = physicalAdam->getAllHyperParameters();
-    ASSERT_EQ(params.size(), 5u);
+    ASSERT_EQ(params.size(), 6u);
     expectHyperParameter(params, "t", 0.0f);
     expectHyperParameter(params, "alpha", alpha);
     expectHyperParameter(params, "beta1", beta1);
     expectHyperParameter(params, "beta2", beta2);
     expectHyperParameter(params, "epsilon", epsilon);
+    expectHyperParameter(params, "stateRoundStep", 0.0f);
+}
+
+// The state's dtype: chosen in the builder, stamped into the physical optimizer (by the weights when unset), kept
+// through the json, and FP32 for a json written before the choice existed.
+TEST(AdamApi, StateDataTypeIsStampedSerializedAndDeserialized) {
+    Stream stream(gpuPlacement);
+
+    EXPECT_THROW((void)Api::Adam::Builder().stateDataType(DataType::FP16).build(), std::logic_error);
+
+    struct Case {
+        std::optional<DataType> option;
+        const char* name;
+        DataType stateForFp32Weights;
+        DataType stateForBf16Weights;
+    };
+    const std::vector<Case> cases{
+        {DataType::FP32, "fp32", DataType::FP32, DataType::FP32},
+        {DataType::BF16, "bf16", DataType::BF16, DataType::BF16},
+        {std::nullopt, "auto", DataType::FP32, DataType::BF16},
+    };
+    for (const Case& c : cases) {
+        std::shared_ptr<Api::Adam> adam = Api::Adam::Builder().amsgrad(true).stateDataType(c.option).build();
+        ASSERT_NE(adam, nullptr);
+        EXPECT_EQ(adam->getStateDataType(), c.option) << c.name;
+
+        const json j = adam->architectureJson();
+        EXPECT_EQ(j.at("state_dtype").get<std::string>(), c.name);
+
+        std::shared_ptr<thor_file::TarReader> archiveReader;
+        std::shared_ptr<Api::Adam> deserialized =
+            std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(archiveReader, j, nullptr));
+        ASSERT_NE(deserialized, nullptr);
+        EXPECT_EQ(deserialized->getStateDataType(), c.option) << c.name;
+
+        for (DataType weightsDataType : {DataType::FP32, DataType::BF16}) {
+            const DataType expected = weightsDataType == DataType::FP32 ? c.stateForFp32Weights : c.stateForBf16Weights;
+            for (const std::shared_ptr<Api::Adam>& apiAdam : {adam, deserialized}) {
+                Impl::Tensor weights(gpuPlacement, Impl::TensorDescriptor(weightsDataType, {2, 3}));
+                std::shared_ptr<Impl::Adam> physicalAdam = stampCompileAdam(*apiAdam, weights, stream);
+                ASSERT_NE(physicalAdam, nullptr);
+                EXPECT_EQ(physicalAdam->getStateDataType(), c.option) << c.name;
+                for (const char* state : {"m", "v", "vhat"}) {
+                    EXPECT_EQ(requireOptimizerStorage(physicalAdam, state).getDataType(), expected) << c.name << " " << state;
+                }
+            }
+        }
+    }
+
+    // The builder's default is by the weights.
+    {
+        std::shared_ptr<Api::Adam> byDefault = Api::Adam::Builder().build();
+        Impl::Tensor fp32Weights(gpuPlacement, Impl::TensorDescriptor(DataType::FP32, {2, 3}));
+        Impl::Tensor fp16Weights(gpuPlacement, Impl::TensorDescriptor(DataType::FP16, {2, 3}));
+        EXPECT_EQ(requireOptimizerStorage(stampCompileAdam(*byDefault, fp32Weights, stream), "m").getDataType(), DataType::FP32);
+        EXPECT_EQ(requireOptimizerStorage(stampCompileAdam(*byDefault, fp16Weights, stream), "m").getDataType(), DataType::BF16);
+    }
+
+    // A json from before the option: FP32 state, whatever the weights; the rounding step starts at 0.
+    json legacy = Api::Adam::Builder().build()->architectureJson();
+    legacy.erase("state_dtype");
+    legacy.erase("state_round_step");
+    std::shared_ptr<thor_file::TarReader> archiveReader;
+    std::shared_ptr<Api::Adam> fromLegacy =
+        std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(archiveReader, legacy, nullptr));
+    ASSERT_NE(fromLegacy, nullptr);
+    EXPECT_EQ(fromLegacy->getStateDataType(), std::optional<DataType>(DataType::FP32));
+    Impl::Tensor bf16Weights(gpuPlacement, Impl::TensorDescriptor(DataType::BF16, {2, 3}));
+    std::shared_ptr<Impl::Adam> physicalFromLegacy = stampCompileAdam(*fromLegacy, bf16Weights, stream);
+    EXPECT_EQ(requireOptimizerStorage(physicalFromLegacy, "m").getDataType(), DataType::FP32);
+    EXPECT_EQ(physicalFromLegacy->getStateRoundStep(), 0u);
+
+    json unsupported = Api::Adam::Builder().build()->architectureJson();
+    unsupported["state_dtype"] = "fp16";
+    EXPECT_THROW((void)Api::Optimizer::deserialize(archiveReader, unsupported, nullptr), std::runtime_error);
 }
 
 TEST(AdamApi, InitializeFirstStampZerosMomentParameters) {
@@ -363,6 +441,7 @@ TEST(AdamApi, SerializeWithStateRecordsMomentFilesAndPhysicalTime) {
     copyValuesToGpuFp32Tensor(v, {1.1f, 1.2f, 1.3f, 1.4f}, stream);
     copyValuesToGpuFp32Tensor(vhat, {2.1f, 2.2f, 2.3f, 2.4f}, stream);
     physicalAdam->setT(12.0f);
+    physicalAdam->setStateRoundStep(77);
 
     thor_file::TarWriter archiveWriter("adam_api_test");
     json stateJson = adam->serialize(archiveWriter, stream, physicalAdam, "layer123_weights", /*saveOptimizerState=*/true);
@@ -376,6 +455,24 @@ TEST(AdamApi, SerializeWithStateRecordsMomentFilesAndPhysicalTime) {
     EXPECT_FLOAT_EQ(stateJson.at("beta2").get<float>(), beta2);
     EXPECT_FLOAT_EQ(stateJson.at("epsilon").get<float>(), epsilon);
     EXPECT_TRUE(stateJson.at("amsgrad").get<bool>());
+    EXPECT_EQ(stateJson.at("state_dtype").get<std::string>(), "auto");
+    // The rounding step is saved from the physical optimizer, as t is, and a stamp of the loaded optimizer starts
+    // from it.
+    EXPECT_EQ(stateJson.at("state_round_step").get<uint32_t>(), 77u);
+    {
+        json loadedJson = stateJson;
+        loadedJson.erase("m_tensor");
+        loadedJson.erase("v_tensor");
+        loadedJson.erase("vhat_tensor");
+        std::shared_ptr<thor_file::TarReader> noArchive;
+        std::shared_ptr<Api::Adam> loaded =
+            std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(noArchive, loadedJson, nullptr));
+        ASSERT_NE(loaded, nullptr);
+        Impl::Tensor loadedWeights(gpuPlacement, Impl::TensorDescriptor(DataType::FP32, {2, 2}));
+        std::shared_ptr<Impl::Adam> physicalLoaded = stampCompileAdam(*loaded, loadedWeights, stream);
+        EXPECT_FLOAT_EQ(physicalLoaded->getT(), 12.0f);
+        EXPECT_EQ(physicalLoaded->getStateRoundStep(), 77u);
+    }
 
     ASSERT_TRUE(stateJson.contains("m_tensor"));
     ASSERT_TRUE(stateJson.contains("v_tensor"));
@@ -395,4 +492,5 @@ TEST(AdamApi, SerializeWithStateRecordsMomentFilesAndPhysicalTime) {
     EXPECT_FALSE(architectureOnlyJson.contains("vhat_tensor"));
     EXPECT_TRUE(architectureOnlyJson.at("amsgrad").get<bool>());
     EXPECT_FLOAT_EQ(architectureOnlyJson.at("t").get<float>(), 0.0f);
+    EXPECT_EQ(architectureOnlyJson.at("state_round_step").get<uint32_t>(), 0u);
 }

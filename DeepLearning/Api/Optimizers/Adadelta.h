@@ -60,7 +60,7 @@ class Adadelta : public Optimizer {
     std::optional<std::string> updateSquareAverageFile;
 };
 
-class Adadelta::Builder {
+class Adadelta::Builder : public OptimizerStateDataTypeOption<Adadelta::Builder> {
    public:
     virtual std::shared_ptr<Adadelta> build() {
         if (!_alpha.has_value())
@@ -78,6 +78,8 @@ class Adadelta::Builder {
         THOR_THROW_IF_FALSE(adadelta.alpha > 0.0f);
         THOR_THROW_IF_FALSE(adadelta.rho >= 0.0f && adadelta.rho < 1.0f);
         THOR_THROW_IF_FALSE(adadelta.epsilon > 0.0f);
+
+        applyStateDataTypeOption(adadelta);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

@@ -35,8 +35,8 @@ shared_ptr<AdamW::RuntimeState> makeRuntimeState(float alpha,
 
 vector<CustomOptimizerStateSpec> adamWStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("m", DataType::FP32),
-        CustomOptimizerStateSpec::sameShapeAsWeights("v", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("m"),
+        CustomOptimizerStateSpec::optimizerState("v"),
     };
 }
 
@@ -171,13 +171,15 @@ void AdamW::setEpsilon(float epsilon) { runtimeState->epsilon = epsilon; }
 void AdamW::setWeightDecay(float weightDecay) { runtimeState->weightDecay = weightDecay; }
 
 shared_ptr<Optimizer> AdamW::clone() const {
-    return shared_ptr<AdamW>(new AdamW(getId(),
+    shared_ptr<AdamW> copy(new AdamW(getId(),
                                        makeRuntimeState(runtimeState->alpha,
                                                         runtimeState->beta1,
                                                         runtimeState->beta2,
                                                         runtimeState->epsilon,
                                                         runtimeState->weightDecay,
                                                         runtimeState->t)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

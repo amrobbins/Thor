@@ -59,7 +59,7 @@ class RMSprop : public Optimizer {
     std::optional<std::string> squareAverageFile;
 };
 
-class RMSprop::Builder {
+class RMSprop::Builder : public OptimizerStateDataTypeOption<RMSprop::Builder> {
    public:
     virtual std::shared_ptr<RMSprop> build() {
         if (!_alpha.has_value())
@@ -77,6 +77,8 @@ class RMSprop::Builder {
         THOR_THROW_IF_FALSE(rmsprop.alpha > 0.0f);
         THOR_THROW_IF_FALSE(rmsprop.rho >= 0.0f && rmsprop.rho < 1.0f);
         THOR_THROW_IF_FALSE(rmsprop.epsilon > 0.0f);
+
+        applyStateDataTypeOption(rmsprop);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

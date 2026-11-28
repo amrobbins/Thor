@@ -67,7 +67,7 @@ class ASGD : public Optimizer {
     std::optional<std::string> averagedWeightsFile;
 };
 
-class ASGD::Builder {
+class ASGD::Builder : public OptimizerStateDataTypeOption<ASGD::Builder> {
    public:
     virtual std::shared_ptr<ASGD> build() {
         if (!_alpha.has_value())
@@ -93,6 +93,8 @@ class ASGD::Builder {
         THOR_THROW_IF_FALSE(asgd.power >= 0.0f);
         THOR_THROW_IF_FALSE(asgd.t0 >= 1.0f);
         THOR_THROW_IF_FALSE(asgd.weightDecay >= 0.0f);
+
+        applyStateDataTypeOption(asgd);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

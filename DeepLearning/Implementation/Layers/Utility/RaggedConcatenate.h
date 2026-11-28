@@ -50,6 +50,12 @@ class RaggedConcatenate : public MultiConnectionLayer {
 
     std::string getType() override { return "RaggedConcatenate"; }
 
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override {
+        std::vector<PackedRowsInputPort> ports;
+        for (uint32_t i = 0; i < valueInputCount; ++i) ports.push_back(PackedRowsInputPort{i, partitionInputIndex, 0});
+        return packedRowsLayoutsOfPorts(featureInputs, static_cast<uint32_t>(featureInputs.size()), ports, input);
+    }
+
     std::optional<Tensor> createFeatureOutputTensor() override {
         if (!featureInputs[0].has_value()) throw std::logic_error("RaggedConcatenate input[0] is missing.");
         const TensorDescriptor& reference = featureInputs[0]->getDescriptor();

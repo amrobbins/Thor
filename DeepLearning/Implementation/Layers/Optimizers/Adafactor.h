@@ -34,6 +34,8 @@ class Adafactor final : public Optimizer {
 
     std::unordered_map<std::string, float> updateHyperParameters(uint64_t epoch, uint64_t batch, uint64_t batchesPerEpoch) override;
     std::unordered_map<std::string, float> getAllHyperParameters() override;
+    // Passed to the selected optimizer, which restores what it snapshotted (the state rounding step).
+    void restoreHyperParameters(const std::unordered_map<std::string, float>& hyperParameters) override;
 
     float getAlpha() const;
     float getBeta2() const;
@@ -50,6 +52,12 @@ class Adafactor final : public Optimizer {
     [[nodiscard]] bool isUsingFactoredPath() const { return selectedOptimizer_ != nullptr && usingFactoredPath_; }
     [[nodiscard]] bool isUsingUnfactoredPath() const { return selectedOptimizer_ != nullptr && !usingFactoredPath_; }
     [[nodiscard]] std::shared_ptr<Optimizer> getSelectedOptimizer() const { return selectedOptimizer_; }
+
+    // The state dtype and the rounding step apply to the selected optimizer (the factored or the unfactored path's).
+    void setStateDataType(std::optional<DataType> stateDataType) override;
+    void setStateDataTypeToWeightsDataType() override;
+    [[nodiscard]] uint32_t getStateRoundStep() const override;
+    void setStateRoundStep(uint32_t step) override;
 
     std::shared_ptr<Optimizer> clone() const override;
 

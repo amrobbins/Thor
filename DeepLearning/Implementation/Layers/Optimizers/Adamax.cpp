@@ -30,8 +30,8 @@ shared_ptr<Adamax::RuntimeState> makeRuntimeState(float alpha, float beta1, floa
 
 vector<CustomOptimizerStateSpec> adamaxStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("m", DataType::FP32),
-        CustomOptimizerStateSpec::sameShapeAsWeights("u", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("m"),
+        CustomOptimizerStateSpec::optimizerState("u"),
     };
 }
 
@@ -169,12 +169,14 @@ void Adamax::setEpsilon(float epsilon) {
 }
 
 shared_ptr<Optimizer> Adamax::clone() const {
-    return shared_ptr<Adamax>(new Adamax(getId(),
+    shared_ptr<Adamax> copy(new Adamax(getId(),
                                          makeRuntimeState(runtimeState->alpha,
                                                           runtimeState->beta1,
                                                           runtimeState->beta2,
                                                           runtimeState->epsilon,
                                                           runtimeState->t)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

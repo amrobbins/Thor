@@ -101,6 +101,17 @@ class RaggedCustomLoss : public Loss {
     void ensureNoDeviceCrossing() override;
 
     std::string getType() override { return "RaggedCustomLoss"; }
+
+    // The packed predictions on the partition of the offsets input. Secondary inputs are not declared: they may be
+    // dense per-row tensors.
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override {
+        if (!featureInput.has_value() || featureInput.value() != input || !offsetsInput.has_value() ||
+            maxTotalValues == 0 || input.getTotalNumElements() % maxTotalValues != 0)
+            return {};
+        for (const SecondaryInputState& secondary : secondaryInputs)
+            if (secondary.input.has_value() && secondary.input.value() == input) return {};
+        return {PackedRowsLayout{offsetsInput.value(), maxTotalValues, input.getTotalNumElements() / maxTotalValues}};
+    }
     bool supportsPartialBatches() const override { return true; }
 
     [[nodiscard]] uint64_t getLogicalBatchSize() const { return batchSize; }

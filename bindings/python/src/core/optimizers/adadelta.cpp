@@ -1,6 +1,8 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 
+#include "DeepLearning/Api/DataType.h"
 #include "DeepLearning/Api/Optimizers/Adadelta.h"
 #include "DeepLearning/Api/Optimizers/Optimizer.h"
 
@@ -15,7 +17,7 @@ void bind_adadelta(nb::module_& optimizers) {
 
     adadelta.def_static(
         "__new__",
-        [](nb::handle cls, float alpha, float rho, float epsilon, shared_ptr<Network> network) -> shared_ptr<Adadelta> {
+        [](nb::handle cls, float alpha, float rho, float epsilon, shared_ptr<Network> network, std::optional<DataType> state_dtype) -> shared_ptr<Adadelta> {
             if (alpha <= 0.0f) {
                 string error_message = "Adadelta builder: alpha must be > 0. alpha: " + to_string(alpha);
                 throw nb::value_error(error_message.c_str());
@@ -32,6 +34,11 @@ void bind_adadelta(nb::module_& optimizers) {
             Adadelta::Builder builder;
             builder.alpha(alpha).rho(rho).epsilon(epsilon);
 
+            if (state_dtype.has_value() && state_dtype.value() != DataType::FP32 && state_dtype.value() != DataType::BF16) {
+                throw nb::value_error("Adadelta builder: state_dtype must be thor.DataType.fp32, thor.DataType.bf16 or None.");
+            }
+            builder.stateDataType(state_dtype);
+
             if (network != nullptr)
                 builder.network(*network);
 
@@ -46,23 +53,31 @@ void bind_adadelta(nb::module_& optimizers) {
         "rho"_a = 0.95f,
         "epsilon"_a = 1e-7f,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an Adadelta optimizer.)nbdoc");
 
     adadelta.def(
         "__init__",
-        [](Adadelta* self, float alpha, float rho, float epsilon, shared_ptr<Network> network) -> void {
+        [](Adadelta* self, float alpha, float rho, float epsilon, shared_ptr<Network> network, std::optional<DataType> state_dtype) -> void {
             (void)self;
             (void)alpha;
             (void)rho;
             (void)epsilon;
             (void)network;
+            (void)state_dtype;
             // no-op: constructed in __new__
         },
         "alpha"_a = 1.0f,
         "rho"_a = 0.95f,
         "epsilon"_a = 1e-7f,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an Adadelta optimizer.)nbdoc");
+
+    adadelta.def_prop_ro(
+        "state_dtype",
+        [](Adadelta &self) -> std::optional<DataType> { return self.getStateDataType(); },
+        "The data type the optimizer's state is stored in, or None when it follows each parameter's weights.");
 
     adadelta.attr("__doc__") = R"doc(
 Adadelta optimizer.
@@ -81,6 +96,12 @@ epsilon : float, default 1e-7
     Small constant added inside the root-mean-square terms for numerical stability.
 network : thor.Network, default None
     When network is passed in, this optimizer is set as the network default optimizer.
+state_dtype : thor.DataType or None, default None
+    The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+    parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+    otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+    bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+    stochastically, and the update is computed in fp32 from the state before it is rounded.
 
 Notes
 -----

@@ -25,6 +25,7 @@
 #include "Utilities/Expression/CompiledEquation.h"
 #include "Utilities/Expression/ConvolutionOperand.h"
 #include "Utilities/Expression/InPlaceRopeKernel.h"
+#include "Utilities/Expression/PackedLayerNormBackwardKernel.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.h"
@@ -1228,6 +1229,7 @@ class StampedLayerNormBackward {
     const std::vector<Tensor> outputs;
     std::shared_ptr<LayerNormForwardState> saved_forward_state;
     std::unordered_map<uint64_t, CudnnLayerNormExecutablePlan> backward_executable_plans;
+    std::optional<PackedLayerNormBackwardPlan> packed_backward_plan;
     mutable std::optional<Tensor> workspace;
 };
 

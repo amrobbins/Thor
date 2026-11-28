@@ -155,7 +155,21 @@ class CustomLayer : public TrainableLayer {
     genericSharedBackwardDebugDiagnostic(uint32_t applicationIndex = 0) const;
 #endif
 
+    // Answers for the declared packed-values ports (declarePackedRowsInputs, and the values ports of any
+    // packedRaggedByPartition output declaration); empty when none are declared or `input` also enters another port.
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override;
+
+    // Declares input ports that carry packed ragged values, each with the structural input its row partition's host
+    // extent is read from and, when fixed at stamp, the capacity in rows (else the values tensor's leading dimension).
+    // For ragged specializations and stamp code, before compile; the gradients of these ports leave the inactive rows
+    // undefined. Adds to earlier declarations.
+    void declarePackedRowsInputs(const std::vector<PackedRowsInputPort>& ports);
+    void declarePackedRowsInputs(const std::vector<uint32_t>& valuesInputPorts,
+                                 uint32_t rowPartitionInputPort,
+                                 std::optional<uint64_t> capacityRows = std::nullopt);
+
    protected:
+
     // Internal specializations may add structural expression inputs whose reserved
     // __thor_* names must never become part of the public CustomLayer port namespace.
     // The ordinary public constructors pass an empty allowlist, so user-declared
@@ -461,6 +475,8 @@ class CustomLayer : public TrainableLayer {
 
     std::string customLayerName = "UnnamedType";
     DynamicExpressionVariantId activeTrainingVariantId = kPrimaryDynamicExpressionVariant;
+
+    std::vector<PackedRowsInputPort> packedRowsInputPorts;
 
     bool clearGradientFirstThisBackwardPass = false;
 

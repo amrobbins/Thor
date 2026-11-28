@@ -87,8 +87,11 @@ void validateActivePrefix1E1(uint64_t capacity, uint64_t active) {
     Tensor gpu_dx = upload1E1({capacity, H}, std::vector<float>(capacity * H, 7.25f), stream);
     Tensor gpu_dgamma = upload1E1({H}, std::vector<float>(H, -123.0f), stream);
     Tensor gpu_dbeta = upload1E1({H}, std::vector<float>(H, -123.0f), stream);
-    launchPackedLayerNormBackwardActivePrefix(gpu_x, gpu_gamma, gpu_dy, gpu_mean, gpu_inv,
-                                              gpu_dx, gpu_dgamma, gpu_dbeta, active, stream.getStream());
+    const PackedLayerNormBackwardPlan plan = planPackedLayerNormBackward(DataType::FP32, capacity, H, 0);
+    Tensor workspace(TensorPlacement(TensorPlacement::MemDevices::GPU, 0),
+                     TensorDescriptor(DataType::UINT8, {plan.workspaceBytes}), 256);
+    launchPackedLayerNormBackwardActivePrefix(plan, gpu_x, gpu_gamma, gpu_dy, gpu_mean, gpu_inv,
+                                              gpu_dx, gpu_dgamma, gpu_dbeta, workspace, active, stream.getStream());
     const auto actual_dx = download1E1(gpu_dx, stream);
     const auto actual_dgamma = download1E1(gpu_dgamma, stream);
     const auto actual_dbeta = download1E1(gpu_dbeta, stream);
@@ -129,9 +132,17 @@ TEST(PackedLayerNormBackwardActivePrefix1E1, InvalidActiveExtentRejectedBeforeLa
     Tensor inv(gpu, TensorDescriptor(DataType::FP32, {8}));
     Tensor dg(gpu, TensorDescriptor(DataType::FP32, {128}));
     Tensor db(gpu, TensorDescriptor(DataType::FP32, {128}));
-    EXPECT_THROW(launchPackedLayerNormBackwardActivePrefix(x, gamma, dy, mean, inv, dx, dg, db, 9,
+    const PackedLayerNormBackwardPlan plan = planPackedLayerNormBackward(DataType::FP32, 8, 128, 0);
+    Tensor workspace(gpu, TensorDescriptor(DataType::UINT8, {plan.workspaceBytes}), 256);
+    EXPECT_THROW(launchPackedLayerNormBackwardActivePrefix(plan, x, gamma, dy, mean, inv, dx, dg, db, workspace, 9,
                                                             stream.getStream()), std::invalid_argument);
     Tensor bad_mean(gpu, TensorDescriptor(DataType::FP32, {7}));
-    EXPECT_THROW(launchPackedLayerNormBackwardActivePrefix(x, gamma, dy, bad_mean, inv, dx, dg, db, 2,
+    EXPECT_THROW(launchPackedLayerNormBackwardActivePrefix(plan, x, gamma, dy, bad_mean, inv, dx, dg, db, workspace, 2,
+                                                            stream.getStream()), std::invalid_argument);
+    Tensor small_workspace(gpu, TensorDescriptor(DataType::UINT8, {256}), 256);
+    EXPECT_THROW(launchPackedLayerNormBackwardActivePrefix(plan, x, gamma, dy, mean, inv, dx, dg, db, small_workspace, 2,
+                                                            stream.getStream()), std::invalid_argument);
+    const PackedLayerNormBackwardPlan wrong_width = planPackedLayerNormBackward(DataType::FP32, 8, 64, 0);
+    EXPECT_THROW(launchPackedLayerNormBackwardActivePrefix(wrong_width, x, gamma, dy, mean, inv, dx, dg, db, workspace, 2,
                                                             stream.getStream()), std::invalid_argument);
 }

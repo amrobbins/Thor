@@ -94,18 +94,36 @@ void bind_network(nb::module_ &m) {
 
     network.def_static(
         "__new__",
-        [](nb::handle cls, std::string name) -> std::shared_ptr<Network> {
+        [](nb::handle cls, std::string name, std::optional<uint64_t> seed) -> std::shared_ptr<Network> {
             (void)cls;
             auto network = std::make_shared<Network>(std::move(name));
+            network->setSeed(seed);
             pybind::registerPythonNetwork(network);
             return network;
         },
         "cls"_a,
         "name"_a,
+        "seed"_a.none() = nb::none(),
         R"nbdoc(
-A Network that contains layers. FIXME.
+A Network that contains layers.
+
+seed : int or None, default None
+    The seed of everything random a placement draws (the weight initializers). Set, every placement of the network
+    starts from the same weights, bitwise, run to run and on any machine. None draws a new seed for each placement
+    (``last_placement_seed`` tells which; set it as the seed to reproduce that run). Saved with the network.
 )nbdoc");
-    network.def("__init__", [](Network*, std::string) {}, "name"_a);
+    network.def("__init__", [](Network*, std::string, std::optional<uint64_t>) {}, "name"_a, "seed"_a.none() = nb::none());
+    network.def_prop_rw(
+        "seed",
+        [](Network &self) -> std::optional<uint64_t> { return self.getSeed(); },
+        [](Network &self, std::optional<uint64_t> seed) { self.setSeed(seed); },
+        // nanobind rejects None for a setter's argument unless it is marked so.
+        nb::for_setter(nb::arg("seed").none()),
+        "The seed of everything random a placement draws, or None to draw a new one for each placement.");
+    network.def_prop_ro(
+        "last_placement_seed",
+        [](Network &self) -> std::optional<uint64_t> { return self.getLastPlacementSeed(); },
+        "The seed the last placement used (None before the first placement).");
 
     network.def("get_network_name", &Network::getNetworkName);
     network.def("get_num_trainable_layers", &Network::getNumTrainableLayers);

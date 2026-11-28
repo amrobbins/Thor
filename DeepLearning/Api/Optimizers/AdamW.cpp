@@ -17,6 +17,7 @@ AdamW::AdamW(uint64_t originalId) : Optimizer(originalId) {}
 shared_ptr<ThorImplementation::Optimizer> AdamW::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
     auto physicalAdamW = make_shared<ThorImplementation::AdamW>(getId(), alpha, beta1, beta2, epsilon, weightDecay);
+    applyStateStorageOptions(*physicalAdamW);
     physicalAdamW->setT(shouldInitializeStateAsNew() ? 0.0f : t);
     return physicalAdamW;
 }
@@ -89,6 +90,7 @@ json AdamW::architectureJson() const {
     j["epsilon"] = epsilon;
     j["weight_decay"] = weightDecay;
 
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -124,6 +126,8 @@ json AdamW::serialize(thor_file::TarWriter &archiveWriter,
         j["t"] = physicalAdamW->getT();
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -151,6 +155,7 @@ shared_ptr<Optimizer> AdamW::deserialize(shared_ptr<thor_file::TarReader> &archi
     }
 
     AdamW adamw(originalId);
+    adamw.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     adamw.t = t;
     adamw.alpha = alpha;
     adamw.beta1 = beta1;

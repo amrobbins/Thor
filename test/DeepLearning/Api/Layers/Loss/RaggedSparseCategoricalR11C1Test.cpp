@@ -804,3 +804,159 @@ TEST(RaggedSparseCategoricalR11C1, SaveLoadPreservesInputsAndAcceptsChangedRunti
 
     filesystem::remove_all(archiveDir);
 }
+
+namespace {
+
+vector<float> softmax3(const float* logits) {
+    const float m = max({logits[0], logits[1], logits[2]});
+    const float e0 = exp(logits[0] - m), e1 = exp(logits[1] - m), e2 = exp(logits[2] - m);
+    const float inv = 1.0f / (e0 + e1 + e2);
+    return {e0 * inv, e1 * inv, e2 * inv};
+}
+
+const vector<float> kProbabilityLogits{
+    1.0f, -0.5f, 0.25f,
+    -1.0f, 0.5f, 1.5f,
+    0.0f, 0.0f, 0.0f,
+    2.0f, 0.25f, -1.0f,
+    -0.25f, 1.25f, 0.5f,
+};
+
+void expectProbabilitiesOfActiveTokens(const Impl::RaggedTensor& probabilities, const vector<float>& logits, uint64_t tokens) {
+    EXPECT_EQ(probabilities.getHostActiveValueCountIfAvailable(), optional<uint64_t>(tokens));
+    const vector<float> values = copyFp32ToHost(probabilities.getValues());
+    ASSERT_GE(values.size(), tokens * 3);
+    for (uint64_t token = 0; token < tokens; ++token) {
+        const vector<float> want = softmax3(&logits[token * 3]);
+        for (uint32_t c = 0; c < 3; ++c) EXPECT_NEAR(values[token * 3 + c], want[c], 1e-6f) << token << " " << c;
+    }
+}
+
+}  // namespace
+
+// 1706: the ragged sparse loss's predictions are its probabilities output on the logits' partition (as dense inputs'
+// since 1701), written by its launch for the active tokens when consumed; getRaggedPredictions() stays the logits.
+TEST(RaggedSparseCategoricalR11C1, PredictionsAreTheLossProbabilitiesOnTheLogitsPartition) {
+    for (bool raw : {false, true}) {
+        Network network("r11c1_sparse_probabilities_structure");
+        SparseInputs inputs = makeSparseInputs(network, DataType::UINT32);
+        SparseCategoricalCrossEntropy::Builder builder;
+        builder.network(network).predictions(inputs.predictions).labels(inputs.labels).numClasses(3).mask(inputs.mask);
+        if (raw) builder.reportsRawLoss();
+        else builder.reportsBatchLoss();
+        SparseCategoricalCrossEntropy loss = builder.build();
+        EXPECT_EQ(loss.getRaggedPredictions(), inputs.predictions);
+        ASSERT_TRUE(loss.hasRaggedProbabilities());
+        const RaggedTensor probabilities = loss.getRaggedProbabilities();
+        EXPECT_TRUE(probabilities.sharesPartitionWith(inputs.predictions));
+        EXPECT_EQ(probabilities.getValues().getDimensions(), inputs.predictions.getValues().getDimensions());
+        EXPECT_EQ(probabilities.getValuesDataType(), DataType::FP32);
+        EXPECT_NE(probabilities.getValues(), inputs.predictions.getValues());
+        EXPECT_EQ(loss.getPredictions(), probabilities.getValues());
+        shared_ptr<Loss> internal;
+        for (uint32_t i = 0; i < network.getNumLayers(); ++i) {
+            shared_ptr<Loss> candidate = dynamic_pointer_cast<Loss>(network.getLayer(i));
+            if (candidate != nullptr && candidate->getLayerType() == "SparseCategoricalCrossEntropy") {
+                ASSERT_EQ(internal, nullptr);  // one physical loss: the composite is not a network layer
+                internal = candidate;
+            }
+        }
+        ASSERT_NE(internal, nullptr);
+        ASSERT_TRUE(internal->getProbabilitiesOutput().has_value());
+        EXPECT_EQ(internal->getProbabilitiesOutput().value(), probabilities.getValues());
+        EXPECT_TRUE(internal->architectureJson().contains("ragged_probabilities"));
+    }
+}
+
+TEST(RaggedSparseCategoricalR11C1, QualificationProbabilitiesOutputIsTheSoftmaxOfTheActiveTokens) {
+    if (!cudaAvailable()) GTEST_SKIP() << "CUDA device unavailable";
+    Network network("r11c1_sparse_probabilities");
+    SparseInputs inputs = makeSparseInputs(network, DataType::UINT64);
+    SparseCategoricalCrossEntropy loss = SparseCategoricalCrossEntropy::Builder()
+                                             .network(network)
+                                             .predictions(inputs.predictions)
+                                             .labels(inputs.labels)
+                                             .numClasses(3)
+                                             .mask(inputs.mask)
+                                             .reportsBatchLoss()
+                                             .build();
+    NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
+    RaggedNetworkOutput::Builder().network(network).name("probabilities").inputTensor(loss.getRaggedProbabilities()).build();
+
+    vector<Event> initDone;
+    shared_ptr<PlacedNetwork> placed = network.place(3, initDone, /*inferenceOnly=*/true);
+    ASSERT_NE(placed, nullptr);
+    for (Event& event : initDone) event.synchronize();
+
+    const vector<uint32_t> labels{0, 1, 2, 0, 1};
+    const vector<uint8_t> mask(labels.size(), uint8_t{1});
+    map<string, InferenceOutputValue> outputs =
+        placed->inferLogical(makeBatch(DataType::UINT64, 5, {0, 2, 2, 5}, kProbabilityLogits, labels, mask));
+    ASSERT_TRUE(outputs.contains("probabilities"));
+    ASSERT_TRUE(holds_alternative<Impl::RaggedTensor>(outputs.at("probabilities")));
+    const Impl::RaggedTensor probabilities = get<Impl::RaggedTensor>(outputs.at("probabilities"));
+    EXPECT_EQ(probabilities.getHostOffsetsIfAvailable(), (optional<vector<uint64_t>>{{0, 2, 2, 5}}));
+    expectProbabilitiesOfActiveTokens(probabilities, kProbabilityLogits, 5);
+    ASSERT_TRUE(outputs.contains("loss"));
+
+    // Another partition through the same placement.
+    const vector<uint32_t> fewer{2, 1};
+    outputs = placed->inferLogical(makeBatch(DataType::UINT64, 5, {0, 0, 1, 2}, vector<float>(kProbabilityLogits.begin(),
+                                                                                              kProbabilityLogits.begin() + 6),
+                                             fewer, vector<uint8_t>(2, uint8_t{1})));
+    const Impl::RaggedTensor two = get<Impl::RaggedTensor>(outputs.at("probabilities"));
+    EXPECT_EQ(two.getHostOffsetsIfAvailable(), (optional<vector<uint64_t>>{{0, 0, 1, 2}}));
+    expectProbabilitiesOfActiveTokens(two, kProbabilityLogits, 2);
+}
+
+TEST(RaggedSparseCategoricalR11C1, QualificationLoadedInferenceKeepsTheProbabilitiesFromASoftmax) {
+    if (!cudaAvailable()) GTEST_SKIP() << "CUDA device unavailable";
+    Network network("r11c1_sparse_probabilities_saved");
+    SparseInputs inputs = makeSparseInputs(network, DataType::UINT32);
+    SparseCategoricalCrossEntropy loss = SparseCategoricalCrossEntropy::Builder()
+                                             .network(network)
+                                             .predictions(inputs.predictions)
+                                             .labels(inputs.labels)
+                                             .numClasses(3)
+                                             .mask(inputs.mask)
+                                             .reportsBatchLoss()
+                                             .build();
+    NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
+    RaggedNetworkOutput::Builder().network(network).name("probabilities").inputTensor(loss.getRaggedProbabilities()).build();
+
+    const auto now = chrono::steady_clock::now().time_since_epoch().count();
+    const filesystem::path archiveDir = filesystem::temp_directory_path() / (string("thor_r11c1_sparse_probabilities_") + to_string(now));
+    filesystem::remove_all(archiveDir);
+    network.save(archiveDir.string(), /*overwrite=*/true);
+
+    Network loaded("r11c1_sparse_probabilities_saved");
+    ASSERT_NO_THROW(loaded.load(archiveDir.string()));
+    shared_ptr<CategoricalCrossEntropy> loadedLoss;
+    for (uint32_t i = 0; i < loaded.getNumLayers(); ++i) {
+        if (loaded.getLayer(i)->getLayerType() == "SparseCategoricalCrossEntropy")
+            loadedLoss = dynamic_pointer_cast<CategoricalCrossEntropy>(loaded.getLayer(i));
+    }
+    ASSERT_NE(loadedLoss, nullptr);
+    ASSERT_TRUE(loadedLoss->hasRaggedProbabilities());
+    EXPECT_EQ(loadedLoss->getRaggedProbabilities().getValues().getOriginalId(), loss.getRaggedProbabilities().getValues().getOriginalId());
+
+    // Inference: the loss, labels and mask are pruned; a Softmax of the logits produces the probabilities.
+    vector<Event> initDone;
+    shared_ptr<PlacedNetwork> placed = loaded.place(3, initDone, /*inferenceOnly=*/true);
+    ASSERT_NE(placed, nullptr);
+    for (Event& event : initDone) event.synchronize();
+    Impl::TensorPlacement cpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
+    Impl::Tensor logits(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {15, 3}));
+    fill(logits.getMemPtr<float>(), logits.getMemPtr<float>() + 45, numeric_limits<float>::quiet_NaN());
+    copy(kProbabilityLogits.begin(), kProbabilityLogits.end(), logits.getMemPtr<float>());
+    Impl::Tensor offsets(cpuPlacement, Impl::TensorDescriptor(DataType::UINT32, {4}));
+    writeOffsets(offsets, DataType::UINT32, {0, 2, 2, 5});
+    Batch batch;
+    batch.insert("predictions", Impl::RaggedTensor(logits, offsets, 5));
+    map<string, InferenceOutputValue> outputs = placed->inferLogical(batch);
+    EXPECT_FALSE(outputs.contains("loss"));
+    ASSERT_TRUE(outputs.contains("probabilities"));
+    ASSERT_TRUE(holds_alternative<Impl::RaggedTensor>(outputs.at("probabilities")));
+    expectProbabilitiesOfActiveTokens(get<Impl::RaggedTensor>(outputs.at("probabilities")), kProbabilityLogits, 5);
+    filesystem::remove_all(archiveDir);
+}

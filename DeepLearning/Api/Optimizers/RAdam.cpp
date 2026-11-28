@@ -19,6 +19,7 @@ RAdam::RAdam(uint64_t originalId) : Optimizer(originalId) {}
 shared_ptr<ThorImplementation::Optimizer> RAdam::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
     auto physicalRAdam = make_shared<ThorImplementation::RAdam>(getId(), alpha, beta1, beta2, epsilon);
+    applyStateStorageOptions(*physicalRAdam);
     physicalRAdam->setT(shouldInitializeStateAsNew() ? 0.0f : t);
     return physicalRAdam;
 }
@@ -77,6 +78,7 @@ json RAdam::architectureJson() const {
     j["beta1"] = beta1;
     j["beta2"] = beta2;
     j["epsilon"] = epsilon;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -112,6 +114,8 @@ json RAdam::serialize(thor_file::TarWriter& archiveWriter,
         j["t"] = physicalRAdam->getT();
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -138,6 +142,7 @@ shared_ptr<Optimizer> RAdam::deserialize(shared_ptr<thor_file::TarReader>& archi
     }
 
     RAdam radam(originalId);
+    radam.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     radam.t = t;
     radam.alpha = alpha;
     radam.beta1 = beta1;

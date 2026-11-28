@@ -63,10 +63,12 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
               bool useAlibiMask,
               std::optional<double> attentionScale,
               float sdpaDropoutProbability,
-              int64_t dropoutSeed,
+              std::optional<int64_t> dropoutSeed,
               int64_t dropoutOffset,
               float outputDropoutProbability,
-              int64_t outputDropoutSeed,
+              std::optional<int64_t> outputDropoutSeed,
+              std::shared_ptr<ThorImplementation::StampSeedsByDevice> sdpaDropoutStampSeeds,
+              std::shared_ptr<ThorImplementation::StampSeedsByDevice> outputDropoutStampSeeds,
               std::optional<Tensor> residualInput,
               std::optional<RaggedTensor> raggedResidualInput,
               Tensor keyInput,
@@ -135,6 +137,8 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
           dropoutOffset(dropoutOffset),
           outputDropoutProbability(outputDropoutProbability),
           outputDropoutSeed(outputDropoutSeed),
+          sdpaDropoutStampSeeds(std::move(sdpaDropoutStampSeeds)),
+          outputDropoutStampSeeds(std::move(outputDropoutStampSeeds)),
           residualInput(std::move(residualInput)),
           raggedResidualInput(std::move(raggedResidualInput)),
           epilogue(std::move(epilogue)),
@@ -263,13 +267,14 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
     // source-compatible alias for older callers.
     float getSdpaDropoutProbability() const { return sdpaDropoutProbability; }
     float getDropoutProbability() const { return getSdpaDropoutProbability(); }
-    int64_t getSdpaDropoutSeed() const { return dropoutSeed; }
+    // A dropout seed if one was given; unset, it comes from the network's seed (Network::setSeed).
+    std::optional<int64_t> getSdpaDropoutSeed() const { return dropoutSeed; }
     int64_t getSdpaDropoutOffset() const { return dropoutOffset; }
     // Backward-compatible aliases.
-    int64_t getDropoutSeed() const { return getSdpaDropoutSeed(); }
+    std::optional<int64_t> getDropoutSeed() const { return getSdpaDropoutSeed(); }
     int64_t getDropoutOffset() const { return getSdpaDropoutOffset(); }
     float getOutputDropoutProbability() const { return outputDropoutProbability; }
-    int64_t getOutputDropoutSeed() const { return outputDropoutSeed; }
+    std::optional<int64_t> getOutputDropoutSeed() const { return outputDropoutSeed; }
     std::optional<Tensor> getResidualInput() const { return residualInput; }
     std::optional<RaggedTensor> getRaggedResidualInput() const { return raggedResidualInput; }
     bool getUseResidual() const { return residualInput.has_value(); }
@@ -332,10 +337,13 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
     bool useAlibiMask;
     std::optional<double> attentionScale;
     float sdpaDropoutProbability;
-    int64_t dropoutSeed;
+    std::optional<int64_t> dropoutSeed;
     int64_t dropoutOffset;
     float outputDropoutProbability;
-    int64_t outputDropoutSeed;
+    std::optional<int64_t> outputDropoutSeed;
+    // Unset seeds: each stamp's, set in createPhysicalLayer and read by the expression's prepare.
+    std::shared_ptr<ThorImplementation::StampSeedsByDevice> sdpaDropoutStampSeeds;
+    std::shared_ptr<ThorImplementation::StampSeedsByDevice> outputDropoutStampSeeds;
     std::optional<Tensor> residualInput;
     std::optional<RaggedTensor> raggedResidualInput;
     const std::optional<ThorImplementation::Expression> epilogue;

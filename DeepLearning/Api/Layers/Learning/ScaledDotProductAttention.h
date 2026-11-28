@@ -46,7 +46,8 @@ class ScaledDotProductAttention : public CustomLayer {
                               bool useAlibiMask,
                               std::optional<double> attentionScale,
                               float dropoutProbability,
-                              int64_t dropoutSeed,
+                              std::optional<int64_t> dropoutSeed,
+                              std::shared_ptr<ThorImplementation::StampSeedsByDevice> dropoutStampSeeds,
                               int64_t dropoutOffset,
                               std::optional<Tensor> querySequenceLengthsInput,
                               std::optional<Tensor> keyValueSequenceLengthsInput,
@@ -98,6 +99,7 @@ class ScaledDotProductAttention : public CustomLayer {
           attentionScale(attentionScale),
           dropoutProbability(dropoutProbability),
           dropoutSeed(dropoutSeed),
+          dropoutStampSeeds(std::move(dropoutStampSeeds)),
           dropoutOffset(dropoutOffset),
           querySequenceLengthsInput(std::move(querySequenceLengthsInput)),
           keyValueSequenceLengthsInput(std::move(keyValueSequenceLengthsInput)),
@@ -165,7 +167,8 @@ class ScaledDotProductAttention : public CustomLayer {
     bool getUseAlibiMask() const { return useAlibiMask; }
     std::optional<double> getAttentionScale() const { return attentionScale; }
     float getDropoutProbability() const { return dropoutProbability; }
-    int64_t getDropoutSeed() const { return dropoutSeed; }
+    // The dropout seed if one was given; unset, it comes from the network's seed (Network::setSeed).
+    std::optional<int64_t> getDropoutSeed() const { return dropoutSeed; }
     int64_t getDropoutOffset() const { return dropoutOffset; }
     bool getUseSequenceLengths() const { return querySequenceLengthsInput.has_value(); }
     bool getUseRaggedInput() const { return queryRaggedInput.has_value() || keyRaggedInput.has_value(); }
@@ -210,7 +213,9 @@ class ScaledDotProductAttention : public CustomLayer {
     bool useAlibiMask;
     std::optional<double> attentionScale;
     float dropoutProbability;
-    int64_t dropoutSeed;
+    std::optional<int64_t> dropoutSeed;
+    // Unset seed: each stamp's seed, set in createPhysicalLayer and read by the expression's prepare.
+    std::shared_ptr<ThorImplementation::StampSeedsByDevice> dropoutStampSeeds;
     int64_t dropoutOffset;
     std::optional<Tensor> querySequenceLengthsInput;
     std::optional<Tensor> keyValueSequenceLengthsInput;

@@ -86,6 +86,13 @@ vector<float> readCpuTensor(const Tensor& tensor) {
                 values[i] = __half2float(ptr[i]);
             break;
         }
+        case DataType::BF16: {
+            // Adam's moments for these FP16 weights (its state follows the weights).
+            const auto* ptr = static_cast<const __nv_bfloat16*>(tensor.getMemPtr());
+            for (uint64_t i = 0; i < values.size(); ++i)
+                values[i] = __bfloat162float(ptr[i]);
+            break;
+        }
         case DataType::FP32: {
             const auto* ptr = static_cast<const float*>(tensor.getMemPtr());
             for (uint64_t i = 0; i < values.size(); ++i)

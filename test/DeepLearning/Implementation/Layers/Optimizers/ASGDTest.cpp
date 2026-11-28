@@ -162,13 +162,14 @@ TEST(ASGDTest, ConstructorGettersSettersAndHyperParameters) {
     EXPECT_FLOAT_EQ(asgd.getT(), 7.0f);
 
     std::unordered_map<std::string, float> params = asgd.getAllHyperParameters();
-    ASSERT_EQ(params.size(), 6u);
+    ASSERT_EQ(params.size(), 7u);
     expectMapHasValue(params, "t", 7.0f);
     expectMapHasValue(params, "alpha", 0.02f);
     expectMapHasValue(params, "lambd", 2e-4f);
     expectMapHasValue(params, "power", 0.5f);
     expectMapHasValue(params, "t0", 10.0f);
     expectMapHasValue(params, "weightDecay", 0.03f);
+    expectMapHasValue(params, "stateRoundStep", 0.0f);
 }
 
 TEST(ASGDTest, DenseUpdateAndAveragedWeightsMatchReference) {

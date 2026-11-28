@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -24,22 +26,15 @@ struct Adam::RuntimeState {
 
 namespace {
 
-shared_ptr<Adam::RuntimeState> makeRuntimeState(float alpha,
-                                                float beta1,
-                                                float beta2,
-                                                float epsilon,
-                                                bool amsgrad,
-                                                float t = 0.0f) {
+shared_ptr<Adam::RuntimeState> makeRuntimeState(float alpha, float beta1, float beta2, float epsilon, bool amsgrad, float t = 0.0f) {
     return make_shared<Adam::RuntimeState>(Adam::RuntimeState{alpha, beta1, beta2, epsilon, t, amsgrad});
 }
 
+// m and v are rounded stochastically when stored in BF16; vhat, a running maximum, to nearest.
 vector<CustomOptimizerStateSpec> adamStateSpecs(bool amsgrad) {
-    vector<CustomOptimizerStateSpec> specs{
-        CustomOptimizerStateSpec::sameShapeAsWeights("m", DataType::FP32),
-        CustomOptimizerStateSpec::sameShapeAsWeights("v", DataType::FP32),
-    };
+    vector<CustomOptimizerStateSpec> specs{CustomOptimizerStateSpec::optimizerState("m"), CustomOptimizerStateSpec::optimizerState("v")};
     if (amsgrad) {
-        specs.push_back(CustomOptimizerStateSpec::sameShapeAsWeights("vhat", DataType::FP32));
+        specs.push_back(CustomOptimizerStateSpec::optimizerState("vhat", CustomOptimizerStateRounding::Nearest));
     }
     return specs;
 }
@@ -59,6 +54,9 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         // alphaT is the bias-corrected learning rate computed on CPU and passed
         // in as a runtime scalar. The raw gradient is normalized here so the same
         // expression works for dense, dense-fused, sparse-row, and sparse-row-fused updates.
+        //
+        // The states are returned in FP32; CustomOptimizer rounds each into its storage's dtype (state specs above),
+        // and the weights' update uses the FP32 values.
         auto alphaT = context.runtimeScalar("alphaT", DataType::FP32, DataType::FP32);
         auto invBatchLossScale = context.runtimeScalar("invBatchLossScale", DataType::FP32, DataType::FP32);
 
@@ -76,6 +74,7 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         Expression mNext = beta1Expr * m + oneMinusBeta1Expr * g;
         Expression vNext = beta2Expr * v + oneMinusBeta2Expr * g * g;
         Expression denominatorSecondMoment = vNext;
+
         CustomOptimizerUpdateExpression update{{
             {"weights", Expression::constantScalar(0.0f)},
             {"m", mNext},
@@ -109,8 +108,7 @@ CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<Adam::
         const float alphaT = static_cast<float>(alphaT64);
         const float invBatchLossScale = 1.0f / (static_cast<float>(batchSize) * lossScalingFactor);
 
-        return unordered_map<string, float>{{namePrefix + "alphaT", alphaT},
-                                            {namePrefix + "invBatchLossScale", invBatchLossScale}};
+        return unordered_map<string, float>{{namePrefix + "alphaT", alphaT}, {namePrefix + "invBatchLossScale", invBatchLossScale}};
     };
 }
 
@@ -145,8 +143,10 @@ CustomOptimizer::HyperParameterRestoreBuilder makeHyperParameterRestoreBuilder(s
 }
 }  // namespace
 
-Adam::Adam(uint64_t id, float alpha, float beta1, float beta2, float epsilon, bool amsgrad)
-    : Adam(id, makeRuntimeState(alpha, beta1, beta2, epsilon, amsgrad)) {}
+Adam::Adam(uint64_t id, float alpha, float beta1, float beta2, float epsilon, bool amsgrad, std::optional<DataType> stateDataType)
+    : Adam(id, makeRuntimeState(alpha, beta1, beta2, epsilon, amsgrad)) {
+    setStateDataType(stateDataType);
+}
 
 Adam::Adam(uint64_t id, shared_ptr<RuntimeState> runtimeState)
     : CustomOptimizer(id,
@@ -182,13 +182,15 @@ void Adam::setBeta2(float beta2) { runtimeState->beta2 = beta2; }
 void Adam::setEpsilon(float epsilon) { runtimeState->epsilon = epsilon; }
 
 shared_ptr<Optimizer> Adam::clone() const {
-    return shared_ptr<Adam>(new Adam(getId(),
-                                     makeRuntimeState(runtimeState->alpha,
-                                                      runtimeState->beta1,
-                                                      runtimeState->beta2,
-                                                      runtimeState->epsilon,
-                                                      runtimeState->amsgrad,
-                                                      runtimeState->t)));
+    shared_ptr<Adam> copy(new Adam(getId(),
+                                   makeRuntimeState(runtimeState->alpha,
+                                                    runtimeState->beta1,
+                                                    runtimeState->beta2,
+                                                    runtimeState->epsilon,
+                                                    runtimeState->amsgrad,
+                                                    runtimeState->t)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

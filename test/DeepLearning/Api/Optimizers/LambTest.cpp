@@ -187,7 +187,7 @@ TEST(LambApi, BuilderCustomValuesStampAndCompilePhysicalLamb) {
     EXPECT_EQ(v.getDimensions(), weights.getDimensions());
 
     std::unordered_map<std::string, float> params = physicalLamb->getAllHyperParameters();
-    ASSERT_EQ(params.size(), 7u);
+    ASSERT_EQ(params.size(), 8u);
     EXPECT_FLOAT_EQ(params.at("t"), 0.0f);
     EXPECT_FLOAT_EQ(params.at("alpha"), alpha);
     EXPECT_FLOAT_EQ(params.at("beta1"), beta1);
@@ -195,6 +195,7 @@ TEST(LambApi, BuilderCustomValuesStampAndCompilePhysicalLamb) {
     EXPECT_FLOAT_EQ(params.at("epsilon"), epsilon);
     EXPECT_FLOAT_EQ(params.at("weightDecay"), weightDecay);
     EXPECT_FLOAT_EQ(params.at("trustRatioEpsilon"), trustRatioEpsilon);
+    EXPECT_FLOAT_EQ(params.at("stateRoundStep"), 0.0f);
 }
 
 TEST(LambApi, InitializeFirstStampZerosMomentParameters) {

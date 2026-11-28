@@ -2,6 +2,7 @@
 #include <optional>
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
+#include "Utilities/Expression/StochasticRound.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
 #include <algorithm>
@@ -1063,6 +1064,9 @@ static void emitRequiredHeaders(const PhysicalExpression& expr, std::ostringstre
     // isnan, isinf), so do not emit that legacy include for JIT sources.
     if (expressionUsesOp(expr, ExprOp::DIGAMMA)) {
         emitDigammaHelperDefinition(ss);
+    }
+    if (expressionUsesOp(expr, ExprOp::STOCHASTIC_ROUND_BF16)) {
+        ss << kStochasticRoundBf16DeviceSource;
     }
 }
 
@@ -2778,6 +2782,11 @@ static std::string emitBinaryComputeExpr(ExprOp op, const std::string& a, const 
         case ExprOp::MAX_GRAD_RIGHT:
             return castScalarExpr(
                 "((" + a_f + " < " + b_f + ") ? 1.0f : ((" + a_f + " > " + b_f + ") ? 0.0f : 0.5f))", DataType::FP32, compute_dtype);
+
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+            // Scalar paths only: the node's compute dtype is FP32, which keeps a stage holding it off the packed
+            // 16-bit paths, and it is not in the float2 / logical-transpose vector lists.
+            return castScalarExpr("thor_stochastic_round_bf16(" + a_f + ", " + b_f + ")", DataType::FP32, compute_dtype);
 
         default:
             throw runtime_error("Unsupported binary op in fused stage emitter.");

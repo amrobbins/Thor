@@ -8,9 +8,11 @@
 using namespace ThorImplementation;
 using namespace std;
 
+// The raw loss is [batch][d0]...[dn], or [batch] alone: one loss an example (a loss on logits [batch][classes], whose
+// API raw loss is [1]). [batch] reduces like [batch][1]: BATCH and PER_OUTPUT over the batch, PER_EXAMPLE nothing.
 vector<uint32_t> LossShaper::getReductionAxes(const vector<uint64_t>& inputDimensions,
                                                OutputLossType outputLossType) {
-    THOR_THROW_IF_FALSE(inputDimensions.size() >= 2);
+    THOR_THROW_IF_FALSE(inputDimensions.size() >= 1);
 
     if (outputLossType == OutputLossType::BATCH) {
         vector<uint32_t> axes(inputDimensions.size());
@@ -42,7 +44,7 @@ std::optional<Tensor> LossShaper::createFeatureOutputTensor() {
     THOR_THROW_IF_FALSE(featureInput.has_value());
 
     vector<unsigned long> inputDimensions = featureInput.value().getDescriptor().getDimensions();
-    THOR_THROW_IF_FALSE(inputDimensions.size() >= 2);
+    THOR_THROW_IF_FALSE(inputDimensions.size() >= 1);
     vector<unsigned long> outputDimensions = getOutputDimensions(inputDimensions, outputLossType);
 
     Tensor outputTensor;
@@ -112,7 +114,13 @@ void LossShaper::backProp(std::optional<Tensor> dataIn, std::optional<Tensor> er
 }
 
 vector<uint64_t> LossShaper::getOutputDimensions(vector<uint64_t> inputDimensions, OutputLossType outputLossType) {
-    THOR_THROW_IF_FALSE(inputDimensions.size() >= 2);
+    THOR_THROW_IF_FALSE(inputDimensions.size() >= 1);
+    if (inputDimensions.size() == 1) {
+        // [batch]: one loss an example. BATCH and PER_OUTPUT average it over the batch into [1]; PER_EXAMPLE keeps it.
+        if (outputLossType == OutputLossType::PER_EXAMPLE) return inputDimensions;
+        THOR_THROW_IF_FALSE(outputLossType == OutputLossType::BATCH || outputLossType == OutputLossType::PER_OUTPUT);
+        return {1};
+    }
 
     if (outputLossType == OutputLossType::BATCH) {
         // Sum all non-batch losses and average those per-example sums across the batch.

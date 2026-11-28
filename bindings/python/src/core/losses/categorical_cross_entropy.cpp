@@ -251,8 +251,17 @@ void bind_categorical_cross_entropy(nb::module_ &losses) {
         R"nbdoc(Construct a dense or rank-1 ragged dense-target categorical cross-entropy loss.)nbdoc");
 
     categorical_cross_entropy.def("get_predictions", [](const CategoricalCrossEntropy& self) -> nb::object {
-        if (self.isRagged()) return nb::cast(self.getRaggedPredictions());
+        // softmax(logits): the loss's probabilities output (ragged: on the logits' partition), or the Softmax of the
+        // logits beside a loss a class (RAW / PER_OUTPUT with dense labels).
+        if (self.isRagged()) {
+            if (self.hasRaggedProbabilities()) return nb::cast(self.getRaggedProbabilities());
+            return nb::cast(self.getRaggedPredictions());
+        }
         return nb::cast(self.getPredictions());
+    });
+    categorical_cross_entropy.def("get_logits", [](const CategoricalCrossEntropy& self) -> nb::object {
+        if (self.isRagged()) return nb::cast(self.getRaggedPredictions());
+        return nb::cast(self.Loss::getPredictions());
     });
     categorical_cross_entropy.def("get_labels", [](const CategoricalCrossEntropy& self) -> nb::object {
         if (self.isRagged()) return nb::cast(self.getRaggedLabels());
@@ -294,6 +303,10 @@ The per-example dense categorical cross-entropy is then:
 
 For ragged inputs, ``raw`` preserves the partition, ``per_example`` sums over all active tokens/classes in each logical row, and ``batch`` averages those row sums over valid logical examples. ``per_output`` is undefined for ragged input.
 
+``get_predictions()`` is softmax(logits) (ragged: on the logits' partition): for ``batch``, ``per_example`` and ``none`` it is
+written by the fused loss's launch when something consumes it; for ``raw`` and ``per_output`` (a loss a class) it is a
+Softmax of the logits beside the loss. ``get_logits()`` is the predictions input.
+
 Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and rank-1 ragged sparse targets are supported.
 )nbdoc";
 
@@ -312,8 +325,13 @@ Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and r
            LossShape reported_loss_shape,
            std::optional<float> loss_weight,
            std::optional<int64_t> ignore_index,
-           nb::object maskObject) {
+           nb::object maskObject,
+           float label_smoothing) {
             const string loss_name = "SparseCategoricalCrossEntropy instance";
+            if (!(label_smoothing >= 0.0f && label_smoothing <= 1.0f)) {
+                string error_message = loss_name + ": label_smoothing must be between 0 and 1";
+                throw nb::value_error(error_message.c_str());
+            }
             if (ignore_index.has_value() && (ignore_index.value() < 0 || ignore_index.value() > int64_t(std::numeric_limits<uint32_t>::max()))) {
                 string error_message = loss_name + ": ignore_index must be between 0 and UINT32_MAX";
                 throw nb::value_error(error_message.c_str());
@@ -379,6 +397,7 @@ Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and r
             builder.numClasses(uint32_t(num_classes)).lossDataType(loss_data_type).lossWeight(loss_weight.value_or(1.0f));
             if (ignore_index.has_value())
                 builder.ignoreIndex(uint32_t(ignore_index.value()));
+            builder.labelSmoothing(label_smoothing);
             setReportedLossShape(builder, reported_loss_shape);
             SparseCategoricalCrossEntropy built = builder.build();
 
@@ -394,6 +413,7 @@ Use SparseCategoricalCrossEntropy when labels are integer class ids; dense and r
         "loss_weight"_a.none() = nb::none(),
         "ignore_index"_a.none() = nb::none(),
         "mask"_a = nb::none(),
+        "label_smoothing"_a = 0.0f,
         R"nbdoc(Construct a dense or rank-1 ragged sparse categorical cross-entropy loss.)nbdoc");
 
     sparse_categorical_cross_entropy.attr("__doc__") = R"nbdoc(
@@ -417,6 +437,9 @@ ignore_index : int, optional keyword-only
 mask : thor.Tensor or thor.RaggedTensor, optional keyword-only
     Dense inputs use a prefix-shaped mask. Ragged inputs require a scalar-per-token ragged mask with the exact same row partition.
     Boolean/uint8/fp16/fp32 masks are supported. Entries > 0.5 are valid; masked entries contribute zero loss and zero gradient.
+label_smoothing : float, default 0.0, keyword-only
+    Epsilon in [0, 1]: the target is (1 - epsilon) at the class id plus epsilon / num_classes at every class. It applies to
+    the training gradient and the reported loss alike.
 
 Notes
 -----
@@ -424,7 +447,9 @@ Sparse categorical cross-entropy is logits-native: it computes logsumexp(logits)
 without materializing a separate softmax tensor or a per-class raw loss tensor. The raw loss shape is
 the predictions prefix shape, e.g. predictions [B, S, V] produce raw loss [B, S].
 
-The logits gradient is dense and equivalent to softmax(logits) - one_hot(class_id).
+The logits gradient is dense and equivalent to softmax(logits) - one_hot(class_id) (minus the smoothed target with
+label_smoothing). ``get_predictions()`` is softmax(logits) (ragged: on the logits' partition), written by the same kernel
+launch when something consumes it; ``get_logits()`` is the predictions input.
 For ragged inputs, ``raw`` is one scalar per active token and preserves the prediction row partition; ``per_example`` and
 ``batch`` use ragged row reductions. ``per_output`` is undefined.
 )nbdoc";

@@ -526,9 +526,13 @@ std::vector<PoolSlot> buildPool(const Options& opts, const CaseConfig& cfg, int 
     } else if (cfg.optimizer == "nesterov") {
         optimizer = std::make_shared<Sgd>(1, 0.01f, 0.0f, 0.9f, true);
     } else if (cfg.optimizer == "adam") {
-        optimizer = std::make_shared<Adam>(1, 0.001f, 0.9f, 0.999f, 1e-8f);
+        // m and v in FP32, as every "adam" row measured so far (Adam's default is now by the weights: BF16 here).
+        optimizer = std::make_shared<Adam>(1, 0.001f, 0.9f, 0.999f, 1e-8f, /*amsgrad=*/false, DataType::FP32);
+    } else if (cfg.optimizer == "adam_bf16") {
+        // m and v stored in BF16 (stochastic rounding): half the state's traffic.
+        optimizer = std::make_shared<Adam>(1, 0.001f, 0.9f, 0.999f, 1e-8f, /*amsgrad=*/false, DataType::BF16);
     } else {
-        throw std::invalid_argument("Unsupported optimizer mode: " + cfg.optimizer + " (sgd, momentum, nesterov, adam)");
+        throw std::invalid_argument("Unsupported optimizer mode: " + cfg.optimizer + " (sgd, momentum, nesterov, adam, adam_bf16)");
     }
     const SparseRowGradient gradient = optimizer->compileSparseRows(sharedWeights, capacity, stream);
     stream.synchronize();
@@ -924,7 +928,7 @@ void printUsage() {
               << "  THOR_EMBEDDING_BACKWARD_PROFILE_LOW_RUN_MAXS=16\n"
               << "  THOR_EMBEDDING_BACKWARD_PROFILE_ULTRA_HIGH_RUN_MINS=512\n"
               << "  THOR_EMBEDDING_BACKWARD_PROFILE_ULTRA_HIGH_TOKENS_PER_PARTIALS=1024\n"
-              << "  THOR_EMBEDDING_BACKWARD_PROFILE_OPTIMIZERS=sgd  # sgd, momentum, nesterov, adam\n"
+              << "  THOR_EMBEDDING_BACKWARD_PROFILE_OPTIMIZERS=sgd  # sgd, momentum, nesterov, adam, adam_bf16\n"
               << "  THOR_EMBEDDING_BACKWARD_PROFILE_ACTIVE_FRACTIONS=dense,1,0.5,0.25  # dense, or the ragged active fraction\n"
               << "  THOR_EMBEDDING_BACKWARD_PROFILE_VERIFY=1\n"
               << "  THOR_EMBEDDING_BACKWARD_PROFILE_FLUSH_L2=1  # a cold L2 before each timed graph and step\n";

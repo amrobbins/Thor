@@ -18,7 +18,9 @@ Adadelta::Adadelta(uint64_t originalId) : Optimizer(originalId) {}
 
 shared_ptr<ThorImplementation::Optimizer> Adadelta::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
-    return make_shared<ThorImplementation::Adadelta>(getId(), alpha, rho, epsilon);
+    auto physicalOptimizer = make_shared<ThorImplementation::Adadelta>(getId(), alpha, rho, epsilon);
+    applyStateStorageOptions(*physicalOptimizer);
+    return physicalOptimizer;
 }
 
 void Adadelta::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
@@ -64,6 +66,7 @@ json Adadelta::architectureJson() const {
     j["alpha"] = alpha;
     j["rho"] = rho;
     j["epsilon"] = epsilon;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -98,6 +101,8 @@ json Adadelta::serialize(thor_file::TarWriter& archiveWriter,
             archiveWriter.addArchiveFile(updateSquareAverageFile, updateSquareAverage.value());
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -122,6 +127,7 @@ shared_ptr<Optimizer> Adadelta::deserialize(shared_ptr<thor_file::TarReader>& ar
         updateSquareAverageFile = j.at("update_square_average_tensor").get<string>();
 
     Adadelta adadelta(originalId);
+    adadelta.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     adadelta.alpha = alpha;
     adadelta.rho = rho;
     adadelta.epsilon = epsilon;

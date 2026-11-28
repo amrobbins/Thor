@@ -68,7 +68,7 @@ class Lars : public Optimizer {
     std::optional<std::string> velocityFile;
 };
 
-class Lars::Builder {
+class Lars::Builder : public OptimizerStateDataTypeOption<Lars::Builder> {
    public:
     virtual std::shared_ptr<Lars> build() {
         if (!_alpha.has_value())
@@ -97,6 +97,8 @@ class Lars::Builder {
         THOR_THROW_IF_FALSE(lars.weightDecay >= 0.0f);
         THOR_THROW_IF_FALSE(lars.trustCoefficient > 0.0f);
         THOR_THROW_IF_FALSE(lars.epsilon > 0.0f);
+
+        applyStateDataTypeOption(lars);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

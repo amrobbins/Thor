@@ -3,6 +3,8 @@
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
 
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
@@ -32,13 +34,18 @@ bool isSupportedMaskType(DataType dataType) {
 SparseCategoricalCrossEntropyWithLogits::SparseCategoricalCrossEntropyWithLogits(DataType lossDataType,
                                                                                  optional<float> lossWeight,
                                                                                  optional<uint32_t> ignoreIndex,
-                                                                                 optional<uint32_t> raggedBatchSize)
+                                                                                 optional<uint32_t> raggedBatchSize,
+                                                                                 float labelSmoothing)
     : Loss(lossDataType),
       ignoreIndex(ignoreIndex),
       lossWeight(normalizeLossWeight(lossWeight)),
-      raggedBatchSize(raggedBatchSize) {
+      raggedBatchSize(raggedBatchSize),
+      labelSmoothing(labelSmoothing) {
     if (raggedBatchSize.has_value())
         THOR_THROW_IF_FALSE(raggedBatchSize.value() > 0);
+    if (!(labelSmoothing >= 0.0f && labelSmoothing <= 1.0f))
+        throw std::invalid_argument("SparseCategoricalCrossEntropyWithLogits: label smoothing is 0 .. 1, got " +
+                                    std::to_string(labelSmoothing) + ".");
 }
 
 vector<uint64_t> SparseCategoricalCrossEntropyWithLogits::rawLossDimensionsForFeatureInput(const vector<uint64_t> &featureInputDimensions) {
@@ -166,6 +173,7 @@ void SparseCategoricalCrossEntropyWithLogits::compileImpl() {
     THOR_THROW_IF_FALSE(labelsInput.has_value());
     THOR_THROW_IF_FALSE(featureInput.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
     THOR_THROW_IF_FALSE(featureInput.value().getDescriptor().getDataType() == DataType::FP16 ||
+                        featureInput.value().getDescriptor().getDataType() == DataType::BF16 ||
                         featureInput.value().getDescriptor().getDataType() == DataType::FP32);
     THOR_THROW_IF_FALSE(featureOutput.value().getDescriptor().getDataType() == DataType::FP16 ||
                         featureOutput.value().getDescriptor().getDataType() == DataType::FP32);
@@ -220,6 +228,12 @@ void SparseCategoricalCrossEntropyWithLogits::compileImpl() {
         THOR_THROW_IF_FALSE(sparseLabelOrMaskDimensionsMatchFeaturePrefix(maskInput.value().getDescriptor().getDimensions(), featureInputDimensions));
         THOR_THROW_IF_FALSE(isSupportedMaskType(maskInput.value().getDescriptor().getDataType()));
     }
+
+    if (probabilitiesOutput.has_value()) {
+        THOR_THROW_IF_FALSE(probabilitiesOutput.value().isInitialized());
+        THOR_THROW_IF_FALSE(probabilitiesOutput.value().getDescriptor() == featureInput.value().getDescriptor());
+        THOR_THROW_IF_FALSE(probabilitiesOutput.value().getPlacement() == featureInput.value().getPlacement());
+    }
 }
 
 uint32_t SparseCategoricalCrossEntropyWithLogits::resolveRaggedValidExampleCount(uint32_t validExampleCount) const {
@@ -269,7 +283,8 @@ void SparseCategoricalCrossEntropyWithLogits::backProp(optional<Tensor> labels, 
     (void)logits;
     (void)stream;
     THOR_THROW_IF_FALSE(lossGradient.has_value());
-    THOR_THROW_IF_FALSE(lossGradient.value().getDataType() == DataType::FP32 || lossGradient.value().getDataType() == DataType::FP16);
+    THOR_THROW_IF_FALSE(lossGradient.value().getDataType() == DataType::FP32 || lossGradient.value().getDataType() == DataType::FP16 ||
+                        lossGradient.value().getDataType() == DataType::BF16);
 }
 
 void SparseCategoricalCrossEntropyWithLogits::forward(optional<Tensor> inputTensor, bool validationPass, uint32_t validExampleCount) {
@@ -319,9 +334,14 @@ void SparseCategoricalCrossEntropyWithLogits::forward(optional<Tensor> inputTens
     activeCountReceived = false;
     finishCurrentBatchCardinality();
 
+    // The gradient is written with the loss, by the same launch. A validation pass has no backward pass to read it,
+    // so that launch computes the loss alone.
+    gradientWantedThisPass = !validationPass;
     infer(featureInput, featureOutput, stream);
-    if (!usesRaggedActiveCount())
+    if (!usesRaggedActiveCount()) {
         maskInvalidLossTail();
+        maskInvalidProbabilitiesTail();
+    }
 
     const bool releaseLabelsAfterForward = isInferenceOnly() || validationPass;
     detail::recordCompletionAndWaitOnDistinctTargetStreams(
@@ -341,6 +361,7 @@ void SparseCategoricalCrossEntropyWithLogits::forward(optional<Tensor> inputTens
 
     if (nextLayer.has_value())
         nextLayer.value()->forward(featureOutput, validationPass, currentValidExampleCount);
+    forwardProbabilitiesOutput(validationPass);
 
     if (isInferenceOnly() || validationPass)
         return;
@@ -406,6 +427,11 @@ uint64_t SparseCategoricalCrossEntropyWithLogits::logicalByteCountForward(uint64
         const auto maskBytes = activeBytes(maskInput.value());
         if (!maskBytes.has_value()) return 0;
         bytes = checkedLogicalByteAdd(bytes, maskBytes.value(), "Ragged sparse CE forward mask");
+    }
+    if (probabilitiesOutput.has_value()) {
+        const auto probabilitiesBytes = activeBytes(probabilitiesOutput.value());
+        if (!probabilitiesBytes.has_value()) return 0;
+        bytes = checkedLogicalByteAdd(bytes, probabilitiesBytes.value(), "Ragged sparse CE forward probabilities");
     }
     return checkedLogicalByteAdd(bytes, lossBytes.value(), "Ragged sparse CE forward output");
 }
@@ -493,103 +519,63 @@ void SparseCategoricalCrossEntropyWithLogits::launchForCurrentTypes() {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     THOR_THROW_IF_FALSE(featureOutput.has_value());
     THOR_THROW_IF_FALSE(labelsInput.has_value());
+    THOR_THROW_IF_FALSE(!usesRaggedActiveCount() || activeCountInput.has_value());
 
-    const DataType logitsType = featureInput.value().getDescriptor().getDataType();
-    const DataType lossType = featureOutput.value().getDescriptor().getDataType();
-    const DataType labelsType = labelsInput.value().getDescriptor().getDataType();
-    const DataType maskType = maskInput.has_value() ? maskInput.value().getDescriptor().getDataType() : DataType::UINT8;
-
-#define LAUNCH_WITH_MASK(LABEL_CPP_TYPE, LOGIT_CPP_TYPE, LOSS_CPP_TYPE, MASK_CPP_TYPE) \
-    do { \
-        if (usesRaggedActiveCount()) { \
-            THOR_THROW_IF_FALSE(activeCountInput.has_value()); \
-            launchRaggedSparseCategoricalCrossEntropyWithLogits<LABEL_CPP_TYPE, LOGIT_CPP_TYPE, LOSS_CPP_TYPE, MASK_CPP_TYPE>( \
-                labelsInput.value().getMemPtr(), \
-                featureInput.value().getMemPtr(), \
-                maskInput.has_value() ? maskInput.value().getMemPtr() : nullptr, \
-                featureOutput.value().getMemPtr(), \
-                isInferenceOnly() ? nullptr : errorOutput.value().getMemPtr(), \
-                activeCountInput.value().getMemPtr(), \
-                activeCountInput.value().getDataType(), \
-                numClasses, \
-                numRows, \
-                !isInferenceOnly(), \
-                lossScalingFactor, \
-                materializeLossWeight(lossWeight), \
-                ignoreIndex.has_value(), \
-                ignoreIndex.value_or(0), \
-                maskInput.has_value(), \
-                stream); \
-        } else { \
-            launchSparseCategoricalCrossEntropyWithLogits<LABEL_CPP_TYPE, LOGIT_CPP_TYPE, LOSS_CPP_TYPE, MASK_CPP_TYPE>( \
-                labelsInput.value().getMemPtr(), \
-                featureInput.value().getMemPtr(), \
-                maskInput.has_value() ? maskInput.value().getMemPtr() : nullptr, \
-                featureOutput.value().getMemPtr(), \
-                isInferenceOnly() ? nullptr : errorOutput.value().getMemPtr(), \
-                numClasses, \
-                numRows, \
-                !isInferenceOnly(), \
-                lossScalingFactor, \
-                materializeLossWeight(lossWeight), \
-                ignoreIndex.has_value(), \
-                ignoreIndex.value_or(0), \
-                maskInput.has_value(), \
-                stream); \
-        } \
-    } while (false)
-
-#define DISPATCH_MASK(LABEL_CPP_TYPE, LOGIT_CPP_TYPE, LOSS_CPP_TYPE) \
-    do { \
-        if (maskType == DataType::BOOLEAN) { \
-            LAUNCH_WITH_MASK(LABEL_CPP_TYPE, LOGIT_CPP_TYPE, LOSS_CPP_TYPE, bool); \
-        } else if (maskType == DataType::UINT8) { \
-            LAUNCH_WITH_MASK(LABEL_CPP_TYPE, LOGIT_CPP_TYPE, LOSS_CPP_TYPE, uint8_t); \
-        } else if (maskType == DataType::FP16) { \
-            LAUNCH_WITH_MASK(LABEL_CPP_TYPE, LOGIT_CPP_TYPE, LOSS_CPP_TYPE, half); \
-        } else if (maskType == DataType::FP32) { \
-            LAUNCH_WITH_MASK(LABEL_CPP_TYPE, LOGIT_CPP_TYPE, LOSS_CPP_TYPE, float); \
-        } else { \
-            THOR_UNREACHABLE(); \
-        } \
-    } while (false)
-
-#define DISPATCH_LOSS(LABEL_CPP_TYPE, LOGIT_CPP_TYPE) \
-    do { \
-        if (lossType == DataType::FP16) { \
-            DISPATCH_MASK(LABEL_CPP_TYPE, LOGIT_CPP_TYPE, half); \
-        } else if (lossType == DataType::FP32) { \
-            DISPATCH_MASK(LABEL_CPP_TYPE, LOGIT_CPP_TYPE, float); \
-        } else { \
-            THOR_UNREACHABLE(); \
-        } \
-    } while (false)
-
-#define DISPATCH_LOGITS(LABEL_CPP_TYPE) \
-    do { \
-        if (logitsType == DataType::FP16) { \
-            DISPATCH_LOSS(LABEL_CPP_TYPE, half); \
-        } else if (logitsType == DataType::FP32) { \
-            DISPATCH_LOSS(LABEL_CPP_TYPE, float); \
-        } else { \
-            THOR_UNREACHABLE(); \
-        } \
-    } while (false)
-
-    if (labelsType == DataType::UINT8) {
-        DISPATCH_LOGITS(uint8_t);
-    } else if (labelsType == DataType::UINT16) {
-        DISPATCH_LOGITS(uint16_t);
-    } else if (labelsType == DataType::UINT32) {
-        DISPATCH_LOGITS(uint32_t);
-    } else {
-        THOR_UNREACHABLE();
+    // The kernel writes dL/dlogits with the loss (one read of the logits for both).
+    SparseCategoricalCrossEntropyWithLogitsArgs args;
+    args.logits = featureInput.value().getMemPtr();
+    args.logitsDataType = featureInput.value().getDescriptor().getDataType();
+    args.gradient = isInferenceOnly() || !gradientWantedThisPass ? nullptr : errorOutput.value().getMemPtr();
+    // The probabilities when something consumes them (every row of the launch, whatever its label).
+    args.probabilities = probabilitiesOutput.has_value() ? probabilitiesOutput.value().getMemPtr() : nullptr;
+    args.labels = labelsInput.value().getMemPtr();
+    args.labelsDataType = labelsInput.value().getDescriptor().getDataType();
+    args.loss = featureOutput.value().getMemPtr();
+    args.lossDataType = featureOutput.value().getDescriptor().getDataType();
+    if (maskInput.has_value()) {
+        args.mask = maskInput.value().getMemPtr();
+        args.maskDataType = maskInput.value().getDescriptor().getDataType();
     }
+    // Dense: the rows of the batch's valid examples only (the loss and gradient tails are zeroed by Loss, the logits
+    // and labels past them are not this batch's). Ragged: the active rows, from the host partition published on the
+    // active-count carrier. This runs once every input has arrived, and the carrier's input publishes this batch's
+    // partition before it notifies its consumers, so the count is this batch's; the launch then covers exactly those
+    // rows (no block for inactive capacity, no device read of the count). Rows from the count on are neither read nor
+    // written either way. Without a publication (an implementation fixture with no network) the kernel reads the
+    // device count instead, over a launch sized for the whole capacity.
+    if (!usesRaggedActiveCount()) {
+        args.rows = validRowsThisBatch();
+    } else {
+        const optional<uint64_t> published =
+            RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(activeCountInput.value());
+        if (published.has_value()) {
+            if (published.value() > numRows) {
+                throw runtime_error("SparseCategoricalCrossEntropyWithLogits: " + to_string(published.value()) +
+                                    " active rows published against a capacity of " + to_string(numRows) + ".");
+            }
+            args.rows = published.value();
+        } else {
+            args.rows = numRows;
+            args.activeRowCount = activeCountInput.value().getMemPtr();
+            args.activeRowCountDataType = activeCountInput.value().getDataType();
+        }
+    }
+    args.classes = numClasses;
+    const float weight = materializeLossWeight(lossWeight);
+    args.gradientScale = static_cast<float>(lossScalingFactor) * weight;
+    args.lossScale = weight;
+    args.ignoreIndex = ignoreIndex;
+    args.labelSmoothing = labelSmoothing;
+    launchSparseCategoricalCrossEntropyWithLogits(args, stream);
+}
 
-#undef DISPATCH_LOGITS
-#undef DISPATCH_LOSS
-#undef DISPATCH_MASK
-#undef LAUNCH_WITH_MASK
+uint64_t SparseCategoricalCrossEntropyWithLogits::validRowsThisBatch() const {
+    const vector<uint64_t> dimensions = featureInput.value().getDescriptor().getDimensions();
+    if (dimensions.size() < 2)
+        return numRows;  // a single row [classes]: no batch axis
+    const uint64_t capacity = getPhysicalBatchCapacity();
+    THOR_THROW_IF_FALSE(numRows % capacity == 0);
+    return static_cast<uint64_t>(numRows) / capacity * getValidExampleCount();
 }
 
 string SparseCategoricalCrossEntropyWithLogits::getType() { return "SparseCategoricalCrossEntropyWithLogits"; }

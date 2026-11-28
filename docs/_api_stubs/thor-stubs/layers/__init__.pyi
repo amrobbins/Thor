@@ -254,7 +254,7 @@ class AdaptiveLayerNorm(MultiConnectionLayer):
     def get_use_ragged(self) -> bool: ...
 
 class Attention(CustomLayer):
-    def __init__(self, network: thor.Network, query_input: object, key_input: object, value_input: object, num_heads: int, num_key_value_heads: int | None = None, head_dim: int | None = None, value_dim: int | None = None, output_features: int | None = None, has_bias: bool | None = False, mask_kind: str = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, use_rope: bool | None = False, rope_rotary_dim: int = 0, rope_base: float = 10000.0, rope_position_offset: int = 0, rope_interleaved: bool = False, rope_scaling_kind: str = 'none', rope_scaling_factor: float = 1.0, rope_original_max_position_embeddings: int = 0, rope_attention_factor: float | None = None, rope_yarn_beta_fast: float | None = 32.0, rope_yarn_beta_slow: float = 1.0, rope_llama3_low_freq_factor: float = 1.0, rope_llama3_high_freq_factor: float = 4.0, rope_long_rope_short_factors: Sequence[float] = [], rope_long_rope_long_factors: Sequence[float] = [], weights_data_type: thor.DataType | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, weights_initializer: thor.initializers.Initializer | None = None, bias_initializer: thor.initializers.Initializer | None = None, optimizer: thor.optimizers.Optimizer | None = None, rope_in_place: bool = False, sdpa_dropout_probability: float = 0.0, sdpa_dropout_seed: int = 0, sdpa_dropout_offset: int = 0, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, score_bias_input: thor.Tensor | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, rope_query_position_offset: int | None = None, rope_key_position_offset: int | None = None, rope_query_position_offsets: thor.Tensor | None = None, rope_key_position_offsets: thor.Tensor | None = None, output_dropout_probability: float | None = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None, dropout_probability: float | None = None, dropout_seed: int | None = None, dropout_offset: int | None = None) -> None:
+    def __init__(self, network: thor.Network, query_input: object, key_input: object, value_input: object, num_heads: int, num_key_value_heads: int | None = None, head_dim: int | None = None, value_dim: int | None = None, output_features: int | None = None, has_bias: bool | None = False, mask_kind: str = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, use_rope: bool | None = False, rope_rotary_dim: int = 0, rope_base: float = 10000.0, rope_position_offset: int = 0, rope_interleaved: bool = False, rope_scaling_kind: str = 'none', rope_scaling_factor: float = 1.0, rope_original_max_position_embeddings: int = 0, rope_attention_factor: float | None = None, rope_yarn_beta_fast: float | None = 32.0, rope_yarn_beta_slow: float = 1.0, rope_llama3_low_freq_factor: float = 1.0, rope_llama3_high_freq_factor: float = 4.0, rope_long_rope_short_factors: Sequence[float] = [], rope_long_rope_long_factors: Sequence[float] = [], weights_data_type: thor.DataType | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, weights_initializer: thor.initializers.Initializer | None = None, bias_initializer: thor.initializers.Initializer | None = None, optimizer: thor.optimizers.Optimizer | None = None, rope_in_place: bool = False, sdpa_dropout_probability: float = 0.0, sdpa_dropout_seed: int | None = None, sdpa_dropout_offset: int | None = 0, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, score_bias_input: thor.Tensor | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, rope_query_position_offset: int | None = None, rope_key_position_offset: int | None = None, rope_query_position_offsets: thor.Tensor | None = None, rope_key_position_offsets: thor.Tensor | None = None, output_dropout_probability: float | None = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None, dropout_probability: float | None = None, dropout_seed: int | None = None, dropout_offset: int | None = None) -> None:
         """
         Public transformer attention layer built from learned Q/K/V/O projections and the
         cuDNN scaled-dot-product attention stage.
@@ -308,9 +308,11 @@ class Attention(CustomLayer):
           control cuDNN Philox dropout on the SDPA probability matrix. Thor advances the
           runtime offset by ``B * Hq * Sq * Skv``. The legacy ``dropout_probability``,
           ``dropout_seed``, and ``dropout_offset`` keywords remain accepted as aliases.
+        * A dropout seed left as None (the default) is taken, for each stamp, from the
+          network's seed (``Network.seed``): a seeded network repeats its masks, an unseeded
+          one draws fresh ones. Layers and their two dropouts get independent seeds. A
+          given seed is kept and saved; an unset one is saved as null.
         * ``output_dropout_probability`` controls dropout after the learned output projection.
-          ``output_dropout_seed`` is optional; when omitted Thor chooses an independent seed
-          for the layer and persists that chosen seed in the serialized architecture.
           When ``residual_input`` is supplied, the exact contract is
           ``residual_input + dropout(projected_output)`` during training. Thor fuses residual
           addition into the projection GEMM when output dropout is inactive (including
@@ -398,17 +400,17 @@ class Attention(CustomLayer):
 
     def is_training_dropout_enabled(self) -> bool: ...
 
-    def get_sdpa_dropout_seed(self) -> int: ...
+    def get_sdpa_dropout_seed(self) -> int | None: ...
 
     def get_sdpa_dropout_offset(self) -> int: ...
 
-    def get_dropout_seed(self) -> int: ...
+    def get_dropout_seed(self) -> int | None: ...
 
     def get_dropout_offset(self) -> int: ...
 
     def get_output_dropout_probability(self) -> float: ...
 
-    def get_output_dropout_seed(self) -> int: ...
+    def get_output_dropout_seed(self) -> int | None: ...
 
     def get_use_residual(self) -> bool: ...
 
@@ -876,8 +878,8 @@ class FullyConnected(TrainableLayer):
     output_dropout_probability : float, default 0.0
         Dropout probability on the final FullyConnected branch after bias and activation.
     output_dropout_seed : int or None, default None
-        Optional deterministic Philox seed. When omitted with dropout enabled, Thor chooses an independent
-        per-layer seed and persists it in the architecture.
+        Optional Philox seed, kept and saved. When omitted, each stamp's seed comes from the network's seed
+        (``Network.seed``): a seeded network repeats its masks, an unseeded one draws fresh ones.
     residual_input : thor.Tensor, thor.RaggedTensor, or None, default None
         Optional skip tensor. The exact contract is ``residual_input + dropout(fc_output)`` during training.
         Ragged residuals must share the exact row partition of ``feature_input``.
@@ -928,7 +930,7 @@ class FullyConnected(TrainableLayer):
 
     def get_output_dropout_probability(self) -> float: ...
 
-    def get_output_dropout_seed(self) -> int: ...
+    def get_output_dropout_seed(self) -> int | None: ...
 
     def get_use_residual(self) -> bool: ...
 
@@ -1089,7 +1091,8 @@ class ScaledDotProductAttention(CustomLayer):
       sequence-length metadata together with any RaggedTensor input is rejected.
     * ``dropout_probability``/``dropout_seed``/``dropout_offset`` expose cuDNN Philox
       attention dropout.  Thor advances the runtime dropout offset by
-      ``B * Hq * Sq * Skv``.
+      ``B * Hq * Sq * Skv``.  ``dropout_seed=None`` (the default) takes each stamp's seed
+      from the network's seed (``Network.seed``), so a seeded network repeats its masks.
 
     Experimental FP8 forward-only support:
 
@@ -1117,7 +1120,7 @@ class ScaledDotProductAttention(CustomLayer):
       guarantees.
     """
 
-    def __init__(self, network: thor.Network, query_input: object, key_input: object | None = None, value_input: object | None = None, bias_input: thor.Tensor | None = None, tensor_layout: str | None = None, mask_kind: str | None = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, sequence_lengths: thor.Tensor | None = None, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, dropout_probability: float | None = 0.0, dropout_seed: int = 0, dropout_offset: int = 0, fp8_descale_q: thor.Tensor | None = None, fp8_descale_k: thor.Tensor | None = None, fp8_descale_v: thor.Tensor | None = None, fp8_descale_s: thor.Tensor | None = None, fp8_scale_s: thor.Tensor | None = None, fp8_scale_o: thor.Tensor | None = None, fp8_amax_s: thor.Tensor | None = None, fp8_amax_o: thor.Tensor | None = None) -> None: ...
+    def __init__(self, network: thor.Network, query_input: object, key_input: object | None = None, value_input: object | None = None, bias_input: thor.Tensor | None = None, tensor_layout: str | None = None, mask_kind: str | None = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, sequence_lengths: thor.Tensor | None = None, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, dropout_probability: float | None = 0.0, dropout_seed: int | None = None, dropout_offset: int | None = 0, fp8_descale_q: thor.Tensor | None = None, fp8_descale_k: thor.Tensor | None = None, fp8_descale_v: thor.Tensor | None = None, fp8_descale_s: thor.Tensor | None = None, fp8_scale_s: thor.Tensor | None = None, fp8_scale_o: thor.Tensor | None = None, fp8_amax_s: thor.Tensor | None = None, fp8_amax_o: thor.Tensor | None = None) -> None: ...
 
     def get_feature_output(self) -> object:
         """Return the logical Tensor or RaggedTensor produced by this layer."""
@@ -1136,7 +1139,7 @@ class ScaledDotProductAttention(CustomLayer):
 
     def get_dropout_probability(self) -> float: ...
 
-    def get_dropout_seed(self) -> int: ...
+    def get_dropout_seed(self) -> int | None: ...
 
     def get_dropout_offset(self) -> int: ...
 

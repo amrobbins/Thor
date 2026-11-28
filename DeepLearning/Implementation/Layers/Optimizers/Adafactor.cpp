@@ -40,7 +40,7 @@ shared_ptr<Adafactor::RuntimeState> makeRuntimeState(float alpha, float beta2, f
 }
 
 vector<CustomOptimizerStateSpec> unfactoredStateSpecs() {
-    return {CustomOptimizerStateSpec::sameShapeAsWeights("second_moment", DataType::FP32)};
+    return {CustomOptimizerStateSpec::optimizerState("second_moment")};
 }
 
 vector<CustomOptimizerStateSpec> factoredStateSpecs(const vector<uint64_t>& weightDims) {
@@ -53,8 +53,8 @@ vector<CustomOptimizerStateSpec> factoredStateSpecs(const vector<uint64_t>& weig
     columnShape[columnShape.size() - 2] = 1;
 
     return {
-        CustomOptimizerStateSpec{"row_second_moment", DataType::FP32, optional<vector<uint64_t>>(rowShape), false},
-        CustomOptimizerStateSpec{"column_second_moment", DataType::FP32, optional<vector<uint64_t>>(columnShape), false},
+        CustomOptimizerStateSpec::optimizerState("row_second_moment", CustomOptimizerStateRounding::Stochastic, rowShape),
+        CustomOptimizerStateSpec::optimizerState("column_second_moment", CustomOptimizerStateRounding::Stochastic, columnShape),
     };
 }
 
@@ -215,6 +215,7 @@ void Adafactor::selectOptimizerForDenseWeights(const Tensor& weights) {
         selectedOptimizer_ = makeUnfactoredOptimizer();
         usingFactoredPath_ = false;
     }
+    copyStateStorageOptionsTo(*selectedOptimizer_);
 }
 
 void Adafactor::selectUnfactoredOptimizer() {
@@ -226,6 +227,7 @@ void Adafactor::selectUnfactoredOptimizer() {
     }
     selectedOptimizer_ = makeUnfactoredOptimizer();
     usingFactoredPath_ = false;
+    copyStateStorageOptionsTo(*selectedOptimizer_);
 }
 
 void Adafactor::mirrorSelectedOptimizerState() {
@@ -312,6 +314,11 @@ unordered_map<string, float> Adafactor::getAllHyperParameters() {
     return makeHyperParameterSnapshotBuilder(runtimeState_)();
 }
 
+void Adafactor::restoreHyperParameters(const unordered_map<string, float>& hyperParameters) {
+    if (selectedOptimizer_ != nullptr)
+        selectedOptimizer_->restoreHyperParameters(hyperParameters);
+}
+
 float Adafactor::getAlpha() const { return runtimeState_->alpha; }
 float Adafactor::getBeta2() const { return runtimeState_->beta2; }
 float Adafactor::getEpsilon() const { return runtimeState_->epsilon; }
@@ -336,13 +343,40 @@ void Adafactor::setWeightDecay(float weightDecay) {
 }
 void Adafactor::setFactorSecondMoment(bool factorSecondMoment) { runtimeState_->factorSecondMoment = factorSecondMoment; }
 
+void Adafactor::setStateDataType(std::optional<DataType> stateDataType) {
+    Optimizer::setStateDataType(stateDataType);
+    if (selectedOptimizer_ != nullptr) {
+        selectedOptimizer_->setStateDataType(stateDataType);
+    }
+}
+
+void Adafactor::setStateDataTypeToWeightsDataType() {
+    Optimizer::setStateDataTypeToWeightsDataType();
+    if (selectedOptimizer_ != nullptr) {
+        selectedOptimizer_->setStateDataTypeToWeightsDataType();
+    }
+}
+
+uint32_t Adafactor::getStateRoundStep() const {
+    return selectedOptimizer_ != nullptr ? selectedOptimizer_->getStateRoundStep() : Optimizer::getStateRoundStep();
+}
+
+void Adafactor::setStateRoundStep(uint32_t step) {
+    Optimizer::setStateRoundStep(step);
+    if (selectedOptimizer_ != nullptr) {
+        selectedOptimizer_->setStateRoundStep(step);
+    }
+}
+
 shared_ptr<Optimizer> Adafactor::clone() const {
-    return shared_ptr<Adafactor>(new Adafactor(getId(),
-                                               makeRuntimeState(runtimeState_->alpha,
-                                                                runtimeState_->beta2,
-                                                                runtimeState_->epsilon,
-                                                                runtimeState_->weightDecay,
-                                                                runtimeState_->factorSecondMoment)));
+    shared_ptr<Adafactor> copy(new Adafactor(getId(),
+                                             makeRuntimeState(runtimeState_->alpha,
+                                                              runtimeState_->beta2,
+                                                              runtimeState_->epsilon,
+                                                              runtimeState_->weightDecay,
+                                                              runtimeState_->factorSecondMoment)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

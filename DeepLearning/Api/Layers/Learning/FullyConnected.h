@@ -36,7 +36,7 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
                            std::vector<std::pair<std::string, Tensor>> epilogueInputBindings = {},
                            std::vector<std::pair<std::string, RaggedTensor>> raggedEpilogueInputBindings = {},
                            float outputDropoutProbability = 0.0f,
-                           int64_t outputDropoutSeed = 0,
+                           std::optional<int64_t> outputDropoutSeed = std::nullopt,
                            std::optional<Tensor> residualInput = std::nullopt,
                            std::optional<RaggedTensor> raggedResidualInput = std::nullopt)
         : epilogue(epilogue),
@@ -188,7 +188,8 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
         return bytes;
     }
     float getOutputDropoutProbability() const { return outputDropoutProbability; }
-    int64_t getOutputDropoutSeed() const { return outputDropoutSeed; }
+    // The output dropout's seed if one was given; unset, it comes from the network's seed (Network::setSeed).
+    std::optional<int64_t> getOutputDropoutSeed() const { return outputDropoutSeed; }
     std::optional<Tensor> getResidualInput() const { return residualInput; }
     std::optional<RaggedTensor> getRaggedResidualInput(uint32_t index = 0) const {
         if (index == 0) return raggedResidualInput;
@@ -231,7 +232,11 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
     std::vector<std::pair<std::string, RaggedTensor>> raggedEpilogueInputBindings;
     mutable std::optional<ThorImplementation::ExpressionDefinition> serializableEpilogue;
     float outputDropoutProbability = 0.0f;
-    int64_t outputDropoutSeed = 0;
+    std::optional<int64_t> outputDropoutSeed;
+    // The given seed, or the stamp's (Layer::stampRandomSeed).
+    int64_t resolvedOutputDropoutSeed() const {
+        return outputDropoutSeed.has_value() ? outputDropoutSeed.value() : stampRandomSeed("output_dropout");
+    }
     std::optional<Tensor> residualInput;
     std::optional<RaggedTensor> raggedResidualInput;
     // Application 0 uses the historical single-residual field. Subsequent
@@ -446,8 +451,8 @@ class FullyConnected::Builder {
         return *this;
     }
 
-    // Optional deterministic seed. If omitted while dropout is enabled, Thor
-    // chooses an independent per-layer seed at build time.
+    // Optional deterministic seed for this layer's output dropout. If omitted, the seed comes from the network's seed
+    // (Network::setSeed), the layer's position and the stamp: reproducible when the network is seeded.
     virtual FullyConnected::Builder &outputDropoutSeed(int64_t value) {
         THOR_THROW_IF_FALSE(!this->_outputDropoutSeed.has_value());
         this->_outputDropoutSeed = value;

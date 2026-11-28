@@ -1025,6 +1025,16 @@ list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
         "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Sort/RadixSort.cu"
         "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Sort/RadixSortOneBlock.cu"
 )
+# The cross-entropy losses on logits (sparse and dense labels) have no cross-translation-unit device dependencies
+# either, and under device LTO their kernels' code moved the same way: patch 1687 added kernels of their own to both
+# files (the probabilities output, templates the existing kernels do not instantiate) and the existing kernels changed
+# with them, the sparse 16-bit one-vector kernel from 40 registers to 64 (four 256-thread blocks an SM where it had
+# six) and FP16 8192 x 256 training 12.8% slower (sparse_ce_1673.csv against sparse_ce_1687.csv); the dense ones
+# gained stack frames.
+list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
+        "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsLoss.cu"
+        "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Loss/CategoricalCrossEntropyWithLogitsLoss.cu"
+)
 if (NOT THOR_SELF_CONTAINED_CUDA_SOURCES)
     message(FATAL_ERROR "Thor self-contained CUDA source set is empty")
 endif ()
@@ -2141,6 +2151,124 @@ target_link_libraries(thor_packed_layernorm_backward_benchmark PRIVATE Thor ${TH
 target_link_libraries(thor_packed_layernorm_backward_benchmark PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(thor_packed_layernorm_backward_benchmark PRIVATE PkgConfig::LIBURING)
 target_compile_options(thor_packed_layernorm_backward_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# Fanout backward sum (launchSum, TensorFanout's gradient sum) against a copy (host code only).
+add_executable(thor_fanout_sum_benchmark EXCLUDE_FROM_ALL
+        benchmarks/FanoutSumBenchmark.cpp
+)
+thor_apply_linker_settings(thor_fanout_sum_benchmark)
+thor_enable_release_host_lto(thor_fanout_sum_benchmark)
+thor_enable_release_no_semantic_interposition(thor_fanout_sum_benchmark)
+target_link_libraries(thor_fanout_sum_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_fanout_sum_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_fanout_sum_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_fanout_sum_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# Segmented broadcast (launchSegmentedBroadcast, the backward of segmented sum / mean) against a memset of the same
+# output (host code only).
+add_executable(thor_segmented_broadcast_benchmark EXCLUDE_FROM_ALL
+        benchmarks/SegmentedBroadcastBenchmark.cpp
+)
+thor_apply_linker_settings(thor_segmented_broadcast_benchmark)
+thor_enable_release_host_lto(thor_segmented_broadcast_benchmark)
+thor_enable_release_no_semantic_interposition(thor_segmented_broadcast_benchmark)
+target_link_libraries(thor_segmented_broadcast_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_segmented_broadcast_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_segmented_broadcast_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_segmented_broadcast_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# Ragged sequence-axis slice (launchRaggedSequenceSliceValues / Backward, the RaggedSequenceSlice layer) against a device
+# copy (host code only).
+add_executable(thor_ragged_sequence_slice_benchmark EXCLUDE_FROM_ALL
+        benchmarks/RaggedSequenceSliceBenchmark.cpp
+)
+thor_apply_linker_settings(thor_ragged_sequence_slice_benchmark)
+thor_enable_release_host_lto(thor_ragged_sequence_slice_benchmark)
+thor_enable_release_no_semantic_interposition(thor_ragged_sequence_slice_benchmark)
+target_link_libraries(thor_ragged_sequence_slice_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_ragged_sequence_slice_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_ragged_sequence_slice_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_ragged_sequence_slice_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# Dense <-> ragged adapters (raggedFromDense / raggedToDense, the PaddedDenseToRagged and RaggedToPaddedDense layers)
+# against a device copy (host code only).
+add_executable(thor_ragged_dense_adapter_benchmark EXCLUDE_FROM_ALL
+        benchmarks/RaggedDenseAdapterBenchmark.cpp
+)
+thor_apply_linker_settings(thor_ragged_dense_adapter_benchmark)
+thor_enable_release_host_lto(thor_ragged_dense_adapter_benchmark)
+thor_enable_release_no_semantic_interposition(thor_ragged_dense_adapter_benchmark)
+target_link_libraries(thor_ragged_dense_adapter_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_ragged_dense_adapter_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_ragged_dense_adapter_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_ragged_dense_adapter_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# The dense optimizer update (Optimizer::updateWeights) on 16-bit weights: BF16 weights (stochastic rounding, 1684)
+# against FP16 weights (rounding to nearest), the same bytes (host code only).
+add_executable(thor_optimizer_update_benchmark EXCLUDE_FROM_ALL
+        benchmarks/OptimizerUpdateBenchmark.cpp
+)
+thor_apply_linker_settings(thor_optimizer_update_benchmark)
+thor_enable_release_host_lto(thor_optimizer_update_benchmark)
+thor_enable_release_no_semantic_interposition(thor_optimizer_update_benchmark)
+target_link_libraries(thor_optimizer_update_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_optimizer_update_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_optimizer_update_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_optimizer_update_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# Sparse categorical cross-entropy with logits (the language-model loss) against a copy and cuDNN's softmax (host
+# code only).
+add_executable(thor_sparse_cross_entropy_benchmark EXCLUDE_FROM_ALL
+        benchmarks/SparseCrossEntropyBenchmark.cpp
+)
+thor_apply_linker_settings(thor_sparse_cross_entropy_benchmark)
+thor_enable_release_host_lto(thor_sparse_cross_entropy_benchmark)
+thor_enable_release_no_semantic_interposition(thor_sparse_cross_entropy_benchmark)
+target_link_libraries(thor_sparse_cross_entropy_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_sparse_cross_entropy_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_sparse_cross_entropy_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_sparse_cross_entropy_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
+# Categorical cross-entropy with dense labels: the fused loss on the logits (CategoricalCrossEntropy's), against cuDNN's
+# softmax and a device copy (host code only).
+add_executable(thor_cross_entropy_benchmark EXCLUDE_FROM_ALL
+        benchmarks/CrossEntropyBenchmark.cpp
+)
+thor_apply_linker_settings(thor_cross_entropy_benchmark)
+thor_enable_release_host_lto(thor_cross_entropy_benchmark)
+thor_enable_release_no_semantic_interposition(thor_cross_entropy_benchmark)
+target_link_libraries(thor_cross_entropy_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_cross_entropy_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_cross_entropy_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_cross_entropy_benchmark PRIVATE
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0>

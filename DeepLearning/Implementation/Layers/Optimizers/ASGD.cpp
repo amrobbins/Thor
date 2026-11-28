@@ -48,7 +48,7 @@ shared_ptr<ASGD::RuntimeState> makeRuntimeState(float alpha,
 
 vector<CustomOptimizerStateSpec> asgdStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("averaged_weights", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("averaged_weights"),
     };
 }
 
@@ -207,13 +207,15 @@ void ASGD::setT(float t) {
 }
 
 shared_ptr<Optimizer> ASGD::clone() const {
-    return shared_ptr<ASGD>(new ASGD(getId(),
+    shared_ptr<ASGD> copy(new ASGD(getId(),
                                      makeRuntimeState(runtimeState->alpha,
                                                       runtimeState->lambd,
                                                       runtimeState->power,
                                                       runtimeState->t0,
                                                       runtimeState->weightDecay,
                                                       runtimeState->t)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

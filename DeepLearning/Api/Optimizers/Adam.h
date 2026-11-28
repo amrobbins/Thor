@@ -1,6 +1,7 @@
 #pragma once
 #include "DeepLearning/Implementation/ThorError.h"
 
+#include "DeepLearning/Api/DataType.h"
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Api/Optimizers/Optimizer.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/Adam.h"
@@ -69,7 +70,7 @@ class Adam : public Optimizer {
     std::optional<std::string> vBiasFile;
 };
 
-class Adam::Builder {
+class Adam::Builder : public OptimizerStateDataTypeOption<Adam::Builder> {
    public:
     virtual std::shared_ptr<Adam> build() {
         if (!_alpha.has_value())
@@ -93,6 +94,8 @@ class Adam::Builder {
         THOR_THROW_IF_FALSE(adam.beta1 >= 0.0f && adam.beta1 < 1.0f);
         THOR_THROW_IF_FALSE(adam.beta2 >= 0.0f && adam.beta2 < 1.0f);
         THOR_THROW_IF_FALSE(adam.epsilon > 0);
+
+        applyStateDataTypeOption(adam);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {
@@ -133,7 +136,6 @@ class Adam::Builder {
         this->_amsgrad = _amsgrad;
         return *this;
     }
-
    private:
     std::optional<Network *> _network;
     std::optional<float> _alpha;

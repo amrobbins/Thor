@@ -1,8 +1,10 @@
 #include "Utilities/TensorOperations/Ragged/RaggedSequenceSlice.h"
 
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
+#include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/TensorOperations/Ragged/RaggedSpanCopy.cuh"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
 #include <algorithm>
@@ -16,102 +18,59 @@
 namespace ThorImplementation {
 namespace {
 
-constexpr uint32_t kThreads = 256;
-constexpr uint32_t kMaxPortableBlocks = 65535;
+// The sequence-axis slice moves, for every row b of the batch, one run of packed values: the window [start, start +
+// length) of the row, clipped to it. The forward copies the window of input row b to output values [outOffsets[b], ...);
+// the backward writes the whole of input-gradient row b once: zeros before and after the window, the window's output
+// gradient inside it. Both are span copies (RaggedSpanCopy.cuh), a span a batch row, from the device offsets (two input
+// offsets and one output offset, loaded together), so nothing is read on the host.
 
-template <typename OffsetT>
-__device__ __forceinline__ uint64_t clippedSliceLength(const OffsetT* offsets,
-                                                       uint64_t row,
-                                                       uint64_t start,
-                                                       uint64_t length) {
-    const uint64_t rowBegin = static_cast<uint64_t>(offsets[row]);
-    const uint64_t rowEnd = static_cast<uint64_t>(offsets[row + 1]);
-    const uint64_t rowLength = rowEnd - rowBegin;
-    if (rowLength <= start) return 0;
-    const uint64_t available = rowLength - start;
-    return available < length ? available : length;
+struct SliceOffsets {
+    const void* inputOffsets;
+    const void* outputOffsets;
+    uint64_t start;
+    uint64_t length;
+    bool offsets64;
+};
+
+// Row b: where it begins in the input, its length, where its window goes in the output, and the window's values
+// (the slice clipped to the row).
+struct SliceRow {
+    uint64_t inputBegin;
+    uint64_t rowValues;
+    uint64_t outputBegin;
+    uint64_t skipped;  // values of the row before the window: min(start, rowValues)
+    uint64_t windowValues;
+};
+
+__device__ __forceinline__ SliceRow loadSliceRow(const SliceOffsets& o, uint64_t b) {
+    const uint64_t inputBegin = RaggedSpanCopy::loadOffset(o.inputOffsets, o.offsets64, b);
+    const uint64_t inputEnd = RaggedSpanCopy::loadOffset(o.inputOffsets, o.offsets64, b + 1);
+    const uint64_t outputBegin = RaggedSpanCopy::loadOffset(o.outputOffsets, o.offsets64, b);
+    const uint64_t rowValues = inputEnd - inputBegin;
+    const uint64_t skipped = rowValues < o.start ? rowValues : o.start;
+    const uint64_t available = rowValues - skipped;
+    return SliceRow{inputBegin, rowValues, outputBegin, skipped, available < o.length ? available : o.length};
 }
 
-template <typename OffsetT>
-__global__ void sliceValuesKernel(const unsigned char* inputValues,
-                                  const OffsetT* inputOffsets,
-                                  const OffsetT* outputOffsets,
-                                  unsigned char* outputValues,
-                                  unsigned long valueElementSizeBytes,
-                                  uint64_t elementsPerValue,
-                                  uint64_t start,
-                                  uint64_t length,
-                                  uint64_t batchSize) {
-    for (uint64_t row = blockIdx.x; row < batchSize; row += gridDim.x) {
-        const uint64_t sourceRowBegin = static_cast<uint64_t>(inputOffsets[row]);
-        const uint64_t sliceLength = clippedSliceLength(inputOffsets, row, start, length);
-        const uint64_t destinationRowBegin = static_cast<uint64_t>(outputOffsets[row]);
-        if (sliceLength == 0) continue;
-        const uint64_t sourceValueBegin = sourceRowBegin + start;
-        const uint64_t scalarElements = sliceLength * elementsPerValue;
-        const uint64_t sourceScalarBegin = sourceValueBegin * elementsPerValue;
-        const uint64_t destinationScalarBegin = destinationRowBegin * elementsPerValue;
-        for (uint64_t scalar = threadIdx.x; scalar < scalarElements; scalar += blockDim.x) {
-            const unsigned char* source =
-                inputValues + (sourceScalarBegin + scalar) * static_cast<uint64_t>(valueElementSizeBytes);
-            unsigned char* destination =
-                outputValues + (destinationScalarBegin + scalar) * static_cast<uint64_t>(valueElementSizeBytes);
-            for (unsigned long byte = 0; byte < valueElementSizeBytes; ++byte) destination[byte] = source[byte];
-        }
+// Forward: the window of input row b to output [outOffsets[b], ...).
+struct SliceForwardSpans {
+    static constexpr bool kFills = false;
+    SliceOffsets offsets;
+    __device__ __forceinline__ RaggedSpanCopy::Span span(uint64_t b) const {
+        const SliceRow row = loadSliceRow(offsets, b);
+        return RaggedSpanCopy::Span{row.inputBegin + row.skipped, row.outputBegin, row.windowValues, 0, row.windowValues};
     }
-}
+};
 
-template <typename OffsetT>
-__global__ void zeroActiveInputGradientKernel(const OffsetT* inputOffsets,
-                                              unsigned char* inputGradient,
-                                              unsigned long valueElementSizeBytes,
-                                              uint64_t elementsPerValue,
-                                              uint64_t batchSize) {
-    for (uint64_t row = blockIdx.x; row < batchSize; row += gridDim.x) {
-        const uint64_t rowBegin = static_cast<uint64_t>(inputOffsets[row]);
-        const uint64_t rowEnd = static_cast<uint64_t>(inputOffsets[row + 1]);
-        const uint64_t scalarBegin = rowBegin * elementsPerValue;
-        const uint64_t scalarElements = (rowEnd - rowBegin) * elementsPerValue;
-        for (uint64_t scalar = threadIdx.x; scalar < scalarElements; scalar += blockDim.x) {
-            unsigned char* destination =
-                inputGradient + (scalarBegin + scalar) * static_cast<uint64_t>(valueElementSizeBytes);
-            for (unsigned long byte = 0; byte < valueElementSizeBytes; ++byte) destination[byte] = 0;
-        }
+// Backward: the whole of input-gradient row b, the window from the output gradient, zeros around it.
+struct SliceBackwardSpans {
+    static constexpr bool kFills = true;
+    SliceOffsets offsets;
+    __device__ __forceinline__ RaggedSpanCopy::Span span(uint64_t b) const {
+        const SliceRow row = loadSliceRow(offsets, b);
+        return RaggedSpanCopy::Span{row.outputBegin, row.inputBegin, row.rowValues, row.skipped, row.windowValues};
     }
-}
-
-template <typename OffsetT>
-__global__ void scatterSliceGradientKernel(const OffsetT* inputOffsets,
-                                           const OffsetT* outputOffsets,
-                                           const unsigned char* outputGradient,
-                                           unsigned char* inputGradient,
-                                           unsigned long valueElementSizeBytes,
-                                           uint64_t elementsPerValue,
-                                           uint64_t start,
-                                           uint64_t length,
-                                           uint64_t batchSize) {
-    for (uint64_t row = blockIdx.x; row < batchSize; row += gridDim.x) {
-        const uint64_t inputRowBegin = static_cast<uint64_t>(inputOffsets[row]);
-        const uint64_t sliceLength = clippedSliceLength(inputOffsets, row, start, length);
-        const uint64_t outputRowBegin = static_cast<uint64_t>(outputOffsets[row]);
-        if (sliceLength == 0) continue;
-        const uint64_t inputSliceBegin = inputRowBegin + start;
-        const uint64_t scalarElements = sliceLength * elementsPerValue;
-        const uint64_t inputScalarBegin = inputSliceBegin * elementsPerValue;
-        const uint64_t outputScalarBegin = outputRowBegin * elementsPerValue;
-        for (uint64_t scalar = threadIdx.x; scalar < scalarElements; scalar += blockDim.x) {
-            const unsigned char* source =
-                outputGradient + (outputScalarBegin + scalar) * static_cast<uint64_t>(valueElementSizeBytes);
-            unsigned char* destination =
-                inputGradient + (inputScalarBegin + scalar) * static_cast<uint64_t>(valueElementSizeBytes);
-            for (unsigned long byte = 0; byte < valueElementSizeBytes; ++byte) destination[byte] = source[byte];
-        }
-    }
-}
-
-uint32_t blocksForRows(uint64_t batchSize) {
-    return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(batchSize, 1), kMaxPortableBlocks));
-}
+};
 
 void requireGpu(const Tensor& tensor, const char* name) {
     if (!tensor.isInitialized() || tensor.getPlacement().getMemDevice() != TensorPlacement::MemDevices::GPU) {
@@ -148,6 +107,16 @@ uint64_t elementsPerValue(const Tensor& values) {
     return elements;
 }
 
+// A value's bytes: its trailing elements x the element size.
+uint64_t valueBytes(const Tensor& values) {
+    const uint64_t elements = elementsPerValue(values);
+    const uint64_t elementBytes = TensorDescriptor::getElementSizeInBytes(values.getDataType());
+    if (elements > std::numeric_limits<uint64_t>::max() / elementBytes) {
+        throw std::overflow_error("RaggedSequenceSlice value byte count overflow.");
+    }
+    return elements * elementBytes;
+}
+
 void validateValuesPair(const Tensor& inputValues, const Tensor& outputValues) {
     requireGpu(inputValues, "input values");
     requireGpu(outputValues, "output values");
@@ -161,60 +130,6 @@ void validateValuesPair(const Tensor& inputValues, const Tensor& outputValues) {
     if (!std::equal(inputDimensions.begin() + 1, inputDimensions.end(), outputDimensions.begin() + 1)) {
         throw std::invalid_argument("RaggedSequenceSlice input/output values must share identical trailing dimensions.");
     }
-}
-
-template <typename OffsetT>
-void launchValuesTyped(const Tensor& inputValues,
-                       const Tensor& inputOffsets,
-                       const Tensor& outputOffsets,
-                       Tensor& outputValues,
-                       uint64_t start,
-                       uint64_t length,
-                       uint64_t batchSize,
-                       Stream& stream) {
-    sliceValuesKernel<OffsetT><<<blocksForRows(batchSize), kThreads, 0, stream.getStream()>>>(
-        static_cast<const unsigned char*>(inputValues.getMemPtr()),
-        inputOffsets.getMemPtr<OffsetT>(),
-        outputOffsets.getMemPtr<OffsetT>(),
-        static_cast<unsigned char*>(outputValues.getMemPtr()),
-        static_cast<unsigned long>(TensorDescriptor::getElementSizeInBytes(inputValues.getDataType())),
-        elementsPerValue(inputValues),
-        start,
-        length,
-        batchSize);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-template <typename OffsetT>
-void launchBackwardTyped(const Tensor& inputOffsets,
-                         const Tensor& outputOffsets,
-                         const Tensor& outputGradient,
-                         Tensor& inputGradient,
-                         uint64_t start,
-                         uint64_t length,
-                         uint64_t batchSize,
-                         Stream& stream) {
-    const unsigned long valueElementSizeBytes =
-        static_cast<unsigned long>(TensorDescriptor::getElementSizeInBytes(inputGradient.getDataType()));
-    const uint64_t trailingElements = elementsPerValue(inputGradient);
-    zeroActiveInputGradientKernel<OffsetT><<<blocksForRows(batchSize), kThreads, 0, stream.getStream()>>>(
-        inputOffsets.getMemPtr<OffsetT>(),
-        static_cast<unsigned char*>(inputGradient.getMemPtr()),
-        valueElementSizeBytes,
-        trailingElements,
-        batchSize);
-    CUDA_CHECK(cudaGetLastError());
-    scatterSliceGradientKernel<OffsetT><<<blocksForRows(batchSize), kThreads, 0, stream.getStream()>>>(
-        inputOffsets.getMemPtr<OffsetT>(),
-        outputOffsets.getMemPtr<OffsetT>(),
-        static_cast<const unsigned char*>(outputGradient.getMemPtr()),
-        static_cast<unsigned char*>(inputGradient.getMemPtr()),
-        valueElementSizeBytes,
-        trailingElements,
-        start,
-        length,
-        batchSize);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace
@@ -237,17 +152,16 @@ void launchRaggedSequenceSliceValues(const Tensor& input_values,
     validateValuesPair(input_values, output_values);
     requireSamePlacement(input_values, input_offsets, "values/offsets");
 
+    if (batch_size == 0) return;
+
     ScopedGpu scopedGpu(stream.getGpuNum());
-    switch (input_offsets.getDataType()) {
-        case DataType::UINT32:
-            launchValuesTyped<uint32_t>(input_values, input_offsets, output_offsets, output_values, start, length, batch_size, stream);
-            return;
-        case DataType::UINT64:
-            launchValuesTyped<uint64_t>(input_values, input_offsets, output_offsets, output_values, start, length, batch_size, stream);
-            return;
-        default:
-            throw std::invalid_argument("RaggedSequenceSlice offsets must use UINT32 or UINT64 storage.");
-    }
+    RaggedSpanCopy::Launch<SliceForwardSpans> launch{};
+    launch.spans.offsets = SliceOffsets{input_offsets.getMemPtr(), output_offsets.getMemPtr(), start, length, input_offsets.getDataType() == DataType::UINT64};
+    launch.source = input_values.getMemPtr();
+    launch.destination = output_values.getMemPtr();
+    launch.spanCount = batch_size;
+    launch.packetsPerValue = valueBytes(input_values);
+    RaggedSpanCopy::launchSpanCopy(launch, output_values.getDimensions()[0], stream.getStream());
 }
 
 void launchRaggedSequenceSliceBackward(const Tensor& input_offsets,
@@ -268,19 +182,17 @@ void launchRaggedSequenceSliceBackward(const Tensor& input_offsets,
     validateValuesPair(input_gradient, output_gradient);
     requireSamePlacement(input_gradient, input_offsets, "gradient/offsets");
 
+    if (batch_size == 0) return;
+
     ScopedGpu scopedGpu(stream.getGpuNum());
-    switch (input_offsets.getDataType()) {
-        case DataType::UINT32:
-            launchBackwardTyped<uint32_t>(
-                input_offsets, output_offsets, output_gradient, input_gradient, start, length, batch_size, stream);
-            return;
-        case DataType::UINT64:
-            launchBackwardTyped<uint64_t>(
-                input_offsets, output_offsets, output_gradient, input_gradient, start, length, batch_size, stream);
-            return;
-        default:
-            throw std::invalid_argument("RaggedSequenceSlice backward offsets must use UINT32 or UINT64 storage.");
-    }
+    RaggedSpanCopy::Launch<SliceBackwardSpans> launch{};
+    launch.spans.offsets = SliceOffsets{input_offsets.getMemPtr(), output_offsets.getMemPtr(), start, length, input_offsets.getDataType() == DataType::UINT64};
+    launch.source = output_gradient.getMemPtr();
+    launch.destination = input_gradient.getMemPtr();
+    launch.spanCount = batch_size;
+    launch.packetsPerValue = valueBytes(input_gradient);
+    launch.fill = make_uint4(0, 0, 0, 0);
+    RaggedSpanCopy::launchSpanCopy(launch, input_gradient.getDimensions()[0], stream.getStream());
 }
 
 }  // namespace ThorImplementation

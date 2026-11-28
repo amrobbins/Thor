@@ -3,8 +3,11 @@
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -96,6 +99,106 @@ void publishHostPartition(Tensor offsets,
     RowPartitionRuntime partition(
         offsets, RowPartitionDescriptor(batch_size, max_total_values, offsets.getDataType()));
     partition.setHostOffsets(std::move(host_offsets));
+}
+
+std::vector<uint8_t> copyGpuBytes(const Tensor& gpu, Stream& stream) {
+    Tensor cpu = gpu.clone(cpuPlacement);
+    cpu.copyFromAsync(gpu, stream);
+    stream.synchronize();
+    const uint8_t* p = static_cast<const uint8_t*>(cpu.getMemPtr());
+    return std::vector<uint8_t>(p, p + cpu.getArraySizeInBytes());
+}
+
+Tensor makeGpuBytes(DataType dtype, const std::vector<uint64_t>& dims, const std::vector<uint8_t>& bytes, Stream& stream) {
+    Tensor cpu(cpuPlacement, TensorDescriptor(dtype, dims));
+    EXPECT_EQ(cpu.getArraySizeInBytes(), bytes.size());
+    std::memcpy(cpu.getMemPtr(), bytes.data(), bytes.size());
+    Tensor gpu(gpuPlacement, TensorDescriptor(dtype, dims));
+    gpu.copyFromAsync(cpu, stream);
+    stream.synchronize();
+    return gpu;
+}
+
+uint64_t mixBits(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+// One raggedFromDense and one raggedToDense against a host reference, byte for byte. Rows have the given lengths
+// (each at most maxLength); the ragged capacity past the active values is poisoned and must keep its bytes, and every
+// dense byte past a row's values must be the padding value as Tensor::fill stores it.
+void runDenseAdapterByteCase(DataType dtype, uint64_t width, uint64_t maxLength, const std::vector<uint64_t>& lengths, double padding,
+                             bool offsets64, Stream& stream) {
+    constexpr uint8_t kPoison = 0xA5;
+    const uint64_t batch = lengths.size();
+    const uint64_t elementBytes = TensorDescriptor::getElementSizeInBytes(dtype);
+    const uint64_t valueBytes = width * elementBytes;
+    std::vector<uint64_t> hostOffsets{0};
+    for (const uint64_t n : lengths) hostOffsets.push_back(hostOffsets.back() + n);
+    const uint64_t capacity = hostOffsets.back() + 3;
+    const std::string what = "elementBytes " + std::to_string(elementBytes) + " width " + std::to_string(width) + " rows " +
+                             std::to_string(batch) + " maxLength " + std::to_string(maxLength) + (offsets64 ? " u64" : " u32");
+
+    Tensor offsets(gpuPlacement, TensorDescriptor(offsets64 ? DataType::UINT64 : DataType::UINT32, {batch + 1}));
+    {
+        std::vector<uint8_t> bytes;
+        for (const uint64_t o : hostOffsets) {
+            if (offsets64) {
+                bytes.insert(bytes.end(), reinterpret_cast<const uint8_t*>(&o), reinterpret_cast<const uint8_t*>(&o) + 8);
+            } else {
+                const uint32_t o32 = static_cast<uint32_t>(o);
+                bytes.insert(bytes.end(), reinterpret_cast<const uint8_t*>(&o32), reinterpret_cast<const uint8_t*>(&o32) + 4);
+            }
+        }
+        offsets = makeGpuBytes(offsets.getDataType(), {batch + 1}, bytes, stream);
+    }
+    publishHostPartition(offsets, batch, capacity, hostOffsets);
+
+    // The padding element as Tensor::fill stores it.
+    Tensor one(gpuPlacement, TensorDescriptor(dtype, {1}));
+    one.fill(padding, stream);
+    const std::vector<uint8_t> paddingBytes = copyGpuBytes(one, stream);
+
+    std::vector<uint8_t> dense(batch * maxLength * valueBytes), packed(capacity * valueBytes);
+    for (uint64_t i = 0; i < dense.size(); ++i) dense[i] = static_cast<uint8_t>(mixBits(i));
+    for (uint64_t i = 0; i < packed.size(); ++i) packed[i] = static_cast<uint8_t>(mixBits(i ^ 0x77777ULL));
+    Tensor denseGpu = makeGpuBytes(dtype, {batch, maxLength, width}, dense, stream);
+    Tensor packedGpu = makeGpuBytes(dtype, {capacity, width}, packed, stream);
+    Tensor valuesGpu = makeGpuBytes(dtype, {capacity, width}, std::vector<uint8_t>(capacity * valueBytes, kPoison), stream);
+    Tensor denseOutGpu = makeGpuBytes(dtype, {batch, maxLength, width}, std::vector<uint8_t>(dense.size(), kPoison), stream);
+    Tensor validation_error_bits = makeValidationErrorBits();
+
+    static_cast<void>(raggedFromDense(denseGpu, offsets, valuesGpu, validation_error_bits, stream));
+    stream.synchronize();
+    EXPECT_EQ(readValidationErrorBits(validation_error_bits, stream), ROW_PARTITION_VALID) << what;
+    RaggedTensor ragged(packedGpu, offsets);
+    raggedToDense(ragged, denseOutGpu, padding, validation_error_bits, stream);
+    ASSERT_EQ(cudaStreamSynchronize(stream.getStream()), cudaSuccess) << what;
+    EXPECT_EQ(readValidationErrorBits(validation_error_bits, stream), ROW_PARTITION_VALID) << what;
+
+    std::vector<uint8_t> wantValues(capacity * valueBytes, kPoison), wantDense(dense.size());
+    for (uint64_t b = 0; b < batch; ++b) {
+        std::memcpy(wantValues.data() + hostOffsets[b] * valueBytes, dense.data() + b * maxLength * valueBytes, lengths[b] * valueBytes);
+        uint8_t* row = wantDense.data() + b * maxLength * valueBytes;
+        std::memcpy(row, packed.data() + hostOffsets[b] * valueBytes, lengths[b] * valueBytes);
+        for (uint64_t i = lengths[b] * width; i < maxLength * width; ++i) std::memcpy(row + i * elementBytes, paddingBytes.data(), elementBytes);
+    }
+    auto firstMismatch = [](const std::vector<uint8_t>& want, const std::vector<uint8_t>& got) {
+        for (uint64_t i = 0; i < want.size(); ++i) {
+            if (want[i] != got[i]) return static_cast<int64_t>(i);
+        }
+        return static_cast<int64_t>(-1);
+    };
+    EXPECT_EQ(firstMismatch(wantValues, copyGpuBytes(valuesGpu, stream)), -1) << "raggedFromDense " << what;
+    EXPECT_EQ(firstMismatch(wantDense, copyGpuBytes(denseOutGpu, stream)), -1) << "raggedToDense " << what;
+}
+
+std::vector<uint64_t> denseRowLengths(uint64_t rows, uint64_t maxLength, uint64_t seed) {
+    std::vector<uint64_t> lengths(rows);
+    for (uint64_t b = 0; b < rows; ++b) lengths[b] = mixBits(seed * 31 + b) % 5 == 0 ? 0 : mixBits(seed + 977 * b) % (maxLength + 1);
+    return lengths;
 }
 
 }  // namespace
@@ -241,4 +344,41 @@ TEST(RaggedDenseAdapters, RaggedToDenseInvalidOffsetsLeavePaddingOnly) {
 
     EXPECT_NE(readValidationErrorBits(validation_error_bits, stream) & ROW_PARTITION_OFFSETS_MUST_START_AT_ZERO, 0U);
     EXPECT_EQ(copyGpuTensor<float>(dense, stream), (std::vector<float>{41.0F, 41.0F, 41.0F, 41.0F}));
+}
+
+// Every element size, widths that give every packet size (1 to 16 bytes), padding values of each type, short and long
+// batches, both offset types.
+TEST(RaggedDenseAdapters, MatchesReferenceAcrossDtypesWidthsAndPadding) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    uint64_t seed = 1;
+    for (const DataType dtype : {DataType::FP8_E4M3, DataType::BF16, DataType::FP16, DataType::FP32, DataType::FP64, DataType::INT32, DataType::UINT8}) {
+        const uint64_t elementBytes = TensorDescriptor::getElementSizeInBytes(dtype);
+        std::vector<uint64_t> widths{1, 3, 5};
+        for (const uint64_t bytes : {2ULL, 4ULL, 8ULL, 16ULL, 48ULL, 1000ULL}) {
+            if (bytes % elementBytes == 0 && bytes >= elementBytes) widths.push_back(bytes / elementBytes);
+        }
+        for (const uint64_t width : widths) {
+            for (const uint64_t rows : {1ULL, 7ULL, 300ULL}) {
+                for (const uint64_t maxLength : {1ULL, 9ULL, 40ULL}) {
+                    ++seed;
+                    runDenseAdapterByteCase(dtype, width, maxLength, denseRowLengths(rows, maxLength, seed), -3.0 + static_cast<double>(seed % 7),
+                                            (seed & 1) != 0, stream);
+                }
+            }
+        }
+    }
+}
+
+// Launches large enough to take the other paths: many rows of values on a 1- or 2-byte boundary (16-byte packets with
+// shifted source words, the padding as 16-byte stores with byte stores at the edges), many rows of aligned values (four
+// packets a lane), and long rows (lanes over several blocks).
+TEST(RaggedDenseAdapters, LargeLaunchesMatchReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    runDenseAdapterByteCase(DataType::FP8_E4M3, 3, 12, denseRowLengths(100000, 12, 91), 1.5, false, stream);
+    runDenseAdapterByteCase(DataType::BF16, 7, 12, denseRowLengths(30000, 12, 92), -2.0, true, stream);
+    runDenseAdapterByteCase(DataType::BF16, 64, 12, denseRowLengths(30000, 12, 94), 0.0, false, stream);
+    runDenseAdapterByteCase(DataType::FP32, 1024, 3000, std::vector<uint64_t>{2999, 0, 1}, 7.0, false, stream);
+    runDenseAdapterByteCase(DataType::FP8_E4M3, 1001, 2000, std::vector<uint64_t>{2000, 0, 1500}, -1.0, true, stream);
 }

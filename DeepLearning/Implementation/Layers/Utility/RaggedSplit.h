@@ -57,6 +57,10 @@ class RaggedSplit : public MultiConnectionLayer {
 
     std::string getType() override { return "RaggedSplit"; }
 
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override {
+        return packedRowsLayoutsOfPorts(featureInputs, static_cast<uint32_t>(featureInputs.size()), {PackedRowsInputPort{kValuesInput, kPartitionInput, 0}}, input);
+    }
+
     std::optional<Tensor> createFeatureOutputTensor() override {
         throw std::logic_error("RaggedSplit creates output i when connection type i is connected.");
     }

@@ -14,6 +14,7 @@ Adam::Adam(uint64_t originalId) : Optimizer(originalId) {}
 
 shared_ptr<ThorImplementation::Optimizer> Adam::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     auto physicalAdam = make_shared<ThorImplementation::Adam>(getId(), alpha, beta1, beta2, epsilon, amsgrad);
+    applyStateStorageOptions(*physicalAdam);
     physicalAdam->setT(shouldInitializeStateAsNew() ? 0.0f : t);
     return physicalAdam;
 }
@@ -93,6 +94,7 @@ json Adam::architectureJson() const {
     j["beta2"] = beta2;
     j["epsilon"] = epsilon;
     j["amsgrad"] = amsgrad;
+    writeStateStorageOptionsJson(j);
 
     return j;
 }
@@ -139,6 +141,7 @@ json Adam::serialize(thor_file::TarWriter &archiveWriter,
 
         j["t"] = physicalAdam->getT();
         j["amsgrad"] = physicalAdam->getAmsgrad();
+        writeSavedStateStorageJson(j, *physicalAdam);
     }
 
     return j;
@@ -179,6 +182,7 @@ shared_ptr<Optimizer> Adam::deserialize(shared_ptr<thor_file::TarReader> &archiv
     }
 
     Adam adam(originalId);
+    adam.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     adam.t = t;
     adam.alpha = alpha;
     adam.beta1 = beta1;

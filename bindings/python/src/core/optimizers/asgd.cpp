@@ -1,6 +1,8 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 
+#include "DeepLearning/Api/DataType.h"
 #include "DeepLearning/Api/Optimizers/ASGD.h"
 #include "DeepLearning/Api/Optimizers/Optimizer.h"
 
@@ -21,7 +23,7 @@ void bind_asgd(nb::module_& optimizers) {
            float power,
            float t0,
            float weight_decay,
-           shared_ptr<Network> network) -> shared_ptr<ASGD> {
+           shared_ptr<Network> network, std::optional<DataType> state_dtype) -> shared_ptr<ASGD> {
             if (alpha <= 0.0f) {
                 string error_message = "ASGD builder: alpha must be > 0. alpha: " + to_string(alpha);
                 throw nb::value_error(error_message.c_str());
@@ -46,6 +48,11 @@ void bind_asgd(nb::module_& optimizers) {
             ASGD::Builder builder;
             builder.alpha(alpha).lambd(lambd).power(power).t0(t0).weightDecay(weight_decay);
 
+            if (state_dtype.has_value() && state_dtype.value() != DataType::FP32 && state_dtype.value() != DataType::BF16) {
+                throw nb::value_error("ASGD builder: state_dtype must be thor.DataType.fp32, thor.DataType.bf16 or None.");
+            }
+            builder.stateDataType(state_dtype);
+
             if (network != nullptr)
                 builder.network(*network);
 
@@ -62,11 +69,12 @@ void bind_asgd(nb::module_& optimizers) {
         "t0"_a = 1e6f,
         "weight_decay"_a = 0.0f,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an ASGD optimizer.)nbdoc");
 
     asgd.def(
         "__init__",
-        [](ASGD* self, float alpha, float lambd, float power, float t0, float weight_decay, shared_ptr<Network> network) -> void {
+        [](ASGD* self, float alpha, float lambd, float power, float t0, float weight_decay, shared_ptr<Network> network, std::optional<DataType> state_dtype) -> void {
             (void)self;
             (void)alpha;
             (void)lambd;
@@ -74,6 +82,7 @@ void bind_asgd(nb::module_& optimizers) {
             (void)t0;
             (void)weight_decay;
             (void)network;
+            (void)state_dtype;
             // no-op: constructed in __new__
         },
         "alpha"_a = 0.01f,
@@ -82,7 +91,13 @@ void bind_asgd(nb::module_& optimizers) {
         "t0"_a = 1e6f,
         "weight_decay"_a = 0.0f,
         "network"_a.none() = nb::none(),
+        "state_dtype"_a.none() = nb::none(),
         R"nbdoc(Construct an ASGD optimizer.)nbdoc");
+
+    asgd.def_prop_ro(
+        "state_dtype",
+        [](ASGD &self) -> std::optional<DataType> { return self.getStateDataType(); },
+        "The data type the optimizer's state is stored in, or None when it follows each parameter's weights.");
 
     asgd.attr("__doc__") = R"doc(
 ASGD optimizer (Averaged Stochastic Gradient Descent).
@@ -107,6 +122,12 @@ weight_decay : float, default 0.0
     Additional coupled weight decay added to the gradient update vector.
 network : thor.Network, default None
     When network is passed in, this optimizer is set as the network default optimizer.
+state_dtype : thor.DataType or None, default None
+    The data type the optimizer's per-weight state is stored in. ``None`` chooses by each
+    parameter's weights: bf16 for weights of 16 bits or fewer (fp16, bf16, fp8), fp32
+    otherwise. ``thor.DataType.fp32`` or ``thor.DataType.bf16`` sets it whatever the weights.
+    bf16 state takes half the memory and half the memory traffic of an update. It is rounded
+    stochastically, and the update is computed in fp32 from the state before it is rounded.
 
 Notes
 -----

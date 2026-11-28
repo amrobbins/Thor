@@ -22,7 +22,7 @@ shared_ptr<Optimizer> Muon::makeDefaultFallbackOptimizer() { return AdamW::Build
 shared_ptr<ThorImplementation::Optimizer> Muon::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
     THOR_THROW_IF_FALSE(fallbackOptimizer != nullptr);
-    return make_shared<ThorImplementation::Muon>(getId(),
+    auto physicalOptimizer = make_shared<ThorImplementation::Muon>(getId(),
                                                  alpha,
                                                  beta,
                                                  epsilon,
@@ -30,6 +30,8 @@ shared_ptr<ThorImplementation::Optimizer> Muon::stamp(shared_ptr<ThorImplementat
                                                  nesterov,
                                                  orthogonalizationOptions,
                                                  fallbackOptimizer->stamp(nullptr));
+    applyStateStorageOptions(*physicalOptimizer);
+    return physicalOptimizer;
 }
 
 void Muon::initializeStateAsNew() {
@@ -122,6 +124,7 @@ json Muon::architectureJson() const {
     j["transpose_tall_matrices"] = orthogonalizationOptions.transposeTallMatrices;
     THOR_THROW_IF_FALSE(fallbackOptimizer != nullptr);
     j["fallback_optimizer"] = fallbackOptimizer->architectureJson();
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -149,10 +152,13 @@ json Muon::serialize(thor_file::TarWriter& archiveWriter,
             optional<ThorImplementation::Tensor> momentum = selected->getParameter("momentum")->getStorage();
             if (momentum.has_value())
                 archiveWriter.addArchiveFile(momentumTensorFile, momentum.value());
+            writeSavedStateStorageJson(j, *selected);
         } else {
             j["selected_optimizer"] = string("fallback");
             j["fallback_optimizer_state"] = fallbackOptimizer->serialize(
                 archiveWriter, stream, selected, filenamePrefix + "_muon_fallback", saveOptimizerState);
+            // Muon's option (dtype and rounding step) is the one the selected fallback runs with.
+            j["state_round_step"] = selected->getStateRoundStep();
         }
     }
 
@@ -168,6 +174,7 @@ shared_ptr<Optimizer> Muon::deserialize(shared_ptr<thor_file::TarReader>& archiv
 
     uint64_t originalId = j.at("id").get<uint64_t>();
     Muon muon(originalId);
+    muon.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     muon.alpha = j.at("alpha").get<float>();
     muon.beta = j.at("beta").get<float>();
     muon.epsilon = j.at("epsilon").get<float>();

@@ -37,6 +37,11 @@ RaggedFullyConnected::RaggedFullyConnected(DynamicExpression expression,
                   }(),
                   std::nullopt),
       deterministicTrainingVariantId(deterministicTrainingVariantId) {
+    // Port 0 the values, 1 the row partition, then the residual and epilogue auxiliaries of the same partition.
+    std::vector<uint32_t> valuesInputPorts{0};
+    const uint32_t auxiliaryCount = (useResidual ? 1U : 0U) + static_cast<uint32_t>(epilogueAuxInputNames.size());
+    for (uint32_t i = 0; i < auxiliaryCount; ++i) valuesInputPorts.push_back(2 + i);
+    declarePackedRowsInputs(std::move(valuesInputPorts), 1);
     setTrainingDropoutEnabled(trainingDropoutEnabled);
 }
 

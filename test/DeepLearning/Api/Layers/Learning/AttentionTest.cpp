@@ -13,6 +13,7 @@
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
+#include "DeepLearning/Implementation/Layers/Utility/TensorFanout.h"
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
@@ -1174,6 +1175,17 @@ RaggedAttentionPoisonTrainingResult runRaggedQueryAttentionPoisonTrainingCase(
         physicalOutput == nullptr || (denseContext && physicalContext == nullptr)) {
         throw runtime_error("Ragged Attention poison training case failed to resolve physical layers.");
     }
+    if (!denseContext) {
+        // One tensor feeds the query, key and value ports: the fanout between them sums only the active packed rows.
+        auto physicalQueryRivet = stamped.getPhysicalLayerFromApiLayer(queryRivet.getId());
+        auto* queryFanout = physicalQueryRivet != nullptr && physicalQueryRivet->getNextLayer().has_value()
+                                ? dynamic_cast<Impl::TensorFanout*>(physicalQueryRivet->getNextLayer().value())
+                                : nullptr;
+        if (queryFanout == nullptr || !queryFanout->sumsActivePackedRowsOnly() ||
+            queryFanout->getPackedRowsElementsPerRow() != features) {
+            throw runtime_error("Ragged Attention query/key/value fanout does not sum only the active packed rows.");
+        }
+    }
     const Impl::AttentionNativeExecutionVariantPlans& retainedVariant =
         physicalAttention->getNativeExecutionPlans().at(0, Impl::kPrimaryDynamicExpressionVariant);
     if (!retainedVariant.hasRetainedForward()) {
@@ -2001,6 +2013,65 @@ TEST(AttentionApi, FirstClassResidualSeparatesSdpaAndOutputDropoutConfiguration)
     EXPECT_TRUE(architecture.at("use_residual").get<bool>());
     EXPECT_EQ(architecture.at("residual_input").at("id").get<uint64_t>(),
               residual.getFeatureOutput()->getOriginalId());
+}
+
+// The ragged residual stream: one tensor feeds the query, key, value and residual ports of a training Attention, so
+// Network puts a fanout in front of it whose gradients are all packed on the query partition.
+TEST(AttentionApi, RaggedResidualStreamFanoutSumsOnlyActiveRows) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) GTEST_SKIP() << "CUDA device unavailable";
+    constexpr uint32_t features = 8;
+    Api::Network network("attention_api_ragged_residual_stream_fanout");
+    Api::RaggedTensor tokens = Api::RaggedNetworkInput::Builder()
+                                   .network(network)
+                                   .name("tokens")
+                                   .valuesDataType(DataType::BF16)
+                                   .offsetsDataType(DataType::UINT32)
+                                   .trailingDimensions({features})
+                                   .maxValuesPerRow(4).build();
+    // The rivet gives the fanout an upstream that takes a gradient (the network input itself takes none).
+    Api::GradientRivet rivet = Api::GradientRivet::Builder().network(network).tensor(tokens.getValues()).build();
+    Api::RaggedTensor x = tokens.withValues(rivet.getFeatureOutput().value());
+    shared_ptr<Api::Sgd> sgd = Api::Sgd::Builder().initialLearningRate(0.01f).decay(0.0f).momentum(0.0f).build();
+    Api::Attention attention = Api::Attention::Builder()
+                                   .network(network)
+                                   .queryInput(x).keyInput(x).valueInput(x)
+                                   .numHeads(1)
+                                   .headDim(features)
+                                   .valueDim(features)
+                                   .outputFeatures(features)
+                                   .hasBias(false)
+                                   .weightsDataType(DataType::BF16)
+                                   .computeDataType(DataType::FP32)
+                                   .outputDataType(DataType::BF16)
+                                   .residualInput(x)
+                                   .optimizer(sgd)
+                                   .build();
+    ASSERT_TRUE(attention.getRaggedFeatureOutput().has_value());
+    Api::GradientRivet outputRivet =
+        Api::GradientRivet::Builder().network(network).tensor(attention.getRaggedFeatureOutput()->getValues()).build();
+    (void)Api::NetworkOutput::Builder()
+        .network(network)
+        .name("output")
+        .inputTensor(outputRivet.getFeatureOutput().value())
+        .dataType(DataType::BF16)
+        .build();
+
+    vector<Event> initialization;
+    shared_ptr<Api::PlacedNetwork> placed = network.place(2, initialization, /*inferenceOnly=*/false);
+    ASSERT_NE(placed, nullptr);
+    synchronizeEvents(initialization);
+    Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
+    auto physicalRivet = stamped.getPhysicalLayerFromApiLayer(rivet.getId());
+    ASSERT_NE(physicalRivet, nullptr);
+    ASSERT_TRUE(physicalRivet->getNextLayer().has_value());
+    auto* fanout = dynamic_cast<Impl::TensorFanout*>(physicalRivet->getNextLayer().value());
+    ASSERT_NE(fanout, nullptr);
+    uint32_t gradients = 0;
+    for (const optional<Impl::Tensor>& errorInput : fanout->getErrorInputs()) gradients += errorInput.has_value() ? 1 : 0;
+    EXPECT_EQ(gradients, 4U) << "query, key, value and residual";
+    EXPECT_TRUE(fanout->sumsActivePackedRowsOnly());
+    EXPECT_EQ(fanout->getPackedRowsElementsPerRow(), features);
 }
 
 TEST(AttentionApi, FirstClassResidualPreservesRaggedQueryPartition) {

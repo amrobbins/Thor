@@ -5,13 +5,16 @@
 #include "DeepLearning/Implementation/Layers/Activation/Softmax.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
+#include "Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsLoss.h"
 
 #include <cuda_fp16.h>
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <memory>
 #include <vector>
@@ -24,6 +27,68 @@ using namespace ThorImplementation;
  *   e^xi / sum(e^xj, j = 1 to K)
  */
 static float softmax(float featureIn, float sumxj, float maxX) { return exp(featureIn - maxX) / sumxj; }
+
+// Rows of a single-pass and of a two-pass length, and a 3-d input: Thor's softmax kernel (launchSoftmaxOfLogits, the
+// cross-entropy losses' probabilities kernel) against a reference in double, and bit for bit against that launch.
+TEST(Softmax, WideRowsMatchReferenceAndTheCrossEntropyProbabilities) {
+    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+    const vector<vector<unsigned long>> shapes = {{7, 1000}, {5, 33000}, {2, 3, 257}};
+    for (const vector<unsigned long>& dimensions : shapes) {
+        const uint64_t classes = dimensions.back();
+        uint64_t numElements = 1;
+        for (unsigned long d : dimensions) numElements *= d;
+        const uint64_t rows = numElements / classes;
+
+        TensorDescriptor descriptor(DataType::FP32, dimensions);
+        Tensor featureInCpu(cpuPlacement, descriptor);
+        float *in = static_cast<float *>(featureInCpu.getMemPtr());
+        for (uint64_t i = 0; i < numElements; ++i) in[i] = 8.0f * static_cast<float>((i * 2654435761ull) % 1000) / 1000.0f - 4.0f;
+
+        vector<shared_ptr<Layer>> layers;
+        layers.push_back(make_shared<NetworkInput>(featureInCpu.clone(gpuPlacement)));
+        layers.push_back(make_shared<NoOpLayer>());
+        layers.push_back(make_shared<Softmax>());
+        layers.push_back(make_shared<NoOpLayer>());
+        layers.push_back(make_shared<NetworkOutput>(gpuPlacement));
+        LayerTestHelper::connectAndInitializeNetwork(layers);
+        Tensor outputGpu = layers.back()->getFeatureOutput().value();
+
+        layers[0]->forward(featureInCpu, false);
+        Stream stream = layers.front()->getStream();
+        stream.waitEvent(dynamic_pointer_cast<NetworkOutput>(layers.back())->getOutputReadyEvent());
+        Tensor destCpu(cpuPlacement, descriptor);
+        destCpu.copyFromAsync(outputGpu, stream);
+
+        // The same logits through the launch directly.
+        Tensor inGpu = featureInCpu.clone(gpuPlacement);
+        Tensor directGpu(gpuPlacement, descriptor);
+        inGpu.copyFromAsync(featureInCpu, stream);
+        SoftmaxOfLogitsArgs args;
+        args.logits = inGpu.getMemPtr();
+        args.logitsDataType = DataType::FP32;
+        args.probabilities = directGpu.getMemPtr();
+        args.rows = rows;
+        args.classes = classes;
+        launchSoftmaxOfLogits(args, stream);
+        Tensor directCpu(cpuPlacement, descriptor);
+        directCpu.copyFromAsync(directGpu, stream);
+        stream.synchronize();
+
+        const float *got = static_cast<const float *>(destCpu.getMemPtr());
+        EXPECT_EQ(std::memcmp(got, directCpu.getMemPtr(), numElements * sizeof(float)), 0) << classes << " classes";
+        for (uint64_t r = 0; r < rows; ++r) {
+            double rowMax = -INFINITY;
+            for (uint64_t c = 0; c < classes; ++c) rowMax = std::max(rowMax, static_cast<double>(in[r * classes + c]));
+            double sum = 0.0;
+            for (uint64_t c = 0; c < classes; ++c) sum += std::exp(static_cast<double>(in[r * classes + c]) - rowMax);
+            for (uint64_t c = 0; c < classes; ++c) {
+                const double want = std::exp(static_cast<double>(in[r * classes + c]) - rowMax) / sum;
+                ASSERT_NEAR(got[r * classes + c], want, want * 2e-5 + 1e-12) << classes << " classes, row " << r << " class " << c;
+            }
+        }
+    }
+}
 
 TEST(Softmax, Works) {
     srand(time(NULL));

@@ -177,6 +177,11 @@ struct TrainingRunRequest {
     // same placed-network/native-queued machinery for one or more forward-only
     // epochs over evaluationExampleType and emits stats as evaluationPhase.
     TrainingRunExecutionMode executionMode = TrainingRunExecutionMode::FIT;
+
+    // The run's seed (Trainer: the network's seed, or one drawn for the fit; a restart attempt's own): the placement
+    // of the network that runs uses it (Network::setPlacementSeedOverride), so its weights and dropout and the data
+    // order the trainer derived from it come from one seed. Unset: the network's own seed or a drawn one.
+    std::optional<uint64_t> placementSeed{};
     ExampleType evaluationExampleType = ExampleType::VALIDATE;
     TrainingEventPhase evaluationPhase = TrainingEventPhase::VALIDATE;
 

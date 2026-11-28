@@ -66,6 +66,11 @@ class RaggedGather : public MultiConnectionLayer {
 
     std::string getType() override { return "RaggedGather"; }
 
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override {
+        // Source values on the source partition (port 2); the gradient scatters into the active source rows.
+        return packedRowsLayoutsOfPorts(featureInputs, static_cast<uint32_t>(featureInputs.size()), {PackedRowsInputPort{0, 2, sourceDescriptor.getMaxTotalValues()}}, input);
+    }
+
     std::optional<Tensor> createFeatureOutputTensor() override { THOR_UNREACHABLE(); }
 
     void compileImpl() override {

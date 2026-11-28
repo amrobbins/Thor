@@ -8,6 +8,7 @@
 #include <cmath>
 #include <mutex>
 #include <random>
+#include <thread>
 #include <vector>
 
 /**
@@ -47,8 +48,10 @@ class FullPeriodRandom {
         if (period == 1)
             return 0;
 
+        // (Held to the end of the call. Declared inside an if, the lock ended with that statement: nothing was held.)
+        std::unique_lock<std::mutex> lck(mtx, std::defer_lock);
         if (synchronized)
-            std::unique_lock<std::mutex> lck(mtx);
+            lck.lock();
 
         if (periodCount == period) {
             if (deterministic)

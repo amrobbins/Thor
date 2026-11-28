@@ -211,9 +211,10 @@ TEST(AdagradApi, BuilderCustomValuesStampAndCompilePhysicalAdagrad) {
     EXPECT_EQ(accumulator.getDimensions(), weights.getDimensions());
 
     std::unordered_map<std::string, float> params = physicalAdagrad->getAllHyperParameters();
-    ASSERT_EQ(params.size(), 2u);
+    ASSERT_EQ(params.size(), 3u);
     expectHyperParameter(params, "alpha", alpha);
     expectHyperParameter(params, "epsilon", epsilon);
+    expectHyperParameter(params, "stateRoundStep", 0.0f);
 }
 
 TEST(AdagradApi, InitializeFirstStampZerosAccumulatorParameter) {

@@ -588,7 +588,8 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
                                                               bool useAlibiMask,
                                                               std::optional<double> attentionScale,
                                                               float dropoutProbability,
-                                                              int64_t dropoutSeed,
+                                                              std::optional<int64_t> dropoutSeed,
+                                                              std::shared_ptr<ThorImplementation::StampSeedsByDevice> dropoutStampSeeds,
                                                               int64_t dropoutOffset,
                                                               DataType qkvDType,
                                                               DataType biasDType,
@@ -638,6 +639,7 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
          tensorLayout,
          dropoutProbability,
          dropoutSeed,
+         dropoutStampSeeds,
          dropoutOffset,
          queryRaggedOffsetDType,
          keyValueRaggedOffsetDType](const DynamicExpression::TensorMap& inputs,
@@ -741,7 +743,11 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
             std::unordered_map<std::string, ThorImplementation::TensorScalarBinding> tensorScalarInputs;
             std::function<void(Stream&)> preForwardHook;
             if (dropoutProbability > 0.0f) {
-                auto dropoutState = std::make_shared<ThorImplementation::DropOutRuntimeState>(dropoutSeed, dropoutOffset, "ScaledDotProductAttention");
+                // A given seed, or this stamp's (one stamp a GPU).
+                const int64_t seed = dropoutSeed.has_value()
+                                         ? dropoutSeed.value()
+                                         : dropoutStampSeeds->get(static_cast<int32_t>(query.getPlacement().getDeviceNum()));
+                auto dropoutState = std::make_shared<ThorImplementation::DropOutRuntimeState>(seed, dropoutOffset, "ScaledDotProductAttention");
                 dropoutState->setSequenceAdvance(checkedDropoutOffsetAdvance(
                     batch,
                     queryLogicalDims.heads,
@@ -982,6 +988,10 @@ std::shared_ptr<ThorImplementation::TrainableLayer> ScaledDotProductAttention::c
     bool requiresFullBatch,
     std::vector<bool> inputDimensionsIncludeBatch,
     std::optional<uint32_t> fixedBatchCapacity) const {
+    // An unset dropout seed: this stamp's, from the network's seed (Layer::stampRandomSeed), for the prepare to read.
+    if (!dropoutSeed.has_value() && dropoutStampSeeds != nullptr) {
+        dropoutStampSeeds->set(static_cast<int32_t>(placement.getDeviceNum()), stampRandomSeed("sdpa_dropout"));
+    }
     if (queryRaggedInput.has_value()) {
         // Port indices belong to this placement's physical input interface.
         // Never infer B from the logical [1] token or the packed values length.
@@ -1075,9 +1085,7 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
     if (!_dropoutProbability.has_value()) {
         _dropoutProbability = 0.0f;
     }
-    if (!_dropoutSeed.has_value()) {
-        _dropoutSeed = 0;
-    }
+    // An unset dropout seed stays unset: each stamp's comes from the network's seed (createPhysicalLayer).
     if (!_dropoutOffset.has_value()) {
         _dropoutOffset = 0;
     }
@@ -1120,6 +1128,7 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
                                                                     _fp8AmaxSInput,
                                                                     _fp8AmaxOInput);
 
+    auto dropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
     ScaledDotProductAttention attention(makeAttentionExpression(_biasInput.has_value(),
                                                                 useSequenceLengths,
                                                                 queryRagged,
@@ -1134,7 +1143,8 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
                                                                 _useAlibiMask.value(),
                                                                 _attentionScale,
                                                                 _dropoutProbability.value(),
-                                                                _dropoutSeed.value(),
+                                                                _dropoutSeed,
+                                                                dropoutStampSeeds,
                                                                 _dropoutOffset.value(),
                                                                 _queryInput->getDataType(),
                                                                 _biasInput.has_value() ? _biasInput->getDataType() : _computeDataType.value(),
@@ -1155,7 +1165,8 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
                                                 _useAlibiMask.value(),
                                                 _attentionScale,
                                                 _dropoutProbability.value(),
-                                                _dropoutSeed.value(),
+                                                _dropoutSeed,
+                                                dropoutStampSeeds,
                                                 _dropoutOffset.value(),
                                                 _querySequenceLengthsInput,
                                                 _keyValueSequenceLengthsInput,
@@ -1195,7 +1206,8 @@ json ScaledDotProductAttention::architectureJson() const {
     j["use_alibi_mask"] = useAlibiMask;
     j["attention_scale"] = attentionScale.has_value() ? json(attentionScale.value()) : json(nullptr);
     j["dropout_probability"] = dropoutProbability;
-    j["dropout_seed"] = dropoutSeed;
+    // null: the seed comes from the network's seed (Network::setSeed). Older jsons always hold an integer.
+    j["dropout_seed"] = dropoutSeed.has_value() ? json(dropoutSeed.value()) : json(nullptr);
     j["dropout_offset"] = dropoutOffset;
     j["use_bias"] = getInputInterface().contains(kBiasInputName);
     j["use_sequence_lengths"] = querySequenceLengthsInput.has_value();
@@ -1462,8 +1474,13 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
         attentionScale = j.at("attention_scale").get<double>();
     }
     const float dropoutProbability = j.value("dropout_probability", 0.0f);
-    const int64_t dropoutSeed = j.value("dropout_seed", int64_t{0});
+    std::optional<int64_t> dropoutSeed;
+    if (!j.contains("dropout_seed"))
+        dropoutSeed = 0;  // a json from before the seed was saved: what it ran with
+    else if (!j.at("dropout_seed").is_null())
+        dropoutSeed = j.at("dropout_seed").get<int64_t>();
     const int64_t dropoutOffset = j.value("dropout_offset", int64_t{0});
+    auto dropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
     const DataType computeDataType = j.at("compute_data_type").get<DataType>();
     const DataType outputDataType = j.at("output_data_type").get<DataType>();
 
@@ -1613,6 +1630,7 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
                                                             attentionScale,
                                                             dropoutProbability,
                                                             dropoutSeed,
+                                                            dropoutStampSeeds,
                                                             dropoutOffset,
                                                             queryInput.getDataType(),
                                                             biasInput.has_value() ? biasInput->getDataType() : computeDataType,
@@ -1634,6 +1652,7 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
                                     attentionScale,
                                     dropoutProbability,
                                     dropoutSeed,
+                                    dropoutStampSeeds,
                                     dropoutOffset,
                                     querySequenceLengthsInput,
                                     keyValueSequenceLengthsInput,

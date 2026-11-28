@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <optional>
 #include <vector>
 #include "DeepLearning/Implementation/Layers/Activation/Softmax.h"
@@ -5,6 +6,8 @@
 #include <cudnn.h>
 
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/ScopedGpu.h"
+#include "Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsLoss.h"
 using namespace ThorImplementation;
 
 namespace {
@@ -57,6 +60,9 @@ void Softmax::postCompile() {
     validateSoftmaxInputDataType(featureInput.value().getDataType());
     std::vector<unsigned long> softmaxDimensions =
         flattenLastDimensionForSoftmax(featureInput.value().getDescriptor().getDimensions());
+    numRows = softmaxDimensions[0];
+    numClasses = softmaxDimensions[1];
+    // The descriptor serves the backward pass, and the forward pass of a row of one class.
     cudnnTensorDescriptor = createCudnnTensorDescriptor(softmaxDimensions, featureInput.value().getDescriptor().getDataType());
 
     if (backwardComputedExternally) {
@@ -84,6 +90,24 @@ void Softmax::infer(std::optional<Tensor> inputTensor, std::optional<Tensor> out
     THOR_THROW_IF_FALSE(outputTensor.has_value());
     TensorPlacement placement = inputTensor.value().getPlacement();
     THOR_THROW_IF_FALSE(placement.getMemDevice() == TensorPlacement::MemDevices::GPU);
+
+    // Thor's softmax kernel (the probabilities kernel of the cross-entropy losses on logits, without labels): one read,
+    // one write, at the memory rate for rows of any length, where cuDNN's falls to 0.55-0.87 TB/s from 32768 classes up
+    // (1692, RTX 5090). The same bits as a cross-entropy loss's probabilities output for the same logits.
+    const uintptr_t inputAddress = reinterpret_cast<uintptr_t>(inputTensor.value().getMemPtr());
+    const uintptr_t outputAddress = reinterpret_cast<uintptr_t>(outputTensor.value().getMemPtr());
+    const bool alignedAlike = inputAddress % 16 == outputAddress % 16;  // the kernel's 16-byte vectors (tensors are)
+    if (numClasses >= 2 && numClasses <= 0x7FFFFFFFull && alignedAlike) {
+        SoftmaxOfLogitsArgs args;
+        args.logits = inputTensor.value().getMemPtr();
+        args.logitsDataType = inputTensor.value().getDescriptor().getDataType();
+        args.probabilities = outputTensor.value().getMemPtr();
+        args.rows = numRows;
+        args.classes = numClasses;
+        ScopedGpu scopedGpu(placement.getDeviceNum());
+        launchSoftmaxOfLogits(args, stream);
+        return;
+    }
 
     cudnnStatus_t cudnnStatus;
     cudnnStatus = cudnnSoftmaxForward(stream.getCudnnHandle(),

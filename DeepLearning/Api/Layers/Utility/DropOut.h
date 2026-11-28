@@ -97,8 +97,11 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         // An inference-only placement never applies dropout. A zero-rate layer is
         // also stamped as a metadata-only identity so it can remain in the API
         // graph without allocating tensors or launching kernels.
-        return std::make_shared<ThorImplementation::DropOut>(
+        auto dropOut = std::make_shared<ThorImplementation::DropOut>(
             dropProportion, !inferenceOnly, isTrainingDropoutEnabled(), raggedConfiguration);
+        // Its masks come from the network's seed (Network::setSeed), per stamp.
+        dropOut->seed(static_cast<uint64_t>(stampRandomSeed("dropout")));
+        return dropOut;
     }
 
     uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override {

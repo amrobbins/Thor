@@ -18,13 +18,15 @@ Sgd::Sgd(uint64_t originalId) : Optimizer(originalId) {}
 
 shared_ptr<ThorImplementation::Optimizer> Sgd::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
-    return make_shared<ThorImplementation::Sgd>(
+    auto physicalOptimizer = make_shared<ThorImplementation::Sgd>(
         getId(),
         initialLearningRate,
         decay,
         momentum,
         useNesterovMomentum,
         shouldInitializeStateAsNew() ? 0 : startResumeEpoch);
+    applyStateStorageOptions(*physicalOptimizer);
+    return physicalOptimizer;
 }
 
 void Sgd::setConstantLearningRate(float newCurrentLearningRate, PlacedNetwork *placedNetwork) {
@@ -101,6 +103,7 @@ json Sgd::architectureJson() const {
     j["use_nesterov"] = useNesterovMomentum;
     j["epoch"] = startResumeEpoch;
 
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -109,9 +112,7 @@ json Sgd::serialize(thor_file::TarWriter &archiveWriter,
                     shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
                     std::string filenamePrefix,
                     bool saveOptimizerState) const {
-    (void)archiveWriter;
     (void)stream;
-    (void)filenamePrefix;
 
     json j = architectureJson();
     if (saveOptimizerState) {
@@ -120,12 +121,24 @@ json Sgd::serialize(thor_file::TarWriter &archiveWriter,
         THOR_THROW_IF_FALSE(physicalSgd != nullptr);
         j["epoch"] = physicalSgd->getEpoch();
         j["current_learning_rate"] = physicalSgd->getCurrentLearningRate();
+
+        // With momentum the velocity is state like any optimizer's: a network saved and loaded keeps it. (Before 1671
+        // it was not saved, and a resumed network started its velocity from zero; such a json has no velocity_tensor.)
+        if (physicalSgd->hasParameter("velocity")) {
+            THOR_THROW_IF_FALSE(!filenamePrefix.empty());
+            string velocityFile = filenamePrefix + "_sgd_velocity.tensor";
+            j["velocity_tensor"] = velocityFile;
+            optional<ThorImplementation::Tensor> velocity = physicalSgd->getParameter("velocity")->getStorage();
+            if (velocity.has_value())
+                archiveWriter.addArchiveFile(velocityFile, velocity.value());
+        }
     }
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
 shared_ptr<Optimizer> Sgd::deserialize(shared_ptr<thor_file::TarReader> &archiveReader, const json &j, Network *network) {
-    (void)archiveReader;
     (void)network;
     if (j.at("optimizer_type").get<string>() != "sgd")
         throw runtime_error("Layer type mismatch in Sgd::deserialize: " + j.at("type").get<string>());
@@ -141,13 +154,53 @@ shared_ptr<Optimizer> Sgd::deserialize(shared_ptr<thor_file::TarReader> &archive
     uint64_t epoch = j.at("epoch").get<uint64_t>();
 
     Sgd sgd(originalId);
+    sgd.readStateStorageOptionsJson(j, StateDataTypeChoice::WeightsDataType);
     sgd.originalId = originalId;
     sgd.initialLearningRate = initialLearningRate;
     sgd.decay = decay;
     sgd.momentum = momentum;
     sgd.useNesterovMomentum = useNesterov;
     sgd.startResumeEpoch = epoch;
+    if (j.contains("velocity_tensor")) {
+        sgd.archiveReader = archiveReader;
+        sgd.velocityFile = j.at("velocity_tensor").get<string>();
+    }
     return sgd.clone();
+}
+
+vector<Event> Sgd::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
+                              bool isFirstStamp,
+                              shared_ptr<ThorImplementation::Optimizer> sisterPhysicalOptimizer,
+                              optional<Event> sisterOptimizerLoadedEvent) {
+    shared_ptr<ThorImplementation::Sgd> physicalSgd = dynamic_pointer_cast<ThorImplementation::Sgd>(physicalOptimizer);
+    THOR_THROW_IF_FALSE(physicalSgd != nullptr);
+    if (!physicalSgd->hasParameter("velocity"))
+        return {};
+
+    ThorImplementation::Tensor velocity = physicalSgd->getParameter("velocity")->getStorage().value();
+    Stream stream = physicalSgd->getGradientUpdateStream();
+
+    if (!isFirstStamp) {
+        THOR_THROW_IF_FALSE(sisterPhysicalOptimizer != nullptr);
+        if (sisterOptimizerLoadedEvent.has_value())
+            stream.waitEvent(sisterOptimizerLoadedEvent.value());
+        shared_ptr<ThorImplementation::Sgd> sisterPhysicalSgd = dynamic_pointer_cast<ThorImplementation::Sgd>(sisterPhysicalOptimizer);
+        THOR_THROW_IF_FALSE(sisterPhysicalSgd != nullptr);
+        THOR_THROW_IF_FALSE(sisterPhysicalSgd->hasParameter("velocity"));
+        THOR_THROW_IF_FALSE(sisterPhysicalSgd->getParameter("velocity")->getStorage().has_value());
+        velocity.copyFromAsync(sisterPhysicalSgd->getParameter("velocity")->getStorage().value(), stream);
+    } else if (velocityFile.has_value() && !shouldInitializeStateAsNew()) {
+        THOR_THROW_IF_FALSE(archiveReader != nullptr);
+        archiveReader->registerReadRequest(velocityFile.value(), velocity);
+
+        // Can't use the file later, it may not still be there
+        archiveReader = nullptr;
+        velocityFile.reset();
+    } else {
+        velocity.memsetAsync(stream, 0);
+    }
+
+    return {stream.putEvent(false, true)};
 }
 
 }  // namespace Thor

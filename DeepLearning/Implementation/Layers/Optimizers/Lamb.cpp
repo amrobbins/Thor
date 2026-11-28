@@ -52,8 +52,8 @@ shared_ptr<Lamb::RuntimeState> makeRuntimeState(float alpha,
 
 vector<CustomOptimizerStateSpec> lambStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("m", DataType::FP32),
-        CustomOptimizerStateSpec::sameShapeAsWeights("v", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("m"),
+        CustomOptimizerStateSpec::optimizerState("v"),
     };
 }
 
@@ -232,7 +232,7 @@ void Lamb::setTrustRatioEpsilon(float trustRatioEpsilon) {
 }
 
 shared_ptr<Optimizer> Lamb::clone() const {
-    return shared_ptr<Lamb>(new Lamb(getId(),
+    shared_ptr<Lamb> copy(new Lamb(getId(),
                                     makeRuntimeState(runtimeState->alpha,
                                                      runtimeState->beta1,
                                                      runtimeState->beta2,
@@ -240,6 +240,8 @@ shared_ptr<Optimizer> Lamb::clone() const {
                                                      runtimeState->weightDecay,
                                                      runtimeState->trustRatioEpsilon,
                                                      runtimeState->t)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

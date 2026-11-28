@@ -28,6 +28,58 @@ class Initializer;
 class Tensor;
 class TensorDescriptor;
 
+// How a layer reads one of its input tensors as packed ragged values: capacityRows rows of elementsPerRow elements,
+// of which only the leading active rows are defined in a batch. The active row count is the host extent published on
+// rowPartitionCarrier, the structural input the layer reads its own extent from.
+struct PackedRowsLayout {
+    Tensor rowPartitionCarrier;
+    uint64_t capacityRows = 0;
+    uint64_t elementsPerRow = 0;
+};
+
+// One packed-values input port of a layer and the input port of the structural carrier its row partition is read from.
+// capacityRows 0: the values tensor's leading dimension.
+struct PackedRowsInputPort {
+    uint32_t valuesPort = 0;
+    uint32_t rowPartitionPort = 0;
+    uint64_t capacityRows = 0;
+};
+
+// getPackedRowsLayoutsOfInput for a layer whose connected inputs are `inputs`, in groups of portsPerGroup (one group a
+// CustomLayer application; one group for other layers). Empty when `input` also enters a port that is neither a
+// declared values port nor a declared carrier, or when a carrier is unconnected or the shape does not fit.
+inline std::vector<PackedRowsLayout> packedRowsLayoutsOfPorts(const std::vector<std::optional<Tensor>> &inputs,
+                                                              uint32_t portsPerGroup,
+                                                              const std::vector<PackedRowsInputPort> &ports,
+                                                              const Tensor &input) {
+    if (ports.empty() || portsPerGroup == 0 || !input.isInitialized()) return {};
+    std::vector<PackedRowsLayout> layouts;
+    for (uint32_t flat = 0; flat < inputs.size(); ++flat) {
+        if (!inputs[flat].has_value() || inputs[flat].value() != input) continue;
+        const uint32_t port = flat % portsPerGroup;
+        const PackedRowsInputPort *declared = nullptr;
+        bool carrier = false;
+        for (const PackedRowsInputPort &candidate : ports) {
+            if (candidate.valuesPort == port && declared == nullptr) declared = &candidate;
+            carrier |= candidate.rowPartitionPort == port;
+        }
+        if (declared == nullptr) {
+            if (carrier) continue;  // read as the structural carrier itself: no gradient, no rows
+            return {};              // also read as an ordinary tensor
+        }
+        const uint32_t carrierFlat = flat - port + declared->rowPartitionPort;
+        if (declared->rowPartitionPort >= portsPerGroup || carrierFlat >= inputs.size() || !inputs[carrierFlat].has_value())
+            return {};
+        const std::vector<uint64_t> dimensions = input.getDimensions();
+        if (dimensions.empty() || dimensions[0] == 0) return {};
+        const uint64_t rows = declared->capacityRows == 0 ? dimensions[0] : declared->capacityRows;
+        const uint64_t elements = input.getTotalNumElements();
+        if (rows != dimensions[0] || elements % rows != 0) return {};
+        layouts.push_back(PackedRowsLayout{inputs[carrierFlat].value(), rows, elements / rows});
+    }
+    return layouts;
+}
+
 /**
  * To implement a new layer, you must at the minimum implement:
  *    infer(...)
@@ -371,6 +423,15 @@ class Layer {
     }
 
     virtual uint32_t getDownStreamFanoutMultiplier() { return 1; }
+
+    // One entry for each place this layer reads `input` (a tensor a previous layer connected to it) as packed ragged
+    // values, valid once connected. Empty when the layer reads it as an ordinary dense tensor anywhere, or does not say;
+    // that is always safe. A layer that answers must leave the inactive rows of the gradient it returns for `input`
+    // undefined or unused: a TensorFanout over `input` sums the active rows only.
+    virtual std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor &input) const {
+        (void)input;
+        return {};
+    }
 
     virtual uint64_t floatingPointOperationsPerExampleForward() { return 0; }
 

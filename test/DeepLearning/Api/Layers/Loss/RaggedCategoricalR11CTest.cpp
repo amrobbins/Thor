@@ -8,6 +8,9 @@
 #include "DeepLearning/Api/Layers/Utility/RaggedNetworkInput.h"
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
+#include "DeepLearning/Api/Layers/Activations/Softmax.h"
+#include "DeepLearning/Api/Layers/Utility/RaggedNetworkOutput.h"
+#include "DeepLearning/Implementation/Layers/Loss/CategoricalCrossEntropyWithLogits.h"
 #include "DeepLearning/Implementation/Layers/Loss/RaggedCustomLoss.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Tensor/RaggedTensor.h"
@@ -215,12 +218,14 @@ void runRuntimeCase(Kind kind, DataType offsetsDType) {
     ASSERT_NE(placed, nullptr);
     for (Event& event : initializationDone) event.synchronize();
 
-    shared_ptr<Impl::RaggedCustomLoss> physicalLoss;
+    // The expression losses run a RaggedCustomLoss; CategoricalCrossEntropy reporting BATCH runs the fused loss on the logits.
+    shared_ptr<Impl::Layer> physicalLoss;
     for (const shared_ptr<Impl::Layer>& layer : placed->getStampedNetwork(0).getOtherLayers()) {
-        auto candidate = dynamic_pointer_cast<Impl::RaggedCustomLoss>(layer);
-        if (candidate == nullptr) continue;
+        const bool candidate = kind == Kind::CATEGORICAL_CE ? dynamic_pointer_cast<Impl::CategoricalCrossEntropyWithLogits>(layer) != nullptr
+                                                            : dynamic_pointer_cast<Impl::RaggedCustomLoss>(layer) != nullptr;
+        if (!candidate) continue;
         ASSERT_EQ(physicalLoss, nullptr);
-        physicalLoss = candidate;
+        physicalLoss = layer;
     }
     ASSERT_NE(physicalLoss, nullptr);
 
@@ -360,9 +365,234 @@ TEST(RaggedCategoricalR11C, SupportLayersSaveLoadWithCanonicalPartition) {
         network.save(archiveDir.string(), /*overwrite=*/true);
         Network loaded("r11c_round_trip");
         ASSERT_NO_THROW(loaded.load(archiveDir.string()));
-        EXPECT_EQ(countLayerType(loaded, "RaggedCustomLoss"), 1u);
+        // CategoricalCrossEntropy (per example) is the fused loss on the logits, the others an expression loss.
+        EXPECT_EQ(countLayerType(loaded, "RaggedCustomLoss"), kind == Kind::CATEGORICAL_CE ? 0u : 1u);
+        EXPECT_EQ(countLayerType(loaded, "CategoricalCrossEntropy"), kind == Kind::CATEGORICAL_CE ? 1u : 0u);
         EXPECT_EQ(countLayerType(loaded, "RaggedLossShaper"), 1u);
         ASSERT_EQ(loaded.getLossRootTensors().size(), 1u);
         filesystem::remove_all(archiveDir);
     }
+}
+
+namespace {
+
+const vector<float> kFusedLogits{
+    1.0f, -0.5f, 0.25f,
+    -1.0f, 0.5f, 1.5f,
+    0.0f, 0.0f, 0.0f,
+    2.0f, 0.25f, -1.0f,
+    -0.25f, 1.25f, 0.5f,
+};
+const vector<float> kFusedLabels{
+    0.70f, 0.20f, 0.10f,
+    0.00f, 1.00f, 0.00f,
+    0.25f, 0.25f, 0.50f,
+    1.00f, 0.00f, 0.00f,
+    0.10f, 0.60f, 0.30f,
+};
+
+Inputs makeTypedInputs(Network& network, DataType logitsDType, DataType labelsDType) {
+    RaggedTensor predictions = RaggedNetworkInput::Builder()
+                                   .network(network)
+                                   .name("predictions")
+                                   .valuesDataType(logitsDType)
+                                   .offsetsDataType(DataType::UINT32)
+                                   .trailingDimensions({3})
+                                   .maxValuesPerRow(5)
+                                   .build();
+    RaggedTensor labels = RaggedNetworkInput::Builder()
+                              .network(network)
+                              .name("labels")
+                              .valuesDataType(labelsDType)
+                              .trailingDimensions({3})
+                              .partition(predictions)
+                              .build();
+    return {predictions, labels};
+}
+
+shared_ptr<CategoricalCrossEntropy> findFusedCce(Network& network) {
+    shared_ptr<CategoricalCrossEntropy> found;
+    for (uint32_t i = 0; i < network.getNumLayers(); ++i) {
+        auto candidate = dynamic_pointer_cast<CategoricalCrossEntropy>(network.getLayer(i));
+        if (candidate == nullptr || candidate->getLayerType() != "CategoricalCrossEntropy") continue;
+        EXPECT_EQ(found, nullptr);
+        found = candidate;
+    }
+    return found;
+}
+
+Impl::Tensor hostValues(const vector<float>& active, uint64_t capacity) {
+    Impl::TensorPlacement cpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
+    Impl::Tensor values(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {capacity, 3}));
+    fill(values.getMemPtr<float>(), values.getMemPtr<float>() + capacity * 3, numeric_limits<float>::quiet_NaN());
+    copy(active.begin(), active.end(), values.getMemPtr<float>());
+    return values;
+}
+
+Impl::Tensor hostOffsets(const vector<uint64_t>& offsets) {
+    Impl::TensorPlacement cpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
+    Impl::Tensor tensor(cpuPlacement, Impl::TensorDescriptor(DataType::UINT32, {offsets.size()}));
+    writeOffsets(tensor, DataType::UINT32, offsets);
+    return tensor;
+}
+
+void expectSoftmaxOfActiveTokens(const Impl::RaggedTensor& probabilities, uint64_t tokens) {
+    EXPECT_EQ(probabilities.getHostActiveValueCountIfAvailable(), optional<uint64_t>(tokens));
+    const vector<float> values = copyFp32ToHost(probabilities.getValues());
+    ASSERT_GE(values.size(), tokens * 3);
+    for (uint64_t token = 0; token < tokens; ++token) {
+        const vector<float> want = softmax3(&kFusedLogits[token * 3]);
+        for (uint32_t c = 0; c < 3; ++c) EXPECT_NEAR(values[token * 3 + c], want[c], 1e-6f) << token << " " << c;
+    }
+}
+
+}  // namespace
+
+// 1707: dense labels on ragged logits reporting BATCH / PER_EXAMPLE / NONE run the fused loss on the logits (one loss a
+// token, the per-class sum), whose probabilities on the logits' partition are the predictions; RAW keeps the loss a
+// class with a Softmax beside it.
+TEST(RaggedCategoricalR11C, DenseLabelsBuildTheFusedLossWithProbabilitiesOnTheLogitsPartition) {
+    struct Case {
+        DataType logits;
+        DataType labels;
+        bool converted;
+    };
+    for (const Case c : {Case{DataType::FP32, DataType::FP32, false}, Case{DataType::FP16, DataType::FP16, false},
+                         Case{DataType::FP16, DataType::FP32, false}, Case{DataType::BF16, DataType::FP32, false},
+                         Case{DataType::FP32, DataType::FP16, true}, Case{DataType::BF16, DataType::FP16, true}}) {
+        for (Loss::LossShape shape : {Loss::LossShape::BATCH, Loss::LossShape::PER_EXAMPLE, Loss::LossShape::NONE}) {
+            SCOPED_TRACE(string(Impl::TensorDescriptor::getElementTypeName(c.logits)) + " / " +
+                         Impl::TensorDescriptor::getElementTypeName(c.labels) + " shape " + to_string(static_cast<int>(shape)));
+            Network network("r11c_fused_structure");
+            Inputs inputs = makeTypedInputs(network, c.logits, c.labels);
+            CategoricalCrossEntropy::Builder builder;
+            builder.network(network).predictions(inputs.predictions).labels(inputs.labels);
+            if (shape == Loss::LossShape::BATCH) builder.reportsBatchLoss();
+            if (shape == Loss::LossShape::PER_EXAMPLE) builder.reportsPerExampleLoss();
+            if (shape == Loss::LossShape::NONE) builder.reportsNoLoss();
+            CategoricalCrossEntropy loss = builder.build();
+
+            EXPECT_EQ(countLayerType(network, "RaggedCustomLoss"), 0u);
+            EXPECT_EQ(countLayerType(network, "Softmax"), 0u);
+            EXPECT_EQ(countLayerType(network, "TypeConverter"), c.converted ? 1u : 0u);
+            EXPECT_EQ(countLayerType(network, "RaggedLossShaper"), shape == Loss::LossShape::NONE ? 0u : 1u);
+            shared_ptr<CategoricalCrossEntropy> fused = findFusedCce(network);
+            ASSERT_NE(fused, nullptr);
+            ASSERT_TRUE(fused->isRagged());
+            EXPECT_EQ(fused->getRaggedPredictions(), inputs.predictions);
+            EXPECT_EQ(fused->getRaggedRawLoss().getTrailingDimensions(), vector<uint64_t>{});  // one loss a token
+            EXPECT_TRUE(fused->getRaggedRawLoss().sharesPartitionWith(inputs.predictions));
+            if (!c.converted) EXPECT_EQ(fused->getRaggedLabels(), inputs.labels);
+            EXPECT_EQ(fused->getRaggedLabels().getValuesDataType(), c.converted ? c.logits : c.labels);
+
+            EXPECT_EQ(loss.getRaggedPredictions(), inputs.predictions);
+            ASSERT_TRUE(loss.hasRaggedProbabilities());
+            const RaggedTensor probabilities = loss.getRaggedProbabilities();
+            EXPECT_TRUE(probabilities.sharesPartitionWith(inputs.predictions));
+            EXPECT_EQ(probabilities.getValuesDataType(), c.logits);
+            EXPECT_EQ(probabilities.getValues().getDimensions(), inputs.predictions.getValues().getDimensions());
+            EXPECT_EQ(loss.getPredictions(), probabilities.getValues());
+            ASSERT_TRUE(fused->getProbabilitiesOutput().has_value());
+            EXPECT_EQ(fused->getProbabilitiesOutput().value(), probabilities.getValues());
+            const nlohmann::json j = fused->architectureJson();
+            EXPECT_TRUE(j.at("logits_native").get<bool>());
+            EXPECT_TRUE(j.contains("ragged_probabilities"));
+        }
+    }
+
+    // RAW: the loss a class (an expression loss on the logits), the predictions a Softmax of the logits.
+    Network raw("r11c_raw_structure");
+    Inputs rawInputs = makeTypedInputs(raw, DataType::FP32, DataType::FP32);
+    CategoricalCrossEntropy rawLoss =
+        CategoricalCrossEntropy::Builder().network(raw).predictions(rawInputs.predictions).labels(rawInputs.labels).reportsRawLoss().build();
+    EXPECT_EQ(countLayerType(raw, "RaggedCustomLoss"), 1u);
+    EXPECT_EQ(countLayerType(raw, "Softmax"), 1u);
+    EXPECT_EQ(findFusedCce(raw), nullptr);
+    EXPECT_EQ(rawLoss.getRaggedLoss().getTrailingDimensions(), vector<uint64_t>{3});
+    ASSERT_TRUE(rawLoss.hasRaggedProbabilities());
+    EXPECT_TRUE(rawLoss.getRaggedProbabilities().sharesPartitionWith(rawInputs.predictions));
+}
+
+TEST(RaggedCategoricalR11C, QualificationFusedLossProbabilitiesAreTheSoftmaxOfTheActiveTokens) {
+    if (!cudaAvailable()) GTEST_SKIP() << "CUDA device unavailable";
+    Network network("r11c_fused_probabilities");
+    Inputs inputs = makeInputs(network);
+    CategoricalCrossEntropy loss =
+        CategoricalCrossEntropy::Builder().network(network).predictions(inputs.predictions).labels(inputs.labels).reportsBatchLoss().build();
+    NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
+    RaggedNetworkOutput::Builder().network(network).name("probabilities").inputTensor(loss.getRaggedProbabilities()).build();
+
+    vector<Event> initDone;
+    shared_ptr<PlacedNetwork> placed = network.place(4, initDone, /*inferenceOnly=*/true);
+    ASSERT_NE(placed, nullptr);
+    for (Event& event : initDone) event.synchronize();
+
+    Batch batch;
+    batch.insert("predictions", Impl::RaggedTensor(hostValues(kFusedLogits, 20), hostOffsets({0, 2, 2, 5, 5}), 5));
+    batch.insert("labels", hostValues(kFusedLabels, 20));
+    map<string, InferenceOutputValue> outputs = placed->inferLogical(batch);
+    ASSERT_TRUE(outputs.contains("probabilities"));
+    ASSERT_TRUE(holds_alternative<Impl::RaggedTensor>(outputs.at("probabilities")));
+    const Impl::RaggedTensor probabilities = get<Impl::RaggedTensor>(outputs.at("probabilities"));
+    EXPECT_EQ(probabilities.getHostOffsetsIfAvailable(), (optional<vector<uint64_t>>{{0, 2, 2, 5, 5}}));
+    expectSoftmaxOfActiveTokens(probabilities, 5);
+
+    ASSERT_TRUE(holds_alternative<Impl::Tensor>(outputs.at("loss")));
+    const vector<float> reported = copyFp32ToHost(get<Impl::Tensor>(outputs.at("loss")));
+    ASSERT_EQ(reported.size(), 1u);
+    double numerator = 0.0;
+    for (size_t token = 0; token < 5; ++token)
+        for (float value : referenceToken(Kind::CATEGORICAL_CE, &kFusedLogits[token * 3], &kFusedLabels[token * 3]).rawLoss) numerator += value;
+    EXPECT_NEAR(reported[0], numerator / 4.0, 4.0e-5);
+
+    // Fewer tokens through the same placement.
+    Batch fewer;
+    fewer.insert("predictions", Impl::RaggedTensor(hostValues(vector<float>(kFusedLogits.begin(), kFusedLogits.begin() + 6), 20),
+                                                   hostOffsets({0, 0, 1, 1, 2}), 5));
+    fewer.insert("labels", hostValues(vector<float>(kFusedLabels.begin(), kFusedLabels.begin() + 6), 20));
+    outputs = placed->inferLogical(fewer);
+    const Impl::RaggedTensor two = get<Impl::RaggedTensor>(outputs.at("probabilities"));
+    EXPECT_EQ(two.getHostOffsetsIfAvailable(), (optional<vector<uint64_t>>{{0, 0, 1, 1, 2}}));
+    expectSoftmaxOfActiveTokens(two, 2);
+}
+
+TEST(RaggedCategoricalR11C, QualificationLoadedInferenceKeepsTheFusedLossProbabilitiesFromASoftmax) {
+    if (!cudaAvailable()) GTEST_SKIP() << "CUDA device unavailable";
+    Network network("r11c_fused_saved");
+    Inputs inputs = makeInputs(network);
+    CategoricalCrossEntropy loss = CategoricalCrossEntropy::Builder()
+                                       .network(network)
+                                       .predictions(inputs.predictions)
+                                       .labels(inputs.labels)
+                                       .reportsPerExampleLoss()
+                                       .build();
+    NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(DataType::FP32).build();
+    RaggedNetworkOutput::Builder().network(network).name("probabilities").inputTensor(loss.getRaggedProbabilities()).build();
+
+    const auto now = chrono::steady_clock::now().time_since_epoch().count();
+    const filesystem::path archiveDir = filesystem::temp_directory_path() / (string("thor_r11c_fused_") + to_string(now));
+    filesystem::remove_all(archiveDir);
+    network.save(archiveDir.string(), /*overwrite=*/true);
+
+    Network loaded("r11c_fused_saved");
+    ASSERT_NO_THROW(loaded.load(archiveDir.string()));
+    shared_ptr<CategoricalCrossEntropy> loadedLoss = findFusedCce(loaded);
+    ASSERT_NE(loadedLoss, nullptr);
+    ASSERT_TRUE(loadedLoss->hasRaggedProbabilities());
+    EXPECT_EQ(loadedLoss->getRaggedProbabilities().getValues().getOriginalId(), loss.getRaggedProbabilities().getValues().getOriginalId());
+    EXPECT_TRUE(loadedLoss->getRaggedProbabilities().sharesPartitionWith(loadedLoss->getRaggedPredictions()));
+
+    // Inference: the loss and the labels are pruned; a Softmax of the logits produces the probabilities.
+    vector<Event> initDone;
+    shared_ptr<PlacedNetwork> placed = loaded.place(4, initDone, /*inferenceOnly=*/true);
+    ASSERT_NE(placed, nullptr);
+    for (Event& event : initDone) event.synchronize();
+    Batch batch;
+    batch.insert("predictions", Impl::RaggedTensor(hostValues(kFusedLogits, 20), hostOffsets({0, 2, 2, 5, 5}), 5));
+    map<string, InferenceOutputValue> outputs = placed->inferLogical(batch);
+    EXPECT_FALSE(outputs.contains("loss"));
+    ASSERT_TRUE(outputs.contains("probabilities"));
+    ASSERT_TRUE(holds_alternative<Impl::RaggedTensor>(outputs.at("probabilities")));
+    expectSoftmaxOfActiveTokens(get<Impl::RaggedTensor>(outputs.at("probabilities")), 5);
+    filesystem::remove_all(archiveDir);
 }

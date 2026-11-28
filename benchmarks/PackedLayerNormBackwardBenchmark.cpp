@@ -15,6 +15,12 @@
 // --dtypes bf16,fp16,fp32, --variants thor,cudnn,copy, --samples n, --warmup n, --pool-bytes n (the sets together are
 // at least this, default 1 GiB), --max-sets n, --max-elements n (cases with more rows x hidden are skipped, default
 // 2^29), --no-verify, --csv path.
+// Thor's configurations: --thor-configs auto,VxC,... (auto: the plan's own; VxC: vecs x chunks, see
+// PackedLayerNormBackwardTuning; a configuration that does not exist for a case is skipped), --thor-grids 0,n,...
+// (0: the plan's grid), --thor-schedules auto,contig,inter,claim (PackedLayerNormBackwardSchedule), --thor-slices
+// 0,r,... (rounds a slice for inter / claim; 0: the plan's), --thor-bounds 0,512,768 (the main kernel's launch bound;
+// 0: the plan's). A combination that does not exist for a case is skipped. Each thor run is named
+// thor[_vVcC][_gN][_SCHEDULE][_sR][_bN] and the layout it launched with is in the CSV.
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/ScopedGpu.h"
@@ -51,6 +57,11 @@ struct Options {
     std::vector<uint64_t> rows{2048, 8192, 32768};
     std::vector<std::string> dtypes{"bf16", "fp16", "fp32"};
     std::vector<std::string> variants{"thor", "cudnn", "copy"};
+    std::vector<std::string> thorConfigs{"auto"};
+    std::vector<uint32_t> thorGrids{0};
+    std::vector<std::string> thorSchedules{"auto"};
+    std::vector<uint32_t> thorSlices{0};
+    std::vector<uint32_t> thorBounds{0};
     int samples = 20;
     int warmup = 3;
     uint64_t poolBytes = 1ULL << 30;
@@ -97,6 +108,24 @@ Options parse(int argc, char** argv) {
             for (const std::string& v : o.variants) {
                 if (v != "thor" && v != "cudnn" && v != "copy") throw std::invalid_argument("--variants takes thor, cudnn, copy");
             }
+        } else if (arg == "--thor-configs") {
+            o.thorConfigs = split(value());
+        } else if (arg == "--thor-grids") {
+            o.thorGrids.clear();
+            for (const uint64_t g : numbers()) o.thorGrids.push_back(static_cast<uint32_t>(g));
+        } else if (arg == "--thor-slices") {
+            o.thorSlices.clear();
+            for (const uint64_t r : numbers()) o.thorSlices.push_back(static_cast<uint32_t>(r));
+        } else if (arg == "--thor-schedules") {
+            o.thorSchedules = split(value());
+            for (const std::string& v : o.thorSchedules) {
+                if (v != "auto" && v != "contig" && v != "inter" && v != "claim") {
+                    throw std::invalid_argument("--thor-schedules takes auto, contig, inter, claim");
+                }
+            }
+        } else if (arg == "--thor-bounds") {
+            o.thorBounds.clear();
+            for (const uint64_t b : numbers()) o.thorBounds.push_back(static_cast<uint32_t>(b));
         } else if (arg == "--samples") {
             o.samples = std::stoi(value());
         } else if (arg == "--warmup") {
@@ -114,8 +143,8 @@ Options parse(int argc, char** argv) {
         } else {
             throw std::invalid_argument(
                 "usage: thor_packed_layernorm_backward_benchmark [--hidden a,b] [--rows a,b] [--dtypes bf16,fp16,fp32] "
-                "[--variants thor,cudnn,copy] [--samples n] [--warmup n] [--pool-bytes n] [--max-sets n] "
-                "[--max-elements n] [--no-verify] [--csv path]");
+                "[--variants thor,cudnn,copy] [--thor-configs auto,VxC] [--thor-grids 0,n] [--thor-schedules auto,contig,inter,claim] [--thor-slices 0,r] [--thor-bounds 0,512,768] [--samples n] [--warmup n] "
+                "[--pool-bytes n] [--max-sets n] [--max-elements n] [--no-verify] [--csv path]");
         }
     }
     if (o.samples < 1 || o.warmup < 0 || o.maxSets < 1) throw std::invalid_argument("bad --samples, --warmup or --max-sets");
@@ -297,6 +326,7 @@ struct Set {
 
 struct Result {
     std::string variant;
+    std::string layout = "-";  // thor: vecWidth x vecs x chunks, threads a row, groups, grid, strips
     double median = 0, p10 = 0, p90 = 0, tbps = 0;
     // Largest error over its bound (dX, dScale, dBias); a check passes at <= 1.
     double dxErr = 0, dgammaErr = 0, dbetaErr = 0;
@@ -409,15 +439,69 @@ void runCase(const Options& o, uint64_t rows, uint64_t hidden, Stream& stream, s
 
     const auto wanted = [&](const char* v) { return std::find(o.variants.begin(), o.variants.end(), v) != o.variants.end(); };
     std::vector<Result> results;
-    if (wanted("thor")) {
-        Result r;
-        r.variant = "thor";
-        measure(r, true, [&](Set& set) {
-            launchPackedLayerNormBackwardActivePrefix(
-                set.x, gamma, set.dy, set.mean, set.invStd, set.dx, set.dgamma, set.dbeta, rows, s);
-        });
-        r.tbps = movedBytes / (r.median * 1e6);
-        results.push_back(r);
+    for (const std::string& config : o.thorConfigs) {
+        if (!wanted("thor")) break;
+        PackedLayerNormBackwardTuning tuning;
+        if (config != "auto") {
+            const size_t xPos = config.find('x');
+            if (xPos == std::string::npos) throw std::invalid_argument("--thor-configs takes auto or VxC");
+            tuning.vecs = static_cast<uint32_t>(std::stoul(config.substr(0, xPos)));
+            tuning.chunks = static_cast<uint32_t>(std::stoul(config.substr(xPos + 1)));
+        }
+        struct Shape {
+            uint32_t grid;
+            std::string schedule;
+            uint32_t sliceRounds;
+            uint32_t bound;
+        };
+        std::vector<Shape> shapes;
+        for (const uint32_t grid : o.thorGrids) {
+            for (const std::string& schedule : o.thorSchedules) {
+                for (const uint32_t sliceRounds : o.thorSlices) {
+                    for (const uint32_t bound : o.thorBounds) {
+                        shapes.push_back({grid, schedule, sliceRounds, bound});
+                    }
+                }
+            }
+        }
+        for (const Shape& launchShape : shapes) {
+            const uint32_t grid = launchShape.grid;
+            tuning.gridBlocks = grid;
+            tuning.schedule = launchShape.schedule == "contig"  ? PackedLayerNormBackwardSchedule::Contiguous
+                              : launchShape.schedule == "inter" ? PackedLayerNormBackwardSchedule::Interleaved
+                              : launchShape.schedule == "claim" ? PackedLayerNormBackwardSchedule::Claimed
+                                                                : PackedLayerNormBackwardSchedule::Auto;
+            tuning.sliceRounds = launchShape.sliceRounds;
+            tuning.launchBound = launchShape.bound;
+            PackedLayerNormBackwardPlan plan;
+            try {
+                plan = planPackedLayerNormBackward(dtype, rows, hidden, 0, tuning);
+            } catch (const std::invalid_argument&) {
+                continue;  // no such configuration for this case
+            }
+            Tensor workspace(gpuPlacement(), TensorDescriptor(DataType::UINT8, {plan.workspaceBytes}), 256);
+            initializePackedLayerNormBackwardWorkspace(workspace, s);
+            const PackedLayerNormBackwardLaunchShape shape = packedLayerNormBackwardLaunchShape(plan, rows);
+            Result r;
+            r.variant = "thor";
+            if (config != "auto") r.variant += "_v" + std::to_string(tuning.vecs) + "c" + std::to_string(tuning.chunks);
+            if (grid != 0) r.variant += "_g" + std::to_string(grid);
+            if (launchShape.schedule != "auto") r.variant += "_" + launchShape.schedule;
+            if (launchShape.sliceRounds != 0) r.variant += "_s" + std::to_string(launchShape.sliceRounds);
+            if (launchShape.bound != 0) r.variant += "_b" + std::to_string(launchShape.bound);
+            const char* scheduleName = shape.claimed ? "claim" : (shape.slices == shape.blocks ? "contig" : "inter");
+            r.layout = std::to_string(plan.vecWidth) + "x" + std::to_string(plan.vecs) + "x" + std::to_string(plan.chunks) +
+                       ";W" + std::to_string(plan.threadsPerRow) + ";groups" + std::to_string(plan.groups) + ";block" +
+                       std::to_string(plan.blockThreads) + ";grid" + std::to_string(shape.blocks) + ";strips" +
+                       std::to_string(plan.strips) + ";fin" + std::to_string(plan.finalizeColumns) + ";slices" + std::to_string(shape.slices) + "x" +
+                       std::to_string(shape.sliceRounds) + ";" + scheduleName + ";bound" + std::to_string(plan.launchBound);
+            measure(r, true, [&](Set& set) {
+                launchPackedLayerNormBackwardActivePrefix(plan, set.x, gamma, set.dy, set.mean, set.invStd, set.dx,
+                                                          set.dgamma, set.dbeta, workspace, rows, s);
+            });
+            r.tbps = movedBytes / (r.median * 1e6);
+            results.push_back(r);
+        }
     }
     if (wanted("cudnn")) {
         CudnnLayerNormDescriptor d;
@@ -481,7 +565,7 @@ void runCase(const Options& o, uint64_t rows, uint64_t hidden, Stream& stream, s
         for (const Result& r : results) {
             *csv << r.variant << ',' << Element<T>::name << ',' << rows << ',' << hidden << ',' << sets << ',' << r.median
                  << ',' << r.p10 << ',' << r.p90 << ',' << r.tbps << ',' << r.dxErr << ',' << r.dgammaErr << ','
-                 << r.dbetaErr << ',' << r.check << '\n';
+                 << r.dbetaErr << ',' << r.check << ',' << r.layout << '\n';
         }
         csv->flush();
     }
@@ -497,7 +581,8 @@ int main(int argc, char** argv) {
         std::ofstream csvFile;
         if (!o.csv.empty()) {
             csvFile.open(o.csv);
-            csvFile << "variant,dtype,rows,hidden,sets,median_us,p10_us,p90_us,tbps,dx_err,dscale_err,dbias_err,check\n";
+            csvFile << "variant,dtype,rows,hidden,sets,median_us,p10_us,p90_us,tbps,dx_err,dscale_err,dbias_err,check,"
+                       "layout\n";
         }
         std::ostream* csv = o.csv.empty() ? nullptr : &csvFile;
         for (const std::string& dtype : o.dtypes) {

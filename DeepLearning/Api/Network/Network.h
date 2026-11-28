@@ -185,6 +185,19 @@ class Network {
 
     virtual std::string getNetworkName() { return networkName; }
 
+    // The seed of everything random a placement draws (today the weight initializers): set, every placement of the
+    // network starts from the same weights, bitwise, run to run and on any machine; unset (the default), each
+    // placement draws a seed from the process's entropy. Either way every stamp of one placement gets the same values,
+    // and the seed a placement used is getLastPlacementSeed() (set it to reproduce that run). Saved with the network.
+    virtual void setSeed(std::optional<uint64_t> seed) { this->seed = seed; }
+    [[nodiscard]] virtual std::optional<uint64_t> getSeed() const { return seed; }
+    [[nodiscard]] virtual std::optional<uint64_t> getLastPlacementSeed() const { return lastPlacementSeed; }
+    // A seed for the placements of one training run in place of the network's own: set by the trainer around its
+    // placement (the run's seed, from which it also derives the data order, or a restart attempt's), unset after. Not
+    // saved; nullopt leaves the network's seed (or a drawn one) in charge.
+    virtual void setPlacementSeedOverride(std::optional<uint64_t> seed) { placementSeedOverride = seed; }
+    [[nodiscard]] virtual std::optional<uint64_t> getPlacementSeedOverride() const { return placementSeedOverride; }
+
     virtual void save(const std::string &directory, const bool overwrite);
     virtual void save(std::vector<ThorImplementation::StampedNetwork> &stampedNetworks,
                       const std::string &directory,
@@ -338,6 +351,9 @@ class Network {
     std::vector<std::shared_ptr<TrainableLayer>> allTrainableLayersInNetwork;
     std::vector<std::shared_ptr<Layer>> network;
     std::vector<std::pair<std::optional<Tensor>, std::shared_ptr<Layer>>> orderedNetwork;
+    // Inference placements of loaded artifacts: the Softmax layers that produce the probabilities outputs of the pruned
+    // losses (in the graph indexes only, rebuilt with them).
+    std::vector<std::shared_ptr<Layer>> lossProbabilitiesSoftmaxLayers;
 
     std::set<Tensor> allTensors;
     std::map<uint64_t, Tensor> apiTensorByOriginalId;
@@ -390,6 +406,7 @@ class Network {
     uint64_t nonFirstInstanceBytes;
 
     virtual StatusCode createDagAndFreeze(bool inferenceOnly);
+    [[noreturn]] void throwTrainingPlacementOfPrunedGraph() const;
     virtual void preOptimize(uint32_t gpuNum, uint32_t batchSize);
     virtual StatusCode stampNetwork(uint32_t gpuNum,
                                     std::vector<Event> &initDoneEvents,
@@ -469,8 +486,19 @@ class Network {
 
     std::string networkName;
 
+    std::optional<uint64_t> seed;
+    std::optional<uint64_t> lastPlacementSeed;
+    std::optional<uint64_t> placementSeedOverride;
+    // While a stamp is built: its index in the placement, and each layer's position in the network (for the seeds).
+    uint64_t currentStampIndex = 0;
+    std::unordered_map<uint64_t, uint64_t> layerOrdinalById;
+
     bool frozen;
     bool loadedFromArchive = false;
+    // The last graph-index rebuild pruned a loaded artifact's training subgraph (losses, label inputs) for inference;
+    // and whether the frozen graph is such a one (a later training placement of this network would have no losses).
+    bool prunedTrainingGraphForInference = false;
+    bool frozenWithPrunedTrainingGraph = false;
     bool graphValidationInferenceOnly = false;
     std::optional<GraphValidationIssue> lastGraphValidationIssue;
 

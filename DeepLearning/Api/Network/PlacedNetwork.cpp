@@ -1,5 +1,6 @@
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Implementation/Diagnostics/TrainingDiagnostics.h"
+#include "DeepLearning/Api/Optimizers/Optimizer.h"
 
 #include "DeepLearning/Implementation/Layers/Optimizers/Optimizer.h"
 #include "DeepLearning/Implementation/Parameter/Parameterizable.h"
@@ -435,6 +436,7 @@ std::unordered_map<std::string, float> optimizerHyperParametersFromJson(const js
     // are captured when the optimizer expression is compiled and must continue to
     // come from the destination API optimizer.
     readNumber("t");
+    readNumber("state_round_step");
     readNumber("epoch");
     readNumber("currentBatch");
     readNumber("current_batch");
@@ -449,6 +451,7 @@ std::unordered_map<std::string, float> optimizerHyperParametersFromJson(const js
     };
     alias("current_learning_rate", "currentLearningRate");
     alias("current_batch", "currentBatch");
+    alias("state_round_step", "stateRoundStep");
 
     for (const std::string& nestedKey : {std::string("fallback_optimizer_state"), std::string("fallback_optimizer")}) {
         if (!optimizerJson.contains(nestedKey)) {
@@ -463,10 +466,86 @@ std::unordered_map<std::string, float> optimizerHyperParametersFromJson(const js
     return result;
 }
 
+// An optimizer state tensor the artifact holds in another dtype than the destination stores it in: read into `staged`
+// (the artifact's dtype), then converted into `destination` once the reads are done.
+struct StagedOptimizerStateRead {
+    ThorImplementation::Tensor staged;
+    ThorImplementation::Tensor destination;
+    Stream stream;
+};
+
+// The dtype a saved optimizer recorded for a state ("<name>_dtype" beside its "<name>_tensor", written since 1670),
+// found where optimizerStateFileForParameter finds the file (Muon may nest its fallback's state).
+std::optional<ThorImplementation::DataType> recordedOptimizerStateDataType(const json& optimizerJson, const std::string& parameterName) {
+    if (!optimizerJson.is_object()) {
+        return std::nullopt;
+    }
+    const std::string fileKey = parameterName + "_tensor";
+    if (optimizerJson.contains(fileKey) && optimizerJson.at(fileKey).is_string()) {
+        const std::string dataTypeKey = parameterName + "_dtype";
+        if (optimizerJson.contains(dataTypeKey) && optimizerJson.at(dataTypeKey).is_string()) {
+            return Thor::Optimizer::stateDataTypeFromName(optimizerJson.at(dataTypeKey).get<std::string>());
+        }
+        return std::nullopt;
+    }
+    for (const std::string& nestedKey : {std::string("fallback_optimizer_state"), std::string("fallback_optimizer")}) {
+        if (optimizerJson.contains(nestedKey) && optimizerStateFileForParameter(optimizerJson.at(nestedKey), parameterName).has_value()) {
+            return recordedOptimizerStateDataType(optimizerJson.at(nestedKey), parameterName);
+        }
+    }
+    return std::nullopt;
+}
+
+// The dtype an artifact holds an optimizer state in, when it is not the dtype the destination stores it in (the state
+// is then read into a staged tensor of the artifact's dtype and converted after the reads; to a narrower dtype it is
+// rounded to nearest, once). Recorded in the artifact since 1670. Before that a tensor file had no dtype of its own,
+// and every optimizer's state was FP32 but Adam's, which could be BF16: so without a record the dtype is told by the
+// file's size, FP32 or BF16 when the file is exactly that size of the destination's elements. Otherwise nullopt, and
+// the read meets the size check.
+std::optional<ThorImplementation::DataType> artifactOptimizerStateDataTypeToConvert(thor_file::TarReader& archiveReader,
+                                                                                   const json& sourceOptimizerJson,
+                                                                                   const std::string& parameterName,
+                                                                                   const std::string& fileName,
+                                                                                   const ThorImplementation::Tensor& destination) {
+    const ThorImplementation::DataType destinationDataType = destination.getDataType();
+    const std::optional<ThorImplementation::DataType> recorded = recordedOptimizerStateDataType(sourceOptimizerJson, parameterName);
+    if (recorded.has_value()) {
+        if (recorded.value() == destinationDataType) {
+            return std::nullopt;
+        }
+        return recorded;
+    }
+
+    const uint64_t archiveBytes = archiveReader.getFileSize(fileName);
+    const uint64_t numElements = destination.getTotalNumElements();
+    if (archiveBytes == ThorImplementation::TensorDescriptor::getArraySizeInBytes(numElements, destinationDataType)) {
+        return std::nullopt;
+    }
+    for (ThorImplementation::DataType legacy : {ThorImplementation::DataType::FP32, ThorImplementation::DataType::BF16}) {
+        if (legacy != destinationDataType &&
+            archiveBytes == ThorImplementation::TensorDescriptor::getArraySizeInBytes(numElements, legacy)) {
+            return legacy;
+        }
+    }
+    return std::nullopt;
+}
+
+void finishStagedOptimizerStateReads(std::vector<StagedOptimizerStateRead>& stagedReads) {
+    for (StagedOptimizerStateRead& read : stagedReads) {
+        read.destination.copyFromAsync(read.staged, read.stream);
+    }
+    // The staged tensors go out of scope with the vector: their conversions must be done first.
+    for (StagedOptimizerStateRead& read : stagedReads) {
+        read.stream.synchronize();
+    }
+    stagedReads.clear();
+}
+
 void registerOptimizerStateReadRequests(thor_file::TarReader& archiveReader,
                                         const json& sourceOptimizerJson,
                                         ThorImplementation::Optimizer& destinationOptimizer,
-                                        const std::string& description) {
+                                        const std::string& description,
+                                        std::vector<StagedOptimizerStateRead>& stagedReads) {
     if (!sourceOptimizerJson.is_object() || !destinationOptimizer.isCompiled()) {
         return;
     }
@@ -488,6 +567,19 @@ void registerOptimizerStateReadRequests(thor_file::TarReader& archiveReader,
         }
 
         ThorImplementation::Tensor destinationTensor = destinationOptimizer.getOptimizerParameterTensor(parameterName);
+        const std::optional<ThorImplementation::DataType> artifactDataType = artifactOptimizerStateDataTypeToConvert(
+            archiveReader, sourceOptimizerJson, parameterName, maybeFile.value(), destinationTensor);
+        if (artifactDataType.has_value()) {
+            ThorImplementation::Tensor staged(
+                destinationTensor.getPlacement(),
+                ThorImplementation::TensorDescriptor(artifactDataType.value(), destinationTensor.getDimensions()));
+            registerArchiveTensorReadWithSizeCheck(archiveReader,
+                                                   maybeFile.value(),
+                                                   staged,
+                                                   description + " optimizer parameter '" + parameterName + "'");
+            stagedReads.push_back({staged, destinationTensor, destinationOptimizer.getGradientUpdateStream()});
+            continue;
+        }
         registerArchiveTensorReadWithSizeCheck(archiveReader,
                                                maybeFile.value(),
                                                destinationTensor,
@@ -1171,6 +1263,7 @@ void PlacedNetwork::loadTrainingStateFromSameNetworkArtifact(const std::string& 
     }
 
     uint64_t registeredStateLoads = 0;
+    std::vector<StagedOptimizerStateRead> stagedOptimizerStateReads;
     for (uint64_t stampIndex = 0; stampIndex < stampedNetworks.size(); ++stampIndex) {
         ThorImplementation::StampedNetwork& destinationStamp = stampedNetworks[stampIndex];
 
@@ -1249,7 +1342,8 @@ void PlacedNetwork::loadTrainingStateFromSameNetworkArtifact(const std::string& 
                 registerOptimizerStateReadRequests(*archiveReader,
                                                    sourceIt->second.optimizerJson,
                                                    *destinationParameter->getOptimizer(),
-                                                   description);
+                                                   description,
+                                                   stagedOptimizerStateReads);
             }
         }
     }
@@ -1260,6 +1354,7 @@ void PlacedNetwork::loadTrainingStateFromSameNetworkArtifact(const std::string& 
     }
 
     archiveReader->executeReadRequests();
+    finishStagedOptimizerStateReads(stagedOptimizerStateReads);
 }
 
 void PlacedNetwork::loadMatchingTrainingStateFromArtifact(const std::string& artifactDirectory,
@@ -1282,6 +1377,7 @@ void PlacedNetwork::loadMatchingTrainingStateFromArtifact(const std::string& art
     }
 
     uint64_t registeredStateLoads = 0;
+    std::vector<StagedOptimizerStateRead> stagedOptimizerStateReads;
     for (uint64_t stampIndex = 0; stampIndex < stampedNetworks.size(); ++stampIndex) {
         ThorImplementation::StampedNetwork& destinationStamp = stampedNetworks[stampIndex];
 
@@ -1322,7 +1418,8 @@ void PlacedNetwork::loadMatchingTrainingStateFromArtifact(const std::string& art
                 registerOptimizerStateReadRequests(*archiveReader,
                                                    sourceIt->second.optimizerJson,
                                                    *destinationParameter->getOptimizer(),
-                                                   description);
+                                                   description,
+                                                   stagedOptimizerStateReads);
             }
         }
     }
@@ -1333,6 +1430,7 @@ void PlacedNetwork::loadMatchingTrainingStateFromArtifact(const std::string& art
     }
 
     archiveReader->executeReadRequests();
+    finishStagedOptimizerStateReads(stagedOptimizerStateReads);
 }
 
 std::vector<ParameterReference> PlacedNetwork::getTrainableParameterReferences(bool trainingEnabledOnly) {

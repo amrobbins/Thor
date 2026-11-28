@@ -62,6 +62,12 @@ class Muon final : public Optimizer {
     [[nodiscard]] std::shared_ptr<Optimizer> getSelectedOptimizer() const { return selectedOptimizer_; }
     [[nodiscard]] std::shared_ptr<Optimizer> getFallbackOptimizer() const { return fallbackOptimizer_; }
 
+    // The state dtype and the rounding step apply to the selected optimizer (the matrix path's or the fallback's).
+    void setStateDataType(std::optional<DataType> stateDataType) override;
+    void setStateDataTypeToWeightsDataType() override;
+    [[nodiscard]] uint32_t getStateRoundStep() const override;
+    void setStateRoundStep(uint32_t step) override;
+
     std::shared_ptr<Optimizer> clone() const override;
 
     struct RuntimeState;

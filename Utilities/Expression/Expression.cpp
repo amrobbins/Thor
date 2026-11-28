@@ -305,6 +305,8 @@ std::string exprOpExternalName(ExprOp op) {
             return "max_grad_left";
         case ExprOp::MAX_GRAD_RIGHT:
             return "max_grad_right";
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+            return "stochastic_round_bf16";
         case ExprOp::MATMUL:
             return "matmul";
         case ExprOp::GEMM:
@@ -506,6 +508,7 @@ ExprOp exprOpFromExternalName(const std::string& op) {
         {"min_grad_right", ExprOp::MIN_GRAD_RIGHT},
         {"max_grad_left", ExprOp::MAX_GRAD_LEFT},
         {"max_grad_right", ExprOp::MAX_GRAD_RIGHT},
+        {"stochastic_round_bf16", ExprOp::STOCHASTIC_ROUND_BF16},
         {"matmul", ExprOp::MATMUL},
         {"gemm", ExprOp::GEMM},
         {"conv2d", ExprOp::CONV2D},
@@ -1328,6 +1331,8 @@ std::string opName(ExprOp op) {
             return "MAX_GL";
         case ExprOp::MAX_GRAD_RIGHT:
             return "MAX_GR";
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+            return "SRND_BF16";
         case ExprOp::MATMUL:
             return "MATMUL";
         case ExprOp::GEMM:
@@ -1756,6 +1761,7 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
         case ExprOp::MATMUL:
         case ExprOp::RMSNORM:
         case ExprOp::EMBEDDING_LOOKUP:
@@ -3057,6 +3063,7 @@ bool Expression::isBinaryOp(const ExprOp op) {
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
         case ExprOp::MATMUL:
         case ExprOp::RMSNORM:
         case ExprOp::EMBEDDING_LOOKUP:
@@ -5162,6 +5169,15 @@ Expression Expression::log(double base) const {
 
 Expression Expression::min(const Expression& other) const { return binaryOp(*this, other, ExprOp::MIN); }
 Expression Expression::max(const Expression& other) const { return binaryOp(*this, other, ExprOp::MAX); }
+
+Expression Expression::stochasticRoundToBF16(const Expression& seed) const {
+    ExprNode semantics{};
+    semantics.op = ExprOp::STOCHASTIC_ROUND_BF16;
+    // The rounding works on the FP32 bits; its result is exact in BF16.
+    semantics.compute_dtype = DataType::FP32;
+    semantics.output_dtype = DataType::BF16;
+    return binaryOp(*this, seed, std::move(semantics));
+}
 
 Expression Expression::clamp(const Expression& lower_bound, const Expression& upper_bound) const {
     return this->max(lower_bound).min(upper_bound);

@@ -559,6 +559,11 @@ def _load_iris_one_hot(dtype=np.float32):
     return x[:120], y[:120], x[120:], y[120:]
 
 
+# The iris networks' seed: every run starts from the same weights (and the iris data is not shuffled), so a run's
+# losses repeat bitwise.
+_IRIS_NETWORK_SEED = 20261127
+
+
 def _iris_loader(batch_size: int = 16, dtype=np.float32):
     x_train, y_train, x_validate, y_validate = _load_iris_one_hot(dtype=dtype)
     return make_numpy_pair_training_data(
@@ -590,7 +595,7 @@ def _build_iris_two_layer_classifier(
     hidden_activation=None,
     per_layer_optimizers: bool = False,
 ):
-    network = thor.Network(name)
+    network = thor.Network(name, seed=_IRIS_NETWORK_SEED)
     examples = thor.layers.NetworkInput(network, "examples", [4], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [3], dtype)
 
@@ -664,7 +669,7 @@ def _build_iris_deep_classifier(
     per_layer_optimizer_overrides: bool = False,
     emit_extra_outputs: bool = False,
 ):
-    network = thor.Network(name)
+    network = thor.Network(name, seed=_IRIS_NETWORK_SEED)
     examples = thor.layers.NetworkInput(network, "examples", [4], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [3], dtype)
 
@@ -726,7 +731,7 @@ def _build_iris_deep_classifier(
 
 
 def _build_iris_two_input_multi_output_classifier(name: str, *, dtype=thor.DataType.fp32):
-    network = thor.Network(name)
+    network = thor.Network(name, seed=_IRIS_NETWORK_SEED)
     model_examples = thor.layers.NetworkInput(network, "model_examples", [4], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [3], dtype)
 
@@ -787,7 +792,7 @@ def _build_iris_two_input_multi_output_classifier(name: str, *, dtype=thor.DataT
 
 
 def _build_iris_frozen_hidden_classifier(name: str, *, dtype=thor.DataType.fp32):
-    network = thor.Network(name)
+    network = thor.Network(name, seed=_IRIS_NETWORK_SEED)
     examples = thor.layers.NetworkInput(network, "examples", [4], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [3], dtype)
 

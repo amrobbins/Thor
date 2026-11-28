@@ -30,8 +30,8 @@ shared_ptr<RAdam::RuntimeState> makeRuntimeState(float alpha, float beta1, float
 
 vector<CustomOptimizerStateSpec> radamStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("m", DataType::FP32),
-        CustomOptimizerStateSpec::sameShapeAsWeights("v", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("m"),
+        CustomOptimizerStateSpec::optimizerState("v"),
     };
 }
 
@@ -211,12 +211,14 @@ void RAdam::setEpsilon(float epsilon) {
 }
 
 shared_ptr<Optimizer> RAdam::clone() const {
-    return shared_ptr<RAdam>(new RAdam(getId(),
+    shared_ptr<RAdam> copy(new RAdam(getId(),
                                        makeRuntimeState(runtimeState->alpha,
                                                         runtimeState->beta1,
                                                         runtimeState->beta2,
                                                         runtimeState->epsilon,
                                                         runtimeState->t)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

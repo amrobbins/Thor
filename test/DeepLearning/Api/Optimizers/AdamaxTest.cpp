@@ -241,12 +241,13 @@ TEST(AdamaxApi, BuilderCustomValuesStampAndCompilePhysicalAdamax) {
     EXPECT_EQ(u.getDimensions(), weights.getDimensions());
 
     std::unordered_map<std::string, float> params = physicalAdamax->getAllHyperParameters();
-    ASSERT_EQ(params.size(), 5u);
+    ASSERT_EQ(params.size(), 6u);
     expectHyperParameter(params, "t", 0.0f);
     expectHyperParameter(params, "alpha", alpha);
     expectHyperParameter(params, "beta1", beta1);
     expectHyperParameter(params, "beta2", beta2);
     expectHyperParameter(params, "epsilon", epsilon);
+    expectHyperParameter(params, "stateRoundStep", 0.0f);
 }
 
 TEST(AdamaxApi, InitializeFirstStampZerosStateParameters) {

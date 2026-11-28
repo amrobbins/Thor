@@ -77,7 +77,20 @@ class MetricAggregation(enum.Enum):
     RATIO = 4
 
 class Network:
-    def __init__(self, name: str) -> None: ...
+    def __init__(self, name: str, seed: int | None = None) -> None: ...
+
+    @property
+    def seed(self) -> int | None:
+        """
+        The seed of everything random a placement draws, or None to draw a new one for each placement.
+        """
+
+    @seed.setter
+    def seed(self, seed: int | None) -> None: ...
+
+    @property
+    def last_placement_seed(self) -> int | None:
+        """The seed the last placement used (None before the first placement)."""
 
     def get_network_name(self) -> str: ...
 

@@ -241,9 +241,10 @@ TEST(AdagradTest, ConstructorGettersSettersAndHyperParameters) {
     EXPECT_TRUE(updated.empty());
 
     std::unordered_map<std::string, float> all = adagrad.getAllHyperParameters();
-    ASSERT_EQ(all.size(), 2u);
+    ASSERT_EQ(all.size(), 3u);
     expectMapHasValue(all, "alpha", 0.02f);
     expectMapHasValue(all, "epsilon", 1e-5f);
+    expectMapHasValue(all, "stateRoundStep", 0.0f);
 }
 
 TEST(AdagradTest, CompileCreatesGradientAccumulatorAndNamedOutputs) {
@@ -274,7 +275,7 @@ TEST(AdagradTest, CompileCreatesGradientAccumulatorAndNamedOutputs) {
 
     EXPECT_EQ(weightsOut, weights);
     EXPECT_EQ(accumulator.getPlacement(), gpuPlacement);
-    EXPECT_EQ(accumulator.getDataType(), DataType::FP32);
+    EXPECT_EQ(accumulator.getDataType(), DataType::BF16);  // by the weights: FP16 weights
     EXPECT_EQ(accumulator.getDimensions(), weights.getDimensions());
 
     std::vector<std::string> outputNames = adagrad.getOptimizerParameterNames();

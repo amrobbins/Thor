@@ -246,10 +246,11 @@ TEST(RMSpropTest, ConstructorGettersSettersAndHyperParameters) {
     EXPECT_TRUE(updated.empty());
 
     std::unordered_map<std::string, float> all = rmsprop.getAllHyperParameters();
-    ASSERT_EQ(all.size(), 3u);
+    ASSERT_EQ(all.size(), 4u);
     expectMapHasValue(all, "alpha", 0.02f);
     expectMapHasValue(all, "rho", 0.95f);
     expectMapHasValue(all, "epsilon", 1e-5f);
+    expectMapHasValue(all, "stateRoundStep", 0.0f);
 }
 
 TEST(RMSpropTest, CompileCreatesGradientSquareAverageAndNamedOutputs) {
@@ -280,7 +281,7 @@ TEST(RMSpropTest, CompileCreatesGradientSquareAverageAndNamedOutputs) {
 
     EXPECT_EQ(weightsOut, weights);
     EXPECT_EQ(square_average.getPlacement(), gpuPlacement);
-    EXPECT_EQ(square_average.getDataType(), DataType::FP32);
+    EXPECT_EQ(square_average.getDataType(), DataType::BF16);  // by the weights: FP16 weights
     EXPECT_EQ(square_average.getDimensions(), weights.getDimensions());
 
     std::vector<std::string> outputNames = rmsprop.getOptimizerParameterNames();

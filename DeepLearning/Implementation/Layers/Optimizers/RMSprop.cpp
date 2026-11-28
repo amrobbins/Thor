@@ -27,7 +27,7 @@ shared_ptr<RMSprop::RuntimeState> makeRuntimeState(float alpha, float rho, float
 
 vector<CustomOptimizerStateSpec> rmspropStateSpecs() {
     return {
-        CustomOptimizerStateSpec::sameShapeAsWeights("square_average", DataType::FP32),
+        CustomOptimizerStateSpec::optimizerState("square_average"),
     };
 }
 
@@ -118,7 +118,9 @@ void RMSprop::setEpsilon(float epsilon) {
 }
 
 shared_ptr<Optimizer> RMSprop::clone() const {
-    return shared_ptr<RMSprop>(new RMSprop(getId(), makeRuntimeState(runtimeState->alpha, runtimeState->rho, runtimeState->epsilon)));
+    shared_ptr<RMSprop> copy(new RMSprop(getId(), makeRuntimeState(runtimeState->alpha, runtimeState->rho, runtimeState->epsilon)));
+    copyStateStorageOptionsTo(*copy);
+    return copy;
 }
 
 }  // namespace ThorImplementation

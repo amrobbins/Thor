@@ -38,6 +38,9 @@ namespace ThorImplementation {
  * labelsInput: ground truth labels
  * featureOutput: The elementwise loss
  * errorOutput: The loss gradient, scaled by Loss::lossScalingFactor
+ * probabilitiesOutput (losses on logits whose providesProbabilities() is true): softmax of the logits, a second output
+ *   connected by connectToNextLayer(consumer, PROBABILITIES_OUTPUT_CONNECTION_TYPE). It exists only when something is
+ *   connected to it, and is then written by the loss's own launch, in every pass; nothing flows back through it.
  */
 class Loss : public Layer {
    public:
@@ -52,8 +55,20 @@ class Loss : public Layer {
         return featureInput.value().clone(lossDataType);
     }
 
+    // connectToNextLayer's driver connection type for the probabilities output (any other: the raw loss).
+    static constexpr int PROBABILITIES_OUTPUT_CONNECTION_TYPE = 9344;
+
+    // Whether this loss computes softmax(predictions) and can store it as a second output.
+    virtual bool providesProbabilities() const { return false; }
+    std::optional<Tensor> getProbabilitiesOutput() const { return probabilitiesOutput; }
+    std::optional<Layer *> getProbabilitiesNextLayer() const { return probabilitiesNextLayer; }
+
     void connectToNextLayer(Layer *nextLayer, int driverConnectionType = 0, int loaderConnectionType = 0) override {
         THOR_THROW_IF_FALSE(!compiled);
+        if (driverConnectionType == PROBABILITIES_OUTPUT_CONNECTION_TYPE) {
+            connectToProbabilitiesConsumer(nextLayer, loaderConnectionType);
+            return;
+        }
 
         THOR_THROW_IF_FALSE(!this->nextLayer.has_value());
         this->nextLayer = nextLayer;
@@ -145,6 +160,12 @@ class Loss : public Layer {
 
     uint64_t logicalByteCountForward(uint64_t validExampleCount) override {
         uint64_t bytes = Layer::logicalByteCountForward(validExampleCount);
+        if (probabilitiesOutput.has_value() && featureInput.has_value()) {
+            bytes = checkedLogicalByteAdd(
+                bytes,
+                logicalTensorBytesForBatch(probabilitiesOutput.value(), validExampleCount, logicalBatchCapacityFromTensor(featureInput.value())),
+                "Loss forward probabilities");
+        }
         if (!labelsInput.has_value() || !featureInput.has_value()) return bytes;
         bytes = checkedLogicalByteAdd(
             bytes,
@@ -234,6 +255,7 @@ class Loss : public Layer {
             const auto inferStart = emitDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();
             infer(featureInput, featureOutput, stream);
             maskInvalidLossTail();
+            maskInvalidProbabilitiesTail();
             if (emitDiagnostics) {
                 inferMicros = layerSubmitDiagnosticElapsedMicros(inferStart, layerSubmitDiagnosticNow());
             }
@@ -335,6 +357,8 @@ class Loss : public Layer {
 
     void ensureNoDeviceCrossing() override {
         if (featureInput.has_value()) {
+            if (probabilitiesOutput.has_value())
+                THOR_THROW_IF_FALSE(probabilitiesOutput.value().getPlacement() == featureInput.value().getPlacement());
             if (labelsInput.has_value())
                 THOR_THROW_IF_FALSE(labelsInput.value().getPlacement() == featureInput.value().getPlacement());
             if (featureOutput.has_value())
@@ -396,6 +420,28 @@ class Loss : public Layer {
    protected:
     std::optional<Tensor> labelsInput;
     DataType lossDataType;
+    std::optional<Tensor> probabilitiesOutput;  // [the predictions' dimensions] of their type; only when connected
+    std::optional<Layer *> probabilitiesNextLayer;
+
+    // The probabilities output's consumer: the output is allocated here, as a clone of the predictions (their type
+    // and dimensions). Nothing is differentiated through it.
+    void connectToProbabilitiesConsumer(Layer *consumer, int loaderConnectionType) {
+        if (!providesProbabilities())
+            throw std::logic_error(getType() + " has no probabilities output.");
+        THOR_THROW_IF_FALSE(featureInput.has_value());
+        if (probabilitiesNextLayer.has_value())
+            throw std::logic_error(getType() + ": the probabilities output is already connected.");
+        probabilitiesNextLayer = consumer;
+        probabilitiesOutput = featureInput.value().clone();
+        consumer->connectToPreviousLayer(this, probabilitiesOutput, stream, false, loaderConnectionType);
+        ensureNoDeviceCrossing();
+    }
+
+    // Hands the probabilities on, after the raw loss.
+    void forwardProbabilitiesOutput(bool validationPass) {
+        if (probabilitiesNextLayer.has_value())
+            probabilitiesNextLayer.value()->forward(probabilitiesOutput, validationPass, currentValidExampleCount);
+    }
 
     // FIXME: only const for now for convenience
     static constexpr float lossScalingFactor = 1.0f;
@@ -476,6 +522,12 @@ class Loss : public Layer {
             maskInvalidBatchTail(errorOutput.value(), "the prediction-gradient tensor");
     }
 
+    // A partial batch's probabilities past its valid examples are zero, as its raw loss is.
+    void maskInvalidProbabilitiesTail() {
+        if (probabilitiesOutput.has_value())
+            maskInvalidBatchTail(probabilitiesOutput.value(), "the probabilities tensor");
+    }
+
     virtual void advanceDataIfReady(bool validationPass) {
         if (featureInputReceived && labelsReceived) {
             // DataStream waits for labels to arrive using the recurring
@@ -488,6 +540,7 @@ class Loss : public Layer {
 
         if (nextLayer.has_value())
             nextLayer.value()->forward(featureOutput, validationPass, currentValidExampleCount);
+        forwardProbabilitiesOutput(validationPass);
 
         if (isInferenceOnly() || validationPass || !trainingActive)
             return;

@@ -54,6 +54,11 @@ class Slice : public MultiConnectionLayer {
 
     std::string getType() override { return "Slice"; }
 
+    std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor& input) const override {
+        if (inputs < 2) return {};  // dense
+        return packedRowsLayoutsOfPorts(featureInputs, static_cast<uint32_t>(featureInputs.size()), {PackedRowsInputPort{kValuesInput, kPartitionInput, 0}}, input);
+    }
+
     std::optional<Tensor> createFeatureOutputTensor() override {
         THOR_THROW_IF_FALSE(featureInputs[kValuesInput].has_value());
         const Tensor &input = featureInputs[kValuesInput].value();

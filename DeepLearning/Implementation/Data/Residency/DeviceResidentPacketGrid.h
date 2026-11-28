@@ -86,6 +86,34 @@ inline bool packetIndexFitsIn32Bits(uint64_t totalPackets, uint32_t packetsPerTh
            std::numeric_limits<uint32_t>::max();
 }
 
+// Grids over spans of differing length (the sequence concatenate and slice): every span is given 1 << lanesPerSpanLog2
+// consecutive threads of the grid, its lanes, which are part of a block or several whole blocks. The most lanes a span
+// is given, as a power of two: 4096 blocks. A striding grid (kMaxBlocks blocks) must hold a whole number of spans' lanes.
+constexpr uint32_t kMaxLanesPerSpanLog2 = 20;
+static_assert((kMaxBlocks * kThreadsPerBlock) % (1ULL << kMaxLanesPerSpanLog2) == 0);
+
+// The lanes of a span, as a power of two: the fewest whose pass holds the table's mean span.
+inline uint32_t lanesPerSpanLog2For(uint64_t meanSpanPackets, uint32_t packetsPerLane) {
+    uint32_t lanesPerSpanLog2 = 0;
+    while (lanesPerSpanLog2 < kMaxLanesPerSpanLog2 && (static_cast<uint64_t>(packetsPerLane) << lanesPerSpanLog2) < meanSpanPackets) {
+        ++lanesPerSpanLog2;
+    }
+    return lanesPerSpanLog2;
+}
+
+// Blocks of a launch over spanCount spans: the blocks that hold their lanes, up to kMaxBlocks (the kernel strides over
+// the rest).
+inline uint32_t blocksForSpans(uint64_t spanCount, uint32_t lanesPerSpanLog2) {
+    constexpr uint32_t kThreadsPerBlockLog2 = 8;
+    static_assert(kThreadsPerBlock == 1U << kThreadsPerBlockLog2);
+    if (lanesPerSpanLog2 >= kThreadsPerBlockLog2) {
+        const uint32_t blocksPerSpanLog2 = lanesPerSpanLog2 - kThreadsPerBlockLog2;
+        return static_cast<uint32_t>(spanCount > (kMaxBlocks >> blocksPerSpanLog2) ? kMaxBlocks : spanCount << blocksPerSpanLog2);
+    }
+    const uint64_t spansPerBlock = kThreadsPerBlock >> lanesPerSpanLog2;
+    return static_cast<uint32_t>(std::min(kMaxBlocks, (spanCount + spansPerBlock - 1) / spansPerBlock));
+}
+
 // Source bytes that start at any byte are read as aligned words and shifted. In 8-byte words: this is the 8 bytes
 // from byte shift (0 to 7) of first on, running into last, the word after it.
 __device__ __forceinline__ uint64_t bytesFrom(uint64_t first, uint64_t last, uint32_t shift) {

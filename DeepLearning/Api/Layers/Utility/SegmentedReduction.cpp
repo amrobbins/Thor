@@ -186,6 +186,8 @@ std::shared_ptr<ThorImplementation::Layer> SegmentedReduction::stamp(
         false,
         std::vector<bool>{true, true},
         placementBatchSize);
+    // Packed values on the partition of the offsets input (the segment-broadcast gradient covers the active rows).
+    physicalLayer->declarePackedRowsInputs({0U}, 1, physicalInputDescriptor.getMaxTotalValues());
     physicalLayer->setLayerName(getLayerType());
     return physicalLayer;
 }

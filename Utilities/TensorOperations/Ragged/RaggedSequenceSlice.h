@@ -23,8 +23,8 @@ void launchRaggedSequenceSliceValues(const Tensor& input_values,
                                      Stream& stream);
 
 // Backward for sequence-axis slice. Every active input-gradient value is
-// initialized to exact zero, then the selected window receives the compact
-// upstream gradient. Inactive input-gradient capacity is untouched.
+// written once: the selected window receives the compact upstream gradient,
+// the rest of the row exact zero. Inactive input-gradient capacity is untouched.
 void launchRaggedSequenceSliceBackward(const Tensor& input_offsets,
                                        const Tensor& output_offsets,
                                        const Tensor& output_gradient,

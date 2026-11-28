@@ -19,6 +19,7 @@ Lamb::Lamb(uint64_t originalId) : Optimizer(originalId) {}
 shared_ptr<ThorImplementation::Optimizer> Lamb::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
     auto physicalLamb = make_shared<ThorImplementation::Lamb>(getId(), alpha, beta1, beta2, epsilon, weightDecay, trustRatioEpsilon);
+    applyStateStorageOptions(*physicalLamb);
     physicalLamb->setT(shouldInitializeStateAsNew() ? 0.0f : t);
     return physicalLamb;
 }
@@ -97,6 +98,7 @@ json Lamb::architectureJson() const {
     j["epsilon"] = epsilon;
     j["weight_decay"] = weightDecay;
     j["trust_ratio_epsilon"] = trustRatioEpsilon;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -132,6 +134,8 @@ json Lamb::serialize(thor_file::TarWriter& archiveWriter,
         j["t"] = physicalLamb->getT();
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -160,6 +164,7 @@ shared_ptr<Optimizer> Lamb::deserialize(shared_ptr<thor_file::TarReader>& archiv
     }
 
     Lamb lamb(originalId);
+    lamb.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     lamb.t = t;
     lamb.alpha = alpha;
     lamb.beta1 = beta1;

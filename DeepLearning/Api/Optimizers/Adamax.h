@@ -64,7 +64,7 @@ class Adamax : public Optimizer {
     std::optional<std::string> uFile;
 };
 
-class Adamax::Builder {
+class Adamax::Builder : public OptimizerStateDataTypeOption<Adamax::Builder> {
    public:
     virtual std::shared_ptr<Adamax> build() {
         if (!_alpha.has_value())
@@ -86,6 +86,8 @@ class Adamax::Builder {
         THOR_THROW_IF_FALSE(adamax.beta1 >= 0.0f && adamax.beta1 < 1.0f);
         THOR_THROW_IF_FALSE(adamax.beta2 >= 0.0f && adamax.beta2 < 1.0f);
         THOR_THROW_IF_FALSE(adamax.epsilon > 0.0f);
+
+        applyStateDataTypeOption(adamax);
 
         // When network is passed to the builder, this optimizer becomes the network default optimizer:
         if (_network.has_value() && _network.value() != nullptr) {

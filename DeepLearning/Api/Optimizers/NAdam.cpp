@@ -19,6 +19,7 @@ NAdam::NAdam(uint64_t originalId) : Optimizer(originalId) {}
 shared_ptr<ThorImplementation::Optimizer> NAdam::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
     auto physicalNAdam = make_shared<ThorImplementation::NAdam>(getId(), alpha, beta1, beta2, epsilon);
+    applyStateStorageOptions(*physicalNAdam);
     physicalNAdam->setT(shouldInitializeStateAsNew() ? 0.0f : t);
     return physicalNAdam;
 }
@@ -77,6 +78,7 @@ json NAdam::architectureJson() const {
     j["beta1"] = beta1;
     j["beta2"] = beta2;
     j["epsilon"] = epsilon;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -112,6 +114,8 @@ json NAdam::serialize(thor_file::TarWriter& archiveWriter,
         j["t"] = physicalNAdam->getT();
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -138,6 +142,7 @@ shared_ptr<Optimizer> NAdam::deserialize(shared_ptr<thor_file::TarReader>& archi
     }
 
     NAdam nadam(originalId);
+    nadam.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     nadam.t = t;
     nadam.alpha = alpha;
     nadam.beta1 = beta1;

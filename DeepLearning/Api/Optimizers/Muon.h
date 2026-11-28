@@ -78,7 +78,7 @@ class Muon : public Optimizer {
     std::optional<std::string> momentumFile;
 };
 
-class Muon::Builder {
+class Muon::Builder : public OptimizerStateDataTypeOption<Muon::Builder> {
    public:
     virtual std::shared_ptr<Muon> build() {
         if (!_alpha.has_value())
@@ -129,6 +129,8 @@ class Muon::Builder {
         THOR_THROW_IF_FALSE(std::isfinite(muon.orthogonalizationOptions.coefficientB));
         THOR_THROW_IF_FALSE(std::isfinite(muon.orthogonalizationOptions.coefficientC));
         THOR_THROW_IF_FALSE(muon.fallbackOptimizer != nullptr);
+
+        applyStateDataTypeOption(muon);
 
         if (_network.has_value() && _network.value() != nullptr) {
             muon.addToNetwork(_network.value());
@@ -193,6 +195,7 @@ class Muon::Builder {
         this->_transposeTallMatrices = transposeTallMatrices;
         return *this;
     }
+    // The fallback stores its state in Muon's state dtype (Muon's stateDataType, not the fallback's own).
     virtual Muon::Builder& fallbackOptimizer(std::shared_ptr<Optimizer> fallbackOptimizer) {
         THOR_THROW_IF_FALSE(this->_fallbackOptimizer == nullptr);
         THOR_THROW_IF_FALSE(fallbackOptimizer != nullptr);

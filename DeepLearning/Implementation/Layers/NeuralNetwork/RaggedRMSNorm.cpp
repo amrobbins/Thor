@@ -34,6 +34,11 @@ RaggedRMSNorm::RaggedRMSNorm(DynamicExpression expression,
                   false,
                   false,
                   raggedRmsNormInputDimensionsIncludeBatch(epilogueAuxInputCount),
-                  std::nullopt) {}
+                  std::nullopt) {
+    // Port 0 the values, 1 the row partition, 2+ same-partition epilogue auxiliaries.
+    std::vector<uint32_t> valuesInputPorts{0};
+    for (uint32_t i = 0; i < epilogueAuxInputCount; ++i) valuesInputPorts.push_back(2 + i);
+    declarePackedRowsInputs(std::move(valuesInputPorts), 1);
+}
 
 }  // namespace ThorImplementation

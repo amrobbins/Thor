@@ -132,6 +132,38 @@ TEST(DropOut, RaggedInferenceIdentityAliasesValuesAndDoesNotRequireRuntimeExtent
     LayerTestHelper::tearDownNetwork(layers);
 }
 
+TEST(DropOut, RaggedReportsPackedRowsOfItsValuesInput) {
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+    constexpr uint64_t fullRows = 8;
+    constexpr uint64_t elementsPerValue = 3;
+    Tensor sourceGpu(gpuPlacement, TensorDescriptor(DataType::FP32, {fullRows, elementsPerValue}));
+    Tensor rowPartitionGpu(gpuPlacement, TensorDescriptor(DataType::UINT32, {1}));
+
+    for (const bool ragged : {true, false}) {
+        auto input = make_shared<NetworkInput>(sourceGpu);
+        auto dropOut = make_shared<DropOut>(
+            0.5f, /*training=*/true, /*trainingDropoutEnabled=*/true,
+            ragged ? std::optional<DropOut::RaggedConfiguration>(DropOut::RaggedConfiguration{fullRows, elementsPerValue})
+                   : std::nullopt);
+        input->connectToNextLayer(dropOut.get());
+        if (ragged)
+            dropOut->connectToPreviousLayer(nullptr, rowPartitionGpu, input->getStream(), /*backPropagateError=*/false, 1);
+        ASSERT_TRUE(dropOut->getFeatureInput().has_value());
+        const Tensor values = dropOut->getFeatureInput().value();
+
+        const vector<PackedRowsLayout> layouts = dropOut->getPackedRowsLayoutsOfInput(values);
+        if (!ragged) {
+            EXPECT_TRUE(layouts.empty());
+            continue;
+        }
+        ASSERT_EQ(layouts.size(), 1U);
+        EXPECT_EQ(layouts[0].rowPartitionCarrier, rowPartitionGpu);
+        EXPECT_EQ(layouts[0].capacityRows, fullRows);
+        EXPECT_EQ(layouts[0].elementsPerRow, elementsPerValue);
+        EXPECT_TRUE(dropOut->getPackedRowsLayoutsOfInput(rowPartitionGpu).empty());  // the carrier has no rows
+    }
+}
+
 TEST(DropOut, TrainingNoDropOut) {
     srand(time(NULL));
 

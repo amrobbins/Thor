@@ -325,13 +325,14 @@ TEST(SgdTest, ConstructorGettersSettersAndHyperParameters) {
     EXPECT_EQ(sgd.getEpoch(), epoch);
 
     std::unordered_map<std::string, float> all = sgd.getAllHyperParameters();
-    ASSERT_EQ(all.size(), 6u);
+    ASSERT_EQ(all.size(), 7u);
     expectMapHasValue(all, "currentLearningRate", expectedLearningRate);
     expectMapHasValue(all, "initialLearningRate", 0.25f);
     expectMapHasValue(all, "decay", 0.1f);
     expectMapHasValue(all, "momentum", 0.7f);
     expectMapHasValue(all, "useNesterovMomentum", 0.0f);
     expectMapHasValue(all, "epoch", static_cast<float>(epoch));
+    expectMapHasValue(all, "stateRoundStep", 0.0f);
 }
 
 TEST(SgdTest, CompileWithoutMomentumCreatesGradientAndWeightsOutputOnly) {

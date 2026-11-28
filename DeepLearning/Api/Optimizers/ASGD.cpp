@@ -19,6 +19,7 @@ ASGD::ASGD(uint64_t originalId) : Optimizer(originalId) {}
 shared_ptr<ThorImplementation::Optimizer> ASGD::stamp(shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) {
     (void)trainableLayer;
     auto physicalASGD = make_shared<ThorImplementation::ASGD>(getId(), alpha, lambd, power, t0, weightDecay);
+    applyStateStorageOptions(*physicalASGD);
     physicalASGD->setT(shouldInitializeStateAsNew() ? 0.0f : t);
     return physicalASGD;
 }
@@ -89,6 +90,7 @@ json ASGD::architectureJson() const {
     j["power"] = power;
     j["t0"] = t0;
     j["weight_decay"] = weightDecay;
+    writeStateStorageOptionsJson(j);
     return j;
 }
 
@@ -117,6 +119,8 @@ json ASGD::serialize(thor_file::TarWriter& archiveWriter,
         j["t"] = physicalASGD->getT();
     }
 
+    if (saveOptimizerState)
+        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
@@ -140,6 +144,7 @@ shared_ptr<Optimizer> ASGD::deserialize(shared_ptr<thor_file::TarReader>& archiv
         averagedWeightsFile = j.at("averaged_weights_tensor").get<string>();
 
     ASGD asgd(originalId);
+    asgd.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
     asgd.t = t;
     asgd.alpha = alpha;
     asgd.lambd = lambd;
