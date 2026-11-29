@@ -26,6 +26,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace std;
@@ -173,10 +174,9 @@ RawLossRunResult runCustomBackedRawLossNetwork(const string& networkName,
 }
 
 RawLossRunResult runMapeRawLossNetwork(const vector<float>& predictions, const vector<float>& labels) {
-    uint64_t mapeLayerId = 0;
-    PlacedRawLossNetwork rawLossNetwork(
-        "mape_width_100_gradient_numerical",
-        [&](Api::Network& network, Api::Tensor predictionsTensor, Api::Tensor labelsTensor) {
+    // MAPE is a compound loss: its raw loss is a CustomLoss over the MAPE expressions.
+    return runCustomBackedRawLossNetwork(
+        "mape_width_100_gradient_numerical", predictions, labels, [](Api::Network& network, Api::Tensor predictionsTensor, Api::Tensor labelsTensor) {
             Api::MAPE loss = Api::MAPE::Builder()
                                  .network(network)
                                  .predictions(predictionsTensor)
@@ -184,11 +184,8 @@ RawLossRunResult runMapeRawLossNetwork(const vector<float>& predictions, const v
                                  .lossDataType(Api::DataType::FP32)
                                  .reportsRawLoss()
                                  .build();
-            mapeLayerId = loss.getId();
             return loss.getLoss();
         });
-    THOR_THROW_IF_FALSE(mapeLayerId != 0);
-    return runPlacedRawLossNetwork(rawLossNetwork, mapeLayerId, predictions, labels);
 }
 
 
@@ -665,6 +662,82 @@ TEST(RegressionVectorLossApi, Width100RawMAPEForwardAndBackwardMatchNumericalRef
     expectClose(actual.predictionGradient, expectedGradient, ThorTest::lossScaleAwareGradientTolerance(5.0e-2f));
 }
 
+
+// MAPE's stabilizers on the dense path: a label inside (-1e-4, 1e-4) moves to the nearer of +-1e-4 (zero and -0 to
+// +1e-4), the loss is capped at 1000 and the gradient clamped to +-1000, and both are exactly zero where the prediction
+// equals the label.
+TEST(RegressionVectorLossApi, Width100RawMAPEStabilizesSmallLabelsCapsAndZeroesEqualPairs) {
+    constexpr float epsilon = 1.0e-4f;
+    constexpr float maxMagnitude = 1000.0f;
+    vector<float> predictions = makePredictions();
+    vector<float> labels = makeLabels();
+    const vector<pair<float, float>> edgeCases = {
+        {0.5f, 0.0f},      // zero label: +epsilon, capped loss, clamped gradient
+        {0.0f, 0.0f},      // equal: zero loss and gradient
+        {1.0f, -5.0e-5f},  // small negative label: -epsilon
+        {-1.0f, 5.0e-5f},  // small positive label: +epsilon, negative clamped gradient
+        {2.0f, 2.0f},      // equal
+        {0.3f, 0.05f},     // loss 500 under the cap, gradient 2000 clamped
+        {-3.0f, -4.0f},    // loss 25, gradient +25
+        {6.0f, 8.0f},      // loss 25, gradient -12.5
+        {1.0f, -0.0f},     // -0 is not below zero: +epsilon
+        {0.25f, epsilon},  // a label exactly at epsilon
+    };
+    for (size_t i = 0; i < edgeCases.size(); ++i) {
+        predictions[i] = edgeCases[i].first;
+        labels[i] = edgeCases[i].second;
+        predictions[kWidth + 2 * i] = edgeCases[i].first;  // the second example too, at other positions
+        labels[kWidth + 2 * i] = edgeCases[i].second;
+    }
+
+    RawLossRunResult actual = runMapeRawLossNetwork(predictions, labels);
+
+    const double lossScale = static_cast<double>(Impl::Loss::getLossScalingFactor());
+    ASSERT_EQ(actual.loss.size(), predictions.size());
+    ASSERT_EQ(actual.predictionGradient.size(), predictions.size());
+    for (size_t i = 0; i < predictions.size(); ++i) {
+        const float x = predictions[i];
+        const float y = labels[i];
+        double expectedLoss = 0.0;
+        double expectedGradient = 0.0;
+        if (x != y) {
+            float stabilized = y;
+            if (y < 0.0f) {
+                if (y > -epsilon)
+                    stabilized = -epsilon;
+            } else if (!(y > epsilon)) {
+                stabilized = epsilon;
+            }
+            const double difference = static_cast<double>(x) - static_cast<double>(stabilized);
+            const double magnitude = std::fabs(static_cast<double>(stabilized));
+            expectedLoss = std::min(100.0 * std::fabs(difference) / magnitude, static_cast<double>(maxMagnitude));
+            const double sign = difference > 0.0 ? 1.0 : (difference < 0.0 ? -1.0 : 0.0);
+            expectedGradient = std::clamp(sign * 100.0 / magnitude, -static_cast<double>(maxMagnitude), static_cast<double>(maxMagnitude));
+            EXPECT_NEAR(actual.loss[i], expectedLoss, 1.0e-4 * std::fabs(expectedLoss) + 1.0e-5) << "loss " << i << ": x=" << x << " y=" << y;
+            EXPECT_NEAR(actual.predictionGradient[i], expectedGradient * lossScale,
+                        1.0e-4 * std::fabs(expectedGradient * lossScale) + 1.0e-6)
+                << "gradient " << i << ": x=" << x << " y=" << y;
+        } else {
+            EXPECT_EQ(actual.loss[i], 0.0f) << "loss " << i;
+            EXPECT_EQ(actual.predictionGradient[i], 0.0f) << "gradient " << i;
+        }
+    }
+}
+
+// The dense MAPE keeps the label and prediction types the deleted kernel took; the raw loss defaults to the predictions' type.
+TEST(RegressionVectorLossApi, DenseMAPEBuildsForEveryLabelAndPredictionType) {
+    for (Api::DataType labelType : {Api::DataType::BOOLEAN, Api::DataType::UINT8, Api::DataType::UINT16, Api::DataType::UINT32,
+                                    Api::DataType::FP16, Api::DataType::FP32}) {
+        for (Api::DataType predictionType : {Api::DataType::FP16, Api::DataType::FP32}) {
+            Api::Network network("dense_mape_types");
+            Api::Tensor predictionsTensor(predictionType, {kWidth});
+            Api::Tensor labelsTensor(labelType, {kWidth});
+            Api::MAPE loss = Api::MAPE::Builder().network(network).predictions(predictionsTensor).labels(labelsTensor).reportsRawLoss().build();
+            EXPECT_EQ(loss.getLoss().getDataType(), predictionType);
+            EXPECT_EQ(loss.getLoss().getDimensions(), vector<uint64_t>({kWidth}));
+        }
+    }
+}
 
 TEST(RegressionVectorLossApi, Width100RawQuantileForwardAndBackwardMatchNumericalReference) {
     constexpr float quantile = 0.9f;

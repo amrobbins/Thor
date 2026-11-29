@@ -91,7 +91,8 @@ class Optimizer {
     // FP32, BF16, or nullopt for "by the weights" (BF16 for weights of 16 bits or fewer: FP16, BF16, FP8; FP32
     // otherwise), set through each optimizer's Builder::stateDataType. isStateDataTypeWeightsDataType(): the legacy
     // choice of SGD, the weights' own dtype (getStateDataType() is then nullopt). BF16 state is rounded
-    // stochastically (see Utilities/Expression/StochasticRound.h); the update is computed in FP32 from the state
+    // stochastically (see Utilities/Expression/StochasticRound.h; Thor's stochastic-rounding setting can turn it off,
+    // Utilities/Common/RoundingSetting.h); the update is computed in FP32 from the state
     // before it is rounded. Saved in the json ("state_dtype", and the next rounding seed's number, "state_round_step");
     // a json without "state_dtype" (written before the choice existed) keeps the optimizer's state as it was then.
     [[nodiscard]] std::optional<DataType> getStateDataType() const { return stateDataType_; }

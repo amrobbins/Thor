@@ -42,12 +42,13 @@ Tensor makeGpuBytes(const std::vector<uint8_t> &values, Stream &stream) {
     return device;
 }
 
+// The device tensor's bytes, whatever its type: a copy in its own type (copyFromAsync changes placement or type, not both).
 std::vector<uint8_t> copyGpuBytes(const Tensor &device, Stream &stream) {
-    Tensor host(cpuPlacement, TensorDescriptor(DataType::UINT8, device.getDimensions()));
+    Tensor host(cpuPlacement, device.getDescriptor());
     host.copyFromAsync(device, stream);
     stream.synchronize();
     const uint8_t *hostValues = host.getMemPtr<uint8_t>();
-    return std::vector<uint8_t>(hostValues, hostValues + host.getTotalNumElements());
+    return std::vector<uint8_t>(hostValues, hostValues + host.getArraySizeInBytes());
 }
 
 uint8_t patternByte(uint64_t array, uint64_t byte) {

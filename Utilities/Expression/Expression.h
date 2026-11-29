@@ -161,10 +161,15 @@ enum class ExprOp : uint16_t {
     LAYERNORM_BACKWARD_X,
     LAYERNORM_BACKWARD_SCALE,
     LAYERNORM_BACKWARD_BIAS,
-    // Elementwise (value, seed): the FP32 value rounded to a BF16-representable FP32 value, up or down in magnitude
-    // with the probability of the bits dropped, the random bits a hash of the value's bits and the seed's. Appended
+    // Elementwise (value, seed): the FP32 value rounded as an accumulating store into the target dtype is, given back
+    // as the FP32 value of the result (exact in the target): stochastically (up or down in magnitude with the
+    // probability of the bits dropped, the random bits a hash of the value's bits and the seed's) where Thor's
+    // stochastic-rounding setting says so for the target, to nearest otherwise. See StochasticRound.h. Appended
     // (serialized op values stay stable).
     STOCHASTIC_ROUND_BF16,
+    STOCHASTIC_ROUND_FP16,
+    STOCHASTIC_ROUND_FP8_E4M3,
+    STOCHASTIC_ROUND_FP8_E5M2,
 };
 
 // Debug/profiling provenance for physical work produced by Expression
@@ -1275,9 +1280,15 @@ class Expression {
 
     [[nodiscard]] Expression min(const Expression& other) const;
     [[nodiscard]] Expression max(const Expression& other) const;
-    // This value rounded stochastically to BF16 (see StochasticRound.h): computed in FP32, BF16 output. `seed` is a
-    // scalar that changes with every evaluation (a runtime scalar holding stochasticRoundSeed(step)).
-    [[nodiscard]] Expression stochasticRoundToBF16(const Expression& seed) const;
+    // This value rounded as an accumulating store into `target` (BF16, FP16, FP8_E4M3 or FP8_E5M2) is: stochastically
+    // or to nearest, as Thor's stochastic-rounding setting for `target` says when the kernel is compiled
+    // (StochasticRound.h). Computed in FP32, `target` output. `seed` is a scalar that changes with every evaluation
+    // (a runtime scalar holding stochasticRoundSeed(step)).
+    [[nodiscard]] Expression stochasticRound(DataType target, const Expression& seed) const;
+    // The stochastic-round op for a target dtype (throws for any other dtype), and back.
+    [[nodiscard]] static ExprOp stochasticRoundOp(DataType target);
+    [[nodiscard]] static bool isStochasticRoundOp(ExprOp op);
+    [[nodiscard]] static DataType stochasticRoundTarget(ExprOp op);
 
     [[nodiscard]] Expression clamp(const Expression& lower_bound, const Expression& upper_bound) const;
     [[nodiscard]] Expression clamp(double lower_bound, double upper_bound) const;

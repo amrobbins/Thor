@@ -90,10 +90,10 @@ __device__ __forceinline__ void storeValidationValue(void* ptr, int32_t dtype, u
             static_cast<float*>(ptr)[index] = value;
             return;
         case DataType::FP16:
-            static_cast<half*>(ptr)[index] = __float2half_rn(value);
+            static_cast<half*>(ptr)[index] = thor::rounding::toFp16(value);
             return;
         case DataType::BF16:
-            static_cast<__nv_bfloat16*>(ptr)[index] = __float2bfloat16_rn(value);
+            static_cast<__nv_bfloat16*>(ptr)[index] = thor::rounding::toBf16(value);
             return;
         case DataType::FP8_E4M3:
             static_cast<__nv_fp8_e4m3*>(ptr)[index] = ThorLowPrecision::toFp8E4M3Satfinite(value);
@@ -111,9 +111,9 @@ __device__ __forceinline__ float quantizeValidationExpected(float value, int32_t
         case DataType::FP32:
             return value;
         case DataType::FP16:
-            return __half2float(__float2half_rn(value));
+            return __half2float(thor::rounding::toFp16(value));
         case DataType::BF16:
-            return __bfloat162float(__float2bfloat16_rn(value));
+            return __bfloat162float(thor::rounding::toBf16(value));
         case DataType::FP8_E4M3:
             return static_cast<float>(ThorLowPrecision::toFp8E4M3Satfinite(value));
         case DataType::FP8_E5M2:

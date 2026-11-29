@@ -223,10 +223,10 @@ inline __host__ __device__ void storeFp32AsRuntimeDType(void* output,
             static_cast<__nv_fp8_e5m2*>(output)[index] = ThorLowPrecision::toFp8E5M2Satfinite(value);
             return;
         case DataType::FP16:
-            static_cast<__half*>(output)[index] = __float2half_rn(value);
+            static_cast<__half*>(output)[index] = thor::rounding::toFp16(value);
             return;
         case DataType::BF16:
-            static_cast<__nv_bfloat16*>(output)[index] = __float2bfloat16_rn(value);
+            static_cast<__nv_bfloat16*>(output)[index] = thor::rounding::toBf16(value);
             return;
         case DataType::FP32:
             static_cast<float*>(output)[index] = value;

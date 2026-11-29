@@ -131,7 +131,8 @@ class Optimizer : public Parameterizable {
     // ---- The dtype the optimizer stores its per-weight state in (moments, velocities, accumulators) ----
     //
     // FP32; BF16 (half the state's memory and memory traffic; a state stored in BF16 is rounded stochastically, see
-    // Utilities/Expression/StochasticRound.h, unless the optimizer asks for round to nearest); or nullopt, by the
+    // Utilities/Expression/StochasticRound.h, unless the optimizer asks for round to nearest or Thor's stochastic-rounding
+    // setting turns BF16's off, Utilities/Common/RoundingSetting.h); or nullopt, by the
     // weights: BF16 for weights of 16 bits or fewer (FP16, BF16, FP8), FP32 otherwise, the default of every optimizer.
     // Set before compiling. A legacy fourth choice, the weights' own dtype, is what SGD's velocity used before this
     // option existed; it is kept so that such a saved optimizer loads as it was.

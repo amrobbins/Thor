@@ -58,12 +58,6 @@ void launchEmbeddingForward(const Tensor& indices,
                             std::optional<uint64_t> paddingIndex,
                             Stream stream);
 
-void launchEmbeddingForwardRagged(const Tensor& indices,
-                                  const Tensor& weights,
-                                  Tensor& output,
-                                  std::optional<uint64_t> paddingIndex,
-                                  const RaggedRuntimeExtent& runtimeExtent,
-                                  Stream stream);
 
 
 }  // namespace ThorImplementation

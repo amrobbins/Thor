@@ -12,19 +12,26 @@
 // --pool-bytes (default 1 GiB, over 10x a 96 MiB L2) and no update finds its tensors in L2; the time reported is the
 // sample over the sets, the median of the samples. The weights are checked to be finite afterwards.
 //
+// Since 1746 the rounding of every narrow weight dtype follows Thor's stochastic-rounding setting (BF16 and both FP8
+// on by default, FP16 off). --stochastic-rounding both runs each case with the setting on for every dtype and then off,
+// in one build, and reports their ratio: what stochastic rounding costs that update.
+//
 // Options: --elements a,b (default 4194304,16777216,67108864,268435456), --optimizers sgd,momentum,adam,adamw
-// (default all four), --dtypes fp16,bf16,fp32 (default fp16,bf16), --samples n (default 20), --warmup n (default 3),
+// (default all four), --dtypes fp16,bf16,fp8_e4m3,fp8_e5m2,fp32 (default fp16,bf16), --stochastic-rounding
+// default|on|off|both (default: the setting's defaults), --samples n (default 20), --warmup n (default 3),
 // --pool-bytes n, --max-sets n (default 64), --csv path.
 
 #include "DeepLearning/Implementation/Layers/Optimizers/Adam.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/AdamW.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/Sgd.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/RoundingSetting.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Common/Stream.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -41,6 +48,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace ThorImplementation;
@@ -57,6 +65,7 @@ struct Options {
     int warmup = 3;
     uint64_t poolBytes = 1ULL << 30;
     int maxSets = 64;
+    std::string rounding = "default";
     std::string csv;
 };
 
@@ -95,14 +104,19 @@ Options parseOptions(int argc, char** argv) {
         else if (arg == "--warmup") opts.warmup = std::stoi(value());
         else if (arg == "--pool-bytes") opts.poolBytes = std::stoull(value());
         else if (arg == "--max-sets") opts.maxSets = std::stoi(value());
+        else if (arg == "--stochastic-rounding") opts.rounding = value();
         else if (arg == "--csv") opts.csv = value();
         else if (arg == "--help" || arg == "-h") {
             std::cout << "thor_optimizer_update_benchmark [--elements a,b] [--optimizers sgd,momentum,adam,adamw] "
-                         "[--dtypes fp16,bf16,fp32] [--samples n] [--warmup n] [--pool-bytes n] [--max-sets n] [--csv path]\n";
+                         "[--dtypes fp16,bf16,fp8_e4m3,fp8_e5m2,fp32] [--stochastic-rounding default|on|off|both] [--samples n] [--warmup n] "
+                         "[--pool-bytes n] [--max-sets n] [--csv path]\n";
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown option " + arg);
         }
+    }
+    if (opts.rounding != "default" && opts.rounding != "on" && opts.rounding != "off" && opts.rounding != "both") {
+        throw std::invalid_argument("--stochastic-rounding takes default, on, off or both");
     }
     return opts;
 }
@@ -111,7 +125,9 @@ DataType parseDType(const std::string& name) {
     if (name == "fp16") return DataType::FP16;
     if (name == "bf16") return DataType::BF16;
     if (name == "fp32") return DataType::FP32;
-    throw std::invalid_argument("unsupported dtype " + name + " (fp16, bf16, fp32)");
+    if (name == "fp8_e4m3") return DataType::FP8_E4M3;
+    if (name == "fp8_e5m2") return DataType::FP8_E5M2;
+    throw std::invalid_argument("unsupported dtype " + name + " (fp16, bf16, fp8_e4m3, fp8_e5m2, fp32)");
 }
 
 std::shared_ptr<Optimizer> makeOptimizer(const std::string& name, uint64_t id) {
@@ -147,6 +163,16 @@ void fillHost(Tensor& host, uint32_t seed, float scale) {
             for (uint64_t i = 0; i < n; ++i) p[i] = __float2bfloat16(next());
             break;
         }
+        case DataType::FP8_E4M3: {
+            __nv_fp8_e4m3* p = host.getMemPtr<__nv_fp8_e4m3>();
+            for (uint64_t i = 0; i < n; ++i) p[i] = __nv_fp8_e4m3(next());
+            break;
+        }
+        case DataType::FP8_E5M2: {
+            __nv_fp8_e5m2* p = host.getMemPtr<__nv_fp8_e5m2>();
+            for (uint64_t i = 0; i < n; ++i) p[i] = __nv_fp8_e5m2(next());
+            break;
+        }
         default:
             throw std::logic_error("fillHost: unsupported dtype");
     }
@@ -161,6 +187,8 @@ uint64_t nonFiniteCount(const Tensor& host) {
             case DataType::FP32: v = host.getMemPtr<float>()[i]; break;
             case DataType::FP16: v = __half2float(host.getMemPtr<half>()[i]); break;
             case DataType::BF16: v = __bfloat162float(host.getMemPtr<__nv_bfloat16>()[i]); break;
+            case DataType::FP8_E4M3: v = static_cast<float>(host.getMemPtr<__nv_fp8_e4m3>()[i]); break;
+            case DataType::FP8_E5M2: v = static_cast<float>(host.getMemPtr<__nv_fp8_e5m2>()[i]); break;
             default: throw std::logic_error("nonFiniteCount: unsupported dtype");
         }
         bad += std::isfinite(v) ? 0U : 1U;
@@ -176,6 +204,7 @@ struct Set {
 struct Result {
     std::string optimizer;
     std::string dtype;
+    std::string rounding;  // default, stochastic or nearest
     uint64_t elements = 0;
     int sets = 0;
     uint64_t bytes = 0;
@@ -216,7 +245,12 @@ Result runCase(const Options& opts, const std::string& optimizerName, const std:
                 bytesPerUpdate += 2 * state.getTotalNumElements() * dataTypeSize(state.getDataType());
                 const DataType stateDType = state.getDataType();
                 states += (states.empty() ? "" : " ") + name + ":" +
-                          (stateDType == DataType::BF16 ? "bf16" : stateDType == DataType::FP16 ? "fp16" : stateDType == DataType::FP32 ? "fp32" : "other");
+                          (stateDType == DataType::BF16       ? "bf16"
+                           : stateDType == DataType::FP16     ? "fp16"
+                           : stateDType == DataType::FP32     ? "fp32"
+                           : stateDType == DataType::FP8_E4M3 ? "fp8_e4m3"
+                           : stateDType == DataType::FP8_E5M2 ? "fp8_e5m2"
+                                                              : "other");
             }
             setCount = std::clamp<uint64_t>((opts.poolBytes + bytesPerUpdate - 1) / bytesPerUpdate, 1, static_cast<uint64_t>(opts.maxSets));
         }
@@ -255,7 +289,7 @@ Result runCase(const Options& opts, const std::string& optimizerName, const std:
         throw std::runtime_error(optimizerName + " " + dtypeName + ": " + std::to_string(bad) + " weights are not finite");
     }
 
-    return Result{optimizerName, dtypeName, elements, static_cast<int>(sets.size()), bytesPerUpdate, sampleUs[sampleUs.size() / 2], states.empty() ? "-" : states};
+    return Result{optimizerName, dtypeName, "default", elements, static_cast<int>(sets.size()), bytesPerUpdate, sampleUs[sampleUs.size() / 2], states.empty() ? "-" : states};
 }
 
 }  // namespace
@@ -270,28 +304,63 @@ int main(int argc, char** argv) {
 
         Stream stream(TensorPlacement(TensorPlacement::MemDevices::GPU, 0));
         std::vector<Result> results;
-        std::printf("%-9s %-5s %11s %5s %12s %8s  %s\n", "optimizer", "dtype", "elements", "sets", "us/update", "TB/s", "state");
+        // The setting is read when an optimizer is compiled, so each case sets it before compiling its sets.
+        std::vector<std::string> roundings;
+        if (opts.rounding == "both") roundings = {"stochastic", "nearest"};
+        else if (opts.rounding == "on") roundings = {"stochastic"};
+        else if (opts.rounding == "off") roundings = {"nearest"};
+        else roundings = {"default"};
+        auto applyRounding = [](const std::string& rounding) {
+            thor::rounding::resetStochasticRounding();
+            if (rounding == "default") return;
+            for (DataType d : {DataType::BF16, DataType::FP16, DataType::FP8_E4M3, DataType::FP8_E5M2}) {
+                thor::rounding::setStochasticRounding(d, rounding == "stochastic");
+            }
+        };
+
+        std::printf("%-9s %-8s %-10s %11s %5s %12s %8s  %s\n", "optimizer", "dtype", "rounding", "elements", "sets", "us/update", "TB/s", "state");
         for (const std::string& optimizer : opts.optimizers) {
             for (uint64_t elements : opts.elements) {
                 for (const std::string& dtype : opts.dtypes) {
-                    const Result r = runCase(opts, optimizer, dtype, elements, stream);
-                    std::printf("%-9s %-5s %11llu %5d %12.2f %8.3f  %s\n",
-                                r.optimizer.c_str(),
-                                r.dtype.c_str(),
-                                static_cast<unsigned long long>(r.elements),
-                                r.sets,
-                                r.us,
-                                static_cast<double>(r.bytes) / (r.us * 1e6),
-                                r.states.c_str());
-                    std::fflush(stdout);
-                    results.push_back(r);
+                    for (const std::string& rounding : roundings) {
+                        applyRounding(rounding);
+                        Result r = runCase(opts, optimizer, dtype, elements, stream);
+                        r.rounding = rounding;
+                        std::printf("%-9s %-8s %-10s %11llu %5d %12.2f %8.3f  %s\n",
+                                    r.optimizer.c_str(),
+                                    r.dtype.c_str(),
+                                    r.rounding.c_str(),
+                                    static_cast<unsigned long long>(r.elements),
+                                    r.sets,
+                                    r.us,
+                                    static_cast<double>(r.bytes) / (r.us * 1e6),
+                                    r.states.c_str());
+                        std::fflush(stdout);
+                        results.push_back(r);
+                    }
                 }
             }
         }
+        thor::rounding::resetStochasticRounding();
 
-        // BF16 (stochastic rounding) against FP16 (rounding to nearest), the same bytes.
+        // Stochastic against nearest, the same case in this build: what stochastic rounding costs the update.
+        if (opts.rounding == "both") {
+            std::map<std::tuple<std::string, std::string, uint64_t>, std::map<std::string, double>> byRounding;
+            for (const Result& r : results) byRounding[{r.optimizer, r.dtype, r.elements}][r.rounding] = r.us;
+            std::printf("\n%-9s %-8s %11s %20s\n", "optimizer", "dtype", "elements", "stochastic/nearest");
+            for (const auto& [key, times] : byRounding) {
+                std::printf("%-9s %-8s %11llu %20.3f\n",
+                            std::get<0>(key).c_str(),
+                            std::get<1>(key).c_str(),
+                            static_cast<unsigned long long>(std::get<2>(key)),
+                            times.at("stochastic") / times.at("nearest"));
+            }
+        }
+
+        // BF16 (stochastic rounding by default) against FP16 (rounding to nearest by default), the same bytes.
         std::map<std::pair<std::string, uint64_t>, std::map<std::string, double>> byCase;
-        for (const Result& r : results) byCase[{r.optimizer, r.elements}][r.dtype] = r.us;
+        for (const Result& r : results)
+            if (r.rounding == "default") byCase[{r.optimizer, r.elements}][r.dtype] = r.us;
         bool header = false;
         for (const auto& [key, times] : byCase) {
             if (!times.contains("bf16") || !times.contains("fp16")) continue;
@@ -304,10 +373,10 @@ int main(int argc, char** argv) {
 
         if (!opts.csv.empty()) {
             std::ofstream out(opts.csv);
-            out << "optimizer,dtype,elements,sets,bytes_per_update,us_per_update,tb_per_s,states\n";
+            out << "optimizer,dtype,elements,sets,bytes_per_update,us_per_update,tb_per_s,states,rounding\n";
             for (const Result& r : results) {
                 out << r.optimizer << ',' << r.dtype << ',' << r.elements << ',' << r.sets << ',' << r.bytes << ',' << r.us << ','
-                    << static_cast<double>(r.bytes) / (r.us * 1e6) << ',' << r.states << '\n';
+                    << static_cast<double>(r.bytes) / (r.us * 1e6) << ',' << r.states << ',' << r.rounding << '\n';
             }
         }
         return 0;

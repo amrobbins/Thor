@@ -4,6 +4,7 @@
 // rank-3 inputs, both offset widths and index widths, inactive capacity and empty segments, reads its runtime offsets
 // at run time, and runs on replacement tensors. A site no ragged family runs throws at stamp.
 
+#include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include "Utilities/TensorOperations/Reduction/SegmentedReducer.h"
 #include "test/Utilities/TensorOperations/Reduction/ReductionTestSupport.h"
 
@@ -226,8 +227,7 @@ TEST(RaggedRouting, RowsPastTheOld64MiBLimitRouteAndComputeTheReference) {
     stream.synchronize();
     const auto download = [&](const Tensor& gpu, DataType dtype) {
         Tensor out(TensorPlacement(TensorPlacement::MemDevices::CPU), TensorDescriptor(dtype, gpu.getDimensions()));
-        out.copyFromAsync(gpu, stream);
-        stream.synchronize();
+        copyConvertingAcrossPlacements(out, gpu, stream);
         return out;
     };
     for (const ReductionOp op : {ReductionOp::Sum, ReductionOp::Min}) {

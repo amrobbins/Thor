@@ -4,6 +4,7 @@
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/StochasticRound.h"
+#include "test/Utilities/Common/StochasticRoundingForTest.h"
 
 #include "gtest/gtest.h"
 
@@ -1050,6 +1051,10 @@ TEST(AdamTest, ThreeStepsWithFp8E5M2WeightsCarryMomentsAndQuantizeWeights) {
     constexpr float beta2 = 0.95f;
     constexpr float epsilon = 1e-3f;
 
+    // FP8 weights round to nearest here (E5M2's stochastic rounding off): this test holds the weights' quantization to a
+    // host loop exactly, and a stochastic draw hashes every bit of the FP32 weight, which the kernel's Adam may compute a
+    // unit in its last place from the host's. WeightsStochasticRoundingTest covers FP8 weights rounded stochastically.
+    const StochasticRoundingForTest nearestFp8Weights(thor::rounding::kStochasticRoundingDefault & ~thor::rounding::kStochasticRoundingE5m2);
     Tensor weights(gpuPlacement, TensorDescriptor(DataType::FP8_E5M2, {2, 3}));
     copyValuesToGpuFp8E5M2Tensor(weights, initialWeights, stream);
 
@@ -1525,6 +1530,9 @@ TEST(AdamTest, Bf16StateDenseStepsWithFp8WeightsMatchTheHostReference) {
     constexpr float beta2 = 0.9375f;
     constexpr float epsilon = 1e-3f;
 
+    // The weights round to nearest (E5M2's stochastic rounding off), as the host reference does; the moments, BF16, are
+    // rounded stochastically as by default.
+    const StochasticRoundingForTest nearestFp8Weights(thor::rounding::kStochasticRoundingDefault & ~thor::rounding::kStochasticRoundingE5m2);
     Tensor weights(gpuPlacement, TensorDescriptor(DataType::FP8_E5M2, {2, 3}));
     copyValuesToGpuFp8E5M2Tensor(weights, initialWeights, stream);
 

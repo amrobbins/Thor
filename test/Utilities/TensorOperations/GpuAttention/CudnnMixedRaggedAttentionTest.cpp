@@ -1,3 +1,4 @@
+#include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
 #include "test/Utilities/TensorOperations/GpuAttention/AttentionSpecTestTensor.h"
 
@@ -108,8 +109,7 @@ Tensor makeUint32Tensor(const std::vector<uint32_t>& values, Stream& stream) {
 
 std::vector<float> copyHalfStorage(const Tensor& tensor, uint64_t storageSize, Stream& stream) {
     Tensor cpu(cpuPlacement, TensorDescriptor(DataType::FP16, {storageSize}));
-    cpu.copyFromAsync(tensor, stream);
-    stream.synchronize();
+    copyConvertingAcrossPlacements(cpu, tensor, stream);
 
     std::vector<float> values(storageSize);
     const __half* ptr = cpu.getMemPtr<__half>();
@@ -122,8 +122,7 @@ std::vector<float> copyHalfStorage(const Tensor& tensor, uint64_t storageSize, S
 std::vector<float> copyFloatStorage(const Tensor& tensor, Stream& stream) {
     const uint64_t count = tensor.getTotalNumElements();
     Tensor cpu(cpuPlacement, TensorDescriptor(DataType::FP32, {count}));
-    cpu.copyFromAsync(tensor, stream);
-    stream.synchronize();
+    copyConvertingAcrossPlacements(cpu, tensor, stream);
 
     const float* ptr = cpu.getMemPtr<float>();
     return std::vector<float>(ptr, ptr + count);
@@ -132,8 +131,7 @@ std::vector<float> copyFloatStorage(const Tensor& tensor, Stream& stream) {
 std::vector<int32_t> copyInt32Storage(const Tensor& tensor, Stream& stream) {
     const uint64_t count = tensor.getTotalNumElements();
     Tensor cpu(cpuPlacement, TensorDescriptor(DataType::INT32, {count}));
-    cpu.copyFromAsync(tensor, stream);
-    stream.synchronize();
+    copyConvertingAcrossPlacements(cpu, tensor, stream);
 
     const int32_t* ptr = cpu.getMemPtr<int32_t>();
     return std::vector<int32_t>(ptr, ptr + count);

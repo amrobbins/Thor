@@ -3233,6 +3233,195 @@ def test_training_runs_multi_output_weighted_ensemble_matches_explicit_member_re
         np.testing.assert_allclose(actual, expected_outputs[name], rtol=1e-5, atol=1e-5)
 
 
+_PROBABILITIES_CLASSES = 3
+
+
+def _probabilities_classifier_arrays(*, sparse: bool):
+    x = np.array(
+        [
+            [2.0, -1.0],
+            [-1.0, 2.0],
+            [3.0, 1.0],
+            [1.0, 3.0],
+        ],
+        dtype=np.float32,
+    )
+    classes = np.array([0, 1, 2, 1], dtype=np.uint8)
+    if sparse:
+        return x, np.ascontiguousarray(classes.reshape(4, 1))
+    return x, np.ascontiguousarray(np.eye(_PROBABILITIES_CLASSES, dtype=np.float32)[classes])
+
+
+def _make_probabilities_classifier_trainer(
+    name: str,
+    *,
+    sparse: bool,
+    label_smoothing: float,
+    ignore_index,
+    initial_range: tuple[float, float],
+    save_model_dir,
+):
+    # Only the loss's probabilities (its predictions) and the loss are exposed, not the logits.
+    network = thor.Network(name)
+    examples = thor.layers.NetworkInput(network, "examples", [2], thor.DataType.fp32)
+    labels = thor.layers.NetworkInput(
+        network,
+        "class_targets",
+        [1] if sparse else [_PROBABILITIES_CLASSES],
+        thor.DataType.uint8 if sparse else thor.DataType.fp32,
+    )
+    logits = thor.layers.FullyConnected(
+        network,
+        examples.get_feature_output(),
+        _PROBABILITIES_CLASSES,
+        True,
+        activation=None,
+        weights_initializer=thor.initializers.UniformRandom(*initial_range),
+        biases_initializer=thor.initializers.UniformRandom(*initial_range),
+    )
+    if sparse:
+        loss = thor.losses.SparseCategoricalCrossEntropy(
+            network,
+            logits.get_feature_output(),
+            labels.get_feature_output(),
+            _PROBABILITIES_CLASSES,
+            thor.DataType.fp32,
+            ignore_index=ignore_index,
+            label_smoothing=label_smoothing,
+        )
+    else:
+        loss = thor.losses.CategoricalCrossEntropy(
+            network,
+            logits.get_feature_output(),
+            labels.get_feature_output(),
+            thor.DataType.fp32,
+        )
+    thor.layers.NetworkOutput(network, "ce_loss", loss.get_loss(), thor.DataType.fp32)
+    thor.layers.NetworkOutput(network, "probabilities", loss.get_predictions(), thor.DataType.fp32)
+
+    x, y = _probabilities_classifier_arrays(sparse=sparse)
+    return thor.training.Trainer(
+        network,
+        data=make_numpy_pair_training_data(
+            x,
+            y,
+            x,
+            y,
+            batch_size=4,
+            example_input_name="examples",
+            label_input_name="class_targets",
+            dataset_name=f"{name}_one_batch",
+        ),
+        optimizer=thor.optimizers.Sgd(initial_learning_rate=0.1, momentum=0.0),
+        stats_interval_s=0.0,
+        max_in_flight_batches=2,
+        scalar_tensors_to_report=["ce_loss"],
+        stats_color="never",
+        save_model_dir=save_model_dir,
+        save_model_overwrite=True,
+    )
+
+
+def _cross_entropy_of_probabilities(probabilities, labels, *, sparse, label_smoothing, ignore_index):
+    # The loss's batch mean over every row (an ignored row contributes 0), from probabilities.
+    log_p = np.log(np.maximum(probabilities.astype(np.float64), np.finfo(np.float32).tiny))
+    if sparse:
+        ids = labels.reshape(-1).astype(np.int64)
+        targets = (1.0 - label_smoothing) * np.eye(_PROBABILITIES_CLASSES)[ids] + label_smoothing / _PROBABILITIES_CLASSES
+        per_row = -(targets * log_p).sum(axis=-1)
+        if ignore_index is not None:
+            per_row[ids == ignore_index] = 0.0
+    else:
+        per_row = -(labels.astype(np.float64) * log_p).sum(axis=-1)
+    return float(per_row.mean())
+
+
+@pytest.mark.cuda
+@pytest.mark.training_integration
+@pytest.mark.skipif(
+    not RUN_TRAINING_INTEGRATION,
+    reason=integration_skip_reason(
+        "THOR_RUN_TRAINING_INTEGRATION",
+        description="opt-in TrainingRuns CUDA integration tests",
+    ),
+)
+@pytest.mark.parametrize(
+    "sparse, label_smoothing, ignore_index",
+    [(False, 0.0, None), (True, 0.0, None), (True, 0.1, 2)],
+    ids=["dense", "sparse", "sparse_smoothed_ignored"],
+)
+def test_training_runs_ensemble_cross_entropy_of_averaged_probabilities(
+    capfd,
+    tmp_path,
+    sparse,
+    label_smoothing,
+    ignore_index,
+):
+    # A cross-entropy loss whose probabilities are exposed and whose logits are not: the ensemble reports the loss of the
+    # members' weighted mean probabilities (a mixture), rebuilt by the cloned loss from their log. One member: its own.
+    member_specs = [("fold_0", (-1.0, 1.0), 1.0), ("fold_1", (-2.0, 0.5), 2.0)]
+
+    def trainer_for(run_name, initial_range):
+        return _make_probabilities_classifier_trainer(
+            f"training_runs_ensemble_probabilities_{run_name}",
+            sparse=sparse,
+            label_smoothing=label_smoothing,
+            ignore_index=ignore_index,
+            initial_range=initial_range,
+            save_model_dir=tmp_path / f"{run_name}_model",
+        )
+
+    runs = thor.training.TrainingRuns(
+        [(run_name, trainer_for(run_name, initial_range), "pair", weight)
+         for run_name, initial_range, weight in member_specs]
+        + [("solo", trainer_for("solo", (-1.5, 1.5)), "single", 1.0)],
+    )
+    x, y = _probabilities_classifier_arrays(sparse=sparse)
+    results, _ = _fit_runs_and_capture_text(
+        runs,
+        capfd,
+        epochs=1,
+        test_data=make_numpy_pair_training_data(
+            x, y, x, y, batch_size=4, example_input_name="examples", label_input_name="class_targets",
+            dataset_name="ensemble_probabilities_test",
+        ),
+        reports={"pair": ["ce_loss"], "single": ["ce_loss"]},
+    )
+    assert results.all_completed(), [
+        (result.run_name, result.status, result.exception_type, result.exception_message) for result in results
+    ]
+
+    def member_probabilities(run_name):
+        result = results[run_name]
+        loaded = thor.Network(result.saved_model_network_name)
+        loaded.load(str(_training_artifact_selected_dir(tmp_path / f"{run_name}_model")))
+        placed = loaded.place(4, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
+        outputs = placed.infer({"examples": _cpu_tensor(x, thor.DataType.fp32)})
+        return np.array(outputs["probabilities"].numpy(), copy=True)
+
+    def cross_entropy(probabilities):
+        return _cross_entropy_of_probabilities(
+            probabilities, y, sparse=sparse, label_smoothing=label_smoothing, ignore_index=ignore_index)
+
+    # The reference formula matches each member's own reported loss.
+    probabilities = {}
+    for run_name in ["fold_0", "fold_1", "solo"]:
+        probabilities[run_name] = member_probabilities(run_name)
+        own = results[run_name].final_test_stats.metrics["ce_loss"]
+        assert cross_entropy(probabilities[run_name]) == pytest.approx(own, rel=1e-4, abs=1e-5), run_name
+    assert not np.allclose(probabilities["fold_0"], probabilities["fold_1"], rtol=1e-3, atol=1e-3)
+
+    pair = results.ensemble("pair")
+    assert [metric.name for metric in pair.named_metrics] == ["ce_loss"]
+    mixture = (probabilities["fold_0"] + 2.0 * probabilities["fold_1"]) / 3.0
+    assert pair.named_metrics[0].test_value == pytest.approx(cross_entropy(mixture), rel=1e-4, abs=1e-5)
+
+    single = results.ensemble("single")
+    assert [metric.name for metric in single.named_metrics] == ["ce_loss"]
+    assert single.named_metrics[0].test_value == pytest.approx(
+        results["solo"].final_test_stats.metrics["ce_loss"], rel=1e-4, abs=1e-5)
+
+
 @pytest.mark.cuda
 @pytest.mark.training_integration
 @pytest.mark.skipif(

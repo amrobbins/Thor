@@ -1,4 +1,9 @@
 import thor
+from thor._thor.optimizers import (
+    reset_stochastic_rounding as reset_stochastic_rounding,
+    set_stochastic_rounding as set_stochastic_rounding,
+    uses_stochastic_rounding as uses_stochastic_rounding
+)
 
 
 class Optimizer:

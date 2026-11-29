@@ -355,8 +355,12 @@ reason: rows over 2 GiB, or more than 2^30 components.
 
 `RaggedExpression::segment_mean()` emits the direct segmented-mean stage (FP32 accumulation, division by row length,
 empty rows and output conversion in one stage). Expression's segmented forward reductions and the segment min / max
-backward (through `SegmentedArgReducer`) stamp this path; the backward zeroes the active prefix `[0, offsets[B] x D)`
-on the device and scatters to the winners only, with no host readback.
+backward (through `SegmentedArgReducer`) stamp this path. A training segment min / max linked to its backward
+(`StampedExecutionPlan::linkReduceMinMaxBackwardWinnersFrom`) runs `SegmentedArgReducer` in the forward and writes the
+values from the winners outside the reducers (`launchSegmentedMinMaxWinnerValues`, Expression), and the backward reads
+those indices; the backward writes the active prefix `[0, offsets[B] x D)` in one pass on the device (each element its
+segment's gradient where it is the winner, zero elsewhere; `launchSegmentedReduceMinMaxBackwardFused`), or zeroes it
+and scatters to the winners where the gradient is not on a 16-byte boundary, with no host readback.
 
 ## 6. Kernel notes
 

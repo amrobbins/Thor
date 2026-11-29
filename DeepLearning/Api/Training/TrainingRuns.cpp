@@ -6,6 +6,7 @@
 #include "DeepLearning/Api/Layers/Utility/RaggedNetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/Stub.h"
 #include "DeepLearning/Api/Layers/Learning/CustomLayer.h"
+#include "DeepLearning/Api/Layers/Loss/Loss.h"
 #include "Utilities/Expression/DynamicExpression.h"
 #include "DeepLearning/Api/Data/BatchSession.h"
 #include "DeepLearning/Api/Data/TrainingData.h"
@@ -764,6 +765,7 @@ struct ResolvedEnsembleLoss {
     std::string lossType{};
     double lossWeight = 1.0;
     std::optional<double> quantile{};
+    bool predictionsAreLossProbabilities = false;  // NetworkLossReference::predictionsAreLossProbabilities
 };
 
 struct ResolvedEnsembleMetric {
@@ -809,6 +811,9 @@ bool trainingRunsReportableLossesCompatible(const NetworkLossReference& lhs, con
     if (!quantilesCompatible(lhs.quantile, rhs.quantile)) {
         return false;
     }
+    if (lhs.predictionsAreLossProbabilities != rhs.predictionsAreLossProbabilities) {
+        return false;
+    }
     return true;
 }
 
@@ -817,6 +822,9 @@ std::string trainingRunsReportableLossDescription(const NetworkLossReference& re
     out << "loss_name='" << reference.lossName << "'";
     if (!reference.predictionOutputName.empty()) {
         out << ", prediction_output_name='" << reference.predictionOutputName << "'";
+        if (reference.predictionsAreLossProbabilities) {
+            out << " (the loss's probabilities)";
+        }
     }
     out << ", target_input_name='" << reference.targetInputName << "'";
     if (reference.weightInputName.has_value()) {
@@ -902,6 +910,7 @@ std::vector<ResolvedEnsembleLoss> resolveTrainingRunsReportedLosses(
         loss.lossType = reference.lossLayerType;
         loss.lossWeight = reference.lossWeight;
         loss.quantile = reference.quantile;
+        loss.predictionsAreLossProbabilities = reference.predictionsAreLossProbabilities;
         resolved.push_back(std::move(loss));
     }
     return resolved;
@@ -2712,6 +2721,7 @@ void TrainingRuns::validateReportedLosses() const {
                 reference.lossLayerType = resolved.lossType;
                 reference.lossWeight = resolved.lossWeight;
                 reference.quantile = resolved.quantile;
+                reference.predictionsAreLossProbabilities = resolved.predictionsAreLossProbabilities;
                 NetworkLossReference memberReference;
                 memberReference.lossName = memberResolvedIt->lossName;
                 memberReference.predictionOutputName = memberResolvedIt->predictionOutputName;
@@ -2721,6 +2731,7 @@ void TrainingRuns::validateReportedLosses() const {
                 memberReference.lossLayerType = memberResolvedIt->lossType;
                 memberReference.lossWeight = memberResolvedIt->lossWeight;
                 memberReference.quantile = memberResolvedIt->quantile;
+                memberReference.predictionsAreLossProbabilities = memberResolvedIt->predictionsAreLossProbabilities;
                 if (!trainingRunsReportableLossesCompatible(reference, memberReference)) {
                     throw std::runtime_error(memberContext + " resolved graph loss '" + resolved.lossName +
                                              "' differently than reference run '" + referenceMember.runName + "'. Reference: " +
@@ -3826,6 +3837,49 @@ void mapTrainingRunsEvaluatorRequiredGraphInputs(
     }
 }
 
+// The logits a cloned cross-entropy loss reads where the ensemble averages its probabilities output: log(max(p, floor))
+// in the probabilities' type, computed in FP32. The averaged probabilities sum to 1, so the loss's logsumexp(log p) -
+// log p_y is -log p_y: the cloned loss (its label smoothing, ignore index, mask, shaper and weight with it) reports the
+// cross-entropy of the averaged probabilities. The floor, for an averaged probability that rounded to 0: FP16's smallest
+// positive value, 2^-24 (that example's loss then at most 16.6), else FP32's smallest normal value (at most 87.3; BF16's
+// subnormals are FP32's, which a flush to zero would take to log(0)).
+Tensor trainingRunsLogitsOfAveragedProbabilities(Network& network, const Tensor& averagedProbabilities) {
+    using ThorImplementation::Expression;
+    const DataType dataType = averagedProbabilities.getDataType();
+    const float smallest = dataType == DataType::FP16 ? 5.9604644775390625e-08f : 1.17549435082228751e-38f;
+    const Expression probabilities = Expression::input("probabilities", DataType::FP32, dataType);
+    const Expression logits = probabilities.max(Expression(smallest)).ln().cast(dataType);
+    const ThorImplementation::ExpressionDefinition definition =
+        ThorImplementation::ExpressionDefinition::fromOutputs(Expression::outputs({{"logits", logits}}));
+    CustomLayer::TensorMap inputInterface;
+    inputInterface.emplace("probabilities", averagedProbabilities);
+    CustomLayer layer = CustomLayer::Builder()
+                            .network(network)
+                            .expression(ThorImplementation::DynamicExpression::fromExpressionDefinition(definition))
+                            .inputNames({"probabilities"})
+                            .outputNames({"logits"})
+                            .inputInterface(inputInterface)
+                            .build();
+    return layer.getOutput("logits");
+}
+
+// The logits input of the reference member's loss whose probabilities output is `probabilities`.
+Tensor trainingRunsLogitsOfLossProbabilities(Network& referenceMember, const Tensor& probabilities, const std::string& lossName) {
+    const uint32_t layerCount = referenceMember.getNumLayers();
+    for (uint32_t i = 0; i < layerCount; ++i) {
+        std::shared_ptr<Loss> candidate = std::dynamic_pointer_cast<Loss>(referenceMember.getLayer(i));
+        if (candidate == nullptr) {
+            continue;
+        }
+        const std::optional<Tensor> candidateProbabilities = candidate->getProbabilitiesOutput();
+        if (candidateProbabilities.has_value() && candidateProbabilities.value() == probabilities) {
+            return candidate->getFeatureInput().value();
+        }
+    }
+    throw std::runtime_error("TrainingRuns composed ensemble evaluator did not find the loss whose probabilities output is the "
+                             "prediction output of reported loss '" + lossName + "'.");
+}
+
 Tensor cloneTrainingRunsEvaluatorLossFromReference(TrainingRunsComposedEnsembleEvaluator& evaluator,
                                                   Network& referenceMember,
                                                   const std::map<std::string, std::shared_ptr<NetworkInput>>& referenceInputsByName,
@@ -3851,7 +3905,15 @@ Tensor cloneTrainingRunsEvaluatorLossFromReference(TrainingRunsComposedEnsembleE
         "TrainingRuns composed ensemble evaluator reference label input for reported loss '" + loss.lossName + "'");
 
     ApiTensorRemap remap;
-    remap.map(predictionOutput->getFeatureInput().value(), averagedPredictions);
+    if (loss.predictionsAreLossProbabilities) {
+        // The prediction output is the loss's own probabilities output (downstream of the loss): the cloned loss reads
+        // the log of the averaged probabilities as its logits instead.
+        const Tensor logits =
+            trainingRunsLogitsOfLossProbabilities(referenceMember, predictionOutput->getFeatureInput().value(), loss.lossName);
+        remap.map(logits, trainingRunsLogitsOfAveragedProbabilities(*evaluator.network, averagedPredictions));
+    } else {
+        remap.map(predictionOutput->getFeatureInput().value(), averagedPredictions);
+    }
     remap.map(labelInput->getFeatureOutput().value(), labels);
     if (loss.weightInputName.has_value()) {
         if (!exampleWeights.has_value()) {
@@ -4219,6 +4281,7 @@ TrainingRunsComposedEvaluatorArtifacts loadTrainingRunsComposedEvaluatorArtifact
             reference.lossLayerType = referenceLoss.lossType;
             reference.lossWeight = referenceLoss.lossWeight;
             reference.quantile = referenceLoss.quantile;
+            reference.predictionsAreLossProbabilities = referenceLoss.predictionsAreLossProbabilities;
             NetworkLossReference memberReference;
             memberReference.lossName = memberLossIt->lossName;
             memberReference.predictionOutputName = memberLossIt->predictionOutputName;
@@ -4228,6 +4291,7 @@ TrainingRunsComposedEvaluatorArtifacts loadTrainingRunsComposedEvaluatorArtifact
             memberReference.lossLayerType = memberLossIt->lossType;
             memberReference.lossWeight = memberLossIt->lossWeight;
             memberReference.quantile = memberLossIt->quantile;
+            memberReference.predictionsAreLossProbabilities = memberLossIt->predictionsAreLossProbabilities;
             if (!trainingRunsReportableLossesCompatible(reference, memberReference)) {
                 throw std::runtime_error(context + " member " + std::to_string(memberIndex) +
                                          " resolved graph loss '" + referenceLoss.lossName +

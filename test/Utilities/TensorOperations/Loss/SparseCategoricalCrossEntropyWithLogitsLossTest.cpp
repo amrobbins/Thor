@@ -306,10 +306,10 @@ Outcome runAndCheck(const Spec& s) {
     outcome.gradientBytes.resize(logitElements * logitBytes);
     outcome.lossBytes.resize(rows * lossBytes);
     outcome.probabilityBytes.resize(logitElements * logitBytes);
-    EXPECT_EQ(cudaMemcpy(outcome.probabilityBytes.data(), probabilitiesD.getMemPtr(), outcome.probabilityBytes.size(), cudaMemcpyDeviceToHost),
+    EXPECT_EQ(cudaMemcpyAsync(outcome.probabilityBytes.data(), probabilitiesD.getMemPtr(), outcome.probabilityBytes.size(), cudaMemcpyDeviceToHost, stream.getStream()),
               cudaSuccess);
-    EXPECT_EQ(cudaMemcpy(outcome.gradientBytes.data(), gradientD.getMemPtr(), outcome.gradientBytes.size(), cudaMemcpyDeviceToHost), cudaSuccess);
-    EXPECT_EQ(cudaMemcpy(outcome.lossBytes.data(), lossD.getMemPtr(), outcome.lossBytes.size(), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(cudaMemcpyAsync(outcome.gradientBytes.data(), gradientD.getMemPtr(), outcome.gradientBytes.size(), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
+    EXPECT_EQ(cudaMemcpyAsync(outcome.lossBytes.data(), lossD.getMemPtr(), outcome.lossBytes.size(), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
 
     auto untouched = [](const uint8_t* b, size_t n) {
         for (size_t i = 0; i < n; ++i) {
@@ -496,8 +496,8 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, SmallHandComputedCase) {
     Tensor gradient(gpu, TensorDescriptor(DataType::FP32, std::vector<uint64_t>{2, 3}));
     Tensor labels(gpu, TensorDescriptor(DataType::UINT32, std::vector<uint64_t>{2}));
     Tensor loss(gpu, TensorDescriptor(DataType::FP32, std::vector<uint64_t>{2}));
-    ASSERT_EQ(cudaMemcpy(logits.getMemPtr(), logitsHost, sizeof(logitsHost), cudaMemcpyHostToDevice), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(labels.getMemPtr(), labelsHost, sizeof(labelsHost), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(logits.getMemPtr(), logitsHost, sizeof(logitsHost), cudaMemcpyHostToDevice, stream.getStream()), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(labels.getMemPtr(), labelsHost, sizeof(labelsHost), cudaMemcpyHostToDevice, stream.getStream()), cudaSuccess);
     Args args;
     args.logits = logits.getMemPtr();
     args.gradient = gradient.getMemPtr();
@@ -510,8 +510,8 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, SmallHandComputedCase) {
     launchSparseCategoricalCrossEntropyWithLogits(args, stream);
     stream.synchronize();
     float gotLoss[2], gotGradient[6];
-    ASSERT_EQ(cudaMemcpy(gotLoss, loss.getMemPtr(), sizeof(gotLoss), cudaMemcpyDeviceToHost), cudaSuccess);
-    ASSERT_EQ(cudaMemcpy(gotGradient, gradient.getMemPtr(), sizeof(gotGradient), cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(gotLoss, loss.getMemPtr(), sizeof(gotLoss), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
+    ASSERT_EQ(cudaMemcpyAsync(gotGradient, gradient.getMemPtr(), sizeof(gotGradient), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
     EXPECT_NEAR(gotLoss[0], std::log(4.0f) * 0.25f, 1e-6f);
     EXPECT_NEAR(gotLoss[1], std::log(3.0f) * 0.25f, 1e-6f);
     const float want[6] = {0.125f * 0.75f, (0.25f - 1.0f) * 0.75f, 0.625f * 0.75f, 0.25f, 0.25f, (1.0f / 3.0f - 1.0f) * 0.75f};
@@ -809,9 +809,9 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, NonFiniteLogitsMakeTheirRowNaN
             Tensor labels(gpu, TensorDescriptor(DataType::UINT32, std::vector<uint64_t>{rows}));
             Tensor mask(gpu, TensorDescriptor(DataType::UINT8, std::vector<uint64_t>{rows}));
             Tensor loss(gpu, TensorDescriptor(DataType::FP32, std::vector<uint64_t>{rows}));
-            ASSERT_EQ(cudaMemcpy(logits.getMemPtr(), logitsHost.data(), logitsHost.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
-            ASSERT_EQ(cudaMemcpy(labels.getMemPtr(), labelsHost, sizeof(labelsHost), cudaMemcpyHostToDevice), cudaSuccess);
-            ASSERT_EQ(cudaMemcpy(mask.getMemPtr(), maskHost, sizeof(maskHost), cudaMemcpyHostToDevice), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(logits.getMemPtr(), logitsHost.data(), logitsHost.size() * sizeof(float), cudaMemcpyHostToDevice, stream.getStream()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(labels.getMemPtr(), labelsHost, sizeof(labelsHost), cudaMemcpyHostToDevice, stream.getStream()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(mask.getMemPtr(), maskHost, sizeof(maskHost), cudaMemcpyHostToDevice, stream.getStream()), cudaSuccess);
             Args args;
             args.logits = logits.getMemPtr();
             args.gradient = gradient.getMemPtr();
@@ -826,8 +826,8 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, NonFiniteLogitsMakeTheirRowNaN
             launchSparseCategoricalCrossEntropyWithLogits(args, stream, tuning);
             stream.synchronize();
             std::vector<float> gotLoss(rows), got(rows * classes);
-            ASSERT_EQ(cudaMemcpy(gotLoss.data(), loss.getMemPtr(), rows * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
-            ASSERT_EQ(cudaMemcpy(got.data(), gradient.getMemPtr(), got.size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(gotLoss.data(), loss.getMemPtr(), rows * sizeof(float), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
+            ASSERT_EQ(cudaMemcpyAsync(got.data(), gradient.getMemPtr(), got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
 
             auto count = [&](uint64_t row, const auto& predicate) {
                 uint64_t n = 0;
@@ -1016,6 +1016,16 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, LaunchShapes) {
         EXPECT_FALSE(n.shortRows);
         EXPECT_EQ(n.vecs, 2u);
         EXPECT_EQ(n.threadsPerRow, 2u);
+        n = narrowOf(DataType::FP16, 65536, 12, true);  // two vectors on 8 bytes: a lane a vector
+        EXPECT_FALSE(n.shortRows);
+        EXPECT_EQ(n.vecs, 1u);
+        EXPECT_EQ(n.threadsPerRow, 2u);
+        n = narrowOf(DataType::FP32, 65536, 6, true);  // FP32 two vectors on 8 bytes: one lane all the same
+        EXPECT_EQ(n.vecs, 2u);
+        EXPECT_EQ(n.threadsPerRow, 1u);
+        n = narrowOf(DataType::FP32, 65536, 7, true);  // two vectors, 28 bytes: one lane
+        EXPECT_EQ(n.vecs, 2u);
+        EXPECT_EQ(n.threadsPerRow, 1u);
         n = narrowOf(DataType::FP32, 65536, 100, false);  // 400 bytes, a whole number of vectors
         EXPECT_TRUE(n.singlePass);
         EXPECT_EQ(n.threadsPerRow, 32u);
@@ -1399,8 +1409,8 @@ TEST(SparseCategoricalCrossEntropyWithLogitsLoss, RejectsBadArguments) {
     Tensor gradient(gpu, TensorDescriptor(DataType::FP32, std::vector<uint64_t>{4, 64}));
     Tensor labels(gpu, TensorDescriptor(DataType::UINT32, std::vector<uint64_t>{4}));
     Tensor loss(gpu, TensorDescriptor(DataType::FP32, std::vector<uint64_t>{4}));
-    ASSERT_EQ(cudaMemset(logits.getMemPtr(), 0, 4 * 64 * 4), cudaSuccess);
-    ASSERT_EQ(cudaMemset(labels.getMemPtr(), 0, 4 * 4), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(logits.getMemPtr(), 0, 4 * 64 * 4, stream.getStream()), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(labels.getMemPtr(), 0, 4 * 4, stream.getStream()), cudaSuccess);
     Args good;
     good.logits = logits.getMemPtr();
     good.gradient = gradient.getMemPtr();

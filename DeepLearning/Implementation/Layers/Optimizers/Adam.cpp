@@ -30,7 +30,8 @@ shared_ptr<Adam::RuntimeState> makeRuntimeState(float alpha, float beta1, float 
     return make_shared<Adam::RuntimeState>(Adam::RuntimeState{alpha, beta1, beta2, epsilon, t, amsgrad});
 }
 
-// m and v are rounded stochastically when stored in BF16; vhat, a running maximum, to nearest.
+// m and v are accumulating states (rounded as the stochastic-rounding setting says when stored in BF16); vhat, a running
+// maximum, to nearest.
 vector<CustomOptimizerStateSpec> adamStateSpecs(bool amsgrad) {
     vector<CustomOptimizerStateSpec> specs{CustomOptimizerStateSpec::optimizerState("m"), CustomOptimizerStateSpec::optimizerState("v")};
     if (amsgrad) {

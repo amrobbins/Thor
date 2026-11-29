@@ -9,16 +9,6 @@
 
 namespace ThorImplementation {
 
-void launchClampParameter(void* values,
-                          DataType dataType,
-                          uint64_t numElements,
-                          bool hasMinValue,
-                          double minValue,
-                          bool hasMaxValue,
-                          double maxValue,
-                          int gpuNum,
-                          Stream stream);
-
 namespace {
 
 void validateMinMax(double minValue, double maxValue) {

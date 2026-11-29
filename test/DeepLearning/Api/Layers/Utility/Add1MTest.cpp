@@ -600,7 +600,9 @@ TEST(RaggedAdd1M, FanoutOverRaggedValuesSumsOnlyActiveRows) {
     ASSERT_TRUE(fanout->getErrorOutputs()[0].has_value());
     Impl::Tensor summed = fanout->getErrorOutputs()[0].value();
     ASSERT_EQ(summed.getDimensions(), (vector<uint64_t>{capacity, 2}));
-    ASSERT_EQ(cudaMemset(summed.getMemPtr(), 0x7F, capacity * 2 * sizeof(float)), cudaSuccess);
+    Stream clearStream(summed.getPlacement().getDeviceNum());
+    ASSERT_EQ(cudaMemsetAsync(summed.getMemPtr(), 0x7F, capacity * 2 * sizeof(float), clearStream.getStream()), cudaSuccess);
+    clearStream.synchronize();
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
     vector<uint64_t> offsets(b + 1, 0);

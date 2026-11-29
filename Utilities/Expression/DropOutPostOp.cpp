@@ -20,20 +20,26 @@ std::string storagePrelude(DataType dataType, const std::string& debugName) {
         case DataType::FP16:
             return R"cuda(
 #include <cuda_fp16.h>
+#define THOR_ROUNDING_SELECTED
+#define THOR_ROUNDING_WITH_FP16
+#include "thor/Rounding.h"
 typedef half ThorDropoutStorage;
 typedef float ThorDropoutAccum;
 struct __align__(8) ThorDropoutVector4 { ThorDropoutStorage values[4]; };
 __device__ __forceinline__ ThorDropoutAccum thor_dropout_load(ThorDropoutStorage v) { return __half2float(v); }
-__device__ __forceinline__ ThorDropoutStorage thor_dropout_store(ThorDropoutAccum v) { return __float2half_rn(v); }
+__device__ __forceinline__ ThorDropoutStorage thor_dropout_store(ThorDropoutAccum v) { return thor::rounding::toFp16(v); }
 )cuda";
         case DataType::BF16:
             return R"cuda(
 #include <cuda_bf16.h>
+#define THOR_ROUNDING_SELECTED
+#define THOR_ROUNDING_WITH_BF16
+#include "thor/Rounding.h"
 typedef __nv_bfloat16 ThorDropoutStorage;
 typedef float ThorDropoutAccum;
 struct __align__(8) ThorDropoutVector4 { ThorDropoutStorage values[4]; };
 __device__ __forceinline__ ThorDropoutAccum thor_dropout_load(ThorDropoutStorage v) { return __bfloat162float(v); }
-__device__ __forceinline__ ThorDropoutStorage thor_dropout_store(ThorDropoutAccum v) { return __float2bfloat16_rn(v); }
+__device__ __forceinline__ ThorDropoutStorage thor_dropout_store(ThorDropoutAccum v) { return thor::rounding::toBf16(v); }
 )cuda";
         case DataType::FP32:
             return R"cuda(

@@ -1,3 +1,4 @@
+#include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include "Utilities/Expression/StampedEquation.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnLayerNorm.h"
 
@@ -120,10 +121,9 @@ TEST(LayerNormStampedBackward1C2B2A, DenseBackwardExecutesWithRetainedStatistics
     Tensor host_dbias(cpu, TensorDescriptor(DataType::FP32, {128}));
     Tensor host_dscale(cpu, TensorDescriptor(DataType::FP32, {128}));
     Tensor host_dx(cpu, TensorDescriptor(DataType::FP32, {4, 128}));
-    host_dbias.copyFromAsync(dbias, stream);
-    host_dscale.copyFromAsync(dscale, stream);
-    host_dx.copyFromAsync(dx, stream);
-    stream.synchronize();
+    copyConvertingAcrossPlacements(host_dbias, dbias, stream);
+    copyConvertingAcrossPlacements(host_dscale, dscale, stream);
+    copyConvertingAcrossPlacements(host_dx, dx, stream);
     for (size_t col = 0; col < 128; ++col) {
         const float expected_bias = 4.0f * (0.25f + static_cast<float>(col % 7) * 0.125f);
         EXPECT_NEAR(host_dbias.getMemPtr<float>()[col], expected_bias, 1.0e-3f);

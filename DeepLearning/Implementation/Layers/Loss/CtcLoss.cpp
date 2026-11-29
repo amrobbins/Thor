@@ -262,33 +262,23 @@ void CtcLoss::runCudnn(Stream stream) {
                  activeBatchSize,
                  stream);
 
-    // cuDNN currently reports zero cost for active rows whose target length is
-    // zero. CTC itself has well-defined empty-target semantics: the only valid
-    // alignment is blank at every valid time step. Repair those rows on-device
-    // before Thor applies loss/gradient scaling.
-    launchCorrectCtcEmptyTargetRows(featureInput.value().getMemPtr<float>(),
-                                    generatedLabelLengths.value().getMemPtr<int>(),
-                                    inputLengthsInput.value().getMemPtr<int>(),
-                                    featureOutput.value().getMemPtr<float>(),
-                                    gradientTensor.getMemPtr<float>(),
-                                    activeBatchSize,
-                                    maxTimeSteps,
-                                    numClasses,
-                                    stream);
-
+    // cuDNN reports zero cost for active rows whose target is empty; CTC itself admits one alignment for them, blank at
+    // every valid step. launchFinishCtcLossOutputs repairs those rows on the device, zeroes the gradient past each
+    // input length, and applies the loss and gradient scaling.
     const float materializedLossWeight = materializeLossWeight(lossWeight);
     const float gradientScale = static_cast<float>(lossScalingFactor) * materializedLossWeight;
-    launchScaleCtcLossOutputs(featureOutput.value().getMemPtr<float>(),
-                              gradientTensor.getMemPtr<float>(),
-                              inputLengthsInput.value().getMemPtr<int>(),
-                              activeBatchSize,
-                              maxTimeSteps,
-                              numClasses,
-                              activeBatchSize,
-                              errorOutput.has_value(),
-                              materializedLossWeight,
-                              gradientScale,
-                              stream);
+    launchFinishCtcLossOutputs(featureInput.value().getMemPtr<float>(),
+                               generatedLabelLengths.value().getMemPtr<int>(),
+                               inputLengthsInput.value().getMemPtr<int>(),
+                               featureOutput.value().getMemPtr<float>(),
+                               gradientTensor.getMemPtr<float>(),
+                               activeBatchSize,
+                               maxTimeSteps,
+                               numClasses,
+                               errorOutput.has_value(),
+                               materializedLossWeight,
+                               gradientScale,
+                               stream);
 }
 
 void CtcLoss::infer(optional<Tensor> probabilities, optional<Tensor> loss, Stream stream) {

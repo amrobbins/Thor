@@ -9,6 +9,10 @@
 #include "gtest/gtest.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <string>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -161,27 +165,18 @@ void runCapturableCtcPipeline(CudnnCtcLossPlan& plan,
              config.batchSize,
              stream);
 
-    launchCorrectCtcEmptyTargetRows(buffers.activations.getMemPtr<float>(),
-                                    buffers.generatedLabelLengths.getMemPtr<int>(),
-                                    buffers.inputLengths.getMemPtr<int>(),
-                                    buffers.costs.getMemPtr<float>(),
-                                    buffers.gradients.getMemPtr<float>(),
-                                    config.batchSize,
-                                    config.maxTimeSteps,
-                                    config.numClasses,
-                                    stream);
-
-    launchScaleCtcLossOutputs(buffers.costs.getMemPtr<float>(),
-                              buffers.gradients.getMemPtr<float>(),
-                              buffers.inputLengths.getMemPtr<int>(),
-                              config.batchSize,
-                              config.maxTimeSteps,
-                              config.numClasses,
-                              buffers.costs.getTotalNumElements(),
-                              true,
-                              lossScale,
-                              gradientScale,
-                              stream);
+    launchFinishCtcLossOutputs(buffers.activations.getMemPtr<float>(),
+                               buffers.generatedLabelLengths.getMemPtr<int>(),
+                               buffers.inputLengths.getMemPtr<int>(),
+                               buffers.costs.getMemPtr<float>(),
+                               buffers.gradients.getMemPtr<float>(),
+                               config.batchSize,
+                               config.maxTimeSteps,
+                               config.numClasses,
+                               true,
+                               lossScale,
+                               gradientScale,
+                               stream);
 }
 
 void expectFloatVectorsNear(const std::vector<float>& actual,
@@ -194,6 +189,88 @@ void expectFloatVectorsNear(const std::vector<float>& actual,
 }
 
 }  // namespace
+
+// What runs after cuDNN, against a host reference in double, without cuDNN (the costs and gradients start as stand-ins
+// for its output). Examples: an empty target over all T, an empty target over fewer steps, an empty target of no steps, a
+// target over all T, a target over fewer steps. Class counts with and without float4 rows, from 2 lanes a row to a warp.
+// Every empty-target step: the cost logsumexp - row[0] summed, the gradient (softmax - onehot(0)) x gradientScale; a
+// target's: cuDNN's cost x lossScale, its gradient x gradientScale; at and past the input length: zero. Without
+// scaleGradients the gradients are untouched. Two runs: the same bits.
+TEST(CtcLossFinish, MatchesHostReferenceAcrossShapes) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 generator(1234);
+    std::normal_distribution<float> normal(0.0f, 2.0f);
+    const std::vector<int32_t> labelLengths = {0, 0, 0, 3, 1};
+    for (const uint32_t C : {2u, 3u, 29u, 32u, 64u, 100u, 1001u, 4096u}) {
+        for (const bool scaleGradients : {true, false}) {
+            SCOPED_TRACE("C " + std::to_string(C) + (scaleGradients ? " with gradients" : " costs only"));
+            const uint32_t B = 5;
+            const uint32_t T = 53;
+            const std::vector<int32_t> inputLengths = {static_cast<int32_t>(T), 17, 0, static_cast<int32_t>(T), 9};
+            const uint64_t elements = static_cast<uint64_t>(B) * T * C;
+            std::vector<float> activations(elements), gradients(elements), costs(B);
+            for (float& a : activations) a = normal(generator);
+            for (float& g : gradients) g = normal(generator);
+            for (uint32_t b = 0; b < B; ++b) costs[b] = 10.0f + static_cast<float>(b);
+            const float lossScale = 0.75f;
+            const float gradientScale = 1.25f;
+
+            std::vector<float> gotCosts[2];
+            std::vector<float> gotGradients[2];
+            for (uint32_t run = 0; run < 2; ++run) {
+                Tensor activationsD = makeGpuVector<float>(activations, stream);
+                Tensor gradientsD = makeGpuVector<float>(gradients, stream);
+                Tensor costsD = makeGpuVector<float>(costs, stream);
+                Tensor labelLengthsD = makeGpuVector<int32_t>(labelLengths, stream);
+                Tensor inputLengthsD = makeGpuVector<int32_t>(inputLengths, stream);
+                launchFinishCtcLossOutputs(activationsD.getMemPtr<float>(), labelLengthsD.getMemPtr<int>(),
+                                           inputLengthsD.getMemPtr<int>(), costsD.getMemPtr<float>(), gradientsD.getMemPtr<float>(),
+                                           B, T, C, scaleGradients, lossScale, gradientScale, stream);
+                stream.synchronize();
+                gotCosts[run] = copyGpuVector<float>(costsD, stream);
+                gotGradients[run] = copyGpuVector<float>(gradientsD, stream);
+            }
+            EXPECT_EQ(std::memcmp(gotCosts[0].data(), gotCosts[1].data(), B * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(gotGradients[0].data(), gotGradients[1].data(), elements * sizeof(float)), 0);
+
+            uint64_t wrong = 0;
+            for (uint32_t b = 0; b < B; ++b) {
+                double cost = 0.0;
+                for (uint32_t t = 0; t < T; ++t) {
+                    const uint64_t rowBase = (static_cast<uint64_t>(b) * T + t) * C;
+                    double largest = -INFINITY;
+                    for (uint32_t c = 0; c < C; ++c) largest = std::max(largest, static_cast<double>(activations[rowBase + c]));
+                    double sum = 0.0;
+                    for (uint32_t c = 0; c < C; ++c) sum += std::exp(activations[rowBase + c] - largest);
+                    const double logNormalizer = largest + std::log(sum);
+                    const bool valid = static_cast<int32_t>(t) < inputLengths[b];
+                    if (labelLengths[b] == 0 && valid) cost += logNormalizer - activations[rowBase];
+                    for (uint32_t c = 0; c < C; ++c) {
+                        const uint64_t i = rowBase + c;
+                        double want = gradients[i];
+                        if (scaleGradients) {
+                            if (!valid)
+                                want = 0.0;
+                            else if (labelLengths[b] != 0)
+                                want = static_cast<double>(gradients[i]) * gradientScale;
+                            else
+                                want = (std::exp(activations[i] - logNormalizer) - (c == 0 ? 1.0 : 0.0)) * gradientScale;
+                        }
+                        if (!(std::fabs(gotGradients[0][i] - want) <= 1.0e-5 + 1.0e-5 * std::fabs(want))) {
+                            if (wrong < 5)
+                                ADD_FAILURE() << "gradient b " << b << " t " << t << " c " << c << ": " << gotGradients[0][i] << " against " << want;
+                            ++wrong;
+                        }
+                    }
+                }
+                const double wantCost = labelLengths[b] != 0 ? static_cast<double>(costs[b]) * lossScale : cost * lossScale;
+                EXPECT_NEAR(gotCosts[0][b], wantCost, 1.0e-4 + 1.0e-5 * std::fabs(wantCost)) << "cost b " << b;
+            }
+            EXPECT_EQ(wrong, 0u);
+        }
+    }
+}
 
 TEST(CudnnCtcLossPlan, AcceptsNarrowDeterministicFp32Config) {
     CudnnCtcLossPlan::validateConfig(validConfig());

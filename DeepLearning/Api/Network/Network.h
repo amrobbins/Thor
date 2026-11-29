@@ -73,6 +73,11 @@ struct NetworkLossReference {
     std::string lossLayerType{};
     double lossWeight = 1.0;
     std::optional<double> quantile{};
+    // The prediction output is the loss's own probabilities output (a fused cross-entropy loss whose probabilities are
+    // exposed): a composed evaluator averages the members' probabilities and gives the cloned loss log(max(p, floor))
+    // as its logits, which is the cross-entropy of the averaged probabilities. Otherwise the prediction output is
+    // upstream of the loss (its logits, for those losses) and the cloned loss reads the averaged output itself.
+    bool predictionsAreLossProbabilities = false;
 };
 
 struct NetworkMetricReference {

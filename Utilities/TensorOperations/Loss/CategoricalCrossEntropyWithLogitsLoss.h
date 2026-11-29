@@ -31,8 +31,8 @@ inline constexpr RaggedPartitionRequirement kRaggedCategoricalCrossEntropyWithLo
 // - The short-row form (ShortRowsCrossEntropyKernels.cuh), with the probabilities only, for the rows the sparse-label
 //   launch and the softmax alone take it for (16-bit, not on an 8-byte boundary, at most 128 bytes), so the three store
 //   the same probability bits. Without the probabilities the row kernel.
-// - Rows that are not a whole number of vectors, up to 40 of them, where the launch stores: two vectors a lane
-//   (narrowRowWidthFor in SparseCategoricalCrossEntropyWithLogitsKernels.cuh, as the sparse-label launch).
+// - Rows that are not a whole number of vectors, up to 40 of them, where the launch stores: two vectors a lane, but a
+//   lane a vector for 16-bit two-vector rows on 8 bytes (narrowRowWidthFor in SparseCategoricalCrossEntropyWithLogitsKernels.cuh, as the sparse-label launch).
 //
 // logits, gradient and probabilities: FP16, BF16 or FP32, all the same type, cudaMalloc-aligned like every Thor tensor
 // (the kernel needs them at the same offset from a 16-byte boundary). labels: in the logits' type or FP32, at the

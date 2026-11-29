@@ -7,9 +7,12 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include "Utilities/Common/LowPrecisionFloat.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
@@ -28,37 +31,69 @@ __device__ float toFloat(T value) {
     }
 }
 
-template <typename T>
-__device__ T fromFloat(float value) {
-    if constexpr (std::is_same_v<T, float>) {
-        return value;
-    } else if constexpr (std::is_same_v<T, __half>) {
-        return __float2half(value);
-    } else {
-        return __float2bfloat16(value);
+// errorOutput = errorInput * scale[c] * rsqrt(runningVariance[c] + epsilon) over an [N, C, spatial] tensor (spatial
+// is 1 for [N, C]). Each thread converts 16 bytes: one division pair places its first element at (spatial position,
+// channel), and the rest are carries. The channel's scale and inverse standard deviation load (and the rsqrt runs) once
+// per channel the thread touches, which for 4D / 5D inputs is once per thread. The arithmetic order is the one of the
+// per-element kernel this replaces, so the results are the same bits.
+template <typename T, typename IndexT, bool VECTOR>
+__global__ void __launch_bounds__(256) batchNormalizationInferenceBackwardKernel(const T* __restrict__ errorInput,
+                                                                                 T* __restrict__ errorOutput,
+                                                                                 const float* __restrict__ scale,
+                                                                                 const float* __restrict__ runningVariance,
+                                                                                 float epsilon,
+                                                                                 IndexT numChannels,
+                                                                                 IndexT spatialElements,
+                                                                                 IndexT totalElements) {
+    constexpr int E = 16 / static_cast<int>(sizeof(T));
+    const IndexT first = (static_cast<IndexT>(blockIdx.x) * 256 + threadIdx.x) * E;
+    if (first >= totalElements) {
+        return;
     }
-}
+    const int count = totalElements - first < static_cast<IndexT>(E) ? static_cast<int>(totalElements - first) : E;
 
-template <typename T>
-__global__ void batchNormalizationInferenceBackwardKernel(
-    const T* __restrict__ errorInput,
-    T* __restrict__ errorOutput,
-    const float* __restrict__ scale,
-    const float* __restrict__ runningVariance,
-    float epsilon,
-    uint32_t numChannels,
-    uint64_t spatialElements,
-    uint64_t totalElements) {
-    for (uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         index < totalElements;
-         index += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
-        const uint32_t channel =
-            static_cast<uint32_t>((index / spatialElements) % numChannels);
-        const float inverseStandardDeviation =
-            rsqrtf(runningVariance[channel] + epsilon);
-        const float gradient =
-            toFloat(errorInput[index]) * scale[channel] * inverseStandardDeviation;
-        errorOutput[index] = fromFloat<T>(gradient);
+    const IndexT row = first / spatialElements;
+    IndexT position = first - row * spatialElements;
+    IndexT channel = row % numChannels;
+    float channelScale = scale[channel];
+    float inverseStandardDeviation = rsqrtf(runningVariance[channel] + epsilon);
+
+    alignas(16) T values[E];
+    if (VECTOR && count == E) {
+        *reinterpret_cast<uint4*>(values) = *reinterpret_cast<const uint4*>(errorInput + first);
+    } else {
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            if (e < count) {
+                values[e] = errorInput[first + e];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+        if (e < count) {
+            if (e > 0 && ++position == spatialElements) {
+                position = 0;
+                if (++channel == numChannels) {
+                    channel = 0;
+                }
+                channelScale = scale[channel];
+                inverseStandardDeviation = rsqrtf(runningVariance[channel] + epsilon);
+            }
+            const float gradient = toFloat(values[e]) * channelScale * inverseStandardDeviation;
+            values[e] = ThorLowPrecision::castToStorage<T>(gradient);
+        }
+    }
+
+    if (VECTOR && count == E) {
+        *reinterpret_cast<uint4*>(errorOutput + first) = *reinterpret_cast<const uint4*>(values);
+    } else {
+        // The thread holding the tensor's end (or every thread, off the 16-byte boundary): element by element.
+#pragma unroll 1
+        for (int e = 0; e < count; ++e) {
+            errorOutput[first + e] = values[e];
+        }
     }
 }
 
@@ -98,6 +133,27 @@ void validate(const Tensor& errorInput,
     THOR_THROW_IF_FALSE(errorInput.getTotalNumElements() >= 1);
 }
 
+template <typename T, typename IndexT, bool VECTOR>
+void launchIndexed(const Tensor& errorInput,
+                   Tensor& errorOutput,
+                   const Tensor& scale,
+                   const Tensor& runningVariance,
+                   float epsilon,
+                   uint32_t numChannels,
+                   uint64_t spatialElements,
+                   uint64_t blocks,
+                   Stream stream) {
+    batchNormalizationInferenceBackwardKernel<T, IndexT, VECTOR><<<static_cast<uint32_t>(blocks), 256, 0, stream.getStream()>>>(
+        errorInput.getMemPtr<T>(),
+        errorOutput.getMemPtr<T>(),
+        scale.getMemPtr<float>(),
+        runningVariance.getMemPtr<float>(),
+        epsilon,
+        static_cast<IndexT>(numChannels),
+        static_cast<IndexT>(spatialElements),
+        static_cast<IndexT>(errorInput.getTotalNumElements()));
+}
+
 template <typename T>
 void launchTyped(const Tensor& errorInput,
                  Tensor& errorOutput,
@@ -107,21 +163,29 @@ void launchTyped(const Tensor& errorInput,
                  uint32_t numChannels,
                  uint64_t spatialElements,
                  Stream stream) {
-    constexpr uint32_t blockSize = 256;
+    constexpr uint64_t elementsPerThread = 16 / sizeof(T);
     const uint64_t totalElements = errorInput.getTotalNumElements();
-    const uint64_t blocks = (totalElements + blockSize - 1) / blockSize;
-    const uint32_t gridSize =
-        static_cast<uint32_t>(std::min<uint64_t>(blocks, 65535));
-    batchNormalizationInferenceBackwardKernel<T>
-        <<<gridSize, blockSize, 0, stream.getStream()>>>(
-            errorInput.getMemPtr<T>(),
-            errorOutput.getMemPtr<T>(),
-            scale.getMemPtr<float>(),
-            runningVariance.getMemPtr<float>(),
-            epsilon,
-            numChannels,
-            spatialElements,
-            totalElements);
+    const uint64_t blocks = ((totalElements + elementsPerThread - 1) / elementsPerThread + 255) / 256;
+    THOR_THROW_IF_FALSE(blocks <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()));
+    const bool vector = reinterpret_cast<uintptr_t>(errorInput.getMemPtr()) % 16 == 0 &&
+                        reinterpret_cast<uintptr_t>(errorOutput.getMemPtr()) % 16 == 0;
+    // 32-bit placement arithmetic whenever every index (and the last thread's first element plus a packet) fits.
+    const bool narrow = totalElements + elementsPerThread <= std::numeric_limits<uint32_t>::max();
+    if (narrow) {
+        if (vector) {
+            launchIndexed<T, uint32_t, true>(errorInput, errorOutput, scale, runningVariance, epsilon, numChannels,
+                                             spatialElements, blocks, stream);
+        } else {
+            launchIndexed<T, uint32_t, false>(errorInput, errorOutput, scale, runningVariance, epsilon, numChannels,
+                                              spatialElements, blocks, stream);
+        }
+    } else if (vector) {
+        launchIndexed<T, uint64_t, true>(errorInput, errorOutput, scale, runningVariance, epsilon, numChannels,
+                                         spatialElements, blocks, stream);
+    } else {
+        launchIndexed<T, uint64_t, false>(errorInput, errorOutput, scale, runningVariance, epsilon, numChannels,
+                                          spatialElements, blocks, stream);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

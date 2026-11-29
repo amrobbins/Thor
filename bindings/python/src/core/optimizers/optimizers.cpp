@@ -17,6 +17,7 @@ void bind_rmsprop(nb::module_ &optimizers);
 void bind_lamb(nb::module_ &optimizers);
 void bind_lars(nb::module_ &optimizers);
 void bind_muon(nb::module_ &optimizers);
+void bind_stochastic_rounding(nb::module_ &optimizers);
 
 void bind_optimizers(nb::module_ &optimizers) {
     optimizers.doc() = "Thor optimizers";
@@ -38,4 +39,5 @@ void bind_optimizers(nb::module_ &optimizers) {
     bind_lamb(optimizers);
     bind_lars(optimizers);
     bind_muon(optimizers);
+    bind_stochastic_rounding(optimizers);
 }

@@ -44,6 +44,9 @@ struct EquationSignature {
     int sm_minor;
     int device_num;
     bool use_fast_math;
+    // Thor's stochastic-rounding setting when the signature was built (RoundingSetting.h; Rounding.h's
+    // kStochasticRounding* bits): compiled into the kernel, so part of every cache key.
+    unsigned int stochastic_rounding;
 
     bool operator==(const EquationSignature& other) const = default;
 };
@@ -778,6 +781,7 @@ struct hash<ThorImplementation::EquationSignature> {
         hashCombine(h, std::hash<int>{}(s.sm_major));
         hashCombine(h, std::hash<int>{}(s.sm_minor));
         hashCombine(h, std::hash<int>{}(s.device_num));
+        hashCombine(h, std::hash<unsigned int>{}(s.stochastic_rounding));
         return h;
     }
 };

@@ -8,6 +8,10 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include "Utilities/Common/Rounding.h"
+
+// The DataType-free conversion rules live in Rounding.h (shared with the JIT); this header is their typed dispatch for
+// compiled kernels and the host: castToStorage, the FP8 overload sets, Thor's float -> integer rule and bit helpers.
 namespace ThorLowPrecision {
 
 inline __host__ __device__ __nv_fp8_e4m3 fp8E4M3FromBits(__nv_fp8_storage_t bits) {
@@ -22,18 +26,13 @@ inline __host__ __device__ __nv_fp8_e5m2 fp8E5M2FromBits(__nv_fp8_storage_t bits
     return value;
 }
 
-inline __host__ __device__ __nv_fp8_e4m3 toFp8E4M3Satfinite(float value) {
-    return fp8E4M3FromBits(__nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E4M3));
-}
+inline __host__ __device__ __nv_fp8_e4m3 toFp8E4M3Satfinite(float value) { return thor::rounding::toE4m3(value); }
 
-inline __host__ __device__ __nv_fp8_e4m3 toFp8E4M3Satfinite(double value) {
-    return fp8E4M3FromBits(__nv_cvt_double_to_fp8(value, __NV_SATFINITE, __NV_E4M3));
-}
+// Through FP32 (Rounding.h's FP64 rule).
+inline __host__ __device__ __nv_fp8_e4m3 toFp8E4M3Satfinite(double value) { return thor::rounding::toE4m3(value); }
 
 // FP16 converts directly (in hardware from sm_89): the same bits as through FP32, where it is exact.
-inline __host__ __device__ __nv_fp8_e4m3 toFp8E4M3Satfinite(half value) {
-    return fp8E4M3FromBits(__nv_cvt_halfraw_to_fp8(static_cast<__half_raw>(value), __NV_SATFINITE, __NV_E4M3));
-}
+inline __host__ __device__ __nv_fp8_e4m3 toFp8E4M3Satfinite(half value) { return thor::rounding::toE4m3(value); }
 
 inline __host__ __device__ __nv_fp8_e4m3 toFp8E4M3Satfinite(__nv_bfloat16 value) {
     return toFp8E4M3Satfinite(__bfloat162float(value));
@@ -57,17 +56,11 @@ inline __host__ __device__ __nv_fp8_e4m3 toFp8E4M3Satfinite(Integer value) {
 // Canonical Thor FP8 narrowing saturates finite overflow for both E4M3 and E5M2.
 // Keeping the policy here makes compiled kernels, host conversion paths, and generated
 // expressions agree on overflow semantics instead of inheriting CUDA constructor defaults.
-inline __host__ __device__ __nv_fp8_e5m2 toFp8E5M2Satfinite(float value) {
-    return fp8E5M2FromBits(__nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E5M2));
-}
+inline __host__ __device__ __nv_fp8_e5m2 toFp8E5M2Satfinite(float value) { return thor::rounding::toE5m2(value); }
 
-inline __host__ __device__ __nv_fp8_e5m2 toFp8E5M2Satfinite(double value) {
-    return fp8E5M2FromBits(__nv_cvt_double_to_fp8(value, __NV_SATFINITE, __NV_E5M2));
-}
+inline __host__ __device__ __nv_fp8_e5m2 toFp8E5M2Satfinite(double value) { return thor::rounding::toE5m2(value); }
 
-inline __host__ __device__ __nv_fp8_e5m2 toFp8E5M2Satfinite(half value) {
-    return fp8E5M2FromBits(__nv_cvt_halfraw_to_fp8(static_cast<__half_raw>(value), __NV_SATFINITE, __NV_E5M2));
-}
+inline __host__ __device__ __nv_fp8_e5m2 toFp8E5M2Satfinite(half value) { return thor::rounding::toE5m2(value); }
 
 inline __host__ __device__ __nv_fp8_e5m2 toFp8E5M2Satfinite(__nv_bfloat16 value) {
     return toFp8E5M2Satfinite(__bfloat162float(value));
@@ -181,52 +174,48 @@ inline __host__ __device__ Integer toIntegerSaturating(Float value) {
     }
 }
 
-// Canonical Thor software narrowing into low-precision storage. Keep Thor's
-// explicit saturation policy here so templated kernels do not accidentally inherit
-// CUDA convenience-constructor behavior. Float -> integer follows toIntegerSaturating.
+// Thor's conversion of one value into a storage type, for every pair of storage types: the one dispatch behind the
+// compiled kernels' conversions (TypeConverter, the converting concatenate and split, fills) and the host's.
+// - Into FP16 / BF16 / FP8: Rounding.h's rules (round to nearest; FP8 satfinite; FP64 through FP32). Another narrow
+//   float source widens to FP32 first, which is exact. Integers convert as CUDA's intrinsics do (one rounding).
+// - FP64 -> FP32: Rounding.h's toFp32.
+// - Float -> integer: toIntegerSaturating. Everything else (widening, integer <-> integer, bool): static_cast.
+template <typename T>
+inline constexpr bool isSixteenBitFloatStorageType = std::is_same_v<T, half> || std::is_same_v<T, __nv_bfloat16>;
+
 template <typename Destination, typename Source>
 inline __host__ __device__ Destination castToStorage(Source value) {
-    if constexpr (std::is_same_v<Destination, __nv_fp8_e4m3>) {
+    if constexpr (std::is_same_v<Destination, Source>) {
+        return value;
+    } else if constexpr (std::is_same_v<Destination, __nv_fp8_e4m3>) {
         return toFp8E4M3Satfinite(value);
     } else if constexpr (std::is_same_v<Destination, __nv_fp8_e5m2>) {
         return toFp8E5M2Satfinite(value);
     } else if constexpr (isFloatingStorageType<Source> && isIntegerStorageType<Destination>) {
         return toIntegerSaturating<Destination>(value);
+    } else if constexpr (std::is_same_v<Destination, float> && std::is_same_v<Source, double>) {
+        return thor::rounding::toFp32(value);
+    } else if constexpr (isSixteenBitFloatStorageType<Destination> && (std::is_same_v<Source, float> || std::is_same_v<Source, double>)) {
+        if constexpr (std::is_same_v<Destination, half>)
+            return thor::rounding::toFp16(value);
+        else
+            return thor::rounding::toBf16(value);
+    } else if constexpr (isSixteenBitFloatStorageType<Destination> && isFloatingStorageType<Source>) {
+        return castToStorage<Destination>(static_cast<float>(value));
     } else {
         return static_cast<Destination>(value);
     }
 }
 
-inline uint16_t floatToFp16Bits(float value) {
-    return __half_as_ushort(__float2half_rn(value));
-}
+inline uint16_t floatToFp16Bits(float value) { return __half_as_ushort(thor::rounding::toFp16(value)); }
+inline uint16_t floatToBf16Bits(float value) { return __bfloat16_as_ushort(thor::rounding::toBf16(value)); }
+inline uint8_t floatToFp8E4M3Bits(float value) { return thor::rounding::toE4m3(value).__x; }
+inline uint8_t floatToFp8E5M2Bits(float value) { return thor::rounding::toE5m2(value).__x; }
 
-inline uint16_t floatToBf16Bits(float value) {
-    return __bfloat16_as_ushort(__float2bfloat16_rn(value));
-}
-
-inline uint8_t floatToFp8E4M3Bits(float value) {
-    return toFp8E4M3Satfinite(value).__x;
-}
-
-inline uint8_t floatToFp8E5M2Bits(float value) {
-    return toFp8E5M2Satfinite(value).__x;
-}
-
-inline uint16_t doubleToFp16Bits(double value) {
-    return __half_as_ushort(__double2half(value));
-}
-
-inline uint16_t doubleToBf16Bits(double value) {
-    return __bfloat16_as_ushort(__double2bfloat16(value));
-}
-
-inline uint8_t doubleToFp8E4M3Bits(double value) {
-    return toFp8E4M3Satfinite(value).__x;
-}
-
-inline uint8_t doubleToFp8E5M2Bits(double value) {
-    return toFp8E5M2Satfinite(value).__x;
-}
+// Through FP32 (Rounding.h's FP64 rule).
+inline uint16_t doubleToFp16Bits(double value) { return __half_as_ushort(thor::rounding::toFp16(value)); }
+inline uint16_t doubleToBf16Bits(double value) { return __bfloat16_as_ushort(thor::rounding::toBf16(value)); }
+inline uint8_t doubleToFp8E4M3Bits(double value) { return thor::rounding::toE4m3(value).__x; }
+inline uint8_t doubleToFp8E5M2Bits(double value) { return thor::rounding::toE5m2(value).__x; }
 
 }  // namespace ThorLowPrecision

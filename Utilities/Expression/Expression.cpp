@@ -307,6 +307,12 @@ std::string exprOpExternalName(ExprOp op) {
             return "max_grad_right";
         case ExprOp::STOCHASTIC_ROUND_BF16:
             return "stochastic_round_bf16";
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+            return "stochastic_round_fp16";
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            return "stochastic_round_fp8_e4m3";
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+            return "stochastic_round_fp8_e5m2";
         case ExprOp::MATMUL:
             return "matmul";
         case ExprOp::GEMM:
@@ -509,6 +515,9 @@ ExprOp exprOpFromExternalName(const std::string& op) {
         {"max_grad_left", ExprOp::MAX_GRAD_LEFT},
         {"max_grad_right", ExprOp::MAX_GRAD_RIGHT},
         {"stochastic_round_bf16", ExprOp::STOCHASTIC_ROUND_BF16},
+        {"stochastic_round_fp16", ExprOp::STOCHASTIC_ROUND_FP16},
+        {"stochastic_round_fp8_e4m3", ExprOp::STOCHASTIC_ROUND_FP8_E4M3},
+        {"stochastic_round_fp8_e5m2", ExprOp::STOCHASTIC_ROUND_FP8_E5M2},
         {"matmul", ExprOp::MATMUL},
         {"gemm", ExprOp::GEMM},
         {"conv2d", ExprOp::CONV2D},
@@ -1333,6 +1342,12 @@ std::string opName(ExprOp op) {
             return "MAX_GR";
         case ExprOp::STOCHASTIC_ROUND_BF16:
             return "SRND_BF16";
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+            return "SRND_FP16";
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            return "SRND_E4M3";
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+            return "SRND_E5M2";
         case ExprOp::MATMUL:
             return "MATMUL";
         case ExprOp::GEMM:
@@ -1762,6 +1777,9 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
         case ExprOp::MATMUL:
         case ExprOp::RMSNORM:
         case ExprOp::EMBEDDING_LOOKUP:
@@ -3064,6 +3082,9 @@ bool Expression::isBinaryOp(const ExprOp op) {
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
         case ExprOp::MATMUL:
         case ExprOp::RMSNORM:
         case ExprOp::EMBEDDING_LOOKUP:
@@ -5170,12 +5191,48 @@ Expression Expression::log(double base) const {
 Expression Expression::min(const Expression& other) const { return binaryOp(*this, other, ExprOp::MIN); }
 Expression Expression::max(const Expression& other) const { return binaryOp(*this, other, ExprOp::MAX); }
 
-Expression Expression::stochasticRoundToBF16(const Expression& seed) const {
+ExprOp Expression::stochasticRoundOp(DataType target) {
+    switch (target) {
+        case DataType::BF16:
+            return ExprOp::STOCHASTIC_ROUND_BF16;
+        case DataType::FP16:
+            return ExprOp::STOCHASTIC_ROUND_FP16;
+        case DataType::FP8_E4M3:
+            return ExprOp::STOCHASTIC_ROUND_FP8_E4M3;
+        case DataType::FP8_E5M2:
+            return ExprOp::STOCHASTIC_ROUND_FP8_E5M2;
+        default:
+            throw std::invalid_argument("Stochastic rounding targets BF16, FP16, FP8_E4M3 or FP8_E5M2, not " +
+                                        TensorDescriptor::getElementTypeName(target) + ".");
+    }
+}
+
+bool Expression::isStochasticRoundOp(ExprOp op) {
+    return op == ExprOp::STOCHASTIC_ROUND_BF16 || op == ExprOp::STOCHASTIC_ROUND_FP16 || op == ExprOp::STOCHASTIC_ROUND_FP8_E4M3 ||
+           op == ExprOp::STOCHASTIC_ROUND_FP8_E5M2;
+}
+
+DataType Expression::stochasticRoundTarget(ExprOp op) {
+    switch (op) {
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+            return DataType::BF16;
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+            return DataType::FP16;
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            return DataType::FP8_E4M3;
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+            return DataType::FP8_E5M2;
+        default:
+            throw std::invalid_argument("Not a stochastic-round op.");
+    }
+}
+
+Expression Expression::stochasticRound(DataType target, const Expression& seed) const {
     ExprNode semantics{};
-    semantics.op = ExprOp::STOCHASTIC_ROUND_BF16;
-    // The rounding works on the FP32 bits; its result is exact in BF16.
+    semantics.op = stochasticRoundOp(target);
+    // The rounding works on the FP32 bits; its result is exact in the target.
     semantics.compute_dtype = DataType::FP32;
-    semantics.output_dtype = DataType::BF16;
+    semantics.output_dtype = target;
     return binaryOp(*this, seed, std::move(semantics));
 }
 

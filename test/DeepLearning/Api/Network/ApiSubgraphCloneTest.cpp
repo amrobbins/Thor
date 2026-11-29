@@ -2,6 +2,7 @@
 #include "DeepLearning/Api/Layers/Learning/CustomLayer.h"
 #include "DeepLearning/Api/Layers/Learning/FullyConnected.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution1d.h"
+#include "DeepLearning/Api/Layers/Loss/CategoricalCrossEntropy.h"
 #include "DeepLearning/Api/Layers/Loss/MeanSquaredError.h"
 #include "DeepLearning/Api/Layers/Metrics/Mean.h"
 #include "DeepLearning/Api/Layers/Metrics/WeightedMean.h"
@@ -318,6 +319,84 @@ TEST(ApiSubgraphClone, TrainingReportBoundaryIncludesAuxiliaryLossInputs) {
 }
 
 
+
+// A fused cross-entropy loss whose probabilities output is consumed (here exposed): its clone (as an ensemble's composed
+// evaluator makes, onto other logits) gives the cloned loss its own probabilities tensor, which the destination must know
+// by its original id. Unconsumed there, it is no output of the destination's graph.
+TEST(ApiSubgraphClone, ClonesACrossEntropyLossWhoseProbabilitiesAreConsumed) {
+    for (const bool sparse : {false, true}) {
+        SCOPED_TRACE(sparse ? "sparse labels" : "dense labels");
+        Network source(sparse ? "source_sparse_cross_entropy" : "source_dense_cross_entropy");
+        NetworkInput features =
+            NetworkInput::Builder().network(source).name("features").dimensions({4}).dataType(DataType::FP32).build();
+        NetworkInput labels = NetworkInput::Builder()
+                                  .network(source)
+                                  .name("labels")
+                                  .dimensions({sparse ? 1ul : 3ul})
+                                  .dataType(sparse ? DataType::UINT8 : DataType::FP32)
+                                  .build();
+        FullyConnected logits = FullyConnected::Builder()
+                                    .network(source)
+                                    .featureInput(features.getFeatureOutput().value())
+                                    .numOutputFeatures(3)
+                                    .hasBias(true)
+                                    .noActivation()
+                                    .build();
+        Tensor probabilities;
+        Tensor lossTensor;
+        if (sparse) {
+            SparseCategoricalCrossEntropy loss = SparseCategoricalCrossEntropy::Builder()
+                                                     .network(source)
+                                                     .predictions(logits.getFeatureOutput().value())
+                                                     .labels(labels.getFeatureOutput().value())
+                                                     .numClasses(3)
+                                                     .lossDataType(DataType::FP32)
+                                                     .build();
+            probabilities = loss.getPredictions();
+            lossTensor = loss.getLoss();
+        } else {
+            CategoricalCrossEntropy loss = CategoricalCrossEntropy::Builder()
+                                               .network(source)
+                                               .predictions(logits.getFeatureOutput().value())
+                                               .labels(labels.getFeatureOutput().value())
+                                               .lossDataType(DataType::FP32)
+                                               .build();
+            probabilities = loss.getPredictions();
+            lossTensor = loss.getLoss();
+        }
+        NetworkOutput::Builder().network(source).name("probabilities").inputTensor(probabilities).build();
+        NetworkOutput::Builder().network(source).name("ce_loss").inputTensor(lossTensor).build();
+        ASSERT_EQ(source.getReportableLosses().size(), 1u);
+
+        Network destination(sparse ? "destination_sparse_cross_entropy" : "destination_dense_cross_entropy");
+        NetworkInput otherLogits =
+            NetworkInput::Builder().network(destination).name("logits").dimensions({3}).dataType(DataType::FP32).build();
+        NetworkInput destinationLabels = NetworkInput::Builder()
+                                             .network(destination)
+                                             .name("labels")
+                                             .dimensions({sparse ? 1ul : 3ul})
+                                             .dataType(sparse ? DataType::UINT8 : DataType::FP32)
+                                             .build();
+        ApiTensorRemap remap;
+        remap.map(logits.getFeatureOutput().value(), otherLogits.getFeatureOutput().value());
+        remap.map(labels.getFeatureOutput().value(), destinationLabels.getFeatureOutput().value());
+        ApiSubgraphCloneOptions options;
+        options.inferenceOnly = false;
+        ApiSubgraphCloneResult cloneResult = destination.cloneSubgraphInto(source, {"ce_loss"}, remap, options);
+        ASSERT_TRUE(cloneResult.outputTensorsByName.count("ce_loss"));
+        EXPECT_TRUE(cloneResult.clonedTensorBySourceOriginalId.count(probabilities.getOriginalId()));
+        NetworkOutput::Builder()
+            .network(destination)
+            .name("ce_loss")
+            .inputTensor(cloneResult.outputTensorsByName.at("ce_loss"))
+            .build();
+        const std::vector<NetworkLossReference> clonedLosses = destination.getReportableLosses();  // the graph is valid
+        ASSERT_EQ(clonedLosses.size(), 1u);
+        EXPECT_EQ(clonedLosses[0].lossName, "ce_loss");
+        EXPECT_EQ(clonedLosses[0].targetInputName, "labels");
+        EXPECT_FALSE(clonedLosses[0].predictionsAreLossProbabilities);
+    }
+}
 
 TEST(ApiSubgraphClone, ComposedMetricTracksAllPredictionOutputsAsOneReport) {
     Network source("source_composed_metric_network");

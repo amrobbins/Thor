@@ -242,6 +242,89 @@ TEST(ExpressionConvenienceOps, ReluBackwardProducesExpectedGradients) {
         "relu", values, upstream, [](const Expression& x) { return x.relu(); }, expected, 1.0e-6f, stream);
 }
 
+// A training min / max keeps its winners: the backward reads the forward reduction's indices (no second reduction of
+// the input) and writes the gradient in one pass. The forward's values are the value reduction's; the lowest index
+// takes a tie's gradient.
+TEST(ExpressionConvenienceOps, ReduceMaxBackwardReadsTheForwardsWinners) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    const std::vector<float> values = {1.0f, 5.0f, 5.0f, -2.0f,   // a tie: index 1 wins
+                                       -3.0f, -1.0f, -7.0f, -1.5f,
+                                       0.5f, 0.25f, 0.125f, 4.0f};
+    Tensor x = makeGpuTensor({3, 4}, values, stream);
+    Tensor dy = makeGpuTensor({3}, {2.0f, -3.0f, 0.5f}, stream);
+    const Outputs forward_outputs = Expression::outputs({{"y", Expression::input("x").reduce_max({1}, {1})}});
+
+    const std::vector<float> standalone = copyToCpuValues(runExpressionOutput(forward_outputs, {{"x", x}}, "y", stream), stream);
+    expectNear(standalone, {5.0f, -1.0f, 4.0f}, 0.0f);
+
+    FusedEquation forward = FusedEquation::compile(forward_outputs.physicalOutputs(), 0);
+    FusedEquation backward = forward.compileBackward({"x"}, "dy");
+    auto [forward_plan, backward_plan] = backward.stampForwardBackwardPair({{"x", x}, {"dy", dy}}, stream);
+    EXPECT_EQ(backward_plan.reduceMinMaxBackwardRoutes(), (std::vector<std::pair<bool, bool>>{{true, true}}));
+    forward_plan.run();
+    backward_plan.run();
+    expectNear(copyToCpuValues(forward_plan.output("y"), stream), standalone, 0.0f);
+    expectNear(copyToCpuValues(backward_plan.output("x_grad"), stream),
+               {0.0f, 2.0f, 0.0f, 0.0f, 0.0f, -3.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f},
+               0.0f);
+
+    // A second batch through the same plans: the winners follow the input.
+    Tensor next = makeGpuTensor({3, 4}, {9.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 8.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f}, stream);
+    x.copyFromAsync(next, stream);
+    forward_plan.run();
+    backward_plan.run();
+    expectNear(copyToCpuValues(forward_plan.output("y"), stream), {9.0f, 8.0f, 0.0f}, 0.0f);
+    expectNear(copyToCpuValues(backward_plan.output("x_grad"), stream),
+               {2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, -3.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f},
+               0.0f);
+}
+
+// The min of a computed value over the leading axis, and a reduction over two separate axes (linked, but zeroed then
+// scattered: its reduced axes are not one run).
+TEST(ExpressionConvenienceOps, ReduceMinBackwardOfAComputedValueAndTwoAxisRuns) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    {
+        Tensor x = makeGpuTensor({2, 3}, {1.0f, -4.0f, 2.0f, -1.0f, 3.0f, 2.0f}, stream);
+        Tensor dy = makeGpuTensor({3}, {1.0f, 10.0f, 100.0f}, stream);
+        const Outputs forward_outputs =
+            Expression::outputs({{"y", (Expression::input("x") * Expression::constantScalar(2.0)).reduce_min({0}, {0})}});
+        FusedEquation forward = FusedEquation::compile(forward_outputs.physicalOutputs(), 0);
+        FusedEquation backward = forward.compileBackward({"x"}, "dy");
+        auto [forward_plan, backward_plan] = backward.stampForwardBackwardPair({{"x", x}, {"dy", dy}}, stream);
+        const std::vector<std::pair<bool, bool>> routes = backward_plan.reduceMinMaxBackwardRoutes();
+        ASSERT_EQ(routes.size(), 1u);
+        EXPECT_TRUE(routes[0].first) << "the backward should read the winners of the forward's reduction of 2x";
+        EXPECT_TRUE(routes[0].second);
+        forward_plan.run();
+        backward_plan.run();
+        expectNear(copyToCpuValues(forward_plan.output("y"), stream), {-2.0f, -8.0f, 4.0f}, 0.0f);
+        // Column winners: row 1, row 0, row 0 (a tie at 4: the lowest index); the gradient passes through the factor 2.
+        expectNear(copyToCpuValues(backward_plan.output("x_grad"), stream), {0.0f, 20.0f, 200.0f, 2.0f, 0.0f, 0.0f}, 0.0f);
+    }
+    {
+        std::vector<float> values(2 * 3 * 2);
+        for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>((i * 5) % 12);  // 0 5 10 3 8 1 6 11 4 9 2 7
+        Tensor x = makeGpuTensor({2, 3, 2}, values, stream);
+        Tensor dy = makeGpuTensor({3}, {1.0f, 2.0f, 3.0f}, stream);
+        const Outputs forward_outputs = Expression::outputs({{"y", Expression::input("x").reduce_max({0, 2}, {0, 2})}});
+        FusedEquation forward = FusedEquation::compile(forward_outputs.physicalOutputs(), 0);
+        FusedEquation backward = forward.compileBackward({"x"}, "dy");
+        auto [forward_plan, backward_plan] = backward.stampForwardBackwardPair({{"x", x}, {"dy", dy}}, stream);
+        EXPECT_EQ(backward_plan.reduceMinMaxBackwardRoutes(), (std::vector<std::pair<bool, bool>>{{true, false}}));
+        forward_plan.run();
+        backward_plan.run();
+        // x[a][b][c] = values[a * 6 + b * 2 + c]; per b over (a, c): b0 {0, 5, 6, 11}, b1 {10, 3, 4, 9}, b2 {8, 1, 2, 7}.
+        expectNear(copyToCpuValues(forward_plan.output("y"), stream), {11.0f, 10.0f, 8.0f}, 0.0f);
+        std::vector<float> expected(12, 0.0f);
+        expected[7] = 1.0f;
+        expected[2] = 2.0f;
+        expected[4] = 3.0f;
+        expectNear(copyToCpuValues(backward_plan.output("x_grad"), stream), expected, 0.0f);
+    }
+}
+
 TEST(ExpressionConvenienceOps, ClampWithScalarBoundsLowersToMaxThenMin) {
     auto x = Expression::input("x");
 

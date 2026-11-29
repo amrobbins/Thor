@@ -876,6 +876,20 @@ static bool expressionUsesOp(const PhysicalExpression& expr, ExprOp op) {
     return std::any_of(expr.nodes.begin(), expr.nodes.end(), [&](const ExprNode& node) { return node.op == op; });
 }
 
+static bool expressionUsesStochasticRound(const PhysicalExpression& expr) {
+    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) { return Expression::isStochasticRoundOp(node.op); });
+}
+
+// The targets of the expression's stochastic-round ops, as thor::rounding::kStochasticRounding* bits.
+static unsigned int stochasticRoundTargets(const PhysicalExpression& expr) {
+    unsigned int targets = 0;
+    for (const ExprNode& node : expr.nodes) {
+        if (Expression::isStochasticRoundOp(node.op))
+            targets |= stochasticRoundTargetBit(Expression::stochasticRoundTarget(node.op));
+    }
+    return targets;
+}
+
 static void emitDigammaHelperDefinition(std::ostringstream& ss) {
     ss << R"(__device__ __forceinline__ float thor_digammaf(float x) {
   constexpr float pi = 3.14159265358979323846264338327950288f;
@@ -926,37 +940,25 @@ static void emitCudaFp16Header(std::ostringstream& ss) {
     // --use-bundled-headers by EquationCompiler.  Use the public CUDA Math API
     // header normally and rely on its official half/half2 aliases.
     ss << "#include <cuda_fp16.h>\n";
+    // Thor's conversions (EquationCompiler supplies thor/Rounding.h), the FP16 section only: each format's section is
+    // included where its CUDA header is, so a kernel parses only the formats it uses.
+    ss << thor::rounding::jitInclude(/*fp16=*/true, /*bf16=*/false, /*fp8=*/false);
 }
 
-// thor_half_to_fp8*_satfinite / thor_half2_to_fp8x2*_satfinite convert FP16 -> FP8 directly
-// (cvt.rn.satfinite.e4m3x2.f16x2 / e5m2x2 on sm89+): the same rounding as through the exact FP32
-// value, without the f16 -> f32 conversions.
+static void emitCudaBf16Header(std::ostringstream& ss) {
+    ss << "#include <cuda_bf16.h>\n";
+    ss << thor::rounding::jitInclude(/*fp16=*/false, /*bf16=*/true, /*fp8=*/false);
+}
+
+static void emitCudaFp8Header(std::ostringstream& ss) {
+    ss << "#include <cuda_fp8.h>\n";
+    ss << thor::rounding::jitInclude(/*fp16=*/false, /*bf16=*/false, /*fp8=*/true);
+}
+
+// FP8 kernels' lane packing (two FP8 values into an x2). The conversions into FP8 are thor/Rounding.h's
+// (thor::rounding::toE4m3 / toE4m3x2, ...: satfinite; FP16 sources convert directly).
 static void emitFp8E4M3SatfiniteHelpers(std::ostringstream& ss) {
     ss << R"(
-__device__ __forceinline__ __nv_fp8_e4m3 thor_to_fp8_e4m3_satfinite(float value) {
-  __nv_fp8_e4m3 result;
-  result.__x = __nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E4M3);
-  return result;
-}
-
-__device__ __forceinline__ __nv_fp8x2_e4m3 thor_to_fp8x2_e4m3_satfinite(float2 value) {
-  __nv_fp8x2_e4m3 result;
-  result.__x = __nv_cvt_float2_to_fp8x2(value, __NV_SATFINITE, __NV_E4M3);
-  return result;
-}
-
-__device__ __forceinline__ __nv_fp8_e4m3 thor_half_to_fp8_e4m3_satfinite(__half value) {
-  __nv_fp8_e4m3 result;
-  result.__x = __nv_cvt_halfraw_to_fp8(static_cast<__half_raw>(value), __NV_SATFINITE, __NV_E4M3);
-  return result;
-}
-
-__device__ __forceinline__ __nv_fp8x2_e4m3 thor_half2_to_fp8x2_e4m3_satfinite(__half2 value) {
-  __nv_fp8x2_e4m3 result;
-  result.__x = __nv_cvt_halfraw2_to_fp8x2(static_cast<__half2_raw>(value), __NV_SATFINITE, __NV_E4M3);
-  return result;
-}
-
 __device__ __forceinline__ __nv_fp8x2_e4m3 thor_fp8x2_e4m3_from_lanes(__nv_fp8_e4m3 lo, __nv_fp8_e4m3 hi) {
   __nv_fp8x2_e4m3 result;
   result.__x = static_cast<__nv_fp8x2_storage_t>(static_cast<unsigned int>(lo.__x) | (static_cast<unsigned int>(hi.__x) << 8));
@@ -968,30 +970,6 @@ __device__ __forceinline__ __nv_fp8x2_e4m3 thor_fp8x2_e4m3_from_lanes(__nv_fp8_e
 
 static void emitFp8E5M2SatfiniteHelpers(std::ostringstream& ss) {
     ss << R"(
-__device__ __forceinline__ __nv_fp8_e5m2 thor_to_fp8_e5m2_satfinite(float value) {
-  __nv_fp8_e5m2 result;
-  result.__x = __nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E5M2);
-  return result;
-}
-
-__device__ __forceinline__ __nv_fp8x2_e5m2 thor_to_fp8x2_e5m2_satfinite(float2 value) {
-  __nv_fp8x2_e5m2 result;
-  result.__x = __nv_cvt_float2_to_fp8x2(value, __NV_SATFINITE, __NV_E5M2);
-  return result;
-}
-
-__device__ __forceinline__ __nv_fp8_e5m2 thor_half_to_fp8_e5m2_satfinite(__half value) {
-  __nv_fp8_e5m2 result;
-  result.__x = __nv_cvt_halfraw_to_fp8(static_cast<__half_raw>(value), __NV_SATFINITE, __NV_E5M2);
-  return result;
-}
-
-__device__ __forceinline__ __nv_fp8x2_e5m2 thor_half2_to_fp8x2_e5m2_satfinite(__half2 value) {
-  __nv_fp8x2_e5m2 result;
-  result.__x = __nv_cvt_halfraw2_to_fp8x2(static_cast<__half2_raw>(value), __NV_SATFINITE, __NV_E5M2);
-  return result;
-}
-
 __device__ __forceinline__ __nv_fp8x2_e5m2 thor_fp8x2_e5m2_from_lanes(__nv_fp8_e5m2 lo, __nv_fp8_e5m2 hi) {
   __nv_fp8x2_e5m2 result;
   result.__x = static_cast<__nv_fp8x2_storage_t>(static_cast<unsigned int>(lo.__x) | (static_cast<unsigned int>(hi.__x) << 8));
@@ -1047,10 +1025,10 @@ static void emitRequiredHeaders(const PhysicalExpression& expr, std::ostringstre
         emitCudaFp16Header(ss);
     }
     if (need_bf16) {
-        ss << "#include <cuda_bf16.h>\n";
+        emitCudaBf16Header(ss);
     }
     if (need_fp8) {
-        ss << "#include <cuda_fp8.h>\n";
+        emitCudaFp8Header(ss);
         if (need_fp8_e4m3) {
             emitFp8E4M3SatfiniteHelpers(ss);
         }
@@ -1065,8 +1043,8 @@ static void emitRequiredHeaders(const PhysicalExpression& expr, std::ostringstre
     if (expressionUsesOp(expr, ExprOp::DIGAMMA)) {
         emitDigammaHelperDefinition(ss);
     }
-    if (expressionUsesOp(expr, ExprOp::STOCHASTIC_ROUND_BF16)) {
-        ss << kStochasticRoundBf16DeviceSource;
+    if (expressionUsesStochasticRound(expr)) {
+        ss << stochasticRoundDeviceSource(stochasticRoundTargets(expr));
     }
 }
 
@@ -2424,13 +2402,13 @@ static std::string castScalarExpr(const std::string& expr, DataType src_dtype, D
         case DataType::FP16:
             switch (src_dtype) {
                 case DataType::BOOLEAN:
-                    return "half((" + expr + ") ? 1.0f : 0.0f)";
+                    return "thor::rounding::toFp16((" + expr + ") ? 1.0f : 0.0f)";
                 case DataType::FP32:
-                    return "half(" + expr + ")";
+                    return "thor::rounding::toFp16(" + expr + ")";
                 case DataType::FP16:
                     return expr;
                 case DataType::BF16:
-                    return "half(float(" + expr + "))";
+                    return "thor::rounding::toFp16(float(" + expr + "))";
                 // FP8 -> FP16 is exact: convert directly (cvt.rn.f16x2.e4m3x2 / e5m2x2 on sm89+)
                 // instead of FP8 -> FP16 -> FP32 -> FP16.
                 case DataType::FP8_E4M3:
@@ -2446,7 +2424,7 @@ static std::string castScalarExpr(const std::string& expr, DataType src_dtype, D
                 case DataType::UINT64:
                 case DataType::INT64:
                     // Exact through FP32: any integer FP32 must round (> 2^24) overflows FP16 anyway.
-                    return "half(float(" + expr + "))";
+                    return "thor::rounding::toFp16(float(" + expr + "))";
                 default:
                     break;
             }
@@ -2455,21 +2433,21 @@ static std::string castScalarExpr(const std::string& expr, DataType src_dtype, D
         case DataType::BF16:
             switch (src_dtype) {
                 case DataType::BOOLEAN:
-                    return "__nv_bfloat16((" + expr + ") ? 1.0f : 0.0f)";
+                    return "thor::rounding::toBf16((" + expr + ") ? 1.0f : 0.0f)";
                 case DataType::FP32:
-                    return "__nv_bfloat16(" + expr + ")";
+                    return "thor::rounding::toBf16(" + expr + ")";
                 case DataType::FP16:
-                    return "__nv_bfloat16(float(" + expr + "))";
+                    return "thor::rounding::toBf16(float(" + expr + "))";
                 case DataType::BF16:
                     return expr;
                 case DataType::FP8_E4M3:
                 case DataType::FP8_E5M2:
-                    return "__nv_bfloat16(float(" + expr + "))";
+                    return "thor::rounding::toBf16(float(" + expr + "))";
                 case DataType::UINT8:
                 case DataType::INT8:
                 case DataType::UINT16:
                 case DataType::INT16:
-                    return "__nv_bfloat16(float(" + expr + "))";  // exact in FP32
+                    return "thor::rounding::toBf16(float(" + expr + "))";  // exact in FP32
                 // Wider integers round once, directly: going through FP32 would double-round above 2^24.
                 case DataType::INT32:
                     return "__int2bfloat16_rn(" + expr + ")";
@@ -2487,15 +2465,15 @@ static std::string castScalarExpr(const std::string& expr, DataType src_dtype, D
         case DataType::FP8_E4M3:
             switch (src_dtype) {
                 case DataType::FP32:
-                    return "thor_to_fp8_e4m3_satfinite(" + expr + ")";
+                    return "thor::rounding::toE4m3(" + expr + ")";
                 case DataType::FP16:
-                    return "thor_half_to_fp8_e4m3_satfinite(" + expr + ")";
+                    return "thor::rounding::toE4m3(" + expr + ")";
                 case DataType::BF16:
-                    return "thor_to_fp8_e4m3_satfinite(float(" + expr + "))";
+                    return "thor::rounding::toE4m3(float(" + expr + "))";
                 case DataType::FP8_E4M3:
                     return expr;
                 case DataType::BOOLEAN:
-                    return "thor_to_fp8_e4m3_satfinite((" + expr + ") ? 1.0f : 0.0f)";
+                    return "thor::rounding::toE4m3((" + expr + ") ? 1.0f : 0.0f)";
                 case DataType::UINT8:
                 case DataType::INT8:
                 case DataType::UINT16:
@@ -2505,9 +2483,9 @@ static std::string castScalarExpr(const std::string& expr, DataType src_dtype, D
                 case DataType::UINT64:
                 case DataType::INT64:
                     // Exact through FP32: integers FP32 must round (> 2^24) saturate FP8 anyway.
-                    return "thor_to_fp8_e4m3_satfinite(float(" + expr + "))";
+                    return "thor::rounding::toE4m3(float(" + expr + "))";
                 case DataType::FP8_E5M2:
-                    return "thor_to_fp8_e4m3_satfinite(float(" + expr + "))";
+                    return "thor::rounding::toE4m3(float(" + expr + "))";
                 default:
                     break;
             }
@@ -2516,17 +2494,17 @@ static std::string castScalarExpr(const std::string& expr, DataType src_dtype, D
         case DataType::FP8_E5M2:
             switch (src_dtype) {
                 case DataType::FP32:
-                    return "thor_to_fp8_e5m2_satfinite(" + expr + ")";
+                    return "thor::rounding::toE5m2(" + expr + ")";
                 case DataType::FP16:
-                    return "thor_half_to_fp8_e5m2_satfinite(" + expr + ")";
+                    return "thor::rounding::toE5m2(" + expr + ")";
                 case DataType::BF16:
-                    return "thor_to_fp8_e5m2_satfinite(float(" + expr + "))";
+                    return "thor::rounding::toE5m2(float(" + expr + "))";
                 case DataType::FP8_E4M3:
-                    return "thor_to_fp8_e5m2_satfinite(float(" + expr + "))";
+                    return "thor::rounding::toE5m2(float(" + expr + "))";
                 case DataType::FP8_E5M2:
                     return expr;
                 case DataType::BOOLEAN:
-                    return "thor_to_fp8_e5m2_satfinite((" + expr + ") ? 1.0f : 0.0f)";
+                    return "thor::rounding::toE5m2((" + expr + ") ? 1.0f : 0.0f)";
                 case DataType::UINT8:
                 case DataType::INT8:
                 case DataType::UINT16:
@@ -2536,7 +2514,7 @@ static std::string castScalarExpr(const std::string& expr, DataType src_dtype, D
                 case DataType::UINT64:
                 case DataType::INT64:
                     // Exact through FP32: integers FP32 must round (> 2^24) saturate FP8 anyway.
-                    return "thor_to_fp8_e5m2_satfinite(float(" + expr + "))";
+                    return "thor::rounding::toE5m2(float(" + expr + "))";
                 default:
                     break;
             }
@@ -2645,7 +2623,7 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
                 return "expm1f(" + x + ")";
             }
             if (compute_dtype == DataType::FP16) {
-                return "half(expm1f(float(" + x + ")))";
+                return "thor::rounding::toFp16(expm1f(float(" + x + ")))";
             }
             return castScalarExpr("expm1f(" + x_f + ")", DataType::FP32, compute_dtype);
         }
@@ -2660,7 +2638,7 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
                 return "log1pf(" + x + ")";
             }
             if (compute_dtype == DataType::FP16) {
-                return "half(log1pf(float(" + x + ")))";
+                return "thor::rounding::toFp16(log1pf(float(" + x + ")))";
             }
             return castScalarExpr("log1pf(" + x_f + ")", DataType::FP32, compute_dtype);
         }
@@ -2684,7 +2662,7 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
                 return "normcdff(" + x + ")";
             }
             if (compute_dtype == DataType::FP16) {
-                return "half(normcdff(float(" + x + ")))";
+                return "thor::rounding::toFp16(normcdff(float(" + x + ")))";
             }
             return castScalarExpr("normcdff(" + x_f + ")", DataType::FP32, compute_dtype);
         }
@@ -2784,9 +2762,15 @@ static std::string emitBinaryComputeExpr(ExprOp op, const std::string& a, const 
                 "((" + a_f + " < " + b_f + ") ? 1.0f : ((" + a_f + " > " + b_f + ") ? 0.0f : 0.5f))", DataType::FP32, compute_dtype);
 
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             // Scalar paths only: the node's compute dtype is FP32, which keeps a stage holding it off the packed
             // 16-bit paths, and it is not in the float2 / logical-transpose vector lists.
-            return castScalarExpr("thor_stochastic_round_bf16(" + a_f + ", " + b_f + ")", DataType::FP32, compute_dtype);
+            return castScalarExpr(std::string(stochasticRoundDeviceFunction(Expression::stochasticRoundTarget(op))) + "(" + a_f + ", " +
+                                      b_f + ")",
+                                  DataType::FP32,
+                                  compute_dtype);
 
         default:
             throw runtime_error("Unsupported binary op in fused stage emitter.");
@@ -5479,12 +5463,12 @@ static std::string vector_compute_conversion(const std::string& storage_dtype_ve
         if (compute_dtype == DataType::FP16) {
             return variable;
         }
-        return "__float22bfloat162_rn(__half22float2(" + variable + "))";
+        return "thor::rounding::toBf16x2(__half22float2(" + variable + "))";
     } else if (storage_dtype_vector == "__nv_bfloat162") {
         if (compute_dtype == DataType::BF16) {
             return variable;
         }
-        return "__float22half2_rn(__bfloat1622float2(" + variable + "))";
+        return "thor::rounding::toFp16x2(__bfloat1622float2(" + variable + "))";
     } else if (storage_dtype_vector == "__nv_fp8x2_e4m3" || storage_dtype_vector == "__nv_fp8x2_e5m2") {
         if (compute_dtype == DataType::FP16) {
             return "static_cast<__half2>(" + variable + ")";
@@ -5492,7 +5476,7 @@ static std::string vector_compute_conversion(const std::string& storage_dtype_ve
         // CUDA FP8 x2 types expose an exact float2 conversion.  Widen through
         // float2 and then round once into BF16 instead of routing through half2,
         // which would reintroduce FP16's narrow exponent range before arithmetic.
-        return "__float22bfloat162_rn(static_cast<float2>(" + variable + "))";
+        return "thor::rounding::toBf16x2(static_cast<float2>(" + variable + "))";
     }
     throw runtime_error("Unsupported vector storage dtype in vector_compute_conversion: " + storage_dtype_vector);
 }
@@ -5509,22 +5493,22 @@ static std::string vector_storage_conversion(const std::string& storage_dtype_ve
         if (compute_dtype == DataType::FP16) {
             return variable;
         }
-        return "__float22half2_rn(__bfloat1622float2(" + variable + "))";
+        return "thor::rounding::toFp16x2(__bfloat1622float2(" + variable + "))";
     } else if (storage_dtype_vector == "__nv_bfloat162") {
         if (compute_dtype == DataType::BF16) {
             return variable;
         }
-        return "__float22bfloat162_rn(__half22float2(" + variable + "))";
+        return "thor::rounding::toBf16x2(__half22float2(" + variable + "))";
     } else if (storage_dtype_vector == "__nv_fp8x2_e4m3") {
         if (compute_dtype == DataType::BF16) {
-            return "thor_to_fp8x2_e4m3_satfinite(__bfloat1622float2(" + variable + "))";
+            return "thor::rounding::toE4m3x2(__bfloat1622float2(" + variable + "))";
         }
-        return "thor_half2_to_fp8x2_e4m3_satfinite(" + variable + ")";
+        return "thor::rounding::toE4m3x2(" + variable + ")";
     } else if (storage_dtype_vector == "__nv_fp8x2_e5m2") {
         if (compute_dtype == DataType::BF16) {
-            return "thor_to_fp8x2_e5m2_satfinite(__bfloat1622float2(" + variable + "))";
+            return "thor::rounding::toE5m2x2(__bfloat1622float2(" + variable + "))";
         }
-        return "thor_half2_to_fp8x2_e5m2_satfinite(" + variable + ")";
+        return "thor::rounding::toE5m2x2(" + variable + ")";
     }
     throw runtime_error("Unsupported vector storage dtype in vector_storage_conversion: " + storage_dtype_vector);
 }
@@ -5533,9 +5517,9 @@ static std::string emitVector2ScalarLiteral(double x, DataType dtype) {
     const std::string lit = emitScalarFpLiteral(x);
 
     if (dtype == DataType::FP16 || dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2) {
-        return "__halves2half2(__float2half_rn(" + lit + "), __float2half_rn(" + lit + "))";
+        return "thor::rounding::toFp16x2(" + lit + ", " + lit + ")";
     } else if (dtype == DataType::BF16) {
-        return "__floats2bfloat162_rn(" + lit + ", " + lit + ")";
+        return "thor::rounding::toBf16x2(" + lit + ", " + lit + ")";
     }
     throw runtime_error("Unsupported dtype in emitVector2ScalarLiteral.");
 }
@@ -5557,13 +5541,13 @@ static std::string float2_storage_conversion(const std::string& storage_dtype_ve
     if (storage_dtype_vector == "float2") {
         return variable;
     } else if (storage_dtype_vector == "half2") {
-        return "__float22half2_rn(" + variable + ")";
+        return "thor::rounding::toFp16x2(" + variable + ")";
     } else if (storage_dtype_vector == "__nv_bfloat162") {
-        return "__float22bfloat162_rn(" + variable + ")";
+        return "thor::rounding::toBf16x2(" + variable + ")";
     } else if (storage_dtype_vector == "__nv_fp8x2_e4m3") {
-        return "thor_to_fp8x2_e4m3_satfinite(" + variable + ")";
+        return "thor::rounding::toE4m3x2(" + variable + ")";
     } else if (storage_dtype_vector == "__nv_fp8x2_e5m2") {
-        return "thor_to_fp8x2_e5m2_satfinite(" + variable + ")";
+        return "thor::rounding::toE5m2x2(" + variable + ")";
     }
     throw runtime_error("Unsupported vector storage dtype in float2_storage_conversion: " + storage_dtype_vector);
 }
@@ -5715,14 +5699,14 @@ static std::string emitVector2Log10(const std::string& x, DataType dtype) { retu
 static std::string emitVector2Sqrt(const std::string& x, DataType dtype) { return "h2sqrt(" + x + ")"; }
 static std::string emitVector2SpecialUnary(const std::string& fn, const std::string& x, DataType dtype) {
     if (dtype == DataType::BF16) {
-        return "__floats2bfloat162_rn(" + fn + "(float(" + x + ".x)), " + fn + "(float(" + x + ".y)))";
+        return "thor::rounding::toBf16x2(" + fn + "(float(" + x + ".x)), " + fn + "(float(" + x + ".y)))";
     }
-    return "__floats2half2_rn(" + fn + "(float(half(" + x + ".x))), " + fn + "(float(half(" + x + ".y))))";
+    return "thor::rounding::toFp16x2(" + fn + "(float(half(" + x + ".x))), " + fn + "(float(half(" + x + ".y))))";
 }
 
 static std::string emitVector2Half2Tanh(const std::string& x, DataType dtype) {
     if (dtype == DataType::BF16) {
-        return "__floats2bfloat162_rn(tanhf(float(" + x + ".x)), tanhf(float(" + x + ".y)))";
+        return "thor::rounding::toBf16x2(tanhf(float(" + x + ".x)), tanhf(float(" + x + ".y)))";
     }
 
     return "h2tanh(" + x + ")";
@@ -5757,9 +5741,9 @@ static std::string emitVector2Tanh(const std::string& x, DataType dtype) { retur
 static std::string emitVector2Normcdf(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("normcdff", x, dtype); }
 static std::string emitVector2Pow(const std::string& a, const std::string& b, DataType dtype) {
     if (dtype == DataType::BF16)
-        return "__floats2bfloat162_rn( powf(" + a + ".x, " + b + ".x), powf(" + a + ".y, " + b + ".y) )";
+        return "thor::rounding::toBf16x2( powf(" + a + ".x, " + b + ".x), powf(" + a + ".y, " + b + ".y) )";
     else
-        return "__floats2half2_rn( powf(" + a + ".x, " + b + ".x), powf(" + a + ".y, " + b + ".y) )";
+        return "thor::rounding::toFp16x2( powf(" + a + ".x, " + b + ".x), powf(" + a + ".y, " + b + ".y) )";
 }
 static std::string emitVector2Min(const std::string& a, const std::string& b) { return "__hmin2(" + a + ", " + b + ")"; }
 static std::string emitVector2Max(const std::string& a, const std::string& b) { return "__hmax2(" + a + ", " + b + ")"; }
@@ -5789,9 +5773,9 @@ static std::string emitVector2MinMaxGradMask(ExprOp op, const std::string& a, co
     }
 
     if (dtype == DataType::BF16) {
-        return "__floats2bfloat162_rn(" + x_expr + ", " + y_expr + ")";
+        return "thor::rounding::toBf16x2(" + x_expr + ", " + y_expr + ")";
     }
-    return "__floats2half2_rn(" + x_expr + ", " + y_expr + ")";
+    return "thor::rounding::toFp16x2(" + x_expr + ", " + y_expr + ")";
 }
 
 static std::string emitVector2BroadcastPackLoad(const std::string& storage_dtype,
@@ -5802,15 +5786,15 @@ static std::string emitVector2BroadcastPackLoad(const std::string& storage_dtype
         if (compute_dtype == DataType::FP16) {
             return "__halves2half2(" + variable0 + ", " + variable1 + ")";
         }
-        return "__floats2bfloat162_rn(float(" + variable0 + "), float(" + variable1 + "))";
+        return "thor::rounding::toBf16x2(float(" + variable0 + "), float(" + variable1 + "))";
     } else if (storage_dtype == "__nv_bfloat16") {
         if (compute_dtype == DataType::BF16) {
             return "__halves2bfloat162(" + variable0 + ", " + variable1 + ")";
         }
-        return "__floats2half2_rn(float(" + variable0 + "), float(" + variable1 + "))";
+        return "thor::rounding::toFp16x2(float(" + variable0 + "), float(" + variable1 + "))";
     } else if (storage_dtype == "__nv_fp8_e4m3" || storage_dtype == "__nv_fp8_e5m2") {
         if (compute_dtype == DataType::BF16) {
-            return "__floats2bfloat162_rn(float(" + variable0 + "), float(" + variable1 + "))";
+            return "thor::rounding::toBf16x2(float(" + variable0 + "), float(" + variable1 + "))";
         }
         return "__halves2half2(static_cast<half>(" + variable0 + "), static_cast<half>(" + variable1 + "))";
     }
@@ -6782,7 +6766,7 @@ static std::string emitVector2Flat(const PhysicalExecutionStage& stage,
         storage_dtype_vector = "__nv_bfloat162";
         packs_per_thread = 4;
         emitCudaFp16Header(ss);
-        ss << "#include <cuda_bf16.h>\n";
+        emitCudaBf16Header(ss);
     } else if (storage_dtype == DataType::FP16) {
         storage_dtype_vector = "half2";
         packs_per_thread = 4;
@@ -6792,18 +6776,18 @@ static std::string emitVector2Flat(const PhysicalExecutionStage& stage,
         packs_per_thread = 8;
         emitCudaFp16Header(ss);
         if (vector_compute_dtype == DataType::BF16) {
-            ss << "#include <cuda_bf16.h>\n";
+            emitCudaBf16Header(ss);
         }
-        ss << "#include <cuda_fp8.h>\n";
+        emitCudaFp8Header(ss);
         emitFp8E4M3SatfiniteHelpers(ss);
     } else if (storage_dtype == DataType::FP8_E5M2) {
         storage_dtype_vector = "__nv_fp8x2_e5m2";
         packs_per_thread = 8;
         emitCudaFp16Header(ss);
         if (vector_compute_dtype == DataType::BF16) {
-            ss << "#include <cuda_bf16.h>\n";
+            emitCudaBf16Header(ss);
         }
-        ss << "#include <cuda_fp8.h>\n";
+        emitCudaFp8Header(ss);
         emitFp8E5M2SatfiniteHelpers(ss);
     } else {
         throw runtime_error("emitVector2Flat called with non-vectorizable storage dtype.");
@@ -7222,8 +7206,8 @@ static std::string fp8x2StorageType(DataType dtype) {
 }
 
 static std::string fp8x2SatfiniteEncoder(DataType dtype) {
-    if (dtype == DataType::FP8_E4M3) return "thor_to_fp8x2_e4m3_satfinite";
-    if (dtype == DataType::FP8_E5M2) return "thor_to_fp8x2_e5m2_satfinite";
+    if (dtype == DataType::FP8_E4M3) return "thor::rounding::toE4m3x2";
+    if (dtype == DataType::FP8_E5M2) return "thor::rounding::toE5m2x2";
     throw runtime_error("fp8x2SatfiniteEncoder requires an FP8 dtype.");
 }
 
@@ -7663,7 +7647,7 @@ static std::string emitWideSpecializedBroadcast(const CompiledExecutionStage& st
     std::ostringstream ss;
     emitCudaFp16Header(ss);
     if (storage_dtype_kind == DataType::BF16 || vector_compute_dtype == DataType::BF16) {
-        ss << "#include <cuda_bf16.h>\n";
+        emitCudaBf16Header(ss);
     }
 
     ss << "extern \"C\" __global__\n";
@@ -8080,7 +8064,7 @@ static std::string emitVector2SpecializedBroadcast(const CompiledExecutionStage&
         storage_dtype = "__nv_bfloat16";
         storage_dtype_vector = "__nv_bfloat162";
         emitCudaFp16Header(ss);
-        ss << "#include <cuda_bf16.h>\n";
+        emitCudaBf16Header(ss);
     } else if (storage_dtype_kind == DataType::FP16) {
         storage_dtype = "half";
         storage_dtype_vector = "half2";
@@ -8090,18 +8074,18 @@ static std::string emitVector2SpecializedBroadcast(const CompiledExecutionStage&
         storage_dtype_vector = "__nv_fp8x2_e4m3";
         emitCudaFp16Header(ss);
         if (vector_compute_dtype == DataType::BF16) {
-            ss << "#include <cuda_bf16.h>\n";
+            emitCudaBf16Header(ss);
         }
-        ss << "#include <cuda_fp8.h>\n";
+        emitCudaFp8Header(ss);
         emitFp8E4M3SatfiniteHelpers(ss);
     } else if (storage_dtype_kind == DataType::FP8_E5M2) {
         storage_dtype = "__nv_fp8_e5m2";
         storage_dtype_vector = "__nv_fp8x2_e5m2";
         emitCudaFp16Header(ss);
         if (vector_compute_dtype == DataType::BF16) {
-            ss << "#include <cuda_bf16.h>\n";
+            emitCudaBf16Header(ss);
         }
-        ss << "#include <cuda_fp8.h>\n";
+        emitCudaFp8Header(ss);
         emitFp8E5M2SatfiniteHelpers(ss);
     } else {
         throw runtime_error("emitVector2SpecializedBroadcast called with non-vectorizable storage dtype.");

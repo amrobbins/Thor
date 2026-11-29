@@ -1,3 +1,4 @@
+#include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include "Utilities/TensorOperations/Ragged/PaddedRaggedSequence.h"
 #include "Utilities/TensorOperations/Ragged/PaddedRaggedSequenceKernel.h"
 #include "Utilities/Expression/StampedEquation.h"
@@ -52,8 +53,7 @@ Tensor makeGpuTensor(const std::vector<uint64_t>& dims, const std::vector<T>& va
 
 std::vector<float> copyGpuFloatTensor(const Tensor& gpu, Stream& stream) {
     Tensor cpu(cpuPlacement, TensorDescriptor(DataType::FP32, gpu.getDimensions()));
-    cpu.copyFromAsync(gpu, stream);
-    stream.synchronize();
+    copyConvertingAcrossPlacements(cpu, gpu, stream);
     const float* ptr = cpu.getMemPtr<float>();
     return std::vector<float>(ptr, ptr + cpu.getTotalNumElements());
 }

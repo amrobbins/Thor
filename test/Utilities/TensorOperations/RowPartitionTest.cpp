@@ -502,6 +502,49 @@ TEST(RowPartition, OffsetsToRopePositionIdsWritesOnlyLogicalActiveCapacity) {
               (std::vector<float>{10.0f, 30.0f, 31.0f, 31.0f, 32.0f, 999.0f, 999.0f}));
 }
 
+// Rows spread over blocks: a row of 70,001 values (dozens of 1,024-value chunks), runs of empty and one-value rows that
+// cross chunk boundaries, then the same offsets with a capacity below offsets[B] (values from the capacity on are not
+// written). Against the host rule, origin(r) + i - offsets[r].
+TEST(RowPartition, OffsetsToRopePositionIdsSpreadsRowsOverBlocks) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    std::vector<uint64_t> offsetValues{0};
+    std::vector<int32_t> originValues;
+    auto addRow = [&](uint64_t length, int32_t origin) {
+        offsetValues.push_back(offsetValues.back() + length);
+        originValues.push_back(origin);
+    };
+    addRow(70001, -5);
+    for (uint32_t r = 0; r < 3000; ++r) addRow(r % 4 == 0 ? 0 : (r % 7 == 0 ? 600 : 1), static_cast<int32_t>(r));
+    addRow(5000, 1 << 20);
+    const uint64_t batch = originValues.size();
+    const uint64_t total = offsetValues.back();
+
+    Tensor offsets = makeGpuVector<uint64_t>(offsetValues, stream);
+    Tensor origins = makeGpuVector<int32_t>(originValues, stream);
+    for (const uint64_t capacity : {total + 37, total - 2500}) {
+        SCOPED_TRACE("capacity " + std::to_string(capacity));
+        Tensor positions(gpuPlacement, TensorDescriptor(DataType::FP32, {capacity}));
+        positions.fill(-1.0, stream);
+        rowPartitionOffsetsToRopePositionIds(offsets, &origins, 0, positions, batch, capacity, stream);
+        stream.synchronize();
+
+        std::vector<float> expected(capacity, -1.0f);
+        for (uint64_t r = 0; r < batch; ++r) {
+            for (uint64_t i = offsetValues[r]; i < offsetValues[r + 1] && i < capacity; ++i)
+                expected[i] = static_cast<float>(static_cast<int64_t>(originValues[r]) + static_cast<int64_t>(i - offsetValues[r]));
+        }
+        const std::vector<float> actual = copyGpuVector<float>(positions, stream);
+        ASSERT_EQ(actual.size(), expected.size());
+        uint64_t mismatches = 0;
+        for (uint64_t i = 0; i < capacity; ++i) {
+            if (actual[i] != expected[i] && ++mismatches <= 5) ADD_FAILURE() << "value " << i << ": " << actual[i] << ", expected " << expected[i];
+        }
+        EXPECT_EQ(mismatches, 0u);
+    }
+}
+
 TEST(RowPartition, OffsetsToRopePositionIdsResetsScalarOriginAtEveryRaggedRow) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);

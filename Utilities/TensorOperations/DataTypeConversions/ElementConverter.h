@@ -7,37 +7,10 @@
 #include <cstdint>
 #include <type_traits>
 
-// What the precompiled kernels that convert between element types share: the conversion of one element, by Thor's
-// rules, and the accesses that move a thread's elements. TypeConverter's kernels and the converting dense concatenate
-// and split use these, so a tensor converted on its way through a concatenate holds the bits that converting it first
-// would give.
+// What the precompiled kernels that convert between element types share: the accesses that move a thread's elements.
+// The conversion of one element is ThorLowPrecision::castToStorage, the same as everywhere else, so a tensor converted
+// on its way through a concatenate holds the bits that converting it first would give.
 namespace ThorImplementation {
-
-// A floating-point value to an integer by Thor's rule (truncate, saturate; ThorLowPrecision::toIntegerSaturating);
-// to FP8 saturating finite overflow; every other pair as C++ converts the base types.
-template <typename FROM_TYPE, typename TO_TYPE>
-struct ElementConverter {
-    __device__ __forceinline__ TO_TYPE operator()(FROM_TYPE x) const {
-        if constexpr (ThorLowPrecision::isFloatingStorageType<FROM_TYPE> && ThorLowPrecision::isIntegerStorageType<TO_TYPE>)
-            return ThorLowPrecision::toIntegerSaturating<TO_TYPE>(x);
-        else
-            return static_cast<TO_TYPE>(x);
-    }
-};
-
-template <typename FROM_TYPE>
-struct ElementConverter<FROM_TYPE, __nv_fp8_e4m3> {
-    __device__ __forceinline__ __nv_fp8_e4m3 operator()(FROM_TYPE x) const {
-        return ThorLowPrecision::toFp8E4M3Satfinite(x);
-    }
-};
-
-template <typename FROM_TYPE>
-struct ElementConverter<FROM_TYPE, __nv_fp8_e5m2> {
-    __device__ __forceinline__ __nv_fp8_e5m2 operator()(FROM_TYPE x) const {
-        return ThorLowPrecision::toFp8E5M2Satfinite(x);
-    }
-};
 
 // BYTES bytes (1, 2, 4, 8, or a multiple of 16) from memory to a thread's elements, in the widest accesses that fit;
 // from is on a boundary of the access (16 bytes for 16, 32 for more).

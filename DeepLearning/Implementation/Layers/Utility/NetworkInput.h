@@ -2,6 +2,8 @@
 
 #include <limits>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 #include "DeepLearning/Implementation/ThorError.h"
@@ -409,8 +411,19 @@ class NetworkInput : public Layer {
             THOR_THROW_IF_FALSE(!isDeviceReferenceLoad());
             THOR_THROW_IF_FALSE(contentDimensions.has_value() == featureInput.has_value());
 
-            if (contentDimensions.has_value())
+            if (contentDimensions.has_value()) {
                 THOR_THROW_IF_FALSE(featureInput.value().getDescriptor().getDimensions() == contentDimensions.value());
+                // The network converts nothing at its inputs: an input of another type is the caller's to convert (or
+                // the graph's, with a TypeConverter layer after a NetworkInput of the input's type).
+                if (featureInput.value().getDataType() != contentDataType.value()) {
+                    throw std::invalid_argument("NetworkInput '" + getName() + "' takes " +
+                                                TensorDescriptor::getElementTypeName(contentDataType.value()) +
+                                                " values and was given " +
+                                                TensorDescriptor::getElementTypeName(featureInput.value().getDataType()) +
+                                                "; convert the input, or declare the NetworkInput in the input's type and "
+                                                "add a TypeConverter layer after it");
+                }
+            }
         }
 
         const auto copyStart = emitDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();

@@ -41,17 +41,15 @@ void keepPhysicalTensorsAliveUntilStreamCompletes(Stream &stream, std::vector<Ph
     stream.enqueueHostFunction(keepPhysicalTensorsAliveNoOp, std::make_unique<KeepPhysicalTensorsAliveArgs>(std::move(tensors)));
 }
 
-bool needsPythonPreservingDowncastTemporary(const PhysicalTensor &dest, const PhysicalTensor &source) {
-    const TensorDescriptor sourceDescriptor = source.getDescriptor();
-    const TensorDescriptor destDescriptor = dest.getDescriptor();
-
-    return sourceDescriptor.getDataType() != destDescriptor.getDataType() &&
-           source.getPlacement() != dest.getPlacement() &&
-           sourceDescriptor.getArraySizeInBytes() > destDescriptor.getArraySizeInBytes();
+// The C++ copyFromAsync changes the data type only within one placement; across placements the binding stages through a
+// temporary, converting on the GPU side: to the GPU, the source's type is copied over and converted there; from the GPU,
+// it is converted there and the converted values are copied.
+bool needsPythonConversionTemporary(const PhysicalTensor &dest, const PhysicalTensor &source) {
+    return source.getDescriptor().getDataType() != dest.getDescriptor().getDataType() && source.getPlacement() != dest.getPlacement();
 }
 
 void copyFromAsyncPythonConvenience(PhysicalTensor &dest, const PhysicalTensor &source, Stream stream) {
-    if (!needsPythonPreservingDowncastTemporary(dest, source)) {
+    if (!needsPythonConversionTemporary(dest, source)) {
         dest.copyFromAsync(source, stream);
         return;
     }
@@ -68,7 +66,7 @@ void copyFromAsyncPythonConvenience(PhysicalTensor &dest, const PhysicalTensor &
     const bool destOnGpu = destPlacement.getMemDevice() == TensorPlacement::MemDevices::GPU;
 
     if (!sourceOnGpu && destOnGpu) {
-        // CPU -> GPU: copy the wide source value to the destination GPU, then downcast locally into dest.
+        // CPU -> GPU: copy the source values to the destination GPU, then convert there into dest.
         PhysicalTensor temporary(destPlacement, sourceDescriptor);
         temporary.copyFromAsync(source, stream);
         dest.copyFromAsync(temporary, stream);
@@ -77,7 +75,7 @@ void copyFromAsyncPythonConvenience(PhysicalTensor &dest, const PhysicalTensor &
     }
 
     if (sourceOnGpu && !destOnGpu) {
-        // GPU -> CPU: downcast on the source GPU, then transfer only the narrow value to the CPU destination.
+        // GPU -> CPU: convert on the source GPU, then copy the converted values to the CPU destination.
         PhysicalTensor temporary(sourcePlacement, destDescriptor);
         temporary.copyFromAsync(source, stream);
         dest.copyFromAsync(temporary, stream);
@@ -90,7 +88,7 @@ void copyFromAsyncPythonConvenience(PhysicalTensor &dest, const PhysicalTensor &
         const int destDeviceNum = destPlacement.getDeviceNum();
 
         if (stream.getGpuNum() == destDeviceNum) {
-            // Destination stream: move the wide source value to the destination GPU, then downcast locally.
+            // Destination stream: move the source values to the destination GPU, then convert there.
             PhysicalTensor temporary(destPlacement, sourceDescriptor);
             temporary.copyFromAsync(source, stream);
             dest.copyFromAsync(temporary, stream);
@@ -99,7 +97,7 @@ void copyFromAsyncPythonConvenience(PhysicalTensor &dest, const PhysicalTensor &
         }
 
         if (stream.getGpuNum() == sourceDeviceNum) {
-            // Source stream: downcast on the source GPU, then peer-copy the narrow value on that same stream.
+            // Source stream: convert on the source GPU, then peer-copy the converted values on that same stream.
             PhysicalTensor temporary(sourcePlacement, destDescriptor);
             temporary.copyFromAsync(source, stream);
 
@@ -430,9 +428,9 @@ int
         R"nbdoc(
 Asynchronously copy tensor contents from source into this tensor using the provided stream.
 
-This Python binding preserves Python convenience semantics for cross-placement copies where the destination dtype is
-narrower than the source dtype by allocating an internal temporary. The C++ PhysicalTensor::copyFromAsync contract
-intentionally rejects that preserving slow path unless the caller makes the temporary/conversion explicit.
+A copy that changes both the placement and the dtype goes through an internal temporary, converting on the GPU side.
+The C++ PhysicalTensor::copyFromAsync changes the dtype only within one placement and refuses the cross-placement case
+unless the caller makes the temporary and the conversion explicit.
 
 Parameters
 ----------

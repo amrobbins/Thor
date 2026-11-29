@@ -50,6 +50,7 @@
 // may wait for their empty runs, but the last element starts a run, so no output takes them in). Input and output
 // must be 16-byte aligned.
 
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/TensorOperations/Scan/SegmentedScanLaunch.h"
 
 #include <cuda/atomic>
@@ -86,13 +87,16 @@ __host__ __device__ inline Value<T> toAcc(T value) {
 template <typename O, typename A>
 __host__ __device__ inline O fromAcc(A value) {
     if constexpr (std::is_same_v<O, __half>) {
-        return __float2half_rn(value);
+        return thor::rounding::toFp16(value);
     } else if constexpr (std::is_same_v<O, __nv_bfloat16>) {
-        return __float2bfloat16_rn(value);
-    } else if constexpr (std::is_same_v<O, float> || std::is_same_v<O, uint32_t>) {
-        return value;
+        return thor::rounding::toBf16(value);
+    } else if constexpr (std::is_same_v<O, __nv_fp8_e4m3>) {
+        return thor::rounding::toE4m3(value);
+    } else if constexpr (std::is_same_v<O, __nv_fp8_e5m2>) {
+        return thor::rounding::toE5m2(value);
     } else {
-        return O(value);  // FP8: the explicit, saturating-to-finite constructor
+        static_assert(std::is_same_v<O, float> || std::is_same_v<O, uint32_t>, "a scan output type");
+        return value;
     }
 }
 
@@ -132,15 +136,15 @@ __host__ __device__ inline uint64_t keyOf(T value,
 template <typename T>
 __host__ __device__ inline T fromValue(float value) {
     if constexpr (std::is_same_v<T, __half>) {
-        return __float2half_rn(value);
+        return thor::rounding::toFp16(value);
     } else if constexpr (std::is_same_v<T, __nv_bfloat16>) {
-        return __float2bfloat16_rn(value);
+        return thor::rounding::toBf16(value);
     } else if constexpr (std::is_same_v<T, float>) {
         return value;
     } else {
-        constexpr __nv_fp8_interpretation_t kind = std::is_same_v<T, __nv_fp8_e4m3> ? __NV_E4M3 : __NV_E5M2;
-        __nv_fp8_storage_t bits = __nv_cvt_float_to_fp8(value, __NV_SATFINITE, kind);
-        if constexpr (kind == __NV_E5M2) {
+        constexpr bool kE5m2 = std::is_same_v<T, __nv_fp8_e5m2>;
+        __nv_fp8_storage_t bits = kE5m2 ? thor::rounding::toE5m2(value).__x : thor::rounding::toE4m3(value).__x;
+        if constexpr (kE5m2) {
             const uint32_t f = cuda::std::bit_cast<uint32_t>(value);
             if ((f & 0x7FFFFFFFU) == 0x7F800000U) bits = static_cast<__nv_fp8_storage_t>(((f >> 24) & 0x80U) | 0x7CU);
         }
@@ -192,14 +196,14 @@ __host__ __device__ inline O sharedFromFloat(float value, bool alternate) {
     O out;
     if constexpr (sizeof(O) == 2) {
         if (alternate) {
-            const __nv_bfloat16 b = __float2bfloat16_rn(value);
+            const __nv_bfloat16 b = thor::rounding::toBf16(value);
             memcpy(&out.bits, &b, 2);
         } else {
-            const __half h = __float2half_rn(value);
+            const __half h = thor::rounding::toFp16(value);
             memcpy(&out.bits, &h, 2);
         }
     } else {
-        out.bits = __nv_cvt_float_to_fp8(value, __NV_SATFINITE, alternate ? __NV_E5M2 : __NV_E4M3);
+        out.bits = alternate ? thor::rounding::toE5m2(value).__x : thor::rounding::toE4m3(value).__x;
     }
     return out;
 }

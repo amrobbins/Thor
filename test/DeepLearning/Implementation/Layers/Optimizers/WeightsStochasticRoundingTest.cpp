@@ -1,6 +1,7 @@
-// 1684: BF16 weights are stored rounded stochastically wherever the optimizer computes the new weight in FP32 (every
-// built-in optimizer's update is a fused pointwise expression computing in FP32). FP16 weights stay rounded to
-// nearest. SGD without momentum has no state, so these tests also cover the rounding step advancing for the weights
+// Narrow weights (BF16, FP16, FP8) are an accumulating store: wherever the optimizer computes the new weight in FP32
+// (every built-in optimizer's update is a fused pointwise expression computing in FP32), they are stored as Thor's
+// stochastic-rounding setting says for their dtype (stochastically for BF16 and both FP8 by default, to nearest for
+// FP16). SGD without momentum has no state, so these tests also cover the rounding step advancing for the weights
 // alone. Every FP32 value here is exact, so the kernel must equal the host's rounding bit for bit.
 
 #include "DeepLearning/Implementation/Layers/Loss.h"
@@ -8,9 +9,11 @@
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/StochasticRound.h"
+#include "test/Utilities/Common/StochasticRoundingForTest.h"
 
 #include "cuda_bf16.h"
 #include "cuda_fp16.h"
+#include "cuda_fp8.h"
 #include "gtest/gtest.h"
 
 #include <cmath>
@@ -30,39 +33,59 @@ constexpr uint64_t kRows = 8;
 constexpr uint64_t kCols = 16;
 constexpr uint64_t kCount = kRows * kCols;
 
-void writeGpuTwoByte(Tensor gpuTensor, const std::vector<float>& values, Stream& stream) {
+void writeGpuNarrow(Tensor gpuTensor, const std::vector<float>& values, Stream& stream) {
     ASSERT_EQ(gpuTensor.getTotalNumElements(), values.size());
     Tensor host(cpuPlacement, gpuTensor.getDescriptor());
-    if (gpuTensor.getDataType() == DataType::FP16) {
-        half* ptr = host.getMemPtr<half>();
-        for (uint64_t i = 0; i < values.size(); ++i) {
-            ptr[i] = __float2half(values[i]);
-            ASSERT_EQ(__half2float(ptr[i]), values[i]) << "not an FP16 value: " << values[i];
+    for (uint64_t i = 0; i < values.size(); ++i) {
+        float stored = 0.0f;
+        switch (gpuTensor.getDataType()) {
+            case DataType::FP16:
+                host.getMemPtr<half>()[i] = __float2half(values[i]);
+                stored = __half2float(host.getMemPtr<half>()[i]);
+                break;
+            case DataType::BF16:
+                host.getMemPtr<__nv_bfloat16>()[i] = __float2bfloat16(values[i]);
+                stored = __bfloat162float(host.getMemPtr<__nv_bfloat16>()[i]);
+                break;
+            case DataType::FP8_E4M3:
+                host.getMemPtr<__nv_fp8_e4m3>()[i] = __nv_fp8_e4m3(values[i]);
+                stored = static_cast<float>(host.getMemPtr<__nv_fp8_e4m3>()[i]);
+                break;
+            case DataType::FP8_E5M2:
+                host.getMemPtr<__nv_fp8_e5m2>()[i] = __nv_fp8_e5m2(values[i]);
+                stored = static_cast<float>(host.getMemPtr<__nv_fp8_e5m2>()[i]);
+                break;
+            default:
+                FAIL() << "not a narrow float";
         }
-    } else {
-        ASSERT_EQ(gpuTensor.getDataType(), DataType::BF16);
-        __nv_bfloat16* ptr = host.getMemPtr<__nv_bfloat16>();
-        for (uint64_t i = 0; i < values.size(); ++i) {
-            ptr[i] = __float2bfloat16(values[i]);
-            ASSERT_EQ(__bfloat162float(ptr[i]), values[i]) << "not a BF16 value: " << values[i];
-        }
+        ASSERT_EQ(stored, values[i]) << "not a " << TensorDescriptor::getElementTypeName(gpuTensor.getDataType()) << " value: " << values[i];
     }
     gpuTensor.copyFromAsync(host, stream);
     stream.synchronize();
 }
 
-std::vector<float> readGpuTwoByte(const Tensor& gpuTensor, Stream& stream) {
+std::vector<float> readGpuNarrow(const Tensor& gpuTensor, Stream& stream) {
     Tensor host = gpuTensor.clone(cpuPlacement);
     host.copyFromAsync(gpuTensor, stream);
     stream.synchronize();
     std::vector<float> values(host.getTotalNumElements());
-    if (host.getDataType() == DataType::FP16) {
-        const half* ptr = host.getMemPtr<half>();
-        for (uint64_t i = 0; i < values.size(); ++i) values[i] = __half2float(ptr[i]);
-    } else {
-        EXPECT_EQ(host.getDataType(), DataType::BF16);
-        const __nv_bfloat16* ptr = host.getMemPtr<__nv_bfloat16>();
-        for (uint64_t i = 0; i < values.size(); ++i) values[i] = __bfloat162float(ptr[i]);
+    for (uint64_t i = 0; i < values.size(); ++i) {
+        switch (host.getDataType()) {
+            case DataType::FP16:
+                values[i] = __half2float(host.getMemPtr<half>()[i]);
+                break;
+            case DataType::BF16:
+                values[i] = __bfloat162float(host.getMemPtr<__nv_bfloat16>()[i]);
+                break;
+            case DataType::FP8_E4M3:
+                values[i] = static_cast<float>(host.getMemPtr<__nv_fp8_e4m3>()[i]);
+                break;
+            case DataType::FP8_E5M2:
+                values[i] = static_cast<float>(host.getMemPtr<__nv_fp8_e5m2>()[i]);
+                break;
+            default:
+                ADD_FAILURE() << "not a narrow float";
+        }
     }
     return values;
 }
@@ -80,17 +103,30 @@ std::vector<float> gridValues(uint64_t count, uint32_t seed, float quantum, int3
 
 float bf16RoundToNearest(float x) { return __bfloat162float(__float2bfloat16(x)); }
 
-// A plain SGD (no momentum, no learning rate decay) on 16-bit weights, with its 16-bit gradient tensor.
-struct SgdOnTwoByteWeights {
+float roundToNearest(DataType dtype, float x) {
+    switch (dtype) {
+        case DataType::FP16:
+            return __half2float(thor::rounding::toFp16(x));
+        case DataType::FP8_E4M3:
+            return static_cast<float>(thor::rounding::toE4m3(x));
+        case DataType::FP8_E5M2:
+            return static_cast<float>(thor::rounding::toE5m2(x));
+        default:
+            return __bfloat162float(thor::rounding::toBf16(x));
+    }
+}
+
+// A plain SGD (no momentum, no learning rate decay) on narrow weights, with its gradient tensor of the same dtype.
+struct SgdOnNarrowWeights {
     Stream stream{gpuPlacement};
     Tensor weights;
     Sgd sgd;
     Tensor gradient;
 
-    SgdOnTwoByteWeights(uint64_t id, DataType weightsDataType, float learningRate, const std::vector<float>& initialWeights)
+    SgdOnNarrowWeights(uint64_t id, DataType weightsDataType, float learningRate, const std::vector<float>& initialWeights)
         : weights(gpuPlacement, TensorDescriptor(weightsDataType, {kRows, kCols})),
           sgd(id, learningRate, /*decay=*/0.0f, /*momentum=*/0.0f, /*useNesterovMomentum=*/false) {
-        writeGpuTwoByte(weights, initialWeights, stream);
+        writeGpuNarrow(weights, initialWeights, stream);
         sgd.compile(weights, stream);
         stream.synchronize();
         std::optional<Tensor> g = sgd.getWeightsGradient();
@@ -100,7 +136,7 @@ struct SgdOnTwoByteWeights {
     }
 
     void step(const std::vector<float>& rawGradient, uint32_t batchSize) {
-        writeGpuTwoByte(gradient, rawGradient, stream);
+        writeGpuNarrow(gradient, rawGradient, stream);
         sgd.updateWeights(batchSize);
         stream.synchronize();
     }
@@ -117,7 +153,7 @@ TEST(WeightsStochasticRounding, Bf16WeightsAreTheHostsStochasticRoundingOfTheExa
     const float step = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
 
     std::vector<float> expected = gridValues(kCount, 3, 1.0f / 16.0f, 64);
-    SgdOnTwoByteWeights f(4100, DataType::BF16, learningRate, expected);
+    SgdOnNarrowWeights f(4100, DataType::BF16, learningRate, expected);
 
     uint64_t awayFromNearest = 0;
     for (uint32_t s = 0; s < steps; ++s) {
@@ -131,7 +167,7 @@ TEST(WeightsStochasticRounding, Bf16WeightsAreTheHostsStochasticRoundingOfTheExa
         }
         f.step(rawGradient, batchSize);
 
-        const std::vector<float> actual = readGpuTwoByte(f.weights, f.stream);
+        const std::vector<float> actual = readGpuNarrow(f.weights, f.stream);
         ASSERT_EQ(actual.size(), kCount);
         for (uint64_t i = 0; i < kCount; ++i) {
             ASSERT_EQ(actual[i], expected[i]) << "step " << s << " weights at " << i;
@@ -154,7 +190,7 @@ TEST(WeightsStochasticRounding, Bf16WeightsFollowUpdatesUnderHalfABf16StepOnAver
 
     std::vector<float> initial(kCount);
     for (uint64_t k = 0; k < kCount; ++k) initial[k] = 1.0f + static_cast<float>(k) / 128.0f;
-    SgdOnTwoByteWeights f(4200, DataType::BF16, learningRate, initial);
+    SgdOnNarrowWeights f(4200, DataType::BF16, learningRate, initial);
 
     std::vector<float> rawGradient(kCount);
     for (uint64_t k = 0; k < kCount; ++k) rawGradient[k] = 1.0f + static_cast<float>(k % 8) / 8.0f;
@@ -173,7 +209,7 @@ TEST(WeightsStochasticRounding, Bf16WeightsFollowUpdatesUnderHalfABf16StepOnAver
         f.step(rawGradient, batchSize);
     }
 
-    const std::vector<float> actual = readGpuTwoByte(f.weights, f.stream);
+    const std::vector<float> actual = readGpuNarrow(f.weights, f.stream);
     ASSERT_EQ(actual.size(), kCount);
     double meanChange = 0.0;
     for (uint64_t i = 0; i < kCount; ++i) {
@@ -186,8 +222,8 @@ TEST(WeightsStochasticRounding, Bf16WeightsFollowUpdatesUnderHalfABf16StepOnAver
     EXPECT_NEAR(meanChange, meanFp32Change, 1.0 / 64.0);
 }
 
-// FP16 weights are rounded to nearest as before: an update of an eighth of an FP16 step never moves them. With no
-// state and no stochastically rounded weights, the rounding step does not advance.
+// FP16 weights are rounded to nearest by default (FP16's stochastic rounding is off): an update of an eighth of an FP16
+// step never moves them. With no state and no stochastically rounded weights, the rounding step does not advance.
 TEST(WeightsStochasticRounding, Fp16WeightsStayRoundedToNearest) {
     constexpr uint32_t batchSize = 4;
     constexpr uint32_t steps = 16;
@@ -195,12 +231,12 @@ TEST(WeightsStochasticRounding, Fp16WeightsStayRoundedToNearest) {
 
     std::vector<float> initial(kCount);
     for (uint64_t k = 0; k < kCount; ++k) initial[k] = 1.0f + static_cast<float>(k) / 1024.0f;
-    SgdOnTwoByteWeights f(4300, DataType::FP16, learningRate, initial);
+    SgdOnNarrowWeights f(4300, DataType::FP16, learningRate, initial);
 
     const std::vector<float> ones(kCount, 1.0f);
     for (uint32_t s = 0; s < steps; ++s) f.step(ones, batchSize);
 
-    const std::vector<float> actual = readGpuTwoByte(f.weights, f.stream);
+    const std::vector<float> actual = readGpuNarrow(f.weights, f.stream);
     ASSERT_EQ(actual.size(), kCount);
     for (uint64_t i = 0; i < kCount; ++i) {
         EXPECT_EQ(actual[i], initial[i]) << "weights at " << i;
@@ -208,16 +244,86 @@ TEST(WeightsStochasticRounding, Fp16WeightsStayRoundedToNearest) {
     EXPECT_EQ(f.sgd.getStateRoundStep(), 0U);
 }
 
+// w - step * g exact in FP32 with more significant bits than `dtype` holds: each update's weights equal the host's
+// rounding of the exact value with that update's weights seed, under the setting in force when SGD was compiled.
+static void expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(uint64_t id,
+                                                                DataType dtype,
+                                                                float learningRate,
+                                                                float weightQuantum,
+                                                                int32_t weightLevels,
+                                                                float gradientQuantum,
+                                                                int32_t gradientLevels,
+                                                                bool stochastic) {
+    SCOPED_TRACE(TensorDescriptor::getElementTypeName(dtype));
+    constexpr uint32_t batchSize = 4;
+    constexpr uint32_t steps = 5;
+    const float step = learningRate / (static_cast<float>(batchSize) * Loss::getLossScalingFactor());
+
+    std::vector<float> expected = gridValues(kCount, 3, weightQuantum, weightLevels);
+    SgdOnNarrowWeights f(id, dtype, learningRate, expected);
+
+    uint64_t awayFromNearest = 0;
+    for (uint32_t s = 0; s < steps; ++s) {
+        ASSERT_EQ(f.sgd.getStateRoundStep(), stochastic ? s : 0U);
+        const float seed = CustomOptimizer::weightsStochasticRoundSeed(s);
+        const std::vector<float> rawGradient = gridValues(kCount, 40 + s, gradientQuantum, gradientLevels);
+        for (uint64_t i = 0; i < kCount; ++i) {
+            const float exact = expected[i] - step * rawGradient[i];
+            const float nearest = roundToNearest(dtype, exact);
+            expected[i] = stochastic ? stochasticRound(dtype, exact, seed) : nearest;
+            awayFromNearest += expected[i] != nearest ? 1U : 0U;
+        }
+        f.step(rawGradient, batchSize);
+
+        const std::vector<float> actual = readGpuNarrow(f.weights, f.stream);
+        ASSERT_EQ(actual.size(), kCount);
+        for (uint64_t i = 0; i < kCount; ++i) {
+            ASSERT_EQ(actual[i], expected[i]) << "step " << s << " weights at " << i;
+        }
+    }
+    EXPECT_EQ(f.sgd.getStateRoundStep(), stochastic ? steps : 0U);
+    if (stochastic) {
+        EXPECT_GT(awayFromNearest, 0U) << "the data must tell stochastic rounding from rounding to nearest";
+    }
+}
+
+// FP16 weights with FP16's stochastic rounding turned on: w multiples of 1/16 under 4, steps multiples of 2^-11 (up to
+// 13 significant bits; FP16 holds 11).
+TEST(WeightsStochasticRounding, Fp16WeightsRoundStochasticallyWhenTheSettingSaysSo) {
+    const StochasticRoundingForTest set(thor::rounding::kStochasticRoundingDefault | thor::rounding::kStochasticRoundingFp16);
+    expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(
+        4500, DataType::FP16, std::ldexp(1.0f, -6) * Loss::getLossScalingFactor(), 1.0f / 16.0f, 64, 1.0f / 8.0f, 128, true);
+}
+
+// FP8 weights round stochastically by default. E4M3: w multiples of 1/4 under 4 (4 significant bits), gradients
+// multiples of 1/2 under 8, steps multiples of 2^-6 (up to 9 bits). E5M2: w multiples of 1/4 under 2 (3 bits),
+// gradients multiples of 1/2 under 4.
+TEST(WeightsStochasticRounding, Fp8WeightsRoundStochasticallyByDefault) {
+    const float learningRate = std::ldexp(1.0f, -3) * Loss::getLossScalingFactor();
+    expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(4600, DataType::FP8_E4M3, learningRate, 0.25f, 16, 0.5f, 16, true);
+    expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(4700, DataType::FP8_E5M2, learningRate, 0.25f, 8, 0.5f, 8, true);
+}
+
+// With a dtype's stochastic rounding turned off, its weights round to nearest, and with no state the rounding step
+// does not advance.
+TEST(WeightsStochasticRounding, WeightsRoundToNearestWhenTheSettingTurnsTheirDtypeOff) {
+    const StochasticRoundingForTest set(0U);
+    expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(4800, DataType::BF16, 0.125f, 1.0f / 16.0f, 64, 1.0f / 8.0f, 128, false);
+    const float learningRate = std::ldexp(1.0f, -3) * Loss::getLossScalingFactor();
+    expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(4900, DataType::FP8_E4M3, learningRate, 0.25f, 16, 0.5f, 16, false);
+    expectWeightsAreTheHostsRoundingOfTheExactSgdUpdate(5000, DataType::FP8_E5M2, learningRate, 0.25f, 8, 0.5f, 8, false);
+}
+
 // A weight whose update is zero is a BF16 value already, so its rounding is exact whatever the draw.
 TEST(WeightsStochasticRounding, Bf16WeightsWithAZeroUpdateStayExact) {
     constexpr uint32_t batchSize = 4;
     const std::vector<float> initial = gridValues(kCount, 7, 1.0f / 64.0f, 128);
-    SgdOnTwoByteWeights f(4400, DataType::BF16, /*learningRate=*/0.5f, initial);
+    SgdOnNarrowWeights f(4400, DataType::BF16, /*learningRate=*/0.5f, initial);
 
     const std::vector<float> zeros(kCount, 0.0f);
     for (uint32_t s = 0; s < 4; ++s) f.step(zeros, batchSize);
 
-    const std::vector<float> actual = readGpuTwoByte(f.weights, f.stream);
+    const std::vector<float> actual = readGpuNarrow(f.weights, f.stream);
     ASSERT_EQ(actual.size(), kCount);
     for (uint64_t i = 0; i < kCount; ++i) {
         EXPECT_EQ(actual[i], initial[i]) << "weights at " << i;

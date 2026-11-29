@@ -12,12 +12,14 @@
 
 namespace ThorImplementation {
 
-// How a state that follows the optimizer's state dtype option is rounded when it is stored in BF16.
+// How a state that follows the optimizer's state dtype option is rounded when it is stored narrower than FP32.
 enum class CustomOptimizerStateRounding {
-    // Stochastically (the default): a state updated by steps smaller than half of BF16's last place, as an
-    // exponential average with a decay near 1 is, still moves, and stays unbiased.
-    Stochastic,
-    // To nearest: for a state that never needs to creep, such as a running maximum.
+    // An accumulating store (the default): rounded as Thor's stochastic-rounding setting says for the storage dtype
+    // (Utilities/Common/RoundingSetting.h; stochastically for BF16 and FP8 by default, to nearest for FP16). Rounded
+    // stochastically, a state updated by steps smaller than half its last place, as an exponential average with a decay
+    // near 1 is, still moves, and stays unbiased.
+    Accumulating,
+    // To nearest, whatever the setting: for a state that never needs to creep, such as a running maximum.
     Nearest,
 };
 
@@ -27,10 +29,10 @@ struct CustomOptimizerStateSpec {
     std::optional<std::vector<uint64_t>> shape = std::nullopt;
     bool useWeightsDType = false;
     // The state's dtype is the optimizer's state dtype option (Optimizer::setStateDataType), not `dtype`, and the
-    // optimizer rounds its output into that dtype (`rounding` when BF16). The update expression returns the state's
+    // optimizer rounds its output into that dtype (as `rounding` says). The update expression returns the state's
     // new value in FP32 and uses that FP32 value for the rest of the update.
     bool followsStateDataType = false;
-    CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Stochastic;
+    CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Accumulating;
 
     static CustomOptimizerStateSpec sameShapeAsWeights(std::string name, DataType dtype = DataType::FP32) {
         return CustomOptimizerStateSpec{std::move(name), dtype, std::nullopt, false};
@@ -42,7 +44,7 @@ struct CustomOptimizerStateSpec {
 
     // A state of the weights' shape (or `shape`) stored in the optimizer's state dtype.
     static CustomOptimizerStateSpec optimizerState(std::string name,
-                                                   CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Stochastic,
+                                                   CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Accumulating,
                                                    std::optional<std::vector<uint64_t>> shape = std::nullopt) {
         CustomOptimizerStateSpec spec{std::move(name), DataType::FP32, std::move(shape), false};
         spec.followsStateDataType = true;
@@ -86,8 +88,8 @@ class CustomOptimizerUpdateContext {
     // The seed of this update's stochastic rounding (a runtime scalar; created once per expression).
     [[nodiscard]] Expression stateRoundSeed() const;
     [[nodiscard]] bool usesStateRoundSeed() const { return stateRoundSeed_.has_value(); }
-    // The seed of the BF16 weights' stochastic rounding (a runtime scalar of its own, so the weights' rounding does
-    // not repeat the states'; created once per expression).
+    // The seed of the weights' stochastic rounding (a runtime scalar of its own, so the weights' rounding does not
+    // repeat the states'; created once per expression).
     [[nodiscard]] Expression weightsRoundSeed() const;
     [[nodiscard]] bool usesWeightsRoundSeed() const { return weightsRoundSeed_.has_value(); }
 
@@ -166,9 +168,9 @@ class CustomOptimizer : public Optimizer {
 
     // The runtime scalar holding the stochastic rounding's seed (no optimizer's own scalar may take the name).
     static constexpr const char* kStateRoundSeedName = "stateRoundSeed";
-    // The runtime scalar holding the BF16 weights' rounding seed.
+    // The runtime scalar holding the weights' rounding seed.
     static constexpr const char* kWeightsRoundSeedName = "weightsRoundSeed";
-    // The BF16 weights' rounding seed at a rounding step: the seed of the step with some of its 24 bits flipped, so it
+    // The weights' rounding seed at a rounding step: the seed of the step with some of its 24 bits flipped, so it
     // differs from the states' seed of the same update (a weight and a state holding the same value round apart).
     [[nodiscard]] static float weightsStochasticRoundSeed(uint32_t step);
     // The hyperparameter-snapshot entry holding the rounding step.
@@ -194,7 +196,8 @@ class CustomOptimizer : public Optimizer {
     // Set once an update expression stores a state through the stochastic rounding: the runtime scalars then carry
     // the seed.
     bool roundsState_ = false;
-    // BF16 weights whose new value the update computes in FP32: stored rounded stochastically.
+    // Narrow weights whose new value the update computes in FP32, in a dtype the stochastic-rounding setting rounds
+    // stochastically: stored rounded stochastically.
     bool roundsWeights_ = false;
 };
 

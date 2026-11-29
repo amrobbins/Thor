@@ -2,7 +2,11 @@
 
 #include <curand.h>
 #include <curand_kernel.h>
+#include <cmath>
+#include <limits>
 #include <optional>
+#include <random>
+#include <type_traits>
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 
@@ -11,101 +15,135 @@
 using namespace ThorImplementation;
 using namespace std;
 
+// A fill value into the element type: castToStorage, the CPU fill's rule (FP64 through FP32 into the narrow floats).
 template <typename DATA_TYPE, typename VALUE_TYPE>
 __device__ inline DATA_TYPE castGpuFillValue(VALUE_TYPE value) {
     return ThorLowPrecision::castToStorage<DATA_TYPE>(value);
 }
 
-template <>
-__device__ inline half castGpuFillValue<half, float>(float value) {
-    return __float2half(value);
-}
+// Tensor::fillRandom on the GPU (initializers, tests, benchmarks). Philox4x32-10 with one subsequence a thread:
+// curand_init on it only sets a counter, where XORWOW's (the former generator) skips ahead to the subsequence by a
+// matrix power a thread. A grid-stride loop on 64-bit indices, four consecutive elements a thread a step.
+// - Floating types: minValue + u x range, u in (0, 1] (curand_uniform; FP64, and a range past FLT_MAX, from
+//   curand_uniform2_double), clamped to [minValue, maxValue] against rounding.
+// - Integer types and BOOLEAN: uniform integers in [trunc(minValue), trunc(maxValue)], as the CPU fill's
+//   uniform_int_distribution: lo + the high 64 bits of r x count for a 64-bit random r (count 0 is the whole 64-bit
+//   range: r itself). Exact at every width; the bias is at most count / 2^64.
+namespace {
 
-template <>
-__device__ inline __nv_bfloat16 castGpuFillValue<__nv_bfloat16, float>(float value) {
-    return __float2bfloat16(value);
-}
+constexpr uint32_t kFillRandomThreads = 256;
+constexpr uint64_t kFillRandomMostBlocks = 4096;
 
-// CUDA kernel to set random values in GPU device memory
 template <typename DATA_TYPE, typename SCALE_TYPE>
-__global__ void setRandomValues(DATA_TYPE *mem, uint64_t numElements, SCALE_TYPE minValue, SCALE_TYPE range, uint64_t seed) {
-    uint64_t offset = 4 * blockIdx.x * blockDim.x + threadIdx.x;
-    if (offset >= numElements)
-        return;
-
-    curandState_t state;
-    curand_init(seed, offset, 0, &state);
-    SCALE_TYPE randomValue = curand_uniform(&state) * range + minValue;
-    mem[offset] = castGpuFillValue<DATA_TYPE>(randomValue);
-
-    offset += blockDim.x;
-    if (offset >= numElements)
-        return;
-    randomValue = curand_uniform(&state) * range + minValue;
-    mem[offset] = castGpuFillValue<DATA_TYPE>(randomValue);
-
-    offset += blockDim.x;
-    if (offset >= numElements)
-        return;
-    randomValue = curand_uniform(&state) * range + minValue;
-    mem[offset] = castGpuFillValue<DATA_TYPE>(randomValue);
-
-    offset += blockDim.x;
-    if (offset >= numElements)
-        return;
-    randomValue = curand_uniform(&state) * range + minValue;
-    mem[offset] = castGpuFillValue<DATA_TYPE>(randomValue);
+__global__ void setRandomFloatingValues(
+    DATA_TYPE *mem, uint64_t numElements, SCALE_TYPE minValue, SCALE_TYPE range, SCALE_TYPE maxValue, uint64_t seed) {
+    const uint64_t thread = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, thread, 0, &state);
+    for (uint64_t first = thread * 4; first < numElements; first += stride * 4) {
+        SCALE_TYPE u[4];
+        if constexpr (std::is_same_v<SCALE_TYPE, double>) {
+            const double2 a = curand_uniform2_double(&state);
+            const double2 b = curand_uniform2_double(&state);
+            u[0] = a.x;
+            u[1] = a.y;
+            u[2] = b.x;
+            u[3] = b.y;
+        } else {
+            const float4 a = curand_uniform4(&state);
+            u[0] = a.x;
+            u[1] = a.y;
+            u[2] = a.z;
+            u[3] = a.w;
+        }
+#pragma unroll
+        for (uint32_t k = 0; k < 4; ++k) {
+            if (first + k < numElements) {
+                SCALE_TYPE value = u[k] * range + minValue;
+                value = value < minValue ? minValue : (value > maxValue ? maxValue : value);
+                mem[first + k] = castGpuFillValue<DATA_TYPE>(value);
+            }
+        }
+    }
 }
 
-// Function to set random values in GPU device memory
+template <typename DATA_TYPE>
+__device__ __forceinline__ DATA_TYPE integerOfBits(uint64_t bits) {
+    if constexpr (std::is_same_v<DATA_TYPE, bool>) {
+        return bits != 0;
+    } else if constexpr (std::is_signed_v<DATA_TYPE>) {
+        return static_cast<DATA_TYPE>(static_cast<int64_t>(bits));
+    } else {
+        return static_cast<DATA_TYPE>(bits);
+    }
+}
+
+// lo: the lowest value's bits (two's complement for a signed type); count: the number of values (0: 2^64).
+template <typename DATA_TYPE>
+__global__ void setRandomIntegerValues(DATA_TYPE *mem, uint64_t numElements, uint64_t lo, uint64_t count, uint64_t seed) {
+    const uint64_t thread = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    curandStatePhilox4_32_10_t state;
+    curand_init(seed, thread, 0, &state);
+    for (uint64_t first = thread * 4; first < numElements; first += stride * 4) {
+        const uint4 a = curand4(&state);
+        const uint4 b = curand4(&state);
+        const uint64_t r[4] = {(uint64_t(a.x) << 32) | a.y, (uint64_t(a.z) << 32) | a.w, (uint64_t(b.x) << 32) | b.y,
+                               (uint64_t(b.z) << 32) | b.w};
+#pragma unroll
+        for (uint32_t k = 0; k < 4; ++k) {
+            if (first + k < numElements) {
+                const uint64_t offset = count == 0 ? r[k] : __umul64hi(r[k], count);
+                mem[first + k] = integerOfBits<DATA_TYPE>(lo + offset);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+// The range is fillRandom's, already checked against the type (refuseRandomRangeOutsideType) and ordered.
 template <typename DATA_TYPE>
 void Tensor::launchGpuFillRandom(void *mem, uint64_t numElements, double minValue, double maxValue, Stream stream) {
+    if (numElements == 0)
+        return;
     random_device rd;
-    uint64_t seed = Tensor::Tensor::getThreadIdHash64(rd());
-    int blockSize = 256;
-    int gridSize = (numElements + (4 * blockSize) - 1) / (4 * blockSize);
+    const uint64_t seed = Tensor::getThreadIdHash64(rd());
+    const uint64_t steps = (numElements + 3) / 4;
+    uint64_t blocks = (steps + kFillRandomThreads - 1) / kFillRandomThreads;
+    if (blocks > kFillRandomMostBlocks)
+        blocks = kFillRandomMostBlocks;
+    const dim3 grid(static_cast<uint32_t>(blocks));
+    DATA_TYPE *typed = static_cast<DATA_TYPE *>(mem);
 
-    double range = maxValue - minValue;
-    const bool useDoubleScale = abs(maxValue) > 1000000 || abs(minValue) > 1000000 || abs(range) > 1000000 || sizeof(DATA_TYPE) >= 8;
-
-    if constexpr (is_same<DATA_TYPE, half>::value) {
-        setRandomValues<half, float><<<gridSize, blockSize, 0, stream>>>((half *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, __nv_bfloat16>::value) {
-        setRandomValues<__nv_bfloat16, float><<<gridSize, blockSize, 0, stream>>>((__nv_bfloat16 *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, __nv_fp8_e4m3>::value) {
-        setRandomValues<__nv_fp8_e4m3, float><<<gridSize, blockSize, 0, stream>>>((__nv_fp8_e4m3 *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, __nv_fp8_e5m2>::value) {
-        setRandomValues<__nv_fp8_e5m2, float><<<gridSize, blockSize, 0, stream>>>((__nv_fp8_e5m2 *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, double>::value) {
-        setRandomValues<double, double><<<gridSize, blockSize, 0, stream>>>((double *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, int64_t>::value) {
-        setRandomValues<int64_t, double><<<gridSize, blockSize, 0, stream>>>((int64_t *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, uint64_t>::value) {
-        setRandomValues<uint64_t, double><<<gridSize, blockSize, 0, stream>>>((uint64_t *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, int32_t>::value) {
-        if (useDoubleScale)
-            setRandomValues<int32_t, double><<<gridSize, blockSize, 0, stream>>>((int32_t *)mem, numElements, minValue, range, seed);
-        else
-            setRandomValues<int32_t, float><<<gridSize, blockSize, 0, stream>>>((int32_t *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, uint32_t>::value) {
-        if (useDoubleScale)
-            setRandomValues<uint32_t, double><<<gridSize, blockSize, 0, stream>>>((uint32_t *)mem, numElements, minValue, range, seed);
-        else
-            setRandomValues<uint32_t, float><<<gridSize, blockSize, 0, stream>>>((uint32_t *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, float>::value) {
-        setRandomValues<float, float><<<gridSize, blockSize, 0, stream>>>((float *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, int8_t>::value) {
-        setRandomValues<int8_t, float><<<gridSize, blockSize, 0, stream>>>((int8_t *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, int16_t>::value) {
-        setRandomValues<int16_t, float><<<gridSize, blockSize, 0, stream>>>((int16_t *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, uint8_t>::value) {
-        setRandomValues<uint8_t, float><<<gridSize, blockSize, 0, stream>>>((uint8_t *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, uint16_t>::value) {
-        setRandomValues<uint16_t, float><<<gridSize, blockSize, 0, stream>>>((uint16_t *)mem, numElements, minValue, range, seed);
-    } else if constexpr (is_same<DATA_TYPE, bool>::value) {
-        setRandomValues<bool, float><<<gridSize, blockSize, 0, stream>>>((bool *)mem, numElements, minValue, range, seed);
+    if constexpr (std::is_integral_v<DATA_TYPE>) {
+        uint64_t lo = 0;  // BOOLEAN: {0, 1}
+        uint64_t hi = 1;
+        if constexpr (std::is_signed_v<DATA_TYPE>) {
+            lo = static_cast<uint64_t>(static_cast<int64_t>(std::trunc(minValue)));
+            hi = static_cast<uint64_t>(static_cast<int64_t>(std::trunc(maxValue)));
+        } else if constexpr (!std::is_same_v<DATA_TYPE, bool>) {
+            lo = static_cast<uint64_t>(std::trunc(minValue));
+            hi = static_cast<uint64_t>(std::trunc(maxValue));
+        }
+        const uint64_t count = hi - lo + 1;  // wraps to 0 for the whole 64-bit range
+        setRandomIntegerValues<DATA_TYPE><<<grid, kFillRandomThreads, 0, stream>>>(typed, numElements, lo, count, seed);
     } else {
-        THOR_UNREACHABLE();
+        const double range = maxValue - minValue;
+        // FP64 in double; so is a range past FLT_MAX (FP32 and BF16 bounds can make one), which is inf in float.
+        if constexpr (std::is_same_v<DATA_TYPE, double> || std::is_same_v<DATA_TYPE, float> ||
+                      std::is_same_v<DATA_TYPE, __nv_bfloat16>) {
+            if (std::is_same_v<DATA_TYPE, double> || std::fabs(range) > static_cast<double>(numeric_limits<float>::max())) {
+                setRandomFloatingValues<DATA_TYPE, double>
+                    <<<grid, kFillRandomThreads, 0, stream>>>(typed, numElements, minValue, range, maxValue, seed);
+                return;
+            }
+        }
+        if constexpr (!std::is_same_v<DATA_TYPE, double>) {
+            setRandomFloatingValues<DATA_TYPE, float><<<grid, kFillRandomThreads, 0, stream>>>(
+                typed, numElements, static_cast<float>(minValue), static_cast<float>(range), static_cast<float>(maxValue), seed);
+        }
     }
 }
 
@@ -125,108 +163,49 @@ template void Tensor::launchGpuFillRandom<uint32_t>(void *mem, uint64_t numEleme
 template void Tensor::launchGpuFillRandom<uint64_t>(void *mem, uint64_t numElements, double minValue, double maxValue, Stream stream);
 template void Tensor::launchGpuFillRandom<bool>(void *mem, uint64_t numElements, double minValue, double maxValue, Stream stream);
 
+// Tensor::fill on the GPU: one grid-stride kernel for every width, on 64-bit indices. Whole 16-byte vectors where the
+// pointer is 16-byte aligned (every Thor allocation is), then the tail element by element, so nothing past the last
+// element is written; element by element throughout otherwise.
 template <typename DATA_TYPE>
-__global__ void fillValue1B(DATA_TYPE value, DATA_TYPE *mem, uint64_t numElements) {
-    uint64_t offset = blockIdx.x * 4096 + threadIdx.x * 16;
-    if (offset >= numElements)
-        return;
-    uint64_t offset16Elements = offset >> 4;
-
-    DATA_TYPE buffer[16];
-    buffer[0] = value;
-    buffer[1] = value;
-    buffer[2] = value;
-    buffer[3] = value;
-    buffer[4] = value;
-    buffer[5] = value;
-    buffer[6] = value;
-    buffer[7] = value;
-    buffer[8] = value;
-    buffer[9] = value;
-    buffer[10] = value;
-    buffer[11] = value;
-    buffer[12] = value;
-    buffer[13] = value;
-    buffer[14] = value;
-    buffer[15] = value;
-
-    ((float4 *)mem)[offset16Elements] = ((float4 *)buffer)[0];
-}
-
-template <typename DATA_TYPE>
-__global__ void fillValue2B(DATA_TYPE value, DATA_TYPE *mem, uint64_t numElements) {
-    uint64_t offset = blockIdx.x * 2048 + threadIdx.x * 8;
-    if (offset >= numElements)
-        return;
-    uint64_t offset8Elements = offset >> 3;
-
-    DATA_TYPE buffer[8];
-    buffer[0] = value;
-    buffer[1] = value;
-    buffer[2] = value;
-    buffer[3] = value;
-    buffer[4] = value;
-    buffer[5] = value;
-    buffer[6] = value;
-    buffer[7] = value;
-
-    ((float4 *)mem)[offset8Elements] = ((float4 *)buffer)[0];
-}
-
-template <typename DATA_TYPE>
-__global__ void fillValue4B(DATA_TYPE value, DATA_TYPE *mem, uint64_t numElements) {
-    uint64_t offset = blockIdx.x * 1024 + threadIdx.x * 4;
-    if (offset >= numElements)
-        return;
-    uint64_t offset4Elements = offset >> 2;
-
-    DATA_TYPE buffer[4];
-    buffer[0] = value;
-    buffer[1] = value;
-    buffer[2] = value;
-    buffer[3] = value;
-
-    ((float4 *)mem)[offset4Elements] = ((float4 *)buffer)[0];
-}
-
-template <typename DATA_TYPE>
-__global__ void fillValue8B(DATA_TYPE value, DATA_TYPE *mem, uint64_t numElements) {
-    uint64_t offset = blockIdx.x * 512 + threadIdx.x * 2;
-    if (offset >= numElements)
-        return;
-    uint64_t offset2Elements = offset >> 1;
-
-    DATA_TYPE buffer[2];
-    buffer[0] = value;
-    buffer[1] = value;
-
-    ((float4 *)mem)[offset2Elements] = ((float4 *)buffer)[0];
+__global__ void fillValue(DATA_TYPE value, DATA_TYPE *mem, uint64_t numElements, bool vectors) {
+    constexpr uint32_t kPerVector = 16 / sizeof(DATA_TYPE);
+    const uint64_t thread = uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = uint64_t(gridDim.x) * blockDim.x;
+    uint64_t scalarFirst = 0;
+    if (vectors) {
+        uint64_t word = 0;  // the value's bits, repeated across 64 bits
+        memcpy(&word, &value, sizeof(DATA_TYPE));
+#pragma unroll
+        for (uint32_t width = 8 * sizeof(DATA_TYPE); width < 64; width *= 2)
+            word |= word << width;
+        const ulonglong2 pattern = make_ulonglong2(word, word);
+        const uint64_t numVectors = numElements / kPerVector;
+        ulonglong2 *vectorMem = reinterpret_cast<ulonglong2 *>(mem);
+        for (uint64_t v = thread; v < numVectors; v += stride)
+            vectorMem[v] = pattern;
+        scalarFirst = numVectors * kPerVector;
+    }
+    for (uint64_t e = scalarFirst + thread; e < numElements; e += stride)
+        mem[e] = value;
 }
 
 template <typename T>
 void Tensor::launchFillValueGpuKernel(T value, T *mem, uint64_t numElements, uint32_t deviceNum, Stream stream) {
     THOR_THROW_IF_FALSE(getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
+    static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8);
     uint32_t gpuNum = getPlacement().getDeviceNum();
     ScopedGpu scopedGpu(gpuNum);
+    if (numElements == 0)
+        return;
 
-    dim3 blockSize(256);
-    if constexpr (is_same<T, uint8_t>::value || is_same<T, int8_t>::value || is_same<T, bool>::value || is_same<T, __nv_fp8_e4m3>::value ||
-                  is_same<T, __nv_fp8_e5m2>::value) {
-        dim3 gridSize((numElements + 4095) / 4096);
-        fillValue1B<T><<<gridSize, blockSize, 0, stream>>>(value, mem, numElements);
-    } else if constexpr (is_same<T, half>::value || is_same<T, __nv_bfloat16>::value || is_same<T, uint16_t>::value ||
-                         is_same<T, int16_t>::value) {
-        dim3 gridSize((numElements + 2047) / 2048);
-        fillValue2B<T><<<gridSize, blockSize, 0, stream>>>(value, mem, numElements);
-    } else if constexpr (is_same<T, float>::value || is_same<T, uint32_t>::value || is_same<T, int32_t>::value) {
-        dim3 gridSize((numElements + 1023) / 1024);
-        fillValue4B<T><<<gridSize, blockSize, 0, stream>>>(value, mem, numElements);
-    } else if constexpr (is_same<T, double>::value || is_same<T, uint64_t>::value || is_same<T, int64_t>::value) {
-        dim3 gridSize((numElements + 511) / 512);
-        fillValue8B<T><<<gridSize, blockSize, 0, stream>>>(value, mem, numElements);
-    } else {
-        THOR_UNREACHABLE();
-    }
+    constexpr uint32_t kThreads = 256;
+    constexpr uint64_t kMostBlocks = 4096;
+    const bool vectors = reinterpret_cast<uintptr_t>(mem) % 16 == 0;
+    const uint64_t work = vectors ? (numElements + 16 / sizeof(T) - 1) / (16 / sizeof(T)) : numElements;
+    uint64_t blocks = (work + kThreads - 1) / kThreads;
+    if (blocks > kMostBlocks)
+        blocks = kMostBlocks;
+    fillValue<T><<<dim3(static_cast<uint32_t>(blocks)), kThreads, 0, stream>>>(value, mem, numElements, vectors);
 }
 
 template void Tensor::launchFillValueGpuKernel<half>(half value, half *mem, uint64_t numElements, uint32_t deviceNum, Stream stream);
@@ -261,7 +240,7 @@ __global__ void fillIdentityOnes(DATA_TYPE *mem, uint32_t N) {
     if (index >= N)
         return;
 
-    mem[index * N + index] = castGpuFillValue<DATA_TYPE>(1.0f);
+    mem[uint64_t(index) * N + index] = castGpuFillValue<DATA_TYPE>(1.0f);  // N x N passes 2^32 from N = 65536
 }
 
 void Tensor::fillGpuIdentityMatrixOnes(Stream stream) {

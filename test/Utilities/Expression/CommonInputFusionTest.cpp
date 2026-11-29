@@ -1439,7 +1439,7 @@ TEST(CudaSourceEmitter, Bf16SpecialFunctionsNeverNarrowThroughFp16) {
     EXPECT_NE(source.find("tanhf(float("), std::string::npos);
     EXPECT_NE(source.find("normcdff(float("), std::string::npos);
     EXPECT_EQ(source.find("float(half(float("), std::string::npos);
-    EXPECT_EQ(source.find("__float22half2_rn(__bfloat1622float2"), std::string::npos);
+    EXPECT_EQ(source.find("thor::rounding::toFp16x2(__bfloat1622float2"), std::string::npos);
 }
 
 TEST(CudaSourceEmitter, Fp8E4M3CastsUseExplicitSatfiniteIntrinsics) {
@@ -1454,8 +1454,8 @@ TEST(CudaSourceEmitter, Fp8E4M3CastsUseExplicitSatfiniteIntrinsics) {
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     const std::string source = CudaSourceEmitter::emitFlat(stages[0], "fp8_e4m3_satfinite_cast");
 
-    EXPECT_NE(source.find("__nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E4M3)"), std::string::npos);
-    EXPECT_NE(source.find("thor_to_fp8_e4m3_satfinite("), std::string::npos);
+    EXPECT_NE(source.find("#include \"thor/Rounding.h\""), std::string::npos);  // its toE4m3 / toE5m2 are satfinite
+    EXPECT_NE(source.find("thor::rounding::toE4m3("), std::string::npos);
 }
 
 TEST(CudaSourceEmitter, Fp8E5M2CastsUseExplicitSatfiniteIntrinsicsWithoutFp16Staging) {
@@ -1470,8 +1470,8 @@ TEST(CudaSourceEmitter, Fp8E5M2CastsUseExplicitSatfiniteIntrinsicsWithoutFp16Sta
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     const std::string source = CudaSourceEmitter::emitFlat(stages[0], "fp8_e5m2_satfinite_cast");
 
-    EXPECT_NE(source.find("__nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E5M2)"), std::string::npos);
-    EXPECT_NE(source.find("thor_to_fp8_e5m2_satfinite("), std::string::npos);
+    EXPECT_NE(source.find("#include \"thor/Rounding.h\""), std::string::npos);  // its toE4m3 / toE5m2 are satfinite
+    EXPECT_NE(source.find("thor::rounding::toE5m2("), std::string::npos);
     EXPECT_EQ(source.find("__NV_NOSAT"), std::string::npos);
     EXPECT_EQ(source.find("__nv_fp8_e5m2("), std::string::npos);
 }

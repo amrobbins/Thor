@@ -270,7 +270,8 @@ void FiniteCheck::compileImpl() {
         return;
 
     ScopedGpu scopedGpu(featureInput.value().getPlacement().getDeviceNum());
-    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&gpuResult), sizeof(FiniteCheckResult)));
+    // The result, then (256-byte aligned) the kernel's workspace.
+    CUDA_CHECK(cudaMalloc(reinterpret_cast<void **>(&gpuResult), gpuWorkspaceOffset() + finiteCheckWorkspaceBytes()));
 }
 
 void FiniteCheck::cleanup() {
@@ -352,6 +353,7 @@ void FiniteCheck::checkTensor(const Tensor &tensor, const char *direction, const
         // FiniteCheck is deliberately a debugging barrier. A host-visible report and a
         // synchronous exception require knowing the result before downstream work is submitted.
         stream.synchronize();
+        finishFiniteCheck(result, tensor.getMemPtr(), tensor.getDataType(), gpuWorkspace(), maxReportedIndices, stream);
     }
 
     if (result.totalNonFinite == 0)
@@ -415,6 +417,7 @@ void FiniteCheck::checkRaggedTensor(const Tensor &tensor, const char *direction,
                                 stream);
         CUDA_CHECK(cudaMemcpyAsync(&result, gpuResult, sizeof(FiniteCheckResult), cudaMemcpyDeviceToHost, stream.getStream()));
         stream.synchronize();
+        finishFiniteCheck(result, tensor.getMemPtr(), tensor.getDataType(), gpuWorkspace(), maxReportedIndices, stream);
     }
 
     if (result.totalNonFinite == 0)

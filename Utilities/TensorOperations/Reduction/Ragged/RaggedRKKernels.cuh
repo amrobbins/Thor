@@ -20,6 +20,7 @@
 //     the run) are stored by a pass of W ends per round.
 // The boundary records are raggedRecordLayout(ranges, D): the range's key (K tile 0's CTA), and each column's head
 // and tail values (each K tile's CTA its own columns).
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/TensorOperations/Reduction/Ragged/RaggedKRKernels.cuh"
 #include "Utilities/TensorOperations/Reduction/Ragged/RaggedRKWalk.h"
 
@@ -73,11 +74,11 @@ __device__ __forceinline__ void raggedRKStoreChunk(void* output, DataType output
             for (uint32_t k = 0; k < V / 2; ++k) {
                 uint32_t lo, hi;
                 if (output_dtype == DataType::FP16) {
-                    lo = __half_as_ushort(__float2half_rn(v[2 * k]));
-                    hi = __half_as_ushort(__float2half_rn(v[2 * k + 1]));
+                    lo = __half_as_ushort(thor::rounding::toFp16(v[2 * k]));
+                    hi = __half_as_ushort(thor::rounding::toFp16(v[2 * k + 1]));
                 } else {
-                    lo = __bfloat16_as_ushort(__float2bfloat16_rn(v[2 * k]));
-                    hi = __bfloat16_as_ushort(__float2bfloat16_rn(v[2 * k + 1]));
+                    lo = __bfloat16_as_ushort(thor::rounding::toBf16(v[2 * k]));
+                    hi = __bfloat16_as_ushort(thor::rounding::toBf16(v[2 * k + 1]));
                 }
                 pairs[k] = lo | (hi << 16);
             }

@@ -24,6 +24,17 @@
 namespace ThorImplementation {
 namespace {
 
+// The stochastic-round ops' device functions for the targets the update's expression rounds to (none if it has none).
+std::string sparseStochasticRoundSource(const PhysicalOutputs& outputs) {
+    unsigned int targets = 0;
+    if (!outputs.expr) return std::string();
+    for (const ExprNode& node : outputs.expr->nodes) {
+        if (Expression::isStochasticRoundOp(node.op))
+            targets |= stochasticRoundTargetBit(Expression::stochasticRoundTarget(node.op));
+    }
+    return targets == 0 ? std::string() : stochasticRoundDeviceSource(targets);
+}
+
 
 std::string dtypeName(DataType dtype) { return TensorDescriptor::getElementTypeName(dtype); }
 
@@ -218,6 +229,9 @@ bool isBinaryOpSupported(ExprOp op) {
         case ExprOp::MIN:
         case ExprOp::MAX:
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             return true;
         default:
             return false;
@@ -241,8 +255,11 @@ std::string binaryExpr(ExprOp op, const std::string& lhs, const std::string& rhs
         case ExprOp::MAX:
             return "fmaxf(" + lhs + ", " + rhs + ")";
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             // Values here are FP32 whatever the node's output dtype; the store converts, exactly for this one.
-            return "thor_stochastic_round_bf16(" + lhs + ", " + rhs + ")";
+            return std::string(stochasticRoundDeviceFunction(Expression::stochasticRoundTarget(op))) + "(" + lhs + ", " + rhs + ")";
         default:
             throw std::runtime_error("Unsupported sparse row binary expression op.");
     }
@@ -386,9 +403,13 @@ std::string vectorBinaryExpr(ExprOp op, const std::string& lhs, const std::strin
             return "make_float4(fmaxf(" + lhs + ".x, " + rhs + ".x), fmaxf(" + lhs + ".y, " + rhs + ".y), fmaxf(" + lhs + ".z, " + rhs +
                    ".z), fmaxf(" + lhs + ".w, " + rhs + ".w))";
         case ExprOp::STOCHASTIC_ROUND_BF16:
-            return "make_float4(thor_stochastic_round_bf16(" + lhs + ".x, " + rhs + ".x), thor_stochastic_round_bf16(" + lhs + ".y, " +
-                   rhs + ".y), thor_stochastic_round_bf16(" + lhs + ".z, " + rhs + ".z), thor_stochastic_round_bf16(" + lhs + ".w, " +
-                   rhs + ".w))";
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2: {
+            const std::string f = stochasticRoundDeviceFunction(Expression::stochasticRoundTarget(op));
+            return "make_float4(" + f + "(" + lhs + ".x, " + rhs + ".x), " + f + "(" + lhs + ".y, " + rhs + ".y), " + f + "(" + lhs +
+                   ".z, " + rhs + ".z), " + f + "(" + lhs + ".w, " + rhs + ".w))";
+        }
         default:
             throw std::runtime_error("Unsupported sparse row vector binary expression op.");
     }
@@ -456,8 +477,8 @@ void appendTwoByteVector4Helpers(std::ostringstream& ss, bool includeMasked) {
         const char* fromFloat;
     };
     static constexpr TwoByteType kTypes[] = {
-        {"__half", "__half2", "__half22float2", "__floats2half2_rn", "__half2float", "__float2half_rn"},
-        {"__nv_bfloat16", "__nv_bfloat162", "__bfloat1622float2", "__floats2bfloat162_rn", "__bfloat162float", "__float2bfloat16"},
+        {"__half", "__half2", "__half22float2", "thor::rounding::toFp16x2", "__half2float", "thor::rounding::toFp16"},
+        {"__nv_bfloat16", "__nv_bfloat162", "__bfloat1622float2", "thor::rounding::toBf16x2", "__bfloat162float", "thor::rounding::toBf16"},
     };
     for (const TwoByteType& t : kTypes) {
         const std::string scalar = t.scalar;
@@ -556,8 +577,9 @@ std::string emitVector4KernelSource(const PhysicalOutputs& outputs,
     std::ostringstream ss;
     ss << "#include <cuda_fp16.h>\n";
     ss << "#include <cuda_bf16.h>\n";
+    ss << thor::rounding::jitInclude(/*fp16=*/true, /*bf16=*/true, /*fp8=*/false);  // rows are FP32, FP16 or BF16
     ss << "\n";
-    ss << kStochasticRoundBf16DeviceSource;
+    ss << sparseStochasticRoundSource(outputs);
     ss << R"(__device__ __forceinline__ float thor_digammaf(float x) {
   constexpr float pi = 3.14159265358979323846264338327950288f;
   if (isnan(x)) return x;
@@ -765,17 +787,18 @@ std::string emitKernelSource(const PhysicalOutputs& outputs,
     std::ostringstream ss;
     ss << "#include <cuda_fp16.h>\n";
     ss << "#include <cuda_bf16.h>\n";
+    ss << thor::rounding::jitInclude(/*fp16=*/true, /*bf16=*/true, /*fp8=*/false);  // rows are FP32, FP16 or BF16
     ss << "\n";
-    ss << kStochasticRoundBf16DeviceSource;
+    ss << sparseStochasticRoundSource(outputs);
     ss << "__device__ __forceinline__ float thor_sparse_load_float(const float* p, unsigned long long i) { return p[i]; }\n";
     ss << "__device__ __forceinline__ float thor_sparse_load_float(const __half* p, unsigned long long i) { return __half2float(p[i]); }\n";
     ss << "__device__ __forceinline__ float thor_sparse_load_float(const __nv_bfloat16* p, unsigned long long i) { return "
           "__bfloat162float(p[i]); }\n";
     ss << "__device__ __forceinline__ void thor_sparse_store_float(float* p, unsigned long long i, float v) { p[i] = v; }\n";
-    ss << "__device__ __forceinline__ void thor_sparse_store_float(__half* p, unsigned long long i, float v) { p[i] = __float2half_rn(v); "
-          "}\n";
+    ss << "__device__ __forceinline__ void thor_sparse_store_float(__half* p, unsigned long long i, float v) { p[i] = "
+          "thor::rounding::toFp16(v); }\n";
     ss << "__device__ __forceinline__ void thor_sparse_store_float(__nv_bfloat16* p, unsigned long long i, float v) { p[i] = "
-          "__float2bfloat16(v); }\n\n";
+          "thor::rounding::toBf16(v); }\n\n";
 
     ss << "extern \"C\" __global__\n";
     ss << "void " << kernelName << "(const " << rowType << "* rows, const " << rowType << "* num_rows";
@@ -1146,10 +1169,11 @@ SparseRowUpdateFusionBuild buildSparseRowUpdateFusionBuild(
     return build;
 }
 
-std::string emitSparseRowUpdateFusionHelperSource() {
+std::string emitSparseRowUpdateFusionHelperSource(const PhysicalOutputs& outputs) {
     // Match the embedding reducer's odd-D policy: full FP32 vectors stay vectorized
     // even when row starts are not 16-byte aligned; only the final tail is scalar-masked.
     std::ostringstream ss;
+    ss << thor::rounding::jitInclude(/*fp16=*/true, /*bf16=*/true, /*fp8=*/false);  // the two-byte helpers' conversions
     ss << "__device__ __forceinline__ float4 thor_sparse_load_float4(const float* p, unsigned long long i) { return "
           "*reinterpret_cast<const float4*>(p + i); }\n";
     ss << "__device__ __forceinline__ float4 thor_sparse_load_float4_full(const float* p, unsigned long long i) {\n";
@@ -1181,7 +1205,7 @@ std::string emitSparseRowUpdateFusionHelperSource() {
     ss << "  if (lanes > 3U) p[i + 3ULL] = v.w;\n";
     ss << "}\n";
     appendTwoByteVector4Helpers(ss, /*includeMasked=*/true);
-    ss << kStochasticRoundBf16DeviceSource;
+    ss << sparseStochasticRoundSource(outputs);
     ss << "\n";
     return ss.str();
 }
@@ -1193,7 +1217,7 @@ SparseRowUpdateFusionSource emitVector4SparseRowUpdateFusionSource(
     const std::unordered_map<std::string, std::string>& localDenseLogicalInputExpressions,
     bool fullVectorRows) {
     SparseRowUpdateFusionSource source;
-    source.helperSource = emitSparseRowUpdateFusionHelperSource();
+    source.helperSource = emitSparseRowUpdateFusionHelperSource(outputs);
     source.outputSlots = outputSlots;
 
     std::ostringstream parameters;

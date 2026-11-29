@@ -53,8 +53,8 @@ vector<CustomOptimizerStateSpec> factoredStateSpecs(const vector<uint64_t>& weig
     columnShape[columnShape.size() - 2] = 1;
 
     return {
-        CustomOptimizerStateSpec::optimizerState("row_second_moment", CustomOptimizerStateRounding::Stochastic, rowShape),
-        CustomOptimizerStateSpec::optimizerState("column_second_moment", CustomOptimizerStateRounding::Stochastic, columnShape),
+        CustomOptimizerStateSpec::optimizerState("row_second_moment", CustomOptimizerStateRounding::Accumulating, rowShape),
+        CustomOptimizerStateSpec::optimizerState("column_second_moment", CustomOptimizerStateRounding::Accumulating, columnShape),
     };
 }
 

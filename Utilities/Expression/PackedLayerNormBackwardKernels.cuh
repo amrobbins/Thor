@@ -35,6 +35,8 @@
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+
+#include "Utilities/Common/LowPrecisionFloat.h"
 #endif
 
 namespace ThorImplementation {
@@ -126,26 +128,14 @@ template <typename T>
 __device__ __forceinline__ float toF(T v) {
     return static_cast<float>(v);
 }
-template <typename T>
-__device__ __forceinline__ T fromF(float v) {
-    return static_cast<T>(v);
-}
 #if defined(__CUDACC__)
 template <>
 __device__ __forceinline__ float toF<__half>(__half v) {
     return __half2float(v);
 }
 template <>
-__device__ __forceinline__ __half fromF<__half>(float v) {
-    return __float2half_rn(v);
-}
-template <>
 __device__ __forceinline__ float toF<__nv_bfloat16>(__nv_bfloat16 v) {
     return __bfloat162float(v);
-}
-template <>
-__device__ __forceinline__ __nv_bfloat16 fromF<__nv_bfloat16>(float v) {
-    return __float2bfloat16_rn(v);
 }
 #endif
 
@@ -398,7 +388,7 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
                 const float d = toF(dys[k].e[e]);
                 const float z = (toF(xs[k].e[e]) - mu) * inv;
                 const float q = d * g[k][e];
-                out.e[e] = fromF<T>(inv * (q - meanQ - z * meanQZ));
+                out.e[e] = ThorLowPrecision::castToStorage<T>(inv * (q - meanQ - z * meanQZ));
                 accGamma[(c * kVecs + k) * VW + e] += d * z;
                 accBeta[(c * kVecs + k) * VW + e] += d;
             }
@@ -416,8 +406,8 @@ __global__ void __launch_bounds__(kBound) packedLayerNormBackwardMain(const Main
             } else {
 #pragma unroll
                 for (uint32_t e = 0; e < VW; ++e) {
-                    xs[k].e[e] = fromF<T>(0.0f);
-                    dys[k].e[e] = fromF<T>(0.0f);
+                    xs[k].e[e] = ThorLowPrecision::castToStorage<T>(0.0f);
+                    dys[k].e[e] = ThorLowPrecision::castToStorage<T>(0.0f);
                 }
             }
         }

@@ -1,4 +1,5 @@
 #include "Utilities/Expression/CudaKernelExpression.h"
+#include "Utilities/Common/RoundingSetting.h"
 
 #include <cuda_runtime.h>
 #include <nvrtc.h>
@@ -134,6 +135,7 @@ EquationSignature buildSignature(uint32_t num_params, int device_num) {
     sig.sm_minor = prop.minor;
     sig.device_num = device_num;
     sig.use_fast_math = false;
+    sig.stochastic_rounding = thor::rounding::stochasticRoundingSetting();
     return sig;
 }
 
@@ -173,6 +175,7 @@ std::string customKernelCacheKey(const std::string& name,
     oss << "name=" << name << "\n";
     oss << "entry=" << entry << "\n";
     oss << "sm=" << sig.sm_major << sig.sm_minor << "\n";
+    oss << "stochastic_rounding=" << sig.stochastic_rounding << "\n";
     oss << "source_hash=" << stableSourceHash(compiled_source) << "\n";
     oss << compiled_source;
     return oss.str();

@@ -12,6 +12,7 @@
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
 #include "DeepLearning/Api/Layers/Learning/CustomLayer.h"
 #include "DeepLearning/Api/Layers/Learning/FullyConnected.h"
+#include "DeepLearning/Api/Layers/Loss/CategoricalCrossEntropy.h"
 #include "DeepLearning/Api/Layers/Loss/MeanAbsoluteError.h"
 #include "DeepLearning/Api/Layers/Loss/MeanSquaredError.h"
 #include "DeepLearning/Api/Layers/Loss/QuantileLoss.h"
@@ -1515,6 +1516,76 @@ TEST(TrainingRuns, InternalNetworkOutputsAreNotPredictionSourcesForReportableLos
     EXPECT_EQ(reportableLosses[0].lossName, "mse_loss");
     EXPECT_TRUE(reportableLosses[0].predictionOutputName.empty());
     EXPECT_EQ(reportableLosses[0].targetInputName, "labels");
+}
+
+// A fused cross-entropy loss whose probabilities output is exposed: that output is the loss's prediction cut (an ensemble
+// averages the probabilities and rebuilds the loss on their log), with or without the logits exposed too, and it names
+// no loss of its own. With only the logits exposed, the logits are the cut.
+TEST(TrainingRuns, CrossEntropyProbabilitiesOutputIsTheEnsembleCut) {
+    enum class Exposed { kProbabilities, kBoth, kLogits };
+    for (const bool sparse : {false, true}) {
+        for (const Exposed exposed : {Exposed::kProbabilities, Exposed::kBoth, Exposed::kLogits}) {
+            SCOPED_TRACE(std::string(sparse ? "sparse" : "dense") + " labels, exposed " +
+                         (exposed == Exposed::kProbabilities ? "probabilities" : exposed == Exposed::kBoth ? "both" : "logits"));
+            auto network = std::make_shared<Network>("training-runs-cross-entropy-probabilities-cut");
+            NetworkInput features =
+                NetworkInput::Builder().network(*network).name("features").dimensions({4}).dataType(DataType::FP32).build();
+            NetworkInput labels = NetworkInput::Builder()
+                                      .network(*network)
+                                      .name("labels")
+                                      .dimensions({sparse ? 1ul : 3ul})
+                                      .dataType(sparse ? DataType::UINT8 : DataType::FP32)
+                                      .build();
+            FullyConnected logits = FullyConnected::Builder()
+                                        .network(*network)
+                                        .featureInput(features.getFeatureOutput().value())
+                                        .numOutputFeatures(3)
+                                        .hasBias(true)
+                                        .noActivation()
+                                        .build();
+            Tensor probabilities;
+            Tensor lossTensor;
+            if (sparse) {
+                SparseCategoricalCrossEntropy loss = SparseCategoricalCrossEntropy::Builder()
+                                                         .network(*network)
+                                                         .predictions(logits.getFeatureOutput().value())
+                                                         .labels(labels.getFeatureOutput().value())
+                                                         .numClasses(3)
+                                                         .lossDataType(DataType::FP32)
+                                                         .build();
+                probabilities = loss.getPredictions();
+                lossTensor = loss.getLoss();
+            } else {
+                CategoricalCrossEntropy loss = CategoricalCrossEntropy::Builder()
+                                                   .network(*network)
+                                                   .predictions(logits.getFeatureOutput().value())
+                                                   .labels(labels.getFeatureOutput().value())
+                                                   .lossDataType(DataType::FP32)
+                                                   .build();
+                probabilities = loss.getPredictions();
+                lossTensor = loss.getLoss();
+            }
+            if (exposed != Exposed::kLogits) {
+                NetworkOutput::Builder().network(*network).name("probabilities").inputTensor(probabilities).build();
+            }
+            if (exposed != Exposed::kProbabilities) {
+                NetworkOutput::Builder().network(*network).name("logits").inputTensor(logits.getFeatureOutput().value()).build();
+            }
+            NetworkOutput::Builder().network(*network).name("ce_loss").inputTensor(lossTensor).build();
+
+            const std::vector<NetworkLossReference> reportableLosses = network->getReportableLosses();
+            ASSERT_EQ(reportableLosses.size(), 1u);  // the probabilities output names no loss
+            EXPECT_EQ(reportableLosses[0].lossName, "ce_loss");
+            EXPECT_EQ(reportableLosses[0].targetInputName, "labels");
+            if (exposed == Exposed::kLogits) {
+                EXPECT_EQ(reportableLosses[0].predictionOutputName, "logits");
+                EXPECT_FALSE(reportableLosses[0].predictionsAreLossProbabilities);
+            } else {
+                EXPECT_EQ(reportableLosses[0].predictionOutputName, "probabilities");
+                EXPECT_TRUE(reportableLosses[0].predictionsAreLossProbabilities);
+            }
+        }
+    }
 }
 
 TEST(TrainingRuns, RejectsInvalidRunSpecs) {

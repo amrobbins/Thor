@@ -7,6 +7,7 @@
 #include "DeepLearning/Implementation/Diagnostics/TrainingDiagnostics.h"
 #include "Utilities/Expression/ExpressionInternal.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Common/RoundingSetting.h"
 #include "Utilities/Expression/StochasticRound.h"
 
 #include <algorithm>
@@ -68,6 +69,15 @@ bool isComputedInFp32(const Expression& expression) {
     }
     const std::optional<DataType> computeDType = ExpressionInternalAccess::rootSemantics(expression).compute_dtype;
     return !computeDType.has_value() || computeDType.value() == DataType::FP32;
+}
+
+// Whether an accumulating store into `dtype` rounds stochastically: a narrow float that Thor's stochastic-rounding
+// setting rounds so, read when the update expression is built (as the kernel compiled from it will read it). Where the
+// setting says to nearest, the store is a plain conversion and the update needs no seed or stochastic-round stage.
+bool accumulatingStoreRoundsStochastically(DataType dtype) {
+    const bool narrowFloat =
+        dtype == DataType::BF16 || dtype == DataType::FP16 || dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2;
+    return narrowFloat && thor::rounding::usesStochasticRounding(dtype);
 }
 
 }  // namespace
@@ -248,8 +258,9 @@ bool CustomOptimizer::hasStateFollowingStateDataType() const {
 CustomOptimizerUpdateExpression CustomOptimizer::buildAndValidateUpdateExpression(const CustomOptimizerUpdateContext& context) {
     CustomOptimizerUpdateExpression updateExpression = updateExpressionBuilder_(context);
 
-    // A state that follows the state dtype option is returned in FP32; it is rounded here into its storage's dtype.
-    // The rest of the update (the weights, other states) uses the FP32 value it was computed from.
+    // A state that follows the state dtype option is returned in FP32; it is rounded here into its storage's dtype: an
+    // accumulating state as the stochastic-rounding setting says for that dtype, any other to nearest. The rest of the
+    // update (the weights, other states) uses the FP32 value it was computed from.
     for (auto& [name, expression] : updateExpression.outputs) {
         auto specIt = std::find_if(stateSpecs_.begin(), stateSpecs_.end(), [&](const CustomOptimizerStateSpec& spec) {
             return spec.name == name;
@@ -258,8 +269,8 @@ CustomOptimizerUpdateExpression CustomOptimizer::buildAndValidateUpdateExpressio
             continue;
         }
         const DataType storageDType = context.stateDataType(name);
-        if (storageDType == DataType::BF16 && specIt->rounding == CustomOptimizerStateRounding::Stochastic) {
-            expression = expression.stochasticRoundToBF16(context.stateRoundSeed());
+        if (specIt->rounding == CustomOptimizerStateRounding::Accumulating && accumulatingStoreRoundsStochastically(storageDType)) {
+            expression = expression.stochasticRound(storageDType, context.stateRoundSeed());
         } else if (storageDType != DataType::FP32) {
             expression = expression.withOutputDType(storageDType);
         }
@@ -268,14 +279,17 @@ CustomOptimizerUpdateExpression CustomOptimizer::buildAndValidateUpdateExpressio
         roundsState_ = true;
     }
 
-    // BF16 weights are stored rounded stochastically wherever the update computes the new weight in FP32: an update
-    // under half a BF16 step (8 significant bits: Adam's ~1e-3 steps on weights of magnitude 1/4 and up) is then kept
-    // on average instead of lost at every update. Where the new weight is not an FP32 value, it is stored as before
-    // (no FP32 stage is added to round it).
-    if (context.weightsTensor().getDataType() == DataType::BF16) {
+    // Weights are an accumulating store: narrow weights (BF16, FP16, FP8) are stored rounded stochastically wherever the
+    // update computes the new weight in FP32 and Thor's stochastic-rounding setting says so for their dtype
+    // (Utilities/Common/RoundingSetting.h; on by default for BF16 and both FP8, off for FP16). An update under half a
+    // step of the weights' dtype (BF16: 8 significant bits, so Adam's ~1e-3 steps on weights of magnitude 1/4 and up;
+    // FP8: 3 or 4 bits) is then kept on average instead of lost at every update. Where the new weight is not an FP32
+    // value, or the setting says to nearest, it is stored as before (no FP32 stage is added to round it).
+    const DataType weightsDType = context.weightsTensor().getDataType();
+    if (accumulatingStoreRoundsStochastically(weightsDType)) {
         for (auto& [name, expression] : updateExpression.outputs) {
             if (name == "weights" && isComputedInFp32(expression)) {
-                expression = expression.withOutputDType(DataType::FP32).stochasticRoundToBF16(context.weightsRoundSeed());
+                expression = expression.withOutputDType(DataType::FP32).stochasticRound(weightsDType, context.weightsRoundSeed());
             }
         }
     }

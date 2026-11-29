@@ -1542,6 +1542,7 @@ std::shared_ptr<StampedExecutionPlan> CustomLayer::stampBackwardForApplication(
         backwardPlan->linkRmsNormBackwardStatesFrom(*variant.forward);
         backwardPlan->linkLayerNormBackwardStatesFrom(*variant.forward);
         backwardPlan->linkAttentionBackwardStatesFrom(*variant.forward);
+        backwardPlan->linkReduceMinMaxBackwardWinnersFrom(*variant.forward);
         variant.forward->rebuildConditionalGraphsAfterCrossPlanLinking();
         backwardPlan->rebuildConditionalGraphsAfterCrossPlanLinking();
     }
@@ -1739,6 +1740,7 @@ std::shared_ptr<StampedExecutionPlan> CustomLayer::buildGenericSharedBackwardWit
         plan->linkRmsNormBackwardStatesFrom(*variant.forward);
         plan->linkLayerNormBackwardStatesFrom(*variant.forward);
         plan->linkAttentionBackwardStatesFrom(*variant.forward);
+        plan->linkReduceMinMaxBackwardWinnersFrom(*variant.forward);
         variant.forward->rebuildConditionalGraphsAfterCrossPlanLinking();
         plan->rebuildConditionalGraphsAfterCrossPlanLinking();
     }
@@ -2795,6 +2797,7 @@ void CustomLayer::compileImpl() {
                     sharedBackwardPlan->linkRmsNormBackwardStatesFrom(*variant.forward);
                     sharedBackwardPlan->linkLayerNormBackwardStatesFrom(*variant.forward);
                     sharedBackwardPlan->linkAttentionBackwardStatesFrom(*variant.forward);
+                    sharedBackwardPlan->linkReduceMinMaxBackwardWinnersFrom(*variant.forward);
                     variant.forward->rebuildConditionalGraphsAfterCrossPlanLinking();
                     sharedBackwardPlan->rebuildConditionalGraphsAfterCrossPlanLinking();
                     variant.nativeSharedBackward = sharedBackwardPlan;

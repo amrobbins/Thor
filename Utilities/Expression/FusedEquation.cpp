@@ -1,5 +1,6 @@
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/Common/RoundingSetting.h"
 #include "Utilities/Common/ReusableEventPool.h"
 #include <optional>
 #include <array>
@@ -1494,6 +1495,9 @@ static std::vector<std::vector<uint64_t>> inferExpressionNodeDimsForOptimization
             case ExprOp::MIN_GRAD_RIGHT:
             case ExprOp::MAX_GRAD_LEFT:
             case ExprOp::STOCHASTIC_ROUND_BF16:
+            case ExprOp::STOCHASTIC_ROUND_FP16:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             case ExprOp::MAX_GRAD_RIGHT: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty()) {
@@ -4199,6 +4203,9 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDims(const Physical
             case ExprOp::MIN_GRAD_RIGHT:
             case ExprOp::MAX_GRAD_LEFT:
             case ExprOp::STOCHASTIC_ROUND_BF16:
+            case ExprOp::STOCHASTIC_ROUND_FP16:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             case ExprOp::MAX_GRAD_RIGHT: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty())
@@ -4478,6 +4485,9 @@ static uint64_t perElementSemanticFlops(ExprOp op) {
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
         case ExprOp::MAX_GRAD_RIGHT:
         case ExprOp::EQUAL:
         case ExprOp::NOT_EQUAL:
@@ -4595,6 +4605,9 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDimsForReachable(co
             case ExprOp::MIN_GRAD_RIGHT:
             case ExprOp::MAX_GRAD_LEFT:
             case ExprOp::STOCHASTIC_ROUND_BF16:
+            case ExprOp::STOCHASTIC_ROUND_FP16:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             case ExprOp::MAX_GRAD_RIGHT: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty())
@@ -4898,6 +4911,9 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
         case ExprOp::MAX_GRAD_RIGHT:
             return checkedMulU64(
                 numelFromDims(node_dims[node_idx]), perElementSemanticFlops(node.op), "computeFusedStageFlops");
@@ -7236,6 +7252,9 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
         case ExprOp::MIN_GRAD_RIGHT:
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
         case ExprOp::MAX_GRAD_RIGHT:
         case ExprOp::EQUAL:
         case ExprOp::NOT_EQUAL:
@@ -8515,6 +8534,7 @@ EquationSignature FusedEquation::buildSignature(uint32_t num_inputs, int device_
     sig.sm_minor = prop.minor;
     sig.device_num = device_num;
     sig.use_fast_math = use_fast_math;
+    sig.stochastic_rounding = thor::rounding::stochasticRoundingSetting();
     return sig;
 }
 
@@ -11401,6 +11421,7 @@ std::pair<StampedExecutionPlan, StampedExecutionPlan> FusedEquation::stampForwar
     backward_plan.linkRmsNormBackwardStatesFrom(forward_plan);
     backward_plan.linkLayerNormBackwardStatesFrom(forward_plan);
     backward_plan.linkAttentionBackwardStatesFrom(forward_plan);
+    backward_plan.linkReduceMinMaxBackwardWinnersFrom(forward_plan);
     // Cross-plan state linking can change the tensor/state bindings captured by
     // conditional child operations. Re-capture both sides now, while still in
     // stamping, so runtime only launches finalized CUDA graphs.

@@ -1,3 +1,4 @@
+#include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnRaggedSoftmax.h"
 
 #include "cuda_runtime.h"
@@ -45,8 +46,7 @@ Tensor makeGpuFp32(const vector<uint64_t>& dims, const vector<float>& values, St
 vector<float> copyFp32ToHost(const Tensor& gpu, Stream& stream) {
     const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
     Tensor host(cpu, TensorDescriptor(DataType::FP32, gpu.getDimensions()));
-    host.copyFromAsync(gpu, stream);
-    stream.synchronize();
+    copyConvertingAcrossPlacements(host, gpu, stream);
     vector<float> result(gpu.getTotalNumElements());
     const float* ptr = host.getMemPtr<float>();
     for (size_t i = 0; i < result.size(); ++i) result[i] = ptr[i];

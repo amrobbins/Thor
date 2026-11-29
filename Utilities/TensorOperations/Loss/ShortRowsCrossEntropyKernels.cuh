@@ -346,7 +346,7 @@ __global__ void __launch_bounds__(kShortRowsThreads) shortRowsCrossEntropy(const
 #pragma unroll
                     for (uint32_t k = 0; k < K; ++k) {
                         const uint32_t c = g + k * G;
-                        if (c < C) out[c] = fromF<T>(z[k] * inverse);
+                        if (c < C) out[c] = ThorLowPrecision::castToStorage<T>(z[k] * inverse);
                     }
                 }
                 __syncwarp();
@@ -360,7 +360,7 @@ __global__ void __launch_bounds__(kShortRowsThreads) shortRowsCrossEntropy(const
                     for (uint32_t k = 0; k < K; ++k) {
                         const uint32_t c = g + k * G;
                         if (c < C) {
-                            out[c] = fromF<T>(gradientValue<kDense, smooth>(z[k], kDense ? y[k] : 0.0f, c, label, valid, labelGradient, factor,
+                            out[c] = ThorLowPrecision::castToStorage<T>(gradientValue<kDense, smooth>(z[k], kDense ? y[k] : 0.0f, c, label, valid, labelGradient, factor,
                                                                             gradientOffset, p.gradientScale));
                         }
                     }

@@ -44,36 +44,8 @@ __device__ inline float toFloat<__nv_fp8_e5m2>(__nv_fp8_e5m2 value) {
 }
 
 template <typename T>
-__device__ inline T fromFloat(float value);
-
-template <>
-__device__ inline float fromFloat<float>(float value) {
-    return value;
-}
-
-template <>
-__device__ inline __half fromFloat<__half>(float value) {
-    return __float2half_rn(value);
-}
-
-template <>
-__device__ inline __nv_bfloat16 fromFloat<__nv_bfloat16>(float value) {
-    return __float2bfloat16(value);
-}
-
-template <>
-__device__ inline __nv_fp8_e4m3 fromFloat<__nv_fp8_e4m3>(float value) {
-    return ThorLowPrecision::toFp8E4M3Satfinite(value);
-}
-
-template <>
-__device__ inline __nv_fp8_e5m2 fromFloat<__nv_fp8_e5m2>(float value) {
-    return ThorLowPrecision::toFp8E5M2Satfinite(value);
-}
-
-template <typename T>
 __device__ inline T normalizeByLength(T value, uint64_t row_length) {
-    return fromFloat<T>(toFloat(value) / static_cast<float>(row_length));
+    return ThorLowPrecision::castToStorage<T>(toFloat(value) / static_cast<float>(row_length));
 }
 
 template <>

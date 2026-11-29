@@ -10,6 +10,20 @@
 
 namespace ThorImplementation {
 
+// Clamps numElements values of dataType (FP16, BF16, FP32, FP64, FP8_E4M3 or FP8_E5M2) in place: a value below
+// minValue becomes minValue as the dtype stores it (Tensor::storageBitsOf), a value above maxValue becomes maxValue.
+// Every other value, NaN included, keeps its bits. A NaN bound, a minimum of -infinity and a maximum of +infinity clamp
+// nothing. Requires minValue <= maxValue when both are given, and values aligned to its element size.
+void launchClampParameter(void* values,
+                          DataType dataType,
+                          uint64_t numElements,
+                          bool hasMinValue,
+                          double minValue,
+                          bool hasMaxValue,
+                          double maxValue,
+                          int gpuNum,
+                          Stream stream);
+
 class ParameterConstraint {
    public:
     virtual ~ParameterConstraint() = default;

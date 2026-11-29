@@ -90,11 +90,11 @@ __host__ __device__ inline float e4m3BitsToFloat(uint32_t byte) {
 }
 
 __host__ __device__ inline uint32_t halfBitsOf(float value) {
-    return __half_as_ushort(__float2half_rn(value));
+    return __half_as_ushort(thor::rounding::toFp16(value));
 }
 
 __host__ __device__ inline uint32_t bf16BitsOf(float value) {
-    return __bfloat16_as_ushort(__float2bfloat16_rn(value));
+    return __bfloat16_as_ushort(thor::rounding::toBf16(value));
 }
 
 // One element of a tensor in `format`, as FP32.
@@ -114,9 +114,9 @@ __device__ inline void storeElement(void* base, uint64_t index, float value, Flo
     } else if (format == FloatFormat::Bf16) {
         static_cast<uint16_t*>(base)[index] = static_cast<uint16_t>(bf16BitsOf(value));
     } else if (format == FloatFormat::E5m2) {
-        static_cast<uint8_t*>(base)[index] = __nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E5M2);
+        static_cast<uint8_t*>(base)[index] = thor::rounding::toE5m2(value).__x;
     } else {
-        static_cast<uint8_t*>(base)[index] = __nv_cvt_float_to_fp8(value, __NV_SATFINITE, __NV_E4M3);
+        static_cast<uint8_t*>(base)[index] = thor::rounding::toE4m3(value).__x;
     }
 }
 
@@ -190,12 +190,12 @@ __device__ inline void chunkFromFloat(const float* value, FloatFormat format, ui
     } else if (format == FloatFormat::E5m2) {
 #pragma unroll
         for (uint32_t j = 0; j < E; ++j) {
-            word[j >> 2] |= static_cast<uint32_t>(__nv_cvt_float_to_fp8(value[j], __NV_SATFINITE, __NV_E5M2)) << (8U * (j & 3U));
+            word[j >> 2] |= static_cast<uint32_t>(thor::rounding::toE5m2(value[j]).__x) << (8U * (j & 3U));
         }
     } else {
 #pragma unroll
         for (uint32_t j = 0; j < E; ++j) {
-            word[j >> 2] |= static_cast<uint32_t>(__nv_cvt_float_to_fp8(value[j], __NV_SATFINITE, __NV_E4M3)) << (8U * (j & 3U));
+            word[j >> 2] |= static_cast<uint32_t>(thor::rounding::toE4m3(value[j]).__x) << (8U * (j & 3U));
         }
     }
     out[0] = make_uint4(word[0], word[1], word[2], word[3]);

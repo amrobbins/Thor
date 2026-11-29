@@ -2,6 +2,7 @@
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Api/Layers/Loss/MeanAbsolutePercentageError.h"
 
+#include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/RaggedCustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/RaggedLossShaper.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
@@ -96,10 +97,11 @@ ThorImplementation::DynamicExpression makeMapeGradientExpression(DataType predic
 }  // namespace
 
 void MAPE::buildSupportLayersAndAddToNetwork() {
+    validatePredictionsDType(predictionsTensor.getDataType());
+    validateLabelsDType(labelsTensor.getDataType());
+    THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
+
     if (isRagged()) {
-        validatePredictionsDType(predictionsTensor.getDataType());
-        validateLabelsDType(labelsTensor.getDataType());
-        THOR_THROW_IF_FALSE(lossDataType == DataType::FP16 || lossDataType == DataType::FP32);
         if (lossShape == LossShape::PER_OUTPUT)
             throw invalid_argument("MAPE LossShape::PER_OUTPUT is undefined for ragged sequences.");
 
@@ -144,24 +146,30 @@ void MAPE::buildSupportLayersAndAddToNetwork() {
         return;
     }
 
-    MAPE meanAbsolutePercentageError = MAPE::Builder()
-                                           .network(*network)
-                                           .predictions(predictionsTensor)
-                                           .labels(labelsTensor)
-                                           .reportsRawLoss()
-                                           .lossDataType(lossDataType)
-                                           .lossWeight(lossWeight.value_or(1.0f))
-                                           .build();
+    CustomLoss rawMape = CustomLoss::Builder()
+                             .network(*network)
+                             .lossExpression(makeMapeLossExpression(lossDataType))
+                             .gradientExpression(makeMapeGradientExpression(predictionsTensor.getDataType()))
+                             .predictions(predictionsTensor)
+                             .labels(labelsTensor)
+                             .predictionsName(kPredictionsName)
+                             .labelsName(kLabelsName)
+                             .lossName(kLossName)
+                             .gradientName(kGradientName)
+                             .lossDataType(lossDataType)
+                             .lossWeight(lossWeight.value_or(1.0f))
+                             .reportsRawLoss()
+                             .build();
 
-    lossShaperInput = meanAbsolutePercentageError.getLoss();
+    lossShaperInput = rawMape.getLoss();
     finalizeLossReporting();
 }
 
 json MAPE::architectureJson() const {
     json j = Loss::architectureJson();
     j["layer_type"] = "mape";
+    j["loss_shape"] = lossShape;
     if (isRagged()) {
-        j["loss_shape"] = lossShape;
         j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
         j["ragged_labels"] = raggedLabelsTensor->architectureJson();
         if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
@@ -194,20 +202,20 @@ void MAPE::deserialize(const json &j, Network *network) {
         return;
     }
 
+    uint64_t originalTensorId = j["predictions_tensor"].at("id").get<uint64_t>();
+    Tensor predictions = network->getApiTensorByOriginalId(originalTensorId);
+    originalTensorId = j["labels_tensor"].at("id").get<uint64_t>();
+    Tensor labels = network->getApiTensorByOriginalId(originalTensorId);
+
     MAPE meanAbsolutePercentageError;
     meanAbsolutePercentageError.lossShape = j.at("loss_shape").get<LossShape>();
     meanAbsolutePercentageError.lossDataType = j.at("loss_data_type").get<DataType>();
     meanAbsolutePercentageError.lossWeight = ThorImplementation::lossWeightFromJson(j);
-
-    uint64_t originalTensorId;
-    originalTensorId = j["predictions_tensor"].at("id").get<uint64_t>();
-    meanAbsolutePercentageError.predictionsTensor = network->getApiTensorByOriginalId(originalTensorId);
-    originalTensorId = j["labels_tensor"].at("id").get<uint64_t>();
-    meanAbsolutePercentageError.labelsTensor = network->getApiTensorByOriginalId(originalTensorId);
-
-    meanAbsolutePercentageError.lossTensor = Tensor::deserialize(j["loss_shaper_input_tensor"]);
+    meanAbsolutePercentageError.predictionsTensor = predictions;
+    meanAbsolutePercentageError.labelsTensor = labels;
+    meanAbsolutePercentageError.network = network;
     meanAbsolutePercentageError.initialized = true;
-    meanAbsolutePercentageError.addToNetwork(network);
+    meanAbsolutePercentageError.buildSupportLayersAndAddToNetwork();
 }
 
 }  // namespace Thor

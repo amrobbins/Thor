@@ -1,4 +1,5 @@
 #pragma once
+#include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include <cassert>
 #include <cstdint>
 #include <optional>
@@ -248,8 +249,7 @@ class ConvolutionTestHelper {
         Tensor weightsGradientFloat(cpuPlacement,
                                     TensorDescriptor(DataType::FP32, weightsGradient.getDescriptor().getDimensions()));
         if (accumulate) {
-            weightsGradientFloat.copyFromAsync(weightsGradient, copyStream);
-            copyStream.synchronize();
+            copyConvertingAcrossPlacements(weightsGradientFloat, weightsGradient, copyStream);
         } else {
             memset(weightsGradientFloat.getMemPtr(), 0, sizeof(float) * weightsGradient.getDescriptor().getTotalNumElements());
         }
@@ -321,8 +321,7 @@ class ConvolutionTestHelper {
                 }
             }
         }
-        weightsGradient.copyFromAsync(weightsGradientFloat, copyStream);
-        copyStream.synchronize();
+        copyConvertingAcrossPlacements(weightsGradient, weightsGradientFloat, copyStream);
     }
 
     static void cpuConvolutionBackwardData(Tensor errorInput,
@@ -401,8 +400,7 @@ class ConvolutionTestHelper {
                 }
             }
         }
-        errorOutput.copyFromAsync(errorOutputFloat, copyStream);
-        copyStream.synchronize();
+        copyConvertingAcrossPlacements(errorOutput, errorOutputFloat, copyStream);
     }
 
     static void cpuConvolutionBackwardBias(Tensor errorInput, Tensor biasesGradient, bool accumulate) {
@@ -422,8 +420,7 @@ class ConvolutionTestHelper {
         float *biasesGradientFloatMem = (float *)biasesGradientFloat.getMemPtr();
         if (accumulate) {
             Stream stream(0);
-            biasesGradientFloat.copyFromAsync(biasesGradient, stream);
-            stream.synchronize();
+            copyConvertingAcrossPlacements(biasesGradientFloat, biasesGradient, stream);
         } else {
             memset(biasesGradientFloatMem, 0, sizeof(float) * biasesGradientFloat.getDescriptor().getTotalNumElements());
         }
@@ -443,8 +440,7 @@ class ConvolutionTestHelper {
             }
         }
         Stream copyStream(0);
-        biasesGradient.copyFromAsync(biasesGradientFloat, copyStream);
-        copyStream.synchronize();
+        copyConvertingAcrossPlacements(biasesGradient, biasesGradientFloat, copyStream);
     }
 };
 

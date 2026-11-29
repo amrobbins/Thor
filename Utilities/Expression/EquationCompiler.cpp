@@ -12,6 +12,8 @@
 #include "Utilities/TensorOperations/Ragged/RaggedConv1dWidthCapacity.h"
 
 #include "CudaSourceEmitter.h"
+#include "Utilities/Common/Rounding.h"
+#include "Utilities/Common/RoundingSource.h"
 
 #include <cuda_runtime_api.h>
 
@@ -172,6 +174,7 @@ static std::string makeSpecializedBroadcastCacheKey(const std::string& cuda_src,
     key += "|sm=" + std::to_string(sig.sm_major) + std::to_string(sig.sm_minor);
     key += "|dev=" + std::to_string(sig.device_num);
     key += "|fast=" + std::to_string(sig.use_fast_math ? 1 : 0);
+    key += "|sr=" + std::to_string(sig.stochastic_rounding);
     key += "|src=";
     key += cuda_src;
     return key;
@@ -487,6 +490,9 @@ static bool isStageLocalCseEligibleOp(ExprOp op) {
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
         case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
 
         case ExprOp::NEG:
         case ExprOp::ABS:
@@ -1677,6 +1683,12 @@ static const char* fusedOpTag(ExprOp op) {
             return "MAX_GR";
         case ExprOp::STOCHASTIC_ROUND_BF16:
             return "SRND_BF16";
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+            return "SRND_FP16";
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            return "SRND_E4M3";
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+            return "SRND_E5M2";
         case ExprOp::REDUCE_SUM:
             return "RSUM";
         case ExprOp::REDUCE_PROD:
@@ -1867,8 +1879,17 @@ static bool stageHasTransposedMaterializedOutput(const std::vector<CompiledStage
     });
 }
 
+// The JIT's target for a device: compute_<major><minor> / sm_<major><minor>, with the arch-specific "a" suffix where it
+// adds instructions Thor uses (Rounding.h's cvt.rs on B200 / B300), so JIT kernels take the hardware path there.
+static string jitArchitecture(const EquationSignature& sig) {
+    string arch = to_string(sig.sm_major) + to_string(sig.sm_minor);
+    if (thor::rounding::architectureHasStochasticRounding(sig.sm_major, sig.sm_minor))
+        arch += "a";
+    return arch;
+}
+
 vector<char> EquationCompiler::linkToCubin(const vector<char>& ltoir, const EquationSignature& sig) {
-    string arch = "-arch=sm_" + to_string(sig.sm_major) + to_string(sig.sm_minor);
+    string arch = "-arch=sm_" + jitArchitecture(sig);
 
     const char* opts[] = {arch.c_str(), "-lto", "-O3"};
 
@@ -1896,12 +1917,25 @@ vector<char> EquationCompiler::compileToLtoIr(const string& src, const string& k
         fflush(stdout);
     }
 
+    // Every JIT program can #include "thor/Rounding.h": the compiled kernels' rounding rules, embedded at build time.
     nvrtcProgram prog;
-    NVRTC_CHECK(nvrtcCreateProgram(&prog, src.c_str(), "fused.cu", 0, nullptr, nullptr));
+    const char* headerSources[] = {thor::rounding::kHeaderSource};
+    const char* headerNames[] = {thor::rounding::kHeaderIncludeName};
+    NVRTC_CHECK(nvrtcCreateProgram(&prog, src.c_str(), "fused.cu", 1, headerSources, headerNames));
 
-    string arch = "--gpu-architecture=compute_" + to_string(sig.sm_major) + to_string(sig.sm_minor);
+    string arch = "--gpu-architecture=compute_" + jitArchitecture(sig);
 
     vector<string> option_strings = {arch, "-dlto", "--std=c++23", "-fmad=true"};
+
+    // Thor's stochastic-rounding setting, as the signature holds it, for thor/Rounding.h's to*Stochastic functions.
+    option_strings.emplace_back("-DTHOR_STOCHASTIC_ROUNDING_SETTING=1");
+    const auto stochasticOption = [&](const char* name, unsigned int bit) {
+        option_strings.emplace_back(std::string("-DTHOR_STOCHASTIC_ROUNDING_") + name + "=" + ((sig.stochastic_rounding & bit) != 0 ? "1" : "0"));
+    };
+    stochasticOption("BF16", thor::rounding::kStochasticRoundingBf16);
+    stochasticOption("FP16", thor::rounding::kStochasticRoundingFp16);
+    stochasticOption("E4M3", thor::rounding::kStochasticRoundingE4m3);
+    stochasticOption("E5M2", thor::rounding::kStochasticRoundingE5m2);
 
     const string bundled_headers_dir = getNvrtcBundledHeadersDir();
     if (!bundled_headers_dir.empty()) {

@@ -2,6 +2,7 @@
 #include "Utilities/TensorOperations/Reduction/Kernels/ReductionOperation.cuh"
 #include "Utilities/TensorOperations/Reduction/Kernels/FastDivU32.h"
 #include "Utilities/TensorOperations/Reduction/Arg/Fp32ArgKey.cuh"
+#include "Utilities/Common/LowPrecisionFloat.h"
 #include "Utilities/TensorOperations/Reduction/Arg/Fp8ArgKey.h"
 #include "Utilities/TensorOperations/Reduction/Kernels/Fp8KernelPolicy.h"
 #include "Utilities/TensorOperations/Reduction/Kernels/KernelCommon.cuh"
@@ -133,18 +134,6 @@ __device__ inline void storeAlignedKFp32Packet(float* destination,
     }
 }
 
-template <typename OutputT>
-__device__ inline OutputT convertAlignedKFp32(float value) {
-    if constexpr (std::is_same_v<OutputT, __half>) {
-        return __float2half_rn(value);
-    } else if constexpr (std::is_same_v<OutputT, __nv_bfloat16>) {
-        return __float2bfloat16_rn(value);
-    } else {
-        static_assert(std::is_same_v<OutputT, float>);
-        return value;
-    }
-}
-
 template <typename OutputT, typename OutputFinalizeT, int ItemsPerLane>
 __device__ inline void storeAlignedKFinalPacketTyped(OutputT* output,
                                                        uint64_t outer_index,
@@ -175,7 +164,7 @@ __device__ inline void storeAlignedKFinalPacketTyped(OutputT* output,
             PackedInputValues<OutputT, ItemsPerLane> packed{};
 #pragma unroll
             for (int item = 0; item < ItemsPerLane; ++item) {
-                packed.values[item] = convertAlignedKFp32<OutputT>(finalized[item]);
+                packed.values[item] = ThorLowPrecision::castToStorage<OutputT>(finalized[item]);
             }
             static_assert(sizeof(RawT) == sizeof(packed));
             *reinterpret_cast<RawT*>(destination) = cuda::std::bit_cast<RawT>(packed);
@@ -189,7 +178,7 @@ __device__ inline void storeAlignedKFinalPacketTyped(OutputT* output,
             const uint64_t component = packet_component_begin + static_cast<uint64_t>(item);
             const uint64_t output_index = tiledReductionOutputIndex(
                 outer_index, component, output_outer_stride, output_inner_stride);
-            output[output_index] = convertAlignedKFp32<OutputT>(finalized[item]);
+            output[output_index] = ThorLowPrecision::castToStorage<OutputT>(finalized[item]);
         }
     }
 }
@@ -389,23 +378,6 @@ __device__ __forceinline__ void accumulateFp8AlignedKRows(float (&local)[ItemsPe
     }
 }
 
-template <typename OutputT>
-__device__ inline OutputT convertFp8AlignedKWriteback(float value) {
-    if constexpr (std::is_same_v<OutputT, __nv_fp8_e4m3>) {
-        return ThorLowPrecision::toFp8E4M3Satfinite(value);
-    } else if constexpr (std::is_same_v<OutputT, __nv_fp8_e5m2>) {
-        return ThorLowPrecision::toFp8E5M2Satfinite(value);
-    } else if constexpr (std::is_same_v<OutputT, __half>) {
-        return __float2half_rn(value);
-    } else if constexpr (std::is_same_v<OutputT, __nv_bfloat16>) {
-        return __float2bfloat16_rn(value);
-    } else if constexpr (std::is_same_v<OutputT, float>) {
-        return value;
-    } else {
-        static_assert(!sizeof(OutputT), "Unsupported FP8 AlignedK output dtype.");
-    }
-}
-
 template <typename OutputT, int ItemsPerLane, typename OutputFinalizeT>
 __device__ inline void storeFp8AlignedKDirectFinalPacket(OutputT* output,
                                                          uint64_t outer_index,
@@ -421,7 +393,7 @@ __device__ inline void storeFp8AlignedKDirectFinalPacket(OutputT* output,
     PackedInputValues<OutputT, ItemsPerLane> packed{};
 #pragma unroll
     for (int item = 0; item < ItemsPerLane; ++item) {
-        packed.values[item] = convertFp8AlignedKWriteback<OutputT>(output_finalize(values[item]) * output_scale);
+        packed.values[item] = ThorLowPrecision::castToStorage<OutputT>(output_finalize(values[item]) * output_scale);
     }
     static_assert(sizeof(RawT) == sizeof(packed));
     const uint64_t output_index = outer_index * output_outer_stride + packet_component_begin;
@@ -461,7 +433,7 @@ __device__ inline void storeFp8AlignedKTransposedPackets(OutputT* output,
             const uint64_t producer_lane = transposed_component / static_cast<uint64_t>(ItemsPerLane);
             const uint64_t producer_item = transposed_component % static_cast<uint64_t>(ItemsPerLane);
             const float value = warp_tile[producer_item * FP8_ALIGNED_K_SHARED_STRIPE_PITCH + producer_lane];
-            packed.values[item] = convertFp8AlignedKWriteback<OutputT>(value);
+            packed.values[item] = ThorLowPrecision::castToStorage<OutputT>(value);
         }
 
         OutputT* destination = output + output_row_base + warp_component_begin + component_offset;

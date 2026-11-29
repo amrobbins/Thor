@@ -81,6 +81,9 @@ class FiniteCheck : public Layer {
     bool failOnNonFinite;
     uint32_t maxReportedIndices;
     FiniteCheckResult *gpuResult = nullptr;
+    // The kernel's workspace follows the result in the same allocation.
+    static uint64_t gpuWorkspaceOffset() { return (sizeof(FiniteCheckResult) + 255) / 256 * 256; }
+    void *gpuWorkspace() const { return reinterpret_cast<uint8_t *>(gpuResult) + gpuWorkspaceOffset(); }
     std::optional<RaggedConfiguration> raggedConfiguration;
     std::optional<Tensor> rowPartitionInput;
     Stream rowPartitionStream;

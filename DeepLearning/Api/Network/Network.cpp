@@ -2616,7 +2616,10 @@ std::vector<NetworkLossReference> Network::collectReportableLossesFromCurrentGra
             std::shared_ptr<Layer> driver = driverIt->second;
             std::shared_ptr<Loss> lossDriver = std::dynamic_pointer_cast<Loss>(driver);
             if (lossDriver != nullptr) {
-                lossLayerIds.insert(lossDriver->getId());
+                // A loss's probabilities output (the fused cross-entropy losses, where consumed) is a prediction, not a
+                // report of that loss: an output of it names no loss.
+                const std::optional<Tensor> probabilities = lossDriver->getProbabilitiesOutput();
+                if (!probabilities.has_value() || current != probabilities.value()) lossLayerIds.insert(lossDriver->getId());
             } else {
                 auto inputsIt = apiLayerToApiInputTensors.find(driver);
                 if (inputsIt != apiLayerToApiInputTensors.end()) {
@@ -2714,6 +2717,7 @@ std::vector<NetworkLossReference> Network::collectReportableLossesFromCurrentGra
         }
 
         Tensor predictions;
+        bool predictionsAreLossProbabilities = false;
         std::optional<Tensor> labels;
         std::optional<Tensor> exampleWeights;
         std::shared_ptr<MultiInputCustomLoss> multiInputCustomLoss = std::dynamic_pointer_cast<MultiInputCustomLoss>(loss);
@@ -2738,9 +2742,17 @@ std::vector<NetworkLossReference> Network::collectReportableLossesFromCurrentGra
             }
         } else {
             try {
-                // A loss on logits (its probabilities output being its predictions) is rebuilt from its logits: they
-                // are the cut point an ensemble averages (the probabilities are an output of the loss itself).
-                predictions = loss->getProbabilitiesOutput().has_value() ? loss->getFeatureInput().value() : loss->getPredictions();
+                // A loss on logits that stores their softmax (the fused cross-entropy losses): where that probabilities
+                // output is exposed it is the cut point, so an ensemble averages the probabilities (a mixture of the
+                // members; the predictions it reports) and rebuilds the loss on their log. Otherwise the cut is
+                // upstream of the logits, as for any other loss.
+                const std::optional<Tensor> probabilities = loss->getProbabilitiesOutput();
+                if (probabilities.has_value() && outputNamesByTensor.count(probabilities.value()) != 0) {
+                    predictions = probabilities.value();
+                    predictionsAreLossProbabilities = true;
+                } else {
+                    predictions = probabilities.has_value() ? loss->getFeatureInput().value() : loss->getPredictions();
+                }
                 labels = loss->getLabels();
             } catch (const std::exception&) {
                 continue;
@@ -2797,6 +2809,7 @@ std::vector<NetworkLossReference> Network::collectReportableLossesFromCurrentGra
                 reference.lossLayerType = loss->getLayerType();
                 reference.lossWeight = lossWeight;
                 reference.quantile = quantile;
+                reference.predictionsAreLossProbabilities = predictionsAreLossProbabilities && !outputName.empty();
                 references.push_back(std::move(reference));
             }
         }
@@ -4192,6 +4205,10 @@ void Network::addLayerToNetwork(const Layer *layer) {
             apiTensorByOriginalId[inputTensor.getOriginalId()] = inputTensor;
         }
         apiTensorByOriginalId[lossTensor.getOriginalId()] = lossTensor;
+        // The fused cross-entropy losses' probabilities output, an output of the loss where consumed: a clone of such a
+        // loss allocates it and looks it up by its original id.
+        if (const std::optional<Tensor> probabilities = loss->getProbabilitiesOutput(); probabilities.has_value())
+            apiTensorByOriginalId[probabilities->getOriginalId()] = probabilities.value();
     } else if (metric) {
         for (const Tensor& inputTensor : metric->getAllInputTensors())
             apiTensorByOriginalId[inputTensor.getOriginalId()] = inputTensor;

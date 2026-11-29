@@ -102,15 +102,15 @@ SpecializedBroadcastGroup makeOneDimensionalBroadcastGroup(SpecializedInputLoadK
 void expectFp8Bf16VectorSource(const std::string& source, DataType fp8_dtype) {
     EXPECT_NE(source.find("#include <cuda_bf16.h>"), std::string::npos);
     EXPECT_NE(source.find("__nv_bfloat162 t"), std::string::npos);
-    EXPECT_NE(source.find("__float22bfloat162_rn(static_cast<float2>("), std::string::npos);
+    EXPECT_NE(source.find("thor::rounding::toBf16x2(static_cast<float2>("), std::string::npos);
     EXPECT_EQ(source.find("half2 t"), std::string::npos);
     EXPECT_EQ(source.find("static_cast<__half2>("), std::string::npos);
 
     if (fp8_dtype == DataType::FP8_E4M3) {
-        EXPECT_NE(source.find("thor_to_fp8x2_e4m3_satfinite(__bfloat1622float2(t"), std::string::npos);
+        EXPECT_NE(source.find("thor::rounding::toE4m3x2(__bfloat1622float2(t"), std::string::npos);
     } else {
         ASSERT_EQ(fp8_dtype, DataType::FP8_E5M2);
-        EXPECT_NE(source.find("thor_to_fp8x2_e5m2_satfinite(__bfloat1622float2(t"), std::string::npos);
+        EXPECT_NE(source.find("thor::rounding::toE5m2x2(__bfloat1622float2(t"), std::string::npos);
     }
 }
 
@@ -134,8 +134,8 @@ void expectExplicitBf16Fp8ScalarsUseBf16Vectors(DataType fp8_dtype) {
     ASSERT_EQ(CudaSourceEmitter::getVectorizedStageStorageDType(stages.front()), fp8_dtype);
 
     const std::string source = CudaSourceEmitter::emitFlat(stages.front(), "fp8_bf16_scalars");
-    EXPECT_NE(source.find("__floats2bfloat162_rn(2.0f, 2.0f)"), std::string::npos);
-    EXPECT_NE(source.find("__halves2bfloat162(__nv_bfloat16(in1), __nv_bfloat16(in1))"), std::string::npos);
+    EXPECT_NE(source.find("thor::rounding::toBf16x2(2.0f, 2.0f)"), std::string::npos);
+    EXPECT_NE(source.find("__halves2bfloat162(thor::rounding::toBf16(in1), thor::rounding::toBf16(in1))"), std::string::npos);
     EXPECT_EQ(source.find("half2 t"), std::string::npos);
 }
 
@@ -156,15 +156,15 @@ void expectExplicitBf16MixedFp8TransposedVectorization(DataType input_dtype, Dat
     const std::string source = CudaSourceEmitter::emitFlat(stage, "mixed_fp8_bf16_transpose");
     EXPECT_NE(source.find("#include <cuda_bf16.h>"), std::string::npos);
     EXPECT_NE(source.find("__nv_bfloat162 t"), std::string::npos);
-    EXPECT_NE(source.find("__float22bfloat162_rn(static_cast<float2>("), std::string::npos);
+    EXPECT_NE(source.find("thor::rounding::toBf16x2(static_cast<float2>("), std::string::npos);
     EXPECT_EQ(source.find("half2 t"), std::string::npos);
     EXPECT_EQ(source.find("static_cast<__half2>("), std::string::npos);
 
     if (output_dtype == DataType::FP8_E4M3) {
-        EXPECT_NE(source.find("thor_to_fp8x2_e4m3_satfinite(__bfloat1622float2(t"), std::string::npos);
+        EXPECT_NE(source.find("thor::rounding::toE4m3x2(__bfloat1622float2(t"), std::string::npos);
     } else {
         ASSERT_EQ(output_dtype, DataType::FP8_E5M2);
-        EXPECT_NE(source.find("thor_to_fp8x2_e5m2_satfinite(__bfloat1622float2(t"), std::string::npos);
+        EXPECT_NE(source.find("thor::rounding::toE5m2x2(__bfloat1622float2(t"), std::string::npos);
     }
 }
 
@@ -202,7 +202,7 @@ void expectExplicitBf16Fp8SpecializedBroadcastVectorization(DataType fp8_dtype, 
     EXPECT_NE(source.find("#include <cuda_bf16.h>"), std::string::npos);
     EXPECT_EQ(source.find("half2 t"), std::string::npos);
     EXPECT_EQ(source.find("static_cast<__half2>("), std::string::npos);
-    const std::string satfinite = fp8_dtype == DataType::FP8_E4M3 ? "thor_to_fp8_e4m3_satfinite" : "thor_to_fp8_e5m2_satfinite";
+    const std::string satfinite = fp8_dtype == DataType::FP8_E4M3 ? "thor::rounding::toE4m3" : "thor::rounding::toE5m2";
 
     if (load_kind == SpecializedInputLoadKind::NativeVector) {
         // A contiguous operand lets the wide packet family own all 8 FP8 lanes in
@@ -212,7 +212,7 @@ void expectExplicitBf16Fp8SpecializedBroadcastVectorization(DataType fp8_dtype, 
         EXPECT_NE(source.find("const __nv_bfloat16 t"), std::string::npos);
         // FP8 lanes are decoded and encoded two at a time around the per-lane BF16 arithmetic.
         EXPECT_NE(source.find("static_cast<float2>(reinterpret_cast<const __nv_fp8x2_"), std::string::npos) << source;
-        EXPECT_NE(source.find(std::string(fp8_dtype == DataType::FP8_E4M3 ? "thor_to_fp8x2_e4m3_satfinite" : "thor_to_fp8x2_e5m2_satfinite") +
+        EXPECT_NE(source.find(std::string(fp8_dtype == DataType::FP8_E4M3 ? "thor::rounding::toE4m3x2" : "thor::rounding::toE5m2x2") +
                               "(make_float2(float("),
                   std::string::npos)
             << source;
@@ -221,8 +221,8 @@ void expectExplicitBf16Fp8SpecializedBroadcastVectorization(DataType fp8_dtype, 
         // Strided scalar-pack operands stay on the paired BF16 vector2 path.
         EXPECT_EQ(CudaSourceEmitter::specializedBroadcastElementsPerThread(stage, {group}), 2u);
         EXPECT_NE(source.find("__nv_bfloat162 t"), std::string::npos);
-        EXPECT_NE(source.find("__floats2bfloat162_rn(float(in0["), std::string::npos);
-        EXPECT_NE(source.find(std::string(fp8_dtype == DataType::FP8_E4M3 ? "thor_to_fp8x2_e4m3_satfinite" : "thor_to_fp8x2_e5m2_satfinite") +
+        EXPECT_NE(source.find("thor::rounding::toBf16x2(float(in0["), std::string::npos);
+        EXPECT_NE(source.find(std::string(fp8_dtype == DataType::FP8_E4M3 ? "thor::rounding::toE4m3x2" : "thor::rounding::toE5m2x2") +
                               "(__bfloat1622float2(t"),
                   std::string::npos);
     }
@@ -247,15 +247,16 @@ void expectDefaultFp8FlatComputesInFp32WithSixteenScalarPackets(DataType fp8_dty
     EXPECT_EQ(source.find("half2 t"), std::string::npos);
     // Two lanes per conversion: fp8x2 decode after the packet load, fp8x2 encode before the store.
     const std::string fmt = fp8_dtype == DataType::FP8_E4M3 ? "e4m3" : "e5m2";
+    const std::string upperFmt = fp8_dtype == DataType::FP8_E4M3 ? "E4m3" : "E5m2";
     EXPECT_NE(source.find("const float2 in0_f0 = static_cast<float2>(reinterpret_cast<const __nv_fp8x2_" + fmt +
                           "*>(&in0_chunk)[0]);"),
               std::string::npos)
         << source;
     EXPECT_NE(source.find("const float2 in0_f7 = "), std::string::npos);
-    EXPECT_NE(source.find("reinterpret_cast<__nv_fp8x2_" + fmt + "*>(&out0_chunk)[7] = thor_to_fp8x2_" + fmt +
-                          "_satfinite(make_float2("),
+    EXPECT_NE(source.find("reinterpret_cast<__nv_fp8x2_" + fmt + "*>(&out0_chunk)[7] = thor::rounding::to" + upperFmt +
+                          "x2(make_float2("),
               std::string::npos);
-    EXPECT_EQ(source.find("= thor_to_fp8_" + fmt + "_satfinite("), std::string::npos);
+    EXPECT_EQ(source.find("= thor::rounding::to" + upperFmt + "("), std::string::npos);
     EXPECT_EQ(source.find("in0_chunk_data["), std::string::npos);
 }
 
@@ -274,9 +275,9 @@ void expectExplicitFp16Fp8FlatVectorizationRemainsAvailable(DataType fp8_dtype) 
     EXPECT_NE(source.find("static_cast<__half2>("), std::string::npos);
     EXPECT_EQ(source.find("__nv_bfloat162 t"), std::string::npos);
     // FP16 -> FP8 encodes straight from half2 (cvt.rn.satfinite.*x2.f16x2), not through float2.
-    const std::string fmt = fp8_dtype == DataType::FP8_E4M3 ? "e4m3" : "e5m2";
-    EXPECT_NE(source.find("thor_half2_to_fp8x2_" + fmt + "_satfinite(t"), std::string::npos) << source;
-    EXPECT_EQ(source.find("satfinite(__half22float2("), std::string::npos) << source;
+    const std::string upperFmt = fp8_dtype == DataType::FP8_E4M3 ? "E4m3" : "E5m2";
+    EXPECT_NE(source.find("thor::rounding::to" + upperFmt + "x2(t"), std::string::npos) << source;
+    EXPECT_EQ(source.find("x2(__half22float2("), std::string::npos) << source;
 }
 
 void expectSameDTypeCastSupportedByVectorizedSpecializedBroadcast(DataType dtype) {
@@ -805,7 +806,7 @@ TEST(CudaSourceEmitter, Fp8PassthroughOutputKeepsByteCopyWhileOtherInputsDecodeI
     EXPECT_NE(source.find("const float2 " + decoded + "_f0 = "), std::string::npos) << source;
     EXPECT_EQ(source.find("const float2 " + copied + "_f0 = "), std::string::npos) << source;
     EXPECT_NE(source.find("out1_chunk_data[0] = t" + std::to_string(x_node) + "_l0;"), std::string::npos) << source;
-    EXPECT_NE(source.find("reinterpret_cast<__nv_fp8x2_e4m3*>(&out0_chunk)[0] = thor_to_fp8x2_e4m3_satfinite(make_float2("),
+    EXPECT_NE(source.find("reinterpret_cast<__nv_fp8x2_e4m3*>(&out0_chunk)[0] = thor::rounding::toE4m3x2(make_float2("),
               std::string::npos)
         << source;
 }
@@ -906,7 +907,7 @@ TEST(CudaSourceEmitter, Fp8ToFp16ConversionsDoNotRoundTripThroughFp32) {
         << source;
     EXPECT_EQ(source.find("const float2 in0_f0"), std::string::npos) << source;
     EXPECT_NE(source.find("__half(__nv_cvt_fp8_to_halfraw(("), std::string::npos) << source;
-    EXPECT_EQ(source.find("half(float("), std::string::npos) << source;
+    EXPECT_EQ(source.find("toFp16(float("), std::string::npos) << source;
 }
 
 TEST(CudaSourceEmitter, Fp8PackedTransposeLoadsEachInputChunkOnce) {
@@ -925,7 +926,6 @@ TEST(CudaSourceEmitter, TransposedPairLanesResolveIdentityOpsAsTheScalarLanesDo)
     // x * 1 is an alias: the scalar edge lanes copy the stored FP8 bytes, so the pair lanes must too
     // (decode + satfinite re-encode turns +-Inf into +-max finite and canonicalises NaN).
     for (const DataType dtype : {DataType::FP8_E4M3, DataType::FP8_E5M2}) {
-        const std::string fmt = dtype == DataType::FP8_E4M3 ? "e4m3" : "e5m2";
         const Expression x = Expression::input("x", dtype, dtype);
         PhysicalOutputs outputs = Expression::outputs({{"output", x * Expression::constantScalar(1.0)}}).physicalOutputs();
         resolveOutputsDTypesInPlace(outputs, {dtype});
@@ -933,7 +933,8 @@ TEST(CudaSourceEmitter, TransposedPairLanesResolveIdentityOpsAsTheScalarLanesDo)
         const std::string source = CudaSourceEmitter::emitFlat(stage, "fused_kernel");
         EXPECT_NE(source.find("output_vec2[PAIR] = reinterpret_cast<const OutputVec2*>(&in0_chunk)[PAIR];"), std::string::npos)
             << source;
-        EXPECT_EQ(source.find("thor_to_fp8x2_" + fmt + "_satfinite(t"), std::string::npos) << source;
+        EXPECT_EQ(source.find("thor::rounding::to" + std::string(dtype == DataType::FP8_E4M3 ? "E4m3" : "E5m2") + "x2(t"), std::string::npos)
+            << source;
     }
     // Inside an expression the alias is a copy of its source, not a multiply by a literal one.
     const Expression x = Expression::input("x", DataType::FP8_E5M2, DataType::FP8_E5M2);
@@ -942,7 +943,7 @@ TEST(CudaSourceEmitter, TransposedPairLanesResolveIdentityOpsAsTheScalarLanesDo)
     resolveOutputsDTypesInPlace(outputs, {DataType::FP8_E5M2, DataType::FP8_E5M2});
     const PhysicalExecutionStage stage = makePhysicalSingleOutputStage(outputs, MaterializedTensorLayout::Transposed);
     const std::string source = CudaSourceEmitter::emitFlat(stage, "fused_kernel");
-    EXPECT_NE(source.find("thor_to_fp8x2_e5m2_satfinite(t"), std::string::npos) << source;
+    EXPECT_NE(source.find("thor::rounding::toE5m2x2(t"), std::string::npos) << source;
     EXPECT_EQ(source.find("_tp0.x * t"), std::string::npos) << source;
 }
 
@@ -999,7 +1000,7 @@ TEST(CudaSourceEmitter, IntegerAndBooleanCastsToLowPrecisionFloatsEmit) {
     const Expression x = Expression::input("x", DataType::FP8_E4M3, DataType::FP8_E4M3);
     std::string fp8_source;
     ASSERT_NO_THROW(fp8_source = emitSingleOutputFlat(x * mask.cast(DataType::FP8_E4M3), {DataType::BOOLEAN, DataType::FP8_E4M3}));
-    EXPECT_NE(fp8_source.find("thor_to_fp8_e4m3_satfinite(("), std::string::npos) << fp8_source;
+    EXPECT_NE(fp8_source.find("thor::rounding::toE4m3(("), std::string::npos) << fp8_source;
 
     const Expression count = Expression::input("count", DataType::INT32, DataType::INT32);
     std::string bf16_source;
@@ -1009,15 +1010,63 @@ TEST(CudaSourceEmitter, IntegerAndBooleanCastsToLowPrecisionFloatsEmit) {
 
     std::string fp16_source;
     ASSERT_NO_THROW(fp16_source = emitSingleOutputFlat(count.cast(DataType::FP16), {DataType::INT32}));
-    EXPECT_NE(fp16_source.find("half(float("), std::string::npos) << fp16_source;
+    EXPECT_NE(fp16_source.find("thor::rounding::toFp16(float("), std::string::npos) << fp16_source;
+    // The preamble includes the rounding header once.
+    const size_t include_at = fp16_source.find("#include \"thor/Rounding.h\"");
+    ASSERT_NE(include_at, std::string::npos) << fp16_source;
+    EXPECT_EQ(fp16_source.find("#include \"thor/Rounding.h\"", include_at + 1), std::string::npos) << fp16_source;
 }
 
 TEST(CudaSourceEmitter, ExplicitCastToFp8EncodesLanePairs) {
     // Quantize (cast to FP8) is the common FP8 producer: encode the cast input two lanes at a time.
     const Expression x = Expression::input("x", DataType::BF16, DataType::BF16);
     const std::string source = emitSingleOutputFlat((x * x).cast(DataType::FP8_E4M3), {DataType::BF16});
-    EXPECT_NE(source.find("reinterpret_cast<__nv_fp8x2_e4m3*>(&out0_chunk)[0] = thor_to_fp8x2_e4m3_satfinite(make_float2("),
+    EXPECT_NE(source.find("reinterpret_cast<__nv_fp8x2_e4m3*>(&out0_chunk)[0] = thor::rounding::toE4m3x2(make_float2("),
               std::string::npos)
         << source;
     EXPECT_EQ(source.find("out0_chunk_data[0] = "), std::string::npos) << source;
+}
+
+// Emitted kernels select only the rounding header's sections they use (Rounding.h, "Sections"), so an FP16 kernel does
+// not parse cuda_bf16.h / cuda_fp8.h: FP16 selects FP16, BF16 selects BF16 (its packed paths also include FP16, as they
+// did before), FP8 selects FP8 and FP16 (and BF16 where a node's resolved compute dtype is BF16, FP8's pointwise
+// default, even when the emitted arithmetic is FP32), FP32 selects nothing. A stochastic round into BF16 from FP32
+// values selects BF16.
+TEST(CudaSourceEmitter, KernelsSelectOnlyTheRoundingSectionsTheyUse) {
+    auto selects = [](const std::string& source, const char* format) {
+        return source.find(std::string("#define THOR_ROUNDING_WITH_") + format) != std::string::npos;
+    };
+    struct Case {
+        DataType dtype;
+        int fp16;  // -1: either
+        int bf16;  // -1: either
+        bool fp8;
+    };
+    for (const Case c : {Case{DataType::FP16, 1, 0, false},
+                         Case{DataType::BF16, -1, 1, false},
+                         Case{DataType::FP8_E4M3, 1, -1, true},
+                         Case{DataType::FP8_E5M2, 1, -1, true},
+                         Case{DataType::FP32, 0, 0, false}}) {
+        const Expression x = Expression::input("x", c.dtype, c.dtype);
+        const std::string source = emitSingleOutputFlat(x * x + x, {c.dtype});
+        SCOPED_TRACE(TensorDescriptor::getElementTypeName(c.dtype) + "\n" + source);
+        if (c.fp16 >= 0) EXPECT_EQ(selects(source, "FP16"), c.fp16 == 1);
+        if (c.bf16 >= 0) EXPECT_EQ(selects(source, "BF16"), c.bf16 == 1);
+        EXPECT_EQ(selects(source, "FP8"), c.fp8);
+        EXPECT_EQ(source.find("#include \"thor/Rounding.h\"") != std::string::npos, c.fp16 == 1 || c.bf16 == 1 || c.fp8);
+        if (c.fp16 == 1 || c.bf16 == 1 || c.fp8) {
+            // The selection comes before the include that reads it.
+            EXPECT_LT(source.find("#define THOR_ROUNDING_SELECTED"), source.find("#include \"thor/Rounding.h\""));
+        }
+    }
+
+    const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+    const Expression seed = Expression::runtimeScalar("seed", DataType::FP32, DataType::FP32);
+    const std::string source = emitSingleOutputFlat(x.stochasticRound(DataType::BF16, seed), {DataType::FP32, DataType::FP32});
+    SCOPED_TRACE(source);
+    EXPECT_TRUE(selects(source, "BF16"));
+    EXPECT_FALSE(selects(source, "FP16"));
+    EXPECT_FALSE(selects(source, "FP8"));
+    EXPECT_NE(source.find("thor_stochastic_round_bf16("), std::string::npos);
+    EXPECT_EQ(source.find("thor_stochastic_round_fp16("), std::string::npos);
 }

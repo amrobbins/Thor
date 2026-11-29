@@ -9,6 +9,8 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+
+#include "Utilities/Common/Rounding.h"
 #include "omp.h"
 
 #include <algorithm>
@@ -62,11 +64,11 @@ class Initializer {
         if (dataType == DataType::FP16) {
             half *mem = buffer.getMemPtr<half>();
 #pragma omp parallel for num_threads(numThreads) schedule(static)
-            for (int64_t i = 0; i < count; ++i) mem[i] = __float2half(valueOf(static_cast<uint64_t>(i)));
+            for (int64_t i = 0; i < count; ++i) mem[i] = thor::rounding::toFp16(valueOf(static_cast<uint64_t>(i)));
         } else if (dataType == DataType::BF16) {
             __nv_bfloat16 *mem = buffer.getMemPtr<__nv_bfloat16>();
 #pragma omp parallel for num_threads(numThreads) schedule(static)
-            for (int64_t i = 0; i < count; ++i) mem[i] = __float2bfloat16(valueOf(static_cast<uint64_t>(i)));
+            for (int64_t i = 0; i < count; ++i) mem[i] = thor::rounding::toBf16(valueOf(static_cast<uint64_t>(i)));
         } else if (dataType == DataType::FP32) {
             float *mem = buffer.getMemPtr<float>();
 #pragma omp parallel for num_threads(numThreads) schedule(static)

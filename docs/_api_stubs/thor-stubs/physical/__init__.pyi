@@ -84,9 +84,9 @@ class PhysicalTensor:
         """
         Asynchronously copy tensor contents from source into this tensor using the provided stream.
 
-        This Python binding preserves Python convenience semantics for cross-placement copies where the destination dtype is
-        narrower than the source dtype by allocating an internal temporary. The C++ PhysicalTensor::copyFromAsync contract
-        intentionally rejects that preserving slow path unless the caller makes the temporary/conversion explicit.
+        A copy that changes both the placement and the dtype goes through an internal temporary, converting on the GPU side.
+        The C++ PhysicalTensor::copyFromAsync changes the dtype only within one placement and refuses the cross-placement case
+        unless the caller makes the temporary and the conversion explicit.
 
         Parameters
         ----------

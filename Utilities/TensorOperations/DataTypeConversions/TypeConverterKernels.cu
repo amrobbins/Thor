@@ -1,7 +1,11 @@
 #include "TypeConverter.h"
 
 #include <stdio.h>
+#include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <stdexcept>
+#include <string>
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/LowPrecisionFloat.h"
 #include "Utilities/TensorOperations/DataTypeConversions/ElementConverter.h"
@@ -12,10 +16,6 @@ using namespace std;
 // Launch the out-of-place kernel:
 template <typename FROM_TYPE, typename TO_TYPE>
 void launchOutOfPlaceConvertKernel(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream);
-
-// Launch the in-place widening kernel that converts the first chunk:
-template <typename FROM_TYPE, typename TO_TYPE>
-void launchReadConvertSyncWriteKernel(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream);
 
 void TypeConverter::gpuConvertType(void *source_d,
                                    void *dest_d,
@@ -803,57 +803,6 @@ void TypeConverter::gpuConvertType(void *source_d,
     }
 }
 
-// Reads 8 writes 8
-template <typename FROM_TYPE, typename TO_TYPE>
-__global__ void convertOutOfPlaceKernelNoOvershoot(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements) {
-#pragma unroll 8
-    for (int i = 0; i < 8; ++i) {
-        long index = threadIdx.x + blockIdx.x * 256 * 8 + i * 256;
-        if (index >= numElements)
-            return;
-        dest_d[index] = ElementConverter<FROM_TYPE, TO_TYPE>{}(((FROM_TYPE *)source_d)[index]);
-    }
-}
-
-template <typename FROM_TYPE, typename TO_TYPE>
-void launchOutOfPlaceConvertKernelNoOvershoot(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream) {
-    dim3 blockSize(256);
-    constexpr int elementsPerBlock = 256 * 8;
-    dim3 gridSize((numElements + (elementsPerBlock - 1)) / elementsPerBlock);
-    convertOutOfPlaceKernelNoOvershoot<FROM_TYPE, TO_TYPE><<<gridSize, blockSize, 0, stream.getStream()>>>(source_d, dest_d, numElements);
-}
-
-// To Bigger
-template <typename FROM_TYPE, typename TO_TYPE>
-void TypeConverter::convertToBiggerElementsInPlaceOnGpu(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream) {
-    THOR_THROW_IF_FALSE(numElements >= 0);
-    if (numElements == 0)
-        return;
-
-    // I have empty space in the allocated memory since I have the smaller element occupying enough memory to hold the bigger elements
-    // So convert some number of the trailing elements and put them in the back of the memory space, the trick here is that my writes cannot
-    // overlap my reads, so I choose a number of elements such that there is enough empty space existing that I can write all converted
-    // elements to it, after this the elements I just read and converted become empty space, so repeat until all elements are converted
-
-    long numElementsLeft = numElements;
-    long numEmptyBytes = (sizeof(TO_TYPE) - sizeof(FROM_TYPE)) * numElements;
-
-    while (numElementsLeft > 8 * 256) {
-        long chunkSize = numEmptyBytes / sizeof(TO_TYPE);
-        long startingElement = numElementsLeft - chunkSize;
-
-        launchOutOfPlaceConvertKernelNoOvershoot<FROM_TYPE, TO_TYPE>(
-            source_d + startingElement, dest_d + startingElement, chunkSize, stream);
-
-        numEmptyBytes += (sizeof(FROM_TYPE) - sizeof(TO_TYPE)) * chunkSize;
-        numElementsLeft = startingElement;
-    }
-
-    if (numElementsLeft > 0) {
-        launchReadConvertSyncWriteKernel<FROM_TYPE, TO_TYPE>(source_d, dest_d, numElementsLeft, stream);
-    }
-}
-
 template <typename FROM_TYPE, typename TO_TYPE>
 void TypeConverter::gpuConvertTypeImpl(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream) {
     // A conversion to the same type is refused (Tensor copies those as bytes), so it instantiates no kernel.
@@ -862,51 +811,9 @@ void TypeConverter::gpuConvertTypeImpl(FROM_TYPE *source_d, TO_TYPE *dest_d, lon
         THOR_THROW_IF_FALSE(numElements >= 0);
         if (numElements == 0)
             return;
-
         ScopedGpu scopedGpu(stream.getGpuNum());
-
-        bool inPlaceConversion = ((void *)source_d == (void *)dest_d);
-
-        // When not doing an inplace operation, the memory regions must not overlap
-        if (!inPlaceConversion) {
-            void *sourceStart = source_d;
-            void *sourceEnd = (void *)&(source_d[numElements - 1]);
-            void *destStart = dest_d;
-            void *destEnd = (void *)&(dest_d[numElements - 1]);
-            THOR_THROW_IF_FALSE(sourceEnd < destStart || sourceStart > destEnd);
-        }
-
-        // Every pair converts out of place with one kernel, which also runs in place between same-sized types. Only
-        // widening pairs instantiate the in-place kernels; convertType refuses in-place narrowing.
-        if constexpr (sizeof(FROM_TYPE) < sizeof(TO_TYPE)) {
-            if (inPlaceConversion) {
-                convertToBiggerElementsInPlaceOnGpu<FROM_TYPE, TO_TYPE>(source_d, dest_d, numElements, stream);
-                return;
-            }
-        }
+        // convertType has refused source and destination that overlap.
         launchOutOfPlaceConvertKernel<FROM_TYPE, TO_TYPE>(source_d, dest_d, numElements, stream);
-    }
-}
-
-// Reads 8 writes 8
-template <typename FROM_TYPE, typename TO_TYPE>
-__global__ void convertReadWholeChunkThenWriteWholeChunkKernel(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements) {
-    __shared__ FROM_TYPE buffer_shared[8 * 256];
-
-#pragma unroll 8
-    for (int i = 0; i < 8; ++i) {
-        long index = threadIdx.x + blockIdx.x * 256 * 8 + i * 256;
-        if (index < numElements)
-            buffer_shared[i * 256 + threadIdx.x] = source_d[index];
-    }
-
-    __syncthreads();
-
-#pragma unroll 8
-    for (int i = 0; i < 8; ++i) {
-        long index = threadIdx.x + blockIdx.x * 256 * 8 + i * 256;
-        if (index < numElements)
-            dest_d[index] = ElementConverter<FROM_TYPE, TO_TYPE>{}(((FROM_TYPE *)buffer_shared)[i * 256 + threadIdx.x]);
     }
 }
 
@@ -924,9 +831,21 @@ __host__ __device__ constexpr int outOfPlaceElementsPerThread() {
     return bytesOfTheWiderSide / wide;
 }
 
-template <typename FROM_TYPE, typename TO_TYPE>
-__global__ void __launch_bounds__(256) convertOutOfPlaceKernel(const FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements) {
+// The first head elements (fewer than E) are the destination's run up to the boundary of its accesses; block 0's first
+// threads convert them one each, and the rest of the grid works from there, so every vector store is aligned. With
+// SOURCE_ALIGNED the source is then on its boundary too (the two sides sat at the same phase: views starting at the same
+// element of their allocations, or allocations themselves) and moves in vectors; otherwise each thread reads its E source
+// elements one at a time. Those reads are of consecutive elements and hit in L1 after the warp's first, so the source
+// still moves in whole sectors; aligning the destination instead keeps the stores from splitting into partial sectors.
+template <typename FROM_TYPE, typename TO_TYPE, bool SOURCE_ALIGNED>
+__global__ void __launch_bounds__(256) convertOutOfPlaceKernel(const FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, int head) {
     constexpr int E = outOfPlaceElementsPerThread<FROM_TYPE, TO_TYPE>();
+    if (blockIdx.x == 0 && static_cast<int>(threadIdx.x) < head)
+        dest_d[threadIdx.x] = ThorLowPrecision::castToStorage<TO_TYPE>(source_d[threadIdx.x]);
+    source_d += head;
+    dest_d += head;
+    numElements -= head;
+
     const long first = (static_cast<long>(blockIdx.x) * 256 + threadIdx.x) * E;
     if (first >= numElements)
         return;
@@ -935,33 +854,50 @@ __global__ void __launch_bounds__(256) convertOutOfPlaceKernel(const FROM_TYPE *
         // the kernel, not one per element.
 #pragma unroll 1
         for (long i = first; i < numElements; ++i)
-            dest_d[i] = ElementConverter<FROM_TYPE, TO_TYPE>{}(source_d[i]);
+            dest_d[i] = ThorLowPrecision::castToStorage<TO_TYPE>(source_d[i]);
         return;
     }
 
     alignas(16) FROM_TYPE in[E];
-    loadConvertBytes<E * static_cast<int>(sizeof(FROM_TYPE))>(in, source_d + first);
+    if constexpr (SOURCE_ALIGNED) {
+        loadConvertBytes<E * static_cast<int>(sizeof(FROM_TYPE))>(in, source_d + first);
+    } else {
+#pragma unroll
+        for (int i = 0; i < E; ++i)
+            in[i] = source_d[first + i];
+    }
     alignas(16) TO_TYPE out[E];
 #pragma unroll
     for (int i = 0; i < E; ++i)
-        out[i] = ElementConverter<FROM_TYPE, TO_TYPE>{}(in[i]);
+        out[i] = ThorLowPrecision::castToStorage<TO_TYPE>(in[i]);
     storeConvertBytes<E * static_cast<int>(sizeof(TO_TYPE))>(dest_d + first, out);
 }
 
-// Also converts in place between same-sized types: each thread reads its elements before it writes them.
-template <typename FROM_TYPE, typename TO_TYPE>
-void launchOutOfPlaceConvertKernel(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream) {
-    constexpr long E = outOfPlaceElementsPerThread<FROM_TYPE, TO_TYPE>();
-    const long blocks = ((numElements + E - 1) / E + 255) / 256;
-    THOR_THROW_IF_FALSE(blocks <= static_cast<long>(std::numeric_limits<int>::max()));
-    convertOutOfPlaceKernel<FROM_TYPE, TO_TYPE>
-        <<<static_cast<unsigned int>(blocks), 256, 0, stream.getStream()>>>(source_d, dest_d, numElements);
-}
+// The boundary loadConvertBytes / storeConvertBytes need for a thread's BYTES bytes: the access width, at most 32.
+constexpr uintptr_t convertAccessAlignment(long bytes) { return static_cast<uintptr_t>(bytes >= 32 ? 32 : bytes); }
 
 template <typename FROM_TYPE, typename TO_TYPE>
-void launchReadConvertSyncWriteKernel(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream) {
-    dim3 blockSize(256);
-    dim3 gridSize(1);
-    convertReadWholeChunkThenWriteWholeChunkKernel<FROM_TYPE, TO_TYPE>
-        <<<gridSize, blockSize, 0, stream.getStream()>>>(source_d, dest_d, numElements);
+void launchOutOfPlaceConvertKernel(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream) {
+    const uintptr_t source = reinterpret_cast<uintptr_t>(source_d);
+    const uintptr_t dest = reinterpret_cast<uintptr_t>(dest_d);
+    if (source % alignof(FROM_TYPE) != 0 || dest % alignof(TO_TYPE) != 0) {
+        throw std::runtime_error("TypeConverter::convertType needs a source and destination on their elements' boundaries (source " +
+                                 std::to_string(source % 256) + " and destination " + std::to_string(dest % 256) +
+                                 " bytes past a 256-byte boundary)");
+    }
+    constexpr long E = outOfPlaceElementsPerThread<FROM_TYPE, TO_TYPE>();
+    constexpr uintptr_t sourceAlignment = convertAccessAlignment(E * static_cast<long>(sizeof(FROM_TYPE)));
+    constexpr uintptr_t destAlignment = convertAccessAlignment(E * static_cast<long>(sizeof(TO_TYPE)));
+    const long headElements = static_cast<long>(((destAlignment - dest % destAlignment) % destAlignment) / sizeof(TO_TYPE));
+    const int head = static_cast<int>(std::min(headElements, numElements));
+    const bool sourceAligned = (source + static_cast<uintptr_t>(head) * sizeof(FROM_TYPE)) % sourceAlignment == 0;
+    const long blocks = std::max<long>(1, ((numElements - head + E - 1) / E + 255) / 256);
+    THOR_THROW_IF_FALSE(blocks <= static_cast<long>(std::numeric_limits<int>::max()));
+    if (sourceAligned) {
+        convertOutOfPlaceKernel<FROM_TYPE, TO_TYPE, true>
+            <<<static_cast<unsigned int>(blocks), 256, 0, stream.getStream()>>>(source_d, dest_d, numElements, head);
+    } else {
+        convertOutOfPlaceKernel<FROM_TYPE, TO_TYPE, false>
+            <<<static_cast<unsigned int>(blocks), 256, 0, stream.getStream()>>>(source_d, dest_d, numElements, head);
+    }
 }

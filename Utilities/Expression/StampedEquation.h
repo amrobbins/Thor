@@ -710,19 +710,34 @@ class StampedReduction {
 
     Tensor getOutputTensor() const { return output; }
     [[nodiscard]] ReductionLayout getPath() const {
+        if (arg_reduction) {
+            return arg_reduction->getPath();
+        }
         if (!cub_reduction) {
-            throw std::runtime_error("StampedReduction has no CUB reduction backend.");
+            throw std::runtime_error("StampedReduction has no reduction backend.");
         }
         return cub_reduction->getPath();
     }
 
+    // A training min / max keeps its winners for its backward: the forward then runs as one ARG reduction that writes
+    // the value and each output's UINT32 local winner index, and the backward reads those indices instead of reducing
+    // the input again. The value is the winner's (equal to the value reduction's; where -0 ties +0 it has the sign of
+    // the lowest index). True when this reduction is the min / max of exactly `backward_input` over `reduction_axes`
+    // and the ARG reduction can write its output.
+    [[nodiscard]] bool canProvideWinnerIndicesFor(ArgReductionOp backward_op,
+                                                  const StridedSpan& backward_input,
+                                                  const std::vector<uint64_t>& reduction_axes) const;
+    // A placement-time transition (it stamps the ARG reduction and allocates the indices); idempotent.
+    [[nodiscard]] Tensor retainWinnerIndicesForBackward();
+    [[nodiscard]] bool retainsWinnerIndices() const noexcept { return arg_reduction != nullptr; }
+
     [[nodiscard]] StampedReductionStageDiagnostic diagnostic(uint32_t stage_index) const {
-        if (!built_reduction || !cub_reduction) {
+        if (!built_reduction || (!cub_reduction && !arg_reduction)) {
             throw std::runtime_error("StampedReduction diagnostic requires a complete stamped reduction.");
         }
         StampedReductionStageDiagnostic result;
         result.stage_index = stage_index;
-        result.path = cub_reduction->getPath();
+        result.path = getPath();
         result.input_dimensions = built_reduction->key.input_dims;
         result.input_strides_elements = built_reduction->key.input_strides;
         result.reduction_axes = built_reduction->key.reduction_axes;
@@ -736,8 +751,12 @@ class StampedReduction {
 
    private:
     const std::shared_ptr<BuiltReduction> built_reduction;
+    const StridedSpan input;
     Tensor output;
+    // Exactly one runs: the value reduction, or (once a backward keeps the winners) the ARG reduction.
     std::shared_ptr<StampedReducer> cub_reduction;
+    std::shared_ptr<StampedArgReducer> arg_reduction;
+    std::optional<Tensor> winner_indices;
     Stream stream;
 };
 
@@ -779,12 +798,29 @@ class StampedSegmentedReduction {
                               const Tensor& segment_offsets,
                               const Stream& stream);
 
+    // A training segment min / max keeps its winners for its backward, with no change to the reducers: the forward
+    // then runs SegmentedArgReducer (packed winner indices row x D + component) and launchSegmentedMinMaxWinnerValues
+    // writes each output from its winner, and the backward reads those indices instead of reducing the input again.
+    // The values are the VALUE reduction's (where -0 ties +0 the lowest index's sign). True when this reduction is the
+    // min / max of exactly `backward_input` under `backward_offsets`, with winner indices of `index_dtype`.
+    [[nodiscard]] bool canProvideWinnerIndicesFor(ArgReductionOp backward_op,
+                                                  const Tensor& backward_input,
+                                                  const Tensor& backward_offsets,
+                                                  DataType index_dtype) const;
+    // A placement-time transition (it stamps the ARG reduction and allocates the indices); idempotent.
+    [[nodiscard]] Tensor retainWinnerIndicesForBackward(DataType index_dtype);
+    [[nodiscard]] bool retainsWinnerIndices() const noexcept { return segmented_arg_reduction != nullptr; }
+
    private:
     const std::shared_ptr<CompiledSegmentedReduction> compiled_segmented_reduction;
     const Tensor input;
     const Tensor segment_offsets;
     mutable Tensor output;
+    // Exactly one runs: the value reduction, or (once a backward keeps the winners) the ARG reduction and the values
+    // from its winners.
     std::shared_ptr<StampedSegmentedReducer> cub_segmented_reduction;
+    std::shared_ptr<StampedSegmentedArgReducer> segmented_arg_reduction;
+    std::optional<Tensor> winner_indices;
     Stream stream;
 };
 
@@ -1821,6 +1857,17 @@ class StampedReduceMinMaxBackward {
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalFlopCount(uint64_t valid_example_count = 0) const;
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept;
 
+    // Dense only: reads the winners the matching forward min / max keeps, and drops this stage's own ARG reduction of
+    // the input. False (nothing changed) when `forward` is not this stage's reduction. An unlinked stage reduces the
+    // input itself.
+    [[nodiscard]] bool tryLinkForwardWinnersFrom(const std::shared_ptr<StampedReduction>& forward);
+    // Segmented only: as above, from the matching forward segment min / max.
+    [[nodiscard]] bool tryLinkForwardWinnersFrom(const std::shared_ptr<StampedSegmentedReduction>& forward);
+    [[nodiscard]] bool readsForwardWinners() const noexcept { return linked_forward_winners; }
+    // True when one pass writes the whole gradient (launchReduceMinMaxBackwardFused; segmented:
+    // launchSegmentedReduceMinMaxBackwardFused).
+    [[nodiscard]] bool writesGradientInOnePass() const noexcept { return fused_gradient; }
+
     StampedReduceMinMaxBackward(std::shared_ptr<BuiltReduction> built,
                                 const StridedSpan& input,
                                 const Tensor& grad_output,
@@ -1843,12 +1890,17 @@ class StampedReduceMinMaxBackward {
     const StridedSpan input;
     const Tensor grad_output;
     Tensor output;
-    const Tensor indices;
+    // This stage's own, or the forward's once linked.
+    Tensor indices;
     const std::optional<Tensor> segment_offsets;
+    // Null once the forward's winners are linked.
     std::shared_ptr<StampedArgReducer> cub_arg_reduction;
     std::shared_ptr<StampedSegmentedArgReducer> cub_segmented_arg_reduction;
     uint64_t segmented_elements_per_value = 1;
+    std::optional<ArgReductionOp> segmented_arg_op;
     ReduceMinMaxBackwardScatterPlan scatter_plan;
+    bool linked_forward_winners = false;
+    bool fused_gradient = false;
     Stream stream;
 };
 
@@ -3025,6 +3077,13 @@ class StampedExecutionPlan {
 // Unlinked RMSNorm backward execution is invalid; backward never regenerates this state.
     void linkRmsNormBackwardStatesFrom(const StampedExecutionPlan& forward_plan);
     void linkLayerNormBackwardStatesFrom(const StampedExecutionPlan& forward_plan);
+    // Link each min / max backward stage (dense or segmented) to the winner indices of its forward reduction, which
+    // then keeps them (StampedReduction / StampedSegmentedReduction::retainWinnerIndicesForBackward). A stage with no
+    // matching forward reduction stays as stamped and reduces its input itself. Call after the links above.
+    void linkReduceMinMaxBackwardWinnersFrom(const StampedExecutionPlan& forward_plan);
+    // The min / max backward stages (dense and segmented), in order: {reads the forward's winners, writes the gradient
+    // in one pass}.
+    [[nodiscard]] std::vector<std::pair<bool, bool>> reduceMinMaxBackwardRoutes() const;
 
     // Link Attention backward stages to the exact Q/K/V/O/stats provider from the
     // real forward plan. A linked backward discards its legacy fallback-forward

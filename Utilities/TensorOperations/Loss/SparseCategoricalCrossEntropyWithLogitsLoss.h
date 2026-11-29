@@ -29,7 +29,7 @@ inline constexpr RaggedPartitionRequirement kRaggedSparseCategoricalCrossEntropy
 //   bytes; Tuning::shortRows forces it.
 // - Rows that are not a whole number of vectors, up to 40 of them: fewer lanes a row than a lane a vector where measured
 //   faster (narrowRowWidthFor in SparseCategoricalCrossEntropyWithLogitsKernels.cuh): two vectors a lane where the
-//   launch stores, a lane every 8 vectors for the loss alone.
+//   launch stores (but a lane a vector for 16-bit two-vector rows on 8 bytes), a lane every 8 vectors for the loss alone.
 // - activeRowCount (ragged packed rows): a device scalar read by the kernel; rows from it on are neither read nor
 //   written. Null: every row.
 // - Logits that are -inf are fine (probability 0; a label there has loss +inf). A row with a NaN or +inf logit, or

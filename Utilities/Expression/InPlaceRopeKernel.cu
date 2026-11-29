@@ -3,6 +3,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include "Utilities/Common/LowPrecisionFloat.h"
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -27,21 +29,6 @@ __device__ float ropeLoad<half>(const half* ptr, uint32_t idx) {
 template <>
 __device__ float ropeLoad<__nv_bfloat16>(const __nv_bfloat16* ptr, uint32_t idx) {
     return __bfloat162float(ptr[idx]);
-}
-
-template <typename T>
-__device__ T ropeStore(float value) {
-    return static_cast<T>(value);
-}
-
-template <>
-__device__ half ropeStore<half>(float value) {
-    return __float2half(value);
-}
-
-template <>
-__device__ __nv_bfloat16 ropeStore<__nv_bfloat16>(float value) {
-    return __float2bfloat16(value);
 }
 
 template <typename T>
@@ -151,8 +138,8 @@ __device__ void rotateOneTensorPair(T* ptr,
     const float x1 = ropeLoad(ptr, lane1);
     const float y0 = x0 * c - x1 * s;
     const float y1 = x1 * c + x0 * s;
-    ptr[lane0] = ropeStore<T>(y0);
-    ptr[lane1] = ropeStore<T>(y1);
+    ptr[lane0] = ThorLowPrecision::castToStorage<T>(y0);
+    ptr[lane1] = ThorLowPrecision::castToStorage<T>(y1);
 }
 
 template <typename T>
@@ -176,8 +163,9 @@ __device__ void rotateTensorChunk(T* ptr,
                                   float llama3_low_freq_factor,
                                   float llama3_high_freq_factor) {
     for (uint32_t i = 0; i < RopePairsPerThread<T>::value; ++i) {
-        const uint32_t pair = pair_begin + i;
-        if (pair < pair_count) {
+        // Compared before narrowing: pair_begin + i may pass 2^32 - 1 in the last chunk.
+        if (static_cast<uint64_t>(pair_begin) + i < pair_count) {
+            const uint32_t pair = pair_begin + i;
             rotateOneTensorPair(ptr,
                                 pair,
                                 sequence_length,
@@ -224,10 +212,11 @@ __global__ void groupedInPlaceRopeKernel(T* q,
                                          float yarn_beta_slow,
                                          float llama3_low_freq_factor,
                                          float llama3_high_freq_factor) {
-    const uint32_t chunk = (blockIdx.x * blockDim.x + threadIdx.x) * RopePairsPerThread<T>::value;
+    // 64-bit: the last block's threads past the pair count may number past 2^32 pairs (pairs reach 2^32 - 1).
+    const uint64_t chunk = (static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * RopePairsPerThread<T>::value;
     if (chunk < q_pairs) {
         rotateTensorChunk(q,
-                          chunk,
+                          static_cast<uint32_t>(chunk),
                           q_pairs,
                           q_sequence_length,
                           q_num_heads,
@@ -248,7 +237,7 @@ __global__ void groupedInPlaceRopeKernel(T* q,
     }
     if (k != nullptr && chunk < k_pairs) {
         rotateTensorChunk(k,
-                          chunk,
+                          static_cast<uint32_t>(chunk),
                           k_pairs,
                           k_sequence_length,
                           k_num_heads,
@@ -372,9 +361,10 @@ void launchGroupedInPlaceRope(std::vector<Tensor>& tensors,
         return;
     }
 
-    const uint32_t launch_chunks = (launch_pairs + RopePairsPerThread<T>::value - 1U) / RopePairsPerThread<T>::value;
+    // 64-bit: near 2^32 pairs the rounding up would wrap in 32 bits (and launch almost nothing).
+    const uint64_t launch_chunks = (static_cast<uint64_t>(launch_pairs) + RopePairsPerThread<T>::value - 1U) / RopePairsPerThread<T>::value;
     constexpr uint32_t block = 256;
-    const uint32_t grid = (launch_chunks + block - 1U) / block;
+    const uint32_t grid = static_cast<uint32_t>((launch_chunks + block - 1U) / block);
     groupedInPlaceRopeKernel<T><<<grid, block, 0, stream.getStream()>>>(static_cast<T*>(tensors[0].getMemPtr()),
                                                                        q.pair_count,
                                                                        q.sequence,

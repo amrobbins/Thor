@@ -1,6 +1,7 @@
 #include "Utilities/TensorOperations/Loss/BoxIouLoss.h"
 
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/LowPrecisionFloat.h"
 
 #include <cuda_runtime.h>
 
@@ -18,16 +19,6 @@ struct Box4f {
 template <typename T>
 __device__ float toFloat(T value) {
     return static_cast<float>(value);
-}
-
-template <typename T>
-__device__ T fromFloat(float value) {
-    return static_cast<T>(value);
-}
-
-template <>
-__device__ half fromFloat<half>(float value) {
-    return __float2half_rn(value);
 }
 
 template <typename T>
@@ -58,10 +49,10 @@ __device__ Box4f loadBox4<half>(const half* boxes, uint32_t boxIndex) {
 template <typename T>
 __device__ void storeBox4(T* boxes, uint32_t boxIndex, const float* values) {
     T* box = boxes + boxIndex * 4u;
-    box[0] = fromFloat<T>(values[0]);
-    box[1] = fromFloat<T>(values[1]);
-    box[2] = fromFloat<T>(values[2]);
-    box[3] = fromFloat<T>(values[3]);
+    box[0] = ThorLowPrecision::castToStorage<T>(values[0]);
+    box[1] = ThorLowPrecision::castToStorage<T>(values[1]);
+    box[2] = ThorLowPrecision::castToStorage<T>(values[2]);
+    box[3] = ThorLowPrecision::castToStorage<T>(values[3]);
 }
 
 template <>
@@ -72,8 +63,8 @@ __device__ void storeBox4<float>(float* boxes, uint32_t boxIndex, const float* v
 template <>
 __device__ void storeBox4<half>(half* boxes, uint32_t boxIndex, const float* values) {
     half2* packed = reinterpret_cast<half2*>(boxes + boxIndex * 4u);
-    packed[0] = __floats2half2_rn(values[0], values[1]);
-    packed[1] = __floats2half2_rn(values[2], values[3]);
+    packed[0] = thor::rounding::toFp16x2(values[0], values[1]);
+    packed[1] = thor::rounding::toFp16x2(values[2], values[3]);
 }
 
 
@@ -305,7 +296,7 @@ __global__ void boxIouLossKernel(const LABEL_TYPE* __restrict__ labels,
         if constexpr (HasLossWeight) {
             rawLoss *= lossWeight;
         }
-        loss[boxIndex] = fromFloat<LOSS_TYPE>(rawLoss);
+        loss[boxIndex] = ThorLowPrecision::castToStorage<LOSS_TYPE>(rawLoss);
         return;
     }
 
@@ -316,7 +307,7 @@ __global__ void boxIouLossKernel(const LABEL_TYPE* __restrict__ labels,
         rawLoss *= lossWeight;
         gradientScale *= lossWeight;
     }
-    loss[boxIndex] = fromFloat<LOSS_TYPE>(rawLoss);
+    loss[boxIndex] = ThorLowPrecision::castToStorage<LOSS_TYPE>(rawLoss);
 
     float scaledGradient[4];
 #pragma unroll

@@ -5,6 +5,8 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+
+#include "Utilities/Common/LowPrecisionFloat.h"
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -70,24 +72,6 @@ __device__ __forceinline__ float loadAsFloat<half>(half value) {
 template <>
 __device__ __forceinline__ float loadAsFloat<__nv_bfloat16>(__nv_bfloat16 value) {
     return __bfloat162float(value);
-}
-
-template <typename T>
-__device__ __forceinline__ T storeFromFloat(float value);
-
-template <>
-__device__ __forceinline__ float storeFromFloat<float>(float value) {
-    return value;
-}
-
-template <>
-__device__ __forceinline__ half storeFromFloat<half>(float value) {
-    return __float2half_rn(value);
-}
-
-template <>
-__device__ __forceinline__ __nv_bfloat16 storeFromFloat<__nv_bfloat16>(float value) {
-    return __float2bfloat16_rn(value);
 }
 
 __device__ __forceinline__ bool keepForRandom(uint32_t randomBits, float probabilityOfDroppingOut) {
@@ -175,7 +159,7 @@ __global__ void dropOutForwardKernel(const T *input,
             for (uint32_t lane = 0; lane < ELEMENTS_PER_THREAD; ++lane) {
                 const uint64_t index = group * ELEMENTS_PER_THREAD + lane;
                 if (index < numElements) {
-                    output[index] = storeFromFloat<T>(0.0f);
+                    output[index] = ThorLowPrecision::castToStorage<T>(0.0f);
                 }
             }
         }
@@ -193,7 +177,7 @@ __global__ void dropOutForwardKernel(const T *input,
             for (uint32_t lane = 0; lane < ELEMENTS_PER_THREAD; ++lane) {
                 const bool keep = keepForRandom(randomBits[lane], probabilityOfDroppingOut);
                 const float value = keep ? loadAsFloat<T>(packedInput.values[lane]) * keptValueScale : 0.0f;
-                packedOutput.values[lane] = storeFromFloat<T>(value);
+                packedOutput.values[lane] = ThorLowPrecision::castToStorage<T>(value);
             }
             reinterpret_cast<DropOutVector<T> *>(output)[group] = packedOutput;
         } else {
@@ -203,7 +187,7 @@ __global__ void dropOutForwardKernel(const T *input,
                 if (index >= numElements) continue;
                 const bool keep = keepForRandom(randomBits[lane], probabilityOfDroppingOut);
                 const float value = keep ? loadAsFloat<T>(input[index]) * keptValueScale : 0.0f;
-                output[index] = storeFromFloat<T>(value);
+                output[index] = ThorLowPrecision::castToStorage<T>(value);
             }
         }
     }
@@ -231,7 +215,7 @@ __global__ void dropOutBackwardKernel(const T *errorInput,
             for (uint32_t lane = 0; lane < ELEMENTS_PER_THREAD; ++lane) {
                 const bool keep = keepForRandom(randomBits[lane], probabilityOfDroppingOut);
                 const float value = keep ? loadAsFloat<T>(packedInput.values[lane]) * keptValueScale : 0.0f;
-                packedOutput.values[lane] = storeFromFloat<T>(value);
+                packedOutput.values[lane] = ThorLowPrecision::castToStorage<T>(value);
             }
             reinterpret_cast<DropOutVector<T> *>(errorOutput)[group] = packedOutput;
         } else {
@@ -241,7 +225,7 @@ __global__ void dropOutBackwardKernel(const T *errorInput,
                 if (index >= numElements) continue;
                 const bool keep = keepForRandom(randomBits[lane], probabilityOfDroppingOut);
                 const float value = keep ? loadAsFloat<T>(errorInput[index]) * keptValueScale : 0.0f;
-                errorOutput[index] = storeFromFloat<T>(value);
+                errorOutput[index] = ThorLowPrecision::castToStorage<T>(value);
             }
         }
     }
@@ -399,40 +383,6 @@ void launchDropOutBackward(const void *errorInput,
         default:
             throw std::invalid_argument("Native DropOut kernel supports only FP16, FP32, FP64, and BF16 tensors.");
     }
-}
-
-void launchBfloat16DropOutForward(const void *input,
-                                  void *output,
-                                  uint64_t numElements,
-                                  float probabilityOfDroppingOut,
-                                  uint64_t randomSeed,
-                                  uint64_t forwardSequence,
-                                  Stream stream) {
-    launchDropOutForward(input,
-                         output,
-                         DataType::BF16,
-                         numElements,
-                         probabilityOfDroppingOut,
-                         randomSeed,
-                         forwardSequence,
-                         stream);
-}
-
-void launchBfloat16DropOutBackward(const void *errorInput,
-                                   void *errorOutput,
-                                   uint64_t numElements,
-                                   float probabilityOfDroppingOut,
-                                   uint64_t randomSeed,
-                                   uint64_t forwardSequence,
-                                   Stream stream) {
-    launchDropOutBackward(errorInput,
-                          errorOutput,
-                          DataType::BF16,
-                          numElements,
-                          probabilityOfDroppingOut,
-                          randomSeed,
-                          forwardSequence,
-                          stream);
 }
 
 }  // namespace ThorImplementation

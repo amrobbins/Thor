@@ -1,0 +1,387 @@
+// Rounding.h on the host: the stochastic rule against an independent model of its definition, today's BF16 bits, the
+// pair and quad forms, the FP64 rule (through FP32) at every entry point, and the embedded copy NVRTC compiles. The
+// GPU paths: RoundingKernelTest.cu.
+
+#include "Utilities/Common/Rounding.h"
+#include "Utilities/Common/RoundingSetting.h"
+#include "Utilities/Common/RoundingSource.h"
+
+#include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/LowPrecisionFloat.h"
+#include "Utilities/Expression/StochasticRound.h"
+#include "test/Utilities/Common/StochasticRoundingForTest.h"
+
+#include "gtest/gtest.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace thor::rounding;
+
+namespace {
+
+struct Format {
+    const char *name;
+    int mantissaBits;
+    int exponentBits;
+    int bias;
+    int maxField;  // the largest exponent field holding normal numbers
+    unsigned int maxFinite;
+    unsigned int overflow;  // what a value past the largest finite becomes: inf, or the largest finite (satfinite)
+    int randomBits;
+    int width;
+};
+
+const Format kFormats[] = {
+    {"BF16", 7, 8, 127, 254, 0x7F7FU, 0x7F80U, kBf16StochasticBits, 16},
+    {"FP16", 10, 5, 15, 30, 0x7BFFU, 0x7C00U, kFp16StochasticBits, 16},
+    {"FP8_E4M3", 3, 4, 7, 15, 0x7EU, 0x7EU, kFp8StochasticBits, 8},
+    {"FP8_E5M2", 2, 5, 15, 30, 0x7BU, 0x7BU, kFp8StochasticBits, 8},
+};
+
+double decode(const Format &f, unsigned int bits) {
+    const unsigned int field = (bits >> f.mantissaBits) & ((1U << f.exponentBits) - 1U);
+    const unsigned int mantissa = bits & ((1U << f.mantissaBits) - 1U);
+    return field == 0 ? std::ldexp(static_cast<double>(mantissa), 1 - f.bias - f.mantissaBits)
+                      : std::ldexp(static_cast<double>(mantissa | (1U << f.mantissaBits)), static_cast<int>(field) - f.bias - f.mantissaBits);
+}
+
+// The definition, modelled independently: the format's values (every encoding through the last normal exponent field,
+// read as numbers, then the next power of two), lo <= |x| < hi, the R random bits added to the first R bits of the
+// discarded fraction (|x| - lo) / (hi - lo), round up on the carry. Encodings past the largest finite overflow.
+struct Model {
+    const Format &f;
+    std::vector<double> values;
+
+    explicit Model(const Format &format) : f(format) {
+        const unsigned int last = (static_cast<unsigned int>(f.maxField) << f.mantissaBits) | ((1U << f.mantissaBits) - 1U);
+        for (unsigned int bits = 0; bits <= last; ++bits)
+            values.push_back(decode(f, bits));
+        values.push_back(std::ldexp(1.0, f.maxField - f.bias + 1));
+    }
+
+    unsigned int round(float x, unsigned int random) const {
+        const unsigned int sign = std::signbit(x) ? 1U << (f.width - 1) : 0U;
+        const double magnitude = std::fabs(static_cast<double>(x));
+        if (magnitude >= values.back())
+            return sign | f.overflow;
+        const size_t i = static_cast<size_t>(std::upper_bound(values.begin(), values.end(), magnitude) - values.begin()) - 1;
+        const double fraction = (magnitude - values[i]) / (values[i + 1] - values[i]);
+        const unsigned int window = static_cast<unsigned int>(std::floor(std::ldexp(fraction, f.randomBits)));
+        unsigned int result = static_cast<unsigned int>(i) + ((window + random) >> f.randomBits);
+        if (result > f.maxFinite)
+            result = f.overflow;
+        return sign | result;
+    }
+};
+
+unsigned int softwareRule(int target, float x, unsigned int random) {
+    switch (target) {
+        case 0: return detail::bf16StochasticBits(x, random);
+        case 1: return detail::fp16StochasticBits(x, random);
+        case 2: return detail::e4m3StochasticBits(x, random);
+        default: return detail::e5m2StochasticBits(x, random);
+    }
+}
+
+unsigned int stochasticBits(int target, float x, unsigned int seed) {
+    switch (target) {
+        case 0: return __bfloat16_as_ushort(toBf16Stochastic(x, seed));
+        case 1: return __half_as_ushort(toFp16Stochastic(x, seed));
+        case 2: return toE4m3Stochastic(x, seed).__x;
+        default: return toE5m2Stochastic(x, seed).__x;
+    }
+}
+
+unsigned int nearestBits(int target, float x) {
+    switch (target) {
+        case 0: return __bfloat16_as_ushort(toBf16(x));
+        case 1: return __half_as_ushort(toFp16(x));
+        case 2: return toE4m3(x).__x;
+        default: return toE5m2(x).__x;
+    }
+}
+
+uint32_t bitsOf(float x) {
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return bits;
+}
+
+// Finite FP32 inputs: a spread over all of them, and the inputs around each format's boundaries, both signs.
+std::vector<uint32_t> finiteInputs(const Model &m) {
+    std::vector<uint32_t> inputs;
+    for (uint64_t bits = 0; bits < (1ULL << 32); bits += 65537)
+        inputs.push_back(static_cast<uint32_t>(bits));
+    const double boundaries[] = {decode(m.f, m.f.maxFinite), m.values.back(), std::ldexp(1.0, 1 - m.f.bias),
+                                 std::ldexp(1.0, 1 - m.f.bias - m.f.mantissaBits), std::ldexp(1.0, -m.f.bias - m.f.mantissaBits), 1.0};
+    for (const double boundary : boundaries) {
+        const uint32_t center = bitsOf(static_cast<float>(boundary));
+        for (uint32_t d = 0; d < 4096; ++d)
+            for (const uint32_t bits : {center + d, center - d})
+                for (const uint32_t sign : {0U, 0x80000000U})
+                    inputs.push_back(bits | sign);
+    }
+    inputs.erase(std::remove_if(inputs.begin(), inputs.end(), [](uint32_t bits) { return (bits & 0x7F800000U) == 0x7F800000U; }),
+                 inputs.end());
+    return inputs;
+}
+
+}  // namespace
+
+TEST(Rounding, StochasticRuleMatchesItsDefinition) {
+    for (int target = 0; target < 4; ++target) {
+        const Model model(kFormats[target]);
+        const unsigned int all = (1U << model.f.randomBits) - 1U;
+        uint64_t mismatches = 0;
+        for (const uint32_t bits : finiteInputs(model)) {
+            float x;
+            std::memcpy(&x, &bits, sizeof(x));
+            const unsigned int hashed = stochasticRandomWord(x, 0x5EEDU) >> (32 - model.f.randomBits);
+            for (const unsigned int random : {0U, all, hashed, (bits * 2654435761U) >> (32 - model.f.randomBits)}) {
+                const unsigned int got = softwareRule(target, x, random);
+                const unsigned int want = model.round(x, random);
+                if (got != want && mismatches++ < 5)
+                    ADD_FAILURE() << model.f.name << " x=" << std::hexfloat << x << " random=" << std::hex << random << ": 0x" << got
+                                  << ", the definition gives 0x" << want;
+            }
+        }
+        EXPECT_EQ(mismatches, 0U) << model.f.name;
+    }
+}
+
+// The BF16 rule as StochasticRound.h wrote it from 1684 to 1741, kept here as the fixed reference.
+static float bf16StochasticAsOf1684(float x, float seed) {
+    uint32_t bits;
+    uint32_t seedBits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    std::memcpy(&seedBits, &seed, sizeof(seedBits));
+    uint32_t h = (bits ^ seedBits) * 0x9E3779B1U;
+    h = (h ^ (h >> 15)) * 0x85EBCA77U;
+    const uint32_t rounded = (bits + (h >> 16)) & 0xFFFF0000U;
+    const uint32_t result = (bits & 0x7F800000U) == 0x7F800000U ? bits : rounded;
+    float out;
+    std::memcpy(&out, &result, sizeof(out));
+    return out;
+}
+
+// The BF16 rule is the one Thor has applied since 1684: the same bits for every input and seed, through the header and
+// through the expression op's host form.
+TEST(Rounding, Bf16StochasticKeepsTodaysBits) {
+    const StochasticRoundingForTest on(StochasticRoundingForTest::kAll);  // as a user would set it
+    for (const float seed : {0.0f, 12345.0f, 16777215.0f, ThorImplementation::stochasticRoundSeed(77U)}) {
+        uint32_t seedWord;
+        std::memcpy(&seedWord, &seed, sizeof(seedWord));
+        for (uint64_t bits = 0; bits < (1ULL << 32); bits += 4093) {
+            float x;
+            const uint32_t b = static_cast<uint32_t>(bits);
+            std::memcpy(&x, &b, sizeof(x));
+            const unsigned int got = __bfloat16_as_ushort(toBf16Stochastic(x, seedWord));
+            const unsigned int want = __bfloat16_as_ushort(toBf16(bf16StochasticAsOf1684(x, seed)));
+            ASSERT_EQ(__bfloat16_as_ushort(toBf16(ThorImplementation::stochasticRoundBf16(x, seed))), want);  // the op's host form
+            ASSERT_EQ(got, want) << std::hexfloat << x << " seed " << seed;
+        }
+    }
+}
+
+// Each value's rounding is right on average: rounded up in proportion to the discarded fraction, over many seeds.
+TEST(Rounding, StochasticRoundingIsUnbiased) {
+    const StochasticRoundingForTest on(StochasticRoundingForTest::kAll);  // as a user would set it
+    for (int target = 0; target < 4; ++target) {
+        const Model model(kFormats[target]);
+        for (const double base : {1.0, std::ldexp(1.0, 1 - model.f.bias - model.f.mantissaBits) * 3.0}) {  // normal, subnormal
+            const double step = base == 1.0 ? std::ldexp(1.0, -model.f.mantissaBits) : std::ldexp(1.0, 1 - model.f.bias - model.f.mantissaBits);
+            for (const double fraction : {0.1, 0.5, 0.8}) {
+                const float x = static_cast<float>(base + fraction * step);
+                const unsigned int down = nearestBits(target, static_cast<float>(base));
+                constexpr int kSeeds = 1 << 16;
+                int up = 0;
+                for (int seed = 0; seed < kSeeds; ++seed) {
+                    const unsigned int r = stochasticBits(target, x, static_cast<unsigned int>(seed) * 0x9E3779B1U);
+                    ASSERT_TRUE(r == down || r == down + 1) << model.f.name;
+                    up += r == down + 1;
+                }
+                EXPECT_NEAR(static_cast<double>(up) / kSeeds, fraction, 0.01) << model.f.name << " base " << base;
+            }
+        }
+    }
+}
+
+TEST(Rounding, StochasticNonFiniteRoundsAsToNearest) {
+    const StochasticRoundingForTest on(StochasticRoundingForTest::kAll);  // as a user would set it
+    for (int target = 0; target < 4; ++target) {
+        for (const float x : {INFINITY, -INFINITY}) {
+            for (const unsigned int seed : {0U, 0xFFFFFFFFU, 0x1234567U})
+                EXPECT_EQ(stochasticBits(target, x, seed), nearestBits(target, x)) << kFormats[target].name;
+        }
+        const unsigned int nan = stochasticBits(target, NAN, 0x1234567U);
+        EXPECT_EQ(nan, nearestBits(target, NAN)) << kFormats[target].name;
+    }
+    // Overflow: past the largest finite, FP16 / BF16 give infinity, FP8 its largest finite (satfinite). A value in the
+    // last binade rounds to the largest finite without a carry and overflows with one.
+    EXPECT_EQ(__half_as_ushort(toFp16Stochastic(70000.0f, 0x1234567U)), 0x7C00U);
+    EXPECT_EQ(detail::fp16StochasticBits(65535.0f, 0U), 0x7BFFU);
+    EXPECT_EQ(detail::fp16StochasticBits(65535.0f, (1U << kFp16StochasticBits) - 1U), 0x7C00U);
+    const float largestFloat = std::numeric_limits<float>::max();
+    EXPECT_EQ(detail::bf16StochasticBits(largestFloat, 0U), 0x7F7FU);
+    EXPECT_EQ(detail::bf16StochasticBits(largestFloat, 1U), 0x7F80U);
+    EXPECT_EQ(detail::bf16StochasticBits(-largestFloat, 1U), 0xFF80U);
+    EXPECT_EQ(toE4m3Stochastic(1.0e6f, 0x1234567U).__x, 0x7EU);
+    EXPECT_EQ(toE4m3Stochastic(-470.0f, 0xFFFFFFFFU).__x, 0xFEU);
+    EXPECT_EQ(toE5m2Stochastic(60000.0f, 0xFFFFFFFFU).__x, 0x7BU);
+}
+
+TEST(Rounding, PairsAndQuadsMatchScalars) {
+    const StochasticRoundingForTest on(StochasticRoundingForTest::kAll);  // as a user would set it
+    for (uint64_t i = 0; i < (1ULL << 32); i += 65521) {
+        const uint32_t b0 = static_cast<uint32_t>(i);
+        const uint32_t b1 = b0 * 7919U + 12345U;
+        float x0, x1;
+        std::memcpy(&x0, &b0, sizeof(x0));
+        std::memcpy(&x1, &b1, sizeof(x1));
+        const unsigned int seed = b0 ^ 0xA5A5A5A5U;
+        const __nv_bfloat162 bf = toBf16x2Stochastic(x0, x1, seed);
+        ASSERT_EQ(__bfloat16_as_ushort(bf.x), __bfloat16_as_ushort(toBf16Stochastic(x0, seed)));
+        ASSERT_EQ(__bfloat16_as_ushort(bf.y), __bfloat16_as_ushort(toBf16Stochastic(x1, seed)));
+        const __half2 h = toFp16x2Stochastic(x0, x1, seed);
+        ASSERT_EQ(__half_as_ushort(h.x), __half_as_ushort(toFp16Stochastic(x0, seed)));
+        ASSERT_EQ(__half_as_ushort(h.y), __half_as_ushort(toFp16Stochastic(x1, seed)));
+        const __nv_fp8x4_e4m3 q = toE4m3x4Stochastic(x0, x1, x1, x0, seed);
+        const unsigned int e0 = toE4m3Stochastic(x0, seed).__x, e1 = toE4m3Stochastic(x1, seed).__x;
+        ASSERT_EQ(q.__x, e0 | (e1 << 8) | (e1 << 16) | (e0 << 24));
+        const __nv_fp8x4_e5m2 q5 = toE5m2x4Stochastic(x1, x0, x0, x1, seed);
+        const unsigned int f0 = toE5m2Stochastic(x0, seed).__x, f1 = toE5m2Stochastic(x1, seed).__x;
+        ASSERT_EQ(q5.__x, f1 | (f0 << 8) | (f0 << 16) | (f1 << 24));
+        const __nv_bfloat162 bn = toBf16x2(x0, x1);
+        ASSERT_EQ(__bfloat16_as_ushort(bn.x), __bfloat16_as_ushort(toBf16(x0)));
+        ASSERT_EQ(__bfloat16_as_ushort(bn.y), __bfloat16_as_ushort(toBf16(x1)));
+        const __nv_fp8x4_e4m3 qn = toE4m3x4(x0, x1, x1, x0);
+        ASSERT_EQ(qn.__x, static_cast<unsigned int>(toE4m3(x0).__x) | (toE4m3(x1).__x << 8) | (toE4m3(x1).__x << 16) |
+                              (static_cast<unsigned int>(toE4m3(x0).__x) << 24));
+    }
+}
+
+// FP64 narrows through FP32, at every entry point. Each value is a tie's neighbour: one FP64 rounding goes up, FP32
+// first lands on the tie, which goes to even (down).
+TEST(Rounding, Fp64NarrowsThroughFp32) {
+    const double tiny = std::ldexp(1.0, -40);  // under half an FP32 step at 1
+    const double fp16Value = 1.0 + std::ldexp(1.0, -11) + tiny;
+    const double bf16Value = 1.0 + std::ldexp(1.0, -8) + tiny;
+    const double e4m3Value = 1.0 + std::ldexp(1.0, -4) + tiny;
+    const double e5m2Value = 1.0 + std::ldexp(1.0, -3) + tiny;
+
+    EXPECT_EQ(__half_as_ushort(toFp16(fp16Value)), 0x3C00U);
+    EXPECT_EQ(__bfloat16_as_ushort(toBf16(bf16Value)), 0x3F80U);
+    EXPECT_EQ(toE4m3(e4m3Value).__x, 0x38U);
+    EXPECT_EQ(toE5m2(e5m2Value).__x, 0x3CU);
+
+    EXPECT_EQ(ThorLowPrecision::doubleToFp16Bits(fp16Value), 0x3C00U);
+    EXPECT_EQ(ThorLowPrecision::doubleToBf16Bits(bf16Value), 0x3F80U);
+    EXPECT_EQ(ThorLowPrecision::doubleToFp8E4M3Bits(e4m3Value), 0x38U);
+    EXPECT_EQ(ThorLowPrecision::doubleToFp8E5M2Bits(e5m2Value), 0x3CU);
+
+    EXPECT_EQ(__half_as_ushort(ThorLowPrecision::castToStorage<half>(fp16Value)), 0x3C00U);
+    EXPECT_EQ(__bfloat16_as_ushort(ThorLowPrecision::castToStorage<__nv_bfloat16>(bf16Value)), 0x3F80U);
+    EXPECT_EQ(ThorLowPrecision::castToStorage<__nv_fp8_e4m3>(e4m3Value).__x, 0x38U);
+    EXPECT_EQ(ThorLowPrecision::toFp8E5M2Satfinite(e5m2Value).__x, 0x3CU);
+
+    using ThorImplementation::DataType;
+    using ThorImplementation::Tensor;
+    EXPECT_EQ(Tensor::storageBitsOf(DataType::FP16, fp16Value), 0x3C00U);
+    EXPECT_EQ(Tensor::storageBitsOf(DataType::BF16, bf16Value), 0x3F80U);
+    EXPECT_EQ(Tensor::storageBitsOf(DataType::FP8_E4M3, e4m3Value), 0x38U);
+    EXPECT_EQ(Tensor::storageBitsOf(DataType::FP8_E5M2, e5m2Value), 0x3CU);
+
+    // FP64 -> FP32 keeps subnormals; overflow and NaN behave as rounding to nearest does.
+    EXPECT_EQ(bitsOf(toFp32(std::ldexp(1.0, -140))), 0x00000200U);
+    EXPECT_EQ(__half_as_ushort(toFp16(1.0e300)), 0x7C00U);
+    EXPECT_EQ(toE4m3(-1.0e300).__x, 0xFEU);
+    EXPECT_TRUE(std::isnan(static_cast<float>(toE5m2(std::nan("")))));
+}
+
+// With a target's stochastic rounding off, its to*Stochastic rounds to nearest, in every form; the others aren't affected.
+TEST(Rounding, StochasticFunctionsFollowTheSetting) {
+    for (const unsigned int setting : {0U, kStochasticRoundingBf16 | kStochasticRoundingE5m2, kStochasticRoundingFp16 | kStochasticRoundingE4m3}) {
+        const StochasticRoundingForTest set(setting);
+        uint64_t differ = 0;
+        for (uint64_t i = 0; i < (1ULL << 32); i += 65521) {
+            const uint32_t b0 = static_cast<uint32_t>(i);
+            const uint32_t b1 = b0 * 7919U + 12345U;
+            float x0, x1;
+            std::memcpy(&x0, &b0, sizeof(x0));
+            std::memcpy(&x1, &b1, sizeof(x1));
+            const unsigned int seed = b0 ^ 0x3C6EF372U;
+            const __nv_bfloat16 bf = toBf16Stochastic(x0, seed);
+            const __half h = toFp16Stochastic(x0, seed);
+            const __nv_fp8_e4m3 e4 = toE4m3Stochastic(x0, seed);
+            const __nv_fp8_e5m2 e5 = toE5m2Stochastic(x0, seed);
+            ASSERT_EQ(__bfloat16_as_ushort(bf), __bfloat16_as_ushort((setting & kStochasticRoundingBf16) ? toBf16Stochastic<true>(x0, seed) : toBf16(x0)));
+            ASSERT_EQ(__half_as_ushort(h), __half_as_ushort((setting & kStochasticRoundingFp16) ? toFp16Stochastic<true>(x0, seed) : toFp16(x0)));
+            ASSERT_EQ(e4.__x, ((setting & kStochasticRoundingE4m3) ? toE4m3Stochastic<true>(x0, seed) : toE4m3(x0)).__x);
+            ASSERT_EQ(e5.__x, ((setting & kStochasticRoundingE5m2) ? toE5m2Stochastic<true>(x0, seed) : toE5m2(x0)).__x);
+            const __nv_bfloat162 bf2 = toBf16x2Stochastic(x0, x1, seed);
+            ASSERT_EQ(__bfloat16_as_ushort(bf2.y), __bfloat16_as_ushort(toBf16Stochastic(x1, seed)));
+            const __nv_fp8x4_e5m2 q = toE5m2x4Stochastic(x0, x1, x0, x1, seed);
+            ASSERT_EQ(q.__x & 0xFFU, static_cast<unsigned int>(e5.__x));
+            const __nv_fp8x2_e4m3 p4 = toE4m3x2Stochastic(x0, x1, seed);
+            ASSERT_EQ(p4.__x & 0xFFU, static_cast<unsigned int>(e4.__x));
+            differ += __bfloat16_as_ushort(toBf16Stochastic<true>(x0, seed)) != __bfloat16_as_ushort(toBf16(x0));
+        }
+        EXPECT_GT(differ, 1000U) << "the inputs don't tell stochastic from nearest";
+    }
+}
+
+TEST(Rounding, StochasticRoundingSettingPerDtype) {
+    using ThorImplementation::DataType;
+    resetStochasticRounding();
+    EXPECT_EQ(stochasticRoundingSetting(), kStochasticRoundingDefault);
+    EXPECT_TRUE(usesStochasticRounding(DataType::BF16));
+    EXPECT_FALSE(usesStochasticRounding(DataType::FP16));
+    EXPECT_TRUE(usesStochasticRounding(DataType::FP8_E4M3));
+    EXPECT_TRUE(usesStochasticRounding(DataType::FP8_E5M2));
+
+    setStochasticRounding(DataType::FP8_E4M3, false);
+    setStochasticRounding(DataType::FP16, true);
+    EXPECT_FALSE(usesStochasticRounding(DataType::FP8_E4M3));
+    EXPECT_TRUE(usesStochasticRounding(DataType::FP16));
+    EXPECT_EQ(stochasticRoundingSetting(), kStochasticRoundingBf16 | kStochasticRoundingFp16 | kStochasticRoundingE5m2);
+
+    for (const DataType other : {DataType::FP32, DataType::FP64, DataType::INT8, DataType::INT32, DataType::BOOLEAN}) {
+        EXPECT_THROW(setStochasticRounding(other, true), std::invalid_argument);
+        EXPECT_THROW((void)usesStochasticRounding(other), std::invalid_argument);
+    }
+    resetStochasticRounding();
+    EXPECT_EQ(stochasticRoundingSetting(), kStochasticRoundingDefault);
+}
+
+TEST(Rounding, ArchitecturesWithTheStochasticRoundingInstruction) {
+    EXPECT_TRUE(architectureHasStochasticRounding(10, 0));
+    EXPECT_TRUE(architectureHasStochasticRounding(10, 3));
+    EXPECT_FALSE(architectureHasStochasticRounding(8, 9));
+    EXPECT_FALSE(architectureHasStochasticRounding(9, 0));
+    EXPECT_FALSE(architectureHasStochasticRounding(12, 0));
+    EXPECT_FALSE(architectureHasStochasticRounding(12, 1));
+}
+
+// The text NVRTC compiles is the header's current text (CMake rewrites it when the header changes).
+TEST(Rounding, EmbeddedHeaderIsTheHeader) {
+    std::string path = __FILE__;
+    const std::string suffix = "test/Utilities/Common/RoundingTest.cpp";
+    if (path.size() < suffix.size() || path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0)
+        GTEST_SKIP() << "this file's path (" << path << ") doesn't locate the source tree";
+    path = path.substr(0, path.size() - suffix.size()) + "Utilities/Common/Rounding.h";
+    std::ifstream file(path);
+    if (!file)
+        GTEST_SKIP() << "the source tree isn't at " << path;
+    std::stringstream text;
+    text << file.rdbuf();
+    EXPECT_EQ(std::string(kHeaderSource), text.str());
+}

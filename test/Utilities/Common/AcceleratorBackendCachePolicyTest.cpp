@@ -385,19 +385,6 @@ TEST(AcceleratorBackendCachePolicy, C11ConvolutionGlobalStateIsValidatedSelectio
 
 
 
-TEST(AcceleratorBackendCachePolicy, RmsNormRhtAmaxCacheNamesResolvedCudaKernelMetadataPrecisely) {
-    const filesystem::path root = findThorSourceRoot();
-    const string header = readTextFile(root / "Utilities/TensorOperations/DeepLearning/CudnnRmsNormRhtAbsMax.h");
-    const string source = readTextFile(root / "Utilities/TensorOperations/DeepLearning/CudnnRmsNormRhtAbsMax.cu");
-
-    EXPECT_NE(header.find("cachedResolvedKernelCount() const"), string::npos);
-    EXPECT_EQ(header.find("cachedGraphCount"), string::npos);
-    EXPECT_NE(source.find("struct ResolvedRhtAmaxKernel final : AcceleratorBackendSelectionRecipeTag"), string::npos);
-    EXPECT_NE(source.find("class ResolvedRhtAmaxKernelCache"), string::npos);
-    EXPECT_NE(source.find("unordered_map<string, ResolvedRhtAmaxKernel> resolved_kernels"), string::npos);
-    EXPECT_EQ(source.find("RhtAmaxPlanCache"), string::npos);
-}
-
 TEST(AcceleratorBackendCachePolicy, KnownGlobalSelectionCachesRemainSelectionOnly) {
     const filesystem::path root = findThorSourceRoot();
 

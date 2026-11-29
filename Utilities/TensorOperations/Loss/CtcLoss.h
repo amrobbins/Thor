@@ -39,31 +39,25 @@ struct CudnnCtcLossConfig {
     CtcLossOobGradientMode oobGradientMode = CtcLossOobGradientMode::ZERO;
 };
 
-void launchScaleCtcLossOutputs(float* costs,
-                               float* gradients,
-                               const int* inputLengths,
-                               uint32_t batchSize,
-                               uint32_t maxTimeSteps,
-                               uint32_t numClasses,
-                               uint64_t numCostElements,
-                               bool scaleGradients,
-                               float lossScale,
-                               float gradientScale,
-                               Stream stream);
-
-// cuDNN currently returns zero cost for labelLength == 0. CTC semantics instead
-// admit exactly one alignment for an empty target: blank at every valid time step.
-// Repair those rows in-place after the cuDNN call, including gradients with respect
-// to the pre-softmax activations. All pointers are device-resident.
-void launchCorrectCtcEmptyTargetRows(const float* activations,
-                                     const int* labelLengths,
-                                     const int* inputLengths,
-                                     float* costs,
-                                     float* gradients,
-                                     uint32_t batchSize,
-                                     uint32_t maxTimeSteps,
-                                     uint32_t numClasses,
-                                     Stream stream);
+// After cuDNN's CTC (CtcLossScale.cu), all pointers device-resident, the first batchSize examples:
+//   * costs: cuDNN reports zero for an example whose target is empty, but CTC admits exactly one alignment for it,
+//     blank at every valid step: its cost is sum over t < inputLength of logsumexp(activations[b, t]) - activations[b, t,
+//     0]. Every cost is then scaled by lossScale.
+//   * with scaleGradients, the gradients: zero at and past an example's input length; for an empty target the gradient
+//     of that cost with respect to the pre-softmax activations, softmax - onehot(blank); then all scaled by
+//     gradientScale. Without it the gradients are not touched (an inference placement's scratch).
+void launchFinishCtcLossOutputs(const float* activations,
+                                const int* labelLengths,
+                                const int* inputLengths,
+                                float* costs,
+                                float* gradients,
+                                uint32_t batchSize,
+                                uint32_t maxTimeSteps,
+                                uint32_t numClasses,
+                                bool scaleGradients,
+                                float lossScale,
+                                float gradientScale,
+                                Stream stream);
 
 class CudnnCtcLossPlan {
    public:

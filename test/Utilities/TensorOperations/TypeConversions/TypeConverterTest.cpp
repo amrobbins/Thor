@@ -196,182 +196,6 @@ TEST(RandomTestConversions, CpuAllConversionsOutOfPlace) {
     }
 }
 
-TEST(RandomTestConversions, CpuWideningAndSameSizeConversionsInPlace) {
-    srand(time(NULL));
-
-    cudaError_t cudaStatus;
-
-    Stream stream(0);
-
-    for (DataType sourceDataType = DataType::FP16; sourceDataType <= DataType::BF16; sourceDataType = (DataType)((int)sourceDataType + 1)) {
-        for (DataType destDataType = DataType::FP16; destDataType <= DataType::BF16; destDataType = (DataType)((int)destDataType + 1)) {
-            // In-place narrowing is refused; RefusesInPlaceNarrowing covers it.
-            if (sourceDataType == destDataType ||
-                TensorDescriptor::getElementSizeInBytes(destDataType) < TensorDescriptor::getElementSizeInBytes(sourceDataType))
-                continue;
-
-            int NUM_ELEMENTS = 1 + (rand() % 2000);
-            if (rand() % 30 == 0)
-                NUM_ELEMENTS = 10000 + rand() % 10000;
-
-            void *source;
-            void *dest;
-            int numSourceBytes = TensorDescriptor::getArraySizeInBytes(NUM_ELEMENTS, sourceDataType);
-            int numDestBytes = TensorDescriptor::getArraySizeInBytes(NUM_ELEMENTS, destDataType);
-            int numBytes = numSourceBytes > numDestBytes ? numSourceBytes : numDestBytes;
-            cudaStatus = cudaHostAlloc(&source, numBytes, cudaHostAllocWriteCombined);
-            assert(cudaStatus == cudaSuccess);
-            cudaStatus = cudaHostAlloc(&dest, numBytes, cudaHostAllocWriteCombined);
-            assert(cudaStatus == cudaSuccess);
-
-            bool destDataTypeIsSigned = TensorDescriptor::isSignedType(destDataType);
-            if (sourceDataType == DataType::FP8_E4M3) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_fp8_e4m3 *)source)[i] = __nv_fp8_e4m3((4 - (rand() % 8)) * 0.25);
-                    }
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_fp8_e4m3 *)source)[i] = __nv_fp8_e4m3((rand() % 10) * 0.25);
-                    }
-                }
-            } else if (sourceDataType == DataType::FP8_E5M2) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_fp8_e5m2 *)source)[i] = __nv_fp8_e5m2((4 - (rand() % 8)) * 0.25);
-                    }
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_fp8_e5m2 *)source)[i] = __nv_fp8_e5m2((rand() % 10) * 0.25);
-                    }
-                }
-            } else if (sourceDataType == DataType::BF16) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_bfloat16 *)source)[i] = __nv_bfloat16((4 - (rand() % 8)) * 0.25);
-                    }
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_bfloat16 *)source)[i] = __nv_bfloat16((rand() % 100) * 0.25);
-                    }
-                }
-            } else if (sourceDataType == DataType::FP16) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((half *)source)[i] = (4 - (rand() % 8)) * 0.25;
-                    }
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((half *)source)[i] = (rand() % 8) * 0.25;
-                    }
-                }
-            } else if (sourceDataType == DataType::FP32) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((float *)source)[i] = (4 - (rand() % 8)) * 0.25;
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((float *)source)[i] = (rand() % 8) * 0.25;
-                }
-            } else if (sourceDataType == DataType::FP64) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((double *)source)[i] = (4 - (rand() % 8)) * 0.25;
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((double *)source)[i] = (rand() % 8) * 0.25;
-                }
-            } else if (sourceDataType == DataType::INT8) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int8_t *)source)[i] = 4 - (rand() % 8);
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int8_t *)source)[i] = rand() % 100;
-                }
-            } else if (sourceDataType == DataType::INT16) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int16_t *)source)[i] = 4 - (rand() % 8);
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int16_t *)source)[i] = rand() % 100;
-                }
-            } else if (sourceDataType == DataType::INT32) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int32_t *)source)[i] = 4 - (rand() % 8);
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int32_t *)source)[i] = rand() % 100;
-                }
-            } else if (sourceDataType == DataType::INT64) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int64_t *)source)[i] = 4 - (rand() % 8);
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int64_t *)source)[i] = rand() % 100;
-                }
-            } else if (sourceDataType == DataType::UINT8) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((uint8_t *)source)[i] = (rand() % 8);
-            } else if (sourceDataType == DataType::UINT16) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((uint16_t *)source)[i] = (rand() % 8);
-            } else if (sourceDataType == DataType::UINT32) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((uint32_t *)source)[i] = (rand() % 8);
-            } else if (sourceDataType == DataType::UINT64) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((uint64_t *)source)[i] = (rand() % 8);
-            } else if (sourceDataType == DataType::BOOLEAN) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((bool *)source)[i] = rand() % 2 ? true : false;
-            } else {
-                assert(false);
-            }
-
-            memcpy(dest, source, numBytes);
-
-            // in-place
-            TypeConverter::convertType(dest, dest, sourceDataType, destDataType, NUM_ELEMENTS, stream, -1);
-            cudaStatus = cudaStreamSynchronize(stream.getStream());
-            assert(cudaStatus == cudaSuccess);
-
-            for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                string sourceStringVal = TensorDescriptor::getValueAsString(source, i, sourceDataType);
-                string destStringVal = TensorDescriptor::getValueAsString(dest, i, destDataType);
-                double sourceVal = std::stod(sourceStringVal);
-                double destVal = std::stod(destStringVal);
-                if (TensorDescriptor::isBooleanType(sourceDataType))
-                    destVal = (bool)destVal;
-                if (TensorDescriptor::isBooleanType(destDataType))
-                    sourceVal = (bool)sourceVal;
-
-                if (TensorDescriptor::isIntegralType(sourceDataType)) {
-                    if (TensorDescriptor::isIntegralType(destDataType)) {
-                        ASSERT_EQ(sourceVal, destVal);
-                    } else {
-                        ASSERT_LT(abs(sourceVal - destVal), 0.1);
-                    }
-                } else {
-                    if (TensorDescriptor::isIntegralType(destDataType)) {
-                        ASSERT_LT(abs(sourceVal - destVal), 1.0);
-                    } else {
-                        ASSERT_LT(abs(sourceVal - destVal), 0.1);
-                    }
-                }
-            }
-
-            cudaStatus = cudaFreeHost(source);
-            assert(cudaStatus == cudaSuccess);
-            cudaStatus = cudaFreeHost(dest);
-            assert(cudaStatus == cudaSuccess);
-        }
-    }
-}
-
 TEST(RandomTestConversions, GpuAllConversionsOutOfPlace) {
     srand(time(NULL));
 
@@ -582,205 +406,6 @@ TEST(RandomTestConversions, GpuAllConversionsOutOfPlace) {
     }
 }
 
-TEST(RandomTestConversions, GpuWideningAndSameSizeConversionsInPlace) {
-    srand(time(NULL));
-
-    cudaError_t cudaStatus;
-
-    Stream stream(0);
-
-    for (DataType sourceDataType = DataType::FP16; sourceDataType <= DataType::BF16; sourceDataType = (DataType)((int)sourceDataType + 1)) {
-        for (DataType destDataType = DataType::FP16; destDataType <= DataType::BF16; destDataType = (DataType)((int)destDataType + 1)) {
-            // In-place narrowing is refused; RefusesInPlaceNarrowing covers it.
-            if (sourceDataType == destDataType ||
-                TensorDescriptor::getElementSizeInBytes(destDataType) < TensorDescriptor::getElementSizeInBytes(sourceDataType))
-                continue;
-
-            const int NUM_ELEMENTS = 1 + (rand() % 25000);
-
-            // printf("%s <- %s   %d\n",
-            //       TensorDescriptor::getElementTypeName(destDataType).c_str(),
-            //       TensorDescriptor::getElementTypeName(sourceDataType).c_str(),
-            //       NUM_ELEMENTS);
-
-            void *source;
-            void *dest;
-            int numSourceBytes = TensorDescriptor::getArraySizeInBytes(NUM_ELEMENTS, sourceDataType);
-            int numDestBytes = TensorDescriptor::getArraySizeInBytes(NUM_ELEMENTS, destDataType);
-            cudaStatus = cudaHostAlloc(&source, numSourceBytes, cudaHostAllocWriteCombined);
-            assert(cudaStatus == cudaSuccess);
-            cudaStatus = cudaHostAlloc(&dest, numDestBytes, cudaHostAllocWriteCombined);
-            assert(cudaStatus == cudaSuccess);
-
-            bool destDataTypeIsSigned = TensorDescriptor::isSignedType(destDataType);
-            if (sourceDataType == DataType::FP8_E4M3) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_fp8_e4m3 *)source)[i] = __nv_fp8_e4m3((4 - (rand() % 8)) * 0.25);
-                    }
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_fp8_e4m3 *)source)[i] = __nv_fp8_e4m3((rand() % 10) * 0.25);
-                    }
-                }
-            } else if (sourceDataType == DataType::FP8_E5M2) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_fp8_e5m2 *)source)[i] = __nv_fp8_e5m2((4 - (rand() % 8)) * 0.25);
-                    }
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_fp8_e5m2 *)source)[i] = __nv_fp8_e5m2((rand() % 10) * 0.25);
-                    }
-                }
-            } else if (sourceDataType == DataType::BF16) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_bfloat16 *)source)[i] = __nv_bfloat16((4 - (rand() % 8)) * 0.25);
-                    }
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((__nv_bfloat16 *)source)[i] = __nv_bfloat16((rand() % 100) * 0.25);
-                    }
-                }
-            } else if (sourceDataType == DataType::FP16) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((half *)source)[i] = (4 - (rand() % 8)) * 0.25;
-                    }
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                        ((half *)source)[i] = (rand() % 100) * 0.1;
-                    }
-                }
-            } else if (sourceDataType == DataType::FP32) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((float *)source)[i] = (4 - (rand() % 8)) * 0.25;
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((float *)source)[i] = (rand() % 100) * 0.1;
-                }
-            } else if (sourceDataType == DataType::FP64) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((double *)source)[i] = (4 - (rand() % 8)) * 0.25;
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((double *)source)[i] = (rand() % 100) * 0.1;
-                }
-            } else if (sourceDataType == DataType::INT8) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int8_t *)source)[i] = 4 - (rand() % 8);
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int8_t *)source)[i] = rand() % 100;
-                }
-            } else if (sourceDataType == DataType::INT16) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int16_t *)source)[i] = 4 - (rand() % 8);
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int16_t *)source)[i] = rand() % 100;
-                }
-            } else if (sourceDataType == DataType::INT32) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int32_t *)source)[i] = 4 - (rand() % 8);
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int32_t *)source)[i] = rand() % 100;
-                }
-            } else if (sourceDataType == DataType::INT64) {
-                if (destDataTypeIsSigned) {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int64_t *)source)[i] = 4 - (rand() % 8);
-                } else {
-                    for (int i = 0; i < NUM_ELEMENTS; ++i)
-                        ((int64_t *)source)[i] = rand() % 8;
-                }
-            } else if (sourceDataType == DataType::UINT8) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((uint8_t *)source)[i] = (rand() % 8);
-            } else if (sourceDataType == DataType::UINT16) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((uint16_t *)source)[i] = (rand() % 8);
-            } else if (sourceDataType == DataType::UINT32) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((uint32_t *)source)[i] = (rand() % 8);
-            } else if (sourceDataType == DataType::UINT64) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((uint64_t *)source)[i] = (rand() % 8);
-            } else if (sourceDataType == DataType::BOOLEAN) {
-                for (int i = 0; i < NUM_ELEMENTS; ++i)
-                    ((bool *)source)[i] = rand() % 2 ? true : false;
-            } else {
-                assert(false);
-            }
-
-            void *inPlaceMem_d;
-            int numBytes = numDestBytes > numSourceBytes ? numDestBytes : numSourceBytes;
-            cudaStatus = cudaMalloc(&inPlaceMem_d, numBytes);
-            assert(cudaStatus == cudaSuccess);
-
-            cudaStatus = cudaMemcpyAsync(inPlaceMem_d,
-                                         source,
-                                         TensorDescriptor::getArraySizeInBytes(NUM_ELEMENTS, sourceDataType),
-                                         cudaMemcpyHostToDevice,
-                                         stream.getStream());
-            assert(cudaStatus == cudaSuccess);
-
-            TypeConverter::convertType(inPlaceMem_d, inPlaceMem_d, sourceDataType, destDataType, NUM_ELEMENTS, stream, 0);
-
-            cudaStatus = cudaMemcpyAsync(dest,
-                                         inPlaceMem_d,
-                                         TensorDescriptor::getArraySizeInBytes(NUM_ELEMENTS, destDataType),
-                                         cudaMemcpyDeviceToHost,
-                                         stream.getStream());
-            assert(cudaStatus == cudaSuccess);
-            cudaStatus = cudaStreamSynchronize(stream.getStream());
-            assert(cudaStatus == cudaSuccess);
-            cudaStatus = cudaFree(inPlaceMem_d);
-            assert(cudaStatus == cudaSuccess);
-
-            for (int i = 0; i < NUM_ELEMENTS; ++i) {
-                string sourceStringVal = TensorDescriptor::getValueAsString(source, i, sourceDataType);
-                string destStringVal = TensorDescriptor::getValueAsString(dest, i, destDataType);
-                double sourceVal = std::stod(sourceStringVal);
-                double destVal = std::stod(destStringVal);
-                if (TensorDescriptor::isBooleanType(sourceDataType))
-                    destVal = (bool)destVal;
-                if (TensorDescriptor::isBooleanType(destDataType))
-                    sourceVal = (bool)sourceVal;
-
-                // if(sourceDataType == DataType::FP16 && destDataType == DataType::FP32)
-                //    printf("[%5d] s:%lf d:%lf\n", i, sourceVal, destVal);
-
-                if (TensorDescriptor::isIntegralType(sourceDataType)) {
-                    if (TensorDescriptor::isIntegralType(destDataType)) {
-                        ASSERT_EQ(sourceVal, destVal);
-                    } else {
-                        ASSERT_LT(abs(sourceVal - destVal), 0.1);
-                    }
-                } else {
-                    if (TensorDescriptor::isIntegralType(destDataType)) {
-                        ASSERT_LT(abs(sourceVal - destVal), 1.0);
-                    } else {
-                        ASSERT_LT(abs(sourceVal - destVal), 0.1);
-                    }
-                }
-            }
-
-            cudaStatus = cudaFreeHost(source);
-            assert(cudaStatus == cudaSuccess);
-            cudaStatus = cudaFreeHost(dest);
-            assert(cudaStatus == cudaSuccess);
-        }
-    }
-}
-
 TEST(TypeConverter, CpuFp32ToE5M2UsesCanonicalSatfiniteOverflowSemantics) {
     Stream stream(0);
     constexpr int numElements = 6;
@@ -832,14 +457,22 @@ TEST(TypeConverter, GpuFp32ToE5M2UsesCanonicalSatfiniteOverflowSemantics) {
     EXPECT_EQ(cudaFree(destGpu), cudaSuccess);
 }
 
-TEST(TypeConverter, RefusesInPlaceNarrowing) {
+// Conversions are out of place only: the same pointer as source and destination (whatever the direction, also with no
+// elements) and a partial overlap are refused when enqueued, on the CPU and the GPU; adjacent buffers convert.
+TEST(TypeConverter, RefusesOverlappingSourceAndDestination) {
     Stream stream(0);
     constexpr int numElements = 4;
 
-    float hostMem[numElements] = {1.0f, 2.0f, 3.0f, 4.0f};
+    float hostMem[2 * numElements] = {1.0f, 2.0f, 3.0f, 4.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     EXPECT_THROW(TypeConverter::convertType(hostMem, hostMem, DataType::FP32, DataType::FP16, numElements, stream, -1),
                  std::runtime_error);
+    EXPECT_THROW(TypeConverter::convertType(hostMem, hostMem, DataType::FP32, DataType::FP64, numElements, stream, -1),
+                 std::runtime_error);
+    EXPECT_THROW(TypeConverter::convertType(hostMem, hostMem, DataType::FP32, DataType::INT32, numElements, stream, -1),
+                 std::runtime_error);
     EXPECT_THROW(TypeConverter::convertType(hostMem, hostMem, DataType::FP32, DataType::FP8_E5M2, 0, stream, -1),
+                 std::runtime_error);
+    EXPECT_THROW(TypeConverter::convertType(hostMem, hostMem + 1, DataType::FP32, DataType::FP16, numElements, stream, -1),
                  std::runtime_error);
 
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
@@ -848,17 +481,110 @@ TEST(TypeConverter, RefusesInPlaceNarrowing) {
                  std::runtime_error);
 
     void *gpuMem = nullptr;
-    ASSERT_EQ(cudaMalloc(&gpuMem, numElements * sizeof(double)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&gpuMem, 4 * numElements * sizeof(double)), cudaSuccess);
+    uint8_t *gpuBytes = static_cast<uint8_t *>(gpuMem);
     EXPECT_THROW(TypeConverter::convertType(gpuMem, gpuMem, DataType::FP64, DataType::FP8_E4M3, numElements, stream, 0),
                  std::runtime_error);
-    EXPECT_THROW(TypeConverter::convertType(gpuMem, gpuMem, DataType::INT16, DataType::BOOLEAN, numElements, stream, 0),
+    EXPECT_THROW(TypeConverter::convertType(gpuMem, gpuMem, DataType::FP16, DataType::FP32, numElements, stream, 0),
+                 std::runtime_error);
+    EXPECT_THROW(TypeConverter::convertType(gpuMem, gpuMem, DataType::FP32, DataType::INT32, numElements, stream, 0),
+                 std::runtime_error);
+    // FP16 [0, 8) bytes into FP32 [4, 20): overlapping.
+    EXPECT_THROW(TypeConverter::convertType(gpuMem, gpuBytes + 4, DataType::FP16, DataType::FP32, numElements, stream, 0),
                  std::runtime_error);
 
-    // Widening and same-size conversions still run in place.
-    TypeConverter::convertType(gpuMem, gpuMem, DataType::FP16, DataType::FP32, numElements, stream, 0);
-    TypeConverter::convertType(gpuMem, gpuMem, DataType::FP32, DataType::INT32, numElements, stream, 0);
+    // Adjacent: FP16 [0, 8) bytes into FP32 [8, 24), a destination off the 16-byte boundary of the vector kernel.
+    const half sourceValues[numElements] = {__float2half(1.5f), __float2half(-2.0f), __float2half(3.25f), __float2half(0.5f)};
+    ASSERT_EQ(cudaMemcpyAsync(gpuMem, sourceValues, sizeof(sourceValues), cudaMemcpyHostToDevice, stream.getStream()), cudaSuccess);
+    TypeConverter::convertType(gpuMem, gpuBytes + numElements * 2, DataType::FP16, DataType::FP32, numElements, stream, 0);
+    float converted[numElements] = {};
+    ASSERT_EQ(cudaMemcpyAsync(converted, gpuBytes + numElements * 2, sizeof(converted), cudaMemcpyDeviceToHost, stream.getStream()),
+              cudaSuccess);
     ASSERT_EQ(cudaStreamSynchronize(stream.getStream()), cudaSuccess);
+    for (int i = 0; i < numElements; ++i)
+        EXPECT_EQ(converted[i], __half2float(sourceValues[i])) << i;
     EXPECT_EQ(cudaFree(gpuMem), cudaSuccess);
+}
+
+// A source or destination off the boundary of the vector kernel's accesses (a view into the middle of an allocation):
+// the destination's head up to its boundary converts one element per thread, the rest in vector stores, from vector
+// loads where the source then sits on its boundary too (offsets 1 and 1, 0 and 0) and element loads where it does not.
+// A pointer off its elements' boundary is refused before any launch.
+TEST(TypeConverter, GpuConvertsViewsAtEveryElementOffset) {
+    Stream stream(0);
+    constexpr int numElements = 1000;  // several vector threads and a tail
+    constexpr size_t bytes = 64 + numElements * sizeof(double);
+    vector<float> values(numElements);
+    for (int i = 0; i < numElements; ++i)
+        values[i] = static_cast<float>(i % 97) * 0.25f - 12.0f;  // exact in FP16, BF16, FP64 and INT32 after truncation
+    void *sourceMem = nullptr;
+    void *destMem = nullptr;
+    ASSERT_EQ(cudaMalloc(&sourceMem, bytes), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&destMem, bytes), cudaSuccess);
+    uint8_t *sourceBytes = static_cast<uint8_t *>(sourceMem);
+    uint8_t *destBytes = static_cast<uint8_t *>(destMem);
+
+    struct Pair {
+        DataType source;
+        DataType dest;
+    };
+    for (const Pair pair : {Pair{DataType::FP32, DataType::FP16}, Pair{DataType::FP16, DataType::FP32}, Pair{DataType::FP32, DataType::FP64},
+                            Pair{DataType::FP64, DataType::FP32}, Pair{DataType::FP32, DataType::BF16}, Pair{DataType::FP32, DataType::INT32}}) {
+        const size_t sourceSize = TensorDescriptor::getElementSizeInBytes(pair.source);
+        const size_t destSize = TensorDescriptor::getElementSizeInBytes(pair.dest);
+        // The source values in the source type, converted on the CPU, and the expected destination as FP64.
+        vector<uint8_t> hostSource(numElements * sourceSize);
+        Stream cpuStream = stream;
+        if (pair.source == DataType::FP32)
+            memcpy(hostSource.data(), values.data(), hostSource.size());  // convertType refuses a same-type conversion
+        else
+            TypeConverter::convertType(values.data(), hostSource.data(), DataType::FP32, pair.source, numElements, cpuStream, -1);
+        vector<uint8_t> expected(numElements * destSize);
+        TypeConverter::convertType(hostSource.data(), expected.data(), pair.source, pair.dest, numElements, cpuStream, -1);
+        cpuStream.synchronize();  // the CPU conversions run on the stream; the uploads below read hostSource
+        for (const size_t sourceOffset : {size_t{0}, sourceSize, 3 * sourceSize}) {
+            for (const size_t destOffset : {size_t{0}, destSize, 5 * destSize}) {
+                SCOPED_TRACE(TensorDescriptor::getElementTypeName(pair.source) + " +" + std::to_string(sourceOffset) + " to " +
+                             TensorDescriptor::getElementTypeName(pair.dest) + " +" + std::to_string(destOffset));
+                ASSERT_EQ(cudaMemsetAsync(destMem, 0xA5, bytes, stream.getStream()), cudaSuccess);
+                ASSERT_EQ(cudaMemcpyAsync(sourceBytes + sourceOffset, hostSource.data(), hostSource.size(), cudaMemcpyHostToDevice,
+                                          stream.getStream()),
+                          cudaSuccess);
+                TypeConverter::convertType(sourceBytes + sourceOffset, destBytes + destOffset, pair.source, pair.dest, numElements, stream, 0);
+                vector<uint8_t> got(bytes);
+                ASSERT_EQ(cudaMemcpyAsync(got.data(), destMem, bytes, cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
+                ASSERT_EQ(cudaStreamSynchronize(stream.getStream()), cudaSuccess);
+                EXPECT_EQ(memcmp(got.data() + destOffset, expected.data(), expected.size()), 0);
+                for (size_t b = 0; b < destOffset; ++b)
+                    ASSERT_EQ(got[b], 0xA5) << "byte " << b << " before the destination";
+                for (size_t b = destOffset + expected.size(); b < bytes; ++b)
+                    ASSERT_EQ(got[b], 0xA5) << "byte " << b << " past the destination";
+
+                // Counts shorter than the head, and a head then a tail with no vector thread between.
+                for (const int count : {1, 2, 3, 9}) {
+                    SCOPED_TRACE("count " + std::to_string(count));
+                    ASSERT_EQ(cudaMemsetAsync(destMem, 0xA5, bytes, stream.getStream()), cudaSuccess);
+                    TypeConverter::convertType(sourceBytes + sourceOffset, destBytes + destOffset, pair.source, pair.dest, count, stream, 0);
+                    ASSERT_EQ(cudaMemcpyAsync(got.data(), destMem, bytes, cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
+                    ASSERT_EQ(cudaStreamSynchronize(stream.getStream()), cudaSuccess);
+                    EXPECT_EQ(memcmp(got.data() + destOffset, expected.data(), count * destSize), 0);
+                    for (size_t b = 0; b < bytes; ++b) {
+                        if (b < destOffset || b >= destOffset + count * destSize)
+                            ASSERT_EQ(got[b], 0xA5) << "byte " << b << " outside the destination";
+                    }
+                }
+            }
+        }
+    }
+
+    // Off the elements' boundary: refused, nothing launched (the stream stays clean).
+    EXPECT_THROW(TypeConverter::convertType(sourceBytes + 1, destMem, DataType::FP16, DataType::FP32, numElements, stream, 0),
+                 std::runtime_error);
+    EXPECT_THROW(TypeConverter::convertType(sourceMem, destBytes + 2, DataType::FP16, DataType::FP32, numElements, stream, 0),
+                 std::runtime_error);
+    ASSERT_EQ(cudaStreamSynchronize(stream.getStream()), cudaSuccess);
+    EXPECT_EQ(cudaFree(sourceMem), cudaSuccess);
+    EXPECT_EQ(cudaFree(destMem), cudaSuccess);
 }
 
 namespace {

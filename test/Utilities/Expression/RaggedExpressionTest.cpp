@@ -1,3 +1,4 @@
+#include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 #include "Utilities/Expression/RaggedExpression.h"
 
 #include "Utilities/Expression/AutoDiff.h"
@@ -27,6 +28,7 @@
 #include <unordered_map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ThorImplementation;
@@ -171,8 +173,7 @@ Tensor makeGpuTensorFromFloats(const std::vector<uint64_t>& dims,
 
 std::vector<float> copyToCpuFloatValues(const Tensor& gpu, Stream& stream) {
     Tensor cpu(cpuPlacement, TensorDescriptor(DataType::FP32, gpu.getDimensions()));
-    cpu.copyFromAsync(gpu, stream);
-    stream.synchronize();
+    copyConvertingAcrossPlacements(cpu, gpu, stream);
     const float* ptr = cpu.getMemPtr<float>();
     return std::vector<float>(ptr, ptr + cpu.getTotalNumElements());
 }
@@ -2740,6 +2741,83 @@ TEST(RaggedExpression, SegmentMinMaxAutodiffRoutesFirstWinnerForTiesNansAndEmpty
     runSegmentMinMaxAutodiffCase<uint64_t>(true, 778.0F);
     runSegmentMinMaxAutodiffCase<uint32_t>(false, -777.0F);
     runSegmentMinMaxAutodiffCase<uint64_t>(false, -778.0F);
+}
+
+// A training segment min / max keeps its winners (SegmentedArgReducer and the values from its winners, no reducer
+// change): the backward reads the forward's indices and writes the gradient's active prefix in one pass. The forward's
+// values are the value reduction's; ties go to the lowest packed index; reserved capacity is untouched.
+TEST(RaggedExpression, SegmentMinMaxBackwardReadsTheForwardsWinnersInOnePass) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    constexpr uint64_t batch_size = 4;
+    constexpr uint64_t max_total_values = 10;
+    const std::vector<uint32_t> offsets_host{0U, 3U, 3U, 6U, 8U};  // segment 1 empty; rows 8 and 9 reserved
+    for (const uint64_t d : {1ULL, 3ULL}) {
+        for (const bool minimum : {true, false}) {
+            SCOPED_TRACE(std::string(minimum ? "segment_min" : "segment_max") + " D=" + std::to_string(d));
+            const std::vector<uint64_t> trailing = d == 1 ? std::vector<uint64_t>{} : std::vector<uint64_t>{d};
+            const RaggedExpression ragged =
+                RaggedExpression::input("x", makeDescriptor(DataType::FP32, trailing, batch_size, max_total_values));
+            std::vector<float> values_host(max_total_values * d);
+            for (uint64_t i = 0; i < values_host.size(); ++i) {
+                values_host[i] = static_cast<float>(static_cast<int>((i * 5) % 7) - 3);  // ties within segments
+            }
+            std::vector<float> upstream_host(batch_size * d);
+            for (uint64_t i = 0; i < upstream_host.size(); ++i) upstream_host[i] = 10.0F * static_cast<float>(i + 1);
+
+            std::vector<uint64_t> value_dims{max_total_values};
+            std::vector<uint64_t> output_dims{batch_size};
+            if (d != 1) {
+                value_dims.push_back(d);
+                output_dims.push_back(d);
+            }
+            Tensor values = makeGpuTensor<float>(value_dims, values_host, stream);
+            Tensor offsets = makeGpuTensor<uint32_t>({batch_size + 1}, offsets_host, stream);
+            Tensor upstream = makeGpuTensor<float>(output_dims, upstream_host, stream);
+            Tensor gradient(gpuPlacement, TensorDescriptor(DataType::FP32, value_dims));
+            gradient.fill(777.0, stream);
+
+            const Expression forward_expression = minimum ? ragged.segment_min() : ragged.segment_max();
+            const std::vector<float> standalone = copyToCpuValues(
+                runExpressionOutput(forward_expression, {{"x.values", values}, {"x.offsets", offsets}}, "y", stream), stream);
+
+            FusedEquation forward =
+                FusedEquation::compile(Expression::outputs({{"y", forward_expression}}).physicalOutputs(), 0);
+            FusedEquation backward = forward.compileBackward({"x.values"}, "dy");
+            auto [forward_plan, backward_plan] = backward.stampForwardBackwardPair(
+                {{"x.values", values}, {"x.offsets", offsets}, {"dy", upstream}}, stream, {}, {{"x.values_grad", gradient}});
+            EXPECT_EQ(backward_plan.reduceMinMaxBackwardRoutes(), (std::vector<std::pair<bool, bool>>{{true, true}}));
+            forward_plan.run();
+            backward_plan.run();
+            stream.synchronize();
+            // Exactly equal, the empty segment's +inf / -inf included (EXPECT_NEAR takes inf - inf as NaN).
+            const std::vector<float> linked = copyToCpuValues(forward_plan.output("y"), stream);
+            ASSERT_EQ(linked.size(), standalone.size());
+            for (size_t i = 0; i < linked.size(); ++i) {
+                EXPECT_EQ(linked[i], standalone[i]) << "index " << i;
+            }
+            for (uint64_t c = 0; c < d; ++c) {
+                EXPECT_EQ(linked[1 * d + c], minimum ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity())
+                    << "the empty segment, component " << c;
+            }
+
+            std::vector<float> expected(max_total_values * d, 777.0F);
+            for (uint64_t i = 0; i < offsets_host.back() * d; ++i) expected[i] = 0.0F;
+            for (uint64_t b = 0; b < batch_size; ++b) {
+                for (uint64_t c = 0; c < d; ++c) {
+                    int64_t winner = -1;
+                    for (uint64_t r = offsets_host[b]; r < offsets_host[b + 1]; ++r) {
+                        const float v = values_host[r * d + c];
+                        if (winner < 0 || (minimum ? v < values_host[winner] : v > values_host[winner])) {
+                            winner = static_cast<int64_t>(r * d + c);
+                        }
+                    }
+                    if (winner >= 0) expected[static_cast<uint64_t>(winner)] = upstream_host[b * d + c];
+                }
+            }
+            expectNear(copyToCpuValues(backward_plan.output("x.values_grad"), stream), expected, 0.0F);
+        }
+    }
 }
 
 TEST(RaggedExpression, ValuewiseAutodiffExecutesOnlyOverActivePackedValues) {

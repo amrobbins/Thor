@@ -97,6 +97,9 @@ class Tensor {
 
     uint64_t getTensorId() const { return isInitialized() ? instanceId : 0; }
 
+    // Copies source into this tensor (the same number of elements). It may change the data type within one placement,
+    // out of place, or change the placement, not both: a copy that would also change the type across placements is
+    // refused (copy, then convert on one side, with a staging tensor of your own).
     void copyFromAsync(Tensor source, Stream stream);
     // Copies the first numElements of source into the first numElements of this tensor. Both must have the same data
     // type and hold at least numElements.

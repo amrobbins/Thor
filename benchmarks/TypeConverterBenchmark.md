@@ -47,10 +47,14 @@ A focused tuning run can select one or more pairs and a custom size sweep:
   --csv=fp32_bf16.csv
 ```
 
-In-place conversions are available separately because they use a different multi-launch implementation and are not the normal TypeConverter layer path:
+Views into the middle of an allocation: `--source-offset=N` and `--dest-offset=N` start each slot's source and
+destination N elements past its 256-byte boundary. The converter peels the destination's head up to its access boundary
+and stores in vectors from there; equal offsets (the sides at the same phase) keep vector loads too, unequal ones read
+the source an element at a time:
 
 ```bash
-./build/thor_type_converter_benchmark --suite=ml --mode=both --csv=type_converter_both.csv
+./build/thor_type_converter_benchmark --pair=fp32:bf16 --pair=bf16:fp32 --source-offset=1 --dest-offset=1 --csv=views_same_phase.csv
+./build/thor_type_converter_benchmark --pair=fp32:bf16 --pair=bf16:fp32 --source-offset=0 --dest-offset=1 --csv=views_other_phase.csv
 ```
 
 Run `--help` for all controls.

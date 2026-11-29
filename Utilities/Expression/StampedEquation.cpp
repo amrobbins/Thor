@@ -2153,7 +2153,7 @@ StampedReduction::StampedReduction(std::shared_ptr<BuiltReduction> built,
                                    const StridedSpan& input,
                                    const Tensor& output,
                                    const Stream& stream)
-    : built_reduction(std::move(built)), output(output), stream(stream) {
+    : built_reduction(std::move(built)), input(input), output(output), stream(stream) {
     THOR_THROW_IF_FALSE(built_reduction->key.result_kind == ReductionResultKind::Value);
     THOR_THROW_IF_FALSE(built_reduction->value_op.has_value());
     THOR_THROW_IF_FALSE(built_reduction->geometry.has_value());
@@ -2174,8 +2174,80 @@ StampedReduction::StampedReduction(std::shared_ptr<BuiltReduction> built,
 void StampedReduction::run() { runOn(stream); }
 
 void StampedReduction::runOn(Stream& run_stream) const {
+    if (arg_reduction != nullptr) {
+        arg_reduction->runOn(run_stream);
+        return;
+    }
     THOR_THROW_IF_FALSE(cub_reduction != nullptr);
     cub_reduction->runOn(run_stream);
+}
+
+namespace {
+bool isArgValueStorageDType(DataType dtype) {
+    return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2 || dtype == DataType::FP16 || dtype == DataType::BF16 ||
+           dtype == DataType::FP32;
+}
+}  // namespace
+
+bool StampedReduction::canProvideWinnerIndicesFor(ArgReductionOp backward_op,
+                                                  const StridedSpan& backward_input,
+                                                  const std::vector<uint64_t>& reduction_axes) const {
+    if (!built_reduction->value_op.has_value() || !input.isInitialized() || !backward_input.isInitialized()) {
+        return false;
+    }
+    const ReductionOp wanted = backward_op == ArgReductionOp::ArgMin ? ReductionOp::Min : ReductionOp::Max;
+    if (built_reduction->value_op.value() != wanted || built_reduction->key.reduction_axes != reduction_axes) {
+        return false;
+    }
+    // The same elements: the same storage read under the same layout.
+    if (!(input.getSourceTensor() == backward_input.getSourceTensor()) || input.getMemPtr() != backward_input.getMemPtr() ||
+        input.getDataType() != backward_input.getDataType() || input.getDimensions() != backward_input.getDimensions() ||
+        input.getStridesElements() != backward_input.getStridesElements()) {
+        return false;
+    }
+    // The ARG reduction writes the winner's value: exact in the input's own type or FP32, which is all it is asked for.
+    const DataType input_dtype = input.getDataType();
+    const DataType output_dtype = output.getDataType();
+    if (!isArgValueStorageDType(input_dtype) || (output_dtype != input_dtype && output_dtype != DataType::FP32)) {
+        return false;
+    }
+    return built_reduction->geometry.has_value() &&
+           built_reduction->geometry->reduction_size <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+}
+
+Tensor StampedReduction::retainWinnerIndicesForBackward() {
+    if (arg_reduction != nullptr) {
+        return winner_indices.value();
+    }
+    THOR_THROW_IF_FALSE(built_reduction->value_op.has_value());
+    const ReductionOp value_op = built_reduction->value_op.value();
+    THOR_THROW_IF_FALSE(value_op == ReductionOp::Min || value_op == ReductionOp::Max);
+
+    std::vector<uint32_t> axes;
+    axes.reserve(built_reduction->key.reduction_axes.size());
+    for (uint64_t axis : built_reduction->key.reduction_axes) {
+        THOR_THROW_IF_FALSE(axis <= UINT32_MAX);
+        axes.push_back(static_cast<uint32_t>(axis));
+    }
+    ArgReductionOutputOptions outputs;
+    outputs.produce_value = true;
+    outputs.produce_index = true;
+    outputs.value_output_dtype = output.getDataType();
+    outputs.index_output_dtype = DataType::UINT32;
+
+    Tensor indices;
+    {
+        ScopedGpuAllocationContext allocation_context("reduce_minmax_forward_winner_indices");
+        indices = Tensor(input.getPlacement(),
+                         TensorDescriptor(DataType::UINT32,
+                                          StampedEquation::computeReductionOutputDims(
+                                              input.getDimensions(), built_reduction->key.reduction_axes, {})));
+    }
+    arg_reduction = ArgReducer(value_op == ReductionOp::Min ? ArgReductionOp::ArgMin : ArgReductionOp::ArgMax, std::move(axes), outputs)
+                        .stamp(input, output, indices, stream);
+    winner_indices = indices;
+    cub_reduction.reset();
+    return indices;
 }
 
 StampedArgMinMax::StampedArgMinMax(std::shared_ptr<BuiltReduction> built,
@@ -2383,8 +2455,67 @@ std::optional<uint64_t> StampedSegmentedReduction::runtimeLogicalByteCount(
 void StampedSegmentedReduction::run() { runOn(stream); }
 
 void StampedSegmentedReduction::runOn(Stream& run_stream) const {
+    if (segmented_arg_reduction != nullptr) {
+        segmented_arg_reduction->runOn(run_stream);
+        const Tensor& indices = winner_indices.value();
+        launchSegmentedMinMaxWinnerValues(input.getMemPtr(),
+                                          input.getDataType(),
+                                          indices.getMemPtr(),
+                                          indices.getDataType(),
+                                          output.getMemPtr(),
+                                          output.getDataType(),
+                                          output.getTotalNumElements(),
+                                          compiled_segmented_reduction->op == ExprOp::SEGMENTED_REDUCE_MIN,
+                                          run_stream.getStream());
+        return;
+    }
     THOR_THROW_IF_FALSE(cub_segmented_reduction != nullptr);
     cub_segmented_reduction->runOn(run_stream);
+}
+
+bool StampedSegmentedReduction::canProvideWinnerIndicesFor(ArgReductionOp backward_op,
+                                                           const Tensor& backward_input,
+                                                           const Tensor& backward_offsets,
+                                                           DataType index_dtype) const {
+    const ExprOp op = compiled_segmented_reduction->op;
+    if (op != (backward_op == ArgReductionOp::ArgMin ? ExprOp::SEGMENTED_REDUCE_MIN : ExprOp::SEGMENTED_REDUCE_MAX)) {
+        return false;
+    }
+    if (!tensorMatches(input, backward_input) || !tensorMatches(segment_offsets, backward_offsets)) {
+        return false;
+    }
+    if (!SegmentedArgReducer::isInputDataTypeSupported(input.getDataType()) ||
+        !segmentedMinMaxWinnerValuesSupported(input.getDataType(), output.getDataType())) {
+        return false;
+    }
+    if (index_dtype != DataType::UINT32 && index_dtype != DataType::UINT64) {
+        return false;
+    }
+    if (index_dtype == DataType::UINT32 && input.getTotalNumElements() > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+    // Kept once, in one index type.
+    return !winner_indices.has_value() || winner_indices->getDataType() == index_dtype;
+}
+
+Tensor StampedSegmentedReduction::retainWinnerIndicesForBackward(DataType index_dtype) {
+    if (segmented_arg_reduction != nullptr) {
+        THOR_THROW_IF_FALSE(winner_indices->getDataType() == index_dtype);
+        return winner_indices.value();
+    }
+    const ExprOp op = compiled_segmented_reduction->op;
+    THOR_THROW_IF_FALSE(op == ExprOp::SEGMENTED_REDUCE_MIN || op == ExprOp::SEGMENTED_REDUCE_MAX);
+    Tensor indices;
+    {
+        ScopedGpuAllocationContext allocation_context("segment_minmax_forward_winner_indices");
+        indices = Tensor(input.getPlacement(), TensorDescriptor(index_dtype, output.getDimensions()));
+    }
+    segmented_arg_reduction =
+        SegmentedArgReducer(op == ExprOp::SEGMENTED_REDUCE_MIN ? ArgReductionOp::ArgMin : ArgReductionOp::ArgMax, index_dtype)
+            .stampRuntimeOffsets(input, indices, segment_offsets, stream);
+    winner_indices = indices;
+    cub_segmented_reduction.reset();
+    return indices;
 }
 
 StampedSegmentedBroadcast::StampedSegmentedBroadcast(std::shared_ptr<CompiledSegmentedBroadcast> compiled,
@@ -6729,6 +6860,30 @@ StampedReduceMinMaxBackward::StampedReduceMinMaxBackward(std::shared_ptr<BuiltRe
                                                        built_reduction->key.squeeze_axes,
                                                        input.getPlacement(),
                                                        stream);
+    THOR_THROW_IF_FALSE(scatter_plan.input_numel == output.getTotalNumElements());
+    THOR_THROW_IF_FALSE(scatter_plan.output_numel == indices.getTotalNumElements());
+    fused_gradient = reduceMinMaxBackwardCanFuse(scatter_plan, output.getMemPtr());
+}
+
+bool StampedReduceMinMaxBackward::tryLinkForwardWinnersFrom(const std::shared_ptr<StampedReduction>& forward) {
+    if (segment_offsets.has_value() || built_reduction == nullptr || forward == nullptr) {
+        return false;
+    }
+    if (linked_forward_winners) {
+        return false;
+    }
+    if (!forward->canProvideWinnerIndicesFor(built_reduction->arg_op.value(), input, built_reduction->key.reduction_axes)) {
+        return false;
+    }
+    Tensor forward_indices = forward->retainWinnerIndicesForBackward();
+    if (forward_indices.getDataType() != DataType::UINT32 || forward_indices.getPlacement() != input.getPlacement() ||
+        forward_indices.getTotalNumElements() != scatter_plan.output_numel) {
+        throw std::runtime_error("Min/max forward reduction did not keep UINT32 winner indices of its output's size.");
+    }
+    indices = forward_indices;
+    cub_arg_reduction.reset();
+    linked_forward_winners = true;
+    return true;
 }
 
 StampedReduceMinMaxBackward::StampedReduceMinMaxBackward(ArgReductionOp segmented_op,
@@ -6784,6 +6939,28 @@ StampedReduceMinMaxBackward::StampedReduceMinMaxBackward(ArgReductionOp segmente
     }
     cub_segmented_arg_reduction = SegmentedArgReducer(segmented_op, indices.getDataType())
                                       .stampRuntimeOffsets(input, indices, segment_offsets, stream);
+    segmented_arg_op = segmented_op;
+    fused_gradient = segmentedReduceMinMaxBackwardCanFuse(output.getMemPtr(), output.getDataType());
+}
+
+bool StampedReduceMinMaxBackward::tryLinkForwardWinnersFrom(const std::shared_ptr<StampedSegmentedReduction>& forward) {
+    if (!segment_offsets.has_value() || !segmented_arg_op.has_value() || forward == nullptr || linked_forward_winners) {
+        return false;
+    }
+    if (!input.isWholeTensor() ||
+        !forward->canProvideWinnerIndicesFor(segmented_arg_op.value(), input.getSourceTensor(), segment_offsets.value(),
+                                             indices.getDataType())) {
+        return false;
+    }
+    Tensor forward_indices = forward->retainWinnerIndicesForBackward(indices.getDataType());
+    if (forward_indices.getDataType() != indices.getDataType() || forward_indices.getPlacement() != input.getPlacement() ||
+        forward_indices.getTotalNumElements() != indices.getTotalNumElements()) {
+        throw std::runtime_error("Segment min/max forward reduction did not keep winner indices shaped like the upstream gradient.");
+    }
+    indices = forward_indices;
+    cub_segmented_arg_reduction.reset();
+    linked_forward_winners = true;
+    return true;
 }
 
 std::optional<uint64_t> StampedReduceMinMaxBackward::runtimeLogicalFlopCount(uint64_t valid_example_count) const {
@@ -6861,11 +7038,28 @@ void StampedReduceMinMaxBackward::run() { runOn(stream); }
 
 void StampedReduceMinMaxBackward::runOn(Stream& run_stream) {
     if (segment_offsets.has_value()) {
-        THOR_THROW_IF_FALSE(cub_segmented_arg_reduction != nullptr);
-        cub_segmented_arg_reduction->runOn(run_stream);
+        // Linked, the forward reduction has already written this batch's winners.
+        THOR_THROW_IF_FALSE(linked_forward_winners != (cub_segmented_arg_reduction != nullptr));
+        if (cub_segmented_arg_reduction != nullptr) {
+            cub_segmented_arg_reduction->runOn(run_stream);
+        }
 
         const Tensor& offsets = segment_offsets.value();
         const uint64_t num_segments = offsets.getDimensions()[0] - 1;
+        if (fused_gradient) {
+            launchSegmentedReduceMinMaxBackwardFused(grad_output.getMemPtr(),
+                                                     indices.getMemPtr(),
+                                                     indices.getDataType(),
+                                                     offsets.getMemPtr(),
+                                                     offsets.getDataType(),
+                                                     num_segments,
+                                                     output.getMemPtr(),
+                                                     output.getDimensions()[0],
+                                                     segmented_elements_per_value,
+                                                     output.getDataType(),
+                                                     run_stream.getStream());
+            return;
+        }
         launchSegmentedReduceMinMaxBackwardActivePrefixZero(offsets.getMemPtr(),
                                                             offsets.getDataType(),
                                                             num_segments,
@@ -6886,8 +7080,22 @@ void StampedReduceMinMaxBackward::runOn(Stream& run_stream) {
         return;
     }
 
-    THOR_THROW_IF_FALSE(cub_arg_reduction != nullptr);
-    cub_arg_reduction->runOn(run_stream);
+    // Linked, the forward reduction has already written this batch's winners.
+    THOR_THROW_IF_FALSE(linked_forward_winners != (cub_arg_reduction != nullptr));
+    if (cub_arg_reduction != nullptr) {
+        cub_arg_reduction->runOn(run_stream);
+    }
+    if (fused_gradient) {
+        launchReduceMinMaxBackwardFused(grad_output.getMemPtr(),
+                                        static_cast<const uint32_t*>(indices.getMemPtr()),
+                                        (void*)output.getMemPtr(),
+                                        scatter_plan,
+                                        grad_output.getDataType(),
+                                        output.getDataType(),
+                                        run_stream.getStream());
+        return;
+    }
+    // Reduced axes in more than one run (or a gradient off the 16-byte boundary): zero, then scatter.
     output.memsetAsync(run_stream, 0);
 
     launchReduceMinMaxBackwardScatter(grad_output.getMemPtr(),
@@ -7682,6 +7890,44 @@ void StampedExecutionPlan::linkLayerNormBackwardStatesFrom(const StampedExecutio
                 "LayerNorm backward could not find its matching real training-forward state provider.");
         }
     }
+}
+
+void StampedExecutionPlan::linkReduceMinMaxBackwardWinnersFrom(const StampedExecutionPlan& forward_plan) {
+    for (const StampedExecutionStage& backward_stage : steps) {
+        if (backward_stage.kind == StampedExecutionStage::Kind::Conditional && backward_stage.conditional != nullptr) {
+            const StampedConditional& forward_conditional = retainedStateConditional(forward_plan, forward_plan.steps);
+            backward_stage.conditional->thenPlan().linkReduceMinMaxBackwardWinnersFrom(forward_conditional.thenPlan());
+            backward_stage.conditional->elsePlan().linkReduceMinMaxBackwardWinnersFrom(forward_conditional.elsePlan());
+            continue;
+        }
+        if (backward_stage.kind != StampedExecutionStage::Kind::ReduceMinMaxBackward ||
+            backward_stage.reduce_minmax_backward == nullptr) {
+            continue;
+        }
+        for (const StampedExecutionStage& forward_stage : forward_plan.steps) {
+            if (forward_stage.kind == StampedExecutionStage::Kind::Reduction && forward_stage.reduction != nullptr) {
+                if (backward_stage.reduce_minmax_backward->tryLinkForwardWinnersFrom(forward_stage.reduction)) {
+                    break;
+                }
+            } else if (forward_stage.kind == StampedExecutionStage::Kind::SegmentedReduction &&
+                       forward_stage.segmented_reduction != nullptr) {
+                if (backward_stage.reduce_minmax_backward->tryLinkForwardWinnersFrom(forward_stage.segmented_reduction)) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+std::vector<std::pair<bool, bool>> StampedExecutionPlan::reduceMinMaxBackwardRoutes() const {
+    std::vector<std::pair<bool, bool>> routes;
+    for (const StampedExecutionStage& stage : steps) {
+        if (stage.kind == StampedExecutionStage::Kind::ReduceMinMaxBackward && stage.reduce_minmax_backward != nullptr) {
+            routes.emplace_back(stage.reduce_minmax_backward->readsForwardWinners(),
+                                stage.reduce_minmax_backward->writesGradientInOnePass());
+        }
+    }
+    return routes;
 }
 
 void StampedExecutionPlan::linkRmsNormBackwardStatesFrom(const StampedExecutionPlan& forward_plan) {

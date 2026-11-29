@@ -7,25 +7,6 @@
 using namespace ThorImplementation;
 using namespace std;
 
-template <typename FROM_TYPE, typename TO_TYPE>
-struct Converter {
-    inline TO_TYPE operator()(FROM_TYPE x) const {
-        if constexpr (ThorLowPrecision::isFloatingStorageType<FROM_TYPE> && ThorLowPrecision::isIntegerStorageType<TO_TYPE>)
-            return ThorLowPrecision::toIntegerSaturating<TO_TYPE>(x);
-        else
-            return static_cast<TO_TYPE>(x);
-    }
-};
-template <typename FROM_TYPE>
-struct Converter<FROM_TYPE, __nv_fp8_e4m3> {
-    inline __nv_fp8_e4m3 operator()(FROM_TYPE x) const { return ThorLowPrecision::toFp8E4M3Satfinite(x); }
-};
-
-template <typename FROM_TYPE>
-struct Converter<FROM_TYPE, __nv_fp8_e5m2> {
-    inline __nv_fp8_e5m2 operator()(FROM_TYPE x) const { return ThorLowPrecision::toFp8E5M2Satfinite(x); }
-};
-
 struct TypeConverter::Args : HostFunctionArgsBase {
     Args(void *source,
          void *dest,
@@ -59,15 +40,19 @@ struct TypeConverter::TensorArgs final : Args {
     Tensor destTensor;
 };
 
-// In-place narrowing is refused here, when the conversion is enqueued, so neither the CPU callback nor the GPU launch
-// has to handle it. Narrowing out of place into a separate destination is faster.
-static void refuseInPlaceNarrowing(const void *source, const void *dest, DataType sourceDataType, DataType destDataType) {
-    if (source == dest &&
-        TensorDescriptor::getElementSizeInBytes(destDataType) < TensorDescriptor::getElementSizeInBytes(sourceDataType)) {
-        throw runtime_error("TypeConverter::convertType refuses in-place narrowing from " +
-                            TensorDescriptor::getElementTypeName(sourceDataType) + " to " +
+// A source and destination whose memory overlaps (the same pointer included: an in-place conversion) are refused here,
+// when the conversion is enqueued, so neither the CPU callback nor the GPU launch has to handle them.
+static void refuseOverlap(const void *source, const void *dest, DataType sourceDataType, DataType destDataType, long numElements) {
+    const uintptr_t sourceStart = reinterpret_cast<uintptr_t>(source);
+    const uintptr_t destStart = reinterpret_cast<uintptr_t>(dest);
+    const uint64_t elements = numElements > 0 ? static_cast<uint64_t>(numElements) : 0;
+    const uintptr_t sourceEnd = sourceStart + TensorDescriptor::getArraySizeInBytes(elements, sourceDataType);
+    const uintptr_t destEnd = destStart + TensorDescriptor::getArraySizeInBytes(elements, destDataType);
+    if (sourceStart == destStart || (sourceStart < destEnd && destStart < sourceEnd)) {
+        throw runtime_error("TypeConverter::convertType converts out of place only: the " +
+                            TensorDescriptor::getElementTypeName(sourceDataType) + " source and the " +
                             TensorDescriptor::getElementTypeName(destDataType) +
-                            "; convert out of place into a separate destination");
+                            " destination overlap; convert into a separate destination");
     }
 }
 
@@ -82,7 +67,7 @@ void TypeConverter::convertType(void *source,
     THOR_THROW_IF_FALSE(sourceDataType != destDataType);
 
     THOR_THROW_IF_FALSE(numElements >= 0);
-    refuseInPlaceNarrowing(source, dest, sourceDataType, destDataType);
+    refuseOverlap(source, dest, sourceDataType, destDataType, numElements);
     if (numElements == 0)
         return;
 
@@ -112,7 +97,7 @@ void TypeConverter::convertType(const Tensor &source,
     // The tensors' own starts (a view's offset included), not their allocations'.
     void *sourceMem = const_cast<void *>(source.getMemPtr<void>());
     void *destMem = const_cast<void *>(dest.getMemPtr<void>());
-    refuseInPlaceNarrowing(sourceMem, destMem, sourceDataType, destDataType);
+    refuseOverlap(sourceMem, destMem, sourceDataType, destDataType, numElements);
     if (numElements == 0)
         return;
 
@@ -126,7 +111,7 @@ void TypeConverter::convertType(const Tensor &source,
 //
 //----------------------------------
 
-// Convert on CPU between two types, out of place or in place when not narrowing.
+// Convert on CPU between two types, out of place.
 void CUDART_CB TypeConverter::cpuConvertType(void *data) {
     Args *args = (Args *)data;
     // FROM_TYPE *source = args->source;
@@ -923,35 +908,17 @@ void TypeConverter::cpuConvertTypeImpl(FROM_TYPE *source, TO_TYPE *dest, long nu
     if (numElements == 0)
         return;
 
-    bool inPlaceConversion = ((void *)source == (void *)dest);
-
-    // When not doing an inplace operation, the memory regions must not overlap
-    if (!inPlaceConversion) {
-        void *sourceStart = source;
-        void *sourceEnd = (void *)&(source[numElements - 1]);
-        void *destStart = dest;
-        void *destEnd = (void *)&(dest[numElements - 1]);
-        THOR_THROW_IF_FALSE(sourceEnd < destStart || sourceStart > destEnd);
-    }
-
-    if (!inPlaceConversion || sizeof(TO_TYPE) == sizeof(FROM_TYPE)) {
-        // Out of place, or in place between same-sized types
-        const uint32_t numProcs = max(min((long)omp_get_num_procs(), numElements / 500000), 1L);
-        if (numProcs > 1) {
-            const uint64_t elementsPerThread = (numElements + (numProcs - 1)) / numProcs;
+    // convertType has refused source and destination that overlap.
+    const uint32_t numProcs = max(min((long)omp_get_num_procs(), numElements / 500000), 1L);
+    if (numProcs > 1) {
+        const uint64_t elementsPerThread = (numElements + (numProcs - 1)) / numProcs;
 #pragma omp parallel for schedule(static, elementsPerThread) shared(dest, source, elementsPerThread, numElements) default(none)
-            for (long i = 0; i < numElements; ++i) {
-                dest[i] = Converter<FROM_TYPE, TO_TYPE>{}(((FROM_TYPE *)source)[i]);
-            }
-        } else {
-            for (long i = 0; i < numElements; ++i) {
-                dest[i] = Converter<FROM_TYPE, TO_TYPE>{}(((FROM_TYPE *)source)[i]);
-            }
+        for (long i = 0; i < numElements; ++i) {
+            dest[i] = ThorLowPrecision::castToStorage<TO_TYPE>(((FROM_TYPE *)source)[i]);
         }
     } else {
-        // In place and converting to a larger type (convertType refuses in-place narrowing)
-        for (long i = numElements - 1; i >= 0; --i) {
-            dest[i] = Converter<FROM_TYPE, TO_TYPE>{}(((FROM_TYPE *)source)[i]);
+        for (long i = 0; i < numElements; ++i) {
+            dest[i] = ThorLowPrecision::castToStorage<TO_TYPE>(((FROM_TYPE *)source)[i]);
         }
     }
 }

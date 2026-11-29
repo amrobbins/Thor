@@ -627,6 +627,68 @@ TEST(EmbeddingRaggedRuntimeTest, ForwardUsesActiveExtentAndNeverTouchesInactiveI
     }
 }
 
+// Rows wider than a warp whose width is not a whole number of warp chunks take the row-packets copy. The widths give
+// every packet: FP16 33 / 34 / 36 / 40 elements are 66 / 68 / 72 / 80 bytes (2, 4, 8, 16-byte packets), FP32 33 / 34 /
+// 36 are 4, 8, 16 bytes, and wide rows (300, 1000) more packets than a warp has lanes. Out-of-range and padding rows are
+// zeros; dense and ragged (the inactive capacity untouched). Values are small integers, exact in every dtype.
+TEST(EmbeddingRaggedRuntimeTest, ForwardCopiesRowsOfAnyWidthInWholePackets) {
+    Stream stream(gpuPlacement);
+    constexpr uint64_t vocabularySize = 11;
+    constexpr uint64_t paddingIndex = 4;
+    constexpr uint64_t tokens = 70;
+    constexpr uint64_t activeTokens = 45;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    struct Case {
+        DataType dtype;
+        uint64_t width;
+    };
+    for (const Case c : {Case{DataType::FP16, 33}, Case{DataType::FP16, 34}, Case{DataType::FP16, 36}, Case{DataType::FP16, 40},
+                         Case{DataType::BF16, 100}, Case{DataType::BF16, 300}, Case{DataType::FP32, 33}, Case{DataType::FP32, 34},
+                         Case{DataType::FP32, 36}, Case{DataType::FP32, 1000}}) {
+        SCOPED_TRACE(TensorDescriptor::getElementTypeName(c.dtype) + " width " + std::to_string(c.width));
+        std::vector<float> table(vocabularySize * c.width);
+        for (uint64_t r = 0; r < vocabularySize; ++r)
+            for (uint64_t k = 0; k < c.width; ++k) table[r * c.width + k] = static_cast<float>(static_cast<int64_t>((r * 37 + k * 7) % 200) - 100);
+        Tensor cpuWeights = makeCpuFloatTensor(c.dtype, {vocabularySize, c.width}, table);
+        Tensor gpuWeights = copyCpuToGpu(cpuWeights, stream);
+
+        std::vector<uint32_t> indexValues(tokens);
+        for (uint64_t t = 0; t < tokens; ++t) indexValues[t] = static_cast<uint32_t>((t * 5 + 3) % (vocabularySize + 2));  // some >= vocab
+        Tensor cpuIndices = makeCpuUint32Tensor({tokens}, indexValues);
+        Tensor gpuIndices = copyCpuToGpu(cpuIndices, stream);
+
+        std::vector<float> expected(tokens * c.width);
+        for (uint64_t t = 0; t < tokens; ++t) {
+            const uint64_t row = indexValues[t];
+            const bool zero = row >= vocabularySize || row == paddingIndex;
+            for (uint64_t k = 0; k < c.width; ++k) expected[t * c.width + k] = zero ? 0.0f : table[row * c.width + k];
+        }
+
+        Tensor cpuPoison = makeCpuFloatTensor(c.dtype, {tokens, c.width}, std::vector<float>(tokens * c.width, nan));
+        Tensor gpuOutput = copyCpuToGpu(cpuPoison, stream);
+        auto dense = prepareEmbeddingForward(gpuIndices, gpuWeights, gpuOutput, paddingIndex);
+        launchPreparedEmbeddingForward(*dense, gpuIndices, gpuWeights, gpuOutput, stream);
+        stream.synchronize();
+        expectAllClose(copyGpuFloatTensorToValues(gpuOutput, stream), expected, 0.0f, 0.0f, "dense");
+
+        Tensor cpuOffsets = makeCpuUint32Tensor({3}, {0U, 20U, static_cast<uint32_t>(activeTokens)});
+        Tensor gpuOffsets = copyCpuToGpu(cpuOffsets, stream);
+        RaggedRuntimeExtent extent = raggedRuntimeExtentFromOffsets(gpuOffsets, 2, tokens, 1);
+        copyCpuToExistingGpu(gpuOutput, cpuPoison, stream);
+        auto ragged = prepareEmbeddingForwardRagged(gpuIndices, gpuWeights, gpuOutput, paddingIndex, extent);
+        launchPreparedEmbeddingForward(*ragged, gpuIndices, gpuWeights, gpuOutput, stream);
+        stream.synchronize();
+        const std::vector<float> output = copyGpuFloatTensorToValues(gpuOutput, stream);
+        expectAllClose(std::vector<float>(output.begin(), output.begin() + activeTokens * c.width),
+                       std::vector<float>(expected.begin(), expected.begin() + activeTokens * c.width),
+                       0.0f,
+                       0.0f,
+                       "ragged");
+        for (uint64_t i = activeTokens * c.width; i < output.size(); ++i) ASSERT_TRUE(std::isnan(output[i])) << "inactive element " << i;
+    }
+}
+
 TEST(EmbeddingRaggedRuntimeTest, TrailingIndexDimensionsScaleActiveExtentByElementsPerValue) {
     Stream stream(gpuPlacement);
 

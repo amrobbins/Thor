@@ -56,6 +56,8 @@
 #if defined(__CUDACC__)
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+
+#include "Utilities/Common/LowPrecisionFloat.h"
 #include <math_constants.h>
 #define THOR_SCE_INF CUDART_INF_F
 #else
@@ -157,6 +159,10 @@ inline Layout layoutFor(uint32_t elementBytes,
 //   the loss alone, sparse labels only, rows of 5 to 40 vectors: a lane every 8 vectors (the two-pass kernel, which then
 //     reads once, two vectors a step): FP16 65536 x 50 / 100 / 255 6.3 / 10.2 / 23.3 against 9.6 / 13.7 / 29.5. With
 //     dense labels it was slower (FP16 65536 x 100 21.5 against 17.6).
+// Except 16-bit two-vector rows a multiple of 8 bytes (FP16 / BF16 x 12), which keep a lane a vector: one lane slowed
+// FP16 65536 x 12 (1716 against 1720: sparse softmax 4.30 us against 4.14, dense with the probabilities 5.24 against
+// 4.87, dense training 5.07 against 4.87); other two-vector rows gained from it (dense FP16 x 10 training 7.97 against
+// 8.35), FP32 x 6 too (sparse training 3.98 against 4.20 with two lanes, the rest level).
 // The launches that store the probabilities (sparse, dense, softmax alone) take the same lanes, so they keep storing the
 // same bits. Only where the rows leave the GPU at least kNarrowRowFillThreads threads (16384 rows of 20 FP16 classes
 // with one lane a row: training 3.7 us against 3.1).
@@ -170,6 +176,7 @@ inline uint32_t narrowRowWidthFor(uint32_t elementBytes, uint64_t classes, uint6
     if (vectors > kNarrowRowMostVectors) return 0;
     uint32_t width = 0;
     if (stores) {
+        if (elementBytes == 2 && vectors == 2 && (classes * elementBytes) % 8 == 0) return 0;
         width = pow2Ceil(static_cast<uint32_t>((vectors + 1) / 2));
     } else if (streamTheLossAlone && vectors >= 5) {
         width = pow2Ceil(static_cast<uint32_t>((vectors + 7) / 8));
@@ -236,26 +243,14 @@ template <typename T>
 __device__ __forceinline__ float toF(T v) {
     return static_cast<float>(v);
 }
-template <typename T>
-__device__ __forceinline__ T fromF(float v) {
-    return static_cast<T>(v);
-}
 #if defined(__CUDACC__)
 template <>
 __device__ __forceinline__ float toF<__half>(__half v) {
     return __half2float(v);
 }
 template <>
-__device__ __forceinline__ __half fromF<__half>(float v) {
-    return __float2half_rn(v);
-}
-template <>
 __device__ __forceinline__ float toF<__nv_bfloat16>(__nv_bfloat16 v) {
     return __bfloat162float(v);
-}
-template <>
-__device__ __forceinline__ __nv_bfloat16 fromF<__nv_bfloat16>(float v) {
-    return __float2bfloat16_rn(v);
 }
 #endif
 
@@ -314,7 +309,7 @@ __device__ __forceinline__ bool maskKeeps(const void* mask, uint64_t row, uint32
 
 __device__ __forceinline__ void storeLoss(void* loss, uint64_t row, float value, uint32_t isHalf) {
     if (isHalf != 0) {
-        static_cast<__half*>(loss)[row] = fromF<__half>(value);
+        static_cast<__half*>(loss)[row] = ThorLowPrecision::castToStorage<__half>(value);
     } else {
         static_cast<float*>(loss)[row] = value;
     }
@@ -593,7 +588,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                 auto fixLabel = [&](uint32_t j) {
                     const uint32_t inVector = label - shape.head - j * VW;
                     if (inVector < VW) {
-                        rowGradient[label] = fromF<T>((expf(toF(rowLogits[label]) - M) / S - targetOn) * p.gradientScale);
+                        rowGradient[label] = ThorLowPrecision::castToStorage<T>((expf(toF(rowLogits[label]) - M) / S - targetOn) * p.gradientScale);
                     }
                 };
                 if constexpr (kSingle) {
@@ -603,13 +598,13 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                         if (j < bodyVectors) {
                             Pack<T> probability;
 #pragma unroll
-                            for (uint32_t e = 0; e < VW; ++e) probability.e[e] = fromF<T>(held[k * VW + e] * inverse);
+                            for (uint32_t e = 0; e < VW; ++e) probability.e[e] = ThorLowPrecision::castToStorage<T>(held[k * VW + e] * inverse);
                             storeVector(probabilityBody + j, packed<T>(probability));
                             if (writeGradient) {
                                 if (valid) {
                                     Pack<T> out;
 #pragma unroll
-                                    for (uint32_t e = 0; e < VW; ++e) out.e[e] = fromF<T>(bodyGradient(held[k * VW + e], factor));
+                                    for (uint32_t e = 0; e < VW; ++e) out.e[e] = ThorLowPrecision::castToStorage<T>(bodyGradient(held[k * VW + e], factor));
                                     storeVector(gradientBody + j, packed<T>(out));
                                     fixLabel(j);
                                 } else {
@@ -638,8 +633,8 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
 #pragma unroll
                                 for (uint32_t e = 0; e < VW; ++e) {
                                     const float exponential = expf(toF(x.e[e]) - M);
-                                    probability.e[e] = fromF<T>(exponential * inverse);
-                                    out.e[e] = fromF<T>(bodyGradient(exponential, factor));
+                                    probability.e[e] = ThorLowPrecision::castToStorage<T>(exponential * inverse);
+                                    out.e[e] = ThorLowPrecision::castToStorage<T>(bodyGradient(exponential, factor));
                                 }
                                 storeVector(probabilityBody + j, packed<T>(probability));
                                 if (writeGradient) {
@@ -660,9 +655,9 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                         const float exponential = expf(toF(rowLogits[c]) - M);
                         // exp x 1 / S as at every other element (and in the dense-label kernel), so every launch that
                         // stores the probabilities stores the same bits.
-                        rowProbabilities[c] = fromF<T>(exponential * inverse);
+                        rowProbabilities[c] = ThorLowPrecision::castToStorage<T>(exponential * inverse);
                         if (writeGradient) {
-                            rowGradient[c] = fromF<T>(valid ? (exponential / S - (c == label ? targetOn : targetOff)) * p.gradientScale : 0.0f);
+                            rowGradient[c] = ThorLowPrecision::castToStorage<T>(valid ? (exponential / S - (c == label ? targetOn : targetOff)) * p.gradientScale : 0.0f);
                         }
                     }
                     if constexpr (kLabeled) {
@@ -679,7 +674,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                 auto fixLabel = [&](uint32_t j) {
                     const uint32_t inVector = label - shape.head - j * VW;
                     if (inVector < VW) {
-                        rowGradient[label] = fromF<T>((expf(toF(rowLogits[label]) - M) / S - targetOn) * p.gradientScale);
+                        rowGradient[label] = ThorLowPrecision::castToStorage<T>((expf(toF(rowLogits[label]) - M) / S - targetOn) * p.gradientScale);
                     }
                 };
                 if constexpr (kSingle) {
@@ -689,7 +684,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                         if (j < bodyVectors) {
                             Pack<T> out;
 #pragma unroll
-                            for (uint32_t e = 0; e < VW; ++e) out.e[e] = fromF<T>(bodyGradient(held[k * VW + e], factor));
+                            for (uint32_t e = 0; e < VW; ++e) out.e[e] = ThorLowPrecision::castToStorage<T>(bodyGradient(held[k * VW + e], factor));
                             storeVector(gradientBody + j, packed<T>(out));
                             fixLabel(j);
                         }
@@ -711,7 +706,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                                 const Pack<T> x = unpack<T>(v[k]);
                                 Pack<T> out;
 #pragma unroll
-                                for (uint32_t e = 0; e < VW; ++e) out.e[e] = fromF<T>(bodyGradient(expf(toF(x.e[e]) - M), factor));
+                                for (uint32_t e = 0; e < VW; ++e) out.e[e] = ThorLowPrecision::castToStorage<T>(bodyGradient(expf(toF(x.e[e]) - M), factor));
                                 storeVector(gradientBody + j, packed<T>(out));
                                 fixLabel(j);
                             }
@@ -722,7 +717,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                     for (uint32_t q = 0; q < edges; ++q) {
                         const uint32_t c = edgeAt(q);
                         const float softmax = expf(toF(rowLogits[c]) - M) / S;
-                        rowGradient[c] = fromF<T>((softmax - (c == label ? targetOn : targetOff)) * p.gradientScale);
+                        rowGradient[c] = ThorLowPrecision::castToStorage<T>((softmax - (c == label ? targetOn : targetOff)) * p.gradientScale);
                     }
                 }
             }
@@ -738,7 +733,7 @@ __device__ __forceinline__ void sparseCrossEntropyRowsBody(const RowsParams p) {
                 zero.w = 0;
                 for (uint32_t j = t; j < bodyVectors; j += W) storeVector(gradientBody + j, zero);
                 if (t == 0) {
-                    for (uint32_t q = 0; q < edges; ++q) rowGradient[edgeAt(q)] = fromF<T>(0.0f);
+                    for (uint32_t q = 0; q < edges; ++q) rowGradient[edgeAt(q)] = ThorLowPrecision::castToStorage<T>(0.0f);
                 }
             }
             if (t == 0) storeLoss(p.loss, row, 0.0f, p.lossIsHalf);

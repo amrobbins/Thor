@@ -3,6 +3,7 @@
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Common/TensorRequirements.h"
 
+#include <algorithm>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -118,25 +119,62 @@ __global__ void offsetsToRowIdsKernel(const OffsetT* offsets, RowIdT* row_ids, u
     }
 }
 
+// Position ids of the packed values [0, min(offsets[B], max_total_values)): value i of row r (offsets[r] <= i <
+// offsets[r + 1]) gets origin(r) + i - offsets[r], origin(r) the row's position offset or the scalar one. Blocks take
+// chunks of kRopePositionChunk values, thread t the values chunk start + t + j x 256; a thread finds its first value's
+// row by binary search over the offsets (empty rows are never chosen) and walks forward from there, so a long row is
+// spread over many blocks and many short rows share one. Chunks past the active values store nothing.
+constexpr uint32_t kRopePositionThreads = 256;
+constexpr uint32_t kRopePositionValuesPerThread = 4;
+constexpr uint64_t kRopePositionChunk = static_cast<uint64_t>(kRopePositionThreads) * kRopePositionValuesPerThread;
+constexpr uint64_t kRopePositionMaxBlocks = 8192;
+
 template <typename OffsetT>
-__global__ void offsetsToRopePositionIdsKernel(const OffsetT* offsets,
-                                               const int32_t* row_position_offsets,
-                                               int64_t scalar_position_offset,
-                                               float* position_ids,
-                                               uint64_t batch_size,
-                                               uint64_t max_total_values) {
-    const uint64_t row = static_cast<uint64_t>(blockIdx.x);
-    if (row >= batch_size) {
-        return;
-    }
-    const uint64_t begin = static_cast<uint64_t>(offsets[row]);
-    const uint64_t end = static_cast<uint64_t>(offsets[row + 1]);
-    const uint64_t bounded_begin = begin < max_total_values ? begin : max_total_values;
-    const uint64_t bounded_end = end < max_total_values ? end : max_total_values;
-    const int64_t origin = row_position_offsets == nullptr ? scalar_position_offset
-                                                           : static_cast<int64_t>(row_position_offsets[row]);
-    for (uint64_t idx = bounded_begin + threadIdx.x; idx < bounded_end; idx += blockDim.x) {
-        position_ids[idx] = static_cast<float>(origin + static_cast<int64_t>(idx - begin));
+__global__ void __launch_bounds__(kRopePositionThreads) offsetsToRopePositionIdsKernel(const OffsetT* offsets,
+                                                                                      const int32_t* row_position_offsets,
+                                                                                      int64_t scalar_position_offset,
+                                                                                      float* position_ids,
+                                                                                      uint64_t batch_size,
+                                                                                      uint64_t max_total_values) {
+    const uint64_t total = static_cast<uint64_t>(offsets[batch_size]);
+    const uint64_t active = total < max_total_values ? total : max_total_values;
+    const uint64_t chunks = (active + kRopePositionChunk - 1) / kRopePositionChunk;
+    for (uint64_t chunk = blockIdx.x; chunk < chunks; chunk += gridDim.x) {
+        const uint64_t first = chunk * kRopePositionChunk + threadIdx.x;
+        if (first >= active) {
+            break;  // later chunks start further on
+        }
+        // The row of `first`: offsets[lo] <= first < offsets[lo + 1].
+        uint64_t lo = 0;
+        uint64_t hi = batch_size;
+        while (hi - lo > 1) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            if (static_cast<uint64_t>(offsets[mid]) <= first) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        uint64_t row = lo;
+        uint64_t begin = static_cast<uint64_t>(offsets[row]);
+        uint64_t end = static_cast<uint64_t>(offsets[row + 1]);
+        int64_t origin = row_position_offsets == nullptr ? scalar_position_offset : static_cast<int64_t>(row_position_offsets[row]);
+#pragma unroll
+        for (uint32_t j = 0; j < kRopePositionValuesPerThread; ++j) {
+            const uint64_t idx = first + static_cast<uint64_t>(j) * kRopePositionThreads;
+            if (idx >= active) {
+                break;
+            }
+            if (idx >= end) {
+                do {
+                    ++row;
+                    begin = end;
+                    end = static_cast<uint64_t>(offsets[row + 1]);
+                } while (idx >= end);
+                origin = row_position_offsets == nullptr ? scalar_position_offset : static_cast<int64_t>(row_position_offsets[row]);
+            }
+            position_ids[idx] = static_cast<float>(origin + static_cast<int64_t>(idx - begin));
+        }
     }
 }
 
@@ -396,15 +434,13 @@ struct OffsetsToRopePositionIdsFn {
         if (max_total_values == 0) {
             return;
         }
-        if (batch_size >= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-            throw std::invalid_argument("ragged RoPE position-id grid exceeds CUDA 1D grid limit.");
-        }
-        constexpr uint32_t threads = 256;
         const int32_t* row_origins = row_position_offsets == nullptr ? nullptr : row_position_offsets->getMemPtr<int32_t>();
         if (batch_size == 0) {
             return;
         }
-        offsetsToRopePositionIdsKernel<OffsetT><<<static_cast<uint32_t>(batch_size), threads, 0, stream.getStream()>>>(
+        // The grid covers the capacity (the active count is on the device); blocks past it store nothing.
+        const uint64_t blocks = std::min<uint64_t>((max_total_values + kRopePositionChunk - 1) / kRopePositionChunk, kRopePositionMaxBlocks);
+        offsetsToRopePositionIdsKernel<OffsetT><<<static_cast<uint32_t>(blocks), kRopePositionThreads, 0, stream.getStream()>>>(
             offsets.getMemPtr<OffsetT>(),
             row_origins,
             scalar_position_offset,

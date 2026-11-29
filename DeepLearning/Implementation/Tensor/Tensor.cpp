@@ -745,50 +745,16 @@ void Tensor::copyFromAsyncImpl(Tensor source, Stream copyStream) {
     int sourceDeviceNum = source.placement.getDeviceNum();
     int destDeviceNum = placement.getDeviceNum();
 
-    // Handle data type conversions that also need a placement change.
-    //
-    // CPU->CPU conversion intentionally stays in the ordinary CPU copy path below.
-    //
-    // If the destination data type is larger than the source data type, then this is supported by copying the
-    // source-sized value to the destination placement and then up-converting in-place.
-    //
-    // If the destination data type is smaller than the source data type, preserving copyFromAsync intentionally
-    // rejects the operation on the C++ side.  Supporting that case without mutating the source requires a hidden
-    // temporary, which can mask an unexpected slow path in performance-sensitive C++ code.  The Python binding
-    // implements that as an explicit binding-level convenience instead.
+    // A copy changes the data type only within one placement (a conversion from one tensor into another). A copy that
+    // would also change placement is refused, whichever way the type goes: it needs a staging tensor on one side,
+    // which C++ callers make explicit (copy, then convert, or convert, then copy) so a slow path is never hidden. The
+    // Python binding's copy_from_async makes that temporary itself.
     if (sourceDescriptor.getDataType() != destDescriptor.getDataType() && source.placement != placement) {
-        if (sourceDescriptor.getArraySizeInBytes() <= destDescriptor.getArraySizeInBytes()) {
-            if (placement.getMemDevice() == TensorPlacement::MemDevices::GPU)
-                THOR_THROW_IF_FALSE(placement.getDeviceNum() == copyStream.getGpuNum());
-
-            Tensor meWithSourceDataType = *this;
-            meWithSourceDataType.overrideDescriptor(sourceDescriptor);
-            meWithSourceDataType.copyFromAsyncImpl(source, copyStream);
-
-            if (placement.getMemDevice() == TensorPlacement::MemDevices::CPU) {
-                TypeConverter::convertType(meWithSourceDataType,
-                                           *this,
-                                           sourceDescriptor.getDataType(),
-                                           destDescriptor.getDataType(),
-                                           sourceDescriptor.getTotalNumElements(),
-                                           copyStream);
-            } else {
-                TypeConverter::convertType(destMem,
-                                           destMem,
-                                           sourceDescriptor.getDataType(),
-                                           destDescriptor.getDataType(),
-                                           sourceDescriptor.getTotalNumElements(),
-                                           copyStream,
-                                           destDeviceNum);
-            }
-
-            return;
-        } else {
-            throw runtime_error(
-                "Tensor::copyFromAsync refuses preserving cross-placement copies where the destination data type is "
-                "smaller than the source data type because that requires a hidden temporary; use an explicit "
-                "staging buffer (fast) or a temporary (slow) when this path is intended");
-        }
+        throw runtime_error("Tensor::copyFromAsync refuses a copy that changes both the placement and the data type (" +
+                            TensorDescriptor::getElementTypeName(sourceDescriptor.getDataType()) + " to " +
+                            TensorDescriptor::getElementTypeName(destDescriptor.getDataType()) +
+                            "): copy into a tensor of the source's type on the destination placement and convert there, "
+                            "or convert on the source placement and copy");
     }
 
     if (source.placement.getMemDevice() == TensorPlacement::MemDevices::CPU &&
@@ -797,7 +763,7 @@ void Tensor::copyFromAsyncImpl(Tensor source, Stream copyStream) {
             copyBytesAsync(destMem, placement, sourceMem, source.placement, sourceDescriptor.getArraySizeInBytes(), copyStream);
         } else {
             ScopedGpu scopedGpu(0);  // CPU local stream belongs to gpu 0
-            // Convert between data types on cpu. This may be in place, except when narrowing, which TypeConverter refuses.
+            // Convert between data types on the CPU, out of place (TypeConverter refuses overlapping tensors).
             TypeConverter::convertType(source,
                                        *this,
                                        sourceDescriptor.getDataType(),
@@ -819,8 +785,7 @@ void Tensor::copyFromAsyncImpl(Tensor source, Stream copyStream) {
                 copyBytesAsync(destMem, placement, sourceMem, source.placement, sourceDescriptor.getArraySizeInBytes(), copyStream);
             } else {
                 ScopedGpu scopedGpu(destDeviceNum);
-                // Convert between data types on device. This may be in place, except when narrowing, which TypeConverter
-                // refuses.
+                // Convert between data types on the device, out of place (TypeConverter refuses overlapping tensors).
                 TypeConverter::convertType(sourceMem,
                                            destMem,
                                            sourceDescriptor.getDataType(),
@@ -862,31 +827,11 @@ struct IdentityMatrixArgs : HostFunctionArgsBase {
     Tensor tensor;
 };
 
-// A host double into a tensor element: castToStorage (integers by Thor's float -> integer rule, FP8 satfinite), with
-// FP16 and BF16 through FP32 below.
+// A host double into a tensor element: castToStorage (FP16 / BF16 / FP8 through FP32, as Rounding.h defines; integers by
+// Thor's float -> integer rule).
 template <typename T>
 inline T castCpuTensorValue(double value) {
     return ThorLowPrecision::castToStorage<T>(value);
-}
-
-template <>
-inline half castCpuTensorValue<half>(double value) {
-    return half(static_cast<float>(value));
-}
-
-template <>
-inline __nv_bfloat16 castCpuTensorValue<__nv_bfloat16>(double value) {
-    return __float2bfloat16(static_cast<float>(value));
-}
-
-template <>
-inline __nv_fp8_e4m3 castCpuTensorValue<__nv_fp8_e4m3>(double value) {
-    return ThorLowPrecision::toFp8E4M3Satfinite(value);
-}
-
-template <>
-inline __nv_fp8_e5m2 castCpuTensorValue<__nv_fp8_e5m2>(double value) {
-    return ThorLowPrecision::toFp8E5M2Satfinite(value);
 }
 
 template <typename T>
@@ -1176,25 +1121,8 @@ void fillCpuRandom(void *data) {
         THOR_UNREACHABLE();
 }
 
-static void adjustSignedIntegralRandomRange(double &minValue, double &maxValue) {
-    if (maxValue > 0) {
-        // integer rounding (truncation) rounds away from maxValue in this case
-        if (maxValue == int64_t(maxValue))
-            maxValue += 0.99999;
-    }
-    if (minValue < 0) {
-        // integer rounding (truncation) rounds away from minValue in this case
-        if (minValue == int64_t(minValue))
-            minValue -= 0.99999;
-    }
-}
-
-static void adjustUnsignedIntegralRandomRange(double &maxValue) {
-    if (maxValue == uint64_t(maxValue))
-        maxValue += 0.99999;
-}
-
-// fillRandom draws from [minValue, maxValue]; an integer type takes the values the draws truncate to. A range the element
+// fillRandom draws from [minValue, maxValue]; an integer type draws uniform integers in [trunc(minValue),
+// trunc(maxValue)], on the CPU and on the GPU. A range the element
 // type cannot hold, or a NaN bound, is refused, so there is no saturating or wrapping policy for it. BOOLEAN ignores the
 // range.
 static void refuseRandomRangeOutsideType(DataType dataType, double minValue, double maxValue) {
@@ -1295,34 +1223,24 @@ void Tensor::fillRandom(double minValue, double maxValue, Stream stream) {
         } else if (dataType == DataType::FP64) {
             launchGpuFillRandom<double>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::INT8) {
-            // Since for int I am rounding down for integer types, adding just under 1.0 to the continuous distribution gives
-            // the range [minValue, maxValue] where minValue and maxValue have equal likelihood of being generated to all other values.
-            // Note that converting to an integer truncates and so rounds toward 0.
-            adjustSignedIntegralRandomRange(minValue, maxValue);
+            // Integer types: uniform integers in [trunc(minValue), trunc(maxValue)] (launchGpuFillRandom), as on the CPU.
             launchGpuFillRandom<int8_t>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::INT16) {
-            adjustSignedIntegralRandomRange(minValue, maxValue);
             launchGpuFillRandom<int16_t>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::INT32) {
-            adjustSignedIntegralRandomRange(minValue, maxValue);
             launchGpuFillRandom<int32_t>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::INT64) {
-            adjustSignedIntegralRandomRange(minValue, maxValue);
             launchGpuFillRandom<int64_t>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::UINT8) {
-            adjustUnsignedIntegralRandomRange(maxValue);
             launchGpuFillRandom<uint8_t>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::UINT16) {
-            adjustUnsignedIntegralRandomRange(maxValue);
             launchGpuFillRandom<uint16_t>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::UINT32) {
-            adjustUnsignedIntegralRandomRange(maxValue);
             launchGpuFillRandom<uint32_t>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::UINT64) {
-            adjustUnsignedIntegralRandomRange(maxValue);
             launchGpuFillRandom<uint64_t>(getMemPtr(), getTotalNumElements(), minValue, maxValue, stream);
         } else if (dataType == DataType::BOOLEAN) {
-            launchGpuFillRandom<bool>(getMemPtr(), getTotalNumElements(), 0, 1.999999, stream);
+            launchGpuFillRandom<bool>(getMemPtr(), getTotalNumElements(), 0, 1, stream);
         } else {
             THOR_UNREACHABLE();
         }

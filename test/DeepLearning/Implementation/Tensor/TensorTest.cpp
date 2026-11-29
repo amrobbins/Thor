@@ -1,11 +1,14 @@
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "DeepLearning/Implementation/Tensor/StridedSpan.h"
+#include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
 
+#include <algorithm>
 #include <atomic>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "cuda.h"
 #include "cuda_runtime.h"
@@ -47,22 +50,9 @@ static vector<DataType> allTensorDataTypes() { return allWholeElementTensorDataT
 
 static Tensor copyToCpuFp32ForVerification(Tensor source, Stream stream) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
-    TensorDescriptor fp32Descriptor(DataType::FP32, source.getDimensions());
-    Tensor result(cpuPlacement, fp32Descriptor);
-
-    // The C++ Tensor copy contract intentionally rejects preserving cross-placement downcasts because they require
-    // hidden temporaries.  Verification code still often wants a CPU FP32 view of arbitrary GPU tensors, so spell the
-    // temporary explicitly here: downcast on the source GPU first, then copy the already-FP32 value to CPU.
-    if (source.getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU &&
-        source.getDescriptor().getArraySizeInBytes() > fp32Descriptor.getArraySizeInBytes()) {
-        Tensor convertedOnSourceGpu(source.getPlacement(), fp32Descriptor);
-        convertedOnSourceGpu.copyFromAsync(source, stream);
-        result.copyFromAsync(convertedOnSourceGpu, stream);
-        stream.synchronize();
-    } else {
-        result.copyFromAsync(source, stream);
-    }
-
+    Tensor result(cpuPlacement, TensorDescriptor(DataType::FP32, source.getDimensions()));
+    // copyFromAsync changes the placement or the data type, not both: from a GPU, convert there first.
+    copyConvertingAcrossPlacements(result, source, stream);
     return result;
 }
 
@@ -224,30 +214,46 @@ TEST(Tensor, PreservingCpuToCpuDowncastStaysCpuOnly) {
     }
 }
 
-TEST(Tensor, PreservingCrossPlacementDowncastThrowsWithoutExplicitTemporary) {
+// copyFromAsync changes the placement or the data type, not both, whichever way the type goes; the source is left as it
+// was. The explicit two steps (convert on the GPU side through a staging tensor) give the converted values.
+TEST(Tensor, CrossPlacementTypeChangeThrowsAndTwoExplicitStepsConvert) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
     Stream stream(0);
+    struct Case {
+        TensorPlacement sourcePlacement;
+        DataType sourceType;
+        TensorPlacement destPlacement;
+        DataType destType;
+    };
+    for (const Case c : {Case{cpuPlacement, DataType::FP32, gpuPlacement, DataType::FP16},
+                         Case{cpuPlacement, DataType::FP16, gpuPlacement, DataType::FP32},
+                         Case{gpuPlacement, DataType::FP16, cpuPlacement, DataType::FP32},
+                         Case{gpuPlacement, DataType::FP32, cpuPlacement, DataType::FP16}}) {
+        SCOPED_TRACE(TensorDescriptor::getElementTypeName(c.sourceType) + " to " + TensorDescriptor::getElementTypeName(c.destType));
+        Tensor sourceHost(cpuPlacement, TensorDescriptor(DataType::FP32, {6}));
+        float *values = static_cast<float *>(sourceHost.getMemPtr());
+        for (uint32_t i = 0; i < 6; ++i)
+            values[i] = 1.25f + static_cast<float>(i);
+        Tensor sourceHostTyped(cpuPlacement, TensorDescriptor(c.sourceType, {6}));
+        sourceHostTyped.copyFromAsync(sourceHost, stream);  // a CPU conversion: one placement
+        Tensor source(c.sourcePlacement, TensorDescriptor(c.sourceType, {6}));
+        source.copyFromAsync(sourceHostTyped, stream);
+        stream.synchronize();
 
-    TensorDescriptor sourceDescriptor(DataType::FP32, {6});
-    TensorDescriptor destDescriptor(DataType::FP16, {6});
-    Tensor source(cpuPlacement, sourceDescriptor);
-    Tensor dest(gpuPlacement, destDescriptor);
+        Tensor dest(c.destPlacement, TensorDescriptor(c.destType, {6}));
+        try {
+            dest.copyFromAsync(source, stream);
+            FAIL() << "Expected a copy that changes both placement and data type to be refused";
+        } catch (const std::runtime_error &e) {
+            ASSERT_NE(std::string(e.what()).find("changes both the placement and the data type"), std::string::npos) << e.what();
+        }
 
-    float *sourceMem = static_cast<float *>(source.getMemPtr());
-    for (uint32_t i = 0; i < 6; ++i) {
-        sourceMem[i] = 1.25f + static_cast<float>(i);
-    }
-
-    try {
-        dest.copyFromAsync(source, stream);
-        FAIL() << "Expected preserving cross-placement downcast to require an explicit temporary on the C++ side";
-    } catch (const std::runtime_error &e) {
-        ASSERT_NE(std::string(e.what()).find("hidden temporary"), std::string::npos);
-    }
-
-    for (uint32_t i = 0; i < 6; ++i) {
-        ASSERT_EQ(sourceMem[i], 1.25f + static_cast<float>(i));
+        copyConvertingAcrossPlacements(dest, source, stream);
+        Tensor destFp32 = copyToCpuFp32ForVerification(dest, stream);
+        stream.synchronize();
+        for (uint32_t i = 0; i < 6; ++i)
+            EXPECT_EQ(destFp32.getMemPtr<float>()[i], 1.25f + static_cast<float>(i)) << i;
     }
 }
 
@@ -498,7 +504,7 @@ TEST(Tensor, zerosGpu) {
         }
         Tensor tensor = Tensor::zeros(gpuPlacement, TensorDescriptor(dataType, dimensions), stream);
         Tensor tensorFp32 = tensor.clone(cpuPlacement, DataType::FP32);
-        tensorFp32.copyFromAsync(tensor, stream);
+        copyConvertingAcrossPlacements(tensorFp32, tensor, stream);
         stream.synchronize();
 
         float *mem = tensorFp32.getMemPtr<float>();
@@ -647,7 +653,7 @@ TEST(Tensor, randomsGpu) {
 
         {
             Tensor tensorFp32_h = tensor.clone(cpuPlacement, DataType::FP32);
-            tensorFp32_h.copyFromAsync(tensor, stream);
+            copyConvertingAcrossPlacements(tensorFp32_h, tensor, stream);
             stream.synchronize();
             float *mem = tensorFp32_h.getMemPtr<float>();
             for (uint32_t i = 0; i < tensor.getTotalNumElements(); ++i) {
@@ -940,7 +946,7 @@ TEST(Tensor, fillRandomGpu) {
 
         {
             Tensor tensorFp32_h = tensor.clone(cpuPlacement, DataType::FP32);
-            tensorFp32_h.copyFromAsync(tensor, stream);
+            copyConvertingAcrossPlacements(tensorFp32_h, tensor, stream);
             stream.synchronize();
             float *mem = tensorFp32_h.getMemPtr<float>();
             for (uint32_t i = 0; i < tensor.getTotalNumElements(); ++i) {
@@ -978,6 +984,199 @@ TEST(Tensor, fillRandomSupportsAllDataTypesCpuAndGpu) {
                 ASSERT_GE(mem[i], minValue) << "dataType=" << TensorDescriptor::getElementTypeName(dataType) << " i=" << i;
                 ASSERT_LE(mem[i], maxValue) << "dataType=" << TensorDescriptor::getElementTypeName(dataType) << " i=" << i;
             }
+        }
+    }
+}
+
+// The GPU fill draws integers uniformly over [trunc(min), trunc(max)], both ends included, as the CPU fill does. (It
+// once widened the range by 0.99999 an end and truncated toward zero, so a signed range across 0 drew 0 twice as often.)
+TEST(Tensor, fillRandomGpuIntegersAreUniformOverTheirRange) {
+    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU);
+    Stream stream(0);
+    constexpr uint64_t kSamples = 1ull << 20;
+    struct Case {
+        DataType dataType;
+        double minValue;
+        double maxValue;
+    };
+    for (const Case c : {Case{DataType::INT8, -3, 3}, Case{DataType::INT16, -3, 3}, Case{DataType::INT32, -3, 3},
+                         Case{DataType::INT64, -3, 3}, Case{DataType::UINT8, 0, 255}, Case{DataType::UINT16, 1000, 1003},
+                         Case{DataType::UINT32, 7, 9}, Case{DataType::UINT64, 0, 4}, Case{DataType::INT8, -128, 127},
+                         Case{DataType::BOOLEAN, 0, 1}}) {
+        SCOPED_TRACE(TensorDescriptor::getElementTypeName(c.dataType) + " [" + std::to_string(c.minValue) + ", " +
+                     std::to_string(c.maxValue) + "]");
+        Tensor tensor(gpuPlacement, TensorDescriptor(c.dataType, {kSamples}));
+        tensor.fillRandom(c.minValue, c.maxValue, stream);
+        Tensor values = copyToCpuFp32ForVerification(tensor, stream);
+        stream.synchronize();
+        const int64_t lo = static_cast<int64_t>(c.minValue);
+        const int64_t hi = static_cast<int64_t>(c.maxValue);
+        std::vector<uint64_t> counts(static_cast<size_t>(hi - lo + 1), 0);
+        const float *mem = values.getMemPtr<float>();
+        for (uint64_t i = 0; i < kSamples; ++i) {
+            const int64_t v = static_cast<int64_t>(mem[i]);
+            ASSERT_EQ(static_cast<float>(v), mem[i]) << i;
+            ASSERT_GE(v, lo) << i;
+            ASSERT_LE(v, hi) << i;
+            ++counts[static_cast<size_t>(v - lo)];
+        }
+        // 2^20 samples: a value's count is within a few percent of the mean for up to 256 values (about 4 standard
+        // deviations at 256 values, far more at fewer).
+        const double expected = static_cast<double>(kSamples) / static_cast<double>(counts.size());
+        const double tolerance = counts.size() > 16 ? 0.10 : 0.02;
+        for (size_t k = 0; k < counts.size(); ++k) {
+            EXPECT_NEAR(static_cast<double>(counts[k]), expected, tolerance * expected) << "value " << lo + int64_t(k);
+        }
+    }
+}
+
+// Wide integer ranges reach both ends of the type (the draw is 64-bit, not a float), and wide floating ranges stay
+// finite and inside the bounds (a range past FLT_MAX is drawn in double).
+TEST(Tensor, fillRandomGpuWideRangesReachTheirEnds) {
+    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU);
+    Stream stream(0);
+    constexpr uint64_t kSamples = 1ull << 16;
+
+    Tensor wideSigned(gpuPlacement, TensorDescriptor(DataType::INT64, {kSamples}));
+    wideSigned.fillRandom(-std::ldexp(1.0, 63), std::ldexp(1.0, 63) - 1024.0, stream);
+    Tensor wideSigned_h = wideSigned.clone(cpuPlacement);
+    wideSigned_h.copyFromAsync(wideSigned, stream);
+    Tensor wideUnsigned(gpuPlacement, TensorDescriptor(DataType::UINT32, {kSamples}));
+    wideUnsigned.fillRandom(0.0, 4294967295.0, stream);
+    Tensor wideUnsigned_h = wideUnsigned.clone(cpuPlacement);
+    wideUnsigned_h.copyFromAsync(wideUnsigned, stream);
+    Tensor wideFloat(gpuPlacement, TensorDescriptor(DataType::FP32, {kSamples}));
+    const double flt = static_cast<double>(std::numeric_limits<float>::max());
+    wideFloat.fillRandom(-flt, flt, stream);
+    Tensor wideFloat_h = wideFloat.clone(cpuPlacement);
+    wideFloat_h.copyFromAsync(wideFloat, stream);
+    stream.synchronize();
+
+    const int64_t *signedValues = wideSigned_h.getMemPtr<int64_t>();
+    const uint32_t *unsignedValues = wideUnsigned_h.getMemPtr<uint32_t>();
+    const float *floatValues = wideFloat_h.getMemPtr<float>();
+    int64_t smallestSigned = std::numeric_limits<int64_t>::max();
+    int64_t largestSigned = std::numeric_limits<int64_t>::min();
+    uint32_t smallestUnsigned = std::numeric_limits<uint32_t>::max();
+    uint32_t largestUnsigned = 0;
+    uint64_t negativeFloats = 0;
+    for (uint64_t i = 0; i < kSamples; ++i) {
+        smallestSigned = std::min(smallestSigned, signedValues[i]);
+        largestSigned = std::max(largestSigned, signedValues[i]);
+        smallestUnsigned = std::min(smallestUnsigned, unsignedValues[i]);
+        largestUnsigned = std::max(largestUnsigned, unsignedValues[i]);
+        ASSERT_TRUE(std::isfinite(floatValues[i])) << i;
+        if (floatValues[i] < 0.0f)
+            ++negativeFloats;
+    }
+    // 2^16 uniform draws: each extreme is within 2^-10 of its range's width of the end but for a chance under e^-30.
+    EXPECT_LT(static_cast<double>(smallestSigned), -std::ldexp(1.0, 63) * (1.0 - 1.0 / 512.0));
+    EXPECT_GT(static_cast<double>(largestSigned), std::ldexp(1.0, 63) * (1.0 - 1.0 / 512.0));
+    EXPECT_LT(smallestUnsigned, 4294967295u / 1024u);
+    EXPECT_GT(largestUnsigned, 4294967295u - 4294967295u / 1024u);
+    EXPECT_NEAR(static_cast<double>(negativeFloats), kSamples / 2.0, kSamples * 0.02);
+}
+
+// A tensor past 2^32 elements is filled to its end, by fill and by fillRandom. (Both kernels' 32-bit indices wrapped
+// there: the elements past 2^32 were never written, and their writes landed at the start.) Probes of a MiB: the start,
+// around 2^32, the end. Needs about 4.3 GB of device memory.
+TEST(Tensor, fillAndFillRandomGpuPast2To32Elements) {
+    constexpr uint64_t kProbe = 1ull << 20;
+    constexpr uint64_t kElements = (1ull << 32) + kProbe + 4099;
+    size_t freeBytes = 0;
+    size_t totalBytes = 0;
+    ASSERT_EQ(cudaMemGetInfo(&freeBytes, &totalBytes), cudaSuccess);
+    if (freeBytes < kElements + (512ull << 20))
+        GTEST_SKIP() << "needs " << kElements << " bytes of device memory, " << freeBytes << " free";
+
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU);
+    Stream stream(0);
+    Tensor tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {kElements}));
+    const uint8_t *device = static_cast<const uint8_t *>(tensor.getMemPtr());
+    const uint64_t probeStarts[3] = {0, (1ull << 32) - kProbe / 2, kElements - kProbe};
+    std::vector<uint8_t> head(kProbe);
+    std::vector<uint8_t> aroundTheWrap(kProbe);
+    std::vector<uint8_t> tail(kProbe);
+    std::vector<uint8_t> *probes[3] = {&head, &aroundTheWrap, &tail};
+    auto readProbes = [&]() {
+        for (uint32_t p = 0; p < 3; ++p) {
+            ASSERT_EQ(cudaMemcpyAsync(probes[p]->data(), device + probeStarts[p], kProbe, cudaMemcpyDeviceToHost, stream.getStream()),
+                      cudaSuccess);
+        }
+        stream.synchronize();
+    };
+
+    tensor.fill(17.0, stream);
+    readProbes();
+    for (uint32_t p = 0; p < 3; ++p) {
+        for (uint64_t i = 0; i < kProbe; ++i)
+            ASSERT_EQ((*probes[p])[i], 17u) << "fill, probe at " << probeStarts[p] << " i=" << i;
+    }
+
+    tensor.fill(255.0, stream);
+    cudaEvent_t start;
+    cudaEvent_t stop;
+    ASSERT_EQ(cudaEventCreate(&start), cudaSuccess);
+    ASSERT_EQ(cudaEventCreate(&stop), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(start, stream.getStream()), cudaSuccess);
+    tensor.fillRandom(0.0, 9.0, stream);
+    ASSERT_EQ(cudaEventRecord(stop, stream.getStream()), cudaSuccess);
+    readProbes();
+    float milliseconds = 0.0f;
+    ASSERT_EQ(cudaEventElapsedTime(&milliseconds, start, stop), cudaSuccess);
+    printf("fillRandom of %llu UINT8 elements: %.3f ms, %.3f TB/s\n", static_cast<unsigned long long>(kElements), milliseconds,
+           static_cast<double>(kElements) / (milliseconds * 1.0e9));
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    for (uint32_t p = 0; p < 3; ++p) {
+        std::vector<uint64_t> counts(10, 0);
+        for (uint64_t i = 0; i < kProbe; ++i) {
+            ASSERT_LE((*probes[p])[i], 9u) << "fillRandom, probe at " << probeStarts[p] << " i=" << i;
+            ++counts[(*probes[p])[i]];
+        }
+        for (uint64_t count : counts)
+            EXPECT_NEAR(static_cast<double>(count), kProbe / 10.0, kProbe * 0.005);
+    }
+}
+
+// fill writes every element of the tensor and nothing after it, for every element width and for lengths around the
+// 16-byte vector (the tail past the last whole vector element by element). The bytes after the tensor are the
+// allocation's padding; before, the last vector was stored whole into it.
+TEST(Tensor, FillGpuWritesExactlyTheTensor) {
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU);
+    Stream stream(0);
+    constexpr uint8_t kGuard = 0xA5;
+    constexpr uint64_t kGuardBytes = 64;
+    for (const DataType dataType : {DataType::UINT8, DataType::FP16, DataType::FP32, DataType::FP64}) {
+        for (const uint64_t n : {1ull, 2ull, 3ull, 7ull, 8ull, 15ull, 16ull, 17ull, 31ull, 33ull, 100ull, 4099ull, 100003ull}) {
+            SCOPED_TRACE(TensorDescriptor::getElementTypeName(dataType) + " x " + std::to_string(n));
+            Tensor tensor(gpuPlacement, TensorDescriptor(dataType, {n}));
+            const uint64_t bytes = tensor.getArraySizeInBytes();
+            ASSERT_EQ(cudaMemsetAsync(tensor.getMemPtr(), kGuard, bytes + kGuardBytes, stream.getStream()), cudaSuccess);
+            tensor.fill(1.0, stream);
+            std::vector<uint8_t> got(bytes + kGuardBytes);
+            ASSERT_EQ(cudaMemcpyAsync(got.data(), tensor.getMemPtr(), got.size(), cudaMemcpyDeviceToHost, stream.getStream()), cudaSuccess);
+            stream.synchronize();
+            const uint64_t elementBytes = bytes / n;
+            std::vector<uint8_t> one(elementBytes);
+            if (dataType == DataType::UINT8) {
+                one[0] = 1;
+            } else if (dataType == DataType::FP16) {
+                const uint16_t bits = 0x3C00;
+                std::memcpy(one.data(), &bits, 2);
+            } else if (dataType == DataType::FP32) {
+                const float value = 1.0f;
+                std::memcpy(one.data(), &value, 4);
+            } else {
+                const double value = 1.0;
+                std::memcpy(one.data(), &value, 8);
+            }
+            for (uint64_t e = 0; e < n; ++e)
+                ASSERT_EQ(std::memcmp(got.data() + e * elementBytes, one.data(), elementBytes), 0) << "element " << e;
+            for (uint64_t b = bytes; b < got.size(); ++b)
+                ASSERT_EQ(got[b], kGuard) << "byte " << b - bytes << " past the tensor";
         }
     }
 }

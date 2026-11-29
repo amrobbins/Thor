@@ -544,6 +544,31 @@ TEST(NetworkInput, SamePlacementInputStillCopiesByDefault) {
     expectAllEqual(capture.readCapture(0), 3.0f);
 }
 
+// The network converts nothing at its inputs: an input of a type other than the NetworkInput's is refused, from the
+// same placement or another, and nothing reaches the next layer.
+TEST(NetworkInput, RefusesAnInputOfAnotherDataType) {
+    if (MachineEvaluator::instance().getNumGpus() == 0) {
+        GTEST_SKIP() << "NetworkInput data type refusal test requires a GPU";
+    }
+
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+    NetworkInput input(gpuPlacement, DataType::FP32, std::vector<uint64_t>{4});
+    RuntimeForwardedInputCaptureLayer capture;
+    input.connectToNextLayer(&capture);
+
+    for (const TensorPlacement placement : {gpuPlacement, cpuPlacement}) {
+        Tensor fp16Input(placement, TensorDescriptor(DataType::FP16, {4}));
+        try {
+            input.forward(fp16Input, false, 1);
+            FAIL() << "Expected NetworkInput to refuse an FP16 input to an FP32 NetworkInput";
+        } catch (const std::invalid_argument &e) {
+            EXPECT_NE(std::string(e.what()).find("takes fp32 values and was given fp16"), std::string::npos) << e.what();
+        }
+    }
+    EXPECT_EQ(capture.invocationCount, 0u);
+}
+
 TEST(NetworkInput, DeviceLoadCopiesDirectlyWithoutAllocatingInputSlots) {
     if (MachineEvaluator::instance().getNumGpus() == 0) {
         GTEST_SKIP() << "NetworkInput device-load test requires a GPU";

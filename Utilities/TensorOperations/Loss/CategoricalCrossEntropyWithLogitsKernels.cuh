@@ -368,13 +368,13 @@ __global__ void __launch_bounds__(kBound) denseCrossEntropyRows(const DenseRowsP
                         if (j < bodyVectors) {
                             Pack<T> probability;
 #pragma unroll
-                            for (uint32_t e = 0; e < VW; ++e) probability.e[e] = fromF<T>(held[k * VW + e] * inverse);
+                            for (uint32_t e = 0; e < VW; ++e) probability.e[e] = ThorLowPrecision::castToStorage<T>(held[k * VW + e] * inverse);
                             storeVector(probabilityBody + j, packed<T>(probability));
                             if (writeGradient) {
                                 Pack<T> out;
 #pragma unroll
                                 for (uint32_t e = 0; e < VW; ++e) {
-                                    out.e[e] = fromF<T>(held[k * VW + e] * factor - labelAt(heldLabels[k], e) * p.gradientScale);
+                                    out.e[e] = ThorLowPrecision::castToStorage<T>(held[k * VW + e] * factor - labelAt(heldLabels[k], e) * p.gradientScale);
                                 }
                                 storeVector(gradientBody + j, packed<T>(out));
                             }
@@ -405,8 +405,8 @@ __global__ void __launch_bounds__(kBound) denseCrossEntropyRows(const DenseRowsP
 #pragma unroll
                                 for (uint32_t e = 0; e < VW; ++e) {
                                     const float exponential = expf(toF(x.e[e]) - M);
-                                    probability.e[e] = fromF<T>(exponential * inverse);
-                                    out.e[e] = fromF<T>(exponential * factor - labelAt(labelVectors[k], e) * p.gradientScale);
+                                    probability.e[e] = ThorLowPrecision::castToStorage<T>(exponential * inverse);
+                                    out.e[e] = ThorLowPrecision::castToStorage<T>(exponential * factor - labelAt(labelVectors[k], e) * p.gradientScale);
                                 }
                                 storeVector(probabilityBody + j, packed<T>(probability));
                                 if (writeGradient) storeVector(gradientBody + j, packed<T>(out));
@@ -418,8 +418,8 @@ __global__ void __launch_bounds__(kBound) denseCrossEntropyRows(const DenseRowsP
                     for (uint32_t q = 0; q < edges; ++q) {
                         const uint32_t c = edgeAt(q);
                         const float exponential = expf(toF(rowLogits[c]) - M);
-                        rowProbabilities[c] = fromF<T>(exponential * inverse);
-                        if (writeGradient) rowGradient[c] = fromF<T>(exponential * factor - toF(rowLabels[c]) * p.gradientScale);
+                        rowProbabilities[c] = ThorLowPrecision::castToStorage<T>(exponential * inverse);
+                        if (writeGradient) rowGradient[c] = ThorLowPrecision::castToStorage<T>(exponential * factor - toF(rowLabels[c]) * p.gradientScale);
                     }
                 }
             } else if (writeGradient) {
@@ -434,7 +434,7 @@ __global__ void __launch_bounds__(kBound) denseCrossEntropyRows(const DenseRowsP
                             Pack<T> out;
 #pragma unroll
                             for (uint32_t e = 0; e < VW; ++e) {
-                                out.e[e] = fromF<T>(held[k * VW + e] * factor - labelAt(heldLabels[k], e) * p.gradientScale);
+                                out.e[e] = ThorLowPrecision::castToStorage<T>(held[k * VW + e] * factor - labelAt(heldLabels[k], e) * p.gradientScale);
                             }
                             storeVector(gradientBody + j, packed<T>(out));
                         }
@@ -462,7 +462,7 @@ __global__ void __launch_bounds__(kBound) denseCrossEntropyRows(const DenseRowsP
                                 Pack<T> out;
 #pragma unroll
                                 for (uint32_t e = 0; e < VW; ++e) {
-                                    out.e[e] = fromF<T>(expf(toF(x.e[e]) - M) * factor - labelAt(labelVectors[k], e) * p.gradientScale);
+                                    out.e[e] = ThorLowPrecision::castToStorage<T>(expf(toF(x.e[e]) - M) * factor - labelAt(labelVectors[k], e) * p.gradientScale);
                                 }
                                 storeVector(gradientBody + j, packed<T>(out));
                             }
@@ -472,7 +472,7 @@ __global__ void __launch_bounds__(kBound) denseCrossEntropyRows(const DenseRowsP
                 if (t == 0) {
                     for (uint32_t q = 0; q < edges; ++q) {
                         const uint32_t c = edgeAt(q);
-                        rowGradient[c] = fromF<T>(expf(toF(rowLogits[c]) - M) * factor - toF(rowLabels[c]) * p.gradientScale);
+                        rowGradient[c] = ThorLowPrecision::castToStorage<T>(expf(toF(rowLogits[c]) - M) * factor - toF(rowLabels[c]) * p.gradientScale);
                     }
                 }
             }

@@ -1,16 +1,22 @@
 #pragma once
 #include "DeepLearning/Implementation/ThorError.h"
 
+#include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/Loss.h"
 #include "DeepLearning/Api/Layers/Loss/LossShaper.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 #include "DeepLearning/Api/Network/Network.h"
-#include "DeepLearning/Implementation/Layers/Loss/MeanAbsolutePercentageError.h"
+
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 namespace Thor {
 
+// 100 * |(predictions - labels) / labels|, with a label inside (-1e-4, 1e-4) moved to the nearer of +-1e-4 (a zero
+// label to +1e-4), the loss capped at 1000, the gradient clamped to +-1000, and both zero where the prediction equals the
+// label. A compound loss: dense and ragged inputs both lower to a custom loss over the same fused expressions, computed
+// in FP32.
 class MAPE : public Loss {
    public:
     class Builder;
@@ -51,7 +57,7 @@ class MAPE : public Loss {
     std::optional<RaggedTensor> raggedLabelsTensor;
     std::optional<RaggedTensor> raggedRawLossTensor;
 
-    virtual bool isMultiLayer() const { return isRagged() || lossShape != LossShape::RAW; }
+    virtual bool isMultiLayer() const { return true; }
 
     virtual void buildSupportLayersAndAddToNetwork();
 
@@ -60,11 +66,12 @@ class MAPE : public Loss {
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,
                                                      Thor::Tensor connectingApiTensor,
                                                      const bool inferenceOnly) const override {
-        THOR_THROW_IF_FALSE(!isRagged());
-        THOR_THROW_IF_FALSE(initialized);
-        THOR_THROW_IF_FALSE(connectingApiTensor == predictionsTensor || connectingApiTensor == labelsTensor);
-
-        return std::make_shared<ThorImplementation::MeanAbsolutePercentageError>(lossDataType);
+        (void)placement;
+        (void)drivingLayer;
+        (void)drivingApiLayer;
+        (void)connectingApiTensor;
+        (void)inferenceOnly;
+        throw std::runtime_error("MAPE is a compound API loss and should not be stamped directly.");
     }
 
     uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override {
@@ -130,14 +137,7 @@ class MAPE::Builder {
         loss.network = _network.value();
         loss.initialized = true;
 
-        if (loss.isRagged() || loss.isMultiLayer()) {
-            loss.buildSupportLayersAndAddToNetwork();
-        } else {
-            loss.lossTensor = Tensor(_lossDataType.value(), _predictions.value().getDimensions());
-            loss.lossShaperInput = loss.lossTensor;
-            loss.addToNetwork(_network.value());
-        }
-
+        loss.buildSupportLayersAndAddToNetwork();
         return loss;
     }
 

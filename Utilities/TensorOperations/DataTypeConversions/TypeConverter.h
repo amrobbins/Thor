@@ -15,9 +15,8 @@ namespace ThorImplementation {
 
 class Tensor;
 
-// An in-place conversion passes the same pointer as source and dest. It is supported when the destination element is
-// at least as large as the source element (widening, or the same size). In-place narrowing is refused: narrow out of
-// place into a separate destination, which is faster.
+// Conversions are out of place: a source and destination whose memory overlaps (the same pointer included) are refused
+// when the conversion is enqueued.
 class TypeConverter {
    public:
     // Schedules a type conversion on the specified device at the back of the stream.
@@ -53,13 +52,13 @@ class TypeConverter {
     struct Args;
     struct TensorArgs;
 
-    // Convert on CPU between two types, out of place or in place when not narrowing.
+    // Convert on CPU between two types, out of place.
     static void CUDART_CB cpuConvertType(void *data);
 
     template <typename FROM_TYPE, typename TO_TYPE>
     static void cpuConvertTypeImpl(FROM_TYPE *source, TO_TYPE *dest, long numElements);
 
-    // Convert on GPU between two types, out of place or in place when not narrowing.
+    // Convert on GPU between two types, out of place.
     static void gpuConvertType(void *source_d,
                                void *dest_d,
                                DataType sourceDataType,
@@ -69,9 +68,6 @@ class TypeConverter {
 
     template <typename FROM_TYPE, typename TO_TYPE>
     static void gpuConvertTypeImpl(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream);
-
-    template <typename FROM_TYPE, typename TO_TYPE>
-    static void convertToBiggerElementsInPlaceOnGpu(FROM_TYPE *source_d, TO_TYPE *dest_d, long numElements, Stream stream);
 };
 
 }  // namespace ThorImplementation

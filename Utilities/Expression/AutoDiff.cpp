@@ -347,6 +347,9 @@ std::vector<bool> computeNodeReachesRequestedInputs(const PhysicalExpression& ex
             case ExprOp::MIN_GRAD_RIGHT:
             case ExprOp::MAX_GRAD_LEFT:
             case ExprOp::STOCHASTIC_ROUND_BF16:
+            case ExprOp::STOCHASTIC_ROUND_FP16:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             case ExprOp::MAX_GRAD_RIGHT:
                 reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs);
                 break;
@@ -3251,6 +3254,9 @@ std::vector<std::vector<uint64_t>> inferForwardNodeDims(
             case ExprOp::MIN_GRAD_RIGHT:
             case ExprOp::MAX_GRAD_LEFT:
             case ExprOp::STOCHASTIC_ROUND_BF16:
+            case ExprOp::STOCHASTIC_ROUND_FP16:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             case ExprOp::MAX_GRAD_RIGHT: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty()) {

@@ -74,7 +74,6 @@ struct TypePair {
     DataType destination;
 };
 
-enum class BenchmarkMode { OUT_OF_PLACE, IN_PLACE };
 
 // What a case launches. PRODUCTION is TypeConverter; the others are the out-of-place kernel probe (2026-11-21):
 // PROBE converts with each thread moving wideBytes of the wider side (streamingStores: st.global.cs), MEMSET writes the
@@ -106,7 +105,6 @@ struct Options {
         128ULL * 1024 * 1024,
         256ULL * 1024 * 1024,
     };
-    std::vector<BenchmarkMode> modes = {BenchmarkMode::OUT_OF_PLACE};
     std::vector<Variant> variants = {{"production", VariantKind::PRODUCTION, 0, false}};
     int samples = 7;
     std::size_t targetTrafficBytes = 512 * MiB;
@@ -115,6 +113,9 @@ struct Options {
     std::uint64_t maxLaunchesPerSample = 4096;
     double l2EvictionFactor = 4.0;
     bool verify = true;
+    // Elements past each slot's 256-byte boundary: views into the middle of an allocation.
+    std::uint64_t sourceOffsetElements = 0;
+    std::uint64_t destinationOffsetElements = 0;
     std::optional<std::string> csvPath;
 };
 
@@ -164,14 +165,14 @@ struct BenchmarkPlan {
     std::size_t destinationBytesPerLaunch;
     std::size_t sourceStrideBytes;
     std::size_t destinationStrideBytes;
-    std::size_t inPlaceStrideBytes;
+    std::size_t sourceOffsetBytes;
+    std::size_t destinationOffsetBytes;
     std::uint64_t launchesPerSample;
     std::size_t workingSetBytes;
 };
 
 struct BenchmarkResult {
     TypePair pair;
-    BenchmarkMode mode;
     std::string variant;
     std::uint64_t elements;
     BenchmarkPlan plan;
@@ -220,7 +221,6 @@ DataType parseDataType(std::string_view name) {
     throw std::invalid_argument("unknown data type '" + std::string(name) + "'");
 }
 
-std::string_view modeName(BenchmarkMode mode) { return mode == BenchmarkMode::OUT_OF_PLACE ? "out_of_place" : "in_place"; }
 
 std::uint64_t parseUnsigned(std::string_view text, std::string_view optionName) {
     if (text.empty())
@@ -329,9 +329,10 @@ void printHelp(const char *program) {
               << "  --suite=common|ml|all|probe   Pair set when --pair is absent (default: common)\n"
               << "  --pair=SOURCE:DEST            Benchmark an explicit pair; may be repeated\n"
               << "  --sizes=N[,N...]              Element counts; K/M/G suffixes are binary\n"
-              << "  --mode=out-of-place|in-place|both  In place covers widening and same-size pairs only\n"
               << "  --variants=V[,V...]           production (default), memset, read, w16|w32|w64|w128[cs] (probe kernels;\n"
               << "                                out of place, probe suite pairs only)\n"
+              << "  --source-offset=N             Source starts N elements past a 256-byte boundary (default: 0)\n"
+              << "  --dest-offset=N               Destination starts N elements past a 256-byte boundary (default: 0)\n"
               << "  --samples=N                   Timed samples per case (default: 7)\n"
               << "  --target-traffic-mib=N        Desired logical read+write bytes per sample\n"
               << "  --max-working-set-mib=N       Maximum conversion buffers per case (default: 4096)\n"
@@ -374,18 +375,12 @@ Options parseOptions(int argc, char **argv) {
             options.explicitPairs.push_back(parsePair(optionValue(argument, "--pair")));
         } else if (argument.starts_with("--sizes=")) {
             options.elementCounts = parseElementCounts(optionValue(argument, "--sizes"));
-        } else if (argument.starts_with("--mode=")) {
-            const std::string mode = optionValue(argument, "--mode");
-            if (mode == "out-of-place")
-                options.modes = {BenchmarkMode::OUT_OF_PLACE};
-            else if (mode == "in-place")
-                options.modes = {BenchmarkMode::IN_PLACE};
-            else if (mode == "both")
-                options.modes = {BenchmarkMode::OUT_OF_PLACE, BenchmarkMode::IN_PLACE};
-            else
-                throw std::invalid_argument("--mode must be out-of-place, in-place, or both");
         } else if (argument.starts_with("--variants=")) {
             options.variants = parseVariants(optionValue(argument, "--variants"));
+        } else if (argument.starts_with("--source-offset=")) {
+            options.sourceOffsetElements = parseUnsigned(optionValue(argument, "--source-offset"), "--source-offset");
+        } else if (argument.starts_with("--dest-offset=")) {
+            options.destinationOffsetElements = parseUnsigned(optionValue(argument, "--dest-offset"), "--dest-offset");
         } else if (argument.starts_with("--samples=")) {
             options.samples = static_cast<int>(parseUnsigned(optionValue(argument, "--samples"), "--samples"));
         } else if (argument.starts_with("--target-traffic-mib=")) {
@@ -780,13 +775,17 @@ std::size_t computeEvictionBytes(std::size_t l2Bytes, double factor) {
 }
 
 BenchmarkPlan makePlan(
-    TypePair pair, BenchmarkMode mode, std::uint64_t elements, const Options &options, std::size_t conversionMemoryBudgetBytes) {
+    TypePair pair, std::uint64_t elements, const Options &options, std::size_t conversionMemoryBudgetBytes) {
     const std::size_t sourceBytes = checkedMultiply(static_cast<std::size_t>(elements), typeInfo(pair.source).elementBytes, "source bytes");
     const std::size_t destinationBytes =
         checkedMultiply(static_cast<std::size_t>(elements), typeInfo(pair.destination).elementBytes, "destination bytes");
-    const std::size_t sourceStride = alignUp(sourceBytes, SLOT_ALIGNMENT_BYTES);
-    const std::size_t destinationStride = alignUp(destinationBytes, SLOT_ALIGNMENT_BYTES);
-    const std::size_t inPlaceStride = alignUp(std::max(sourceBytes, destinationBytes), SLOT_ALIGNMENT_BYTES);
+    const std::size_t sourceOffsetBytes =
+        checkedMultiply(static_cast<std::size_t>(options.sourceOffsetElements), typeInfo(pair.source).elementBytes, "source offset");
+    const std::size_t destinationOffsetBytes = checkedMultiply(
+        static_cast<std::size_t>(options.destinationOffsetElements), typeInfo(pair.destination).elementBytes, "destination offset");
+    const std::size_t sourceStride = alignUp(checkedAdd(sourceBytes, sourceOffsetBytes, "source slot"), SLOT_ALIGNMENT_BYTES);
+    const std::size_t destinationStride =
+        alignUp(checkedAdd(destinationBytes, destinationOffsetBytes, "destination slot"), SLOT_ALIGNMENT_BYTES);
 
     if (elements > static_cast<std::uint64_t>(std::numeric_limits<long>::max()))
         throw std::invalid_argument("element count exceeds TypeConverter's long numElements range");
@@ -797,8 +796,7 @@ BenchmarkPlan makePlan(
     std::uint64_t desiredLaunches = std::max<std::uint64_t>(1, desiredForTraffic);
     desiredLaunches = std::min(desiredLaunches, options.maxLaunchesPerSample);
 
-    const std::size_t physicalBytesPerLaunch =
-        mode == BenchmarkMode::OUT_OF_PLACE ? checkedAdd(sourceStride, destinationStride, "physical bytes per launch") : inPlaceStride;
+    const std::size_t physicalBytesPerLaunch = checkedAdd(sourceStride, destinationStride, "physical bytes per launch");
     const std::uint64_t launchesByMemory = conversionMemoryBudgetBytes / physicalBytesPerLaunch;
     const std::uint64_t launches = std::min(desiredLaunches, launchesByMemory);
     if (launches == 0)
@@ -809,7 +807,8 @@ BenchmarkPlan makePlan(
         destinationBytes,
         sourceStride,
         destinationStride,
-        inPlaceStride,
+        sourceOffsetBytes,
+        destinationOffsetBytes,
         launches,
         checkedMultiply(static_cast<std::size_t>(launches), physicalBytesPerLaunch, "working set bytes"),
     };
@@ -817,79 +816,63 @@ BenchmarkPlan makePlan(
 
 void launchConversion(const TypePair pair,
                       const Variant &variant,
-                      BenchmarkMode mode,
                       std::uint64_t elements,
                       const BenchmarkPlan &plan,
                       std::uint64_t slot,
                       DeviceBuffer &source,
                       DeviceBuffer &destination,
-                      DeviceBuffer &inPlace,
                       Stream stream,
                       int gpu) {
-    if (mode == BenchmarkMode::OUT_OF_PLACE) {
-        auto *sourcePointer = static_cast<std::byte *>(source.get()) + slot * plan.sourceStrideBytes;
-        auto *destinationPointer = static_cast<std::byte *>(destination.get()) + slot * plan.destinationStrideBytes;
-        switch (variant.kind) {
-            case VariantKind::PRODUCTION:
-                TypeConverter::convertType(
-                    sourcePointer, destinationPointer, pair.source, pair.destination, static_cast<long>(elements), stream, gpu);
-                break;
-            case VariantKind::PROBE:
-                launchProbe(pair, variant, sourcePointer, destinationPointer, static_cast<long>(elements), stream.getStream());
-                break;
-            case VariantKind::MEMSET:
-                CUDA_CHECK(cudaMemsetAsync(destinationPointer, 0x5A, plan.destinationBytesPerLaunch, stream.getStream()));
-                break;
-            case VariantKind::READ: {
-                const std::uint64_t words = plan.sourceBytesPerLaunch / sizeof(uint4);
-                const std::uint64_t threads = (words + 3) / 4;
-                const std::uint64_t blocks = std::max<std::uint64_t>(1, (threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK);
-                probeReadKernel<<<static_cast<unsigned int>(blocks), THREADS_PER_BLOCK, 0, stream.getStream()>>>(
-                    reinterpret_cast<const uint4 *>(sourcePointer), words, reinterpret_cast<unsigned int *>(destinationPointer));
-                CUDA_CHECK(cudaGetLastError());
-                break;
-            }
+    auto *sourcePointer = static_cast<std::byte *>(source.get()) + slot * plan.sourceStrideBytes + plan.sourceOffsetBytes;
+    auto *destinationPointer =
+        static_cast<std::byte *>(destination.get()) + slot * plan.destinationStrideBytes + plan.destinationOffsetBytes;
+    switch (variant.kind) {
+        case VariantKind::PRODUCTION:
+            TypeConverter::convertType(
+                sourcePointer, destinationPointer, pair.source, pair.destination, static_cast<long>(elements), stream, gpu);
+            break;
+        case VariantKind::PROBE:
+            launchProbe(pair, variant, sourcePointer, destinationPointer, static_cast<long>(elements), stream.getStream());
+            break;
+        case VariantKind::MEMSET:
+            CUDA_CHECK(cudaMemsetAsync(destinationPointer, 0x5A, plan.destinationBytesPerLaunch, stream.getStream()));
+            break;
+        case VariantKind::READ: {
+            const std::uint64_t words = plan.sourceBytesPerLaunch / sizeof(uint4);
+            const std::uint64_t threads = (words + 3) / 4;
+            const std::uint64_t blocks = std::max<std::uint64_t>(1, (threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK);
+            probeReadKernel<<<static_cast<unsigned int>(blocks), THREADS_PER_BLOCK, 0, stream.getStream()>>>(
+                reinterpret_cast<const uint4 *>(sourcePointer), words, reinterpret_cast<unsigned int *>(destinationPointer));
+            CUDA_CHECK(cudaGetLastError());
+            break;
         }
-    } else {
-        auto *pointer = static_cast<std::byte *>(inPlace.get()) + slot * plan.inPlaceStrideBytes;
-        TypeConverter::convertType(pointer, pointer, pair.source, pair.destination, static_cast<long>(elements), stream, gpu);
     }
 }
 
-void initializeCaseInput(TypePair pair,
-                         BenchmarkMode mode,
-                         const BenchmarkPlan &plan,
-                         DeviceBuffer &source,
-                         DeviceBuffer &destination,
-                         DeviceBuffer &inPlace,
-                         cudaStream_t stream) {
-    if (mode == BenchmarkMode::OUT_OF_PLACE) {
-        fillBenchmarkInput(pair.source, source.get(), source.bytes, stream);
-        CUDA_CHECK(cudaMemsetAsync(destination.get(), 0xA5, destination.bytes, stream));
-    } else {
-        fillBenchmarkInput(pair.source, inPlace.get(), inPlace.bytes, stream);
-    }
+void initializeCaseInput(TypePair pair, DeviceBuffer &source, DeviceBuffer &destination, cudaStream_t stream) {
+    fillBenchmarkInput(pair.source, source.get(), source.bytes, stream);
+    CUDA_CHECK(cudaMemsetAsync(destination.get(), 0xA5, destination.bytes, stream));
 }
 
 void verifyFirstSlot(TypePair pair,
-                     BenchmarkMode mode,
                      std::uint64_t elements,
                      const BenchmarkPlan &plan,
                      DeviceBuffer &destination,
-                     DeviceBuffer &inPlace,
                      cudaStream_t stream) {
     const std::uint64_t checkedElements = std::min<std::uint64_t>(elements, 16);
     const std::size_t destinationBytes =
         checkedMultiply(static_cast<std::size_t>(checkedElements), typeInfo(pair.destination).elementBytes, "verification bytes");
     std::vector<std::byte> host(destinationBytes);
-    const void *devicePointer = mode == BenchmarkMode::OUT_OF_PLACE ? destination.get() : inPlace.get();
+    const void *devicePointer = static_cast<const std::byte *>(destination.get()) + plan.destinationOffsetBytes;
     CUDA_CHECK(cudaMemcpyAsync(host.data(), devicePointer, destinationBytes, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
 
     for (std::uint64_t i = 0; i < checkedElements; ++i) {
         const double actual = std::stod(TensorDescriptor::getValueAsString(host.data(), i, pair.destination));
-        const double sourceValue = pair.source == DataType::BOOLEAN ? static_cast<double>(benchmarkNumericValue(i) != 0)
-                                                                    : static_cast<double>(benchmarkNumericValue(i));
+        // The fill gives every element of the buffer its index's value; the slot's source starts past its offset.
+        const std::uint64_t sourceIndex = i + plan.sourceOffsetBytes / typeInfo(pair.source).elementBytes;
+        const double sourceValue = pair.source == DataType::BOOLEAN ? static_cast<double>(benchmarkNumericValue(sourceIndex) != 0)
+                                                                    : static_cast<double>(benchmarkNumericValue(sourceIndex));
         const double expected = pair.destination == DataType::BOOLEAN ? static_cast<double>(sourceValue != 0.0) : sourceValue;
         if (actual != expected) {
             std::ostringstream message;
@@ -942,30 +925,24 @@ double percentile(const std::vector<double> &sorted, double fraction) {
 
 BenchmarkResult benchmarkCase(TypePair pair,
                               const Variant &variant,
-                              BenchmarkMode mode,
                               std::uint64_t elements,
                               const Options &options,
                               std::size_t conversionMemoryBudgetBytes,
                               DeviceBuffer &evictionBuffer,
                               Stream stream) {
-    const BenchmarkPlan plan = makePlan(pair, mode, elements, options, conversionMemoryBudgetBytes);
+    const BenchmarkPlan plan = makePlan(pair, elements, options, conversionMemoryBudgetBytes);
 
     DeviceBuffer source;
     DeviceBuffer destination;
-    DeviceBuffer inPlace;
-    if (mode == BenchmarkMode::OUT_OF_PLACE) {
-        source.allocate(checkedMultiply(static_cast<std::size_t>(plan.launchesPerSample), plan.sourceStrideBytes, "source allocation"));
-        destination.allocate(
-            checkedMultiply(static_cast<std::size_t>(plan.launchesPerSample), plan.destinationStrideBytes, "destination allocation"));
-    } else {
-        inPlace.allocate(checkedMultiply(static_cast<std::size_t>(plan.launchesPerSample), plan.inPlaceStrideBytes, "in-place allocation"));
-    }
+    source.allocate(checkedMultiply(static_cast<std::size_t>(plan.launchesPerSample), plan.sourceStrideBytes, "source allocation"));
+    destination.allocate(
+        checkedMultiply(static_cast<std::size_t>(plan.launchesPerSample), plan.destinationStrideBytes, "destination allocation"));
 
-    initializeCaseInput(pair, mode, plan, source, destination, inPlace, stream.getStream());
+    initializeCaseInput(pair, source, destination, stream.getStream());
 
     // Warm the launch path and allow GPU clocks to ramp using one complete untimed sample.
     for (std::uint64_t slot = 0; slot < plan.launchesPerSample; ++slot)
-        launchConversion(pair, variant, mode, elements, plan, slot, source, destination, inPlace, stream, options.gpu);
+        launchConversion(pair, variant, elements, plan, slot, source, destination, stream, options.gpu);
     CUDA_CHECK(cudaStreamSynchronize(stream.getStream()));
 
     std::vector<double> usPerLaunch;
@@ -973,21 +950,18 @@ BenchmarkResult benchmarkCase(TypePair pair,
     Event start(options.gpu, /*enableTiming=*/true);
     Event stop(options.gpu, /*enableTiming=*/true);
     for (int sample = 0; sample < options.samples; ++sample) {
-        if (mode == BenchmarkMode::IN_PLACE)
-            initializeCaseInput(pair, mode, plan, source, destination, inPlace, stream.getStream());
-
         scrubL2(evictionBuffer, static_cast<std::uint32_t>(sample + 1), stream.getStream());
 
         start.record(stream);
         for (std::uint64_t slot = 0; slot < plan.launchesPerSample; ++slot)
-            launchConversion(pair, variant, mode, elements, plan, slot, source, destination, inPlace, stream, options.gpu);
+            launchConversion(pair, variant, elements, plan, slot, source, destination, stream, options.gpu);
         stop.record(stream);
         const float totalMilliseconds = stop.synchronizeAndReportElapsedTimeInMilliseconds(start);
         usPerLaunch.push_back(static_cast<double>(totalMilliseconds) * 1000.0 / static_cast<double>(plan.launchesPerSample));
     }
 
     if (options.verify && variant.kind == VariantKind::PRODUCTION)
-        verifyFirstSlot(pair, mode, elements, plan, destination, inPlace, stream.getStream());
+        verifyFirstSlot(pair, elements, plan, destination, stream.getStream());
     if (options.verify && variant.kind == VariantKind::PROBE)
         verifyProbeAgainstProduction(pair, elements, plan, source, destination, stream, options.gpu);
 
@@ -1002,7 +976,6 @@ BenchmarkResult benchmarkCase(TypePair pair,
 
     return {
         pair,
-        mode,
         variant.name,
         elements,
         plan,
@@ -1017,14 +990,14 @@ BenchmarkResult benchmarkCase(TypePair pair,
 }
 
 void writeCsvHeader(std::ostream &output) {
-    output << "source_type,destination_type,mode,variant,elements,source_bytes,destination_bytes,logical_bytes_per_launch,"
+    output << "source_type,destination_type,variant,elements,source_bytes,destination_bytes,logical_bytes_per_launch,"
               "launches_per_sample,samples,median_us_per_launch,p10_us_per_launch,p90_us_per_launch,median_ns_per_element,"
               "effective_gbps,input_gbps,output_gbps,working_set_bytes,l2_bytes,eviction_bytes\n";
 }
 
 void writeCsvRow(
     std::ostream &output, const BenchmarkResult &result, const Options &options, std::size_t l2Bytes, std::size_t evictionBytes) {
-    output << typeInfo(result.pair.source).name << ',' << typeInfo(result.pair.destination).name << ',' << modeName(result.mode) << ','
+    output << typeInfo(result.pair.source).name << ',' << typeInfo(result.pair.destination).name << ','
            << result.variant << ',' << result.elements << ',' << result.plan.sourceBytesPerLaunch << ',' << result.plan.destinationBytesPerLaunch << ','
            << (result.plan.sourceBytesPerLaunch + result.plan.destinationBytesPerLaunch) << ',' << result.plan.launchesPerSample << ','
            << options.samples << ',' << std::fixed << std::setprecision(6) << result.medianUsPerLaunch << ',' << result.p10UsPerLaunch
@@ -1099,19 +1072,17 @@ int main(int argc, char **argv) {
                   << "x reported L2, minimum 64 MiB)\n"
                   << "GPU memory: " << formatBytes(freeBytes) << " free / " << formatBytes(totalBytes) << " total\n"
                   << "Conversion-buffer budget: " << formatBytes(conversionMemoryBudgetBytes) << "\n"
-                  << "Pairs: " << pairs.size() << ", sizes: " << options.elementCounts.size() << ", modes: " << options.modes.size()
+                  << "Pairs: " << pairs.size() << ", sizes: " << options.elementCounts.size()
                   << ", samples/case: " << options.samples << "\n";
+        if (options.sourceOffsetElements != 0 || options.destinationOffsetElements != 0)
+            std::cerr << "Offsets past each slot's 256-byte boundary: source " << options.sourceOffsetElements << ", destination "
+                      << options.destinationOffsetElements << " elements\n";
 
-        // TypeConverter refuses in-place narrowing, so those cases are not run; the probe variants run out of place only.
-        const auto runsInMode = [](const TypePair pair, const Variant &variant, const BenchmarkMode mode) {
-            if (mode == BenchmarkMode::OUT_OF_PLACE)
-                return true;
-            return variant.kind == VariantKind::PRODUCTION &&
-                   typeInfo(pair.destination).elementBytes >= typeInfo(pair.source).elementBytes;
-        };
         for (const Variant &variant : options.variants) {
             if (variant.kind != VariantKind::PROBE)
                 continue;
+            if (options.sourceOffsetElements != 0 || options.destinationOffsetElements != 0)
+                throw std::invalid_argument("variant " + variant.name + " runs on slot boundaries only (no --source-offset or --dest-offset)");
             const std::vector<TypePair> probe = probePairs();
             for (const TypePair pair : pairs) {
                 const bool known = std::any_of(probe.begin(), probe.end(), [&](const TypePair p) {
@@ -1121,11 +1092,7 @@ int main(int argc, char **argv) {
                     throw std::invalid_argument("variant " + variant.name + " runs the probe suite's pairs only (--suite=probe)");
             }
         }
-        std::size_t casesPerSize = 0;
-        for (const TypePair pair : pairs)
-            for (const Variant &variant : options.variants)
-                for (const BenchmarkMode mode : options.modes)
-                    casesPerSize += runsInMode(pair, variant, mode) ? 1 : 0;
+        const std::size_t casesPerSize = pairs.size() * options.variants.size();
 
         writeCsvHeader(*csv);
         std::size_t completed = 0;
@@ -1133,28 +1100,24 @@ int main(int argc, char **argv) {
         const std::size_t totalCases = casesPerSize * options.elementCounts.size();
         for (const TypePair pair : pairs) {
             for (const Variant &variant : options.variants) {
-                for (const BenchmarkMode mode : options.modes) {
-                    if (!runsInMode(pair, variant, mode))
-                        continue;
-                    for (const std::uint64_t elements : options.elementCounts) {
-                        try {
-                            const BenchmarkResult result =
-                                benchmarkCase(pair, variant, mode, elements, options, conversionMemoryBudgetBytes, evictionBuffer, stream);
-                            writeCsvRow(*csv, result, options, l2Bytes, evictionBytes);
-                            ++completed;
-                            std::cerr << '[' << completed + skipped << '/' << totalCases << "] " << typeInfo(pair.source).name << " -> "
-                                      << typeInfo(pair.destination).name << ' ' << variant.name << ' ' << modeName(mode) << " elements=" << elements
-                                      << " median=" << std::fixed << std::setprecision(3) << result.medianUsPerLaunch << " us, "
-                                      << result.effectiveGbPerSecond << " GB/s\n";
-                        } catch (const std::runtime_error &error) {
-                            const std::string message = error.what();
-                            if (message.find("exceeds the available conversion-buffer memory budget") == std::string::npos)
-                                throw;
-                            ++skipped;
-                            std::cerr << '[' << completed + skipped << '/' << totalCases << "] skipped " << typeInfo(pair.source).name << " -> "
-                                      << typeInfo(pair.destination).name << ' ' << modeName(mode) << " elements=" << elements << ": " << message
-                                      << '\n';
-                        }
+                for (const std::uint64_t elements : options.elementCounts) {
+                    try {
+                        const BenchmarkResult result =
+                            benchmarkCase(pair, variant, elements, options, conversionMemoryBudgetBytes, evictionBuffer, stream);
+                        writeCsvRow(*csv, result, options, l2Bytes, evictionBytes);
+                        ++completed;
+                        std::cerr << '[' << completed + skipped << '/' << totalCases << "] " << typeInfo(pair.source).name << " -> "
+                                  << typeInfo(pair.destination).name << ' ' << variant.name << " elements=" << elements
+                                  << " median=" << std::fixed << std::setprecision(3) << result.medianUsPerLaunch << " us, "
+                                  << result.effectiveGbPerSecond << " GB/s\n";
+                    } catch (const std::runtime_error &error) {
+                        const std::string message = error.what();
+                        if (message.find("exceeds the available conversion-buffer memory budget") == std::string::npos)
+                            throw;
+                        ++skipped;
+                        std::cerr << '[' << completed + skipped << '/' << totalCases << "] skipped " << typeInfo(pair.source).name << " -> "
+                                  << typeInfo(pair.destination).name << " elements=" << elements << ": " << message
+                                  << '\n';
                     }
                 }
             }

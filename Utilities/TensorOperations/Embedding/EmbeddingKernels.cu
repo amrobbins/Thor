@@ -88,8 +88,8 @@ constexpr uint32_t MAX_GRID_BLOCKS = 131072;
 //
 // Tensor allocations include padding at the end, but embedding rows are packed
 // back-to-back. The exact fast path therefore only removes tail logic when the
-// row width is an exact multiple of the warp chunk; otherwise it uses the simple
-// scalar fallback below instead of writing past a row boundary.
+// row width is an exact multiple of the warp chunk; otherwise it uses the packet
+// copy below, which never writes past a row boundary.
 constexpr uint32_t MAX_COALESCED_BYTES_PER_LANE = 16;
 
 static_assert(THREADS_PER_BLOCK == 256);
@@ -102,78 +102,105 @@ struct alignas((Elements * sizeof(T) >= MAX_COALESCED_BYTES_PER_LANE) ? MAX_COAL
     T value[Elements];
 };
 
-template <typename IndexT, typename ValueT, bool HasPaddingIndex>
-__global__ void embeddingForwardWarpScalarFallbackKernel(const IndexT* __restrict__ indices,
-                                                         const ValueT* __restrict__ weights,
-                                                         ValueT* __restrict__ output,
-                                                         uint64_t numIndices,
-                                                         uint64_t vocabularySize,
-                                                         uint64_t embeddingDim,
-                                                         uint64_t paddingIndex) {
-    static_assert(!std::is_signed_v<IndexT>, "Embedding indices are unsigned-only.");
+// Rows wider than a warp's lanes whose width is not a whole number of the generated kernel's warp chunks (48, 100, 300,
+// 1000 elements, ...). A row is copied as packets of PacketT: the largest power of two up to 16 bytes that divides the
+// row's bytes and both base addresses (embeddingRowPacketBytes), so every row of the table and of the output starts on
+// a packet boundary and holds a whole number of packets, and nothing past a row is read or written. FP32 rows of a
+// multiple of 4 elements and 16-bit rows of a multiple of 8 move 16-byte packets; an odd 16-bit width moves elements.
+// The copy does not look at the values, so one kernel serves every value dtype.
+//
+// A token is given 1 << lanesLog2 consecutive threads (the row's packets rounded up to a power of two, at most a
+// warp), lane l copying packets l, l + lanes, ...: a pass of a token's lanes is contiguous. Tokens are taken in a
+// grid-stride loop. A row at or past the vocabulary, or the padding row, is written as zeros.
+template <typename IndexT, typename PacketT>
+__device__ __forceinline__ void copyEmbeddingRowPackets(const IndexT* __restrict__ indices,
+                                                        const PacketT* __restrict__ weights,
+                                                        PacketT* __restrict__ output,
+                                                        uint64_t numIndices,
+                                                        uint64_t vocabularySize,
+                                                        uint64_t packetsPerRow,
+                                                        uint64_t paddingIndex,
+                                                        bool hasPaddingIndex,
+                                                        uint32_t lanesLog2) {
+    const uint64_t thread = static_cast<uint64_t>(blockIdx.x) * THREADS_PER_BLOCK + threadIdx.x;
+    const uint64_t lanes = 1ULL << lanesLog2;
+    const uint64_t lane = thread & (lanes - 1ULL);
+    const uint64_t tokenStride = (static_cast<uint64_t>(gridDim.x) * THREADS_PER_BLOCK) >> lanesLog2;
 
-    const uint32_t lane = threadIdx.x & (WARP_SIZE_EMBEDDING - 1);
-    const uint32_t warpInBlock = threadIdx.x >> 5;
-    const uint64_t globalWarp = static_cast<uint64_t>(blockIdx.x) * WARPS_PER_BLOCK + warpInBlock;
-    const uint64_t totalWarps = static_cast<uint64_t>(gridDim.x) * WARPS_PER_BLOCK;
-
-    for (uint64_t token = globalWarp; token < numIndices; token += totalWarps) {
+    for (uint64_t token = thread >> lanesLog2; token < numIndices; token += tokenStride) {
         const uint64_t row = static_cast<uint64_t>(indices[token]);
-        ValueT* __restrict__ outBase = output + token * embeddingDim;
-        const bool zeroRow = row >= vocabularySize || (HasPaddingIndex && row == paddingIndex);
+        PacketT* __restrict__ outBase = output + token * packetsPerRow;
+        const bool zeroRow = row >= vocabularySize || (hasPaddingIndex && row == paddingIndex);
 
         if (zeroRow) {
-            for (uint64_t dim = lane; dim < embeddingDim; dim += WARP_SIZE_EMBEDDING) {
-                outBase[dim] = ValueT{};
+            for (uint64_t packet = lane; packet < packetsPerRow; packet += lanes) {
+                outBase[packet] = PacketT{};
             }
         } else {
-            const ValueT* __restrict__ rowBase = weights + row * embeddingDim;
-            for (uint64_t dim = lane; dim < embeddingDim; dim += WARP_SIZE_EMBEDDING) {
-                outBase[dim] = rowBase[dim];
+            const PacketT* __restrict__ rowBase = weights + row * packetsPerRow;
+            for (uint64_t packet = lane; packet < packetsPerRow; packet += lanes) {
+                outBase[packet] = rowBase[packet];
             }
         }
     }
 }
 
-template <typename IndexT, typename ValueT, typename ActiveCountT, bool HasPaddingIndex>
-__global__ void embeddingForwardWarpScalarFallbackRaggedKernel(const IndexT* __restrict__ indices,
-                                                               const ValueT* __restrict__ weights,
-                                                               ValueT* __restrict__ output,
-                                                               const ActiveCountT* __restrict__ activeValueCount,
-                                                               uint64_t maxNumIndices,
-                                                               uint64_t elementsPerValue,
-                                                               uint64_t vocabularySize,
-                                                               uint64_t embeddingDim,
-                                                               uint64_t paddingIndex) {
+template <typename IndexT, typename PacketT>
+__global__ void __launch_bounds__(THREADS_PER_BLOCK) embeddingForwardRowPacketsKernel(const IndexT* __restrict__ indices,
+                                                                                      const PacketT* __restrict__ weights,
+                                                                                      PacketT* __restrict__ output,
+                                                                                      uint64_t numIndices,
+                                                                                      uint64_t vocabularySize,
+                                                                                      uint64_t packetsPerRow,
+                                                                                      uint64_t paddingIndex,
+                                                                                      bool hasPaddingIndex,
+                                                                                      uint32_t lanesLog2) {
+    static_assert(!std::is_signed_v<IndexT>, "Embedding indices are unsigned-only.");
+    copyEmbeddingRowPackets<IndexT, PacketT>(
+        indices, weights, output, numIndices, vocabularySize, packetsPerRow, paddingIndex, hasPaddingIndex, lanesLog2);
+}
+
+template <typename IndexT, typename PacketT, typename ActiveCountT>
+__global__ void __launch_bounds__(THREADS_PER_BLOCK) embeddingForwardRowPacketsRaggedKernel(const IndexT* __restrict__ indices,
+                                                                                            const PacketT* __restrict__ weights,
+                                                                                            PacketT* __restrict__ output,
+                                                                                            const ActiveCountT* __restrict__ activeValueCount,
+                                                                                            uint64_t maxNumIndices,
+                                                                                            uint64_t elementsPerValue,
+                                                                                            uint64_t vocabularySize,
+                                                                                            uint64_t packetsPerRow,
+                                                                                            uint64_t paddingIndex,
+                                                                                            bool hasPaddingIndex,
+                                                                                            uint32_t lanesLog2) {
     static_assert(!std::is_signed_v<IndexT>, "Embedding indices are unsigned-only.");
     static_assert(!std::is_signed_v<ActiveCountT>, "Ragged active-value counts are unsigned-only.");
 
+    // Inactive packed capacity is neither read nor written.
     const uint64_t activeValues = static_cast<uint64_t>(*activeValueCount);
-    const uint64_t activeIndices =
-        activeValues <= maxNumIndices / elementsPerValue ? activeValues * elementsPerValue : maxNumIndices;
-    const uint64_t numIndices = activeIndices < maxNumIndices ? activeIndices : maxNumIndices;
+    const uint64_t numIndices = activeValues <= maxNumIndices / elementsPerValue ? activeValues * elementsPerValue : maxNumIndices;
+    copyEmbeddingRowPackets<IndexT, PacketT>(
+        indices, weights, output, numIndices, vocabularySize, packetsPerRow, paddingIndex, hasPaddingIndex, lanesLog2);
+}
 
-    const uint32_t lane = threadIdx.x & (WARP_SIZE_EMBEDDING - 1);
-    const uint32_t warpInBlock = threadIdx.x >> 5;
-    const uint64_t globalWarp = static_cast<uint64_t>(blockIdx.x) * WARPS_PER_BLOCK + warpInBlock;
-    const uint64_t totalWarps = static_cast<uint64_t>(gridDim.x) * WARPS_PER_BLOCK;
+// The packet of a row copy: the largest power of two up to 16 bytes that divides the row's bytes and both addresses.
+// At least the element size (rows and tensors are whole elements).
+uint32_t embeddingRowPacketBytes(uint64_t rowBytes, const void* weights, const void* output) {
+    const uint64_t bits = rowBytes | static_cast<uint64_t>(reinterpret_cast<uintptr_t>(weights)) |
+                          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(output)) | 16ULL;
+    return static_cast<uint32_t>(bits & (~bits + 1ULL));  // the lowest set bit
+}
 
-    for (uint64_t token = globalWarp; token < numIndices; token += totalWarps) {
-        const uint64_t row = static_cast<uint64_t>(indices[token]);
-        ValueT* __restrict__ outBase = output + token * embeddingDim;
-        const bool zeroRow = row >= vocabularySize || (HasPaddingIndex && row == paddingIndex);
+// The lanes a token is given: its row's packets rounded up to a power of two, at most a warp.
+uint32_t embeddingRowLanesLog2(uint64_t packetsPerRow) {
+    uint32_t lanesLog2 = 0;
+    while (lanesLog2 < 5 && (1ULL << lanesLog2) < packetsPerRow) ++lanesLog2;
+    return lanesLog2;
+}
 
-        if (zeroRow) {
-            for (uint64_t dim = lane; dim < embeddingDim; dim += WARP_SIZE_EMBEDDING) {
-                outBase[dim] = ValueT{};
-            }
-        } else {
-            const ValueT* __restrict__ rowBase = weights + row * embeddingDim;
-            for (uint64_t dim = lane; dim < embeddingDim; dim += WARP_SIZE_EMBEDDING) {
-                outBase[dim] = rowBase[dim];
-            }
-        }
-    }
+uint32_t gridForRowPackets(uint64_t tokens, uint32_t lanesLog2) {
+    const uint64_t tokensPerBlock = THREADS_PER_BLOCK >> lanesLog2;
+    const uint64_t blocks = (tokens + tokensPerBlock - 1) / tokensPerBlock;
+    return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(blocks, 1), MAX_GRID_BLOCKS));
 }
 
 uint32_t gridForWarps(uint64_t tokens) {
@@ -207,24 +234,20 @@ uint32_t gridForDeviceOccupancy(int deviceNum, int activeBlocksPerMultiprocessor
     return static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>(blocks, 1), MAX_GRID_BLOCKS));
 }
 
-template <typename IndexT, typename ValueT, bool HasPaddingIndex>
-uint32_t gridForRaggedScalarEmbeddingOccupancy(int deviceNum, DataType activeCountDtype) {
+// The ragged row-packets grid: the 16-byte kernel's occupancy (the narrower packets' kernels differ only in the width of
+// their loads and stores, and any grid is correct: the kernels stride over the tokens).
+template <typename IndexT>
+uint32_t gridForRaggedRowPacketsOccupancy(int deviceNum, DataType activeCountDtype) {
     ScopedGpu scopedGpu(deviceNum);
     int activeBlocksPerMultiprocessor = 0;
     switch (activeCountDtype) {
         case DataType::UINT32:
             CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &activeBlocksPerMultiprocessor,
-                embeddingForwardWarpScalarFallbackRaggedKernel<IndexT, ValueT, uint32_t, HasPaddingIndex>,
-                THREADS_PER_BLOCK,
-                0));
+                &activeBlocksPerMultiprocessor, embeddingForwardRowPacketsRaggedKernel<IndexT, uint4, uint32_t>, THREADS_PER_BLOCK, 0));
             break;
         case DataType::UINT64:
             CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &activeBlocksPerMultiprocessor,
-                embeddingForwardWarpScalarFallbackRaggedKernel<IndexT, ValueT, uint64_t, HasPaddingIndex>,
-                THREADS_PER_BLOCK,
-                0));
+                &activeBlocksPerMultiprocessor, embeddingForwardRowPacketsRaggedKernel<IndexT, uint4, uint64_t>, THREADS_PER_BLOCK, 0));
             break;
         default:
             THOR_UNREACHABLE();
@@ -1068,66 +1091,139 @@ void launchPreparedGeneratedEmbeddingForward(const PreparedEmbeddingForward& pre
                             nullptr));
 }
 
-template <typename IndexT, typename ValueT, typename ActiveCountT, bool HasPaddingIndex>
-void launchPreparedScalarEmbeddingForwardRaggedTyped(const PreparedEmbeddingForward& prepared,
-                                                     const Tensor& indices,
-                                                     const Tensor& weights,
-                                                     Tensor& output,
-                                                     Stream stream,
-                                                     const std::vector<Tensor>&) {
-    THOR_THROW_IF_FALSE(prepared.ragged_runtime_extent.has_value());
+// The row-packets launch of a prepared lookup: the packet is chosen from the launch's own tensors.
+struct EmbeddingRowPacketsLaunch {
+    uint32_t packetBytes = 0;
+    uint64_t packetsPerRow = 0;
+    uint32_t lanesLog2 = 0;
+};
+
+template <typename ValueT>
+EmbeddingRowPacketsLaunch embeddingRowPacketsLaunchFor(const PreparedEmbeddingForward& prepared, const Tensor& weights, const Tensor& output) {
+    THOR_THROW_IF_FALSE(prepared.embedding_dim <= std::numeric_limits<uint64_t>::max() / sizeof(ValueT));
+    const uint64_t rowBytes = prepared.embedding_dim * sizeof(ValueT);
+    EmbeddingRowPacketsLaunch launch;
+    launch.packetBytes = embeddingRowPacketBytes(rowBytes, weights.getMemPtr(), output.getMemPtr());
+    THOR_THROW_IF_FALSE(launch.packetBytes >= sizeof(ValueT));
+    launch.packetsPerRow = rowBytes / launch.packetBytes;
+    launch.lanesLog2 = embeddingRowLanesLog2(launch.packetsPerRow);
+    return launch;
+}
+
+template <typename IndexT, typename PacketT, typename ActiveCountT>
+void launchEmbeddingRowPacketsRagged(const PreparedEmbeddingForward& prepared,
+                                     const EmbeddingRowPacketsLaunch& launch,
+                                     const Tensor& indices,
+                                     const Tensor& weights,
+                                     Tensor& output,
+                                     Stream stream) {
     const RaggedRuntimeExtent& extent = prepared.ragged_runtime_extent.value();
-    embeddingForwardWarpScalarFallbackRaggedKernel<IndexT, ValueT, ActiveCountT, HasPaddingIndex>
+    embeddingForwardRowPacketsRaggedKernel<IndexT, PacketT, ActiveCountT>
         <<<prepared.grid_blocks, THREADS_PER_BLOCK, 0, stream.getStream()>>>(indices.getMemPtr<IndexT>(),
-                                                                             weights.getMemPtr<ValueT>(),
-                                                                             output.getMemPtr<ValueT>(),
+                                                                             static_cast<const PacketT*>(weights.getMemPtr()),
+                                                                             static_cast<PacketT*>(output.getMemPtr()),
                                                                              extent.activeValueCount.pointer<ActiveCountT>(),
                                                                              prepared.num_indices,
                                                                              extent.elementsPerValue,
                                                                              prepared.vocabulary_size,
-                                                                             prepared.embedding_dim,
-                                                                             prepared.padding_index);
+                                                                             launch.packetsPerRow,
+                                                                             prepared.padding_index,
+                                                                             prepared.has_padding_index,
+                                                                             launch.lanesLog2);
     CUDA_CHECK(cudaPeekAtLastError());
 }
 
-template <typename IndexT, typename ValueT, bool HasPaddingIndex>
-void launchPreparedScalarEmbeddingForwardRagged(const PreparedEmbeddingForward& prepared,
-                                                const Tensor& indices,
-                                                const Tensor& weights,
-                                                Tensor& output,
-                                                Stream stream,
-                                                const std::vector<Tensor>& epilogueInputs) {
-    THOR_THROW_IF_FALSE(prepared.ragged_runtime_extent.has_value());
+template <typename IndexT, typename PacketT>
+void launchEmbeddingRowPacketsRaggedByCount(const PreparedEmbeddingForward& prepared,
+                                            const EmbeddingRowPacketsLaunch& launch,
+                                            const Tensor& indices,
+                                            const Tensor& weights,
+                                            Tensor& output,
+                                            Stream stream) {
     switch (prepared.ragged_runtime_extent->activeValueCount.getDataType()) {
         case DataType::UINT32:
-            launchPreparedScalarEmbeddingForwardRaggedTyped<IndexT, ValueT, uint32_t, HasPaddingIndex>(
-                prepared, indices, weights, output, stream, epilogueInputs);
+            launchEmbeddingRowPacketsRagged<IndexT, PacketT, uint32_t>(prepared, launch, indices, weights, output, stream);
             return;
         case DataType::UINT64:
-            launchPreparedScalarEmbeddingForwardRaggedTyped<IndexT, ValueT, uint64_t, HasPaddingIndex>(
-                prepared, indices, weights, output, stream, epilogueInputs);
+            launchEmbeddingRowPacketsRagged<IndexT, PacketT, uint64_t>(prepared, launch, indices, weights, output, stream);
             return;
         default:
             THOR_UNREACHABLE();
     }
 }
 
-template <typename IndexT, typename ValueT, bool HasPaddingIndex>
-void launchPreparedScalarEmbeddingForward(const PreparedEmbeddingForward& prepared,
-                                          const Tensor& indices,
-                                          const Tensor& weights,
-                                          Tensor& output,
-                                          Stream stream,
-                                          const std::vector<Tensor>&) {
-    embeddingForwardWarpScalarFallbackKernel<IndexT, ValueT, HasPaddingIndex>
-        <<<prepared.grid_blocks, THREADS_PER_BLOCK, 0, stream.getStream()>>>(indices.getMemPtr<IndexT>(),
-                                                                             weights.getMemPtr<ValueT>(),
-                                                                             output.getMemPtr<ValueT>(),
-                                                                             prepared.num_indices,
-                                                                             prepared.vocabulary_size,
-                                                                             prepared.embedding_dim,
-                                                                             prepared.padding_index);
+template <typename IndexT, typename ValueT>
+void launchPreparedRowPacketsEmbeddingForwardRagged(const PreparedEmbeddingForward& prepared,
+                                                    const Tensor& indices,
+                                                    const Tensor& weights,
+                                                    Tensor& output,
+                                                    Stream stream,
+                                                    const std::vector<Tensor>&) {
+    THOR_THROW_IF_FALSE(prepared.ragged_runtime_extent.has_value());
+    const EmbeddingRowPacketsLaunch launch = embeddingRowPacketsLaunchFor<ValueT>(prepared, weights, output);
+    switch (launch.packetBytes) {
+        case 16:
+            launchEmbeddingRowPacketsRaggedByCount<IndexT, uint4>(prepared, launch, indices, weights, output, stream);
+            return;
+        case 8:
+            launchEmbeddingRowPacketsRaggedByCount<IndexT, uint64_t>(prepared, launch, indices, weights, output, stream);
+            return;
+        case 4:
+            launchEmbeddingRowPacketsRaggedByCount<IndexT, uint32_t>(prepared, launch, indices, weights, output, stream);
+            return;
+        case 2:
+            launchEmbeddingRowPacketsRaggedByCount<IndexT, uint16_t>(prepared, launch, indices, weights, output, stream);
+            return;
+        default:
+            THOR_UNREACHABLE();
+    }
+}
+
+template <typename IndexT, typename PacketT>
+void launchEmbeddingRowPackets(const PreparedEmbeddingForward& prepared,
+                               const EmbeddingRowPacketsLaunch& launch,
+                               const Tensor& indices,
+                               const Tensor& weights,
+                               Tensor& output,
+                               Stream stream) {
+    embeddingForwardRowPacketsKernel<IndexT, PacketT>
+        <<<gridForRowPackets(prepared.num_indices, launch.lanesLog2), THREADS_PER_BLOCK, 0, stream.getStream()>>>(
+            indices.getMemPtr<IndexT>(),
+            static_cast<const PacketT*>(weights.getMemPtr()),
+            static_cast<PacketT*>(output.getMemPtr()),
+            prepared.num_indices,
+            prepared.vocabulary_size,
+            launch.packetsPerRow,
+            prepared.padding_index,
+            prepared.has_padding_index,
+            launch.lanesLog2);
     CUDA_CHECK(cudaPeekAtLastError());
+}
+
+template <typename IndexT, typename ValueT>
+void launchPreparedRowPacketsEmbeddingForward(const PreparedEmbeddingForward& prepared,
+                                              const Tensor& indices,
+                                              const Tensor& weights,
+                                              Tensor& output,
+                                              Stream stream,
+                                              const std::vector<Tensor>&) {
+    const EmbeddingRowPacketsLaunch launch = embeddingRowPacketsLaunchFor<ValueT>(prepared, weights, output);
+    switch (launch.packetBytes) {
+        case 16:
+            launchEmbeddingRowPackets<IndexT, uint4>(prepared, launch, indices, weights, output, stream);
+            return;
+        case 8:
+            launchEmbeddingRowPackets<IndexT, uint64_t>(prepared, launch, indices, weights, output, stream);
+            return;
+        case 4:
+            launchEmbeddingRowPackets<IndexT, uint32_t>(prepared, launch, indices, weights, output, stream);
+            return;
+        case 2:
+            launchEmbeddingRowPackets<IndexT, uint16_t>(prepared, launch, indices, weights, output, stream);
+            return;
+        default:
+            THOR_UNREACHABLE();
+    }
 }
 
 template <typename IndexT, typename ValueT, bool HasPaddingIndex>
@@ -1233,17 +1329,17 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardWarpExactTyped(
 }
 
 template <typename IndexT, typename ValueT, bool HasPaddingIndex>
-std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardWarpScalarFallbackTyped(const Tensor& indices,
-                                                                                         const Tensor& weights,
-                                                                                         const Tensor& output,
-                                                                                         std::optional<uint64_t> paddingIndex,
-                                                                                         const std::optional<RaggedRuntimeExtent>& runtimeExtent) {
+std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardRowPacketsTyped(const Tensor& indices,
+                                                                                 const Tensor& weights,
+                                                                                 const Tensor& output,
+                                                                                 std::optional<uint64_t> paddingIndex,
+                                                                                 const std::optional<RaggedRuntimeExtent>& runtimeExtent) {
     const uint64_t numIndices = indices.getTotalNumElements();
     const std::vector<uint64_t> weightDims = weights.getDimensions();
 
     auto prepared = std::make_shared<PreparedEmbeddingForward>();
-    prepared->launch = runtimeExtent.has_value() ? &launchPreparedScalarEmbeddingForwardRagged<IndexT, ValueT, HasPaddingIndex>
-                                                 : &launchPreparedScalarEmbeddingForward<IndexT, ValueT, HasPaddingIndex>;
+    prepared->launch = runtimeExtent.has_value() ? &launchPreparedRowPacketsEmbeddingForwardRagged<IndexT, ValueT>
+                                                 : &launchPreparedRowPacketsEmbeddingForward<IndexT, ValueT>;
     prepared->num_indices = numIndices;
     prepared->vocabulary_size = weightDims[0];
     prepared->embedding_dim = weightDims[1];
@@ -1251,10 +1347,11 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardWarpScalarFallb
     prepared->has_padding_index = HasPaddingIndex;
     prepared->elements_per_lane = 0;
     prepared->device_num = output.getPlacement().getDeviceNum();
+    // Dense launches size their grid from the launch's packet (launchEmbeddingRowPackets); ragged ones fill the GPU.
     prepared->grid_blocks = runtimeExtent.has_value()
-                                ? gridForRaggedScalarEmbeddingOccupancy<IndexT, ValueT, HasPaddingIndex>(
-                                      prepared->device_num, runtimeExtent->activeValueCount.getDataType())
-                                : gridForWarps(numIndices);
+                                ? gridForRaggedRowPacketsOccupancy<IndexT>(prepared->device_num,
+                                                                           runtimeExtent->activeValueCount.getDataType())
+                                : 1;
     prepared->index_dtype = indices.getDataType();
     prepared->weights_dtype = weights.getDataType();
     prepared->ragged_runtime_extent = runtimeExtent;
@@ -1319,7 +1416,7 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardTypedWithPaddin
             if (epilogue.enabled()) {
                 throw std::runtime_error("EmbeddingLookup root fusion currently requires an exact generated embedding row width.");
             }
-            return prepareEmbeddingForwardWarpScalarFallbackTyped<IndexT, ValueT, HasPaddingIndex>(
+            return prepareEmbeddingForwardRowPacketsTyped<IndexT, ValueT, HasPaddingIndex>(
                 indices, weights, output, paddingIndex, runtimeExtent);
         default:
             THOR_UNREACHABLE();
@@ -1496,17 +1593,6 @@ void launchPreparedEmbeddingForward(const PreparedEmbeddingForward& prepared,
 void launchEmbeddingForward(
     const Tensor& indices, const Tensor& weights, Tensor& output, std::optional<uint64_t> paddingIndex, Stream stream) {
     std::shared_ptr<PreparedEmbeddingForward> prepared = prepareEmbeddingForward(indices, weights, output, paddingIndex);
-    launchPreparedEmbeddingForward(*prepared, indices, weights, output, stream);
-}
-
-void launchEmbeddingForwardRagged(const Tensor& indices,
-                                  const Tensor& weights,
-                                  Tensor& output,
-                                  std::optional<uint64_t> paddingIndex,
-                                  const RaggedRuntimeExtent& runtimeExtent,
-                                  Stream stream) {
-    std::shared_ptr<PreparedEmbeddingForward> prepared =
-        prepareEmbeddingForwardRagged(indices, weights, output, paddingIndex, runtimeExtent);
     launchPreparedEmbeddingForward(*prepared, indices, weights, output, stream);
 }
 

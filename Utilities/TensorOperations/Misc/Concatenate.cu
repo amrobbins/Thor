@@ -19,7 +19,6 @@
 
 using namespace DeviceResidentPacketGrid;
 using ThorImplementation::DataType;
-using ThorImplementation::ElementConverter;
 using ThorImplementation::loadConvertBytes;
 using ThorImplementation::storeConvertBytes;
 
@@ -662,7 +661,7 @@ void launchSameType(void *packed, const std::vector<void *> &splits, uint64_t ou
  * The concatenate and the split when an array's element type is not the packed tensor's. One launch moves its arrays
  * (kMaxArraysPerLaunch of them) whatever their types: a thread loads packets of elements from the source, converts
  * them to the destination's type in registers and stores them, so every element is read once and written once, and no
- * array is converted ahead of the operation. The conversion is TypeConverter's (ElementConverter), so the bits are
+ * array is converted ahead of the operation. The conversion is TypeConverter's (castToStorage), so the bits are
  * those of converting the array first; an array of the packed tensor's own type is copied.
  *
  * A packet is a power of two of elements, at most the elements of 16 bytes of the wider of the array's type and the
@@ -759,7 +758,7 @@ __device__ __forceinline__ void convertElements(const FromT *from, ToT *to) {
     } else {
         alignas(16) ToT out[Elements];
 #pragma unroll
-        for (int i = 0; i < Elements; ++i) out[i] = ElementConverter<FromT, ToT>{}(in[i]);
+        for (int i = 0; i < Elements; ++i) out[i] = ThorLowPrecision::castToStorage<ToT>(in[i]);
         storeConvertBytes<Elements * static_cast<int>(sizeof(ToT))>(to, out);
     }
 }
@@ -783,7 +782,7 @@ __device__ __forceinline__ void convertWholePackets(const FromT *from, ToT *to, 
 #pragma unroll
         for (uint32_t k = 0; k < PacketsPerThread; ++k) {
 #pragma unroll
-            for (int i = 0; i < Elements; ++i) out[k][i] = ElementConverter<FromT, ToT>{}(in[k][i]);
+            for (int i = 0; i < Elements; ++i) out[k][i] = ThorLowPrecision::castToStorage<ToT>(in[k][i]);
         }
 #pragma unroll
         for (uint32_t k = 0; k < PacketsPerThread; ++k) {

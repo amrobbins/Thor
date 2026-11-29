@@ -59,11 +59,13 @@ Tensor makeGpuTensor(
 
 template <typename T>
 std::vector<T> copyGpuTensor(const Tensor &device, Stream &stream) {
-    Tensor host(cpuPlacement, TensorDescriptor(dtypeFor<T>(), device.getDimensions()));
+    // A copy in the device's own type, read as T words (copyFromAsync changes placement or type, not both).
+    Tensor host(cpuPlacement, device.getDescriptor());
     host.copyFromAsync(device, stream);
     stream.synchronize();
-    const T *values = host.getMemPtr<T>();
-    return std::vector<T>(values, values + host.getTotalNumElements());
+    std::vector<T> values(host.getArraySizeInBytes() / sizeof(T));
+    std::memcpy(values.data(), host.getMemPtr(), values.size() * sizeof(T));
+    return values;
 }
 
 Tensor makeGpuPlans(
