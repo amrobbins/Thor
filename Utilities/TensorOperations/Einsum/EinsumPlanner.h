@@ -67,9 +67,12 @@ struct EinsumOperandPlan {
 // transpose flag. Execution still validates the actual physical strides (for
 // example after repeated-label diagonal extraction); a non-BLAS-addressable
 // logical view may require operand-local materialization even when this flag is
-// false. When it is true, optimized execution must materialize only this
-// operand into canonical dense matrix-group order before GEMM; it must not
-// imply construction of the full generic broadcast product.
+// false. When it is true, the labels are in another physical order: the operand
+// is still read in place when each matrix group flattens and cuBLASLt can address
+// the result (1764, einsumReorderedViewGroupingPays below); otherwise optimized
+// execution materializes only this operand into canonical dense matrix-group
+// order before GEMM. It never implies construction of the full generic
+// broadcast product.
 struct EinsumMatrixOperandPlan {
     std::vector<int32_t> canonical_labels;
     std::vector<uint32_t> permutation;
@@ -401,6 +404,20 @@ struct EinsumPlan {
     // executable contraction tree is available.
     std::optional<EinsumBeamContractionPlan> beam_contraction;
 };
+
+struct BatchedMatmulLayoutPlan;
+
+// An operand whose labels are not in [batch..., group..., group...] order (`bqhd` with batch labels b and h) is read
+// in place when cuBLASLt can address it (1764), but its batch axes may not form one strided batch, and each group is a
+// launch. reordered_views views (1 or 2) are kept when any of these holds, else they are copied as before 1764:
+// - the GEMM is one strided batch;
+// - the views save at least as many copies as there are groups (each extra launch about costs a copy);
+// - each group does at least EINSUM_REORDERED_VIEW_MIN_GROUP_FMAS multiply-adds, enough that launches don't matter.
+// thor_einsum_benchmark (1766), small profile, BF16: bqhd,bkhd->bhqk in 2 groups saving 2 copies 8.26 -> 5.91 us;
+// bhqk,bkhd->bqhd in 2 groups saving 1 copy 5.85 -> 7.67. Large profile, 4 groups of 2^30 multiply-adds: FP32
+// 254 -> 232 and 282 -> 238 us, BF16 level. The planner and Einsum's lowering both apply this.
+inline constexpr uint64_t EINSUM_REORDERED_VIEW_MIN_GROUP_FMAS = uint64_t{1} << 30;
+[[nodiscard]] bool einsumReorderedViewGroupingPays(const BatchedMatmulLayoutPlan& plan, uint32_t reordered_views);
 
 class EinsumPlanner {
    public:

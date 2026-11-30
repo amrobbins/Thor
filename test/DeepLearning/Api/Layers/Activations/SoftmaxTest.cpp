@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <variant>
 #include <map>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -658,7 +659,7 @@ TEST(Activations, SoftmaxSerializeDeserialize) {
     ASSERT_EQ(stampedInput->getFeatureOutput().value(), stampedSoftmax->getFeatureInput().value());
     ASSERT_EQ(stampedSoftmax->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 TEST(Activations, SoftmaxRegistered) {
@@ -715,5 +716,5 @@ TEST(Activations, SoftmaxRegistered) {
     shared_ptr<ThorImplementation::CustomLayer> stampedSoftmax = dynamic_pointer_cast<ThorImplementation::CustomLayer>(stampedNetwork.getTrainableLayer(0));
     ASSERT_NE(stampedSoftmax, nullptr);
     ASSERT_EQ(stampedSoftmax->getLayerType(), "CustomLayer<Softmax>");
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }

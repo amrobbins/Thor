@@ -433,7 +433,9 @@ TEST(EinsumExecution, NonBlasAddressableDiagonalMaterializesOnlyOperandBeforeGem
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::GEMM);
     EXPECT_FALSE(einsum->usesStandaloneReduction());
     const std::vector<std::string> stage_kinds = einsum->getExpressionStageKindNames();
-    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 1);
+    // The same-dtype permutation copy is Thor's dense copy, not a fused kernel.
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 0);
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "DenseCopy"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Matmul"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Reduction"), 0);
 
@@ -455,7 +457,9 @@ TEST(EinsumExecution, NonBlasAddressableDiagonalMaterializationComposesWithSwapp
     EXPECT_TRUE(einsum->getPlan().matrix_multiply->requires_output_permutation);
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::GEMM);
     const std::vector<std::string> stage_kinds = einsum->getExpressionStageKindNames();
-    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 1);
+    // The same-dtype permutation copy is Thor's dense copy, not a fused kernel.
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 0);
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "DenseCopy"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Matmul"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Reduction"), 0);
 
@@ -654,7 +658,9 @@ TEST(EinsumExecution, InterleavedLhsMatrixGroupsMaterializeOnlyOperandThenGemm) 
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::GEMM);
     EXPECT_FALSE(einsum->usesStandaloneReduction());
     const std::vector<std::string> stage_kinds = einsum->getExpressionStageKindNames();
-    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 1);
+    // The same-dtype permutation copy is Thor's dense copy, not a fused kernel.
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 0);
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "DenseCopy"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Matmul"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Reduction"), 0);
 
@@ -689,7 +695,9 @@ TEST(EinsumExecution, BothInterleavedMatrixOperandsMaterializeIndependentlyBefor
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::GEMM);
     EXPECT_FALSE(einsum->usesStandaloneReduction());
     const std::vector<std::string> stage_kinds = einsum->getExpressionStageKindNames();
-    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 2);
+    // The same-dtype permutation copy is Thor's dense copy, not a fused kernel.
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 0);
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "DenseCopy"), 2);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Matmul"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Reduction"), 0);
 
@@ -719,7 +727,9 @@ TEST(EinsumExecution, PreReductionCanExposeInterleavedOperandMaterializationBefo
     EXPECT_TRUE(einsum->usesStandaloneReduction());
     const std::vector<std::string> stage_kinds = einsum->getExpressionStageKindNames();
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Reduction"), 1);
-    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 1);
+    // The same-dtype permutation copy is Thor's dense copy, not a fused kernel.
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 0);
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "DenseCopy"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Matmul"), 1);
 
     einsum->run();
@@ -746,7 +756,9 @@ TEST(EinsumExecution, MaterializedOperandStillUsesBatchBroadcastMatmul) {
     EXPECT_TRUE(einsum->usesStridedBatchedGemm());
     EXPECT_FALSE(einsum->usesStandaloneReduction());
     const std::vector<std::string> stage_kinds = einsum->getExpressionStageKindNames();
-    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 1);
+    // The same-dtype permutation copy is Thor's dense copy, not a fused kernel.
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 0);
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "DenseCopy"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Matmul"), 1);
 
     einsum->run();
@@ -777,7 +789,9 @@ TEST(EinsumExecution, MaterializedOperandCanFeedSwappedOutputGemmOrientation) {
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::GEMM);
     EXPECT_FALSE(einsum->usesStandaloneReduction());
     const std::vector<std::string> stage_kinds = einsum->getExpressionStageKindNames();
-    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 1);
+    // The same-dtype permutation copy is Thor's dense copy, not a fused kernel.
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "FusedKernel"), 0);
+    EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "DenseCopy"), 1);
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Matmul"), 1);
 
     einsum->run();
@@ -856,7 +870,7 @@ TEST(EinsumExecution, InterleavedBatchOutputPermutationMaterializesOnlyCompactPo
     EXPECT_TRUE(einsum->getPlan().matrix_multiply->requires_output_permutation);
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::BATCHED_GEMM);
     EXPECT_FALSE(einsum->usesStandaloneReduction());
-    EXPECT_EQ(einsum->getExpressionStageKindNames(), (std::vector<std::string>{"Matmul", "FusedKernel"}));
+    EXPECT_EQ(einsum->getExpressionStageKindNames(), (std::vector<std::string>{"Matmul", "DenseCopy"}));
     EXPECT_EQ(einsum->getOutputTensor().getDimensions(), (std::vector<uint64_t>{2, 2, 2}));
     EXPECT_TRUE(einsum->getOutputTensor().isDenseContiguous());
 
@@ -875,7 +889,7 @@ TEST(EinsumExecution, InterleavedFreeGroupsUseCompactPostGemmMaterialization) {
     EXPECT_TRUE(einsum->getPlan().matrix_multiply->requires_output_permutation);
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::GEMM);
     EXPECT_FALSE(einsum->usesStandaloneReduction());
-    EXPECT_EQ(einsum->getExpressionStageKindNames(), (std::vector<std::string>{"Matmul", "FusedKernel"}));
+    EXPECT_EQ(einsum->getExpressionStageKindNames(), (std::vector<std::string>{"Matmul", "DenseCopy"}));
     EXPECT_EQ(einsum->getOutputTensor().getDimensions(), (std::vector<uint64_t>{2, 2, 2, 2}));
     EXPECT_TRUE(einsum->getOutputTensor().isDenseContiguous());
 
@@ -897,7 +911,7 @@ TEST(EinsumExecution, OperandAndOutputPermutationsMaterializeIndependentlyAround
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::GEMM);
     EXPECT_FALSE(einsum->usesStandaloneReduction());
     EXPECT_EQ(einsum->getExpressionStageKindNames(),
-              (std::vector<std::string>{"FusedKernel", "Matmul", "FusedKernel"}));
+              (std::vector<std::string>{"DenseCopy", "Matmul", "DenseCopy"}));
 
     einsum->run();
     expectNear(copyToCpu(einsum->getOutputTensor(), stream), {35, 89, 44, 116, 44, 98, 56, 128});
@@ -913,7 +927,7 @@ TEST(EinsumExecution, GeneralPostGemmOutputPermutationWritesPreallocatedOutput) 
 
     auto einsum = Einsum("bia,bac->ibc").stamp({lhs, rhs}, output, stream);
     EXPECT_EQ(einsum->getExecutionPath(), EinsumExecutionPath::BATCHED_GEMM);
-    EXPECT_EQ(einsum->getExpressionStageKindNames(), (std::vector<std::string>{"Matmul", "FusedKernel"}));
+    EXPECT_EQ(einsum->getExpressionStageKindNames(), (std::vector<std::string>{"Matmul", "DenseCopy"}));
     EXPECT_EQ(einsum->getOutputTensor().getMemPtr<void>(), expected_ptr);
 
     einsum->run();

@@ -120,6 +120,24 @@
 //   170 rows of 500 13.29 -> 14.16, FP16 13 x 17823 rows of 33 20.2 -> 21.0) and 0.97 to 1.04 on single words 32 bytes
 //   apart or less: likely where a grid of under one resident wave of 4 KiB steps became several waves of 1 KiB (not
 //   measured).
+// - Small copies (1761, 1762). Every measurement above is the audit's, cold (inputs and outputs in DRAM). An einsum's
+//   copies around a GEMM are often small and L2-resident (thor_einsum_benchmark's small profile: 0.5 to 2 MiB, inputs
+//   of 8 sets), and there the plans' few CTAs made them slower than Expression's fused gather of one element a thread,
+//   which they replaced in 1760: a 512 KiB head permute in 16-byte words was 32 CTAs (16 KiB a step), BF16
+//   attn_values_bqhd 5.3 -> 6.7 us, head split / merge 1.44 (gather) against 2.16. So:
+//   - A row copy of up to ROW_COPY_SHORT_MAX_BYTES in words wider than 4 bytes takes 4-byte words (8-byte for 8-byte
+//     elements) and so the short step: 1 KiB a CTA, 512 CTAs for 512 KiB.
+//   - A row copy of 8- or 16-byte words of up to ROW_COPY_WIDE_SHORT_MAX_BYTES takes one word a thread (2 or 4 KiB a
+//     CTA); above it, four.
+//   - A transpose of 2-byte words or wider under TRANSPOSE_SMALL_COPY_MAX_BYTES aims at
+//     TRANSPOSE_SMALL_COPY_TARGET_TILES tiles instead of TRANSPOSE_TARGET_TILES, with the same smallest tile
+//     (TRANSPOSE_MIN_TILE_WORDS): a 2 MiB 2-byte transpose takes 32 x 32 tiles (1,024) instead of 45 x 45 (529).
+//   In the small profile (1761), against 1760: head split / merge BF16 2.16 -> 1.60 us (FP32 2.81 -> 2.32; the gather
+//   1.43 and 2.08), attn_values_bqhd BF16 6.68 -> 5.85, the 1024^2 BF16 transpose 3.95 -> 3.24. 1761 also let small
+//   transposes take tiles from 256 words (16 x 16 2-byte words, 1,024 tiles for 512 KiB); those were slower: rotate3
+//   BF16 1 MiB 2.33 -> 2.64 us, the 512 KiB weight transposes of heads_out_hdk BF16 6.66 -> 7.36 and kbm,bkn->bmn 4.81
+//   -> 5.16. 1762 keeps the 1,024-word smallest tile. Expression's transpose op (the emitter's tiled transpose, which
+//   packs 2-byte pairs) took 2.01 us on that 1024^2 BF16 transpose, so a small 2-byte transpose has room left.
 
 #include <cstdint>
 #include <string>
@@ -209,21 +227,27 @@ inline constexpr uint64_t TRANSPOSE_WIDE_ROTATION_X_EIGHTHS = 7;                
 
 inline constexpr uint64_t ROW_COPY_SHORT_MAX_BYTES = 768 * 1024;          // row copies of 2- or 4-byte words
 inline constexpr uint64_t ROW_COPY_SHORT_MIN_BYTES = uint64_t{16} << 20;  // to this or from this take short steps
+inline constexpr uint64_t ROW_COPY_WIDE_SHORT_MAX_BYTES = uint64_t{4} << 20;  // 8- / 16-byte words: one a thread
+inline constexpr uint64_t TRANSPOSE_SMALL_COPY_MAX_BYTES = uint64_t{4} << 20;  // transposes under this aim at
+inline constexpr uint64_t TRANSPOSE_SMALL_COPY_TARGET_TILES = 1024;             // this many tiles
 
 /** Independent words per thread and loop step of the row copy, 16 bytes a thread: 16 single bytes, 8 2-byte words, 4
  *  4-byte words; 4 words of 8 or 16 bytes. The long step. */
 [[nodiscard]] constexpr uint32_t rowCopyItems(uint32_t word_bytes) { return word_bytes >= 4 ? 4 : 16 / word_bytes; }
 
-/** The short step of 2- and 4-byte words, 4 bytes a thread (a step of 1 KiB a CTA); other words as rowCopyItems. */
+/** The short step: 4 bytes a thread at 2- and 4-byte words (a step of 1 KiB a CTA), one word a thread at 8 and 16
+ *  bytes; single bytes as rowCopyItems. */
 [[nodiscard]] constexpr uint32_t rowCopyShortItems(uint32_t word_bytes) {
-    return word_bytes == 2 || word_bytes == 4 ? 4 / word_bytes : rowCopyItems(word_bytes);
+    return word_bytes == 2 || word_bytes == 4 ? 4 / word_bytes : word_bytes >= 8 ? 1 : rowCopyItems(word_bytes);
 }
 
 /** Whether a row copy takes the short step: words of 2 or 4 bytes, and a destination of up to ROW_COPY_SHORT_MAX_BYTES
- *  or from ROW_COPY_SHORT_MIN_BYTES, or single words further apart than a sector. */
+ *  or from ROW_COPY_SHORT_MIN_BYTES, or single words further apart than a sector; words of 8 or 16 bytes up to
+ *  ROW_COPY_WIDE_SHORT_MAX_BYTES. */
 [[nodiscard]] inline bool rowCopyTakesShortSteps(const DenseCopyPlan& plan) {
-    if (plan.word_bytes != 2 && plan.word_bytes != 4) return false;
     const uint64_t bytes = plan.words * plan.word_bytes;
+    if (plan.word_bytes >= 8) return bytes <= ROW_COPY_WIDE_SHORT_MAX_BYTES;
+    if (plan.word_bytes != 2 && plan.word_bytes != 4) return false;
     if (bytes <= ROW_COPY_SHORT_MAX_BYTES || bytes >= ROW_COPY_SHORT_MIN_BYTES) return true;
     return plan.p == 1 && !plan.outer_strides.empty() && plan.outer_strides.back() * plan.word_bytes > SECTOR_BYTES;
 }

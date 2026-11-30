@@ -4026,6 +4026,89 @@ TEST(ExpressionConvenienceOps, ArgMaxReadsADenseSliceInPlaceAndAStridedViewThrou
     EXPECT_EQ(readIndices(strided_plan.output("i")), (std::vector<uint32_t>{1, 0, 1}));
 }
 
+// A stage that only copies a view in its own dtype (a permutation written dense by a same-dtype cast, as einsum writes
+// the copies around a GEMM) is Thor's dense copy: a DenseCopy stage, not a fused kernel (FusedEquation.cpp's
+// denseCopySourceForFusedStage). x is [2, 3, 4]; y is x permuted to [4, 2, 3], written dense and read as [4, 6].
+TEST(ExpressionConvenienceOps, SameDtypeCopyOfAPermutedViewIsADenseCopy) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    std::vector<float> values(24);
+    for (size_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>(i);
+    std::vector<float> expected;
+    for (uint64_t c = 0; c < 4; ++c)
+        for (uint64_t a = 0; a < 2; ++a)
+            for (uint64_t b = 0; b < 3; ++b) expected.push_back(static_cast<float>(a * 12 + b * 4 + c));
+    Tensor x = makeGpuTensor({2, 3, 4}, values, stream);
+    auto y = Expression::input("x").stridedView({4, 2, 3}, {1, 12, 4}, 0).cast(DataType::FP32).reshape({4, 6});
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+
+    StampedExecutionPlan plan = equation.stamp({{"x", x}}, stream);
+    std::vector<std::string> kinds = plan.stageKindNames();
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "DenseCopy"), 1);
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "FusedKernel"), 0);
+    plan.run();
+    EXPECT_EQ(plan.output("y").getDimensions(), (std::vector<uint64_t>{4, 6}));
+    expectNear(copyToCpuValues(plan.output("y"), stream), expected, 0.0f);
+
+    // Into a caller's output tensor.
+    Tensor out(gpuPlacement, TensorDescriptor(DataType::FP32, {4, 6}));
+    StampedExecutionPlan preallocated = equation.stamp({{"x", x}}, stream, {}, {{"y", out}});
+    kinds = preallocated.stageKindNames();
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "DenseCopy"), 1);
+    preallocated.run();
+    EXPECT_EQ(preallocated.output("y").getMemPtr<void>(), out.getMemPtr<void>());
+    expectNear(copyToCpuValues(out, stream), expected, 0.0f);
+
+    // In BF16, the bytes as they are.
+    Tensor x_bf16(gpuPlacement, TensorDescriptor(DataType::BF16, {2, 3, 4}));
+    x_bf16.copyFromAsync(x, stream);
+    auto y_bf16 = Expression::input("x").stridedView({4, 2, 3}, {1, 12, 4}, 0).cast(DataType::BF16).reshape({4, 6});
+    FusedEquation bf16_equation = FusedEquation::compile(Expression::outputs({{"y", y_bf16}}).physicalOutputs(), 0);
+    StampedExecutionPlan bf16_plan = bf16_equation.stamp({{"x", x_bf16}}, stream);
+    kinds = bf16_plan.stageKindNames();
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "DenseCopy"), 1);
+    bf16_plan.run();
+    Tensor y_fp32(gpuPlacement, TensorDescriptor(DataType::FP32, {4, 6}));
+    y_fp32.copyFromAsync(bf16_plan.output("y"), stream);
+    expectNear(copyToCpuValues(y_fp32, stream), expected, 0.0f);
+}
+
+// A copy that changes the dtype, or computes, stays a fused kernel.
+TEST(ExpressionConvenienceOps, ConvertingOrComputingCopyOfAViewStaysAFusedKernel) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    Tensor x = makeGpuTensor({2, 3}, {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, stream);
+    Tensor x_bf16(gpuPlacement, TensorDescriptor(DataType::BF16, {2, 3}));
+    x_bf16.copyFromAsync(x, stream);
+    auto transposed = Expression::input("x").stridedView({3, 2}, {1, 3}, 0);
+
+    FusedEquation widen = FusedEquation::compile(Expression::outputs({{"y", transposed.cast(DataType::FP32)}}).physicalOutputs(), 0);
+    StampedExecutionPlan widen_plan = widen.stamp({{"x", x_bf16}}, stream);
+    std::vector<std::string> kinds = widen_plan.stageKindNames();
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "FusedKernel"), 1);
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "DenseCopy"), 0);
+    widen_plan.run();
+    expectNear(copyToCpuValues(widen_plan.output("y"), stream), {1.0f, 4.0f, 2.0f, 5.0f, 3.0f, 6.0f}, 0.0f);
+
+    // FP32 -> BF16 -> FP32 rounds: not a copy of x.
+    FusedEquation round_trip = FusedEquation::compile(
+        Expression::outputs({{"y", transposed.cast(DataType::BF16).cast(DataType::FP32)}}).physicalOutputs(), 0);
+    StampedExecutionPlan round_trip_plan = round_trip.stamp({{"x", x}}, stream);
+    kinds = round_trip_plan.stageKindNames();
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "DenseCopy"), 0);
+
+    FusedEquation scaled = FusedEquation::compile(
+        Expression::outputs({{"y", transposed * Expression::constantScalar(2.0)}}).physicalOutputs(), 0);
+    StampedExecutionPlan scaled_plan = scaled.stamp({{"x", x}}, stream);
+    kinds = scaled_plan.stageKindNames();
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "FusedKernel"), 1);
+    EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "DenseCopy"), 0);
+    scaled_plan.run();
+    expectNear(copyToCpuValues(scaled_plan.output("y"), stream), {2.0f, 8.0f, 4.0f, 10.0f, 6.0f, 12.0f});
+}
+
 TEST(ExpressionConvenienceOps, DenseSliceIntoAStageThatReadsDenseStorageIsCopied) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);

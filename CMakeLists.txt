@@ -1051,6 +1051,11 @@ list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
         "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsLoss.cu"
         "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Loss/CategoricalCrossEntropyWithLogitsLoss.cu"
 )
+# The batched dot product (a matmul of a row by a column) has no cross-translation-unit device dependencies either; it
+# is compiled self-contained from the start, so its code depends on its own file only.
+list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
+        "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/GpuMatrixMultiply/BatchedDot.cu"
+)
 if (NOT THOR_SELF_CONTAINED_CUDA_SOURCES)
     message(FATAL_ERROR "Thor self-contained CUDA source set is empty")
 endif ()
@@ -2273,6 +2278,24 @@ target_compile_options(thor_finite_check_benchmark PRIVATE
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>
 )
 
+# Training batches a second on a very small network, below the Trainer: the CUDA launch floor, the stamp's host submit
+# cost, and the GPU's own time per batch (gated), so the limit can be named (1766).
+add_executable(thor_small_network_step_benchmark EXCLUDE_FROM_ALL
+        benchmarks/SmallNetworkStepBenchmark.cpp
+        benchmarks/SmallNetworkStepBenchmarkKernels.cu
+)
+thor_apply_linker_settings(thor_small_network_step_benchmark)
+# Has a CUDA translation unit: no host-only IPO (it would enable CUDA device LTO without the device-link configuration).
+thor_enable_release_no_semantic_interposition(thor_small_network_step_benchmark)
+target_link_libraries(thor_small_network_step_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES} ${CMAKE_DL_LIBS})
+target_link_libraries(thor_small_network_step_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_small_network_step_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_small_network_step_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0>
+)
+
 # Rounding.h over all 2^32 FP32 inputs (host, compiled and JIT kernels, every target, both rounding modes). Too long
 # for thor_tests, which runs a sample of the same check (test/Utilities/Common/RoundingKernelTest.cu).
 add_executable(thor_rounding_exhaustive_test EXCLUDE_FROM_ALL
@@ -2492,6 +2515,21 @@ target_compile_options(thor_fused_kernel_census PRIVATE
         # Benchmark-only cache-control code stays optimized in Debug; the timed
         # kernels themselves come from the Thor library configuration.
         $<$<CONFIG:Debug>:-O3>
+)
+
+add_executable(thor_einsum_benchmark EXCLUDE_FROM_ALL
+        benchmarks/EinsumBenchmark.cpp
+)
+thor_apply_linker_settings(thor_einsum_benchmark)
+thor_enable_release_host_lto(thor_einsum_benchmark)
+thor_enable_release_no_semantic_interposition(thor_einsum_benchmark)
+target_link_libraries(thor_einsum_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_einsum_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_einsum_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_einsum_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
 )
 
 add_executable(thor_einsum_exact_planner_benchmark EXCLUDE_FROM_ALL

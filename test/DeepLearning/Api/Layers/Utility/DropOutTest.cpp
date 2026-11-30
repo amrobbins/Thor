@@ -9,6 +9,7 @@
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 
 #include "gtest/gtest.h"
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -177,8 +178,8 @@ TEST(UtilityApiLayers, DropOutSerializeDeserialize) {
     ThorImplementation::TensorDescriptor descriptor(ThorImplementation::DataType::UINT8, {4});
     ThorImplementation::Tensor dummyData(cpuPlacement, descriptor);
     archiveWriter.addArchiveFile("dummy", dummyData);
-    archiveWriter.createArchive("/tmp/", true);
-    shared_ptr<thor_file::TarReader> archiveReader = make_shared<thor_file::TarReader>("testModel", "/tmp/");
+    archiveWriter.createArchive(ThorTest::tempDirectory(), true);
+    shared_ptr<thor_file::TarReader> archiveReader = make_shared<thor_file::TarReader>("testModel", ThorTest::tempDirectory());
     Layer::deserialize(archiveReader, networkInputJ, &newNetwork);
     Layer::deserialize(archiveReader, dropOutJ, &newNetwork);
     Layer::deserialize(archiveReader, networkOutputJ, &newNetwork);

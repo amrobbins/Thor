@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <memory>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -202,7 +203,7 @@ TEST(Activations, SoftSignSerializeDeserialize) {
     ASSERT_EQ(stampedInput->getFeatureOutput().value(), stampedSoftSign->getFeatureInput().value());
     ASSERT_EQ(stampedSoftSign->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 TEST(Activations, SoftSignRegistered) {
@@ -259,5 +260,5 @@ TEST(Activations, SoftSignRegistered) {
     ASSERT_NE(stampedSoftSign, nullptr);
     ASSERT_EQ(stampedSoftSign->getLayerType(), "CustomLayer<SoftSign>");
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }

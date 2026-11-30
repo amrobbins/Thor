@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -72,10 +73,10 @@ TEST(UtilityApiLayers, ScaleGradientSerializeDeserializeAndStamp) {
     ThorImplementation::TensorPlacement cpuPlacement(ThorImplementation::TensorPlacement::MemDevices::CPU);
     ThorImplementation::Tensor dummyData(cpuPlacement, ThorImplementation::TensorDescriptor(ThorImplementation::DataType::UINT8, {1}));
     archiveWriter.addArchiveFile("dummy", dummyData);
-    archiveWriter.createArchive("/tmp/", true);
+    archiveWriter.createArchive(ThorTest::tempDirectory(), true);
 
     Network loadedNetwork("scale_gradient_loaded");
-    shared_ptr<thor_file::TarReader> archiveReader = make_shared<thor_file::TarReader>("scaleGradientModel", "/tmp/");
+    shared_ptr<thor_file::TarReader> archiveReader = make_shared<thor_file::TarReader>("scaleGradientModel", ThorTest::tempDirectory());
     Layer::deserialize(archiveReader, inputJ, &loadedNetwork);
     Layer::deserialize(archiveReader, scaleJ, &loadedNetwork);
     Layer::deserialize(archiveReader, outputJ, &loadedNetwork);

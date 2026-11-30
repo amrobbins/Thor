@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <memory>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -203,7 +204,7 @@ TEST(Activations, ExponentialSerializeDeserialize) {
     ASSERT_EQ(stampedInput->getFeatureOutput().value(), stampedExponential->getFeatureInput().value());
     ASSERT_EQ(stampedExponential->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 TEST(Activations, ExponentialRegistered) {
@@ -261,5 +262,5 @@ TEST(Activations, ExponentialRegistered) {
     ASSERT_NE(stampedExponential, nullptr);
     ASSERT_EQ(stampedExponential->getLayerType(), "CustomLayer<Exponential>");
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }

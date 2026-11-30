@@ -350,18 +350,26 @@ double storedValue(Impl::DataType dataType, uint64_t bits) {
     }
 }
 
-uint64_t clampedBits(Impl::DataType dataType, uint64_t bits, bool hasMin, double minValue, bool hasMax, double maxValue) {
+// The rule with the bounds' stored bits given (minBits / maxBits: storageBitsOf the bound).
+uint64_t clampedBitsWith(Impl::DataType dataType, uint64_t bits, bool hasMin, double minValue, uint64_t minBits, bool hasMax,
+                         double maxValue, uint64_t maxBits) {
     const double value = storedValue(dataType, bits);
     if (std::isnan(value)) {
         return bits;
     }
     if (hasMin && value < minValue) {
-        return Impl::Tensor::storageBitsOf(dataType, minValue);
+        return minBits;
     }
     if (hasMax && value > maxValue) {
-        return Impl::Tensor::storageBitsOf(dataType, maxValue);
+        return maxBits;
     }
     return bits;
+}
+
+uint64_t clampedBits(Impl::DataType dataType, uint64_t bits, bool hasMin, double minValue, bool hasMax, double maxValue) {
+    const uint64_t minBits = hasMin && !std::isnan(minValue) ? Impl::Tensor::storageBitsOf(dataType, minValue) : 0;
+    const uint64_t maxBits = hasMax && !std::isnan(maxValue) ? Impl::Tensor::storageBitsOf(dataType, maxValue) : 0;
+    return clampedBitsWith(dataType, bits, hasMin, minValue, minBits, hasMax, maxValue, maxBits);
 }
 
 uint64_t elementAt(const std::vector<uint8_t>& bytes, uint64_t i, uint64_t elementBytes) {
@@ -436,9 +444,13 @@ void expectClampsLikeTheRule(Impl::DataType dataType, const std::vector<uint8_t>
         uploadInto(device, input, stream);
         constraint.apply(device, stream);
         const std::vector<uint8_t> got = downloadBytes(device, stream);
+        // The bounds converted once, not once per clamped element. Single-threaded: the parallel runner already
+        // keeps every core busy, and thousands of short threaded loops oversubscribed it (1760: 0.9 -> 20 s).
+        const uint64_t minBits = hasMin && !std::isnan(minValue) ? Impl::Tensor::storageBitsOf(dataType, minValue) : 0;
+        const uint64_t maxBits = hasMax && !std::isnan(maxValue) ? Impl::Tensor::storageBitsOf(dataType, maxValue) : 0;
         for (uint64_t i = 0; i < elements; ++i) {
             const uint64_t in = elementAt(input, i, elementBytes);
-            const uint64_t want = clampedBits(dataType, in, hasMin, minValue, hasMax, maxValue);
+            const uint64_t want = clampedBitsWith(dataType, in, hasMin, minValue, minBits, hasMax, maxValue, maxBits);
             const uint64_t have = elementAt(got, i, elementBytes);
             if (have != want && failures++ < 10) {
                 ADD_FAILURE() << constraint.getConstraintType() << " min " << minValue << " max " << maxValue << " element " << i << " in 0x"

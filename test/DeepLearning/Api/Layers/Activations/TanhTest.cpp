@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <memory>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -202,7 +203,7 @@ TEST(Activations, TanhSerializeDeserialize) {
     ASSERT_EQ(stampedInput->getFeatureOutput().value(), stampedTanh->getFeatureInput().value());
     ASSERT_EQ(stampedTanh->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 TEST(Activations, TanhRegistered) {
@@ -259,5 +260,5 @@ TEST(Activations, TanhRegistered) {
     ASSERT_NE(stampedTanh, nullptr);
     ASSERT_EQ(stampedTanh->getLayerType(), "CustomLayer<Tanh>");
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }

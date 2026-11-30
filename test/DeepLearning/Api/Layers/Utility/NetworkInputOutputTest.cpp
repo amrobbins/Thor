@@ -9,6 +9,7 @@
 #include "Utilities/ComputeTopology/MachineEvaluator.h"
 
 #include "gtest/gtest.h"
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -225,8 +226,8 @@ TEST(UtilityApiLayers, NetworkInputOutputSerializeDeserialize) {
     ThorImplementation::Tensor dummyData(cpuPlacement, descriptor);
     archiveWriter.addArchiveFile("dummy", dummyData);
 
-    archiveWriter.createArchive("/tmp/", true);
-    shared_ptr<thor_file::TarReader> archiveReader = make_shared<thor_file::TarReader>("testModel", "/tmp/");
+    archiveWriter.createArchive(ThorTest::tempDirectory(), true);
+    shared_ptr<thor_file::TarReader> archiveReader = make_shared<thor_file::TarReader>("testModel", ThorTest::tempDirectory());
 
     Layer::deserialize(archiveReader, networkInputJ, &newNetwork);
     Layer::deserialize(archiveReader, networkOutputJ, &newNetwork);

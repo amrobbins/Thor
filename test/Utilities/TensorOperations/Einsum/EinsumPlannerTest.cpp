@@ -773,17 +773,19 @@ TEST(EinsumPlanner, ExactPlannerComposesSharedKBroadcastNormalization) {
 
 TEST(EinsumPlanner, ExactCostCanPreferMoreFlopsToAvoidLargeMaterialization) {
     const EinsumPlan plan =
-        EinsumPlanner::parseAndPlan("acb,cd,be->ade", {{1, 100, 2}, {100, 1}, {2, 1}});
+        EinsumPlanner::parseAndPlan("acb,cd,be->ade", {{2, 100, 2}, {100, 1}, {2, 1}});
 
     ASSERT_TRUE(plan.exact_contraction.has_value());
     const EinsumExactContractionPlan& exact = *plan.exact_contraction;
     ASSERT_EQ(exact.steps.size(), 2u);
 
     // Contracting operands 0 and 1 first has fewer arithmetic FMAs:
-    //   200 for acb,cd plus 2 for the final b contraction.
-    // But the interleaved acb matrix groups require materializing all 200 lhs
-    // elements. The backend-aware cost policy therefore chooses operand 0 with
-    // operand 2 first: 300 total FMAs, zero materialization.
+    //   400 for acb,cd plus 4 for the final b contraction.
+    // But acb's free group (a, b) does not flatten (c lies between a and b), so
+    // that order materializes all 400 lhs elements. The backend-aware cost policy
+    // therefore chooses operand 0 with operand 2 first: 600 total FMAs, zero
+    // materialization. (With a = 1 the group flattens and acb is read in place,
+    // transposed, from 1764.)
     const EinsumPairContractionPlan lower_flop_first =
         EinsumPlanner::planPair(plan.logical_operands[0],
                                 plan.logical_operands[1],
@@ -799,9 +801,9 @@ TEST(EinsumPlanner, ExactCostCanPreferMoreFlopsToAvoidLargeMaterialization) {
         minimum_first_materialization =
             std::min(minimum_first_materialization, materialization);
     }
-    EXPECT_EQ(minimum_first_materialization, 200u);
+    EXPECT_EQ(minimum_first_materialization, 400u);
 
-    EXPECT_EQ(exact.cost.matmul_fma_count, 300u);
+    EXPECT_EQ(exact.cost.matmul_fma_count, 600u);
     EXPECT_EQ(exact.cost.materialization_elements, 0u);
     EXPECT_EQ(exact.steps[0].result_source_mask, 5u);
 }

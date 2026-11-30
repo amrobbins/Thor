@@ -543,6 +543,92 @@ static bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage, size
     }
 }
 
+// A fused stage that only copies its one input in logical order: shape-only aliases (reshape, unsqueeze, squeeze),
+// casts to the input's own dtype and at most one strided view, of a dense input tensor. Its output is then the source
+// span's elements in row-major order, which Thor's dense copy (StridedCopy.h) writes with a tiled transpose or a row
+// copy. The fused kernel's index-mapped gather took 1.9-3.5x as long on a view that moves the innermost axis
+// (thor_einsum_benchmark, 1757-1759: einsum's permutations around a GEMM are such stages). Returns the source span,
+// else nothing (the fused kernel runs). A reshape of the view itself stays with the fused path, which rejects it.
+static std::optional<StridedSpan> denseCopySourceForFusedStage(const CompiledExecutionStage& stage,
+                                                               const std::vector<RuntimeInputValue>& stage_inputs) {
+    if (stage.kind != CompiledExecutionStage::Kind::FusedKernel || !stage.flat || stage.outputs.size() != 1 ||
+        stage_inputs.size() != 1 || stage.input_value_ids.size() != 1 || !runtimeInputIsTensor(stage_inputs[0]) ||
+        stage.outputs[0].materialized_layout != MaterializedTensorLayout::RowMajor) {
+        return std::nullopt;
+    }
+    const StridedSpan input = runtimeInputStridedSpan(stage_inputs[0]);
+    if (!input.isInitialized() || input.getTotalNumElements() == 0 || stage.outputDType(0) != input.getDataType()) {
+        return std::nullopt;
+    }
+
+    const PhysicalExpression& expr = stage.expr;
+    const ExprNode* view = nullptr;
+    bool reshape_since_cast = false;
+    uint32_t node_idx = stage.outputs[0].local_node_idx;
+    for (size_t visited = 0;; ++visited) {
+        if (node_idx >= expr.nodes.size() || visited > expr.nodes.size()) {
+            return std::nullopt;
+        }
+        const ExprNode& node = expr.nodes[node_idx];
+        if (node.rhs != UINT32_MAX || node.aux != UINT32_MAX) {
+            return std::nullopt;
+        }
+        if (node.op == ExprOp::INPUT) {
+            if (node.input_slot != 0) {
+                return std::nullopt;
+            }
+            break;
+        }
+        switch (node.op) {
+            case ExprOp::RESHAPE:
+                reshape_since_cast = true;
+                break;
+            case ExprOp::UNSQUEEZE:
+            case ExprOp::SQUEEZE:
+                break;
+            case ExprOp::CAST:
+                if (!node.output_dtype.has_value() || node.output_dtype.value() != input.getDataType()) {
+                    return std::nullopt;
+                }
+                reshape_since_cast = false;
+                break;
+            case ExprOp::STRIDED_VIEW:
+                if (view != nullptr || reshape_since_cast) {
+                    return std::nullopt;
+                }
+                view = &node;
+                break;
+            default:
+                return std::nullopt;
+        }
+        node_idx = node.lhs;
+    }
+
+    if (view == nullptr) {
+        // A span input is its own source; a reshape of a non-dense one is the fused path's to reject.
+        if (reshape_since_cast && !input.isDenseContiguous()) {
+            return std::nullopt;
+        }
+        return input;
+    }
+    // The view indexes its source's logical elements, which are a dense tensor's storage.
+    const Tensor* tensor = std::get_if<Tensor>(&stage_inputs[0]);
+    if (tensor == nullptr || !tensor->isDenseContiguous() || view->view_dims.empty() ||
+        view->view_dims.size() != view->view_strides.size()) {
+        return std::nullopt;
+    }
+    for (size_t axis = 0; axis < view->view_dims.size(); ++axis) {
+        if (view->view_dims[axis] == 0 || view->view_strides[axis] == 0) {
+            return std::nullopt;
+        }
+    }
+    try {
+        return StridedSpan(*tensor, view->view_element_offset, view->view_dims, view->view_strides);
+    } catch (const std::invalid_argument&) {
+        return std::nullopt;  // outside the tensor: the fused path reports it
+    }
+}
+
 static constexpr uint64_t EXPRESSION_COPY_DIM = 0;
 static constexpr uint64_t EXPRESSION_INFER_DIM = std::numeric_limits<uint64_t>::max();
 
@@ -12870,6 +12956,51 @@ StampedExecutionPlan FusedEquation::stampImpl(
                 if (stage.outputs.empty()) {
                     throw std::runtime_error("Fused stage requires at least one output.");
                 }
+                // A stage that only copies its input in logical order is Thor's dense copy instead
+                // (denseCopySourceForFusedStage). The output is the same tensor the fused kernel would write.
+                if (const std::optional<StridedSpan> copy_source = denseCopySourceForFusedStage(stage, stageInputs);
+                    copy_source.has_value() && !ragged_fused_flop_model.has_value() &&
+                    !logical_ragged_fused_flop_model.has_value() && !logical_ragged_fused_byte_model.has_value()) {
+                    const CompiledStageOutput& stageOutput = stage.outputs[0];
+                    std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
+                    auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
+                    if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
+                        verifyRequestedOutputLayout(requested_it->second, output_dims);
+                        output_dims = requested_it->second;
+                    }
+                    uint64_t output_elements = 1;
+                    for (uint64_t dim : output_dims) {
+                        output_elements *= dim;
+                    }
+                    const DataType output_dtype = stage.outputDType(0);
+                    const TensorPlacement outputPlacement = pickStageOutputPlacement(stageInputs, values);
+                    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+                    // A caller's output that the copy cannot write (another layout, or the source itself) goes to
+                    // the fused path, which checks it as before.
+                    const bool copies = !output_dims.empty() && output_elements == copy_source->getTotalNumElements() &&
+                                        outputPlacement == copy_source->getPlacement() &&
+                                        (!preallocated.has_value() ||
+                                         (preallocated->isInitialized() && preallocated->isDenseContiguous() &&
+                                          preallocated->getDataType() == output_dtype &&
+                                          preallocated->getDimensions() == output_dims &&
+                                          preallocated->getPlacement() == outputPlacement &&
+                                          preallocated->getTensorId() != copy_source->getSourceTensor().getTensorId()));
+                    if (copies) {
+                        const Tensor outputTensor = preallocated.has_value()
+                                                        ? preallocated.value()
+                                                        : Tensor(outputPlacement, TensorDescriptor(output_dtype, output_dims));
+                        Tensor destination = outputTensor;
+                        destination.reshape(copy_source->getDimensions());
+                        values[stageOutput.value_id] = outputTensor;
+                        producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+                        stampedStages.emplace_back(std::make_shared<StampedDenseCopy>(*copy_source, destination, stream),
+                                                   std::move(dependency_stage_indices),
+                                                   stage_flops,
+                                                   logical_stage_flops,
+                                                   logical_stage_bytes);
+                        break;
+                    }
+                }
                 std::vector<std::vector<uint64_t>> expected_output_dims(stage.outputs.size());
                 std::shared_ptr<CompiledEquation> compiledEq;
 
@@ -14205,6 +14336,25 @@ StampedExecutionPlan FusedEquation::stampImpl(
                             throw std::runtime_error(
                                 "Expression MATMUL layout cannot be consumed directly by cuBLASLt without "
                                 "materialization/postprocessing. Grouped MATMUL lowering does not materialize operands.");
+                        }
+
+                        // A row by a column (M = N = 1) is one dot product per batch entry: Thor's kernel
+                        // (BatchedDot.h) reads the operands at the device's rate, where cuBLASLt does not. Few dots stay
+                        // on cuBLASLt, as do scaled-by-runtime-scalar, accumulating and packed-row matmuls.
+                        if (!alpha_input.has_value() && !beta_input.has_value() && stage.matmul->beta == 0.0 &&
+                            stage.matmul->packed_row_binding == MatmulPackedRowBinding::None &&
+                            !rowPartitionOffsets.has_value() && stage.matmul->compute_dtype == DataType::FP32) {
+                            if (const std::optional<BatchedDotPlan> dotPlan =
+                                    planBatchedDot(layoutPlan, lhsOperand, rhsOperand, fullOutput, stage.matmul->alpha)) {
+                                auto stampedDot = std::make_shared<StampedBatchedDot>(
+                                    *dotPlan, lhsOperand, rhsOperand, fullOutput, stream);
+                                values[matrixStageOutput.value_id] = fullOutput;
+                                producer_stage_by_value_id[matrixStageOutput.value_id] =
+                                    static_cast<uint32_t>(stampedStages.size());
+                                stampedStages.emplace_back(
+                                    stampedDot, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+                                break;
+                            }
                         }
 
                         if (!layoutPlan.grouping.isSingleStridedBatch()) {

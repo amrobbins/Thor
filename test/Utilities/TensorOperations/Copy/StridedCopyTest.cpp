@@ -127,7 +127,14 @@ TEST(StridedCopy, PlansFollowTheCanonicalLayout) {
     EXPECT_EQ(f.x_dest_stride, 48U);
     EXPECT_EQ(f.v_source_stride, 64U);
     EXPECT_EQ(denseCopyPlanName(f), "transpose_p1_w2_t32x32_b0");
-    // The side grows with the vectors (about 512 tiles) up to a 128-byte tile row: 128 1-byte rows, 64 2-byte rows.
+    // From 4 MiB the side aims at 512 tiles (64 x 64, the 128-byte row); under 4 MiB at 1,024 (45 x 45), from the same
+    // smallest tile (1762).
+    EXPECT_EQ(denseCopyPlanName(hostPlan({1024, 2048}, {1, 1100}, 2)), "transpose_p1_w2_t64x64_b0");
+    EXPECT_EQ(DenseCopyInternal::workUnits(hostPlan({1024, 2048}, {1, 1100}, 2)), 512U);
+    EXPECT_EQ(denseCopyPlanName(hostPlan({1024, 2047}, {1, 1100}, 2)), "transpose_p1_w2_t45x45_b0");
+    EXPECT_EQ(DenseCopyInternal::workUnits(hostPlan({1024, 2047}, {1, 1100}, 2)), 1058U);
+    // The side grows with the vectors (about 512 tiles, 1,024 under 4 MiB) up to a 128-byte tile row: 128 1-byte rows,
+    // 64 2-byte rows.
     EXPECT_EQ(hostPlan({64, 48}, {1, 64}, 1).tile_x, 32U);
     DenseCopyPlan f1 = hostPlan({4096, 4096}, {1, 4096}, 1);
     EXPECT_EQ(f1.tile_x, 128U);
@@ -239,11 +246,11 @@ TEST(StridedCopy, PlansFollowTheCanonicalLayout) {
     EXPECT_EQ(g7.tile_x, 13U);  // the smallest square tile of 1,024 words or more (13 x 13 x 7 = 1,183)
     EXPECT_EQ(g7.tile_v, 13U);
     // The smallest side counts words. A short x is still the whole side, with v grown to keep 13 x 13 vectors; about
-    // 512 tiles or more and the side grows.
+    // 512 tiles or more (1,024 under 4 MiB) and the side grows.
     EXPECT_EQ(denseCopyPlanName(hostPlan({10, 1134, 7}, {7, 70, 1}, 4)), "transpose_p7_w4_t10x16_b0");
     EXPECT_EQ(DenseCopyInternal::workUnits(hostPlan({10, 1134, 7}, {7, 70, 1}, 4)), 71U);
     EXPECT_EQ(denseCopyPlanName(hostPlan({1768, 113, 3}, {3, 5304, 1}, 4)), "transpose_p3_w4_t19x19_b0_vfirst");
-    EXPECT_EQ(denseCopyPlanName(hostPlan({58, 5196, 3}, {3, 174, 1}, 4)), "transpose_p3_w4_t24x24_b0");
+    EXPECT_EQ(denseCopyPlanName(hostPlan({58, 5196, 3}, {3, 174, 1}, 4)), "transpose_p3_w4_t19x19_b0");  // 3.6 MB
     EXPECT_EQ(denseCopyPlanName(hostPlan({32, 337530, 5}, {5, 160, 1}, 4)), "transpose_p5_w4_t32x32_b0");
     EXPECT_EQ(denseCopyPlanName(hostPlan({4464, 179, 3}, {3, 13392, 1}, 1)), "transpose_p3_w1_t39x39_b0_vfirst");
     // Unpacked single bytes (1-byte words, p of 3, 5, 7) from 16 MiB take tile rows of 32 bytes (7 vectors of 5) and v
@@ -256,10 +263,16 @@ TEST(StridedCopy, PlansFollowTheCanonicalLayout) {
     EXPECT_EQ(denseCopyPlanName(hostPlan({3000, 2000, 3}, {3, 9000, 1}, 1)), "transpose_p3_w1_t11x900_b0");
     DenseCopyPlan g8 = hostPlan({40, 30, 8}, {8, 320, 1}, 4);  // a 32-byte row under 4 MiB: copied in order
     EXPECT_EQ(g8.family, DenseCopyFamily::RowCopy);
-    EXPECT_EQ(g8.word_bytes, 16U);
-    EXPECT_EQ(g8.p, 2U);
+    EXPECT_EQ(g8.word_bytes, 4U);  // up to 768 KiB, in 4-byte words (1761)
+    EXPECT_EQ(g8.p, 8U);
     EXPECT_EQ(g8.outer_dims, (std::vector<uint64_t>{40, 30}));
-    EXPECT_EQ(g8.outer_strides, (std::vector<uint64_t>{2, 80}));
+    EXPECT_EQ(g8.outer_strides, (std::vector<uint64_t>{8, 320}));
+    DenseCopyPlan g8_mid = hostPlan({400, 300, 8}, {8, 3200, 1}, 4);  // 3.8 MB: 16-byte words, one a thread
+    EXPECT_EQ(g8_mid.family, DenseCopyFamily::RowCopy);
+    EXPECT_EQ(g8_mid.word_bytes, 16U);
+    EXPECT_EQ(g8_mid.p, 2U);
+    EXPECT_EQ(g8_mid.outer_strides, (std::vector<uint64_t>{2, 800}));
+    EXPECT_EQ(DenseCopyInternal::rowCopyStepItems(g8_mid), 1U);
 
     // Rows of two to four 16-byte words (32, 48, 64 bytes) are transposed in a copy of 4 MiB or more.
     DenseCopyPlan wide = hostPlan({256, 512, 8}, {8, 2048, 1}, 4);  // 4 MiB of 32-byte rows
@@ -348,14 +361,14 @@ TEST(StridedCopy, PlansFollowTheCanonicalLayout) {
     EXPECT_EQ(planes(513, 15, 1).outer_dims, (std::vector<uint64_t>{2052, 15, 25}));
     EXPECT_EQ(planes(513, 15, 8).family, DenseCopyFamily::RowCopy);    // words, whatever their width
     EXPECT_EQ(planes(513, 26, 1).family, DenseCopyFamily::Transpose);  // 650 words a tile
-    EXPECT_EQ(std::string(denseCopyRevision()), "1395");  // the planner's row-copy counts only
+    EXPECT_EQ(std::string(denseCopyRevision()), "1762");  // small copies
     // The grid is one CTA per unit of work, 0 for a plan with none.
     EXPECT_EQ(DenseCopyInternal::gridOf(planes(512, 15, 1)), 2048U);
     EXPECT_EQ(DenseCopyInternal::gridOf(planes(513, 15, 1)), 188U);
     EXPECT_EQ(DenseCopyInternal::gridOf(hostPlan({70001, 31}, {41, 1}, 4)), 2120U);  // 1024 words a step
     // A row copy's words per thread (rowCopyStepItems): one 4-byte word or two 2-byte words up to 768 KiB, from 16 MiB
-    // and on single words over a sector apart, else 16 bytes a thread; 16 single bytes, four words of 8 or 16 bytes; no
-    // other count is compiled.
+    // and on single words over a sector apart, else 16 bytes a thread; 16 single bytes; one word of 8 or 16 bytes up to
+    // 4 MiB, else four; no other count is compiled.
     const DenseCopyPlan rows33 = hostPlan({40001}, {33}, 4);
     EXPECT_EQ(DenseCopyInternal::rowCopyStepItems(rows33), 1U);
     EXPECT_EQ(DenseCopyInternal::workUnits(rows33), 157U);
@@ -373,6 +386,8 @@ TEST(StridedCopy, PlansFollowTheCanonicalLayout) {
     EXPECT_EQ(DenseCopyInternal::rowCopyShortItems(4), 1U);
     EXPECT_EQ(DenseCopyInternal::rowCopyShortItems(2), 2U);
     EXPECT_EQ(DenseCopyInternal::rowCopyShortItems(1), 16U);
+    EXPECT_EQ(DenseCopyInternal::rowCopyShortItems(8), 1U);
+    EXPECT_EQ(DenseCopyInternal::rowCopyShortItems(16), 1U);
     // The short step by destination size, word and stride.
     EXPECT_EQ(DenseCopyInternal::rowCopyStepItems(hostPlan({70001, 31}, {41, 1}, 2)), 8U);    // 4.3 MB: long
     EXPECT_EQ(DenseCopyInternal::rowCopyStepItems(hostPlan({300001, 31}, {41, 1}, 2)), 2U);   // 18.6 MB: short
@@ -566,8 +581,8 @@ TEST(StridedCopy, EitherTileOrderAndHandTilesCopyTheSame) {
     }
 }
 
-// The row copy at each count the planner takes (each word width, the short and the long step of 2- and 4-byte words),
-// on the plan's grid and on 3 CTAs, bit for bit.
+// The row copy at each count the planner takes (each word width, the short and the long step of 2-, 4-, 8- and 16-byte
+// words), on the plan's grid and on 3 CTAs, bit for bit.
 TEST(StridedCopy, RowCopiesRunThePlannersWordsPerThread) {
     Stream stream(kGpu);
     struct Layout {
@@ -581,8 +596,11 @@ TEST(StridedCopy, RowCopiesRunThePlannersWordsPerThread) {
         {{7001, 31}, {41, 1}, DataType::FP16, 2, 2},     // 434 KB: the short step
         {{70001, 31}, {41, 1}, DataType::FP16, 2, 8},    // 4.3 MB: the long step
         {{70, 104, 12}, {3640, 35, 1}, DataType::FP8_E4M3, 1, 16},
-        {{20001, 4}, {6, 1}, DataType::FP32, 8, 4},      // rows of 16 bytes 24 bytes apart: 8-byte words
-        {{20001, 4}, {8, 1}, DataType::FP32, 16, 4},     // 32 bytes apart: 16-byte words
+        {{20001, 4}, {6, 1}, DataType::FP32, 4, 1},      // 320 KB of 16-byte rows: 4-byte words, the short step
+        {{100001, 4}, {6, 1}, DataType::FP32, 8, 1},     // 1.6 MB, rows 24 bytes apart: 8-byte words, one a thread
+        {{300001, 4}, {6, 1}, DataType::FP32, 8, 4},     // 4.8 MB: four a thread
+        {{100001, 4}, {8, 1}, DataType::FP32, 16, 1},    // 1.6 MB, 32 bytes apart: 16-byte words, one a thread
+        {{300001, 4}, {8, 1}, DataType::FP32, 16, 4},    // 4.8 MB: four a thread
     };
     for (const Layout& layout : layouts) {
         SCOPED_TRACE(describe(layout.dims, layout.strides, layout.dtype, 0));

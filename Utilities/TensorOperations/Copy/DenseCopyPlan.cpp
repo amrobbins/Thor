@@ -49,11 +49,14 @@ struct Tile {
 [[nodiscard]] Tile transposeTile(uint64_t x, uint64_t v, uint64_t vectors, uint64_t p, uint32_t word_bytes) {
     const uint64_t vector_bytes = p * word_bytes;
     const uint64_t full = std::max<uint64_t>(32, ceilDiv(128, vector_bytes));  // a tile row of 128 bytes or more
+    // A small copy of words of 2 bytes or more aims at more tiles (DenseCopyPlan.h, small copies).
+    const bool small = word_bytes >= 2 && vectors * vector_bytes < TRANSPOSE_SMALL_COPY_MAX_BYTES;
+    const uint64_t target_tiles = small ? TRANSPOSE_SMALL_COPY_TARGET_TILES : TRANSPOSE_TARGET_TILES;
     // The smallest side is the one whose square tile is TRANSPOSE_MIN_TILE_WORDS words (32 vectors of one word, 19 of
     // 3, 13 of 7), not 32 vectors whatever their width.
     uint64_t side = 1;
     while (side * side * p < TRANSPOSE_MIN_TILE_WORDS) ++side;
-    while (side < full && (side + 1) * (side + 1) * TRANSPOSE_TARGET_TILES <= vectors) ++side;
+    while (side < full && (side + 1) * (side + 1) * target_tiles <= vectors) ++side;
     const uint64_t area = side * side;
     Tile tile{std::min(x, side), std::min(v, side)};
     // A packed byte tile with TRANSPOSE_PACKED_MIN_BLOCKS 4 x 4 blocks or more keeps its sides (DenseCopyPlan.h).
@@ -238,6 +241,18 @@ DenseCopyPlan planLayout(const std::vector<uint64_t>& dims, const std::vector<ui
         }
     }
 
+    // A small row copy in words wider than 4 bytes takes 4-byte words (8-byte for 8-byte elements), so the short step
+    // of 1 KiB a CTA (DenseCopyPlan.h, small copies).
+    const uint32_t small_word = std::max<uint32_t>(element_bytes, 4);
+    if (word > small_word && total * element_bytes <= ROW_COPY_SHORT_MAX_BYTES) {
+        const uint64_t split = word / small_word;
+        word = small_word;
+        plan.word_bytes = word;
+        plan.words *= split;
+        plan.p *= split;
+        for (uint64_t& stride : outer_strides) stride *= split;
+    }
+
     // Single words of 4 bytes or fewer over two or more outer axes, packed 16 bytes to a store.
     const bool packed = plan.p == 1 && word <= 4 && outer.size() >= 2 && plan.words < MAX_32BIT_INDEX &&
                         destination_address % PACK_BYTES == 0;
@@ -271,7 +286,7 @@ uint64_t sharedBytes(const DenseCopyPlan& plan) {
 
 }  // namespace DenseCopyInternal
 
-const char* denseCopyRevision() { return "1395"; }
+const char* denseCopyRevision() { return "1762"; }
 
 std::string denseCopyPlanName(const DenseCopyPlan& plan) {
     const std::string w = "_w" + std::to_string(plan.word_bytes);

@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -132,32 +133,59 @@ RaggedInput makeInput(const Format& f, uint64_t rows, uint64_t capacity, uint64_
 }
 
 std::vector<float> reference(const RaggedInput& in, ReductionOp op) {
+    // Each column's accumulators take its rows in order, as before; the rows are walked in memory order ([rows, D]).
     const uint64_t segments = in.offsets.size() - 1, D = in.d;
     std::vector<float> out(segments * D);
-    for (uint64_t o = 0; o < segments * D; ++o) {
-        const uint64_t s = o / D, c = o % D;
+    std::vector<double> sum(D);
+    std::vector<float> lo(D), hi(D);
+    std::vector<char> nan(D);
+    for (uint64_t s = 0; s < segments; ++s) {
         const uint64_t begin = in.offsets[s], end = in.offsets[s + 1];
-        double sum = 0;
-        float lo = std::numeric_limits<float>::infinity(), hi = -std::numeric_limits<float>::infinity();
-        bool nan = false;
+        std::fill(sum.begin(), sum.end(), 0.0);
+        std::fill(lo.begin(), lo.end(), std::numeric_limits<float>::infinity());
+        std::fill(hi.begin(), hi.end(), -std::numeric_limits<float>::infinity());
+        std::fill(nan.begin(), nan.end(), 0);
         for (uint64_t r = begin; r < end; ++r) {
-            const float v = in.values[r * D + c];
-            if (std::isnan(v)) nan = true;
-            sum += v;
-            lo = std::min(lo, v);
-            hi = std::max(hi, v);
+            const float* row = in.values.data() + r * D;
+            for (uint64_t c = 0; c < D; ++c) {
+                const float v = row[c];
+                if (std::isnan(v)) nan[c] = 1;
+                sum[c] += v;
+                lo[c] = std::min(lo[c], v);
+                hi[c] = std::max(hi[c], v);
+            }
         }
-        switch (op) {
-            case ReductionOp::Sum: out[o] = nan ? NAN : static_cast<float>(sum); break;
-            case ReductionOp::Mean:
-                out[o] = end == begin ? 0.0f : (nan ? NAN : static_cast<float>(sum) / static_cast<float>(end - begin));
-                break;
-            case ReductionOp::Min: out[o] = nan ? NAN : lo; break;
-            default: out[o] = nan ? NAN : hi; break;
+        for (uint64_t c = 0; c < D; ++c) {
+            float& o = out[s * D + c];
+            switch (op) {
+                case ReductionOp::Sum: o = nan[c] ? NAN : static_cast<float>(sum[c]); break;
+                case ReductionOp::Mean:
+                    o = end == begin ? 0.0f
+                                     : (nan[c] ? NAN : static_cast<float>(sum[c]) / static_cast<float>(end - begin));
+                    break;
+                case ReductionOp::Min: o = nan[c] ? NAN : lo[c]; break;
+                default: o = nan[c] ? NAN : hi[c]; break;
+            }
         }
     }
     return out;
 }
+
+// The references of one input, each computed once: the loops over launch configurations (grids, tile caps, CTA budgets,
+// output dtypes) check every launch against the same answer.
+class References {
+   public:
+    explicit References(const RaggedInput& in) : in_(in) {}
+    const std::vector<float>& operator()(ReductionOp op) {
+        auto it = by_op_.find(op);
+        if (it == by_op_.end()) it = by_op_.emplace(op, reference(in_, op)).first;
+        return it->second;
+    }
+
+   private:
+    const RaggedInput& in_;
+    std::map<ReductionOp, std::vector<float>> by_op_;
+};
 
 std::vector<float> run(const RaggedInput& in, ReductionOp op, const RaggedKRShape& shape, uint32_t grid,
                        Stream& stream, DataType output_dtype = DataType::FP32, uint64_t garbage_seed = 7) {
@@ -215,6 +243,7 @@ TEST(RaggedKR, Fp8MatchesTheExactReferenceAcrossDistributionsShapesAndGrids) {
             const uint64_t rows = 1 + h % 60000;
             const uint64_t segments = 1 + A::mix(h) % (trial % 2 ? rows : 2000);
             const RaggedInput in = makeInput(f, rows, rows, segments, d, trial % 2 ? 8 : 4, 0, h, stream);
+            References refs(in);
             for (const RaggedKRShape shape : {RaggedKRShape{16, 0}, RaggedKRShape{16, 0, false},
                                               RaggedKRShape{16, 0, true, 40}}) {
                 const uint32_t persistent = raggedKRGrid(shape, f.dtype, 0);
@@ -223,7 +252,7 @@ TEST(RaggedKR, Fp8MatchesTheExactReferenceAcrossDistributionsShapesAndGrids) {
                         const std::string what = std::string(f.name) + " " + A::distributionName(d) + " seed " +
                                                  std::to_string(h) + " " + raggedKRShapeName(shape) + " grid " +
                                                  std::to_string(grid) + " " + opName(op);
-                        expectExact(run(in, op, shape, grid, stream), reference(in, op), what);
+                        expectExact(run(in, op, shape, grid, stream), refs(op), what);
                     }
                 }
             }
@@ -240,9 +269,10 @@ TEST(RaggedKR, Fp8IgnoresInactiveCapacityAndGarbageWorkspaceAtAnyAlignment) {
             const uint64_t rows = 5000 + h % 5000;
             const RaggedInput in =
                 makeInput(f, rows, rows + rows / 2, 1 + h % 300, A::Distribution::Pareto, 4, misalign, h, stream);
+            References refs(in);
             for (ReductionOp op : OPS) {
                 const std::string what = std::string(f.name) + " misalign " + std::to_string(misalign) + " " + opName(op);
-                expectExact(run(in, op, RaggedKRShape{16, 0}, 37, stream, DataType::FP32, h), reference(in, op), what);
+                expectExact(run(in, op, RaggedKRShape{16, 0}, 37, stream, DataType::FP32, h), refs(op), what);
             }
         }
     }
@@ -255,9 +285,10 @@ TEST(RaggedKR, Fp8PropagatesNaNAndRepeatsBitForBit) {
         const uint64_t rows = 40000;
         const std::vector<uint64_t> nan_rows{5, 777, 20000, 39999};
         const RaggedInput in = makeInput(f, rows, rows, 600, A::Distribution::Random, 4, 0, 0xBEEF, stream, nan_rows);
+        References refs(in);
         for (ReductionOp op : OPS) {
             const std::vector<float> first = run(in, op, RaggedKRShape{16, 0}, 23, stream);
-            expectExact(first, reference(in, op), std::string(f.name) + " NaN " + opName(op));
+            expectExact(first, refs(op), std::string(f.name) + " NaN " + opName(op));
             const std::vector<float> again = run(in, op, RaggedKRShape{16, 0}, 23, stream, DataType::FP32, 99);
             for (size_t s = 0; s < first.size(); ++s) {
                 uint32_t a, b;
@@ -306,10 +337,11 @@ TEST(RaggedKR, Fp8StoresNarrowOutputDtypes) {
     // And from 16- and 32-bit inputs.
     for (const Format& f : {FORMATS[0], WIDE_FORMATS[0], WIDE_FORMATS[2]}) {
         const RaggedInput in = makeInput(f, 3000, 3000, 1000, A::Distribution::Uniform, 4, 0, 42, stream);
+        References refs(in);
         for (DataType out : {DataType::FP16, DataType::BF16, DataType::FP8_E4M3, DataType::FP32}) {
             for (ReductionOp op : {ReductionOp::Min, ReductionOp::Max, ReductionOp::Sum}) {
                 if (out == DataType::FP8_E4M3 && op == ReductionOp::Sum) continue;
-                expectExact(run(in, op, RaggedKRShape{16, 0}, 11, stream, out), reference(in, op),
+                expectExact(run(in, op, RaggedKRShape{16, 0}, 11, stream, out), refs(op),
                             std::string(f.name) + " output dtype " + std::to_string(static_cast<int>(out)) + " " +
                                 opName(op));
             }
@@ -400,6 +432,7 @@ TEST(RaggedKR, Fp8ComponentsMatchTheExactReferenceForEveryD) {
         const uint64_t rows = 1 + h % 20000;
         const uint64_t segments = 1 + A::mix(h) % (D % 3 == 0 ? rows : 1500);
         const RaggedInput in = makeInput(f, rows, rows + D, segments, d, D % 2 ? 8 : 4, D % 16, h, stream, {}, D);
+        References refs(in);
         const RaggedKRShape shape{16, 0};
         const uint32_t persistent = raggedKRGrid(shape, f.dtype, 0, static_cast<uint32_t>(D));
         for (uint32_t grid : {1U, 7U, 64U, persistent}) {
@@ -407,7 +440,7 @@ TEST(RaggedKR, Fp8ComponentsMatchTheExactReferenceForEveryD) {
                 const std::string what = std::string(f.name) + " D " + std::to_string(D) + " " +
                                          A::distributionName(d) + " seed " + std::to_string(h) + " grid " +
                                          std::to_string(grid) + " " + opName(op);
-                expectExact(run(in, op, shape, grid, stream), reference(in, op), what);
+                expectExact(run(in, op, shape, grid, stream), refs(op), what);
             }
         }
     }
@@ -422,9 +455,10 @@ TEST(RaggedKR, Fp8ComponentsPropagateNaNRepeatAndHandleEmptyAndDenseSegments) {
         const RaggedInput in =
             makeInput(FORMATS[0], 30000, 30000, 500, A::Distribution::Random, 4, 5, 0xBEEF + D, stream,
                       {5 * D + 1, 777 * D + D - 1, 29999 * D}, D);
+        References refs(in);
         for (ReductionOp op : OPS) {
             const std::vector<float> first = run(in, op, RaggedKRShape{16, 0}, 23, stream);
-            expectExact(first, reference(in, op), "D " + std::to_string(D) + " NaN " + opName(op));
+            expectExact(first, refs(op), "D " + std::to_string(D) + " NaN " + opName(op));
             const std::vector<float> again = run(in, op, RaggedKRShape{16, 0}, 23, stream, DataType::FP32, 99);
             for (size_t o = 0; o < first.size(); ++o) {
                 uint32_t a, b;
@@ -519,6 +553,7 @@ TEST(RaggedKR, WideMatchesTheExactReferenceAcrossDistributionsShapesAndGrids) {
             const uint64_t rows = 1 + h % 60000;
             const uint64_t segments = 1 + A::mix(h) % (trial % 2 ? rows : 2000);
             const RaggedInput in = makeInput(f, rows, rows, segments, d, trial % 2 ? 8 : 4, 0, h, stream);
+            References refs(in);
             for (const RaggedKRShape shape : {RaggedKRShape{16, 0}, RaggedKRShape{16, 0, false}}) {
                 const uint32_t persistent = raggedKRGrid(shape, f.dtype, 0);
                 for (uint32_t grid : {1U, 7U, 64U, persistent}) {
@@ -526,7 +561,7 @@ TEST(RaggedKR, WideMatchesTheExactReferenceAcrossDistributionsShapesAndGrids) {
                         const std::string what = std::string(f.name) + " " + A::distributionName(d) + " seed " +
                                                  std::to_string(h) + " " + raggedKRShapeName(shape) + " grid " +
                                                  std::to_string(grid) + " " + opName(op);
-                        expectExact(run(in, op, shape, grid, stream), reference(in, op), what);
+                        expectExact(run(in, op, shape, grid, stream), refs(op), what);
                     }
                 }
             }
@@ -546,20 +581,22 @@ TEST(RaggedKR, WideIgnoresInactiveCapacityAtAnyAlignmentAndPropagatesNaN) {
                 const uint64_t rows = 3000 + h % 5000;
                 const RaggedInput in = makeInput(f, rows, rows + rows / 2, 1 + h % 300, A::Distribution::Pareto, 4,
                                                  misalign, h, stream, {}, D);
+                References refs(in);
                 for (ReductionOp op : OPS) {
                     const std::string what = std::string(f.name) + " D " + std::to_string(D) + " misalign " +
                                              std::to_string(misalign) + " " + opName(op);
-                    expectExact(run(in, op, RaggedKRShape{16, 0}, 37, stream, DataType::FP32, h), reference(in, op),
+                    expectExact(run(in, op, RaggedKRShape{16, 0}, 37, stream, DataType::FP32, h), refs(op),
                                 what);
                 }
             }
             const uint64_t rows = 30000;
             const RaggedInput in = makeInput(f, rows, rows, 600, A::Distribution::Random, 4, 0, 0xBEEF + D, stream,
                                              {5 * D, 777 * D + D - 1, 20000 * D + D / 2, rows * D - 1}, D);
+            References refs(in);
             for (ReductionOp op : OPS) {
                 const std::string what = std::string(f.name) + " D " + std::to_string(D) + " NaN " + opName(op);
                 const std::vector<float> first = run(in, op, RaggedKRShape{16, 0}, 23, stream);
-                expectExact(first, reference(in, op), what);
+                expectExact(first, refs(op), what);
                 const std::vector<float> again = run(in, op, RaggedKRShape{16, 0}, 23, stream, DataType::FP32, 99);
                 for (size_t o = 0; o < first.size(); ++o) {
                     uint32_t a, b;
@@ -587,6 +624,7 @@ TEST(RaggedKR, WideComponentsMatchTheExactReferenceForEveryD) {
             const uint64_t misalign = (D * f.bytes) % 16;
             const RaggedInput in =
                 makeInput(f, rows, rows + D, segments, d, D % 2 ? 8 : 4, misalign, h, stream, {}, D);
+            References refs(in);
             const RaggedKRShape shape{16, 0};
             const uint32_t persistent = raggedKRGrid(shape, f.dtype, 0, static_cast<uint32_t>(D));
             for (uint32_t grid : {1U, 7U, 64U, persistent}) {
@@ -594,7 +632,7 @@ TEST(RaggedKR, WideComponentsMatchTheExactReferenceForEveryD) {
                     const std::string what = std::string(f.name) + " D " + std::to_string(D) + " " +
                                              A::distributionName(d) + " seed " + std::to_string(h) + " grid " +
                                              std::to_string(grid) + " " + opName(op);
-                    expectExact(run(in, op, shape, grid, stream), reference(in, op), what);
+                    expectExact(run(in, op, shape, grid, stream), refs(op), what);
                 }
             }
         }
@@ -629,6 +667,7 @@ TEST(RaggedKR, RkMatchesTheExactReferenceForEveryDAndTileCap) {
         const uint64_t rows = 1 + h % std::max<uint64_t>(64, 3000000 / D);
         const uint64_t segments = 1 + A::mix(h) % (t % 3 == 0 ? rows : 700);
         const RaggedInput in = makeInput(f, rows, rows + 3, segments, d, t % 2 ? 8 : 4, D % 16, h, stream, {}, D);
+        References refs(in);
         for (size_t c = 0; c < 3; ++c) {
             RaggedRKShape shape;
             shape.tile_bytes = caps[(t + c) % 6];
@@ -637,7 +676,7 @@ TEST(RaggedKR, RkMatchesTheExactReferenceForEveryDAndTileCap) {
                     const std::string what = std::string(f.name) + " D " + std::to_string(D) + " " +
                                              A::distributionName(d) + " seed " + std::to_string(h) + " " +
                                              raggedRKShapeName(shape) + " ctas " + std::to_string(ctas) + " " + opName(op);
-                    expectExact(runRK(in, op, shape, ctas, stream), reference(in, op), what);
+                    expectExact(runRK(in, op, shape, ctas, stream), refs(op), what);
                 }
             }
         }
@@ -658,9 +697,10 @@ TEST(RaggedKR, RkIgnoresInactiveCapacityPropagatesNaNAndHandlesEmptyAndDenseSegm
             const RaggedInput in =
                 makeInput(FORMATS[1], rows, rows + rows / 2, 1 + h % 300, A::Distribution::Pareto, 4, misalign, h, stream,
                           {}, D);
+            References refs(in);
             for (ReductionOp op : OPS) {
                 const std::string what = "D " + std::to_string(D) + " misalign " + std::to_string(misalign) + " " + opName(op);
-                expectExact(runRK(in, op, RaggedRKShape{}, 37, stream, DataType::FP32, h), reference(in, op), what);
+                expectExact(runRK(in, op, RaggedRKShape{}, 37, stream, DataType::FP32, h), refs(op), what);
             }
         }
         const uint64_t rows = D > 100 ? 3000 : 30000;
@@ -734,10 +774,11 @@ TEST(RaggedKR, RkVectorEndStoresMatchTheScalarConversionsForEveryOutputDtype) {
         const Format& f = FORMATS[D % 2];
         const RaggedInput in = makeInput(f, rows, rows + 5, rows / (1 + D % 3), A::Distribution::Random, D % 2 ? 8 : 4,
                                          D % 16, h, stream, {3 * D + 2, (rows / 2) * D + D - 1}, D);
+        References refs(in);
         for (ReductionOp op : OPS) {
             for (uint32_t ctas : {7U, full}) {
                 const std::vector<float> wide = runRK(in, op, RaggedRKShape{}, ctas, stream);
-                expectExact(wide, reference(in, op), "D " + std::to_string(D) + " fp32 " + opName(op));
+                expectExact(wide, refs(op), "D " + std::to_string(D) + " fp32 " + opName(op));
                 for (DataType out : {DataType::FP16, DataType::BF16, DataType::FP8_E4M3, DataType::FP8_E5M2}) {
                     std::vector<float> expected(wide.size());
                     for (size_t o = 0; o < wide.size(); ++o) expected[o] = narrow(out, wide[o]);
@@ -782,7 +823,7 @@ TEST(RaggedKR, RkWideInputsMatchTheExactReferenceForEveryDTileCapAndOutput) {
             const uint64_t misalign = (e * (D + t)) % 16 / e * e;
             const RaggedInput in = makeInput(f, rows, rows + 3, segments, d, (t + fi) % 2 ? 8 : 4, misalign, h, stream,
                                              {}, D);
-            const std::vector<float> expected = reference(in, ReductionOp::Sum);
+            References refs(in);
             for (size_t c = 0; c < 2; ++c) {
                 RaggedRKShape shape;
                 shape.tile_bytes = caps[(t + c + fi) % 6];
@@ -792,8 +833,7 @@ TEST(RaggedKR, RkWideInputsMatchTheExactReferenceForEveryDTileCapAndOutput) {
                                                  A::distributionName(d) + " seed " + std::to_string(h) + " " +
                                                  raggedRKShapeName(shape) + " ctas " + std::to_string(ctas) + " " +
                                                  opName(op);
-                        expectExact(runRK(in, op, shape, ctas, stream),
-                                    op == ReductionOp::Sum ? expected : reference(in, op), what);
+                        expectExact(runRK(in, op, shape, ctas, stream), refs(op), what);
                     }
                 }
             }
@@ -1140,24 +1180,50 @@ ArgInput makeArgInput(const Format& f, uint64_t rows, uint64_t capacity, uint64_
 }
 
 std::vector<uint64_t> argReference(const ArgInput& in, ArgReductionOp op, DataType index_dtype) {
+    // Each column's rows in order, as before (the first NaN wins: a column stops at it); the rows are walked in memory
+    // order ([rows, D]).
     const uint64_t segments = in.offsets.size() - 1, D = in.d;
     const uint64_t sentinel = index_dtype == DataType::UINT64 ? ~uint64_t{0} : uint64_t{0xFFFFFFFFU};
     std::vector<uint64_t> out(segments * D, sentinel);
+    std::vector<uint64_t> best(D);
+    std::vector<char> stopped(D);
     for (uint64_t s = 0; s < segments; ++s) {
         const uint64_t begin = in.offsets[s], end = in.offsets[s + 1];
         if (begin == end) continue;
-        for (uint64_t c = 0; c < D; ++c) {
-            uint64_t best = begin;
-            for (uint64_t r = begin + 1; r < end; ++r) {
-                const float v = in.values[r * D + c], b = in.values[best * D + c];
-                if (std::isnan(b)) break;  // the first NaN wins
-                if (std::isnan(v) || (op == ArgReductionOp::ArgMin ? v < b : v > b)) best = r;
+        std::fill(best.begin(), best.end(), begin);
+        std::fill(stopped.begin(), stopped.end(), 0);
+        for (uint64_t r = begin + 1; r < end; ++r) {
+            const float* row = in.values.data() + r * D;
+            for (uint64_t c = 0; c < D; ++c) {
+                if (stopped[c]) continue;
+                const float v = row[c], b = in.values[best[c] * D + c];
+                if (std::isnan(b)) {
+                    stopped[c] = 1;
+                    continue;
+                }
+                if (std::isnan(v) || (op == ArgReductionOp::ArgMin ? v < b : v > b)) best[c] = r;
             }
-            out[s * D + c] = best * D + c;  // the packed index
         }
+        for (uint64_t c = 0; c < D; ++c) out[s * D + c] = best[c] * D + c;  // the packed index
     }
     return out;
 }
+
+// The same for ARG references, by operation and index dtype.
+class ArgReferences {
+   public:
+    explicit ArgReferences(const ArgInput& in) : in_(in) {}
+    const std::vector<uint64_t>& operator()(ArgReductionOp op, DataType index_dtype) {
+        const std::pair<ArgReductionOp, DataType> key{op, index_dtype};
+        auto it = by_key_.find(key);
+        if (it == by_key_.end()) it = by_key_.emplace(key, argReference(in_, op, index_dtype)).first;
+        return it->second;
+    }
+
+   private:
+    const ArgInput& in_;
+    std::map<std::pair<ArgReductionOp, DataType>, std::vector<uint64_t>> by_key_;
+};
 
 std::vector<uint64_t> runArg(const ArgInput& in, ArgReductionOp op, const RaggedKRShape& shape, uint32_t grid,
                              Stream& stream, DataType index_dtype = DataType::UINT32, uint64_t garbage_seed = 7) {
@@ -1196,6 +1262,7 @@ TEST(RaggedKR, ArgMatchesTheReferenceForRandomBitsSpecialsAndTies) {  // every A
             const uint64_t rows = 1 + h % 70000;
             const uint64_t segments = 1 + A::mix(h) % (trial % 2 ? rows : 3000);
             const ArgInput in = makeArgInput(f, rows, rows, segments, d, trial % 2 ? 8 : 4, 0, h, pool, stream);
+            ArgReferences arg_refs(in);
             for (const RaggedKRShape shape : {RaggedKRShape{16, 0}, RaggedKRShape{16, 0, false}}) {
                 const uint32_t persistent = raggedKRArgGrid(shape, f.dtype, 0);
                 for (uint32_t grid : {1U, 2U, 7U, 64U, persistent}) {
@@ -1205,7 +1272,7 @@ TEST(RaggedKR, ArgMatchesTheReferenceForRandomBitsSpecialsAndTies) {  // every A
                                                      std::to_string(pool) + " seed " + std::to_string(h) + " " +
                                                      raggedKRShapeName(shape) + " grid " + std::to_string(grid) + " " +
                                                      argOpName(op) + (index == DataType::UINT64 ? " u64" : " u32");
-                            expectIndices(runArg(in, op, shape, grid, stream, index), argReference(in, op, index), what);
+                            expectIndices(runArg(in, op, shape, grid, stream, index), arg_refs(op, index), what);
                         }
                     }
                 }
@@ -1236,13 +1303,14 @@ TEST(RaggedKR, ArgTiesSplitAcrossCtasGoToTheLowestIndex) {  // every ARG format
             for (uint64_t r = 0; r < rows; ++r) set.emplace_back(r, c.bytes[r % c.bytes.size()]);
             for (uint64_t segments : {1ULL, 3ULL, 40ULL}) {
                 const ArgInput in = makeArgInput(f, rows, rows, segments, A::Distribution::Uniform, 4, 5, 9, 1, stream, set);
+                ArgReferences arg_refs(in);
                 for (uint32_t grid : {2U, 13U, 300U, raggedKRArgGrid(RaggedKRShape{16, 0}, f.dtype, 0)}) {
                     for (ArgReductionOp op : ARG_OPS) {
                         const std::vector<uint64_t> got = runArg(in, op, RaggedKRShape{16, 0}, grid, stream);
                         const std::string what = std::string(f.name) + " " + c.name + " segments " +
                                                  std::to_string(segments) + " grid " + std::to_string(grid) + " " +
                                                  argOpName(op);
-                        expectIndices(got, argReference(in, op, DataType::UINT32), what);
+                        expectIndices(got, arg_refs(op, DataType::UINT32), what);
                         for (uint64_t s = 0; s < segments; ++s) {  // every row ties: each segment's first row
                             if (in.offsets[s] < in.offsets[s + 1]) {
                                 ASSERT_EQ(got[s], in.offsets[s]) << what;
@@ -1279,10 +1347,11 @@ TEST(RaggedKR, ArgIgnoresInactiveCapacityGarbageWorkspaceAndRepeats) {  // every
             // The inactive capacity is NaN, which would win every segment that read it.
             const ArgInput in =
                 makeArgInput(f, rows, rows + rows / 2, 1 + h % 300, A::Distribution::Pareto, 4, misalign, h, 2, stream);
+            ArgReferences arg_refs(in);
             for (ArgReductionOp op : ARG_OPS) {
                 const std::string what = std::string(f.name) + " misalign " + std::to_string(misalign) + " " + argOpName(op);
                 const std::vector<uint64_t> first = runArg(in, op, RaggedKRShape{16, 0}, 37, stream, DataType::UINT32, h);
-                expectIndices(first, argReference(in, op, DataType::UINT32), what);
+                expectIndices(first, arg_refs(op, DataType::UINT32), what);
                 expectIndices(runArg(in, op, RaggedKRShape{16, 0}, 37, stream, DataType::UINT32, h + 1), first,
                               what + " repeat");
             }
@@ -1439,6 +1508,7 @@ TEST(RaggedKR, ArgComponentsMatchTheReferenceForEveryD) {  // every ARG format, 
             const uint64_t segments = 1 + A::mix(h) % (D % 2 ? rows : 1500);
             const ArgInput in = makeArgInput(f, rows, rows + rows / 3, segments, d, D % 2 ? 8 : 4, h % 16, h, pool,
                                              stream, {}, D);
+            ArgReferences arg_refs(in);
             const RaggedKRShape shape{16, 0};
             for (uint32_t grid : {1U, 3U, 64U, raggedKRArgGrid(shape, f.dtype, 0, static_cast<uint32_t>(D))}) {
                 for (ArgReductionOp op : ARG_OPS) {
@@ -1446,7 +1516,7 @@ TEST(RaggedKR, ArgComponentsMatchTheReferenceForEveryD) {  // every ARG format, 
                     const std::string what = std::string(f.name) + " D " + std::to_string(D) + " " +
                                              A::distributionName(d) + " pool " + std::to_string(pool) + " seed " +
                                              std::to_string(h) + " grid " + std::to_string(grid) + " " + argOpName(op);
-                    expectIndices(runArg(in, op, shape, grid, stream, index), argReference(in, op, index), what);
+                    expectIndices(runArg(in, op, shape, grid, stream, index), arg_refs(op, index), what);
                 }
             }
         }
@@ -1469,12 +1539,13 @@ TEST(RaggedKR, ArgComponentsTiesSplitAcrossCtasGoToTheLowestIndex) {  // every A
                 set.emplace_back(e, c % 3 == 0 ? x.one : (c % 3 == 1 ? x.nan_a : (e % 2 ? x.negative_zero : 0U)));
             }
             const ArgInput in = makeArgInput(f, rows, rows, 3, A::Distribution::Uniform, 4, 1, 5, 1, stream, set, D);
+            ArgReferences arg_refs(in);
             for (uint32_t grid : {2U, 13U, 300U}) {
                 for (ArgReductionOp op : ARG_OPS) {
                     const std::vector<uint64_t> got = runArg(in, op, RaggedKRShape{16, 0}, grid, stream);
                     const std::string what = std::string(f.name) + " D " + std::to_string(D) + " grid " +
                                              std::to_string(grid) + " " + argOpName(op);
-                    expectIndices(got, argReference(in, op, DataType::UINT32), what);
+                    expectIndices(got, arg_refs(op, DataType::UINT32), what);
                     for (uint64_t s = 0; s < 3; ++s) {
                         for (uint64_t c = 0; c < D; ++c) {
                             ASSERT_EQ(got[s * D + c], in.offsets[s] * D + c) << what;
@@ -1534,6 +1605,7 @@ TEST(RaggedKR, RkArgMatchesTheReferenceForEveryDTileCapAndIndex) {
         const uint64_t rows = 1 + h % std::max<uint64_t>(64, 2000000 / (D * f.bytes));
         const uint64_t segments = 1 + A::mix(h) % (t % 3 == 0 ? rows : 700);
         const ArgInput in = makeArgInput(f, rows, rows + 3, segments, d, t % 2 ? 8 : 4, D % 16, h, pool, stream, {}, D);
+        ArgReferences arg_refs(in);
         for (size_t c = 0; c < 2; ++c) {
             RaggedRKShape shape;
             shape.tile_bytes = caps[(t + c) % 6];
@@ -1544,7 +1616,7 @@ TEST(RaggedKR, RkArgMatchesTheReferenceForEveryDTileCapAndIndex) {
                                              A::distributionName(d) + " pool " + std::to_string(pool) + " seed " +
                                              std::to_string(h) + " " + raggedRKShapeName(shape) + " ctas " +
                                              std::to_string(ctas) + " " + argOpName(op);
-                    expectIndices(runRKArg(in, op, shape, ctas, stream, index), argReference(in, op, index), what);
+                    expectIndices(runRKArg(in, op, shape, ctas, stream, index), arg_refs(op, index), what);
                 }
             }
         }
@@ -1569,6 +1641,7 @@ TEST(RaggedKR, RkArgTiesSplitAcrossCtasGoToTheLowestIndex) {  // FP16 / BF16 too
                                                : (c % 3 == 1 ? nans[r % 3] : (r % 2 ? x.negative_zero : 0U)));
             }
             const ArgInput in = makeArgInput(f, rows, rows, 3, A::Distribution::Uniform, 4, 1, 5, 1, stream, set, D);
+            ArgReferences arg_refs(in);
             for (const RaggedRKShape shape : {RaggedRKShape{}, RaggedRKShape{32}}) {
                 for (uint32_t ctas : {2U, 13U, 300U}) {
                     for (ArgReductionOp op : ARG_OPS) {
@@ -1576,7 +1649,7 @@ TEST(RaggedKR, RkArgTiesSplitAcrossCtasGoToTheLowestIndex) {  // FP16 / BF16 too
                         const std::string what = std::string(f.name) + " D " + std::to_string(D) + " " +
                                                  raggedRKShapeName(shape) + " ctas " + std::to_string(ctas) + " " +
                                                  argOpName(op);
-                        expectIndices(got, argReference(in, op, DataType::UINT32), what);
+                        expectIndices(got, arg_refs(op, DataType::UINT32), what);
                         for (uint64_t s = 0; s < 3; ++s)
                             for (uint64_t c = 0; c < D; ++c) ASSERT_EQ(got[s * D + c], in.offsets[s] * D + c) << what;
                     }
@@ -1622,11 +1695,12 @@ TEST(RaggedKR, RkArgIgnoresInactiveCapacityEmptySegmentsPartsAndTheContract) {
             const uint64_t rows = 500 + h % (D > 100 ? 2000 : 20000);
             const ArgInput in = makeArgInput(f, rows, rows + rows / 2, 1 + h % 300, A::Distribution::Pareto, 4,
                                              misalign, h, 2, stream, {}, D);
+            ArgReferences arg_refs(in);
             for (ArgReductionOp op : ARG_OPS) {
                 const std::string what = std::string(f.name) + " D " + std::to_string(D) + " misalign " +
                                          std::to_string(misalign) + " " + argOpName(op);
                 const std::vector<uint64_t> first = runRKArg(in, op, RaggedRKShape{}, 37, stream, DataType::UINT32, h);
-                expectIndices(first, argReference(in, op, DataType::UINT32), what);
+                expectIndices(first, arg_refs(op, DataType::UINT32), what);
                 expectIndices(runRKArg(in, op, RaggedRKShape{}, 37, stream, DataType::UINT32, h + 1), first,
                               what + " repeat");
             }

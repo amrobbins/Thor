@@ -565,17 +565,14 @@ void validateStridedBatchLayoutForGemm(const CublasStridedBatchConfig &batchConf
         return;
     }
 
-    const uint64_t spanA = matrixStorageSpanElements(rowsA, colsA, ldA);
-    const uint64_t spanB = matrixStorageSpanElements(rowsB, colsB, ldB);
-    const uint64_t spanC = matrixStorageSpanElements(rowsC, colsC, ldC);
+    // Only D is written, so only D's batches must not overlap: its stride must step past a whole matrix. A, B and C are
+    // read, so any stride works: zero (broadcast), or one under the matrix's span when the matrices interleave (an
+    // einsum's bqhd heads, a column block of each row; Expression's BatchedMatmulPlan, 1764). Their storage is still
+    // checked against the whole batch (stridedBatchStorageSpanElements). A C that is D has D's stride.
+    (void)matrixStorageSpanElements(rowsA, colsA, ldA);
+    (void)matrixStorageSpanElements(rowsB, colsB, ldB);
+    (void)matrixStorageSpanElements(rowsC, colsC, ldC);
     const uint64_t spanD = matrixStorageSpanElements(rowsD, colsD, ldD);
-
-    auto validateInputStride = [](int64_t stride, uint64_t span) {
-        THOR_THROW_IF_FALSE(stride == 0 || static_cast<uint64_t>(stride) >= span);
-    };
-    validateInputStride(batchConfig.strideA, spanA);
-    validateInputStride(batchConfig.strideB, spanB);
-    validateInputStride(batchConfig.strideC, spanC);
     THOR_THROW_IF_FALSE(static_cast<uint64_t>(batchConfig.strideD) >= spanD);
 }
 

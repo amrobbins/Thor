@@ -521,6 +521,7 @@ struct MatrixOperandLayoutPlan {
     MatmulTensorLayout layout;
     bool transpose = false;
     bool materialize = false;
+    bool reordered = false;  // a view of an operand whose labels are not in [batch..., group..., group...] order
 };
 
 struct MatrixExpressionLayoutPlan {
@@ -593,8 +594,9 @@ struct FlattenedLogicalGroup {
     const std::vector<int32_t>& first_matrix_group,
     const std::vector<int32_t>& second_matrix_group,
     uint64_t logical_rows,
-    uint64_t logical_columns) {
-    if (!plan.matrix_multiply.has_value() || operand_plan.requires_materialized_permutation) {
+    uint64_t logical_columns,
+    bool* reordered) {
+    if (!plan.matrix_multiply.has_value()) {
         return std::nullopt;
     }
     const EinsumMatrixMultiplyPlan& matrix = *plan.matrix_multiply;
@@ -624,8 +626,19 @@ struct FlattenedLogicalGroup {
         append_present(first_matrix_group);
         append_present(second_matrix_group);
     }
-    if (expected_source_labels != source.labels) {
-        return std::nullopt;
+    // Labels in another physical order (bqhd's batch b, h around q) are still a view when each matrix group flattens:
+    // the batch axes keep their own strides, and planBatchedMatmulLayout decides from the strides whether cuBLASLt can
+    // address the matrices (row-major or transposed) and how the batch axes group (1764). Before, such an operand was
+    // always copied. EinsumPlanner.cpp's directPlannerMatrixOperandLayout makes the same choice.
+    *reordered = operand_plan.requires_materialized_permutation || expected_source_labels != source.labels;
+    if (*reordered) {
+        std::vector<int32_t> expected_sorted = expected_source_labels;
+        std::vector<int32_t> source_sorted = source.labels;
+        std::sort(expected_sorted.begin(), expected_sorted.end());
+        std::sort(source_sorted.begin(), source_sorted.end());
+        if (expected_sorted != source_sorted) {
+            return std::nullopt;
+        }
     }
 
     const std::optional<FlattenedLogicalGroup> first = flattenLogicalGroup(source, first_matrix_group);
@@ -665,6 +678,10 @@ struct FlattenedLogicalGroup {
     return layout;
 }
 
+// A materialized operand is written [batch..., first..., second...], the GEMM's untransposed order: Thor's dense copy
+// writes any permutation at copy speed (1760), and cuBLASLt's FP32 GEMM with a transposed right operand ran up to 12%
+// slower than untransposed (thor_einsum_benchmark, 1757-1759). 1759 wrote operands transposed when that kept the
+// source's innermost axis, for the fused copy kernel that 1760 replaced with the dense copy.
 [[nodiscard]] MatrixOperandLayoutPlan materializedMatrixOperandLayout(const EinsumPlan& plan,
                                                                        const EinsumMatrixOperandPlan& operand,
                                                                        uint64_t logical_rows,
@@ -682,10 +699,11 @@ struct FlattenedLogicalGroup {
                                                                const std::vector<int32_t>& second_matrix_group,
                                                                uint64_t logical_rows,
                                                                uint64_t logical_columns) {
+    bool reordered = false;
     const std::optional<MatmulTensorLayout> direct = directMatrixOperandLayout(
-        plan, operand, source, first_matrix_group, second_matrix_group, logical_rows, logical_columns);
+        plan, operand, source, first_matrix_group, second_matrix_group, logical_rows, logical_columns, &reordered);
     if (direct.has_value()) {
-        return MatrixOperandLayoutPlan{*direct, operand.transpose, false};
+        return MatrixOperandLayoutPlan{*direct, operand.transpose, false, reordered};
     }
     return materializedMatrixOperandLayout(plan, operand, logical_rows, logical_columns);
 }
@@ -725,7 +743,27 @@ struct FlattenedLogicalGroup {
     transposed_labels.insert(transposed_labels.end(), matrix.batch_labels.begin(), matrix.batch_labels.end());
     transposed_labels.insert(transposed_labels.end(), matrix.rhs_free_labels.begin(), matrix.rhs_free_labels.end());
     transposed_labels.insert(transposed_labels.end(), matrix.lhs_free_labels.begin(), matrix.lhs_free_labels.end());
-    return transposed_labels == plan.equation.output_labels;
+    if (transposed_labels == plan.equation.output_labels) {
+        return true;
+    }
+
+    // Any other requested order is a copy after the GEMM. Write the GEMM in the orientation whose innermost axis is the
+    // requested innermost axis, so the copy moves whole rows instead of transposing: the natural [batch..., M, N]
+    // ends in N, the swapped [batch..., N, M] in M. A transposing fused copy took 1.9-3.5x a copy's time
+    // (thor_einsum_benchmark, 1757 / 1758). From 1760 the copy is Thor's dense copy, at copy speed in either order; the
+    // rule stays, as the swapped GEMM ran no slower (gemm_out_swap) and the planner shares it.
+    const auto last_non_singleton = [&](const std::vector<int32_t>& labels) -> std::optional<int32_t> {
+        for (size_t index = labels.size(); index-- > 0;) {
+            if (plan.equation.label_dimensions.at(static_cast<size_t>(labels[index])) > 1) {
+                return labels[index];
+            }
+        }
+        return std::nullopt;
+    };
+    const std::optional<int32_t> requested = last_non_singleton(plan.equation.output_labels);
+    const std::optional<int32_t> natural = last_non_singleton(matrix.canonical_output_labels);
+    const std::optional<int32_t> swapped = last_non_singleton(transposed_labels);
+    return requested.has_value() && requested != natural && requested == swapped;
 }
 
 [[nodiscard]] BatchedMatmulLayoutPlan buildExpressionMatmulLayoutPlan(const MatrixOperandLayoutPlan& lhs,
@@ -738,11 +776,19 @@ struct FlattenedLogicalGroup {
                : planBatchedMatmulLayout(lhs.layout, rhs.layout, output_layout, lhs.transpose, rhs.transpose);
 }
 
+// FP32 operands of a two-operand einsum (fp32_operands, set by lowerPairContraction only): a reordered view that
+// cuBLASLt's FP32 GEMM would read as a transposed B with K at least EINSUM_FP32_TRANSPOSED_B_VIEW_MIN_K is copied
+// instead. bmk,nbk->bmn at 16 x 512^3 read [n, b, k] in place: 104 us against 88 with the copy (thor_einsum_benchmark,
+// 1766; 4 x 256^3: 12.7 against 10.1); the same B at K = 64 (bqhd,bkhd->bhqk's keys) was faster in place. A tree step
+// follows the planner, which has no dtype, so this applies to whole two-operand einsums only.
+constexpr uint64_t EINSUM_FP32_TRANSPOSED_B_VIEW_MIN_K = 128;
+
 [[nodiscard]] std::optional<MatrixExpressionLayoutPlan> expressionMatmulLayoutPlan(
     const EinsumPlan& pair_plan,
     LogicalEinsumOperand lhs_source,
     LogicalEinsumOperand rhs_source,
-    std::optional<bool> forced_swapped_orientation = std::nullopt) {
+    std::optional<bool> forced_swapped_orientation = std::nullopt,
+    bool fp32_operands = false) {
     if (!pair_plan.matrix_multiply.has_value()) {
         return std::nullopt;
     }
@@ -811,6 +857,32 @@ struct FlattenedLogicalGroup {
             buildExpressionMatmulLayoutPlan(result.lhs, result.rhs, output_layout, result.swapped_orientation);
     }
 
+    // A reordered view that splits the GEMM into many small groups is copied instead (einsumReorderedViewGroupingPays,
+    // EinsumPlanner.h); the planner's planPlannerMatrixPhysicalLayout does the same.
+    const bool lhs_view_reordered = result.lhs.reordered && !result.lhs.materialize;
+    const bool rhs_view_reordered = result.rhs.reordered && !result.rhs.materialize;
+    const uint32_t reordered_views = static_cast<uint32_t>(lhs_view_reordered) + static_cast<uint32_t>(rhs_view_reordered);
+    if (reordered_views > 0 && !einsumReorderedViewGroupingPays(result.matmul, reordered_views)) {
+        if (lhs_view_reordered) {
+            result.lhs = materializedMatrixOperandLayout(plan, matrix.lhs, matrix.m, matrix.k);
+        }
+        if (rhs_view_reordered) {
+            result.rhs = materializedMatrixOperandLayout(plan, matrix.rhs, matrix.k, matrix.n);
+        }
+        result.matmul =
+            buildExpressionMatmulLayoutPlan(result.lhs, result.rhs, output_layout, result.swapped_orientation);
+    }
+
+    // cuBLASLt's B is the einsum's rhs, or its lhs in the swapped orientation.
+    MatrixOperandLayoutPlan& b_operand = result.swapped_orientation ? result.lhs : result.rhs;
+    if (fp32_operands && b_operand.reordered && !b_operand.materialize && result.matmul.rhs_matrix.backend_transpose &&
+        result.matmul.shape.k >= EINSUM_FP32_TRANSPOSED_B_VIEW_MIN_K) {
+        b_operand = result.swapped_orientation ? materializedMatrixOperandLayout(plan, matrix.lhs, matrix.m, matrix.k)
+                                               : materializedMatrixOperandLayout(plan, matrix.rhs, matrix.k, matrix.n);
+        result.matmul =
+            buildExpressionMatmulLayoutPlan(result.lhs, result.rhs, output_layout, result.swapped_orientation);
+    }
+
     if (!result.matmul.canLowerWithoutMaterialization()) {
         return std::nullopt;
     }
@@ -820,53 +892,66 @@ struct FlattenedLogicalGroup {
 [[nodiscard]] Expression materializeMatrixOperandPermutation(const EinsumPlan& plan,
                                                               const EinsumMatrixOperandPlan& operand,
                                                               LogicalEinsumOperand source,
+                                                              const std::vector<int32_t>& first_matrix_group,
+                                                              const std::vector<int32_t>& second_matrix_group,
                                                               uint64_t logical_rows,
                                                               uint64_t logical_columns,
                                                               DataType output_dtype) {
-    // Canonicalize only this operand into [batch..., rows..., columns...] order.
-    // This path is used both for planner-known interleaving and for logical
-    // diagonal views whose actual stride pattern cannot be represented by a
-    // cuBLASLt matrix plane. Any one-sided reduction has already happened, so
-    // the temporary is the smallest useful operand-local materialization.
-    if (operand.permutation.size() != source.dimensions.size() || source.labels.size() != source.dimensions.size() ||
-        source.strides.size() != source.dimensions.size()) {
+    // Write only this operand densely, as [batch..., rows..., columns...] (materializedMatrixOperandLayout). This path
+    // is used both for planner-known interleaving and for logical diagonal views whose actual stride pattern cannot be
+    // represented by a cuBLASLt matrix plane. Any one-sided reduction has already happened, so the temporary is the
+    // smallest useful operand-local materialization.
+    if (source.labels.size() != source.dimensions.size() || source.strides.size() != source.dimensions.size()) {
         throw std::runtime_error("Einsum matrix materialization source metadata has inconsistent rank.");
     }
+    if (!plan.matrix_multiply.has_value()) {
+        throw std::runtime_error("Einsum matrix materialization requires a matrix plan.");
+    }
+    const std::vector<int32_t>& batch_labels = plan.matrix_multiply->batch_labels;
+    std::vector<int32_t> order = batch_labels;
+    order.insert(order.end(), first_matrix_group.begin(), first_matrix_group.end());
+    order.insert(order.end(), second_matrix_group.begin(), second_matrix_group.end());
 
     std::vector<uint64_t> view_dimensions;
     std::vector<uint64_t> view_strides;
-    view_dimensions.reserve(operand.permutation.size());
-    view_strides.reserve(operand.permutation.size());
-    for (uint32_t source_axis : operand.permutation) {
-        if (source_axis >= source.dimensions.size()) {
-            throw std::runtime_error("Einsum matrix materialization permutation contains an out-of-range source axis.");
+    std::vector<uint64_t> inserted_axes;
+    for (size_t position = 0; position < order.size(); ++position) {
+        const std::optional<size_t> axis = logicalAxisForLabel(source, order[position]);
+        if (axis.has_value()) {
+            view_dimensions.push_back(source.dimensions[*axis]);
+            view_strides.push_back(source.strides[*axis]);
+            continue;
         }
-        view_dimensions.push_back(source.dimensions[source_axis]);
-        view_strides.push_back(source.strides[source_axis]);
+        // Only batch labels may be physically absent; they become singleton (broadcast) axes.
+        if (std::find(batch_labels.begin(), batch_labels.end(), order[position]) == batch_labels.end()) {
+            throw std::runtime_error("Einsum matrix materialization is missing a matrix-group label.");
+        }
+        inserted_axes.push_back(static_cast<uint64_t>(position));
+    }
+    if (view_dimensions.size() != source.dimensions.size()) {
+        throw std::runtime_error("Einsum matrix materialization does not cover every source axis.");
     }
     if (view_dimensions.empty()) {
         throw std::runtime_error("Einsum cannot materialize an empty-rank matrix operand permutation.");
     }
     source.expression = source.expression.stridedView(view_dimensions, view_strides);
-
-    if (!operand.inserted_axes.empty()) {
-        std::vector<uint64_t> inserted_axes;
-        inserted_axes.reserve(operand.inserted_axes.size());
-        for (uint32_t axis : operand.inserted_axes) {
-            inserted_axes.push_back(axis);
-        }
+    if (!inserted_axes.empty()) {
         source.expression = source.expression.unsqueeze(inserted_axes);
     }
 
-    // A same-dtype cast is intentional here: it establishes the fused stage
-    // boundary that writes dense canonical storage before Matmul.
+    // A same-dtype cast is intentional here: it establishes the stage boundary that writes dense storage before
+    // Matmul. A cast that keeps the dtype makes the stage a pure copy, which Expression runs as Thor's dense copy
+    // (FusedEquation.cpp's denseCopySourceForFusedStage); a dtype change stays a fused kernel.
     source.expression = source.expression.cast(output_dtype);
-    return source.expression.reshape(matrixOperandStoredShape(plan, operand, logical_rows, logical_columns, false));
+    return source.expression.reshape(
+        matrixOperandStoredShape(plan, operand, logical_rows, logical_columns, false));
 }
 
 [[nodiscard]] Expression matrixOperandExpression(const EinsumPlan& plan,
                                                   LogicalEinsumOperand source,
                                                   const EinsumMatrixOperandPlan& operand,
+                                                  const std::vector<int32_t>& first_matrix_group,
+                                                  const std::vector<int32_t>& second_matrix_group,
                                                   const std::vector<int32_t>& pre_reduction_labels,
                                                   const std::vector<int32_t>& broadcast_elision_labels,
                                                   uint64_t logical_rows,
@@ -876,8 +961,14 @@ struct FlattenedLogicalGroup {
     source = preReduceLogicalOperand(std::move(source), pre_reduction_labels, output_dtype);
     source = elideLogicalSingletonLabels(std::move(source), broadcast_elision_labels);
     if (layout_plan.materialize) {
-        return materializeMatrixOperandPermutation(
-            plan, operand, std::move(source), logical_rows, logical_columns, output_dtype);
+        return materializeMatrixOperandPermutation(plan,
+                                                   operand,
+                                                   std::move(source),
+                                                   first_matrix_group,
+                                                   second_matrix_group,
+                                                   logical_rows,
+                                                   logical_columns,
+                                                   output_dtype);
     }
 
     // Use an explicit storage alias rather than dense reshape. This preserves
@@ -887,24 +978,9 @@ struct FlattenedLogicalGroup {
         layout_plan.layout.dimensions, layout_plan.layout.strides_elements, layout_plan.layout.storage_element_offset);
 }
 
-[[nodiscard]] std::vector<uint64_t> matrixCanonicalLogicalOutputDimensions(const EinsumPlan& plan) {
-    if (!plan.matrix_multiply.has_value()) {
-        throw std::runtime_error("Einsum canonical matrix output dimensions require a matrix plan.");
-    }
-    const EinsumMatrixMultiplyPlan& matrix = *plan.matrix_multiply;
-    std::vector<uint64_t> dimensions;
-    dimensions.reserve(matrix.canonical_output_labels.size());
-    for (int32_t label : matrix.canonical_output_labels) {
-        if (label < 0 || static_cast<size_t>(label) >= plan.equation.label_dimensions.size()) {
-            throw std::runtime_error("Einsum matrix output contains an invalid canonical label.");
-        }
-        dimensions.push_back(plan.equation.label_dimensions[static_cast<size_t>(label)]);
-    }
-    return dimensions;
-}
-
 [[nodiscard]] Expression materializeMatrixOutputPermutation(const EinsumPlan& plan,
                                                               Expression result,
+                                                              bool swapped_orientation,
                                                               DataType output_dtype) {
     if (!plan.matrix_multiply.has_value()) {
         throw std::runtime_error("Einsum matrix output permutation requires a matrix plan.");
@@ -918,38 +994,48 @@ struct FlattenedLogicalGroup {
         throw std::runtime_error("Einsum matrix output permutation metadata has inconsistent rank.");
     }
 
-    // GEMM deliberately writes the smallest dense canonical result
-    // [batch..., flattened(M), flattened(N)]. Restore the individual logical
+    // GEMM deliberately writes the smallest dense result: [batch..., flattened(M), flattened(N)], or
+    // [batch..., flattened(N), flattened(M)] in the swapped orientation. Restore the individual logical
     // einsum axes as a zero-copy dense reshape, then view those same bytes in
     // requested output-label order. Only the final output-sized tensor is
     // materialized; the full generic broadcast-product intermediate is never
     // formed.
-    const std::vector<uint64_t> canonical_dimensions = matrixCanonicalLogicalOutputDimensions(plan);
-    if (canonical_dimensions.size() != matrix.canonical_output_labels.size()) {
+    std::vector<int32_t> physical_labels = matrix.batch_labels;
+    const std::vector<int32_t>& outer_group = swapped_orientation ? matrix.rhs_free_labels : matrix.lhs_free_labels;
+    const std::vector<int32_t>& inner_group = swapped_orientation ? matrix.lhs_free_labels : matrix.rhs_free_labels;
+    physical_labels.insert(physical_labels.end(), outer_group.begin(), outer_group.end());
+    physical_labels.insert(physical_labels.end(), inner_group.begin(), inner_group.end());
+    std::vector<uint64_t> physical_dimensions;
+    physical_dimensions.reserve(physical_labels.size());
+    for (int32_t label : physical_labels) {
+        physical_dimensions.push_back(plan.equation.label_dimensions.at(static_cast<size_t>(label)));
+    }
+    if (physical_dimensions.empty()) {
         throw std::runtime_error("Einsum matrix output permutation cannot operate on a scalar canonical result.");
     }
-    result = result.reshape(canonical_dimensions);
-    const std::vector<uint64_t> canonical_strides = denseStrides(canonical_dimensions);
+    result = result.reshape(physical_dimensions);
+    const std::vector<uint64_t> physical_strides = denseStrides(physical_dimensions);
 
     std::vector<uint64_t> requested_dimensions;
     std::vector<uint64_t> requested_strides;
-    requested_dimensions.reserve(matrix.output_permutation.size());
-    requested_strides.reserve(matrix.output_permutation.size());
-    for (uint32_t canonical_axis : matrix.output_permutation) {
-        if (canonical_axis >= canonical_dimensions.size()) {
-            throw std::runtime_error("Einsum matrix output permutation contains an out-of-range canonical axis.");
+    requested_dimensions.reserve(plan.equation.output_labels.size());
+    requested_strides.reserve(plan.equation.output_labels.size());
+    for (int32_t label : plan.equation.output_labels) {
+        const auto it = std::find(physical_labels.begin(), physical_labels.end(), label);
+        if (it == physical_labels.end()) {
+            throw std::runtime_error("Einsum matrix output permutation is missing a requested label.");
         }
-        requested_dimensions.push_back(canonical_dimensions[canonical_axis]);
-        requested_strides.push_back(canonical_strides[canonical_axis]);
+        const size_t axis = static_cast<size_t>(it - physical_labels.begin());
+        requested_dimensions.push_back(physical_dimensions[axis]);
+        requested_strides.push_back(physical_strides[axis]);
     }
     if (requested_dimensions != plan.equation.output_dimensions) {
         throw std::runtime_error("Einsum matrix output permutation produced unexpected requested dimensions.");
     }
     result = result.stridedView(requested_dimensions, requested_strides);
 
-    // A same-dtype cast is intentional: as with operand-local permutation
-    // materialization, it creates an Expression fused-stage boundary that
-    // writes dense storage in the requested logical order. This copy is only
+    // A same-dtype cast is intentional: as with operand-local permutation materialization, it creates a stage boundary
+    // that writes dense storage in the requested logical order (a dense copy when the dtype is kept). This copy is only
     // output-sized and can bind directly to a caller-provided output tensor.
     return result.cast(output_dtype);
 }
@@ -968,6 +1054,8 @@ struct FlattenedLogicalGroup {
     Expression lhs = matrixOperandExpression(plan,
                                              std::move(lhs_source),
                                              matrix.lhs,
+                                             matrix.lhs_free_labels,
+                                             matrix.contraction_labels,
                                              matrix.lhs_reduction_labels,
                                              matrix.lhs_broadcast_elision_labels,
                                              matrix.m,
@@ -977,6 +1065,8 @@ struct FlattenedLogicalGroup {
     Expression rhs = matrixOperandExpression(plan,
                                              std::move(rhs_source),
                                              matrix.rhs,
+                                             matrix.contraction_labels,
+                                             matrix.rhs_free_labels,
                                              matrix.rhs_reduction_labels,
                                              matrix.rhs_broadcast_elision_labels,
                                              matrix.k,
@@ -1003,8 +1093,13 @@ struct FlattenedLogicalGroup {
                                                  output_dtype);
 
     const std::vector<uint64_t> output_dimensions = physicalOutputDimensions(plan);
-    if (matrix.requires_output_permutation && !layout_plan.swapped_orientation) {
-        return materializeMatrixOutputPermutation(plan, std::move(result), output_dtype);
+    std::vector<int32_t> swapped_labels = matrix.batch_labels;
+    swapped_labels.insert(swapped_labels.end(), matrix.rhs_free_labels.begin(), matrix.rhs_free_labels.end());
+    swapped_labels.insert(swapped_labels.end(), matrix.lhs_free_labels.begin(), matrix.lhs_free_labels.end());
+    const bool written_in_requested_order = !matrix.requires_output_permutation ||
+                                            (layout_plan.swapped_orientation && swapped_labels == plan.equation.output_labels);
+    if (!written_in_requested_order) {
+        return materializeMatrixOutputPermutation(plan, std::move(result), layout_plan.swapped_orientation, output_dtype);
     }
     if (matrixOutputShape(plan, layout_plan.swapped_orientation) != output_dimensions) {
         result = result.reshape(output_dimensions);
@@ -1086,6 +1181,8 @@ struct FlattenedLogicalGroup {
     Expression lhs = matrixOperandExpression(pair_plan,
                                              std::move(lhs_source),
                                              matrix.lhs,
+                                             matrix.lhs_free_labels,
+                                             matrix.contraction_labels,
                                              matrix.lhs_reduction_labels,
                                              matrix.lhs_broadcast_elision_labels,
                                              matrix.m,
@@ -1095,6 +1192,8 @@ struct FlattenedLogicalGroup {
     Expression rhs = matrixOperandExpression(pair_plan,
                                              std::move(rhs_source),
                                              matrix.rhs,
+                                             matrix.contraction_labels,
+                                             matrix.rhs_free_labels,
                                              matrix.rhs_reduction_labels,
                                              matrix.rhs_broadcast_elision_labels,
                                              matrix.k,
@@ -1220,8 +1319,13 @@ struct LoweredPairContraction {
     LogicalEinsumOperand rhs,
     DataType output_dtype) {
     if (pair_plan.matrix_multiply.has_value()) {
-        const std::optional<MatrixExpressionLayoutPlan> matmul_layout =
-            expressionMatmulLayoutPlan(pair_plan, lhs, rhs);
+        const bool fp32_operands = output_dtype == DataType::FP32;  // einsum's output dtype is its inputs'
+        std::optional<MatrixExpressionLayoutPlan> matmul_layout =
+            expressionMatmulLayoutPlan(pair_plan, lhs, rhs, std::nullopt, fp32_operands);
+        if (!matmul_layout.has_value() && matrixOutputPermutationUsesSwappedGemmOrientation(pair_plan)) {
+            // The swapped orientation only saves a transposing copy; the natural one, with its copy, still lowers.
+            matmul_layout = expressionMatmulLayoutPlan(pair_plan, lhs, rhs, false, fp32_operands);
+        }
         if (!matmul_layout.has_value()) {
             return std::nullopt;
         }

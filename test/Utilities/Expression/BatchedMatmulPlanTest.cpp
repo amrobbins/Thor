@@ -227,6 +227,42 @@ TEST(ExpressionBatchedMatmulPlan, PaddedBatchLayoutSplitsOnlyWhereConstantStride
     EXPECT_EQ(plan.grouping.lhs_batch_stride_elements, 20);
 }
 
+TEST(ExpressionBatchedMatmulPlan, OperandBatchesMayInterleaveInOneStridedBatch) {
+    // An operand is only read, so its batch stride may be under its matrix's span (1764): [b, q, h, d] read as
+    // [b, h, q, d] (each head a column block of every row) batches h at stride d.
+    const auto lhs = layout({2, 3, 4, 5}, {60, 5, 15, 1});
+    const auto rhs = denseMatmulTensorLayout({2, 3, 5, 6});
+    const auto output = denseMatmulTensorLayout({2, 3, 4, 6});
+    const BatchedMatmulLayoutPlan plan = planBatchedMatmulLayout(lhs, rhs, output);
+
+    EXPECT_EQ(plan.lhs_matrix.storage_kind, MatmulMatrixStorageKind::RowMajor);
+    EXPECT_EQ(plan.lhs_matrix.leading_dimension, 15u);
+    EXPECT_EQ(plan.lhs_matrix.storage_span_elements, 50u);
+    EXPECT_EQ(plan.grouping.varying_axes, (std::vector<uint32_t>{1}));
+    EXPECT_EQ(plan.grouping.batch_count, 3u);
+    EXPECT_EQ(plan.grouping.group_count, 2u);
+    EXPECT_EQ(plan.grouping.lhs_batch_stride_elements, 5u);
+    EXPECT_TRUE(plan.canLowerWithoutMaterialization());
+
+    // [k, b, m] read as [b, m, k]: transposed matrices one m apart, one strided batch.
+    const BatchedMatmulLayoutPlan transposed = planBatchedMatmulLayout(
+        layout({3, 4, 5}, {4, 1, 12}), denseMatmulTensorLayout({3, 5, 6}), denseMatmulTensorLayout({3, 4, 6}));
+    EXPECT_EQ(transposed.lhs_matrix.storage_kind, MatmulMatrixStorageKind::TransposedRowMajor);
+    EXPECT_TRUE(transposed.grouping.isSingleStridedBatch());
+    EXPECT_EQ(transposed.grouping.batch_count, 3u);
+    EXPECT_EQ(transposed.grouping.lhs_batch_stride_elements, 4u);
+}
+
+TEST(ExpressionBatchedMatmulPlan, OutputBatchesNeverInterleave) {
+    // The output's batch stride must still step past a whole matrix: 6 is under the [4, 6] matrix's span of 42 at row
+    // stride 12, so each batch entry is its own group.
+    const BatchedMatmulLayoutPlan plan = planBatchedMatmulLayout(
+        denseMatmulTensorLayout({2, 4, 5}), denseMatmulTensorLayout({2, 5, 6}), layout({2, 4, 6}, {6, 12, 1}));
+    EXPECT_TRUE(plan.grouping.varying_axes.empty());
+    EXPECT_EQ(plan.grouping.batch_count, 1u);
+    EXPECT_EQ(plan.grouping.group_count, 2u);
+}
+
 TEST(ExpressionBatchedMatmulPlan, RowMajorPaddedMatrixPlaneIsAddressableWithoutMaterialization) {
     const auto lhs = layout({2, 3, 4}, {20, 6, 1}, 17);
     const auto rhs = denseMatmulTensorLayout({2, 4, 5}, 23);

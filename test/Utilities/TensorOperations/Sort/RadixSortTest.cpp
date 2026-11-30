@@ -304,7 +304,6 @@ TEST(RadixSortPairs, SortsLargeInputs) {
     REQUIRE_CUDA_DEVICE();
     for (const uint32_t tilePairs : {0U, 512U}) {
         expectSorted<uint32_t>(SortCase{3000001, 21, tilePairs, {}}, 31);
-        expectSorted<uint32_t>(SortCase{3000001, 21, tilePairs, {}}, 31);
         expectSorted<uint32_t>(SortCase{1000003, 32, tilePairs, 777777, DataType::UINT64, Keys::Skewed}, 32);
         expectSorted<uint16_t>(SortCase{2000000, 16, tilePairs, {}, DataType::UINT32, Keys::FewValues}, 33);
         expectSorted<uint64_t>(SortCase{700001, 45, tilePairs, {}}, 34);

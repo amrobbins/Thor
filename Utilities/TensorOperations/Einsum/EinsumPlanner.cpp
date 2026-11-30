@@ -4,6 +4,7 @@
 #include "Utilities/Expression/BatchedMatmulPlan.h"
 
 #include <algorithm>
+#include <array>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -13,6 +14,19 @@
 #include <utility>
 
 namespace ThorImplementation {
+
+bool einsumReorderedViewGroupingPays(const BatchedMatmulLayoutPlan& plan, uint32_t reordered_views) {
+    if (plan.grouping.group_count <= 1 || plan.grouping.group_count <= reordered_views) {
+        return true;
+    }
+    const auto saturating_multiply = [](uint64_t a, uint64_t b) {
+        return b != 0 && a > std::numeric_limits<uint64_t>::max() / b ? std::numeric_limits<uint64_t>::max() : a * b;
+    };
+    const uint64_t group_fmas = saturating_multiply(
+        saturating_multiply(saturating_multiply(plan.grouping.batch_count, plan.shape.m), plan.shape.n), plan.shape.k);
+    return group_fmas >= EINSUM_REORDERED_VIEW_MIN_GROUP_FMAS;
+}
+
 namespace {
 
 bool isIdentityPermutation(const std::vector<uint32_t>& permutation) {
@@ -943,8 +957,10 @@ struct PlannerMatrixOperandLayout {
     MatmulTensorLayout layout;
     bool transpose = false;
     bool materialize = false;
+    bool reordered = false;  // a view of an operand whose labels are not in [batch..., group..., group...] order
 };
 
+// Einsum.cpp's directMatrixOperandLayout, on the planner's operand metadata: the two must agree.
 std::optional<MatmulTensorLayout> directPlannerMatrixOperandLayout(
     const EinsumMatrixMultiplyPlan& matrix,
     const EinsumMatrixOperandPlan& operand_plan,
@@ -952,11 +968,8 @@ std::optional<MatmulTensorLayout> directPlannerMatrixOperandLayout(
     const std::vector<int32_t>& first_matrix_group,
     const std::vector<int32_t>& second_matrix_group,
     uint64_t logical_rows,
-    uint64_t logical_columns) {
-    if (operand_plan.requires_materialized_permutation) {
-        return std::nullopt;
-    }
-
+    uint64_t logical_columns,
+    bool* reordered) {
     std::vector<int32_t> expected_source_labels;
     expected_source_labels.reserve(source.labels.size());
     for (int32_t label : matrix.batch_labels) {
@@ -978,8 +991,19 @@ std::optional<MatmulTensorLayout> directPlannerMatrixOperandLayout(
         append_present(first_matrix_group);
         append_present(second_matrix_group);
     }
-    if (expected_source_labels != source.labels) {
-        return std::nullopt;
+    // Labels in another physical order (bqhd's batch b, h around q) are still a view when each matrix group flattens:
+    // the batch axes keep their own strides, and planBatchedMatmulLayout decides from the strides whether cuBLASLt can
+    // address the matrices (row-major or transposed) and how the batch axes group (1764). Before, such an operand was
+    // always copied.
+    *reordered = operand_plan.requires_materialized_permutation || expected_source_labels != source.labels;
+    if (*reordered) {
+        std::vector<int32_t> expected_sorted = expected_source_labels;
+        std::vector<int32_t> source_sorted = source.labels;
+        std::sort(expected_sorted.begin(), expected_sorted.end());
+        std::sort(source_sorted.begin(), source_sorted.end());
+        if (expected_sorted != source_sorted) {
+            return std::nullopt;
+        }
     }
 
     const std::optional<PlannerFlattenedLogicalGroup> first =
@@ -1028,10 +1052,11 @@ PlannerMatrixOperandLayout plannerMatrixOperandLayout(
     const std::vector<uint64_t>& label_dimensions,
     uint64_t logical_rows,
     uint64_t logical_columns) {
+    bool reordered = false;
     const std::optional<MatmulTensorLayout> direct = directPlannerMatrixOperandLayout(
-        matrix, operand, source, first_matrix_group, second_matrix_group, logical_rows, logical_columns);
+        matrix, operand, source, first_matrix_group, second_matrix_group, logical_rows, logical_columns, &reordered);
     if (direct.has_value()) {
-        return PlannerMatrixOperandLayout{*direct, operand.transpose, false};
+        return PlannerMatrixOperandLayout{*direct, operand.transpose, false, reordered};
     }
     return PlannerMatrixOperandLayout{
         denseMatmulTensorLayout(
@@ -1133,7 +1158,7 @@ std::optional<PlannerMatrixPhysicalLayout> planPlannerMatrixPhysicalLayout(
             true};
         replan = true;
     }
-    if (replan) {
+    const auto replan_matmul = [&]() {
         result.matmul = swapped_orientation
                             ? planBatchedMatmulLayout(result.rhs.layout,
                                                       result.lhs.layout,
@@ -1145,6 +1170,30 @@ std::optional<PlannerMatrixPhysicalLayout> planPlannerMatrixPhysicalLayout(
                                                       output_layout,
                                                       result.lhs.transpose,
                                                       result.rhs.transpose);
+    };
+    if (replan) {
+        replan_matmul();
+    }
+
+    // A reordered view that splits the GEMM into many small groups is copied instead (einsumReorderedViewGroupingPays).
+    const uint32_t reordered_views = static_cast<uint32_t>(result.lhs.reordered && !result.lhs.materialize) +
+                                     static_cast<uint32_t>(result.rhs.reordered && !result.rhs.materialize);
+    if (reordered_views > 0 && !einsumReorderedViewGroupingPays(result.matmul, reordered_views)) {
+        if (result.lhs.reordered && !result.lhs.materialize) {
+            result.lhs = PlannerMatrixOperandLayout{
+                denseMatmulTensorLayout(
+                    plannerMatrixStoredShape(matrix, matrix.lhs, label_dimensions, matrix.m, matrix.k)),
+                false,
+                true};
+        }
+        if (result.rhs.reordered && !result.rhs.materialize) {
+            result.rhs = PlannerMatrixOperandLayout{
+                denseMatmulTensorLayout(
+                    plannerMatrixStoredShape(matrix, matrix.rhs, label_dimensions, matrix.k, matrix.n)),
+                false,
+                true};
+        }
+        replan_matmul();
     }
 
     if (!result.matmul.canLowerWithoutMaterialization()) {
@@ -1462,6 +1511,33 @@ EinsumPairPhysicalCandidate plannerGenericPairCandidate(
     return candidate;
 }
 
+// The GEMM orientation for a result in `surviving_labels` order: swapped when it writes that order exactly, or when
+// a copy is needed and the swapped [batch..., N, M] ends in the requested innermost axis while the natural
+// [batch..., M, N] does not. Then the copy moves whole rows instead of transposing. Einsum.cpp's
+// matrixOutputPermutationUsesSwappedGemmOrientation is the same rule for a whole two-operand einsum.
+bool plannerPrefersSwappedOrientation(const EinsumMatrixMultiplyPlan& matrix,
+                                      const std::vector<int32_t>& surviving_labels,
+                                      const std::vector<uint64_t>& label_dimensions) {
+    if (!matrix.requires_output_permutation) {
+        return false;
+    }
+    const std::vector<int32_t> swapped = plannerMatrixPhysicalOutputLabels(matrix, true);
+    if (swapped == surviving_labels) {
+        return true;
+    }
+    const auto last_non_singleton = [&](const std::vector<int32_t>& labels) -> std::optional<int32_t> {
+        for (size_t index = labels.size(); index-- > 0;) {
+            if (label_dimensions.at(static_cast<size_t>(labels[index])) > 1) {
+                return labels[index];
+            }
+        }
+        return std::nullopt;
+    };
+    const std::optional<int32_t> requested = last_non_singleton(surviving_labels);
+    return requested.has_value() && requested != last_non_singleton(plannerMatrixPhysicalOutputLabels(matrix, false)) &&
+           requested == last_non_singleton(swapped);
+}
+
 void populatePlannerPhysicalCandidates(EinsumPairContractionPlan& plan,
                                        const EinsumLogicalOperandPlan& lhs,
                                        const EinsumLogicalOperandPlan& rhs) {
@@ -1471,42 +1547,44 @@ void populatePlannerPhysicalCandidates(EinsumPairContractionPlan& plan,
 
     if (plan.matrix_multiply.has_value()) {
         const EinsumMatrixMultiplyPlan& matrix = *plan.matrix_multiply;
+        // Zero-copy candidates in natural-then-swapped order, as before 1759: when both write the result without a
+        // copy, the exact planner keeps the first on a cost tie, the natural GEMM viewed in the requested order.
+        // Copied-to-dense candidates in preferred-orientation order: both copies cost the same and give the same
+        // dense result, so dominance pruning keeps the first, the one that moves whole rows.
+        std::array<std::optional<PlannerMatrixPhysicalLayout>, 2> physical_layouts;
         for (bool swapped_orientation : {false, true}) {
-            const std::optional<PlannerMatrixPhysicalLayout> physical_layout =
-                planPlannerMatrixPhysicalLayout(
-                    matrix, lhs, rhs, plan.pair_label_dimensions, swapped_orientation);
+            physical_layouts[swapped_orientation ? 1 : 0] = planPlannerMatrixPhysicalLayout(
+                matrix, lhs, rhs, plan.pair_label_dimensions, swapped_orientation);
+        }
+        const auto append_matrix_candidate = [&](bool swapped_orientation, bool materialize_output) {
+            const std::optional<PlannerMatrixPhysicalLayout>& physical_layout =
+                physical_layouts[swapped_orientation ? 1 : 0];
             if (!physical_layout.has_value()) {
-                continue;
+                return;
             }
-
-            const std::vector<int32_t> physical_labels =
-                plannerMatrixPhysicalOutputLabels(matrix, swapped_orientation);
-            appendPlannerCandidateWithDominancePruning(
-                plan.physical_candidates,
-                plannerMatrixCandidate(matrix,
-                                       lhs,
-                                       rhs,
-                                       plan.surviving_labels,
-                                       plan.pair_label_dimensions,
-                                       *physical_layout,
-                                       swapped_orientation,
-                                       false,
-                                       dtype,
-                                       provenance));
-            if (physical_labels != plan.surviving_labels) {
-                appendPlannerCandidateWithDominancePruning(
-                    plan.physical_candidates,
-                    plannerMatrixCandidate(matrix,
-                                           lhs,
-                                           rhs,
-                                           plan.surviving_labels,
-                                           plan.pair_label_dimensions,
-                                           *physical_layout,
-                                           swapped_orientation,
-                                           true,
-                                           dtype,
-                                           provenance));
+            if (materialize_output &&
+                plannerMatrixPhysicalOutputLabels(matrix, swapped_orientation) == plan.surviving_labels) {
+                return;
             }
+            appendPlannerCandidateWithDominancePruning(plan.physical_candidates,
+                                                       plannerMatrixCandidate(matrix,
+                                                                              lhs,
+                                                                              rhs,
+                                                                              plan.surviving_labels,
+                                                                              plan.pair_label_dimensions,
+                                                                              *physical_layout,
+                                                                              swapped_orientation,
+                                                                              materialize_output,
+                                                                              dtype,
+                                                                              provenance));
+        };
+        for (bool swapped_orientation : {false, true}) {
+            append_matrix_candidate(swapped_orientation, false);
+        }
+        const bool swapped_first =
+            plannerPrefersSwappedOrientation(matrix, plan.surviving_labels, plan.pair_label_dimensions);
+        for (bool swapped_orientation : {swapped_first, !swapped_first}) {
+            append_matrix_candidate(swapped_orientation, true);
         }
     } else if (plan.pair_product.has_value()) {
         appendPlannerCandidateWithDominancePruning(
@@ -1532,10 +1610,8 @@ void populatePlannerPhysicalCandidates(EinsumPairContractionPlan& plan,
     size_t preferred_index = 0;
     if (plan.matrix_multiply.has_value()) {
         const EinsumMatrixMultiplyPlan& matrix = *plan.matrix_multiply;
-        const std::vector<int32_t> swapped_labels =
-            plannerMatrixPhysicalOutputLabels(matrix, true);
         const bool prefer_swapped =
-            matrix.requires_output_permutation && swapped_labels == plan.surviving_labels;
+            plannerPrefersSwappedOrientation(matrix, plan.surviving_labels, plan.pair_label_dimensions);
         const std::vector<int32_t> preferred_physical_labels =
             plannerMatrixPhysicalOutputLabels(matrix, prefer_swapped);
         const bool prefer_output_materialization =

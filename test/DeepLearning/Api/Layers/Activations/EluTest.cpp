@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <memory>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -215,7 +216,7 @@ TEST(Activations, EluSerializeDeserialize) {
     ASSERT_EQ(stampedInput->getFeatureOutput().value(), stampedElu->getFeatureInput().value());
     ASSERT_EQ(stampedElu->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 TEST(Activations, EluRegistered) {
@@ -275,5 +276,5 @@ TEST(Activations, EluRegistered) {
     ASSERT_NE(stampedElu, nullptr);
     ASSERT_EQ(stampedElu->getLayerType(), "CustomLayer<Elu>");
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }

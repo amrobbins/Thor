@@ -36,6 +36,7 @@
 #include "Utilities/TensorOperations/Scan/SegmentedScan.h"
 #include "Utilities/Expression/ReduceMinMaxBackwardKernel.h"
 #include "Utilities/TensorOperations/Copy/StridedCopy.h"
+#include "Utilities/TensorOperations/GpuMatrixMultiply/BatchedDot.h"
 #include "Utilities/TensorOperations/Reduction/ArgReducer.h"
 #include "Utilities/TensorOperations/Reduction/SegmentedReducer.h"
 #include "Utilities/TensorOperations/Reduction/Reducer.h"
@@ -1321,6 +1322,32 @@ class StampedDenseCopy {
     DenseCopyPlan plan;  // 1388: stamped once (StridedCopy.h)
 };
 
+// A plain MATMUL whose matrices are a row by a column (M = N = 1), stamped as Thor's batched dot product
+// (BatchedDot.h) instead of cuBLASLt. The operands are the matmul's own spans; the output is its dense tensor.
+class StampedBatchedDot {
+   public:
+    StampedBatchedDot(const BatchedDotPlan& plan,
+                      const StridedSpan& lhs,
+                      const StridedSpan& rhs,
+                      const Tensor& output,
+                      const Stream& stream)
+        : plan(plan), lhs(lhs), rhs(rhs), output(output), stream(stream) {}
+
+    void run() { runOn(stream); }
+    void runOn(Stream& run_stream) const { launchBatchedDot(plan, lhs, rhs, output, run_stream); }
+
+    uint32_t gpuNum() const { return output.getPlacement().getDeviceNum(); }
+    Tensor getOutputTensor() const { return output; }
+    [[nodiscard]] const BatchedDotPlan& getPlan() const { return plan; }
+
+   private:
+    const BatchedDotPlan plan;
+    const StridedSpan lhs;
+    const StridedSpan rhs;
+    Tensor output;
+    Stream stream;
+};
+
 class StampedRmsNorm {
    public:
     void run();
@@ -2052,7 +2079,8 @@ struct StampedExecutionStage {
         ScanMinMaxBackward,
         Conditional,
         RaggedConv1dCausalBackwardFilter,
-        DenseCopy
+        DenseCopy,
+        BatchedDot
     };
     static std::string kindToString(const Kind kind) {
         switch (kind) {
@@ -2120,6 +2148,8 @@ struct StampedExecutionStage {
                 return "Conditional";
             case Kind::DenseCopy:
                 return "DenseCopy";
+            case Kind::BatchedDot:
+                return "BatchedDot";
         }
         return "<unknown>";
     }
@@ -2187,6 +2217,7 @@ struct StampedExecutionStage {
     const std::shared_ptr<StampedScanMinMaxBackward> scan_minmax_backward = nullptr;
     const std::shared_ptr<StampedConditional> conditional = nullptr;
     const std::shared_ptr<StampedDenseCopy> dense_copy = nullptr;
+    const std::shared_ptr<StampedBatchedDot> batched_dot = nullptr;
 
     explicit StampedExecutionStage(
         const std::shared_ptr<StampedEquation>& fused,
@@ -2360,12 +2391,31 @@ struct StampedExecutionStage {
           gpu_num(sanitize_padded_ragged_tail->gpuNum()),
           sanitize_padded_ragged_tail(sanitize_padded_ragged_tail) {}
 
+    // The accounting is a copy stage's own when it stands in for a fused copy kernel (FusedEquation.cpp's
+    // denseCopySourceForFusedStage); a copy Expression inserts for a dense-storage consumer counts none.
     explicit StampedExecutionStage(const std::shared_ptr<StampedDenseCopy>& dense_copy,
-                                   std::vector<uint32_t> dependency_stage_indices = {})
+                                   std::vector<uint32_t> dependency_stage_indices = {},
+                                   uint64_t flop_count = 0,
+                                   std::optional<uint64_t> logical_flop_count = std::nullopt,
+                                   uint64_t logical_byte_count = 0)
         : kind(Kind::DenseCopy),
           dependency_stage_indices(std::move(dependency_stage_indices)),
           gpu_num(dense_copy->gpuNum()),
+          flop_count(flop_count),
+          logical_flop_count(logical_flop_count),
+          logical_byte_count(logical_byte_count),
           dense_copy(dense_copy) {}
+
+    explicit StampedExecutionStage(const std::shared_ptr<StampedBatchedDot>& batched_dot,
+                                   std::vector<uint32_t> dependency_stage_indices = {},
+                                   uint64_t flop_count = 0,
+                                   uint64_t logical_byte_count = 0)
+        : kind(Kind::BatchedDot),
+          dependency_stage_indices(std::move(dependency_stage_indices)),
+          gpu_num(batched_dot->gpuNum()),
+          flop_count(flop_count),
+          logical_byte_count(logical_byte_count),
+          batched_dot(batched_dot) {}
 
 
     explicit StampedExecutionStage(const std::shared_ptr<StampedRmsNorm>& rms_norm,
@@ -3005,6 +3055,9 @@ struct StampedExecutionStage {
         } else if (kind == Kind::DenseCopy) {
             THOR_THROW_IF_FALSE(dense_copy != nullptr);
             dense_copy->runOn(run_stream);
+        } else if (kind == Kind::BatchedDot) {
+            THOR_THROW_IF_FALSE(batched_dot != nullptr);
+            batched_dot->runOn(run_stream);
         } else if (kind == Kind::Conditional) {
             THOR_THROW_IF_FALSE(conditional != nullptr);
             if (runtime_scalars.empty())

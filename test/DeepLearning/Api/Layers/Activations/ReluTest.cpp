@@ -29,6 +29,7 @@
 #include <map>
 #include <variant>
 #include <stdexcept>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -378,7 +379,7 @@ TEST(Activations, ReluSerializeDeserialize) {
     ASSERT_EQ(stampedInput->getFeatureOutput().value(), stampedRelu->getFeatureInput().value());
     ASSERT_EQ(stampedRelu->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 TEST(Activations, ReluEpilogueRunsForwardBackwardResidualAdd) {
@@ -558,7 +559,7 @@ TEST(Activations, ReluRegistered) {
     ASSERT_NE(stampedRelu, nullptr);
     ASSERT_EQ(stampedRelu->getLayerType(), "CustomLayer<Relu>");
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 

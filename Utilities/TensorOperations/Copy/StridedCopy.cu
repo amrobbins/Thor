@@ -473,7 +473,7 @@ __global__ __launch_bounds__(THREADS) void denseTransposeBytesKernel(const uint8
 }
 
 // The row copy on the planner's words per thread (rowCopyStepItems): its two counts per word are the only ones compiled
-// (one for 1-, 8- and 16-byte words), 14 kernels.
+// (one for 1-byte words), 18 kernels.
 template <typename Word, bool Fast>
 void launchRowCopy(const DenseCopyPlan& plan, const Word* in, Word* out, cudaStream_t stream) {
     constexpr uint32_t LONG_ITEMS = DenseCopyInternal::rowCopyItems(sizeof(Word));

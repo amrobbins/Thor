@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include "test/TestTempDirectory.h"
 
 using namespace std;
 using namespace Thor;
@@ -218,8 +219,8 @@ TEST(Activations, BinaryAccuracySerializeDeserialize) {
     ThorImplementation::Tensor dummyData(cpuPlacement, descriptor);
     archiveWriter.addArchiveFile("dummy", dummyData);
 
-    archiveWriter.createArchive("/tmp/", true);
-    shared_ptr<thor_file::TarReader> archiveReader = make_shared<thor_file::TarReader>("testModel", "/tmp/");
+    archiveWriter.createArchive(ThorTest::tempDirectory(), true);
+    shared_ptr<thor_file::TarReader> archiveReader = make_shared<thor_file::TarReader>("testModel", ThorTest::tempDirectory());
 
     Layer::deserialize(archiveReader, predictionsNetworkInputJ, &newNetwork);
     Layer::deserialize(archiveReader, labelsNetworkInputJ, &newNetwork);
@@ -267,5 +268,5 @@ TEST(Activations, BinaryAccuracySerializeDeserialize) {
     }
     ASSERT_EQ(stampedBinaryAccuracy->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }

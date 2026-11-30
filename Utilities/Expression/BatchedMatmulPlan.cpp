@@ -130,11 +130,13 @@ MatmulMatrixPlanePlan planMatrixPlane(const MatmulTensorLayout& layout, bool log
     return plan;
 }
 
-bool strideCanAddressDistinctMatrices(uint64_t flat_stride, uint64_t matrix_span, bool allow_zero) {
-    if (flat_stride == 0) {
-        return allow_zero;
-    }
-    return flat_stride >= matrix_span;
+// An output batch axis must step past a whole matrix, so batches never write the same element (a nonzero stride under
+// the matrix's span may make them overlap). The operands are only read: any stride is fine, zero (broadcast) included,
+// and so is one under the span, as when matrices interleave (bqhd's h, a column block of each row; kbm's b, read
+// transposed). 1764; before, an operand's batch stride had to be zero or the span, so such axes were split into
+// groups, or the einsum copied the operand.
+bool outputStrideAddressesDistinctMatrices(uint64_t flat_stride, uint64_t matrix_span) {
+    return flat_stride != 0 && flat_stride >= matrix_span;
 }
 
 bool canAppendBatchAxis(uint32_t previous_axis,
@@ -158,8 +160,6 @@ MatmulBatchGroupingPlan chooseGrouping(const std::vector<uint64_t>& extents,
                                        const std::vector<uint64_t>& lhs_strides,
                                        const std::vector<uint64_t>& rhs_strides,
                                        const std::vector<uint64_t>& output_strides,
-                                       const MatmulMatrixPlanePlan& lhs_matrix,
-                                       const MatmulMatrixPlanePlan& rhs_matrix,
                                        const MatmulMatrixPlanePlan& output_matrix) {
     MatmulBatchGroupingPlan best;
     uint64_t total_batch_count = 1;
@@ -184,9 +184,7 @@ MatmulBatchGroupingPlan chooseGrouping(const std::vector<uint64_t>& extents,
         if (extents[axis] <= 1) {
             continue;
         }
-        if (!strideCanAddressDistinctMatrices(lhs_strides[axis], lhs_matrix.storage_span_elements, true) ||
-            !strideCanAddressDistinctMatrices(rhs_strides[axis], rhs_matrix.storage_span_elements, true) ||
-            !strideCanAddressDistinctMatrices(output_strides[axis], output_matrix.storage_span_elements, false)) {
+        if (!outputStrideAddressesDistinctMatrices(output_strides[axis], output_matrix.storage_span_elements)) {
             continue;
         }
 
@@ -371,8 +369,6 @@ BatchedMatmulLayoutPlan planBatchedMatmulLayout(const MatmulTensorLayout& lhs,
                                    lhs_batch_strides,
                                    rhs_batch_strides,
                                    output_batch_strides,
-                                   plan.lhs_matrix,
-                                   plan.rhs_matrix,
                                    plan.output_matrix);
     return plan;
 }

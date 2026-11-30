@@ -492,6 +492,16 @@ add_custom_target(check-cpp
         VERBATIM
 )
 
+# thor_tests as parallel gtest shards sharing the GPU, then the tests that need most of its memory on their own
+# (test/run_thor_tests_parallel.sh: THOR_TEST_JOBS, THOR_TEST_SHARDS, THOR_TEST_FILTER, THOR_TEST_LOG_DIR).
+add_custom_target(check-cpp-parallel
+        COMMAND bash ${CMAKE_SOURCE_DIR}/test/run_thor_tests_parallel.sh $<TARGET_FILE:thor_tests>
+        WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+        DEPENDS thor_tests
+        USES_TERMINAL
+        VERBATIM
+)
+
 
 add_custom_target(check
         COMMAND ${CMAKE_COMMAND} -E chdir ${CMAKE_BINARY_DIR}

@@ -14,6 +14,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -86,16 +88,39 @@ float pseudo(uint64_t seed, uint64_t i) {
     return static_cast<float>(h >> 40) * 0x1p-23f - 1.0f;  // [-1, 1)
 }
 
+// The CPU reference of a case at an active row count, in double: dX, each row's term scale (for dX's bound), dScale and
+// dBias and the sums of their terms' magnitudes.
+struct Reference {
+    std::vector<double> dx;  // active rows x hidden
+    std::vector<double> termScale;
+    std::vector<double> dgamma, dbeta, absG, absB;
+};
+
+// A case's device inputs.
+struct Inputs {
+    Tensor x, dy, gamma, mean, inv;
+};
+
 struct Case {
     DataType dtype;
     uint64_t capacity, hidden;
     std::vector<float> x, dy, gamma, mean, inv;  // x, dy already rounded to the dtype; NaN past the active rows
+    // Made once and kept: the tests launch one case under several tunings, schedules and workspace starts.
+    mutable std::optional<Inputs> inputs;
+    mutable std::map<uint64_t, Reference> references;  // by active rows
 };
 
 Case makeCase(DataType dtype, uint64_t capacity, uint64_t hidden, uint64_t active) {
     const float nan = std::numeric_limits<float>::quiet_NaN();
-    Case c{dtype, capacity, hidden, std::vector<float>(capacity * hidden, nan), std::vector<float>(capacity * hidden, nan),
-           std::vector<float>(hidden), std::vector<float>(capacity, nan), std::vector<float>(capacity, nan)};
+    Case c;
+    c.dtype = dtype;
+    c.capacity = capacity;
+    c.hidden = hidden;
+    c.x.assign(capacity * hidden, nan);
+    c.dy.assign(capacity * hidden, nan);
+    c.gamma.assign(hidden, 0.0f);
+    c.mean.assign(capacity, nan);
+    c.inv.assign(capacity, nan);
     for (uint64_t j = 0; j < hidden; ++j) c.gamma[j] = 1.0f + 0.2f * pseudo(1, j);
     for (uint64_t r = 0; r < active; ++r) {
         double sum = 0.0;
@@ -123,11 +148,13 @@ struct Outputs {
 Outputs run(const Case& c, uint64_t active, PackedLayerNormBackwardTuning tuning, Stream& stream, float dxSentinel,
             int workspaceStart = 1, std::vector<uint32_t>* claimState = nullptr) {
     const std::vector<uint64_t> dims{c.capacity, c.hidden};
-    Tensor x = upload(c.dtype, dims, c.x, stream);
-    Tensor dy = upload(c.dtype, dims, c.dy, stream);
-    Tensor gamma = upload(DataType::FP32, {c.hidden}, c.gamma, stream);
-    Tensor mean = upload(DataType::FP32, {c.capacity}, c.mean, stream);
-    Tensor inv = upload(DataType::FP32, {c.capacity}, c.inv, stream);
+    if (!c.inputs) {
+        c.inputs = Inputs{upload(c.dtype, dims, c.x, stream), upload(c.dtype, dims, c.dy, stream),
+                          upload(DataType::FP32, {c.hidden}, c.gamma, stream),
+                          upload(DataType::FP32, {c.capacity}, c.mean, stream),
+                          upload(DataType::FP32, {c.capacity}, c.inv, stream)};
+    }
+    Tensor x = c.inputs->x, dy = c.inputs->dy, gamma = c.inputs->gamma, mean = c.inputs->mean, inv = c.inputs->inv;
     Tensor dx = upload(c.dtype, dims, std::vector<float>(c.capacity * c.hidden, dxSentinel), stream);
     Tensor dgamma = upload(DataType::FP32, {c.hidden}, std::vector<float>(c.hidden, -123.0f), stream);
     Tensor dbeta = upload(DataType::FP32, {c.hidden}, std::vector<float>(c.hidden, -123.0f), stream);
@@ -152,6 +179,39 @@ std::string label(const Case& c, uint64_t active, PackedLayerNormBackwardTuning 
            " vecs " + std::to_string(t.vecs) + " chunks " + std::to_string(t.chunks) + " grid " + std::to_string(t.gridBlocks);
 }
 
+const Reference& referenceOf(const Case& c, uint64_t active) {
+    if (const auto it = c.references.find(active); it != c.references.end()) return it->second;
+    const uint64_t H = c.hidden;
+    Reference ref;
+    ref.dx.resize(active * H);
+    ref.termScale.resize(active);
+    ref.dgamma.assign(H, 0.0);
+    ref.dbeta.assign(H, 0.0);
+    ref.absG.assign(H, 0.0);
+    ref.absB.assign(H, 0.0);
+    for (uint64_t r = 0; r < active; ++r) {
+        const double mu = c.mean[r], inv = c.inv[r];
+        double sumQ = 0.0, sumQZ = 0.0, absQ = 0.0, absQZ = 0.0;
+        for (uint64_t j = 0; j < H; ++j) {
+            const double d = c.dy[r * H + j], z = (c.x[r * H + j] - mu) * inv, q = d * c.gamma[j];
+            sumQ += q;
+            sumQZ += q * z;
+            absQ += std::fabs(q);
+            absQZ += std::fabs(q * z);
+            ref.dgamma[j] += d * z;
+            ref.dbeta[j] += d;
+            ref.absG[j] += std::fabs(d * z);
+            ref.absB[j] += std::fabs(d);
+        }
+        ref.termScale[r] = inv * (absQ / H + std::sqrt(static_cast<double>(H)) * absQZ / H);
+        for (uint64_t j = 0; j < H; ++j) {
+            const double d = c.dy[r * H + j], z = (c.x[r * H + j] - mu) * inv, q = d * c.gamma[j];
+            ref.dx[r * H + j] = inv * (q - sumQ / H - z * sumQZ / H);
+        }
+    }
+    return c.references.emplace(active, std::move(ref)).first->second;
+}
+
 // dX within 2 u |ref| + 1e-5 x the row's term scale; dScale / dBias within 1e-5 of the sum of their terms' magnitudes;
 // inactive dX untouched; zero active rows: dScale / dBias exactly 0.
 void check(const Case& c, uint64_t active, PackedLayerNormBackwardTuning tuning, Stream& stream, int workspaceStart = 1) {
@@ -163,29 +223,14 @@ void check(const Case& c, uint64_t active, PackedLayerNormBackwardTuning tuning,
     std::vector<float> dgamma(H), dbeta(H);
     std::memcpy(dgamma.data(), out.dgamma.data(), H * sizeof(float));
     std::memcpy(dbeta.data(), out.dbeta.data(), H * sizeof(float));
-    std::vector<double> refG(H, 0.0), refB(H, 0.0), absG(H, 0.0), absB(H, 0.0);
+    const Reference& ref = referenceOf(c, active);
     uint32_t failures = 0;
-    for (uint64_t r = 0; r < active; ++r) {
-        const double mu = c.mean[r], inv = c.inv[r];
-        double sumQ = 0.0, sumQZ = 0.0, absQ = 0.0, absQZ = 0.0;
-        for (uint64_t j = 0; j < H; ++j) {
-            const double d = c.dy[r * H + j], z = (c.x[r * H + j] - mu) * inv, q = d * c.gamma[j];
-            sumQ += q;
-            sumQZ += q * z;
-            absQ += std::fabs(q);
-            absQZ += std::fabs(q * z);
-            refG[j] += d * z;
-            refB[j] += d;
-            absG[j] += std::fabs(d * z);
-            absB[j] += std::fabs(d);
-        }
-        const double termScale = inv * (absQ / H + std::sqrt(static_cast<double>(H)) * absQZ / H);
+    for (uint64_t r = 0; r < active && failures < 5; ++r) {
         for (uint64_t j = 0; j < H && failures < 5; ++j) {
-            const double d = c.dy[r * H + j], z = (c.x[r * H + j] - mu) * inv, q = d * c.gamma[j];
-            const double ref = inv * (q - sumQ / H - z * sumQZ / H);
-            const double bound = 2.0 * unitRoundoff(c.dtype) * std::fabs(ref) + 1.0e-5 * termScale + 1e-30;
-            if (!(std::fabs(dx[r * H + j] - ref) <= bound)) {
-                ADD_FAILURE() << what << ": dX row " << r << " column " << j << " got " << dx[r * H + j] << " want " << ref;
+            const double want = ref.dx[r * H + j];
+            const double bound = 2.0 * unitRoundoff(c.dtype) * std::fabs(want) + 1.0e-5 * ref.termScale[r] + 1e-30;
+            if (!(std::fabs(dx[r * H + j] - want) <= bound)) {
+                ADD_FAILURE() << what << ": dX row " << r << " column " << j << " got " << dx[r * H + j] << " want " << want;
                 ++failures;
             }
         }
@@ -198,11 +243,13 @@ void check(const Case& c, uint64_t active, PackedLayerNormBackwardTuning tuning,
         }
     }
     for (uint64_t j = 0; j < H && failures < 5; ++j) {
-        const bool okG = active == 0 ? dgamma[j] == 0.0f : std::fabs(dgamma[j] - refG[j]) <= 1.0e-5 * absG[j] + 1e-30;
-        const bool okB = active == 0 ? dbeta[j] == 0.0f : std::fabs(dbeta[j] - refB[j]) <= 1.0e-5 * absB[j] + 1e-30;
+        const bool okG =
+            active == 0 ? dgamma[j] == 0.0f : std::fabs(dgamma[j] - ref.dgamma[j]) <= 1.0e-5 * ref.absG[j] + 1e-30;
+        const bool okB =
+            active == 0 ? dbeta[j] == 0.0f : std::fabs(dbeta[j] - ref.dbeta[j]) <= 1.0e-5 * ref.absB[j] + 1e-30;
         if (!okG || !okB) {
-            ADD_FAILURE() << what << ": column " << j << " dScale " << dgamma[j] << " want " << refG[j] << ", dBias "
-                          << dbeta[j] << " want " << refB[j];
+            ADD_FAILURE() << what << ": column " << j << " dScale " << dgamma[j] << " want " << ref.dgamma[j]
+                          << ", dBias " << dbeta[j] << " want " << ref.dbeta[j];
             ++failures;
         }
     }

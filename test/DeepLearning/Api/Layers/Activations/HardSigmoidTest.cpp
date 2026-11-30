@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <memory>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -203,7 +204,7 @@ TEST(Activations, HardSigmoidSerializeDeserialize) {
     ASSERT_EQ(stampedInput->getFeatureOutput().value(), stampedHardSigmoid->getFeatureInput().value());
     ASSERT_EQ(stampedHardSigmoid->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 TEST(Activations, HardSigmoidRegistered) {
@@ -261,5 +262,5 @@ TEST(Activations, HardSigmoidRegistered) {
     ASSERT_NE(stampedHardSigmoid, nullptr);
     ASSERT_EQ(stampedHardSigmoid->getLayerType(), "CustomLayer<HardSigmoid>");
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }

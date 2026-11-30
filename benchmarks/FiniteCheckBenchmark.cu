@@ -1,17 +1,16 @@
-// The GPU finite check (launchFiniteCheck, the FiniteCheck layer's kernel) against the kernel it replaced (legacy:
-// every element converted to double, one element per thread, atomics per non-finite element) and a device copy.
+// The GPU finite check (launchFiniteCheck, the FiniteCheck layer's kernel) against a device copy.
 //
 // --nonfinite sets the share of non-finite elements: none, sparse (1 in 10000, NaN / +inf / -inf in turn) or all (NaN).
-// check / legacy: what the layer does on the device, back to back: zero the result, run the check. A sample is `sets`
-// calls between two events, each set on its own tensor (so a set's data are not left in L2 by the call before when the
-// sets together are larger than L2), the reported time the sample over the sets.
-// report / legacy_report: the layer's whole call, timed on the host one call at a time: zero the result, check, copy
-// the result back, synchronize, and (report) finishFiniteCheck, which samples when something non-finite was found.
-// TB/s counts the tensor's bytes (a read); the copy's counts its read and its write. Times are medians. Both checks'
-// counts are compared with the host once per case, and the new check's samples.
+// check: what the layer does on the device, back to back: zero the result, run the check. A sample is `sets` calls
+// between two events, each set on its own tensor (so a set's data are not left in L2 by the call before when the sets
+// together are larger than L2), the reported time the sample over the sets.
+// report: the layer's whole call, timed on the host one call at a time: zero the result, check, copy the result back,
+// synchronize, and finishFiniteCheck, which samples when something non-finite was found.
+// TB/s counts the tensor's bytes (a read); the copy's counts its read and its write. Times are medians. The check's
+// counts and samples are compared with the host once per case.
 //
 // Options: --elements a,b (default 4096,1048576,16777216,134217728), --dtypes bf16,fp16,fp32,fp8e4m3,fp8e5m2 (default
-// all five), --nonfinite none,sparse,all (default all three), --variants check,report,legacy,legacy_report,copy, --samples n, --warmup n,
+// all five), --nonfinite none,sparse,all (default all three), --variants check,report,copy, --samples n, --warmup n,
 // --pool-bytes n (default 1 GiB), --max-sets n, --no-verify, --csv path.
 
 #include "DeepLearning/Implementation/Layers/Utility/FiniteCheckKernel.h"
@@ -20,9 +19,6 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/CudaHelpers.h"
 
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -36,84 +32,17 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 using namespace ThorImplementation;
 
 namespace {
 
-// ---- The replaced kernel (1721), for comparison ----
-
-namespace legacy {
-
-template <typename T>
-__device__ __forceinline__ double toDouble(T value) {
-    if constexpr (std::is_same_v<T, half> || std::is_same_v<T, __nv_bfloat16> || std::is_same_v<T, __nv_fp8_e4m3> ||
-                  std::is_same_v<T, __nv_fp8_e5m2>) {
-        return static_cast<double>(static_cast<float>(value));
-    } else {
-        return static_cast<double>(value);
-    }
-}
-
-template <typename T>
-__global__ void finiteCheckKernel(const T* data, uint64_t numElements, uint32_t maxReportedIndices, FiniteCheckResult* result) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) result->checkedElements = numElements;
-    const uint64_t first = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
-    for (uint64_t index = first; index < numElements; index += stride) {
-        const double value = toDouble(data[index]);
-        FiniteCheckSampleKind kind = FiniteCheckSampleKind::NONE;
-        if (isnan(value)) {
-            kind = FiniteCheckSampleKind::NAN_VALUE;
-            atomicAdd(reinterpret_cast<unsigned long long*>(&result->nanCount), 1ULL);
-        } else if (isinf(value)) {
-            if (value < 0.0) {
-                kind = FiniteCheckSampleKind::NEGATIVE_INFINITY;
-                atomicAdd(reinterpret_cast<unsigned long long*>(&result->negativeInfinityCount), 1ULL);
-            } else {
-                kind = FiniteCheckSampleKind::POSITIVE_INFINITY;
-                atomicAdd(reinterpret_cast<unsigned long long*>(&result->positiveInfinityCount), 1ULL);
-            }
-        }
-        if (kind == FiniteCheckSampleKind::NONE) continue;
-        const unsigned long long sample = atomicAdd(reinterpret_cast<unsigned long long*>(&result->totalNonFinite), 1ULL);
-        if (sample < maxReportedIndices) {
-            result->flatIndices[sample] = index;
-            result->kinds[sample] = static_cast<uint32_t>(kind);
-        }
-    }
-}
-
-template <typename T>
-void launchTyped(const void* data, uint64_t n, FiniteCheckResult* result, cudaStream_t stream) {
-    const uint32_t blocks = static_cast<uint32_t>(std::max<uint64_t>(1, std::min<uint64_t>((n + 255) / 256, 65535)));
-    finiteCheckKernel<T><<<blocks, 256, 0, stream>>>(static_cast<const T*>(data), n, FINITE_CHECK_MAX_REPORTED_INDICES, result);
-}
-
-void launch(const void* data, DataType dataType, uint64_t n, FiniteCheckResult* result, cudaStream_t stream) {
-    switch (dataType) {
-        case DataType::FP16:
-            return launchTyped<half>(data, n, result, stream);
-        case DataType::BF16:
-            return launchTyped<__nv_bfloat16>(data, n, result, stream);
-        case DataType::FP32:
-            return launchTyped<float>(data, n, result, stream);
-        case DataType::FP8_E4M3:
-            return launchTyped<__nv_fp8_e4m3>(data, n, result, stream);
-        default:
-            return launchTyped<__nv_fp8_e5m2>(data, n, result, stream);
-    }
-}
-
-}  // namespace legacy
-
 struct Options {
     std::vector<uint64_t> elements{4096, 1ULL << 20, 1ULL << 24, 1ULL << 27};
     std::vector<std::string> dtypes{"bf16", "fp16", "fp32", "fp8e4m3", "fp8e5m2"};
     std::vector<std::string> nonfinite{"none", "sparse", "all"};
-    std::vector<std::string> variants{"check", "report", "legacy", "legacy_report", "copy"};
+    std::vector<std::string> variants{"check", "report", "copy"};
     int samples = 20;
     int warmup = 3;
     uint64_t poolBytes = 1ULL << 30;
@@ -157,7 +86,7 @@ Options parse(int argc, char** argv) {
             requireAll(o.nonfinite, {"none", "sparse", "all"}, arg);
         } else if (arg == "--variants") {
             o.variants = split(value());
-            requireAll(o.variants, {"check", "report", "legacy", "legacy_report", "copy"}, arg);
+            requireAll(o.variants, {"check", "report", "copy"}, arg);
         } else if (arg == "--samples") {
             o.samples = std::stoi(value());
         } else if (arg == "--warmup") {
@@ -173,7 +102,7 @@ Options parse(int argc, char** argv) {
         } else {
             throw std::invalid_argument(
                 "usage: thor_finite_check_benchmark [--elements a,b] [--dtypes bf16,fp16,fp32,fp8e4m3,fp8e5m2] [--nonfinite none,sparse,all] "
-                "[--variants check,report,legacy,legacy_report,copy] [--samples n] [--warmup n] [--pool-bytes n] [--max-sets n] [--no-verify] [--csv path]");
+                "[--variants check,report,copy] [--samples n] [--warmup n] [--pool-bytes n] [--max-sets n] [--no-verify] [--csv path]");
         }
     }
     if (o.samples < 1 || o.warmup < 0 || o.maxSets < 2) throw std::invalid_argument("bad --samples, --warmup or --max-sets (at least 2)");
@@ -280,7 +209,7 @@ void runCase(const Options& o, const std::string& dtypeName, uint64_t elements, 
         r.p10 = times[times.size() / 10];
         r.p90 = times[times.size() * 9 / 10];
     };
-    auto check = [&](Result& r, const auto& launch, bool samples) {
+    auto check = [&](Result& r, const auto& launch) {
         if (!o.verify) return;
         launch(0);
         FiniteCheckResult got{};
@@ -288,20 +217,14 @@ void runCase(const Options& o, const std::string& dtypeName, uint64_t elements, 
         stream.synchronize();
         bool ok = got.checkedElements == want.checkedElements && got.totalNonFinite == want.totalNonFinite && got.nanCount == want.nanCount &&
                   got.positiveInfinityCount == want.positiveInfinityCount && got.negativeInfinityCount == want.negativeInfinityCount;
-        if (samples) {
-            finishFiniteCheck(got, pool[0].getMemPtr(), dtype, workspace, FINITE_CHECK_MAX_REPORTED_INDICES, stream);
-            const uint64_t reported = std::min<uint64_t>(want.totalNonFinite, FINITE_CHECK_MAX_REPORTED_INDICES);
-            for (uint64_t i = 0; i < reported; ++i) ok = ok && got.flatIndices[i] == want.flatIndices[i] && got.kinds[i] == want.kinds[i];
-        }
+        finishFiniteCheck(got, pool[0].getMemPtr(), dtype, workspace, FINITE_CHECK_MAX_REPORTED_INDICES, stream);
+        const uint64_t reported = std::min<uint64_t>(want.totalNonFinite, FINITE_CHECK_MAX_REPORTED_INDICES);
+        for (uint64_t i = 0; i < reported; ++i) ok = ok && got.flatIndices[i] == want.flatIndices[i] && got.kinds[i] == want.kinds[i];
         r.check = ok ? "ok" : "FAIL";
     };
     const auto newCheck = [&](int i) {
         CUDA_CHECK(cudaMemsetAsync(results + i, 0, sizeof(FiniteCheckResult), s));
         launchFiniteCheck(pool[i].getMemPtr(), dtype, elements, FINITE_CHECK_MAX_REPORTED_INDICES, results + i, stream);
-    };
-    const auto oldCheck = [&](int i) {
-        CUDA_CHECK(cudaMemsetAsync(results + i, 0, sizeof(FiniteCheckResult), s));
-        legacy::launch(pool[i].getMemPtr(), dtype, elements, results + i, s);
     };
 
     // The layer's whole call, timed on the host.
@@ -327,19 +250,13 @@ void runCase(const Options& o, const std::string& dtypeName, uint64_t elements, 
         stream.synchronize();
         finishFiniteCheck(got, pool[i].getMemPtr(), dtype, workspace, FINITE_CHECK_MAX_REPORTED_INDICES, stream);
     };
-    const auto oldReport = [&](int i) {
-        oldCheck(i);
-        FiniteCheckResult got{};
-        CUDA_CHECK(cudaMemcpyAsync(&got, results + i, sizeof(got), cudaMemcpyDeviceToHost, s));
-        stream.synchronize();
-    };
 
     const auto wanted = [&](const char* v) { return std::find(o.variants.begin(), o.variants.end(), v) != o.variants.end(); };
     std::vector<Result> rows;
     if (wanted("check")) {
         Result r;
         r.variant = "check";
-        check(r, newCheck, true);
+        check(r, newCheck);
         measure(r, newCheck);
         r.tbps = static_cast<double>(bytes) / (r.median * 1e6);
         rows.push_back(r);
@@ -348,21 +265,6 @@ void runCase(const Options& o, const std::string& dtypeName, uint64_t elements, 
         Result r;
         r.variant = "report";
         measureHost(r, newReport);
-        r.tbps = static_cast<double>(bytes) / (r.median * 1e6);
-        rows.push_back(r);
-    }
-    if (wanted("legacy")) {
-        Result r;
-        r.variant = "legacy";
-        check(r, oldCheck, false);
-        measure(r, oldCheck);
-        r.tbps = static_cast<double>(bytes) / (r.median * 1e6);
-        rows.push_back(r);
-    }
-    if (wanted("legacy_report")) {
-        Result r;
-        r.variant = "legacy_report";
-        measureHost(r, oldReport);
         r.tbps = static_cast<double>(bytes) / (r.median * 1e6);
         rows.push_back(r);
     }

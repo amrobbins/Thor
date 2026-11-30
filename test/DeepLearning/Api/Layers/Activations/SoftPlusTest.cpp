@@ -10,6 +10,7 @@
 
 #include <stdio.h>
 #include <memory>
+#include "test/TestTempDirectory.h"
 
 using namespace Thor;
 using namespace std;
@@ -202,7 +203,7 @@ TEST(Activations, SoftPlusSerializeDeserialize) {
     ASSERT_EQ(stampedInput->getFeatureOutput().value(), stampedSoftPlus->getFeatureInput().value());
     ASSERT_EQ(stampedSoftPlus->getFeatureOutput().value(), stampedOutput->getFeatureInput().value());
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
 
 TEST(Activations, SoftPlusRegistered) {
@@ -259,5 +260,5 @@ TEST(Activations, SoftPlusRegistered) {
     ASSERT_NE(stampedSoftPlus, nullptr);
     ASSERT_EQ(stampedSoftPlus->getLayerType(), "CustomLayer<SoftPlus>");
 
-    filesystem::remove("/tmp/testModel.thor.tar");
+    filesystem::remove(ThorTest::tempDirectory() + "testModel.thor.tar");
 }
