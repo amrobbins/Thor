@@ -1,4 +1,5 @@
 #include "Event.h"
+#include "Utilities/Common/ScopedGpu.h"
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Stream.h"
@@ -41,7 +42,7 @@ struct Event::State {
 
             const bool switchGpu = previousGpuNum != gpuNum;
             if (switchGpu) {
-                const cudaError_t setDeviceStatus = cudaSetDevice(gpuNum);
+                const cudaError_t setDeviceStatus = ScopedGpu::setCurrentDevice(gpuNum);
                 if (setDeviceStatus != cudaSuccess) {
                     reportCudaCleanupFailure("cudaSetDevice before cudaEventDestroy", setDeviceStatus);
                     return;
@@ -53,7 +54,7 @@ struct Event::State {
             // Restore the caller's active device even when cudaEventDestroy fails.
             cudaError_t restoreStatus = cudaSuccess;
             if (switchGpu)
-                restoreStatus = cudaSetDevice(previousGpuNum);
+                restoreStatus = ScopedGpu::setCurrentDevice(previousGpuNum);
 
             reportCudaCleanupFailure("cudaEventDestroy", destroyStatus);
             reportCudaCleanupFailure("cudaSetDevice after cudaEventDestroy", restoreStatus);

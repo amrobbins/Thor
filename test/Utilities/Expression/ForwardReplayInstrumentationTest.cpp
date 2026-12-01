@@ -286,8 +286,15 @@ TEST(ExpressionForwardReplayInstrumentation, SavedForwardAutodiffDeclaresTanhOut
 
 TEST(ExpressionForwardReplayInstrumentation, SavedForwardBooleanRequirementPreservesBooleanStorageDType) {
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+    const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
+    const Expression w2 = Expression::input("w2", DataType::FP32, DataType::FP32);
     const Expression parameter = Expression::input("parameter", DataType::FP32, DataType::FP32);
-    const Expression condition = x > Expression::constantScalar(0.0);
+    // A boolean over two matmuls is retained: recomputing it would retain both matmul outputs. (Over an input alone, or
+    // over one matmul, it would be recomputed in backward.)
+    const Expression condition =
+        Expression::logicalAnd(
+            Expression::matmul(x, w, false, false, DataType::FP32, DataType::FP32) > Expression::constantScalar(0.0),
+            Expression::matmul(x, w2, false, false, DataType::FP32, DataType::FP32) > Expression::constantScalar(0.0));
     const PhysicalOutputs forward =
         Expression::outputs({{"y", Expression::where(condition, x, parameter)}}).physicalOutputs();
 
@@ -297,6 +304,8 @@ TEST(ExpressionForwardReplayInstrumentation, SavedForwardBooleanRequirementPrese
         std::nullopt,
         std::unordered_map<std::string, std::vector<uint64_t>>{
             {"x", {2, 4}},
+            {"w", {4, 4}},
+            {"w2", {4, 4}},
             {"parameter", {4}},
         });
 

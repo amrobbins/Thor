@@ -29,12 +29,13 @@ shards=${THOR_TEST_SHARDS:-$((3 * jobs))}
 filter=${THOR_TEST_FILTER:-}
 logs=${THOR_TEST_LOG_DIR:-$PWD/thor_tests_logs}
 
-# Tests that skip, or could fail to allocate, unless they have most of the GPU's memory: they run after the shards, one
-# at a time.
+# Tests that skip, or could fail to allocate, unless they have most of the GPU's memory, and tests that measure the
+# GPU's free memory (which the other shards change): they run after the shards, one at a time.
 serial='Tensor.fillAndFillRandomGpuPast2To32Elements'
 serial+=':StridedRReduction.SpansBeyondFourGiBUse64BitAddresses'
 serial+=':ReducerViewPhysical.RowsPastTheCubIntLimitReduceExactly'
 serial+=':ReducerViewPhysical.ArgRowsPastTheCubIntLimitFindTheirIndices'
+serial+=':TensorSharedTailPage.PageFillingTensorsCostOnlyTheirOwnPages'
 
 if [[ -n "$filter" ]]; then
     shard_filter=$filter

@@ -17,6 +17,8 @@
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
+#include "Utilities/Common/PlanTemporaryArena.h"
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Expression/AutoDiff.h"
 #include "Utilities/LogicalWork.h"
 using namespace std;
@@ -114,6 +116,17 @@ bool trainingUpdateDiagnosticsEnabled() {
 #else
 constexpr bool trainingUpdateDiagnosticsEnabled() { return false; }
 #endif
+
+// THOR_BACKWARD_POOL_POISON=1 (backward tensor pool, plan phase 2): once an application's backward completion event is
+// recorded, its error inputs are overwritten with all-ones bytes (NaN in every float format) on the same stream. Any
+// work that reads them later, unordered by that event, then sees NaN. A checking tool: costs a memset per error input.
+bool backwardPoolPoisonEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("THOR_BACKWARD_POOL_POISON");
+        return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+    }();
+    return enabled;
+}
 
 std::string joinNames(const std::vector<std::string>& names) {
     std::string result;
@@ -1485,6 +1498,10 @@ std::shared_ptr<StampedExecutionPlan> CustomLayer::stampBackwardForApplication(
     bool accumulateGradOutputs,
     const PreparedDynamicExpression::TensorMap& preallocatedGradOutputs,
     Stream& runStream) {
+    // Census label (THOR_MEMORY_DIAGNOSTICS): what a backward plan allocates for itself.
+    ScopedGpuAllocationContext allocationLabel("backward_plan: " + getLayerType());
+    // The plan runs only on runStream, so its temporaries share that stream's arena with the stream's other plans.
+    ScopedPlanTemporaries planTemporaries;
     ApplicationState& app = applications[applicationIndex];
     if (!backwardBuild.outputs.expr || backwardBuild.outputs.outputs.empty()) {
         return nullptr;
@@ -1557,6 +1574,8 @@ std::shared_ptr<StampedExecutionPlan> CustomLayer::buildGenericSharedBackwardWit
     const PreparedDynamicExpression::TensorMap& ordinaryPreallocatedOutputs,
     const std::unordered_map<std::string, Tensor>& optimizerUpdateInputs,
     Stream& runStream) {
+    ScopedGpuAllocationContext allocationLabel("backward_plan: " + getLayerType());
+    ScopedPlanTemporaries planTemporaries;
     ApplicationState& app = applications[applicationIndex];
     StampedExecutionVariant& variant = stampedVariant(applicationIndex, variantId);
     variant.fusedOptimizerLogicalFlopCount = 0;
@@ -1793,9 +1812,26 @@ PhysicalParameter::StorageContext CustomLayer::buildParameterStorageContext() co
         }
     }
 
+    // Parameters are shared by every application, so any application whose inputs are all connected describes them.
+    // Applications connect in the network's order, which need not be their own (a layer applied to a short branch and
+    // a long one connects the short branch's application first).
+    auto connectedApplication = [&](uint32_t applicationIndex) {
+        for (uint32_t inputPort = 0; inputPort < inputNames.size(); ++inputPort) {
+            const uint32_t flat = inputFlatIndex(applicationIndex, inputPort);
+            if (flat >= featureInputs.size() || !featureInputs[flat].has_value())
+                return false;
+        }
+        return true;
+    };
+    uint32_t applicationIndex = 0;
+    while (applicationIndex < applications.size() && !connectedApplication(applicationIndex))
+        ++applicationIndex;
+    if (applicationIndex == applications.size())
+        applicationIndex = 0;  // None is complete: report application 0's first missing port.
+
     std::unordered_map<std::string, Tensor> namedFeatureInputs;
     for (uint32_t inputPort = 0; inputPort < inputNames.size(); ++inputPort) {
-        const uint32_t flat = inputFlatIndex(0, inputPort);
+        const uint32_t flat = inputFlatIndex(applicationIndex, inputPort);
         if (flat >= featureInputs.size() || !featureInputs[flat].has_value()) {
             throw runtime_error("CustomLayer missing connected feature input for port '" + inputNames[inputPort] + "'.");
         }
@@ -2183,6 +2219,8 @@ std::optional<Tensor> CustomLayer::inferFeatureOutputTensor(uint32_t application
 }
 
 void CustomLayer::compileImpl() {
+    // Census labels: allocations while compiling that no narrower label claims are "layer_compile".
+    ScopedGpuAllocationContext allocationLabel("layer_compile: " + getLayerType());
     TrainableLayer::compileImpl();
 
     THOR_THROW_IF_FALSE(placement.getMemDevice() == TensorPlacement::MemDevices::GPU);
@@ -2329,6 +2367,9 @@ void CustomLayer::compileImpl() {
             }
 
             const bool retainAnything = !retainedForwardNodes.empty() || !retainedForwardEpilogueAuxNodes.empty();
+            ScopedGpuAllocationContext forwardLabel("forward_plan: " + getLayerType());
+            // The forward plan runs only on its stamping stream: its temporaries share that stream's arena.
+            ScopedPlanTemporaries planTemporaries;
             if (!retainAnything) {
                 variant.forward = std::make_shared<StampedExecutionPlan>(
                     app.forwardPrepared->stampExecutionVariant(variantId, app.forwardOutputsByName));
@@ -2338,6 +2379,24 @@ void CustomLayer::compileImpl() {
                                                                                       retainedForwardNodes,
                                                                                       retainedForwardEpilogueAuxNodes,
                                                                                       app.forwardOutputsByName));
+            }
+            // Census: what backward reads from this forward is held for backward, not by the forward plan itself. A
+            // retained layer output keeps its feature_output label.
+            auto labelRetained = [&](const Tensor& tensor) {
+                for (const auto& [name, output] : app.forwardOutputsByName) {
+                    (void)name;
+                    if (output.getMemPtr() == tensor.getMemPtr())
+                        return;
+                }
+                relabelGpuTensor(tensor.getMemPtr(), "retained_forward");
+            };
+            for (const auto& [node, tensor] : variant.forward->retainedForwardValues()) {
+                (void)node;
+                labelRetained(tensor);
+            }
+            for (const auto& [node, tensor] : variant.forward->retainedForwardEpilogueAuxValues()) {
+                (void)node;
+                labelRetained(tensor);
             }
             validateStampedOutputNames(*variant.forward,
                                        outputNames,
@@ -3125,6 +3184,7 @@ std::optional<Tensor> CustomLayer::createErrorOutputTensor(bool backPropagateErr
     const uint32_t flat = inputFlatIndex(decoded.applicationIndex, decoded.portIndex);
     THOR_THROW_IF_FALSE(flat < featureInputs.size());
     THOR_THROW_IF_FALSE(featureInputs[flat].has_value());
+    ScopedGpuAllocationContext allocationLabel("error_output: " + getLayerType());
     return featureInputs[flat].value().clone();
 }
 
@@ -3160,6 +3220,7 @@ void CustomLayer::connectToNextLayer(Layer* nextLayer, int driverConnectionType,
     const uint32_t flat = outputFlatIndex(decoded.applicationIndex, decoded.portIndex);
 
     if (!featureOutputs[flat].has_value()) {
+        ScopedGpuAllocationContext allocationLabel("feature_output: " + getLayerType());
         std::optional<Tensor> outputTensor = inferFeatureOutputTensor(decoded.applicationIndex, decoded.portIndex);
         THOR_THROW_IF_FALSE(outputTensor.has_value());
         featureOutputs[flat] = outputTensor;
@@ -3229,6 +3290,26 @@ void CustomLayer::replaceErrorInput(std::optional<Tensor> oldErrorInput, std::op
     }
 }
 
+
+bool CustomLayer::replaceErrorOutput(const Tensor& oldErrorOutput, const Tensor& newErrorOutput) {
+    THOR_THROW_IF_FALSE(!compiled);
+    THOR_THROW_IF_FALSE(oldErrorOutput.getDescriptor() == newErrorOutput.getDescriptor());
+    THOR_THROW_IF_FALSE(oldErrorOutput.getPlacement() == newErrorOutput.getPlacement());
+    for (uint32_t flat = 0; flat < errorOutputs.size(); ++flat) {
+        if (!errorOutputs[flat].has_value() || errorOutputs[flat].value() != oldErrorOutput) {
+            continue;
+        }
+        if (previousLayers[flat].has_value()) {
+            previousLayers[flat].value()->replaceErrorInput(oldErrorOutput, newErrorOutput);
+        }
+        errorOutputs[flat] = newErrorOutput;
+        if (flat < errorOutputsConnectedForPorts.size() && errorOutputsConnectedForPorts[flat].has_value()) {
+            errorOutputsConnectedForPorts[flat] = newErrorOutput;
+        }
+        return true;
+    }
+    return false;
+}
 
 std::string CustomLayer::diagnosticLabel() {
     std::string label = getLayerType() + "#" + std::to_string(getId());
@@ -3484,7 +3565,10 @@ void CustomLayer::forward(std::optional<Tensor> featureInput, bool validationPas
         const auto computeStart = emitLayerDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();
         if (batchValidityMaskEnabled) {
             THOR_THROW_IF_FALSE(app.batchValidityMask.isInitialized());
-            writeBatchValidityMask(app.batchValidityMask, app.currentValidExampleCount, computeStream(applicationIndex));
+            writeBatchValidityMaskIfChanged(app.batchValidityMask,
+                                            app.currentValidExampleCount,
+                                            computeStream(applicationIndex),
+                                            app.batchValidityMaskWritten);
         }
         computeFeatureOutForPass(inputFlatIndex(applicationIndex, 0), validationPass);
         prepareApplicationOutputsForDownstream(applicationIndex);
@@ -3770,6 +3854,17 @@ void CustomLayer::backward(std::optional<Tensor> errorInput, uint32_t batchSize)
                         inputFlatIndex(applicationIndex, static_cast<uint32_t>(inputPort));
                     return streams[inputFlat];
                 });
+        }
+
+        if (backwardPoolPoisonEnabled() && errorOutHasBeenComputedEvent.has_value()) {
+            // The backward pool's liveness claim: this application read its error inputs before the completion event.
+            Stream& poisonStream = computeStream(applicationIndex);
+            for (uint32_t outputPort = 0; outputPort < outputNames.size(); ++outputPort) {
+                const uint32_t outputFlat = outputFlatIndex(applicationIndex, outputPort);
+                if (outputFlat < errorInputs.size() && errorInputs[outputFlat].has_value()) {
+                    errorInputs[outputFlat].value().memsetAsync(poisonStream, static_cast<int8_t>(-1));
+                }
+            }
         }
 
         const auto recordBatchStart = emitLayerDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();

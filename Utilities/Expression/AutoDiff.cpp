@@ -39,6 +39,80 @@ static bool isSavedForwardBooleanOutputOp(ExprOp op) {
     }
 }
 
+// Deterministic elementwise ops that backward may recompute from the values they read instead of retaining their output
+// from the real forward. Random ops (stochastic rounding) and everything with its own physical stage stay retained.
+static bool isRecomputableElementwiseOp(ExprOp op) {
+    switch (op) {
+        case ExprOp::ADD:
+        case ExprOp::SUB:
+        case ExprOp::MUL:
+        case ExprOp::DIV:
+        case ExprOp::POW:
+        case ExprOp::EQUAL:
+        case ExprOp::NOT_EQUAL:
+        case ExprOp::LESS:
+        case ExprOp::LESS_EQUAL:
+        case ExprOp::GREATER:
+        case ExprOp::GREATER_EQUAL:
+        case ExprOp::LOGICAL_AND:
+        case ExprOp::LOGICAL_OR:
+        case ExprOp::LOGICAL_NOT:
+        case ExprOp::CAST:
+        case ExprOp::WHERE:
+        case ExprOp::NEG:
+        case ExprOp::ABS:
+        case ExprOp::CEIL:
+        case ExprOp::FLOOR:
+        case ExprOp::ROUND:
+        case ExprOp::TRUNC:
+        case ExprOp::SIN:
+        case ExprOp::COS:
+        case ExprOp::TAN:
+        case ExprOp::ASIN:
+        case ExprOp::ACOS:
+        case ExprOp::ATAN:
+        case ExprOp::SINH:
+        case ExprOp::COSH:
+        case ExprOp::ASINH:
+        case ExprOp::ACOSH:
+        case ExprOp::ATANH:
+        case ExprOp::ERF:
+        case ExprOp::ERFC:
+        case ExprOp::ERFCX:
+        case ExprOp::ERFINV:
+        case ExprOp::ERFCINV:
+        case ExprOp::TGAMMA:
+        case ExprOp::LGAMMA:
+        case ExprOp::DIGAMMA:
+        case ExprOp::EXP:
+        case ExprOp::EXPM1:
+        case ExprOp::EXP2:
+        case ExprOp::EXP10:
+        case ExprOp::LN:
+        case ExprOp::LOG1P:
+        case ExprOp::LOG2:
+        case ExprOp::LOG10:
+        case ExprOp::SQRT:
+        case ExprOp::TANH:
+        case ExprOp::NORMCDF:
+        case ExprOp::MIN:
+        case ExprOp::MAX:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool isNonExecutingAliasOp(ExprOp op) {
+    return op == ExprOp::RESHAPE || op == ExprOp::STRIDED_VIEW || op == ExprOp::TRANSPOSE || op == ExprOp::UNSQUEEZE ||
+           op == ExprOp::SQUEEZE;
+}
+
+static bool isFreeForwardRootOp(ExprOp op) {
+    return op == ExprOp::INPUT || op == ExprOp::RUNTIME_SCALAR || op == ExprOp::TENSOR_RUNTIME_SCALAR ||
+           op == ExprOp::SCALAR_FP;
+}
+
 static std::optional<DataType> savedForwardValueDType(const ExprNode& source) {
     if (source.output_dtype.has_value()) {
         return source.output_dtype;
@@ -2203,18 +2277,30 @@ class BackwardGraphBuilder {
         return outputs;
     }
 
-    // Return a primal value needed by a VJP. AutoDiff never re-executes a
-    // materialized forward producer: roots/constants and non-executing aliases
-    // are reconstructed, while every computed value becomes an explicit
-    // backward input backed by the real forward execution.
-    uint32_t forwardValue(uint32_t forward_node_index) {
+    // Return a primal value needed by a VJP. Roots/constants and non-executing
+    // aliases are reconstructed; deterministic elementwise values are recomputed
+    // from their anchor (isRecomputedInBackward); every other computed value
+    // becomes an explicit backward input backed by the real forward execution.
+    uint32_t forwardValue(uint32_t forward_node_index) { return forwardValueImpl(forward_node_index, true); }
+
+    // A primal read as the real forward produced it (its tensor), never recomputed: for VJPs whose backward links to
+    // the forward's own state by tensor identity (a min / max reduction's winners are the forward reduction's, found by
+    // its input tensor).
+    uint32_t retainedForwardValue(uint32_t forward_node_index) { return forwardValueImpl(forward_node_index, false); }
+
+    uint32_t forwardValueImpl(uint32_t forward_node_index, bool allow_recompute) {
         if (forward_node_index >= forward_expr.nodes.size()) {
             throw std::runtime_error("Autodiff forwardValue node index out of range.");
         }
 
         auto existing = forward_value_to_grad_node_map.find(forward_node_index);
         if (existing != forward_value_to_grad_node_map.end()) {
-            return existing->second;
+            if (allow_recompute || !recomputed_forward_nodes.contains(forward_node_index)) {
+                return existing->second;
+            }
+            // Recomputed for an earlier reader; this one needs the forward's tensor. Later readers get it too.
+            forward_value_to_grad_node_map.erase(existing);
+            recomputed_forward_nodes.erase(forward_node_index);
         }
 
         if (saved_forward_value_input_names != nullptr) {
@@ -2240,29 +2326,117 @@ class BackwardGraphBuilder {
             case ExprOp::STRIDED_VIEW:
             case ExprOp::TRANSPOSE:
             case ExprOp::UNSQUEEZE:
-            case ExprOp::SQUEEZE:
+            case ExprOp::SQUEEZE: {
                 if (source.lhs == UINT32_MAX) {
                     throw std::runtime_error("Malformed non-executing forward alias requested by autodiff.");
                 }
-                clone.lhs = forwardValue(source.lhs);
+                clone.lhs = forwardValueImpl(source.lhs, allow_recompute);
                 clone.rhs = UINT32_MAX;
                 clone.aux = UINT32_MAX;
-                return appendNonExecutingForwardValue(forward_node_index, std::move(clone));
+                const bool over_recomputed = recomputed_forward_nodes.contains(source.lhs);
+                const uint32_t value = appendNonExecutingForwardValue(forward_node_index, std::move(clone));
+                if (over_recomputed)
+                    recomputed_forward_nodes.insert(forward_node_index);
+                return value;
+            }
 
-            case ExprOp::RAGGED_VALUEWISE_EXTENT:
+            case ExprOp::RAGGED_VALUEWISE_EXTENT: {
                 if (source.lhs == UINT32_MAX || source.rhs == UINT32_MAX) {
                     throw std::runtime_error("Malformed ragged forward-value extent requested by autodiff.");
                 }
-                clone.lhs = forwardValue(source.lhs);
+                clone.lhs = forwardValueImpl(source.lhs, allow_recompute);
                 clone.rhs = forwardValue(source.rhs);
                 clone.aux = UINT32_MAX;
-                return appendNonExecutingForwardValue(forward_node_index, std::move(clone));
+                const bool over_recomputed = recomputed_forward_nodes.contains(source.lhs);
+                const uint32_t value = appendNonExecutingForwardValue(forward_node_index, std::move(clone));
+                if (over_recomputed)
+                    recomputed_forward_nodes.insert(forward_node_index);
+                return value;
+            }
 
             default:
+                if (allow_recompute && isRecomputedInBackward(forward_node_index)) {
+                    // Rebuilt from the values it reads, inside backward's own kernels, so the forward keeps one
+                    // value (the anchor) instead of every elementwise value derived from it.
+                    if (source.lhs != UINT32_MAX)
+                        clone.lhs = forwardValue(source.lhs);
+                    if (source.rhs != UINT32_MAX)
+                        clone.rhs = forwardValue(source.rhs);
+                    if (source.aux != UINT32_MAX)
+                        clone.aux = forwardValue(source.aux);
+                    const uint32_t value = appendNonExecutingForwardValue(forward_node_index, std::move(clone));
+                    recomputed_forward_nodes.insert(forward_node_index);
+                    return value;
+                }
                 return bindForwardValueInput(forward_node_index, makeForwardValueInputName(forward_node_index));
         }
     }
 
+    // Elementwise recompute. A forward value backward needs is either retained from the real forward or, when it is a
+    // deterministic elementwise value, recomputed inside backward's own kernels from the values it reads. Recursing
+    // through elementwise operands ends at "anchors": inputs and constants (free), the forward's public outputs (kept
+    // anyway, so free to retain), and values from ops with a physical stage of their own (matmul, convolution,
+    // reduction, norm, ...), which are retained. A value is recomputed when it depends on at most one retained anchor,
+    // so recomputing never retains more than the value itself would have; GELU over a matmul then keeps only the
+    // matmul output, not also normcdf(x) and x * normcdf(x).
+    struct RecomputeAnchors {
+        bool many = false;
+        std::optional<uint32_t> anchor;  // Empty: depends only on free values.
+    };
+
+    void setPublicForwardOutputs(const std::vector<NamedOutput>& outputs) {
+        for (const NamedOutput& output : outputs) {
+            public_forward_output_nodes.insert(output.node_idx);
+        }
+    }
+
+    uint32_t peelForwardAliases(uint32_t forward_node_index) const {
+        uint32_t current = forward_node_index;
+        while (current != UINT32_MAX && !public_forward_output_nodes.contains(current) &&
+               isNonExecutingAliasOp(forward_expr.nodes.at(current).op)) {
+            current = forward_expr.nodes.at(current).lhs;
+        }
+        return current;
+    }
+
+    RecomputeAnchors recomputeAnchors(uint32_t forward_node_index) {
+        const uint32_t peeled = peelForwardAliases(forward_node_index);
+        if (peeled == UINT32_MAX)
+            return {.many = true};
+        auto cached = recompute_anchors_by_node.find(peeled);
+        if (cached != recompute_anchors_by_node.end())
+            return cached->second;
+
+        const ExprNode& node = forward_expr.nodes.at(peeled);
+        RecomputeAnchors result;
+        if (isFreeForwardRootOp(node.op) || public_forward_output_nodes.contains(peeled)) {
+            result = {};
+        } else if (!isRecomputableElementwiseOp(node.op)) {
+            result = {.anchor = peeled};
+        } else {
+            for (uint32_t operand : {node.lhs, node.rhs, node.aux}) {
+                if (operand == UINT32_MAX)
+                    continue;
+                const RecomputeAnchors operand_anchors = recomputeAnchors(operand);
+                if (operand_anchors.many || (operand_anchors.anchor.has_value() && result.anchor.has_value() &&
+                                             operand_anchors.anchor.value() != result.anchor.value())) {
+                    result = {.many = true};
+                    break;
+                }
+                if (operand_anchors.anchor.has_value())
+                    result.anchor = operand_anchors.anchor;
+            }
+        }
+        recompute_anchors_by_node.emplace(peeled, result);
+        return result;
+    }
+
+    bool isRecomputedInBackward(uint32_t forward_node_index) {
+        if (public_forward_output_nodes.contains(forward_node_index) ||
+            !isRecomputableElementwiseOp(forward_expr.nodes.at(forward_node_index).op))
+            return false;
+        return !recomputeAnchors(forward_node_index).many;
+    }
 
     uint32_t buildScaledByGemmFactor(uint32_t maybe_scale_node, double constant_scale, uint32_t value_node) {
         if (maybe_scale_node != UINT32_MAX) {
@@ -2481,6 +2655,10 @@ class BackwardGraphBuilder {
     // MATMUL+GELU node may need both its public NodeOutput and its epilogue
     // auxiliary, but repeated requests for either artifact reuse one binding.
     std::unordered_map<uint32_t, uint32_t> forward_value_to_grad_node_map;
+    std::unordered_map<uint32_t, RecomputeAnchors> recompute_anchors_by_node;
+    // Forward nodes whose memoized backward value is a recompute (or an alias of one), not the forward's tensor.
+    std::unordered_set<uint32_t> recomputed_forward_nodes;
+    std::unordered_set<uint32_t> public_forward_output_nodes;
     std::unordered_map<uint32_t, uint32_t> forward_epilogue_aux_to_grad_node_map;
 
     // One adjoint slot per physical forward node is the reverse-mode identity
@@ -4073,6 +4251,7 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
 
     BackwardGraphBuilder builder(
         forward_expr, saved_forward_value_input_names, forward_value_requirements, saved_forward_input_name_qualifier);
+    builder.setPublicForwardOutputs(forward_outputs.outputs);
     builder.initializeAdjoints();
 
     for (const NamedOutput& forward_output : forward_outputs.outputs) {
@@ -5133,8 +5312,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                     if (node.output_dtype.has_value()) {
                         grad_like_output = builder.cast(grad_like_output, node.output_dtype.value());
                     }
-                    const uint32_t x = builder.forwardValue(node.lhs);
-                    const uint32_t scale = builder.forwardValue(node.rhs);
+                    const uint32_t x = builder.retainedForwardValue(node.lhs);
+                    const uint32_t scale = builder.retainedForwardValue(node.rhs);
                     const ExprNode& forward_x = forward_expr.nodes.at(node.lhs);
                     const ExprNode& forward_scale = forward_expr.nodes.at(node.rhs);
                     if (!forward_x.output_dtype.has_value() || !forward_scale.output_dtype.has_value()) {
@@ -5194,8 +5373,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                 if (node.output_dtype.has_value()) {
                     grad_like_output = builder.cast(grad_like_output, node.output_dtype.value());
                 }
-                const uint32_t x = builder.forwardValue(node.lhs);
-                const uint32_t scale = builder.forwardValue(node.rhs);
+                const uint32_t x = builder.retainedForwardValue(node.lhs);
+                const uint32_t scale = builder.retainedForwardValue(node.rhs);
                 const ExprNode& forward_scale = forward_expr.nodes.at(node.rhs);
                 const ExprNode& forward_values = forward_expr.nodes.at(forward_x_extent.lhs);
                 if (!forward_values.output_dtype.has_value() || !forward_scale.output_dtype.has_value()) {
@@ -5264,8 +5443,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                 }
                 uint32_t dY = shapeGradLikeNodeOutput(grad, static_cast<uint32_t>(node_idx), node_dims);
                 if (node.output_dtype.has_value()) dY = builder.cast(dY, node.output_dtype.value());
-                const uint32_t x = builder.forwardValue(node.lhs);
-                const uint32_t gamma = builder.forwardValue(node.rhs);
+                const uint32_t x = builder.retainedForwardValue(node.lhs);
+                const uint32_t gamma = builder.retainedForwardValue(node.rhs);
                 const ExprNode& x_value = node.layer_norm_packed_row_capacity == 0
                     ? forward_expr.nodes.at(node.lhs)
                     : forward_expr.nodes.at(forward_expr.nodes.at(node.lhs).lhs);
@@ -5505,7 +5684,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                     uint32_t grad_like_output = shapeGradLikeNodeOutput(grad, static_cast<uint32_t>(node_idx), node_dims);
                     const uint32_t routed = builder.reduceMinMaxBackward(
                         node.op == ExprOp::REDUCE_MIN ? ExprOp::REDUCE_MIN_BACKWARD : ExprOp::REDUCE_MAX_BACKWARD,
-                        builder.forwardValue(node.lhs),
+                        // The forward's own input tensor, so backward links to the forward reduction's winners.
+                        builder.retainedForwardValue(node.lhs),
                         grad_like_output,
                         node.reduction_axes,
                         node.squeeze_axes,
@@ -5868,10 +6048,10 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                     (has_forward_dims && node.attention_use_bias && node.alpha_node != UINT32_MAX)
                         ? forward_node_dims.at(node.alpha_node)
                         : std::vector<uint64_t>{};
-                const uint32_t q = builder.forwardValue(node.lhs);
-                const uint32_t k = builder.forwardValue(node.rhs);
-                const uint32_t v = builder.forwardValue(node.aux);
-                uint32_t bias = node.attention_use_bias ? builder.forwardValue(node.alpha_node) : UINT32_MAX;
+                const uint32_t q = builder.retainedForwardValue(node.lhs);
+                const uint32_t k = builder.retainedForwardValue(node.rhs);
+                const uint32_t v = builder.retainedForwardValue(node.aux);
+                uint32_t bias = node.attention_use_bias ? builder.retainedForwardValue(node.alpha_node) : UINT32_MAX;
                 if (bias != UINT32_MAX && q_dims.size() == 4 && k_dims.size() == 4 && bias_dims.size() == 4) {
                     const std::vector<uint64_t> dense_score_bias_dims = inferAttentionDenseBiasDims(node, q_dims, k_dims);
                     const bool broadcasts_query_sequence = bias_dims[2] == 1 && dense_score_bias_dims[2] != 1;
@@ -5896,20 +6076,20 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                 }
                 ExprNode attention_for_backward = node;
                 if (node.attention_use_padding_mask) {
-                    attention_for_backward.attention_seq_len_q_node = builder.forwardValue(node.attention_seq_len_q_node);
-                    attention_for_backward.attention_seq_len_kv_node = builder.forwardValue(node.attention_seq_len_kv_node);
+                    attention_for_backward.attention_seq_len_q_node = builder.retainedForwardValue(node.attention_seq_len_q_node);
+                    attention_for_backward.attention_seq_len_kv_node = builder.retainedForwardValue(node.attention_seq_len_kv_node);
                 }
                 if (node.attention_use_ragged_offsets) {
-                    attention_for_backward.attention_ragged_offset_q_node = builder.forwardValue(node.attention_ragged_offset_q_node);
-                    attention_for_backward.attention_ragged_offset_kv_node = builder.forwardValue(node.attention_ragged_offset_kv_node);
+                    attention_for_backward.attention_ragged_offset_q_node = builder.retainedForwardValue(node.attention_ragged_offset_q_node);
+                    attention_for_backward.attention_ragged_offset_kv_node = builder.retainedForwardValue(node.attention_ragged_offset_kv_node);
                 }
                 if (node.attention_use_paged_kv_cache) {
-                    attention_for_backward.attention_page_table_k_node = builder.forwardValue(node.attention_page_table_k_node);
-                    attention_for_backward.attention_page_table_v_node = builder.forwardValue(node.attention_page_table_v_node);
+                    attention_for_backward.attention_page_table_k_node = builder.retainedForwardValue(node.attention_page_table_k_node);
+                    attention_for_backward.attention_page_table_v_node = builder.retainedForwardValue(node.attention_page_table_v_node);
                 }
                 if (node.attention_dropout_probability > 0.0f) {
-                    attention_for_backward.attention_dropout_seed_node = builder.forwardValue(node.attention_dropout_seed_node);
-                    attention_for_backward.attention_dropout_offset_node = builder.forwardValue(node.attention_dropout_offset_node);
+                    attention_for_backward.attention_dropout_seed_node = builder.retainedForwardValue(node.attention_dropout_seed_node);
+                    attention_for_backward.attention_dropout_offset_node = builder.retainedForwardValue(node.attention_dropout_offset_node);
                 }
 
                 if (node_reaches_requested_inputs.at(node.lhs)) {
@@ -6110,7 +6290,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                 const uint32_t routed = builder.segmentedReduceMinMaxBackward(
                     node.op == ExprOp::SEGMENTED_REDUCE_MIN ? ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD
                                                             : ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD,
-                    builder.forwardValue(node.lhs),
+                    // The forward's own input tensor, so backward links to the forward reduction's winners.
+                    builder.retainedForwardValue(node.lhs),
                     segment_grad,
                     offsets,
                     batch_size,

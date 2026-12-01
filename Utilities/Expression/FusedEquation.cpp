@@ -1,5 +1,6 @@
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/Common/PlanTemporaryArena.h"
 #include "Utilities/Common/RoundingSetting.h"
 #include "Utilities/Common/ReusableEventPool.h"
 #include <optional>
@@ -316,16 +317,13 @@ static void appendRetainedForwardOutputs(PhysicalOutputs& outputs, const std::ve
     }
 }
 
-static std::optional<Tensor> allocateExpressionWorkspace(const TensorPlacement& placement,
-                                                         uint64_t workspace_bytes,
-                                                         std::string_view category,
-                                                         std::string_view detail) {
-    if (workspace_bytes == 0) {
-        return std::nullopt;
-    }
-    reportGpuWorkspaceAllocationRequest(category, placement.getDeviceNum(), workspace_bytes, detail);
-    ScopedGpuAllocationContext allocation_context(std::string(category) + ": " + std::string(detail));
-    return Tensor(placement, TensorDescriptor(DataType::UINT8, {workspace_bytes}));
+// A stage's private workspace. A StampedExecutionPlan swaps it for a lease on its stream's shared scratch when its
+// schedule runs the stage on that stream (StageScratch::bindToStream).
+static StageScratch allocateExpressionWorkspace(const TensorPlacement& placement,
+                                                uint64_t workspace_bytes,
+                                                std::string_view category,
+                                                std::string_view detail) {
+    return StageScratch::privateBuffer(placement, workspace_bytes, category, detail);
 }
 
 // A tensor value: a Tensor, or a StridedSpan (an expression strided view of another value).
@@ -9945,10 +9943,11 @@ std::shared_ptr<StampedConvolution> FusedEquation::stampConvolution(const std::s
     std::shared_ptr<BuiltConvolution> built =
         StampedEquation::buildConvolution(compiledStage, input, filter, output, stream, input.getPlacement().getDeviceNum());
 
-    std::optional<Tensor> workspace = allocateExpressionWorkspace(
-        input.getPlacement(), built->workspace_bytes, "convolution_forward", "input=" + input.getDescriptor().toString());
+    // Convolution stages always run on their stamping stream, so they share its scratch buffer.
+    StageScratch workspace = StageScratch::leased(
+        stream, built->workspace_bytes, "convolution_forward", "input=" + input.getDescriptor().toString());
 
-    return std::make_shared<StampedConvolution>(compiledStage, built, input, filter, output, stream, workspace);
+    return std::make_shared<StampedConvolution>(compiledStage, built, input, filter, output, stream, std::move(workspace));
 }
 
 std::shared_ptr<StampedConvolutionBackward> FusedEquation::stampConvolutionBackward(
@@ -9995,10 +9994,11 @@ std::shared_ptr<StampedConvolutionBackward> FusedEquation::stampConvolutionBackw
     std::shared_ptr<BuiltConvolution> built = StampedEquation::buildConvolutionBackward(
         compiledStage, input, grad_output, output, stream, input.getPlacement().getDeviceNum());
 
-    std::optional<Tensor> workspace = allocateExpressionWorkspace(
-        input.getPlacement(), built->workspace_bytes, "convolution_backward", "input=" + input.getDescriptor().toString());
+    StageScratch workspace = StageScratch::leased(
+        stream, built->workspace_bytes, "convolution_backward", "input=" + input.getDescriptor().toString());
 
-    return std::make_shared<StampedConvolutionBackward>(compiledStage, built, input, grad_output, output, stream, workspace);
+    return std::make_shared<StampedConvolutionBackward>(
+        compiledStage, built, input, grad_output, output, stream, std::move(workspace));
 }
 
 std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<CompiledMatmul>& compiledStage,
@@ -10127,7 +10127,7 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
                                                                       bgrad_output,
                                                                       group);
 
-    std::optional<Tensor> workspace = allocateExpressionWorkspace(
+    StageScratch workspace = allocateExpressionWorkspace(
         lhs.getPlacement(),
         built->workspace_bytes,
         "matmul",
@@ -10290,7 +10290,7 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
                                                                       effective_epilogue_aux,
                                                                       bgrad_output);
 
-    std::optional<Tensor> workspace = allocateExpressionWorkspace(
+    StageScratch workspace = allocateExpressionWorkspace(
         lhs.getPlacement(),
         built->workspace_bytes,
         "matmul",
@@ -11885,6 +11885,78 @@ StampedExecutionPlan FusedEquation::stampImpl(
         return tensor;
     };
 
+    // Plan temporaries (PlanTemporaryArena.h). Inside a ScopedPlanTemporaries, a value no output keeps (not a final
+    // output, retained forward value or the source a final output aliases) and that a dense stage writes whole on every
+    // run goes to a segment of the stamping stream's arena, which every plan on that stream reuses.
+    ScopedPlanTemporaries* const plan_temporaries = ScopedPlanTemporaries::active();
+    std::shared_ptr<PlanTemporaryArena> plan_temporary_arena;
+    // A value is persistent when it shares storage with something the plan hands out. Storage is shared along
+    // aliases (a view and its source) and in-place stages (InPlaceRope writes output i into input i's tensor), so a
+    // retained RoPE'd projection keeps the projection out of the arena too. Every value in such a group is
+    // persistent once any of them is a final output (outputs and retained forward values alike).
+    std::unordered_set<uint32_t> persistent_value_ids;
+    if (plan_temporaries != nullptr) {
+        std::unordered_map<uint32_t, std::vector<uint32_t>> shares_storage_with;
+        auto link = [&](uint32_t a, uint32_t b) {
+            shares_storage_with[a].push_back(b);
+            shares_storage_with[b].push_back(a);
+        };
+        for (const auto& [value_id, alias] : alias_by_value_id) {
+            link(value_id, alias.source_value_id);
+        }
+        for (const CompiledExecutionStage& stage : compiled_outputs->stages) {
+            if (stage.kind != CompiledExecutionStage::Kind::InPlaceRope) {
+                continue;
+            }
+            for (size_t i = 0; i < stage.outputs.size() && i < stage.input_value_ids.size(); ++i) {
+                link(stage.input_value_ids[i], stage.outputs[i].value_id);
+            }
+        }
+        std::vector<uint32_t> pending;
+        for (const CompiledStageOutput& final_output : compiled_outputs->final_outputs) {
+            if (persistent_value_ids.insert(final_output.value_id).second) {
+                pending.push_back(final_output.value_id);
+            }
+        }
+        while (!pending.empty()) {
+            const uint32_t current = pending.back();
+            pending.pop_back();
+            auto partners_it = shares_storage_with.find(current);
+            if (partners_it == shares_storage_with.end()) {
+                continue;
+            }
+            for (uint32_t partner : partners_it->second) {
+                if (persistent_value_ids.insert(partner).second) {
+                    pending.push_back(partner);
+                }
+            }
+        }
+    }
+    auto planTemporaryForStageOutput = [&](const CompiledStageOutput& stage_output,
+                                           DataType dtype,
+                                           const std::vector<uint64_t>& output_dims,
+                                           const TensorPlacement& output_placement) -> std::optional<Tensor> {
+        if (plan_temporaries == nullptr || persistent_value_ids.contains(stage_output.value_id) || output_dims.empty()) {
+            return std::nullopt;
+        }
+        if (output_placement.getMemDevice() != TensorPlacement::MemDevices::GPU ||
+            output_placement.getDeviceNum() != stream.getGpuNum()) {
+            return std::nullopt;
+        }
+        const TensorDescriptor descriptor(dtype, output_dims);
+        if (descriptor.getTotalNumElements() == 0) {
+            return std::nullopt;
+        }
+        uint64_t offset = 0;
+        std::shared_ptr<PlanTemporaryArena> arena =
+            plan_temporaries->reserve(stream, descriptor.getArraySizeInBytes(), offset);
+        if (arena == nullptr) {
+            return std::nullopt;
+        }
+        plan_temporary_arena = arena;
+        return Tensor::onBorrowedMemory(output_placement, descriptor, static_cast<char*>(arena->base()) + offset, arena);
+    };
+
     std::vector<StampedExecutionStage> stampedStages;
     stampedStages.reserve(compiled_outputs->stages.size());
 
@@ -12986,9 +13058,14 @@ StampedExecutionPlan FusedEquation::stampImpl(
                                           preallocated->getPlacement() == outputPlacement &&
                                           preallocated->getTensorId() != copy_source->getSourceTensor().getTensorId()));
                     if (copies) {
-                        const Tensor outputTensor = preallocated.has_value()
-                                                        ? preallocated.value()
-                                                        : Tensor(outputPlacement, TensorDescriptor(output_dtype, output_dims));
+                        std::optional<Tensor> temporary =
+                            preallocated.has_value()
+                                ? std::nullopt
+                                : planTemporaryForStageOutput(stageOutput, output_dtype, output_dims, outputPlacement);
+                        const Tensor outputTensor =
+                            preallocated.has_value()  ? preallocated.value()
+                            : temporary.has_value() ? temporary.value()
+                                                    : Tensor(outputPlacement, TensorDescriptor(output_dtype, output_dims));
                         Tensor destination = outputTensor;
                         destination.reshape(copy_source->getDimensions());
                         values[stageOutput.value_id] = outputTensor;
@@ -13090,8 +13167,22 @@ StampedExecutionPlan FusedEquation::stampImpl(
                         stageOutputs.push_back(outputTensor);
                         values[stageOutput.value_id] = outputTensor;
                     } else {
-                        TensorDescriptor outputDescriptor(compiledEq->output_dtypes.at(output_idx), expected_output_dims[output_idx]);
-                        Tensor outputTensor(outputPlacement, outputDescriptor);
+                        // A ragged stage may leave rows unwritten, so only a dense one writes a plan temporary.
+                        const bool dense_stage = !ragged_fused_flop_model.has_value() &&
+                                                 !logical_ragged_fused_flop_model.has_value() &&
+                                                 !logical_ragged_fused_byte_model.has_value();
+                        std::optional<Tensor> temporary =
+                            dense_stage ? planTemporaryForStageOutput(stageOutput,
+                                                                      compiledEq->output_dtypes.at(output_idx),
+                                                                      expected_output_dims[output_idx],
+                                                                      outputPlacement)
+                                        : std::nullopt;
+                        Tensor outputTensor =
+                            temporary.has_value()
+                                ? temporary.value()
+                                : Tensor(outputPlacement,
+                                         TensorDescriptor(compiledEq->output_dtypes.at(output_idx),
+                                                          expected_output_dims[output_idx]));
                         stageOutputs.push_back(outputTensor);
                         values[stageOutput.value_id] = outputTensor;
                     }
@@ -14191,6 +14282,14 @@ StampedExecutionPlan FusedEquation::stampImpl(
                 const CompiledStageOutput& matrixStageOutput = stage.outputs[0];
                 const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
                 std::optional<Tensor> preallocated = preallocatedForStageOutput(matrixStageOutput, output_dims);
+                // A dense matmul writes its whole output on every run, unless it accumulates into it (beta on a MATMUL).
+                if (!preallocated.has_value() && stage.matmul->ragged_offsets_input_slot == UINT32_MAX &&
+                    stage.matmul->packed_row_binding == MatmulPackedRowBinding::None &&
+                    (stage.matmul->op != ExprOp::MATMUL ||
+                     (stage.matmul->beta == 0.0 && stage.matmul->beta_input_slot == UINT32_MAX))) {
+                    preallocated = planTemporaryForStageOutput(
+                        matrixStageOutput, stage.matmul->output_dtype, output_dims, pickStageOutputPlacement(stageInputs, values));
+                }
                 std::optional<Tensor> preallocated_bgrad = std::nullopt;
                 std::vector<uint64_t> bgrad_output_dims;
                 if (stage.outputs.size() > 1) {
@@ -15225,12 +15324,32 @@ StampedExecutionPlan FusedEquation::stampImpl(
             "Forward stamping did not capture every requested retained forward GELU epilogue auxiliary value.");
     }
 
+    if (plan_temporary_arena != nullptr) {
+        // A temporary is overwritten by the next plan on the stream, so nothing the plan hands out may live there.
+        auto requireOutsideArena = [&](const Tensor& tensor, const std::string& what) {
+            if (tensor.isInitialized() && plan_temporary_arena->contains(tensor.getMemPtr<void>())) {
+                throw std::runtime_error("FusedEquation stamping placed " + what +
+                                         " in its stream's plan-temporary arena, where the next plan overwrites it.");
+            }
+        };
+        for (const auto& [name, tensor] : finalOutputsByName) {
+            requireOutsideArena(tensor, "output '" + name + "'");
+        }
+        for (const auto& [node, tensor] : retained_forward_values) {
+            requireOutsideArena(tensor, "retained forward value of node " + std::to_string(node));
+        }
+        for (const auto& [node, tensor] : retained_forward_epilogue_aux_values) {
+            requireOutsideArena(tensor, "retained GELU epilogue auxiliary value of node " + std::to_string(node));
+        }
+    }
+
     return StampedExecutionPlan(std::move(stampedStages),
                                 std::move(finalOutputsByName),
                                 stream,
                                 std::move(outputMaterializations),
                                 std::move(retained_forward_values),
-                                std::move(retained_forward_epilogue_aux_values));
+                                std::move(retained_forward_epilogue_aux_values),
+                                plan_temporary_arena != nullptr);
 }
 
 void FusedEquation::run(const Tensor& input, Tensor& output, Stream& stream) const {

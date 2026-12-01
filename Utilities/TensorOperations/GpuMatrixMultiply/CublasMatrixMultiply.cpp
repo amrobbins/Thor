@@ -1,12 +1,15 @@
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <limits>
 #include <optional>
 #include <sstream>
 #include <unordered_map>
 #include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/Common/TimingContestHold.h"
 
 #include <stdexcept>
 #include "DeepLearning/Implementation/ThorError.h"
@@ -2558,6 +2561,123 @@ static size_t rotatedContestIndex(size_t size, int run, size_t position) {
     return (position + static_cast<size_t>(run % static_cast<int>(size))) % size;
 }
 
+// Contest timing.
+//
+// A sample is one event pair around launchesPerSample back-to-back launches of one candidate (each on the next operand
+// instance), and its time is the pair's elapsed time over launchesPerSample. A round takes one sample of every
+// candidate, in rotated order, in batches of at most GEMM_CONTEST_SAMPLES_PER_HOLD samples (fewer for long samples). Before each batch a hold
+// kernel keeps the GPU busy while the host queues the batch, so the GPU reaches the batch with all of it queued and
+// runs it back to back. The hold is sized from how long the host took to queue the previous batch; a batch whose
+// queueing outlasted its hold is queued once more with the longer hold before its samples are taken. The events are
+// created once, before any batch.
+//
+// Timing each launch with its own new pair of events, as the contest used to, measured the host: a 512^3 BF16 GEMM runs
+// in 3.8 us, faster than the host creates two events and launches it, so the GPU waited on the host and the samples
+// were 6 to 16 us. The winner then changed from process to process, and up to 1.8x slower kernels won.
+constexpr double GEMM_CONTEST_SAMPLE_TARGET_MICROSECONDS = 30.0;
+constexpr uint32_t GEMM_CONTEST_MAX_LAUNCHES_PER_SAMPLE = 16;
+constexpr size_t GEMM_CONTEST_SAMPLES_PER_HOLD = 32;
+constexpr size_t GEMM_CONTEST_QUEUED_ENTRIES_PER_HOLD = 384;  // launches and event records
+constexpr double GEMM_CONTEST_MAX_HOLD_MICROSECONDS = 20000.0;
+// Before any batch has been queued: the host is assumed to take this long per launch or event.
+constexpr double GEMM_CONTEST_FIRST_HOLD_MICROSECONDS_PER_ENTRY = 20.0;
+// After the initial rounds, the final rounds measure only the candidates within this fraction of the best initial
+// time (at most GEMM_CONTEST_MAX_FINALISTS of them). The workspace policy gives up at most 5% for workspace.
+constexpr double GEMM_CONTEST_FINALIST_BAND = 0.25;
+constexpr size_t GEMM_CONTEST_MAX_FINALISTS = 24;
+
+static uint32_t gemmContestLaunchesPerSample(double launchMilliseconds) {
+    if (!(launchMilliseconds > 0.0)) {
+        return 1;
+    }
+    const double launches = std::ceil(GEMM_CONTEST_SAMPLE_TARGET_MICROSECONDS / (1000.0 * launchMilliseconds));
+    return static_cast<uint32_t>(std::clamp(launches, 1.0, static_cast<double>(GEMM_CONTEST_MAX_LAUNCHES_PER_SAMPLE)));
+}
+
+// launch(candidateIndex) queues one launch and returns false if it failed (and then flags the candidate);
+// skip(candidateIndex) is true for a candidate that has failed; record(candidateIndex, milliseconds) takes one sample,
+// in milliseconds per launch.
+template <typename Launch, typename Skip, typename Record>
+static void runGemmContestRounds(const Stream &stream,
+                                 size_t candidateCount,
+                                 int rounds,
+                                 uint32_t launchesPerSample,
+                                 Launch &&launch,
+                                 Skip &&skip,
+                                 Record &&record) {
+    if (candidateCount == 0 || rounds <= 0) {
+        return;
+    }
+    launchesPerSample = std::max(launchesPerSample, 1u);
+    const int gpuNum = stream.getGpuNum();
+    // Few enough launches that a batch fits in the stream's queue while the hold runs.
+    const size_t batchCapacity = std::min(
+        candidateCount,
+        std::clamp<size_t>(GEMM_CONTEST_QUEUED_ENTRIES_PER_HOLD / (launchesPerSample + 2), 1, GEMM_CONTEST_SAMPLES_PER_HOLD));
+    std::vector<Event> startEvents;
+    std::vector<Event> stopEvents;
+    startEvents.reserve(batchCapacity);
+    stopEvents.reserve(batchCapacity);
+    for (size_t i = 0; i < batchCapacity; ++i) {
+        startEvents.emplace_back(gpuNum, /*enableTiming=*/true);
+        stopEvents.emplace_back(gpuNum, /*enableTiming=*/true, /*expectingHostToWaitOnThisOne=*/true);
+    }
+
+    std::vector<size_t> batchCandidates;
+    std::vector<char> batchFailed;
+    batchCandidates.reserve(batchCapacity);
+    double holdMicroseconds = std::min(
+        GEMM_CONTEST_MAX_HOLD_MICROSECONDS,
+        static_cast<double>(batchCapacity) * static_cast<double>(launchesPerSample + 2) * GEMM_CONTEST_FIRST_HOLD_MICROSECONDS_PER_ENTRY);
+    for (int round = 0; round < rounds; ++round) {
+        for (size_t batchBegin = 0; batchBegin < candidateCount; batchBegin += batchCapacity) {
+            const size_t batchEnd = std::min(candidateCount, batchBegin + batchCapacity);
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                batchCandidates.clear();
+                for (size_t position = batchBegin; position < batchEnd; ++position) {
+                    const size_t candidateIndex = rotatedContestIndex(candidateCount, round, position);
+                    if (!skip(candidateIndex)) {
+                        batchCandidates.push_back(candidateIndex);
+                    }
+                }
+                if (batchCandidates.empty()) {
+                    break;
+                }
+                batchFailed.assign(batchCandidates.size(), 0);
+
+                const double batchHoldMicroseconds = holdMicroseconds;
+                holdStreamForTimingContest(stream, static_cast<uint32_t>(batchHoldMicroseconds));
+                const auto queueStart = std::chrono::steady_clock::now();
+                for (size_t sample = 0; sample < batchCandidates.size(); ++sample) {
+                    startEvents[sample].record(stream);
+                    for (uint32_t i = 0; i < launchesPerSample && !batchFailed[sample]; ++i) {
+                        batchFailed[sample] = !launch(batchCandidates[sample]);
+                    }
+                    stopEvents[sample].record(stream);
+                }
+                const double queueMicroseconds =
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queueStart).count();
+                holdMicroseconds = std::clamp(1.5 * queueMicroseconds + 20.0, 20.0, GEMM_CONTEST_MAX_HOLD_MICROSECONDS);
+
+                const bool gpuWaitedOnHost = queueMicroseconds > batchHoldMicroseconds;
+                std::vector<float> elapsedMilliseconds(batchCandidates.size());
+                for (size_t sample = 0; sample < batchCandidates.size(); ++sample) {
+                    elapsedMilliseconds[sample] = stopEvents[sample].synchronizeAndReportElapsedTimeInMilliseconds(startEvents[sample]);
+                }
+                if (gpuWaitedOnHost && attempt == 0) {
+                    continue;
+                }
+                for (size_t sample = 0; sample < batchCandidates.size(); ++sample) {
+                    if (!batchFailed[sample]) {
+                        record(batchCandidates[sample], static_cast<double>(elapsedMilliseconds[sample]) / launchesPerSample);
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
+
 static void touchContestTensors(std::vector<Tensor> &tensors, Stream stream) {
     for (Tensor &tensor : tensors) {
         tensor.memsetAsync(stream, 0);
@@ -2900,50 +3020,53 @@ static std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> cublasLtS
         return std::nullopt;
     }
 
-    std::vector<std::vector<Event>> startEvents(candidates.size());
-    std::vector<std::vector<Event>> stopEvents(candidates.size());
-    for (size_t i = 0; i < candidates.size(); ++i) {
-        startEvents[i].reserve(static_cast<size_t>(INITIAL_RUNS + FINAL_RUNS));
-        stopEvents[i].reserve(static_cast<size_t>(INITIAL_RUNS + FINAL_RUNS));
-    }
+    auto launchCandidate = [&](size_t candidateIndex) -> bool {
+        const cublasStatus_t status = runLtMatmulContestant(gpuNum,
+                                                            operationDesc,
+                                                            alpha,
+                                                            nextContestInstance(),
+                                                            ADesc,
+                                                            BDesc,
+                                                            beta,
+                                                            CDesc,
+                                                            DDesc,
+                                                            candidates[candidateIndex],
+                                                            nextWorkspacePointer(),
+                                                            stream,
+                                                            setBiasPointer,
+                                                            setAuxPointer);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            candidates[candidateIndex].errorFlag = true;
+            return false;
+        }
+        return true;
+    };
+    auto candidateFailed = [&](size_t candidateIndex) { return candidates[candidateIndex].errorFlag; };
+    auto recordCandidateRun = [&](size_t candidateIndex, double milliseconds) {
+        candidates[candidateIndex].runStats.recordRun(milliseconds);
+    };
 
-    for (int run = 0; run < INITIAL_RUNS; ++run) {
-        for (size_t position = 0; position < candidates.size(); ++position) {
-            const size_t candidateIndex = rotatedContestIndex(candidates.size(), run, position);
-            startEvents[candidateIndex].push_back(stream.putEvent(true));
-            cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-            if (!candidates[candidateIndex].errorFlag) {
-                status = runLtMatmulContestant(gpuNum,
-                                               operationDesc,
-                                               alpha,
-                                               nextContestInstance(),
-                                               ADesc,
-                                               BDesc,
-                                               beta,
-                                               CDesc,
-                                               DDesc,
-                                               candidates[candidateIndex],
-                                               nextWorkspacePointer(),
-                                               stream,
-                                               setBiasPointer,
-                                               setAuxPointer);
-            }
-            stopEvents[candidateIndex].push_back(stream.putEvent(
-                /*enableTiming=*/true,
-                /*expectingHostToWaitOnThisOne=*/true));
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                candidates[candidateIndex].errorFlag = true;
-            }
-        }
-    }
-    for (int run = 0; run < INITIAL_RUNS; ++run) {
+    // Warm up, and estimate a launch's time (every candidate once, back to back, behind a hold) to size the samples.
+    double launchMilliseconds = 0.0;
+    for (int pass = 0; pass < 2; ++pass) {
+        Event passStart(gpuNum, /*enableTiming=*/true);
+        Event passStop(gpuNum, /*enableTiming=*/true, /*expectingHostToWaitOnThisOne=*/true);
+        holdStreamForTimingContest(
+            stream, static_cast<uint32_t>(std::min(GEMM_CONTEST_MAX_HOLD_MICROSECONDS, 20.0 * static_cast<double>(candidates.size()))));
+        passStart.record(stream);
+        size_t launched = 0;
         for (size_t candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex) {
-            if (!candidates[candidateIndex].errorFlag) {
-                candidates[candidateIndex].runStats.recordRun(
-                    stopEvents[candidateIndex][run].synchronizeAndReportElapsedTimeInMilliseconds(startEvents[candidateIndex][run]));
+            if (!candidateFailed(candidateIndex) && launchCandidate(candidateIndex)) {
+                launched += 1;
             }
         }
+        passStop.record(stream);
+        const double passMilliseconds = passStop.synchronizeAndReportElapsedTimeInMilliseconds(passStart);
+        launchMilliseconds = launched == 0 ? 0.0 : passMilliseconds / static_cast<double>(launched);
     }
+    const uint32_t launchesPerSample = gemmContestLaunchesPerSample(launchMilliseconds);
+
+    runGemmContestRounds(stream, candidates.size(), INITIAL_RUNS, launchesPerSample, launchCandidate, candidateFailed, recordCandidateRun);
 
     std::sort(candidates.begin(), candidates.end(), ltMeasuredMatmulExecutionTimeComparison);
     candidates.erase(
@@ -2954,49 +3077,25 @@ static std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> cublasLtS
         return std::nullopt;
     }
 
-    for (size_t candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex) {
-        startEvents[candidateIndex].clear();
-        stopEvents[candidateIndex].clear();
+    // The final rounds measure the candidates near the best initial time, and rank by the final rounds alone.
+    const double bestInitialMilliseconds = candidates.front().runStats.getAverageRunTimeMilliseconds();
+    size_t finalists = 1;
+    while (finalists < candidates.size() && finalists < GEMM_CONTEST_MAX_FINALISTS &&
+           candidates[finalists].runStats.getAverageRunTimeMilliseconds() <= bestInitialMilliseconds * (1.0 + GEMM_CONTEST_FINALIST_BAND)) {
+        finalists += 1;
     }
-    startEvents.resize(candidates.size());
-    stopEvents.resize(candidates.size());
+    candidates.erase(candidates.begin() + static_cast<std::ptrdiff_t>(finalists), candidates.end());
+    for (LtMeasuredMatmulAlgorithm &candidate : candidates) {
+        candidate.runStats.stashRunStats();
+    }
 
-    for (int run = 0; run < FINAL_RUNS; ++run) {
-        for (size_t position = 0; position < candidates.size(); ++position) {
-            const size_t candidateIndex = rotatedContestIndex(candidates.size(), run, position);
-            startEvents[candidateIndex].push_back(stream.putEvent(true));
-            cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
-            if (!candidates[candidateIndex].errorFlag) {
-                status = runLtMatmulContestant(gpuNum,
-                                               operationDesc,
-                                               alpha,
-                                               nextContestInstance(),
-                                               ADesc,
-                                               BDesc,
-                                               beta,
-                                               CDesc,
-                                               DDesc,
-                                               candidates[candidateIndex],
-                                               nextWorkspacePointer(),
-                                               stream,
-                                               setBiasPointer,
-                                               setAuxPointer);
-            }
-            stopEvents[candidateIndex].push_back(stream.putEvent(
-                /*enableTiming=*/true,
-                /*expectingHostToWaitOnThisOne=*/true));
-            if (status != CUBLAS_STATUS_SUCCESS) {
-                candidates[candidateIndex].errorFlag = true;
-            }
-        }
-    }
-    for (int run = 0; run < FINAL_RUNS; ++run) {
-        for (size_t candidateIndex = 0; candidateIndex < candidates.size(); ++candidateIndex) {
-            if (!candidates[candidateIndex].errorFlag) {
-                candidates[candidateIndex].runStats.recordRun(
-                    stopEvents[candidateIndex][run].synchronizeAndReportElapsedTimeInMilliseconds(startEvents[candidateIndex][run]));
-            }
-        }
+    runGemmContestRounds(stream, candidates.size(), FINAL_RUNS, launchesPerSample, launchCandidate, candidateFailed, recordCandidateRun);
+    candidates.erase(
+        std::remove_if(
+            candidates.begin(), candidates.end(), [](const LtMeasuredMatmulAlgorithm &candidate) { return candidate.errorFlag; }),
+        candidates.end());
+    if (candidates.empty()) {
+        return std::nullopt;
     }
 
     return selectMeasuredLtMatmulAlgorithmWithWorkspacePolicy(candidates, operationBytes, context);
@@ -4397,9 +4496,6 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         printf("target initial contestants %lf\n", targetCount);
     // unsigned int initialContestantCount = maxl(100, targetCount);
     uint32_t initialContestantCount = 100;
-    unsigned int finalContestantCount = 100;
-    if (printResults)
-        printf("finalContestantCount %d\n", finalContestantCount);
 
     constexpr int initialRun = 5;
     constexpr int finalRun = 20;
@@ -4740,9 +4836,11 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     int kernelsToExecute = maxl(5, 12.0 / kernelExecutionTimeMilliseconds);
 
     elapsedTime = 0.0;
+    uint64_t warmupLaunches = 0;
     while (elapsedTime < 9.0) {
         Event startEvent = stream.putEvent(true);
 
+        warmupLaunches += static_cast<uint64_t>(kernelsToExecute);
         for (int i = 0; i < kernelsToExecute; ++i) {
             kernels[nextWarmupKernelIndex()].runWithoutChecks(A[tensorInstance],
                                                               B[tensorInstance],
@@ -4768,74 +4866,51 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         elapsedTime += stopEvent.synchronizeAndReportElapsedTimeInMilliseconds(startEvent);
     }
 
-    // Run all kernels 10 times and measure performance of each
-    // But first put some initial work in the stream so that all timed work will be queued before running
-    for (int i = 0; i < 5; ++i) {
-        kernels[nextWarmupKernelIndex()].runWithoutChecks(A[tensorInstance],
-                                                          B[tensorInstance],
-                                                          C[tensorInstance],
-                                                          D[tensorInstance],
-                                                          workspace[workspaceInstance],
-                                                          &ONE,
-                                                          &ZERO,
-                                                          stream,
-                                                          CublasScalarPointerMode::Host,
-                                                          fp8Scales);
+    // The warm-up launched the candidates back to back, so its average is close to a launch's GPU time.
+    const uint32_t launchesPerSample = gemmContestLaunchesPerSample(elapsedTime / static_cast<double>(std::max<uint64_t>(warmupLaunches, 1)));
+    if (printResults)
+        printf("launchesPerSample %u\n", launchesPerSample);
+
+    bool printLaunchFailures = false;
+    auto launchKernel = [&](size_t kernelIndex) -> bool {
+        const int launchedTensorInstance = tensorInstance;
+        const int launchedWorkspaceInstance = workspaceInstance;
+        const cublasStatus_t status = kernels[kernelIndex].runWithoutChecks(A[tensorInstance],
+                                                                            B[tensorInstance],
+                                                                            C[tensorInstance],
+                                                                            D[tensorInstance],
+                                                                            workspace[workspaceInstance],
+                                                                            &ONE,
+                                                                            &ZERO,
+                                                                            stream,
+                                                                            CublasScalarPointerMode::Host,
+                                                                            fp8Scales);
         tensorInstance += 1;
         if (tensorInstance >= numInstances)
             tensorInstance = 0;
         workspaceInstance += 1;
         if (workspaceInstance >= numWorkspaceInstances)
             workspaceInstance = 0;
-    }
-
-    vector<vector<Event>> startEvents(kernels.size());
-    vector<vector<Event>> stopEvents(kernels.size());
-    for (unsigned int kernelIndex = 0; kernelIndex < kernels.size(); ++kernelIndex) {
-        startEvents[kernelIndex].reserve(100);
-        stopEvents[kernelIndex].reserve(100);
-    }
-
-    for (int run = 0; run < initialRun; ++run) {
-        for (size_t position = 0; position < kernels.size(); ++position) {
-            const size_t kernelIndex = rotatedContestIndex(kernels.size(), run, position);
-            startEvents[kernelIndex].push_back(stream.putEvent(true));
-            cublasStatus = CUBLAS_STATUS_SUCCESS;
-            if (!kernels[kernelIndex].getErrorFlag()) {
-                cublasStatus = kernels[kernelIndex].runWithoutChecks(A[tensorInstance],
-                                                                     B[tensorInstance],
-                                                                     C[tensorInstance],
-                                                                     D[tensorInstance],
-                                                                     workspace[workspaceInstance],
-                                                                     &ONE,
-                                                                     &ZERO,
-                                                                     stream,
-                                                                     CublasScalarPointerMode::Host,
-                                                                     fp8Scales);
-            }
-
-            tensorInstance += 1;
-            if (tensorInstance >= numInstances)
-                tensorInstance = 0;
-            workspaceInstance += 1;
-            if (workspaceInstance >= numWorkspaceInstances)
-                workspaceInstance = 0;
-            stopEvents[kernelIndex].push_back(stream.putEvent(
-                /*enableTiming=*/true,
-                /*expectingHostToWaitOnThisOne=*/true));
-            if (cublasStatus != CUBLAS_STATUS_SUCCESS)
-                kernels[kernelIndex].setErrorFlag();
+        if (status == CUBLAS_STATUS_SUCCESS)
+            return true;
+        kernels[kernelIndex].setErrorFlag();
+        if (printLaunchFailures) {
+            printf("cublasStatus %d on kernelIndex %d tensorInstance %d of %ld workspaceInstance %d of %ld workspaceSize %ld\n",
+                   status,
+                   static_cast<int>(kernelIndex),
+                   launchedTensorInstance,
+                   numInstances,
+                   launchedWorkspaceInstance,
+                   numWorkspaceInstances,
+                   maxWorkspaceSizeInBytes);
+            printf("%s\n", kernels[kernelIndex].toString(gpuNum).c_str());
         }
-    }
+        return false;
+    };
+    auto kernelFailed = [&](size_t kernelIndex) { return kernels[kernelIndex].getErrorFlag(); };
+    auto recordKernelRun = [&](size_t kernelIndex, double milliseconds) { kernels[kernelIndex].recordRun(milliseconds); };
 
-    for (int run = 0; run < initialRun; ++run) {
-        for (unsigned int kernelIndex = 0; kernelIndex < kernels.size(); ++kernelIndex) {
-            if (!kernels[kernelIndex].getErrorFlag()) {
-                kernels[kernelIndex].recordRun(
-                    stopEvents[kernelIndex][run].synchronizeAndReportElapsedTimeInMilliseconds(startEvents[kernelIndex][run]));
-            }
-        }
-    }
+    runGemmContestRounds(stream, kernels.size(), initialRun, launchesPerSample, launchKernel, kernelFailed, recordKernelRun);
 
     if (printResults) {
         printf("Initial kernel measurments:\n\n");
@@ -4846,73 +4921,27 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         printf("\n\n");
     }
 
-    // Keep the best finalContestantCount kernels, discard the rest
-    int kernelsToKeep = minl(finalContestantCount, kernels.size());
-    std::partial_sort(kernels.begin(), kernels.begin() + kernelsToKeep, kernels.end(), CublasKernel::executionTimeComparison);
-    kernels.erase(kernels.begin() + kernelsToKeep, kernels.end());
+    // Keep the kernels near the best initial time (failed kernels sort last), discard the rest.
+    std::sort(kernels.begin(), kernels.end(), CublasKernel::executionTimeComparison);
+    size_t kernelsToKeep = kernels.size();
+    if (!kernels.front().getErrorFlag()) {
+        const double bestInitialMilliseconds = kernels.front().getAverageRunTimeMilliseconds();
+        kernelsToKeep = 1;
+        while (kernelsToKeep < kernels.size() && kernelsToKeep < GEMM_CONTEST_MAX_FINALISTS && !kernels[kernelsToKeep].getErrorFlag() &&
+               kernels[kernelsToKeep].getAverageRunTimeMilliseconds() <= bestInitialMilliseconds * (1.0 + GEMM_CONTEST_FINALIST_BAND)) {
+            kernelsToKeep += 1;
+        }
+    }
+    kernels.erase(kernels.begin() + static_cast<std::ptrdiff_t>(kernelsToKeep), kernels.end());
     if (printResults)
         printf("kernels.size() %ld\n", kernels.size());
 
-    for (unsigned int kernelIndex = 0; kernelIndex < kernels.size(); ++kernelIndex) {
-        startEvents[kernelIndex].clear();
-        stopEvents[kernelIndex].clear();
-    }
-
-    // Run the best finalContestantCount kernels finalRun times more each and update performance measurements for each of them
+    // Run the finalists finalRun more rounds; they are ranked by these rounds alone.
     for (unsigned int i = 0; i < kernels.size(); ++i)
         kernels[i].stashRunStats();
 
-    cublasStatus = CUBLAS_STATUS_SUCCESS;
-    for (int run = 0; run < finalRun; ++run) {
-        for (size_t position = 0; position < kernels.size(); ++position) {
-            const size_t kernelIndex = rotatedContestIndex(kernels.size(), run, position);
-            startEvents[kernelIndex].push_back(stream.putEvent(true));
-            cublasStatus = CUBLAS_STATUS_SUCCESS;
-            if (!kernels[kernelIndex].getErrorFlag()) {
-                cublasStatus = kernels[kernelIndex].runWithoutChecks(A[tensorInstance],
-                                                                     B[tensorInstance],
-                                                                     C[tensorInstance],
-                                                                     D[tensorInstance],
-                                                                     workspace[workspaceInstance],
-                                                                     &ONE,
-                                                                     &ZERO,
-                                                                     stream,
-                                                                     CublasScalarPointerMode::Host,
-                                                                     fp8Scales);
-            }
-            tensorInstance += 1;
-            if (tensorInstance >= numInstances)
-                tensorInstance = 0;
-            workspaceInstance += 1;
-            if (workspaceInstance >= numWorkspaceInstances)
-                workspaceInstance = 0;
-            stopEvents[kernelIndex].push_back(stream.putEvent(
-                /*enableTiming=*/true,
-                /*expectingHostToWaitOnThisOne=*/true));
-
-            if (cublasStatus != CUBLAS_STATUS_SUCCESS) {
-                kernels[kernelIndex].setErrorFlag();
-                printf("cublasStatus %d on kernelIndex %d run %d tensorInstance %d of %ld workspaceInstance %d of %ld workspaceSize %ld\n",
-                       cublasStatus,
-                       static_cast<int>(kernelIndex),
-                       run,
-                       tensorInstance,
-                       numInstances,
-                       workspaceInstance,
-                       numWorkspaceInstances,
-                       maxWorkspaceSizeInBytes);
-                printf("%s\n", kernels[kernelIndex].toString(gpuNum).c_str());
-            }
-        }
-    }
-    for (int run = 0; run < finalRun; ++run) {
-        for (unsigned int kernelIndex = 0; kernelIndex < kernels.size(); ++kernelIndex) {
-            if (!kernels[kernelIndex].getErrorFlag()) {
-                kernels[kernelIndex].recordRun(
-                    stopEvents[kernelIndex][run].synchronizeAndReportElapsedTimeInMilliseconds(startEvents[kernelIndex][run]));
-            }
-        }
-    }
+    printLaunchFailures = true;
+    runGemmContestRounds(stream, kernels.size(), finalRun, launchesPerSample, launchKernel, kernelFailed, recordKernelRun);
 
     if (printResults) {
         std::sort(kernels.begin(), kernels.end(), CublasKernel::executionTimeComparison);

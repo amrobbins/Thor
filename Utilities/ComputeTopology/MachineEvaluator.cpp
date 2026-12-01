@@ -1,4 +1,5 @@
 #include "MachineEvaluator.h"
+#include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "DeepLearning/Implementation/ThorError.h"
 
@@ -48,7 +49,7 @@ void MachineEvaluator::evaluateConnectionSpeeds() {
     CUDA_CHECK(cudaGetDevice(&previousGpu));
 
     for (unsigned int i = 0; i < numGpus; ++i) {
-        CUDA_CHECK(cudaSetDevice(i));
+        CUDA_CHECK(ScopedGpu::setCurrentDevice(i));
 
         for (unsigned int j = 0; j < numGpus; ++j) {
             if (i == j)
@@ -72,7 +73,7 @@ void MachineEvaluator::evaluateConnectionSpeeds() {
         std::sort(connectionRankings[i].begin(), connectionRankings[i].end());
     }
 
-    CUDA_CHECK(cudaSetDevice(previousGpu));
+    CUDA_CHECK(ScopedGpu::setCurrentDevice(previousGpu));
 }
 
 void MachineEvaluator::getGpuTypes() {
@@ -86,14 +87,14 @@ void MachineEvaluator::getDeviceProps() {
     CUDA_CHECK(cudaGetDevice(&previousGpu));
 
     for (unsigned int i = 0; i < numGpus; ++i) {
-        CUDA_CHECK(cudaSetDevice(i));
+        CUDA_CHECK(ScopedGpu::setCurrentDevice(i));
 
         cudaDeviceProp deviceProp;
         cudaGetDeviceProperties(&deviceProp, i);
         deviceProps.push_back(deviceProp);
     }
 
-    CUDA_CHECK(cudaSetDevice(previousGpu));
+    CUDA_CHECK(ScopedGpu::setCurrentDevice(previousGpu));
 }
 
 void MachineEvaluator::getGpuPciBusIds() {
@@ -156,7 +157,7 @@ int MachineEvaluator::swapActiveDevice(int newGpuNum) {
 
     int previousGpuNum;
     CUDA_CHECK(cudaGetDevice(&previousGpuNum));
-    CUDA_CHECK(cudaSetDevice(newGpuNum));
+    CUDA_CHECK(ScopedGpu::setCurrentDevice(newGpuNum));
 
     return previousGpuNum;
 }

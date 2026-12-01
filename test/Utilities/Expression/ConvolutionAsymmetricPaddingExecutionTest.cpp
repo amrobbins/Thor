@@ -64,7 +64,9 @@ std::vector<float> copyToCpu(const Tensor& gpu, Stream& stream) {
     return values;
 }
 
-void expectAllClose(const std::vector<float>& actual, const std::vector<float>& expected, float tolerance = 1.0e-4F) {
+// FP32-compute convolutions may run on TF32 tensor cores (owner\'s decision, 2026-11-29), so FP32 results are checked
+// to TF32 accuracy.
+void expectAllClose(const std::vector<float>& actual, const std::vector<float>& expected, float tolerance = 1.0e-3F) {
     ASSERT_EQ(actual.size(), expected.size());
     for (size_t i = 0; i < actual.size(); ++i) {
         EXPECT_NEAR(actual[i], expected[i], tolerance) << "index " << i;

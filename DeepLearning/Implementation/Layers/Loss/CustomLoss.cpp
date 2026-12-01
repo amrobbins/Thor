@@ -404,7 +404,7 @@ void CustomLoss::infer(std::optional<Tensor> predictions, std::optional<Tensor> 
     THOR_THROW_IF_FALSE(lossStamped != nullptr);
 
     if (gradientFusedIntoDrivingLayer || batchValidityMaskEnabled)
-        writeBatchValidityMask(batchValidityMask, getValidExampleCount(), runStream);
+        writeBatchValidityMaskIfChanged(batchValidityMask, getValidExampleCount(), runStream, batchValidityMaskWritten);
     if (lossPreRunHook)
         lossPreRunHook(this->stream);
     lossStamped->run();

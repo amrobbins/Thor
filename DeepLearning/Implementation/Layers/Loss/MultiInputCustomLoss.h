@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DeepLearning/Api/BatchValidity.h"
+#include "Utilities/TensorOperations/Masking/BatchValidity.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "Utilities/Expression/DynamicExpression.h"
 
@@ -75,6 +76,7 @@ class MultiInputCustomLoss : public Loss {
     bool batchValidityMaskEnabled = false;
     bool fullBatchRequired = false;
     Tensor batchValidityMask;
+    BatchValidityMaskWritten batchValidityMaskWritten;
 
     std::vector<std::optional<Tensor>> featureInputs;
     std::vector<std::optional<Tensor>> errorOutputs;

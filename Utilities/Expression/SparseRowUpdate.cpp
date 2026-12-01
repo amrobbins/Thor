@@ -1,4 +1,5 @@
 #include "Utilities/Expression/SparseRowUpdate.h"
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/ScopedGpu.h"
@@ -1601,8 +1602,12 @@ std::unique_ptr<SparseRowUpdatePlan> SparseRowUpdatePlan::compile(
     plan->outputSlots = std::move(outputSlots);
     plan->indexedOutputsByName = std::move(finalOutputs);
 
-    CU_CHECK(cuModuleLoadData(&plan->module, cubin.data()));
-    CU_CHECK(cuModuleGetFunction(&plan->kernel, plan->module, kernelName.c_str()));
+    {
+        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
+        ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
+        CU_CHECK(cuModuleLoadData(&plan->module, cubin.data()));
+        CU_CHECK(cuModuleGetFunction(&plan->kernel, plan->module, kernelName.c_str()));
+    }
     return plan;
 }
 

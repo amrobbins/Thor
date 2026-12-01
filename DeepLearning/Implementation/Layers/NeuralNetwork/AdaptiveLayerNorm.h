@@ -2,11 +2,13 @@
 
 #include "DeepLearning/Implementation/Layers/Layer.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/StageScratch.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnAdaptiveLayerNorm.h"
 
 #include <array>
 #include <optional>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace ThorImplementation {
@@ -41,6 +43,14 @@ class AdaptiveLayerNorm : public Layer {
         Layer* previousLayer, std::optional<Tensor> featureInput, Stream stream, bool backPropagateError, int connectionType = 0) override;
     void connectToNextLayer(Layer* nextLayer, int driverConnectionType = 0, int loaderConnectionType = 0) override;
     void replaceErrorInput(std::optional<Tensor> oldErrorInput, std::optional<Tensor> newErrorInput) override;
+
+    // Backward tensor pool. Backward reads dy once, in the cuDNN call before gradientsReadyEvent, which every upstream
+    // port's stream waits on before its backward. Its error outputs (one per input port) can be moved before compile.
+    bool readsErrorInputOnlyBeforeUpstreamBackward(const Tensor& errorInput) const override;
+    bool canReplaceErrorOutput() const override { return true; }
+    bool replaceErrorOutput(const Tensor& oldErrorOutput, const Tensor& newErrorOutput) override;
+    // The error outputs of the ports that have one, with the upstream layer of each.
+    std::vector<std::pair<Tensor, Layer*>> getPortErrorOutputs() const;
 
     void forward(std::optional<Tensor> featureInput, bool validationPass, uint32_t batchSize = 0) override;
     void backward(std::optional<Tensor> errorInput, uint32_t batchSize = 0) override;
@@ -107,8 +117,8 @@ class AdaptiveLayerNorm : public Layer {
     // immutable process-global selection recipe.
     std::optional<CudnnAdaptiveLayerNormExecutablePlan> forwardPlan;
     std::optional<CudnnAdaptiveLayerNormExecutablePlan> backwardPlan;
-    std::optional<Tensor> forwardWorkspace;
-    std::optional<Tensor> backwardWorkspace;
+    StageScratch forwardWorkspace;
+    StageScratch backwardWorkspace;
 };
 
 }  // namespace ThorImplementation

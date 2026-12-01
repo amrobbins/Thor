@@ -9,8 +9,11 @@
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
 
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -59,7 +62,9 @@ std::vector<float> copyToCpu(const Tensor& gpu, Stream& stream) {
     return std::vector<float>(ptr, ptr + numel(cpu.getDimensions()));
 }
 
-void expectClose(const std::vector<float>& actual, const std::vector<float>& expected, float tolerance = 1.0e-4F) {
+// FP32-compute convolutions may run on TF32 tensor cores (owner\'s decision, 2026-11-29), so FP32 results are checked
+// to TF32 accuracy.
+void expectClose(const std::vector<float>& actual, const std::vector<float>& expected, float tolerance = 1.0e-3F) {
     ASSERT_EQ(actual.size(), expected.size());
     for (size_t i = 0; i < actual.size(); ++i)
         EXPECT_NEAR(actual[i], expected[i], tolerance) << "index " << i;
@@ -331,9 +336,8 @@ TEST(ExpressionConv1d, ForwardAndBackwardMatchIndependentCpuReference) {
     EXPECT_EQ(cudnnFrontendConvolutionSelectionCacheMissCountForTests() - initial_cache_misses, 3u);
     EXPECT_EQ(cudnnFrontendConvolutionSelectionCacheHitCountForTests() - initial_cache_hits, 21u);
 
-    // TF32 is a separate explicit compute contract. It shares FLOAT storage with
-    // strict FP32 in cuDNN, but the selection key and numerical-note policy must
-    // remain distinct. The relaxed tolerance reflects legal TF32 multiply error.
+    // TF32 is a separate explicit compute type. FP32 compute may use TF32 tensor cores too, so both share one
+    // numerical-note policy, but their selection keys stay distinct. The tolerance reflects legal TF32 multiply error.
     FusedEquation tf32_forward = FusedEquation::compile(conv1dOutputs(spatial, 1, DataType::TF32).physicalOutputs(), 0);
     StampedExecutionPlan tf32_forward_plan = tf32_forward.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
     tf32_forward_plan.run();
@@ -400,9 +404,12 @@ TEST(ExpressionConv1d, C13EquivalentStampedPlansShareSelectionButRemainExecution
     EXPECT_NE(diagnosticsA[0].executable_id, diagnosticsB[0].executable_id);
     EXPECT_EQ(diagnosticsA[0].workspace_bytes, diagnosticsB[0].workspace_bytes);
     if (diagnosticsA[0].workspace_bytes > 0) {
+        // Each stage leases its own stamping stream's scratch, so different streams never share one.
         EXPECT_NE(diagnosticsA[0].workspace_id, 0u);
         EXPECT_NE(diagnosticsB[0].workspace_id, 0u);
         EXPECT_NE(diagnosticsA[0].workspace_id, diagnosticsB[0].workspace_id);
+        EXPECT_EQ(diagnosticsA[0].workspace_scratch_stream_id, streamA.getId());
+        EXPECT_EQ(diagnosticsB[0].workspace_scratch_stream_id, streamB.getId());
     }
 
     const uint64_t preparationsAfterStamping = cudnnFrontendExecutablePreparationCountForTests();
@@ -424,6 +431,140 @@ TEST(ExpressionConv1d, C13EquivalentStampedPlansShareSelectionButRemainExecution
         << "Convolution runtime must not replay/build a cuDNN Frontend executable.";
     expectClose(copyToCpu(planA.output("output"), streamA), expected);
     expectClose(copyToCpu(planB.output("output"), streamB), expected);
+}
+
+TEST(ExpressionConv1d, PlansStampedOnOneStreamShareItsScratchAndFollowItWhenItGrows) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    constexpr uint64_t n_count = 2;
+    constexpr uint64_t c_count = 2;
+    constexpr uint64_t input_width = 9;
+    constexpr uint64_t k_count = 3;
+    constexpr uint64_t kernel_width = 3;
+    const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::explicitPadding(2, 1, 2, 2);
+
+    std::vector<float> input(n_count * c_count * input_width);
+    std::vector<float> filter(k_count * c_count * kernel_width);
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125F;
+    for (size_t i = 0; i < filter.size(); ++i)
+        filter[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.2F;
+
+    Tensor input_gpu = makeGpuTensor({n_count, c_count, input_width}, input, stream);
+    Tensor filter_gpu = makeGpuTensor({k_count, c_count, kernel_width}, filter, stream);
+    const std::vector<float> expected =
+        forwardReference(input, filter, n_count, c_count, input_width, k_count, kernel_width, spatial);
+
+    FusedEquation equation = FusedEquation::compile(conv1dOutputs(spatial).physicalOutputs(), 0);
+    StampedExecutionPlan first = equation.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
+    StampedExecutionPlan second = equation.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
+
+    const auto first_diagnostics = first.convolutionOwnershipDiagnostics();
+    const auto second_diagnostics = second.convolutionOwnershipDiagnostics();
+    ASSERT_EQ(first_diagnostics.size(), 1u);
+    ASSERT_EQ(second_diagnostics.size(), 1u);
+    const uint64_t workspace_bytes = first_diagnostics[0].workspace_bytes;
+    if (workspace_bytes > 0) {
+        EXPECT_EQ(first_diagnostics[0].workspace_scratch_stream_id, stream.getId());
+        EXPECT_EQ(first_diagnostics[0].workspace_id, second_diagnostics[0].workspace_id)
+            << "two convolutions on one stream must share its scratch";
+        EXPECT_EQ(first_diagnostics[0].workspace_id, reinterpret_cast<uintptr_t>(stream.scratchPointer()));
+        EXPECT_GE(stream.scratchCapacityBytes(), workspace_bytes);
+        EXPECT_EQ(stream.scratchLeaseCount(), 2u);
+    } else {
+        EXPECT_EQ(first_diagnostics[0].workspace_id, 0u);
+        EXPECT_EQ(stream.scratchLeaseCount(), 0u);
+    }
+
+    auto run_both_and_check = [&](const char* when) {
+        for (int repetition = 0; repetition < 4; ++repetition) {
+            first.run();
+            second.run();
+        }
+        stream.synchronize();
+        SCOPED_TRACE(when);
+        expectClose(copyToCpu(first.output("output"), stream), expected);
+        expectClose(copyToCpu(second.output("output"), stream), expected);
+    };
+    run_both_and_check("before growth");
+
+    // A later, larger lessee moves the buffer. Both stamped plans must read the new address at launch.
+    std::optional<Stream::ScratchLease> larger =
+        stream.leaseScratch(stream.scratchCapacityBytes() + (64ULL << 20), "test", "forces growth");
+    run_both_and_check("after growth");
+    if (workspace_bytes > 0) {
+        EXPECT_EQ(first.convolutionOwnershipDiagnostics()[0].workspace_id, reinterpret_cast<uintptr_t>(stream.scratchPointer()));
+    }
+
+    larger.reset();
+    run_both_and_check("after the larger lessee is released");
+}
+
+TEST(ExpressionConv1d, WorkspaceLimitKeepsLargerPlansOutOfTheContestAndIsPartOfTheCacheKey) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    constexpr uint64_t n_count = 2;
+    constexpr uint64_t c_count = 2;
+    constexpr uint64_t input_width = 9;
+    constexpr uint64_t k_count = 3;
+    constexpr uint64_t kernel_width = 3;
+    const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::explicitPadding(2, 1, 2, 2);
+
+    std::vector<float> input(n_count * c_count * input_width);
+    std::vector<float> filter(k_count * c_count * kernel_width);
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125F;
+    for (size_t i = 0; i < filter.size(); ++i)
+        filter[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.2F;
+    Tensor input_gpu = makeGpuTensor({n_count, c_count, input_width}, input, stream);
+    Tensor filter_gpu = makeGpuTensor({k_count, c_count, kernel_width}, filter, stream);
+    const std::vector<float> expected =
+        forwardReference(input, filter, n_count, c_count, input_width, k_count, kernel_width, spatial);
+
+    FusedEquation equation = FusedEquation::compile(conv1dOutputs(spatial).physicalOutputs(), 0);
+    clearCudnnFrontendConvolutionSelectionCacheForTests();
+    const uint64_t misses_before = cudnnFrontendConvolutionSelectionCacheMissCountForTests();
+
+    std::optional<StampedExecutionPlan> limited;
+    {
+        // Restores the variable however the stamp exits.
+        struct ScopedLimit {
+            std::optional<std::string> previous;
+            ScopedLimit() {
+                if (const char* old = std::getenv("THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB"); old != nullptr) {
+                    previous = old;
+                }
+                setenv("THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB", "0", 1);
+            }
+            ~ScopedLimit() {
+                if (previous.has_value()) {
+                    setenv("THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB", previous->c_str(), 1);
+                } else {
+                    unsetenv("THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB");
+                }
+            }
+        } scoped_limit;
+        limited.emplace(equation.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream));
+    }
+
+    // A zero limit leaves only zero-workspace plans, and cuDNN always has an implicit-GEMM one for this convolution.
+    const auto limited_diagnostics = limited->convolutionOwnershipDiagnostics();
+    ASSERT_EQ(limited_diagnostics.size(), 1u);
+    EXPECT_EQ(limited_diagnostics[0].workspace_bytes, 0u);
+    limited->run();
+    stream.synchronize();
+    expectClose(copyToCpu(limited->output("output"), stream), expected);
+
+    // The default limit is a different cache key, so this stamp runs its own contest.
+    StampedExecutionPlan unlimited = equation.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
+    EXPECT_EQ(cudnnFrontendConvolutionSelectionCacheMissCountForTests() - misses_before, 2u);
+    EXPECT_EQ(cachedCudnnFrontendConvolutionSelectionCountForTests(), 2u);
+    unlimited.run();
+    stream.synchronize();
+    expectClose(copyToCpu(unlimited.output("output"), stream), expected);
+    clearCudnnFrontendConvolutionSelectionCacheForTests();
 }
 
 TEST(ExpressionConv1d, IndependentKernelValidatorMatchesCpuReferenceAndRejectsCorruption) {
@@ -490,8 +631,23 @@ TEST(ExpressionConv1d, IndependentKernelValidatorMatchesCpuReferenceAndRejectsCo
     forward_result = validateConvolutionKernelOutput(input_gpu, filter_gpu, corrupt_forward_candidate, spec, stream);
     EXPECT_FALSE(forward_result.passed);
     EXPECT_GT(forward_result.bad_elements, 0u);
-    EXPECT_FLOAT_EQ(forward_result.first_bad_tolerance, 0.0F)
-        << "small FP32-compute validation canaries must be exact rather than tolerance-based";
+    // FP32 compute accepts transform-engine rounding (FFT, Winograd) up to a pairwise-summation bound, but always less
+    // than half of one +/-1/256 product, so a single missing, extra or wrong-signed product is still caught.
+    EXPECT_GT(forward_result.first_bad_tolerance, 0.0F);
+    EXPECT_LT(forward_result.first_bad_tolerance, 0.5F / 256.0F);
+
+    std::vector<float> one_product_off = expected_forward;
+    one_product_off.at(1) += 1.0F / 256.0F;
+    Tensor one_product_off_candidate = makeGpuTensor({n_count, k_count, 1, out_width}, one_product_off, stream);
+    forward_result = validateConvolutionKernelOutput(input_gpu, filter_gpu, one_product_off_candidate, spec, stream);
+    EXPECT_FALSE(forward_result.passed) << "an error of one product must fail";
+
+    std::vector<float> rounded_forward = expected_forward;
+    for (float& value : rounded_forward) value = std::nextafter(value, INFINITY);
+    Tensor rounded_forward_candidate = makeGpuTensor({n_count, k_count, 1, out_width}, rounded_forward, stream);
+    forward_result = validateConvolutionKernelOutput(input_gpu, filter_gpu, rounded_forward_candidate, spec, stream);
+    EXPECT_TRUE(forward_result.passed) << "one ulp of rounding must pass: "
+                                       << describeConvolutionKernelValidationFailure(forward_result);
 
     const std::vector<float> expected_dgrad =
         dataGradReference(grad_output, filter, n_count, c_count, input_width, k_count, kernel_width, spatial, groups);
@@ -524,6 +680,13 @@ TEST(ExpressionConv1d, IndependentKernelValidatorMatchesCpuReferenceAndRejectsCo
     wgrad_result = validateConvolutionKernelOutput(input_gpu, grad_gpu, corrupt_wgrad_candidate, spec, stream);
     EXPECT_FALSE(wgrad_result.passed);
     EXPECT_GT(wgrad_result.bad_elements, 0u);
+
+    std::vector<float> wgrad_one_product_off = expected_wgrad;
+    wgrad_one_product_off.at(0) -= 1.0F / 256.0F;
+    Tensor wgrad_one_product_off_candidate =
+        makeGpuTensor({k_count, c_per_group, 1, kernel_width}, wgrad_one_product_off, stream);
+    wgrad_result = validateConvolutionKernelOutput(input_gpu, grad_gpu, wgrad_one_product_off_candidate, spec, stream);
+    EXPECT_FALSE(wgrad_result.passed) << "an error of one product must fail";
 }
 
 

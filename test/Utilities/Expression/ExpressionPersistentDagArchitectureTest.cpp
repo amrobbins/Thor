@@ -1407,8 +1407,9 @@ TEST(ExpressionPersistentDagInvariant, SharedProjectionCreatesOneRetainedForward
 
 // PERSISTENT-DAG / SAVED-FORWARD INVARIANT:
 // SIN and COS both need the shared TANH value, and TANH backward itself also
-// needs that same materialized output. All forwardValue() requests for the one
-// executing TANH node must reuse one retained NodeOutput requirement/binding.
+// needs it. TANH is elementwise over one retained value (the projection), so
+// backward recomputes it once from that value: one retained NodeOutput (the
+// projection's) and one recomputed TANH shared by every reader.
 TEST(ExpressionPersistentDagInvariant, SharedTanhFanoutCreatesOneRetainedForwardRequirement) {
     const Expression projection = fp32Projection();
     const Expression shared_tanh = projection.tanh();
@@ -1419,6 +1420,10 @@ TEST(ExpressionPersistentDagInvariant, SharedTanhFanoutCreatesOneRetainedForward
     ASSERT_TRUE(forward.expr);
     const uint32_t tanh_node = findSingleNodeOfKind(forward, ExprOp::TANH);
     ASSERT_NE(tanh_node, UINT32_MAX);
+    const uint32_t projection_node = forward.expr->nodes.at(tanh_node).lhs;
+    ASSERT_LT(projection_node, forward.expr->nodes.size());
+    ASSERT_TRUE(forward.expr->nodes[projection_node].op == ExprOp::MATMUL ||
+                forward.expr->nodes[projection_node].op == ExprOp::GEMM);
 
     const BackwardBuildResult backward = buildBackwardOutputsWithForwardValueRequirements(
         forward,
@@ -1432,16 +1437,17 @@ TEST(ExpressionPersistentDagInvariant, SharedTanhFanoutCreatesOneRetainedForward
 
     expectUniqueForwardValueRequirementIdentities(backward);
     ASSERT_EQ(backward.forward_value_requirements.size(), 1u)
-        << "Fan-out and TANH's own VJP must reuse one retained output of the shared TANH node.";
+        << "Fan-out and TANH's own VJP must reuse one retained value: the projection TANH is recomputed from.";
     const ForwardValueRequirement& requirement = backward.forward_value_requirements.front();
-    EXPECT_EQ(requirement.forward_node_index, tanh_node);
+    EXPECT_EQ(requirement.forward_node_index, projection_node);
     EXPECT_EQ(requirement.kind, ForwardValueRequirementKind::NodeOutput);
     EXPECT_TRUE(requirement.conditional_branch_path.empty());
-    EXPECT_EQ(countForwardValueRequirements(backward, tanh_node, ForwardValueRequirementKind::NodeOutput), 1u);
+    EXPECT_EQ(countForwardValueRequirements(backward, tanh_node, ForwardValueRequirementKind::NodeOutput), 0u);
     EXPECT_EQ(countInputNodesNamed(backward.outputs, requirement.backward_input_name), 1u)
         << "Repeated forwardValue() calls for one forward node must bind one synthetic backward input.";
 #ifdef THOR_DEBUG
-    EXPECT_EQ(countNodesWithProvenance(backward.outputs, ExprOp::TANH, ExpressionExecutionProvenance::Forward), 0u);
+    EXPECT_EQ(countNodesWithProvenance(backward.outputs, ExprOp::TANH, ExpressionExecutionProvenance::Forward), 1u)
+        << "Every reader shares one recomputed TANH.";
     EXPECT_EQ(countNodesWithProvenance(backward.outputs, ExprOp::MATMUL, ExpressionExecutionProvenance::Forward), 0u)
         << "Retained computed primals must not be replayed inside backward.";
 #endif

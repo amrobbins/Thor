@@ -17,6 +17,7 @@
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/AcceleratorBackendCachePolicy.h"
 #include "Utilities/Common/CudnnFrontendPlan.h"
+#include "Utilities/Common/StageScratch.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/CudaDriver/CudaGraph.h"
 
@@ -530,8 +531,11 @@ struct BuiltConvolution final : AcceleratorBackendLocalExecutionStateTag {
 struct CudnnFrontendConvolutionOwnershipDiagnostic {
     CudnnFrontendPlanSelection selection;
     uintptr_t executable_id = 0;
+    // The workspace address the next launch would use.
     uintptr_t workspace_id = 0;
     uint64_t workspace_bytes = 0;
+    // The stream whose shared scratch the workspace is leased from, or 0 for a private buffer.
+    uint64_t workspace_scratch_stream_id = 0;
 };
 
 // C11/C13 diagnostics for the process-global immutable convolution-selection cache.
@@ -569,6 +573,8 @@ class StampedEquation {
 
     [[nodiscard]] bool requiresRuntimeScalars() const;
     [[nodiscard]] std::unordered_set<std::string> runtimeScalarNames() const;
+    // Whether runtime_scalars names exactly the runtime scalars this equation takes: none missing, none extra.
+    [[nodiscard]] bool takesExactlyRuntimeScalars(const std::unordered_map<std::string, float>& runtime_scalars) const;
     void runOn(Stream& run_stream) const;
     void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const;
 
@@ -1006,6 +1012,8 @@ class StampedRaggedConv1dCausal {
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept;
 
     [[nodiscard]] RaggedConv1dStageDiagnostic diagnostic() const;
+    // A captured graph node keeps its workspace address, so it cannot share the stream's scratch.
+    void privatizeScratchForGraphCapture() const;
 
     StampedRaggedConv1dCausal(std::shared_ptr<CompiledRaggedConv1dCausal> compiled,
                               std::shared_ptr<PaddedRaggedSequence> padded_input,
@@ -1033,6 +1041,8 @@ class StampedRaggedConv1dCausalBackwardData {
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept;
 
     [[nodiscard]] RaggedConv1dStageDiagnostic diagnostic() const;
+    // A captured graph node keeps its workspace address, so it cannot share the stream's scratch.
+    void privatizeScratchForGraphCapture() const;
 
     StampedRaggedConv1dCausalBackwardData(std::shared_ptr<CompiledRaggedConv1dCausalBackwardData> compiled,
                                           const Tensor& filter,
@@ -1060,6 +1070,8 @@ class StampedRaggedConv1dCausalBackwardFilter {
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept;
 
     [[nodiscard]] RaggedConv1dStageDiagnostic diagnostic() const;
+    // A captured graph node keeps its workspace address, so it cannot share the stream's scratch.
+    void privatizeScratchForGraphCapture() const;
 
     StampedRaggedConv1dCausalBackwardFilter(std::shared_ptr<CompiledRaggedConv1dCausalBackwardFilter> compiled,
                                             std::shared_ptr<PaddedRaggedSequence> padded_input,
@@ -1181,6 +1193,9 @@ class StampedLayerNorm {
    public:
     void run() { runOn(stream); }
     void runOn(Stream& run_stream) const;
+    // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
+    void bindScratchToStream(const Stream& scratch_stream) const { workspace.bindToStream(scratch_stream); }
+    void privatizeScratchForGraphCapture() const { workspace.privatize("layernorm_forward_graph_capture"); }
     uint32_t gpuNum() const { return output.getPlacement().getDeviceNum(); }
     Tensor getOutputTensor() const { return output; }
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalFlopCount(uint64_t valid_example_count = 0) const;
@@ -1227,7 +1242,7 @@ class StampedLayerNorm {
     std::unordered_map<uint64_t, CudnnLayerNormExecutablePlan> forward_executable_plans;
     bool prepared_training_forward = false;
     std::shared_ptr<LayerNormForwardState> forward_state;
-    mutable std::optional<Tensor> workspace;
+    mutable StageScratch workspace;
 };
 
 // Stamp-local executable backward for the three LayerNorm gradient routes.
@@ -1247,6 +1262,9 @@ class StampedLayerNormBackward {
 
     void run() { runOn(stream); }
     void runOn(Stream& run_stream) const;
+    // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
+    void bindScratchToStream(const Stream& scratch_stream) const { workspace.bindToStream(scratch_stream); }
+    void privatizeScratchForGraphCapture() const { workspace.privatize("layernorm_backward_graph_capture"); }
     uint32_t gpuNum() const { return input.getPlacement().getDeviceNum(); }
     const std::vector<Tensor>& getOutputTensors() const noexcept { return outputs; }
     [[nodiscard]] size_t backwardExecutablePlanCount() const noexcept { return backward_executable_plans.size(); }
@@ -1267,7 +1285,7 @@ class StampedLayerNormBackward {
     std::shared_ptr<LayerNormForwardState> saved_forward_state;
     std::unordered_map<uint64_t, CudnnLayerNormExecutablePlan> backward_executable_plans;
     std::optional<PackedLayerNormBackwardPlan> packed_backward_plan;
-    mutable std::optional<Tensor> workspace;
+    mutable StageScratch workspace;
 };
 
 // Physical preparation stage for packed-row consumers that execute a larger
@@ -1352,6 +1370,9 @@ class StampedRmsNorm {
    public:
     void run();
     void runOn(Stream& run_stream) const;
+    // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
+    void bindScratchToStream(const Stream& scratch_stream) const { workspace.bindToStream(scratch_stream); }
+    void privatizeScratchForGraphCapture() const { workspace.privatize("rmsnorm_forward_graph_capture"); }
 
     uint32_t gpuNum() const { return output.getPlacement().getDeviceNum(); }
 
@@ -1360,10 +1381,10 @@ class StampedRmsNorm {
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept;
     std::shared_ptr<RmsNormForwardState> getForwardState() const { return forward_state; }
     [[nodiscard]] uint64_t workspaceSizeInBytes() const {
-        return workspace.has_value() ? workspace->getArraySizeInBytes() : 0;
+        return workspace.bytes();
     }
     [[nodiscard]] const void* workspaceAddress() const {
-        return workspace.has_value() ? workspace->getMemPtr<void>() : nullptr;
+        return reinterpret_cast<const void*>(workspace.identity());
     }
     [[nodiscard]] size_t executablePlanCount() const noexcept { return forward_executable_plans.size(); }
     [[nodiscard]] std::vector<uintptr_t> executablePlanIds() const;
@@ -1399,9 +1420,9 @@ class StampedRmsNorm {
     // only immutable selections; every executable here belongs to this stamp.
     std::unordered_map<uint64_t, CudnnRmsNormExecutablePlan> forward_executable_plans;
     bool prepared_training_forward = false;
-    // One private workspace is sized to the maximum requirement across the
+    // One workspace is sized to the maximum requirement across the
     // operation-local finite executable family.
-    mutable std::optional<Tensor> workspace;
+    mutable StageScratch workspace;
 
     void prepareForwardExecutableFamily(bool training);
     [[nodiscard]] const CudnnRmsNormExecutablePlan& forwardExecutableForOuter(uint64_t outer) const;
@@ -1411,6 +1432,9 @@ class StampedRmsNormBackward {
    public:
     void run();
     void runOn(Stream& run_stream) const;
+    // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
+    void bindScratchToStream(const Stream& scratch_stream) const { backward_workspace.bindToStream(scratch_stream); }
+    void privatizeScratchForGraphCapture() const { backward_workspace.privatize("rmsnorm_backward_graph_capture"); }
 
     uint32_t gpuNum() const { return dX.getPlacement().getDeviceNum(); }
     const std::vector<Tensor>& getOutputTensors() const { return outputs; }
@@ -1418,7 +1442,7 @@ class StampedRmsNormBackward {
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalFlopCount(uint64_t valid_example_count = 0) const;
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept;
     [[nodiscard]] uint64_t backwardWorkspaceSizeInBytes() const {
-        return backward_workspace.has_value() ? backward_workspace->getArraySizeInBytes() : 0;
+        return backward_workspace.bytes();
     }
     [[nodiscard]] size_t backwardExecutablePlanCount() const noexcept { return backward_executable_plans.size(); }
     [[nodiscard]] std::vector<uintptr_t> backwardExecutablePlanIds() const;
@@ -1453,7 +1477,7 @@ class StampedRmsNormBackward {
     // executable: the cuDNN invVariance statistic must come from the matching
     // real training forward via linkRmsNormBackwardStatesFrom().
     std::unordered_map<uint64_t, CudnnRmsNormExecutablePlan> backward_executable_plans;
-    mutable std::optional<Tensor> backward_workspace;
+    mutable StageScratch backward_workspace;
 
     void prepareBackwardExecutableFamilies();
     [[nodiscard]] const CudnnRmsNormExecutablePlan& backwardExecutableForOuter(uint64_t outer) const;
@@ -1490,6 +1514,9 @@ class StampedMatmul {
    public:
     void run();
     void runOn(Stream& run_stream) const;
+    // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
+    void bindScratchToStream(const Stream& scratch_stream) const { workspace.bindToStream(scratch_stream); }
+    void privatizeScratchForGraphCapture() const { workspace.privatize("matmul_graph_capture"); }
     void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const;
 
     uint32_t gpuNum() const { return output.getPlacement().getDeviceNum(); }
@@ -1506,7 +1533,7 @@ class StampedMatmul {
                   const std::optional<Tensor>& addend,
                   const Tensor& output,
                   const Stream& stream,
-                  std::optional<Tensor> workspace,
+                  StageScratch workspace,
                   std::optional<RuntimeInputValue> alpha_input,
                   std::optional<RuntimeInputValue> beta_input,
                   std::optional<std::string> alpha_runtime_name,
@@ -1555,7 +1582,7 @@ class StampedMatmul {
     const std::optional<Tensor> row_partition_offsets;
     const bool packed_tails_prepared_externally;
     Stream stream;
-    const std::optional<Tensor> workspace;
+    const StageScratch workspace;
     const std::optional<RuntimeInputValue> alpha_input;
     const std::optional<RuntimeInputValue> beta_input;
     const std::optional<std::string> alpha_runtime_name;
@@ -1595,6 +1622,9 @@ class StampedAttention {
    public:
     void run();
     void runOn(Stream& run_stream) const;
+    // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
+    void bindScratchToStream(const Stream& scratch_stream) const { workspace.bindToStream(scratch_stream); }
+    void privatizeScratchForGraphCapture() const { workspace.privatize("attention_forward_graph_capture"); }
 
     // Runtime logical FLOP accounting for ragged Attention.  The compiled
     // stage's static FLOP count is capacity based because row lengths are not
@@ -1612,10 +1642,10 @@ class StampedAttention {
     Tensor getOutputTensor() const { return output; }
     std::shared_ptr<AttentionForwardState> getForwardState() const { return forward_state; }
     [[nodiscard]] uint64_t workspaceSizeInBytes() const {
-        return workspace.has_value() ? workspace->getArraySizeInBytes() : 0;
+        return workspace.bytes();
     }
     [[nodiscard]] const void* workspaceAddress() const {
-        return workspace.has_value() ? workspace->getMemPtr<void>() : nullptr;
+        return reinterpret_cast<const void*>(workspace.identity());
     }
     [[nodiscard]] uintptr_t executableId() const {
         return forward_plan.has_value() ? forward_plan->executableId() : 0;
@@ -1695,13 +1725,16 @@ class StampedAttention {
     // The finalized Frontend executable and mutable scratch are both owned by
     // this independently executable stamped forward stage.
     std::optional<CudnnAttentionExecutablePlan> forward_plan;
-    mutable std::optional<Tensor> workspace;
+    mutable StageScratch workspace;
 };
 
 class StampedAttentionBackward {
    public:
     void run();
     void runOn(Stream& run_stream) const;
+    // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
+    void bindScratchToStream(const Stream& scratch_stream) const { backward_workspace.bindToStream(scratch_stream); }
+    void privatizeScratchForGraphCapture() const { backward_workspace.privatize("attention_backward_graph_capture"); }
 
     // Physical/runtime estimate preserves the cuDNN full-backward convention;
     // logical work below follows only gradient routes authored by the graph.
@@ -1714,7 +1747,7 @@ class StampedAttentionBackward {
     const std::vector<Tensor>& getOutputTensors() const { return outputs; }
 
     [[nodiscard]] uint64_t backwardWorkspaceSizeInBytes() const {
-        return backward_workspace.has_value() ? backward_workspace->getArraySizeInBytes() : 0;
+        return backward_workspace.bytes();
     }
     // Attention backward has no forward-replay executable or workspace.  Keep
     // these zero-valued diagnostics so structural tests can guard that contract.
@@ -1783,7 +1816,7 @@ class StampedAttentionBackward {
     // linkAttentionBackwardStatesFrom() releases them after binding the matching
     // retained real-forward state.
     std::optional<CudnnAttentionExecutablePlan> backward_plan;
-    mutable std::optional<Tensor> backward_workspace;
+    mutable StageScratch backward_workspace;
 };
 
 class StampedConvolution {
@@ -1802,7 +1835,10 @@ class StampedConvolution {
                        const ConvolutionOperand& filter,
                        const ConvolutionOperand& output,
                        const Stream& stream,
-                       std::optional<Tensor> workspace);
+                       StageScratch workspace);
+
+    // A captured graph node keeps its workspace address, so it cannot share the stream's scratch.
+    void privatizeScratchForGraphCapture() const { workspace.privatize("convolution_forward_graph_capture"); }
 
    private:
     const std::shared_ptr<CompiledConvolution> compiled_convolution;
@@ -1811,7 +1847,7 @@ class StampedConvolution {
     const ConvolutionOperand filter;
     const ConvolutionOperand output;
     Stream stream;
-    const std::optional<Tensor> workspace;
+    const StageScratch workspace;
 };
 
 class StampedConvolutionBackward {
@@ -1830,7 +1866,9 @@ class StampedConvolutionBackward {
                                const ConvolutionOperand& grad_output,
                                const ConvolutionOperand& output,
                                const Stream& stream,
-                               std::optional<Tensor> workspace);
+                               StageScratch workspace);
+
+    void privatizeScratchForGraphCapture() const { workspace.privatize("convolution_backward_graph_capture"); }
 
    private:
     const std::shared_ptr<CompiledConvolutionBackward> compiled_convolution_backward;
@@ -1839,7 +1877,7 @@ class StampedConvolutionBackward {
     const ConvolutionOperand grad_output;
     const ConvolutionOperand output;
     Stream stream;
-    const std::optional<Tensor> workspace;
+    const StageScratch workspace;
 };
 
 
@@ -2902,6 +2940,36 @@ struct StampedExecutionStage {
                kind == Kind::RaggedConv1dCausalBackwardData || kind == Kind::RaggedConv1dCausalBackwardFilter;
     }
 
+    // Stages that use a stream's shared scratch read its address at each launch. A CUDA graph would freeze that
+    // address, and the graph may run apart from the stream's other lessees, so such a stage gets a private buffer
+    // before capture. Must be called outside capture: it may allocate.
+    void privatizeScratchForGraphCapture() const {
+        if (convolution != nullptr) convolution->privatizeScratchForGraphCapture();
+        if (convolution_backward != nullptr) convolution_backward->privatizeScratchForGraphCapture();
+        if (ragged_conv1d_causal != nullptr) ragged_conv1d_causal->privatizeScratchForGraphCapture();
+        if (ragged_conv1d_causal_backward_data != nullptr) ragged_conv1d_causal_backward_data->privatizeScratchForGraphCapture();
+        if (ragged_conv1d_causal_backward_filter != nullptr) ragged_conv1d_causal_backward_filter->privatizeScratchForGraphCapture();
+        if (matmul != nullptr) matmul->privatizeScratchForGraphCapture();
+        if (attention != nullptr) attention->privatizeScratchForGraphCapture();
+        if (attention_backward != nullptr) attention_backward->privatizeScratchForGraphCapture();
+        if (layer_norm != nullptr) layer_norm->privatizeScratchForGraphCapture();
+        if (layer_norm_backward != nullptr) layer_norm_backward->privatizeScratchForGraphCapture();
+        if (rms_norm != nullptr) rms_norm->privatizeScratchForGraphCapture();
+        if (rms_norm_backward != nullptr) rms_norm_backward->privatizeScratchForGraphCapture();
+    }
+
+    // Swap a stage's private workspace for a lease on scratch_stream's shared scratch. Only for a stage that the plan
+    // runs on scratch_stream (lane 0). Convolution stages lease when stamped and need no binding.
+    void bindScratchToStream(const Stream& scratch_stream) const {
+        if (matmul != nullptr) matmul->bindScratchToStream(scratch_stream);
+        if (attention != nullptr) attention->bindScratchToStream(scratch_stream);
+        if (attention_backward != nullptr) attention_backward->bindScratchToStream(scratch_stream);
+        if (layer_norm != nullptr) layer_norm->bindScratchToStream(scratch_stream);
+        if (layer_norm_backward != nullptr) layer_norm_backward->bindScratchToStream(scratch_stream);
+        if (rms_norm != nullptr) rms_norm->bindScratchToStream(scratch_stream);
+        if (rms_norm_backward != nullptr) rms_norm_backward->bindScratchToStream(scratch_stream);
+    }
+
     void runOn(Stream& run_stream) const { runOn(run_stream, {}); }
 
     void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
@@ -3105,23 +3173,37 @@ class StampedExecutionPlan {
                          const Stream& stream,
                          std::vector<StampedOutputMaterialization> output_materializations = {},
                          std::unordered_map<uint32_t, Tensor> retained_forward_values = {},
-                         std::unordered_map<uint32_t, Tensor> retained_forward_epilogue_aux_values = {})
+                         std::unordered_map<uint32_t, Tensor> retained_forward_epilogue_aux_values = {},
+                         bool uses_stream_plan_temporaries = false)
         : steps(std::move(steps)),
           final_outputs(std::move(final_outputs)),
           stream(stream),
           output_materializations(std::move(output_materializations)),
           retained_forward_values(std::move(retained_forward_values)),
           retained_forward_epilogue_aux_values(std::move(retained_forward_epilogue_aux_values)),
+          uses_stream_plan_temporaries(uses_stream_plan_temporaries),
           execution_schedule(
               detail::buildStampedExecutionSchedule(this->steps, static_cast<uint32_t>(stream.getGpuNum()))) {
         for (StampedOutputMaterialization& materialization : this->output_materializations)
             materialization.plan = planCopyToDense(materialization.source, materialization.destination);
+        // Stages the schedule runs on the plan's own stream (lane 0) share that stream's scratch; helper-lane stages
+        // keep their private workspaces, since their stream changes from run to run.
+        for (size_t stage_index = 0; stage_index < this->steps.size(); ++stage_index) {
+            if (execution_schedule.stage_lane_indices.at(stage_index) == 0 &&
+                this->steps[stage_index].gpu_num == static_cast<uint32_t>(stream.getGpuNum())) {
+                this->steps[stage_index].bindScratchToStream(stream);
+            }
+        }
     }
 
     void run();
     void run(const std::unordered_map<std::string, float>& runtime_scalars);
     void runOn(Stream& run_stream) const;
     void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const;
+
+    // The plan's temporaries live in its stamping stream's PlanTemporaryArena, which the stream's other plans reuse,
+    // so it runs only on that stream.
+    [[nodiscard]] bool usesStreamPlanTemporaries() const { return uses_stream_plan_temporaries; }
 
     [[nodiscard]] bool requiresRuntimeScalars() const;
     [[nodiscard]] std::unordered_set<std::string> runtimeScalarNames() const;
@@ -3495,6 +3577,7 @@ class StampedExecutionPlan {
     std::vector<StampedOutputMaterialization> output_materializations;
     std::unordered_map<uint32_t, Tensor> retained_forward_values;
     std::unordered_map<uint32_t, Tensor> retained_forward_epilogue_aux_values;
+    bool uses_stream_plan_temporaries = false;
     const detail::StampedExecutionSchedule execution_schedule;
 };
 

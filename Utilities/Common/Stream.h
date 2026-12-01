@@ -20,7 +20,13 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
+
+namespace ThorImplementation {
+class Tensor;
+}
 
 /**
  * A shared-ownership container for cudaStream_t and the library handles bound
@@ -34,7 +40,58 @@
  * Also carries the gpuNum that the stream exists on.
  */
 class Stream {
+   private:
+    struct State;
+
    public:
+    /**
+     * A claim on this stream's scratch buffer.
+     *
+     * Each stream owns at most one device scratch buffer. Every lease sees the same
+     * buffer, sized for the largest active lease. Leased work must be enqueued on
+     * the leasing stream: stream order is what keeps two lessees from using the
+     * buffer at the same time, so no lessee may expect its contents to survive
+     * into a later launch.
+     *
+     * The buffer moves only inside leaseScratch(), which first synchronizes the
+     * stream, so lessees read pointer() when they enqueue work rather than caching
+     * it. A CUDA graph node would keep the pointer it was captured with, so
+     * leased memory must not be captured; StageScratch::privatize() exists for
+     * that. Leasing while another host thread enqueues on the same stream is not
+     * supported. The buffer is freed when the last lease is released.
+     */
+    class ScratchLease {
+       public:
+        ScratchLease() = default;
+        ScratchLease(ScratchLease &&other) noexcept;
+        ScratchLease &operator=(ScratchLease &&other) noexcept;
+        ScratchLease(const ScratchLease &) = delete;
+        ScratchLease &operator=(const ScratchLease &) = delete;
+        ~ScratchLease();
+
+        [[nodiscard]] bool active() const { return state != nullptr; }
+        [[nodiscard]] uint64_t bytes() const { return leasedBytes; }
+        [[nodiscard]] bool belongsTo(const Stream &stream) const { return state != nullptr && state == stream.state; }
+        [[nodiscard]] uint64_t streamId() const;
+
+        // The current buffer, at least bytes() long. Valid for work enqueued on the
+        // leasing stream until the next leaseScratch() on that stream.
+        [[nodiscard]] void *pointer() const;
+        // The same buffer as a UINT8 tensor of the whole capacity, for APIs that take a workspace tensor.
+        [[nodiscard]] ThorImplementation::Tensor tensor() const;
+        // The leasing stream.
+        [[nodiscard]] Stream stream() const;
+
+        void release() noexcept;
+
+       private:
+        friend class Stream;
+        ScratchLease(std::shared_ptr<State> state, uint64_t bytes) : state(std::move(state)), leasedBytes(bytes) {}
+
+        std::shared_ptr<State> state;
+        uint64_t leasedBytes = 0;
+    };
+
     Stream() = default;
 
     explicit Stream(int gpuNum);
@@ -126,6 +183,31 @@ class Stream {
 
     uint64_t getId() const;
 
+    // Grows the scratch buffer to at least bytes, then returns a lease on it. Growth
+    // synchronizes this stream, frees the old buffer, and allocates the new one.
+    // A zero-byte request returns an inactive lease and allocates nothing.
+    // category and detail only label the allocation in THOR_MEMORY_DIAGNOSTICS.
+    [[nodiscard]] ScratchLease leaseScratch(uint64_t bytes, std::string_view category = {}, std::string_view detail = {}) const;
+
+    // nullptr when no lease is active.
+    [[nodiscard]] void *scratchPointer() const;
+    [[nodiscard]] uint64_t scratchCapacityBytes() const;
+    // The largest active lease. The buffer never shrinks while a lease is active,
+    // so capacity can exceed this after a large lessee is released.
+    [[nodiscard]] uint64_t scratchRequiredBytes() const;
+    [[nodiscard]] uint32_t scratchLeaseCount() const;
+    // Counts buffer allocations over this stream's lifetime.
+    [[nodiscard]] uint64_t scratchAllocationCount() const;
+
+    // Process-wide counts, for memory diagnostics: streams created so far, and library handles alive now.
+    struct LibraryHandleCounts {
+        uint64_t streamsCreated = 0;
+        int cudnnHandles = 0;
+        int cublasHandles = 0;
+        int cublasLtHandles = 0;
+    };
+    [[nodiscard]] static LibraryHandleCounts libraryHandleCounts();
+
     static Stream getNextUploadStream(uint32_t deviceNum);
     static void setMaxNumUploadStreams(uint32_t numGradientUpdateStreams);
 
@@ -134,13 +216,16 @@ class Stream {
 
    private:
     struct HostFunctionFailureState;
-    struct State;
+    struct StreamScratch;
 
     static void CUDART_CB hostFunctionTrampoline(void *rawArgs) noexcept;
     void rethrowHostFunctionFailure() const;
 
     void construct(int gpuNum);
     bool uninitialized() const { return state == nullptr; }
+
+    // A handle on existing shared state (ScratchLease::stream()).
+    explicit Stream(std::shared_ptr<State> existingState) : state(std::move(existingState)) {}
 
    private:
     std::shared_ptr<State> state;

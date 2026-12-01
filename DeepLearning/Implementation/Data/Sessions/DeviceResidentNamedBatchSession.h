@@ -93,6 +93,14 @@ class DeviceResidentNamedBatchSession : public Thor::BatchSession {
             std::map<std::string, ThorImplementation::Tensor> tensors;
             std::map<std::string, ThorImplementation::RaggedTensor> raggedTensors;
             std::map<std::string, ThorImplementation::Tensor> raggedOffsetsHostStaging;
+            // The batch's row indices, staged and on the device. Each storage has its own, so the host can stage the
+            // next batch's indices while this batch's upload and gather are still queued.
+            ThorImplementation::Tensor rowIndicesHost;
+            ThorImplementation::Tensor rowIndicesDevice;
+            // Recorded on the gather stream after this batch's gathers: the batch's producer-ready event. Consumers
+            // wait on it (BatchSourceReference::waitUntilReady); the storage is reused only after it, and after every
+            // consumer's read.
+            Event gathered;
         };
         struct PendingBatch {
             BatchStorage storage;
@@ -102,8 +110,6 @@ class DeviceResidentNamedBatchSession : public Thor::BatchSession {
         uint64_t batchesPerEpoch = 0;
         std::deque<BatchStorage> availableBatches;
         std::deque<PendingBatch> pendingBatches;
-        ThorImplementation::Tensor rowIndicesHost;
-        ThorImplementation::Tensor rowIndicesDevice;
         std::unique_ptr<FullPeriodRandom> randomizer;
         uint64_t nextBatchNum = 0;
         uint64_t nextLogicalPosition = 0;
@@ -134,7 +140,9 @@ class DeviceResidentNamedBatchSession : public Thor::BatchSession {
     [[nodiscard]] const SplitRuntime &runtimeFor(ExampleType exampleType) const;
     [[nodiscard]] SplitRuntime::BatchStorage allocateBatchStorage() const;
     void validateReturnedBatch(const Batch &batch) const;
-    void fillRowIndexTensor(SplitRuntime &runtime, uint32_t validExampleCount);
+    void fillRowIndexTensor(SplitRuntime &runtime,
+                            SplitRuntime::BatchStorage &storage,
+                            uint32_t validExampleCount);
     void releaseBatchTensorSet(
         ExampleType exampleType,
         std::shared_ptr<SplitRuntime::BatchStorage> storage,

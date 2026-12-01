@@ -1,4 +1,5 @@
 #include "Utilities/TensorOperations/Embedding/EmbeddingKernels.h"
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/ScopedGpu.h"
@@ -882,6 +883,7 @@ void ensureCudaContextCurrentForGeneratedEmbedding(int deviceNum) {
         CUcontext primary;
         CU_CHECK(cuDevicePrimaryCtxRetain(&primary, device));
         CU_CHECK(cuCtxSetCurrent(primary));
+        ScopedGpu::noteCurrentDevice(deviceNum);
         return;
     }
 
@@ -891,6 +893,7 @@ void ensureCudaContextCurrentForGeneratedEmbedding(int deviceNum) {
         CUcontext primary;
         CU_CHECK(cuDevicePrimaryCtxRetain(&primary, device));
         CU_CHECK(cuCtxSetCurrent(primary));
+        ScopedGpu::noteCurrentDevice(deviceNum);
     }
 }
 
@@ -985,8 +988,12 @@ std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingExactKernel(D
     auto compiled = std::make_shared<GeneratedEmbeddingKernel>();
     compiled->cache_key = cacheKey;
     compiled->device_num = deviceNum;
-    CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
-    CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, "embedding_lookup"));
+    {
+        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
+        ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
+        CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
+        CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, "embedding_lookup"));
+    }
 
     insertGeneratedEmbeddingKernel(cacheKey, compiled);
     return compiled;
@@ -1039,8 +1046,12 @@ std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingTinyKernel(Da
     auto compiled = std::make_shared<GeneratedEmbeddingKernel>();
     compiled->cache_key = cacheKey;
     compiled->device_num = deviceNum;
-    CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
-    CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, "embedding_lookup"));
+    {
+        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
+        ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
+        CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
+        CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, "embedding_lookup"));
+    }
 
     insertGeneratedEmbeddingKernel(cacheKey, compiled);
     return compiled;

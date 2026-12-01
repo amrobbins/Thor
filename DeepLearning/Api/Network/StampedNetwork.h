@@ -259,8 +259,21 @@ class StampedNetwork {
     uint64_t getNumTrainableLayers() { return trainableLayersShared.size(); }
     std::shared_ptr<ThorImplementation::TrainableLayer> &getTrainableLayer(uint64_t i) { return trainableLayersShared[i]; }
     std::vector<std::shared_ptr<ThorImplementation::Layer>> getOtherLayers() { return otherLayersShared; }
+    // Forgets the AppliedTrainingLossRoots record below before it changes anything.
     void setActiveTrainingLossRoots(const std::vector<Thor::Tensor>& activeRawLossRoots);
     std::vector<uint64_t> getActiveTrainingRawLossOriginalIdsForDebug() const;
+
+    // PlacedNetwork::submitBatch's record of the training loss roots it last applied to this stamp, so a batch asking
+    // for the same roots as the one before skips resolving and applying them again. The network does not change after
+    // placement, so the same request always resolves to the same raw loss roots. Only this stamp's submitting thread
+    // touches it (the one-submitter-per-stamp rule above).
+    struct AppliedTrainingLossRoots {
+        bool valid = false;
+        bool allNetworkRoots = false;                // requested as all of the network's loss roots
+        std::vector<uint64_t> requestedOriginalIds;  // otherwise the requested roots' original ids, in order
+        uint64_t rawRootCount = 0;                   // how many raw loss roots the request resolved to
+    };
+    AppliedTrainingLossRoots &getAppliedTrainingLossRoots() { return appliedTrainingLossRoots; }
     void setTrainingDropoutEnabled(bool enabled);
     [[nodiscard]] bool isTrainingDropoutEnabled() const;
     [[nodiscard]] uint32_t getNumTrainingDropoutControllableLayers() const;
@@ -445,13 +458,30 @@ class StampedNetwork {
 
     uint32_t gpuNum;
 
+    // The backward tensor pool's shared buffers (poolBackwardTensors). The pooled error tensors keep them alive too.
+    std::vector<ThorImplementation::Tensor> backwardPoolBuffers;
+
     uint64_t bytesRequired;
     uint64_t batchSize;
 
     uint64_t floatingPointOperationsPerExampleForward;
     uint64_t floatingPointOperationsPerExampleBackward;
 
+    // Under THOR_MEMORY_DIAGNOSTICS: each processing stream's shared scratch (Stream::leaseScratch), one line per
+    // stream with a buffer and a summary line. Network::place calls it once a stamp is complete.
+    void reportStreamScratch(const std::string& context);
+
+    // The backward tensor pool: moves the stamp's error tensors (the gradients passed between layers in backward)
+    // onto shared byte buffers, so edges whose live ranges cannot overlap use the same memory. Live ranges come from
+    // the layer graph; the backward completion events that already order the layers are what keep them apart.
+    // Network::place calls it once every layer is connected, after the inserted utility layers have compiled and
+    // before the API layers compile. Under THOR_MEMORY_DIAGNOSTICS it prints what it pooled and why the rest is
+    // private.
+    void poolBackwardTensors(const std::string& context);
+
    private:
+    AppliedTrainingLossRoots appliedTrainingLossRoots;
+
     void initializeProcessingDataStreamJoin();
     void joinProcessingDataStreams(const Stream& processingStream);
     [[nodiscard]] std::shared_ptr<ThorImplementation::Layer> selectRowPartitionDrivingLayer(

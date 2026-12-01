@@ -416,19 +416,6 @@ void expectActiveNear(const vector<float>& actual, const vector<float>& expected
     }
 }
 
-float sumAbsActive(const vector<float>& values, uint64_t channels) {
-    if (values.size() < kActiveValues * channels) {
-        ADD_FAILURE() << "active-gradient buffer is smaller than the logical ragged extent";
-        return 0.0f;
-    }
-    float sum = 0.0f;
-    for (uint64_t i = 0; i < kActiveValues * channels; ++i) {
-        EXPECT_TRUE(std::isfinite(values[i])) << "non-finite active gradient at index " << i;
-        sum += std::abs(values[i]);
-    }
-    return sum;
-}
-
 float maxAbsDifference(const vector<float>& a, const vector<float>& b) {
     EXPECT_EQ(a.size(), b.size());
     const size_t count = std::min(a.size(), b.size());
@@ -658,11 +645,10 @@ TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPlacesBackpropagatesAndRo
             if (layer->getGradientUpdateStream().has_value()) layer->getGradientUpdateStream()->synchronize();
         }
 
+        // Each convolution's dX is not read here: it is its upstream layer's error input, dead once that layer's
+        // backward has run (Thor pools error tensors; THOR_BACKWARD_POOL_POISON checks that). Every convolution's
+        // weights and biases moving shows its backward ran, on the dY its downstream neighbour's dX gave it.
         for (size_t i = 0; i < convs.size(); ++i) {
-            Stream stream = convs[i]->getStreams()[0];
-            const vector<float> dx = readCpuFp32(copyToCpu(convs[i]->getErrorOutputs()[0].value(), stream));
-            EXPECT_GT(sumAbsActive(dx, kTemporalFeatures), 1.0e-6f) << "conv index " << i << " produced no dX";
-
             const ConvParameterSnapshot after = snapshotConvParameters(convs[i]);
             EXPECT_GT(maxAbsDifference(after.weights, before[i].weights), 1.0e-7f)
                 << "conv index " << i << " produced no dW update";

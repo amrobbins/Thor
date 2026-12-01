@@ -127,7 +127,7 @@ void CtcLoss::initialize() {
 
 void CtcLoss::cleanup() {
     ctcPlan.reset();
-    workspace.reset();
+    workspace = StageScratch();
     inferenceGradientScratch.reset();
     generatedLabelLengths.reset();
     labelOffsetsValidationErrorBits.reset();
@@ -209,11 +209,8 @@ void CtcLoss::compileImpl() {
     config.oobGradientMode = oobGradientMode;
 
     ctcPlan = make_unique<CudnnCtcLossPlan>(config, stream);
-    if (ctcPlan->getWorkspaceSizeInBytes() > 0) {
-        workspace = Tensor(featureInput.value().getPlacement(), TensorDescriptor(DataType::UINT8, {ctcPlan->getWorkspaceSizeInBytes()}));
-    } else {
-        workspace.reset();
-    }
+    // cuDNN reads nothing from the workspace after the call: lease it from the stream the loss runs on.
+    workspace = StageScratch::leased(stream, ctcPlan->getWorkspaceSizeInBytes(), "ctc_loss");
 
     generatedLabelLengths = Tensor(featureInput.value().getPlacement(), TensorDescriptor(DataType::INT32, {ctcBatchSize}));
     labelOffsetsValidationErrorBits = Tensor(featureInput.value().getPlacement(), TensorDescriptor(DataType::UINT32, {1}));
@@ -249,7 +246,8 @@ void CtcLoss::runCudnn(Stream stream) {
                                              stream);
 
     const size_t workspaceSizeBytes = ctcPlan->getWorkspaceSizeInBytes();
-    void* workspacePtr = workspace.has_value() ? workspace.value().getMemPtr() : nullptr;
+    std::optional<Tensor> workspaceTensor = workspace.tensorFor(stream, "CTC loss");
+    void* workspacePtr = workspaceTensor.has_value() ? workspaceTensor->getMemPtr() : nullptr;
 
     ctcPlan->run(featureInput.value().getMemPtr(),
                  labelsInput.value().getMemPtr<int>(),
@@ -477,8 +475,8 @@ void CtcLoss::ensureNoDeviceCrossing() {
             THOR_THROW_IF_FALSE(generatedLabelLengths.value().getPlacement() == featureInput.value().getPlacement());
         if (labelOffsetsValidationErrorBits.has_value())
             THOR_THROW_IF_FALSE(labelOffsetsValidationErrorBits.value().getPlacement() == featureInput.value().getPlacement());
-        if (workspace.has_value())
-            THOR_THROW_IF_FALSE(workspace.value().getPlacement() == featureInput.value().getPlacement());
+        if (!workspace.empty())
+            THOR_THROW_IF_FALSE(stream.getGpuNum() == featureInput.value().getPlacement().getDeviceNum());
         if (inferenceGradientScratch.has_value())
             THOR_THROW_IF_FALSE(inferenceGradientScratch.value().getPlacement() == featureInput.value().getPlacement());
     }

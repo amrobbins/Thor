@@ -4,6 +4,8 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Data/Residency/DeviceResidentNamedGatherKernel.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -305,12 +307,6 @@ void DeviceResidentNamedBatchSession::initializeSplit(
     runtime->gatherStream = Stream(dataset->getPlacement());
 
     if (runtime->numExamples() != 0) {
-        runtime->rowIndicesHost = Tensor(
-            TensorPlacement(TensorPlacement::MemDevices::CPU),
-            TensorDescriptor(DataType::UINT64, {batchSize}));
-        runtime->rowIndicesDevice = Tensor(
-            dataset->getPlacement(),
-            TensorDescriptor(DataType::UINT64, {batchSize}));
         if (runtime->randomized) {
             runtime->randomizer =
                 std::make_unique<FullPeriodRandom>(runtime->numExamples(), false);
@@ -331,6 +327,12 @@ void DeviceResidentNamedBatchSession::initializeSplit(
 DeviceResidentNamedBatchSession::SplitRuntime::BatchStorage
 DeviceResidentNamedBatchSession::allocateBatchStorage() const {
     SplitRuntime::BatchStorage storage;
+    storage.rowIndicesHost = Tensor(
+        TensorPlacement(TensorPlacement::MemDevices::CPU),
+        TensorDescriptor(DataType::UINT64, {batchSize}));
+    storage.rowIndicesDevice = Tensor(
+        dataset->getPlacement(),
+        TensorDescriptor(DataType::UINT64, {batchSize}));
     for (const BatchTensorSpec &spec : batchTensorSpecsFor(dataset->getLayout())) {
         storage.tensors.emplace(
             spec.name,
@@ -377,11 +379,12 @@ DeviceResidentNamedBatchSession::runtimeFor(ExampleType exampleType) const {
 
 void DeviceResidentNamedBatchSession::fillRowIndexTensor(
     SplitRuntime &runtime,
+    SplitRuntime::BatchStorage &storage,
     uint32_t validExampleCount) {
     THOR_THROW_IF_FALSE(runtime.numExamples() > 0);
     THOR_THROW_IF_FALSE(validExampleCount >= 1);
     THOR_THROW_IF_FALSE(validExampleCount <= batchSize);
-    uint64_t *rowIndices = runtime.rowIndicesHost.getMemPtr<uint64_t>();
+    uint64_t *rowIndices = storage.rowIndicesHost.getMemPtr<uint64_t>();
     for (uint64_t slot = 0; slot < validExampleCount; ++slot) {
         uint64_t logicalPosition = 0;
         if (runtime.randomized) {
@@ -453,14 +456,14 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
                   batchSize);
     runtime.nextBatchNum =
         (runtime.nextBatchNum + 1) % runtime.batchesPerEpoch;
-    fillRowIndexTensor(runtime, validExampleCount);
+    fillRowIndexTensor(runtime, storage, validExampleCount);
 
     for (const auto &[fieldId, requirement] : fieldRequirements) {
         if (!requirement.raggedTensorDescriptor.has_value()) continue;
         const Thor::DatasetField &field = dataset->getSchema().getField(fieldId);
         const RaggedBatchExtent extent = dataset->validateSnapshotRaggedBatchCapacity(
             field.name,
-            runtime.rowIndicesHost,
+            storage.rowIndicesHost,
             validExampleCount,
             requirement.raggedTensorDescriptor->getMaxTotalValues(),
             requirement.raggedTensorDescriptor->getMaxValuesPerRowOrZero());
@@ -471,8 +474,8 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
             extent.hostOffsets, storage.raggedOffsetsHostStaging.at(field.name));
     }
 
-    runtime.rowIndicesHost.uploadSection(
-        runtime.rowIndicesDevice,
+    storage.rowIndicesHost.uploadSection(
+        storage.rowIndicesDevice,
         runtime.gatherStream,
         /*sourceOffset=*/0,
         /*destOffset=*/0,
@@ -489,19 +492,23 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
         launchDeviceResidentNamedGatherKernel(
             source,
             destination,
-            runtime.rowIndicesDevice,
+            storage.rowIndicesDevice,
             validExampleCount,
             runtime.gatherStream);
     }
     for (auto &[fieldName, ragged] : storage.raggedTensors) {
         dataset->enqueueSnapshotRaggedFieldMaterialization(
             fieldName,
-            runtime.rowIndicesDevice,
+            storage.rowIndicesDevice,
             validExampleCount,
             ragged,
             runtime.gatherStream);
     }
-    runtime.gatherStream.synchronize();
+    // No host wait: the gathers' completion is the batch's producer-ready event, which every NetworkInput waits on
+    // before it reads the batch (BatchSourceReference::waitUntilReady), and which the storage's reuse waits on with
+    // the consumers' reads.
+    runtime.gatherStream.putEvent(storage.gathered, /*enableTiming=*/false, /*expectingHostToWaitOnThisOne=*/true);
+    const Event gathered = storage.gathered;
     runtime.batchesGathered += 1;
 
     auto sourceStorage =
@@ -545,7 +552,8 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
                 }
             } catch (...) {
             }
-        });
+        },
+        gathered);
     addBatchSourceResource(batch, std::move(fieldNames), std::move(sourceOwner));
     validateReturnedBatch(batch);
     return batch;
@@ -635,9 +643,22 @@ void DeviceResidentNamedBatchSession::releaseBatchTensorSet(
         return;
     }
 
+    // Every batch carries its gather's producer-ready event, so the events are never empty. Events already
+    // complete (the usual case by the time a batch's sources are released) need no wait at the next lease: the storage
+    // is available at once.
+    bool allComplete = true;
+    for (Event &event : consumedEvents) {
+        const cudaError_t status = cudaEventQuery(event.getEvent());
+        if (status != cudaSuccess) {
+            if (status != cudaErrorNotReady) (void)cudaGetLastError();
+            allComplete = false;
+            break;
+        }
+    }
+
     try {
         std::lock_guard<std::mutex> guard(runtime.mutex);
-        if (consumedEvents.empty()) {
+        if (consumedEvents.empty() || allComplete) {
             runtime.availableBatches.push_back(*storage);
         } else {
             runtime.pendingBatches.push_back(

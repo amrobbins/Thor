@@ -4,6 +4,7 @@
 
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
 #include "DeepLearning/Implementation/Tensor/TensorPlacement.h"
+#include "Utilities/Common/GpuTailPageAllocation.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/ComputeTopology/MachineEvaluator.h"
@@ -94,6 +95,12 @@ class Tensor {
     template <typename ElementDataType = void>
     ElementDataType *getElementPointer(std::vector<uint64_t> dimensionIndex);
     TensorDescriptor getDescriptor() const;
+    // The descriptor getDescriptor() returns (the overriding one, if any), without copying it. The reference is valid
+    // only while this Tensor handle is alive and unmodified.
+    const TensorDescriptor &getDescriptorRef() const {
+        THOR_THROW_IF_FALSE(!uninitialized());
+        return descriptorOverridden ? overriddenDescriptor : descriptor;
+    }
 
     uint64_t getTensorId() const { return isInitialized() ? instanceId : 0; }
 
@@ -109,6 +116,25 @@ class Tensor {
     void uploadSection(Tensor &dest, Stream &stream, uint64_t sourceOffset, uint64_t destOffset, uint64_t sizeBytes);
 
     // The values are set at the end of stream
+    // A tensor with its own descriptor and identity (a new tensor id) at the start of `allocation`'s memory, for
+    // Thor's byte pools (the backward tensor pool). It keeps Thor's tensor contract: it starts where the allocation
+    // starts, so it has the allocation's alignment, and it must fit in `allocation`'s bytes, so the allocation's
+    // 128 bytes of padding lie past its end. It keeps the allocation alive; per-allocation host state (row
+    // partitions, logical-work summaries) is its own. Never an interior slice.
+    [[nodiscard]] static Tensor startOfAllocation(const Tensor &allocation, TensorDescriptor descriptor);
+    // A tensor on memory Thor's tensors do not own (a plan temporary's segment of its stream's PlanTemporaryArena):
+    // `address` must be aligned for the tensor, with 128 readable bytes past its end. Keeps `owner` alive; frees
+    // nothing.
+    [[nodiscard]] static Tensor onBorrowedMemory(TensorPlacement placement,
+                                                 TensorDescriptor descriptor,
+                                                 void *address,
+                                                 std::shared_ptr<void> owner);
+    // Whether two tensors use the same memory (the same allocation, or one at the start of the other's).
+    [[nodiscard]] bool sharesMemoryWith(const Tensor &other) const;
+    // Whether this GPU tensor's end padding lies on its GPU's shared tail page (a tensor whose size fills whole 2 MiB
+    // pages), so the padding costs no page of its own.
+    [[nodiscard]] bool paddingUsesSharedTailPage() const;
+
     static Tensor zeros(TensorPlacement placement, TensorDescriptor descriptor, Stream stream);
     static Tensor randoms(TensorPlacement placement, TensorDescriptor descriptor, Stream stream, double minValue, double maxValue);
     static Tensor values(TensorPlacement placement, TensorDescriptor descriptor, Stream stream, double value);
@@ -356,6 +382,14 @@ class Tensor {
         TensorPlacement placement;
         void *mem = nullptr;
         bool cpuMemPinnedViaCudaHostRegister = false;
+        // Set when a GPU tensor's padding maps the GPU's shared tail page (GpuTailPageAllocation.h) instead of costing
+        // a page of its own; freed through it instead of cudaFree.
+        std::optional<GpuTailPageAllocation> sharedTailPage;
+        // Set for a tensor made by startOfAllocation: the allocation whose memory `mem` is. Kept alive here, and never
+        // freed by this BackingMemory.
+        std::shared_ptr<BackingMemory> borrowedAllocation;
+        // Set for a tensor made by onBorrowedMemory: what keeps `mem` valid. Never freed by this BackingMemory.
+        std::shared_ptr<void> externalOwner;
         std::shared_ptr<RowPartitionHostState> rowPartitionHostState;
 
         // Most tensor allocations are not row-partition telemetry carriers.

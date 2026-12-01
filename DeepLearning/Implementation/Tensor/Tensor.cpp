@@ -1,7 +1,9 @@
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/ScopedGpu.h"
 
 #include "Utilities/Common/SharedOwnership.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/Common/GpuTailPageAllocation.h"
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -136,6 +138,17 @@ Tensor::BackingMemory::~BackingMemory() noexcept {
 }
 
 void Tensor::BackingMemory::releaseChecked() {
+    if (externalOwner != nullptr) {
+        mem = nullptr;
+        externalOwner.reset();
+        return;
+    }
+    if (borrowedAllocation != nullptr) {
+        // The memory belongs to the borrowed allocation, which frees it when its last user goes.
+        mem = nullptr;
+        borrowedAllocation.reset();
+        return;
+    }
     if (mem == nullptr)
         return;
 
@@ -161,12 +174,27 @@ void Tensor::BackingMemory::releaseChecked() {
     const int targetGpuNum = placement.getDeviceNum();
     const bool switchGpu = previousGpuNum != targetGpuNum;
     if (switchGpu)
-        CUDA_CHECK(cudaSetDevice(targetGpuNum));
+        CUDA_CHECK(ScopedGpu::setCurrentDevice(targetGpuNum));
 
     void *memory = mem;
     mem = nullptr;
+    reportGpuTensorFree(memory);
+    if (sharedTailPage.has_value()) {
+        const GpuTailPageAllocation allocation = sharedTailPage.value();
+        sharedTailPage.reset();
+        try {
+            releaseSharedTailPageAllocation(allocation);
+        } catch (...) {
+            if (switchGpu)
+                (void)ScopedGpu::setCurrentDevice(previousGpuNum);
+            throw;
+        }
+        if (switchGpu)
+            CUDA_CHECK(ScopedGpu::setCurrentDevice(previousGpuNum));
+        return;
+    }
     const cudaError_t freeStatus = cudaFree(memory);
-    const cudaError_t restoreStatus = switchGpu ? cudaSetDevice(previousGpuNum) : cudaSuccess;
+    const cudaError_t restoreStatus = switchGpu ? ScopedGpu::setCurrentDevice(previousGpuNum) : cudaSuccess;
 
     CUDA_CHECK(freeStatus);
     CUDA_CHECK(restoreStatus);
@@ -174,6 +202,63 @@ void Tensor::BackingMemory::releaseChecked() {
 
 Tensor::Tensor(TensorPlacement placement, TensorDescriptor descriptor, uint32_t alignmentBytes) {
     construct(placement, descriptor, alignmentBytes);
+}
+
+Tensor Tensor::startOfAllocation(const Tensor &allocation, TensorDescriptor descriptor) {
+    THOR_THROW_IF_FALSE(allocation.isInitialized());
+    THOR_THROW_IF_FALSE(allocation.backingMemory->mem != nullptr);
+    THOR_THROW_IF_FALSE(descriptor.getTotalNumElements() > 0);
+    if (descriptor.getArraySizeInBytes() > allocation.getArraySizeInBytes()) {
+        throw std::runtime_error("Tensor::startOfAllocation: a " + std::to_string(descriptor.getArraySizeInBytes()) +
+                                 "-byte tensor does not fit in a " + std::to_string(allocation.getArraySizeInBytes()) +
+                                 "-byte allocation (its 128 bytes of padding must stay past the tensor's end).");
+    }
+    // Borrow from the owner, so a handle made from a handle still names the real allocation.
+    const std::shared_ptr<BackingMemory> &owner = allocation.backingMemory->borrowedAllocation != nullptr
+                                                      ? allocation.backingMemory->borrowedAllocation
+                                                      : allocation.backingMemory;
+    Tensor tensor;
+    tensor.placement = allocation.placement;
+    tensor.descriptor = descriptor;
+    tensor.descriptorOverridden = false;
+    tensor.backingMemory = std::make_shared<BackingMemory>(allocation.placement);
+    tensor.backingMemory->mem = owner->mem;
+    tensor.backingMemory->borrowedAllocation = owner;
+    tensor.instanceId = nextInstanceId.fetch_add(1, std::memory_order_relaxed);
+    return tensor;
+}
+
+Tensor Tensor::onBorrowedMemory(TensorPlacement placement, TensorDescriptor descriptor, void *address, std::shared_ptr<void> owner) {
+    THOR_THROW_IF_FALSE(address != nullptr);
+    THOR_THROW_IF_FALSE(owner != nullptr);
+    THOR_THROW_IF_FALSE(descriptor.getTotalNumElements() > 0);
+    Tensor tensor;
+    tensor.placement = placement;
+    tensor.descriptor = descriptor;
+    tensor.descriptorOverridden = false;
+    tensor.backingMemory = std::make_shared<BackingMemory>(placement);
+    tensor.backingMemory->mem = address;
+    tensor.backingMemory->externalOwner = std::move(owner);
+    tensor.instanceId = nextInstanceId.fetch_add(1, std::memory_order_relaxed);
+    return tensor;
+}
+
+bool Tensor::paddingUsesSharedTailPage() const {
+    if (!isInitialized() || backingMemory == nullptr)
+        return false;
+    const std::shared_ptr<BackingMemory> &owner =
+        backingMemory->borrowedAllocation != nullptr ? backingMemory->borrowedAllocation : backingMemory;
+    return owner->sharedTailPage.has_value();
+}
+
+bool Tensor::sharesMemoryWith(const Tensor &other) const {
+    if (!isInitialized() || !other.isInitialized())
+        return false;
+    auto ownerOf = [](const Tensor &tensor) {
+        return tensor.backingMemory->borrowedAllocation != nullptr ? tensor.backingMemory->borrowedAllocation.get()
+                                                                   : tensor.backingMemory.get();
+    };
+    return ownerOf(*this) == ownerOf(other);
 }
 
 bool Tensor::operator==(const Tensor &other) const {
@@ -259,15 +344,31 @@ void Tensor::allocateMemory(uint32_t alignmentBytes) {
     const int targetGpuNum = placement.getDeviceNum();
     const bool switchGpu = previousGpuNum != targetGpuNum;
     if (switchGpu)
-        CUDA_CHECK(cudaSetDevice(targetGpuNum));
+        CUDA_CHECK(ScopedGpu::setCurrentDevice(targetGpuNum));
 
-    const cudaError_t allocationStatus = cudaMalloc(&backingMemory->mem, memBytes);
+    // A tensor whose size fills whole pages would take a page of its own for its 128 bytes of padding: map the GPU's
+    // shared tail page there instead (GpuTailPageAllocation.h).
+    const uint64_t payloadBytes = descriptor.getArraySizeInBytes();
+    cudaError_t allocationStatus = cudaSuccess;
+    std::string tailPageFailure;
+    if (gpuPaddingSpillsIntoNewPage(payloadBytes, memBytes, gpuTailPageGranularity(targetGpuNum))) {
+        try {
+            GpuTailPageAllocation allocation = allocateWithSharedTailPage(targetGpuNum, payloadBytes);
+            backingMemory->mem = allocation.address;
+            backingMemory->sharedTailPage = allocation;
+        } catch (const std::exception &error) {
+            allocationStatus = cudaErrorMemoryAllocation;
+            tailPageFailure = error.what();
+        }
+    } else {
+        allocationStatus = cudaMalloc(&backingMemory->mem, memBytes);
+    }
     if (allocationStatus != cudaSuccess) {
         size_t freeBytes = 0;
         size_t totalBytes = 0;
         const cudaError_t memoryInfoStatus = cudaMemGetInfo(&freeBytes, &totalBytes);
         const std::string allocationContext = currentGpuAllocationContext();
-        const cudaError_t restoreStatus = switchGpu ? cudaSetDevice(previousGpuNum) : cudaSuccess;
+        const cudaError_t restoreStatus = switchGpu ? ScopedGpu::setCurrentDevice(previousGpuNum) : cudaSuccess;
 
         std::ostringstream message;
         message << "GPU tensor allocation failed with " << cudaGetErrorName(allocationStatus) << " ("
@@ -281,6 +382,9 @@ void Tensor::allocateMemory(uint32_t alignmentBytes) {
             message << "; free_before_failure=" << formatGpuMemoryBytes(static_cast<uint64_t>(freeBytes))
                     << "; total=" << formatGpuMemoryBytes(static_cast<uint64_t>(totalBytes));
         }
+        if (!tailPageFailure.empty()) {
+            message << "; shared_tail_page_allocation=\"" << tailPageFailure << "\"";
+        }
         if (!allocationContext.empty()) {
             message << "; allocation_context=\"" << allocationContext << "\"";
         }
@@ -290,8 +394,9 @@ void Tensor::allocateMemory(uint32_t alignmentBytes) {
         }
         throw std::runtime_error(message.str());
     }
+    reportGpuTensorAllocation(targetGpuNum, backingMemory->mem, memBytes, descriptor.getElementTypeName(), descriptor.getDimensions());
 
-    const cudaError_t restoreStatus = switchGpu ? cudaSetDevice(previousGpuNum) : cudaSuccess;
+    const cudaError_t restoreStatus = switchGpu ? ScopedGpu::setCurrentDevice(previousGpuNum) : cudaSuccess;
     CUDA_CHECK(restoreStatus);
 }
 

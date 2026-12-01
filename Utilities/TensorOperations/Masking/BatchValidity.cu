@@ -38,7 +38,55 @@ __global__ void writeBatchValidityMaskKernel(float* values,
     }
 }
 
+// Every tail word copies the word at the same position of the last valid row. Word is uint4 when a row is a multiple
+// of 16 bytes (rows then start 16-byte aligned, since the tensor starts 256-byte aligned), else uint32_t or uint8_t.
+template <typename Word>
+__global__ void replicateLastValidBatchRowKernel(Word* values, uint64_t wordsPerRow, uint64_t validRows, uint64_t tailWords) {
+    const Word* source = values + (validRows - 1) * wordsPerRow;
+    Word* tail = values + validRows * wordsPerRow;
+    for (uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; index < tailWords;
+         index += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        tail[index] = source[index % wordsPerRow];
+    }
+}
+
+template <typename Word>
+void launchReplicateLastValidBatchRow(void* values, uint64_t rowBytes, uint64_t validRows, uint64_t tailRows, cudaStream_t stream) {
+    const uint64_t wordsPerRow = rowBytes / sizeof(Word);
+    const uint64_t tailWords = wordsPerRow * tailRows;
+    constexpr uint32_t blockSize = 256;
+    const uint32_t gridSize = static_cast<uint32_t>(std::min<uint64_t>((tailWords + blockSize - 1) / blockSize, 65535));
+    replicateLastValidBatchRowKernel<Word>
+        <<<gridSize, blockSize, 0, stream>>>(static_cast<Word*>(values), wordsPerRow, validRows, tailWords);
+}
+
 }  // namespace
+
+void replicateLastValidBatchRow(Tensor& tensor, uint32_t validExampleCount, Stream stream) {
+    const uint64_t batchCapacity = requireBatchCapacity(tensor, validExampleCount);
+    THOR_THROW_IF_FALSE(stream.isInitialized());
+    THOR_THROW_IF_FALSE(stream.getGpuNum() == tensor.getPlacement().getDeviceNum());
+    if (validExampleCount == batchCapacity)
+        return;
+
+    const uint64_t totalBytes = tensor.getArraySizeInBytes();
+    THOR_THROW_IF_FALSE(totalBytes % batchCapacity == 0);
+    const uint64_t rowBytes = totalBytes / batchCapacity;
+    if (rowBytes == 0)
+        return;
+    const uint64_t tailRows = batchCapacity - validExampleCount;
+
+    ScopedGpu scopedGpu(tensor.getPlacement().getDeviceNum());
+    void* values = tensor.getMemPtr<void>();
+    if (rowBytes % 16 == 0) {
+        launchReplicateLastValidBatchRow<uint4>(values, rowBytes, validExampleCount, tailRows, stream.getStream());
+    } else if (rowBytes % 4 == 0) {
+        launchReplicateLastValidBatchRow<uint32_t>(values, rowBytes, validExampleCount, tailRows, stream.getStream());
+    } else {
+        launchReplicateLastValidBatchRow<uint8_t>(values, rowBytes, validExampleCount, tailRows, stream.getStream());
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void zeroInvalidBatchTail(Tensor& tensor, uint32_t validExampleCount, Stream stream) {
     const uint64_t batchCapacity = requireBatchCapacity(tensor, validExampleCount);
@@ -75,6 +123,19 @@ void writeBatchValidityMask(Tensor& tensor, uint32_t validExampleCount, Stream s
     writeBatchValidityMaskKernel<<<gridSize, blockSize, 0, stream.getStream()>>>(
         tensor.getMemPtr<float>(), elementsPerExample, batchCapacity, validExampleCount);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void writeBatchValidityMaskIfChanged(Tensor& tensor,
+                                     uint32_t validExampleCount,
+                                     Stream stream,
+                                     BatchValidityMaskWritten& written) {
+    if (written.tensorId.has_value() && written.tensorId.value() == tensor.getTensorId() &&
+        written.validExampleCount == validExampleCount) {
+        return;
+    }
+    writeBatchValidityMask(tensor, validExampleCount, stream);
+    written.tensorId = tensor.getTensorId();
+    written.validExampleCount = validExampleCount;
 }
 
 }  // namespace ThorImplementation

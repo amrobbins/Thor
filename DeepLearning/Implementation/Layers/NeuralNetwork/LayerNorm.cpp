@@ -49,13 +49,10 @@ void validateEpsilon(double epsilon) {
     }
 }
 
-optional<Tensor> allocateLayerNormWorkspace(const TensorPlacement& placement, uint64_t requiredBytes) {
-    if (requiredBytes == 0) {
-        return nullopt;
-    }
-    reportGpuWorkspaceAllocationRequest("layernorm_physical", placement.getDeviceNum(), requiredBytes);
-    ScopedGpuAllocationContext allocationContext("layernorm_physical");
-    return Tensor(placement, TensorDescriptor(DataType::UINT8, {requiredBytes}), 256);
+// cuDNN reads nothing from the workspace after the call, so it is a lease on the stream the call runs on: every
+// stage and layer launched on that stream shares one buffer (StageScratch).
+StageScratch allocateLayerNormWorkspace(const Stream& stream, uint64_t requiredBytes) {
+    return StageScratch::leased(stream, requiredBytes, "layernorm_physical");
 }
 
 shared_ptr<PhysicalParameter> makeDefaultParameter(const string& name,
@@ -301,8 +298,8 @@ void LayerNorm::compileImpl() {
 
         optional<CudnnLayerNormExecutablePlan> forwardPlan = nullopt;
         optional<CudnnLayerNormExecutablePlan> backwardPlan = nullopt;
-        optional<Tensor> forwardWorkspace = nullopt;
-        optional<Tensor> backwardWorkspace = nullopt;
+        StageScratch forwardWorkspace;
+        StageScratch backwardWorkspace;
         if (featureInputs[i].has_value() && featureOutputs[i].has_value()) {
             const Tensor& in = featureInputs[i].value();
             const Tensor& out = featureOutputs[i].value();
@@ -317,14 +314,15 @@ void LayerNorm::compileImpl() {
             forwardDescriptor.epsilon = static_cast<float>(epsilon);
             forwardDescriptor.training = !isInferenceOnly();
             forwardPlan.emplace(CudnnLayerNorm::instance().prepareForward(forwardDescriptor, streams[i]));
-            forwardWorkspace = allocateLayerNormWorkspace(placement, forwardPlan->workspaceBytes());
+            forwardWorkspace = allocateLayerNormWorkspace(streams[i], forwardPlan->workspaceBytes());
 
             if (!isInferenceOnly() && errorInputs.size() > i && errorInputs[i].has_value()) {
                 CudnnLayerNormDescriptor backwardDescriptor = forwardDescriptor;
                 backwardDescriptor.outputDataType = errorInputs[i].value().getDataType();
                 backwardDescriptor.training = true;
                 backwardPlan.emplace(CudnnLayerNorm::instance().prepareBackward(backwardDescriptor, streams[i]));
-                backwardWorkspace = allocateLayerNormWorkspace(placement, backwardPlan->workspaceBytes());
+                // Backward runs on the gradient-update stream when the parameters train (see backward()).
+                backwardWorkspace = allocateLayerNormWorkspace(gradientUpdateStream.has_value() ? gradientUpdateStream.value() : streams[i], backwardPlan->workspaceBytes());
             }
         }
         forwardPlans.emplace_back(std::move(forwardPlan));
@@ -371,8 +369,9 @@ void LayerNorm::computeFeatureOut(uint32_t connectionNumber) {
     THOR_THROW_IF_FALSE(connectionNumber < forwardPlans.size());
     THOR_THROW_IF_FALSE(forwardPlans[connectionNumber].has_value());
     THOR_THROW_IF_FALSE(connectionNumber < forwardWorkspaces.size());
+    std::optional<Tensor> workspace = forwardWorkspaces[connectionNumber].tensorFor(streams[connectionNumber], "LayerNorm forward");
     CudnnLayerNorm::instance().forward(
-        forwardPlans[connectionNumber].value(), args, forwardWorkspaces[connectionNumber], streams[connectionNumber]);
+        forwardPlans[connectionNumber].value(), args, workspace, streams[connectionNumber]);
 }
 
 optional<detail::ProducerCompletionEvent> LayerNorm::computeErrorOutAccumulateWeightsGradienFused(uint32_t connectionNumber,
@@ -439,8 +438,9 @@ optional<detail::ProducerCompletionEvent> LayerNorm::computeErrorOutAccumulateWe
     THOR_THROW_IF_FALSE(connectionNumber < backwardPlans.size());
     THOR_THROW_IF_FALSE(backwardPlans[connectionNumber].has_value());
     THOR_THROW_IF_FALSE(connectionNumber < backwardWorkspaces.size());
+    std::optional<Tensor> workspace = backwardWorkspaces[connectionNumber].tensorFor(executionStream, "LayerNorm backward");
     CudnnLayerNorm::instance().backward(
-        backwardPlans[connectionNumber].value(), args, backwardWorkspaces[connectionNumber], executionStream);
+        backwardPlans[connectionNumber].value(), args, workspace, executionStream);
 
     if (needWeightsGradient && !clearWeightsGradientFirstIfFused) {
         launchAccumulateBatchNormGradientFp32(weightsGradient->getMemPtr<float>(),

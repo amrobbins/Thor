@@ -71,7 +71,12 @@ class NetworkInput : public Layer {
                 physicalDimensions.push_back(dimensions[i]);
         }
 
-        return stampWithPhysicalDimensions(placement, physicalDimensions);
+        std::shared_ptr<ThorImplementation::NetworkInput> networkInput =
+            stampWithPhysicalDimensions(placement, physicalDimensions);
+        // The batch is this input's leading dimension, so a partial batch's inactive rows are filled with copies of
+        // the last valid example (ThorImplementation::NetworkInput::setFillsPartialBatchTail).
+        networkInput->setFillsPartialBatchTail(!dimensionsIncludeBatch_);
+        return networkInput;
     }
 
     // Narrow placement hook for logical inputs whose serialized/API shape is not

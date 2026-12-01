@@ -6,6 +6,7 @@
 #include "gtest/gtest.h"
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -442,4 +443,77 @@ TEST(ExpressionBatchedMatmulExecution, GroupedMatmulWritesDirectlyIntoPreallocat
                   76, 100, 103, 136,
                   220, 244, 301, 334,
                   364, 388, 499, 532});
+}
+
+TEST(ExpressionBatchedMatmulExecution, MatmulsRunOnTheirPlansStreamShareItsScratch) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Stream other(0);
+
+    // A long reduction, so cuBLASLt may choose a split-K kernel with a workspace. The values make every product and
+    // partial sum exact in FP32 (and TF32), so any reduction order gives the same answer.
+    constexpr uint64_t m = 64;
+    constexpr uint64_t k = 8192;
+    constexpr uint64_t n = 64;
+    std::vector<float> lhs_values(m * k);
+    std::vector<float> rhs_values(k * n);
+    for (size_t i = 0; i < lhs_values.size(); ++i)
+        lhs_values[i] = static_cast<float>(static_cast<int>(i % 3) - 1);
+    for (size_t i = 0; i < rhs_values.size(); ++i)
+        rhs_values[i] = 0.5f * static_cast<float>(static_cast<int>(i % 5) - 2);
+    std::vector<float> expected(m * n, 0.0f);
+    for (uint64_t row = 0; row < m; ++row)
+        for (uint64_t inner = 0; inner < k; ++inner)
+            for (uint64_t col = 0; col < n; ++col)
+                expected[row * n + col] += lhs_values[row * k + inner] * rhs_values[inner * n + col];
+
+    Tensor lhs = makeGpuTensor({m, k}, lhs_values, stream);
+    Tensor rhs = makeGpuTensor({k, n}, rhs_values, stream);
+    FusedEquation equation = compileMatmul();
+    StampedExecutionPlan first = equation.stamp({{"lhs", lhs}, {"rhs", rhs}}, stream);
+    StampedExecutionPlan second = equation.stamp({{"lhs", lhs}, {"rhs", rhs}}, stream);
+
+    const std::vector<StampedMatmulStageDiagnostic> first_diagnostics = first.matmulStageDiagnostics();
+    const std::vector<StampedMatmulStageDiagnostic> second_diagnostics = second.matmulStageDiagnostics();
+    ASSERT_EQ(first_diagnostics.size(), 1u);
+    ASSERT_EQ(second_diagnostics.size(), 1u);
+    ASSERT_EQ(first_diagnostics[0].lane_index, 0u);
+    const uint64_t workspace_bytes = first_diagnostics[0].kernel.workspace_bytes;
+    if (workspace_bytes > 0) {
+        EXPECT_EQ(stream.scratchLeaseCount(), 2u) << "each plan's lane-0 matmul leases the plan's stream scratch";
+        EXPECT_GE(stream.scratchCapacityBytes(), workspace_bytes);
+        EXPECT_EQ(first_diagnostics[0].kernel.workspace_state_id, reinterpret_cast<uintptr_t>(stream.scratchPointer()));
+        EXPECT_EQ(second_diagnostics[0].kernel.workspace_state_id, first_diagnostics[0].kernel.workspace_state_id);
+    } else {
+        EXPECT_EQ(stream.scratchLeaseCount(), 0u);
+    }
+
+    auto run_both_and_check = [&](const char* when) {
+        SCOPED_TRACE(when);
+        for (int repetition = 0; repetition < 4; ++repetition) {
+            first.run();
+            second.run();
+        }
+        stream.synchronize();
+        expectValues(copyToCpu(first.output("y"), stream), expected);
+        expectValues(copyToCpu(second.output("y"), stream), expected);
+    };
+    run_both_and_check("before growth");
+
+    // A larger lessee moves the buffer; the matmuls read the new address at launch.
+    std::optional<Stream::ScratchLease> larger =
+        stream.leaseScratch(stream.scratchCapacityBytes() + (64ULL << 20), "test", "forces growth");
+    run_both_and_check("after growth");
+    if (workspace_bytes > 0) {
+        EXPECT_EQ(first.matmulStageDiagnostics()[0].kernel.workspace_state_id,
+                  reinterpret_cast<uintptr_t>(stream.scratchPointer()));
+    }
+    larger.reset();
+
+    // On another stream the stage uses a private buffer, made on first use; it never leases that stream's scratch.
+    first.runOn(other);
+    other.synchronize();
+    expectValues(copyToCpu(first.output("y"), other), expected);
+    EXPECT_EQ(other.scratchLeaseCount(), 0u);
+    run_both_and_check("back on the plan's stream");
 }

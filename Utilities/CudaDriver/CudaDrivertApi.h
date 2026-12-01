@@ -71,6 +71,43 @@ class CudaDriverApi {
         return p_cuGraphExecKernelNodeSetParams_v2(graphExec, node, params);
     }
 
+    CUresult cuDeviceGetAttribute(int* value, CUdevice_attribute attribute, CUdevice device) {
+        return p_cuDeviceGetAttribute(value, attribute, device);
+    }
+
+    // Virtual memory management (Tensor's shared tail page).
+    CUresult cuMemGetAllocationGranularity(std::size_t* granularity,
+                                           const CUmemAllocationProp* prop,
+                                           CUmemAllocationGranularity_flags option) {
+        return p_cuMemGetAllocationGranularity(granularity, prop, option);
+    }
+    CUresult cuMemCreate(CUmemGenericAllocationHandle* handle,
+                         std::size_t size,
+                         const CUmemAllocationProp* prop,
+                         unsigned long long flags) {
+        return p_cuMemCreate(handle, size, prop, flags);
+    }
+    CUresult cuMemRelease(CUmemGenericAllocationHandle handle) { return p_cuMemRelease(handle); }
+    CUresult cuMemAddressReserve(CUdeviceptr* ptr,
+                                 std::size_t size,
+                                 std::size_t alignment,
+                                 CUdeviceptr addr,
+                                 unsigned long long flags) {
+        return p_cuMemAddressReserve(ptr, size, alignment, addr, flags);
+    }
+    CUresult cuMemAddressFree(CUdeviceptr ptr, std::size_t size) { return p_cuMemAddressFree(ptr, size); }
+    CUresult cuMemMap(CUdeviceptr ptr,
+                      std::size_t size,
+                      std::size_t offset,
+                      CUmemGenericAllocationHandle handle,
+                      unsigned long long flags) {
+        return p_cuMemMap(ptr, size, offset, handle, flags);
+    }
+    CUresult cuMemUnmap(CUdeviceptr ptr, std::size_t size) { return p_cuMemUnmap(ptr, size); }
+    CUresult cuMemSetAccess(CUdeviceptr ptr, std::size_t size, const CUmemAccessDesc* desc, std::size_t count) {
+        return p_cuMemSetAccess(ptr, size, desc, count);
+    }
+
     CUresult cuGetErrorName(CUresult error, const char** pStr) { return p_cuGetErrorName(error, pStr); }
 
     CUresult cuGetErrorString(CUresult error, const char** pStr) { return p_cuGetErrorString(error, pStr); }
@@ -102,6 +139,16 @@ class CudaDriverApi {
     using cuLaunchKernelEx_t = CUresult (*)(const CUlaunchConfig*, CUfunction, void**, void**);
     using cuGraphKernelNodeGetParams_v2_t = CUresult (*)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*);
     using cuGraphExecKernelNodeSetParams_v2_t = CUresult (*)(CUgraphExec, CUgraphNode, const CUDA_KERNEL_NODE_PARAMS*);
+    using cuDeviceGetAttribute_t = CUresult (*)(int*, CUdevice_attribute, CUdevice);
+    using cuMemGetAllocationGranularity_t =
+        CUresult (*)(std::size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+    using cuMemCreate_t = CUresult (*)(CUmemGenericAllocationHandle*, std::size_t, const CUmemAllocationProp*, unsigned long long);
+    using cuMemRelease_t = CUresult (*)(CUmemGenericAllocationHandle);
+    using cuMemAddressReserve_t = CUresult (*)(CUdeviceptr*, std::size_t, std::size_t, CUdeviceptr, unsigned long long);
+    using cuMemAddressFree_t = CUresult (*)(CUdeviceptr, std::size_t);
+    using cuMemMap_t = CUresult (*)(CUdeviceptr, std::size_t, std::size_t, CUmemGenericAllocationHandle, unsigned long long);
+    using cuMemUnmap_t = CUresult (*)(CUdeviceptr, std::size_t);
+    using cuMemSetAccess_t = CUresult (*)(CUdeviceptr, std::size_t, const CUmemAccessDesc*, std::size_t);
     using cuGetErrorName_t = CUresult (*)(CUresult, const char**);
     using cuGetErrorString_t = CUresult (*)(CUresult, const char**);
 
@@ -119,6 +166,15 @@ class CudaDriverApi {
     cuLaunchKernelEx_t p_cuLaunchKernelEx = nullptr;
     cuGraphKernelNodeGetParams_v2_t p_cuGraphKernelNodeGetParams_v2 = nullptr;
     cuGraphExecKernelNodeSetParams_v2_t p_cuGraphExecKernelNodeSetParams_v2 = nullptr;
+    cuDeviceGetAttribute_t p_cuDeviceGetAttribute = nullptr;
+    cuMemGetAllocationGranularity_t p_cuMemGetAllocationGranularity = nullptr;
+    cuMemCreate_t p_cuMemCreate = nullptr;
+    cuMemRelease_t p_cuMemRelease = nullptr;
+    cuMemAddressReserve_t p_cuMemAddressReserve = nullptr;
+    cuMemAddressFree_t p_cuMemAddressFree = nullptr;
+    cuMemMap_t p_cuMemMap = nullptr;
+    cuMemUnmap_t p_cuMemUnmap = nullptr;
+    cuMemSetAccess_t p_cuMemSetAccess = nullptr;
     cuGetErrorName_t p_cuGetErrorName = nullptr;
     cuGetErrorString_t p_cuGetErrorString = nullptr;
 
@@ -145,6 +201,16 @@ class CudaDriverApi {
         p_cuGraphKernelNodeGetParams_v2 = load<cuGraphKernelNodeGetParams_v2_t>("cuGraphKernelNodeGetParams_v2");
         p_cuGraphExecKernelNodeSetParams_v2 =
             load<cuGraphExecKernelNodeSetParams_v2_t>("cuGraphExecKernelNodeSetParams_v2");
+
+        p_cuDeviceGetAttribute = load<cuDeviceGetAttribute_t>("cuDeviceGetAttribute");
+        p_cuMemGetAllocationGranularity = load<cuMemGetAllocationGranularity_t>("cuMemGetAllocationGranularity");
+        p_cuMemCreate = load<cuMemCreate_t>("cuMemCreate");
+        p_cuMemRelease = load<cuMemRelease_t>("cuMemRelease");
+        p_cuMemAddressReserve = load<cuMemAddressReserve_t>("cuMemAddressReserve");
+        p_cuMemAddressFree = load<cuMemAddressFree_t>("cuMemAddressFree");
+        p_cuMemMap = load<cuMemMap_t>("cuMemMap");
+        p_cuMemUnmap = load<cuMemUnmap_t>("cuMemUnmap");
+        p_cuMemSetAccess = load<cuMemSetAccess_t>("cuMemSetAccess");
 
         p_cuGetErrorName = load<cuGetErrorName_t>("cuGetErrorName");
         p_cuGetErrorString = load<cuGetErrorString_t>("cuGetErrorString");

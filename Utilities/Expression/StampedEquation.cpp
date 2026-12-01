@@ -3,9 +3,11 @@
 #include "Utilities/ComputeTopology/MachineEvaluator.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/ReusableEventPool.h"
+#include "Utilities/Common/TimingContestHold.h"
 #include "Utilities/CudaDriver/CudaGraphConditional.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Expression/ConvolutionKernelValidation.h"
+#include "Utilities/Expression/ConvolutionWorkspacePolicy.h"
 #include "Utilities/Expression/BatchedMatmulPlan.h"
 #include "Utilities/Expression/EquationRunner.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
@@ -27,6 +29,7 @@
 #ifdef THOR_DEBUG
 #include <atomic>
 #endif
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -146,13 +149,25 @@ static bool thorConvolutionDiagnosticsEnabled() {
     return value != nullptr && value[0] != '\0' && std::string(value) != "0";
 }
 
+// THOR_CONVOLUTION_DIAGNOSTICS: 1 prints each selection; 2 / verbose / full adds every candidate's score; 3 / trace
+// also prints every convolution execution.
+static bool thorConvolutionDiagnosticsTrace() {
+    const char* value = std::getenv("THOR_CONVOLUTION_DIAGNOSTICS");
+    if (value == nullptr) {
+        return false;
+    }
+    const std::string mode(value);
+    return mode == "3" || mode == "trace" || mode == "TRACE";
+}
+
 static bool thorConvolutionDiagnosticsVerbose() {
     const char* value = std::getenv("THOR_CONVOLUTION_DIAGNOSTICS");
     if (value == nullptr) {
         return false;
     }
     const std::string mode(value);
-    return mode == "2" || mode == "verbose" || mode == "VERBOSE" || mode == "full" || mode == "FULL";
+    return mode == "2" || mode == "verbose" || mode == "VERBOSE" || mode == "full" || mode == "FULL" ||
+           thorConvolutionDiagnosticsTrace();
 }
 
 static const char* matmulExprOpName(ExprOp op) {
@@ -416,7 +431,7 @@ void detail::recordExpressionPhysicalExecutionForTests(ExpressionPhysicalExecuti
 static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
                                             const Stream& run_stream,
                                             std::unordered_map<int64_t, void*>& tensor_pack,
-                                            const std::optional<Tensor>& workspace,
+                                            const StageScratch& workspace,
                                             const char* op_name);
 
 // The outer row count a norm descriptor covers: every row, or the first leading_outer of them.
@@ -786,21 +801,12 @@ bool tensorMatches(const Tensor& lhs, const Tensor& rhs) {
            lhs.getDataType() == rhs.getDataType() && lhs.getPlacement() == rhs.getPlacement();
 }
 
-void ensureAttentionExecutionWorkspace(std::optional<Tensor>& workspace,
+void ensureAttentionExecutionWorkspace(StageScratch& workspace,
                                        const TensorPlacement& placement,
                                        uint64_t required_bytes,
                                        std::string_view category,
                                        std::string_view detail) {
-    if (required_bytes == 0) {
-        return;
-    }
-    if (workspace.has_value() && workspace->isInitialized() && workspace->getPlacement() == placement &&
-        workspace->getDataType() == DataType::UINT8 && workspace->getArraySizeInBytes() >= required_bytes) {
-        return;
-    }
-    reportGpuWorkspaceAllocationRequest(category, placement.getDeviceNum(), required_bytes, detail);
-    ScopedGpuAllocationContext allocation_context(std::string(category) + ": " + std::string(detail));
-    workspace = Tensor(placement, TensorDescriptor(DataType::UINT8, {required_bytes}), 256);
+    workspace.ensureBytes(placement, required_bytes, category, detail);
 }
 
 std::string attentionWorkspaceDetail(const CudnnAttentionDescriptor& descriptor, bool ragged) {
@@ -1305,7 +1311,8 @@ void StampedAttention::runOn(Stream& run_stream) const {
     if (!forward_plan.has_value()) {
         throw std::runtime_error("StampedAttention has no prepared local cuDNN forward executable plan.");
     }
-    CudnnScaledDotProductAttention::instance().forward(forward_plan.value(), args, workspace, run_stream);
+    std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "Attention forward");
+    CudnnScaledDotProductAttention::instance().forward(forward_plan.value(), args, workspace_tensor, run_stream);
 
     if (forward_state && forward_state->retain_for_backward) {
         forward_state->output = output;
@@ -1785,7 +1792,8 @@ void StampedAttentionBackward::runOn(Stream& run_stream) const {
     if (!backward_plan.has_value()) {
         throw std::runtime_error("StampedAttentionBackward has no prepared local cuDNN backward executable plan.");
     }
-    CudnnScaledDotProductAttention::instance().backward(backward_plan.value(), bwdArgs, backward_workspace, run_stream);
+    std::optional<Tensor> workspace_tensor = backward_workspace.tensorFor(run_stream, "Attention backward");
+    CudnnScaledDotProductAttention::instance().backward(backward_plan.value(), bwdArgs, workspace_tensor, run_stream);
 }
 
 StampedAttentionBackward::StampedAttentionBackward(std::shared_ptr<CompiledAttentionBackward> compiled,
@@ -2121,9 +2129,11 @@ void StampedEquation::runOn(Stream& run_stream, const std::unordered_map<std::st
         return;
     }
 
-    std::vector<RuntimeInputValue> overridden_inputs = inputs;
-    std::unordered_set<std::string> consumed_names;
-
+    // The runtime-scalar slots' values, in slot order, handed to the runner beside the stamp's inputs (which are not
+    // copied). Per-thread scratch: no allocation once warm; the runner copies the values before it returns.
+    thread_local std::vector<float> runtime_scalar_values;
+    runtime_scalar_values.clear();
+    size_t distinct_names = 0;
     for (size_t i = 0; i < inputNames.size(); ++i) {
         if (compiledEquation->input_kinds[i] != NamedInput::Kind::RuntimeScalarFp32) {
             continue;
@@ -2135,18 +2145,49 @@ void StampedEquation::runOn(Stream& run_stream, const std::unordered_map<std::st
             throw std::runtime_error("Missing value for runtime scalar: " + name +
                                      "  - if it was meant to be constant, use a constant scalar instead.");
         }
+        runtime_scalar_values.push_back(it->second);
 
-        overridden_inputs[i] = it->second;
-        consumed_names.insert(name);
+        // A name may feed more than one slot: count it once.
+        bool earlier = false;
+        for (size_t j = 0; j < i && !earlier; ++j) {
+            earlier = compiledEquation->input_kinds[j] == NamedInput::Kind::RuntimeScalarFp32 && inputNames[j] == name;
+        }
+        distinct_names += earlier ? 0 : 1;
     }
 
-    for (const auto& [name, _] : runtime_scalars) {
-        if (!consumed_names.contains(name)) {
-            throw std::runtime_error("Unexpected runtime scalar override for stamped equation: " + name);
+    // Every name given was found among the slots, so the counts differ only if some name given feeds no slot.
+    if (distinct_names != runtime_scalars.size()) {
+        for (const auto& [name, _] : runtime_scalars) {
+            bool consumed = false;
+            for (size_t i = 0; i < inputNames.size() && !consumed; ++i) {
+                consumed = compiledEquation->input_kinds[i] == NamedInput::Kind::RuntimeScalarFp32 && inputNames[i] == name;
+            }
+            if (!consumed) {
+                throw std::runtime_error("Unexpected runtime scalar override for stamped equation: " + name);
+            }
         }
     }
 
-    EquationRunner::run(compiledEquation, overridden_inputs, outputs, run_stream, numElements);
+    EquationRunner::run(compiledEquation, inputs, outputs, run_stream, numElements, runtime_scalar_values);
+}
+
+bool StampedEquation::takesExactlyRuntimeScalars(const std::unordered_map<std::string, float>& runtime_scalars) const {
+    size_t distinct_names = 0;
+    for (size_t i = 0; i < inputNames.size(); ++i) {
+        if (compiledEquation->input_kinds[i] != NamedInput::Kind::RuntimeScalarFp32) {
+            continue;
+        }
+        const std::string& name = inputNames[i];
+        if (!runtime_scalars.contains(name)) {
+            return false;
+        }
+        bool earlier = false;
+        for (size_t j = 0; j < i && !earlier; ++j) {
+            earlier = compiledEquation->input_kinds[j] == NamedInput::Kind::RuntimeScalarFp32 && inputNames[j] == name;
+        }
+        distinct_names += earlier ? 0 : 1;
+    }
+    return distinct_names == runtime_scalars.size();
 }
 
 StampedReduction::StampedReduction(std::shared_ptr<BuiltReduction> built,
@@ -2650,7 +2691,8 @@ struct RaggedConv1dPaddedForwardState {
     // plan during stamping. Runtime may only select from this immutable family.
     std::vector<uint64_t> width_capacity_family;
     std::vector<std::shared_ptr<BuiltConvolution>> prebuilt_convolutions;
-    std::optional<Tensor> cudnn_workspace;
+    // A lease on the stamping stream's scratch; the stage always runs on that stream.
+    StageScratch cudnn_workspace;
     uint64_t cudnn_workspace_bytes = 0;
 };
 
@@ -2663,7 +2705,8 @@ struct RaggedConv1dPaddedBackwardDataState {
     Tensor filter_2d;
     std::vector<uint64_t> width_capacity_family;
     std::vector<std::shared_ptr<BuiltConvolution>> prebuilt_dgrads;
-    std::optional<Tensor> cudnn_workspace;
+    // A lease on the stamping stream's scratch; the stage always runs on that stream.
+    StageScratch cudnn_workspace;
     uint64_t cudnn_workspace_bytes = 0;
 };
 
@@ -2674,7 +2717,8 @@ struct RaggedConv1dPaddedBackwardFilterState {
     std::shared_ptr<CompiledConvolutionBackward> dense_wgrad;
     std::vector<uint64_t> width_capacity_family;
     std::vector<std::shared_ptr<BuiltConvolution>> prebuilt_wgrads;
-    std::optional<Tensor> cudnn_workspace;
+    // A lease on the stamping stream's scratch; the stage always runs on that stream.
+    StageScratch cudnn_workspace;
     uint64_t cudnn_workspace_bytes = 0;
 };
 
@@ -2863,20 +2907,13 @@ std::shared_ptr<CompiledConvolution> makeT7r5DenseConvolutionDescriptor(const Co
 }
 
 void allocateT7r5Workspace(RaggedConv1dPaddedForwardState& state,
-                           const TensorPlacement& placement,
+                           const Stream& stream,
                            uint64_t required_bytes) {
     state.cudnn_workspace_bytes = required_bytes;
-    if (required_bytes == 0) {
-        state.cudnn_workspace.reset();
-        return;
-    }
-    reportGpuWorkspaceAllocationRequest("ragged_conv1d_padded_cudnn_forward",
-                                        placement.getDeviceNum(),
-                                        required_bytes,
-                                        "single max cuDNN workspace across placement-built padded-width plans");
-    ScopedGpuAllocationContext allocation_context(
-        "ragged_conv1d_padded_cudnn_forward: single max cuDNN workspace across placement-built padded-width plans");
-    state.cudnn_workspace = Tensor(placement, TensorDescriptor(DataType::UINT8, {required_bytes}), 256);
+    state.cudnn_workspace = StageScratch::leased(stream,
+                                                 required_bytes,
+                                                 "ragged_conv1d_padded_cudnn_forward",
+                                                 "single max cuDNN workspace across placement-built padded-width plans");
 }
 
 void buildT7r5PlanFamily(RaggedConv1dPaddedForwardState& state,
@@ -2928,7 +2965,7 @@ void buildT7r5PlanFamily(RaggedConv1dPaddedForwardState& state,
         throw std::runtime_error("Ragged Conv1D placement did not prebuild the complete width-capacity plan family.");
     }
 
-    allocateT7r5Workspace(state, filter.getPlacement(), max_workspace_bytes);
+    allocateT7r5Workspace(state, stream, max_workspace_bytes);
 }
 
 void prepareT7r5OutputForRetainedInput(RaggedConv1dPaddedForwardState& state,
@@ -2989,20 +3026,13 @@ std::shared_ptr<BuiltConvolution> t7r5PrebuiltConvolutionForWidth(const RaggedCo
 }
 
 void allocateT9aWorkspace(RaggedConv1dPaddedBackwardDataState& state,
-                          const TensorPlacement& placement,
+                          const Stream& stream,
                           uint64_t required_bytes) {
     state.cudnn_workspace_bytes = required_bytes;
-    if (required_bytes == 0) {
-        state.cudnn_workspace.reset();
-        return;
-    }
-    reportGpuWorkspaceAllocationRequest("ragged_conv1d_padded_cudnn_backward_data",
-                                        placement.getDeviceNum(),
-                                        required_bytes,
-                                        "single max cuDNN workspace across placement-built padded-width dgrad plans");
-    ScopedGpuAllocationContext allocation_context(
-        "ragged_conv1d_padded_cudnn_backward_data: single max cuDNN workspace across placement-built padded-width dgrad plans");
-    state.cudnn_workspace = Tensor(placement, TensorDescriptor(DataType::UINT8, {required_bytes}), 256);
+    state.cudnn_workspace = StageScratch::leased(stream,
+                                                 required_bytes,
+                                                 "ragged_conv1d_padded_cudnn_backward_data",
+                                                 "single max cuDNN workspace across placement-built padded-width dgrad plans");
 }
 
 void buildT9aDgradPlanFamily(RaggedConv1dPaddedBackwardDataState& state,
@@ -3050,7 +3080,7 @@ void buildT9aDgradPlanFamily(RaggedConv1dPaddedBackwardDataState& state,
     if (state.prebuilt_dgrads.size() != state.width_capacity_family.size()) {
         throw std::runtime_error("Ragged Conv1D dgrad placement did not prebuild the complete width-capacity plan family.");
     }
-    allocateT9aWorkspace(state, filter.getPlacement(), max_workspace_bytes);
+    allocateT9aWorkspace(state, stream, max_workspace_bytes);
 }
 
 void prepareT9aDgradForRetainedGradOutput(RaggedConv1dPaddedBackwardDataState& state,
@@ -3104,20 +3134,13 @@ std::shared_ptr<BuiltConvolution> t9aPrebuiltDgradForWidth(const RaggedConv1dPad
 }
 
 void allocateT9bWorkspace(RaggedConv1dPaddedBackwardFilterState& state,
-                          const TensorPlacement& placement,
+                          const Stream& stream,
                           uint64_t required_bytes) {
     state.cudnn_workspace_bytes = required_bytes;
-    if (required_bytes == 0) {
-        state.cudnn_workspace.reset();
-        return;
-    }
-    reportGpuWorkspaceAllocationRequest("ragged_conv1d_padded_cudnn_backward_filter",
-                                        placement.getDeviceNum(),
-                                        required_bytes,
-                                        "single max cuDNN workspace across placement-built padded-width wgrad plans");
-    ScopedGpuAllocationContext allocation_context(
-        "ragged_conv1d_padded_cudnn_backward_filter: single max cuDNN workspace across placement-built padded-width wgrad plans");
-    state.cudnn_workspace = Tensor(placement, TensorDescriptor(DataType::UINT8, {required_bytes}), 256);
+    state.cudnn_workspace = StageScratch::leased(stream,
+                                                 required_bytes,
+                                                 "ragged_conv1d_padded_cudnn_backward_filter",
+                                                 "single max cuDNN workspace across placement-built padded-width wgrad plans");
 }
 
 void buildT9bWgradPlanFamily(RaggedConv1dPaddedBackwardFilterState& state,
@@ -3151,7 +3174,7 @@ void buildT9bWgradPlanFamily(RaggedConv1dPaddedBackwardFilterState& state,
     if (state.prebuilt_wgrads.size() != state.width_capacity_family.size()) {
         throw std::runtime_error("Ragged Conv1D wgrad placement did not prebuild the complete width-capacity plan family.");
     }
-    allocateT9bWorkspace(state, output.getPlacement(), max_workspace_bytes);
+    allocateT9bWorkspace(state, stream, max_workspace_bytes);
 }
 
 void prepareT9bWgradForRetainedInputs(RaggedConv1dPaddedBackwardFilterState& state,
@@ -3794,6 +3817,12 @@ void StampedRaggedConv1dCausal::runOn(Stream& run_stream) const {
     padded_convolution.runOn(run_stream);
 }
 
+void StampedRaggedConv1dCausal::privatizeScratchForGraphCapture() const {
+    if (padded_forward_state) {
+        padded_forward_state->cudnn_workspace.privatize("ragged_conv1d_padded_cudnn_forward_graph_capture");
+    }
+}
+
 RaggedConv1dStageDiagnostic StampedRaggedConv1dCausal::diagnostic() const {
     RaggedConv1dStageDiagnostic out;
     if (!padded_forward_state) {
@@ -3801,10 +3830,7 @@ RaggedConv1dStageDiagnostic StampedRaggedConv1dCausal::diagnostic() const {
     }
     const RaggedConv1dPaddedForwardState& state = *padded_forward_state;
     out.cudnn_workspace_bytes = state.cudnn_workspace_bytes;
-    out.cudnn_workspace_state_id =
-        state.cudnn_workspace.has_value()
-            ? reinterpret_cast<uintptr_t>(state.cudnn_workspace->getMemPtr<void>())
-            : 0;
+    out.cudnn_workspace_state_id = state.cudnn_workspace.identity();
     out.width_capacity_count = state.width_capacity_family.size();
     out.prebuilt_cudnn_plan_count = state.prebuilt_convolutions.size();
     if (!state.input_padded || !state.output_padded) {
@@ -3973,6 +3999,12 @@ void StampedRaggedConv1dCausalBackwardData::runOn(Stream& run_stream) const {
     dgrad.runOn(run_stream);
 }
 
+void StampedRaggedConv1dCausalBackwardData::privatizeScratchForGraphCapture() const {
+    if (padded_backward_data_state) {
+        padded_backward_data_state->cudnn_workspace.privatize("ragged_conv1d_padded_cudnn_backward_data_graph_capture");
+    }
+}
+
 RaggedConv1dStageDiagnostic StampedRaggedConv1dCausalBackwardData::diagnostic() const {
     RaggedConv1dStageDiagnostic out;
     if (!padded_backward_data_state) {
@@ -3980,10 +4012,7 @@ RaggedConv1dStageDiagnostic StampedRaggedConv1dCausalBackwardData::diagnostic() 
     }
     const RaggedConv1dPaddedBackwardDataState& state = *padded_backward_data_state;
     out.cudnn_workspace_bytes = state.cudnn_workspace_bytes;
-    out.cudnn_workspace_state_id =
-        state.cudnn_workspace.has_value()
-            ? reinterpret_cast<uintptr_t>(state.cudnn_workspace->getMemPtr<void>())
-            : 0;
+    out.cudnn_workspace_state_id = state.cudnn_workspace.identity();
     out.width_capacity_count = state.width_capacity_family.size();
     out.prebuilt_cudnn_plan_count = state.prebuilt_dgrads.size();
     if (!state.grad_output_padded || !state.output_padded) {
@@ -4132,15 +4161,18 @@ void StampedRaggedConv1dCausalBackwardFilter::runOn(Stream& run_stream) const {
     wgrad.runOn(run_stream);
 }
 
+void StampedRaggedConv1dCausalBackwardFilter::privatizeScratchForGraphCapture() const {
+    if (padded_backward_filter_state) {
+        padded_backward_filter_state->cudnn_workspace.privatize("ragged_conv1d_padded_cudnn_backward_filter_graph_capture");
+    }
+}
+
 RaggedConv1dStageDiagnostic StampedRaggedConv1dCausalBackwardFilter::diagnostic() const {
     RaggedConv1dStageDiagnostic out;
     if (!padded_backward_filter_state) return out;
     const auto& state = *padded_backward_filter_state;
     out.cudnn_workspace_bytes = state.cudnn_workspace_bytes;
-    out.cudnn_workspace_state_id =
-        state.cudnn_workspace.has_value()
-            ? reinterpret_cast<uintptr_t>(state.cudnn_workspace->getMemPtr<void>())
-            : 0;
+    out.cudnn_workspace_state_id = state.cudnn_workspace.identity();
     out.width_capacity_count = state.width_capacity_family.size();
     out.prebuilt_cudnn_plan_count = state.prebuilt_wgrads.size();
     if (!state.input_padded || !state.grad_output_padded) return out;
@@ -4444,7 +4476,7 @@ void StampedSoftmax::runOn(Stream& run_stream) const {
 
 static CudnnFrontendConvolutionOwnershipDiagnostic convolutionOwnershipDiagnostic(
     const std::shared_ptr<BuiltConvolution>& built,
-    const std::optional<Tensor>& workspace) {
+    const StageScratch& workspace) {
     if (!built || !built->frontend_plan.has_value()) {
         throw std::runtime_error("Convolution ownership diagnostic requires a prepared local cuDNN Frontend executable.");
     }
@@ -4452,9 +4484,8 @@ static CudnnFrontendConvolutionOwnershipDiagnostic convolutionOwnershipDiagnosti
     diagnostic.selection = built->frontend_plan->selection();
     diagnostic.executable_id = built->frontend_plan->executableId();
     diagnostic.workspace_bytes = built->workspace_bytes;
-    if (workspace.has_value()) {
-        diagnostic.workspace_id = reinterpret_cast<uintptr_t>(workspace->getMemPtr<void>());
-    }
+    diagnostic.workspace_id = workspace.identity();
+    diagnostic.workspace_scratch_stream_id = workspace.leaseStreamId();
     return diagnostic;
 }
 
@@ -4464,7 +4495,7 @@ StampedConvolution::StampedConvolution(std::shared_ptr<CompiledConvolution> comp
                                        const ConvolutionOperand& filter,
                                        const ConvolutionOperand& output,
                                        const Stream& stream,
-                                       std::optional<Tensor> workspace)
+                                       StageScratch workspace)
     : compiled_convolution(std::move(compiled)),
       built_convolution(std::move(built)),
       input(input),
@@ -4513,7 +4544,7 @@ StampedConvolutionBackward::StampedConvolutionBackward(std::shared_ptr<CompiledC
                                                        const ConvolutionOperand& grad_output,
                                                        const ConvolutionOperand& output,
                                                        const Stream& stream,
-                                                       std::optional<Tensor> workspace)
+                                                       StageScratch workspace)
     : compiled_convolution_backward(std::move(compiled)),
       built_convolution(std::move(built)),
       input(input),
@@ -4582,22 +4613,12 @@ void StampedConvolutionBackward::runOn(Stream& run_stream) const {
 // Standalone stamped-operation fallback sanitation for bucketed cuDNN RMSNorm.
 // Expression execution inserts an explicit StampedSanitizePackedTail dependency
 // instead, so its read-only RMSNorm stages never hide an in-place write.
-static void ensureRmsNormExecutionWorkspace(std::optional<Tensor>& workspace,
+static void ensureRmsNormExecutionWorkspace(StageScratch& workspace,
                                             const TensorPlacement& placement,
                                             uint64_t required_bytes,
                                             std::string_view category,
                                             std::string_view detail) {
-    if (required_bytes == 0) {
-        return;
-    }
-    if (workspace.has_value() && workspace->isInitialized() &&
-        workspace->getPlacement() == placement && workspace->getDataType() == DataType::UINT8 &&
-        workspace->getArraySizeInBytes() >= required_bytes) {
-        return;
-    }
-    reportGpuWorkspaceAllocationRequest(category, placement.getDeviceNum(), required_bytes, detail);
-    ScopedGpuAllocationContext allocation_context(std::string(category) + ": " + std::string(detail));
-    workspace = Tensor(placement, TensorDescriptor(DataType::UINT8, {required_bytes}), 256);
+    workspace.ensureBytes(placement, required_bytes, category, detail);
 }
 
 static void sanitizePackedRmsNormOverreadRows(Tensor tensor,
@@ -4943,7 +4964,8 @@ void StampedLayerNorm::runOn(Stream& run_stream) const {
             args.invVariance = forward_state->inv_variance;
             forward_state->has_valid_state = false;
         }
-        CudnnLayerNorm::instance().forward(plan, args, workspace, run_stream);
+        std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "LayerNorm forward");
+        CudnnLayerNorm::instance().forward(plan, args, workspace_tensor, run_stream);
         if (plan.descriptor().training) {
             forward_state->has_valid_state = true;
             forward_state->packed_active_rows = 0;
@@ -4989,7 +5011,8 @@ void StampedLayerNorm::runOn(Stream& run_stream) const {
         args.invVariance = forward_state->inv_variance;
         forward_state->has_valid_state = false;
     }
-    CudnnLayerNorm::instance().forward(plan, args, workspace, run_stream);
+    std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "LayerNorm forward");
+    CudnnLayerNorm::instance().forward(plan, args, workspace_tensor, run_stream);
     if (plan.descriptor().training) {
         forward_state->packed_active_rows = active_rows;
         forward_state->packed_selected_rows = selected_rows;
@@ -5102,11 +5125,14 @@ void StampedLayerNormBackward::runOn(Stream& run_stream) const {
         }
         // On zero active values the forward published a valid empty marker;
         // launch zero affine reductions without reading stale statistics/dY.
-        if (!packed_backward_plan.has_value() || !workspace.has_value()) {
+        // The claim state at the workspace's start tolerates another lessee's bytes: a launch that does not find its
+        // tags hands out slices statically, and every launch leaves the tags for the next.
+        const std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "Packed LayerNorm backward");
+        if (!packed_backward_plan.has_value() || !workspace_tensor.has_value()) {
             throw std::runtime_error("Packed LayerNorm backward was not prepared.");
         }
         launchPackedLayerNormBackwardActivePrefix(*packed_backward_plan, input, scale, dY, state->mean,
-                                                  state->inv_variance, dX, dScale, dBias, *workspace, active_outer,
+                                                  state->inv_variance, dX, dScale, dBias, *workspace_tensor, active_outer,
                                                   run_stream.getStream());
         return;
     }
@@ -5123,7 +5149,8 @@ void StampedLayerNormBackward::runOn(Stream& run_stream) const {
     args.dx = dX;
     args.dscale = dScale;
     args.dbias = dBias;
-    CudnnLayerNorm::instance().backward(iter->second, args, workspace, run_stream);
+    std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "LayerNorm backward");
+    CudnnLayerNorm::instance().backward(iter->second, args, workspace_tensor, run_stream);
 }
 
 std::vector<uintptr_t> StampedRmsNorm::executablePlanIds() const {
@@ -5321,7 +5348,8 @@ void StampedRmsNorm::runOn(Stream& run_stream) const {
             args.invVariance = forward_state->inv_variance;
             forward_state->has_valid_state = false;
         }
-        CudnnRmsNorm::instance().forward(plan, args, workspace, run_stream);
+        std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "RMSNorm forward");
+        CudnnRmsNorm::instance().forward(plan, args, workspace_tensor, run_stream);
         if (plan.descriptor().training) {
             forward_state->has_valid_state = true;
             forward_state->packed_active_rows = 0;
@@ -5371,7 +5399,8 @@ void StampedRmsNorm::runOn(Stream& run_stream) const {
         args.invVariance = forward_state->inv_variance;
         forward_state->has_valid_state = false;
     }
-    CudnnRmsNorm::instance().forward(plan, args, workspace, run_stream);
+    std::optional<Tensor> workspace_tensor = workspace.tensorFor(run_stream, "RMSNorm forward");
+    CudnnRmsNorm::instance().forward(plan, args, workspace_tensor, run_stream);
     if (plan.descriptor().training) {
         forward_state->packed_active_rows = active_rows;
         forward_state->packed_selected_rows = selected_rows;
@@ -5686,7 +5715,8 @@ void StampedRmsNormBackward::runOn(Stream& run_stream) const {
         args.invVariance = state->inv_variance;
         args.dx = dX;
         args.dscale = dScale;
-        CudnnRmsNorm::instance().backward(backward_plan, args, backward_workspace, run_stream);
+        std::optional<Tensor> workspace_tensor = backward_workspace.tensorFor(run_stream, "RMSNorm backward");
+        CudnnRmsNorm::instance().backward(backward_plan, args, workspace_tensor, run_stream);
         return;
     }
 
@@ -5731,7 +5761,8 @@ void StampedRmsNormBackward::runOn(Stream& run_stream) const {
     args.invVariance = state->inv_variance;
     args.dx = dX;
     args.dscale = dScale;
-    CudnnRmsNorm::instance().backward(backward_plan, args, backward_workspace, run_stream);
+    std::optional<Tensor> workspace_tensor = backward_workspace.tensorFor(run_stream, "RMSNorm backward");
+    CudnnRmsNorm::instance().backward(backward_plan, args, workspace_tensor, run_stream);
 }
 
 StampedEmbeddingLookup::StampedEmbeddingLookup(std::shared_ptr<CompiledEmbeddingLookup> compiled,
@@ -5771,7 +5802,7 @@ StampedMatmul::StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
                              const std::optional<Tensor>& addend,
                              const Tensor& output,
                              const Stream& stream,
-                             std::optional<Tensor> workspace,
+                             StageScratch workspace,
                              std::optional<RuntimeInputValue> alpha_input,
                              std::optional<RuntimeInputValue> beta_input,
                              std::optional<std::string> alpha_runtime_name,
@@ -5800,7 +5831,7 @@ StampedMatmul::StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
       row_partition_offsets(std::move(row_partition_offsets)),
       packed_tails_prepared_externally(packed_tails_prepared_externally),
       stream(stream),
-      workspace(workspace),
+      workspace(std::move(workspace)),
       alpha_input(alpha_input),
       beta_input(beta_input),
       alpha_runtime_name(std::move(alpha_runtime_name)),
@@ -5838,10 +5869,10 @@ StampedMatmul::StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
         throw std::runtime_error("Dense MATMUL unexpectedly received a row-partition runtime binding.");
     }
     if (built_matmul->workspace_bytes != 0) {
-        if (!workspace.has_value()) {
+        if (this->workspace.empty()) {
             throw std::runtime_error("StampedMatmul requires workspace for the chosen optimal kernel.");
         }
-        THOR_THROW_IF_FALSE(workspace.value().getArraySizeInBytes() >= built_matmul->workspace_bytes);
+        THOR_THROW_IF_FALSE(this->workspace.bytes() >= built_matmul->workspace_bytes);
     }
 
     // The operands' own rank, not their source tensors': a strided operand may view a source of any rank (a [3]
@@ -6078,9 +6109,7 @@ StampedMatmulKernelDiagnostic StampedMatmul::kernelDiagnostic() const {
     }
     diagnostic.flop_count = fma_count * 2;
     diagnostic.workspace_bytes = built_matmul->workspace_bytes;
-    if (workspace.has_value()) {
-        diagnostic.workspace_state_id = reinterpret_cast<uintptr_t>(workspace->getMemPtr<void>());
-    }
+    diagnostic.workspace_state_id = workspace.identity();
 
     if (built_matmul->cublas_kernel.has_value()) {
         const CublasKernel& kernel = built_matmul->cublas_kernel.value();
@@ -6378,6 +6407,8 @@ void StampedMatmul::run() { runOn(stream); }
 void StampedMatmul::runOn(Stream& run_stream) const { runOn(run_stream, {}); }
 
 void StampedMatmul::runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
+    // Read at each launch: the stream's shared scratch, or this stage's private buffer on another stream.
+    std::optional<Tensor> workspace = this->workspace.tensorFor(run_stream, "MATMUL");
     if (compiled_matmul->op == ExprOp::MATMUL) {
         if (compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default) {
             if (compiled_matmul->epilogue != MatmulEpilogue::Default) {
@@ -6590,6 +6621,7 @@ void StampedMatmul::runOnConditionalGraphCapture(Stream& run_stream) const {
         runOn(run_stream);
         return;
     }
+    std::optional<Tensor> workspace = this->workspace.tensorFor(run_stream, "MATMUL");
     if (compiled_matmul->op != ExprOp::GEMM) {
         throw std::runtime_error("Conditional graph host runtime scalar capture is only expected for GEMM scale inputs.");
     }
@@ -7385,6 +7417,9 @@ static std::vector<cudaGraphNode_t> appendPlanSequentiallyIntoGraph(
             continue;
         }
 
+        // Allocates, so it must happen before capture begins.
+        stage.privatizeScratchForGraphCapture();
+
         const std::unordered_set<std::string> stage_runtime_scalar_names = runtimeScalarNamesForStage(stage);
         if (stage_runtime_scalar_names.empty()) {
             if (stage.requiresStampedStream()) {
@@ -8100,6 +8135,11 @@ void StampedExecutionPlan::run(const std::unordered_map<std::string, float>& run
 void StampedExecutionPlan::runOn(Stream& run_stream) const { runOn(run_stream, {}); }
 
 void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
+    if (uses_stream_plan_temporaries && run_stream != stream) {
+        throw std::runtime_error(
+            "StampedExecutionPlan whose temporaries live in its stamping stream's plan-temporary arena must run on that "
+            "stream: plans on other streams could overwrite them while it runs.");
+    }
     if (steps.empty()) {
         materializeOutputsOn(run_stream);
         return;
@@ -8121,6 +8161,21 @@ void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<st
         steps.front().runOn(run_stream);
         materializeOutputsOn(run_stream);
         return;
+    }
+
+    // A single fused-kernel stage on the caller's GPU, given exactly the runtime scalars it takes (an optimizer
+    // update, every batch), runs on the caller's values directly: the general path below copies every name into three
+    // containers a launch, and here it would hand the stage the same values on the same stream. A missing or extra
+    // name takes the general path, which reports it as it always has.
+    if (steps.size() == 1 && steps.front().dependency_stage_indices.empty()) {
+        const StampedExecutionStage& only_stage = steps.front();
+        if (only_stage.kind == StampedExecutionStage::Kind::FusedKernel && only_stage.kernel != nullptr &&
+            only_stage.gpu_num == static_cast<uint32_t>(run_stream.getGpuNum()) &&
+            only_stage.kernel->takesExactlyRuntimeScalars(runtime_scalars)) {
+            only_stage.runOn(run_stream, runtime_scalars);
+            materializeOutputsOn(run_stream);
+            return;
+        }
     }
 
     std::optional<detail::StampedExecutionSchedule> alternate_schedule;
@@ -8553,7 +8608,6 @@ static void checkFrontendStatus(cudnn_frontend::error_t status, const std::strin
 static void buildFrontendConvolutionCandidatePlans(fe::graph::Graph& graph,
                                                    const Stream& stream,
                                                    const char* op_name,
-                                                   bool require_deterministic,
                                                    DataType compute_dtype,
                                                    DataType lhs_dtype,
                                                    DataType rhs_dtype) {
@@ -8563,39 +8617,19 @@ static void buildFrontendConvolutionCandidatePlans(fe::graph::Graph& graph,
                         std::string("Failed to build cuDNN Frontend ") + op_name + " operation graph");
     checkFrontendStatus(graph.create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::B, fe::HeurMode_t::FALLBACK}),
                         std::string("Failed to enumerate cuDNN Frontend ") + op_name + " execution plans");
-    if (require_deterministic) {
-        // Preserve Thor's long-standing backward-filter contract. The legacy cuDNN
-        // selector rejected CUDNN_NON_DETERMINISTIC wgrad algorithms because cuDNN
-        // can report them as runnable even though they are unsuitable for stable
-        // training gradients. Frontend exposes the same property as a numerical
-        // note; filter it before support/build/autotune so it can never win timing.
-        graph.deselect_numeric_notes({fe::NumericalNote_t::NONDETERMINISTIC});
-    }
+    // Numerical-note policy (owner's decision, 2026-11-29):
+    // - NONDETERMINISTIC engines (atomic split-K, mostly backward-filter) are allowed: Thor accepts library results
+    //   that are not bitwise identical run to run when they are faster. Every winner still passes Thor's independent
+    //   full-output oracle, which is what guards against cuDNN engines that return wrong answers.
+    // - FP32 compute may use TF32 tensor cores (TENSOR_CORE is allowed), as TF32 compute always could. Neither may
+    //   down-convert FP32 storage to FP16/BF16 or reduce below FP32 precision.
+    // - FP16/BF16/FP8 storage with FP32 accumulation may use tensor cores, but not reduced-precision reduction.
     const bool fp32_compute_contract = compute_dtype == DataType::FP32 || compute_dtype == DataType::TF32;
-    const bool both_operands_fp32 = lhs_dtype == DataType::FP32 && rhs_dtype == DataType::FP32;
     const bool any_operand_fp32 = lhs_dtype == DataType::FP32 || rhs_dtype == DataType::FP32;
-    if (compute_dtype == DataType::FP32 && both_operands_fp32) {
-        // cuDNN represents strict FP32 and TensorFloat-32 with FLOAT graph compute.
-        // For FP32 operands Thor's DataType::FP32 contract is strict: no TF32 tensor
-        // core multiply, no implicit input down-conversion, and no reduced-precision
-        // reduction.
-        graph.deselect_numeric_notes({fe::NumericalNote_t::TENSOR_CORE,
-                                      fe::NumericalNote_t::DOWN_CONVERT_INPUTS,
-                                      fe::NumericalNote_t::REDUCED_PRECISION_REDUCTION});
-    } else if (compute_dtype == DataType::TF32) {
-        // TF32 is an explicit permission to use tensor cores, not permission to
-        // down-convert FP32 storage to FP16/BF16 or to reduce below FP32 precision.
-        graph.deselect_numeric_notes(
-            {fe::NumericalNote_t::DOWN_CONVERT_INPUTS, fe::NumericalNote_t::REDUCED_PRECISION_REDUCTION});
-    } else if (fp32_compute_contract && any_operand_fp32) {
-        // Mixed-storage expression convolutions may still contain an FP32 operand.
-        // Do not silently down-convert it merely to reach another engine family.
+    if (compute_dtype == DataType::TF32 || (fp32_compute_contract && any_operand_fp32)) {
         graph.deselect_numeric_notes(
             {fe::NumericalNote_t::DOWN_CONVERT_INPUTS, fe::NumericalNote_t::REDUCED_PRECISION_REDUCTION});
     } else if (fp32_compute_contract) {
-        // FP16/BF16/FP8 storage may legitimately use tensor cores while accumulating
-        // in FP32, but an engine advertising reduced-precision reduction violates
-        // that compute contract.
         graph.deselect_numeric_notes({fe::NumericalNote_t::REDUCED_PRECISION_REDUCTION});
     }
     checkFrontendStatus(graph.check_support(stream.getCudnnHandle()),
@@ -8607,6 +8641,24 @@ constexpr int kConvolutionAutotuneWarmupIterations = 2;
 constexpr int kConvolutionAutotuneTimedIterations = 10;
 constexpr int kConvolutionAutotuneMaxRotationSlots = kConvolutionAutotuneWarmupIterations + kConvolutionAutotuneTimedIterations;
 constexpr int64_t kConvolutionAutotuneMaxCandidatePlans = 16;
+
+// The contest's candidate cap: kConvolutionAutotuneMaxCandidatePlans, or THOR_CONVOLUTION_AUTOTUNE_MAX_CANDIDATES (a
+// positive integer) for diagnosis, e.g. to time every eligible plan and see whether a faster one sits past the cap.
+int64_t convolutionAutotuneMaxCandidatePlans() {
+    static const int64_t cap = [] {
+        const char* value = std::getenv("THOR_CONVOLUTION_AUTOTUNE_MAX_CANDIDATES");
+        if (value == nullptr || value[0] == '\0') {
+            return kConvolutionAutotuneMaxCandidatePlans;
+        }
+        char* end = nullptr;
+        const long long parsed = std::strtoll(value, &end, 10);
+        if (end == value || *end != '\0' || parsed <= 0) {
+            throw std::runtime_error("THOR_CONVOLUTION_AUTOTUNE_MAX_CANDIDATES must be a positive integer.");
+        }
+        return static_cast<int64_t>(parsed);
+    }();
+    return cap;
+}
 constexpr uint64_t kConvolutionAutotuneTargetRotationBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kConvolutionAutotuneMinFreeMemReserveBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kConvolutionAutotuneMaxFreeMemFractionDivisor = 4;
@@ -8627,17 +8679,19 @@ struct FrontendConvolutionAutotuneCandidate {
     float score_ms = std::numeric_limits<float>::infinity();
     std::string rejection_reason;
     std::vector<float> samples_ms;
+    uint32_t launches_per_sample = 1;
 };
 
 struct FrontendConvolutionAutotuneTensorPool {
     std::vector<std::vector<Tensor>> rotating_tensors_by_binding;
     std::vector<std::unordered_map<int64_t, void*>> tensor_packs;
-    std::vector<Tensor> workspaces;
+    // One workspace for every slot. Rotating operands keeps them cold; a stamped convolution's workspace is its
+    // stream's shared scratch, reused by every launch on that stream, so the timing does not rotate it either.
+    std::optional<Tensor> workspace;
 };
 
 static void selectFrontendConvolutionPlan(fe::graph::Graph& graph, const Stream& stream, int64_t plan_index, const char* op_name);
 
-constexpr float kConvolutionAutotuneTieRelativeTolerance = 0.001f;
 constexpr double kConvolutionValidationOutputSentinel = 1.0 / 512.0;
 
 struct FrontendConvolutionCorrectnessValidation {
@@ -8678,12 +8732,11 @@ static std::string frontendConvolutionSelectionCacheKey(
     const std::vector<int64_t>& dilations,
     const std::vector<int64_t>& pre_padding,
     const std::vector<int64_t>& post_padding,
-    bool require_deterministic,
     const std::vector<FrontendConvolutionAutotuneBinding>& bindings) {
     std::ostringstream out;
     out << "cudnn_frontend_convolution:v1;gpu=" << stream.getGpuNum() << ";cudnn=" << static_cast<uint64_t>(cudnnGetVersion())
         << ";kind=" << static_cast<int>(kind) << ";rank=" << (is_3d ? 5 : 4) << ";groups=" << groups
-        << ";compute=" << static_cast<int>(compute_dtype) << ";deterministic=" << require_deterministic << ';';
+        << ";compute=" << static_cast<int>(compute_dtype) << ';';
     appendFrontendConvolutionCacheVector(out, "stride", strides);
     appendFrontendConvolutionCacheVector(out, "dilation", dilations);
     appendFrontendConvolutionCacheVector(out, "pre", pre_padding);
@@ -8864,7 +8917,7 @@ static uint64_t safeAddAutotuneBytes(uint64_t a, uint64_t b) {
 static int chooseFrontendConvolutionAutotuneRotationSlots(const std::vector<FrontendConvolutionAutotuneBinding>& bindings,
                                                           const TensorPlacement& placement,
                                                           uint64_t workspace_bytes) {
-    uint64_t rotating_slot_bytes = workspace_bytes;
+    uint64_t rotating_slot_bytes = 0;
     for (const FrontendConvolutionAutotuneBinding& binding : bindings) {
         const uint64_t tensor_bytes = binding.reference.bytes();
         if (binding.rotate_for_timing) {
@@ -8882,6 +8935,8 @@ static int chooseFrontendConvolutionAutotuneRotationSlots(const std::vector<Fron
         const uint64_t reserve_bytes = std::min(free_bytes, kConvolutionAutotuneMinFreeMemReserveBytes);
         const uint64_t after_reserve = free_bytes > reserve_bytes ? free_bytes - reserve_bytes : 0;
         available_for_autotune = after_reserve / kConvolutionAutotuneMaxFreeMemFractionDivisor;
+        // The single shared workspace comes out of the same budget, once.
+        available_for_autotune = available_for_autotune > workspace_bytes ? available_for_autotune - workspace_bytes : 0;
     } else {
         available_for_autotune = std::numeric_limits<uint64_t>::max();
     }
@@ -8924,10 +8979,7 @@ static FrontendConvolutionAutotuneTensorPool createFrontendConvolutionAutotuneTe
     }
 
     if (workspace_bytes > 0) {
-        pool.workspaces.reserve(rotation_slots);
-        for (int slot = 0; slot < rotation_slots; ++slot) {
-            pool.workspaces.emplace_back(workspace_placement, TensorDescriptor(DataType::UINT8, {static_cast<uint64_t>(workspace_bytes)}));
-        }
+        pool.workspace.emplace(workspace_placement, TensorDescriptor(DataType::UINT8, {static_cast<uint64_t>(workspace_bytes)}), 256);
     }
 
     return pool;
@@ -8940,18 +8992,17 @@ static void touchFrontendConvolutionAutotuneTensorPool(FrontendConvolutionAutotu
             tensor.memsetAsync(touch_stream, 0);
         }
     }
-    for (Tensor& workspace : pool.workspaces) {
-        workspace.memsetAsync(touch_stream, 0);
+    if (pool.workspace.has_value()) {
+        pool.workspace->memsetAsync(touch_stream, 0);
     }
     touch_stream.synchronize();
 }
 
-static void* frontendConvolutionAutotuneWorkspacePointer(FrontendConvolutionAutotuneTensorPool& pool, int iteration) {
-    if (pool.workspaces.empty()) {
+static void* frontendConvolutionAutotuneWorkspacePointer(FrontendConvolutionAutotuneTensorPool& pool) {
+    if (!pool.workspace.has_value()) {
         return nullptr;
     }
-    Tensor& workspace = pool.workspaces[static_cast<size_t>(iteration) % pool.workspaces.size()];
-    return const_cast<void*>(static_cast<const void*>(workspace.getMemPtr<void>()));
+    return const_cast<void*>(static_cast<const void*>(pool.workspace->getMemPtr<void>()));
 }
 
 static void selectFrontendConvolutionPlan(fe::graph::Graph& graph, const Stream& stream, int64_t plan_index, const char* op_name) {
@@ -8969,7 +9020,7 @@ static void executeFrontendConvolutionPlanOnce(fe::graph::Graph& graph,
     }
 
     std::unordered_map<int64_t, void*>& tensor_pack = pool.tensor_packs[static_cast<size_t>(iteration) % pool.tensor_packs.size()];
-    void* workspace_ptr = frontendConvolutionAutotuneWorkspacePointer(pool, iteration);
+    void* workspace_ptr = frontendConvolutionAutotuneWorkspacePointer(pool);
     auto status = graph.execute(stream.getCudnnHandle(), tensor_pack, workspace_ptr);
     if (!status.is_good()) {
         throw std::runtime_error(std::string("Failed to execute cuDNN Frontend ") + op_name +
@@ -8977,17 +9028,71 @@ static void executeFrontendConvolutionPlanOnce(fe::graph::Graph& graph,
     }
 }
 
-static float timeFrontendConvolutionPlanOnce(fe::graph::Graph& graph,
-                                             const Stream& stream,
-                                             FrontendConvolutionAutotuneTensorPool& pool,
-                                             int iteration,
-                                             const char* op_name) {
-    Event start(stream.getGpuNum(), true, true);
-    Event stop(stream.getGpuNum(), true, true);
-    start.record(stream);
-    executeFrontendConvolutionPlanOnce(graph, stream, pool, iteration, op_name);
-    stop.record(stream);
-    return stop.synchronizeAndReportElapsedTimeInMilliseconds(start);
+// Contest timing, as in the cuBLASLt contest (CublasMatrixMultiply.cpp, runGemmContestRounds).
+//
+// A sample is one event pair around launches_per_sample back-to-back executions of one plan, each on the next rotation
+// slot, and its time is the pair's elapsed time over the executions. Before the executions a hold kernel keeps the GPU
+// busy while the host queues them, so the GPU reaches them with all of them queued and runs them back to back. The hold
+// is sized from the host's time per execution in the previous sample; a sample whose queueing outlasted its hold is
+// queued once more with the longer hold before it counts. The graph has one selected plan at a time, so every sample
+// ends with a synchronize before the next candidate's plan is selected (as before).
+//
+// Timing each execution with its own new pair of events and a synchronize, as the contest used to, measured the host
+// for small convolutions: the start event fires as soon as it is recorded on an idle GPU, and the sample then includes
+// the host's time to launch the plan (cuDNN Frontend's execute) as well as the kernels.
+constexpr double kConvolutionAutotuneSampleTargetMicroseconds = 20.0;
+constexpr uint32_t kConvolutionAutotuneMaxLaunchesPerSample = 8;
+constexpr double kConvolutionAutotuneMaxHoldMicroseconds = 20000.0;
+// The host's time to queue one execution, assumed until a sample has measured it.
+constexpr double kConvolutionAutotuneFirstQueueMicrosecondsPerLaunch = 50.0;
+
+struct FrontendConvolutionAutotuneTimer {
+    explicit FrontendConvolutionAutotuneTimer(int gpu_num)
+        : start(gpu_num, /*enableTiming=*/true), stop(gpu_num, /*enableTiming=*/true, /*expectingHostToWaitOnThisOne=*/true) {}
+
+    Event start;
+    Event stop;
+    double queue_microseconds_per_launch = kConvolutionAutotuneFirstQueueMicrosecondsPerLaunch;
+};
+
+// Milliseconds per execution of the graph's selected plan.
+static float timeFrontendConvolutionPlanSample(fe::graph::Graph& graph,
+                                               const Stream& stream,
+                                               FrontendConvolutionAutotuneTensorPool& pool,
+                                               FrontendConvolutionAutotuneTimer& timer,
+                                               int& iteration,
+                                               uint32_t launches,
+                                               const char* op_name) {
+    launches = std::max(launches, 1u);
+    float milliseconds = std::numeric_limits<float>::infinity();
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const double hold_microseconds = std::clamp(1.5 * timer.queue_microseconds_per_launch * static_cast<double>(launches) + 20.0,
+                                                    20.0,
+                                                    kConvolutionAutotuneMaxHoldMicroseconds);
+        holdStreamForTimingContest(stream, static_cast<uint32_t>(hold_microseconds));
+        const auto queue_start = std::chrono::steady_clock::now();
+        timer.start.record(stream);
+        for (uint32_t i = 0; i < launches; ++i) {
+            executeFrontendConvolutionPlanOnce(graph, stream, pool, iteration++, op_name);
+        }
+        timer.stop.record(stream);
+        const double queue_microseconds =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
+        timer.queue_microseconds_per_launch = queue_microseconds / static_cast<double>(launches);
+        milliseconds = timer.stop.synchronizeAndReportElapsedTimeInMilliseconds(timer.start) / static_cast<float>(launches);
+        if (queue_microseconds <= hold_microseconds) {
+            break;
+        }
+    }
+    return milliseconds;
+}
+
+static uint32_t frontendConvolutionAutotuneLaunchesPerSample(float launch_milliseconds) {
+    if (!(launch_milliseconds > 0.0f) || !std::isfinite(launch_milliseconds)) {
+        return 1;
+    }
+    const double launches = std::ceil(kConvolutionAutotuneSampleTargetMicroseconds / (1000.0 * static_cast<double>(launch_milliseconds)));
+    return static_cast<uint32_t>(std::clamp(launches, 1.0, static_cast<double>(kConvolutionAutotuneMaxLaunchesPerSample)));
 }
 
 static float scoreFrontendConvolutionAutotuneSamples(const std::vector<float>& samples_ms) {
@@ -9014,25 +9119,6 @@ static float scoreFrontendConvolutionAutotuneSamples(const std::vector<float>& s
     return static_cast<float>(total_ms / static_cast<double>(count));
 }
 
-static bool isBetterFrontendConvolutionCandidate(float candidate_score_ms,
-                                                 int64_t candidate_plan_index,
-                                                 float best_score_ms,
-                                                 int64_t best_plan_index) {
-    if (!std::isfinite(candidate_score_ms)) {
-        return false;
-    }
-    if (!std::isfinite(best_score_ms) || best_plan_index < 0) {
-        return true;
-    }
-    const float decisive_delta_ms = std::max(best_score_ms * kConvolutionAutotuneTieRelativeTolerance, 1.0e-6f);
-    if (candidate_score_ms + decisive_delta_ms < best_score_ms) {
-        return true;
-    }
-    if (std::fabs(candidate_score_ms - best_score_ms) <= decisive_delta_ms && candidate_plan_index < best_plan_index) {
-        return true;
-    }
-    return false;
-}
 }  // namespace
 
 void clearCudnnFrontendConvolutionSelectionCacheForTests() { frontendConvolutionSelectionCache().clear(); }
@@ -9049,11 +9135,11 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     const TensorPlacement& workspace_placement,
     const char* op_name,
     const std::function<std::shared_ptr<fe::graph::Graph>()>& graph_factory,
-    bool require_deterministic,
     DataType compute_dtype,
     DataType lhs_dtype,
     DataType rhs_dtype,
-    const FrontendConvolutionCorrectnessValidation& correctness_validation) {
+    const FrontendConvolutionCorrectnessValidation& correctness_validation,
+    uint64_t workspace_limit_bytes) {
     if (!graph_factory) {
         throw std::runtime_error(std::string("cuDNN Frontend ") + op_name + " autotune requires a graph factory.");
     }
@@ -9064,7 +9150,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
                                  " autotune requires a pristine operation-local scratch graph.");
     }
     buildFrontendConvolutionCandidatePlans(
-        *autotune_graph, stream, op_name, require_deterministic, compute_dtype, lhs_dtype, rhs_dtype);
+        *autotune_graph, stream, op_name, compute_dtype, lhs_dtype, rhs_dtype);
 
     const int64_t plan_count = autotune_graph->get_execution_plan_count();
     if (plan_count <= 0) {
@@ -9074,11 +9160,15 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     // cuDNN Frontend returns execution plans in heuristic-ranked order for the requested modes.
     // Autotune only the front of that ordered pool so placement does not devolve into measuring
     // every possible engine/configuration. If this pool cannot produce a runnable plan, fail loudly.
-    const int64_t candidate_limit = std::min(plan_count, kConvolutionAutotuneMaxCandidatePlans);
+    const int64_t candidate_limit = std::min(plan_count, convolutionAutotuneMaxCandidatePlans());
 
     std::vector<FrontendConvolutionAutotuneCandidate> candidates;
     candidates.reserve(static_cast<size_t>(candidate_limit));
     uint64_t max_workspace_bytes = 0;
+    // Plans whose workspace is over the limit are not timed (ConvolutionWorkspacePolicy.h). If every plan is, the one
+    // with the smallest workspace is timed alone, so there is still a plan.
+    size_t over_limit_count = 0;
+    std::optional<FrontendConvolutionAutotuneCandidate> smallest_over_limit;
 
     // Numerical-note and support filtering may bar some of the highest-ranked raw
     // plan indices. Scan the heuristic list until we have the desired number of
@@ -9111,8 +9201,30 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
             continue;
         }
         candidate.samples_ms.reserve(kConvolutionAutotuneTimedIterations);
+        if (candidate.selection.expected_workspace_bytes > workspace_limit_bytes) {
+            ++over_limit_count;
+            if (!smallest_over_limit.has_value() ||
+                candidate.selection.expected_workspace_bytes < smallest_over_limit->selection.expected_workspace_bytes) {
+                smallest_over_limit = candidate;
+            }
+            continue;
+        }
         max_workspace_bytes = std::max(max_workspace_bytes, candidate.selection.expected_workspace_bytes);
         candidates.push_back(std::move(candidate));
+    }
+
+    if (candidates.empty() && smallest_over_limit.has_value()) {
+        max_workspace_bytes = smallest_over_limit->selection.expected_workspace_bytes;
+        candidates.push_back(std::move(smallest_over_limit.value()));
+        if (thorConvolutionDiagnosticsEnabled()) {
+            std::fprintf(stderr,
+                         "[thor convolution] %s every plan's workspace is over the %llu-byte limit; timing only the "
+                         "smallest, %s\n",
+                         op_name,
+                         static_cast<unsigned long long>(workspace_limit_bytes),
+                         frontendConvolutionCandidateIdentityString(candidates.back()).c_str());
+            std::fflush(stderr);
+        }
     }
 
     if (candidates.empty()) {
@@ -9137,11 +9249,16 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
 
     if (thorConvolutionDiagnosticsVerbose()) {
         std::fprintf(stderr,
-                     "[thor convolution] %s stream=%llu cudnn=%zu candidates=%zu\n",
+                     "[thor convolution] %s stream=%llu cudnn=%zu plans=%lld candidates=%zu (cap %lld) "
+                     "workspace_limit=%llu over_limit=%zu\n",
                      op_name,
                      static_cast<unsigned long long>(stream.getId()),
                      static_cast<size_t>(cudnnGetVersion()),
-                     candidates.size());
+                     static_cast<long long>(plan_count),
+                     candidates.size(),
+                     static_cast<long long>(convolutionAutotuneMaxCandidatePlans()),
+                     static_cast<unsigned long long>(workspace_limit_bytes),
+                     over_limit_count);
         for (const FrontendConvolutionAutotuneCandidate& candidate : candidates) {
             std::fprintf(stderr, "[thor convolution]   candidate %s\n", frontendConvolutionCandidateIdentityString(candidate).c_str());
         }
@@ -9186,6 +9303,23 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         Stream timing_stream = stream;
         timing_stream.synchronize();
 
+        // Each candidate's launches per sample, from one untimed two-execution sample: about
+        // kConvolutionAutotuneSampleTargetMicroseconds of GPU time a sample.
+        FrontendConvolutionAutotuneTimer timer(stream.getGpuNum());
+        for (FrontendConvolutionAutotuneCandidate& candidate : candidates) {
+            if (candidate.failed) {
+                continue;
+            }
+            try {
+                selectFrontendConvolutionPlan(*autotune_graph, stream, candidate.plan_index, op_name);
+                const float launch_milliseconds =
+                    timeFrontendConvolutionPlanSample(*autotune_graph, stream, timing_pool, timer, iteration, 2, op_name);
+                candidate.launches_per_sample = frontendConvolutionAutotuneLaunchesPerSample(launch_milliseconds);
+            } catch (const std::exception& e) {
+                mark_candidate_failed(candidate, std::string("calibration execution failed: ") + e.what());
+            }
+        }
+
         for (int timed_round = 0; timed_round < kConvolutionAutotuneTimedIterations; ++timed_round) {
             for (size_t offset = 0; offset < candidates.size(); ++offset) {
                 const size_t candidate_index = (offset + static_cast<size_t>(timed_round)) % candidates.size();
@@ -9196,7 +9330,8 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
 
                 try {
                     selectFrontendConvolutionPlan(*autotune_graph, stream, candidate.plan_index, op_name);
-                    const float milliseconds = timeFrontendConvolutionPlanOnce(*autotune_graph, stream, timing_pool, iteration++, op_name);
+                    const float milliseconds = timeFrontendConvolutionPlanSample(
+                        *autotune_graph, stream, timing_pool, timer, iteration, candidate.launches_per_sample, op_name);
                     if (std::isfinite(milliseconds)) {
                         candidate.samples_ms.push_back(milliseconds);
                     } else {
@@ -9260,23 +9395,22 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     std::vector<std::string> correctness_rejections;
 
     while (true) {
-        FrontendConvolutionAutotuneCandidate* candidate_to_validate = nullptr;
-        float candidate_score_ms = std::numeric_limits<float>::infinity();
-        for (FrontendConvolutionAutotuneCandidate& candidate : candidates) {
-            if (candidate.failed || candidate.correctness_validated || !std::isfinite(candidate.score_ms)) {
-                continue;
-            }
-            const int64_t current_plan_index = candidate_to_validate ? candidate_to_validate->plan_index : -1;
-            if (isBetterFrontendConvolutionCandidate(
-                    candidate.score_ms, candidate.plan_index, candidate_score_ms, current_plan_index)) {
-                candidate_score_ms = candidate.score_ms;
-                candidate_to_validate = &candidate;
-            }
+        // The fastest remaining candidate, or a near-tie with a much smaller workspace (ConvolutionWorkspacePolicy.h).
+        std::vector<ConvolutionContestScore> contestants;
+        contestants.reserve(candidates.size());
+        for (const FrontendConvolutionAutotuneCandidate& candidate : candidates) {
+            const bool eligible = !candidate.failed && !candidate.correctness_validated && std::isfinite(candidate.score_ms);
+            contestants.push_back(ConvolutionContestScore{
+                .score_ms = eligible ? candidate.score_ms : std::numeric_limits<float>::infinity(),
+                .workspace_bytes = candidate.selection.expected_workspace_bytes,
+                .plan_index = candidate.plan_index,
+            });
         }
-
-        if (candidate_to_validate == nullptr) {
+        const std::optional<size_t> chosen = chooseConvolutionContestant(contestants);
+        if (!chosen.has_value()) {
             break;
         }
+        FrontendConvolutionAutotuneCandidate* candidate_to_validate = &candidates[chosen.value()];
 
         try {
             // Recreate the exact structured winner through the common cuDNN Frontend
@@ -9363,11 +9497,21 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     }
 
     if (thorConvolutionDiagnosticsEnabled()) {
+        // The fastest timed score, rejected or not, shows what a smaller workspace cost.
+        float fastest_score_ms = std::numeric_limits<float>::infinity();
+        for (const FrontendConvolutionAutotuneCandidate& candidate : candidates) {
+            if (std::isfinite(candidate.score_ms)) {
+                fastest_score_ms = std::min(fastest_score_ms, candidate.score_ms);
+            }
+        }
         std::fprintf(stderr,
-                     "[thor convolution] %s selected %s score_ms=%.9g validation_plan=%lld validated=1 stream=%llu\n",
+                     "[thor convolution] %s selected %s score_ms=%.9g fastest_ms=%.9g workspace_limit=%llu "
+                     "validation_plan=%lld validated=1 stream=%llu\n",
                      op_name,
                      frontendConvolutionCandidateIdentityString(*best_candidate).c_str(),
                      static_cast<double>(best_score_ms),
+                     static_cast<double>(fastest_score_ms),
+                     static_cast<unsigned long long>(workspace_limit_bytes),
                      static_cast<long long>(selected_plan->planIndex()),
                      static_cast<unsigned long long>(stream.getId()));
         std::fflush(stderr);
@@ -9384,17 +9528,23 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
 static void prepareFrontendConvolutionExecutable(
     BuiltConvolution& built,
     const Stream& stream,
-    const std::string& selection_cache_key,
+    const std::string& base_selection_cache_key,
     const std::vector<FrontendConvolutionAutotuneBinding>& autotune_bindings,
     const TensorPlacement& workspace_placement,
     const char* op_name,
     const CudnnFrontendGraphFactory& graph_factory,
-    bool require_deterministic,
     DataType compute_dtype,
     DataType lhs_dtype,
     DataType rhs_dtype,
     const FrontendConvolutionCorrectnessValidation& correctness_validation) {
     ScopedGpu scoped_gpu(stream.getGpuNum());
+
+    // The workspace limit depends on free memory, so it is part of the key: a choice made with room to spare is not
+    // reused once memory is scarce. It is a power of two, so it changes only when free memory halves.
+    const uint64_t workspace_limit_bytes = convolutionWorkspaceLimitBytes(
+        static_cast<uint64_t>(MachineEvaluator::instance().getFreeMemBytes(stream.getGpuNum())));
+    const std::string selection_cache_key =
+        base_selection_cache_key + "workspace_limit=" + std::to_string(workspace_limit_bytes) + ';';
 
     // The selector is the only path that can publish a new recipe.  It returns
     // only after exact replay plus Thor's independent full-output oracle has
@@ -9406,11 +9556,11 @@ static void prepareFrontendConvolutionExecutable(
                                                     workspace_placement,
                                                     op_name,
                                                     graph_factory,
-                                                    require_deterministic,
                                                     compute_dtype,
                                                     lhs_dtype,
                                                     rhs_dtype,
-                                                    correctness_validation);
+                                                    correctness_validation,
+                                                    workspace_limit_bytes);
     });
 
     // Cache values are recipes, never executables.  Every stamp replays its own
@@ -9434,7 +9584,7 @@ static void prepareFrontendConvolutionExecutable(
 static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
                                             const Stream& run_stream,
                                             std::unordered_map<int64_t, void*>& tensor_pack,
-                                            const std::optional<Tensor>& workspace,
+                                            const StageScratch& workspace,
                                             const char* op_name) {
     if (!built.frontend_plan.has_value()) {
         throw std::runtime_error(std::string(op_name) + " missing operation-local cuDNN Frontend executable plan.");
@@ -9449,13 +9599,14 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
 
     void* workspace_ptr = nullptr;
     if (built.workspace_bytes > 0) {
-        if (!workspace.has_value()) {
+        if (workspace.empty()) {
             throw std::runtime_error(std::string(op_name) + " requires cuDNN Frontend workspace, but none was allocated.");
         }
-        if (workspace.value().getArraySizeInBytes() < built.workspace_bytes) {
+        if (workspace.bytes() < built.workspace_bytes) {
             throw std::runtime_error(std::string(op_name) + " received undersized cuDNN Frontend workspace.");
         }
-        workspace_ptr = const_cast<void*>(static_cast<const void*>(workspace.value().getMemPtr<void>()));
+        // Leased stream scratch can move between stampings, so read it at every launch.
+        workspace_ptr = workspace.pointerFor(run_stream, op_name);
     }
 
     cudnnHandle_t handle = run_stream.getCudnnHandle();
@@ -9473,7 +9624,7 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
                     << " but cudnnGetStream(handle) returned " << static_cast<const void*>(handle_stream) << '.';
             throw std::runtime_error(message.str());
         }
-        if (thorConvolutionDiagnosticsVerbose()) {
+        if (thorConvolutionDiagnosticsTrace()) {
             const CudnnFrontendPlanSelection& selection = built.frontend_plan->selection();
             std::ostringstream knobs;
             knobs << '{';
@@ -9486,7 +9637,7 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
             knobs << '}';
             std::fprintf(stderr,
                          "[thor convolution] execute %s stream=%llu cuda_stream=%p cudnn_handle=%p engine=%lld knobs=%s "
-                         "plan=%lld executable=%llu workspace=%zu\n",
+                         "plan=%lld executable=%llu workspace=%zu scratch=%s\n",
                          op_name,
                          static_cast<unsigned long long>(run_stream.getId()),
                          static_cast<void*>(run_stream.getStream()),
@@ -9495,7 +9646,8 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
                          knobs.str().c_str(),
                          static_cast<long long>(built.frontend_plan->planIndex()),
                          static_cast<unsigned long long>(built.frontend_plan->executableId()),
-                         built.workspace_bytes);
+                         built.workspace_bytes,
+                         workspace.empty() ? "none" : (workspace.isLeased() ? "stream" : "private"));
             std::fflush(stderr);
         }
     }
@@ -9980,7 +10132,16 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                        << ":dtypes=" << TensorDescriptor::getElementTypeName(dataTypes.A) << ','
                        << TensorDescriptor::getElementTypeName(dataTypes.B) << ',' << TensorDescriptor::getElementTypeName(dataTypes.C)
                        << ',' << TensorDescriptor::getElementTypeName(dataTypes.D) << ','
-                       << TensorDescriptor::getElementTypeName(dataTypes.compute);
+                       << TensorDescriptor::getElementTypeName(dataTypes.compute) << ":batch=" << batch_config.batchCount
+                       << ":backend_transpose=" << static_cast<int>(backend_transpose_a) << static_cast<int>(backend_transpose_b)
+                       << static_cast<int>(backend_transpose_c) << ":align=" << alignment.a << ',' << alignment.b << ',' << alignment.c << ',' << alignment.d;
+        // The chosen kernel, so two builds of one shape show whether they run the same cuBLASLt algorithm.
+        std::string chosen_kernel =
+            built->cublas_kernel.has_value() ? built->cublas_kernel->toString(device_num) : std::string("(not a selected CublasKernel)");
+        while (!chosen_kernel.empty() && (chosen_kernel.back() == '\n' || chosen_kernel.back() == ' ')) {
+            chosen_kernel.pop_back();
+        }
+        diagnostic_key << ":kernel=" << chosen_kernel;
         if (shouldPrintStampedMatmulDiagnosticOnce(diagnostic_key.str())) {
             std::fprintf(stderr,
                          "THOR_MATMUL_DIAGNOSTIC build path=%s op=%s gpu=%d A=%dx%d B=%dx%d ld=%d,%d,%d,%d "
@@ -10010,6 +10171,17 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                          TensorDescriptor::getElementTypeName(dataTypes.C).c_str(),
                          TensorDescriptor::getElementTypeName(dataTypes.D).c_str(),
                          TensorDescriptor::getElementTypeName(dataTypes.compute).c_str());
+            std::fprintf(stderr,
+                         "THOR_MATMUL_DIAGNOSTIC   batch=%llu backend_transpose=%d,%d,%d align=%u,%u,%u,%u kernel=%s\n",
+                         static_cast<unsigned long long>(batch_config.batchCount),
+                         static_cast<int>(backend_transpose_a),
+                         static_cast<int>(backend_transpose_b),
+                         static_cast<int>(backend_transpose_c),
+                         alignment.a,
+                         alignment.b,
+                         alignment.c,
+                         alignment.d,
+                         chosen_kernel.c_str());
         }
     }
 
@@ -10117,7 +10289,6 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolution(const std::s
                                                                                   dilations,
                                                                                   pre_padding,
                                                                                   post_padding,
-                                                                                  false,
                                                                                   autotune_bindings);
     prepareFrontendConvolutionExecutable(*built,
                                          stream,
@@ -10126,7 +10297,6 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolution(const std::s
                                          input.getPlacement(),
                                          is_3d ? "CONV3D forward" : "CONV2D forward",
                                          graph_factory,
-                                         false,
                                          compiled_convolution->compute_dtype,
                                          compiled_convolution->input_dtype,
                                          compiled_convolution->filter_dtype,
@@ -10263,7 +10433,6 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolutionBackward(
                                                                                       dilations,
                                                                                       pre_padding,
                                                                                       post_padding,
-                                                                                      false,
                                                                                       autotune_bindings);
         prepareFrontendConvolutionExecutable(*built,
                                              stream,
@@ -10272,7 +10441,6 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolutionBackward(
                                              output.getPlacement(),
                                              is_3d ? "CONV3D backward-data" : "CONV2D backward-data",
                                              graph_factory,
-                                             false,
                                              compiled_convolution_backward->compute_dtype,
                                              compiled_convolution_backward->input_dtype,
                                              compiled_convolution_backward->grad_output_dtype,
@@ -10349,7 +10517,6 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolutionBackward(
                                                                                   dilations,
                                                                                   pre_padding,
                                                                                   post_padding,
-                                                                                  true,
                                                                                   autotune_bindings);
     prepareFrontendConvolutionExecutable(*built,
                                          stream,
@@ -10358,7 +10525,6 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolutionBackward(
                                          output.getPlacement(),
                                          is_3d ? "CONV3D backward-filter" : "CONV2D backward-filter",
                                          graph_factory,
-                                         true,
                                          compiled_convolution_backward->compute_dtype,
                                          compiled_convolution_backward->input_dtype,
                                          compiled_convolution_backward->grad_output_dtype,

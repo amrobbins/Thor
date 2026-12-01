@@ -14,6 +14,7 @@
 #include "DeepLearning/Implementation/Layers/Layer.h"
 #include "DeepLearning/Implementation/Layers/LayerSubmitDiagnostics.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/TensorOperations/Masking/BatchValidity.h"
 
 namespace ThorImplementation {
 
@@ -99,6 +100,13 @@ class NetworkInput : public Layer {
     virtual bool isDeviceLoad() const { return mode == Mode::DeviceLoad; }
     virtual bool isDeviceReferenceLoad() const { return mode == Mode::DeviceReference; }
     virtual bool requiresBatchInput() const { return mode != Mode::PassThrough; }
+
+    // Thor's partial-batch contract: a dense input whose leading dimension is the batch (the API stamps it so, with
+    // the batch prepended) fills the inactive rows of a partial batch with copies of the last valid example. Every
+    // value computed from those rows is then as finite as a real example's, and the loss's validity mask makes every
+    // gradient from them exactly zero, so layers need no validity masking of their own. A full batch costs nothing.
+    void setFillsPartialBatchTail(bool fills) { partialBatchTailFill = fills; }
+    [[nodiscard]] bool fillsPartialBatchTail() const { return partialBatchTailFill; }
 
     // Read-only stamp-time view of the concrete payload descriptor selected by
     // the existing placement flow. API layers with logical
@@ -481,6 +489,8 @@ class NetworkInput : public Layer {
                 featureOutput.value().copyFromAsync(slot.outputBuffer.value(), stream);
                 stream.putEvent(slot.outputBufferWritableEvent);
             }
+            if (!rowPartitionDescriptor.has_value())
+                fillPartialBatchTail(batchSize);
         }
         if (rowPartitionDescriptor.has_value()) {
             THOR_THROW_IF_FALSE(contentDimensions.has_value());
@@ -605,6 +615,7 @@ class NetworkInput : public Layer {
         }
 
         slot.deviceBatchReference.value().enqueueMaterialization(featureOutput.value(), stream);
+        fillPartialBatchTail(validExampleCount);
         if (sourceReference.has_value()) sourceReference->recordConsumption(stream);
 
         const uint64_t materializeMicros =
@@ -753,6 +764,19 @@ class NetworkInput : public Layer {
     Stream loadStream;
     Mode mode = Mode::ExternalLoad;
     bool aliasSamePlacementInputs = false;
+    bool partialBatchTailFill = false;
+
+    // validExampleCount 0 means a full batch.
+    void fillPartialBatchTail(uint32_t validExampleCount) {
+        if (!partialBatchTailFill || validExampleCount == 0 || !featureOutput.has_value())
+            return;
+        Tensor output = featureOutput.value();
+        if (output.getPlacement().getMemDevice() != TensorPlacement::MemDevices::GPU)
+            return;
+        if (validExampleCount >= output.getDimensions().front())
+            return;
+        replicateLastValidBatchRow(output, validExampleCount, stream);
+    }
     uint64_t logicalByteCountForward(uint64_t validExampleCount) override {
         (void)validExampleCount;
         return 0;

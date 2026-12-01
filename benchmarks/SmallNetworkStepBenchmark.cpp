@@ -31,7 +31,9 @@
 // Options: --batch a,b (default 1,32,256,1024), --hidden a,b (default 0,2), --width n (32), --in-features n (16),
 // --out-features n (1), --optimizer sgd,adam (default both; SGD with momentum 0.9), --inputs cpu,gpu (default both:
 // host tensors staged through the input ring, or same-GPU tensors loaded directly, as with device dataset storage),
-// --queue-depth n (4, the Trainer's default), --seconds s (1.0), --warmup n (64), --gated-batches n (64),
+// --queue-depth n (4, the Trainer's default), --seconds s (1.0), --repeats n (3: the pipelined window is run n times
+// and the median by wall time reported, with the spread), --warmup n (64), --gated-batches n (16: more fill CUDA's
+// launch queue while the GPU is held),
 // --no-floor, --profile (cudaProfilerStart/Stop around each case's pipelined window, for nsys
 // --capture-range=cudaProfilerApi; run one case with it), --csv path.
 //
@@ -127,7 +129,8 @@ struct Options {
     uint32_t queueDepth = 4;
     double seconds = 1.0;
     uint32_t warmup = 64;
-    uint32_t gatedBatches = 64;
+    uint32_t gatedBatches = 16;
+    uint32_t repeats = 3;
     bool floor = true;
     bool profile = false;
     std::string csv;
@@ -169,6 +172,7 @@ Options parseOptions(int argc, char** argv) {
         else if (arg == "--seconds") o.seconds = std::stod(value());
         else if (arg == "--warmup") o.warmup = static_cast<uint32_t>(std::stoul(value()));
         else if (arg == "--gated-batches") o.gatedBatches = static_cast<uint32_t>(std::stoul(value()));
+        else if (arg == "--repeats") o.repeats = static_cast<uint32_t>(std::stoul(value()));
         else if (arg == "--no-floor") o.floor = false;
         else if (arg == "--profile") o.profile = true;
         else if (arg == "--csv") o.csv = value();
@@ -180,7 +184,7 @@ Options parseOptions(int argc, char** argv) {
     for (const std::string& inputs : o.inputs) {
         if (inputs != "cpu" && inputs != "gpu") throw std::invalid_argument("--inputs takes cpu,gpu");
     }
-    if (o.queueDepth == 0 || o.gatedBatches == 0 || o.width == 0 || o.inFeatures == 0 || o.outFeatures == 0)
+    if (o.queueDepth == 0 || o.gatedBatches == 0 || o.repeats == 0 || o.width == 0 || o.inFeatures == 0 || o.outFeatures == 0)
         throw std::invalid_argument("--queue-depth, --gated-batches and the feature counts must be positive");
     return o;
 }
@@ -225,7 +229,8 @@ FloorResult measureFloor() {
     r.hostLaunchUs = microsBetween(t0, t1) / hostLaunches;
 
     // GPU cost of a launch, back to back behind a gate.
-    constexpr int gatedLaunches = 4000;
+    // Few enough not to fill CUDA's launch queue while the gate holds the stream.
+    constexpr int gatedLaunches = 512;
     checkCuda(launchSmallNetworkGateKernel(a, 50'000'000ULL), "gate");
     checkCuda(cudaEventRecord(start, a), "record");
     for (int i = 0; i < gatedLaunches; ++i) checkCuda(launchSmallNetworkEmptyKernel(a), "empty kernel");
@@ -237,7 +242,7 @@ FloorResult measureFloor() {
     r.gpuLaunchUs = 1000.0 * ms / gatedLaunches;
 
     // One hop: a kernel on A, B waits for it, a kernel on B, A waits for that.
-    constexpr int hops = 1000;
+    constexpr int hops = 200;
     auto hop = [&]() {
         checkCuda(launchSmallNetworkEmptyKernel(a), "empty kernel");
         checkCuda(cudaEventRecord(onA, a), "record");
@@ -298,6 +303,8 @@ struct CaseResult {
     double submitP90Us = 0.0;
     double waitMeanUs = 0.0;
     double wallUs = 0.0;
+    double minBatchesPerSecond = 0.0;
+    double maxBatchesPerSecond = 0.0;
     std::optional<double> gatedGpuUs;
     uint32_t gatedBatches = 0;
     std::string gatedNote;
@@ -551,8 +558,17 @@ CaseResult runCase(const Options& opts, const CaseConfig& config) {
     run.runPipelined(opts.warmup, 0.0, warmup);
     // --profile: the pipelined window alone is the profiler's capture range (nsys --capture-range=cudaProfilerApi).
     if (opts.profile) checkCuda(cudaProfilerStart(), "cudaProfilerStart");
-    run.runPipelined(200, opts.seconds, result);
+    std::vector<CaseResult> repeats;
+    for (uint32_t r = 0; r < opts.repeats; ++r) {
+        CaseResult one = result;
+        run.runPipelined(200, opts.seconds, one);
+        repeats.push_back(one);
+    }
     if (opts.profile) checkCuda(cudaProfilerStop(), "cudaProfilerStop");
+    std::sort(repeats.begin(), repeats.end(), [](const CaseResult& a, const CaseResult& b) { return a.wallUs < b.wallUs; });
+    result = repeats[repeats.size() / 2];
+    result.maxBatchesPerSecond = 1.0e6 / repeats.front().wallUs;
+    result.minBatchesPerSecond = 1.0e6 / repeats.back().wallUs;
     run.runGated(result);
     return result;
 }
@@ -627,7 +643,11 @@ int main(int argc, char** argv) {
                             std::printf("%9.2f %10.0f | ", r.gatedGpuUs.value(), 1.0e6 / r.gatedGpuUs.value());
                         else
                             std::printf("%9s %10s | ", "n/a", "n/a");
-                        std::printf("%-7s %s\n", limitOf(r).c_str(), r.gatedNote.c_str());
+                        std::printf("%-7s spread %.0f-%.0f %s\n",
+                                    limitOf(r).c_str(),
+                                    r.minBatchesPerSecond,
+                                    r.maxBatchesPerSecond,
+                                    r.gatedNote.c_str());
                         std::fflush(stdout);
                         results.push_back(r);
                     }
@@ -638,13 +658,15 @@ int main(int argc, char** argv) {
         if (!opts.csv.empty()) {
             std::ofstream out(opts.csv);
             out << "optimizer,inputs,hidden,width,batch,trainable_layers,queue_depth,pipelined_batches,submit_mean_us,"
-                   "submit_p50_us,submit_p90_us,wait_mean_us,wall_us,batches_per_s,gated_gpu_us,gated_batches_per_s,"
+                   "submit_p50_us,submit_p90_us,wait_mean_us,wall_us,batches_per_s,min_batches_per_s,max_batches_per_s,"
+                   "gated_gpu_us,gated_batches_per_s,"
                    "gated_batches,limit,note\n";
             for (const CaseResult& r : results) {
                 out << r.config.optimizer << ',' << r.config.inputs << ',' << r.config.hidden << ',' << r.config.width << ','
                     << r.config.batch << ',' << r.trainableLayers << ',' << opts.queueDepth << ',' << r.pipelinedBatches << ','
                     << r.submitMeanUs << ',' << r.submitP50Us << ',' << r.submitP90Us << ',' << r.waitMeanUs << ','
-                    << r.wallUs << ',' << 1.0e6 / r.wallUs << ',';
+                    << r.wallUs << ',' << 1.0e6 / r.wallUs << ',' << r.minBatchesPerSecond << ','
+                    << r.maxBatchesPerSecond << ',';
                 if (r.gatedGpuUs.has_value())
                     out << r.gatedGpuUs.value() << ',' << 1.0e6 / r.gatedGpuUs.value() << ',';
                 else

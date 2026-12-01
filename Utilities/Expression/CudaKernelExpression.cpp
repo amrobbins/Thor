@@ -1,4 +1,6 @@
 #include "Utilities/Expression/CudaKernelExpression.h"
+#include "Utilities/Common/ScopedGpu.h"
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/RoundingSetting.h"
 
 #include <cuda_runtime.h>
@@ -110,6 +112,7 @@ void ensureCudaContextCurrentForCudaKernelExpression(int device_num) {
         CUcontext primary;
         CU_CHECK(cuDevicePrimaryCtxRetain(&primary, device));
         CU_CHECK(cuCtxSetCurrent(primary));
+        ScopedGpu::noteCurrentDevice(device_num);
         return;
     }
 
@@ -119,6 +122,7 @@ void ensureCudaContextCurrentForCudaKernelExpression(int device_num) {
         CUcontext primary;
         CU_CHECK(cuDevicePrimaryCtxRetain(&primary, device));
         CU_CHECK(cuCtxSetCurrent(primary));
+        ScopedGpu::noteCurrentDevice(device_num);
     }
 }
 
@@ -1034,8 +1038,12 @@ std::shared_ptr<CompiledCudaKernel> CudaKernelExpression::compile(int device_num
     compiled->cache_key = key;
     compiled->kernel_name = entry_;
     compiled->device_num = device_num;
-    CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
-    CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, entry_.c_str()));
+    {
+        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
+        ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
+        CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
+        CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, entry_.c_str()));
+    }
     cacheInsert(key, compiled);
     return compiled;
 }

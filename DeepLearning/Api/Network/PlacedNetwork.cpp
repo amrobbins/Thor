@@ -6,6 +6,7 @@
 #include "DeepLearning/Implementation/Parameter/Parameterizable.h"
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "Utilities/Common/Event.h"
+#include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/TarFile/TarReader.h"
 
@@ -831,6 +832,54 @@ std::map<std::string, InferenceOutputValue> PlacedNetwork::inferLogical(const Ba
     return logicalOutputs;
 }
 
+void PlacedNetwork::applyTrainingLossRoots(uint64_t stampIndex,
+                                           const std::vector<Tensor>* requestedRoots,
+                                           ThorImplementation::BatchSubmissionTiming* submitTiming) {
+    ThorImplementation::StampedNetwork& stamp = stampedNetworks[stampIndex];
+    ThorImplementation::StampedNetwork::AppliedTrainingLossRoots& applied = stamp.getAppliedTrainingLossRoots();
+
+    const auto activeRootsStart = timingNow(submitTiming);
+    bool sameAsApplied = applied.valid && applied.allNetworkRoots == (requestedRoots == nullptr);
+    if (sameAsApplied && requestedRoots != nullptr) {
+        sameAsApplied = requestedRoots->size() == applied.requestedOriginalIds.size();
+        for (size_t i = 0; sameAsApplied && i < requestedRoots->size(); ++i) {
+            const Tensor& root = (*requestedRoots)[i];
+            sameAsApplied = root.isInitialized() && root.getOriginalId() == applied.requestedOriginalIds[i];
+        }
+    }
+    if (sameAsApplied) {
+        // The stamp's losses are already set up for exactly this request.
+        if (submitTiming != nullptr) {
+            submitTiming->activeObjectiveRootsMicros += elapsedMicros(activeRootsStart, timingNow(submitTiming));
+            submitTiming->activeObjectiveRootCount += applied.rawRootCount;
+        }
+        return;
+    }
+
+    std::vector<Tensor> activeRawLossRoots = requestedRoots != nullptr
+                                                 ? network.getRawLossTensorsForTrainingRoots(*requestedRoots)
+                                                 : network.getRawLossTensorsForTrainingRoots(network.getLossRootTensors());
+    const auto activeRootsFinish = timingNow(submitTiming);
+    const auto setActiveRootsStart = timingNow(submitTiming);
+    stamp.setActiveTrainingLossRoots(activeRawLossRoots);  // forgets the record until it succeeds
+    const auto setActiveRootsFinish = timingNow(submitTiming);
+    if (submitTiming != nullptr) {
+        submitTiming->activeObjectiveRootsMicros += elapsedMicros(activeRootsStart, activeRootsFinish);
+        submitTiming->setActiveObjectiveRootsMicros += elapsedMicros(setActiveRootsStart, setActiveRootsFinish);
+        submitTiming->activeObjectiveRootCount += activeRawLossRoots.size();
+    }
+
+    // Resolution succeeded, so every requested root is initialized.
+    applied.allNetworkRoots = requestedRoots == nullptr;
+    applied.requestedOriginalIds.clear();
+    if (requestedRoots != nullptr) {
+        for (const Tensor& root : *requestedRoots)
+            applied.requestedOriginalIds.push_back(root.getOriginalId());
+    }
+    applied.rawRootCount = activeRawLossRoots.size();
+    applied.valid = true;
+}
+
 Event PlacedNetwork::submitBatch(uint64_t stampIndex,
                                  std::map<std::string, ThorImplementation::Tensor> batchInputs,
                                  std::map<std::string, ThorImplementation::Tensor>& batchOutputs,
@@ -841,19 +890,10 @@ Event PlacedNetwork::submitBatch(uint64_t stampIndex,
                                  ThorImplementation::BatchSubmissionTiming* submitTiming,
                                  std::optional<uint32_t> outputSlotIndex) {
     THOR_THROW_IF_FALSE(stampIndex < stampedNetworks.size());
+    ScopedGpuCurrentDeviceCache currentDeviceCache;
     const auto totalStart = timingNow(submitTiming);
     if (!isInferenceOnly) {
-        const auto activeRootsStart = timingNow(submitTiming);
-        std::vector<Tensor> activeRawLossRoots = network.getRawLossTensorsForTrainingRoots(network.getLossRootTensors());
-        const auto activeRootsFinish = timingNow(submitTiming);
-        const auto setActiveRootsStart = timingNow(submitTiming);
-        stampedNetworks[stampIndex].setActiveTrainingLossRoots(activeRawLossRoots);
-        const auto setActiveRootsFinish = timingNow(submitTiming);
-        if (submitTiming != nullptr) {
-            submitTiming->activeObjectiveRootsMicros += elapsedMicros(activeRootsStart, activeRootsFinish);
-            submitTiming->setActiveObjectiveRootsMicros += elapsedMicros(setActiveRootsStart, setActiveRootsFinish);
-            submitTiming->activeObjectiveRootCount += activeRawLossRoots.size();
-        }
+        applyTrainingLossRoots(stampIndex, nullptr, submitTiming);
     }
     const auto sendBatchStart = timingNow(submitTiming);
     Event processingFinishedEvent = stampedNetworks[stampIndex].sendBatch(std::move(batchInputs),
@@ -883,19 +923,10 @@ Event PlacedNetwork::submitBatch(uint64_t stampIndex,
                                  ThorImplementation::BatchSubmissionTiming* submitTiming,
                                  std::optional<uint32_t> outputSlotIndex) {
     THOR_THROW_IF_FALSE(stampIndex < stampedNetworks.size());
+    ScopedGpuCurrentDeviceCache currentDeviceCache;
     const auto totalStart = timingNow(submitTiming);
     if (!isInferenceOnly) {
-        const auto activeRootsStart = timingNow(submitTiming);
-        std::vector<Tensor> activeRawLossRoots = network.getRawLossTensorsForTrainingRoots(network.getLossRootTensors());
-        const auto activeRootsFinish = timingNow(submitTiming);
-        const auto setActiveRootsStart = timingNow(submitTiming);
-        stampedNetworks[stampIndex].setActiveTrainingLossRoots(activeRawLossRoots);
-        const auto setActiveRootsFinish = timingNow(submitTiming);
-        if (submitTiming != nullptr) {
-            submitTiming->activeObjectiveRootsMicros += elapsedMicros(activeRootsStart, activeRootsFinish);
-            submitTiming->setActiveObjectiveRootsMicros += elapsedMicros(setActiveRootsStart, setActiveRootsFinish);
-            submitTiming->activeObjectiveRootCount += activeRawLossRoots.size();
-        }
+        applyTrainingLossRoots(stampIndex, nullptr, submitTiming);
     }
     const auto sendBatchStart = timingNow(submitTiming);
     Event processingFinishedEvent = stampedNetworks[stampIndex].sendBatch(std::move(batchInputs),
@@ -926,19 +957,10 @@ Event PlacedNetwork::submitBatch(uint64_t stampIndex,
                                  ThorImplementation::BatchSubmissionTiming* submitTiming,
                                  std::optional<uint32_t> outputSlotIndex) {
     THOR_THROW_IF_FALSE(stampIndex < stampedNetworks.size());
+    ScopedGpuCurrentDeviceCache currentDeviceCache;
     const auto totalStart = timingNow(submitTiming);
     if (!isInferenceOnly) {
-        const auto activeRootsStart = timingNow(submitTiming);
-        std::vector<Tensor> activeRawLossRoots = network.getRawLossTensorsForTrainingRoots(activeTrainingLossRoots);
-        const auto activeRootsFinish = timingNow(submitTiming);
-        const auto setActiveRootsStart = timingNow(submitTiming);
-        stampedNetworks[stampIndex].setActiveTrainingLossRoots(activeRawLossRoots);
-        const auto setActiveRootsFinish = timingNow(submitTiming);
-        if (submitTiming != nullptr) {
-            submitTiming->activeObjectiveRootsMicros += elapsedMicros(activeRootsStart, activeRootsFinish);
-            submitTiming->setActiveObjectiveRootsMicros += elapsedMicros(setActiveRootsStart, setActiveRootsFinish);
-            submitTiming->activeObjectiveRootCount += activeRawLossRoots.size();
-        }
+        applyTrainingLossRoots(stampIndex, &activeTrainingLossRoots, submitTiming);
     }
     const auto sendBatchStart = timingNow(submitTiming);
     Event processingFinishedEvent = stampedNetworks[stampIndex].sendBatch(std::move(batchInputs),
@@ -967,19 +989,10 @@ Event PlacedNetwork::submitBatch(uint64_t stampIndex,
                                  ThorImplementation::BatchSubmissionTiming* submitTiming,
                                  std::optional<uint32_t> outputSlotIndex) {
     THOR_THROW_IF_FALSE(stampIndex < stampedNetworks.size());
+    ScopedGpuCurrentDeviceCache currentDeviceCache;
     const auto totalStart = timingNow(submitTiming);
     if (!isInferenceOnly) {
-        const auto activeRootsStart = timingNow(submitTiming);
-        std::vector<Tensor> activeRawLossRoots = network.getRawLossTensorsForTrainingRoots(network.getLossRootTensors());
-        const auto activeRootsFinish = timingNow(submitTiming);
-        const auto setActiveRootsStart = timingNow(submitTiming);
-        stampedNetworks[stampIndex].setActiveTrainingLossRoots(activeRawLossRoots);
-        const auto setActiveRootsFinish = timingNow(submitTiming);
-        if (submitTiming != nullptr) {
-            submitTiming->activeObjectiveRootsMicros += elapsedMicros(activeRootsStart, activeRootsFinish);
-            submitTiming->setActiveObjectiveRootsMicros += elapsedMicros(setActiveRootsStart, setActiveRootsFinish);
-            submitTiming->activeObjectiveRootCount += activeRawLossRoots.size();
-        }
+        applyTrainingLossRoots(stampIndex, nullptr, submitTiming);
     }
     const auto sendBatchStart = timingNow(submitTiming);
     Event processingFinishedEvent = stampedNetworks[stampIndex].sendBatch(batchInputs,
@@ -1009,19 +1022,10 @@ Event PlacedNetwork::submitBatch(uint64_t stampIndex,
                                  ThorImplementation::BatchSubmissionTiming* submitTiming,
                                  std::optional<uint32_t> outputSlotIndex) {
     THOR_THROW_IF_FALSE(stampIndex < stampedNetworks.size());
+    ScopedGpuCurrentDeviceCache currentDeviceCache;
     const auto totalStart = timingNow(submitTiming);
     if (!isInferenceOnly) {
-        const auto activeRootsStart = timingNow(submitTiming);
-        std::vector<Tensor> activeRawLossRoots = network.getRawLossTensorsForTrainingRoots(activeTrainingLossRoots);
-        const auto activeRootsFinish = timingNow(submitTiming);
-        const auto setActiveRootsStart = timingNow(submitTiming);
-        stampedNetworks[stampIndex].setActiveTrainingLossRoots(activeRawLossRoots);
-        const auto setActiveRootsFinish = timingNow(submitTiming);
-        if (submitTiming != nullptr) {
-            submitTiming->activeObjectiveRootsMicros += elapsedMicros(activeRootsStart, activeRootsFinish);
-            submitTiming->setActiveObjectiveRootsMicros += elapsedMicros(setActiveRootsStart, setActiveRootsFinish);
-            submitTiming->activeObjectiveRootCount += activeRawLossRoots.size();
-        }
+        applyTrainingLossRoots(stampIndex, &activeTrainingLossRoots, submitTiming);
     }
     const auto sendBatchStart = timingNow(submitTiming);
     Event processingFinishedEvent = stampedNetworks[stampIndex].sendBatch(batchInputs,

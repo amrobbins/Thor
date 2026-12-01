@@ -3,6 +3,7 @@
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/StageScratch.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.h"
 
 #include <optional>
@@ -76,8 +77,8 @@ class RMSNorm : public TrainableLayer {
     // immutable process-global selection recipes.
     std::vector<std::optional<CudnnRmsNormExecutablePlan>> forwardExecutablePlans;
     std::vector<std::optional<CudnnRmsNormExecutablePlan>> backwardExecutablePlans;
-    std::vector<std::optional<Tensor>> forwardWorkspaces;
-    std::vector<std::optional<Tensor>> backwardWorkspaces;
+    std::vector<StageScratch> forwardWorkspaces;
+    std::vector<StageScratch> backwardWorkspaces;
 };
 
 }  // namespace ThorImplementation

@@ -311,6 +311,39 @@ class Layer {
         errorInput = newErrorInput;
     }
 
+    // Swap this layer's error output `oldErrorOutput` for `newErrorOutput` (the backward tensor pool), in this layer
+    // and in the upstream layer that reads it. Only before this layer and its upstream neighbour are compiled. Layers
+    // that do not support it return false and keep their error output.
+    virtual bool replaceErrorOutput(const Tensor &oldErrorOutput, const Tensor &newErrorOutput) {
+        (void)oldErrorOutput;
+        (void)newErrorOutput;
+        return false;
+    }
+    // Whether replaceErrorOutput can move this layer's error outputs (the pool asks before it plans).
+    virtual bool canReplaceErrorOutput() const { return false; }
+
+    // The backward tensor pool may let an upstream layer's backward write a buffer this layer reads as `errorInput`
+    // only if this layer's backward reads `errorInput` for the last time before the point its upstream layers'
+    // backward is ordered after. Layers that guarantee it return true.
+    virtual bool readsErrorInputOnlyBeforeUpstreamBackward(const Tensor &errorInput) const {
+        (void)errorInput;
+        return false;
+    }
+    // The pool shares `errorInput` with other edges: a layer whose guarantee needs extra ordering for shared inputs
+    // (TrainableLayer's parameter-gradient work on its gradient-update stream) adds it.
+    virtual void errorInputIsPooled(const Tensor &errorInput) { (void)errorInput; }
+    // The pool orders backward work by unit: the part of this layer's backward that runs when its own error inputs
+    // have arrived. A layer applied more than once (a CustomLayer application, a TrainableLayer connection) runs one
+    // backward per application, each ordered only after its own downstream layers. Layers with one backward return 0.
+    virtual uint32_t backwardUnitOfErrorInput(const Tensor &errorInput) const {
+        (void)errorInput;
+        return 0;
+    }
+    virtual uint32_t backwardUnitOfErrorOutput(const Tensor &errorOutput) const {
+        (void)errorOutput;
+        return 0;
+    }
+
     virtual void ensureNoDeviceCrossing() {
         if (featureInput.has_value() && featureOutput.has_value())
             THOR_THROW_IF_FALSE(featureInput.value().getPlacement() == featureOutput.value().getPlacement());

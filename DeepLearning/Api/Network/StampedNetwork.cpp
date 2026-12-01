@@ -10,6 +10,12 @@
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "DeepLearning/Implementation/Layers/Utility/RaggedSequenceConcatenate.h"
 #include "Utilities/TensorOperations/Misc/Split.h"
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "DeepLearning/Implementation/Layers/CustomLayer.h"
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/AdaptiveLayerNorm.h"
+#include "DeepLearning/Implementation/Layers/MultiConnectionLayer.h"
+#include "DeepLearning/Implementation/Layers/Utility/Flatten.h"
+#include "DeepLearning/Implementation/Layers/Utility/Reshape.h"
 
 #include <exception>
 #include <functional>
@@ -17,9 +23,14 @@
 #include <iterator>
 #include <stdexcept>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cxxabi.h>
+#include <typeinfo>
 #include <cstring>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #if THOR_ENABLE_BATCH_SUBMISSION_TIMING
 #include <chrono>
 #endif
@@ -368,6 +379,403 @@ uint64_t StampedNetwork::getLogicalBytesCurrentBatchTraining(uint64_t validExamp
 }
 
 
+void StampedNetwork::reportStreamScratch(const std::string& context) {
+    if (!ThorImplementation::gpuMemoryDiagnosticsEnabled())
+        return;
+
+    // The streams the stamp's layers process on (as initializeProcessingDataStreamJoin), deduplicated by id. Helper
+    // streams are left out: Expression stages on helper lanes keep private workspaces.
+    std::vector<Stream> streams;
+    std::set<uint64_t> streamIds;
+    auto appendLayerStreams = [&](Layer* layer) {
+        if (layer == nullptr)
+            return;
+        for (const Stream& stream : layer->getProcessingStreams()) {
+            if (stream.isInitialized() && streamIds.insert(stream.getId()).second)
+                streams.push_back(stream);
+        }
+    };
+    for (NetworkInput* input : inputs)
+        appendLayerStreams(input);
+    for (NetworkInput* input : managedPartitionInputs)
+        appendLayerStreams(input);
+    for (NetworkOutput* output : outputs)
+        appendLayerStreams(output);
+    for (TrainableLayer* trainableLayer : trainableLayers)
+        appendLayerStreams(trainableLayer);
+    for (Layer* layer : otherLayers)
+        appendLayerStreams(layer);
+
+    uint64_t totalBytes = 0;
+    size_t streamsWithScratch = 0;
+    for (const Stream& stream : streams) {
+        const uint64_t capacity = stream.scratchCapacityBytes();
+        if (capacity == 0)
+            continue;
+        streamsWithScratch += 1;
+        totalBytes += capacity;
+        std::printf("INFO Thor stream scratch: context=\"%s\" gpu=%u stream=%llu capacity=%s largest_lease=%s leases=%u "
+                    "allocations=%llu\n",
+                    context.c_str(),
+                    gpuNum,
+                    static_cast<unsigned long long>(stream.getId()),
+                    ThorImplementation::formatGpuMemoryBytes(capacity).c_str(),
+                    ThorImplementation::formatGpuMemoryBytes(stream.scratchRequiredBytes()).c_str(),
+                    stream.scratchLeaseCount(),
+                    static_cast<unsigned long long>(stream.scratchAllocationCount()));
+    }
+    std::printf("INFO Thor stream scratch summary: context=\"%s\" gpu=%u processing_streams=%zu with_scratch=%zu total=%s\n",
+                context.c_str(),
+                gpuNum,
+                streams.size(),
+                streamsWithScratch,
+                ThorImplementation::formatGpuMemoryBytes(totalBytes).c_str());
+    std::fflush(stdout);
+}
+
+namespace {
+
+struct BackwardPoolLayerView {
+    std::vector<Tensor> errorInputs;
+    std::vector<Tensor> errorOutputs;
+    std::vector<Tensor> featureOutputs;
+    std::vector<Layer*> nextLayers;
+};
+
+BackwardPoolLayerView backwardPoolLayerView(Layer* layer) {
+    BackwardPoolLayerView view;
+    auto keep = [](std::vector<Tensor>& out, const std::optional<Tensor>& tensor) {
+        if (tensor.has_value() && tensor->isInitialized())
+            out.push_back(tensor.value());
+    };
+    if (auto* adaptive = dynamic_cast<AdaptiveLayerNorm*>(layer)) {
+        // One error input, one error output per input port.
+        keep(view.errorInputs, layer->getErrorInput());
+        for (const auto& [tensor, previous] : adaptive->getPortErrorOutputs())
+            keep(view.errorOutputs, tensor);
+        keep(view.featureOutputs, layer->getFeatureOutput());
+        const std::optional<Layer*> next = layer->getNextLayer();
+        if (next.has_value() && next.value() != nullptr)
+            view.nextLayers.push_back(next.value());
+    } else if (auto* multi = dynamic_cast<MultiConnectionLayer*>(layer)) {
+        for (const std::optional<Tensor>& tensor : multi->getErrorInputs())
+            keep(view.errorInputs, tensor);
+        for (const std::optional<Tensor>& tensor : multi->getErrorOutputs())
+            keep(view.errorOutputs, tensor);
+        for (const std::optional<Tensor>& tensor : multi->getFeatureOutputs())
+            keep(view.featureOutputs, tensor);
+        for (const std::optional<Layer*>& next : multi->getNextLayers())
+            if (next.has_value() && next.value() != nullptr)
+                view.nextLayers.push_back(next.value());
+    } else {
+        keep(view.errorInputs, layer->getErrorInput());
+        keep(view.errorOutputs, layer->getErrorOutput());
+        keep(view.featureOutputs, layer->getFeatureOutput());
+        const std::optional<Layer*> next = layer->getNextLayer();
+        if (next.has_value() && next.value() != nullptr)
+            view.nextLayers.push_back(next.value());
+    }
+    return view;
+}
+
+// The layer's dynamic type, demangled, without the namespace.
+std::string backwardPoolLayerTypeName(Layer* layer) {
+    const char* mangled = typeid(*layer).name();
+    int status = 0;
+    char* demangled = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
+    std::string name = status == 0 && demangled != nullptr ? std::string(demangled) : std::string(mangled);
+    std::free(demangled);
+    const size_t colon = name.rfind("::");
+    return colon == std::string::npos ? name : name.substr(colon + 2);
+}
+
+}  // namespace
+
+void StampedNetwork::poolBackwardTensors(const std::string& context) {
+    // Every physical layer of the stamp, once.
+    std::vector<Layer*> layers;
+    std::unordered_map<Layer*, size_t> layerIndex;
+    auto addLayer = [&](Layer* layer) {
+        if (layer != nullptr && layerIndex.emplace(layer, layers.size()).second)
+            layers.push_back(layer);
+    };
+    for (NetworkInput* input : inputs)
+        addLayer(input);
+    for (NetworkInput* input : managedPartitionInputs)
+        addLayer(input);
+    for (NetworkOutput* output : outputs)
+        addLayer(output);
+    for (TrainableLayer* trainableLayer : trainableLayers)
+        addLayer(trainableLayer);
+    for (Layer* layer : otherLayers)
+        addLayer(layer);
+
+    // Views grow with the list: a layer reached only as a successor still counts.
+    std::vector<BackwardPoolLayerView> views;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        views.push_back(backwardPoolLayerView(layers[i]));
+        for (Layer* next : views.back().nextLayers)
+            addLayer(next);
+    }
+    const size_t n = layers.size();
+
+    std::set<uint64_t> activationIds;
+    uint64_t activationBytes = 0;
+    for (const BackwardPoolLayerView& view : views)
+        for (const Tensor& tensor : view.featureOutputs)
+            if (activationIds.insert(tensor.getTensorId()).second)
+                activationBytes += tensor.getArraySizeInBytes();
+
+    // Backward units: the part of a layer's backward that runs once its own error inputs have arrived
+    // (Layer::backwardUnitOfErrorInput). A layer applied more than once runs one backward per application, each
+    // ordered only after its own downstream layers, so ordering is between units, not layers.
+    std::map<std::pair<size_t, uint32_t>, size_t> unitIndex;
+    std::vector<size_t> unitLayer;
+    auto unitOf = [&](size_t layer, uint32_t unit) {
+        const auto [it, inserted] = unitIndex.emplace(std::make_pair(layer, unit), unitLayer.size());
+        if (inserted)
+            unitLayer.push_back(layer);
+        return it->second;
+    };
+
+    // Error tensors, by tensor id: which units write them (the backward of a downstream layer) and which read them.
+    // Pass-through layers (Reshape, Flatten) hold the same tensor as error input and error output.
+    struct ErrorTensor {
+        Tensor tensor;  // the writer's handle
+        uint64_t bytes = 0;
+        std::set<size_t> writers;  // units
+        std::set<size_t> readers;  // units
+    };
+    std::map<uint64_t, ErrorTensor> errorTensors;
+    for (size_t i = 0; i < n; ++i) {
+        for (const Tensor& tensor : views[i].errorOutputs) {
+            ErrorTensor& entry = errorTensors[tensor.getTensorId()];
+            entry.bytes = tensor.getArraySizeInBytes();
+            entry.writers.insert(unitOf(i, layers[i]->backwardUnitOfErrorOutput(tensor)));
+        }
+        for (const Tensor& tensor : views[i].errorInputs) {
+            ErrorTensor& entry = errorTensors[tensor.getTensorId()];
+            entry.bytes = tensor.getArraySizeInBytes();
+            entry.readers.insert(unitOf(i, layers[i]->backwardUnitOfErrorInput(tensor)));
+        }
+    }
+
+    // Backward ordering between units: a unit's backward starts after the backward of every unit that wrote one of
+    // its error inputs has finished reading its own, and that chains. reaches[a][b] when b's backward is ordered
+    // before a's (b downstream of a along error edges). Only error edges order backward work: a forward edge that
+    // carries no gradient back does not, and neither does a path through a different application of a layer.
+    const size_t units = unitLayer.size();
+    std::vector<std::vector<size_t>> downstreamUnits(units);
+    for (const auto& [id, entry] : errorTensors)
+        for (size_t reader : entry.readers)
+            for (size_t writer : entry.writers)
+                if (reader != writer)
+                    downstreamUnits[reader].push_back(writer);
+    std::vector<std::vector<bool>> reaches(units, std::vector<bool>(units, false));
+    for (size_t start = 0; start < units; ++start) {
+        std::vector<size_t> stack(downstreamUnits[start].begin(), downstreamUnits[start].end());
+        while (!stack.empty()) {
+            const size_t at = stack.back();
+            stack.pop_back();
+            if (reaches[start][at])
+                continue;
+            reaches[start][at] = true;
+            stack.insert(stack.end(), downstreamUnits[at].begin(), downstreamUnits[at].end());
+        }
+    }
+    // A layer one of whose units is ordered after another of its units (a layer applied to its own output) is on a
+    // cycle at the layer level, where it is set up and swapped as one; its edges stay private.
+    std::vector<bool> layerOnCycle(n, false);
+    for (size_t a = 0; a < units; ++a)
+        for (size_t b = 0; b < units; ++b)
+            if (unitLayer[a] == unitLayer[b] && reaches[a][b])
+                layerOnCycle[unitLayer[a]] = true;
+    uint64_t errorBytes = 0;
+    for (const auto& [id, entry] : errorTensors)
+        errorBytes += entry.bytes;
+
+    auto isPassThrough = [&](size_t i) {
+        return dynamic_cast<Reshape*>(layers[i]) != nullptr || dynamic_cast<Flatten*>(layers[i]) != nullptr;
+    };
+    // A reader whose last read of an error input comes before the point its upstream layers' backward is ordered
+    // after (Layer::readsErrorInputOnlyBeforeUpstreamBackward): CustomLayer, the TrainableLayer norms (LayerNorm,
+    // RMSNorm, InstanceNorm, BatchNormalization) where they pass a gradient upstream, AdaptiveLayerNorm. Reshape and
+    // Flatten only pass the tensor on. The rest stay private.
+    auto checkedReader = [&](size_t i, const Tensor& errorInput) {
+        return isPassThrough(i) || layers[i]->readsErrorInputOnlyBeforeUpstreamBackward(errorInput);
+    };
+
+    // Why each edge stays private, for the report.
+    struct PrivateStats {
+        uint64_t edges = 0;
+        uint64_t bytes = 0;
+    };
+    std::map<std::string, PrivateStats> privateReasons;
+    std::vector<std::pair<size_t, uint64_t>> order;  // (writer's upstream count: larger is earlier in backward, id)
+    std::map<uint64_t, size_t> rootWriterOf;
+    for (auto& [id, entry] : errorTensors) {
+        std::set<std::string> reasons;
+        if (entry.readers.empty())
+            reasons.insert("(no reader)");
+        for (size_t readerUnit : entry.readers) {
+            const size_t reader = unitLayer[readerUnit];
+            for (const Tensor& tensor : views[reader].errorInputs) {
+                if (tensor.getTensorId() == id && !checkedReader(reader, tensor))
+                    reasons.insert(backwardPoolLayerTypeName(layers[reader]));
+            }
+        }
+        // The writer that computes the tensor: the one that does not also read it. It must be able to move its error
+        // output (Layer::canReplaceErrorOutput); other writers may only be pass-through layers.
+        std::optional<size_t> rootWriter;
+        for (size_t writerUnit : entry.writers) {
+            const size_t writer = unitLayer[writerUnit];
+            if (entry.readers.count(writerUnit) != 0) {
+                if (!isPassThrough(writer))
+                    reasons.insert("(read and written by " + backwardPoolLayerTypeName(layers[writer]) + ")");
+                continue;
+            }
+            if (rootWriter.has_value())
+                reasons.insert("(two writers)");
+            rootWriter = writerUnit;
+        }
+        if (!rootWriter.has_value())
+            reasons.insert("(no writer)");
+        else if (!layers[unitLayer[rootWriter.value()]]->canReplaceErrorOutput())
+            reasons.insert("written by " + backwardPoolLayerTypeName(layers[unitLayer[rootWriter.value()]]));
+        // A layer on a cycle is left out, and the swap must happen before any of the layers holding the tensor has
+        // compiled against it.
+        std::set<size_t> holders;
+        for (size_t unit : entry.readers)
+            holders.insert(unitLayer[unit]);
+        for (size_t unit : entry.writers)
+            holders.insert(unitLayer[unit]);
+        for (size_t holder : holders) {
+            if (layerOnCycle[holder])
+                reasons.insert("(on a cycle)");
+            if (layers[holder]->isCompiled())
+                reasons.insert("(compiled before pooling: " + backwardPoolLayerTypeName(layers[holder]) + ")");
+        }
+        if (!reasons.empty()) {
+            for (const std::string& reason : reasons) {
+                privateReasons[reason].edges += 1;
+                privateReasons[reason].bytes += entry.bytes;
+            }
+            continue;
+        }
+        for (const Tensor& tensor : views[unitLayer[rootWriter.value()]].errorOutputs)
+            if (tensor.getTensorId() == id)
+                entry.tensor = tensor;
+        THOR_THROW_IF_FALSE(entry.tensor.isInitialized());
+        rootWriterOf[id] = rootWriter.value();
+        size_t upstreamCount = 0;
+        for (size_t other = 0; other < units; ++other)
+            upstreamCount += reaches[other][rootWriter.value()] ? 1 : 0;
+        order.emplace_back(upstreamCount, id);
+    }
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+        return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+
+    // Greedy byte pool, in backward order. A tensor takes a buffer when its writing unit is upstream of every reading
+    // unit of everything already in it: the backward completion events that already order the units then put each
+    // earlier tensor's last read before this tensor's first write. A buffer is as large as its largest tensor.
+    struct Buffer {
+        uint64_t bytes = 0;
+        TensorPlacement placement;
+        std::vector<uint64_t> occupants;
+    };
+    std::vector<Buffer> buffers;
+    for (const auto& [rank, id] : order) {
+        (void)rank;
+        const ErrorTensor& tensor = errorTensors.at(id);
+        const size_t writer = rootWriterOf.at(id);
+        std::optional<size_t> best;
+        for (size_t b = 0; b < buffers.size(); ++b) {
+            if (buffers[b].placement != tensor.tensor.getPlacement())
+                continue;
+            bool free = true;
+            for (uint64_t occupantId : buffers[b].occupants)
+                for (size_t reader : errorTensors.at(occupantId).readers)
+                    free = free && reaches[writer][reader];
+            if (!free)
+                continue;
+            // The smallest buffer that already fits; else the largest, which grows least.
+            if (!best.has_value()) {
+                best = b;
+            } else {
+                const bool fits = buffers[b].bytes >= tensor.bytes;
+                const bool bestFits = buffers[best.value()].bytes >= tensor.bytes;
+                if ((fits && (!bestFits || buffers[b].bytes < buffers[best.value()].bytes)) ||
+                    (!fits && !bestFits && buffers[b].bytes > buffers[best.value()].bytes))
+                    best = b;
+            }
+        }
+        if (!best.has_value()) {
+            buffers.push_back(Buffer{.bytes = 0, .placement = tensor.tensor.getPlacement(), .occupants = {}});
+            best = buffers.size() - 1;
+        }
+        buffers[best.value()].bytes = std::max(buffers[best.value()].bytes, tensor.bytes);
+        buffers[best.value()].occupants.push_back(id);
+    }
+
+    // Allocate the buffers and move each pooled edge onto the start of its buffer. A buffer with one occupant saves
+    // nothing, so its tensor keeps its own allocation.
+    uint64_t pooledBytes = 0;
+    uint64_t pooledEdges = 0;
+    uint64_t sharedBuffers = 0;
+    uint64_t soloBytes = 0;
+    backwardPoolBuffers.clear();
+    for (const Buffer& buffer : buffers) {
+        if (buffer.occupants.size() < 2) {
+            for (uint64_t id : buffer.occupants)
+                soloBytes += errorTensors.at(id).bytes;
+            continue;
+        }
+        ThorImplementation::ScopedGpuAllocationContext allocationContext("backward_tensor_pool");
+        Tensor allocation(buffer.placement, TensorDescriptor(DataType::UINT8, {buffer.bytes}));
+        for (uint64_t id : buffer.occupants) {
+            const ErrorTensor& entry = errorTensors.at(id);
+            const Tensor pooled = Tensor::startOfAllocation(allocation, entry.tensor.getDescriptor());
+            THOR_THROW_IF_FALSE(layers[unitLayer[rootWriterOf.at(id)]]->replaceErrorOutput(entry.tensor, pooled));
+            for (size_t reader : entry.readers)
+                layers[unitLayer[reader]]->errorInputIsPooled(pooled);
+            pooledEdges += 1;
+        }
+        backwardPoolBuffers.push_back(allocation);
+        pooledBytes += buffer.bytes;
+        sharedBuffers += 1;
+    }
+
+    if (!ThorImplementation::gpuMemoryDiagnosticsEnabled())
+        return;
+    uint64_t privateBytes = soloBytes;
+    for (const auto& [id, entry] : errorTensors)
+        if (rootWriterOf.count(id) == 0)
+            privateBytes += entry.bytes;
+    std::printf("INFO Thor backward tensor pool: context=\"%s\" gpu=%u layers=%zu activations=%s error_tensors=%zu "
+                "error_bytes=%s pooled_edges=%llu buffers=%llu pool_bytes=%s private_bytes=%s held=%s\n",
+                context.c_str(),
+                gpuNum,
+                n,
+                ThorImplementation::formatGpuMemoryBytes(activationBytes).c_str(),
+                errorTensors.size(),
+                ThorImplementation::formatGpuMemoryBytes(errorBytes).c_str(),
+                static_cast<unsigned long long>(pooledEdges),
+                static_cast<unsigned long long>(sharedBuffers),
+                ThorImplementation::formatGpuMemoryBytes(pooledBytes).c_str(),
+                ThorImplementation::formatGpuMemoryBytes(privateBytes).c_str(),
+                ThorImplementation::formatGpuMemoryBytes(pooledBytes + privateBytes).c_str());
+    for (const auto& [reason, stats] : privateReasons) {
+        std::printf("INFO Thor backward tensor pool private edges: context=\"%s\" gpu=%u reason=%s edges=%llu bytes=%s\n",
+                    context.c_str(),
+                    gpuNum,
+                    reason.c_str(),
+                    static_cast<unsigned long long>(stats.edges),
+                    ThorImplementation::formatGpuMemoryBytes(stats.bytes).c_str());
+    }
+    std::fflush(stdout);
+}
+
 void StampedNetwork::initializeProcessingDataStreamJoin() {
     THOR_THROW_IF_FALSE(!inputs.empty());
 
@@ -418,6 +826,7 @@ void StampedNetwork::joinProcessingDataStreams(const Stream& processingStream) {
 }
 
 void StampedNetwork::setActiveTrainingLossRoots(const std::vector<Thor::Tensor>& activeRawLossRoots) {
+    appliedTrainingLossRoots.valid = false;
     for (const Thor::Tensor& rawLossRoot : activeRawLossRoots) {
         THOR_THROW_IF_FALSE(rawLossRoot.isInitialized());
     }

@@ -107,6 +107,28 @@ class CustomLayer : public TrainableLayer {
     std::optional<Tensor> connectToPreviousLayer(
         Layer* previousLayer, std::optional<Tensor> featureInput, Stream stream, bool backPropagateError, int connectionType = 0) override;
     void replaceErrorInput(std::optional<Tensor> oldErrorInput, std::optional<Tensor> newErrorInput) override;
+    bool replaceErrorOutput(const Tensor& oldErrorOutput, const Tensor& newErrorOutput) override;
+    // Backward reads its error inputs only in its backward plan (dX and dW together), before the backward completion
+    // event its upstream layers wait on.
+    bool readsErrorInputOnlyBeforeUpstreamBackward(const Tensor& errorInput) const override {
+        (void)errorInput;
+        return true;
+    }
+    // Each application runs its own backward (see the flat connection layout above).
+    uint32_t backwardUnitOfErrorInput(const Tensor& errorInput) const override {
+        for (uint32_t flat = 0; flat < errorInputs.size(); ++flat)
+            if (errorInputs[flat].has_value() && errorInputs[flat].value() == errorInput)
+                return flat / outputNames.size();
+        THOR_THROW_IF_FALSE(false);
+        return 0;
+    }
+    uint32_t backwardUnitOfErrorOutput(const Tensor& errorOutput) const override {
+        for (uint32_t flat = 0; flat < errorOutputs.size(); ++flat)
+            if (errorOutputs[flat].has_value() && errorOutputs[flat].value() == errorOutput)
+                return flat / inputNames.size();
+        THOR_THROW_IF_FALSE(false);
+        return 0;
+    }
     void initialize() override;
     void cleanup() override;
 
@@ -365,6 +387,7 @@ class CustomLayer : public TrainableLayer {
         std::unordered_map<std::string, Tensor> forwardInputsByName;
         std::unordered_map<std::string, Tensor> forwardOutputsByName;
         Tensor batchValidityMask;
+        BatchValidityMaskWritten batchValidityMaskWritten;
         uint32_t currentValidExampleCount = 0;
         bool batchCardinalitySet = false;
         // Resolved at graph connection, never recomputed from packed values

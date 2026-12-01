@@ -1870,7 +1870,9 @@ TEST(FullyConnectedApi, BackwardFlattensHigherRankFeatureInputWithoutMaterialize
     expectAllClose(readCpuTensor(weightsAfterHost), expectedWeightsAfter, 1e-5f, 1e-5f, "weights after");
 }
 
-TEST(FullyConnectedApi, PartialBatchPoisonedInactiveRowsDoNotContaminateParameterUpdate) {
+// Thor's partial-batch contract: NetworkInput fills the inactive rows with the last valid example (here over NaN
+// garbage), and the loss gives those rows an exactly zero gradient; FullyConnected masks nothing itself.
+TEST(FullyConnectedApi, PartialBatchInactiveRowsHoldTheLastValidExampleAndAddNothingToTheUpdate) {
     constexpr uint32_t physicalBatchSize = 2;
     constexpr uint32_t validBatchSize = 1;
     constexpr uint32_t numInputFeatures = 2;
@@ -1884,12 +1886,13 @@ TEST(FullyConnectedApi, PartialBatchPoisonedInactiveRowsDoNotContaminateParamete
         nan, nan,
     };
     const vector<float> weightValues = {0.5f, -1.0f, 2.0f, 0.25f};
+    // What a loss writes for a partial batch: the inactive row's gradient is masked to exactly zero.
     const vector<float> errorInputValues = {
         1.0f, -0.5f,
-        nan, nan,
+        0.0f, 0.0f,
     };
 
-    Api::Network network("partial_batch_poisoned_fc");
+    Api::Network network("partial_batch_filled_fc");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
@@ -1943,6 +1946,16 @@ TEST(FullyConnectedApi, PartialBatchPoisonedInactiveRowsDoNotContaminateParamete
     ASSERT_GE(actualForward.size(), static_cast<size_t>(numOutputFeatures));
     EXPECT_TRUE(std::isfinite(actualForward[0]));
     EXPECT_TRUE(std::isfinite(actualForward[1]));
+    // On the GPU, the inactive row is computed from the copy of the valid example.
+    ASSERT_TRUE(fixture.physicalFc->getFeatureOutputs()[0].has_value());
+    Impl::Tensor fcOutputHost = copyTensorToCpu(fixture.physicalFc->getFeatureOutputs()[0].value(), stream);
+    stream.synchronize();
+    const vector<float> fcOutput = readCpuTensor(fcOutputHost);
+    ASSERT_EQ(fcOutput.size(), static_cast<size_t>(physicalBatchSize * numOutputFeatures));
+    for (uint32_t col = 0; col < numOutputFeatures; ++col) {
+        EXPECT_TRUE(std::isfinite(fcOutput[col])) << "col " << col;
+        EXPECT_EQ(fcOutput[numOutputFeatures + col], fcOutput[col]) << "col " << col;
+    }
 
     ASSERT_GT(fixture.physicalFc->getErrorInputs().size(), 0u);
     ASSERT_TRUE(fixture.physicalFc->getErrorInputs()[0].has_value());

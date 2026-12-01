@@ -1181,14 +1181,40 @@ class GpuSubmitCoordinator {
     std::thread worker;
 };
 
+// The coordinator's purpose is one thread making the submissions to a GPU: several threads making CUDA calls to one
+// GPU were measured to be much slower. A run that is the only one submitting to its GPU already is that one thread
+// (its scheduler), so its batches submit inline: handing each to the worker and waiting for it cost 10-25 us a batch
+// on small networks (1766) and made the run's scheduler and the worker two threads instead of one. While two or more
+// runs submit to a GPU, every one of them hands its submissions to that GPU's worker, as before.
 class GpuSubmitCoordinatorRegistry {
    public:
-    static GpuSubmitCoordinator& get(int gpuNum) {
-        static GpuSubmitCoordinatorRegistry registry;
-        return registry.getCoordinator(gpuNum);
+    static GpuSubmitCoordinator& get(int gpuNum) { return instance().getCoordinator(gpuNum); }
+
+    // Whether a submission to this GPU must go through its worker: another run is submitting to it too. A GPU number
+    // past the counted range always goes through the worker.
+    static bool sharedBySubmitters(int gpuNum) {
+        if (gpuNum < 0 || static_cast<size_t>(gpuNum) >= kCountedGpus) return true;
+        return instance().activeSubmitters[static_cast<size_t>(gpuNum)].load(std::memory_order_acquire) > 1;
+    }
+
+    static void addSubmitter(int gpuNum) {
+        if (gpuNum < 0 || static_cast<size_t>(gpuNum) >= kCountedGpus) return;
+        instance().activeSubmitters[static_cast<size_t>(gpuNum)].fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    static void removeSubmitter(int gpuNum) {
+        if (gpuNum < 0 || static_cast<size_t>(gpuNum) >= kCountedGpus) return;
+        instance().activeSubmitters[static_cast<size_t>(gpuNum)].fetch_sub(1, std::memory_order_acq_rel);
     }
 
    private:
+    static constexpr size_t kCountedGpus = 64;
+
+    static GpuSubmitCoordinatorRegistry& instance() {
+        static GpuSubmitCoordinatorRegistry registry;
+        return registry;
+    }
+
     GpuSubmitCoordinator& getCoordinator(int gpuNum) {
         std::lock_guard<std::mutex> lock(mutex);
         auto& coordinator = coordinators[gpuNum];
@@ -1200,6 +1226,25 @@ class GpuSubmitCoordinatorRegistry {
 
     std::mutex mutex;
     std::unordered_map<int, std::unique_ptr<GpuSubmitCoordinator>> coordinators;
+    std::array<std::atomic<uint32_t>, kCountedGpus> activeSubmitters{};
+};
+
+// A run's registration as a submitter to each GPU its stamps are on, for as long as its scheduler resources live.
+class GpuSubmitterRegistration {
+   public:
+    explicit GpuSubmitterRegistration(const std::vector<int>& gpuNums) : gpuNums(gpuNums) {
+        std::sort(this->gpuNums.begin(), this->gpuNums.end());
+        this->gpuNums.erase(std::unique(this->gpuNums.begin(), this->gpuNums.end()), this->gpuNums.end());
+        for (int gpuNum : this->gpuNums) GpuSubmitCoordinatorRegistry::addSubmitter(gpuNum);
+    }
+    ~GpuSubmitterRegistration() {
+        for (int gpuNum : gpuNums) GpuSubmitCoordinatorRegistry::removeSubmitter(gpuNum);
+    }
+    GpuSubmitterRegistration(const GpuSubmitterRegistration&) = delete;
+    GpuSubmitterRegistration& operator=(const GpuSubmitterRegistration&) = delete;
+
+   private:
+    std::vector<int> gpuNums;
 };
 
 void emitNativeQueueDiagnostic(const char* event,
@@ -3384,6 +3429,8 @@ struct NativeQueuedSchedulerResources {
                 Stream::getNextDownloadStream(stampGpuNums[stamp]));
         }
 
+        submitterRegistration = std::make_unique<GpuSubmitterRegistration>(stampGpuNums);
+
         recordNativeQueuedSchedulerResourceConstructionForTests();
     }
 
@@ -3411,6 +3458,7 @@ struct NativeQueuedSchedulerResources {
     std::vector<Event> completionFinishedEvents;
     std::vector<int> stampGpuNums;
     std::vector<Stream> completionStreams;
+    std::unique_ptr<GpuSubmitterRegistration> submitterRegistration;
 };
 
 class NativeQueuedSegmentScheduler {
@@ -3719,6 +3767,7 @@ class NativeQueuedSegmentScheduler {
             uint64_t coordinatorExecMicros = 0;
             uint64_t coordinatorRoundtripMicros = 0;
             ThorImplementation::BatchSubmissionTiming submitTiming;
+            bool submittedViaCoordinator = false;
             for (const StepExecutable& step : steps) {
                 for (uint32_t repeat = 0; repeat < step.getRepeatCount(); ++repeat) {
                     const auto bindStart = diagnosticNow(collectQueueDiagnostics);
@@ -3754,7 +3803,11 @@ class NativeQueuedSegmentScheduler {
                     };
 
                     const auto submitBatchStart = diagnosticNow(collectQueueDiagnostics);
-                    if (useGpuSubmitCoordinator) {
+                    const bool submitViaCoordinator =
+                        useGpuSubmitCoordinator &&
+                        GpuSubmitCoordinatorRegistry::sharedBySubmitters(stampGpuNums[nextStampToProcess]);
+                    submittedViaCoordinator = submittedViaCoordinator || submitViaCoordinator;
+                    if (submitViaCoordinator) {
                         GpuSubmitCoordinatorTiming coordinatorTiming;
                         auto& coordinator = GpuSubmitCoordinatorRegistry::get(stampGpuNums[nextStampToProcess]);
                         auto submitFuture = coordinator.submit(submitWork, collectQueueDiagnostics ? &coordinatorTiming : nullptr);
@@ -3771,7 +3824,7 @@ class NativeQueuedSegmentScheduler {
                     if (collectQueueDiagnostics) {
                         const uint64_t submitBatchElapsedMicros = elapsedMicros(submitBatchStart, submitBatchFinish);
                         submitBatchMicros += submitBatchElapsedMicros;
-                        if (useGpuSubmitCoordinator) {
+                        if (submitViaCoordinator) {
                             coordinatorRoundtripMicros += submitBatchElapsedMicros;
                         }
                     }
@@ -3974,7 +4027,7 @@ class NativeQueuedSegmentScheduler {
                                                       bindMicros,
                                                       submitBatchMicros,
                                                       submitTiming,
-                                                      useGpuSubmitCoordinator,
+                                                      submittedViaCoordinator,
                                                       coordinatorQueueWaitMicros,
                                                       coordinatorSetGpuMicros,
                                                       coordinatorExecMicros,

@@ -224,6 +224,13 @@ class PlacedNetwork {
     std::shared_ptr<void> deviceModelResidencyLease = nullptr;
 
    protected:
+    // Sets the stamp's losses up for one training batch: requestedRoots == nullptr means all of the network's loss
+    // roots. When the stamp's AppliedTrainingLossRoots record shows the same request already applied, nothing is
+    // resolved or changed (the network does not change after placement).
+    void applyTrainingLossRoots(uint64_t stampIndex,
+                                const std::vector<Tensor>* requestedRoots,
+                                ThorImplementation::BatchSubmissionTiming* submitTiming);
+
     std::string networkName;
     Thor::Network network;
     std::vector<ThorImplementation::StampedNetwork> stampedNetworks;

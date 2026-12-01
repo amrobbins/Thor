@@ -14,15 +14,19 @@ Variants (--variants, default all of these):
   base      device_storage="off", loss reported every batch, submit coordinator on, max_in_flight_batches=4
   device    as base, device_storage="best_effort" (the dataset lives on the GPU; batches load device to device)
   noloss    as base, scalar_tensors_to_report=[] (the completion callback reads no loss)
-  nocoord   as base, THOR_TRAINING_GPU_SUBMIT_COORDINATOR=0 (submits on the scheduler thread, no hand-off)
+  nocoord   as base, THOR_TRAINING_GPU_SUBMIT_COORDINATOR=0 (submits on the scheduler thread, no hand-off; since
+            1769 a run alone on its GPU submits on its scheduler thread anyway, so this should match base)
+  depth2    as base, max_in_flight_batches=2
+  depth8    as base, max_in_flight_batches=8
   depth16   as base, max_in_flight_batches=16
   lean      device + noloss + nocoord together
 
 Reported: the Trainer's own train-phase rate (final_training_stats.batches_per_second: EMA over completion-callback
-timestamps, inactive gaps between epochs excluded), and the fit's wall time with its startup.
+timestamps, inactive gaps between epochs excluded), and the fit's wall time with its startup. Each case runs --repeats
+times (default 3): the median rate is reported, with the lowest and highest.
 
 Usage: python3 benchmarks/small_network_training_throughput.py [--batch 1,32,256,1024] [--hidden 0,2] [--width 32]
-       [--optimizer sgd|adam] [--batches-per-fit 10000] [--variants base,device,...] [--csv out.csv]
+       [--optimizer sgd|adam] [--batches-per-fit 10000] [--repeats 3] [--variants base,device,...] [--csv out.csv]
 """
 
 from __future__ import annotations
@@ -46,6 +50,8 @@ VARIANTS = {
     "device": dict(device_storage="best_effort", report_loss=True, coordinator=True, depth=4),
     "noloss": dict(device_storage="off", report_loss=False, coordinator=True, depth=4),
     "nocoord": dict(device_storage="off", report_loss=True, coordinator=False, depth=4),
+    "depth2": dict(device_storage="off", report_loss=True, coordinator=True, depth=2),
+    "depth8": dict(device_storage="off", report_loss=True, coordinator=True, depth=8),
     "depth16": dict(device_storage="off", report_loss=True, coordinator=True, depth=16),
     "lean": dict(device_storage="best_effort", report_loss=False, coordinator=False, depth=4),
 }
@@ -160,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--width", type=int, default=32)
     parser.add_argument("--optimizer", choices=["sgd", "adam"], default="sgd")
     parser.add_argument("--batches-per-fit", type=int, default=10000)
+    parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--variants", default=",".join(VARIANTS))
     parser.add_argument("--csv", default="")
     args = parser.parse_args(argv)
@@ -169,17 +176,28 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"unknown variant {v!r}; known: {', '.join(VARIANTS)}")
 
     rows = []
-    print(f"{'variant':8} {'hidden':>7} {'batch':>6} {'epochs':>6} {'batches/s':>10} {'vs base':>8} {'fit_s':>7}  note")
+    print(f"{'variant':8} {'hidden':>7} {'batch':>6} {'epochs':>6} {'batches/s':>10} {'vs base':>8} "
+          f"{'lowest':>8} {'highest':>8} {'fit_s':>7}  note")
     for hidden in args.hidden:
         for batch in args.batch:
             base_rate = None
             for variant in variants:
-                try:
-                    row = run_case(batch, hidden, args.width, args.optimizer, args.batches_per_fit, variant)
-                except Exception as e:  # report and keep going: one variant failing should not end the sweep
-                    row = dict(variant=variant, optimizer=args.optimizer, hidden=hidden, width=args.width, batch=batch,
-                               epochs=0, batches_per_epoch=0, status="error", fit_wall_s=0.0, batches_per_s=None,
-                               samples_per_s=None, device_storage_used=None, error=f"{type(e).__name__}: {e}")
+                runs = []
+                for _ in range(max(1, args.repeats)):
+                    try:
+                        runs.append(run_case(batch, hidden, args.width, args.optimizer, args.batches_per_fit, variant))
+                    except Exception as e:  # report and keep going: one variant failing should not end the sweep
+                        runs.append(dict(variant=variant, optimizer=args.optimizer, hidden=hidden, width=args.width,
+                                         batch=batch, epochs=0, batches_per_epoch=0, status="error", fit_wall_s=0.0,
+                                         batches_per_s=None, samples_per_s=None, device_storage_used=None,
+                                         error=f"{type(e).__name__}: {e}"))
+                rated = sorted((r for r in runs if r["batches_per_s"]), key=lambda r: r["batches_per_s"])
+                row = dict(rated[len(rated) // 2]) if rated else dict(runs[0])
+                row["repeats"] = len(runs)
+                row["min_batches_per_s"] = rated[0]["batches_per_s"] if rated else None
+                row["max_batches_per_s"] = rated[-1]["batches_per_s"] if rated else None
+                if len(rated) < len(runs) and not row["error"]:
+                    row["error"] = next(r["error"] for r in runs if not r["batches_per_s"])
                 rows.append(row)
                 rate = row["batches_per_s"]
                 if variant == "base" and rate:
@@ -189,8 +207,10 @@ def main(argv: list[str] | None = None) -> int:
                 if row["device_storage_used"] is False and VARIANTS[variant]["device_storage"] != "off":
                     note = (note + " device storage NOT used").strip()
                 rate_text = f"{rate:10.0f}" if rate else f"{'n/a':>10}"
+                low = f"{row['min_batches_per_s']:8.0f}" if row["min_batches_per_s"] else f"{'n/a':>8}"
+                high = f"{row['max_batches_per_s']:8.0f}" if row["max_batches_per_s"] else f"{'n/a':>8}"
                 print(f"{variant:8} {str(hidden) + 'x' + str(args.width):>7} {batch:6d} {row['epochs']:6d} "
-                      f"{rate_text} {ratio} {row['fit_wall_s']:7.1f}  {note}")
+                      f"{rate_text} {ratio} {low} {high} {row['fit_wall_s']:7.1f}  {note}")
                 sys.stdout.flush()
 
     if args.csv:

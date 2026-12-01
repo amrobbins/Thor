@@ -3,6 +3,7 @@
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
 #include "DeepLearning/Implementation/Parameter/PhysicalParameter.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/StageScratch.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnLayerNorm.h"
 
 #include <optional>
@@ -77,8 +78,8 @@ class LayerNorm : public TrainableLayer {
     // connections may share only the immutable global selection recipe.
     std::vector<std::optional<CudnnLayerNormExecutablePlan>> forwardPlans;
     std::vector<std::optional<CudnnLayerNormExecutablePlan>> backwardPlans;
-    std::vector<std::optional<Tensor>> forwardWorkspaces;
-    std::vector<std::optional<Tensor>> backwardWorkspaces;
+    std::vector<StageScratch> forwardWorkspaces;
+    std::vector<StageScratch> backwardWorkspaces;
 };
 
 }  // namespace ThorImplementation

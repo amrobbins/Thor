@@ -2340,8 +2340,10 @@ def test_compile_backward_accumulate_grad_outputs_stamp_requires_outputs(dtype: 
     y = ex.input("y")
     upstream_name = "__grad_output"
 
-    # Root-only derivatives can stamp standalone; exp needs its real-forward value.
-    out = (x * y) + ex.exp(x) if requires_forward else x * y
+    # Root-only derivatives can stamp standalone. exp's derivative reads exp's own value: backward recomputes it from
+    # the inputs when it is an intermediate ((x * y) + exp(x) stamps standalone), but reads the forward's output when
+    # exp is the output, so exp(x * y) needs the real forward.
+    out = ex.exp(x * y) if requires_forward else x * y
     fwd_eq = ex.compile(out, device_num=0)
     bwd_eq = fwd_eq.compile_backward(
         ["x", "y"],

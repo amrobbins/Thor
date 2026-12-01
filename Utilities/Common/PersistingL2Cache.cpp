@@ -1,4 +1,5 @@
 #include "Utilities/Common/PersistingL2Cache.h"
+#include "Utilities/Common/ScopedGpu.h"
 
 #include <cmath>
 #include <limits>
@@ -13,7 +14,7 @@ class DeviceRestoreGuard {
     DeviceRestoreGuard() = default;
     ~DeviceRestoreGuard() {
         if (switched && previous_gpu >= 0)
-            (void)cudaSetDevice(previous_gpu);
+            (void)ScopedGpu::setCurrentDevice(previous_gpu);
     }
 
     DeviceRestoreGuard(const DeviceRestoreGuard&) = delete;
@@ -78,7 +79,7 @@ PersistingL2OperationResult selectDevice(int gpu_num, DeviceRestoreGuard& restor
 
     restore.switched = restore.previous_gpu != gpu_num;
     if (restore.switched) {
-        status = cudaSetDevice(gpu_num);
+        status = ScopedGpu::setCurrentDevice(gpu_num);
         if (status != cudaSuccess)
             return cudaFailure("cudaSetDevice", status);
     }

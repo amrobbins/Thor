@@ -41,13 +41,9 @@ void validateEpsilon(double epsilon) {
     }
 }
 
-optional<Tensor> allocateAdaptiveLayerNormWorkspace(const TensorPlacement& placement, uint64_t requiredBytes) {
-    if (requiredBytes == 0) {
-        return nullopt;
-    }
-    reportGpuWorkspaceAllocationRequest("adaptive_layernorm_physical", placement.getDeviceNum(), requiredBytes);
-    ScopedGpuAllocationContext allocationContext("adaptive_layernorm_physical");
-    return Tensor(placement, TensorDescriptor(DataType::UINT8, {requiredBytes}), 256);
+// cuDNN reads nothing from the workspace after the call, so it is a lease on the stream the call runs on (StageScratch).
+StageScratch allocateAdaptiveLayerNormWorkspace(const Stream& stream, uint64_t requiredBytes) {
+    return StageScratch::leased(stream, requiredBytes, "adaptive_layernorm_physical");
 }
 
 }  // namespace
@@ -288,6 +284,35 @@ void AdaptiveLayerNorm::replaceErrorInput(optional<Tensor> oldErrorInput, option
     }
 }
 
+bool AdaptiveLayerNorm::readsErrorInputOnlyBeforeUpstreamBackward(const Tensor& errorInput) const {
+    return this->errorInput.has_value() && this->errorInput.value() == errorInput && anyErrorOutput();
+}
+
+bool AdaptiveLayerNorm::replaceErrorOutput(const Tensor& oldErrorOutput, const Tensor& newErrorOutput) {
+    THOR_THROW_IF_FALSE(!isCompiled());
+    THOR_THROW_IF_FALSE(oldErrorOutput.getDescriptor() == newErrorOutput.getDescriptor());
+    THOR_THROW_IF_FALSE(oldErrorOutput.getPlacement() == newErrorOutput.getPlacement());
+    for (uint32_t i = 0; i < NUM_INPUT_PORTS; ++i) {
+        if (!adaptiveErrorOutputs[i].has_value() || adaptiveErrorOutputs[i].value() != oldErrorOutput)
+            continue;
+        if (adaptivePreviousLayers[i].has_value())
+            adaptivePreviousLayers[i].value()->replaceErrorInput(oldErrorOutput, newErrorOutput);
+        adaptiveErrorOutputs[i] = newErrorOutput;
+        return true;
+    }
+    return false;
+}
+
+vector<pair<Tensor, Layer*>> AdaptiveLayerNorm::getPortErrorOutputs() const {
+    vector<pair<Tensor, Layer*>> outputs;
+    for (uint32_t i = 0; i < NUM_INPUT_PORTS; ++i) {
+        if (adaptiveErrorOutputs[i].has_value())
+            outputs.emplace_back(adaptiveErrorOutputs[i].value(),
+                                 adaptivePreviousLayers[i].has_value() ? adaptivePreviousLayers[i].value() : nullptr);
+    }
+    return outputs;
+}
+
 void AdaptiveLayerNorm::pruneUpstreamErrorOutputs() {
     for (uint32_t i = 0; i < NUM_INPUT_PORTS; ++i) {
         if (adaptiveErrorOutputs[i].has_value() && adaptivePreviousLayers[i].has_value()) {
@@ -333,18 +358,18 @@ void AdaptiveLayerNorm::compileImpl() {
     forwardDescriptor.training = !isInferenceOnly();
     forwardPlan.reset();
     backwardPlan.reset();
-    forwardWorkspace.reset();
-    backwardWorkspace.reset();
+    forwardWorkspace = StageScratch();
+    backwardWorkspace = StageScratch();
 
     forwardPlan.emplace(CudnnAdaptiveLayerNorm::instance().prepareForward(forwardDescriptor, computeStream()));
-    forwardWorkspace = allocateAdaptiveLayerNormWorkspace(placement, forwardPlan->workspaceBytes());
+    forwardWorkspace = allocateAdaptiveLayerNormWorkspace(computeStream(), forwardPlan->workspaceBytes());
 
     if (!isInferenceOnly() && errorInput.has_value() && anyErrorOutput()) {
         CudnnAdaptiveLayerNormDescriptor backwardDescriptor = forwardDescriptor;
         backwardDescriptor.outputDataType = errorInput.value().getDataType();
         backwardDescriptor.training = true;
         backwardPlan.emplace(CudnnAdaptiveLayerNorm::instance().prepareBackward(backwardDescriptor, computeStream()));
-        backwardWorkspace = allocateAdaptiveLayerNormWorkspace(placement, backwardPlan->workspaceBytes());
+        backwardWorkspace = allocateAdaptiveLayerNormWorkspace(computeStream(), backwardPlan->workspaceBytes());
     }
 
     resetForwardArrivalBookkeeping();
@@ -362,8 +387,8 @@ void AdaptiveLayerNorm::cleanup() {
         scratch.reset();
     forwardPlan.reset();
     backwardPlan.reset();
-    forwardWorkspace.reset();
-    backwardWorkspace.reset();
+    forwardWorkspace = StageScratch();
+    backwardWorkspace = StageScratch();
     allForwardInputTensorIds.clear();
     stillWaitingForForwardInputTensorIds.clear();
     for (Event& event : forwardInputReadyEvents)
@@ -423,7 +448,8 @@ void AdaptiveLayerNorm::forward(optional<Tensor> featureInput, bool validationPa
         args.invVariance = saveInvVariance;
     }
 
-    CudnnAdaptiveLayerNorm::instance().forward(forwardPlan.value(), args, forwardWorkspace, computeStream());
+    std::optional<Tensor> workspace = forwardWorkspace.tensorFor(computeStream(), "AdaptiveLayerNorm forward");
+    CudnnAdaptiveLayerNorm::instance().forward(forwardPlan.value(), args, workspace, computeStream());
 
     if (nextLayer.has_value()) {
         nextLayer.value()->forward(featureOutput, validationPass, batchSize);
@@ -464,7 +490,8 @@ void AdaptiveLayerNorm::backward(optional<Tensor> errorInput, uint32_t batchSize
     args.dscale = gradientOutputs[SCALE];
     args.dbias = gradientOutputs[BIAS];
 
-    CudnnAdaptiveLayerNorm::instance().backward(backwardPlan.value(), args, backwardWorkspace, computeStream());
+    std::optional<Tensor> workspace = backwardWorkspace.tensorFor(computeStream(), "AdaptiveLayerNorm backward");
+    CudnnAdaptiveLayerNorm::instance().backward(backwardPlan.value(), args, workspace, computeStream());
 
     ThorImplementation::detail::recordCompletionAndWaitOnDistinctTargetStreams(
         computeStream(),

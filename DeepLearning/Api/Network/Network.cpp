@@ -1138,6 +1138,11 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
             stampedNetwork.floatingPointOperationsPerExampleBackward += implementationLayer->floatingPointOperationsPerExampleBackward();
         }
 
+        // Every edge is connected and the inserted utility layers (TensorFanout) have fused or pruned theirs; the API
+        // layers have not yet compiled against their error tensors. Pool those tensors now.
+        if (!inferenceOnly)
+            stampedNetwork.poolBackwardTensors("network=" + networkName);
+
         for (const shared_ptr<Layer> &apiLayer : stampedApiLayers) {
             // It is possible for an implementation layer to have no physical layer, for example a stub layer
             if (stampedNetwork.apiLayerToPhysicalLayerShared.count(apiLayer->getId()) == 0)
@@ -1349,6 +1354,9 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
                     throw logic_error("Error when stamping network, error: " + statusCodeToString(statusCode));
             }
         }
+
+        for (ThorImplementation::StampedNetwork &stampedNetwork : stampedNetworks)
+            stampedNetwork.reportStreamScratch("network=" + networkName);
 
         auto placedNetwork = make_shared<PlacedNetwork>(networkName, *this, stampedNetworks);
         if (initializeOptimizersAsNew) {

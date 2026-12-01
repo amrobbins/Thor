@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DeepLearning/Api/BatchValidity.h"
+#include "Utilities/TensorOperations/Masking/BatchValidity.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "Utilities/Expression/DynamicExpression.h"
 
@@ -71,6 +72,7 @@ class CustomLoss : public Loss {
     bool batchValidityMaskEnabled = false;
     bool fullBatchRequired = false;
     Tensor batchValidityMask;
+    BatchValidityMaskWritten batchValidityMaskWritten;
 
     ThorImplementation::DynamicExpression weightedLossExpression() const;
     ThorImplementation::DynamicExpression weightedGradientExpression() const;

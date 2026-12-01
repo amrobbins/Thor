@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <unordered_set>
 #include "DeepLearning/Implementation/ThorError.h"
 
 #include "DeepLearning/Implementation/Layers/Layer.h"
@@ -43,6 +44,9 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
         if (errorInputReadyEvents.size() < streams.size()) {
             errorInputReadyEvents.resize(streams.size());
         }
+        if (errorInputLastReadEvents.size() < streams.size()) {
+            errorInputLastReadEvents.resize(streams.size());
+        }
         weightsAreUpToDateEventValid = false;
         // It is assumed gradient update streams are best distributed via round-robin on first compile,
         // so once one is assigned, never clear it.
@@ -70,6 +74,7 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
     void cleanup() override {
         errorOutHasBeenComputedEvents.clear();
         errorInputReadyEvents.clear();
+        errorInputLastReadEvents.clear();
         weightsAreUpToDateEvent = Event();
         weightsAreUpToDateEventValid = false;
         MultiConnectionLayer::cleanup();
@@ -84,6 +89,55 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
         // count remains at the compile-time value, the layer waits forever for the pruned
         // branch and the next forward observes stale weights.
         refreshNumBackwardConnectionsFromCurrentErrorInputs();
+    }
+
+    // Backward tensor pool. A connection's error input is read in its backward, on the data stream and on the
+    // gradient-update stream (parameter gradients), and the data stream waits for both before the upstream layers'
+    // backward (for a pooled input, see backward()). That holds only where this layer passes a gradient upstream.
+    bool readsErrorInputOnlyBeforeUpstreamBackward(const Tensor &errorInput) const override {
+        for (size_t flat = 0; flat < errorInputs.size(); ++flat) {
+            if (!errorInputs[flat].has_value() || errorInputs[flat].value() != errorInput)
+                continue;
+            return flat < errorOutputs.size() && errorOutputs[flat].has_value() &&
+                   errorOutputs[flat].value() != errorInput && flat < previousLayers.size() &&
+                   previousLayers[flat].has_value();
+        }
+        return false;
+    }
+
+    void errorInputIsPooled(const Tensor &errorInput) override { pooledErrorInputIds.insert(errorInput.getTensorId()); }
+
+    // Each connection runs its own backward.
+    uint32_t backwardUnitOfErrorInput(const Tensor &errorInput) const override {
+        for (uint32_t flat = 0; flat < errorInputs.size(); ++flat)
+            if (errorInputs[flat].has_value() && errorInputs[flat].value() == errorInput)
+                return flat;
+        THOR_THROW_IF_FALSE(false);
+        return 0;
+    }
+    uint32_t backwardUnitOfErrorOutput(const Tensor &errorOutput) const override {
+        for (uint32_t flat = 0; flat < errorOutputs.size(); ++flat)
+            if (errorOutputs[flat].has_value() && errorOutputs[flat].value() == errorOutput)
+                return flat;
+        THOR_THROW_IF_FALSE(false);
+        return 0;
+    }
+
+    bool canReplaceErrorOutput() const override { return true; }
+
+    bool replaceErrorOutput(const Tensor &oldErrorOutput, const Tensor &newErrorOutput) override {
+        THOR_THROW_IF_FALSE(!isCompiled());
+        THOR_THROW_IF_FALSE(oldErrorOutput.getDescriptor() == newErrorOutput.getDescriptor());
+        THOR_THROW_IF_FALSE(oldErrorOutput.getPlacement() == newErrorOutput.getPlacement());
+        for (size_t flat = 0; flat < errorOutputs.size(); ++flat) {
+            if (!errorOutputs[flat].has_value() || errorOutputs[flat].value() != oldErrorOutput)
+                continue;
+            if (previousLayers[flat].has_value())
+                previousLayers[flat].value()->replaceErrorInput(oldErrorOutput, newErrorOutput);
+            errorOutputs[flat] = newErrorOutput;
+            return true;
+        }
+        return false;
     }
 
    private:
@@ -217,6 +271,15 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
                         "or\n"
                         "  (2) computeErrorOutAccumulateWeightsGradienFused(...).\n");
                 }
+            }
+
+            // A pooled error input: an upstream layer's backward may write its buffer, so the data stream (which
+            // upstream backward is ordered after) waits for any read of it on the gradient-update stream.
+            if (gradientUpdateStream.has_value() && streams[connectionNumber] != gradientUpdateStream.value() &&
+                pooledErrorInputIds.contains(errorInputs[connectionNumber].value().getTensorId())) {
+                THOR_THROW_IF_FALSE(connectionNumber < errorInputLastReadEvents.size());
+                gradientUpdateStream.value().putEvent(errorInputLastReadEvents[connectionNumber]);
+                streams[connectionNumber].waitEvent(errorInputLastReadEvents[connectionNumber]);
             }
 
             if (requirements.needsInputGradient && inputGradientReadyEvent.has_value()) {
@@ -458,6 +521,10 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
     std::optional<Stream> gradientUpdateStream;
     std::vector<detail::ProducerCompletionEvent> errorOutHasBeenComputedEvents;
     std::vector<Event> errorInputReadyEvents;
+    // Backward tensor pool: error inputs shared with other edges, and per connection the point on the gradient-update
+    // stream after its last read of the error input.
+    std::unordered_set<uint64_t> pooledErrorInputIds;
+    std::vector<Event> errorInputLastReadEvents;
     Event weightsAreUpToDateEvent;
     bool weightsAreUpToDateEventValid = false;
 

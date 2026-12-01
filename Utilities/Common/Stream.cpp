@@ -1,6 +1,10 @@
 #include "Utilities/Common/Stream.h"
+#include "Utilities/Common/ScopedGpu.h"
+
+#include "DeepLearning/Implementation/Tensor/Tensor.h"
 
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/HostFunctionCleanupQueue.h"
 #include "Utilities/Common/SharedOwnership.h"
 #include "Utilities/Common/SynchronizationDiagnostics.h"
@@ -12,6 +16,8 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -72,6 +78,20 @@ struct Stream::HostFunctionFailureState {
     }
 };
 
+// One device buffer shared by every scratch lease on a stream. Readers of the
+// pointer and capacity do not take the mutex: they run on the host thread that
+// owns the stream's enqueue order, and the buffer only moves inside
+// leaseScratch() under the mutex.
+struct Stream::StreamScratch {
+    mutex mtx;
+    atomic<void *> buffer{nullptr};
+    atomic<uint64_t> capacityBytes{0};
+    atomic<uint32_t> leaseCount{0};
+    atomic<uint64_t> allocations{0};
+    multiset<uint64_t> leasedBytes;                  // guarded by mtx
+    optional<ThorImplementation::Tensor> tensor;     // guarded by mtx; owns buffer
+};
+
 struct Stream::State {
     struct PersistingL2AccessPolicyState {
         const void *base = nullptr;
@@ -100,12 +120,17 @@ struct Stream::State {
 
             const bool switchGpu = previousGpuNum != gpuNum;
             if (switchGpu) {
-                const cudaError_t setDeviceStatus = cudaSetDevice(gpuNum);
+                const cudaError_t setDeviceStatus = ScopedGpu::setCurrentDevice(gpuNum);
                 if (setDeviceStatus != cudaSuccess) {
                     reportCudaCleanupFailure("cudaSetDevice before stream cleanup", setDeviceStatus);
                     return;
                 }
             }
+
+            // Leases own this State, so the scratch buffer is normally gone already.
+            scratch.buffer.store(nullptr);
+            scratch.capacityBytes.store(0);
+            scratch.tensor.reset();
 
             for (auto& [threadId, cudnnHandle] : cudnnHandles) {
                 (void)threadId;
@@ -132,7 +157,7 @@ struct Stream::State {
             }
 
             if (switchGpu)
-                reportCudaCleanupFailure("cudaSetDevice after stream cleanup", cudaSetDevice(previousGpuNum));
+                reportCudaCleanupFailure("cudaSetDevice after stream cleanup", ScopedGpu::setCurrentDevice(previousGpuNum));
         });
     }
 
@@ -151,6 +176,8 @@ struct Stream::State {
     // handles from racing the CUDA attribute update and the cached key.
     mutex persistingL2AccessPolicyMutex;
     optional<PersistingL2AccessPolicyState> persistingL2AccessPolicy;
+
+    StreamScratch scratch;
 
     uint64_t id;
     bool processLifetime = false;
@@ -531,6 +558,206 @@ void Stream::informIsStatic() {
 }
 
 uint64_t Stream::getId() const { return state != nullptr ? state->id : 0; }
+
+Stream::LibraryHandleCounts Stream::libraryHandleCounts() {
+    LibraryHandleCounts counts;
+    counts.streamsCreated = nextStreamId.load(memory_order_relaxed) - 1;
+    counts.cudnnHandles = numCudnnHandles.load(memory_order_relaxed);
+    counts.cublasHandles = numCublasHandles.load(memory_order_relaxed);
+    counts.cublasLtHandles = numCublasLtHandles.load(memory_order_relaxed);
+    return counts;
+}
+
+namespace {
+
+// Growth is rare (stamp time only), so round up: a later stage that needs slightly more than the current buffer then
+// usually fits as is. 64 KiB below 16 MiB, so a stream whose largest lease is a few KiB does not hold a whole MiB;
+// 1 MiB above.
+uint64_t roundStreamScratchCapacity(uint64_t bytes) {
+    const uint64_t granule = bytes < (16ULL << 20) ? (64ULL << 10) : (1ULL << 20);
+    if (bytes > UINT64_MAX - (granule - 1)) {
+        throw std::runtime_error("Stream scratch request of " + to_string(bytes) + " bytes overflows its rounding.");
+    }
+    return (bytes + granule - 1) / granule * granule;
+}
+
+}  // namespace
+
+Stream::ScratchLease Stream::leaseScratch(uint64_t bytes, std::string_view category, std::string_view detail) const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    if (bytes == 0) {
+        return ScratchLease();
+    }
+
+    StreamScratch &scratch = state->scratch;
+    lock_guard<mutex> lock(scratch.mtx);
+    const uint64_t oldCapacity = scratch.capacityBytes.load();
+    if (bytes > oldCapacity) {
+        const uint64_t newCapacity = roundStreamScratchCapacity(bytes);
+        {
+            ostringstream allocationDetail;
+            allocationDetail << "stream=" << state->id << " grow " << oldCapacity << " -> " << newCapacity
+                             << " bytes for " << (category.empty() ? string_view("lease") : category);
+            if (!detail.empty()) {
+                allocationDetail << " (" << detail << ")";
+            }
+            // Report the net growth, so a placement's aggregate counts the buffer once.
+            ThorImplementation::reportGpuWorkspaceAllocationRequest(
+                "stream_scratch", state->gpuNum, newCapacity - oldCapacity, allocationDetail.str());
+        }
+
+        // Work already enqueued may still be using the old buffer.
+        synchronize();
+        scratch.buffer.store(nullptr);
+        scratch.capacityBytes.store(0);
+        scratch.tensor.reset();
+
+        const ThorImplementation::TensorPlacement placement(ThorImplementation::TensorPlacement::MemDevices::GPU, state->gpuNum);
+        auto allocate = [&](uint64_t capacity) {
+            scratch.tensor.emplace(placement, ThorImplementation::TensorDescriptor(ThorImplementation::DataType::UINT8, {capacity}), 256);
+            scratch.buffer.store(scratch.tensor->getMemPtr<void>());
+            scratch.capacityBytes.store(capacity);
+            scratch.allocations.fetch_add(1);
+        };
+        try {
+            ThorImplementation::ScopedGpuAllocationContext allocationContext(
+                "stream_scratch: stream=" + to_string(state->id) + " for " +
+                string(category.empty() ? string_view("lease") : category) + (detail.empty() ? "" : " (" + string(detail) + ")"));
+            allocate(newCapacity);
+        } catch (const std::exception &error) {
+            // Put back what the existing leases had, so a failed growth leaves them usable.
+            bool restored = oldCapacity == 0;
+            if (oldCapacity != 0) {
+                try {
+                    allocate(oldCapacity);
+                    restored = true;
+                } catch (...) {
+                }
+            }
+            throw std::runtime_error(string(error.what()) +
+                                     (restored ? "; stream scratch kept its previous size"
+                                               : "; the previous stream scratch could not be restored, so existing leases "
+                                                 "on this stream are unusable"));
+        }
+    }
+
+    scratch.leasedBytes.insert(bytes);
+    scratch.leaseCount.store(static_cast<uint32_t>(scratch.leasedBytes.size()));
+    return ScratchLease(state, bytes);
+}
+
+void *Stream::scratchPointer() const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    return state->scratch.buffer.load();
+}
+
+uint64_t Stream::scratchCapacityBytes() const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    return state->scratch.capacityBytes.load();
+}
+
+uint64_t Stream::scratchRequiredBytes() const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    lock_guard<mutex> lock(state->scratch.mtx);
+    return state->scratch.leasedBytes.empty() ? 0 : *state->scratch.leasedBytes.rbegin();
+}
+
+uint32_t Stream::scratchLeaseCount() const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    return state->scratch.leaseCount.load();
+}
+
+uint64_t Stream::scratchAllocationCount() const {
+    THOR_THROW_IF_FALSE(!uninitialized());
+    return state->scratch.allocations.load();
+}
+
+Stream::ScratchLease::ScratchLease(ScratchLease &&other) noexcept
+    : state(std::move(other.state)), leasedBytes(std::exchange(other.leasedBytes, 0)) {}
+
+Stream::ScratchLease &Stream::ScratchLease::operator=(ScratchLease &&other) noexcept {
+    if (this != &other) {
+        release();
+        state = std::move(other.state);
+        leasedBytes = std::exchange(other.leasedBytes, 0);
+    }
+    return *this;
+}
+
+Stream::ScratchLease::~ScratchLease() { release(); }
+
+uint64_t Stream::ScratchLease::streamId() const { return state != nullptr ? state->id : 0; }
+
+ThorImplementation::Tensor Stream::ScratchLease::tensor() const {
+    if (state == nullptr) {
+        throw std::runtime_error("Stream scratch tensor requested from an inactive lease.");
+    }
+    lock_guard<mutex> lock(state->scratch.mtx);
+    if (!state->scratch.tensor.has_value() || state->scratch.capacityBytes.load() < leasedBytes) {
+        throw std::runtime_error("Stream scratch lease of " + to_string(leasedBytes) + " bytes on stream " +
+                                 to_string(state->id) + " has no buffer; an earlier growth failed.");
+    }
+    return state->scratch.tensor.value();
+}
+
+Stream Stream::ScratchLease::stream() const {
+    if (state == nullptr) {
+        throw std::runtime_error("Stream requested from an inactive scratch lease.");
+    }
+    return Stream(state);
+}
+
+void *Stream::ScratchLease::pointer() const {
+    if (state == nullptr) {
+        return nullptr;
+    }
+    void *buffer = state->scratch.buffer.load();
+    if (buffer == nullptr || state->scratch.capacityBytes.load() < leasedBytes) {
+        throw std::runtime_error("Stream scratch lease of " + to_string(leasedBytes) + " bytes on stream " +
+                                 to_string(state->id) + " has no buffer; an earlier growth failed.");
+    }
+    return buffer;
+}
+
+void Stream::ScratchLease::release() noexcept {
+    if (state == nullptr) {
+        return;
+    }
+    std::shared_ptr<State> releasedState = std::move(state);
+    const uint64_t bytes = std::exchange(leasedBytes, 0);
+
+    ThorImplementation::SharedOwnership::cleanupNoThrow("Stream", "release stream scratch lease", [&]() {
+        StreamScratch &scratch = releasedState->scratch;
+        lock_guard<mutex> lock(scratch.mtx);
+        auto it = scratch.leasedBytes.find(bytes);
+        if (it != scratch.leasedBytes.end()) {
+            scratch.leasedBytes.erase(it);
+        }
+        scratch.leaseCount.store(static_cast<uint32_t>(scratch.leasedBytes.size()));
+        if (!scratch.leasedBytes.empty()) {
+            return;
+        }
+
+        // Last lease: free the buffer once the stream is done with it. A
+        // process-lifetime stream may outlive the CUDA runtime, so it keeps it.
+        if (releasedState->processLifetime) {
+            return;
+        }
+        void *buffer = scratch.buffer.exchange(nullptr);
+        scratch.capacityBytes.store(0);
+        if (buffer == nullptr) {
+            return;
+        }
+        {
+            ScopedGpu scopedGpu(releasedState->gpuNum);
+            reportCudaCleanupFailure("cudaStreamSynchronize before freeing stream scratch",
+                                     cudaStreamSynchronize(releasedState->cudaStream));
+        }
+        const uint64_t releasedCapacity = scratch.tensor.has_value() ? scratch.tensor->getArraySizeInBytes() : 0;
+        scratch.tensor.reset();
+        ThorImplementation::reportGpuWorkspaceRelease("stream_scratch", releasedState->gpuNum, releasedCapacity);
+    });
+}
 
 void Stream::construct(int gpuNum) {
     auto newState = make_shared<State>(gpuNum, nextStreamId.fetch_add(1, memory_order_relaxed));

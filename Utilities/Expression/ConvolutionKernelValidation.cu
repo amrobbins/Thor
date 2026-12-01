@@ -6,6 +6,7 @@
 #include <math_constants.h>
 
 #include <bit>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -154,9 +155,15 @@ __device__ __forceinline__ float convolutionValidationTolerance(float expected,
     constexpr uint32_t kFp32ExactIntegerTerms = 1U << 24;
     if ((compute_type == DataType::FP32 || compute_type == DataType::TF32) &&
         max_reduction_terms <= kFp32ExactIntegerTerms) {
-        // The validator's +/-1/16 operands and +/-1/256 products are exactly
-        // representable in both FP32 and TF32, so the integer oracle remains exact.
-        return 0.0f;
+        // The validator's +/-1/16 operands and +/-1/256 products are exactly representable in both FP32 and TF32, so
+        // any ordinary summation of them (in any order, atomics included) is exact, and so is the integer oracle.
+        // Transform-based engines (FFT, Winograd) round in the transform; their measured errors on RTX 5090 were 0.4x
+        // to 6.2x eps * sum|products| (1774). Accept rounding up to the pairwise-summation bound
+        // ceil(log2(terms + 1)) * eps * terms / 256, but never half a product (1/512) or more, so a missing, extra or
+        // wrong-signed product (an error of at least 1/256) is always caught.
+        const float terms = static_cast<float>(max_reduction_terms);
+        const float rounding_bound = ceilf(log2f(terms + 1.0f)) * FLT_EPSILON * terms * (1.0f / 256.0f);
+        return fminf(rounding_bound, 0.5f / 256.0f) + storageAbsoluteTolerance(expected, output_dtype);
     }
 
     const float magnitude_scale = fmaxf(1.0f, fabsf(expected));
@@ -1045,6 +1052,7 @@ std::string describeConvolutionKernelValidationFailure(const ConvolutionKernelVa
         return "passed";
     }
     std::ostringstream out;
+    out.precision(9);  // enough digits that actual and expected differ in print
     out << "bad_elements=" << result.bad_elements << '/' << result.checked_elements;
     if (result.first_bad_index != kNoBadIndex) {
         out << " first_bad_index=" << result.first_bad_index << " actual=" << result.first_bad_actual

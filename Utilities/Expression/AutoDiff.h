@@ -16,8 +16,12 @@ inline constexpr const char* DEFAULT_BACKWARD_UPSTREAM_INPUT_NAME = "__grad_outp
 
 // A caller may retain selected forward values and bind them as explicit inputs
 // of its backward graph. The key is the node index in the physical forward
-// expression. AutoDiff never replays a materialized forward subtree: a required
-// computed primal must be supplied by the real forward execution.
+// expression. AutoDiff never replays a forward stage (matmul, convolution,
+// reduction, norm, ...): such a primal is supplied by the real forward
+// execution. Deterministic elementwise primals are recomputed inside backward
+// from the one retained value they depend on (or from inputs alone), unless
+// they are public forward outputs (kept anyway) or depend on two or more
+// retained values.
 using SavedForwardValueInputNames = std::unordered_map<uint32_t, std::string>;
 
 // Selective terminal-gradient accumulation. A requested wrt name in this set
@@ -99,10 +103,11 @@ PhysicalOutputs buildBackwardOutputs(
 
 // Build a backward graph and return every computed primal value that must be
 // supplied from the real forward execution. forwardValue() turns each required
-// non-root materialized value into a synthetic backward input. Explicit
+// retained value into a synthetic backward input (elementwise values it can
+// recompute are rebuilt in backward instead; see above). Explicit
 // saved_forward_value_input_names may be supplied to preserve stable ABI names
-// for values already retained by specialized callers. There is no implicit
-// recompute fallback.
+// for values already retained by specialized callers; an explicitly saved
+// value is always bound, never recomputed.
 BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const PhysicalOutputs& forward_outputs,
     const std::vector<std::string>& wrt_names = {},

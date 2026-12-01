@@ -2,6 +2,7 @@
 
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Layers/Loss/LossWeight.h"
+#include "Utilities/Common/StageScratch.h"
 #include "Utilities/TensorOperations/Loss/CtcLoss.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
 
@@ -92,7 +93,7 @@ class CtcLoss : public Loss {
     std::optional<Tensor> inputLengthsInput;
     std::optional<Tensor> generatedLabelLengths;
     std::optional<Tensor> labelOffsetsValidationErrorBits;
-    std::optional<Tensor> workspace;
+    StageScratch workspace;  // a lease on the stream the loss compiles on (StageScratch)
     std::optional<Tensor> inferenceGradientScratch;
 
     Stream labelOffsetsStream;

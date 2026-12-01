@@ -36,6 +36,15 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
                          const std::vector<Tensor>& outputs,
                          Stream& stream,
                          std::optional<uint64_t> numElements) {
+    run(compiledEquation, inputs, outputs, stream, numElements, std::span<const float>());
+}
+
+void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquation,
+                         const std::vector<RuntimeInputValue>& inputs,
+                         const std::vector<Tensor>& outputs,
+                         Stream& stream,
+                         std::optional<uint64_t> numElements,
+                         std::span<const float> runtimeScalarValues) {
     if (!compiledEquation) {
         throw std::runtime_error("EquationInstance has no compiled equation.");
     }
@@ -73,6 +82,7 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
         }
     }
 
+    size_t runtimeScalarSlots = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
         if (compiledEquation->input_kinds[i] == NamedInput::Kind::Tensor) {
             // A tensor input is a Tensor or a StridedSpan (an expression strided view, read through the strides the
@@ -87,7 +97,7 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
                 throw std::runtime_error("All input tensors must be initialized.");
             }
 
-            if (t.getDescriptor().getDataType() != compiledEquation->input_dtypes[i]) {
+            if (t.getDescriptorRef().getDataType() != compiledEquation->input_dtypes[i]) {
                 throw std::runtime_error("Fused equation input dtype mismatch");
             }
 
@@ -99,7 +109,8 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
                 throw std::runtime_error("Input tensor GPU does not match compiled fused equation device.");
             }
         } else if (compiledEquation->input_kinds[i] == NamedInput::Kind::RuntimeScalarFp32) {
-            if (!std::holds_alternative<float>(inputs[i])) {
+            ++runtimeScalarSlots;
+            if (runtimeScalarValues.empty() && !std::holds_alternative<float>(inputs[i])) {
                 throw std::runtime_error("Fused equation expected a runtime scalar input at slot " + std::to_string(i) + ".");
             }
             if (compiledEquation->input_dtypes[i] != DataType::FP32) {
@@ -128,6 +139,11 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
         }
     }
 
+    if (!runtimeScalarValues.empty() && runtimeScalarValues.size() != runtimeScalarSlots) {
+        throw std::runtime_error("EquationRunner::run was given " + std::to_string(runtimeScalarValues.size()) +
+                                 " runtime scalar values for " + std::to_string(runtimeScalarSlots) + " runtime scalar slots.");
+    }
+
     if (numElements.has_value()) {
         if (is_fused_tiled_transpose_launch) {
             throw std::runtime_error("An explicit element count applies only to flat fused kernels, not tiled transposes.");
@@ -143,10 +159,20 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
     if (!is_fused_tiled_transpose_launch) {
         THOR_THROW_IF_FALSE(max_numel != 0);
     }
-    std::vector<const void*> input_ptrs;
+    // The launch's argument arrays are per-thread scratch, reused launch to launch: four heap allocations a launch
+    // otherwise. cuLaunchKernel copies the arguments before it returns, and nothing below re-enters run(). Each array is
+    // reserved to its full size before any pointer into it is taken, so the pointers stay valid.
+    thread_local std::vector<const void*> input_ptrs;
+    thread_local std::vector<float> scalar_inputs_fp32;
+    thread_local std::vector<const void*> output_ptrs;
+    thread_local std::vector<void*> args;
+    input_ptrs.clear();
+    scalar_inputs_fp32.clear();
+    output_ptrs.clear();
+    args.clear();
     input_ptrs.reserve(inputs.size());
-    std::vector<float> scalar_inputs_fp32;
     scalar_inputs_fp32.reserve(inputs.size());
+    size_t next_runtime_scalar_value = 0;
     for (size_t i = 0; i < inputs.size(); ++i) {
         if (compiledEquation->input_kinds[i] == NamedInput::Kind::Tensor) {
             if (const StridedSpan* span = std::get_if<StridedSpan>(&inputs[i])) {
@@ -155,7 +181,8 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
                 input_ptrs.push_back(std::get<Tensor>(inputs[i]).getMemPtr());
             }
         } else if (compiledEquation->input_kinds[i] == NamedInput::Kind::RuntimeScalarFp32) {
-            scalar_inputs_fp32.push_back(std::get<float>(inputs[i]));
+            scalar_inputs_fp32.push_back(runtimeScalarValues.empty() ? std::get<float>(inputs[i])
+                                                                     : runtimeScalarValues[next_runtime_scalar_value++]);
             input_ptrs.push_back(&scalar_inputs_fp32.back());
         } else {
             const TensorScalarBinding& binding = std::get<TensorScalarBinding>(inputs[i]);
@@ -164,13 +191,11 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
         }
     }
 
-    std::vector<const void*> output_ptrs;
     output_ptrs.reserve(outputs.size());
     for (const auto& t : outputs) {
         output_ptrs.push_back(t.getMemPtr());
     }
 
-    std::vector<void*> args;
     args.reserve(inputs.size() + outputs.size() + (is_fused_tiled_transpose_launch ? 3 : 0));
 
     size_t next_scalar_index = 0;

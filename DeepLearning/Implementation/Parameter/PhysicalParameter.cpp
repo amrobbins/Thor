@@ -4,6 +4,7 @@
 #include "DeepLearning/Implementation/Parameter/ParameterConstraint.h"
 
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
 using namespace std;
 
 namespace ThorImplementation {
@@ -34,6 +35,8 @@ void PhysicalParameter::compileOptimizer(const std::optional<Stream>& gradientUp
         THOR_THROW_IF_FALSE(this->gradientUpdateStream.has_value());
         THOR_THROW_IF_FALSE(storage.has_value());
         if (!optimizer->isCompiled()) {
+            // Census label: the gradient and optimizer state (THOR_MEMORY_DIAGNOSTICS).
+            ScopedGpuAllocationContext allocationLabel("optimizer: " + getName());
             optimizer->compile(storage.value(), this->gradientUpdateStream.value(), materializeDenseGradient);
         }
     }
@@ -205,6 +208,7 @@ void PhysicalParameter::createStorage(const StorageContext& context) {
     THOR_THROW_IF_FALSE(!inputNames.empty());
     Tensor anInput = context.getInput(inputNames[0]);
 
+    ScopedGpuAllocationContext allocationLabel("parameter: " + getName());
     storage = allocateStorage(anInput.getPlacement(), shape.value(), dtype.value());
 }
 

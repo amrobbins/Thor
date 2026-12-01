@@ -50,13 +50,10 @@ void validateEpsilon(double epsilon) {
 }
 
 
-optional<Tensor> allocateRmsNormWorkspace(const TensorPlacement& placement, uint64_t requiredBytes) {
-    if (requiredBytes == 0) {
-        return nullopt;
-    }
-    reportGpuWorkspaceAllocationRequest("rmsnorm_physical", placement.getDeviceNum(), requiredBytes);
-    ScopedGpuAllocationContext allocationContext("rmsnorm_physical");
-    return Tensor(placement, TensorDescriptor(DataType::UINT8, {requiredBytes}), 256);
+// cuDNN reads nothing from the workspace after the call, so it is a lease on the stream the call runs on: every
+// stage and layer launched on that stream shares one buffer (StageScratch).
+StageScratch allocateRmsNormWorkspace(const Stream& stream, uint64_t requiredBytes) {
+    return StageScratch::leased(stream, requiredBytes, "rmsnorm_physical");
 }
 
 shared_ptr<PhysicalParameter> makeDefaultParameter(const string& name,
@@ -305,8 +302,8 @@ void RMSNorm::compileImpl() {
 
         optional<CudnnRmsNormExecutablePlan> forwardPlan = nullopt;
         optional<CudnnRmsNormExecutablePlan> backwardPlan = nullopt;
-        optional<Tensor> forwardWorkspace = nullopt;
-        optional<Tensor> backwardWorkspace = nullopt;
+        StageScratch forwardWorkspace;
+        StageScratch backwardWorkspace;
         if (featureInputs[i].has_value() && featureOutputs[i].has_value()) {
             const Tensor& in = featureInputs[i].value();
             const Tensor& out = featureOutputs[i].value();
@@ -321,7 +318,7 @@ void RMSNorm::compileImpl() {
             forwardDescriptor.training = !isInferenceOnly();
             forwardDescriptor.fusedActivation = fusedActivation;
             forwardPlan.emplace(CudnnRmsNorm::instance().prepareForward(forwardDescriptor, streams[i]));
-            forwardWorkspace = allocateRmsNormWorkspace(placement, forwardPlan->workspaceBytes());
+            forwardWorkspace = allocateRmsNormWorkspace(streams[i], forwardPlan->workspaceBytes());
 
             if (!isInferenceOnly() && errorInputs.size() > i && errorInputs[i].has_value()) {
                 CudnnRmsNormDescriptor backwardDescriptor = forwardDescriptor;
@@ -329,7 +326,8 @@ void RMSNorm::compileImpl() {
                 backwardDescriptor.training = true;
                 backwardDescriptor.fusedActivation = CudnnRmsNormFusedActivation::NONE;
                 backwardPlan.emplace(CudnnRmsNorm::instance().prepareBackward(backwardDescriptor, streams[i]));
-                backwardWorkspace = allocateRmsNormWorkspace(placement, backwardPlan->workspaceBytes());
+                // Backward runs on the gradient-update stream when the parameters train (see backward()).
+                backwardWorkspace = allocateRmsNormWorkspace(gradientUpdateStream.has_value() ? gradientUpdateStream.value() : streams[i], backwardPlan->workspaceBytes());
             }
         }
         forwardExecutablePlans.emplace_back(std::move(forwardPlan));
@@ -372,8 +370,9 @@ void RMSNorm::computeFeatureOut(uint32_t connectionNumber) {
     THOR_THROW_IF_FALSE(connectionNumber < forwardExecutablePlans.size());
     THOR_THROW_IF_FALSE(forwardExecutablePlans[connectionNumber].has_value());
     THOR_THROW_IF_FALSE(connectionNumber < forwardWorkspaces.size());
+    std::optional<Tensor> workspace = forwardWorkspaces[connectionNumber].tensorFor(streams[connectionNumber], "RMSNorm forward");
     CudnnRmsNorm::instance().forward(
-        forwardExecutablePlans[connectionNumber].value(), args, forwardWorkspaces[connectionNumber], streams[connectionNumber]);
+        forwardExecutablePlans[connectionNumber].value(), args, workspace, streams[connectionNumber]);
 }
 
 optional<detail::ProducerCompletionEvent> RMSNorm::computeErrorOutAccumulateWeightsGradienFused(uint32_t connectionNumber,
@@ -424,8 +423,9 @@ optional<detail::ProducerCompletionEvent> RMSNorm::computeErrorOutAccumulateWeig
     THOR_THROW_IF_FALSE(connectionNumber < backwardExecutablePlans.size());
     THOR_THROW_IF_FALSE(backwardExecutablePlans[connectionNumber].has_value());
     THOR_THROW_IF_FALSE(connectionNumber < backwardWorkspaces.size());
+    std::optional<Tensor> workspace = backwardWorkspaces[connectionNumber].tensorFor(executionStream, "RMSNorm backward");
     CudnnRmsNorm::instance().backward(
-        backwardExecutablePlans[connectionNumber].value(), args, backwardWorkspaces[connectionNumber], executionStream);
+        backwardExecutablePlans[connectionNumber].value(), args, workspace, executionStream);
 
     if (needWeightsGradient && !clearWeightsGradientFirstIfFused) {
         launchAccumulateBatchNormGradientFp32(weightsGradient->getMemPtr<float>(),

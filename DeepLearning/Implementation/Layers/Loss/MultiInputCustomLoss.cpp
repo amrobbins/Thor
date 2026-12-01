@@ -479,7 +479,7 @@ void MultiInputCustomLoss::forward(optional<Tensor> featureInput, bool validatio
 
     synchronizeComputeStreamForInputs();
     if (batchValidityMaskEnabled)
-        writeBatchValidityMask(batchValidityMask, getValidExampleCount(), computeStream());
+        writeBatchValidityMaskIfChanged(batchValidityMask, getValidExampleCount(), computeStream(), batchValidityMaskWritten);
     THOR_THROW_IF_FALSE(lossStamped != nullptr);
     if (lossPreRunHook)
         lossPreRunHook(computeStream());

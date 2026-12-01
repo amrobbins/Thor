@@ -2532,6 +2532,32 @@ target_compile_options(thor_einsum_benchmark PRIVATE
         $<$<CONFIG:Debug>:-O0 -ggdb>
 )
 
+add_executable(thor_gemm_selection_benchmark EXCLUDE_FROM_ALL
+        benchmarks/GemmSelectionBenchmark.cpp
+)
+thor_apply_linker_settings(thor_gemm_selection_benchmark)
+target_link_libraries(thor_gemm_selection_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_gemm_selection_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_gemm_selection_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_gemm_selection_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+add_executable(thor_convolution_selection_benchmark EXCLUDE_FROM_ALL
+        benchmarks/ConvolutionSelectionBenchmark.cpp
+)
+thor_apply_linker_settings(thor_convolution_selection_benchmark)
+target_link_libraries(thor_convolution_selection_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_convolution_selection_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_convolution_selection_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_convolution_selection_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
 add_executable(thor_einsum_exact_planner_benchmark EXCLUDE_FROM_ALL
         benchmarks/EinsumExactPlannerBenchmark.cpp
 )

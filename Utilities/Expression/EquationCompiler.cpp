@@ -1,4 +1,6 @@
 #include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Common/ScopedGpu.h"
+#include "Utilities/Common/GpuMemoryDiagnostics.h"
 #define THOR_EXPRESSION_TEST_HOOKS_IMPLEMENTATION
 #include "Utilities/Expression/ExpressionTestHooks.h"
 #undef THOR_EXPRESSION_TEST_HOOKS_IMPLEMENTATION
@@ -257,6 +259,7 @@ static void ensureCudaContextCurrent(int device_num) {
         CUcontext primary;
         CU_CHECK(cuDevicePrimaryCtxRetain(&primary, device));
         CU_CHECK(cuCtxSetCurrent(primary));
+        ScopedGpu::noteCurrentDevice(device_num);
         return;
     }
 
@@ -266,6 +269,7 @@ static void ensureCudaContextCurrent(int device_num) {
         CUcontext primary;
         CU_CHECK(cuDevicePrimaryCtxRetain(&primary, device));
         CU_CHECK(cuCtxSetCurrent(primary));
+        ScopedGpu::noteCurrentDevice(device_num);
     }
 }
 
@@ -1804,8 +1808,12 @@ shared_ptr<CompiledEquation> EquationCompiler::loadCubin(const EquationCacheKey&
     CUmodule module;
     CUfunction fn;
 
-    CU_CHECK(cuModuleLoadData(&module, cubin.data()));
-    CU_CHECK(cuModuleGetFunction(&fn, module, kernel_name.c_str()));
+    {
+        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
+        ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
+        CU_CHECK(cuModuleLoadData(&module, cubin.data()));
+        CU_CHECK(cuModuleGetFunction(&fn, module, kernel_name.c_str()));
+    }
 
     auto out = make_shared<CompiledEquation>();
     out->key = key;

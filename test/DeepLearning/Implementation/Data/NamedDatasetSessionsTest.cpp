@@ -303,6 +303,8 @@ vector<uint64_t> raggedOffsetsAsUint64(const RaggedTensor &ragged) {
         hostOffsets = Tensor(
             TensorPlacement(TensorPlacement::MemDevices::CPU),
             offsets.getDescriptor());
+        // Device-resident sessions gather asynchronously (the batch's producer-ready event): wait for all of it.
+        Stream::deviceSynchronize(static_cast<int>(offsets.getPlacement().getDeviceNum()));
         Stream stream(offsets.getPlacement());
         hostOffsets.copyFromAsync(offsets, stream);
         stream.synchronize();
@@ -332,6 +334,7 @@ vector<int32_t> activeRaggedInt32Values(const RaggedTensor &ragged) {
         hostValues = Tensor(
             TensorPlacement(TensorPlacement::MemDevices::CPU),
             values.getDescriptor());
+        Stream::deviceSynchronize(static_cast<int>(values.getPlacement().getDeviceNum()));
         Stream stream(values.getPlacement());
         hostValues.copyFromAsync(values, stream);
         stream.synchronize();
@@ -785,6 +788,8 @@ vector<float> tensorValuesOnHost(const Tensor &tensor) {
         return tensorValues(tensor);
     }
     Tensor host(TensorPlacement(TensorPlacement::MemDevices::CPU), tensor.getDescriptor());
+    // Device-resident sessions gather asynchronously (the batch's producer-ready event): wait for all of it.
+    Stream::deviceSynchronize(static_cast<int>(tensor.getPlacement().getDeviceNum()));
     Stream stream(tensor.getPlacement());
     host.copyFromAsync(tensor, stream);
     stream.synchronize();
@@ -825,6 +830,7 @@ vector<uint8_t> uint8TensorValuesOnHost(const Tensor &tensor) {
     Tensor host = tensor;
     if (tensor.getPlacement().getMemDevice() != TensorPlacement::MemDevices::CPU) {
         host = Tensor(TensorPlacement(TensorPlacement::MemDevices::CPU), tensor.getDescriptor());
+        Stream::deviceSynchronize(static_cast<int>(tensor.getPlacement().getDeviceNum()));
         Stream stream(tensor.getPlacement());
         host.copyFromAsync(tensor, stream);
         stream.synchronize();
@@ -5679,6 +5685,67 @@ TEST(DeviceResidentNamedBatchSessionTest, ThreeFoldSessionsShareResidentStorageA
     ASSERT_EQ(firstSessionEvents.size(), 1u);
     firstSessionEvents.front().synchronize();
 
+    std::filesystem::remove_all(datasetPath);
+}
+
+TEST(DeviceResidentNamedBatchSessionTest, LeaseReturnsBeforeTheGatherWithItAsTheProducerReadyEvent) {
+    requireCudaDevice("CUDA device is required for device batch session tests.");
+    ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
+
+    const std::filesystem::path datasetPath = makeTempDatasetPath("device_session_producer_ready");
+    const DatasetLayout layout = testLayout();
+    writeCanonicalDataset(datasetPath, layout);
+    std::shared_ptr<Thor::FileDataset> dataset = Thor::FileDataset::open(datasetPath);
+
+    TestIndexedNamedBatchSession source(
+        dataset,
+        vector<uint64_t>{0, 1, 2, 3, 4},
+        vector<uint64_t>{},
+        vector<uint64_t>{},
+        2,
+        1,
+        false,
+        std::nullopt);
+    MaterializedNamedDatasetSnapshot snapshot = materializeNamedDatasetSnapshot(
+        materializationDescription(source),
+        2);
+    std::shared_ptr<DeviceResidentNamedDataset> resident =
+        DeviceResidentNamedDataset::fromSnapshot(
+            snapshot,
+            TensorPlacement(TensorPlacement::MemDevices::GPU, 0));
+    auto session = std::make_shared<DeviceResidentNamedBatchSession>(
+        Thor::DeviceDatasetLease(resident),
+        Thor::DatasetSplitManifest(*dataset, {2, 3, 4, 0}, {}, vector<uint64_t>{}),
+        Thor::BatchPolicy(2, false),
+        2);
+
+    // Two batches leased back to back, each read only after waiting on its own field's source reference on a fresh
+    // stream (no device synchronize): the gather is the field's producer-ready event, and each batch has its own row
+    // indices, so the second lease does not disturb the first batch's gather.
+    uint64_t firstBatchNum = 99;
+    uint64_t secondBatchNum = 99;
+    BatchLease firstLease = session->leaseBatch(ExampleType::TRAIN, firstBatchNum);
+    BatchLease secondLease = session->leaseBatch(ExampleType::TRAIN, secondBatchNum);
+    EXPECT_EQ(firstBatchNum, 0u);
+    EXPECT_EQ(secondBatchNum, 1u);
+
+    auto readAfterProducer = [](const Batch &batch, const std::string &fieldName) {
+        const std::optional<Thor::BatchSourceReference> reference = batch.getSourceReference(fieldName);
+        THOR_THROW_IF_FALSE(reference.has_value());
+        const Tensor &tensor = batch.getTensor(fieldName);
+        Stream stream(tensor.getPlacement());
+        reference->waitUntilReady(stream);
+        Tensor host(TensorPlacement(TensorPlacement::MemDevices::CPU), tensor.getDescriptor());
+        host.copyFromAsync(tensor, stream);
+        stream.synchronize();
+        return tensorValues(host);
+    };
+    EXPECT_EQ(readAfterProducer(firstLease.get(), "seasonality_inputs"), (vector<float>{40.0f, 41.0f, 60.0f, 61.0f}));
+    EXPECT_EQ(readAfterProducer(secondLease.get(), "seasonality_inputs"), (vector<float>{80.0f, 81.0f, 0.0f, 1.0f}));
+
+    secondLease.reset();
+    firstLease.reset();
+    session.reset();
     std::filesystem::remove_all(datasetPath);
 }
 
