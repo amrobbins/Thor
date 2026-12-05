@@ -25,15 +25,15 @@ class ASGD : public Optimizer {
                                   std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
                                   std::optional<Event> sisterOptimizerLoadedEvent) override;
 
-    virtual void setAlpha(float newAlpha, PlacedNetwork* placedNetwork);
+    virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
-    virtual void setLambd(float newLambd, PlacedNetwork* placedNetwork);
+    virtual void setLambd(float newLambd);
     virtual float getLambd();
-    virtual void setPower(float newPower, PlacedNetwork* placedNetwork);
+    virtual void setPower(float newPower);
     virtual float getPower();
-    virtual void setT0(float newT0, PlacedNetwork* placedNetwork);
+    virtual void setT0(float newT0);
     virtual float getT0();
-    virtual void setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork);
+    virtual void setWeightDecay(float newWeightDecay);
     virtual float getWeightDecay();
     virtual float getT();
 
@@ -51,8 +51,6 @@ class ASGD : public Optimizer {
     std::string getType() const override { return "ASGD"; }
 
    protected:
-    void updateParameters(PlacedNetwork* placedNetwork);
-
     std::shared_ptr<Optimizer> clone() const override;
 
    private:

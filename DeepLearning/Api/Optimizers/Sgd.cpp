@@ -29,9 +29,9 @@ shared_ptr<ThorImplementation::Optimizer> Sgd::stamp(shared_ptr<ThorImplementati
     return physicalOptimizer;
 }
 
-void Sgd::setConstantLearningRate(float newCurrentLearningRate, PlacedNetwork *placedNetwork) {
-    setDecay(0.0f, placedNetwork);
-    setInitialLearningRate(newCurrentLearningRate, placedNetwork);
+void Sgd::setConstantLearningRate(float newCurrentLearningRate) {
+    setDecay(0.0f);
+    setInitialLearningRate(newCurrentLearningRate);
 }
 
 shared_ptr<Optimizer> Sgd::clone() const { return make_shared<Sgd>(*this); }
@@ -39,43 +39,30 @@ shared_ptr<Optimizer> Sgd::clone() const { return make_shared<Sgd>(*this); }
 /*
  * decay will still apply from epoch 0.
  */
-void Sgd::setDecay(float newDecay, PlacedNetwork *placedNetwork) {
+void Sgd::setDecay(float newDecay) {
     THOR_THROW_IF_FALSE(newDecay <= 1.0f);
     THOR_THROW_IF_FALSE(newDecay >= 0.0f);
 
     decay = newDecay;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 /*
  * decay computation will always apply from epoch 0, not from when setLearningRate() is called.
  */
-void Sgd::setInitialLearningRate(float newInitialLearningRate, PlacedNetwork *placedNetwork) {
+void Sgd::setInitialLearningRate(float newInitialLearningRate) {
     THOR_THROW_IF_FALSE(newInitialLearningRate >= 0.0f);
 
     initialLearningRate = newInitialLearningRate;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Sgd::setMomentum(float newMomentum, PlacedNetwork *placedNetwork) {
+void Sgd::setMomentum(float newMomentum) {
     THOR_THROW_IF_FALSE(newMomentum >= 0.0f);
 
     momentum = newMomentum;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Sgd::setUseNesterovMomentum(bool newUseNesterovMomentum, PlacedNetwork *placedNetwork) {
+void Sgd::setUseNesterovMomentum(bool newUseNesterovMomentum) {
     useNesterovMomentum = newUseNesterovMomentum;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
-}
-
-void Sgd::updateParameters(PlacedNetwork *placedNetwork) {
-    // FIXME: re-implement after the current per-parameter optimizer pattern is centralized.
-    (void)placedNetwork;
 }
 
 float Sgd::getInitialLearningRate() { return initialLearningRate; }

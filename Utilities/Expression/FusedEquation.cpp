@@ -201,8 +201,11 @@ static bool forwardStatefulOpParticipatesInRequestedVjp(
         reaches_seeded_output[node_idx] = true;
 
         const ExprNode& node = expr.nodes[node_idx];
+        // A direct Conv1D fold's gradients take the epilogue's derivative at the fold's own output, and are built
+        // only once shapes are known.
         if (depends_on_requested_wrt[node_idx] &&
-            (node.op == ExprOp::RMSNORM || node.op == ExprOp::ATTENTION)) {
+            (node.op == ExprOp::RMSNORM || node.op == ExprOp::ATTENTION ||
+             (node.op == ExprOp::DIRECT_CONV1D && node.direct_conv1d_fold))) {
             return true;
         }
 
@@ -1012,6 +1015,14 @@ static std::vector<uint64_t> inferExpressionMatmulOutputDims(const ExprNode& nod
         if (aux_dims != nullptr) {
             throw std::runtime_error("MATMUL shape inference does not accept an auxiliary addend tensor.");
         }
+        if (node.matmul_column_groups != 1) {
+            return columnGroupMatmulOutputDims(node.matmul_column_groups,
+                                               node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB,
+                                               lhs_dims,
+                                               rhs_dims,
+                                               node.transpose_lhs,
+                                               node.transpose_rhs);
+        }
         return planBatchedMatmulShape(lhs_dims, rhs_dims, node.transpose_lhs, node.transpose_rhs).output_dimensions;
     }
 
@@ -1601,6 +1612,10 @@ static std::vector<std::vector<uint64_t>> inferExpressionNodeDimsForOptimization
                 }
                 break;
             }
+            case ExprOp::DROPOUT:
+                // The seed and the sequence are scalars: the value's dimensions.
+                node_dims[i] = node_dims[node.lhs];
+                break;
             case ExprOp::WHERE: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty()) {
@@ -1859,6 +1874,18 @@ static std::vector<std::vector<uint64_t>> inferExpressionNodeDimsForOptimization
                 node_dims[i] = thorAttentionDims(node.attention_o_layout, q_dims.batch, q_dims.heads, q_dims.sequence_length, v_dims.head_dim);
                 break;
             }
+            case ExprOp::DIRECT_CONV1D:
+                node_dims[i] = inferDirectConv1dOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
+                break;
+            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+                node_dims[i] = directConv1dInputGradientDims(node, node_dims[node.lhs]);
+                break;
+            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+                node_dims[i] = node_dims[node.rhs];
+                break;
+            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+                node_dims[i] = node_dims[node.alpha_node];
+                break;
             case ExprOp::ATTENTION_BACKWARD_Q:
                 node_dims[i] = node_dims[node.lhs];
                 break;
@@ -2713,7 +2740,14 @@ static std::vector<uint64_t> resolveMatmulOutputDimsFromInputs(const CompiledMat
     const auto& b_dims = stage_input_dims[1];
 
     std::vector<uint64_t> out_dims;
-    if (compiled_stage.op == ExprOp::MATMUL) {
+    if (compiled_stage.op == ExprOp::MATMUL && compiled_stage.column_groups != 1) {
+        out_dims = columnGroupMatmulOutputDims(compiled_stage.column_groups,
+                                               compiled_stage.packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB,
+                                               a_dims,
+                                               b_dims,
+                                               compiled_stage.transpose_lhs,
+                                               compiled_stage.transpose_rhs);
+    } else if (compiled_stage.op == ExprOp::MATMUL) {
         out_dims = planBatchedMatmulShape(a_dims, b_dims, compiled_stage.transpose_lhs, compiled_stage.transpose_rhs).output_dimensions;
     } else {
         if (a_dims.size() != 2 || b_dims.size() != 2) {
@@ -3268,7 +3302,17 @@ static void addMatmulParameterFanOverrides(const CompiledExecutionStage& stage,
     uint64_t lhs_cols = 0;
     uint64_t rhs_rows = 0;
     uint64_t rhs_cols = 0;
-    if (compiled.op == ExprOp::MATMUL) {
+    if (compiled.op == ExprOp::MATMUL && compiled.column_groups != 1) {
+        // A MATMUL by column group: a group's matrix has the group's fans. Its gradients' forms hold no parameter.
+        if (compiled.packed_row_binding != MatmulPackedRowBinding::RowsA || compiled.transpose_lhs || compiled.transpose_rhs) {
+            return;
+        }
+        (void)columnGroupMatmulOutputDims(compiled.column_groups, false, lhs_dims, rhs_dims, false, false);
+        lhs_rows = lhs_dims[0];
+        lhs_cols = lhs_dims[1] / compiled.column_groups;
+        rhs_rows = lhs_cols;
+        rhs_cols = rhs_dims[1];
+    } else if (compiled.op == ExprOp::MATMUL) {
         const BatchedMatmulShapePlan shape =
             planBatchedMatmulShape(lhs_dims, rhs_dims, compiled.transpose_lhs, compiled.transpose_rhs);
         lhs_rows = shape.m;
@@ -3380,6 +3424,97 @@ static void addConvolutionParameterFanOverrides(const CompiledExecutionStage& st
     // give it the symmetric swapped interpretation.
     maybe_add(0, (filter_out_channels / groups) * receptive_field, filter_in_channels * receptive_field);
     maybe_add(1, filter_in_channels * receptive_field, (filter_out_channels / groups) * receptive_field);
+}
+
+// What a ragged fold's planes come from: the packed GEMM X [A, k] x W [k, n], by the GEMM's output value.
+struct FoldPlanesGemm {
+    uint32_t filter_value_id = UINT32_MAX;  // W, the GEMM's rhs
+    uint64_t input_channels = 0;            // k
+    uint64_t tap_columns = 0;               // n = R * C_out
+};
+
+// A direct Conv1D stage's filter and bias, with a convolution's fans (as addConvolutionParameterFanOverrides gives a
+// cuDNN convolution's): filter [C_out, C_in / groups, R] has fan_in (C_in / groups) * R and fan_out (C_out / groups) *
+// R. A fold has no filter: its convolution's filter is the rhs [C_in, R * C_out] of the GEMM that made its planes, to
+// which that GEMM alone would give a dense layer's fans (C_in, R * C_out); a convolution's are C_in * R and C_out * R.
+// The bias gets what a bias added by a fused kernel gets: fan_in 1 and the output elements per example over its own.
+static void addDirectConv1dParameterFanOverrides(const CompiledExecutionStage& stage,
+                                                 const std::vector<std::vector<uint64_t>>& stage_input_dims,
+                                                 const std::unordered_map<uint32_t, std::string>& root_input_name_by_slot,
+                                                 const std::unordered_set<std::string>& parameter_names,
+                                                 const std::unordered_map<uint32_t, FoldPlanesGemm>& gemm_by_output_value,
+                                                 FusedEquation::ParameterFanOverrideMap& result) {
+    if (stage.kind != CompiledExecutionStage::Kind::DirectConv1d || !stage.direct_conv1d) {
+        return;
+    }
+    const CompiledDirectConv1d& conv = *stage.direct_conv1d;
+    const size_t filter_inputs = conv.fold ? 0u : 1u;
+    const size_t expected_inputs = 1u + filter_inputs + (conv.hasBiasTensor() ? 1u : 0u) + (conv.ragged() ? 1u : 0u);
+    if (stage_input_dims.size() != expected_inputs || stage.input_value_ids.size() != expected_inputs) {
+        throw std::runtime_error("Direct Conv1D parameter fan override inference stage input count mismatch.");
+    }
+    auto maybe_add = [&](uint32_t value_id, uint64_t fan_in, uint64_t fan_out) {
+        auto name_it = root_input_name_by_slot.find(value_id);
+        if (name_it == root_input_name_by_slot.end() || !parameter_names.contains(name_it->second)) {
+            return;
+        }
+        mergeParameterFanOverride(result,
+                                  ParameterFanOverride{
+                                      .input_name = name_it->second,
+                                      .fan_in = std::max<uint64_t>(1, fan_in),
+                                      .fan_out = std::max<uint64_t>(1, fan_out),
+                                  });
+    };
+
+    const uint64_t taps = std::max<uint64_t>(1, conv.kernel_width);
+    std::vector<uint64_t> filter_dims;
+    if (conv.fold) {
+        const auto gemm_it = gemm_by_output_value.find(stage.input_value_ids[0]);
+        // With groups the GEMM is by column group: its filter [C_in, R * C_out / groups] has a group's fans.
+        const uint64_t groups = std::max<uint64_t>(1, conv.groups);
+        if (gemm_it != gemm_by_output_value.end() && gemm_it->second.tap_columns * groups == taps * conv.output_channels) {
+            maybe_add(gemm_it->second.filter_value_id, gemm_it->second.input_channels / groups * taps, conv.output_channels / groups * taps);
+        }
+    } else {
+        filter_dims = stage_input_dims[1];
+        if (filter_dims.size() != 3 || conv.groups == 0) {
+            throw std::runtime_error("Direct Conv1D parameter fan override inference expects a rank-3 filter.");
+        }
+        maybe_add(stage.input_value_ids[1], filter_dims[1] * filter_dims[2], (filter_dims[0] / conv.groups) * filter_dims[2]);
+    }
+    if (conv.hasBiasTensor()) {
+        const size_t bias_input = 1u + filter_inputs;
+        const uint64_t bias_numel = computeDimsNumel(stage_input_dims[bias_input]);
+        const uint64_t output_numel_per_example = computeNumelPerExample(conv.outputDims(stage_input_dims[0], filter_dims));
+        maybe_add(stage.input_value_ids[bias_input], 1, bias_numel == 0 ? 1 : output_numel_per_example / bias_numel);
+    }
+}
+
+// The padded ragged convolution's filter [C_out, C_in / groups, R] (stage input 1), with a convolution's fans.
+static void addRaggedConv1dCausalParameterFanOverrides(const CompiledExecutionStage& stage,
+                                                       const std::vector<std::vector<uint64_t>>& stage_input_dims,
+                                                       const std::unordered_map<uint32_t, std::string>& root_input_name_by_slot,
+                                                       const std::unordered_set<std::string>& parameter_names,
+                                                       FusedEquation::ParameterFanOverrideMap& result) {
+    if (stage.kind != CompiledExecutionStage::Kind::RaggedConv1dCausal || !stage.ragged_conv1d_causal) {
+        return;
+    }
+    if (stage_input_dims.size() < 2 || stage.input_value_ids.size() < 2) {
+        throw std::runtime_error("Ragged Conv1D parameter fan override inference expects values and a filter.");
+    }
+    const std::vector<uint64_t>& filter_dims = stage_input_dims[1];
+    const uint64_t groups = stage.ragged_conv1d_causal->groups;
+    auto name_it = root_input_name_by_slot.find(stage.input_value_ids[1]);
+    if (filter_dims.size() != 3 || groups == 0 || name_it == root_input_name_by_slot.end() ||
+        !parameter_names.contains(name_it->second)) {
+        return;
+    }
+    mergeParameterFanOverride(result,
+                              ParameterFanOverride{
+                                  .input_name = name_it->second,
+                                  .fan_in = std::max<uint64_t>(1, filter_dims[1] * filter_dims[2]),
+                                  .fan_out = std::max<uint64_t>(1, (filter_dims[0] / groups) * filter_dims[2]),
+                              });
 }
 
 static RuntimeDTypeKey makeRuntimeDTypeKey(const std::vector<NamedInput>& root_inputs,
@@ -4307,6 +4442,10 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDims(const Physical
                 }
                 break;
             }
+            case ExprOp::DROPOUT:
+                // The seed and the sequence are scalars: the value's dimensions.
+                node_dims[i] = node_dims[node.lhs];
+                break;
             case ExprOp::WHERE: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty())
@@ -4585,6 +4724,9 @@ static uint64_t perElementSemanticFlops(ExprOp op) {
         case ExprOp::CAST:
         case ExprOp::WHERE:
             return 1;
+        case ExprOp::DROPOUT:
+            // The keep test and the scale (a quarter of a Philox call is integer work, not counted).
+            return 2;
         case ExprOp::BROADCAST_TO:
             return 0;
 
@@ -4720,6 +4862,10 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDimsForReachable(co
                 }
                 break;
             }
+            case ExprOp::DROPOUT:
+                // The seed and the sequence are scalars: the value's dimensions.
+                node_dims[i] = node_dims[node.lhs];
+                break;
             case ExprOp::WHERE: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty())
@@ -4949,6 +5095,7 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::LOGICAL_AND:
         case ExprOp::LOGICAL_OR:
         case ExprOp::WHERE:
+        case ExprOp::DROPOUT:
         case ExprOp::NEG:
         case ExprOp::ABS:
         case ExprOp::CEIL:
@@ -5044,6 +5191,10 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::RAGGED_CONV1D_CAUSAL:
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::RMSNORM:
         case ExprOp::LAYERNORM:
         case ExprOp::RMSNORM_BACKWARD_X:
@@ -5785,7 +5936,9 @@ static uint64_t computeMatmulStageFlops(const CompiledMatmul& matmul, const std:
     if (a_dims.size() < 2) {
         throw std::runtime_error("Matmul/gemm FLOP accounting requires rank >= 2 matrix operands.");
     }
-    const uint64_t k = matmul.transpose_lhs ? a_dims.at(a_dims.size() - 2) : a_dims.back();
+    uint64_t k = matmul.transpose_lhs ? a_dims.at(a_dims.size() - 2) : a_dims.back();
+    // A group of a MATMUL by column group contracts its own block of lhs's columns.
+    if (matmul.column_groups != 1 && !matmul.transpose_lhs) k /= matmul.column_groups;
 
     const bool alpha_dynamic = (matmul.alpha_input_slot != UINT32_MAX);
     const bool beta_dynamic = (matmul.beta_input_slot != UINT32_MAX);
@@ -6166,6 +6319,27 @@ static uint64_t computeStageFlops(const CompiledExecutionStage& stage, const std
                 throw std::runtime_error("Convolution stage missing payload while computing FLOPs.");
             return computeConvolutionStageFlops(*stage.convolution, stage_input_dims);
 
+        case CompiledExecutionStage::Kind::DirectConv1d: {
+            // Full capacity; a ragged stage reports its active values' FLOPs at run time.
+            if (!stage.direct_conv1d || stage_input_dims.size() < 2) {
+                throw std::runtime_error("DirectConv1d stage missing payload/input dims while computing FLOPs.");
+            }
+            const std::vector<uint64_t> output_dims = stage.direct_conv1d->outputDims(stage_input_dims[0], stage_input_dims[1]);
+            return checkedMulU64(numelFromDims(output_dims),
+                                 stage.direct_conv1d->flopsPerOutputElement(stage_input_dims[1]),
+                                 "computeDirectConv1dStageFlops");
+        }
+
+        case CompiledExecutionStage::Kind::DirectConv1dBackward:
+            // Full capacity; a ragged stage reports its active values' FLOPs at run time.
+            if (!stage.direct_conv1d_backward || stage_input_dims.size() < 3) {
+                throw std::runtime_error("DirectConv1dBackward stage missing payload/input dims while computing FLOPs.");
+            }
+            return checkedMulU64(numelFromDims(stage_input_dims[stage.direct_conv1d_backward->gradOutputInput()]),
+                                 stage.direct_conv1d_backward->flopsPerOutputElement(
+                                     stage.direct_conv1d_backward->forward.fold ? std::vector<uint64_t>{} : stage_input_dims[1]),
+                                 "computeDirectConv1dBackwardStageFlops");
+
         case CompiledExecutionStage::Kind::ConvolutionBackward:
             if (!stage.convolution_backward) {
                 throw std::runtime_error("ConvolutionBackward stage missing payload while computing FLOPs.");
@@ -6340,6 +6514,38 @@ static uint64_t computeDedicatedStageLogicalBytes(
             add_input(0);
             add_input(1);
             add_input(2);
+            add_all_outputs();
+            return total;
+
+        case CompiledExecutionStage::Kind::DirectConv1d:
+            if (!stage.direct_conv1d) {
+                throw std::runtime_error("DirectConv1d stage missing payload while computing logical bytes.");
+            }
+            if (stage.direct_conv1d->ragged()) {
+                // Runtime-active extent is supplied by the stamped stage's accounting.
+                return 0;
+            }
+            // x + filter (+ bias) -> y.
+            add_input(0);
+            add_input(1);
+            if (stage.direct_conv1d->hasBiasTensor()) {
+                add_input(2);
+            }
+            add_all_outputs();
+            return total;
+
+        case CompiledExecutionStage::Kind::DirectConv1dBackward:
+            if (!stage.direct_conv1d_backward) {
+                throw std::runtime_error("DirectConv1dBackward stage missing payload while computing logical bytes.");
+            }
+            if (stage.direct_conv1d_backward->ragged()) {
+                // Runtime-active extent is supplied by the stamped stage's accounting.
+                return 0;
+            }
+            // x, filter, dY (and the bias) -> the gradients asked for.
+            for (size_t input_idx = 0; input_idx < 3u + (stage.direct_conv1d_backward->forward.hasBiasTensor() ? 1u : 0u); ++input_idx) {
+                add_input(input_idx);
+            }
             add_all_outputs();
             return total;
 
@@ -6747,6 +6953,21 @@ static std::vector<uint64_t> resolveOutputDimsForStageOutput(const CompiledExecu
                 throw std::runtime_error("resolveOutputDimsForStageOutput RMSNorm stage input count does not match its compiled row-partition binding.");
             }
             return inferRmsNormOutputDims(*stage.rms_norm, stage_input_dims[0], stage_input_dims[1]);
+        }
+
+        case CompiledExecutionStage::Kind::DirectConv1d: {
+            if (!stage.direct_conv1d || stage_input_dims.size() < 2) {
+                throw std::runtime_error("resolveOutputDimsForStageOutput DirectConv1d stage missing payload or inputs.");
+            }
+            return stage.direct_conv1d->outputDims(stage_input_dims[0], stage_input_dims[1]);
+        }
+
+        case CompiledExecutionStage::Kind::DirectConv1dBackward: {
+            if (!stage.direct_conv1d_backward || stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
+                throw std::runtime_error("resolveOutputDimsForStageOutput DirectConv1dBackward route missing.");
+            }
+            return stage.direct_conv1d_backward->outputDimsFor(stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op,
+                                                               stage_input_dims);
         }
 
         case CompiledExecutionStage::Kind::LayerNorm: {
@@ -7353,6 +7574,7 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
             mergeEffectiveInputDimsMaps(lhs_map, rhs_map);
             return lhs_map;
         }
+        case ExprOp::DROPOUT:
         case ExprOp::WHERE: {
             auto cond_map = collectEffectiveInputDimsForNode(expr, node_dims, node.lhs);
             auto true_map = collectEffectiveInputDimsForNode(expr, node_dims, node.rhs);
@@ -8364,6 +8586,18 @@ std::unordered_map<std::string, std::vector<uint64_t>> FusedEquation::getOutputS
                 throw std::runtime_error("RMSNorm stage input count does not match its compiled row-partition binding.");
             }
             value_dims[stage.outputs[0].value_id] = inferRmsNormOutputDims(*stage.rms_norm, stage_input_dims[0], stage_input_dims[1]);
+        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1d) {
+            if (!stage.direct_conv1d || stage.input_value_ids.size() < 2 || stage.outputs.size() != 1) {
+                throw std::runtime_error("DirectConv1d stage expected input, filter and one output.");
+            }
+            value_dims[stage.outputs[0].value_id] = stage.direct_conv1d->outputDims(stage_input_dims[0], stage_input_dims[1]);
+        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1dBackward) {
+            if (!stage.direct_conv1d_backward || stage.outputs.empty()) {
+                throw std::runtime_error("DirectConv1dBackward stage expected its inputs and at least one output.");
+            }
+            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+                value_dims[stage.outputs[output_idx].value_id] = resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims);
+            }
         } else if (stage.kind == CompiledExecutionStage::Kind::LayerNorm) {
             if (!stage.layer_norm) {
                 throw std::runtime_error("Missing compiled LayerNorm stage.");
@@ -8814,6 +9048,12 @@ std::shared_ptr<PreparedConvenienceRunPlan> FusedEquation::prepareConvenienceRun
     return prepareConvenienceRunPlan(root_values);
 }
 
+// A retained forward epilogue auxiliary value is a fused GELU matmul's pre-activation or a direct Conv1D fold's. The
+// fold's is stored by its own stage, which names the node it is kept for, so the fold need not be a public output.
+static bool isDirectConv1dFoldNode(const PhysicalExpression& expr, uint32_t node_idx) {
+    return node_idx < expr.nodes.size() && expr.nodes[node_idx].op == ExprOp::DIRECT_CONV1D && expr.nodes[node_idx].direct_conv1d_fold;
+}
+
 std::shared_ptr<CompiledOutputs> FusedEquation::compileForRootValues(
     const std::unordered_map<uint32_t, RuntimeInputValue>& root_values) const {
     if (outputs_template.isConditional()) {
@@ -8891,6 +9131,13 @@ std::shared_ptr<CompiledOutputs> FusedEquation::compileForRootValues(
         for (uint32_t node_idx : retained_forward_epilogue_aux_node_indices) {
             if (node_idx >= resolved_outputs.expr->nodes.size()) {
                 throw std::runtime_error("Retained forward matmul epilogue auxiliary node index is out of range after optimization.");
+            }
+            if (isDirectConv1dFoldNode(*resolved_outputs.expr, node_idx)) {
+                // The fold's stage stores its pre-activation beside its output, for this node.
+                ExprNode& fold = resolved_outputs.expr->nodes[node_idx];
+                fold.direct_conv1d_fold_preactivation = true;
+                fold.direct_conv1d_fold_preactivation_node = node_idx;
+                continue;
             }
             const ExprNode& node = resolved_outputs.expr->nodes[node_idx];
             if (!isMatmulOp(node.op) || node.matmul_epilogue != MatmulEpilogue::Gelu ||
@@ -11151,7 +11398,7 @@ StampedExecutionPlan FusedEquation::stampRetainingForwardValues(
             throw std::runtime_error("Forward matmul epilogue auxiliary retention node index is out of range: " +
                                      std::to_string(node_idx) + ".");
         }
-        if (!public_output_nodes.contains(node_idx)) {
+        if (!public_output_nodes.contains(node_idx) && !isDirectConv1dFoldNode(*outputs_template.expr, node_idx)) {
             throw std::runtime_error(
                 "BR4 forward matmul epilogue auxiliary retention currently requires the fused GELU node to be a "
                 "public forward output; node " +
@@ -11244,7 +11491,7 @@ StampedExecutionPlan FusedEquation::stampRetainingForwardValuesImpl(
                     "Forward matmul epilogue auxiliary retention node index is out of range: " +
                     std::to_string(node_idx) + ".");
             }
-            if (!public_output_nodes.contains(node_idx)) {
+            if (!public_output_nodes.contains(node_idx) && !isDirectConv1dFoldNode(*outputs_template.expr, node_idx)) {
                 throw std::runtime_error(
                     "BR4 forward matmul epilogue auxiliary retention currently requires the fused GELU node to be a "
                     "public forward output; node " +
@@ -11764,7 +12011,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
         const std::unordered_set<uint32_t> requested_aux_nodes(retained_forward_epilogue_aux_node_indices.begin(),
                                                                retained_forward_epilogue_aux_node_indices.end());
         for (const NamedOutput& output : outputs_template.outputs) {
-            if (requested_aux_nodes.contains(output.node_idx)) {
+            if (requested_aux_nodes.contains(output.node_idx) && !isDirectConv1dFoldNode(*outputs_template.expr, output.node_idx)) {
                 requested_aux_node_by_output_name.emplace(output.name, output.node_idx);
             }
         }
@@ -11782,7 +12029,12 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     "Two retained forward GELU auxiliary requests unexpectedly resolve to one compiled producer value.");
             }
         }
-        if (retained_forward_epilogue_aux_node_by_value_id.size() != retained_forward_epilogue_aux_node_indices.size()) {
+        // A fold's request is not mapped here: its stage names the node it keeps its pre-activation for.
+        size_t fold_requests = 0;
+        for (uint32_t node_idx : retained_forward_epilogue_aux_node_indices) {
+            if (isDirectConv1dFoldNode(*outputs_template.expr, node_idx)) ++fold_requests;
+        }
+        if (retained_forward_epilogue_aux_node_by_value_id.size() + fold_requests != retained_forward_epilogue_aux_node_indices.size()) {
             throw std::runtime_error(
                 "Could not map every retained forward GELU epilogue auxiliary request to a compiled public-output producer.");
         }
@@ -11957,13 +12209,73 @@ StampedExecutionPlan FusedEquation::stampImpl(
         return Tensor::onBorrowedMemory(output_placement, descriptor, static_cast<char*>(arena->base()) + offset, arena);
     };
 
+    // A packed-row stage writes only the rows of its selected bucket, so its output is a plan temporary only when
+    // everything that reads it reads the active rows alone: it is the values of ragged direct Conv1D stages (a fold
+    // reads its tap planes so) and of nothing else, and no view of it exists.
+    auto readByActiveRowsAlone = [&](uint32_t value_id) {
+        for (const auto& [alias_value_id, alias] : alias_by_value_id) {
+            if (alias_value_id == value_id || alias.source_value_id == value_id) {
+                return false;
+            }
+        }
+        bool read = false;
+        for (const CompiledExecutionStage& consumer : compiled_outputs->stages) {
+            const size_t uses = static_cast<size_t>(std::count(consumer.input_value_ids.begin(), consumer.input_value_ids.end(), value_id));
+            if (uses == 0) {
+                continue;
+            }
+            if (consumer.kind != CompiledExecutionStage::Kind::DirectConv1d || !consumer.direct_conv1d || !consumer.direct_conv1d->ragged() ||
+                uses != 1 || consumer.input_value_ids.front() != value_id) {
+                return false;
+            }
+            read = true;
+        }
+        return read;
+    };
+
+    // The other way round: a value whose producer writes its active rows and nothing past them (a fold's plane
+    // gradient) is a plan temporary when everything that reads it, directly or through a view, is a matmul stage that
+    // takes it as packed rows. Such a stage zeroes the rows between the active ones and its bucket (SanitizePackedTail)
+    // and reads none past the bucket.
+    auto readByPackedRowMatmulsAlone = [&](uint32_t value_id) {
+        std::unordered_set<uint32_t> ids = {value_id};
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (const auto& [alias_value_id, alias] : alias_by_value_id) {
+                if (ids.contains(alias.source_value_id) && ids.insert(alias_value_id).second) {
+                    grew = true;
+                }
+            }
+        }
+        bool read = false;
+        for (const CompiledExecutionStage& consumer : compiled_outputs->stages) {
+            for (size_t i = 0; i < consumer.input_value_ids.size(); ++i) {
+                if (!ids.contains(consumer.input_value_ids[i])) {
+                    continue;
+                }
+                if (consumer.kind != CompiledExecutionStage::Kind::Matmul || !consumer.matmul ||
+                    consumer.matmul->ragged_offsets_input_slot == UINT32_MAX) {
+                    return false;
+                }
+                const MatmulPackedRowBinding binding = consumer.matmul->packed_row_binding;
+                const bool packed = (i == 0 && (binding == MatmulPackedRowBinding::RowsA || binding == MatmulPackedRowBinding::RowsAAndRowsB)) ||
+                                    (i == 1 && (binding == MatmulPackedRowBinding::RowsB || binding == MatmulPackedRowBinding::RowsAAndRowsB));
+                if (!packed) {
+                    return false;
+                }
+                read = true;
+            }
+        }
+        return read;
+    };
+
     std::vector<StampedExecutionStage> stampedStages;
     stampedStages.reserve(compiled_outputs->stages.size());
 
     std::unordered_map<uint32_t, uint32_t> producer_stage_by_value_id;
     producer_stage_by_value_id.reserve(compiled_outputs->stages.size() * 2);
 
-    // T8A keeps padded-ragged physical values separate from the logical packed
+    // Padded-ragged physical values are kept separate from the logical packed
     // tensor map. A logical value becomes authoritative in this map when a
     // compatible stage produces it; values[] is populated only if/when an
     // incompatible consumer or a public output requires a packed boundary.
@@ -11979,12 +12291,12 @@ StampedExecutionPlan FusedEquation::stampImpl(
                                      const Tensor& offsets,
                                      const TensorPlacement& placement) -> std::shared_ptr<PaddedRaggedSequence> {
         if (representation.width_capacities.empty()) {
-            throw std::runtime_error("T8A padded ragged representation has no placement-time width capacities.");
+            throw std::runtime_error("Padded ragged representation has no placement-time width capacities.");
         }
         const CompiledPaddedRaggedSequenceLayout& layout = representation.layout;
         if (offsets.getDataType() != layout.offset_dtype ||
             offsets.getDimensions() != std::vector<uint64_t>({layout.batch_size + 1})) {
-            throw std::runtime_error("T8A padded ragged representation offsets do not match its compiled layout.");
+            throw std::runtime_error("Padded ragged representation offsets do not match its compiled layout.");
         }
         const uint64_t reserved_width = representation.width_capacities.back();
         PaddedRaggedSequencePlan plan;
@@ -11997,16 +12309,16 @@ StampedExecutionPlan FusedEquation::stampImpl(
         plan.activeValues = 0;
         plan.widthCapacity = reserved_width;
         plan.valueElements = checkedMulU64(
-            checkedMulU64(layout.batch_size, layout.channels, "T8A padded-ragged reserved B*C"),
+            checkedMulU64(layout.batch_size, layout.channels, "Padded-ragged reserved B*C"),
             reserved_width,
-            "T8A padded-ragged reserved B*C*W");
+            "Padded-ragged reserved B*C*W");
         const float element_bytes = TensorDescriptor::getElementSizeInBytes(layout.values_dtype);
         const uint64_t whole_element_bytes = static_cast<uint64_t>(element_bytes);
         if (whole_element_bytes == 0 || static_cast<float>(whole_element_bytes) != element_bytes) {
-            throw std::runtime_error("T8A padded ragged representation requires a whole-byte value dtype.");
+            throw std::runtime_error("Padded ragged representation requires a whole-byte value dtype.");
         }
         plan.valueBytes = checkedMulU64(
-            plan.valueElements, whole_element_bytes, "T8A padded-ragged reserved value bytes");
+            plan.valueElements, whole_element_bytes, "Padded-ragged reserved value bytes");
         return std::make_shared<PaddedRaggedSequence>(plan, offsets, placement, reserved_width);
     };
 
@@ -12252,7 +12564,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
         auto existing_it = padded_ragged_values.find(key);
         if (existing_it != padded_ragged_values.end()) {
             if (existing_it->second.representation != representation || !existing_it->second.value) {
-                throw std::runtime_error("T8B retained padded value has a conflicting physical representation.");
+                throw std::runtime_error("Retained padded value has a conflicting physical representation.");
             }
             return existing_it->second;
         }
@@ -12260,7 +12572,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
         ensurePackedValue(value_id);
         auto packed_it = values.find(value_id);
         if (packed_it == values.end() || !runtimeInputIsTensor(packed_it->second)) {
-            throw std::runtime_error("T8B padded-region entry requires a materialized packed tensor value.");
+            throw std::runtime_error("Padded-region entry requires a materialized packed tensor value.");
         }
         // The pack reads dense storage: a span value enters through its dense copy.
         const DenseValue packed_dense = denseTensorForValue(value_id);
@@ -12269,7 +12581,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                                                   representation.layout.channels};
         if (packed_values.getDataType() != representation.layout.values_dtype ||
             packed_values.getDimensions() != expected_dims) {
-            throw std::runtime_error("T8B packed-region entry tensor does not match its padded representation.");
+            throw std::runtime_error("Packed-region entry tensor does not match its padded representation.");
         }
         std::shared_ptr<PaddedRaggedSequence> padded =
             makePaddedRaggedValue(representation, offsets_tensor, packed_values.getPlacement());
@@ -12296,7 +12608,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
         auto [it, inserted] = padded_ragged_values.emplace(
             key, RuntimePaddedRaggedValue{padded, representation});
         if (!inserted) {
-            throw std::runtime_error("T8B padded-region entry was materialized more than once.");
+            throw std::runtime_error("Padded-region entry was materialized more than once.");
         }
         padded_producer_stage_by_key[key] = pack_stage_idx;
 
@@ -12323,6 +12635,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
         uint64_t ragged_batch_size = 0;
         uint64_t packed_row_capacity = 0;
         uint32_t stage_index = 0;
+        std::shared_ptr<StampedSanitizePackedTail> stage;
     };
     std::vector<PackedTailSanitizationBinding> packed_tail_sanitizations;
 
@@ -12332,7 +12645,8 @@ StampedExecutionPlan FusedEquation::stampImpl(
                                          const Tensor& offsets,
                                          uint64_t ragged_batch_size,
                                          uint64_t packed_row_capacity,
-                                         std::vector<uint32_t>& consumer_dependencies) -> uint32_t {
+                                         std::vector<uint32_t>& consumer_dependencies,
+                                         uint64_t min_bucket_rows = 1) -> uint32_t {
         if (ragged_batch_size == 0 || packed_row_capacity == 0) {
             throw std::runtime_error("SANITIZE_PACKED_TAIL requires compiled packed-row metadata.");
         }
@@ -12356,6 +12670,8 @@ StampedExecutionPlan FusedEquation::stampImpl(
                 throw std::runtime_error(
                     "One packed physical value cannot be sanitized against conflicting row-partition metadata.");
             }
+            // A consumer that selects larger small buckets: the shared stage zeroes up to its buckets.
+            binding.stage->requireMinBucketRows(min_bucket_rows);
             if (std::find(consumer_dependencies.begin(), consumer_dependencies.end(), binding.stage_index) ==
                 consumer_dependencies.end()) {
                 consumer_dependencies.push_back(binding.stage_index);
@@ -12377,7 +12693,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
 
         const uint32_t sanitize_stage_idx = static_cast<uint32_t>(stampedStages.size());
         std::shared_ptr<StampedSanitizePackedTail> sanitize = std::make_shared<StampedSanitizePackedTail>(
-            tensor, offsets, ragged_batch_size, packed_row_capacity, stream);
+            tensor, offsets, ragged_batch_size, packed_row_capacity, stream, min_bucket_rows);
         stampedStages.emplace_back(sanitize, std::move(sanitize_dependencies));
         packed_tail_sanitizations.push_back(PackedTailSanitizationBinding{
             .tensor_id = tensor.getTensorId(),
@@ -12388,6 +12704,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
             .ragged_batch_size = ragged_batch_size,
             .packed_row_capacity = packed_row_capacity,
             .stage_index = sanitize_stage_idx,
+            .stage = sanitize,
         });
         if (std::find(consumer_dependencies.begin(), consumer_dependencies.end(), sanitize_stage_idx) ==
             consumer_dependencies.end()) {
@@ -12521,12 +12838,12 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     auto source_producer_it = padded_producer_stage_by_key.find(source_key);
                     if (source_producer_it == padded_producer_stage_by_key.end()) {
                         throw std::runtime_error(
-                            "T8A retained padded extent-marker source is missing its producer stage.");
+                            "Retained padded extent-marker source is missing its producer stage.");
                     }
                     const uint64_t output_key = paddedRaggedRepresentationKey(stage.outputs[0].value_id, offsets_value_id);
                     if (padded_ragged_values.contains(output_key) ||
                         authoritative_padded_key_by_value_id.contains(stage.outputs[0].value_id)) {
-                        throw std::runtime_error("T8A extent-marker padded output was produced more than once.");
+                        throw std::runtime_error("Extent-marker padded output was produced more than once.");
                     }
                     padded_ragged_values.emplace(
                         output_key,
@@ -12550,26 +12867,26 @@ StampedExecutionPlan FusedEquation::stampImpl(
         if (t8b_stage_it != compiled_outputs->padded_ragged_fused_stage_offsets.end()) {
             if (stage.kind != CompiledExecutionStage::Kind::FusedKernel || !stage.flat || stage.outputs.size() != 1 ||
                 stage.input_value_ids.size() != stage.expr.inputs.size()) {
-                throw std::runtime_error("T8B padded-ragged fused-stage metadata points at an invalid stage.");
+                throw std::runtime_error("Padded-ragged fused-stage metadata points at an invalid stage.");
             }
             const uint32_t offsets_value_id = t8b_stage_it->second;
             ensurePackedValue(offsets_value_id);
             auto offsets_it = values.find(offsets_value_id);
             if (offsets_it == values.end() || !std::holds_alternative<Tensor>(offsets_it->second)) {
                 throw std::runtime_error(
-                    "T8B padded-ragged pointwise stage is missing canonical row offsets (a tensor, not a strided view).");
+                    "Padded-ragged pointwise stage is missing canonical row offsets (a tensor, not a strided view).");
             }
             Tensor offsets_tensor = std::get<Tensor>(offsets_it->second);
 
             const auto first_output_rep_it = compiled_outputs->padded_ragged_values.find(
                 paddedRaggedRepresentationKey(stage.outputs.front().value_id, offsets_value_id));
             if (first_output_rep_it == compiled_outputs->padded_ragged_values.end()) {
-                throw std::runtime_error("T8B padded-ragged pointwise output is missing its compiler representation.");
+                throw std::runtime_error("Padded-ragged pointwise output is missing its compiler representation.");
             }
             const CompiledPaddedRaggedValueRepresentation anchor_representation = first_output_rep_it->second;
             const CompiledPaddedRaggedSequenceLayout& anchor_layout = anchor_representation.layout;
             if (anchor_layout.channels == 0 || anchor_layout.batch_size == 0 || anchor_representation.width_capacities.empty()) {
-                throw std::runtime_error("T8B padded-ragged pointwise representation is structurally incomplete.");
+                throw std::runtime_error("Padded-ragged pointwise representation is structurally incomplete.");
             }
 
             std::vector<PaddedRaggedPointwiseInputAccess> input_access(
@@ -12598,7 +12915,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     ensurePackedValue(value_id);
                     auto value_it = values.find(value_id);
                     if (value_it == values.end()) {
-                        throw std::runtime_error("T8B fused stage is missing a runtime scalar input.");
+                        throw std::runtime_error("Padded pointwise fused stage is missing a runtime scalar input.");
                     }
                     static_inputs[input_idx] = value_it->second;
                     input_access[input_idx] = PaddedRaggedPointwiseInputAccess::ScalarTensor;
@@ -12688,7 +13005,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                         const uint64_t key = paddedRaggedRepresentationKey(value_id, offsets_value_id);
                         auto producer_it = padded_producer_stage_by_key.find(key);
                         if (producer_it == padded_producer_stage_by_key.end()) {
-                            throw std::runtime_error("T8B retained padded input is missing its producer stage.");
+                            throw std::runtime_error("Retained padded input is missing its producer stage.");
                         }
                         if (std::find(dependencies.begin(), dependencies.end(), producer_it->second) == dependencies.end()) {
                             dependencies.push_back(producer_it->second);
@@ -12722,7 +13039,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     }
                 }
                 if (!first_padded_input) {
-                    throw std::runtime_error("T8B padded pointwise stage has no physical ragged operand after classification.");
+                    throw std::runtime_error("Padded pointwise stage has no physical ragged operand after classification.");
                 }
 
                 std::vector<std::shared_ptr<PaddedRaggedSequence>> padded_outputs;
@@ -12731,7 +13048,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     auto representation_it = compiled_outputs->padded_ragged_values.find(
                         paddedRaggedRepresentationKey(output.value_id, offsets_value_id));
                     if (representation_it == compiled_outputs->padded_ragged_values.end()) {
-                        throw std::runtime_error("T8B pointwise output is missing its retained representation.");
+                        throw std::runtime_error("Padded pointwise output is missing its retained representation.");
                     }
                     const CompiledPaddedRaggedValueRepresentation& representation = representation_it->second;
                     if (representation.layout.batch_size != anchor_layout.batch_size ||
@@ -12739,7 +13056,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                         representation.layout.max_values_per_row != anchor_layout.max_values_per_row ||
                         representation.layout.channels != anchor_layout.channels ||
                         representation.width_capacities != anchor_representation.width_capacities) {
-                        throw std::runtime_error("T8B pointwise outputs must preserve one padded row-partition layout.");
+                        throw std::runtime_error("Padded pointwise outputs must preserve one padded row-partition layout.");
                     }
                     padded_outputs.push_back(makePaddedRaggedValue(
                         representation, offsets_tensor, first_padded_input->getPaddedValuesStorage().getPlacement()));
@@ -12859,7 +13176,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     const uint64_t output_key = paddedRaggedRepresentationKey(output.value_id, offsets_value_id);
                     if (padded_ragged_values.contains(output_key) ||
                         authoritative_padded_key_by_value_id.contains(output.value_id)) {
-                        throw std::runtime_error("T8B pointwise padded output was produced more than once.");
+                        throw std::runtime_error("Padded pointwise output was produced more than once.");
                     }
                     padded_ragged_values.emplace(
                         output_key,
@@ -12913,7 +13230,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                 continue;
             }
 
-            // T9D consumer-responsibility contract: reductions are logical-value
+            // Consumer-responsibility contract: reductions are logical-value
             // consumers, never padded-storage consumers. If an active-local producer
             // exists only in retained [B,C,1,W] form, materialize its packed logical
             // view here before the reduction sees it. ensurePackedValue() inserts the
@@ -12928,7 +13245,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
             if (is_logical_reduction_consumer && authoritative_padded_key_by_value_id.contains(value_id) &&
                 !values.contains(value_id)) {
                 throw std::runtime_error(
-                    "T9D logical reduction consumer failed to materialize its retained ragged input as packed values.");
+                    "Logical reduction consumer failed to materialize its retained ragged input as packed values.");
             }
             auto it = values.find(value_id);
             if (it == values.end()) {
@@ -13565,7 +13882,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     ensurePackedValue(input_value_id);
                     auto packed_it = values.find(input_value_id);
                     if (packed_it == values.end()) {
-                        throw std::runtime_error("T8A could not materialize a packed value at a padded-region entry.");
+                        throw std::runtime_error("Ragged Conv1D could not materialize a packed value at a padded-region entry.");
                     }
                     // The pack reads dense storage: a span value enters through its dense copy.
                     const DenseValue packedValues_dense = denseTensorForValue(input_value_id);
@@ -13602,11 +13919,11 @@ StampedExecutionPlan FusedEquation::stampImpl(
                 }
 
                 if (!padded_input_it->second.value) {
-                    throw std::runtime_error("T8A retained ragged Conv1D input is missing its physical padded value.");
+                    throw std::runtime_error("Retained ragged Conv1D input is missing its physical padded value.");
                 }
                 auto padded_input_producer_it = padded_producer_stage_by_key.find(input_key);
                 if (padded_input_producer_it == padded_producer_stage_by_key.end()) {
-                    throw std::runtime_error("T8A retained ragged Conv1D input is missing its producer stage.");
+                    throw std::runtime_error("Retained ragged Conv1D input is missing its producer stage.");
                 }
                 ensurePaddedTailSanitized(padded_input_it->second.value,
                                           input_representation,
@@ -13703,7 +14020,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     ensurePackedValue(grad_output_value_id);
                     auto packed_it = values.find(grad_output_value_id);
                     if (packed_it == values.end()) {
-                        throw std::runtime_error("T9A could not materialize packed dY at a padded-region entry.");
+                        throw std::runtime_error("Ragged Conv1D backward-data could not materialize packed dY at a padded-region entry.");
                     }
                     // The pack reads dense storage: a span value enters through its dense copy.
                     const DenseValue packed_dy_dense = denseTensorForValue(grad_output_value_id);
@@ -13735,11 +14052,11 @@ StampedExecutionPlan FusedEquation::stampImpl(
                     padded_dy_it = padded_ragged_values.find(dy_key);
                 }
                 if (!padded_dy_it->second.value) {
-                    throw std::runtime_error("T9A retained ragged Conv1D backward-data dY is missing its physical value.");
+                    throw std::runtime_error("Retained ragged Conv1D backward-data dY is missing its physical value.");
                 }
                 auto dy_producer_it = padded_producer_stage_by_key.find(dy_key);
                 if (dy_producer_it == padded_producer_stage_by_key.end()) {
-                    throw std::runtime_error("T9A retained ragged Conv1D backward-data dY is missing its producer stage.");
+                    throw std::runtime_error("Retained ragged Conv1D backward-data dY is missing its producer stage.");
                 }
                 ensurePaddedTailSanitized(padded_dy_it->second.value,
                                           dy_representation,
@@ -13822,7 +14139,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
                         ensurePackedValue(value_id);
                         auto packed_it = values.find(value_id);
                         if (packed_it == values.end()) {
-                            throw std::runtime_error(std::string("T9B could not materialize packed ") + label +
+                            throw std::runtime_error(std::string("Ragged Conv1D backward-filter could not materialize packed ") + label +
                                                      " at a padded-region entry.");
                         }
                         // The pack reads dense storage: a span value enters through its dense copy.
@@ -13855,12 +14172,12 @@ StampedExecutionPlan FusedEquation::stampImpl(
                         padded_it = padded_ragged_values.find(key);
                     }
                     if (!padded_it->second.value) {
-                        throw std::runtime_error(std::string("T9B retained ragged Conv1D backward-filter ") + label +
+                        throw std::runtime_error(std::string("Retained ragged Conv1D backward-filter ") + label +
                                                  " is missing its physical value.");
                     }
                     auto producer_it = padded_producer_stage_by_key.find(key);
                     if (producer_it == padded_producer_stage_by_key.end()) {
-                        throw std::runtime_error(std::string("T9B retained ragged Conv1D backward-filter ") + label +
+                        throw std::runtime_error(std::string("Retained ragged Conv1D backward-filter ") + label +
                                                  " is missing its producer stage.");
                     }
                     ensurePaddedTailSanitized(padded_it->second.value,
@@ -14074,6 +14391,132 @@ StampedExecutionPlan FusedEquation::stampImpl(
                 stampedStages.emplace_back(stampedRmsNorm, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
                 break;
             }
+            case CompiledExecutionStage::Kind::DirectConv1d: {
+                if (!stage.direct_conv1d) {
+                    throw std::runtime_error("DirectConv1d stage missing compiled payload.");
+                }
+                const CompiledDirectConv1d& conv = *stage.direct_conv1d;
+                // A fold has no filter input: its bias, when a tensor, is local input 1.
+                const size_t filterInputs = conv.fold ? 0u : 1u;
+                const size_t expectedInputs = 1u + filterInputs + (conv.hasBiasTensor() ? 1u : 0u) + (conv.ragged() ? 1u : 0u);
+                if (stageInputs.size() != expectedInputs || stage.outputs.size() != 1) {
+                    throw std::runtime_error("DirectConv1d stage input count does not match its compiled binding.");
+                }
+                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
+                Tensor filterTensor = conv.fold ? Tensor() : runtimeInputTensor(stageInputs[1]);
+                std::optional<Tensor> biasTensor;
+                if (conv.hasBiasTensor()) {
+                    biasTensor = runtimeInputTensor(stageInputs[1 + filterInputs]);
+                }
+                std::optional<Tensor> rowPartitionOffsets;
+                if (conv.ragged()) {
+                    if (conv.ragged_offsets_input_slot >= stageInputs.size()) {
+                        throw std::runtime_error("DirectConv1d row-partition runtime input slot is out of range.");
+                    }
+                    rowPartitionOffsets = runtimeInputTensor(stageInputs[conv.ragged_offsets_input_slot]);
+                }
+                const CompiledStageOutput& stageOutput = stage.outputs[0];
+                const std::vector<uint64_t> output_dims =
+                    conv.outputDims(inputTensor.getDimensions(), conv.fold ? std::vector<uint64_t>{} : filterTensor.getDimensions());
+                std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+                Tensor outputTensor = preallocated.has_value()
+                                          ? preallocated.value()
+                                          : Tensor(inputTensor.getPlacement(), TensorDescriptor(conv.output_dtype, output_dims));
+                std::shared_ptr<StampedDirectConv1d> stampedConv = std::make_shared<StampedDirectConv1d>(
+                    stage.direct_conv1d, inputTensor, filterTensor, biasTensor, rowPartitionOffsets, outputTensor, stream);
+                if (conv.keep_preactivation) {
+                    // The fold's pre-activation, retained for its backward: the stage's own tensor, which the plan
+                    // hands out for the node the forward was compiled to keep it for.
+                    const std::optional<Tensor> preactivationTensor = stampedConv->getPreactivationTensor();
+                    const bool requested =
+                        std::find(retained_forward_epilogue_aux_node_indices.begin(),
+                                  retained_forward_epilogue_aux_node_indices.end(),
+                                  conv.preactivation_node) != retained_forward_epilogue_aux_node_indices.end();
+                    if (!preactivationTensor.has_value() || !requested) {
+                        throw std::runtime_error(
+                            "A direct Conv1D fold keeps its pre-activation for a node this forward was not asked to retain it for.");
+                    }
+                    auto [existing_it, inserted] =
+                        retained_forward_epilogue_aux_values.emplace(conv.preactivation_node, preactivationTensor.value());
+                    if (!inserted && !(existing_it->second == preactivationTensor.value())) {
+                        throw std::runtime_error("One retained direct Conv1D fold pre-activation resolved to multiple physical tensors.");
+                    }
+                }
+                values[stageOutput.value_id] = outputTensor;
+                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+                stampedStages.emplace_back(stampedConv, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+                break;
+            }
+            case CompiledExecutionStage::Kind::DirectConv1dBackward: {
+                if (!stage.direct_conv1d_backward) {
+                    throw std::runtime_error("DirectConv1dBackward stage missing compiled payload.");
+                }
+                const CompiledDirectConv1dBackward& conv = *stage.direct_conv1d_backward;
+                if (stageInputs.size() != conv.stageInputCount() || stage.outputs.empty() || stage.outputs.size() > 3) {
+                    throw std::runtime_error("DirectConv1dBackward stage input or output count does not match its compiled binding.");
+                }
+                // A fold's routes have no filter input: y, dY, the bias.
+                const bool fold = conv.forward.fold;
+                const size_t gradOutputInput = conv.gradOutputInput();
+                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
+                Tensor filterTensor = fold ? Tensor() : runtimeInputTensor(stageInputs[1]);
+                Tensor gradOutputTensor = runtimeInputTensor(stageInputs[gradOutputInput]);
+                std::optional<Tensor> biasTensor;
+                if (conv.forward.hasBiasTensor()) {
+                    biasTensor = runtimeInputTensor(stageInputs[gradOutputInput + 1]);
+                }
+                std::optional<Tensor> rowPartitionOffsets;
+                if (conv.ragged()) {
+                    if (conv.forward.ragged_offsets_input_slot >= stageInputs.size()) {
+                        throw std::runtime_error("DirectConv1dBackward row-partition runtime input slot is out of range.");
+                    }
+                    rowPartitionOffsets = runtimeInputTensor(stageInputs[conv.forward.ragged_offsets_input_slot]);
+                }
+                std::array<std::optional<Tensor>, 3> gradients;  // dX, dW, dBias
+                for (size_t i = 0; i < stage.outputs.size(); ++i) {
+                    const CompiledStageOutput& output = stage.outputs[i];
+                    if (output.local_node_idx >= stage.expr.nodes.size()) {
+                        throw std::runtime_error("DirectConv1dBackward output route index out of range.");
+                    }
+                    const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
+                    const size_t slot = route == ExprOp::DIRECT_CONV1D_BACKWARD_X        ? 0u
+                                        : route == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ? 1u
+                                        : route == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS   ? 2u
+                                                                                         : 3u;
+                    if (slot == 3u || gradients[slot].has_value()) {
+                        throw std::runtime_error("DirectConv1dBackward stage contains a duplicate or invalid output route.");
+                    }
+                    const std::vector<uint64_t> dims = resolveOutputDimsForStageOutput(stage, i, stageInputs);
+                    std::optional<Tensor> preallocated = preallocatedForStageOutput(output, dims);
+                    // A fold's plane gradient between the unfold and the GEMMs that read it: the unfold writes its
+                    // active values, and those GEMMs take packed rows with their tails sanitized.
+                    if (!preallocated.has_value() && fold && slot == 0u && readByPackedRowMatmulsAlone(output.value_id)) {
+                        preallocated = planTemporaryForStageOutput(output, conv.outputDTypeFor(route), dims, gradOutputTensor.getPlacement());
+                    }
+                    gradients[slot] = preallocated.has_value()
+                                          ? preallocated.value()
+                                          : Tensor(gradOutputTensor.getPlacement(), TensorDescriptor(conv.outputDTypeFor(route), dims));
+                }
+                std::shared_ptr<StampedDirectConv1dBackward> stampedBackward =
+                    std::make_shared<StampedDirectConv1dBackward>(stage.direct_conv1d_backward,
+                                                                  inputTensor,
+                                                                  filterTensor,
+                                                                  gradOutputTensor,
+                                                                  biasTensor,
+                                                                  rowPartitionOffsets,
+                                                                  gradients[0],
+                                                                  gradients[1],
+                                                                  gradients[2],
+                                                                  stream);
+                for (const CompiledStageOutput& output : stage.outputs) {
+                    const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
+                    const size_t slot = route == ExprOp::DIRECT_CONV1D_BACKWARD_X ? 0u : route == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ? 1u : 2u;
+                    values[output.value_id] = gradients[slot].value();
+                    producer_stage_by_value_id[output.value_id] = static_cast<uint32_t>(stampedStages.size());
+                }
+                stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+                break;
+            }
             case CompiledExecutionStage::Kind::LayerNorm: {
                 if (!stage.layer_norm) {
                     throw std::runtime_error("LayerNorm stage missing compiled payload.");
@@ -14283,8 +14726,11 @@ StampedExecutionPlan FusedEquation::stampImpl(
                 const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
                 std::optional<Tensor> preallocated = preallocatedForStageOutput(matrixStageOutput, output_dims);
                 // A dense matmul writes its whole output on every run, unless it accumulates into it (beta on a MATMUL).
-                if (!preallocated.has_value() && stage.matmul->ragged_offsets_input_slot == UINT32_MAX &&
-                    stage.matmul->packed_row_binding == MatmulPackedRowBinding::None &&
+                // A packed-row one writes its bucket's rows: a temporary where only active rows are read (a
+                // channel-mixing convolution's tap planes, between its GEMM and its fold).
+                const bool dense_matmul = stage.matmul->ragged_offsets_input_slot == UINT32_MAX &&
+                                          stage.matmul->packed_row_binding == MatmulPackedRowBinding::None;
+                if (!preallocated.has_value() && (dense_matmul || readByActiveRowsAlone(matrixStageOutput.value_id)) &&
                     (stage.matmul->op != ExprOp::MATMUL ||
                      (stage.matmul->beta == 0.0 && stage.matmul->beta_input_slot == UINT32_MAX))) {
                     preallocated = planTemporaryForStageOutput(
@@ -14322,6 +14768,10 @@ StampedExecutionPlan FusedEquation::stampImpl(
                                            stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB;
                     const bool binds_rhs = stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsB ||
                                            stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB;
+                    // A MATMUL by column groups is a strided batch, whose smallest bucket is
+                    // BucketedCublasGemm::kMinStridedBatchRows rows: its operands are zeroed up to the bucket it runs.
+                    const uint64_t min_bucket_rows =
+                        stage.matmul->column_groups > 1 ? BucketedCublasGemm::kMinStridedBatchRows : uint64_t(1);
                     if (binds_lhs) {
                         ensurePackedTailSanitized(stage.input_value_ids.at(0),
                                                   offsets_value_id,
@@ -14329,7 +14779,8 @@ StampedExecutionPlan FusedEquation::stampImpl(
                                                   rowPartitionOffsets.value(),
                                                   stage.matmul->ragged_batch_size,
                                                   stage.matmul->packed_row_capacity,
-                                                  dependency_stage_indices);
+                                                  dependency_stage_indices,
+                                                  min_bucket_rows);
                     }
                     if (binds_rhs) {
                         ensurePackedTailSanitized(stage.input_value_ids.at(1),
@@ -14338,7 +14789,8 @@ StampedExecutionPlan FusedEquation::stampImpl(
                                                   rowPartitionOffsets.value(),
                                                   stage.matmul->ragged_batch_size,
                                                   stage.matmul->packed_row_capacity,
-                                                  dependency_stage_indices);
+                                                  dependency_stage_indices,
+                                                  min_bucket_rows);
                     }
                     packedTailsPreparedExternally = true;
                     std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
@@ -14400,10 +14852,12 @@ StampedExecutionPlan FusedEquation::stampImpl(
                         preparePackedMatmulTails(runtimeInputTensor(stageInputs[0]), runtimeInputTensor(stageInputs[1]));
                     }
 
+                    // A MATMUL by column group is not a batched layout to plan: its operands are rank-2, and its one
+                    // stage takes its shape and its batch from its groups (StampedEquation::buildMatmul).
                     const bool plain_groupable_matmul =
                         stage.matmul->epilogue == MatmulEpilogue::Default &&
                         stage.matmul->backward_epilogue == MatmulBackwardEpilogue::Default &&
-                        !stage.matmul->bgrad_output_dtype.has_value();
+                        !stage.matmul->bgrad_output_dtype.has_value() && stage.matmul->column_groups == 1;
                     if (plain_groupable_matmul) {
                         Tensor fullOutput;
                         if (preallocated.has_value()) {
@@ -15033,7 +15487,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
         applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
     }
 
-    // T8A exits retained padded regions only when a public logical output
+    // A retained padded region is exited only when a public logical output
     // requires packed storage. Alias outputs recursively materialize their
     // retained source once and then reuse the normal alias machinery.
     for (const CompiledStageOutput& final_output : compiled_outputs->final_outputs) {
@@ -15625,12 +16079,35 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
         }
     }
 
+    // A cuDNN convolution may read its operands through dense reshapes of root inputs: conv1d views its input
+    // [N, C, W] as [N, C, 1, W] and its filter [K, C, R] as [K, C, 1, R], which are storage aliases with value ids of
+    // their own. The filter behind such a view is still the parameter. (A strided or offset view is not followed.)
+    std::unordered_map<uint32_t, std::string> root_input_name_through_reshapes = root_input_name_by_slot;
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const CompiledValueAlias& alias : compiled_outputs->value_aliases) {
+            if (!alias.strides.empty() || alias.element_offset != 0 || root_input_name_through_reshapes.contains(alias.value_id)) {
+                continue;
+            }
+            auto source_it = root_input_name_through_reshapes.find(alias.source_value_id);
+            if (source_it == root_input_name_through_reshapes.end()) {
+                continue;
+            }
+            const std::string name = source_it->second;
+            root_input_name_through_reshapes.emplace(alias.value_id, name);
+            changed = true;
+        }
+    }
+
     std::unordered_map<uint32_t, std::vector<uint64_t>> value_dims;
     value_dims.reserve(root_values.size() + compiled_outputs->stages.size());
     for (const auto& [value_id, value] : root_values) {
         value_dims.emplace(value_id, runtimeInputDims(value));
     }
     applyAvailableValueAliases(compiled_outputs->value_aliases, value_dims);
+
+    // The packed GEMMs seen so far, for the folds that read their output as tap planes.
+    std::unordered_map<uint32_t, FoldPlanesGemm> gemm_by_output_value;
 
     for (const CompiledExecutionStage& stage : compiled_outputs->stages) {
         std::vector<std::vector<uint64_t>> stage_input_dims;
@@ -15655,6 +16132,20 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
             // User-defined CUDA kernels do not currently infer initializer fan overrides.
         } else if (stage.kind == CompiledExecutionStage::Kind::Matmul) {
             addMatmulParameterFanOverrides(stage, stage_input_dims, root_input_name_by_slot, parameter_names, result);
+            if (stage.matmul && stage.matmul->op == ExprOp::MATMUL && !stage.matmul->transpose_lhs && !stage.matmul->transpose_rhs &&
+                stage_input_dims.size() >= 2 && stage_input_dims[0].size() == 2 && stage_input_dims[1].size() == 2 &&
+                !stage.outputs.empty()) {
+                gemm_by_output_value[stage.outputs[0].value_id] = FoldPlanesGemm{
+                    .filter_value_id = stage.input_value_ids[1],
+                    .input_channels = stage_input_dims[1][0],
+                    .tap_columns = stage_input_dims[1][1],
+                };
+            }
+        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1d) {
+            addDirectConv1dParameterFanOverrides(
+                stage, stage_input_dims, root_input_name_by_slot, parameter_names, gemm_by_output_value, result);
+        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausal) {
+            addRaggedConv1dCausalParameterFanOverrides(stage, stage_input_dims, root_input_name_by_slot, parameter_names, result);
         } else if (stage.kind == CompiledExecutionStage::Kind::InPlaceRope) {
             // In-place RoPE has no trainable parameters.
         } else if (stage.kind == CompiledExecutionStage::Kind::Attention) {
@@ -15662,7 +16153,7 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
         } else if (stage.kind == CompiledExecutionStage::Kind::AttentionBackward) {
             // Attention-backward stages do not infer initializer fan overrides.
         } else if (stage.kind == CompiledExecutionStage::Kind::Convolution) {
-            addConvolutionParameterFanOverrides(stage, stage_input_dims, root_input_name_by_slot, parameter_names, result);
+            addConvolutionParameterFanOverrides(stage, stage_input_dims, root_input_name_through_reshapes, parameter_names, result);
         } else if (stage.kind == CompiledExecutionStage::Kind::ConvolutionBackward) {
             // No parameter fan overrides are inferred from backward convolution stages.
         }
@@ -15813,6 +16304,18 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
                 throw std::runtime_error("RMSNorm stage input count does not match its compiled row-partition binding.");
             }
             value_dims[stage.outputs[0].value_id] = inferRmsNormOutputDims(*stage.rms_norm, stage_input_dims[0], stage_input_dims[1]);
+        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1d) {
+            if (!stage.direct_conv1d || stage.input_value_ids.size() < 2 || stage.outputs.size() != 1) {
+                throw std::runtime_error("DirectConv1d stage expected input, filter and one output.");
+            }
+            value_dims[stage.outputs[0].value_id] = stage.direct_conv1d->outputDims(stage_input_dims[0], stage_input_dims[1]);
+        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1dBackward) {
+            if (!stage.direct_conv1d_backward || stage.outputs.empty()) {
+                throw std::runtime_error("DirectConv1dBackward stage expected its inputs and at least one output.");
+            }
+            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+                value_dims[stage.outputs[output_idx].value_id] = resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims);
+            }
         } else if (stage.kind == CompiledExecutionStage::Kind::LayerNorm) {
             if (!stage.layer_norm) {
                 throw std::runtime_error("Missing compiled LayerNorm stage.");

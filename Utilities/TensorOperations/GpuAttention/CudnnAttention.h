@@ -311,6 +311,14 @@ class CudnnScaledDotProductAttention {
     void warmForward(const CudnnAttentionDescriptor& descriptor, int gpuNum);
     void warmBackward(const CudnnAttentionDescriptor& descriptor, int gpuNum);
 
+    // For thor_attention_selection_benchmark, on the descriptor and pass of a plan from prepareForward /
+    // prepareBackward: the contest's candidates in heuristic order, and a plan replayed from a selection.
+    [[nodiscard]] std::vector<CudnnFrontendPlanSelection> contestCandidatesForBenchmark(const CudnnAttentionExecutablePlan& plan,
+                                                                                       Stream stream);
+    [[nodiscard]] CudnnAttentionExecutablePlan replayForBenchmark(const CudnnAttentionExecutablePlan& plan,
+                                                                  const CudnnFrontendPlanSelection& selection,
+                                                                  Stream stream);
+
     void clearSelectionCache();
     [[nodiscard]] size_t cachedSelectionCount() const;
     [[nodiscard]] uint64_t selectionCacheHitCount() const;

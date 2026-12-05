@@ -67,6 +67,10 @@ static bool isConvolutionOp(ExprOp op) {
            op == ExprOp::RAGGED_CONV1D_CAUSAL || op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
            op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER;
 }
+static bool isDirectConv1dOp(ExprOp op) {
+    return op == ExprOp::DIRECT_CONV1D || op == ExprOp::DIRECT_CONV1D_BACKWARD_X || op == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ||
+           op == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS;
+}
 static bool isComparisonOp(ExprOp op) {
     return op == ExprOp::EQUAL || op == ExprOp::NOT_EQUAL || op == ExprOp::LESS || op == ExprOp::LESS_EQUAL ||
            op == ExprOp::GREATER || op == ExprOp::GREATER_EQUAL;
@@ -104,6 +108,13 @@ static bool isPassthroughViewOp(ExprOp op) {
 static bool isBooleanOutputOp(ExprOp op) { return isComparisonOp(op) || isLogicalOp(op); }
 
 DataType toSupportedComputeDType(ExprOp op, DataType requested_compute_dtype) {
+    if (op == ExprOp::DROPOUT) {
+        // The keep test and the scale are FP32 work whatever the value's dtype; never a packed 16-bit path.
+        if (!isSupportedFusionFloatingType(requested_compute_dtype)) {
+            throw std::runtime_error("Unsupported dropout dtype in toSupportedComputeDType.");
+        }
+        return DataType::FP32;
+    }
     if (isComparisonOp(op) || isLogicalOp(op) || isWhereOp(op)) {
         if (requested_compute_dtype == DataType::BOOLEAN || requested_compute_dtype == DataType::UINT8) {
             return DataType::BOOLEAN;
@@ -534,6 +545,14 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         return node.output_dtype.has_value() ? node.output_dtype.value() : DataType::FP32;
     }
 
+    if (node.op == ExprOp::DROPOUT) {
+        // The seed and the sequence are integer control scalars and take no part in promotion.
+        if (node.lhs >= resolved_output_dtypes.size()) {
+            throw std::runtime_error("Dropout node has parent index out of range in resolveNodeLogicalInputDType.");
+        }
+        return resolved_output_dtypes[node.lhs];
+    }
+
     if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
         if (!node.output_dtype.has_value()) {
             throw std::runtime_error("CudaKernelExpression output node is missing output dtype.");
@@ -584,6 +603,18 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
             throw std::runtime_error("ragged Softmax backward offsets must have UINT32 or UINT64 dtype.");
         }
         return node.output_dtype.value_or(y_dtype);
+    }
+
+    if (isDirectConv1dOp(node.op)) {
+        // The bias is read per channel into the FP32 sum; it does not set the input dtype.
+        if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size()) {
+            throw std::runtime_error("direct Conv1D node has parent index out of range in resolveNodeLogicalInputDType.");
+        }
+        // A fold has no filter: its filter operand is a scalar that is not read.
+        if (node.direct_conv1d_fold) {
+            return resolved_output_dtypes[node.lhs];
+        }
+        return promoteTensorValueDTypes(resolved_output_dtypes[node.lhs], resolved_output_dtypes[node.rhs]);
     }
 
     if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
@@ -803,6 +834,14 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         return node.output_dtype.has_value() ? node.output_dtype.value() : DataType::FP32;
     }
 
+    if (node.op == ExprOp::DROPOUT) {
+        // The seed and the sequence are integer control scalars: the result is the value's dtype.
+        if (node.lhs >= resolved_output_dtypes.size()) {
+            throw std::runtime_error("Dropout node has parent index out of range in resolveNodeOutputDType.");
+        }
+        return node.output_dtype.has_value() ? node.output_dtype.value() : resolved_output_dtypes[node.lhs];
+    }
+
     if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
         if (!node.output_dtype.has_value()) {
             throw std::runtime_error("CudaKernelExpression output node is missing output dtype.");
@@ -865,6 +904,29 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
             throw std::runtime_error("ragged Softmax backward offsets must have UINT32 or UINT64 dtype.");
         }
         return node.output_dtype.value_or(y_dtype);
+    }
+
+    if (isDirectConv1dOp(node.op)) {
+        if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size()) {
+            throw std::runtime_error("direct Conv1D node has parent index out of range in resolveNodeOutputDType.");
+        }
+        if (node.output_dtype.has_value()) {
+            return node.output_dtype.value();
+        }
+        // A gradient has the dtype of what it is the gradient of.
+        switch (node.op) {
+            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+                return resolved_output_dtypes[node.lhs];
+            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+                return resolved_output_dtypes[node.rhs];
+            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+                if (node.alpha_node >= resolved_output_dtypes.size()) {
+                    throw std::runtime_error("direct Conv1D bias gradient has its bias out of range in resolveNodeOutputDType.");
+                }
+                return resolved_output_dtypes[node.alpha_node];
+            default:
+                return promoteTensorValueDTypes(resolved_output_dtypes[node.lhs], resolved_output_dtypes[node.rhs]);
+        }
     }
 
     if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
@@ -1207,6 +1269,9 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             } else if (producer.output_dtype.has_value()) {
                 seedRequiredComputeDType(required_compute_dtype[node.lhs], producer.output_dtype.value());
             }
+        } else if (node.op == ExprOp::DROPOUT) {
+            // The seed and the sequence are integer control scalars; only the value is a numeric parent.
+            propagate_to_floating_parent(node.lhs);
         } else if (node.op == ExprOp::WHERE) {
             // Do not propagate the selected value compute dtype into the boolean condition.
             // Only floating-value branches should be widened by a materialized where output.
@@ -1221,6 +1286,8 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             // compute requirement flows only through Y and dY.
             propagate_to_parent(node.lhs);
             propagate_to_parent(node.rhs);
+        } else if (isDirectConv1dOp(node.op)) {
+            // x, the filter, the bias and dY are read into FP32 sums. None of them needs a wider producer.
         } else if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL ||
                    node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
                    node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {

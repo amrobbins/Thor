@@ -1,4 +1,5 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "Utilities/Expression/DirectConv1dStage.h"
 
 #include <algorithm>
 #include <cmath>
@@ -41,8 +42,11 @@ static bool isSavedForwardBooleanOutputOp(ExprOp op) {
 
 // Deterministic elementwise ops that backward may recompute from the values they read instead of retaining their output
 // from the real forward. Random ops (stochastic rounding) and everything with its own physical stage stay retained.
+// Dropout is recomputable: its mask is a function of the seed and sequence the forward read, which stay as they were
+// until the next forward (DropOutRuntimeState), and its own gradient regenerates the same mask anyway.
 static bool isRecomputableElementwiseOp(ExprOp op) {
     switch (op) {
+        case ExprOp::DROPOUT:
         case ExprOp::ADD:
         case ExprOp::SUB:
         case ExprOp::MUL:
@@ -542,12 +546,22 @@ std::vector<bool> computeNodeReachesRequestedInputs(const PhysicalExpression& ex
                 break;
             case ExprOp::LAYERNORM:
             case ExprOp::GEMM:
+            case ExprOp::DIRECT_CONV1D:
                 reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs) || reaches.at(node.aux);
+                break;
+            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs) || reaches.at(node.aux) || reaches.at(node.alpha_node);
                 break;
             case ExprOp::WHERE:
                 // The condition is nondifferentiable control data. Only the selected value branches
                 // contribute differentiable reachability.
                 reaches[i] = reaches.at(node.rhs) || reaches.at(node.aux);
+                break;
+            case ExprOp::DROPOUT:
+                // The seed and the sequence are nondifferentiable control scalars.
+                reaches[i] = reaches.at(node.lhs);
                 break;
             case ExprOp::ATTENTION:
                 reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs) || reaches.at(node.aux) ||
@@ -1707,6 +1721,41 @@ class BackwardGraphBuilder {
         return push(std::move(backward));
     }
 
+    // One gradient route of a DIRECT_CONV1D (DIRECT_CONV1D_BACKWARD_X / _FILTER / _BIAS). The forward's metadata and
+    // epilogue are copied; bias is the forward's bias value (a tensor or its SCALAR_FP).
+    uint32_t directConv1dBackward(ExprOp op,
+                                  uint32_t x,
+                                  uint32_t filter,
+                                  uint32_t dY,
+                                  uint32_t bias,
+                                  const ExprNode& forward_conv,
+                                  DataType output_dtype,
+                                  bool at_fold_preactivation = false) {
+        if (forward_conv.op != ExprOp::DIRECT_CONV1D ||
+            (op != ExprOp::DIRECT_CONV1D_BACKWARD_X && op != ExprOp::DIRECT_CONV1D_BACKWARD_FILTER &&
+             op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS)) {
+            throw std::runtime_error("directConv1dBackward builder received an unsupported route or forward node.");
+        }
+        ExprNode backward = forward_conv;
+        backward.op = op;
+        backward.lhs = x;
+        backward.rhs = filter;
+        backward.aux = dY;
+        backward.alpha_node = bias;
+        backward.beta_node = UINT32_MAX;
+        backward.output_dtype = output_dtype;
+        backward.compute_dtype = DataType::FP32;
+        backward.backward_output_dtype = std::nullopt;
+        backward.backward_compute_dtype = std::nullopt;
+        // On a route: x carries the fold's pre-activation. A forward's own flag (it stores one) is not a route's.
+        if (at_fold_preactivation && !forward_conv.direct_conv1d_fold) {
+            throw std::runtime_error("directConv1dBackward: only a fold's routes take a pre-activation.");
+        }
+        backward.direct_conv1d_fold_preactivation = at_fold_preactivation;
+        backward.direct_conv1d_fold_preactivation_node = UINT32_MAX;
+        return push(std::move(backward));
+    }
+
     uint32_t attentionBackward(ExprOp op,
                                uint32_t q,
                                uint32_t k,
@@ -2039,6 +2088,16 @@ class BackwardGraphBuilder {
         return push(std::move(node));
     }
 
+    uint32_t dropout(uint32_t value, uint32_t seed, uint32_t sequence, double probability) {
+        ExprNode node{};
+        node.op = ExprOp::DROPOUT;
+        node.lhs = value;
+        node.rhs = seed;
+        node.aux = sequence;
+        node.scalar_fp = probability;
+        return push(std::move(node));
+    }
+
     uint32_t neg(uint32_t value) { return unary(ExprOp::NEG, value); }
     uint32_t sin(uint32_t value) { return unary(ExprOp::SIN, value); }
     uint32_t cos(uint32_t value) { return unary(ExprOp::COS, value); }
@@ -2288,6 +2347,16 @@ class BackwardGraphBuilder {
     // its input tensor).
     uint32_t retainedForwardValue(uint32_t forward_node_index) { return forwardValueImpl(forward_node_index, false); }
 
+    // A direct Conv1D fold's pre-activation z, the sums before its bias and epilogue, as the real forward stored it: a
+    // backward input the forward's fold stage provides when it is stamped to retain it (the requirement is a
+    // MatmulEpilogueAux on the fold's node, as a fused GELU matmul's pre-activation).
+    uint32_t foldPreactivation(uint32_t forward_node_index) {
+        if (forward_node_index >= forward_expr.nodes.size()) {
+            throw std::runtime_error("Autodiff foldPreactivation node index out of range.");
+        }
+        return bindForwardEpilogueAuxInput(forward_expr.nodes[forward_node_index]);
+    }
+
     uint32_t forwardValueImpl(uint32_t forward_node_index, bool allow_recompute) {
         if (forward_node_index >= forward_expr.nodes.size()) {
             throw std::runtime_error("Autodiff forwardValue node index out of range.");
@@ -2475,7 +2544,7 @@ class BackwardGraphBuilder {
 
     const std::optional<uint32_t>& gradOf(uint32_t forward_node_index) const { return node_grads.at(forward_node_index); }
 
-    void setPackedRowMatmul(uint32_t node_idx, MatmulPackedRowBinding binding, uint64_t capacity) {
+    void setPackedRowMatmul(uint32_t node_idx, MatmulPackedRowBinding binding, uint64_t capacity, uint32_t column_groups = 1) {
         if (node_idx >= grad_expr.nodes.size()) {
             throw std::runtime_error("Autodiff packed-row matmul annotation node index out of range.");
         }
@@ -2485,6 +2554,7 @@ class BackwardGraphBuilder {
         }
         node.matmul_packed_row_binding = binding;
         node.matmul_packed_row_capacity = capacity;
+        node.matmul_column_groups = column_groups;
     }
 
     PhysicalExpression takeExpression() {
@@ -2525,8 +2595,12 @@ class BackwardGraphBuilder {
     }
 
     uint32_t bindForwardEpilogueAuxInput(const ExprNode& forward_node) {
-        if (!forward_node.matmul_forward_epilogue_aux || forward_node.matmul_epilogue != MatmulEpilogue::Gelu) {
-            throw std::runtime_error("Autodiff requested a matmul forward epilogue auxiliary value from a node that does not provide one.");
+        // A fused GELU matmul's pre-activation, or a direct Conv1D fold's: both are a second value of the node's own
+        // forward operation, in the node's output dtype and dimensions.
+        const bool gelu_matmul = forward_node.matmul_forward_epilogue_aux && forward_node.matmul_epilogue == MatmulEpilogue::Gelu;
+        const bool fold = forward_node.op == ExprOp::DIRECT_CONV1D && forward_node.direct_conv1d_fold;
+        if (!gelu_matmul && !fold) {
+            throw std::runtime_error("Autodiff requested a forward epilogue auxiliary value from a node that does not provide one.");
         }
 
         const uint32_t forward_node_index = static_cast<uint32_t>(&forward_node - forward_expr.nodes.data());
@@ -2980,6 +3054,14 @@ std::vector<uint64_t> inferMatmulOutputDims(const ExprNode& node,
     if (node.op == ExprOp::MATMUL) {
         if (aux_dims != nullptr) {
             throw std::runtime_error("Autodiff MATMUL shape inference does not accept an addend tensor.");
+        }
+        if (node.matmul_column_groups != 1) {
+            return columnGroupMatmulOutputDims(node.matmul_column_groups,
+                                               node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB,
+                                               lhs_dims,
+                                               rhs_dims,
+                                               node.transpose_lhs,
+                                               node.transpose_rhs);
         }
         return planBatchedMatmulShape(lhs_dims, rhs_dims, node.transpose_lhs, node.transpose_rhs).output_dimensions;
     }
@@ -3454,6 +3536,9 @@ std::vector<std::vector<uint64_t>> inferForwardNodeDims(
                 }
                 break;
             }
+            case ExprOp::DROPOUT:
+                node_dims[i] = node_dims[node.lhs];
+                break;
             case ExprOp::WHERE: {
                 std::vector<std::vector<uint64_t>> non_scalar_inputs;
                 if (!node_dims[node.lhs].empty()) {
@@ -3604,6 +3689,18 @@ std::vector<std::vector<uint64_t>> inferForwardNodeDims(
                 node_dims[i] = std::move(output_dims);
                 break;
             }
+            case ExprOp::DIRECT_CONV1D:
+                node_dims[i] = inferDirectConv1dOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
+                break;
+            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+                node_dims[i] = directConv1dInputGradientDims(node, node_dims[node.lhs]);
+                break;
+            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+                node_dims[i] = node_dims[node.rhs];
+                break;
+            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+                node_dims[i] = node_dims[node.alpha_node];
+                break;
             case ExprOp::RAGGED_CONV1D_CAUSAL: {
                 const std::vector<uint64_t>& values_dims = node_dims[node.lhs];
                 const std::vector<uint64_t>& filter_dims = node_dims[node.rhs];
@@ -4501,6 +4598,16 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
 
                     const uint32_t scaled = builder.mul(grad, sign_lhs);
                     addContributionToChild(node.lhs, scaled, node_dims);
+                }
+                break;
+            }
+
+            case ExprOp::DROPOUT: {
+                // d dropout(x) / dx is the same mask and scale: the incoming gradient dropped where x was.
+                if (node_reaches_requested_inputs.at(node.lhs)) {
+                    const uint32_t seed = builder.forwardValue(node.rhs);
+                    const uint32_t sequence = builder.forwardValue(node.aux);
+                    addContributionToChild(node.lhs, builder.dropout(grad, seed, sequence, node.scalar_fp), node_dims);
                 }
                 break;
             }
@@ -5795,7 +5902,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
 
                     if (node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsA &&
                         node.matmul_packed_row_capacity != 0) {
-                        builder.setPackedRowMatmul(lhs_grad, MatmulPackedRowBinding::RowsA, node.matmul_packed_row_capacity);
+                        builder.setPackedRowMatmul(
+                            lhs_grad, MatmulPackedRowBinding::RowsA, node.matmul_packed_row_capacity, node.matmul_column_groups);
                     }
                     lhs_grad = builder.buildScaledByGemmFactor(node.alpha_node, node.alpha_fp, lhs_grad);
                     const std::vector<uint64_t> lhs_grad_dims =
@@ -5830,7 +5938,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
 
                     if (node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsA &&
                         node.matmul_packed_row_capacity != 0) {
-                        builder.setPackedRowMatmul(rhs_grad, MatmulPackedRowBinding::RowsAAndRowsB, node.matmul_packed_row_capacity);
+                        builder.setPackedRowMatmul(
+                            rhs_grad, MatmulPackedRowBinding::RowsAAndRowsB, node.matmul_packed_row_capacity, node.matmul_column_groups);
                     }
                     rhs_grad = builder.buildScaledByGemmFactor(node.alpha_node, node.alpha_fp, rhs_grad);
                     const std::vector<uint64_t> rhs_grad_dims =
@@ -6502,6 +6611,121 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             case ExprOp::REDUCE_ARGMIN:
             case ExprOp::REDUCE_ARGMAX:
                 throw std::runtime_error("Thor expressions autodiff does not support backward for op " + opName(node.op) + ".");
+
+            case ExprOp::DIRECT_CONV1D: {
+                if (node.direct_conv1d_fold) {
+                    // The unfold: dPlanes[u, k * C_out + c] = dZ[u + pre - k * dilation, c] inside u's row, and dBias
+                    // = sum of dZ, dZ = dY * d result / d z taken at the fold's output y or at its pre-activation.
+                    // Nothing of the planes is read or retained; what the derivative is taken at stands where a
+                    // convolution's routes have x, behind the fold's row partition.
+                    const bool need_dplanes = node_reaches_requested_inputs.at(node.lhs);
+                    const bool need_dbias = forward_expr.nodes.at(node.aux).op != ExprOp::SCALAR_FP &&
+                                            node_reaches_requested_inputs.at(node.aux);
+                    if (!need_dplanes && !need_dbias) {
+                        break;
+                    }
+                    if (!has_forward_dims) {
+                        if (allow_shape_deferred_placeholders) {
+                            for (const uint32_t child : {node.lhs, node.aux}) {
+                                if (node_reaches_requested_inputs.at(child)) builder.addContribution(child, grad);
+                            }
+                            break;
+                        }
+                        throw std::runtime_error("Autodiff direct Conv1D fold backward requires forward shape information.");
+                    }
+                    const ExprNode& planes_marker = forward_expr.nodes.at(node.lhs);
+                    if (planes_marker.op != ExprOp::RAGGED_VALUEWISE_EXTENT || planes_marker.lhs >= forward_expr.nodes.size() ||
+                        planes_marker.rhs >= forward_expr.nodes.size() || !node.output_dtype.has_value()) {
+                        throw std::runtime_error("Autodiff direct Conv1D fold requires its planes' extent marker and a resolved output dtype.");
+                    }
+                    uint32_t dY = shapeGradLikeNodeOutput(grad, static_cast<uint32_t>(node_idx), node_dims);
+                    dY = builder.cast(dY, node.output_dtype.value());
+                    // Where the result does not give the epilogue's derivative (GELU, swish, ...), it is taken at
+                    // the pre-activation, which the forward's fold then stores: one more store, in training only.
+                    const ExprNode& bias_value = forward_expr.nodes.at(node.aux);
+                    const std::optional<DataType> bias_dtype =
+                        bias_value.output_dtype.has_value() ? bias_value.output_dtype : bias_value.input_tensor_dtype;
+                    if (bias_value.op != ExprOp::SCALAR_FP && !bias_dtype.has_value()) {
+                        throw std::runtime_error("Autodiff direct Conv1D fold requires a resolved bias dtype.");
+                    }
+                    const DirectConv1dBias kernel_bias = bias_value.op == ExprOp::SCALAR_FP
+                                                             ? DirectConv1dBias(bias_value.scalar_fp)
+                                                             : DirectConv1dBias(bias_dtype.value());
+                    const bool at_preactivation =
+                        directConv1dFoldBackwardNeedsPreactivation(node.direct_conv1d_epilogue, kernel_bias);
+                    const uint32_t derivative_at = at_preactivation ? builder.foldPreactivation(static_cast<uint32_t>(node_idx))
+                                                                    : builder.forwardValue(static_cast<uint32_t>(node_idx));
+                    const uint32_t y = builder.raggedValuewiseExtent(derivative_at,
+                                                                     builder.forwardValue(planes_marker.rhs),
+                                                                     node.ragged_runtime_batch_size,
+                                                                     node.ragged_runtime_max_active_values,
+                                                                     node.ragged_conv1d_output_channels,
+                                                                     node.output_dtype,
+                                                                     planes_marker.ragged_runtime_extent_source);
+                    const uint32_t no_filter = builder.scalar(0.0);
+                    const uint32_t bias = builder.forwardValue(node.aux);
+                    auto propagate = [&](uint32_t child, ExprOp route, const ExprNode& child_value) {
+                        if (!child_value.output_dtype.has_value()) {
+                            throw std::runtime_error("Autodiff direct Conv1D fold requires resolved plane and bias dtypes.");
+                        }
+                        uint32_t derivative = builder.directConv1dBackward(
+                            route, y, no_filter, dY, bias, node, child_value.output_dtype.value(), at_preactivation);
+                        const auto preferred_dtype = preferredGradValueDType(child_value);
+                        if (preferred_dtype.has_value() && preferred_dtype.value() != child_value.output_dtype.value()) {
+                            derivative = builder.cast(derivative, preferred_dtype.value());
+                        }
+                        addContributionToChild(child, derivative, forward_node_dims.at(child));
+                    };
+                    if (need_dplanes) propagate(node.lhs, ExprOp::DIRECT_CONV1D_BACKWARD_X, forward_expr.nodes.at(planes_marker.lhs));
+                    if (need_dbias) propagate(node.aux, ExprOp::DIRECT_CONV1D_BACKWARD_BIAS, forward_expr.nodes.at(node.aux));
+                    break;
+                }
+                const bool need_dx = node_reaches_requested_inputs.at(node.lhs);
+                const bool need_dw = node_reaches_requested_inputs.at(node.rhs);
+                const bool need_dbias = forward_expr.nodes.at(node.aux).op != ExprOp::SCALAR_FP &&
+                                        node_reaches_requested_inputs.at(node.aux);
+                if (!need_dx && !need_dw && !need_dbias) {
+                    break;
+                }
+                if (!has_forward_dims) {
+                    if (allow_shape_deferred_placeholders) {
+                        for (const uint32_t child : {node.lhs, node.rhs, node.aux}) {
+                            if (node_reaches_requested_inputs.at(child)) builder.addContribution(child, grad);
+                        }
+                        break;
+                    }
+                    throw std::runtime_error("Autodiff direct Conv1D backward requires forward shape information.");
+                }
+                // dY in the forward output's dtype, as the backward kernels read it. The routes recompute the
+                // pre-activation from x, the filter and the bias; nothing of the forward's is retained.
+                uint32_t dY = shapeGradLikeNodeOutput(grad, static_cast<uint32_t>(node_idx), node_dims);
+                if (node.output_dtype.has_value()) dY = builder.cast(dY, node.output_dtype.value());
+                const uint32_t x = builder.forwardValue(node.lhs);
+                const uint32_t filter = builder.forwardValue(node.rhs);
+                const uint32_t bias = builder.forwardValue(node.aux);
+                const bool ragged = node.ragged_runtime_max_active_values != 0;
+                const ExprNode& x_value = ragged ? forward_expr.nodes.at(forward_expr.nodes.at(node.lhs).lhs) : forward_expr.nodes.at(node.lhs);
+                auto propagate = [&](uint32_t child, ExprOp route, const ExprNode& child_value) {
+                    if (!child_value.output_dtype.has_value()) {
+                        throw std::runtime_error("Autodiff direct Conv1D requires resolved x, filter and bias dtypes.");
+                    }
+                    uint32_t derivative = builder.directConv1dBackward(route, x, filter, dY, bias, node, child_value.output_dtype.value());
+                    const auto preferred_dtype = preferredGradValueDType(child_value);
+                    if (preferred_dtype.has_value() && preferred_dtype.value() != child_value.output_dtype.value()) {
+                        derivative = builder.cast(derivative, preferred_dtype.value());
+                    }
+                    addContributionToChild(child, derivative, forward_node_dims.at(child));
+                };
+                if (need_dx) propagate(node.lhs, ExprOp::DIRECT_CONV1D_BACKWARD_X, x_value);
+                if (need_dw) propagate(node.rhs, ExprOp::DIRECT_CONV1D_BACKWARD_FILTER, forward_expr.nodes.at(node.rhs));
+                if (need_dbias) propagate(node.aux, ExprOp::DIRECT_CONV1D_BACKWARD_BIAS, forward_expr.nodes.at(node.aux));
+                break;
+            }
+
+            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+                throw std::runtime_error("Second-order autodiff through the direct Conv1D backward is not supported.");
 
             default:
                 throw std::runtime_error("buildBackwardOutputs encountered unknown ExprOp.");

@@ -876,6 +876,11 @@ static bool isRaggedConv1dCausalBackwardFilterOp(ExprOp op) {
 }
 static bool isRmsNormOp(ExprOp op) { return op == ExprOp::RMSNORM; }
 static bool isLayerNormOp(ExprOp op) { return op == ExprOp::LAYERNORM; }
+static bool isDirectConv1dOp(ExprOp op) { return op == ExprOp::DIRECT_CONV1D; }
+static bool isDirectConv1dBackwardOp(ExprOp op) {
+    return op == ExprOp::DIRECT_CONV1D_BACKWARD_X || op == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ||
+           op == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS;
+}
 static bool isLayerNormBackwardOp(ExprOp op) {
     return op == ExprOp::LAYERNORM_BACKWARD_X || op == ExprOp::LAYERNORM_BACKWARD_SCALE ||
            op == ExprOp::LAYERNORM_BACKWARD_BIAS;
@@ -1150,6 +1155,31 @@ static void validateRaggedRuntimeExtentConsumers(const PhysicalExpression& expr)
             continue;
         }
 
+        if (isDirectConv1dOp(node.op) || isDirectConv1dBackwardOp(node.op)) {
+            // A ragged direct Conv1D (and its gradients) reads its row partition through x's direct extent marker, over
+            // device offsets. dY, when it carries the extent, carries the same one.
+            const std::optional<DirectRaggedRuntimeExtent> extent = directRaggedRuntimeExtent(expr, node.lhs);
+            if (node.ragged_runtime_max_active_values == 0 || !extent.has_value() || ambiguous_partition ||
+                !dependency_offsets_slot.has_value() || extent->offsets_input_slot != dependency_offsets_slot.value()) {
+                throw std::runtime_error(
+                    "ragged direct Conv1D must receive its row partition through a direct RAGGED_VALUEWISE_EXTENT input operand.");
+            }
+            // A fold's gradients read the partition through the fold's output, where the derivative is taken.
+            const uint64_t marked_channels = node.direct_conv1d_fold && isDirectConv1dBackwardOp(node.op)
+                                                 ? node.ragged_conv1d_output_channels
+                                                 : node.ragged_conv1d_input_channels;
+            if (extent->source != RaggedRuntimeExtentSource::DEVICE_OFFSETS ||
+                extent->max_active_values != node.ragged_runtime_max_active_values ||
+                extent->batch_size != node.ragged_runtime_batch_size || extent->elements_per_value != marked_channels) {
+                throw std::runtime_error("ragged direct Conv1D row-partition metadata does not match its input's.");
+            }
+            // The stage consumes the runtime extent; its output is re-wrapped by RaggedExpression.
+            depends_on_ragged_extent[node_idx] = false;
+            ragged_offsets_input_slot[node_idx] = std::nullopt;
+            ambiguous_ragged_partition[node_idx] = false;
+            continue;
+        }
+
         if (isLayerNormOp(node.op)) {
             const std::optional<DirectRaggedRuntimeExtent> extent = directRaggedRuntimeExtent(expr, node.lhs);
             if (!extent.has_value() || ambiguous_partition || !dependency_offsets_slot.has_value() ||
@@ -1204,7 +1234,7 @@ static void validateRaggedRuntimeExtentConsumers(const PhysicalExpression& expr)
         }
 
         if (isRaggedConv1dCausalBackwardDataOp(node.op)) {
-            // T9A dgrad is an explicit consumer of the output-gradient row domain.
+            // Ragged Conv1D dgrad is an explicit consumer of the output-gradient row domain.
             // Its cuDNN backend reads a selected padded width, so the consumer
             // sanitizes dY immediately before the physical read. The incoming
             // ragged extent therefore terminates at this stage boundary and dX is
@@ -1236,7 +1266,7 @@ static void validateRaggedRuntimeExtentConsumers(const PhysicalExpression& expr)
         }
 
         if (isRaggedConv1dCausalBackwardFilterOp(node.op)) {
-            // T9B wgrad is a tail-observing consumer of both saved X and dY.
+            // Ragged Conv1D wgrad is a tail-observing consumer of both saved X and dY.
             // Both numeric operands must carry the same unambiguous canonical
             // row partition as the explicit offsets input. The dense dW output
             // does not carry a ragged runtime extent.
@@ -1323,50 +1353,6 @@ static void validateRaggedRuntimeExtentConsumers(const PhysicalExpression& expr)
             ragged_offsets_input_slot[node_idx] = std::nullopt;
             ambiguous_ragged_partition[node_idx] = false;
             continue;
-        }
-
-        if (node.op == ExprOp::CUDA_KERNEL_OUTPUT &&
-            node.cuda_kernel_spec_index < expr.cuda_kernel_expressions.size()) {
-            // The Thor ragged FullyConnected dropout post-op explicitly receives the
-            // canonical active-count/offsets carrier and bounds *every* forward and
-            // backward read/write by that active prefix. It consumes the implicit
-            // valuewise extent, just as packed GEMM does above. Generic custom CUDA
-            // kernels are NOT permitted to consume a ragged extent: their use of a
-            // similarly named input is not evidence that they respect active rows.
-            const auto& kernel = expr.cuda_kernel_expressions[node.cuda_kernel_spec_index];
-            const bool is_forward_dropout = kernel != nullptr &&
-                kernel->name() == "FullyConnected_output_dropout_postop" &&
-                kernel->entrypoint() == "thor_dropout_postop_forward";
-            const bool is_backward_dropout = kernel != nullptr &&
-                kernel->name() == "FullyConnected_output_dropout_postop_backward" &&
-                kernel->entrypoint() == "thor_dropout_postop_backward";
-            if ((is_forward_dropout || is_backward_dropout) && !ambiguous_partition &&
-                dependency_offsets_slot.has_value() &&
-                kernel->inputs().size() == node.cuda_kernel_input_nodes.size()) {
-                bool has_values = false;
-                bool matched_partition = false;
-                bool valid = true;
-                for (size_t input_idx = 0; input_idx < kernel->inputs().size(); ++input_idx) {
-                    const auto& spec = kernel->inputs()[input_idx];
-                    const uint32_t input_node = node.cuda_kernel_input_nodes[input_idx];
-                    if (spec.name == (is_forward_dropout ? "projected" : "dy")) {
-                        has_values = input_node < depends_on_ragged_extent.size() &&
-                            depends_on_ragged_extent[input_node];
-                    }
-                    if (spec.name == "active_count" || spec.name == "offsets") {
-                        const auto carrier_slot = directInputSlot(expr, input_node);
-                        matched_partition = carrier_slot.has_value() &&
-                            carrier_slot.value() == dependency_offsets_slot.value();
-                        if (!matched_partition) valid = false;
-                    }
-                }
-                if (valid && has_values && matched_partition) {
-                    depends_on_ragged_extent[node_idx] = false;
-                    ragged_offsets_input_slot[node_idx] = std::nullopt;
-                    ambiguous_ragged_partition[node_idx] = false;
-                    continue;
-                }
-            }
         }
 
         if (node.op == ExprOp::BROADCAST_TO) {
@@ -1577,6 +1563,8 @@ static const char* fusedOpTag(ExprOp op) {
             return "RAGGED_EXTENT";
         case ExprOp::WHERE:
             return "WHERE";
+        case ExprOp::DROPOUT:
+            return "DROPOUT";
         case ExprOp::NEG:
             return "NEG";
         case ExprOp::ABS:
@@ -1785,6 +1773,14 @@ static const char* fusedOpTag(ExprOp op) {
             return "RAGGED_CONV1D_CAUSAL_BWD_DATA";
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
             return "RAGGED_CONV1D_CAUSAL_BWD_FILTER";
+        case ExprOp::DIRECT_CONV1D:
+            return "DIRECT_CONV1D";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            return "DIRECT_CONV1D_BW_X";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            return "DIRECT_CONV1D_BW_FILTER";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+            return "DIRECT_CONV1D_BW_BIAS";
         default:
             throw std::runtime_error("Unsupported ExprOp tag, value: " + to_string((int)op));
     }
@@ -2422,13 +2418,13 @@ shared_ptr<CompiledRaggedConv1dCausal> EquationCompiler::compileRaggedConv1dCaus
     if (!isCanonicalRowPartitionOffsetDataType(offsetsDtype)) {
         throw std::runtime_error("Ragged causal Conv1D offsets dtype must be UINT32 or UINT64.");
     }
-    auto t7r6FrontendValueDTypeSupported = [](DataType dtype) {
+    auto raggedConv1dCudnnDTypeSupported = [](DataType dtype) {
         return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32;
     };
     const DataType outputDtype = node.output_dtype.value();
     const DataType computeDtype = node.compute_dtype.value();
-    if (!t7r6FrontendValueDTypeSupported(valuesDtype) || !t7r6FrontendValueDTypeSupported(filterDtype) ||
-        !t7r6FrontendValueDTypeSupported(outputDtype)) {
+    if (!raggedConv1dCudnnDTypeSupported(valuesDtype) || !raggedConv1dCudnnDTypeSupported(filterDtype) ||
+        !raggedConv1dCudnnDTypeSupported(outputDtype)) {
         throw std::runtime_error(
             "Ragged causal Conv1D uses the padded cuDNN Frontend backend and currently supports only FP16, BF16, "
             "and FP32 value/filter/output dtypes; no alternate convolution backend is used.");
@@ -3613,7 +3609,8 @@ shared_ptr<CompiledMatmul> EquationCompiler::compileMatmul(const PhysicalExpress
                                        node.ragged_runtime_batch_size,
                                        epilogue_aux_dtype,
                                        bgrad_output_dtype,
-                                       node.matmul_forward_epilogue_aux);
+                                       node.matmul_forward_epilogue_aux,
+                                       node.matmul_column_groups);
 }
 
 static bool isCudnnAttentionTensorDType(DataType dtype) {
@@ -5804,6 +5801,254 @@ static PhysicalExecutionStage buildLayerNormStage(
 }
 
 
+// A fold (direct_conv1d_fold) has no filter input: the tap planes (0), the bias when it is a tensor, then the offsets.
+// One DIRECT_CONV1D node as a stage. Local inputs: x (0; the values behind a ragged extent marker), the filter (1),
+// the bias when it is a tensor (2), then the ragged offsets (structural). A constant bias stays a local SCALAR_FP.
+static PhysicalExecutionStage buildDirectConv1dStage(const PhysicalExpression& expr,
+                                                     uint32_t node_idx,
+                                                     uint32_t output_value_id,
+                                                     const std::string& output_name,
+                                                     const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    const ExprNode& node = expr.nodes.at(node_idx);
+    if (!isDirectConv1dOp(node.op)) {
+        throw std::runtime_error("buildDirectConv1dStage called on a non-direct-Conv1D node.");
+    }
+    if (node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size() || node.aux >= expr.nodes.size()) {
+        throw std::runtime_error("Direct Conv1D node is missing its input, filter, or bias.");
+    }
+
+    PhysicalExpression stage_expr;
+    std::vector<uint32_t> input_value_ids;
+    auto add_local_input = [&](uint32_t parent_idx, bool structural_input) {
+        const ExprNode& parent = expr.nodes[parent_idx];
+        const uint32_t local_slot = static_cast<uint32_t>(stage_expr.inputs.size());
+        uint32_t value_id = UINT32_MAX;
+        std::optional<DataType> actual_input_dtype = std::nullopt;
+        auto out_it = node_output_value_id.find(parent_idx);
+        if (out_it != node_output_value_id.end()) {
+            value_id = out_it->second;
+            actual_input_dtype = parent.output_dtype;
+        } else if (parent.op == ExprOp::INPUT) {
+            value_id = parent.input_slot;
+            actual_input_dtype = parent.input_tensor_dtype.has_value() ? parent.input_tensor_dtype : parent.output_dtype;
+        } else {
+            throw std::runtime_error("Missing value id for a direct Conv1D input.");
+        }
+        if (!actual_input_dtype.has_value()) {
+            throw std::runtime_error("Direct Conv1D input parent is missing resolved dtype metadata.");
+        }
+        input_value_ids.push_back(value_id);
+        stage_expr.inputs.push_back(NamedInput{"__arg" + std::to_string(local_slot), local_slot, NamedInput::Kind::Tensor});
+        ExprNode input_node;
+        input_node.op = ExprOp::INPUT;
+        input_node.input_slot = local_slot;
+        input_node.input_tensor_dtype = actual_input_dtype.value();
+        input_node.output_dtype = structural_input ? actual_input_dtype : parent.output_dtype.value_or(actual_input_dtype.value());
+        input_node.compute_dtype = input_node.output_dtype;
+        input_node.backward_output_dtype = input_node.output_dtype;
+        input_node.backward_compute_dtype = input_node.output_dtype;
+        stage_expr.nodes.push_back(std::move(input_node));
+        return local_slot;
+    };
+
+    const std::optional<DirectRaggedRuntimeExtent> ragged_extent = directRaggedRuntimeExtent(expr, node.lhs);
+    ExprNode conv = node;
+    conv.lhs = add_local_input(ragged_extent.has_value() ? ragged_extent->values_node : node.lhs, false);
+    const bool fold = node.direct_conv1d_fold;
+    if (fold && expr.nodes[node.rhs].op != ExprOp::SCALAR_FP) {
+        throw std::runtime_error("A direct Conv1D fold's filter operand must be a scalar constant.");
+    }
+    if (!fold) {
+        conv.rhs = add_local_input(node.rhs, false);
+    }
+    const ExprNode& bias = expr.nodes[node.aux];
+    const bool constant_bias = bias.op == ExprOp::SCALAR_FP;
+    if (!constant_bias) {
+        conv.aux = add_local_input(node.aux, false);
+    }
+    if (ragged_extent.has_value()) {
+        conv.ragged_runtime_offsets_input_slot = add_local_input(ragged_extent->offsets_node, true);
+    }
+    if (constant_bias) {
+        ExprNode scalar = bias;
+        scalar.lhs = UINT32_MAX;
+        scalar.rhs = UINT32_MAX;
+        scalar.aux = UINT32_MAX;
+        conv.aux = static_cast<uint32_t>(stage_expr.nodes.size());
+        stage_expr.nodes.push_back(std::move(scalar));
+    }
+    if (fold) {
+        ExprNode scalar = expr.nodes[node.rhs];
+        scalar.lhs = UINT32_MAX;
+        scalar.rhs = UINT32_MAX;
+        scalar.aux = UINT32_MAX;
+        conv.rhs = static_cast<uint32_t>(stage_expr.nodes.size());
+        stage_expr.nodes.push_back(std::move(scalar));
+    }
+    stage_expr.nodes.push_back(std::move(conv));
+    const uint32_t local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+    stage_expr.output_node = local_node_idx;
+
+    return PhysicalExecutionStage{
+        .kind = PhysicalExecutionStage::Kind::DirectConv1d,
+        .expr = std::move(stage_expr),
+        .input_value_ids = std::move(input_value_ids),
+        .outputs = {CompiledStageOutput{.name = output_name, .local_node_idx = local_node_idx, .value_id = output_value_id}},
+    };
+}
+
+// A fold's routes have no filter input: y or the kept z, where the derivative is taken (0), dY (1), the bias when it is
+// a tensor, then the offsets.
+// One DIRECT_CONV1D_BACKWARD_* route as a stage (mergeDirectConv1dBackwardStages joins a convolution's routes). Local
+// inputs: x (0; the values behind a ragged extent marker), the filter (1), dY (2), the bias when it is a tensor (3),
+// then the ragged offsets (structural). A constant bias stays a local SCALAR_FP.
+static PhysicalExecutionStage buildDirectConv1dBackwardStage(const PhysicalExpression& expr,
+                                                             uint32_t node_idx,
+                                                             uint32_t output_value_id,
+                                                             const std::string& output_name,
+                                                             const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    const ExprNode& node = expr.nodes.at(node_idx);
+    if (!isDirectConv1dBackwardOp(node.op)) {
+        throw std::runtime_error("buildDirectConv1dBackwardStage called on a node that is not a direct Conv1D gradient.");
+    }
+    if (node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size() || node.aux >= expr.nodes.size() ||
+        node.alpha_node >= expr.nodes.size()) {
+        throw std::runtime_error("Direct Conv1D gradient is missing x, the filter, dY or the bias.");
+    }
+
+    PhysicalExpression stage_expr;
+    std::vector<uint32_t> input_value_ids;
+    auto add_local_input = [&](uint32_t parent_idx, bool structural_input) {
+        const ExprNode& parent = expr.nodes[parent_idx];
+        const uint32_t local_slot = static_cast<uint32_t>(stage_expr.inputs.size());
+        uint32_t value_id = UINT32_MAX;
+        std::optional<DataType> actual_input_dtype = std::nullopt;
+        if (const auto out_it = node_output_value_id.find(parent_idx); out_it != node_output_value_id.end()) {
+            value_id = out_it->second;
+            actual_input_dtype = parent.output_dtype;
+        } else if (parent.op == ExprOp::INPUT) {
+            value_id = parent.input_slot;
+            actual_input_dtype = parent.input_tensor_dtype.has_value() ? parent.input_tensor_dtype : parent.output_dtype;
+        } else {
+            throw std::runtime_error("Missing value id for a direct Conv1D gradient input.");
+        }
+        if (!actual_input_dtype.has_value()) {
+            throw std::runtime_error("Direct Conv1D gradient input parent is missing resolved dtype metadata.");
+        }
+        input_value_ids.push_back(value_id);
+        stage_expr.inputs.push_back(NamedInput{"__arg" + std::to_string(local_slot), local_slot, NamedInput::Kind::Tensor});
+        ExprNode input_node;
+        input_node.op = ExprOp::INPUT;
+        input_node.input_slot = local_slot;
+        input_node.input_tensor_dtype = actual_input_dtype.value();
+        input_node.output_dtype = structural_input ? actual_input_dtype : parent.output_dtype.value_or(actual_input_dtype.value());
+        input_node.compute_dtype = input_node.output_dtype;
+        input_node.backward_output_dtype = input_node.output_dtype;
+        input_node.backward_compute_dtype = input_node.output_dtype;
+        stage_expr.nodes.push_back(std::move(input_node));
+        return local_slot;
+    };
+
+    const std::optional<DirectRaggedRuntimeExtent> ragged_extent = directRaggedRuntimeExtent(expr, node.lhs);
+    ExprNode route = node;
+    route.lhs = add_local_input(ragged_extent.has_value() ? ragged_extent->values_node : node.lhs, false);
+    const bool fold = node.direct_conv1d_fold;
+    if (fold && (expr.nodes[node.rhs].op != ExprOp::SCALAR_FP || !ragged_extent.has_value())) {
+        throw std::runtime_error("A direct Conv1D fold's gradient takes a scalar for the filter and its output behind an extent marker.");
+    }
+    if (!fold) {
+        route.rhs = add_local_input(node.rhs, false);
+    }
+    const std::optional<DirectRaggedRuntimeExtent> dy_extent = directRaggedRuntimeExtent(expr, node.aux);
+    if (dy_extent.has_value() && (!ragged_extent.has_value() || dy_extent->offsets_input_slot != ragged_extent->offsets_input_slot)) {
+        throw std::runtime_error("Direct Conv1D gradient dY carries a row partition other than x's.");
+    }
+    route.aux = add_local_input(dy_extent.has_value() ? dy_extent->values_node : node.aux, false);
+    const ExprNode& bias = expr.nodes[node.alpha_node];
+    const bool constant_bias = bias.op == ExprOp::SCALAR_FP;
+    if (!constant_bias) {
+        route.alpha_node = add_local_input(node.alpha_node, false);
+    }
+    if (ragged_extent.has_value()) {
+        route.ragged_runtime_offsets_input_slot = add_local_input(ragged_extent->offsets_node, true);
+    }
+    if (constant_bias) {
+        ExprNode scalar = bias;
+        scalar.lhs = UINT32_MAX;
+        scalar.rhs = UINT32_MAX;
+        scalar.aux = UINT32_MAX;
+        route.alpha_node = static_cast<uint32_t>(stage_expr.nodes.size());
+        stage_expr.nodes.push_back(std::move(scalar));
+    }
+    if (fold) {
+        ExprNode scalar = expr.nodes[node.rhs];
+        scalar.lhs = UINT32_MAX;
+        scalar.rhs = UINT32_MAX;
+        scalar.aux = UINT32_MAX;
+        route.rhs = static_cast<uint32_t>(stage_expr.nodes.size());
+        stage_expr.nodes.push_back(std::move(scalar));
+    }
+    stage_expr.nodes.push_back(std::move(route));
+    const uint32_t local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+    stage_expr.output_node = local_node_idx;
+
+    return PhysicalExecutionStage{
+        .kind = PhysicalExecutionStage::Kind::DirectConv1dBackward,
+        .expr = std::move(stage_expr),
+        .input_value_ids = std::move(input_value_ids),
+        .outputs = {CompiledStageOutput{.name = output_name, .local_node_idx = local_node_idx, .value_id = output_value_id}},
+    };
+}
+
+// The routes of one convolution (same inputs, same forward metadata) become one stage: one backward launch writes
+// every gradient asked for.
+static std::string directConv1dBackwardMergeKey(const PhysicalExecutionStage& stage) {
+    const ExprNode& node = stage.expr.nodes.at(stage.expr.output_node);
+    std::string key = "direct_conv1d_bwd";
+    for (uint32_t value_id : stage.input_value_ids) key += ":" + std::to_string(value_id);
+    const ConvolutionSpatial1d& spatial = node.ragged_conv_spatial_1d;
+    key += ";s=" + std::to_string(spatial.stride) + ",d=" + std::to_string(spatial.dilation) + ",pre=" +
+           std::to_string(spatial.pre_padding) + ",post=" + std::to_string(spatial.post_padding);
+    key += ";in=" + std::to_string(node.ragged_conv1d_input_channels) + ",out=" + std::to_string(node.ragged_conv1d_output_channels) +
+           ",r=" + std::to_string(node.ragged_conv1d_kernel_width) + ",g=" + std::to_string(node.ragged_conv1d_groups);
+    key += ";batch=" + std::to_string(node.ragged_runtime_batch_size) + ",active=" + std::to_string(node.ragged_runtime_max_active_values);
+    const ExprNode& bias = stage.expr.nodes.at(node.alpha_node);
+    if (bias.op == ExprOp::SCALAR_FP) key += ";bias=" + formatFloatCanonical(bias.scalar_fp);
+    key += ";epilogue=" + node.direct_conv1d_epilogue;
+    if (node.direct_conv1d_fold) key += ";fold";
+    if (node.direct_conv1d_fold_preactivation) key += ";z";
+    return key;
+}
+
+static void mergeDirectConv1dBackwardStages(std::vector<PhysicalExecutionStage>& stages) {
+    std::unordered_map<std::string, size_t> first_by_key;
+    std::vector<PhysicalExecutionStage> merged;
+    merged.reserve(stages.size());
+    for (PhysicalExecutionStage& stage : stages) {
+        if (stage.kind != PhysicalExecutionStage::Kind::DirectConv1dBackward) {
+            merged.push_back(std::move(stage));
+            continue;
+        }
+        const std::string key = directConv1dBackwardMergeKey(stage);
+        const auto it = first_by_key.find(key);
+        if (it == first_by_key.end()) {
+            first_by_key.emplace(key, merged.size());
+            merged.push_back(std::move(stage));
+            continue;
+        }
+        PhysicalExecutionStage& target = merged.at(it->second);
+        if (stage.outputs.size() != 1 || stage.input_value_ids != target.input_value_ids) {
+            throw std::runtime_error("Direct Conv1D backward merge has incompatible input ownership.");
+        }
+        const uint32_t local_idx = static_cast<uint32_t>(target.expr.nodes.size());
+        target.expr.nodes.push_back(stage.expr.nodes.at(stage.expr.output_node));
+        CompiledStageOutput output = stage.outputs.front();
+        output.local_node_idx = local_idx;
+        target.outputs.push_back(std::move(output));
+    }
+    stages = std::move(merged);
+}
+
 static bool isEmbeddingRootFusionOp(ExprOp op) {
     switch (op) {
         case ExprOp::ADD:
@@ -7559,6 +7804,13 @@ static bool regionSupportsTiledTransposeMaterialization(const PhysicalExpression
     if (regionContainsShapeOnlyOp(expr, region_nodes)) {
         return false;
     }
+    // Dropout's mask follows each element's index (DropOutMask.h), which the tiled transpose emitter does not carry;
+    // such a region materializes in its own layout and is transposed after.
+    for (uint32_t node_idx : region_nodes) {
+        if (node_idx < expr.nodes.size() && expr.nodes[node_idx].op == ExprOp::DROPOUT) {
+            return false;
+        }
+    }
 
     // The tiled transpose materializer evaluates the fused expression in the
     // producer's logical row-major index space and only changes the final store
@@ -7579,6 +7831,32 @@ static bool isStorageAliasOp(ExprOp op) { return op == ExprOp::RESHAPE || op == 
 static bool isHostExtentMetadataAlias(const ExprNode& node) {
     return node.op == ExprOp::RAGGED_VALUEWISE_EXTENT &&
            node.ragged_runtime_extent_source == RaggedRuntimeExtentSource::HOST_EXTENT;
+}
+
+// An extent marker that needs no launch: HOST_EXTENT ones, and a DEVICE_OFFSETS one directly over a ragged direct
+// Conv1D's output or input gradient. Those stages write the active values of their packed output and nothing past them,
+// which is all the marker's identity kernel would copy, so the marker reuses the stage's output.
+// Likewise a DEVICE_OFFSETS marker directly over a packed-row matmul whose output rows are its packed rows (those of
+// A): the marker's kernel would copy the active rows the matmul has just written. The matmul also writes zero rows up
+// to its bucket, as it does behind a HOST_EXTENT marker; what lies past the active values is undefined either way.
+// Only a marker that is itself a stage boundary is asked: one with valuewise work fused onto it runs in that kernel.
+static bool isExtentMetadataAlias(const PhysicalExpression& expr, const ExprNode& node) {
+    if (isHostExtentMetadataAlias(node)) {
+        return true;
+    }
+    if (node.op != ExprOp::RAGGED_VALUEWISE_EXTENT || node.ragged_runtime_extent_source != RaggedRuntimeExtentSource::DEVICE_OFFSETS ||
+        node.lhs == UINT32_MAX || node.lhs >= expr.nodes.size()) {
+        return false;
+    }
+    const ExprNode& values = expr.nodes[node.lhs];
+    if (values.op == ExprOp::DIRECT_CONV1D || values.op == ExprOp::DIRECT_CONV1D_BACKWARD_X) {
+        return true;
+    }
+    const bool same_dtype = !node.output_dtype.has_value() || !values.output_dtype.has_value() ||
+                            node.output_dtype.value() == values.output_dtype.value();
+    return isMatmulOp(values.op) && values.matmul_packed_row_binding == MatmulPackedRowBinding::RowsA && !values.transpose_lhs &&
+           values.matmul_packed_row_capacity != 0 && values.matmul_packed_row_capacity == node.ragged_runtime_max_active_values &&
+           same_dtype;
 }
 
 static bool reshapeAliasPreservesDType(const PhysicalExpression& expr, uint32_t reshape_idx) {
@@ -7635,12 +7913,13 @@ static std::vector<uint32_t> computeNodeUseCounts(const PhysicalExpression& expr
         if (Expression::isBinaryOp(node.op)) {
             bump(node.rhs);
         }
-        if (node.op == ExprOp::WHERE) {
+        if (node.op == ExprOp::WHERE || node.op == ExprOp::DROPOUT) {
             bump(node.rhs);
             bump(node.aux);
         }
         if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
-            node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {
+            node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER || node.op == ExprOp::DIRECT_CONV1D ||
+            isDirectConv1dBackwardOp(node.op)) {
             bump(node.rhs);
             bump(node.aux);
         }
@@ -8093,8 +8372,8 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
             throw std::runtime_error("HOST_EXTENT metadata alias node index out of range.");
         }
         const ExprNode& marker = expr.nodes[marker_idx];
-        if (!isHostExtentMetadataAlias(marker)) {
-            throw std::runtime_error("emitHostExtentMetadataAlias called on a non-HOST_EXTENT marker.");
+        if (!isExtentMetadataAlias(expr, marker)) {
+            throw std::runtime_error("emitHostExtentMetadataAlias called on a marker that needs a launch.");
         }
         if (marker.lhs == UINT32_MAX || marker.lhs >= expr.nodes.size()) {
             throw std::runtime_error("HOST_EXTENT metadata alias is missing its values source.");
@@ -8431,7 +8710,7 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
         }
 
         const ExprNode& root = expr.nodes[root_idx];
-        if (isHostExtentMetadataAlias(root)) {
+        if (isExtentMetadataAlias(expr, root)) {
             emitHostExtentMetadataAlias(root_idx);
             return;
         }
@@ -8493,7 +8772,8 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
                 lhs_dependency_idx = peelExplicitTransposeChain(expr, root.lhs, ignored);
                 rhs_dependency_idx = peelExplicitTransposeChain(expr, root.rhs, ignored);
             }
-            if (isMatmulOp(root.op) || isRmsNormOp(root.op) || isLayerNormOp(root.op)) {
+            if (isMatmulOp(root.op) || isRmsNormOp(root.op) || isLayerNormOp(root.op) || isDirectConv1dOp(root.op) ||
+                isDirectConv1dBackwardOp(root.op)) {
                 if (const auto extent = directRaggedRuntimeExtent(expr, lhs_dependency_idx); extent.has_value()) {
                     lhs_dependency_idx = extent->values_node;
                 }
@@ -8516,8 +8796,10 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
                 root.op == ExprOp::SEGMENTED_SCAN || isSegmentedReduceOp(root.op) || isAttentionOp(root.op) || isAttentionBackwardOp(root.op) ||
                 isLayerNormOp(root.op) || isLayerNormBackwardOp(root.op) || isRmsNormBackwardOp(root.op) || root.op == ExprOp::RAGGED_SOFTMAX_BACKWARD ||
                 isConvolutionOp(root.op) || isRaggedConv1dCausalBackwardDataOp(root.op) ||
-                isRaggedConv1dCausalBackwardFilterOp(root.op)) {
-                if (!grouped_rope_roots.contains(rhs_dependency_idx)) {
+                isRaggedConv1dCausalBackwardFilterOp(root.op) || isDirectConv1dOp(root.op) || isDirectConv1dBackwardOp(root.op)) {
+                // A fold's filter operand is a scalar constant inside its stage, as a constant bias is.
+                if (!grouped_rope_roots.contains(rhs_dependency_idx) &&
+                    !((isDirectConv1dOp(root.op) || isDirectConv1dBackwardOp(root.op)) && root.direct_conv1d_fold)) {
                     ensureBoundaryParentEmitted(rhs_dependency_idx, "rhs");
                 }
             }
@@ -8529,6 +8811,20 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
             if (root.op == ExprOp::SEGMENTED_SCAN_MIN_BACKWARD || root.op == ExprOp::SEGMENTED_SCAN_MAX_BACKWARD ||
                 root.op == ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD || root.op == ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD) {
                 ensureBoundaryParentEmitted(root.aux, "offsets");
+            }
+            if (isDirectConv1dOp(root.op) && expr.nodes.at(root.aux).op != ExprOp::SCALAR_FP) {
+                ensureBoundaryParentEmitted(root.aux, "bias");
+            }
+            if (isDirectConv1dBackwardOp(root.op)) {
+                // A ragged dY is read through its extent marker's values (the stage reads active values only).
+                uint32_t dy_dependency_idx = root.aux;
+                if (const auto extent = directRaggedRuntimeExtent(expr, dy_dependency_idx); extent.has_value()) {
+                    dy_dependency_idx = extent->values_node;
+                }
+                ensureBoundaryParentEmitted(dy_dependency_idx, "dY");
+                if (expr.nodes.at(root.alpha_node).op != ExprOp::SCALAR_FP) {
+                    ensureBoundaryParentEmitted(root.alpha_node, "bias");
+                }
             }
             if (root.op == ExprOp::ATTENTION && root.attention_use_bias) {
                 ensureBoundaryParentEmitted(root.alpha_node, "bias");
@@ -8637,6 +8933,10 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
                 planned.stages.push_back(buildSoftmaxStage(expr, root_idx, stage_out_id, "", node_output_value_id));
             } else if (isRmsNormOp(root.op)) {
                 planned.stages.push_back(buildRmsNormStage(expr, root_idx, stage_out_id, "", node_output_value_id));
+            } else if (isDirectConv1dOp(root.op)) {
+                planned.stages.push_back(buildDirectConv1dStage(expr, root_idx, stage_out_id, "", node_output_value_id));
+            } else if (isDirectConv1dBackwardOp(root.op)) {
+                planned.stages.push_back(buildDirectConv1dBackwardStage(expr, root_idx, stage_out_id, "", node_output_value_id));
             } else if (isLayerNormOp(root.op)) {
                 planned.stages.push_back(buildLayerNormStage(expr, root_idx, stage_out_id, "", node_output_value_id));
             } else if (isLayerNormBackwardOp(root.op)) {
@@ -8744,7 +9044,7 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
             continue;
         }
 
-        if (isHostExtentMetadataAlias(root)) {
+        if (isExtentMetadataAlias(expr, root)) {
             const uint32_t value_id = emitHostExtentMetadataAlias(named_output.node_idx);
             planned.final_outputs.push_back(CompiledStageOutput{
                 .name = named_output.name,
@@ -8873,7 +9173,8 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
                 lhs_dependency_idx = peelExplicitTransposeChain(expr, root.lhs, ignored);
                 rhs_dependency_idx = peelExplicitTransposeChain(expr, root.rhs, ignored);
             }
-            if (isMatmulOp(root.op) || isRmsNormOp(root.op) || isLayerNormOp(root.op)) {
+            if (isMatmulOp(root.op) || isRmsNormOp(root.op) || isLayerNormOp(root.op) || isDirectConv1dOp(root.op) ||
+                isDirectConv1dBackwardOp(root.op)) {
                 if (const auto extent = directRaggedRuntimeExtent(expr, lhs_dependency_idx); extent.has_value()) {
                     lhs_dependency_idx = extent->values_node;
                 }
@@ -8896,8 +9197,10 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
                 root.op == ExprOp::SEGMENTED_SCAN || isSegmentedReduceOp(root.op) || isAttentionOp(root.op) || isAttentionBackwardOp(root.op) ||
                 isLayerNormOp(root.op) || isLayerNormBackwardOp(root.op) || isRmsNormBackwardOp(root.op) || isConvolutionOp(root.op) ||
                 isRaggedConv1dCausalBackwardDataOp(root.op) ||
-                isRaggedConv1dCausalBackwardFilterOp(root.op)) {
-                if (!grouped_rope_roots.contains(rhs_dependency_idx)) {
+                isRaggedConv1dCausalBackwardFilterOp(root.op) || isDirectConv1dOp(root.op) || isDirectConv1dBackwardOp(root.op)) {
+                // A fold's filter operand is a scalar constant inside its stage, as a constant bias is.
+                if (!grouped_rope_roots.contains(rhs_dependency_idx) &&
+                    !((isDirectConv1dOp(root.op) || isDirectConv1dBackwardOp(root.op)) && root.direct_conv1d_fold)) {
                     ensureBoundaryParentEmitted(rhs_dependency_idx, "rhs");
                 }
             }
@@ -8909,6 +9212,20 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
             if (root.op == ExprOp::SEGMENTED_SCAN_MIN_BACKWARD || root.op == ExprOp::SEGMENTED_SCAN_MAX_BACKWARD ||
                 root.op == ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD || root.op == ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD) {
                 ensureBoundaryParentEmitted(root.aux, "offsets");
+            }
+            if (isDirectConv1dOp(root.op) && expr.nodes.at(root.aux).op != ExprOp::SCALAR_FP) {
+                ensureBoundaryParentEmitted(root.aux, "bias");
+            }
+            if (isDirectConv1dBackwardOp(root.op)) {
+                // A ragged dY is read through its extent marker's values (the stage reads active values only).
+                uint32_t dy_dependency_idx = root.aux;
+                if (const auto extent = directRaggedRuntimeExtent(expr, dy_dependency_idx); extent.has_value()) {
+                    dy_dependency_idx = extent->values_node;
+                }
+                ensureBoundaryParentEmitted(dy_dependency_idx, "dY");
+                if (expr.nodes.at(root.alpha_node).op != ExprOp::SCALAR_FP) {
+                    ensureBoundaryParentEmitted(root.alpha_node, "bias");
+                }
             }
             if (root.op == ExprOp::ATTENTION && root.attention_use_bias) {
                 ensureBoundaryParentEmitted(root.alpha_node, "bias");
@@ -9031,6 +9348,12 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
             } else if (isRmsNormOp(root.op)) {
                 planned.stages.push_back(
                     buildRmsNormStage(expr, named_output.node_idx, stage_out_id, named_output.name, node_output_value_id));
+            } else if (isDirectConv1dOp(root.op)) {
+                planned.stages.push_back(
+                    buildDirectConv1dStage(expr, named_output.node_idx, stage_out_id, named_output.name, node_output_value_id));
+            } else if (isDirectConv1dBackwardOp(root.op)) {
+                planned.stages.push_back(
+                    buildDirectConv1dBackwardStage(expr, named_output.node_idx, stage_out_id, named_output.name, node_output_value_id));
             } else if (isLayerNormOp(root.op)) {
                 planned.stages.push_back(
                     buildLayerNormStage(expr, named_output.node_idx, stage_out_id, named_output.name, node_output_value_id));
@@ -9129,6 +9452,7 @@ static PlannedExecution planExecution(const PhysicalOutputs& outputs) {
     }
 
     mergeLayerNormBackwardStages(planned.stages);
+    mergeDirectConv1dBackwardStages(planned.stages);
     mergeRmsNormBackwardStages(planned.stages);
     mergeAttentionBackwardStages(planned.stages);
 
@@ -9354,6 +9678,26 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                 compiled->stages.emplace_back(rms_norm, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
                 break;
             }
+            case PhysicalExecutionStage::Kind::DirectConv1d: {
+                std::shared_ptr<CompiledDirectConv1d> direct_conv1d = compileDirectConv1dStage(stage.expr);
+                // A fold has no filter input.
+                const size_t expected_inputs =
+                    (direct_conv1d->fold ? 1u : 2u) + (direct_conv1d->hasBiasTensor() ? 1u : 0u) + (direct_conv1d->ragged() ? 1u : 0u);
+                if (stage.input_value_ids.size() != expected_inputs || stage.outputs.size() != 1) {
+                    throw std::runtime_error("DirectConv1d compiler stage input or output count does not match its compiled binding.");
+                }
+                compiled->stages.emplace_back(
+                    stage.expr, direct_conv1d, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
+                break;
+            }
+            case PhysicalExecutionStage::Kind::DirectConv1dBackward: {
+                std::shared_ptr<CompiledDirectConv1dBackward> backward = compileDirectConv1dBackwardStage(stage.expr);
+                if (stage.input_value_ids.size() != backward->stageInputCount() || stage.outputs.empty() || stage.outputs.size() > 3) {
+                    throw std::runtime_error("DirectConv1dBackward compiler stage input or output count does not match its compiled binding.");
+                }
+                compiled->stages.emplace_back(stage.expr, backward, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
+                break;
+            }
             case PhysicalExecutionStage::Kind::LayerNorm: {
                 std::shared_ptr<CompiledLayerNorm> layer_norm = compileLayerNorm(stage.expr);
                 compiled->stages.emplace_back(layer_norm, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
@@ -9429,7 +9773,7 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
 #endif
     }
 
-    // T8A: a pure RAGGED_VALUEWISE_EXTENT stage is metadata, not a
+    // A pure RAGGED_VALUEWISE_EXTENT stage is metadata, not a
     // physical value transform. When its values operand already has a retained
     // padded representation, propagate that representation through the marker
     // so stamping can elide the identity kernel and defer packed materialization
@@ -9475,17 +9819,17 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
         if (existing_it == compiled->padded_ragged_values.end()) {
             compiled->padded_ragged_values.emplace(output_key, std::move(propagated));
         } else if (existing_it->second != propagated) {
-            throw std::runtime_error("T8A extent-marker output already has a conflicting padded-ragged representation.");
+            throw std::runtime_error("Extent-marker output already has a conflicting padded-ragged representation.");
         }
         if (ragged_backward_retention_seed_value_ids.contains(source_value_id)) {
-            // Preserve T9C's authoritative backward-region seed across a pure
+            // Preserve the dgrad output's authoritative backward-region seed across a pure
             // runtime-extent marker in case planning materializes that marker as
             // its own metadata stage instead of fusing it into the derivative.
             ragged_backward_retention_seed_value_ids.insert(stage.outputs[0].value_id);
         }
     }
 
-    // T8B/T9C: retain padded-ragged physical values through shape-preserving
+    // Retain padded-ragged physical values through shape-preserving
     // active-local fused regions that are semantically connected to a ragged
     // Conv1D or ragged Conv1D dgrad. Forward and backward deliberately share
     // one physical contract: inactive tails are undefined, and no sanitation is
@@ -9499,14 +9843,14 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
     // backward only through candidate fused producers. Runtime stamping still
     // validates actual operand shapes, so bias/scalar producer branches that
     // are reached by this conservative graph walk simply remain packed.
-    struct T8bFusedInfo {
+    struct PaddedPointwiseInfo {
         std::optional<uint32_t> marker_offsets_value_id;
         uint64_t marker_elements_per_value = 0;
     };
-    // T8B/T9C retained pointwise contract. This list describes *physical locality*,
+    // Retained padded pointwise contract. This list describes *physical locality*,
     // not differentiability: every output element produced by one of these ops
     // depends only on values at the same logical element (plus scalar/channel
-    // broadcasts). T8B uses that property in forward regions; T9C deliberately
+    // broadcasts). Forward regions use that property; backward regions deliberately
     // reuses the exact same property for autodiff-generated local derivatives.
     // Reductions, normalization, scans, views that change element identity, and
     // other neighborhood/partition-observing operations must remain boundaries.
@@ -9581,7 +9925,7 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
         }
     };
 
-    std::vector<std::optional<T8bFusedInfo>> t8b_info(compiled->stages.size());
+    std::vector<std::optional<PaddedPointwiseInfo>> padded_pointwise_info(compiled->stages.size());
     std::unordered_map<uint32_t, uint32_t> t8b_candidate_producer_by_value_id;
     for (uint32_t stage_idx = 0; stage_idx < compiled->stages.size(); ++stage_idx) {
         const CompiledExecutionStage& stage = compiled->stages[stage_idx];
@@ -9601,13 +9945,13 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                 ++value_ops;
             }
         }
-        // A pure extent marker remains T8A metadata and must not turn into a
+        // A pure extent marker remains metadata and must not turn into a
         // physical pointwise launch.
         if (!supported || value_ops == 0) {
             continue;
         }
 
-        T8bFusedInfo info;
+        PaddedPointwiseInfo info;
         for (const CompiledStageOutput& output : stage.outputs) {
             if (output.local_node_idx >= stage.expr.nodes.size()) {
                 supported = false;
@@ -9640,13 +9984,13 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
         if (!supported) {
             continue;
         }
-        t8b_info[stage_idx] = info;
+        padded_pointwise_info[stage_idx] = info;
         for (const CompiledStageOutput& output : stage.outputs) {
             t8b_candidate_producer_by_value_id.emplace(output.value_id, stage_idx);
         }
     }
 
-    auto sameT8bStructuralLayout = [](const CompiledPaddedRaggedValueRepresentation& lhs,
+    auto samePaddedStructuralLayout = [](const CompiledPaddedRaggedValueRepresentation& lhs,
                                       const CompiledPaddedRaggedValueRepresentation& rhs) {
         return lhs.offsets_value_id == rhs.offsets_value_id &&
                lhs.layout.offset_dtype == rhs.layout.offset_dtype &&
@@ -9680,7 +10024,7 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                 }
                 if (!seed.has_value()) {
                     seed = representation;
-                } else if (!sameT8bStructuralLayout(seed.value(), representation)) {
+                } else if (!samePaddedStructuralLayout(seed.value(), representation)) {
                     // One logical output participates in multiple incompatible
                     // row partitions. Keep this producer packed and let each
                     // downstream ragged region establish its own entry adapter.
@@ -9691,12 +10035,12 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
         return seed;
     };
 
-    struct T8bDesiredStage {
+    struct PaddedPointwiseDesiredStage {
         uint32_t offsets_value_id = UINT32_MAX;
         CompiledPaddedRaggedValueRepresentation anchor;
         bool blocked = false;
     };
-    std::vector<std::optional<T8bDesiredStage>> desired(compiled->stages.size());
+    std::vector<std::optional<PaddedPointwiseDesiredStage>> desired(compiled->stages.size());
     auto offsetsInputIsStructuralOnly = [](const CompiledExecutionStage& stage, uint32_t offsets_value_id) {
         std::unordered_set<uint32_t> offsets_input_nodes;
         for (uint32_t node_idx = 0; node_idx < stage.expr.nodes.size(); ++node_idx) {
@@ -9717,14 +10061,14 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
         return true;
     };
     auto mergeDesired = [&](uint32_t stage_idx, const CompiledPaddedRaggedValueRepresentation& anchor) {
-        if (stage_idx >= desired.size() || !t8b_info[stage_idx].has_value()) {
+        if (stage_idx >= desired.size() || !padded_pointwise_info[stage_idx].has_value()) {
             return false;
         }
         const CompiledExecutionStage& stage = compiled->stages[stage_idx];
         if (!offsetsInputIsStructuralOnly(stage, anchor.offsets_value_id)) {
             return false;
         }
-        const T8bFusedInfo& info = t8b_info[stage_idx].value();
+        const PaddedPointwiseInfo& info = padded_pointwise_info[stage_idx].value();
         if (info.marker_offsets_value_id.has_value() && info.marker_offsets_value_id.value() != anchor.offsets_value_id) {
             return false;
         }
@@ -9732,14 +10076,14 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
             return false;
         }
         if (!desired[stage_idx].has_value()) {
-            desired[stage_idx] = T8bDesiredStage{anchor.offsets_value_id, anchor, false};
+            desired[stage_idx] = PaddedPointwiseDesiredStage{anchor.offsets_value_id, anchor, false};
             return true;
         }
-        T8bDesiredStage& existing = desired[stage_idx].value();
+        PaddedPointwiseDesiredStage& existing = desired[stage_idx].value();
         if (existing.blocked) {
             return false;
         }
-        if (!sameT8bStructuralLayout(existing.anchor, anchor)) {
+        if (!samePaddedStructuralLayout(existing.anchor, anchor)) {
             // Valid graph, but this fused producer feeds incompatible ragged
             // partitions. It is a representation boundary, not an error.
             existing.blocked = true;
@@ -9749,17 +10093,17 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
     };
 
     // Seed from outputs that were already assigned a padded representation by
-    // Conv1D/T8A. A root input may have such capability too, but roots are never
+    // a ragged Conv1D. A root input may have such capability too, but roots are never
     // candidate stage outputs, which avoids accidentally converting an ordinary
     // dense branch just because the same input also feeds a ragged Conv1D.
     for (uint32_t stage_idx = 0; stage_idx < compiled->stages.size(); ++stage_idx) {
-        if (!t8b_info[stage_idx].has_value()) {
+        if (!padded_pointwise_info[stage_idx].has_value()) {
             continue;
         }
         const CompiledExecutionStage& stage = compiled->stages[stage_idx];
         std::optional<CompiledPaddedRaggedValueRepresentation> seed = uniqueOutputSeed(stage);
-        if (!seed.has_value() && t8b_info[stage_idx]->marker_offsets_value_id.has_value()) {
-            const uint32_t offsets_value_id = t8b_info[stage_idx]->marker_offsets_value_id.value();
+        if (!seed.has_value() && padded_pointwise_info[stage_idx]->marker_offsets_value_id.has_value()) {
+            const uint32_t offsets_value_id = padded_pointwise_info[stage_idx]->marker_offsets_value_id.value();
             for (uint32_t input_value_id : stage.input_value_ids) {
                 std::optional<CompiledPaddedRaggedValueRepresentation> candidate =
                     representationForValueAndOffsets(input_value_id, offsets_value_id);
@@ -9768,14 +10112,14 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                 }
                 if (!seed.has_value()) {
                     seed = candidate;
-                } else if (!sameT8bStructuralLayout(seed.value(), candidate.value())) {
+                } else if (!samePaddedStructuralLayout(seed.value(), candidate.value())) {
                     seed.reset();
                     break;
                 }
             }
         }
         if (!seed.has_value()) {
-            // T9C: a ragged Conv1D dgrad output is an authoritative retained
+            // A ragged Conv1D dgrad output is an authoritative retained
             // backward value. Allow an immediately consuming active-local stage
             // to inherit that representation even when the pointwise result is
             // itself the public gradient and therefore has no downstream Conv1D
@@ -9795,7 +10139,7 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                     }
                     if (!dgrad_seed.has_value()) {
                         dgrad_seed = representation;
-                    } else if (!sameT8bStructuralLayout(dgrad_seed.value(), representation)) {
+                    } else if (!samePaddedStructuralLayout(dgrad_seed.value(), representation)) {
                         incompatible_dgrad_seeds = true;
                     }
                 }
@@ -9813,7 +10157,7 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
     // before Conv1D can remain in the same physical region. The propagated
     // representation is only a capability; stamping still checks the actual
     // tensor shape and leaves bias/scalar producer branches packed.
-    auto propagateDesiredT8bBackward = [&]() {
+    auto propagateDesiredPaddedLayoutsBackward = [&]() {
         bool any_changed = false;
         bool changed = true;
         while (changed) {
@@ -9836,17 +10180,17 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
         }
         return any_changed;
     };
-    (void)propagateDesiredT8bBackward();
+    (void)propagateDesiredPaddedLayoutsBackward();
 
-    // Materialize the T8B/T9C active-local compatibility region. Normalization is an explicit
+    // Materialize the retained active-local compatibility region. Normalization is an explicit
     // representation boundary because the current cuDNN RMSNorm/LayerNorm plans reject
     // the strided normalized feature dimension exposed by retained [B,C,1,W] storage.
-    auto materializeDesiredT8bCapabilities = [&]() {
+    auto materializeDesiredPaddedCapabilities = [&]() {
         bool changed = false;
         for (uint32_t stage_idx = 0; stage_idx < compiled->stages.size(); ++stage_idx) {
             if (!desired[stage_idx].has_value() || desired[stage_idx]->blocked) continue;
             const CompiledExecutionStage& stage = compiled->stages[stage_idx];
-            const T8bDesiredStage& stage_desired = desired[stage_idx].value();
+            const PaddedPointwiseDesiredStage& stage_desired = desired[stage_idx].value();
             for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
                 CompiledPaddedRaggedValueRepresentation representation =
                     representationWithDType(stage_desired.anchor, stage.outputDType(output_idx));
@@ -9858,21 +10202,21 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                     changed = true;
                 } else if (existing_it->second != representation) {
                     throw std::runtime_error(
-                        "T8B retained pointwise output has a conflicting padded-ragged representation.");
+                        "Retained pointwise output has a conflicting padded-ragged representation.");
                 }
             }
         }
         return changed;
     };
-    (void)materializeDesiredT8bCapabilities();
+    (void)materializeDesiredPaddedCapabilities();
 
-    auto insertT8bRepresentation = [&](uint32_t value_id,
+    auto insertPaddedRepresentation = [&](uint32_t value_id,
                                        const CompiledPaddedRaggedValueRepresentation& representation) {
         const uint64_t key = paddedRaggedRepresentationKey(value_id, representation.offsets_value_id);
         auto [it, inserted] = compiled->padded_ragged_values.emplace(key, representation);
         if (!inserted && it->second != representation) {
             throw std::runtime_error(
-                "T8B encountered conflicting padded-ragged physical representations for one logical value.");
+                "Encountered conflicting padded-ragged physical representations for one logical value.");
         }
     };
 
@@ -9881,12 +10225,12 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
             continue;
         }
         const CompiledExecutionStage& stage = compiled->stages[stage_idx];
-        const T8bDesiredStage& stage_desired = desired[stage_idx].value();
+        const PaddedPointwiseDesiredStage& stage_desired = desired[stage_idx].value();
         if (stage.flat->input_dtypes.size() != stage.input_value_ids.size()) {
-            throw std::runtime_error("T8B fused stage input dtype metadata is inconsistent.");
+            throw std::runtime_error("Fused stage input dtype metadata is inconsistent.");
         }
         for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-            insertT8bRepresentation(
+            insertPaddedRepresentation(
                 stage.outputs[output_idx].value_id,
                 representationWithDType(stage_desired.anchor, stage.outputDType(output_idx)));
         }

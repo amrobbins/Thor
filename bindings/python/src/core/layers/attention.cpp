@@ -206,10 +206,7 @@ void bind_attention(nb::module_& layers) {
            std::optional<Tensor> rope_key_position_offsets,
            float output_dropout_probability,
            std::optional<int64_t> output_dropout_seed,
-           nb::object residual_input,
-           std::optional<float> dropout_probability,
-           std::optional<int64_t> dropout_seed,
-           std::optional<int64_t> dropout_offset) {
+           nb::object residual_input) {
             if (num_heads == 0) {
                 throw nb::value_error("Attention instance: num_heads must be > 0.");
             }
@@ -225,37 +222,13 @@ void bind_attention(nb::module_& layers) {
             if (output_features.has_value() && output_features.value() == 0) {
                 throw nb::value_error("Attention instance: output_features must be > 0.");
             }
-            float effective_sdpa_dropout_probability = sdpa_dropout_probability;
-            if (dropout_probability.has_value()) {
-                if (sdpa_dropout_probability != 0.0f && sdpa_dropout_probability != dropout_probability.value()) {
-                    throw nb::value_error(
-                        "Attention instance: sdpa_dropout_probability and legacy dropout_probability disagree.");
-                }
-                effective_sdpa_dropout_probability = dropout_probability.value();
-            }
-            if (!std::isfinite(effective_sdpa_dropout_probability) || effective_sdpa_dropout_probability < 0.0f ||
-                effective_sdpa_dropout_probability >= 1.0f) {
+            if (!std::isfinite(sdpa_dropout_probability) || sdpa_dropout_probability < 0.0f ||
+                sdpa_dropout_probability >= 1.0f) {
                 throw nb::value_error("Attention instance: sdpa_dropout_probability must be finite and in [0, 1).");
             }
             if (!std::isfinite(output_dropout_probability) || output_dropout_probability < 0.0f ||
                 output_dropout_probability >= 1.0f) {
                 throw nb::value_error("Attention instance: output_dropout_probability must be finite and in [0, 1).");
-            }
-            std::optional<int64_t> effective_sdpa_dropout_seed = sdpa_dropout_seed;
-            if (dropout_seed.has_value()) {
-                if (sdpa_dropout_seed.has_value() && sdpa_dropout_seed.value() != dropout_seed.value()) {
-                    throw nb::value_error(
-                        "Attention instance: sdpa_dropout_seed and legacy dropout_seed disagree.");
-                }
-                effective_sdpa_dropout_seed = dropout_seed.value();
-            }
-            int64_t effective_sdpa_dropout_offset = sdpa_dropout_offset;
-            if (dropout_offset.has_value()) {
-                if (sdpa_dropout_offset != 0 && sdpa_dropout_offset != dropout_offset.value()) {
-                    throw nb::value_error(
-                        "Attention instance: sdpa_dropout_offset and legacy dropout_offset disagree.");
-                }
-                effective_sdpa_dropout_offset = dropout_offset.value();
             }
             if (query_sequence_lengths.has_value() != key_value_sequence_lengths.has_value()) {
                 throw nb::value_error(
@@ -333,11 +306,10 @@ void bind_attention(nb::module_& layers) {
             if (attention_scale.has_value()) {
                 builder.attentionScale(attention_scale.value());
             }
-            if (effective_sdpa_dropout_probability != 0.0f) {
-                builder.sdpaDropoutProbability(effective_sdpa_dropout_probability)
-                    .sdpaDropoutOffset(effective_sdpa_dropout_offset);
-                if (effective_sdpa_dropout_seed.has_value()) {
-                    builder.sdpaDropoutSeed(effective_sdpa_dropout_seed.value());
+            if (sdpa_dropout_probability != 0.0f) {
+                builder.sdpaDropoutProbability(sdpa_dropout_probability).sdpaDropoutOffset(sdpa_dropout_offset);
+                if (sdpa_dropout_seed.has_value()) {
+                    builder.sdpaDropoutSeed(sdpa_dropout_seed.value());
                 }
             }
             if (output_dropout_probability != 0.0f) {
@@ -450,9 +422,6 @@ void bind_attention(nb::module_& layers) {
         "output_dropout_probability"_a = 0.0f,
         "output_dropout_seed"_a.none() = nb::none(),
         "residual_input"_a = nb::none(),
-        "dropout_probability"_a.none() = nb::none(),
-        "dropout_seed"_a.none() = nb::none(),
-        "dropout_offset"_a.none() = nb::none(),
         R"nbdoc(
 Public transformer attention layer built from learned Q/K/V/O projections and the
 cuDNN scaled-dot-product attention stage.
@@ -504,8 +473,7 @@ Supported features for FP16/BF16:
   output shape, storage dtype, and placement; Thor does not insert conversions.
 * ``sdpa_dropout_probability``, ``sdpa_dropout_seed``, and ``sdpa_dropout_offset``
   control cuDNN Philox dropout on the SDPA probability matrix. Thor advances the
-  runtime offset by ``B * Hq * Sq * Skv``. The legacy ``dropout_probability``,
-  ``dropout_seed``, and ``dropout_offset`` keywords remain accepted as aliases.
+  runtime offset by ``B * Hq * Sq * Skv``.
 * A dropout seed left as None (the default) is taken, for each stamp, from the
   network's seed (``Network.seed``): a seeded network repeats its masks, an unseeded
   one draws fresh ones. Layers and their two dropouts get independent seeds. A
@@ -579,7 +547,6 @@ Important combination rules:
     attention.def("get_use_alibi_mask", &Attention::getUseAlibiMask);
     attention.def("get_attention_scale", &Attention::getAttentionScale);
     attention.def("get_sdpa_dropout_probability", &Attention::getSdpaDropoutProbability);
-    attention.def("get_dropout_probability", &Attention::getDropoutProbability);  // legacy alias
     attention.def("set_training_dropout_enabled",
                   [](Attention& layer, bool enabled) { layer.setTrainingDropoutEnabled(enabled); },
                   "enabled"_a);
@@ -587,8 +554,6 @@ Important combination rules:
                   [](const Attention& layer) { return layer.isTrainingDropoutEnabled(); });
     attention.def("get_sdpa_dropout_seed", &Attention::getSdpaDropoutSeed);
     attention.def("get_sdpa_dropout_offset", &Attention::getSdpaDropoutOffset);
-    attention.def("get_dropout_seed", &Attention::getDropoutSeed);  // legacy alias
-    attention.def("get_dropout_offset", &Attention::getDropoutOffset);  // legacy alias
     attention.def("get_output_dropout_probability", &Attention::getOutputDropoutProbability);
     attention.def("get_output_dropout_seed", &Attention::getOutputDropoutSeed);
     attention.def("get_use_residual", &Attention::getUseResidual);

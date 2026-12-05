@@ -28,15 +28,15 @@ class Muon : public Optimizer {
                                   std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
                                   std::optional<Event> sisterOptimizerLoadedEvent) override;
 
-    void setAlpha(float newAlpha, PlacedNetwork* placedNetwork);
+    void setAlpha(float newAlpha);
     float getAlpha() const;
-    void setBeta(float newBeta, PlacedNetwork* placedNetwork);
+    void setBeta(float newBeta);
     float getBeta() const;
-    void setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork);
+    void setEpsilon(float newEpsilon);
     float getEpsilon() const;
-    void setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork);
+    void setWeightDecay(float newWeightDecay);
     float getWeightDecay() const;
-    void setNesterov(bool newNesterov, PlacedNetwork* placedNetwork);
+    void setNesterov(bool newNesterov);
     bool getNesterov() const;
     uint32_t getNumIterations() const;
     float getCoefficientA() const;
@@ -59,8 +59,6 @@ class Muon : public Optimizer {
     std::string getType() const override { return "Muon"; }
 
    protected:
-    void updateParameters(PlacedNetwork* placedNetwork);
-
     std::shared_ptr<Optimizer> clone() const override;
 
    private:

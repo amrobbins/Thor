@@ -137,11 +137,11 @@ TEST(AdafactorApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_TRUE(adafactor->getFactorSecondMoment());
     EXPECT_EQ(adafactor->getOriginalId(), adafactor->getId());
 
-    adafactor->setAlpha(0.02f, nullptr);
-    adafactor->setBeta2(0.9f, nullptr);
-    adafactor->setEpsilon(1e-6f, nullptr);
-    adafactor->setWeightDecay(0.01f, nullptr);
-    adafactor->setFactorSecondMoment(false, nullptr);
+    adafactor->setAlpha(0.02f);
+    adafactor->setBeta2(0.9f);
+    adafactor->setEpsilon(1e-6f);
+    adafactor->setWeightDecay(0.01f);
+    adafactor->setFactorSecondMoment(false);
 
     EXPECT_FLOAT_EQ(adafactor->getAlpha(), 0.02f);
     EXPECT_FLOAT_EQ(adafactor->getBeta2(), 0.9f);

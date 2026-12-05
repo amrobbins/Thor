@@ -178,10 +178,10 @@ TEST(AdamaxApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(adamax->getEpsilon(), 1e-7f);
     EXPECT_EQ(adamax->getOriginalId(), adamax->getId());
 
-    adamax->setAlpha(0.02f, nullptr);
-    adamax->setBeta1(0.85f, nullptr);
-    adamax->setBeta2(0.95f, nullptr);
-    adamax->setEpsilon(1e-5f, nullptr);
+    adamax->setAlpha(0.02f);
+    adamax->setBeta1(0.85f);
+    adamax->setBeta2(0.95f);
+    adamax->setEpsilon(1e-5f);
 
     EXPECT_FLOAT_EQ(adamax->getAlpha(), 0.02f);
     EXPECT_FLOAT_EQ(adamax->getBeta1(), 0.85f);

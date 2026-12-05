@@ -21,6 +21,9 @@ class BoxIouLoss : public Loss {
 
    private:
     void infer(std::optional<Tensor> predictions, std::optional<Tensor> loss, Stream stream) override;
+    // The kernel zeroes a partial batch's inactive boxes' loss and gradient itself.
+    bool lossTailNeedsZeroing() const override { return false; }
+    bool predictionGradientTailNeedsZeroing() const override { return false; }
     void backProp(std::optional<Tensor> labels, std::optional<Tensor> predictions, std::optional<Tensor> lossGradient, Stream stream) override;
 
     void launchKernel(bool computeGradient, Stream stream);

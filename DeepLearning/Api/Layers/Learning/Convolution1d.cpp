@@ -4,6 +4,8 @@
 #include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Expression/DirectConv1dEpilogue.h"
+#include "Utilities/Expression/DirectConv1dSource.h"
 #include "Utilities/Expression/RaggedExpression.h"
 
 #include <map>
@@ -47,7 +49,7 @@ Convolution1dPaddingMode paddingModeFromName(const string &name) {
 }
 
 ThorImplementation::ConvolutionSpatial1d resolveSpatial(Convolution1dPaddingMode mode,
-                                                         uint32_t inputWidth,
+                                                         uint64_t inputWidth,
                                                          uint32_t filterWidth,
                                                          uint32_t stride,
                                                          uint32_t dilation,
@@ -79,7 +81,8 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
     ThorImplementation::TensorPlacement placement,
     shared_ptr<Thor::Activation> activation,
     optional<ThorImplementation::Expression> epilogue,
-    vector<string> epilogueAuxInputNames) {
+    vector<string> epilogueAuxInputNames,
+    optional<ThorImplementation::Expression> directEpilogue) {
     using ImplDataType = ThorImplementation::DataType;
     using ThorImplementation::DynamicExpression;
     using ThorImplementation::DynamicExpressionBuild;
@@ -102,7 +105,8 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
                               placement,
                               activation = std::move(activation),
                               epilogue,
-                              epilogueAuxInputNames = std::move(epilogueAuxInputNames)](
+                              epilogueAuxInputNames = std::move(epilogueAuxInputNames),
+                              directEpilogue = std::move(directEpilogue)](
                                  const DynamicExpression::TensorMap &inputs,
                                  const DynamicExpression::TensorMap &outputs,
                                  Stream &stream) -> DynamicExpressionBuild {
@@ -120,14 +124,8 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
         THOR_THROW_IF_FALSE(featureInputTensor.getPlacement() == placement);
         THOR_THROW_IF_FALSE(wTensor.getPlacement() == placement);
 
-        const uint64_t effectiveFilter =
-            static_cast<uint64_t>(spatial.dilation) * (wTensor.getDimensions()[2] - 1ULL) + 1ULL;
-        const uint64_t paddedInput = featureInputTensor.getDimensions()[2] + static_cast<uint64_t>(spatial.pre_padding) +
-                                     static_cast<uint64_t>(spatial.post_padding);
-        if (effectiveFilter > paddedInput)
-            throw runtime_error("Convolution1d effective filter is larger than the padded input width.");
         const uint64_t expectedOutputWidth =
-            1ULL + (paddedInput - effectiveFilter) / static_cast<uint64_t>(spatial.stride);
+            spatial.outputWidth(featureInputTensor.getDimensions()[2], wTensor.getDimensions()[2]);
 
         optional<ImplDataType> featureOutputDType = nullopt;
         if (outputs.contains("feature_output")) {
@@ -146,8 +144,8 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
         const ImplDataType weightsDType = wTensor.getDescriptor().getDataType();
         auto fin = Expression::input("feature_input");
         auto w = Expression::input("weights", weightsDType, weightsDType);
-        Expression fout = Expression::conv1d(fin, w, spatial, computeDataType, featureOutputDType, groups);
 
+        optional<Expression> b = nullopt;
         if (hasBias) {
             const Tensor &bTensor = inputs.at("biases");
             if (bTensor.getDimensions().size() != 1)
@@ -155,9 +153,26 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
             if (bTensor.getDimensions()[0] != wTensor.getDimensions()[0])
                 throw runtime_error("Convolution1d bias size must match number of output channels.");
             const ImplDataType biasDType = bTensor.getDescriptor().getDataType();
-            auto b = Expression::input("biases", biasDType, biasDType).unsqueeze({0, 2});
-            fout = fout + b;
+            b = Expression::input("biases", biasDType, biasDType);
         }
+
+        if (directEpilogue.has_value()) {
+            // Rule T: one direct launch per direction, the bias and the epilogue in it (no auxiliary inputs here).
+            Expression fout = Expression::directConv1d(
+                fin, w, b, wTensor.getDimensions()[2], spatial, groups, directEpilogue.value(), featureOutputDType);
+            auto expressionOutputs = Expression::outputs({{"feature_output", fout}});
+            return DynamicExpressionBuild{
+                make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
+                inputs,
+                {},
+                outputs,
+                {},
+            };
+        }
+
+        Expression fout = Expression::conv1d(fin, w, spatial, computeDataType, featureOutputDType, groups);
+        if (b.has_value())
+            fout = fout + b->unsqueeze({0, 2});
 
         if (activation != nullptr)
             fout = activation->toExpression(fout);
@@ -206,7 +221,11 @@ ThorImplementation::DynamicExpression buildRaggedConvolution1dExpression(
     const RaggedTensor &featureInput,
     const RaggedTensor &featureOutput,
     uint64_t placementBatchSize,
-    shared_ptr<Thor::Activation> activation) {
+    shared_ptr<Thor::Activation> activation,
+    uint32_t prePadding,
+    optional<ThorImplementation::Expression> directEpilogue,
+    bool mixingGemm,
+    optional<ThorImplementation::Expression> mixingEpilogue) {
     using ThorImplementation::DataType;
     using ThorImplementation::DynamicExpression;
     using ThorImplementation::Expression;
@@ -217,19 +236,35 @@ ThorImplementation::DynamicExpression buildRaggedConvolution1dExpression(
     RaggedExpression input =
         RaggedExpression::input("feature_input", "feature_offsets", featureInput.getDescriptorForPlacement(placementBatchSize));
     Expression filter = Expression::input("weights", storageDType, storageDType);
-    RaggedExpression output = input.causalConv1d(filter,
-                                                  featureOutput.getTrailingDimensions().front(),
-                                                  filterWidth,
-                                                  dilation,
-                                                  computeDataType,
-                                                  storageDType,
-                                                  groups);
-    if (hasBias) {
-        Expression bias = Expression::input("biases", storageDType, storageDType);
-        output = output.mapValues([&](const Expression &values) { return values + bias; });
+    optional<Expression> bias = nullopt;
+    if (hasBias)
+        bias = Expression::input("biases", storageDType, storageDType);
+    const uint64_t outputChannels = featureOutput.getTrailingDimensions().front();
+    RaggedExpression output = input;
+    if (directEpilogue.has_value()) {
+        // Rule T: the direct kernel along each row (causal or same), the bias and the epilogue in the same launch.
+        output = input.directConv1d(
+            filter, bias, outputChannels, filterWidth, dilation, prePadding, groups, directEpilogue.value(), storageDType);
+    } else if (mixingGemm) {
+        // Channel mixing: one GEMM on the packed values into tap planes (the weights are [C_in, R * C_out / groups], as
+        // it reads them; with groups it is a GEMM by column group, each group's channels into its own outputs), then
+        // the fold along each row with the bias and a pointwise activation in its launch. FP32 storage computes on TF32
+        // tensor cores, as a convolution's FP32 compute may; the 16-bit dtypes on their own.
+        (void)computeDataType;
+        const optional<DataType> gemmCompute = storageDType == DataType::FP32 ? optional<DataType>(DataType::TF32) : nullopt;
+        output = input.mixConv1d(
+            filter, bias, outputChannels, filterWidth, dilation, prePadding, mixingEpilogue, gemmCompute, storageDType, groups);
+        if (!mixingEpilogue.has_value() && activation != nullptr)
+            output = activation->toRaggedExpression(output);
+    } else {
+        if (prePadding != dilation * (filterWidth - 1))
+            throw runtime_error("Ragged Convolution1d on the library supports causal padding only.");
+        output = input.causalConv1d(filter, outputChannels, filterWidth, dilation, computeDataType, storageDType, groups);
+        if (bias.has_value())
+            output = output.mapValues([&](const Expression &values) { return values + bias.value(); });
+        if (activation != nullptr)
+            output = activation->toRaggedExpression(output);
     }
-    if (activation != nullptr)
-        output = activation->toRaggedExpression(output);
 
     if (output.getDescriptor() != featureOutput.getDescriptorForPlacement(placementBatchSize)) {
         throw runtime_error("Ragged Convolution1d expression output descriptor does not match its API output.");
@@ -244,111 +279,57 @@ ThorImplementation::DynamicExpression buildRaggedConvolution1dExpression(
 
 Convolution1d Convolution1d::Builder::build() {
     THOR_THROW_IF_FALSE(_network.has_value());
-    THOR_THROW_IF_FALSE(_featureInputs.size() == 1);
-    THOR_THROW_IF_FALSE(_numOutputChannels.has_value());
-    THOR_THROW_IF_FALSE(_filterWidth.has_value());
-
-    if (!_stride.has_value())
-        _stride = 1;
-    if (!_dilation.has_value())
-        _dilation = 1;
-    if (!_groups.has_value())
-        _groups = 1;
-    if (!_paddingMode.has_value())
-        _paddingMode = Convolution1dPaddingMode::VALID;
-    if (!_hasBias.has_value())
-        _hasBias = false;
-    if (!_computeDataType.has_value())
-        _computeDataType = DataType::FP32;
-    if (_weightsInitializer == nullptr)
-        _weightsInitializer = Glorot::Builder().build();
-    if (_biasesInitializer == nullptr)
-        _biasesInitializer = Glorot::Builder().build();
-    if (_activation == nullptr && !_activationExplicitlyRemoved)
-        _activation = Gelu::Builder().build();
-
-    const bool useRagged = _raggedFeatureInput.has_value();
-    if (useRagged) {
-        const RaggedTensor &ragged = _raggedFeatureInput.value();
-        if (!ragged.hasMaxValuesPerRow()) {
-            throw invalid_argument(
-                "Convolution1d(RaggedTensor) requires max_values_per_row so placement can prebuild the finite causal Conv1D width family.");
-        }
-        if (ragged.getValuesDimensions().size() != 2 || ragged.getTrailingDimensions().size() != 1) {
-            throw invalid_argument(
-                "Convolution1d(RaggedTensor) requires logical values shaped [M, channels].");
-        }
-        if (_stride.value() != 1)
-            throw invalid_argument("Convolution1d(RaggedTensor) currently supports only stride=1.");
-        if (_paddingMode.value() != Convolution1dPaddingMode::CAUSAL)
-            throw invalid_argument("Convolution1d(RaggedTensor) currently supports only causal padding.");
-        if (_epilogue.has_value() || !_epilogueInputBindings.empty()) {
-            throw invalid_argument(
-                "Convolution1d(RaggedTensor) does not support the dense Convolution1d custom epilogue surface.");
-        }
-        if (_activation != nullptr && !_activation->supportsRaggedLearningLayerFusion()) {
-            throw invalid_argument(
-                "Convolution1d(RaggedTensor) requires an activation that supports ragged learning-layer fusion.");
-        }
-        if (!supportedRaggedConvolutionStorageType(ragged.getValuesDataType())) {
-            throw invalid_argument(
-                "Convolution1d(RaggedTensor) currently supports FP16, BF16, and FP32 values/weights/output storage only.");
-        }
-    }
-
-    if (!_epilogueInputBindings.empty() && _featureInputs.size() != 1)
-        throw invalid_argument("Convolution1d epilogue auxiliary inputs currently require exactly one feature input.");
-    if (_epilogue.has_value())
-        Convolution1d::validateEpilogueExpression(_epilogue.value(), epilogueAuxInputNames());
-    else if (!_epilogueInputBindings.empty())
+    if (!_featureInput.has_value())
+        throw invalid_argument("Convolution1d requires a feature input.");
+    if (!_numOutputChannels.has_value())
+        throw invalid_argument("Convolution1d requires numOutputChannels.");
+    if (!_filterWidth.has_value())
+        throw invalid_argument("Convolution1d requires filterWidth.");
+    if (!_epilogue.has_value() && !_epilogueInputBindings.empty())
         throw invalid_argument("Convolution1d epilogue_inputs were provided without an epilogue expression.");
 
     Convolution1d convolution1d(_epilogue, _epilogueInputBindings);
-    convolution1d.featureInputs = _featureInputs;
+    convolution1d.featureInputs = {_featureInput.value()};
     convolution1d.raggedFeatureInput = _raggedFeatureInput;
     convolution1d.numOutputChannels = _numOutputChannels.value();
     convolution1d.filterWidth = _filterWidth.value();
-    convolution1d.groups = _groups.value();
-    convolution1d.paddingMode = _paddingMode.value();
-    const uint32_t explicitLeft = _paddingLeft.value_or(0);
-    const uint32_t explicitRight = _paddingRight.value_or(0);
-
-    uint32_t outputWidth = 0;
-    if (useRagged) {
-        convolution1d.spatial = ThorImplementation::ConvolutionSpatial1d::causal(
-            convolution1d.filterWidth, 1, static_cast<int32_t>(_dilation.value()));
-    } else {
-        const uint32_t inputWidth = static_cast<uint32_t>(_featureInputs.front().getDimensions()[1]);
-        convolution1d.spatial = resolveSpatial(convolution1d.paddingMode,
-                                               inputWidth,
-                                               convolution1d.filterWidth,
-                                               _stride.value(),
-                                               _dilation.value(),
-                                               explicitLeft,
-                                               explicitRight);
-        outputWidth = computeOutputWidth(inputWidth, convolution1d.filterWidth, convolution1d.spatial);
-    }
-
-    convolution1d.hasBias = _hasBias.value();
-    convolution1d.weightsInitializer = _weightsInitializer->clone();
-    convolution1d.biasInitializer = _biasesInitializer->clone();
+    convolution1d.groups = _groups.value_or(1);
+    convolution1d.paddingMode = _paddingMode.value_or(Convolution1dPaddingMode::VALID);
+    convolution1d.hasBias = _hasBias.value_or(false);
+    convolution1d.computeDataType = _computeDataType.value_or(DataType::FP32);
+    convolution1d.weightsInitializer = _weightsInitializer != nullptr ? _weightsInitializer->clone() : Glorot::Builder().build();
+    convolution1d.biasInitializer = _biasesInitializer != nullptr ? _biasesInitializer->clone() : Glorot::Builder().build();
     if (_activation != nullptr)
         convolution1d.activation = _activation;
+    else if (!_activationExplicitlyRemoved)
+        convolution1d.activation = Gelu::Builder().build();
     convolution1d.weightsOptimizer = _weightsOptimizer;
     convolution1d.biasesOptimizer = _biasesOptimizer;
 
-    const DataType dataType = convolution1d.featureInputs.front().getDataType();
-    convolution1d.computeDataType = _computeDataType.value();
-    if (convolution1d.computeDataType == DataType::TF32 && dataType != DataType::FP32)
-        throw invalid_argument("Convolution1d TF32 compute requires FP32 input/weights/output storage.");
-    const uint64_t inputChannels = useRagged ? convolution1d.raggedFeatureInput->getTrailingDimensions().front()
-                                             : convolution1d.featureInputs.front().getDimensions()[0];
-    if (inputChannels % convolution1d.groups != 0 || convolution1d.numOutputChannels % convolution1d.groups != 0)
-        throw invalid_argument("Convolution1d requires input and output channels divisible by groups.");
+    // The convolved axis: W of a dense [C, W] input, the max values per row (M) of a ragged [M, C] input.
+    const Tensor &input = convolution1d.featureInputs.front();
+    const vector<uint64_t> inputDimensions = input.getDimensions();
+    if (inputDimensions.size() != 2) {
+        throw invalid_argument(convolution1d.raggedFeatureInput.has_value()
+                                   ? "Convolution1d ragged feature_input values must be [M, channels]."
+                                   : "Convolution1d feature_input must be a 2D CW tensor (no batch dimension).");
+    }
+    const uint64_t sequenceWidth = convolution1d.raggedFeatureInput.has_value() ? inputDimensions[0] : inputDimensions[1];
+    convolution1d.spatial = resolveSpatial(convolution1d.paddingMode,
+                                           sequenceWidth,
+                                           convolution1d.filterWidth,
+                                           _stride.value_or(1),
+                                           _dilation.value_or(1),
+                                           _paddingLeft.value_or(0),
+                                           _paddingRight.value_or(0));
+    convolution1d.validate();
 
+    const DataType dataType = input.getDataType();
+    const uint64_t inputChannels = convolution1d.raggedFeatureInput.has_value() ? inputDimensions[1] : inputDimensions[0];
     ParameterSpecification::Builder weightsParameterBuilder;
+    (void)inputChannels;
     weightsParameterBuilder.name("weights")
-        .shape({convolution1d.numOutputChannels, inputChannels / convolution1d.groups, convolution1d.filterWidth})
+        .shape(convolution1d.getWeightsShape())
         .dtype(dataType)
         .initializer(convolution1d.weightsInitializer)
         .trainable(true);
@@ -368,32 +349,190 @@ Convolution1d Convolution1d::Builder::build() {
         convolution1d.addParameter(make_shared<ParameterSpecification>(biasesParameterBuilder.build()));
     }
 
+    const vector<uint64_t> outputDimensions =
+        convolution1d.raggedFeatureInput.has_value()
+            ? vector<uint64_t>{sequenceWidth, convolution1d.numOutputChannels}
+            : vector<uint64_t>{convolution1d.numOutputChannels, convolution1d.spatial.outputWidth(sequenceWidth, convolution1d.filterWidth)};
+    convolution1d.connectFeatureOutput(Tensor(dataType, outputDimensions));
     convolution1d.initialized = true;
-    if (useRagged) {
-        const RaggedTensor &raggedInput = convolution1d.raggedFeatureInput.value();
-        Tensor outputValues(dataType, {raggedInput.getMaxValuesPerRow(), convolution1d.numOutputChannels});
-        convolution1d.featureOutputs.push_back(outputValues);
-        convolution1d.raggedFeatureOutput = raggedInput.withValues(outputValues);
-        convolution1d.outputTensorFromInputTensor[raggedInput.getValues()] = outputValues;
-        convolution1d.inputTensorFromOutputTensor[outputValues] = raggedInput.getValues();
-    } else {
-        for (uint32_t i = 0; i < convolution1d.featureInputs.size(); ++i) {
-            convolution1d.featureOutputs.push_back(Tensor(dataType, {convolution1d.numOutputChannels, outputWidth}));
-            convolution1d.outputTensorFromInputTensor[convolution1d.featureInputs[i]] = convolution1d.featureOutputs[i];
-            convolution1d.inputTensorFromOutputTensor[convolution1d.featureOutputs[i]] = convolution1d.featureInputs[i];
-        }
-    }
-    for (const auto &[name, tensor] : convolution1d.epilogueInputBindings) {
-        (void)name;
-        THOR_THROW_IF_FALSE(tensor.getDataType() == dataType);
-        THOR_THROW_IF_FALSE(tensor.getDimensions() == convolution1d.featureOutputs.front().getDimensions());
-        convolution1d.outputTensorFromInputTensor[tensor] = convolution1d.featureOutputs.front();
-    }
-
-    convolution1d.standaloneLayerFeatureInputs = convolution1d.featureInputs;
-    convolution1d.standaloneLayerFeatureOutputs = convolution1d.getFeatureOutputs();
     convolution1d.addToNetwork(_network.value());
     return convolution1d;
+}
+
+void Convolution1d::validate() const {
+    if (featureInputs.size() != 1)
+        throw invalid_argument("Convolution1d requires exactly one feature input.");
+    if (numOutputChannels == 0 || filterWidth == 0 || groups == 0)
+        throw invalid_argument("Convolution1d numOutputChannels, filterWidth and groups must be positive.");
+    const Tensor &input = featureInputs.front();
+    const vector<uint64_t> inputDimensions = input.getDimensions();
+    if (inputDimensions.size() != 2) {
+        throw invalid_argument(raggedFeatureInput.has_value()
+                                   ? "Convolution1d ragged feature_input values must be [M, channels]."
+                                   : "Convolution1d feature_input must be a 2D CW tensor (no batch dimension).");
+    }
+    const uint64_t inputChannels = raggedFeatureInput.has_value() ? inputDimensions[1] : inputDimensions[0];
+    if (inputChannels % groups != 0 || numOutputChannels % groups != 0)
+        throw invalid_argument("Convolution1d requires input and output channels divisible by groups.");
+    if (computeDataType != DataType::FP32 && computeDataType != DataType::TF32)
+        throw invalid_argument("Convolution1d computeDataType must be fp32 or tf32.");
+    if (computeDataType == DataType::TF32 && input.getDataType() != DataType::FP32)
+        throw invalid_argument("Convolution1d TF32 compute requires FP32 input/weights/output storage.");
+
+    if (raggedFeatureInput.has_value()) {
+        if (raggedFeatureInput->getValues() != input)
+            throw invalid_argument("Convolution1d ragged feature_input values do not match its feature input.");
+        if (spatial.stride != 1)
+            throw invalid_argument("Convolution1d(RaggedTensor) currently supports only stride=1.");
+        if (paddingMode != Convolution1dPaddingMode::CAUSAL &&
+            (paddingMode != Convolution1dPaddingMode::SAME_UPPER || (!usesDirectKernel() && !usesMixingGemm()))) {
+            throw invalid_argument(
+                "Convolution1d(RaggedTensor) supports causal padding, and same padding for channel-mixing convolutions "
+                "(every group count but depthwise) and for depthwise convolutions (groups equal to the input and output "
+                "channels) with a pointwise activation.");
+        }
+        if (epilogue.has_value() || !epilogueInputBindings.empty())
+            throw invalid_argument("Convolution1d(RaggedTensor) does not support the dense Convolution1d custom epilogue surface.");
+        if (activation != nullptr && !activation->supportsRaggedLearningLayerFusion())
+            throw invalid_argument("Convolution1d(RaggedTensor) requires an activation that supports ragged learning-layer fusion.");
+        if (!supportedRaggedConvolutionStorageType(input.getDataType()))
+            throw invalid_argument("Convolution1d(RaggedTensor) currently supports FP16, BF16, and FP32 values/weights/output storage only.");
+    } else {
+        (void)spatial.outputWidth(inputDimensions[1], filterWidth);
+    }
+    if (epilogue.has_value())
+        validateEpilogueExpression(epilogue.value(), epilogueAuxInputNames());
+}
+
+optional<ThorImplementation::Expression> Convolution1d::directKernelEpilogue() const {
+    using ThorImplementation::Expression;
+    namespace Direct = ThorImplementation::DirectConv1d;
+    if (featureInputs.size() != 1 || !epilogueInputBindings.empty())
+        return nullopt;
+    const Tensor &input = featureInputs.front();
+    const vector<uint64_t> dimensions = input.getDimensions();
+    if (dimensions.size() != 2)
+        return nullopt;
+    const bool ragged = raggedFeatureInput.has_value();
+    const uint64_t channels = ragged ? dimensions[1] : dimensions[0];  // input channels
+    const DataType dtype = input.getDataType();
+    if (dtype != DataType::FP16 && dtype != DataType::BF16 && dtype != DataType::FP32)
+        return nullopt;
+    if (groups == 0 || channels % groups != 0 || numOutputChannels % groups != 0 || channels > (1ULL << 31))
+        return nullopt;
+    // The kernels' limits (DirectConv1dSource.cpp).
+    if (filterWidth > Direct::kMaxKernelWidth || spatial.stride < 1 || spatial.stride > (1 << 16) || spatial.dilation < 1 ||
+        spatial.dilation > (1 << 20) || spatial.pre_padding < 0 ||
+        static_cast<uint64_t>(spatial.pre_padding) > static_cast<uint64_t>(spatial.dilation) * (filterWidth - 1))
+        return nullopt;
+    if (ragged) {
+        // The ragged kernels are depthwise.
+        if (groups != channels || numOutputChannels != channels)
+            return nullopt;
+    } else {
+        // Dense: depthwise, and the small groups the kernels are measured to be the ones to use for.
+        try {
+            Direct::DenseForwardSpec spec;
+            spec.input_dtype = spec.filter_dtype = spec.output_dtype = dtype;
+            spec.channels = numOutputChannels;
+            spec.channels_per_group = channels / groups;
+            spec.outputs_per_group = numOutputChannels / groups;
+            spec.input_width = dimensions[1];
+            spec.output_width = spatial.outputWidth(dimensions[1], filterWidth);
+            spec.kernel_width = filterWidth;
+            spec.stride = static_cast<uint32_t>(spatial.stride);
+            spec.dilation = static_cast<uint32_t>(spatial.dilation);
+            spec.pre_padding = static_cast<uint32_t>(spatial.pre_padding);
+            if (!Direct::directKernelsPreferred(spec))
+                return nullopt;
+        } catch (const exception &) {
+            return nullopt;  // a shape the kernels do not take
+        }
+    }
+
+    const Expression z = Expression::input(ThorImplementation::kDirectConv1dEpilogueInput);
+    Expression result = activation != nullptr ? activation->toExpression(z) : z;
+    if (epilogue.has_value())
+        result = applyEpilogue(result, epilogue.value());
+    try {
+        (void)ThorImplementation::directConv1dEpilogueJson(result);
+    } catch (const exception &) {
+        return nullopt;  // not pointwise in z alone (a reduction or shape-changing activation, say)
+    }
+    return result;
+}
+
+optional<ThorImplementation::Expression> Convolution1d::pointwiseActivationEpilogue() const {
+    using ThorImplementation::Expression;
+    const Expression z = Expression::input(ThorImplementation::kDirectConv1dEpilogueInput);
+    if (activation == nullptr)
+        return z;
+    try {
+        const Expression result = activation->toExpression(z);
+        (void)ThorImplementation::directConv1dEpilogueJson(result);
+        return result;
+    } catch (const exception &) {
+        return nullopt;  // not pointwise in z alone: it runs after the fold
+    }
+}
+
+bool Convolution1d::usesMixingGemm() const {
+    namespace Direct = ThorImplementation::DirectConv1d;
+    if (!raggedFeatureInput.has_value() || featureInputs.size() != 1 || groups == 0 || epilogue.has_value() ||
+        !epilogueInputBindings.empty())
+        return false;
+    const Tensor &input = featureInputs.front();
+    const vector<uint64_t> dimensions = input.getDimensions();
+    if (dimensions.size() != 2 || dimensions[1] == 0 || numOutputChannels == 0)
+        return false;
+    // Every group count mixes its groups' channels with a GEMM by group, but depthwise: one channel a group is the
+    // direct kernels' (and, with an activation they do not take, still the padded path's).
+    if (dimensions[1] % groups != 0 || numOutputChannels % groups != 0)
+        return false;
+    if (groups != 1 && groups == dimensions[1] && numOutputChannels == dimensions[1])
+        return false;
+    if (!supportedRaggedConvolutionStorageType(input.getDataType()))
+        return false;
+    // The fold's limits (DirectConv1dSource.cpp), and a filter the GEMM can address.
+    if (filterWidth == 0 || filterWidth > Direct::kMaxKernelWidth || spatial.stride != 1 || spatial.dilation < 1 ||
+        spatial.dilation > (1 << 20) || spatial.pre_padding < 0 ||
+        static_cast<uint64_t>(spatial.pre_padding) > static_cast<uint64_t>(spatial.dilation) * (filterWidth - 1) ||
+        numOutputChannels > (1ULL << 31) / filterWidth || dimensions[1] > (1ULL << 31))
+        return false;
+    // One channel in and out with a pointwise activation is the direct kernels'.
+    return !usesDirectKernel();
+}
+
+vector<uint64_t> Convolution1d::getWeightsShape() const {
+    THOR_THROW_IF_FALSE(featureInputs.size() == 1);
+    const vector<uint64_t> dimensions = featureInputs.front().getDimensions();
+    THOR_THROW_IF_FALSE(dimensions.size() == 2 && groups != 0);
+    const uint64_t inputChannels = raggedFeatureInput.has_value() ? dimensions[1] : dimensions[0];
+    if (usesMixingGemm())
+        return {inputChannels, static_cast<uint64_t>(filterWidth) * (numOutputChannels / groups)};
+    return {numOutputChannels, inputChannels / groups, filterWidth};
+}
+
+void Convolution1d::connectFeatureOutput(Tensor featureOutput) {
+    const Tensor &input = featureInputs.front();
+    const vector<uint64_t> inputDimensions = input.getDimensions();
+    const vector<uint64_t> expectedDimensions =
+        raggedFeatureInput.has_value()
+            ? vector<uint64_t>{inputDimensions[0], numOutputChannels}
+            : vector<uint64_t>{numOutputChannels, spatial.outputWidth(inputDimensions[1], filterWidth)};
+    if (featureOutput.getDimensions() != expectedDimensions || featureOutput.getDataType() != input.getDataType())
+        throw invalid_argument("Convolution1d feature output shape or dtype does not match its convolution geometry.");
+
+    featureOutputs = {featureOutput};
+    if (raggedFeatureInput.has_value())
+        raggedFeatureOutput = raggedFeatureInput->withValues(featureOutput);
+    outputTensorFromInputTensor[input] = featureOutput;
+    inputTensorFromOutputTensor[featureOutput] = input;
+    for (const auto &[name, tensor] : epilogueInputBindings) {
+        if (tensor.getDataType() != featureOutput.getDataType() || tensor.getDimensions() != featureOutput.getDimensions())
+            throw invalid_argument("Convolution1d epilogue input '" + name + "' must match the convolution output shape and dtype.");
+        outputTensorFromInputTensor[tensor] = featureOutput;
+    }
 }
 
 void Convolution1d::validateEpilogueAuxInputName(const string &inputName) {
@@ -577,7 +716,11 @@ shared_ptr<ThorImplementation::Layer> Convolution1d::stamp(ThorImplementation::T
                                                raggedFeatureInput.value(),
                                                raggedFeatureOutput.value(),
                                                placementBatchSize,
-                                               activation),
+                                               activation,
+                                               static_cast<uint32_t>(spatial.pre_padding),
+                                               directKernelEpilogue(),
+                                               usesMixingGemm(),
+                                               usesMixingGemm() ? pointwiseActivationEpilogue() : nullopt),
             vector<string>{"feature_input", "feature_offsets"},
             vector<string>{"feature_output"},
             placement,
@@ -595,7 +738,7 @@ shared_ptr<ThorImplementation::Layer> Convolution1d::stamp(ThorImplementation::T
 
     auto physicalConvolution1d = make_shared<ThorImplementation::CustomLayer>(
         buildConvolution1dExpression(
-            hasBias, groups, spatial, computeDataType, placement, activation, epilogue, epilogueAuxInputNames()),
+            hasBias, groups, spatial, computeDataType, placement, activation, epilogue, epilogueAuxInputNames(), directKernelEpilogue()),
         [&]() {
             vector<string> inputNames = {"feature_input"};
             const vector<string> auxNames = epilogueAuxInputNames();
@@ -607,7 +750,7 @@ shared_ptr<ThorImplementation::Layer> Convolution1d::stamp(ThorImplementation::T
         physicalParameters,
         inferenceOnly,
         getId());
-    physicalConvolution1d->setLayerName(getLayerType());
+    physicalConvolution1d->setLayerName(getLayerType() + "#" + to_string(getId()));
     return physicalConvolution1d;
 }
 
@@ -630,11 +773,8 @@ json Convolution1d::architectureJson() const {
     j["compute_data_type"] = computeDataType;
     j["activation"] = activation != nullptr ? activation->architectureJson() : json(nullptr);
     j["use_ragged"] = raggedFeatureInput.has_value();
-    if (raggedFeatureInput.has_value()) {
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["ragged_input"] = raggedFeatureInput->architectureJson();
-        j["ragged_output"] = raggedFeatureOutput->architectureJson();
-    }
+    if (raggedFeatureInput.has_value())
+        j["row_partition"] = raggedFeatureInput->getRowPartitionToken().architectureJson();
 
     if (epilogue.has_value()) {
         if (!serializableEpilogue.has_value())
@@ -643,21 +783,13 @@ json Convolution1d::architectureJson() const {
     } else {
         j["epilogue"] = nullptr;
     }
-
-    json inputs = json::array();
-    for (const Tensor &input : standaloneLayerFeatureInputs)
-        inputs.push_back(input.architectureJson());
-    j["inputs"] = inputs;
-
     json epilogueInputs = json::array();
     for (const auto &[name, tensor] : epilogueInputBindings)
         epilogueInputs.push_back(json{{"name", name}, {"tensor", tensor.architectureJson()}});
     j["epilogue_inputs"] = epilogueInputs;
 
-    json outputs = json::array();
-    for (const Tensor &output : standaloneLayerFeatureOutputs)
-        outputs.push_back(output.architectureJson());
-    j["outputs"] = outputs;
+    j["inputs"] = json::array({featureInputs.front().architectureJson()});
+    j["outputs"] = json::array({featureOutputs.front().architectureJson()});
     j["parameters"] = getParametersArchitectureJson()["parameters"];
     return j;
 }
@@ -677,39 +809,21 @@ void Convolution1d::deserialize(shared_ptr<thor_file::TarReader> &archiveReader,
         throw runtime_error("Unsupported version in Convolution1d::deserialize: " + j.at("version").get<string>());
     if (j.at("layer_type").get<string>() != "convolution_1d")
         throw runtime_error("Layer type mismatch in Convolution1d::deserialize: " + j.at("layer_type").get<string>());
-    if (j.at("data_layout").get<string>() != "NCW")
-        throw runtime_error("Convolution1d only supports serialized NCW data_layout, got " + j.at("data_layout").get<string>());
-
-    const bool useRagged = j.at("use_ragged").get<bool>();
 
     vector<pair<string, Tensor>> epilogueInputBindings;
-    if (j.contains("epilogue_inputs")) {
-        for (const json &epilogueInputJson : j.at("epilogue_inputs")) {
-            const string inputName = epilogueInputJson.at("name").get<string>();
-            validateEpilogueAuxInputName(inputName);
-            const uint64_t originalTensorId = epilogueInputJson.at("tensor").at("id").get<uint64_t>();
-            epilogueInputBindings.emplace_back(inputName, network->getApiTensorByOriginalId(originalTensorId));
-        }
-    }
-    if (useRagged && !epilogueInputBindings.empty())
-        throw runtime_error("Ragged Convolution1d archives cannot contain dense custom epilogue inputs.");
-
     vector<string> auxInputNames;
-    for (const auto &[name, tensor] : epilogueInputBindings) {
-        (void)tensor;
-        auxInputNames.push_back(name);
+    for (const json &epilogueInputJson : j.at("epilogue_inputs")) {
+        const string inputName = epilogueInputJson.at("name").get<string>();
+        validateEpilogueAuxInputName(inputName);
+        epilogueInputBindings.emplace_back(
+            inputName, network->getApiTensorByOriginalId(epilogueInputJson.at("tensor").at("id").get<uint64_t>()));
+        auxInputNames.push_back(inputName);
     }
-
     optional<ThorImplementation::Expression> epilogue = nullopt;
-    if (j.contains("epilogue") && !j.at("epilogue").is_null()) {
-        ThorImplementation::ExpressionDefinition definition =
-            ThorImplementation::ExpressionDefinition::deserialize(j.at("epilogue"));
-        epilogue = epilogueExpressionFromDefinition(definition, auxInputNames);
-    } else if (!epilogueInputBindings.empty()) {
-        throw runtime_error("Convolution1d serialized epilogue_inputs require a non-null epilogue expression.");
-    }
-    if (useRagged && epilogue.has_value())
-        throw runtime_error("Ragged Convolution1d archives cannot contain the dense custom epilogue surface.");
+    if (!j.at("epilogue").is_null())
+        epilogue = epilogueExpressionFromDefinition(ThorImplementation::ExpressionDefinition::deserialize(j.at("epilogue")), auxInputNames);
+    else if (!epilogueInputBindings.empty())
+        throw runtime_error("Convolution1d serialized epilogue_inputs require an epilogue expression.");
 
     Convolution1d convolution1d(epilogue, epilogueInputBindings);
     convolution1d.filterWidth = j.at("filter_width").get<uint32_t>();
@@ -717,216 +831,41 @@ void Convolution1d::deserialize(shared_ptr<thor_file::TarReader> &archiveReader,
     convolution1d.groups = j.at("groups").get<uint32_t>();
     convolution1d.hasBias = j.at("has_bias").get<bool>();
     convolution1d.computeDataType = j.at("compute_data_type").get<DataType>();
-    if (convolution1d.computeDataType != DataType::FP32 && convolution1d.computeDataType != DataType::TF32)
-        throw runtime_error("Convolution1d serialized compute_data_type must be fp32 or tf32.");
-    if (convolution1d.filterWidth == 0 || convolution1d.numOutputChannels == 0 || convolution1d.groups == 0)
-        throw runtime_error("Convolution1d serialized filter_width, num_output_channels, and groups must be positive.");
     convolution1d.paddingMode = paddingModeFromName(j.at("padding_mode").get<string>());
-    convolution1d.spatial.stride = j.at("stride").get<int32_t>();
-    convolution1d.spatial.dilation = j.at("dilation").get<int32_t>();
-    convolution1d.spatial.pre_padding = j.at("padding_left").get<int32_t>();
-    convolution1d.spatial.post_padding = j.at("padding_right").get<int32_t>();
-    if (convolution1d.spatial.stride <= 0 || convolution1d.spatial.dilation <= 0 || convolution1d.spatial.pre_padding < 0 ||
-        convolution1d.spatial.post_padding < 0) {
-        throw runtime_error("Convolution1d serialized spatial geometry is invalid.");
-    }
-
-    if (j.contains("activation") && !j.at("activation").is_null())
+    convolution1d.spatial = ThorImplementation::ConvolutionSpatial1d::explicitPadding(j.at("padding_left").get<int32_t>(),
+                                                                                       j.at("padding_right").get<int32_t>(),
+                                                                                       j.at("stride").get<int32_t>(),
+                                                                                       j.at("dilation").get<int32_t>());
+    if (!j.at("activation").is_null())
         convolution1d.activation = Activation::deserializeTemplate(j.at("activation"));
-    if (useRagged && convolution1d.activation != nullptr &&
-        !convolution1d.activation->supportsRaggedLearningLayerFusion())
-        throw runtime_error("Ragged Convolution1d serialized activation does not support ragged learning-layer fusion.");
 
-    for (const json &inputJson : j.at("inputs")) {
-        const uint64_t originalTensorId = inputJson.at("id").get<uint64_t>();
-        convolution1d.featureInputs.push_back(network->getApiTensorByOriginalId(originalTensorId));
+    const Tensor input = network->getApiTensorByOriginalId(j.at("inputs").at(0).at("id").get<uint64_t>());
+    convolution1d.featureInputs = {input};
+    if (j.at("use_ragged").get<bool>()) {
+        const Tensor rowPartition = network->getApiTensorByOriginalId(j.at("row_partition").at("id").get<uint64_t>());
+        if (input.getDimensions().empty())
+            throw runtime_error("Convolution1d serialized ragged feature input has no values dimensions.");
+        convolution1d.raggedFeatureInput = RaggedTensor::logical(input, rowPartition, input.getDimensions().front());
     }
-    if (convolution1d.featureInputs.size() != 1)
-        throw runtime_error("Convolution1d deserialize expected exactly one feature input.");
-    if (convolution1d.computeDataType == DataType::TF32 && convolution1d.featureInputs.front().getDataType() != DataType::FP32)
-        throw runtime_error("Convolution1d serialized TF32 compute requires FP32 input/weights/output storage.");
+    convolution1d.validate();
+    convolution1d.connectFeatureOutput(Tensor::deserialize(j.at("outputs").at(0), archiveReader.get()));
 
-    if (!j.at("outputs").is_array() || j.at("outputs").size() != 1)
-        throw runtime_error("Convolution1d deserialize expected exactly one feature output.");
-    if (!useRagged)
-        convolution1d.featureOutputs.push_back(Tensor::deserialize(j.at("outputs").at(0), archiveReader.get()));
-
-    if (useRagged) {
-        if (!j.contains("ragged_input") || !j.at("ragged_input").is_object() ||
-            !j.contains("ragged_output") || !j.at("ragged_output").is_object()) {
-            throw runtime_error("Ragged Convolution1d 1.0.0 requires ragged_input and ragged_output metadata.");
-        }
-        const json &raggedInputJson = j.at("ragged_input");
-        const json &raggedOutputJson = j.at("ragged_output");
-        const string inputRaggedVersion = raggedInputJson.at("version").get<string>();
-        const string outputRaggedVersion = raggedOutputJson.at("version").get<string>();
-        if ((inputRaggedVersion != "1.0.0" && inputRaggedVersion != "1.1.0") ||
-            (outputRaggedVersion != "1.0.0" && outputRaggedVersion != "1.1.0")) {
-            throw runtime_error("Ragged Convolution1d has an unsupported historical RaggedTensor grammar.");
-        }
-        if (!raggedInputJson.contains("max_values_per_row") || !raggedOutputJson.contains("max_values_per_row")) {
-            throw runtime_error("Ragged Convolution1d 1.0.0 requires max_values_per_row on both input and output metadata.");
-        }
-        if (raggedInputJson.at("ragged_rank").get<uint32_t>() != 1 ||
-            raggedOutputJson.at("ragged_rank").get<uint32_t>() != 1) {
-            throw runtime_error("Ragged Convolution1d 1.0.0 requires ragged_rank=1.");
-        }
-        if (convolution1d.paddingMode != Convolution1dPaddingMode::CAUSAL || convolution1d.spatial.stride != 1) {
-            throw runtime_error("Ragged Convolution1d 1.0.0 supports only causal stride-1 geometry.");
-        }
-        const ThorImplementation::ConvolutionSpatial1d expectedSpatial = ThorImplementation::ConvolutionSpatial1d::causal(
-            convolution1d.filterWidth, 1, convolution1d.spatial.dilation);
-        if (expectedSpatial.pre_padding != convolution1d.spatial.pre_padding ||
-            expectedSpatial.post_padding != convolution1d.spatial.post_padding) {
-            throw runtime_error("Ragged Convolution1d serialized padding does not match causal geometry.");
-        }
-
-        const auto validateTensorMetadata = [](const json &tensorJson, const Tensor &tensor, const string &fieldName) {
-            if (tensorJson.at("version").get<string>() != "1.0.0" ||
-                tensorJson.at("id").get<uint64_t>() != tensor.getOriginalId() ||
-                tensorJson.at("data_type").get<DataType>() != tensor.getDataType()) {
-                throw runtime_error("Ragged Convolution1d serialized " + fieldName + " tensor metadata is inconsistent.");
-            }
-        };
-
-        const uint64_t serializedInputValuesId = raggedInputJson.at("values").at("id").get<uint64_t>();
-        const uint64_t serializedOutputValuesId = raggedOutputJson.at("values").at("id").get<uint64_t>();
-        if (serializedInputValuesId != j.at("inputs").at(0).at("id").get<uint64_t>() ||
-            serializedOutputValuesId != j.at("outputs").at(0).at("id").get<uint64_t>()) {
-            throw runtime_error("Ragged Convolution1d serialized ragged values must match its primary input/output tensors.");
-        }
-        validateTensorMetadata(raggedInputJson.at("values"), convolution1d.featureInputs.front(), "input values");
-
-        const uint64_t inputOffsetsId = raggedInputJson.at("offsets").at("id").get<uint64_t>();
-        const uint64_t outputOffsetsId = raggedOutputJson.at("offsets").at("id").get<uint64_t>();
-        if (inputOffsetsId != outputOffsetsId ||
-            raggedInputJson.at("offsets").at("data_type").get<DataType>() !=
-                raggedOutputJson.at("offsets").at("data_type").get<DataType>())
-            throw runtime_error("Ragged Convolution1d serialized output must preserve the exact input partition identity and dtype.");
-        Tensor inputOffsets = network->getApiTensorByOriginalId(inputOffsetsId);
-        validateTensorMetadata(raggedInputJson.at("offsets"), inputOffsets, "input offsets");
-        validateTensorMetadata(raggedOutputJson.at("offsets"), inputOffsets, "output offsets");
-
-        const uint64_t inputMaxValuesPerRow = raggedInputJson.at("max_values_per_row").get<uint64_t>();
-        const uint64_t outputMaxValuesPerRow = raggedOutputJson.at("max_values_per_row").get<uint64_t>();
-        if (inputMaxValuesPerRow == 0 || outputMaxValuesPerRow != inputMaxValuesPerRow)
-            throw runtime_error("Ragged Convolution1d serialized output must preserve max_values_per_row exactly.");
-
-        const auto inputDims = convolution1d.featureInputs.front().getDimensions();
-        const auto archivedInputDims = raggedInputJson.at("values").at("dimensions").get<vector<uint64_t>>();
-        const auto archivedInputOffsetsDims = raggedInputJson.at("offsets").at("dimensions").get<vector<uint64_t>>();
-        if (inputDims.size() != 2 || inputDims.front() != inputMaxValuesPerRow ||
-            inputOffsets.getDimensions() != vector<uint64_t>{1} ||
-            archivedInputDims.size() != 2 || archivedInputDims.front() == 0 ||
-            archivedInputDims[1] != inputDims[1] ||
-            archivedInputOffsetsDims.size() != 1 || archivedInputOffsetsDims.front() == 0) {
-            throw runtime_error("Ragged Convolution1d input semantic M, partition or trailing geometry is inconsistent.");
-        }
-        RaggedTensor raggedInput = RaggedTensor::logical(convolution1d.featureInputs.front(),
-                                                                  inputOffsets, inputMaxValuesPerRow);
-        if (raggedInput.getValuesDimensions().size() != 2 || raggedInput.getTrailingDimensions().size() != 1 ||
-            raggedInput.getTrailingDimensions().front() == 0) {
-            throw runtime_error("Ragged Convolution1d serialized input values must be [M, channels].");
-        }
-        if (!supportedRaggedConvolutionStorageType(raggedInput.getValuesDataType()))
-            throw runtime_error("Ragged Convolution1d serialized input storage must be FP16, BF16, or FP32.");
-
-        const uint64_t inputChannels = raggedInput.getTrailingDimensions().front();
-        if (inputChannels % convolution1d.groups != 0 || convolution1d.numOutputChannels % convolution1d.groups != 0)
-            throw runtime_error("Ragged Convolution1d serialized grouped channel geometry is invalid.");
-
-        const auto &outputJson = j.at("outputs").at(0);
-        const auto archivedOutputDims = outputJson.at("dimensions").get<vector<uint64_t>>();
-        const auto archivedRaggedOutputDims = raggedOutputJson.at("values").at("dimensions").get<vector<uint64_t>>();
-        const auto archivedOutputOffsetsDims = raggedOutputJson.at("offsets").at("dimensions").get<vector<uint64_t>>();
-        if (archivedOutputDims.size() != 2 || archivedRaggedOutputDims.size() != 2 ||
-            archivedOutputDims.front() == 0 || archivedRaggedOutputDims.front() == 0 ||
-            archivedOutputOffsetsDims.size() != 1 || archivedOutputOffsetsDims.front() == 0 ||
-            archivedOutputDims[1] != convolution1d.numOutputChannels ||
-            archivedRaggedOutputDims[1] != convolution1d.numOutputChannels ||
-            outputJson.at("id").get<uint64_t>() != raggedOutputJson.at("values").at("id").get<uint64_t>() ||
-            outputJson.at("data_type").get<DataType>() != raggedInput.getValuesDataType() ||
-            raggedOutputJson.at("values").at("data_type").get<DataType>() != raggedInput.getValuesDataType()) {
-            throw runtime_error("Ragged Convolution1d output identity, dtype or trailing geometry is inconsistent.");
-        }
-        Tensor outputValues = Tensor::deserializeWithDimensions(
-            outputJson, {inputMaxValuesPerRow, convolution1d.numOutputChannels}, archiveReader.get());
-        convolution1d.featureOutputs.push_back(outputValues);
-        // The ragged output is reconstructed only after its semantic [M, channels]
-        // tensor exists. Never access featureOutputs.front() before this point.
-        validateTensorMetadata(raggedOutputJson.at("values"), outputValues, "output values");
-        RaggedTensor raggedOutput = raggedInput.withValues(outputValues);
-
-        convolution1d.raggedFeatureInput = raggedInput;
-        convolution1d.raggedFeatureOutput = raggedOutput;
-        convolution1d.outputTensorFromInputTensor[raggedInput.getValues()] = outputValues;
-        convolution1d.inputTensorFromOutputTensor[outputValues] = raggedInput.getValues();
-    } else {
-        if (j.contains("ragged_input") || j.contains("ragged_output"))
-            throw runtime_error("Dense Convolution1d 1.0.0 archives cannot contain ragged_input/ragged_output metadata.");
-        if (convolution1d.featureInputs.front().getDimensions().size() != 2 ||
-            convolution1d.featureInputs.front().getDimensions()[0] == 0 ||
-            convolution1d.featureInputs.front().getDimensions()[1] == 0) {
-            throw runtime_error("Convolution1d serialized feature input must be a non-empty CW tensor.");
-        }
-        if (convolution1d.featureInputs.front().getDimensions()[0] % convolution1d.groups != 0 ||
-            convolution1d.numOutputChannels % convolution1d.groups != 0)
-            throw runtime_error("Convolution1d serialized grouped channel geometry is invalid.");
-
-        const auto expectedSpatial = resolveSpatial(convolution1d.paddingMode,
-                                                    static_cast<uint32_t>(convolution1d.featureInputs.front().getDimensions()[1]),
-                                                    convolution1d.filterWidth,
-                                                    static_cast<uint32_t>(convolution1d.spatial.stride),
-                                                    static_cast<uint32_t>(convolution1d.spatial.dilation),
-                                                    static_cast<uint32_t>(convolution1d.spatial.pre_padding),
-                                                    static_cast<uint32_t>(convolution1d.spatial.post_padding));
-        if (expectedSpatial.pre_padding != convolution1d.spatial.pre_padding ||
-            expectedSpatial.post_padding != convolution1d.spatial.post_padding) {
-            throw runtime_error("Convolution1d serialized padding does not match its padding mode, input shape, stride, dilation, and filter.");
-        }
-
-        const uint32_t expectedOutputWidth = Builder::computeOutputWidth(
-            static_cast<uint32_t>(convolution1d.featureInputs.front().getDimensions()[1]),
-            convolution1d.filterWidth,
-            convolution1d.spatial);
-        if (convolution1d.featureOutputs.front().getDimensions().size() != 2 ||
-            convolution1d.featureOutputs.front().getDimensions()[0] != convolution1d.numOutputChannels ||
-            convolution1d.featureOutputs.front().getDimensions()[1] != expectedOutputWidth) {
-            throw runtime_error("Convolution1d serialized input/output shape is inconsistent with its convolution geometry.");
-        }
-        convolution1d.outputTensorFromInputTensor[convolution1d.featureInputs.front()] = convolution1d.featureOutputs.front();
-        convolution1d.inputTensorFromOutputTensor[convolution1d.featureOutputs.front()] = convolution1d.featureInputs.front();
-    }
-
-    if (!convolution1d.epilogueInputBindings.empty()) {
-        if (convolution1d.featureOutputs.size() != 1)
-            throw runtime_error("Convolution1d serialized epilogue_inputs require exactly one primary convolution output.");
-        for (const auto &[name, tensor] : convolution1d.epilogueInputBindings) {
-            (void)name;
-            if (tensor.getDataType() != convolution1d.featureOutputs[0].getDataType() ||
-                tensor.getDimensions() != convolution1d.featureOutputs[0].getDimensions()) {
-                throw runtime_error("Convolution1d serialized epilogue input does not match the convolution output.");
-            }
-            convolution1d.outputTensorFromInputTensor[tensor] = convolution1d.featureOutputs[0];
-        }
-    }
-
-    if (j.contains("parameters")) {
-        const json &parametersJson = j.at("parameters");
-        if (!parametersJson.is_object())
-            throw runtime_error("Convolution1d parameters must be an object keyed by parameter name.");
-        for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
-            ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
-            convolution1d.addParameter(make_shared<ParameterSpecification>(std::move(parameter)));
-        }
-    }
+    for (auto it = j.at("parameters").begin(); it != j.at("parameters").end(); ++it)
+        convolution1d.addParameter(make_shared<ParameterSpecification>(ParameterSpecification::deserialize(it.value(), archiveReader)));
     if (!convolution1d.hasParameter("weights"))
         throw runtime_error("Convolution1d deserialize did not find required weights parameter.");
+    // A ragged channel-mixing convolution holds its weights as its GEMM reads them. An archive written when it held
+    // them as [C_out, C_in, R] would place and then fail on the shape; say what it is here.
+    const json &weightsJson = j.at("parameters").at("weights");
+    if (convolution1d.usesMixingGemm() && weightsJson.contains("shape") &&
+        weightsJson.at("shape").get<vector<uint64_t>>() != convolution1d.getWeightsShape()) {
+        throw runtime_error(
+            "Convolution1d deserialize: a ragged channel-mixing convolution's weights are [input channels, filter width * "
+            "output channels / groups]; this archive holds them in another shape.");
+    }
     if (convolution1d.hasBias && !convolution1d.hasParameter("biases"))
         throw runtime_error("Convolution1d deserialize did not find required biases parameter.");
 
-    convolution1d.standaloneLayerFeatureInputs = convolution1d.featureInputs;
-    convolution1d.standaloneLayerFeatureOutputs = convolution1d.featureOutputs;
     convolution1d.initialized = true;
     convolution1d.addToNetwork(network);
 }

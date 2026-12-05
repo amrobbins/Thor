@@ -1086,83 +1086,6 @@ void StampedNetwork::initialize(bool initializeWeights, bool copyWeightsFromOthe
 
 // Note that all processing is finished at the end of any input stream of the stamp.
 // Note *input* stream - this is not the case for the batch-source streams
-Event StampedNetwork::sendBatch(std::map<std::string, Tensor> batchInputs,
-                                std::map<std::string, Tensor> &batchOutputs,
-                                std::map<std::string, Event> &outputReadyEvents,
-                                bool isInferenceOnly,
-                                Event* reusableProcessingFinishedEvent,
-                                bool waitForOutputsOnProcessingStream,
-                                BatchSubmissionTiming* submitTiming,
-                                std::optional<uint32_t> outputSlotIndex) {
-    static const std::map<std::string, Event> noInputReadyEvents;
-    return sendBatch(std::move(batchInputs),
-                     noInputReadyEvents,
-                     batchOutputs,
-                     outputReadyEvents,
-                     isInferenceOnly,
-                     reusableProcessingFinishedEvent,
-                     waitForOutputsOnProcessingStream,
-                     submitTiming,
-                     outputSlotIndex);
-}
-
-Event StampedNetwork::sendBatch(std::map<std::string, Tensor> batchInputs,
-                                const std::map<std::string, Event>& inputReadyEvents,
-                                std::map<std::string, Tensor> &batchOutputs,
-                                std::map<std::string, Event> &outputReadyEvents,
-                                bool isInferenceOnly,
-                                Event* reusableProcessingFinishedEvent,
-                                bool waitForOutputsOnProcessingStream,
-                                BatchSubmissionTiming* submitTiming,
-                                std::optional<uint32_t> outputSlotIndex) {
-    if (!raggedInputNamed.empty()) {
-        throw std::logic_error(
-            "StampedNetwork::sendBatch(map<string, Tensor>) cannot represent logical RaggedNetworkInput values. "
-            "Submit a Thor::Batch containing RaggedTensor entries instead.");
-    }
-
-    std::optional<uint32_t> physicalBatchCapacity;
-    const auto unwrapStart = timingNow(submitTiming);
-    for (const auto &[inputName, inputTensor] : batchInputs) {
-        (void)inputName;
-        const std::vector<uint64_t> dimensions = inputTensor.getDescriptor().getDimensions();
-        THOR_THROW_IF_FALSE(!dimensions.empty());
-        THOR_THROW_IF_FALSE(dimensions[0] <= std::numeric_limits<uint32_t>::max());
-        if (!physicalBatchCapacity.has_value()) {
-            physicalBatchCapacity = static_cast<uint32_t>(dimensions[0]);
-        } else {
-            THOR_THROW_IF_FALSE(physicalBatchCapacity.value() == dimensions[0]);
-        }
-    }
-    THOR_THROW_IF_FALSE(physicalBatchCapacity.has_value());
-    for (const auto& [inputName, _] : inputReadyEvents) {
-        (void)_;
-        THOR_THROW_IF_FALSE(batchInputs.count(inputName) == 1);
-    }
-    const auto unwrapFinish = timingNow(submitTiming);
-    std::map<std::string, PhysicalBatchInput> physicalBatchInputs;
-    for (auto& [name, tensor] : batchInputs) {
-        THOR_THROW_IF_FALSE(physicalBatchInputs.emplace(name, PhysicalBatchInput{std::move(tensor), std::nullopt}).second);
-    }
-    BatchSubmissionTiming localTiming;
-    Event processingFinishedEvent = sendPhysicalBatch(std::move(physicalBatchInputs),
-                                                       inputReadyEvents,
-                                                       batchOutputs,
-                                                       outputReadyEvents,
-                                                       isInferenceOnly,
-                                                       physicalBatchCapacity.value(),
-                                                       physicalBatchCapacity.value(),
-                                                       reusableProcessingFinishedEvent,
-                                                       waitForOutputsOnProcessingStream,
-                                                       submitTiming == nullptr ? nullptr : &localTiming,
-                                                       outputSlotIndex);
-    if (submitTiming != nullptr) {
-        localTiming.batchUnwrapMicros += elapsedMicros(unwrapStart, unwrapFinish);
-        accumulateBatchSubmissionTiming(*submitTiming, localTiming);
-    }
-    return processingFinishedEvent;
-}
-
 Event StampedNetwork::sendBatch(const Batch& batchInputs,
                                 std::map<std::string, Tensor> &batchOutputs,
                                 std::map<std::string, Event> &outputReadyEvents,
@@ -1210,6 +1133,21 @@ Event StampedNetwork::sendBatch(const Batch& batchInputs,
                         binding.valuesInputName,
                         PhysicalBatchInput{inputTensor, sourceReference}).second);
             } else {
+                // A ragged input's physical NetworkInputs (its packed values and any Thor-managed partition carrier)
+                // are fed by Thor from the logical RaggedTensor; a Batch may not name them directly.
+                for (const auto& [logicalName, binding] : raggedInputNamed) {
+                    if (binding.valuesInputName == name) {
+                        throw std::logic_error("StampedNetwork::sendBatch input '" + name +
+                                               "' is the physical values input of RaggedNetworkInput '" + logicalName +
+                                               "'; submit '" + logicalName + "' as a RaggedTensor instead.");
+                    }
+                }
+                for (const NetworkInput* managedInput : managedPartitionInputs) {
+                    if (managedInput->getName() == name) {
+                        throw std::logic_error("StampedNetwork::sendBatch input '" + name +
+                                               "' is a Thor-managed row-partition input; it cannot be submitted.");
+                    }
+                }
                 const std::vector<uint64_t> dimensions = inputTensor.getDescriptor().getDimensions();
                 THOR_THROW_IF_FALSE(!dimensions.empty());
                 requireConsistentBatchCapacity(dimensions[0]);
@@ -1272,10 +1210,8 @@ Event StampedNetwork::sendBatch(const Batch& batchInputs,
                 // The owning packed-values input is also the host-state carrier.
                 // Publishing metadata here costs no device partition allocation and
                 // lets HOST_EXTENT consumers route to an ordinary values tensor.
-                valuesInput.rowPartitionDescriptor =
-                    raggedTensor.getRowPartitionRuntime().getDescriptor();
-                valuesInput.rowPartitionHostOffsets = hostOffsets;
-                valuesInput.logicalRowPartitionId = binding.rowPartitionId;
+                valuesInput.rowPartitionHostState = RowPartitionHostState{
+                    raggedTensor.getRowPartitionRuntime().getDescriptor(), binding.rowPartitionId, hostOffsets};
             }
             THOR_THROW_IF_FALSE(
                 physicalBatchInputs.emplace(binding.valuesInputName, std::move(valuesInput)).second);
@@ -1500,9 +1436,7 @@ Event StampedNetwork::sendBatch(const Batch& batchInputs,
 
     const auto unwrapFinish = timingNow(submitTiming);
     BatchSubmissionTiming localTiming;
-    static const std::map<std::string, Event> noInputReadyEvents;
     Event processingFinishedEvent = sendPhysicalBatch(std::move(physicalBatchInputs),
-                                                       noInputReadyEvents,
                                                        batchOutputs,
                                                        outputReadyEvents,
                                                        isInferenceOnly,
@@ -1538,7 +1472,6 @@ Event StampedNetwork::sendBatch(const Batch& batchInputs,
 }
 
 Event StampedNetwork::sendPhysicalBatch(std::map<std::string, PhysicalBatchInput> batchInputs,
-                                        const std::map<std::string, Event>& inputReadyEvents,
                                         std::map<std::string, Tensor> &batchOutputs,
                                         std::map<std::string, Event> &outputReadyEvents,
                                         bool isInferenceOnly,
@@ -1557,8 +1490,7 @@ Event StampedNetwork::sendPhysicalBatch(std::map<std::string, PhysicalBatchInput
     for (const auto& [inputName, input] : batchInputs) {
         if (std::holds_alternative<ManagedRowPartitionOffsetsInput>(input.value)) {
             THOR_THROW_IF_FALSE(!input.sourceReference.has_value());
-            THOR_THROW_IF_FALSE(!input.rowPartitionDescriptor.has_value());
-            THOR_THROW_IF_FALSE(!input.rowPartitionHostOffsets.has_value());
+            THOR_THROW_IF_FALSE(!input.rowPartitionHostState.has_value());
             const auto& managed = std::get<ManagedRowPartitionOffsetsInput>(input.value);
             THOR_THROW_IF_FALSE(managed.descriptor.getBatchSize() == physicalBatchCapacity);
             THOR_THROW_IF_FALSE(managed.hostOffsets.size() == managed.descriptor.getBatchSize() + 1);
@@ -1566,12 +1498,9 @@ Event StampedNetwork::sendPhysicalBatch(std::map<std::string, PhysicalBatchInput
                 THOR_THROW_IF_FALSE(managed.logicalRowPartitionId.value() != 0);
             continue;
         }
-        const bool carriesRowPartitionHostState = input.rowPartitionDescriptor.has_value();
-        if (carriesRowPartitionHostState != input.rowPartitionHostOffsets.has_value() ||
-            input.logicalRowPartitionId.has_value() != carriesRowPartitionHostState) {
-            throw std::runtime_error(
-                "StampedNetwork::sendPhysicalBatch physical input '" + inputName +
-                "' must provide descriptor, logical partition id, and authoritative host offsets together.");
+        if (input.rowPartitionHostState.has_value()) {
+            THOR_THROW_IF_FALSE(std::holds_alternative<Tensor>(input.value));
+            THOR_THROW_IF_FALSE(input.rowPartitionHostState->logicalRowPartitionId != 0);
         }
     }
 
@@ -1634,36 +1563,22 @@ Event StampedNetwork::sendPhysicalBatch(std::map<std::string, PhysicalBatchInput
     // active-count/full-offset inputs exist only when placement requested them.
     // Packed storage beyond the active prefix remains undefined.
 
-    auto forwardPhysicalInput = [&](NetworkInput* input, bool managedPartitionInput) {
+    auto forwardPhysicalInput = [&](NetworkInput* input) {
         THOR_THROW_IF_FALSE(input != nullptr);
         auto it = batchInputs.find(input->getName());
         THOR_THROW_IF_FALSE(it != batchInputs.end());
-        const auto readyIt = inputReadyEvents.find(input->getName());
-        if (managedPartitionInput) {
-            THOR_THROW_IF_FALSE(readyIt == inputReadyEvents.end());
-        }
         if (std::holds_alternative<Tensor>(it->second.value)) {
             Tensor inputTensor = std::get<Tensor>(it->second.value);
-            if (it->second.rowPartitionDescriptor.has_value()) {
-                THOR_THROW_IF_FALSE(it->second.logicalRowPartitionId.has_value());
-                // Logical ragged Batch submission has no separate per-field ready
-                // event. Publish authoritative host state on the ordinary values
-                // NetworkInput before downstream notification.
-                THOR_THROW_IF_FALSE(readyIt == inputReadyEvents.end());
+            if (it->second.rowPartitionHostState.has_value()) {
+                RowPartitionHostState& hostState = it->second.rowPartitionHostState.value();
+                // Publish authoritative host state on the ordinary values NetworkInput before downstream notification.
                 input->forwardWithRowPartitionHostState(
                     inputTensor,
                     isInferenceOnly,
                     validExampleCount,
-                    it->second.rowPartitionDescriptor.value(),
-                    it->second.logicalRowPartitionId.value(),
-                    it->second.rowPartitionHostOffsets.value(),
-                    it->second.sourceReference);
-            } else if (readyIt != inputReadyEvents.end()) {
-                input->forward(
-                    inputTensor,
-                    isInferenceOnly,
-                    readyIt->second,
-                    validExampleCount,
+                    hostState.descriptor,
+                    hostState.logicalRowPartitionId,
+                    std::move(hostState.hostOffsets),
                     it->second.sourceReference);
             } else {
                 input->forward(
@@ -1673,14 +1588,12 @@ Event StampedNetwork::sendPhysicalBatch(std::map<std::string, PhysicalBatchInput
                     it->second.sourceReference);
             }
         } else if (std::holds_alternative<Thor::DeviceBatchReference>(it->second.value)) {
-            THOR_THROW_IF_FALSE(readyIt == inputReadyEvents.end());
             input->forward(
                 std::get<Thor::DeviceBatchReference>(it->second.value),
                 isInferenceOnly,
                 validExampleCount,
                 it->second.sourceReference);
         } else if (std::holds_alternative<ManagedRowPartitionOffsetsInput>(it->second.value)) {
-            THOR_THROW_IF_FALSE(readyIt == inputReadyEvents.end());
             THOR_THROW_IF_FALSE(!it->second.sourceReference.has_value());
             ManagedRowPartitionOffsetsInput managed =
                 std::get<ManagedRowPartitionOffsetsInput>(std::move(it->second.value));
@@ -1698,9 +1611,9 @@ Event StampedNetwork::sendPhysicalBatch(std::map<std::string, PhysicalBatchInput
     };
 
     for (NetworkInput* input : inputs)
-        forwardPhysicalInput(input, /*managedPartitionInput=*/false);
+        forwardPhysicalInput(input);
     for (NetworkInput* input : managedPartitionInputs)
-        forwardPhysicalInput(input, /*managedPartitionInput=*/true);
+        forwardPhysicalInput(input);
     const auto inputForwardFinish = timingNow(submitTiming);
 
     // Capture each NetworkOutput-owned ready event.  NetworkOutput may offload its

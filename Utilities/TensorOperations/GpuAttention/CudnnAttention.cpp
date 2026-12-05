@@ -1,6 +1,7 @@
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
 
 #include "Utilities/Common/CudnnExecutionWorkspace.h"
+#include "Utilities/Common/CudnnFrontendPlanContest.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnRaggedAttentionMetadata.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstddef>
+#include <cstdio>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -749,12 +751,42 @@ class AttentionPlanRepository {
         return select(descriptor, "backward", std::move(stream), std::move(graphFactory));
     }
 
+    // thor_attention_selection_benchmark: the contest's candidates and an executable replayed from any selection, for a
+    // descriptor that already passed prepare's validation.
+    vector<CudnnFrontendPlanSelection> contestCandidates(const CudnnAttentionDescriptor& descriptor, bool backward, Stream stream) {
+        ScopedGpu scopedGpu(stream.getGpuNum());
+        ContestGraph contest = buildContestGraph(graphFactoryFor(descriptor, backward), stream, operationName(backward));
+        vector<CudnnFrontendPlanSelection> selections;
+        for (const AttentionContestCandidate& candidate : contest.candidates) {
+            selections.push_back(candidate.selection);
+        }
+        return selections;
+    }
+
+    CudnnFrontendExecutablePlan replay(const CudnnAttentionDescriptor& descriptor,
+                                       bool backward,
+                                       const CudnnFrontendPlanSelection& selection,
+                                       Stream stream) {
+        ScopedGpu scopedGpu(stream.getGpuNum());
+        return replayCudnnFrontendExecutablePlan(
+            graphFactoryFor(descriptor, backward), selection, stream.getCudnnHandle(), operationName(backward));
+    }
+
     void clear() { selections.clear(); }
     size_t size() const { return selections.size(); }
     uint64_t hitCount() const { return selections.hitCount(); }
     uint64_t missCount() const { return selections.missCount(); }
 
    private:
+    static string operationName(bool backward) { return backward ? "SDPA backward" : "SDPA forward"; }
+
+    CudnnFrontendGraphFactory graphFactoryFor(const CudnnAttentionDescriptor& descriptor, bool backward) {
+        if (backward) {
+            return [this, descriptor]() { return makeBackwardGraph(descriptor); };
+        }
+        return [this, descriptor]() { return makeForwardGraph(descriptor); };
+    }
+
     shared_ptr<fe::graph::Tensor_attributes> tensor(shared_ptr<fe::graph::Graph>& graph,
                                                     string_view name,
                                                     int64_t uid,
@@ -887,9 +919,15 @@ class AttentionPlanRepository {
 
     static constexpr size_t kAutotuneCandidateLimit = 16;
 
+    // The contest's operand buffers. Operands (q, k, v, o, stats, gradients, bias, a dropout mask) have one copy per
+    // rotation slot, so a slot is cold when the contest comes back to it, as a stamped attention's operands are;
+    // metadata and scalars (sequence lengths, ragged offsets, page tables, dropout seeds, FP8 scales) have one copy,
+    // shared by every slot.
     struct AutotuneBuffers {
         vector<Tensor> tensors;
-        unordered_map<int64_t, void*> pack;
+        unordered_map<int64_t, void*> shared;
+        vector<pair<int64_t, uint64_t>> rotatingBytes;
+        vector<unordered_map<int64_t, void*>> packs;
     };
 
     static uint64_t checkedMul(uint64_t lhs, uint64_t rhs, string_view label) {
@@ -931,32 +969,14 @@ class AttentionPlanRepository {
         return maxElement + 1;
     }
 
-    static Tensor& addRawBuffer(AutotuneBuffers& buffers,
-                                const TensorPlacement& placement,
-                                int64_t uid,
-                                uint64_t bytes,
-                                Stream stream,
-                                string_view label) {
-        if (bytes == 0) {
-            bytes = 1;
-        }
-        buffers.tensors.emplace_back(placement, TensorDescriptor(DataType::UINT8, {bytes}), 256);
-        Tensor& tensor = buffers.tensors.back();
-        tensor.memsetAsync(stream, 0);
-        buffers.pack[uid] = tensor.getMemPtr<void>();
-        (void)label;
-        return tensor;
+    // An operand: allocated per rotation slot by allocateAutotuneRotationSlots.
+    static void addRotatingBuffer(AutotuneBuffers& buffers, int64_t uid, uint64_t bytes) {
+        buffers.rotatingBytes.emplace_back(uid, max<uint64_t>(bytes, 1));
     }
 
-    static Tensor& addSpecBuffer(AutotuneBuffers& buffers,
-                                 const TensorPlacement& placement,
-                                 int64_t uid,
-                                 const AttentionTensorSpec& spec,
-                                 Stream stream,
-                                 string_view label) {
+    static void addRotatingSpecBuffer(AutotuneBuffers& buffers, int64_t uid, const AttentionTensorSpec& spec, string_view label) {
         const uint64_t elements = storageElementsForSpec(spec, label);
-        const uint64_t bytes = TensorDescriptor::getArraySizeInBytes(elements, spec.dataType);
-        return addRawBuffer(buffers, placement, uid, bytes, stream, label);
+        addRotatingBuffer(buffers, uid, TensorDescriptor::getArraySizeInBytes(elements, spec.dataType));
     }
 
     static Tensor& addScalar(AutotuneBuffers& buffers,
@@ -968,7 +988,7 @@ class AttentionPlanRepository {
         buffers.tensors.emplace_back(placement, TensorDescriptor(dtype, {1}));
         Tensor& tensor = buffers.tensors.back();
         tensor.fill(value, stream);
-        buffers.pack[uid] = tensor.getMemPtr<void>();
+        buffers.shared[uid] = tensor.getMemPtr<void>();
         return tensor;
     }
 
@@ -1041,52 +1061,75 @@ class AttentionPlanRepository {
         buffers.tensors.emplace_back(placement, TensorDescriptor(DataType::INT32, {values.size()}));
         Tensor& tensor = buffers.tensors.back();
         uploadInt32(tensor, values, stream, label);
-        buffers.pack[uid] = tensor.getMemPtr<void>();
+        buffers.shared[uid] = tensor.getMemPtr<void>();
         return tensor;
+    }
+
+    // Allocates the operands once per rotation slot (cudnnFrontendContestRotationSlots, with the contest's workspace
+    // taken from the same memory budget), zeroes them, and fills one tensor pack per slot.
+    static void allocateAutotuneRotationSlots(AutotuneBuffers& buffers,
+                                              const TensorPlacement& placement,
+                                              uint64_t workspaceBytes,
+                                              size_t candidateCount,
+                                              Stream stream) {
+        uint64_t slotBytes = 0;
+        for (const auto& [uid, bytes] : buffers.rotatingBytes) {
+            (void)uid;
+            slotBytes = bytes > numeric_limits<uint64_t>::max() - slotBytes ? numeric_limits<uint64_t>::max() : slotBytes + bytes;
+        }
+        const int slots = cudnnFrontendContestRotationSlots(slotBytes, placement, workspaceBytes, candidateCount);
+        buffers.packs.assign(static_cast<size_t>(slots), buffers.shared);
+        buffers.tensors.reserve(buffers.tensors.size() + static_cast<size_t>(slots) * buffers.rotatingBytes.size());
+        for (int slot = 0; slot < slots; ++slot) {
+            for (const auto& [uid, bytes] : buffers.rotatingBytes) {
+                buffers.tensors.emplace_back(placement, TensorDescriptor(DataType::UINT8, {bytes}), 256);
+                Tensor& tensor = buffers.tensors.back();
+                tensor.memsetAsync(stream, 0);
+                buffers.packs[static_cast<size_t>(slot)][uid] = tensor.getMemPtr<void>();
+            }
+        }
+        stream.synchronize();
     }
 
     static AutotuneBuffers makeAutotuneBuffers(const CudnnAttentionDescriptor& descriptor,
                                                bool backward,
+                                               uint64_t workspaceBytes,
+                                               size_t candidateCount,
                                                Stream stream) {
         const int gpuNum = stream.getGpuNum();
         const TensorPlacement placement(TensorPlacement::MemDevices::GPU, gpuNum);
         AutotuneBuffers buffers;
         buffers.tensors.reserve(40);
 
-        addSpecBuffer(buffers, placement, UID_Q, descriptor.q, stream, "q");
-        addSpecBuffer(buffers, placement, UID_K, descriptor.k, stream, "k");
-        addSpecBuffer(buffers, placement, UID_V, descriptor.v, stream, "v");
-        addSpecBuffer(buffers, placement, UID_O, descriptor.o, stream, "o");
+        addRotatingSpecBuffer(buffers, UID_Q, descriptor.q, "q");
+        addRotatingSpecBuffer(buffers, UID_K, descriptor.k, "k");
+        addRotatingSpecBuffer(buffers, UID_V, descriptor.v, "v");
+        addRotatingSpecBuffer(buffers, UID_O, descriptor.o, "o");
 
         const uint64_t statsElements = checkedMul(
             checkedMul(static_cast<uint64_t>(descriptor.batchSize()), static_cast<uint64_t>(descriptor.queryHeads()), "stats"),
             static_cast<uint64_t>(descriptor.queryLength()),
             "stats");
         if (descriptor.generateStats || backward) {
-            addRawBuffer(buffers,
-                         placement,
-                         UID_STATS,
-                         checkedMul(statsElements, sizeof(float), "stats"),
-                         stream,
-                         "stats");
+            addRotatingBuffer(buffers, UID_STATS, checkedMul(statsElements, sizeof(float), "stats"));
         }
 
         if (descriptor.useBias) {
             AttentionTensorSpec fallback;
             const AttentionTensorSpec& biasSpec = scoreBiasSpecOrDefault(descriptor, descriptor.computeDataType, fallback);
-            addSpecBuffer(buffers, placement, UID_BIAS, biasSpec, stream, "bias");
+            addRotatingSpecBuffer(buffers, UID_BIAS, biasSpec, "bias");
             if (backward) {
                 AttentionTensorSpec dBiasFallback;
                 const AttentionTensorSpec& dBiasSpec = scoreDBiasSpecOrDefault(descriptor, dBiasFallback);
-                addSpecBuffer(buffers, placement, UID_DBIA, dBiasSpec, stream, "dBias");
+                addRotatingSpecBuffer(buffers, UID_DBIA, dBiasSpec, "dBias");
             }
         }
 
         if (backward) {
-            addSpecBuffer(buffers, placement, UID_DO, descriptor.o, stream, "dO");
-            addSpecBuffer(buffers, placement, UID_DQ, descriptor.q, stream, "dQ");
-            addSpecBuffer(buffers, placement, UID_DK, descriptor.k, stream, "dK");
-            addSpecBuffer(buffers, placement, UID_DV, descriptor.v, stream, "dV");
+            addRotatingSpecBuffer(buffers, UID_DO, descriptor.o, "dO");
+            addRotatingSpecBuffer(buffers, UID_DQ, descriptor.q, "dQ");
+            addRotatingSpecBuffer(buffers, UID_DK, descriptor.k, "dK");
+            addRotatingSpecBuffer(buffers, UID_DV, descriptor.v, "dV");
         }
 
         const bool mixedSequenceDomains = backward && descriptor.q.ragged != descriptor.k.ragged;
@@ -1154,7 +1197,7 @@ class AttentionPlanRepository {
                                "dropout mask"),
                     static_cast<uint64_t>(descriptor.keyValueLength()),
                     "dropout mask");
-                addRawBuffer(buffers, placement, UID_DROPOUT_MASK, max<uint64_t>(maskElements, 1), stream, "dropout mask");
+                addRotatingBuffer(buffers, UID_DROPOUT_MASK, maskElements);
                 addScalar(buffers, placement, UID_DROPOUT_SCALE, DataType::FP32, 1.0, stream);
             }
         }
@@ -1204,73 +1247,168 @@ class AttentionPlanRepository {
             }
         }
 
+        allocateAutotuneRotationSlots(buffers, placement, workspaceBytes, candidateCount, stream);
         return buffers;
     }
 
-    static CudnnFrontendPlanSelection selectAutotunedHeuristicB(const CudnnAttentionDescriptor& descriptor,
-                                                                 const CudnnFrontendGraphFactory& graphFactory,
-                                                                 Stream stream,
-                                                                 string_view passName) {
-        ScopedGpu scopedGpu(stream.getGpuNum());
-        shared_ptr<fe::graph::Graph> graph = graphFactory();
-        if (!graph || graph.use_count() != 1) {
+    struct AttentionContestCandidate : CudnnFrontendContestCandidate {
+        CudnnFrontendPlanSelection selection;
+    };
+
+    static bool attentionDiagnosticsEnabled() {
+        const char* value = std::getenv("THOR_ATTENTION_DIAGNOSTICS");
+        return value != nullptr && value[0] != '\0' && string_view(value) != "0";
+    }
+
+    // THOR_ATTENTION_DIAGNOSTICS: 1 prints each selection; 2 / verbose adds every candidate's score.
+    static bool attentionDiagnosticsVerbose() {
+        const char* value = std::getenv("THOR_ATTENTION_DIAGNOSTICS");
+        return value != nullptr && (string_view(value) == "2" || string_view(value) == "verbose");
+    }
+
+    static string candidateIdentityString(const AttentionContestCandidate& candidate) {
+        ostringstream out;
+        out << "plan=" << candidate.plan_index << " engine=" << candidate.selection.engine_id << " knobs={";
+        for (size_t i = 0; i < candidate.selection.knobs.size(); ++i) {
+            out << (i == 0 ? "" : ",") << candidate.selection.knobs[i].first << ':' << candidate.selection.knobs[i].second;
+        }
+        out << "} workspace=" << candidate.selection.expected_workspace_bytes;
+        return out.str();
+    }
+
+    // A graph with the plans of heuristic modes A and B (A's ranking, then B's), and the first kAutotuneCandidateLimit
+    // of them that build and have distinct selections, in that order. A plan both modes return is one candidate, and a
+    // repeat is skipped before it is built (cudnnFrontendPlanConfigIdentityAtIndex). No FALLBACK engines.
+    struct ContestGraph {
+        shared_ptr<fe::graph::Graph> graph;
+        vector<AttentionContestCandidate> candidates;
+        uint64_t maxWorkspaceBytes = 0;
+        size_t repeatedConfigs = 0;
+    };
+
+    static ContestGraph buildContestGraph(const CudnnFrontendGraphFactory& graphFactory, Stream stream, const string& operation) {
+        ContestGraph contest;
+        contest.graph = graphFactory();
+        if (!contest.graph || contest.graph.use_count() != 1) {
             throw runtime_error("cuDNN Frontend attention selection requires a pristine operation-local graph.");
         }
-
-        const string operation = "SDPA " + string(passName);
-        checkStatus(graph->validate(), "Failed to validate cuDNN Frontend " + operation + " graph");
-        checkStatus(graph->build_operation_graph(stream.getCudnnHandle()),
+        fe::graph::Graph& graph = *contest.graph;
+        checkStatus(graph.validate(), "Failed to validate cuDNN Frontend " + operation + " graph");
+        checkStatus(graph.build_operation_graph(stream.getCudnnHandle()),
                     "Failed to build cuDNN Frontend " + operation + " operation graph");
-        checkStatus(graph->create_execution_plans({fe::HeurMode_t::B}),
-                    "Failed to enumerate cuDNN Frontend " + operation + " Mode-B heuristic execution plans");
+        checkStatus(graph.create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::B}),
+                    "Failed to enumerate cuDNN Frontend " + operation + " Mode A / B heuristic execution plans");
 
-        const int64_t planCount = graph->get_execution_plan_count();
-        size_t builtCandidates = 0;
-        uint64_t autotuneWorkspaceBytes = 0;
+        const int64_t planCount = graph.get_execution_plan_count();
         string lastBuildFailure;
-        for (int64_t planIndex = 0; planIndex < planCount && builtCandidates < kAutotuneCandidateLimit; ++planIndex) {
-            auto status = graph->build_plan_at_index(stream.getCudnnHandle(), planIndex);
+        vector<CudnnFrontendPlanConfigIdentity> seenConfigs;
+        for (int64_t planIndex = 0; planIndex < planCount && contest.candidates.size() < kAutotuneCandidateLimit; ++planIndex) {
+            if (const optional<CudnnFrontendPlanConfigIdentity> config = cudnnFrontendPlanConfigIdentityAtIndex(graph, planIndex);
+                config.has_value()) {
+                if (find(seenConfigs.begin(), seenConfigs.end(), config.value()) != seenConfigs.end()) {
+                    ++contest.repeatedConfigs;
+                    continue;
+                }
+                seenConfigs.push_back(config.value());
+            }
+            auto status = graph.build_plan_at_index(stream.getCudnnHandle(), planIndex);
             if (!status.is_good()) {
                 lastBuildFailure = status.get_message();
                 continue;
             }
-            const int64_t candidateWorkspace = graph->get_workspace_size_plan_at_index(planIndex);
-            if (candidateWorkspace < 0) {
-                throw runtime_error("cuDNN Frontend " + operation +
-                                    " built a Mode-B candidate but returned a negative workspace requirement.");
+            AttentionContestCandidate candidate;
+            candidate.plan_index = planIndex;
+            try {
+                candidate.selection = cudnnFrontendPlanSelectionAtIndex(graph, planIndex, operation);
+            } catch (const exception& e) {
+                // A plan without a replayable identity cannot be the published choice.
+                lastBuildFailure = e.what();
+                continue;
             }
-            autotuneWorkspaceBytes = max<uint64_t>(autotuneWorkspaceBytes, static_cast<uint64_t>(candidateWorkspace));
-            ++builtCandidates;
+            bool duplicate = false;
+            for (const AttentionContestCandidate& existing : contest.candidates) {
+                duplicate = duplicate || existing.selection == candidate.selection;
+            }
+            if (duplicate) {
+                continue;
+            }
+            contest.maxWorkspaceBytes = max(contest.maxWorkspaceBytes, candidate.selection.expected_workspace_bytes);
+            contest.candidates.push_back(std::move(candidate));
         }
 
-        if (builtCandidates == 0) {
+        if (contest.candidates.empty()) {
             string message = "cuDNN Frontend " + operation +
-                             " produced no buildable Mode-B heuristic execution plan; Thor attention does not permit fallback engines.";
+                             " produced no buildable Mode A / B heuristic execution plan; Thor attention does not permit fallback engines.";
             if (!lastBuildFailure.empty()) {
                 message += " Last build failure: " + lastBuildFailure;
             }
             throw runtime_error(message);
         }
+        return contest;
+    }
 
-        AutotuneBuffers buffers = makeAutotuneBuffers(descriptor, passName == "backward", stream);
-        Tensor autotuneWorkspace(TensorPlacement(TensorPlacement::MemDevices::GPU, stream.getGpuNum()),
-                                 TensorDescriptor(DataType::UINT8, {max<uint64_t>(autotuneWorkspaceBytes, 1)}),
-                                 256);
-        void* workspacePtr = autotuneWorkspaceBytes == 0 ? nullptr : autotuneWorkspace.getMemPtr<void>();
+    // Thor's contest (CudnnFrontendPlanContest.h) over the candidates of buildContestGraph.
+    static CudnnFrontendPlanSelection selectByContest(const CudnnAttentionDescriptor& descriptor,
+                                                      const CudnnFrontendGraphFactory& graphFactory,
+                                                      Stream stream,
+                                                      string_view passName) {
+        ScopedGpu scopedGpu(stream.getGpuNum());
+        const string operation = "SDPA " + string(passName);
+        ContestGraph contest = buildContestGraph(graphFactory, stream, operation);
 
-        checkStatus(graph->autotune(stream.getCudnnHandle(), buffers.pack, workspacePtr),
-                    "Failed to autotune cuDNN Frontend " + operation + " Mode-B shortlist");
-        if (graph->get_execution_plan_count() <= 0) {
-            throw runtime_error("cuDNN Frontend " + operation +
-                                " autotune produced no successfully timed Mode-B execution plan.");
+        AutotuneBuffers buffers =
+            makeAutotuneBuffers(descriptor, passName == "backward", contest.maxWorkspaceBytes, contest.candidates.size(), stream);
+        Tensor workspace(TensorPlacement(TensorPlacement::MemDevices::GPU, stream.getGpuNum()),
+                         TensorDescriptor(DataType::UINT8, {max<uint64_t>(contest.maxWorkspaceBytes, 1)}),
+                         256);
+        void* workspacePtr = contest.maxWorkspaceBytes == 0 ? nullptr : workspace.getMemPtr<void>();
+        cudnnHandle_t handle = stream.getCudnnHandle();
+
+        vector<CudnnFrontendContestCandidate*> contestants;
+        contestants.reserve(contest.candidates.size());
+        for (AttentionContestCandidate& candidate : contest.candidates) {
+            contestants.push_back(&candidate);
         }
-        stream.synchronize();
+        runCudnnFrontendPlanContest(
+            *contest.graph,
+            stream,
+            contestants,
+            [&](fe::graph::Graph& graph, int iteration) {
+                unordered_map<int64_t, void*>& pack = buffers.packs[static_cast<size_t>(iteration) % buffers.packs.size()];
+                auto status = graph.execute(handle, pack, workspacePtr);
+                if (!status.is_good()) {
+                    throw runtime_error("Failed to execute cuDNN Frontend " + operation + " plan in the contest: " + status.get_message());
+                }
+            },
+            operation.c_str());
 
-        // Frontend autotune reorders execution_plans by measured latency but does
-        // not keep the heuristic engine-config vector in lockstep.  Serialize the
-        // selected candidate itself so the global cache records the exact measured
-        // winner rather than a stale heuristic index.
-        return cudnnFrontendSelectedSerializedPlanSelection(*graph, operation);
+        const optional<size_t> chosen = fastestCudnnFrontendContestCandidate(contestants);
+        if (attentionDiagnosticsVerbose()) {
+            fprintf(stderr, "[thor attention] %s plans=%lld repeats=%zu candidates=%zu slots=%zu\n", operation.c_str(),
+                    static_cast<long long>(contest.graph->get_execution_plan_count()), contest.repeatedConfigs,
+                    contest.candidates.size(), buffers.packs.size());
+            for (const AttentionContestCandidate& candidate : contest.candidates) {
+                fprintf(stderr, "[thor attention]   %s score_ms=%.9g launches=%u%s%s\n", candidateIdentityString(candidate).c_str(),
+                        static_cast<double>(candidate.score_ms), candidate.launches_per_sample, candidate.failed ? " failed: " : "",
+                        candidate.rejection_reason.c_str());
+            }
+            fflush(stderr);
+        }
+        if (!chosen.has_value()) {
+            ostringstream message;
+            message << "cuDNN Frontend " << operation << " contest could not time any candidate.";
+            for (const AttentionContestCandidate& candidate : contest.candidates) {
+                message << " [" << candidateIdentityString(candidate) << " => " << candidate.rejection_reason << ']';
+            }
+            throw runtime_error(message.str());
+        }
+        const AttentionContestCandidate& winner = contest.candidates[chosen.value()];
+        if (attentionDiagnosticsEnabled()) {
+            fprintf(stderr, "[thor attention] %s %s selected %s score_ms=%.9g\n", operation.c_str(), descriptor.debugName.c_str(),
+                    candidateIdentityString(winner).c_str(), static_cast<double>(winner.score_ms));
+            fflush(stderr);
+        }
+        return winner.selection;
     }
 
     CudnnFrontendPlanSelection select(const CudnnAttentionDescriptor& descriptor,
@@ -1280,7 +1418,7 @@ class AttentionPlanRepository {
         ScopedGpu scopedGpu(stream.getGpuNum());
         const string key = descriptor.cacheKey(passName, stream.getGpuNum());
         return selections.getOrSelect(key, [&]() {
-            return selectAutotunedHeuristicB(descriptor, graphFactory, stream, passName);
+            return selectByContest(descriptor, graphFactory, stream, passName);
         });
     }
 
@@ -2320,6 +2458,19 @@ void CudnnScaledDotProductAttention::warmForward(const CudnnAttentionDescriptor&
 
 void CudnnScaledDotProductAttention::warmBackward(const CudnnAttentionDescriptor& descriptor, int gpuNum) {
     (void)repository().selectBackward(descriptor, gpuNum);
+}
+
+vector<CudnnFrontendPlanSelection> CudnnScaledDotProductAttention::contestCandidatesForBenchmark(
+    const CudnnAttentionExecutablePlan& plan, Stream stream) {
+    return repository().contestCandidates(plan.descriptor(), plan.isBackward(), std::move(stream));
+}
+
+CudnnAttentionExecutablePlan CudnnScaledDotProductAttention::replayForBenchmark(const CudnnAttentionExecutablePlan& plan,
+                                                                                 const CudnnFrontendPlanSelection& selection,
+                                                                                 Stream stream) {
+    const int gpuNum = stream.getGpuNum();
+    CudnnFrontendExecutablePlan executable = repository().replay(plan.descriptor(), plan.isBackward(), selection, std::move(stream));
+    return CudnnAttentionExecutablePlan(plan.descriptor(), plan.pass_, gpuNum, std::move(executable));
 }
 
 void CudnnScaledDotProductAttention::clearSelectionCache() { repository().clear(); }

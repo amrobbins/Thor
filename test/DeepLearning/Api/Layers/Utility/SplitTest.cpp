@@ -184,7 +184,7 @@ TEST(UtilityApiLayers, SplitPlacedSendsEachPieceToItsConsumer) {
             for (uint64_t c = 0; c < 6; ++c) inputValues[(e * 3 + r) * 6 + c] = value(e, r, c);
     map<string, ThorImplementation::Tensor> outputs;
     map<string, Event> outputReadyEvents;
-    Event done = placed->submitBatch(0, {{"x", inputCpu}}, outputs, outputReadyEvents, /*isInferenceOnly=*/true);
+    Event done = placed->submitBatch(0, Batch(map<string, ThorImplementation::Tensor>{{"x", inputCpu}}), outputs, outputReadyEvents, /*isInferenceOnly=*/true);
     done.synchronize();
 
     const vector<uint64_t> firstColumn{0, 2, 5};

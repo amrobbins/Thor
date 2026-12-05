@@ -8,10 +8,14 @@
 #include "Utilities/TensorOperations/Masking/BatchValidity.h"
 
 #include <algorithm>
+#include <functional>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 using namespace std;
 
@@ -110,6 +114,73 @@ DynamicExpression applyBatchValidityMaskToGradient(const DynamicExpression& expr
                 .pre_forward_only_inputs = std::move(build.pre_forward_only_inputs),
             };
         });
+}
+
+// `loss` and `gradient` (built from the same inputs) as one build whose equation computes both outputs, or nullopt when
+// they can't be combined: alternate execution variants, conditional outputs, or the two builds binding the same name
+// to different tensors or tensor scalars.
+std::optional<DynamicExpressionBuild> combineLossAndGradientBuilds(DynamicExpressionBuild loss,
+                                                                    DynamicExpressionBuild gradient,
+                                                                    const DynamicExpression::TensorMap& outputs,
+                                                                    int gpuNum) {
+    for (const DynamicExpressionBuild* build : {&loss, &gradient}) {
+        if (!build->equation || !build->execution_variants.empty() || build->evaluation_variant_id.has_value() ||
+            build->equation->physicalOutputs().isConditional())
+            return std::nullopt;
+    }
+
+    auto mergeTensors = [](DynamicExpression::TensorMap& into, const DynamicExpression::TensorMap& from) {
+        for (const auto& [name, tensor] : from) {
+            auto [it, inserted] = into.emplace(name, tensor);
+            if (!inserted && !(it->second == tensor))
+                return false;
+        }
+        return true;
+    };
+    DynamicExpression::TensorMap stampInputs = std::move(loss.stamp_inputs);
+    DynamicExpression::TensorMap preForwardOnlyInputs = std::move(loss.pre_forward_only_inputs);
+    if (!mergeTensors(stampInputs, gradient.stamp_inputs) ||
+        !mergeTensors(preForwardOnlyInputs, gradient.pre_forward_only_inputs))
+        return std::nullopt;
+    for (const auto& [name, tensor] : preForwardOnlyInputs) {
+        (void)tensor;
+        if (stampInputs.contains(name))
+            return std::nullopt;
+    }
+
+    std::unordered_map<std::string, TensorScalarBinding> tensorScalarInputs = std::move(loss.tensor_scalar_inputs);
+    for (auto& [name, binding] : gradient.tensor_scalar_inputs) {
+        if (!tensorScalarInputs.emplace(name, binding).second)
+            return std::nullopt;
+    }
+
+    std::unordered_map<std::string, std::vector<uint64_t>> requestedOutputShapes = std::move(loss.requested_output_shapes);
+    for (auto& [name, shape] : gradient.requested_output_shapes)
+        requestedOutputShapes.emplace(name, shape);
+
+    std::function<void(Stream&)> preForwardHook;
+    if (loss.pre_forward_hook && gradient.pre_forward_hook) {
+        preForwardHook = [lossHook = std::move(loss.pre_forward_hook),
+                          gradientHook = std::move(gradient.pre_forward_hook)](Stream& stream) {
+            lossHook(stream);
+            gradientHook(stream);
+        };
+    } else {
+        preForwardHook = loss.pre_forward_hook ? std::move(loss.pre_forward_hook) : std::move(gradient.pre_forward_hook);
+    }
+
+    const PhysicalOutputs combined = Outputs::combine({Outputs::fromPhysicalOutputs(loss.equation->physicalOutputs()),
+                                                       Outputs::fromPhysicalOutputs(gradient.equation->physicalOutputs())})
+                                         .physicalOutputs();
+    return DynamicExpressionBuild{
+        .equation = std::make_shared<FusedEquation>(FusedEquation::compile(combined, gpuNum)),
+        .stamp_inputs = std::move(stampInputs),
+        .tensor_scalar_inputs = std::move(tensorScalarInputs),
+        .preallocated_outputs = outputs,
+        .requested_output_shapes = std::move(requestedOutputShapes),
+        .pre_forward_hook = std::move(preForwardHook),
+        .pre_forward_only_inputs = std::move(preForwardOnlyInputs),
+    };
 }
 
 }  // namespace
@@ -366,6 +437,12 @@ void CustomLoss::compileImpl() {
     lossStamped = std::make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
     validateExpressionOutputNames(lossExpression, lossName, "loss");
 
+    lossAndGradientPrepared.reset();
+    lossAndGradientStamped.reset();
+    lossAndGradientPreRunHook = nullptr;
+    gradientPrepared.reset();
+    gradientStamped.reset();
+    gradientPreRunHook = nullptr;
     if (!isInferenceOnly() && !gradientFusedIntoDrivingLayer) {
         THOR_THROW_IF_FALSE(errorOutput.has_value());
         THOR_THROW_IF_FALSE(errorOutput.value().isInitialized());
@@ -373,14 +450,28 @@ void CustomLoss::compileImpl() {
         THOR_THROW_IF_FALSE(errorOutput.value().getDescriptor() == featureInput.value().getDescriptor());
 
         TensorMap gradientOutputs = buildGradientOutputs();
-        gradientPrepared =
-            std::make_shared<PreparedDynamicExpression>(weightedGradientExpression().prepare(inputs, gradientOutputs, stream));
-        gradientPreRunHook = gradientPrepared->preForwardHook();
-        gradientStamped = std::make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
-    } else {
-        gradientPrepared.reset();
-        gradientStamped.reset();
-        gradientPreRunHook = nullptr;
+        // Loss and gradient of the same shape (elementwise losses such as MSE, MAE, BCE) come out of one kernel.
+        if (featureOutput.value().getDimensions() == errorOutput.value().getDimensions()) {
+            TensorMap trainingOutputs = lossOutputs;
+            trainingOutputs.emplace(gradientName, errorOutput.value());
+            std::optional<DynamicExpressionBuild> combined =
+                combineLossAndGradientBuilds(weightedLossExpression().build(inputs, {}, stream),
+                                             weightedGradientExpression().build(inputs, {}, stream),
+                                             trainingOutputs,
+                                             stream.getGpuNum());
+            if (combined.has_value()) {
+                lossAndGradientPrepared = std::make_shared<PreparedDynamicExpression>(std::move(combined.value()), stream);
+                lossAndGradientPreRunHook = lossAndGradientPrepared->preForwardHook();
+                lossAndGradientStamped =
+                    std::make_shared<StampedExecutionPlan>(lossAndGradientPrepared->stamp(trainingOutputs));
+            }
+        }
+        if (lossAndGradientStamped == nullptr) {
+            gradientPrepared =
+                std::make_shared<PreparedDynamicExpression>(weightedGradientExpression().prepare(inputs, gradientOutputs, stream));
+            gradientPreRunHook = gradientPrepared->preForwardHook();
+            gradientStamped = std::make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
+        }
     }
 }
 
@@ -388,6 +479,9 @@ void CustomLoss::cleanup() {
     lossStamped.reset();
     lossPrepared.reset();
     lossPreRunHook = nullptr;
+    lossAndGradientStamped.reset();
+    lossAndGradientPrepared.reset();
+    lossAndGradientPreRunHook = nullptr;
     gradientStamped.reset();
     gradientPrepared.reset();
     gradientPreRunHook = nullptr;
@@ -405,11 +499,21 @@ void CustomLoss::infer(std::optional<Tensor> predictions, std::optional<Tensor> 
 
     if (gradientFusedIntoDrivingLayer || batchValidityMaskEnabled)
         writeBatchValidityMaskIfChanged(batchValidityMask, getValidExampleCount(), runStream, batchValidityMaskWritten);
+
+    // The gradient is computed here only when a backward pass will read it (not in validation, and not for an inactive
+    // loss); when the driving layer computes it, never here.
+    if (gradientWantedThisPass && lossAndGradientStamped != nullptr) {
+        if (lossAndGradientPreRunHook)
+            lossAndGradientPreRunHook(this->stream);
+        lossAndGradientStamped->run();
+        return;
+    }
+
     if (lossPreRunHook)
         lossPreRunHook(this->stream);
     lossStamped->run();
 
-    if (gradientStamped != nullptr) {
+    if (gradientWantedThisPass && gradientStamped != nullptr) {
         if (gradientPreRunHook)
             gradientPreRunHook(this->stream);
         gradientStamped->run();
@@ -431,7 +535,7 @@ void CustomLoss::backProp(std::optional<Tensor> labels,
     // Loss layers originate backpropagation. The prediction gradient is prepared during infer(),
     // matching the other loss implementations. When fused, the driving CustomLayer ignores this
     // materialized error tensor and seeds its backward graph directly from the CustomLoss gradient expression.
-    THOR_THROW_IF_FALSE(gradientStamped != nullptr || gradientFusedIntoDrivingLayer);
+    THOR_THROW_IF_FALSE(hasGradientPlan() || gradientFusedIntoDrivingLayer);
 }
 
 }  // namespace ThorImplementation

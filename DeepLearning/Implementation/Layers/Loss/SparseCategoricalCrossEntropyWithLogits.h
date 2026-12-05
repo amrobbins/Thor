@@ -88,7 +88,6 @@ class SparseCategoricalCrossEntropyWithLogits : public Loss {
     Event auxiliaryInputsReusableEvent;
     uint32_t numRows = 0;
     uint32_t numClasses = 0;
-    bool gradientWantedThisPass = true;  // false in a validation pass (set by forward before infer)
     std::optional<uint32_t> ignoreIndex;
     std::optional<float> lossWeight;
     std::optional<uint32_t> raggedBatchSize;

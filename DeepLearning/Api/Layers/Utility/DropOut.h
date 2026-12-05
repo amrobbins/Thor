@@ -108,7 +108,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         if (dropProportion == 0.0f) return 0;
         THOR_THROW_IF_FALSE(tensorPlacement.getMemDevice() == ThorImplementation::TensorPlacement::MemDevices::GPU);
         const ThorImplementation::DataType dataType = featureInput.value().getDataType();
-        THOR_THROW_IF_FALSE(ThorImplementation::DropOut::nativeKernelSupportsDataType(dataType));
+        THOR_THROW_IF_FALSE(ThorImplementation::DropOut::supportsDataType(dataType));
         const uint64_t randomStateSize = 0;
 
         uint64_t featureOutputSize = featureOutput.value().getTotalSizeInBytes();
@@ -133,7 +133,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         (void)batchSize;
         THOR_THROW_IF_FALSE(featureInput.has_value());
         const ThorImplementation::DataType dataType = featureInput.value().getDataType();
-        THOR_THROW_IF_FALSE(ThorImplementation::DropOut::nativeKernelSupportsDataType(dataType));
+        THOR_THROW_IF_FALSE(ThorImplementation::DropOut::supportsDataType(dataType));
         // Native Philox dropout regenerates the forward mask during backward.
         return 0;
     }
@@ -153,8 +153,8 @@ class DropOut::Builder {
         THOR_THROW_IF_FALSE(_featureInput.has_value());
         THOR_THROW_IF_FALSE(_dropProportion.has_value());
 
-        if (!ThorImplementation::DropOut::nativeKernelSupportsDataType(_featureInput->getDataType())) {
-            throw std::invalid_argument("DropOut supports FP16, FP32, FP64, and BF16 values.");
+        if (!ThorImplementation::DropOut::supportsDataType(_featureInput->getDataType())) {
+            throw std::invalid_argument("DropOut supports FP16, BF16 and FP32 values.");
         }
 
         DropOut dropOut;

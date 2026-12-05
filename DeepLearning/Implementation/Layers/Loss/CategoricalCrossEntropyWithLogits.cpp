@@ -142,7 +142,7 @@ void CategoricalCrossEntropyWithLogits::compileImpl() {
 
 void CategoricalCrossEntropyWithLogits::advanceDataIfReady(bool validationPass) {
     // The gradient is written with the loss, by the same launch, only when a backward pass will read it.
-    gradientWantedThisPass = !validationPass && trainingActive && !isInferenceOnly();
+    gradientWantedThisPass = gradientWantedFor(validationPass);
     if (!usesRaggedActiveCount()) {
         Loss::advanceDataIfReady(validationPass);
         return;

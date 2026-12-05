@@ -1,4 +1,5 @@
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include <optional>
 #include "Utilities/Expression/CudaKernelExpression.h"
 #include "Utilities/Expression/CudaKernelSecurity.h"
@@ -199,6 +200,8 @@ std::string exprOpExternalName(ExprOp op) {
             return "cast";
         case ExprOp::WHERE:
             return "where";
+        case ExprOp::DROPOUT:
+            return "dropout";
         case ExprOp::NEG:
             return "neg";
         case ExprOp::ABS:
@@ -415,6 +418,14 @@ std::string exprOpExternalName(ExprOp op) {
             return "ragged_conv1d_causal_backward_data";
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
             return "ragged_conv1d_causal_backward_filter";
+        case ExprOp::DIRECT_CONV1D:
+            return "direct_conv1d";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            return "direct_conv1d_backward_x";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            return "direct_conv1d_backward_filter";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+            return "direct_conv1d_backward_bias";
         case ExprOp::BROADCAST_TO:
             return "broadcast_to";
         default:
@@ -458,6 +469,7 @@ ExprOp exprOpFromExternalName(const std::string& op) {
         {"cast", ExprOp::CAST},
         {"where", ExprOp::WHERE},
         {"select", ExprOp::WHERE},
+        {"dropout", ExprOp::DROPOUT},
         {"neg", ExprOp::NEG},
         {"abs", ExprOp::ABS},
         {"ceil", ExprOp::CEIL},
@@ -569,6 +581,10 @@ ExprOp exprOpFromExternalName(const std::string& op) {
         {"ragged_conv1d_causal", ExprOp::RAGGED_CONV1D_CAUSAL},
         {"ragged_conv1d_causal_backward_data", ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA},
         {"ragged_conv1d_causal_backward_filter", ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER},
+        {"direct_conv1d", ExprOp::DIRECT_CONV1D},
+        {"direct_conv1d_backward_x", ExprOp::DIRECT_CONV1D_BACKWARD_X},
+        {"direct_conv1d_backward_filter", ExprOp::DIRECT_CONV1D_BACKWARD_FILTER},
+        {"direct_conv1d_backward_bias", ExprOp::DIRECT_CONV1D_BACKWARD_BIAS},
         {"broadcast_to", ExprOp::BROADCAST_TO},
     };
 
@@ -700,6 +716,7 @@ json exprNodeToJson(const ExprNode& node) {
     j["matmul_forward_epilogue_aux"] = node.matmul_forward_epilogue_aux;
     j["matmul_packed_row_binding"] = static_cast<int>(node.matmul_packed_row_binding);
     j["matmul_packed_row_capacity"] = node.matmul_packed_row_capacity;
+    if (node.matmul_column_groups != 1) j["matmul_column_groups"] = node.matmul_column_groups;
     j["conv_stride_d"] = node.conv_spatial_3d.stride_d;
     j["conv_stride_h"] = isConv2dExpressionOp(node.op) ? node.conv_spatial_2d.stride_h : node.conv_spatial_3d.stride_h;
     j["conv_stride_w"] = isConv2dExpressionOp(node.op) ? node.conv_spatial_2d.stride_w : node.conv_spatial_3d.stride_w;
@@ -828,6 +845,15 @@ json exprNodeToJson(const ExprNode& node) {
     if (!node.broadcast_dims.empty()) {
         j["broadcast_dims"] = node.broadcast_dims;
     }
+    if (!node.direct_conv1d_epilogue.empty()) {
+        j["direct_conv1d_epilogue"] = node.direct_conv1d_epilogue;
+    }
+    if (node.direct_conv1d_fold) {
+        j["direct_conv1d_fold"] = true;
+    }
+    if (node.direct_conv1d_fold_preactivation) {
+        j["direct_conv1d_fold_preactivation"] = true;
+    }
     j["cuda_kernel_spec_index"] = node.cuda_kernel_spec_index;
     j["cuda_kernel_output_index"] = node.cuda_kernel_output_index;
     j["cuda_kernel_input_nodes"] = node.cuda_kernel_input_nodes;
@@ -881,6 +907,7 @@ ExprNode exprNodeFromJson(const json& j) {
     node.matmul_forward_epilogue_aux = j.value("matmul_forward_epilogue_aux", false);
     node.matmul_packed_row_binding = static_cast<MatmulPackedRowBinding>(j.value("matmul_packed_row_binding", 0));
     node.matmul_packed_row_capacity = j.value("matmul_packed_row_capacity", uint64_t{0});
+    node.matmul_column_groups = j.value("matmul_column_groups", uint32_t{1});
     node.ragged_conv_spatial_1d.stride = j.value("ragged_conv_stride", 1);
     node.ragged_conv_spatial_1d.dilation = j.value("ragged_conv_dilation", 1);
     node.ragged_conv_spatial_1d.pre_padding = j.value("ragged_conv_pre_padding", 0);
@@ -889,6 +916,20 @@ ExprNode exprNodeFromJson(const json& j) {
     node.ragged_conv1d_output_channels = j.value("ragged_conv1d_output_channels", uint64_t{0});
     node.ragged_conv1d_kernel_width = j.value("ragged_conv1d_kernel_width", uint64_t{0});
     node.ragged_conv1d_groups = j.value("ragged_conv1d_groups", uint64_t{1});
+    node.direct_conv1d_epilogue = j.value("direct_conv1d_epilogue", std::string{});
+    node.direct_conv1d_fold = j.value("direct_conv1d_fold", false);
+    if (node.direct_conv1d_fold && node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
+        node.op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS) {
+        throw std::runtime_error("Serialized direct_conv1d_fold is valid only on direct_conv1d nodes and their input and bias gradients.");
+    }
+    node.direct_conv1d_fold_preactivation = j.value("direct_conv1d_fold_preactivation", false);
+    if (node.direct_conv1d_fold_preactivation && !node.direct_conv1d_fold) {
+        throw std::runtime_error("Serialized direct_conv1d_fold_preactivation is valid only on a direct_conv1d fold and its gradients.");
+    }
+    if (!node.direct_conv1d_epilogue.empty() && node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
+        node.op != ExprOp::DIRECT_CONV1D_BACKWARD_FILTER && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS) {
+        throw std::runtime_error("Serialized direct_conv1d_epilogue is valid only on direct_conv1d nodes.");
+    }
     if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
         node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {
         if (node.ragged_conv_spatial_1d.stride != 1 || node.ragged_conv_spatial_1d.dilation <= 0 ||
@@ -1234,6 +1275,8 @@ std::string opName(ExprOp op) {
             return "CAST";
         case ExprOp::WHERE:
             return "WHERE";
+        case ExprOp::DROPOUT:
+            return "DROPOUT";
         case ExprOp::NEG:
             return "NEG";
         case ExprOp::ABS:
@@ -1422,6 +1465,14 @@ std::string opName(ExprOp op) {
             return "RAGGED_CONV1D_CAUSAL_BWD_DATA";
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
             return "RAGGED_CONV1D_CAUSAL_BWD_FILTER";
+        case ExprOp::DIRECT_CONV1D:
+            return "DIRECT_CONV1D";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            return "DIRECT_CONV1D_BW_X";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            return "DIRECT_CONV1D_BW_FILTER";
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+            return "DIRECT_CONV1D_BW_BIAS";
         case ExprOp::BROADCAST_TO:
             return "BROADCAST_TO";
         case ExprOp::RMSNORM:
@@ -1757,6 +1808,33 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
             break;
         }
 
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS: {
+            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + "," +
+                  canonicalizeNode(expr, n.rhs, memo, memoReady) + "," + canonicalizeNode(expr, n.aux, memo, memoReady);
+            if (n.op != ExprOp::DIRECT_CONV1D) out += ",bias=" + canonicalizeNode(expr, n.alpha_node, memo, memoReady);
+            out += ";stride=" + std::to_string(n.ragged_conv_spatial_1d.stride) +
+                   ";dilation=" + std::to_string(n.ragged_conv_spatial_1d.dilation) +
+                   ";left=" + std::to_string(n.ragged_conv_spatial_1d.pre_padding) +
+                   ";right=" + std::to_string(n.ragged_conv_spatial_1d.post_padding) +
+                   ";inC=" + std::to_string(n.ragged_conv1d_input_channels) +
+                   ";outC=" + std::to_string(n.ragged_conv1d_output_channels) +
+                   ";kernel=" + std::to_string(n.ragged_conv1d_kernel_width) +
+                   ";groups=" + std::to_string(n.ragged_conv1d_groups) +
+                   ";batch=" + std::to_string(n.ragged_runtime_batch_size) +
+                   ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values) +
+                   ";maxPerRow=" + std::to_string(n.ragged_runtime_max_values_per_row) +
+                   ";epilogue=" + n.direct_conv1d_epilogue + (n.direct_conv1d_fold ? ";fold" : "") +
+                   (n.direct_conv1d_fold_preactivation ? ";z" : "") +
+                   (n.direct_conv1d_fold_preactivation_node != UINT32_MAX
+                        ? ";zOf=" + std::to_string(n.direct_conv1d_fold_preactivation_node)
+                        : std::string()) +
+                   ")";
+            break;
+        }
+
         case ExprOp::ADD:
         case ExprOp::SUB:
         case ExprOp::MUL:
@@ -1806,6 +1884,7 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
                 out += ";forwardEpilogueAux=" + std::to_string(n.matmul_forward_epilogue_aux ? 1 : 0);
                 out += ";packedRowsBinding=" + std::to_string(static_cast<int>(n.matmul_packed_row_binding));
                 out += ";packedRowsCapacity=" + std::to_string(n.matmul_packed_row_capacity);
+                if (n.matmul_column_groups != 1) out += ";columnGroups=" + std::to_string(n.matmul_column_groups);
                 if (n.matmul_epilogue_aux != UINT32_MAX) {
                     out += ";epilogueAux=" + canonicalizeNode(expr, n.matmul_epilogue_aux, memo, memoReady);
                 }
@@ -1906,6 +1985,14 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
             std::string true_value = canonicalizeNode(expr, n.rhs, memo, memoReady);
             std::string false_value = canonicalizeNode(expr, n.aux, memo, memoReady);
             out = opName(n.op) + "(" + cond + "," + true_value + "," + false_value + ")";
+            break;
+        }
+
+        case ExprOp::DROPOUT: {
+            std::string value = canonicalizeNode(expr, n.lhs, memo, memoReady);
+            std::string seed = canonicalizeNode(expr, n.rhs, memo, memoReady);
+            std::string sequence = canonicalizeNode(expr, n.aux, memo, memoReady);
+            out = opName(n.op) + "(" + value + "," + seed + "," + sequence + ";p=" + formatFloatCanonical(n.scalar_fp) + ")";
             break;
         }
 
@@ -2491,6 +2578,49 @@ void ExpressionDefinition::validate() const {
                 throw std::runtime_error("ExpressionDefinition ragged Conv1D must use stride-1 causal padding.");
             }
         }
+        const bool direct_conv1d_backward = node.op == ExprOp::DIRECT_CONV1D_BACKWARD_X ||
+                                            node.op == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ||
+                                            node.op == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS;
+        if (direct_conv1d_backward) {
+            validateNodeIndex(node.alpha_node, "direct Conv1D backward bias");
+            if (node.alpha_node >= node_index_u32) {
+                throw std::runtime_error("ExpressionDefinition direct Conv1D backward bias must reference an earlier node.");
+            }
+        }
+        if (node.op == ExprOp::DIRECT_CONV1D || direct_conv1d_backward) {
+            const ConvolutionSpatial1d& spatial = node.ragged_conv_spatial_1d;
+            const bool ragged = node.ragged_runtime_max_active_values != 0;
+            if (spatial.stride <= 0 || spatial.dilation <= 0 || spatial.pre_padding < 0 || spatial.post_padding < 0 ||
+                node.ragged_conv1d_kernel_width == 0 || node.ragged_conv1d_groups == 0 ||
+                node.ragged_conv1d_input_channels % node.ragged_conv1d_groups != 0 ||
+                node.ragged_conv1d_output_channels % node.ragged_conv1d_groups != 0) {
+                throw std::runtime_error("ExpressionDefinition direct Conv1D geometry is invalid.");
+            }
+            if (ragged && (spatial.stride != 1 || node.ragged_conv1d_input_channels == 0 ||
+                           node.ragged_conv1d_output_channels == 0 || node.ragged_runtime_batch_size == 0 ||
+                           node.ragged_runtime_max_values_per_row == 0 ||
+                           node.ragged_runtime_max_values_per_row > node.ragged_runtime_max_active_values ||
+                           node.ragged_runtime_elements_per_value != node.ragged_conv1d_output_channels)) {
+                throw std::runtime_error("ExpressionDefinition ragged direct Conv1D metadata is invalid.");
+            }
+            if (!ragged && (node.ragged_runtime_batch_size != 0 || node.ragged_runtime_max_values_per_row != 0)) {
+                throw std::runtime_error("ExpressionDefinition dense direct Conv1D carries ragged metadata.");
+            }
+            if (node.direct_conv1d_fold &&
+                (node.op == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER || !ragged || node.ragged_conv1d_groups == 0 ||
+                 node.ragged_conv1d_output_channels % node.ragged_conv1d_groups != 0 ||
+                 node.ragged_conv1d_input_channels != node.ragged_conv1d_kernel_width * node.ragged_conv1d_output_channels)) {
+                throw std::runtime_error(
+                    "ExpressionDefinition direct Conv1D fold must be ragged, with R * C_out input channels (C_out divisible by its "
+                    "groups, its planes' layout) and no filter gradient.");
+            }
+            if ((node.direct_conv1d_fold_preactivation || node.direct_conv1d_fold_preactivation_node != UINT32_MAX) &&
+                (!node.direct_conv1d_fold ||
+                 (node.direct_conv1d_fold_preactivation_node != UINT32_MAX &&
+                  (node.op != ExprOp::DIRECT_CONV1D || !node.direct_conv1d_fold_preactivation)))) {
+                throw std::runtime_error("ExpressionDefinition direct Conv1D pre-activation belongs to a fold and its gradients.");
+            }
+        }
         if (node.matmul_packed_row_binding != MatmulPackedRowBinding::None) {
             if (node.op != ExprOp::MATMUL || node.matmul_packed_row_capacity == 0) {
                 throw std::runtime_error(
@@ -2498,6 +2628,19 @@ void ExpressionDefinition::validate() const {
             }
         } else if (node.matmul_packed_row_capacity != 0) {
             throw std::runtime_error("ExpressionDefinition packed-row capacity requires a packed-row binding.");
+        }
+        if (node.matmul_column_groups != 1) {
+            // The three forms of a MATMUL by column group: the product and its two gradients.
+            const bool rows_of_lhs = node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsA && !node.transpose_lhs;
+            const bool rows_of_both =
+                node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB && node.transpose_lhs && !node.transpose_rhs;
+            if (node.matmul_column_groups == 0 || node.op != ExprOp::MATMUL || !(rows_of_lhs || rows_of_both) ||
+                node.matmul_epilogue != MatmulEpilogue::Default || node.matmul_backward_epilogue != MatmulBackwardEpilogue::Default ||
+                node.matmul_forward_epilogue_aux) {
+                throw std::runtime_error(
+                    "ExpressionDefinition matmul column groups require a plain packed-row MATMUL: the rows of lhs, or the rows of "
+                    "both with lhs transposed.");
+            }
         }
         if ((node.op == ExprOp::MATMUL || node.op == ExprOp::GEMM) && node.matmul_backward_epilogue != MatmulBackwardEpilogue::Default) {
             validateNodeIndex(node.matmul_epilogue_aux, "matmul backward epilogue aux");
@@ -3115,6 +3258,10 @@ bool Expression::isBinaryOp(const ExprOp op) {
 bool Expression::isTernaryOp(const ExprOp op) {
     switch (op) {
         case ExprOp::GEMM:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::LAYERNORM:
         case ExprOp::RMSNORM_BACKWARD_X:
         case ExprOp::RMSNORM_BACKWARD_SCALE:
@@ -3135,6 +3282,7 @@ bool Expression::isTernaryOp(const ExprOp op) {
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
         case ExprOp::WHERE:
+        case ExprOp::DROPOUT:
             return true;
         default:
             return false;
@@ -3547,6 +3695,19 @@ Expression Expression::where(const Expression& condition, const Expression& true
 }
 Expression Expression::select(const Expression& condition, const Expression& true_value, const Expression& false_value) {
     return where(condition, true_value, false_value);
+}
+Expression Expression::dropout(const Expression& seed, const Expression& sequence, double probability) const {
+    if (!std::isfinite(probability) || probability < 0.0 || probability > 1.0) {
+        throw std::invalid_argument("Expression::dropout requires a drop probability in [0, 1].");
+    }
+    if (probability == 0.0) {
+        return *this;
+    }
+    ExprNode semantics{};
+    semantics.op = ExprOp::DROPOUT;
+    // Computed in FP32 whatever the value's dtype: dtype resolution keeps it there (toSupportedComputeDType).
+    semantics.scalar_fp = probability;
+    return ternaryOp(*this, seed, sequence, std::move(semantics));
 }
 Expression Expression::abs() const { return unaryOp(*this, ExprOp::ABS); }
 Expression Expression::ceil() const { return unaryOp(*this, ExprOp::CEIL); }
@@ -4042,7 +4203,11 @@ Expression Expression::matmul(const Expression& lhs,
                               bool transpose_rhs,
                               std::optional<DataType> compute_dtype,
                               std::optional<DataType> output_dtype,
-                              std::optional<uint64_t> packed_row_capacity) {
+                              std::optional<uint64_t> packed_row_capacity,
+                              uint32_t column_groups) {
+    if (column_groups == 0 || (column_groups > 1 && !packed_row_capacity.has_value())) {
+        throw std::invalid_argument("Expression::matmul column groups are at least 1 and belong to a packed-row matmul.");
+    }
     // Preserve the historical validation order: operand validity was checked by
     // binaryOp before packed-row metadata was applied to the newly created root.
     if (!lhs.node || !rhs.node) {
@@ -4070,6 +4235,7 @@ Expression Expression::matmul(const Expression& lhs,
     if (packed_row_capacity.has_value()) {
         semantics.matmul_packed_row_binding = MatmulPackedRowBinding::RowsA;
         semantics.matmul_packed_row_capacity = packed_row_capacity.value();
+        semantics.matmul_column_groups = column_groups;
     }
     return binaryOp(lhs, rhs, std::move(semantics));
 }
@@ -4978,6 +5144,38 @@ Expression Expression::conv1d(const Expression& input,
     return output2d.reshape({copy_dim, copy_dim, infer_dim});
 }
 
+Expression Expression::directConv1d(const Expression& input,
+                                    const Expression& filter,
+                                    const std::optional<Expression>& bias,
+                                    uint64_t kernel_width,
+                                    ConvolutionSpatial1d spatial,
+                                    uint64_t groups,
+                                    const std::optional<Expression>& epilogue,
+                                    std::optional<DataType> output_dtype) {
+    if (kernel_width == 0 || groups == 0) {
+        throw std::invalid_argument("directConv1d kernel_width and groups must be positive.");
+    }
+    if (spatial.stride <= 0 || spatial.dilation <= 0 || spatial.pre_padding < 0 || spatial.post_padding < 0) {
+        throw std::invalid_argument("directConv1d stride and dilation must be positive and padding non-negative.");
+    }
+    if (!input.node || !filter.node || (bias.has_value() && !bias->node)) {
+        throw std::runtime_error("Cannot combine empty expressions");
+    }
+    ExprNode semantics{};
+    semantics.op = ExprOp::DIRECT_CONV1D;
+    semantics.ragged_conv_spatial_1d = spatial;
+    semantics.ragged_conv1d_kernel_width = kernel_width;
+    semantics.ragged_conv1d_groups = groups;
+    if (epilogue.has_value()) {
+        semantics.direct_conv1d_epilogue = directConv1dEpilogueJson(epilogue.value());
+    }
+    semantics.compute_dtype = DataType::FP32;
+    if (output_dtype.has_value()) {
+        semantics.output_dtype = output_dtype.value();
+    }
+    return ternaryOp(input, filter, bias.value_or(Expression::constantScalar(0.0)), std::move(semantics));
+}
+
 Expression Expression::conv2d(const Expression& input,
                               const Expression& filter,
                               ConvolutionSpatial2d spatial,
@@ -5325,6 +5523,26 @@ Outputs Outputs::fromPhysicalOutputs(PhysicalOutputs physical_outputs) {
 
     LogicalExpressionImporter importer(*physical_outputs.expr);
     return Outputs(importer.importOutputs(physical_outputs.outputs));
+}
+
+Outputs Outputs::combine(const std::vector<Outputs>& parts) {
+    std::vector<LogicalNamedOutput> logical_outputs;
+    std::unordered_set<std::string> seen_names;
+    for (const Outputs& part : parts) {
+        if (part.isConditional()) {
+            throw std::runtime_error("Outputs::combine does not accept conditional outputs.");
+        }
+        for (const LogicalNamedOutput& output : part.logical_outputs) {
+            if (!seen_names.insert(output.name).second) {
+                throw std::runtime_error("Outputs::combine: duplicate output name: " + output.name);
+            }
+            logical_outputs.push_back(output);
+        }
+    }
+    if (logical_outputs.empty()) {
+        throw std::runtime_error("Outputs::combine requires at least one named output.");
+    }
+    return Outputs(std::move(logical_outputs));
 }
 
 std::vector<std::string> Outputs::outputNames() const {

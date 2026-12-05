@@ -24,46 +24,34 @@ shared_ptr<ThorImplementation::Optimizer> Lamb::stamp(shared_ptr<ThorImplementat
     return physicalLamb;
 }
 
-void Lamb::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void Lamb::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lamb::setBeta1(float newBeta1, PlacedNetwork* placedNetwork) {
+void Lamb::setBeta1(float newBeta1) {
     THOR_THROW_IF_FALSE(newBeta1 >= 0.0f && newBeta1 < 1.0f);
     beta1 = newBeta1;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lamb::setBeta2(float newBeta2, PlacedNetwork* placedNetwork) {
+void Lamb::setBeta2(float newBeta2) {
     THOR_THROW_IF_FALSE(newBeta2 >= 0.0f && newBeta2 < 1.0f);
     beta2 = newBeta2;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lamb::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void Lamb::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lamb::setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork) {
+void Lamb::setWeightDecay(float newWeightDecay) {
     THOR_THROW_IF_FALSE(newWeightDecay >= 0.0f);
     weightDecay = newWeightDecay;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lamb::setTrustRatioEpsilon(float newTrustRatioEpsilon, PlacedNetwork* placedNetwork) {
+void Lamb::setTrustRatioEpsilon(float newTrustRatioEpsilon) {
     THOR_THROW_IF_FALSE(newTrustRatioEpsilon > 0.0f);
     trustRatioEpsilon = newTrustRatioEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float Lamb::getAlpha() { return alpha; }
@@ -79,12 +67,6 @@ float Lamb::getWeightDecay() { return weightDecay; }
 float Lamb::getTrustRatioEpsilon() { return trustRatioEpsilon; }
 
 shared_ptr<Optimizer> Lamb::clone() const { return make_shared<Lamb>(*this); }
-
-void Lamb::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement Lamb::updateParameters()");
-}
 
 json Lamb::architectureJson() const {
     json j;

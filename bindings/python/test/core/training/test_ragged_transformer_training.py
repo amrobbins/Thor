@@ -108,7 +108,7 @@ def _build_network(name: str):
         rope_rotary_dim=FEATURES,
         weights_initializer=_constant(0.025),
         bias_initializer=_constant(0.0),
-        dropout_probability=0.0,
+        sdpa_dropout_probability=0.0,
     )
     self_attention = thor.layers.Attention(
         network,

@@ -73,10 +73,10 @@ uint64_t computeShardReadQueueDepth(uint64_t exampleSizeInBytes, uint64_t batchS
         "THOR_INDEXED_DATASET_READER_QUEUE_DEPTH", nullptr, defaultDepth);
 }
 
+// Never less than batchQueueDepth: a batch's completion is one item, and at most batchQueueDepth batches are pending,
+// so a load worker's completion push never waits on the assembler (see pushLoadWork).
 uint64_t computeCompletedBatchQueueDepth(uint64_t batchQueueDepth) {
-    constexpr uint64_t MIN_BATCHES = 1;
-    constexpr uint64_t MAX_BATCHES = 4096;
-    return clampUint64(batchQueueDepth, MIN_BATCHES, MAX_BATCHES);
+    return std::max<uint64_t>(batchQueueDepth, 1);
 }
 
 uint64_t computeLoadWorkerThreadCount(uint64_t batchSize) {
@@ -89,11 +89,14 @@ uint64_t computeLoadWorkerThreadCount(uint64_t batchSize) {
     return clampUint64(requestedWorkers, 1, batchSize);
 }
 
+// Never less than batchQueueDepth: a batch's load work is one item, and at most batchQueueDepth batches are pending,
+// so the assembler's load-work push never waits (see pushLoadWork).
 uint64_t computeLoadWorkQueueDepth(uint64_t batchQueueDepth, uint64_t loadWorkerThreadCount) {
     constexpr uint64_t MIN_WORK_ITEMS = 1;
     constexpr uint64_t MAX_WORK_ITEMS = 4096;
-    return clampUint64(
+    const uint64_t preferred = clampUint64(
         saturatedMultiplyUint64(batchQueueDepth, saturatedMultiplyUint64(loadWorkerThreadCount, 2)), MIN_WORK_ITEMS, MAX_WORK_ITEMS);
+    return std::max(preferred, batchQueueDepth);
 }
 
 uint32_t checkedQueueDepth(uint64_t depth, const char *context) {
@@ -258,6 +261,10 @@ IndexedBatchAssembler::IndexedBatchAssembler(
     loadWorkQueueDepth = computeLoadWorkQueueDepth(batchQueueDepth, loadWorkerThreadCount);
     shardRequestQueueDepth = loadWorkQueueDepth;
     completedBatchQueueDepth = computeCompletedBatchQueueDepth(batchQueueDepth);
+    // Each pending batch puts one item in each queue, and at most batchQueueDepth batches are pending, so neither queue
+    // fills: the assembler and the load workers never wait on each other through them.
+    THOR_THROW_IF_FALSE(loadWorkQueueDepth >= batchQueueDepth);
+    THOR_THROW_IF_FALSE(completedBatchQueueDepth >= batchQueueDepth);
 
     if (this->indices->isRangeBacked()) {
         for (const Thor::ExampleIndexRange &range : this->indices->getRanges()) {
@@ -1201,34 +1208,21 @@ bool IndexedBatchAssembler::startNextBatch() {
     work.batchOrdinal = batchOrdinal;
     work.slotBegin = 0;
     work.slotEnd = batchState->expectedRecords;
-    if (!pushLoadWorkWithDrain(work)) {
-        return false;
-    }
-    return true;
+    return pushLoadWork(work);
 }
 
-bool IndexedBatchAssembler::pushLoadWorkWithDrain(const IndexedBatchLoadWork &work) {
+bool IndexedBatchAssembler::pushLoadWork(const IndexedBatchLoadWork &work) {
     THOR_THROW_IF_FALSE(work.batchState != nullptr);
     THOR_THROW_IF_FALSE(work.slotBegin < work.slotEnd);
 
+    // A blocking push. It doesn't wait in practice: the queue holds at most one item per pending batch and is at least
+    // batchQueueDepth deep (checked in the constructor). If it ever did wait, AsyncQueue::push sleeps on a condition
+    // variable that a worker's pop signals (re-checking every few seconds), and returns false when the queue closes
+    // (shutdown, or a worker failure), so it can neither spin nor hang.
     const SteadyClock::time_point pushStart = diagnosticNow();
-    while (!loadWorkQueue.tryPush(work)) {
-        if (!loadWorkQueue.isOpen()) {
-            statsPushLoadWorkWaitNanoseconds.fetch_add(diagnosticElapsedNanoseconds(pushStart), std::memory_order_relaxed);
-            return false;
-        }
-        if (publishCompletedBatches()) {
-            continue;
-        }
-
-        // Load work is intentionally coarse grained: one queue item covers a
-        // contiguous slot range, and the assembler-owned worker does all direct
-        // reads for that range.  If all workers are busy, yield rather than
-        // blocking the assembler away from completed-batch publication.
-        std::this_thread::yield();
-    }
+    const bool pushed = loadWorkQueue.push(work);
     statsPushLoadWorkWaitNanoseconds.fetch_add(diagnosticElapsedNanoseconds(pushStart), std::memory_order_relaxed);
-    return true;
+    return pushed;
 }
 
 bool IndexedBatchAssembler::waitForCompletedBatch() {

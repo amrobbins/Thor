@@ -46,6 +46,9 @@ class CustomLoss : public Loss {
     std::string getType() override { return "CustomLoss"; }
     bool supportsPartialBatches() const override { return !fullBatchRequired; }
     bool isGradientFusedIntoDrivingLayer() const { return gradientFusedIntoDrivingLayer; }
+    // When the producing layer computes the (validity-masked) gradient, this loss's gradient tensor is never written or
+    // read, so there is no tail to zero.
+    bool predictionGradientTailNeedsZeroing() const override { return !gradientFusedIntoDrivingLayer; }
 
    protected:
     using TensorMap = std::unordered_map<std::string, Tensor>;
@@ -83,9 +86,18 @@ class CustomLoss : public Loss {
     std::shared_ptr<StampedExecutionPlan> lossStamped;
     std::function<void(Stream&)> lossPreRunHook;
 
+    // Used in training passes when the gradient is not fused into the driving layer and the loss and gradient expressions
+    // can be compiled together (same shape, ordinary outputs): one launch reads predictions and labels once and writes
+    // both. Otherwise the gradient plan below runs after the loss plan.
+    std::shared_ptr<PreparedDynamicExpression> lossAndGradientPrepared;
+    std::shared_ptr<StampedExecutionPlan> lossAndGradientStamped;
+    std::function<void(Stream&)> lossAndGradientPreRunHook;
+
     std::shared_ptr<PreparedDynamicExpression> gradientPrepared;
     std::shared_ptr<StampedExecutionPlan> gradientStamped;
     std::function<void(Stream&)> gradientPreRunHook;
+
+    bool hasGradientPlan() const { return lossAndGradientStamped != nullptr || gradientStamped != nullptr; }
 };
 
 }  // namespace ThorImplementation

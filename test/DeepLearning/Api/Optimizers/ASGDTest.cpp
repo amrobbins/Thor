@@ -164,11 +164,11 @@ TEST(ASGDApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(asgd->getT(), 0.0f);
     EXPECT_EQ(asgd->getOriginalId(), asgd->getId());
 
-    asgd->setAlpha(0.2f, nullptr);
-    asgd->setLambd(0.01f, nullptr);
-    asgd->setPower(0.5f, nullptr);
-    asgd->setT0(2.0f, nullptr);
-    asgd->setWeightDecay(0.03f, nullptr);
+    asgd->setAlpha(0.2f);
+    asgd->setLambd(0.01f);
+    asgd->setPower(0.5f);
+    asgd->setT0(2.0f);
+    asgd->setWeightDecay(0.03f);
 
     EXPECT_FLOAT_EQ(asgd->getAlpha(), 0.2f);
     EXPECT_FLOAT_EQ(asgd->getLambd(), 0.01f);

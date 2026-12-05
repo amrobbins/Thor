@@ -1,5 +1,7 @@
 #include "Utilities/Expression/RaggedExpression.h"
 
+#include "Utilities/Expression/DirectConv1dEpilogue.h"
+
 #include "Utilities/Expression/ExpressionInternal.h"
 
 #include <limits>
@@ -322,40 +324,34 @@ RaggedExpression RaggedExpression::layerNorm(const Expression& scale,
     return withValues(normalized, descriptorWithValuesDataType(descriptor, result_dtype));
 }
 
-RaggedExpression RaggedExpression::conv1d(const Expression& filter,
-                                          uint64_t output_channels,
-                                          uint64_t kernel_width,
-                                          ConvolutionSpatial1d spatial,
-                                          std::optional<DataType> compute_dtype,
-                                          std::optional<DataType> output_dtype,
-                                          uint64_t groups) const {
-    validateInitialized("conv1d");
-    requireDeviceOffsets("conv1d");
+RaggedExpression RaggedExpression::causalConv1d(const Expression& filter,
+                                                uint64_t output_channels,
+                                                uint64_t kernel_width,
+                                                int32_t dilation,
+                                                std::optional<DataType> compute_dtype,
+                                                std::optional<DataType> output_dtype,
+                                                uint64_t groups) const {
+    validateInitialized("causalConv1d");
+    requireDeviceOffsets("causalConv1d");
     const std::vector<uint64_t> trailing = descriptor.getTrailingDimensions();
     if (trailing.size() != 1) {
-        throw std::invalid_argument("RaggedExpression::conv1d requires exactly one trailing channel dimension.");
+        throw std::invalid_argument("RaggedExpression::causalConv1d requires exactly one trailing channel dimension.");
     }
     if (output_channels == 0 || kernel_width == 0 || groups == 0) {
-        throw std::invalid_argument("RaggedExpression::conv1d requires positive output_channels, kernel_width, and groups.");
+        throw std::invalid_argument("RaggedExpression::causalConv1d requires positive output_channels, kernel_width, and groups.");
     }
     if (trailing.front() % groups != 0 || output_channels % groups != 0) {
-        throw std::invalid_argument("RaggedExpression::conv1d requires input and output channels divisible by groups.");
+        throw std::invalid_argument("RaggedExpression::causalConv1d requires input and output channels divisible by groups.");
     }
     if (!descriptor.hasMaxValuesPerRow()) {
         throw std::invalid_argument(
-            "RaggedExpression::conv1d requires max_values_per_row in the row-partition descriptor so placement can "
+            "RaggedExpression::causalConv1d requires max_values_per_row in the row-partition descriptor so placement can "
             "prebuild the finite convolution width family.");
     }
-    if (spatial.stride != 1) {
-        throw std::invalid_argument("RaggedExpression::conv1d T6A supports only stride=1.");
+    if (dilation <= 0) {
+        throw std::invalid_argument("RaggedExpression::causalConv1d dilation must be positive.");
     }
-    if (spatial.dilation <= 0) {
-        throw std::invalid_argument("RaggedExpression::conv1d dilation must be positive.");
-    }
-    const ConvolutionSpatial1d causal = ConvolutionSpatial1d::causal(kernel_width, 1, spatial.dilation);
-    if (spatial.pre_padding != causal.pre_padding || spatial.post_padding != causal.post_padding) {
-        throw std::invalid_argument("RaggedExpression::conv1d T6A supports only causal padding.");
-    }
+    const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::causal(kernel_width, 1, dilation);
 
     const DataType values_dtype = output_dtype.value_or(descriptor.getValuesDataType());
     ExprNode semantics{};
@@ -384,20 +380,161 @@ RaggedExpression RaggedExpression::conv1d(const Expression& filter,
     return RaggedExpression(std::move(output_values), offsets, output_descriptor, runtimeExtentSource);
 }
 
-RaggedExpression RaggedExpression::causalConv1d(const Expression& filter,
+RaggedExpression RaggedExpression::directConv1d(const Expression& filter,
+                                                const std::optional<Expression>& bias,
                                                 uint64_t output_channels,
                                                 uint64_t kernel_width,
-                                                int32_t dilation,
-                                                std::optional<DataType> compute_dtype,
-                                                std::optional<DataType> output_dtype,
-                                                uint64_t groups) const {
-    return conv1d(filter,
-                  output_channels,
-                  kernel_width,
-                  ConvolutionSpatial1d::causal(kernel_width, 1, dilation),
-                  compute_dtype,
-                  output_dtype,
-                  groups);
+                                                uint32_t dilation,
+                                                uint32_t pre_padding,
+                                                uint64_t groups,
+                                                const std::optional<Expression>& epilogue,
+                                                std::optional<DataType> output_dtype) const {
+    validateInitialized("directConv1d");
+    requireDeviceOffsets("directConv1d");
+    const std::vector<uint64_t> trailing = descriptor.getTrailingDimensions();
+    if (trailing.size() != 1 || trailing.front() == 0) {
+        throw std::invalid_argument("RaggedExpression::directConv1d requires exactly one non-zero trailing channel dimension.");
+    }
+    if (output_channels == 0 || kernel_width == 0 || groups == 0 || dilation == 0) {
+        throw std::invalid_argument(
+            "RaggedExpression::directConv1d requires positive output_channels, kernel_width, groups and dilation.");
+    }
+    if (trailing.front() % groups != 0 || output_channels % groups != 0) {
+        throw std::invalid_argument("RaggedExpression::directConv1d requires input and output channels divisible by groups.");
+    }
+    const uint64_t receptive = static_cast<uint64_t>(dilation) * (kernel_width - 1);
+    if (receptive > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) || pre_padding > receptive) {
+        throw std::invalid_argument("RaggedExpression::directConv1d pre_padding must be 0 ... dilation * (kernel_width - 1).");
+    }
+
+    const DataType values_dtype = output_dtype.value_or(descriptor.getValuesDataType());
+    ExprNode semantics{};
+    semantics.op = ExprOp::DIRECT_CONV1D;
+    semantics.ragged_conv_spatial_1d = ConvolutionSpatial1d::explicitPadding(
+        static_cast<int32_t>(pre_padding), static_cast<int32_t>(receptive - pre_padding), 1, static_cast<int32_t>(dilation));
+    semantics.ragged_conv1d_input_channels = trailing.front();
+    semantics.ragged_conv1d_output_channels = output_channels;
+    semantics.ragged_conv1d_kernel_width = kernel_width;
+    semantics.ragged_conv1d_groups = groups;
+    if (epilogue.has_value()) {
+        semantics.direct_conv1d_epilogue = directConv1dEpilogueJson(epilogue.value());
+    }
+    semantics.ragged_runtime_batch_size = descriptor.getBatchSize();
+    semantics.ragged_runtime_max_active_values = descriptor.getMaxTotalValues();
+    semantics.ragged_runtime_max_values_per_row =
+        descriptor.hasMaxValuesPerRow() ? descriptor.getMaxValuesPerRow() : descriptor.getMaxTotalValues();
+    semantics.ragged_runtime_elements_per_value = output_channels;
+    semantics.compute_dtype = DataType::FP32;
+    semantics.output_dtype = values_dtype;
+    const Expression output_values =
+        Expression::ternaryOp(executionValues, filter, bias.value_or(Expression::constantScalar(0.0)), std::move(semantics));
+    return withValues(output_values,
+                      descriptorWithValuesDescriptor(descriptor, TensorDescriptor(values_dtype, {descriptor.getMaxTotalValues(), output_channels})));
+}
+
+RaggedExpression RaggedExpression::foldTapPlanes(const std::optional<Expression>& bias,
+                                                 uint64_t output_channels,
+                                                 uint64_t kernel_width,
+                                                 uint32_t dilation,
+                                                 uint32_t pre_padding,
+                                                 const std::optional<Expression>& epilogue,
+                                                 std::optional<DataType> output_dtype,
+                                                 uint64_t groups) const {
+    validateInitialized("foldTapPlanes");
+    requireDeviceOffsets("foldTapPlanes");
+    const std::vector<uint64_t> trailing = descriptor.getTrailingDimensions();
+    if (output_channels == 0 || kernel_width == 0 || dilation == 0) {
+        throw std::invalid_argument("RaggedExpression::foldTapPlanes requires positive output_channels, kernel_width and dilation.");
+    }
+    if (trailing.size() != 1 || kernel_width > std::numeric_limits<uint64_t>::max() / output_channels ||
+        trailing.front() != kernel_width * output_channels) {
+        throw std::invalid_argument("RaggedExpression::foldTapPlanes requires values [A, kernel_width * output_channels].");
+    }
+    if (groups == 0 || output_channels % groups != 0) {
+        throw std::invalid_argument("RaggedExpression::foldTapPlanes requires output_channels divisible by groups.");
+    }
+    const uint64_t receptive = static_cast<uint64_t>(dilation) * (kernel_width - 1);
+    if (receptive > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) || pre_padding > receptive) {
+        throw std::invalid_argument("RaggedExpression::foldTapPlanes pre_padding must be 0 ... dilation * (kernel_width - 1).");
+    }
+
+    const DataType values_dtype = output_dtype.value_or(descriptor.getValuesDataType());
+    ExprNode semantics{};
+    semantics.op = ExprOp::DIRECT_CONV1D;
+    semantics.direct_conv1d_fold = true;
+    semantics.ragged_conv_spatial_1d = ConvolutionSpatial1d::explicitPadding(
+        static_cast<int32_t>(pre_padding), static_cast<int32_t>(receptive - pre_padding), 1, static_cast<int32_t>(dilation));
+    semantics.ragged_conv1d_input_channels = trailing.front();
+    semantics.ragged_conv1d_output_channels = output_channels;
+    semantics.ragged_conv1d_kernel_width = kernel_width;
+    semantics.ragged_conv1d_groups = groups;
+    if (epilogue.has_value()) {
+        semantics.direct_conv1d_epilogue = directConv1dEpilogueJson(epilogue.value());
+    }
+    semantics.ragged_runtime_batch_size = descriptor.getBatchSize();
+    semantics.ragged_runtime_max_active_values = descriptor.getMaxTotalValues();
+    semantics.ragged_runtime_max_values_per_row =
+        descriptor.hasMaxValuesPerRow() ? descriptor.getMaxValuesPerRow() : descriptor.getMaxTotalValues();
+    semantics.ragged_runtime_elements_per_value = output_channels;
+    semantics.compute_dtype = DataType::FP32;
+    semantics.output_dtype = values_dtype;
+    // No filter: the operand is a scalar constant that is not read.
+    const Expression output_values = Expression::ternaryOp(
+        executionValues, Expression::constantScalar(0.0), bias.value_or(Expression::constantScalar(0.0)), std::move(semantics));
+    return withValues(output_values,
+                      descriptorWithValuesDescriptor(descriptor, TensorDescriptor(values_dtype, {descriptor.getMaxTotalValues(), output_channels})));
+}
+
+RaggedExpression RaggedExpression::columnGroupMatmul(const Expression& group_matrices,
+                                                     uint32_t groups,
+                                                     uint64_t output_columns,
+                                                     std::optional<DataType> compute_dtype,
+                                                     std::optional<DataType> output_dtype) const {
+    validateInitialized("columnGroupMatmul");
+    const std::vector<uint64_t> trailing = descriptor.getTrailingDimensions();
+    if (trailing.size() != 1 || trailing.front() == 0) {
+        throw std::invalid_argument("RaggedExpression::columnGroupMatmul requires exactly one non-zero trailing dimension.");
+    }
+    if (groups == 0 || trailing.front() % groups != 0 || output_columns == 0 || output_columns % groups != 0) {
+        throw std::invalid_argument("RaggedExpression::columnGroupMatmul requires the values' and the output's columns to divide by groups.");
+    }
+    const DataType result_dtype = output_dtype.value_or(descriptor.getValuesDataType());
+    const Expression products = Expression::matmul(
+        executionValues, group_matrices, false, false, compute_dtype, result_dtype, descriptor.getMaxTotalValues(), groups);
+    return withValues(products,
+                      descriptorWithValuesDescriptor(descriptor,
+                                                     TensorDescriptor(result_dtype, {descriptor.getMaxTotalValues(), output_columns})));
+}
+
+RaggedExpression RaggedExpression::mixConv1d(const Expression& filter_planes,
+                                             const std::optional<Expression>& bias,
+                                             uint64_t output_channels,
+                                             uint64_t kernel_width,
+                                             uint32_t dilation,
+                                             uint32_t pre_padding,
+                                             const std::optional<Expression>& epilogue,
+                                             std::optional<DataType> compute_dtype,
+                                             std::optional<DataType> output_dtype,
+                                             uint64_t groups) const {
+    validateInitialized("mixConv1d");
+    requireDeviceOffsets("mixConv1d");
+    const std::vector<uint64_t> trailing = descriptor.getTrailingDimensions();
+    if (trailing.size() != 1 || trailing.front() == 0) {
+        throw std::invalid_argument("RaggedExpression::mixConv1d requires exactly one non-zero trailing channel dimension.");
+    }
+    if (output_channels == 0 || kernel_width == 0 || kernel_width > std::numeric_limits<uint64_t>::max() / output_channels) {
+        throw std::invalid_argument("RaggedExpression::mixConv1d requires positive output_channels and kernel_width.");
+    }
+    if (groups == 0 || groups > std::numeric_limits<uint32_t>::max() || trailing.front() % groups != 0 || output_channels % groups != 0) {
+        throw std::invalid_argument("RaggedExpression::mixConv1d requires input and output channels divisible by groups.");
+    }
+    // Every tap's products at every value, straight from the packed values: a plan temporary between the two stages.
+    // With groups, a GEMM by column group, each group's planes together.
+    const DataType planes_dtype = descriptor.getValuesDataType();
+    const uint64_t plane_channels = kernel_width * output_channels;
+    const RaggedExpression tap_planes =
+        columnGroupMatmul(filter_planes, static_cast<uint32_t>(groups), plane_channels, compute_dtype, planes_dtype);
+    return tap_planes.foldTapPlanes(bias, output_channels, kernel_width, dilation, pre_padding, epilogue, output_dtype, groups);
 }
 
 RaggedExpression RaggedExpression::operator+(const RaggedExpression& other) const { return binaryValuewise(other, ExprOp::ADD, "operator+"); }

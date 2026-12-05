@@ -548,12 +548,9 @@ TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPreservesCanonicalPartiti
         ASSERT_TRUE(layer.at("use_ragged").get<bool>());
         EXPECT_EQ(layer.at("padding_mode").get<string>(), "causal");
         EXPECT_EQ(layer.at("stride").get<uint64_t>(), 1u);
-        EXPECT_TRUE(layer.contains("ragged_input"));
-        EXPECT_TRUE(layer.contains("ragged_output"));
-        EXPECT_EQ(layer.at("ragged_input").at("offsets").at("id").get<uint64_t>(),
-                  layer.at("ragged_output").at("offsets").at("id").get<uint64_t>());
-        EXPECT_EQ(layer.at("ragged_input").at("max_values_per_row").get<uint64_t>(), kMaxValuesPerRow);
-        EXPECT_EQ(layer.at("ragged_output").at("max_values_per_row").get<uint64_t>(), kMaxValuesPerRow);
+        EXPECT_EQ(layer.at("row_partition").at("id").get<uint64_t>(), handles.networkInput.getRowPartitionToken().getId());
+        EXPECT_EQ(layer.at("inputs").at(0).at("dimensions").at(0).get<uint64_t>(), kMaxValuesPerRow);
+        EXPECT_EQ(layer.at("outputs").at(0).at("dimensions").at(0).get<uint64_t>(), kMaxValuesPerRow);
         dilations.push_back(layer.at("dilation").get<uint64_t>());
     }
     EXPECT_EQ(raggedConvCount, 3u);

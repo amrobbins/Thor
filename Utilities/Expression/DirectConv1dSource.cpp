@@ -1,0 +1,2390 @@
+#include "Utilities/Expression/DirectConv1dSource.h"
+
+#include "Utilities/Common/RoundingSource.h"
+
+#include <algorithm>
+#include <functional>
+#include <sstream>
+#include <stdexcept>
+
+namespace ThorImplementation::DirectConv1d {
+namespace {
+
+constexpr uint64_t kWarpSize = 32;
+
+bool isValueDType(DataType dtype) { return dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16; }
+
+uint32_t elementBytes(DataType dtype) { return dtype == DataType::FP32 ? 4U : 2U; }
+
+std::string storageType(DataType dtype) {
+    switch (dtype) {
+        case DataType::FP32:
+            return "float";
+        case DataType::FP16:
+            return "__half";
+        case DataType::BF16:
+            return "__nv_bfloat16";
+        case DataType::UINT32:
+            return "unsigned int";
+        case DataType::UINT64:
+            return "unsigned long long";
+        default:
+            throw std::invalid_argument("Direct conv1d: unsupported dtype.");
+    }
+}
+
+// A storage value as FP32.
+std::string decode(const std::string& expr, DataType dtype) {
+    switch (dtype) {
+        case DataType::FP32:
+            return expr;
+        case DataType::FP16:
+            return "__half2float(" + expr + ")";
+        case DataType::BF16:
+            return "__bfloat162float(" + expr + ")";
+        default:
+            throw std::invalid_argument("Direct conv1d: unsupported value dtype.");
+    }
+}
+
+// An FP32 value as storage, by Thor's round-to-nearest rule (thor/Rounding.h). A convolution's output is a plain
+// store, not an accumulation, so it is never stochastically rounded.
+std::string encode(const std::string& expr, DataType dtype) {
+    switch (dtype) {
+        case DataType::FP32:
+            return expr;
+        case DataType::FP16:
+            return "thor::rounding::toFp16(" + expr + ")";
+        case DataType::BF16:
+            return "thor::rounding::toBf16(" + expr + ")";
+        default:
+            throw std::invalid_argument("Direct conv1d: unsupported value dtype.");
+    }
+}
+
+// Two FP32 values as one pair of a 16-bit format: one conversion for both. a is the element at the lower address.
+std::string encodePair(const std::string& a, const std::string& b, DataType dtype) {
+    switch (dtype) {
+        case DataType::FP16:
+            return "thor::rounding::toFp16x2(" + a + ", " + b + ")";
+        case DataType::BF16:
+            return "thor::rounding::toBf16x2(" + a + ", " + b + ")";
+        default:
+            throw std::invalid_argument("Direct conv1d: unsupported pair dtype.");
+    }
+}
+
+std::string pairType(DataType dtype) {
+    switch (dtype) {
+        case DataType::FP16:
+            return "__half2";
+        case DataType::BF16:
+            return "__nv_bfloat162";
+        default:
+            throw std::invalid_argument("Direct conv1d: unsupported pair dtype.");
+    }
+}
+
+// The type one packet is loaded and stored as (the fused emitter's chunk types).
+std::string packetType(uint32_t packet_bytes, DataType dtype) {
+    if (packet_bytes == elementBytes(dtype)) return storageType(dtype);
+    switch (packet_bytes) {
+        case 16:
+            return "float4";
+        case 8:
+            return "unsigned long long";
+        case 4:
+            return "unsigned int";
+        default:
+            throw std::logic_error("Direct conv1d: unsupported packet size.");
+    }
+}
+
+// Element `lane` of a packet variable, as an lvalue of the storage type.
+std::string packetLane(const std::string& packet, uint32_t packet_bytes, DataType dtype, uint32_t lane, bool for_write) {
+    if (packet_bytes == elementBytes(dtype)) return packet;
+    if (packet_bytes == 16 && dtype == DataType::FP32) {
+        static const char* const components[4] = {"x", "y", "z", "w"};
+        return packet + "." + components[lane];
+    }
+    return std::string("reinterpret_cast<") + (for_write ? "" : "const ") + storageType(dtype) + "*>(&" + packet + ")[" +
+           std::to_string(lane) + "]";
+}
+
+void replaceAll(std::string& text, const std::string& from, const std::string& to) {
+    for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) text.replace(at, from.size(), to);
+}
+
+std::string substitute(std::string text, uint32_t lane, size_t operands) {
+    const std::string suffix = "_" + std::to_string(lane);
+    replaceAll(text, "{acc}", "acc" + suffix);
+    for (size_t i = 0; i < operands; ++i) replaceAll(text, "{e" + std::to_string(i) + "}", "e" + std::to_string(i) + suffix);
+    replaceAll(text, "{j}", suffix);
+    return text;
+}
+
+// The epilogue's derivative at z: its statements written to ss, then the expression returned. operand(i) names channel
+// operand i; `site` (an identifier) keeps the statements' names apart from those of every other place it is taken.
+std::string derivativeAt(std::ostringstream& ss,
+                         const std::string& indent,
+                         const Epilogue& epilogue,
+                         const std::string& z,
+                         const std::function<std::string(size_t)>& operand,
+                         const std::string& site) {
+    const auto fill = [&](std::string text) {
+        replaceAll(text, "{acc}", z);
+        for (size_t i = 0; i < epilogue.channel_operands.size(); ++i) replaceAll(text, "{e" + std::to_string(i) + "}", operand(i));
+        replaceAll(text, "{j}", "_" + site);
+        return text;
+    };
+    for (const std::string& statement : epilogue.derivative_statements) ss << indent << fill(statement) << "\n";
+    return fill(epilogue.derivative);
+}
+
+// From acc_0 ... acc_{P-1} (FP32): the epilogue, then one packet stored at `address` (a pointer to the output dtype).
+// 16-bit outputs are converted two at a time.
+void epilogueAndStore(std::ostringstream& ss,
+                      const std::string& indent,
+                      uint32_t P,
+                      const Epilogue& epilogue,
+                      DataType output_dtype,
+                      const std::string& address) {
+    const size_t operands = epilogue.channel_operands.size();
+    const uint32_t out_bytes = P * elementBytes(output_dtype);
+    const std::string out_packet = packetType(out_bytes, output_dtype);
+    for (uint32_t j = 0; j < P; ++j) {
+        const std::string suffix = "_" + std::to_string(j);
+        for (const std::string& statement : epilogue.statements) ss << indent << substitute(statement, j, operands) << "\n";
+        ss << indent << "const float r" << suffix << " = " << substitute(epilogue.result, j, operands) << ";\n";
+    }
+    ss << indent << out_packet << " y_out;\n";
+    if (P >= 2 && elementBytes(output_dtype) == 2) {
+        for (uint32_t j = 0; j < P; j += 2) {
+            ss << indent << "reinterpret_cast<" << pairType(output_dtype) << "*>(&y_out)[" << j / 2 << "] = "
+               << encodePair("r_" + std::to_string(j), "r_" + std::to_string(j + 1), output_dtype) << ";\n";
+        }
+    } else {
+        for (uint32_t j = 0; j < P; ++j) {
+            ss << indent << packetLane("y_out", out_bytes, output_dtype, j, /*for_write=*/true) << " = "
+               << encode("r_" + std::to_string(j), output_dtype) << ";\n";
+        }
+    }
+    if (out_bytes == elementBytes(output_dtype)) {
+        ss << indent << "*(" << address << ") = y_out;\n";
+    } else {
+        ss << indent << "*reinterpret_cast<" << out_packet << "*>(" << address << ") = y_out;\n";
+    }
+}
+
+// One packet of dtype, declared as `name`, from P FP32 values (value(j)). 16-bit elements are converted two at a time.
+void encodePacket(std::ostringstream& ss,
+                  const std::string& indent,
+                  uint32_t P,
+                  DataType dtype,
+                  const std::string& name,
+                  const std::function<std::string(uint32_t)>& value) {
+    const uint32_t bytes = P * elementBytes(dtype);
+    ss << indent << packetType(bytes, dtype) << " " << name << ";\n";
+    if (P >= 2 && elementBytes(dtype) == 2) {
+        for (uint32_t j = 0; j < P; j += 2) {
+            ss << indent << "reinterpret_cast<" << pairType(dtype) << "*>(&" << name << ")[" << j / 2 << "] = "
+               << encodePair(value(j), value(j + 1), dtype) << ";\n";
+        }
+    } else {
+        for (uint32_t j = 0; j < P; ++j) {
+            ss << indent << packetLane(name, bytes, dtype, j, /*for_write=*/true) << " = " << encode(value(j), dtype) << ";\n";
+        }
+    }
+}
+
+// "<the packet of packet_bytes at address (a pointer to dtype)> = ", to be followed by a packet value.
+std::string storeAt(const std::string& address, uint32_t packet_bytes, DataType dtype) {
+    if (packet_bytes == elementBytes(dtype)) return "*(" + address + ") = ";
+    return "*reinterpret_cast<" + packetType(packet_bytes, dtype) + "*>(" + address + ") = ";
+}
+
+// The JIT includes for the formats a kernel converts.
+std::string formatIncludes(const std::vector<DataType>& dtypes) {
+    bool fp16 = false;
+    bool bf16 = false;
+    for (DataType dtype : dtypes) {
+        fp16 = fp16 || dtype == DataType::FP16;
+        bf16 = bf16 || dtype == DataType::BF16;
+    }
+    std::string text;
+    if (fp16) text += "#include <cuda_fp16.h>\n";
+    if (bf16) text += "#include <cuda_bf16.h>\n";
+    text += thor::rounding::jitInclude(fp16, bf16, /*fp8=*/false);
+    return text;
+}
+
+// Slots of a window that takes V values per pass: room for the R - 1 taps kept and the V newest, a multiple of V so
+// that the slots come round after slots / V passes. V = 1: R.
+uint32_t windowSlots(uint32_t R, uint32_t V) { return V * ((R + V - 1 + V - 1) / V); }
+
+}  // namespace
+
+Epilogue Epilogue::none() { return Epilogue{}; }
+
+Epilogue Epilogue::bias(DataType bias_dtype) { return Epilogue{{bias_dtype}, {}, "({acc} + {e0})", "", 0}; }
+
+Epilogue Epilogue::biasRelu(DataType bias_dtype) {
+    // max(z + b, 0): the derivative at zero is taken as 0. The result is positive exactly where z + b is (but for a
+    // positive value that rounds to zero when it is stored).
+    Epilogue epilogue{{bias_dtype}, {}, "fmaxf({acc} + {e0}, 0.0f)", "(({acc} + {e0}) > 0.0f ? 1.0f : 0.0f)", 0};
+    epilogue.result_derivative = "({y} > 0.0f ? 1.0f : 0.0f)";
+    return epilogue;
+}
+
+void validate(const RaggedForwardSpec& spec) {
+    if (!isValueDType(spec.input_dtype) || !isValueDType(spec.filter_dtype) || !isValueDType(spec.output_dtype))
+        throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 values, filter and output.");
+    for (DataType dtype : spec.epilogue.channel_operands) {
+        if (!isValueDType(dtype)) throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 channel operands.");
+    }
+    if (spec.offsets_dtype != DataType::UINT32 && spec.offsets_dtype != DataType::UINT64)
+        throw std::invalid_argument("Direct conv1d row offsets must be UINT32 or UINT64.");
+    if (spec.channels == 0 || spec.channels > (1ULL << 31)) throw std::invalid_argument("Direct conv1d channels must be 1 ... 2^31.");
+    if (spec.kernel_width == 0 || spec.kernel_width > kMaxKernelWidth)
+        throw std::invalid_argument("Direct conv1d kernel width must be 1 ... " + std::to_string(kMaxKernelWidth) + ".");
+    if (spec.dilation == 0 || spec.dilation > (1U << 20)) throw std::invalid_argument("Direct conv1d dilation must be 1 ... 2^20.");
+    const uint64_t span = static_cast<uint64_t>(spec.dilation) * (spec.kernel_width - 1);
+    if (spec.pre_padding > span)
+        throw std::invalid_argument("Direct conv1d pre_padding must be at most dilation * (kernel_width - 1).");
+    if (spec.epilogue.result.empty()) throw std::invalid_argument("Direct conv1d epilogue result must not be empty.");
+    if (spec.max_packet_elements != 1 && spec.max_packet_elements != 2 && spec.max_packet_elements != 4 && spec.max_packet_elements != 8)
+        throw std::invalid_argument("Direct conv1d max_packet_elements must be 1, 2, 4 or 8.");
+    if (spec.taps != Taps::GATHER && spec.taps != Taps::WINDOW) throw std::invalid_argument("Direct conv1d: unknown tap form.");
+    if (spec.taps == Taps::WINDOW && !windowTapsApply(spec))
+        throw std::invalid_argument("Direct conv1d window taps need dilation 1 and a kernel width of at least 2.");
+    if (spec.values_per_step != 1 && spec.values_per_step != 2 && spec.values_per_step != 4 && spec.values_per_step != 8 &&
+        spec.values_per_step != 16)
+        throw std::invalid_argument("Direct conv1d values_per_step must be 1, 2, 4, 8 or 16.");
+    if (spec.values_per_step != 1 && spec.taps != Taps::WINDOW)
+        throw std::invalid_argument("Direct conv1d values_per_step above 1 needs window taps.");
+    if (spec.fold && spec.taps != Taps::GATHER) throw std::invalid_argument("Direct conv1d: a fold takes gather taps.");
+    if (spec.keep_preactivation && !spec.fold) throw std::invalid_argument("Direct conv1d: only a fold keeps its pre-activation.");
+    if (spec.fold_group_channels != 0 && (!spec.fold || spec.channels % spec.fold_group_channels != 0))
+        throw std::invalid_argument("Direct conv1d: a fold's group channels divide its channels.");
+}
+
+bool windowTapsApply(const RaggedForwardSpec& spec) { return spec.dilation == 1 && spec.kernel_width >= 2; }
+
+uint64_t laneSlots(const RaggedForwardSpec& spec) {
+    const uint64_t packets_per_row = spec.channels / packetElements(spec);
+    if (spec.taps != Taps::WINDOW) return packets_per_row;
+    return (packets_per_row + kWarpSize - 1) / kWarpSize * kWarpSize;
+}
+
+Taps preferredTaps(const RaggedForwardSpec& spec) {
+    if (!windowTapsApply(spec) || spec.kernel_width < 4) return Taps::GATHER;
+    RaggedForwardSpec window = spec;
+    window.taps = Taps::WINDOW;
+    const uint64_t slots = laneSlots(window);
+    const uint64_t idle = slots - window.channels / packetElements(window);
+    return idle * 4 > slots ? Taps::GATHER : Taps::WINDOW;
+}
+
+uint32_t packetElements(const RaggedForwardSpec& spec) {
+    validate(spec);
+    const uint32_t widest = std::max(elementBytes(spec.input_dtype), elementBytes(spec.output_dtype));
+    uint32_t packet = 1;
+    // A fold's packet stays within a group of its planes.
+    const uint64_t group = spec.fold_group_channels != 0 ? spec.fold_group_channels : spec.channels;
+    while (packet * 2 <= spec.max_packet_elements && spec.channels % (packet * 2) == 0 && group % (packet * 2) == 0 &&
+           packet * 2 * widest <= 16 && (spec.fold || packet * 2 * spec.kernel_width <= kPacketTapBudget)) {
+        packet *= 2;
+    }
+    return packet;
+}
+
+uint32_t preferredValuesPerStep(const RaggedForwardSpec& spec) {
+    if (spec.taps != Taps::WINDOW) return 1;
+    return spec.kernel_width <= 8 ? 4 : 8;
+}
+
+RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
+    validate(spec);
+    const uint32_t P = packetElements(spec);
+    const uint32_t R = spec.kernel_width;
+    const size_t operands = spec.epilogue.channel_operands.size();
+    const uint32_t in_bytes = P * elementBytes(spec.input_dtype);
+    const uint32_t out_bytes = P * elementBytes(spec.output_dtype);
+    const std::string in_type = storageType(spec.input_dtype);
+    const std::string out_type = storageType(spec.output_dtype);
+    const std::string in_packet = packetType(in_bytes, spec.input_dtype);
+
+    RaggedForwardSource out;
+    out.kernel_name = spec.fold ? "thor_direct_conv1d_ragged_fold" : "thor_direct_conv1d_ragged_forward";
+    out.packet_elements = P;
+    out.packets_per_row = spec.channels / P;
+    out.lane_slots = laneSlots(spec);
+    out.input_packet_bytes = in_bytes;
+    out.output_packet_bytes = out_bytes;
+    const uint32_t V = spec.values_per_step;
+    const uint32_t W = windowSlots(R, V);  // R for V = 1
+    out.values_per_step = V;
+    out.window_slots = spec.taps == Taps::WINDOW ? W : 0;
+
+    bool fp16 = false;
+    bool bf16 = false;
+    const auto note = [&](DataType dtype) {
+        fp16 = fp16 || dtype == DataType::FP16;
+        bf16 = bf16 || dtype == DataType::BF16;
+    };
+    note(spec.input_dtype);
+    if (!spec.fold) note(spec.filter_dtype);
+    note(spec.output_dtype);
+    for (DataType dtype : spec.epilogue.channel_operands) note(dtype);
+
+    std::ostringstream ss;
+    if (fp16) ss << "#include <cuda_fp16.h>\n";
+    if (bf16) ss << "#include <cuda_bf16.h>\n";
+    ss << thor::rounding::jitInclude(fp16, bf16, /*fp8=*/false);
+    ss << "\n";
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << out.kernel_name << "(const " << in_type << "* x, const " << storageType(spec.offsets_dtype) << "* offsets";
+    if (!spec.fold) ss << ", const " << storageType(spec.filter_dtype) << "* filter";
+    for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(spec.epilogue.channel_operands[i]) << "* e" << i;
+    ss << ", " << out_type << "* y" << (spec.keep_preactivation ? ", " + out_type + "* z" : std::string())
+       << ", unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane) {\n";
+    ss << "  constexpr long long CHANNELS = " << spec.channels << "LL;\n";
+    ss << "  constexpr unsigned long long PACKETS_PER_ROW = " << out.packets_per_row << "ULL;\n";
+    ss << "  constexpr unsigned long long LANE_SLOTS = " << out.lane_slots << "ULL;\n";
+    ss << "  constexpr unsigned int PACKET = " << P << "U;\n";
+    ss << "  constexpr unsigned long long TAPS = " << R << "ULL;\n";
+    ss << "  constexpr long long PRE = " << spec.pre_padding << "LL;\n";
+    ss << "  constexpr long long SPAN = " << static_cast<uint64_t>(spec.dilation) * (R - 1) << "LL;\n";
+    // A fold's x has R planes of CHANNELS elements per value.
+    if (spec.fold) ss << "  constexpr long long PLANES = " << static_cast<uint64_t>(R) * spec.channels << "LL;\n";
+    ss << "\n";
+
+    // The strand's lane and channel packet.
+    ss << "  const unsigned long long strand = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;\n";
+    ss << "  const unsigned long long lane = strand / LANE_SLOTS;\n";
+    ss << "  const unsigned long long slot = strand % LANE_SLOTS;\n";
+    if (out.lane_slots != out.packets_per_row) ss << "  if (slot >= PACKETS_PER_ROW) return;\n";
+    ss << "  const unsigned int c0 = static_cast<unsigned int>(slot) * PACKET;\n";
+    ss << "  const long long active = static_cast<long long>(active_values);\n";
+    ss << "  const long long t_begin = static_cast<long long>(lane * values_per_lane);\n";
+    ss << "  if (t_begin >= active) return;\n";
+    ss << "  const long long t_end = (t_begin + values_per_lane < active) ? (t_begin + values_per_lane) : active;\n\n";
+
+    // The strand's filter taps and channel operands, read once.
+    for (uint32_t j = 0; !spec.fold && j < P; ++j) {
+        for (uint32_t k = 0; k < R; ++k) {
+            ss << "  const float w" << k << "_" << j << " = "
+               << decode("filter[static_cast<unsigned long long>(c0 + " + std::to_string(j) + "U) * TAPS + " + std::to_string(k) + "ULL]",
+                         spec.filter_dtype)
+               << ";\n";
+        }
+    }
+    for (size_t i = 0; i < operands; ++i) {
+        for (uint32_t j = 0; j < P; ++j) {
+            ss << "  const float e" << i << "_" << j << " = "
+               << decode("e" + std::to_string(i) + "[c0 + " + std::to_string(j) + "U]", spec.epilogue.channel_operands[i]) << ";\n";
+        }
+    }
+    ss << "\n";
+
+    // The row holding t_begin: offsets[row] <= t_begin < offsets[row + 1]. offsets[0] is 0 and offsets[num_rows] is
+    // active_values, so the search never leaves [0, num_rows]; empty rows are never selected.
+    ss << "  unsigned int row = 0U;\n";
+    ss << "  unsigned int row_above = num_rows;\n";
+    ss << "  while (row_above - row > 1U) {\n";
+    ss << "    const unsigned int middle = row + ((row_above - row) >> 1);\n";
+    ss << "    if (static_cast<long long>(offsets[middle]) <= t_begin) row = middle; else row_above = middle;\n";
+    ss << "  }\n";
+    ss << "  long long row_begin = static_cast<long long>(offsets[row]);\n";
+    ss << "  long long row_end = static_cast<long long>(offsets[row + 1U]);\n\n";
+
+    // Planes laid by group: the packet's group starts (c0 / m) * R * m into a value's planes, and a plane is m wide.
+    const long long plane_step = static_cast<long long>(spec.fold && spec.fold_group_channels != 0 ? spec.fold_group_channels : spec.channels);
+    if (spec.fold && plane_step != static_cast<long long>(spec.channels)) {
+        ss << "  const " << in_type << "* const x_packet = x + c0 + static_cast<unsigned long long>(c0 / " << plane_step << "U) * "
+           << static_cast<unsigned long long>(R - 1) * static_cast<unsigned long long>(plane_step) << "ULL;\n";
+    } else {
+        ss << "  const " << in_type << "* const x_packet = x + c0;\n";
+    }
+    ss << "  " << out_type << "* const y_packet = y + c0;\n";
+    if (spec.keep_preactivation) ss << "  " << out_type << "* const z_packet = z + c0;\n";
+    // Value t's packet is at element `at` of x_packet and y_packet. `at` steps with t, so no address is a product.
+    ss << "  long long at = t_begin * CHANNELS;\n";
+    // A fold's x steps by its own value size.
+    if (spec.fold) ss << "  long long x_at = t_begin * PLANES;\n";
+
+    const long long channels = static_cast<long long>(spec.channels);
+    // The packet `values` values after value t's (negative: before); a fold's from the plane of `tap`. Only read where
+    // the caller checked the row.
+    const auto loadAt = [&](long long values, uint32_t tap = 0) {
+        const std::string address =
+            spec.fold ? "x_packet + (x_at + (" + std::to_string(values * R * channels + static_cast<long long>(tap) * plane_step) + "LL))"
+                      : "x_packet + (at + (" + std::to_string(values * channels) + "LL))";
+        if (in_bytes == elementBytes(spec.input_dtype)) return "*(" + address + ")";
+        return "*reinterpret_cast<const " + in_packet + "*>(" + address + ")";
+    };
+    // Element j of a loaded packet variable, in FP32.
+    const auto decoded = [&](const std::string& packet, uint32_t j) {
+        return decode(packetLane(packet, in_bytes, spec.input_dtype, j, /*for_write=*/false), spec.input_dtype);
+    };
+    const auto advanceRow = [&](const std::string& indent) {
+        ss << indent << "while (t >= row_end && row + 1U < num_rows) {\n";
+        ss << indent << "  ++row;\n";
+        ss << indent << "  row_begin = row_end;\n";
+        ss << indent << "  row_end = static_cast<long long>(offsets[row + 1U]);\n";
+        ss << indent << "}\n";
+    };
+    // Value t's convolution in FP32 (taps in ascending order, tap(k, j) being tap k of packet element j), the
+    // epilogue, then one packet store. 16-bit outputs are converted two at a time.
+    const auto resultAndStore = [&](const std::string& indent, const auto& tap) {
+        for (uint32_t j = 0; j < P; ++j) {
+            const std::string suffix = "_" + std::to_string(j);
+            if (spec.fold) {
+                ss << indent << "float acc" << suffix << " = " << tap(0U, j) << ";\n";
+                for (uint32_t k = 1; k < R; ++k) ss << indent << "acc" << suffix << " = acc" << suffix << " + " << tap(k, j) << ";\n";
+                continue;
+            }
+            ss << indent << "float acc" << suffix << " = w0" << suffix << " * " << tap(0U, j) << ";\n";
+            for (uint32_t k = 1; k < R; ++k) {
+                ss << indent << "acc" << suffix << " = fmaf(w" << k << suffix << ", " << tap(k, j) << ", acc" << suffix << ");\n";
+            }
+        }
+        if (spec.keep_preactivation) {
+            // The sums before the epilogue, as the output stores them.
+            encodePacket(ss, indent, P, spec.output_dtype, "z_out", [](uint32_t j) { return "acc_" + std::to_string(j); });
+            ss << indent << storeAt("z_packet + at", out_bytes, spec.output_dtype) << "z_out;\n";
+        }
+        epilogueAndStore(ss, indent, P, spec.epilogue, spec.output_dtype, "y_packet + at");
+    };
+
+    const long long pre = static_cast<long long>(spec.pre_padding);
+    if (spec.taps == Taps::GATHER) {
+        ss << "  for (long long t = t_begin; t < t_end; ++t, at += CHANNELS" << (spec.fold ? ", x_at += PLANES" : "") << ") {\n";
+        advanceRow("    ");
+        // The taps: tap k is the value at p0 + k * dilation, zero outside the row.
+        ss << "    const long long p0 = t - PRE;\n";
+        for (uint32_t k = 0; k < R; ++k) ss << "    " << in_packet << " x" << k << "{};\n";
+        ss << "    if (p0 >= row_begin && p0 + SPAN < row_end) {\n";
+        for (uint32_t k = 0; k < R; ++k) {
+            ss << "      x" << k << " = " << loadAt(static_cast<long long>(k) * spec.dilation - pre, k) << ";\n";
+        }
+        ss << "    } else {\n";
+        for (uint32_t k = 0; k < R; ++k) {
+            const long long step = static_cast<long long>(k) * spec.dilation;
+            const std::string position = "p0 + " + std::to_string(step) + "LL";
+            ss << "      if (" << position << " >= row_begin && " << position << " < row_end) x" << k << " = " << loadAt(step - pre, k)
+               << ";\n";
+        }
+        ss << "    }\n";
+        resultAndStore("    ", [&](uint32_t k, uint32_t j) { return decoded("x" + std::to_string(k), j); });
+        ss << "  }\n";
+    } else {
+        // The window: R slots of P decoded taps. In phase f, tap k is slot (f + k) % R, so the slot that held the
+        // oldest tap of one value takes the newest tap of the next and nothing is moved.
+        // With V values per pass the window has W slots and a pass's base slot moves on by V.
+        const auto slot = [&](uint32_t index, uint32_t j) { return "s" + std::to_string(index % W) + "_" + std::to_string(j); };
+        const auto decodeInto = [&](const std::string& indent, uint32_t index, const std::string& packet) {
+            for (uint32_t j = 0; j < P; ++j) ss << indent << slot(index, j) << " = " << decoded(packet, j) << ";\n";
+        };
+        // Loads the packet `values` values after t's into a slot when in_row holds, else zeroes the slot.
+        const auto fillSlot = [&](const std::string& indent, uint32_t index, long long values, const std::string& in_row) {
+            ss << indent << "if (" << in_row << ") {\n";
+            ss << indent << "  const " << in_packet << " v = " << loadAt(values) << ";\n";
+            decodeInto(indent + "  ", index, "v");
+            ss << indent << "} else {\n";
+            for (uint32_t j = 0; j < P; ++j) ss << indent << "  " << slot(index, j) << " = 0.0f;\n";
+            ss << indent << "}\n";
+        };
+        for (uint32_t index = 0; index < W; ++index) {
+            ss << " ";
+            for (uint32_t j = 0; j < P; ++j) ss << " float " << slot(index, j) << " = 0.0f;";
+            ss << "\n";
+        }
+        ss << "  long long t = t_begin;\n";
+        ss << "  while (t < t_end) {\n";
+        advanceRow("    ");
+        // A lane's first value and each row's first value: taps 0 ... R-2 of t. Inside the row, the R - 1 loads are
+        // issued before any is used, so they are in flight together; at a row's edges each tap is checked.
+        ss << "    {\n";
+        ss << "      const long long p0 = t - PRE;\n";
+        ss << "      if (p0 >= row_begin && p0 + " << (R - 2) << "LL < row_end) {\n";
+        for (uint32_t k = 0; k + 1 < R; ++k) {
+            ss << "        const " << in_packet << " v" << k << " = " << loadAt(static_cast<long long>(k) - pre) << ";\n";
+        }
+        for (uint32_t k = 0; k + 1 < R; ++k) decodeInto("        ", k, "v" + std::to_string(k));
+        ss << "      } else {\n";
+        for (uint32_t k = 0; k + 1 < R; ++k) {
+            const std::string position = "p0 + " + std::to_string(k) + "LL";
+            fillSlot("        ", k, static_cast<long long>(k) - pre, position + " >= row_begin && " + position + " < row_end");
+        }
+        ss << "      }\n";
+        ss << "    }\n";
+        // To the end of the row or of the lane: one load per value, the newest tap. It is never before the row
+        // (pre_padding <= R - 1), so only the row's end is checked.
+        const long long ahead = static_cast<long long>(R - 1) - pre;
+        ss << "    const long long run_end = row_end < t_end ? row_end : t_end;\n";
+        ss << "    for (;;) {\n";
+        for (uint32_t phase = 0; V == 1 && phase < R; ++phase) {
+            ss << "      {\n";
+            fillSlot("        ", phase + R - 1, ahead, "t + " + std::to_string(ahead) + "LL < row_end");
+            resultAndStore("        ", [&](uint32_t k, uint32_t j) { return slot(phase + k, j); });
+            ss << "      }\n";
+            ss << "      ++t;\n";
+            ss << "      at += CHANNELS;\n";
+            ss << "      if (t >= run_end) break;\n";
+        }
+        // V values per pass, t ... t + V - 1. In the pass with base slot b, tap k of value t + v is slot b + v + k and
+        // the newest tap of value t + v goes to slot b + R - 1 + v.
+        for (uint32_t base = 0; V > 1 && base < W; base += V) {
+            ss << "      {\n";
+            // The V newest packets, loaded before anything waits for one of them. Past the row's end: zeros.
+            for (uint32_t v = 0; v < V; ++v) ss << "        " << in_packet << " n" << v << "{};\n";
+            ss << "        if (t + " << (ahead + V - 1) << "LL < row_end) {\n";
+            for (uint32_t v = 0; v < V; ++v) ss << "          n" << v << " = " << loadAt(ahead + v) << ";\n";
+            ss << "        } else {\n";
+            for (uint32_t v = 0; v < V; ++v) {
+                ss << "          if (t + " << (ahead + v) << "LL < row_end) n" << v << " = " << loadAt(ahead + v) << ";\n";
+            }
+            ss << "        }\n";
+            // The V sums side by side, each in ascending taps. Taps below R - V are in the window already: those
+            // multiply-adds do not wait for the loads.
+            const uint32_t first_new = R > V ? R - V : 0;
+            for (uint32_t k = 0; k < R; ++k) {
+                if (k == first_new) {
+                    for (uint32_t v = 0; v < V; ++v) decodeInto("        ", base + R - 1 + v, "n" + std::to_string(v));
+                }
+                for (uint32_t v = 0; v < V; ++v) {
+                    for (uint32_t j = 0; j < P; ++j) {
+                        const std::string sum = "a" + std::to_string(v) + "_" + std::to_string(j);
+                        const std::string weight = "w" + std::to_string(k) + "_" + std::to_string(j);
+                        if (k == 0) {
+                            ss << "        float " << sum << " = " << weight << " * " << slot(base + v, j) << ";\n";
+                        } else {
+                            ss << "        " << sum << " = fmaf(" << weight << ", " << slot(base + v + k, j) << ", " << sum << ");\n";
+                        }
+                    }
+                }
+            }
+            // A value past the row's or the lane's end is not stored.
+            for (uint32_t v = 0; v < V; ++v) {
+                ss << "        " << (v == 0 ? std::string("{") : "if (t + " + std::to_string(v) + "LL < run_end) {") << "\n";
+                for (uint32_t j = 0; j < P; ++j) ss << "          float acc_" << j << " = a" << v << "_" << j << ";\n";
+                epilogueAndStore(ss, "          ", P, spec.epilogue, spec.output_dtype,
+                                 "y_packet + (at + (" + std::to_string(static_cast<long long>(v) * channels) + "LL))");
+                ss << "        }\n";
+            }
+            ss << "      }\n";
+            ss << "      t += " << V << "LL;\n";
+            ss << "      at += " << static_cast<long long>(V) * channels << "LL;\n";
+            ss << "      if (t >= run_end) break;\n";
+        }
+        ss << "    }\n";
+        if (V > 1) {
+            // The last pass may have stepped past the run's end.
+            ss << "    if (t > run_end) {\n";
+            ss << "      t = run_end;\n";
+            ss << "      at = t * CHANNELS;\n";
+            ss << "    }\n";
+        }
+        ss << "  }\n";
+    }
+    ss << "}\n";
+
+    out.source = ss.str();
+    return out;
+}
+
+void validate(const DenseForwardSpec& spec) {
+    if (!isValueDType(spec.input_dtype) || !isValueDType(spec.filter_dtype) || !isValueDType(spec.output_dtype))
+        throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 values, filter and output.");
+    for (DataType dtype : spec.epilogue.channel_operands) {
+        if (!isValueDType(dtype)) throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 channel operands.");
+    }
+    if (spec.channels == 0 || spec.channels > (1ULL << 31)) throw std::invalid_argument("Direct conv1d channels must be 1 ... 2^31.");
+    if (spec.outputs_per_group == 0 || spec.channels % spec.outputs_per_group != 0)
+        throw std::invalid_argument("Direct conv1d outputs_per_group must divide the output channels.");
+    if (spec.channels_per_group == 0 || spec.channels_per_group > (1ULL << 31) / (spec.channels / spec.outputs_per_group))
+        throw std::invalid_argument("Direct conv1d input channels must be 1 ... 2^31.");
+    if (spec.input_width == 0 || spec.input_width > (1ULL << 31) || spec.output_width == 0 || spec.output_width > (1ULL << 31))
+        throw std::invalid_argument("Direct conv1d widths must be 1 ... 2^31.");
+    if (spec.kernel_width == 0 || spec.kernel_width > kMaxKernelWidth)
+        throw std::invalid_argument("Direct conv1d kernel width must be 1 ... " + std::to_string(kMaxKernelWidth) + ".");
+    if (spec.stride == 0 || spec.stride > (1U << 16)) throw std::invalid_argument("Direct conv1d stride must be 1 ... 2^16.");
+    if (spec.dilation == 0 || spec.dilation > (1U << 20)) throw std::invalid_argument("Direct conv1d dilation must be 1 ... 2^20.");
+    if (spec.channels_per_group * spec.kernel_width > kMaxTapsPerOutput)
+        throw std::invalid_argument("Direct conv1d covers at most " + std::to_string(kMaxTapsPerOutput) +
+                                    " filter taps per output channel (channels_per_group * kernel_width).");
+    if (spec.pre_padding > static_cast<uint64_t>(spec.dilation) * (spec.kernel_width - 1))
+        throw std::invalid_argument("Direct conv1d pre_padding must be at most dilation * (kernel_width - 1).");
+    if (spec.epilogue.result.empty()) throw std::invalid_argument("Direct conv1d epilogue result must not be empty.");
+    if (spec.max_packet_elements != 1 && spec.max_packet_elements != 2 && spec.max_packet_elements != 4 && spec.max_packet_elements != 8)
+        throw std::invalid_argument("Direct conv1d max_packet_elements must be 1, 2, 4 or 8.");
+}
+
+uint32_t packetElements(const DenseForwardSpec& spec) {
+    validate(spec);
+    const uint32_t widest = std::max(elementBytes(spec.input_dtype), elementBytes(spec.output_dtype));
+    uint32_t packet = 1;
+    while (packet * 2 <= spec.max_packet_elements && spec.input_width % (packet * 2) == 0 && spec.output_width % (packet * 2) == 0 &&
+           packet * 2 * widest <= 16) {
+        packet *= 2;
+    }
+    return packet;
+}
+
+DenseForwardSource emitDenseForward(const DenseForwardSpec& spec) {
+    validate(spec);
+    const uint32_t P = packetElements(spec);
+    const uint32_t R = spec.kernel_width;
+    const size_t operands = spec.epilogue.channel_operands.size();
+    const uint32_t in_bytes = P * elementBytes(spec.input_dtype);
+    const uint32_t out_bytes = P * elementBytes(spec.output_dtype);
+    const std::string in_type = storageType(spec.input_dtype);
+    const std::string out_type = storageType(spec.output_dtype);
+    const std::string in_packet = packetType(in_bytes, spec.input_dtype);
+
+    // Output j of a packet reads tap k at input position (packet's first position) * stride + rel, with
+    // rel = j * stride + k * dilation - pre_padding: element `lane` of the input packet `packet` packets after the
+    // one at (packet's first position) * stride. Rows start on packet boundaries, so both are known here.
+    struct Element {
+        long long packet;
+        uint32_t lane;
+        bool operator<(const Element& other) const { return packet != other.packet ? packet < other.packet : lane < other.lane; }
+        bool operator==(const Element& other) const { return packet == other.packet && lane == other.lane; }
+    };
+    const auto elementOf = [&](uint32_t k, uint32_t j) {
+        const long long rel = static_cast<long long>(j) * spec.stride + static_cast<long long>(k) * spec.dilation - spec.pre_padding;
+        const long long packet = rel >= 0 ? rel / P : -((-rel + P - 1) / P);
+        return Element{packet, static_cast<uint32_t>(rel - packet * P)};
+    };
+    std::vector<Element> elements;
+    for (uint32_t k = 0; k < R; ++k) {
+        for (uint32_t j = 0; j < P; ++j) elements.push_back(elementOf(k, j));
+    }
+    std::sort(elements.begin(), elements.end());
+    elements.erase(std::unique(elements.begin(), elements.end()), elements.end());
+    std::vector<long long> packets;
+    for (const Element& element : elements) {
+        if (packets.empty() || packets.back() != element.packet) packets.push_back(element.packet);
+    }
+    const auto packetIndex = [&](long long packet) {
+        return static_cast<size_t>(std::lower_bound(packets.begin(), packets.end(), packet) - packets.begin());
+    };
+
+    DenseForwardSource out;
+    out.kernel_name = "thor_direct_conv1d_dense_forward";
+    out.packet_elements = P;
+    const uint64_t cg = spec.channels_per_group;
+    out.lane_slots = spec.channels * (spec.output_width / P);
+    out.input_channels = spec.channels / spec.outputs_per_group * cg;
+    out.input_packets = static_cast<uint32_t>(packets.size());
+    out.input_packet_bytes = in_bytes;
+    out.output_packet_bytes = out_bytes;
+
+    std::vector<DataType> dtypes = {spec.input_dtype, spec.filter_dtype, spec.output_dtype};
+    dtypes.insert(dtypes.end(), spec.epilogue.channel_operands.begin(), spec.epilogue.channel_operands.end());
+
+    std::ostringstream ss;
+    ss << formatIncludes(dtypes) << "\n";
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << out.kernel_name << "(const " << in_type << "* x, const " << storageType(spec.filter_dtype) << "* filter";
+    for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(spec.epilogue.channel_operands[i]) << "* e" << i;
+    ss << ", " << out_type << "* y, unsigned int active_rows, unsigned int rows_per_lane) {\n";
+    ss << "  constexpr long long CHANNELS_OUT = " << spec.channels << "LL;\n";
+    ss << "  constexpr long long CHANNELS_IN = " << out.input_channels << "LL;\n";
+    ss << "  constexpr long long GROUP_IN = " << cg << "LL;\n";
+    ss << "  constexpr long long GROUP_OUT = " << spec.outputs_per_group << "LL;\n";
+    ss << "  constexpr long long W_IN = " << spec.input_width << "LL;\n";
+    ss << "  constexpr long long W_OUT = " << spec.output_width << "LL;\n";
+    ss << "  constexpr long long PACKET = " << P << "LL;\n";
+    ss << "  constexpr long long STRIDE = " << spec.stride << "LL;\n";
+    ss << "  constexpr long long TAPS = " << R << "LL;\n";
+    ss << "  constexpr unsigned long long PACKETS_OUT = " << spec.output_width / P << "ULL;\n";
+    ss << "  constexpr long long PACKETS_IN = " << spec.input_width / P << "LL;\n";
+    ss << "  constexpr unsigned long long LANE_SLOTS = " << out.lane_slots << "ULL;\n\n";
+
+    // The strand's lane (batch items), output channel and packet.
+    ss << "  const unsigned long long strand = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;\n";
+    ss << "  const unsigned long long lane = strand / LANE_SLOTS;\n";
+    ss << "  const unsigned long long slot = strand % LANE_SLOTS;\n";
+    ss << "  const long long co = static_cast<long long>(slot / PACKETS_OUT);\n";
+    ss << "  const long long group = co / GROUP_OUT;\n";
+    ss << "  const long long q = static_cast<long long>(slot % PACKETS_OUT);\n";
+    ss << "  const long long n_begin = static_cast<long long>(lane * rows_per_lane);\n";
+    ss << "  if (n_begin >= static_cast<long long>(active_rows)) return;\n";
+    ss << "  const long long n_end = (n_begin + rows_per_lane < static_cast<long long>(active_rows)) ? (n_begin + rows_per_lane) : "
+          "static_cast<long long>(active_rows);\n\n";
+
+    // The output channel's cg * R filter taps and its operands, read once. Every packet element shares them.
+    for (uint64_t ci = 0; ci < cg; ++ci) {
+        for (uint32_t k = 0; k < R; ++k) {
+            ss << "  const float w" << ci << "_" << k << " = "
+               << decode("filter[(co * GROUP_IN + " + std::to_string(ci) + "LL) * TAPS + " + std::to_string(k) + "LL]", spec.filter_dtype)
+               << ";\n";
+        }
+    }
+    for (size_t i = 0; i < operands; ++i) {
+        ss << "  const float e" << i << "_0 = " << decode("e" + std::to_string(i) + "[co]", spec.epilogue.channel_operands[i]) << ";\n";
+        for (uint32_t j = 1; j < P; ++j) ss << "  const float e" << i << "_" << j << " = e" << i << "_0;\n";
+    }
+    ss << "\n";
+
+    // Which input packets are inside the row: the same for every batch item.
+    ss << "  const long long q_in = q * STRIDE;\n";
+    ss << "  const bool interior = q_in + (" << packets.front() << "LL) >= 0 && q_in + (" << packets.back() << "LL) < PACKETS_IN;\n";
+    for (size_t i = 0; i < packets.size(); ++i) {
+        ss << "  const bool ok" << i << " = q_in + (" << packets[i] << "LL) >= 0 && q_in + (" << packets[i] << "LL) < PACKETS_IN;\n";
+    }
+    // Element offsets of the strand's packets in the first batch item (the group's first input row, and the output
+    // row); they step by one batch item.
+    ss << "  long long in_at = (n_begin * CHANNELS_IN + group * GROUP_IN) * W_IN + q_in * PACKET;\n";
+    ss << "  long long out_at = (n_begin * CHANNELS_OUT + co) * W_OUT + q * PACKET;\n";
+    ss << "  constexpr long long IN_STEP = CHANNELS_IN * W_IN;\n";
+    ss << "  constexpr long long OUT_STEP = CHANNELS_OUT * W_OUT;\n";
+
+    // Packet `packet` of the group's input row ci.
+    const auto load = [&](uint64_t ci, long long packet) {
+        const long long offset = static_cast<long long>(ci * spec.input_width) + packet * static_cast<long long>(P);
+        const std::string address = "x + (in_at + (" + std::to_string(offset) + "LL))";
+        if (in_bytes == elementBytes(spec.input_dtype)) return "*(" + address + ")";
+        return "*reinterpret_cast<const " + in_packet + "*>(" + address + ")";
+    };
+    const auto elementName = [&](const Element& element) {
+        return "x" + std::to_string(packetIndex(element.packet)) + "_" + std::to_string(element.lane);
+    };
+    ss << "  for (long long n = n_begin; n < n_end; ++n, in_at += IN_STEP, out_at += OUT_STEP) {\n";
+    for (uint32_t j = 0; j < P; ++j) ss << "    float acc_" << j << ";\n";
+    // One input row at a time: its packets, each needed element in FP32 once, then its taps of every output.
+    for (uint64_t ci = 0; ci < cg; ++ci) {
+        ss << "    {\n";
+        for (size_t i = 0; i < packets.size(); ++i) ss << "      " << in_packet << " v" << i << "{};\n";
+        ss << "      if (interior) {\n";
+        for (size_t i = 0; i < packets.size(); ++i) ss << "        v" << i << " = " << load(ci, packets[i]) << ";\n";
+        ss << "      } else {\n";
+        for (size_t i = 0; i < packets.size(); ++i) ss << "        if (ok" << i << ") v" << i << " = " << load(ci, packets[i]) << ";\n";
+        ss << "      }\n";
+        for (const Element& element : elements) {
+            ss << "      const float " << elementName(element) << " = "
+               << decode(packetLane("v" + std::to_string(packetIndex(element.packet)), in_bytes, spec.input_dtype, element.lane,
+                                    /*for_write=*/false),
+                         spec.input_dtype)
+               << ";\n";
+        }
+        for (uint32_t j = 0; j < P; ++j) {
+            for (uint32_t k = 0; k < R; ++k) {
+                const std::string weight = "w" + std::to_string(ci) + "_" + std::to_string(k);
+                if (ci == 0 && k == 0) {
+                    ss << "      acc_" << j << " = " << weight << " * " << elementName(elementOf(k, j)) << ";\n";
+                } else {
+                    ss << "      acc_" << j << " = fmaf(" << weight << ", " << elementName(elementOf(k, j)) << ", acc_" << j << ");\n";
+                }
+            }
+        }
+        ss << "    }\n";
+    }
+    epilogueAndStore(ss, "    ", P, spec.epilogue, spec.output_dtype, "y + out_at");
+    ss << "  }\n";
+    ss << "}\n";
+
+    out.source = ss.str();
+    return out;
+}
+
+namespace {
+
+bool isGrouped(const DenseForwardSpec& f) { return f.channels_per_group != 1 || f.outputs_per_group != 1; }
+
+// Everything of validate(DenseBackwardSpec) but the form of the neighbours.
+void validateBackwardBase(const DenseBackwardSpec& spec) {
+    validate(spec.forward);
+    if (!spec.input_gradient && !spec.filter_gradient)
+        throw std::invalid_argument("Direct conv1d backward needs the input gradient or the filter gradient.");
+    if (!isValueDType(spec.filter_gradient_dtype) || !isValueDType(spec.bias_gradient_dtype))
+        throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 gradients.");
+    const int bias = spec.forward.epilogue.bias_operand;
+    if (bias < -1 || bias >= static_cast<int>(spec.forward.epilogue.channel_operands.size()))
+        throw std::invalid_argument("Direct conv1d epilogue bias_operand must name a channel operand or be -1.");
+}
+
+}  // namespace
+
+void validate(const DenseBackwardSpec& spec) {
+    validateBackwardBase(spec);
+    if (spec.neighbors == Neighbors::SHARED && !sharedNeighborsApply(spec))
+        throw std::invalid_argument("Direct conv1d backward: shared neighbours need the input gradient, rows short enough or a halo "
+                                    "that fits a block, and, for a depthwise convolution, an output outside the strand's own.");
+    if (spec.neighbors != Neighbors::SHARED && spec.input_gradient && isGrouped(spec.forward))
+        throw std::invalid_argument("Direct conv1d backward: the input gradient of a grouped convolution takes dZ of the group's "
+                                    "output channels from shared memory (Neighbors::SHARED).");
+}
+
+namespace {
+
+long long floorDivide(long long a, long long b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
+// dX of a strand's inputs b = 0 ... P * stride - 1 (input position q * P * stride + b): each one's terms as
+// (tap, output), taps ascending, the outputs relative to output position q * P.
+std::vector<std::vector<std::pair<long long, long long>>> inputGradientTerms(const DenseForwardSpec& f, long long P) {
+    std::vector<std::vector<std::pair<long long, long long>>> terms(static_cast<size_t>(P * f.stride));
+    for (long long b = 0; b < static_cast<long long>(terms.size()); ++b) {
+        for (long long k = 0; k < static_cast<long long>(f.kernel_width); ++k) {
+            const long long numerator = b + static_cast<long long>(f.pre_padding) - k * static_cast<long long>(f.dilation);
+            const long long a = floorDivide(numerator, f.stride);
+            if (a * static_cast<long long>(f.stride) == numerator) terms[b].emplace_back(k, a);
+        }
+    }
+    return terms;
+}
+
+uint64_t backwardPacketsPerRow(const DenseBackwardSpec& spec, long long P) {
+    const uint64_t packets_out = spec.forward.output_width / P;
+    const uint64_t packets_in = spec.forward.input_width / P;
+    // One strand per output packet, and enough strands to own every input packet (stride of them each).
+    return spec.input_gradient ? std::max<uint64_t>(packets_out, (packets_in + spec.forward.stride - 1) / spec.forward.stride) : packets_out;
+}
+
+// The finish kernel of a backward: adds, per channel and tap (the bias last), the sums the main kernel's launch left in
+// scratch, `segments` values a lane, and stores dW and dBias. Arguments: const float* scratch, dw, dbias (null without a
+// bias gradient), unsigned int lanes. Blocks of 256 threads, one warp per channel tap.
+std::string gradientFinishSource(const std::string& kernel_name,
+                                 uint64_t channels,
+                                 long long R,
+                                 long long segments,
+                                 bool bias_gradient,
+                                 DataType filter_gradient_dtype,
+                                 DataType bias_gradient_dtype) {
+    // Rows of whole 16-byte groups are read four values a load.
+    const bool groups = segments % 4 == 0;
+    std::ostringstream fs;
+    fs << formatIncludes({filter_gradient_dtype, bias_gradient ? bias_gradient_dtype : DataType::FP32}) << "\n";
+    fs << "extern \"C\" __global__\n";
+    fs << "void " << kernel_name << "(const float* scratch, " << storageType(filter_gradient_dtype) << "* dw, "
+       << storageType(bias_gradient_dtype) << "* dbias, unsigned int lanes) {\n";
+    fs << "  constexpr unsigned long long CHANNELS = " << channels << "ULL;\n";
+    fs << "  constexpr unsigned long long SEGMENTS = " << segments << "ULL;  // sums a lane has of a channel's tap\n";
+    fs << "  constexpr unsigned long long TAPS = " << R << "ULL;\n";
+    fs << "  constexpr unsigned long long UNIT = " << (groups ? 4 : 1) << "ULL;  // values a load\n";
+    fs << "  constexpr unsigned long long ROW_UNITS = SEGMENTS / UNIT;\n";
+    fs << "  constexpr unsigned int RUNS = 32;  // one warp per channel tap\n";
+    fs << "  __shared__ float run_sums[256];\n";
+    fs << "  const unsigned long long row = static_cast<unsigned long long>(blockIdx.x) * (blockDim.x / RUNS) + threadIdx.x / RUNS;\n";
+    fs << "  if (row >= CHANNELS * (TAPS + 1)) return;\n";
+    fs << "  const unsigned long long c = row / (TAPS + 1);\n";
+    fs << "  const unsigned long long k = row % (TAPS + 1);\n";
+    if (!bias_gradient) fs << "  if (k == TAPS) return;\n";
+    // One channel's sums of one tap (or of the bias), lanes then segments ascending, cut into 32 runs: a thread
+    // adds its run, then the warp's first thread adds the 32 run sums in order.
+    fs << "  const unsigned long long units = lanes * ROW_UNITS;\n";
+    fs << "  const unsigned long long run = (units + RUNS - 1) / RUNS;\n";
+    fs << "  unsigned long long at = (threadIdx.x % RUNS) * run;\n";
+    fs << "  const unsigned long long end = at + run < units ? at + run : units;\n";
+    fs << "  float sum = 0.0f;\n";
+    fs << "  while (at < end) {\n";
+    fs << "    const unsigned long long lane = at / ROW_UNITS;\n";
+    fs << "    const unsigned long long stop = (lane + 1) * ROW_UNITS < end ? (lane + 1) * ROW_UNITS : end;\n";
+    fs << "    const float* partial = scratch + ((lane * CHANNELS + c) * (TAPS + 1) + k) * SEGMENTS + (at - lane * ROW_UNITS) * UNIT;\n";
+    if (groups) {
+        fs << "    for (; at < stop; ++at, partial += 4) {\n";
+        fs << "      const float4 v = *reinterpret_cast<const float4*>(partial);\n";
+        fs << "      sum += v.x;\n      sum += v.y;\n      sum += v.z;\n      sum += v.w;\n";
+        fs << "    }\n";
+    } else {
+        fs << "    for (; at < stop; ++at, ++partial) sum += *partial;\n";
+    }
+    fs << "  }\n";
+    fs << "  run_sums[threadIdx.x] = sum;\n";
+    fs << "  __syncthreads();\n";
+    fs << "  if (threadIdx.x % RUNS != 0) return;\n";
+    fs << "  float total = 0.0f;\n";
+    fs << "  for (unsigned int i = 0; i < RUNS; ++i) total += run_sums[threadIdx.x + i];\n";
+    fs << "  if (k < TAPS) {\n";
+    fs << "    dw[c * TAPS + k] = " << encode("total", filter_gradient_dtype) << ";\n";
+    fs << "  }";
+    if (bias_gradient) fs << " else {\n    dbias[c] = " << encode("total", bias_gradient_dtype) << ";\n  }";
+    fs << "\n}\n";
+    return fs.str();
+}
+
+// The blocks of the backward's main kernel. A block holds rows_per_block spans of `span` threads. A span is a whole
+// row (segments == 1) or one of a row's segments; where neighbours are exchanged through shared memory a segment has
+// halo threads at its ends: halo_left, then `own` owners, then the right halo.
+struct BackwardBlocks {
+    bool shared_exists = false;  // the SHARED form exists for the spec
+    long long threads = 0;
+    long long span = 0;
+    long long own = 0;
+    long long halo_left = 0;
+    long long segments = 1;
+    long long rows_per_block = 1;
+    // Spans a unit has side by side in its block. 1: a unit is a channel's row or segment. More, for a grouped
+    // convolution whose dZ is exchanged: a unit is a group's row or segment, and part p of it computes dZ of the group's
+    // output channel p and writes dX of its input channel p.
+    long long parts = 1;
+    uint64_t lane_blocks = 0;
+};
+
+BackwardBlocks backwardBlocks(const DenseBackwardSpec& spec, bool exchange) {
+    constexpr long long kBlockThreads = 256;
+    constexpr long long kWholeRowThreads = 512;
+    constexpr long long kMaxHalo = 128;
+    BackwardBlocks blocks;
+    const DenseForwardSpec& f = spec.forward;
+    const long long P = packetElements(f);
+    const long long packets = static_cast<long long>(backwardPacketsPerRow(spec, P));
+    // The packets around a strand's own that its dX reads dZ from.
+    long long left = 0, right = 0;
+    bool outside = false;
+    if (spec.input_gradient) {
+        for (const auto& terms : inputGradientTerms(f, P)) {
+            for (const auto& [k, a] : terms) {
+                if (a >= 0 && a < P) continue;
+                outside = true;
+                const long long packet = floorDivide(a, P);
+                left = std::max(left, -packet);
+                right = std::max(right, packet);
+            }
+        }
+    }
+    if (isGrouped(f)) {
+        // A grouped block is at most 256 threads (its threads hold more in registers than a depthwise one's). With dZ
+        // exchanged, a group's parts sit side by side, so a span is at most 256 / parts strands, and a halo at most half
+        // of that.
+        const long long parts = static_cast<long long>(std::max(f.channels_per_group, f.outputs_per_group));
+        const long long max_span = kBlockThreads / parts;
+        blocks.shared_exists = spec.input_gradient && max_span >= 1 && (packets <= max_span || 2 * (left + right) <= max_span);
+        if (exchange && !blocks.shared_exists) throw std::invalid_argument("Direct conv1d backward: no shared form for this spec.");
+        const long long units = static_cast<long long>(exchange ? f.channels / f.outputs_per_group : f.channels);  // groups, or rows
+        const long long limit = exchange ? max_span : kBlockThreads;
+        if (exchange) blocks.parts = parts;
+        if (packets <= limit) {
+            blocks.span = blocks.own = packets;
+            blocks.rows_per_block = std::min<long long>(std::max(1LL, limit / packets), units);
+            blocks.lane_blocks = static_cast<uint64_t>((units + blocks.rows_per_block - 1) / blocks.rows_per_block);
+        } else {
+            const long long halo = exchange ? left + right : 0;
+            blocks.segments = (packets + (limit - halo) - 1) / (limit - halo);
+            blocks.own = (packets + blocks.segments - 1) / blocks.segments;
+            blocks.halo_left = exchange ? left : 0;
+            blocks.span = blocks.own + halo;
+            blocks.lane_blocks = static_cast<uint64_t>(units * blocks.segments);
+        }
+        blocks.threads = blocks.rows_per_block * blocks.parts * blocks.span;
+        return blocks;
+    }
+    blocks.shared_exists = outside && (packets <= kWholeRowThreads || left + right <= kMaxHalo);
+    if (exchange && !blocks.shared_exists) throw std::invalid_argument("Direct conv1d backward: no shared form for this spec.");
+    if (packets <= kWholeRowThreads) {
+        // Whole rows: the row's edges are the padding, so nothing is needed from another block.
+        blocks.span = blocks.own = packets;
+        blocks.rows_per_block = std::min<long long>(std::max(1LL, kBlockThreads / packets), static_cast<long long>(f.channels));
+        blocks.lane_blocks = (f.channels + blocks.rows_per_block - 1) / blocks.rows_per_block;
+    } else {
+        const long long halo = exchange ? left + right : 0;
+        blocks.segments = (packets + (kBlockThreads - halo) - 1) / (kBlockThreads - halo);
+        blocks.own = (packets + blocks.segments - 1) / blocks.segments;
+        blocks.halo_left = exchange ? left : 0;
+        blocks.span = blocks.own + halo;
+        blocks.lane_blocks = f.channels * static_cast<uint64_t>(blocks.segments);
+    }
+    blocks.threads = blocks.rows_per_block * blocks.span;
+    return blocks;
+}
+
+}  // namespace
+
+bool sharedNeighborsApply(const DenseBackwardSpec& spec) {
+    validateBackwardBase(spec);
+    return backwardBlocks(spec, /*exchange=*/false).shared_exists;
+}
+
+Neighbors preferredNeighbors(const DenseBackwardSpec& spec) {
+    // Measured on an RTX 5090 (patch 1822): SHARED is as fast or faster wherever it exists, from 4% at 4 taps to twice
+    // as fast at 31. RECOMPUTE is for specs without the form. (The input gradient of a grouped convolution has the
+    // SHARED form only.)
+    return sharedNeighborsApply(spec) ? Neighbors::SHARED : Neighbors::RECOMPUTE;
+}
+
+bool denseBackwardExists(const DenseBackwardSpec& spec) {
+    validateBackwardBase(spec);
+    return !(spec.input_gradient && isGrouped(spec.forward)) || backwardBlocks(spec, /*exchange=*/false).shared_exists;
+}
+
+bool directKernelsPreferred(const DenseForwardSpec& forward) {
+    DenseBackwardSpec backward;  // dX, dW and dBias
+    backward.forward = forward;
+    backward.forward.epilogue = Epilogue::none();
+    validateBackwardBase(backward);
+    if (!isGrouped(forward)) return true;
+    if (forward.channels_per_group > kPreferredGroupChannels || forward.outputs_per_group > kPreferredGroupChannels ||
+        std::max(forward.channels_per_group, forward.outputs_per_group) * forward.kernel_width > kPreferredGroupFilterTaps) {
+        return false;
+    }
+    // The backward's halo is in packets, and the packet follows the widths and the dtypes.
+    return denseBackwardExists(backward);
+}
+
+DenseBackwardSource emitDenseBackward(const DenseBackwardSpec& spec) {
+    validate(spec);
+    const DenseForwardSpec& f = spec.forward;
+    const long long P = packetElements(f);
+    const long long R = f.kernel_width;
+    const long long S = f.stride;
+    const long long D = f.dilation;
+    const long long PRE = f.pre_padding;
+    const size_t operands = f.epilogue.channel_operands.size();
+    const uint32_t in_bytes = static_cast<uint32_t>(P) * elementBytes(f.input_dtype);
+    const uint32_t out_bytes = static_cast<uint32_t>(P) * elementBytes(f.output_dtype);
+    const std::string in_packet = packetType(in_bytes, f.input_dtype);
+    const std::string out_packet = packetType(out_bytes, f.output_dtype);
+    const bool activation = !f.epilogue.derivative.empty();
+    const bool bias_gradient = spec.filter_gradient && f.epilogue.bias_operand >= 0;
+    const bool shared = spec.neighbors == Neighbors::SHARED;
+    const BackwardBlocks blocks = backwardBlocks(spec, shared);
+    // A grouped convolution: CG input and M output channels a group, T filter taps an output channel. With dZ exchanged
+    // (`parted`), a block's unit is a group and its parts are the group's channels (see BackwardBlocks::parts).
+    const long long CG = static_cast<long long>(f.channels_per_group);
+    const long long M = static_cast<long long>(f.outputs_per_group);
+    const long long T = CG * R;
+    const bool grouped = isGrouped(f);
+    const bool parted = blocks.parts > 1;
+    const uint64_t input_channels = f.channels / f.outputs_per_group * f.channels_per_group;
+    // Partial sums a round of the block's reduction carries, and the shared words a thread has: one per dZ it shares
+    // and one per partial sum of a round.
+    const long long sums = spec.filter_gradient ? T + (bias_gradient ? 1 : 0) : 0;  // a strand's partial sums: dW, then dBias
+    const long long reduce_width = std::min<long long>(sums, 8);
+    const long long shared_width = std::max<long long>(shared ? P : 0, reduce_width);
+    const auto isOwn = [&](long long a) { return a >= 0 && a < P; };
+
+    // Everything is relative to the strand's packet q: outputs a (output position q * P + a) and inputs b (input
+    // position q * P * stride + b). Output a reads input a * stride - pre_padding + k * dilation at tap k.
+    const auto inputOf = [&](long long a, long long k) { return a * S - PRE + k * D; };
+    // The outputs whose dZ the strand uses: its own (for dW and dBias, and to share) and every output that reads one of
+    // its inputs (for dX).
+    std::vector<long long> outputs;
+    if (spec.filter_gradient || shared) {
+        for (long long a = 0; a < P; ++a) outputs.push_back(a);
+    }
+    // dX[b]: its terms as (tap, output), in ascending tap order.
+    const std::vector<std::vector<std::pair<long long, long long>>> dx_terms =
+        spec.input_gradient ? inputGradientTerms(f, P) : std::vector<std::vector<std::pair<long long, long long>>>{};
+    for (const auto& terms : dx_terms) {
+        for (const auto& [k, a] : terms) outputs.push_back(a);
+    }
+    std::sort(outputs.begin(), outputs.end());
+    outputs.erase(std::unique(outputs.begin(), outputs.end()), outputs.end());
+    // The outputs whose dZ comes from global memory (the rest come from shared memory), and the x elements that takes:
+    // the taps of every output whose Z is recomputed, and of the strand's own outputs for dW.
+    std::vector<long long> loaded_outputs, shared_outputs, inputs;
+    if (parted) {
+        // A parted strand reads every dZ of its dX from shared memory, its own output channel's included: the terms are
+        // the group's M output channels at these outputs.
+        for (const auto& terms : dx_terms) {
+            for (const auto& [k, a] : terms) shared_outputs.push_back(a);
+        }
+        std::sort(shared_outputs.begin(), shared_outputs.end());
+        shared_outputs.erase(std::unique(shared_outputs.begin(), shared_outputs.end()), shared_outputs.end());
+    }
+    for (long long a : outputs) {
+        if (parted && !isOwn(a)) continue;
+        if (!parted && shared && !isOwn(a)) {
+            shared_outputs.push_back(a);
+            continue;
+        }
+        loaded_outputs.push_back(a);
+        if (!activation && !(spec.filter_gradient && isOwn(a))) continue;
+        for (long long k = 0; k < R; ++k) inputs.push_back(inputOf(a, k));
+    }
+    std::sort(inputs.begin(), inputs.end());
+    inputs.erase(std::unique(inputs.begin(), inputs.end()), inputs.end());
+    const auto packetsOf = [&](const std::vector<long long>& positions) {
+        std::vector<long long> packets;
+        for (long long position : positions) {
+            const long long packet = floorDivide(position, P);
+            if (packets.empty() || packets.back() != packet) packets.push_back(packet);
+        }
+        return packets;
+    };
+    const std::vector<long long> x_packets = packetsOf(inputs);
+    const std::vector<long long> g_packets = packetsOf(loaded_outputs);
+    const std::vector<long long> s_packets = packetsOf(shared_outputs);
+    const auto indexIn = [](const std::vector<long long>& packets, long long packet) {
+        return static_cast<size_t>(std::lower_bound(packets.begin(), packets.end(), packet) - packets.begin());
+    };
+    const auto name = [&](const char* prefix, const std::vector<long long>& packets, long long position) {
+        const long long packet = floorDivide(position, P);
+        return std::string(prefix) + std::to_string(indexIn(packets, packet)) + "_" + std::to_string(position - packet * P);
+    };
+    const auto dzName = [&](long long a) {
+        return "dz" + std::to_string(static_cast<size_t>(std::lower_bound(outputs.begin(), outputs.end(), a) - outputs.begin()));
+    };
+
+    DenseBackwardSource out;
+    out.kernel_name = shared ? "thor_direct_conv1d_dense_backward_shared" : "thor_direct_conv1d_dense_backward";
+    out.packet_elements = static_cast<uint32_t>(P);
+    const uint64_t packets_out = f.output_width / P;
+    const uint64_t packets_in = f.input_width / P;
+    out.packets_per_row = backwardPacketsPerRow(spec, P);
+    out.threads_per_block = static_cast<uint32_t>(blocks.threads);
+    out.lane_slots = blocks.lane_blocks * static_cast<uint64_t>(blocks.threads);
+    out.segments_per_row = static_cast<uint32_t>(blocks.segments);
+    out.input_channels = input_channels;
+    out.filter_taps = static_cast<uint32_t>(T);
+    out.scratch_values_per_lane = spec.filter_gradient ? f.channels * static_cast<uint64_t>(T + 1) * blocks.segments : 0;
+    out.one_lane_finishes = spec.filter_gradient && blocks.segments == 1;
+    out.input_packets = static_cast<uint32_t>(x_packets.size());
+    out.gradient_packets = static_cast<uint32_t>(g_packets.size());
+    out.input_packet_bytes = in_bytes;
+    out.output_packet_bytes = out_bytes;
+    out.bias_gradient = bias_gradient;
+
+    std::vector<DataType> dtypes = {f.input_dtype, f.filter_dtype, f.output_dtype};
+    dtypes.insert(dtypes.end(), f.epilogue.channel_operands.begin(), f.epilogue.channel_operands.end());
+    if (out.one_lane_finishes) {
+        dtypes.push_back(spec.filter_gradient_dtype);
+        if (bias_gradient) dtypes.push_back(spec.bias_gradient_dtype);
+    }
+
+    std::ostringstream ss;
+    ss << formatIncludes(dtypes) << "\n";
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << out.kernel_name << "(const " << storageType(f.input_dtype) << "* x, const " << storageType(f.output_dtype)
+       << "* dy, const " << storageType(f.filter_dtype) << "* filter";
+    for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(f.epilogue.channel_operands[i]) << "* e" << i;
+    ss << ", " << storageType(f.input_dtype) << "* dx, float* scratch, " << storageType(spec.filter_gradient_dtype) << "* dw, "
+       << storageType(spec.bias_gradient_dtype) << "* dbias, unsigned int active_rows, unsigned int rows_per_lane) {\n";
+    ss << "  constexpr long long CHANNELS = " << f.channels << "LL;\n";
+    if (grouped) {
+        ss << "  constexpr long long CHANNELS_IN = " << input_channels << "LL;\n";
+        ss << "  constexpr long long GROUP_IN = " << CG << "LL;\n";
+        ss << "  constexpr long long GROUP_OUT = " << M << "LL;\n";
+        ss << "  constexpr long long KERNEL = " << R << "LL;\n";
+    }
+    ss << "  constexpr long long W_IN = " << f.input_width << "LL;\n";
+    ss << "  constexpr long long W_OUT = " << f.output_width << "LL;\n";
+    ss << "  constexpr long long PACKET = " << P << "LL;\n";
+    ss << "  constexpr long long STRIDE = " << S << "LL;\n";
+    ss << "  constexpr long long TAPS = " << T << "LL;" << (grouped ? "  // of one output channel: GROUP_IN * KERNEL" : "") << "\n";
+    ss << "  constexpr long long PACKETS_OUT = " << packets_out << "LL;\n";
+    ss << "  constexpr long long PACKETS_IN = " << packets_in << "LL;\n";
+    ss << "  constexpr unsigned long long PACKETS = " << out.packets_per_row << "ULL;\n";
+    ss << "  constexpr long long THREADS = " << blocks.threads << "LL;  // the block size\n";
+    ss << "  constexpr long long SPAN = " << blocks.span << "LL;\n";
+    ss << "  constexpr long long OWN = " << blocks.own << "LL;\n";
+    ss << "  constexpr long long HALO_LEFT = " << blocks.halo_left << "LL;\n";
+    ss << "  constexpr long long SEGMENTS = " << blocks.segments << "LL;\n";
+    ss << "  constexpr long long ROWS_PER_BLOCK = " << blocks.rows_per_block << "LL;\n";
+    if (parted) {
+        ss << "  constexpr long long PARTS = " << blocks.parts << "LL;  // of a group, side by side in its block\n";
+        ss << "  constexpr long long GROUPS = " << f.channels / f.outputs_per_group << "LL;\n";
+    }
+    ss << "  constexpr unsigned long long LANE_BLOCKS = " << blocks.lane_blocks << "ULL;\n";
+    if (shared_width > 0) {
+        // Word j of thread t at j * THREADS + t: a warp's threads touch 32 adjacent words, one per bank.
+        ss << "  __shared__ float values[THREADS * " << shared_width << "LL];\n";
+    }
+    ss << "\n";
+    ss << "  const long long t = threadIdx.x;\n";
+    ss << "  const unsigned long long lane = blockIdx.x / LANE_BLOCKS;\n";
+    if (parted) {
+        // Part p of a group computes dZ of the group's output channel p (p < GROUP_OUT) and writes dX of its input
+        // channel p (p < GROUP_IN). c and ci stay inside the group where the part has no such channel; they are not used.
+        ss << "  const long long part = (t / SPAN) % PARTS;\n";
+        ss << "  const long long unit = static_cast<long long>(blockIdx.x % LANE_BLOCKS) * ROWS_PER_BLOCK + t / (SPAN * PARTS);\n";
+        ss << "  const long long group_index = unit / SEGMENTS;\n";
+        ss << "  const long long segment = unit % SEGMENTS;\n";
+        ss << "  const long long q = segment * OWN + t % SPAN - HALO_LEFT;\n";
+        ss << "  if (group_index >= GROUPS) return;\n";
+        ss << "  const long long c = group_index * GROUP_OUT + (part < GROUP_OUT ? part : 0LL);\n";
+        ss << "  const long long ci = part < GROUP_IN ? part : 0LL;\n";
+    } else {
+        ss << "  const long long unit = static_cast<long long>(blockIdx.x % LANE_BLOCKS) * ROWS_PER_BLOCK + t / SPAN;\n";
+        ss << "  const long long c = unit / SEGMENTS;\n";
+        ss << "  const long long segment = unit % SEGMENTS;\n";
+        ss << "  const long long q = segment * OWN + t % SPAN - HALO_LEFT;\n";
+        ss << "  if (c >= CHANNELS) return;\n";
+        if (grouped) ss << "  const long long group_index = c / GROUP_OUT;\n";
+    }
+    ss << "  const long long n_begin = static_cast<long long>(lane * rows_per_lane);\n";
+    ss << "  if (n_begin >= static_cast<long long>(active_rows)) return;\n";
+    ss << "  const long long n_end = (n_begin + rows_per_lane < static_cast<long long>(active_rows)) ? (n_begin + rows_per_lane) : "
+          "static_cast<long long>(active_rows);\n";
+    // A thread owns its packet when it is not a halo thread. With exchanged neighbours it computes dZ of its output
+    // packet where that exists, owned or not.
+    ss << "  const bool owner = t % SPAN >= HALO_LEFT && t % SPAN < HALO_LEFT + OWN && q < static_cast<long long>(PACKETS);\n";
+    if (parted) {
+        ss << "  const bool computes = part < GROUP_OUT && q >= 0 && q < PACKETS_OUT;\n";
+        ss << "  const bool writes = owner && part < GROUP_IN;\n";
+        ss << "  if (!computes && !owner) return;\n";
+    } else if (shared) {
+        ss << "  const bool computes = q >= 0 && q < PACKETS_OUT;\n";
+        ss << "  if (!computes && !owner) return;\n";
+    } else {
+        ss << "  if (!owner) return;\n";
+    }
+    ss << "\n";
+
+    // The filter taps: w<k> of a depthwise channel; of a grouped one, w<ci>_<k> of the strand's output channel (for Z and
+    // dW) and u<o>_<k> of the group's output channel o at the strand's input channel (for dX).
+    const auto weight = [&](long long input, long long k) {
+        return grouped ? "w" + std::to_string(input) + "_" + std::to_string(k) : "w" + std::to_string(k);
+    };
+    for (long long input = 0; input < CG; ++input) {
+        for (long long k = 0; k < R; ++k) {
+            ss << "  const float " << weight(input, k) << " = "
+               << decode("filter[c * TAPS + " + std::to_string(input * R + k) + "LL]", f.filter_dtype) << ";\n";
+        }
+    }
+    if (parted) {
+        for (long long o = 0; o < M; ++o) {
+            for (long long k = 0; k < R; ++k) {
+                ss << "  const float u" << o << "_" << k << " = "
+                   << decode("filter[((group_index * GROUP_OUT + " + std::to_string(o) + "LL) * GROUP_IN + ci) * KERNEL + " + std::to_string(k) + "LL]",
+                             f.filter_dtype)
+                   << ";\n";
+            }
+        }
+    }
+    if (activation) {
+        for (size_t i = 0; i < operands; ++i) {
+            ss << "  const float operand" << i << " = " << decode("e" + std::to_string(i) + "[c]", f.epilogue.channel_operands[i]) << ";\n";
+        }
+    }
+    ss << "\n";
+
+    // Which packets are inside their rows: the same for every batch item. A packet outside reads as zeros: zero
+    // padding for x, and no gradient for an output that does not exist.
+    ss << "  const long long q_in = q * STRIDE;\n";
+    const auto validity = [&](const char* prefix, const std::vector<long long>& packets, const char* base, const char* count,
+                              bool with_inside) {
+        if (packets.empty()) return;
+        if (with_inside) {
+            ss << "  const bool " << prefix << "_inside = " << base << " + (" << packets.front() << "LL) >= 0 && " << base << " + ("
+               << packets.back() << "LL) < " << count << ";\n";
+        }
+        for (size_t i = 0; i < packets.size(); ++i) {
+            ss << "  const bool " << prefix << "_ok" << i << " = " << base << " + (" << packets[i] << "LL) >= 0 && " << base << " + ("
+               << packets[i] << "LL) < " << count << ";\n";
+        }
+    };
+    validity("x", x_packets, "q_in", "PACKETS_IN", true);
+    validity("g", g_packets, "q", "PACKETS_OUT", true);
+    validity("s", s_packets, "q", "PACKETS_OUT", false);
+    for (long long i = 0; spec.input_gradient && i < S; ++i) {
+        ss << "  const bool dx_ok" << i << " = q_in + " << i << "LL < PACKETS_IN;\n";
+    }
+    if (grouped) {
+        // in_at: the group's first input row. A part's dX row is its input channel's.
+        ss << "  long long in_at = (n_begin * CHANNELS_IN + group_index * GROUP_IN) * W_IN + q_in * PACKET;\n";
+        ss << "  long long out_at = (n_begin * CHANNELS + c) * W_OUT + q * PACKET;\n";
+        ss << "  constexpr long long IN_STEP = CHANNELS_IN * W_IN;\n";
+        ss << "  constexpr long long OUT_STEP = CHANNELS * W_OUT;\n";
+        if (parted) ss << "  const long long dx_row = ci * W_IN;\n";
+    } else {
+        ss << "  long long in_at = (n_begin * CHANNELS + c) * W_IN + q_in * PACKET;\n";
+        ss << "  long long out_at = (n_begin * CHANNELS + c) * W_OUT + q * PACKET;\n";
+        ss << "  constexpr long long IN_STEP = CHANNELS * W_IN;\n";
+        ss << "  constexpr long long OUT_STEP = CHANNELS * W_OUT;\n";
+    }
+    if (spec.filter_gradient) {
+        for (long long k = 0; k < T; ++k) ss << "  float dw" << k << " = 0.0f;\n";
+        ss << "  float db = 0.0f;\n";
+    }
+
+    const auto loads = [&](const std::string& indent, const char* prefix, const char* variable, const std::vector<long long>& packets,
+                           const std::string& base, const std::string& packet_type, uint32_t packet_bytes, DataType dtype) {
+        if (packets.empty()) return;
+        const auto load = [&](long long packet) {
+            const std::string address = base + " + (" + std::to_string(packet * P) + "LL))";
+            if (packet_bytes == elementBytes(dtype)) return "*(" + address;
+            return "*reinterpret_cast<const " + packet_type + "*>(" + address;
+        };
+        for (size_t i = 0; i < packets.size(); ++i) ss << indent << packet_type << " " << variable << i << "{};\n";
+        ss << indent << "if (" << prefix << "_inside) {\n";
+        for (size_t i = 0; i < packets.size(); ++i) ss << indent << "  " << variable << i << " = " << load(packets[i]) << ");\n";
+        ss << indent << "} else {\n";
+        for (size_t i = 0; i < packets.size(); ++i) {
+            ss << indent << "  if (" << prefix << "_ok" << i << ") " << variable << i << " = " << load(packets[i]) << ");\n";
+        }
+        ss << indent << "}\n";
+    };
+    // The x and dY packets from global memory, and dZ of the outputs they give: dY, times the epilogue's derivative at
+    // the recomputed Z where there is one. `declare`: dz as new constants, else assigned to variables that exist.
+    // x element b of the group's input row `input` (the channel's own row for a depthwise convolution).
+    const auto xName = [&](long long input, long long b) {
+        return name(grouped ? ("x" + std::to_string(input) + "_").c_str() : "x", x_packets, b);
+    };
+    const auto loadedGradients = [&](const std::string& indent, bool declare) {
+        const auto packetVariable = [&](long long input) { return grouped ? "vx" + std::to_string(input) + "_" : std::string("vx"); };
+        for (long long input = 0; input < CG; ++input) {
+            const std::string base = grouped ? "x + (in_at + (" + std::to_string(input * static_cast<long long>(f.input_width)) + "LL)" : "x + (in_at";
+            loads(indent, "x", packetVariable(input).c_str(), x_packets, base, in_packet, in_bytes, f.input_dtype);
+        }
+        loads(indent, "g", "vg", g_packets, "dy + (out_at", out_packet, out_bytes, f.output_dtype);
+        for (long long input = 0; input < CG; ++input) {
+            for (long long b : inputs) {
+                const long long packet = floorDivide(b, P);
+                ss << indent << "const float " << xName(input, b) << " = "
+                   << decode(packetLane(packetVariable(input) + std::to_string(indexIn(x_packets, packet)), in_bytes, f.input_dtype,
+                                        static_cast<uint32_t>(b - packet * P), /*for_write=*/false),
+                             f.input_dtype)
+                   << ";\n";
+            }
+        }
+        for (long long a : loaded_outputs) {
+            const long long packet = floorDivide(a, P);
+            const std::string dy_value = decode(packetLane("vg" + std::to_string(indexIn(g_packets, packet)), out_bytes, f.output_dtype,
+                                                           static_cast<uint32_t>(a - packet * P), /*for_write=*/false),
+                                                f.output_dtype);
+            const std::string dz = dzName(a);
+            const std::string target = declare ? "const float " + dz : dz;
+            if (!activation) {
+                ss << indent << target << " = " << dy_value << ";\n";
+                continue;
+            }
+            const std::string z = "z" + dz.substr(2);
+            // The forward's order: input rows ascending, each one's taps ascending.
+            ss << indent << "float " << z << " = " << weight(0, 0) << " * " << xName(0, inputOf(a, 0)) << ";\n";
+            for (long long input = 0; input < CG; ++input) {
+                for (long long k = input == 0 ? 1 : 0; k < R; ++k) {
+                    ss << indent << z << " = fmaf(" << weight(input, k) << ", " << xName(input, inputOf(a, k)) << ", " << z << ");\n";
+                }
+            }
+            const std::string derivative =
+                derivativeAt(ss, indent, f.epilogue, z, [](size_t i) { return "operand" + std::to_string(i); }, z);
+            ss << indent << target << " = " << dy_value << " * " << derivative << ";\n";
+        }
+    };
+    // dZ of the group's output channel o at output a, as a parted strand read it from shared memory.
+    const auto sharedName = [&](long long o, long long a) {
+        return "s" + std::to_string(o) + "_" +
+               std::to_string(static_cast<size_t>(std::lower_bound(shared_outputs.begin(), shared_outputs.end(), a) - shared_outputs.begin()));
+    };
+    // dX: one packet at a time, each element its taps in ascending order.
+    const auto inputGradient = [&](const std::string& indent) {
+        for (long long i = 0; spec.input_gradient && i < S; ++i) {
+            ss << indent << "if (dx_ok" << i << ") {\n";
+            for (long long j = 0; j < P; ++j) {
+                const auto& terms = dx_terms[i * P + j];
+                if (terms.empty()) {
+                    ss << indent << "  const float acc_" << j << " = 0.0f;\n";
+                    continue;
+                }
+                if (parted) {
+                    // The group's output channels ascending, each one's taps ascending.
+                    for (long long o = 0; o < M; ++o) {
+                        for (size_t term = 0; term < terms.size(); ++term) {
+                            const std::string tap = "u" + std::to_string(o) + "_" + std::to_string(terms[term].first);
+                            const std::string dz = sharedName(o, terms[term].second);
+                            if (o == 0 && term == 0) {
+                                ss << indent << "  float acc_" << j << " = " << tap << " * " << dz << ";\n";
+                            } else {
+                                ss << indent << "  acc_" << j << " = fmaf(" << tap << ", " << dz << ", acc_" << j << ");\n";
+                            }
+                        }
+                    }
+                    continue;
+                }
+                ss << indent << "  float acc_" << j << " = w" << terms[0].first << " * " << dzName(terms[0].second) << ";\n";
+                for (size_t term = 1; term < terms.size(); ++term) {
+                    ss << indent << "  acc_" << j << " = fmaf(w" << terms[term].first << ", " << dzName(terms[term].second) << ", acc_" << j
+                       << ");\n";
+                }
+            }
+            epilogueAndStore(ss, indent + "  ", static_cast<uint32_t>(P), Epilogue::none(), f.input_dtype,
+                             std::string("dx + (in_at + ") + (parted ? "dx_row + " : "") + "(" + std::to_string(i * P) + "LL))");
+            ss << indent << "}\n";
+        }
+    };
+    // The strand's own outputs' terms of dW and dBias, outputs in ascending order.
+    const auto filterGradient = [&](const std::string& indent) {
+        if (!spec.filter_gradient) return;
+        for (long long a = 0; a < P; ++a) {
+            for (long long input = 0; input < CG; ++input) {
+                for (long long k = 0; k < R; ++k) {
+                    ss << indent << "dw" << input * R + k << " = fmaf(" << dzName(a) << ", " << xName(input, inputOf(a, k)) << ", dw"
+                       << input * R + k << ");\n";
+                }
+            }
+            ss << indent << "db += " << dzName(a) << ";\n";
+        }
+    };
+
+    ss << "  for (long long n = n_begin; n < n_end; ++n, in_at += IN_STEP, out_at += OUT_STEP) {\n";
+    if (shared) {
+        for (long long a = 0; a < P; ++a) ss << "    float " << dzName(a) << " = 0.0f;\n";
+        ss << "    if (computes) {\n";
+        loadedGradients("      ", /*declare=*/false);
+        for (long long a = 0; a < P; ++a) ss << "      values[" << a << "LL * THREADS + t] = " << dzName(a) << ";\n";
+        filterGradient("      ");
+        ss << "    }\n";
+        ss << "    __syncthreads();\n";
+        ss << "    if (" << (parted ? "writes" : "owner") << ") {\n";
+        for (long long o = 0; parted && o < M; ++o) {
+            // Part o's thread of the strand's own unit, `packet` strands along.
+            for (long long a : shared_outputs) {
+                const long long packet = floorDivide(a, P);
+                ss << "      const float " << sharedName(o, a) << " = s_ok" << indexIn(s_packets, packet) << " ? values[" << (a - packet * P)
+                   << "LL * THREADS + (t + (" << o << "LL - part) * SPAN + (" << packet << "LL))] : 0.0f;\n";
+            }
+        }
+        for (long long a : shared_outputs) {
+            if (parted) break;
+            const long long packet = floorDivide(a, P);
+            ss << "      const float " << dzName(a) << " = s_ok" << indexIn(s_packets, packet) << " ? values[" << (a - packet * P)
+               << "LL * THREADS + (t + (" << packet << "LL))] : 0.0f;\n";
+        }
+        inputGradient("      ");
+        ss << "    }\n";
+        // The next batch item's dZ may be stored only once every thread has read this one's.
+        ss << "    __syncthreads();\n";
+    } else {
+        loadedGradients("    ", /*declare=*/true);
+        inputGradient("    ");
+        filterGradient("    ");
+    }
+    ss << "  }\n";
+    if (spec.filter_gradient) {
+        // The block adds its owners' partial sums, a span at a time and reduce_width sums a round. Every owner stores
+        // its sums to shared memory. Then each group of 16 owners adds its own: the group's member i adds the group's
+        // values of sum i (a different thread for every sum, so the chains run side by side) and leaves the result in
+        // the group's first word. Then the span's owner i adds the groups' results of sum i and stores it. Always in
+        // that order: bitwise the same for the same launch layout.
+        if (parted) {
+            ss << "  if (!owner || part >= GROUP_OUT) return;  // the output channels' rows have the sums\n";
+        } else if (shared) {
+            ss << "  if (!owner) return;\n";
+        }
+        ss << "  constexpr int GROUP = 16;\n";
+        ss << "  const int j = static_cast<int>(t % SPAN - HALO_LEFT);  // which owner of its span\n";
+        ss << "  const int owned = static_cast<int>(static_cast<long long>(PACKETS) - segment * OWN < OWN ? static_cast<long long>(PACKETS) - segment * OWN : OWN);\n";
+        ss << "  const int in_group = j % GROUP;\n";
+        ss << "  const int members = owned - (j - in_group) < GROUP ? owned - (j - in_group) : GROUP;  // of its group\n";
+        ss << "  const int leaders = owned < GROUP ? owned : GROUP;  // owners of the span's first group\n";
+        if (out.one_lane_finishes) {
+            // A launch of one lane has every term of dW and dBias in one block per channel.
+            ss << "  const bool finishes = active_rows <= rows_per_lane;\n";
+        }
+        ss << "  const unsigned long long sums_at = ((lane * CHANNELS + c) * (TAPS + 1)) * SEGMENTS + segment;  // in scratch\n";
+        const auto store = [&](const std::string& indent, const std::string& direct) {
+            if (out.one_lane_finishes) {
+                ss << indent << "if (finishes) {\n" << indent << "  " << direct << ";\n" << indent << "} else {\n" << indent
+                   << "  scratch[sums_at + k * SEGMENTS] = sum;\n" << indent << "}\n";
+            } else {
+                ss << indent << "scratch[sums_at + k * SEGMENTS] = sum;\n";
+            }
+        };
+        for (long long first = 0; first < sums; first += reduce_width) {
+            const long long count = std::min<long long>(reduce_width, sums - first);
+            const auto partial = [&](long long slot) { return first + slot < T ? "dw" + std::to_string(first + slot) : std::string("db"); };
+            for (long long slot = 0; slot < count; ++slot) ss << "  values[" << slot << "LL * THREADS + t] = " << partial(slot) << ";\n";
+            ss << "  __syncthreads();\n";
+            ss << "  for (int slot = in_group; slot < " << count << "; slot += members) {\n";
+            ss << "    float* const group = values + slot * THREADS + (t - in_group);\n";
+            ss << "    float sum = 0.0f;\n";
+            ss << "    for (int member = 0; member < members; ++member) sum += group[member];\n";
+            ss << "    group[0] = sum;\n";
+            ss << "  }\n";
+            ss << "  __syncthreads();\n";
+            // Owners past the first group have j >= 16, more than any sum of a round: the loop is theirs to skip.
+            ss << "  for (int slot = j; slot < " << count << "; slot += leaders) {\n";
+            ss << "    const float* const span = values + slot * THREADS + (t - j);\n";
+            ss << "    float sum = 0.0f;\n";
+            ss << "    for (int first_of_group = 0; first_of_group < owned; first_of_group += GROUP) sum += span[first_of_group];\n";
+            ss << "    const int k = " << first << " + slot;  // the tap; TAPS is the bias\n";
+            const std::string tap = "dw[c * TAPS + k] = " + encode("sum", spec.filter_gradient_dtype);
+            if (bias_gradient && first + count == sums) {
+                ss << "    if (k < TAPS) {\n";
+                store("      ", tap);
+                ss << "    } else {\n";
+                store("      ", "dbias[c] = " + encode("sum", spec.bias_gradient_dtype));
+                ss << "    }\n";
+            } else {
+                store("    ", tap);
+            }
+            ss << "  }\n";
+            if (first + reduce_width < sums) ss << "  __syncthreads();\n";
+        }
+    }
+    ss << "}\n";
+    out.source = ss.str();
+
+    if (spec.filter_gradient) {
+        out.finish_kernel_name = "thor_direct_conv1d_dense_backward_finish";
+        out.finish_source = gradientFinishSource(out.finish_kernel_name, f.channels, T, blocks.segments, bias_gradient,
+                                                 spec.filter_gradient_dtype, spec.bias_gradient_dtype);
+    }
+    return out;
+}
+
+void validate(const RaggedBackwardSpec& spec) {
+    validate(spec.forward);
+    if (spec.forward.fold) throw std::invalid_argument("Direct conv1d: the backward kernel is not a fold's.");
+    if (!spec.input_gradient && !spec.filter_gradient)
+        throw std::invalid_argument("Direct conv1d backward needs the input gradient or the filter gradient.");
+    if (!isValueDType(spec.filter_gradient_dtype) || !isValueDType(spec.bias_gradient_dtype))
+        throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 gradients.");
+    const int bias = spec.forward.epilogue.bias_operand;
+    if (bias < -1 || bias >= static_cast<int>(spec.forward.epilogue.channel_operands.size()))
+        throw std::invalid_argument("Direct conv1d epilogue bias_operand must name a channel operand or be -1.");
+}
+
+uint32_t raggedLanesPerSum(const RaggedBackwardSpec& spec) {
+    validate(spec);
+    if (!spec.filter_gradient) return 1;
+    // Lanes are whole in a block of 256 where their slots divide it.
+    const uint64_t slots = laneSlots(spec.forward);
+    if (slots > 128 || 256 % slots != 0) return 1;
+    return static_cast<uint32_t>(256 / slots);
+}
+
+Taps preferredTaps(const RaggedBackwardSpec& spec) {
+    // Measured (RTX 5090, zip 1827): one x and one dY packet per output beat the gathers wherever both forms exist.
+    return windowTapsApply(spec.forward) ? Taps::WINDOW : Taps::GATHER;
+}
+
+uint32_t preferredMaxPacketElements(const RaggedBackwardSpec& spec) {
+    validate(spec);
+    if (!spec.filter_gradient) return spec.forward.max_packet_elements;
+    const uint32_t floats_per_thread = spec.input_gradient ? 12U : 6U;
+    RaggedBackwardSpec candidate = spec;
+    for (uint32_t most = spec.forward.max_packet_elements; most > 1; most /= 2) {
+        candidate.forward.max_packet_elements = most;
+        const uint32_t P = packetElements(candidate.forward);
+        if (P < most) continue;  // the same kernel as a smaller limit gives
+        if (P * (spec.forward.kernel_width + 1) <= floats_per_thread * raggedLanesPerSum(candidate)) return most;
+    }
+    return 1;
+}
+
+uint32_t preferredValuesPerStep(const RaggedBackwardSpec& spec) {
+    if (spec.forward.taps != Taps::WINDOW) return 1;
+    const uint32_t R = spec.forward.kernel_width;
+    if (R > 16) return 16;
+    if (R > 8) return 8;
+    if (spec.input_gradient) return 4;
+    return R <= 4 ? 2 : 8;
+}
+
+RaggedBackwardSource emitRaggedBackward(const RaggedBackwardSpec& spec) {
+    validate(spec);
+    const RaggedForwardSpec& f = spec.forward;
+    const uint32_t P = packetElements(f);
+    const uint32_t R = f.kernel_width;
+    const long long D = f.dilation;
+    const long long PRE = f.pre_padding;
+    const long long AHEAD = D * (R - 1) - PRE;  // values the newest tap of an output is past the output
+    const long long channels = static_cast<long long>(f.channels);
+    const size_t operands = f.epilogue.channel_operands.size();
+    const uint32_t in_bytes = P * elementBytes(f.input_dtype);
+    const uint32_t out_bytes = P * elementBytes(f.output_dtype);
+    const std::string in_type = storageType(f.input_dtype);
+    const std::string out_type = storageType(f.output_dtype);
+    const std::string in_packet = packetType(in_bytes, f.input_dtype);
+    const std::string out_packet = packetType(out_bytes, f.output_dtype);
+    const bool activation = !f.epilogue.derivative.empty();
+    const bool bias_gradient = spec.filter_gradient && f.epilogue.bias_operand >= 0;
+    const bool x_needed = activation || spec.filter_gradient;  // x gives Z and the dW terms
+
+    RaggedBackwardSource out;
+    out.kernel_name = "thor_direct_conv1d_ragged_backward";
+    out.packet_elements = P;
+    out.packets_per_row = f.channels / P;
+    out.lane_slots = laneSlots(f);
+    out.lanes_per_sum = raggedLanesPerSum(spec);
+    out.scratch_values_per_sum = spec.filter_gradient ? f.channels * static_cast<uint64_t>(R + 1) : 0;
+    // Where a block holds several whole lanes, their strands of the same channels add their sums in the block.
+    const bool reduce = out.lanes_per_sum > 1;
+    const uint32_t sums_per_strand = P * (R + 1);
+    out.input_packet_bytes = in_bytes;
+    out.output_packet_bytes = out_bytes;
+    out.bias_gradient = bias_gradient;
+    const uint32_t V = f.values_per_step;
+    const uint32_t W = windowSlots(R, V);  // R for V = 1
+    out.values_per_step = V;
+    out.window_slots = f.taps == Taps::WINDOW ? W : 0;
+
+    std::vector<DataType> dtypes = {f.input_dtype, f.filter_dtype, f.output_dtype};
+    dtypes.insert(dtypes.end(), f.epilogue.channel_operands.begin(), f.epilogue.channel_operands.end());
+    if (spec.filter_gradient) {
+        dtypes.push_back(spec.filter_gradient_dtype);
+        if (bias_gradient) dtypes.push_back(spec.bias_gradient_dtype);
+    }
+
+    std::ostringstream ss;
+    ss << formatIncludes(dtypes) << "\n";
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << out.kernel_name << "(const " << in_type << "* x, const " << out_type << "* dy, const " << storageType(f.offsets_dtype)
+       << "* offsets, const " << storageType(f.filter_dtype) << "* filter";
+    for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(f.epilogue.channel_operands[i]) << "* e" << i;
+    ss << ", " << in_type << "* dx, float* scratch, " << storageType(spec.filter_gradient_dtype) << "* dw, "
+       << storageType(spec.bias_gradient_dtype)
+       << "* dbias, unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane) {\n";
+    ss << "  constexpr long long CHANNELS = " << f.channels << "LL;\n";
+    ss << "  constexpr unsigned long long PACKETS_PER_ROW = " << out.packets_per_row << "ULL;\n";
+    ss << "  constexpr unsigned long long LANE_SLOTS = " << out.lane_slots << "ULL;\n";
+    ss << "  constexpr unsigned int PACKET = " << P << "U;\n";
+    ss << "  constexpr unsigned long long TAPS = " << R << "ULL;\n";
+    ss << "  constexpr long long PRE = " << PRE << "LL;\n";
+    ss << "  constexpr long long AHEAD = " << AHEAD << "LL;\n";
+    if (reduce) {
+        ss << "  constexpr unsigned int THREADS = 256U;  // a block\n";
+        ss << "  constexpr unsigned int LANES_PER_BLOCK = " << out.lanes_per_sum << "U;\n";
+        ss << "  constexpr unsigned int SUM_TAPS = " << (R + 1) << "U;  // a channel's sums: its taps and its bias\n";
+        ss << "  __shared__ float sums[" << sums_per_strand << "U * THREADS];  // sum i of thread t at i * THREADS + t\n";
+    }
+    ss << "\n";
+
+    // The strand's lane and channel packet, as in the forward.
+    ss << "  const unsigned long long strand = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;\n";
+    ss << "  const unsigned long long lane = strand / LANE_SLOTS;\n";
+    ss << "  const unsigned long long slot = strand % LANE_SLOTS;\n";
+    if (!reduce && out.lane_slots != out.packets_per_row) ss << "  if (slot >= PACKETS_PER_ROW) return;\n";
+    ss << "  const unsigned int c0 = static_cast<unsigned int>(slot) * PACKET;\n";
+    ss << "  const long long active = static_cast<long long>(active_values);\n";
+    ss << "  const long long t_begin = static_cast<long long>(lane * values_per_lane);\n";
+    if (!reduce) ss << "  if (t_begin >= active) return;\n";
+    ss << "  const long long t_end = (t_begin + values_per_lane < active) ? (t_begin + values_per_lane) : active;\n\n";
+    if (spec.filter_gradient) {
+        // The strand's partial sums: its channels' terms over its lane's outputs, in ascending order.
+        for (uint32_t j = 0; j < P; ++j) {
+            ss << " ";
+            for (uint32_t k = 0; k < R; ++k) ss << " float dw" << k << "_" << j << " = 0.0f;";
+            ss << " float db_" << j << " = 0.0f;\n";
+        }
+    }
+    if (reduce) {
+        // Every thread reaches the barrier at the end: a strand with nothing to do skips the work, with sums of zero.
+        ss << "  const bool live = slot < PACKETS_PER_ROW && t_begin < active;\n";
+        ss << "  if (live) {\n";
+    }
+
+    for (uint32_t j = 0; j < P; ++j) {
+        for (uint32_t k = 0; k < R; ++k) {
+            ss << "  const float w" << k << "_" << j << " = "
+               << decode("filter[static_cast<unsigned long long>(c0 + " + std::to_string(j) + "U) * TAPS + " + std::to_string(k) + "ULL]",
+                         f.filter_dtype)
+               << ";\n";
+        }
+    }
+    if (activation) {
+        for (size_t i = 0; i < operands; ++i) {
+            for (uint32_t j = 0; j < P; ++j) {
+                ss << "  const float e" << i << "_" << j << " = "
+                   << decode("e" + std::to_string(i) + "[c0 + " + std::to_string(j) + "U]", f.epilogue.channel_operands[i]) << ";\n";
+            }
+        }
+    }
+    ss << "\n";
+
+    // The row holding t_begin, as in the forward.
+    ss << "  unsigned int row = 0U;\n";
+    ss << "  unsigned int row_above = num_rows;\n";
+    ss << "  while (row_above - row > 1U) {\n";
+    ss << "    const unsigned int middle = row + ((row_above - row) >> 1);\n";
+    ss << "    if (static_cast<long long>(offsets[middle]) <= t_begin) row = middle; else row_above = middle;\n";
+    ss << "  }\n";
+    ss << "  long long row_begin = static_cast<long long>(offsets[row]);\n";
+    ss << "  long long row_end = static_cast<long long>(offsets[row + 1U]);\n\n";
+
+    ss << "  const " << in_type << "* const x_packet = x + c0;\n";
+    ss << "  const " << out_type << "* const dy_packet = dy + c0;\n";
+    if (spec.input_gradient) ss << "  " << in_type << "* const dx_packet = dx + c0;\n";
+
+    // Packets `values` values after the value `at` addresses (negative: before). Read only where the row was checked.
+    const auto loadPacket = [&](const char* base, const std::string& packet_type, uint32_t packet_bytes, DataType dtype, long long values) {
+        const std::string address = std::string(base) + " + (at + (" + std::to_string(values * channels) + "LL))";
+        if (packet_bytes == elementBytes(dtype)) return "*(" + address + ")";
+        return "*reinterpret_cast<const " + packet_type + "*>(" + address + ")";
+    };
+    const auto loadX = [&](long long values) { return loadPacket("x_packet", in_packet, in_bytes, f.input_dtype, values); };
+    const auto loadDy = [&](long long values) { return loadPacket("dy_packet", out_packet, out_bytes, f.output_dtype, values); };
+    const auto decodedX = [&](const std::string& packet, uint32_t j) {
+        return decode(packetLane(packet, in_bytes, f.input_dtype, j, /*for_write=*/false), f.input_dtype);
+    };
+    const auto decodedDy = [&](const std::string& packet, uint32_t j) {
+        return decode(packetLane(packet, out_bytes, f.output_dtype, j, /*for_write=*/false), f.output_dtype);
+    };
+    const auto advanceRow = [&](const std::string& indent, const char* value) {
+        ss << indent << "while (" << value << " >= row_end && row + 1U < num_rows) {\n";
+        ss << indent << "  ++row;\n";
+        ss << indent << "  row_begin = row_end;\n";
+        ss << indent << "  row_end = static_cast<long long>(offsets[row + 1U]);\n";
+        ss << indent << "}\n";
+    };
+    // dZ of one output: dY, times the epilogue's derivative at Z where there is one. Z is summed as the forward sums it;
+    // tap(k, j) is tap k of packet element j.
+    const auto gradientOf = [&](const std::string& indent, const std::string& name, const std::string& dy_packet_name, const auto& tap) {
+        for (uint32_t j = 0; j < P; ++j) {
+            const std::string suffix = "_" + std::to_string(j);
+            if (!activation) {
+                ss << indent << name << suffix << " = " << decodedDy(dy_packet_name, j) << ";\n";
+                continue;
+            }
+            const std::string z = "z_" + name + suffix;
+            ss << indent << "float " << z << " = w0" << suffix << " * " << tap(0U, j) << ";\n";
+            for (uint32_t k = 1; k < R; ++k) ss << indent << z << " = fmaf(w" << k << suffix << ", " << tap(k, j) << ", " << z << ");\n";
+            const std::string derivative = derivativeAt(
+                ss, indent, f.epilogue, z, [&](size_t i) { return "e" + std::to_string(i) + suffix; }, z);
+            ss << indent << name << suffix << " = " << decodedDy(dy_packet_name, j) << " * " << derivative << ";\n";
+        }
+    };
+    // One output's terms of dW and dBias.
+    const auto accumulate = [&](const std::string& indent, const std::string& name, const auto& tap) {
+        for (uint32_t j = 0; j < P; ++j) {
+            const std::string suffix = "_" + std::to_string(j);
+            for (uint32_t k = 0; k < R; ++k) {
+                ss << indent << "dw" << k << suffix << " = fmaf(" << name << suffix << ", " << tap(k, j) << ", dw" << k << suffix << ");\n";
+            }
+            ss << indent << "db" << suffix << " += " << name << suffix << ";\n";
+        }
+    };
+    // dX of one value: its taps in ascending order (gradient(k, j) is dZ of the output that read it at tap k), then one
+    // packet store at `address`.
+    const auto inputGradient = [&](const std::string& indent, const std::string& address, const auto& gradient) {
+        for (uint32_t j = 0; j < P; ++j) {
+            const std::string suffix = "_" + std::to_string(j);
+            ss << indent << "float acc" << suffix << " = w0" << suffix << " * " << gradient(0U, j) << ";\n";
+            for (uint32_t k = 1; k < R; ++k) {
+                ss << indent << "acc" << suffix << " = fmaf(w" << k << suffix << ", " << gradient(k, j) << ", acc" << suffix << ");\n";
+            }
+        }
+        epilogueAndStore(ss, indent, P, Epilogue::none(), f.input_dtype, address);
+    };
+
+    if (f.taps == Taps::GATHER) {
+        // Per value t of the lane (an input and an output): the outputs whose dZ it needs are its own (dW, dBias) and
+        // those that read input t (dX), output t + PRE - k * dilation at tap k. Each one's Z takes its R taps of x.
+        std::vector<long long> outputs, inputs;
+        if (spec.filter_gradient) outputs.push_back(0);
+        for (uint32_t k = 0; spec.input_gradient && k < R; ++k) outputs.push_back(PRE - static_cast<long long>(k) * D);
+        std::sort(outputs.begin(), outputs.end());
+        outputs.erase(std::unique(outputs.begin(), outputs.end()), outputs.end());
+        for (long long o : outputs) {
+            if (!activation && !(spec.filter_gradient && o == 0)) continue;
+            for (uint32_t k = 0; k < R; ++k) inputs.push_back(o - PRE + static_cast<long long>(k) * D);
+        }
+        std::sort(inputs.begin(), inputs.end());
+        inputs.erase(std::unique(inputs.begin(), inputs.end()), inputs.end());
+        const auto indexOf = [](const std::vector<long long>& values, long long value) {
+            return static_cast<size_t>(std::lower_bound(values.begin(), values.end(), value) - values.begin());
+        };
+        const auto xName = [&](long long relative) { return "x" + std::to_string(indexOf(inputs, relative)); };
+        const auto gName = [&](long long relative) { return "g" + std::to_string(indexOf(outputs, relative)); };
+        out.input_loads = static_cast<uint32_t>(inputs.size());
+        out.gradient_loads = static_cast<uint32_t>(outputs.size());
+        const long long first = std::min(inputs.empty() ? outputs.front() : inputs.front(), outputs.front());
+        const long long last = std::max(inputs.empty() ? outputs.back() : inputs.back(), outputs.back());
+
+        ss << "  long long at = t_begin * CHANNELS;\n";
+        ss << "  for (long long t = t_begin; t < t_end; ++t, at += CHANNELS) {\n";
+        advanceRow("    ", "t");
+        for (long long relative : inputs) ss << "    " << in_packet << " " << xName(relative) << "{};\n";
+        for (long long relative : outputs) ss << "    " << out_packet << " v" << gName(relative) << "{};\n";
+        // Values outside the row read as zeros: zero padding for x, and no gradient from an output that does not exist.
+        ss << "    if (t + (" << first << "LL) >= row_begin && t + (" << last << "LL) < row_end) {\n";
+        for (long long relative : inputs) ss << "      " << xName(relative) << " = " << loadX(relative) << ";\n";
+        for (long long relative : outputs) ss << "      v" << gName(relative) << " = " << loadDy(relative) << ";\n";
+        ss << "    } else {\n";
+        const auto checked = [&](long long relative) {
+            return "t + (" + std::to_string(relative) + "LL) >= row_begin && t + (" + std::to_string(relative) + "LL) < row_end";
+        };
+        for (long long relative : inputs) {
+            ss << "      if (" << checked(relative) << ") " << xName(relative) << " = " << loadX(relative) << ";\n";
+        }
+        for (long long relative : outputs) {
+            ss << "      if (" << checked(relative) << ") v" << gName(relative) << " = " << loadDy(relative) << ";\n";
+        }
+        ss << "    }\n";
+        for (long long o : outputs) {
+            ss << "   ";
+            for (uint32_t j = 0; j < P; ++j) ss << " float " << gName(o) << "_" << j << ";";
+            ss << "\n";
+            gradientOf("    ", gName(o), "v" + gName(o),
+                       [&](uint32_t k, uint32_t j) { return decodedX(xName(o - PRE + static_cast<long long>(k) * D), j); });
+        }
+        if (spec.input_gradient) {
+            ss << "    {\n";
+            inputGradient("      ", "dx_packet + at",
+                          [&](uint32_t k, uint32_t j) { return gName(PRE - static_cast<long long>(k) * D) + "_" + std::to_string(j); });
+            ss << "    }\n";
+        }
+        if (spec.filter_gradient) {
+            accumulate("    ", gName(0), [&](uint32_t k, uint32_t j) { return decodedX(xName(static_cast<long long>(k) * D - PRE), j); });
+        }
+        ss << "  }\n";
+    } else {
+        // Two windows of R slots of P values, rotated by unrolling R phases as in the forward: x (in phase f, tap k of
+        // output t is slot (f + k) % R) and dZ (dZ of output t - k is slot (f + R - 1 - k) % R). Per output t: one x
+        // packet and one dY packet are loaded, Z is computed once, dX of value t - PRE is stored, and the terms of dW
+        // and dBias are added if the output is the lane's.
+        //
+        // The lane owns the values [t_begin, t_end), as inputs (dX) and as outputs (dW, dBias), and takes them a row
+        // at a time. dX of a row's values [u, u_end) needs dZ of outputs u - AHEAD ... u_end + PRE - 1 where the row
+        // has them: the strand starts up to AHEAD outputs early and runs PRE outputs on, past the lane's end if the
+        // row goes on, with zeros past the row's end.
+        out.input_loads = x_needed ? 1 : 0;
+        out.gradient_loads = 1;
+        // With V values per pass both windows have W slots and a pass's base slot moves on by V.
+        const auto xSlot = [&](uint32_t index, uint32_t j) { return "s" + std::to_string(index % W) + "_" + std::to_string(j); };
+        const auto gSlot = [&](uint32_t index, uint32_t j) { return "g" + std::to_string(index % W) + "_" + std::to_string(j); };
+        const auto fillSlot = [&](const std::string& indent, uint32_t index, long long values, const std::string& in_row) {
+            ss << indent << "if (" << in_row << ") {\n";
+            ss << indent << "  const " << in_packet << " v = " << loadX(values) << ";\n";
+            for (uint32_t j = 0; j < P; ++j) ss << indent << "  " << xSlot(index, j) << " = " << decodedX("v", j) << ";\n";
+            ss << indent << "} else {\n";
+            for (uint32_t j = 0; j < P; ++j) ss << indent << "  " << xSlot(index, j) << " = 0.0f;\n";
+            ss << indent << "}\n";
+        };
+        for (uint32_t index = 0; index < W; ++index) {
+            ss << " ";
+            for (uint32_t j = 0; x_needed && j < P; ++j) ss << " float " << xSlot(index, j) << " = 0.0f;";
+            for (uint32_t j = 0; spec.input_gradient && j < P; ++j) ss << " float " << gSlot(index, j) << " = 0.0f;";
+            ss << "\n";
+        }
+        ss << "  long long u = t_begin;\n";
+        ss << "  while (u < t_end) {\n";
+        advanceRow("    ", "u");
+        ss << "    const long long u_end = row_end < t_end ? row_end : t_end;\n";
+        if (spec.input_gradient) {
+            ss << "    long long t = u - AHEAD < row_begin ? row_begin : u - AHEAD;\n";
+            ss << "    const long long t_last = u_end + PRE;\n";
+        } else {
+            ss << "    long long t = u;\n";
+            ss << "    const long long t_last = u_end;\n";
+        }
+        ss << "    long long at = t * CHANNELS;\n";
+        if (x_needed) {
+            // Taps 0 ... R-2 of output t, each checked against the row unless all are inside.
+            ss << "    {\n";
+            ss << "      const long long p0 = t - PRE;\n";
+            ss << "      if (p0 >= row_begin && p0 + " << (R - 2) << "LL < row_end) {\n";
+            for (uint32_t k = 0; k + 1 < R; ++k) {
+                ss << "        const " << in_packet << " v" << k << " = " << loadX(static_cast<long long>(k) - PRE) << ";\n";
+            }
+            for (uint32_t k = 0; k + 1 < R; ++k) {
+                for (uint32_t j = 0; j < P; ++j) ss << "        " << xSlot(k, j) << " = " << decodedX("v" + std::to_string(k), j) << ";\n";
+            }
+            ss << "      } else {\n";
+            for (uint32_t k = 0; k + 1 < R; ++k) {
+                const std::string position = "p0 + " + std::to_string(k) + "LL";
+                fillSlot("        ", k, static_cast<long long>(k) - PRE, position + " >= row_begin && " + position + " < row_end");
+            }
+            ss << "      }\n";
+            ss << "    }\n";
+        }
+        if (spec.input_gradient) {
+            // No output before t gives this row's values a gradient the strand has not computed.
+            for (uint32_t index = 0; index < W; ++index) {
+                ss << "   ";
+                for (uint32_t j = 0; j < P; ++j) ss << " " << gSlot(index, j) << " = 0.0f;";
+                ss << "\n";
+            }
+        }
+        ss << "    for (;;) {\n";
+        for (uint32_t phase = 0; V == 1 && phase < R; ++phase) {
+            ss << "      {\n";
+            ss << "       ";
+            for (uint32_t j = 0; j < P; ++j) ss << " float dz_" << j << " = 0.0f;";
+            ss << "\n";
+            // Outputs past the row's end do not exist: their dZ stays zero, and the run only finishes the row's dX.
+            const std::string indent = spec.input_gradient ? "          " : "        ";
+            if (spec.input_gradient) ss << "        if (t < row_end) {\n";
+            if (x_needed) fillSlot(indent, phase + R - 1, AHEAD, "t + AHEAD < row_end");
+            ss << indent << "const " << out_packet << " vg = " << loadDy(0) << ";\n";
+            gradientOf(indent, "dz", "vg", [&](uint32_t k, uint32_t j) { return xSlot(phase + k, j); });
+            if (spec.filter_gradient) {
+                if (spec.input_gradient) {
+                    ss << indent << "if (t >= t_begin && t < t_end) {\n";
+                    accumulate(indent + "  ", "dz", [&](uint32_t k, uint32_t j) { return xSlot(phase + k, j); });
+                    ss << indent << "}\n";
+                } else {
+                    accumulate(indent, "dz", [&](uint32_t k, uint32_t j) { return xSlot(phase + k, j); });
+                }
+            }
+            if (spec.input_gradient) {
+                ss << "        }\n";
+                for (uint32_t j = 0; j < P; ++j) ss << "        " << gSlot(phase + R - 1, j) << " = dz_" << j << ";\n";
+                ss << "        if (t - PRE >= u) {\n";
+                inputGradient("          ", "dx_packet + (at - PRE * CHANNELS)",
+                              [&](uint32_t k, uint32_t j) { return gSlot(phase + 2 * R - 1 - k, j); });
+                ss << "        }\n";
+            }
+            ss << "      }\n";
+            ss << "      ++t;\n";
+            ss << "      at += CHANNELS;\n";
+            ss << "      if (t >= t_last) break;\n";
+        }
+        // V outputs per pass, t ... t + V - 1. In the pass with base slot b: tap k of output t + v is x slot b + v + k,
+        // its newest tap goes to x slot b + R - 1 + v, and its dZ to dZ slot b + R - 1 + v, so dZ of output t + v - k is
+        // dZ slot b + R - 1 + v - k.
+        for (uint32_t base = 0; V > 1 && base < W; base += V) {
+            const auto v_j = [](uint32_t v, uint32_t j) { return std::to_string(v) + "_" + std::to_string(j); };
+            const auto output = [](uint32_t v) { return v == 0 ? std::string("t") : "t + " + std::to_string(v) + "LL"; };
+            ss << "      {\n";
+            // The V newest x packets and the V dY packets, loaded before anything waits for one of them. Past the
+            // row's end they stay zero.
+            for (uint32_t v = 0; x_needed && v < V; ++v) ss << "        " << in_packet << " n" << v << "{};\n";
+            for (uint32_t v = 0; v < V; ++v) ss << "        " << out_packet << " vg" << v << "{};\n";
+            ss << "        if (t + " << ((x_needed ? AHEAD : 0) + V - 1) << "LL < row_end) {\n";
+            for (uint32_t v = 0; x_needed && v < V; ++v) ss << "          n" << v << " = " << loadX(AHEAD + v) << ";\n";
+            for (uint32_t v = 0; v < V; ++v) ss << "          vg" << v << " = " << loadDy(v) << ";\n";
+            ss << "        } else {\n";
+            for (uint32_t v = 0; x_needed && v < V; ++v) {
+                ss << "          if (t + " << (AHEAD + v) << "LL < row_end) n" << v << " = " << loadX(AHEAD + v) << ";\n";
+            }
+            for (uint32_t v = 0; v < V; ++v) ss << "          if (" << output(v) << " < row_end) vg" << v << " = " << loadDy(v) << ";\n";
+            ss << "        }\n";
+            const auto decodeNewest = [&] {
+                for (uint32_t v = 0; v < V; ++v) {
+                    for (uint32_t j = 0; j < P; ++j) {
+                        ss << "        " << xSlot(base + R - 1 + v, j) << " = " << decodedX("n" + std::to_string(v), j) << ";\n";
+                    }
+                }
+            };
+            // Z of the V outputs side by side, each in ascending taps: taps below R - V are in the window already.
+            if (activation) {
+                const uint32_t first_new = R > V ? R - V : 0;
+                for (uint32_t k = 0; k < R; ++k) {
+                    if (k == first_new) decodeNewest();
+                    for (uint32_t v = 0; v < V; ++v) {
+                        for (uint32_t j = 0; j < P; ++j) {
+                            const std::string z = "z" + v_j(v, j);
+                            const std::string weight = "w" + std::to_string(k) + "_" + std::to_string(j);
+                            if (k == 0) {
+                                ss << "        float " << z << " = " << weight << " * " << xSlot(base + v, j) << ";\n";
+                            } else {
+                                ss << "        " << z << " = fmaf(" << weight << ", " << xSlot(base + v + k, j) << ", " << z << ");\n";
+                            }
+                        }
+                    }
+                }
+            } else if (x_needed) {
+                decodeNewest();
+            }
+            // dZ: zero for an output past the row's end, which does not exist.
+            for (uint32_t v = 0; v < V; ++v) {
+                for (uint32_t j = 0; j < P; ++j) {
+                    std::string value = decodedDy("vg" + std::to_string(v), j);
+                    if (activation) {
+                        const std::string z = "z" + v_j(v, j);
+                        value += " * " + derivativeAt(ss, "        ", f.epilogue, z,
+                                                      [&](size_t i) { return "e" + std::to_string(i) + "_" + std::to_string(j); }, z);
+                    }
+                    ss << "        const float dz" << v_j(v, j) << " = " << output(v) << " < row_end ? " << value << " : 0.0f;\n";
+                }
+            }
+            // dW and dBias: the outputs that are the lane's, in ascending order.
+            for (uint32_t v = 0; spec.filter_gradient && v < V; ++v) {
+                std::string owned = output(v) + " < u_end";
+                if (spec.input_gradient) owned = output(v) + " >= t_begin && " + owned;
+                ss << "        if (" << owned << ") {\n";
+                for (uint32_t j = 0; j < P; ++j) {
+                    const std::string suffix = "_" + std::to_string(j);
+                    for (uint32_t k = 0; k < R; ++k) {
+                        ss << "          dw" << k << suffix << " = fmaf(dz" << v_j(v, j) << ", " << xSlot(base + v + k, j) << ", dw" << k << suffix
+                           << ");\n";
+                    }
+                    ss << "          db" << suffix << " += dz" << v_j(v, j) << ";\n";
+                }
+                ss << "        }\n";
+            }
+            if (spec.input_gradient) {
+                for (uint32_t v = 0; v < V; ++v) {
+                    for (uint32_t j = 0; j < P; ++j) ss << "        " << gSlot(base + R - 1 + v, j) << " = dz" << v_j(v, j) << ";\n";
+                }
+                // dX of values t - PRE ... t + V - 1 - PRE side by side, each in ascending taps; stored where the value
+                // is the run's.
+                for (uint32_t k = 0; k < R; ++k) {
+                    for (uint32_t v = 0; v < V; ++v) {
+                        for (uint32_t j = 0; j < P; ++j) {
+                            const std::string sum = "a" + v_j(v, j);
+                            const std::string weight = "w" + std::to_string(k) + "_" + std::to_string(j);
+                            if (k == 0) {
+                                ss << "        float " << sum << " = " << weight << " * " << gSlot(base + R - 1 + v, j) << ";\n";
+                            } else {
+                                ss << "        " << sum << " = fmaf(" << weight << ", " << gSlot(base + R - 1 + v - k, j) << ", " << sum << ");\n";
+                            }
+                        }
+                    }
+                }
+                for (uint32_t v = 0; v < V; ++v) {
+                    std::string stored = output(v) + " - PRE >= u";
+                    if (v > 0) stored += " && " + output(v) + " < t_last";
+                    ss << "        if (" << stored << ") {\n";
+                    for (uint32_t j = 0; j < P; ++j) ss << "          float acc_" << j << " = a" << v_j(v, j) << ";\n";
+                    epilogueAndStore(ss, "          ", P, Epilogue::none(), f.input_dtype,
+                                     "dx_packet + (at + (" + std::to_string((static_cast<long long>(v) - PRE) * channels) + "LL))");
+                    ss << "        }\n";
+                }
+            }
+            ss << "      }\n";
+            ss << "      t += " << V << "LL;\n";
+            ss << "      at += " << static_cast<long long>(V) * channels << "LL;\n";
+            ss << "      if (t >= t_last) break;\n";
+        }
+        ss << "    }\n";
+        ss << "    u = u_end;\n";
+        ss << "  }\n";
+    }
+
+    if (reduce) {
+        ss << "  }\n";  // live
+        // The block's lanes hold the same channels at the same slots: every strand hands its sums over in shared
+        // memory, and the strands of the block's first lane add the lanes' sums in lane order. One set of sums per
+        // block goes to dW and dBias where the launch is one block, else to scratch for the finish.
+        for (uint32_t j = 0; j < P; ++j) {
+            for (uint32_t k = 0; k <= R; ++k) {
+                if (k == R && !bias_gradient) continue;
+                ss << "  sums[" << (j * (R + 1) + k) << "U * THREADS + threadIdx.x] = " << (k == R ? "db" : "dw" + std::to_string(k)) << "_" << j
+                   << ";\n";
+            }
+        }
+        ss << "  __syncthreads();\n";
+        ss << "  if (live && threadIdx.x < LANE_SLOTS) {\n";
+        ss << "    const bool one_block = active_values <= static_cast<unsigned long long>(values_per_lane) * LANES_PER_BLOCK;\n";
+        ss << "    const unsigned long long sums_at = (static_cast<unsigned long long>(blockIdx.x) * CHANNELS + c0) * (TAPS + 1);  // in scratch\n";
+        ss << "    for (unsigned int i = 0U; i < " << sums_per_strand << "U; ++i) {\n";
+        ss << "      const unsigned int j = i / SUM_TAPS;\n";
+        ss << "      const unsigned int k = i % SUM_TAPS;\n";
+        if (!bias_gradient) ss << "      if (k == TAPS) continue;\n";
+        ss << "      float sum = sums[i * THREADS + threadIdx.x];\n";
+        ss << "      for (unsigned int other = 1U; other < LANES_PER_BLOCK; ++other) sum += sums[i * THREADS + threadIdx.x + other * LANE_SLOTS];\n";
+        ss << "      if (!one_block) {\n";
+        ss << "        scratch[sums_at + i] = sum;\n";
+        ss << "      } else if (k < TAPS) {\n";
+        ss << "        dw[static_cast<unsigned long long>(c0 + j) * TAPS + k] = " << encode("sum", spec.filter_gradient_dtype) << ";\n";
+        if (bias_gradient) {
+            ss << "      } else {\n";
+            ss << "        dbias[c0 + j] = " << encode("sum", spec.bias_gradient_dtype) << ";\n";
+        }
+        ss << "      }\n";
+        ss << "    }\n";
+        ss << "  }\n";
+    } else if (spec.filter_gradient) {
+        // A strand's channels are its own: a launch of one lane has all of their terms and stores dW and dBias itself.
+        // Otherwise the sums go to scratch, per lane and channel the R taps and the bias, for the finish to add.
+        ss << "  if (active_values <= values_per_lane) {\n";
+        for (uint32_t j = 0; j < P; ++j) {
+            const std::string suffix = "_" + std::to_string(j);
+            for (uint32_t k = 0; k < R; ++k) {
+                ss << "    dw[static_cast<unsigned long long>(c0 + " << j << "U) * TAPS + " << k << "ULL] = "
+                   << encode("dw" + std::to_string(k) + suffix, spec.filter_gradient_dtype) << ";\n";
+            }
+            if (bias_gradient) ss << "    dbias[c0 + " << j << "U] = " << encode("db" + suffix, spec.bias_gradient_dtype) << ";\n";
+        }
+        ss << "  } else {\n";
+        ss << "    const unsigned long long sums_at = (lane * CHANNELS + c0) * (TAPS + 1);  // in scratch\n";
+        for (uint32_t j = 0; j < P; ++j) {
+            const std::string suffix = "_" + std::to_string(j);
+            for (uint32_t k = 0; k < R; ++k) {
+                ss << "    scratch[sums_at + " << (static_cast<uint64_t>(j) * (R + 1) + k) << "ULL] = dw" << k << suffix << ";\n";
+            }
+            if (bias_gradient) ss << "    scratch[sums_at + " << (static_cast<uint64_t>(j) * (R + 1) + R) << "ULL] = db" << suffix << ";\n";
+        }
+        ss << "  }\n";
+    }
+    ss << "}\n";
+    out.source = ss.str();
+
+    if (spec.filter_gradient) {
+        out.finish_kernel_name = "thor_direct_conv1d_ragged_backward_finish";
+        out.finish_source = gradientFinishSource(out.finish_kernel_name, f.channels, R, /*segments=*/1, bias_gradient,
+                                                 spec.filter_gradient_dtype, spec.bias_gradient_dtype);
+    }
+    return out;
+}
+
+void validate(const RaggedUnfoldSpec& spec) {
+    validate(spec.fold);
+    if (!spec.fold.fold) throw std::invalid_argument("Direct conv1d unfold: the forward spec must be a fold.");
+    if (!isValueDType(spec.bias_gradient_dtype)) throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 gradients.");
+    const Epilogue& epilogue = spec.fold.epilogue;
+    if (epilogue.bias_operand < -1 || epilogue.bias_operand >= static_cast<int>(epilogue.channel_operands.size()))
+        throw std::invalid_argument("Direct conv1d epilogue bias_operand must name a channel operand or be -1.");
+    if (spec.derivative_from != DerivativeFrom::PREACTIVATION && spec.derivative_from != DerivativeFrom::RESULT)
+        throw std::invalid_argument("Direct conv1d unfold: unknown derivative source.");
+    if (!epilogue.derivative.empty() && spec.derivative_from == DerivativeFrom::RESULT && epilogue.result_derivative.empty())
+        throw std::invalid_argument("Direct conv1d unfold: the epilogue's derivative cannot be taken from its result.");
+}
+
+uint32_t raggedUnfoldLanesPerSum(const RaggedUnfoldSpec& spec) {
+    validate(spec);
+    if (!spec.bias_gradient || spec.fold.epilogue.bias_operand < 0) return 1;
+    // Lanes are whole in a block of 256 where their slots divide it.
+    const uint64_t slots = laneSlots(spec.fold);
+    if (slots > 128 || 256 % slots != 0) return 1;
+    return static_cast<uint32_t>(256 / slots);
+}
+
+RaggedUnfoldSource emitRaggedUnfold(const RaggedUnfoldSpec& spec) {
+    validate(spec);
+    const RaggedForwardSpec& f = spec.fold;
+    const uint32_t P = packetElements(f);
+    const uint32_t R = f.kernel_width;
+    const long long D = f.dilation;
+    const long long PRE = f.pre_padding;
+    const long long SPAN = D * (R - 1);
+    const long long EDGE = std::max(PRE, SPAN - PRE);  // values from a row's ends within which a tap leaves the row
+    const long long channels = static_cast<long long>(f.channels);
+    const size_t operands = f.epilogue.channel_operands.size();
+    const bool derivative = !f.epilogue.derivative.empty();
+    const bool from_result = derivative && spec.derivative_from == DerivativeFrom::RESULT;
+    const bool bias_gradient = spec.bias_gradient && f.epilogue.bias_operand >= 0;
+    const DataType plane_dtype = f.input_dtype;      // dP
+    const DataType gradient_dtype = f.output_dtype;  // dY, and what the derivative is taken at
+    const uint32_t plane_bytes = P * elementBytes(plane_dtype);
+    const uint32_t gradient_bytes = P * elementBytes(gradient_dtype);
+    const std::string plane_type = storageType(plane_dtype);
+    const std::string gradient_type = storageType(gradient_dtype);
+    const std::string gradient_packet = packetType(gradient_bytes, gradient_dtype);
+
+    RaggedUnfoldSource out;
+    out.kernel_name = "thor_direct_conv1d_ragged_unfold";
+    out.packet_elements = P;
+    out.packets_per_row = f.channels / P;
+    out.lane_slots = laneSlots(f);
+    out.lanes_per_sum = raggedUnfoldLanesPerSum(spec);
+    out.scratch_values_per_sum = bias_gradient ? f.channels : 0;
+    out.plane_packet_bytes = plane_bytes;
+    out.gradient_packet_bytes = gradient_bytes;
+    out.derivative = derivative;
+    out.bias_gradient = bias_gradient;
+    // Where a block holds several whole lanes, their strands of the same channels add their sums in the block.
+    const bool reduce = out.lanes_per_sum > 1;
+
+    std::vector<DataType> dtypes = {plane_dtype, gradient_dtype};
+    if (derivative) dtypes.insert(dtypes.end(), f.epilogue.channel_operands.begin(), f.epilogue.channel_operands.end());
+    if (bias_gradient) dtypes.push_back(spec.bias_gradient_dtype);
+
+    std::ostringstream ss;
+    ss << formatIncludes(dtypes) << "\n";
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << out.kernel_name << "(";
+    if (derivative) ss << "const " << gradient_type << "* " << (from_result ? "y" : "z") << ", ";
+    ss << "const " << gradient_type << "* dy, const " << storageType(f.offsets_dtype) << "* offsets";
+    for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(f.epilogue.channel_operands[i]) << "* e" << i;
+    ss << ", " << plane_type << "* dp, float* scratch, " << storageType(spec.bias_gradient_dtype)
+       << "* dbias, unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane) {\n";
+    ss << "  constexpr long long CHANNELS = " << channels << "LL;\n";
+    ss << "  constexpr long long PLANES = " << static_cast<long long>(R) * channels << "LL;  // elements of dp a value\n";
+    ss << "  constexpr unsigned long long PACKETS_PER_ROW = " << out.packets_per_row << "ULL;\n";
+    ss << "  constexpr unsigned long long LANE_SLOTS = " << out.lane_slots << "ULL;\n";
+    ss << "  constexpr unsigned int PACKET = " << P << "U;\n";
+    ss << "  constexpr long long PRE = " << PRE << "LL;\n";
+    ss << "  constexpr long long EDGE = " << EDGE << "LL;\n";
+    if (reduce) {
+        ss << "  constexpr unsigned int THREADS = 256U;  // a block\n";
+        ss << "  constexpr unsigned int LANES_PER_BLOCK = " << out.lanes_per_sum << "U;\n";
+        ss << "  __shared__ float sums[" << P << "U * THREADS];  // sum j of thread t at j * THREADS + t\n";
+    }
+    ss << "\n";
+
+    // The strand's lane and channel packet, as in the fold.
+    ss << "  const unsigned long long strand = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;\n";
+    ss << "  const unsigned long long lane = strand / LANE_SLOTS;\n";
+    ss << "  const unsigned long long slot = strand % LANE_SLOTS;\n";
+    ss << "  const unsigned int c0 = static_cast<unsigned int>(slot) * PACKET;\n";
+    ss << "  const long long active = static_cast<long long>(active_values);\n";
+    ss << "  const long long t_begin = static_cast<long long>(lane * values_per_lane);\n";
+    if (!reduce) ss << "  if (t_begin >= active) return;\n";
+    ss << "  const long long t_end = (t_begin + values_per_lane < active) ? (t_begin + values_per_lane) : active;\n\n";
+    if (bias_gradient) {
+        // The strand's partial sums: its channels' dZ over its lane's outputs, in ascending order.
+        ss << " ";
+        for (uint32_t j = 0; j < P; ++j) ss << " float db_" << j << " = 0.0f;";
+        ss << "\n";
+    }
+    if (reduce) {
+        // Every thread reaches the barrier at the end: a strand with nothing to do skips the work, with sums of zero.
+        ss << "  const bool live = slot < PACKETS_PER_ROW && t_begin < active;\n";
+        ss << "  if (live) {\n";
+    }
+    if (derivative) {
+        for (size_t i = 0; i < operands; ++i) {
+            for (uint32_t j = 0; j < P; ++j) {
+                ss << "  const float e" << i << "_" << j << " = "
+                   << decode("e" + std::to_string(i) + "[c0 + " + std::to_string(j) + "U]", f.epilogue.channel_operands[i]) << ";\n";
+            }
+        }
+    }
+
+    // The row holding t_begin, as in the fold.
+    ss << "  unsigned int row = 0U;\n";
+    ss << "  unsigned int row_above = num_rows;\n";
+    ss << "  while (row_above - row > 1U) {\n";
+    ss << "    const unsigned int middle = row + ((row_above - row) >> 1);\n";
+    ss << "    if (static_cast<long long>(offsets[middle]) <= t_begin) row = middle; else row_above = middle;\n";
+    ss << "  }\n";
+    ss << "  long long row_begin = static_cast<long long>(offsets[row]);\n";
+    ss << "  long long row_end = static_cast<long long>(offsets[row + 1U]);\n\n";
+
+    const std::string at_name = from_result ? "y" : "z";
+    ss << "  const " << gradient_type << "* const dy_packet = dy + c0;\n";
+    if (derivative) ss << "  const " << gradient_type << "* const " << at_name << "_packet = " << at_name << " + c0;\n";
+    // Planes laid by group, as the fold reads them.
+    const long long plane_step = static_cast<long long>(f.fold_group_channels != 0 ? f.fold_group_channels : f.channels);
+    if (plane_step != channels) {
+        ss << "  " << plane_type << "* const dp_packet = dp + c0 + static_cast<unsigned long long>(c0 / " << plane_step << "U) * "
+           << static_cast<unsigned long long>(R - 1) * static_cast<unsigned long long>(plane_step) << "ULL;\n";
+    } else {
+        ss << "  " << plane_type << "* const dp_packet = dp + c0;\n";
+    }
+    ss << "  const " << packetType(plane_bytes, plane_dtype) << " zero{};\n";
+    // Value t's packets are at element `at` of dy (and z or y) and at element `p_at` of dp, plane 0.
+    ss << "  long long at = t_begin * CHANNELS;\n";
+    ss << "  long long p_at = t_begin * PLANES;\n";
+    const auto loadPacket = [&](const std::string& pointer) {
+        if (gradient_bytes == elementBytes(gradient_dtype)) return "*(" + pointer + " + at)";
+        return "*reinterpret_cast<const " + gradient_packet + "*>(" + pointer + " + at)";
+    };
+    // Plane `tap` of the value `values` after t (negative: before).
+    const auto planeAt = [&](long long values, uint32_t tap) {
+        return "dp_packet + (p_at + (" + std::to_string(values * R * channels + static_cast<long long>(tap) * plane_step) + "LL))";
+    };
+    ss << "  for (long long t = t_begin; t < t_end; ++t, at += CHANNELS, p_at += PLANES) {\n";
+    ss << "    while (t >= row_end && row + 1U < num_rows) {\n";
+    ss << "      ++row;\n";
+    ss << "      row_begin = row_end;\n";
+    ss << "      row_end = static_cast<long long>(offsets[row + 1U]);\n";
+    ss << "    }\n";
+    // dZ of output t.
+    ss << "    const " << gradient_packet << " g = " << loadPacket("dy_packet") << ";\n";
+    if (derivative) ss << "    const " << gradient_packet << " a = " << loadPacket(at_name + "_packet") << ";\n";
+    for (uint32_t j = 0; j < P; ++j) {
+        const std::string suffix = "_" + std::to_string(j);
+        const std::string dy_value = decode(packetLane("g", gradient_bytes, gradient_dtype, j, /*for_write=*/false), gradient_dtype);
+        if (!derivative) {
+            ss << "    const float dz" << suffix << " = " << dy_value << ";\n";
+        } else {
+            ss << "    const float a" << suffix << " = "
+               << decode(packetLane("a", gradient_bytes, gradient_dtype, j, /*for_write=*/false), gradient_dtype) << ";\n";
+            const auto operand = [&](size_t i) { return "e" + std::to_string(i) + suffix; };
+            std::string factor;
+            if (from_result) {
+                const auto fill = [&](std::string text) {
+                    replaceAll(text, "{y}", "a" + suffix);
+                    for (size_t i = 0; i < operands; ++i) replaceAll(text, "{e" + std::to_string(i) + "}", operand(i));
+                    replaceAll(text, "{j}", suffix);
+                    return text;
+                };
+                for (const std::string& statement : f.epilogue.result_derivative_statements) ss << "    " << fill(statement) << "\n";
+                factor = fill(f.epilogue.result_derivative);
+            } else {
+                factor = derivativeAt(ss, "    ", f.epilogue, "a" + suffix, operand, std::to_string(j));
+            }
+            ss << "    const float dz" << suffix << " = " << dy_value << " * " << factor << ";\n";
+        }
+        if (bias_gradient) ss << "    db" << suffix << " += dz" << suffix << ";\n";
+    }
+    encodePacket(ss, "    ", P, plane_dtype, "q", [](uint32_t j) { return "dz_" + std::to_string(j); });
+    // Inside the row every tap of output t is in the row, and every plane of value t is read by an output of the row:
+    // R stores. Near the row's ends each is checked, and the planes of value t that no output reads get zeros.
+    ss << "    if (t - EDGE >= row_begin && t + EDGE < row_end) {\n";
+    for (uint32_t k = 0; k < R; ++k) ss << "      " << storeAt(planeAt(static_cast<long long>(k) * D - PRE, k), plane_bytes, plane_dtype) << "q;\n";
+    ss << "    } else {\n";
+    for (uint32_t k = 0; k < R; ++k) {
+        const long long step = static_cast<long long>(k) * D - PRE;
+        const std::string position = "t + (" + std::to_string(step) + "LL)";
+        ss << "      if (" << position << " >= row_begin && " << position << " < row_end) " << storeAt(planeAt(step, k), plane_bytes, plane_dtype)
+           << "q;\n";
+    }
+    for (uint32_t k = 0; k < R; ++k) {
+        const std::string reader = "t + (" + std::to_string(PRE - static_cast<long long>(k) * D) + "LL)";
+        ss << "      if (" << reader << " < row_begin || " << reader << " >= row_end) " << storeAt(planeAt(0, k), plane_bytes, plane_dtype)
+           << "zero;\n";
+    }
+    ss << "    }\n";
+    ss << "  }\n";
+
+    if (reduce) {
+        ss << "  }\n";  // live
+        // The block's lanes hold the same channels at the same slots: every strand hands its sums over in shared
+        // memory, and the strands of the block's first lane add the lanes' sums in lane order. One set of sums per
+        // block goes to dBias where the launch is one block, else to scratch for the finish.
+        for (uint32_t j = 0; j < P; ++j) ss << "  sums[" << j << "U * THREADS + threadIdx.x] = db_" << j << ";\n";
+        ss << "  __syncthreads();\n";
+        ss << "  if (live && threadIdx.x < LANE_SLOTS) {\n";
+        ss << "    const bool one_block = active_values <= static_cast<unsigned long long>(values_per_lane) * LANES_PER_BLOCK;\n";
+        ss << "    for (unsigned int j = 0U; j < PACKET; ++j) {\n";
+        ss << "      float sum = sums[j * THREADS + threadIdx.x];\n";
+        ss << "      for (unsigned int other = 1U; other < LANES_PER_BLOCK; ++other) sum += sums[j * THREADS + threadIdx.x + other * LANE_SLOTS];\n";
+        ss << "      if (!one_block) {\n";
+        ss << "        scratch[static_cast<unsigned long long>(blockIdx.x) * CHANNELS + c0 + j] = sum;\n";
+        ss << "      } else {\n";
+        ss << "        dbias[c0 + j] = " << encode("sum", spec.bias_gradient_dtype) << ";\n";
+        ss << "      }\n";
+        ss << "    }\n";
+        ss << "  }\n";
+    } else if (bias_gradient) {
+        // A strand's channels are its own: a launch of one lane has all of their terms and stores dBias itself.
+        // Otherwise the sums go to scratch, per lane and channel, for the finish to add.
+        ss << "  if (active_values <= values_per_lane) {\n";
+        for (uint32_t j = 0; j < P; ++j) {
+            ss << "    dbias[c0 + " << j << "U] = " << encode("db_" + std::to_string(j), spec.bias_gradient_dtype) << ";\n";
+        }
+        ss << "  } else {\n";
+        for (uint32_t j = 0; j < P; ++j) ss << "    scratch[lane * CHANNELS + c0 + " << j << "U] = db_" << j << ";\n";
+        ss << "  }\n";
+    }
+    ss << "}\n";
+    out.source = ss.str();
+
+    if (bias_gradient) {
+        // The backward's finish with no filter taps: a channel's sums are its bias gradient's.
+        out.finish_kernel_name = "thor_direct_conv1d_ragged_unfold_finish";
+        out.finish_source = gradientFinishSource(out.finish_kernel_name, f.channels, /*R=*/0, /*segments=*/1, /*bias_gradient=*/true,
+                                                 DataType::FP32, spec.bias_gradient_dtype);
+    }
+    return out;
+}
+
+void validate(const FilterPlanesSpec& spec) {
+    if (!isValueDType(spec.input_dtype) || !isValueDType(spec.output_dtype))
+        throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 filters.");
+    if (spec.input_channels == 0 || spec.output_channels == 0) throw std::invalid_argument("Direct conv1d needs at least one channel.");
+    if (spec.kernel_width == 0 || spec.kernel_width > kMaxKernelWidth)
+        throw std::invalid_argument("Direct conv1d kernel_width must be 1 ... " + std::to_string(kMaxKernelWidth) + ".");
+    if (spec.input_channels > (1ULL << 40) / spec.kernel_width / spec.output_channels)
+        throw std::invalid_argument("Direct conv1d: the filter has too many elements.");
+}
+
+FilterPlanesSource emitFilterPlanes(const FilterPlanesSpec& spec) {
+    validate(spec);
+    FilterPlanesSource out;
+    out.kernel_name = spec.to_planes ? "thor_direct_conv1d_filter_to_planes" : "thor_direct_conv1d_filter_from_planes";
+    out.elements = spec.input_channels * spec.kernel_width * spec.output_channels;
+
+    std::ostringstream ss;
+    ss << formatIncludes({spec.input_dtype, spec.output_dtype}) << "\n";
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << out.kernel_name << "(const " << storageType(spec.input_dtype) << "* in, " << storageType(spec.output_dtype)
+       << "* out) {\n";
+    ss << "  constexpr unsigned long long C_IN = " << spec.input_channels << "ULL;\n";
+    ss << "  constexpr unsigned long long C_OUT = " << spec.output_channels << "ULL;\n";
+    ss << "  constexpr unsigned long long TAPS = " << spec.kernel_width << "ULL;\n";
+    ss << "  const unsigned long long i = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x;\n";
+    ss << "  if (i >= C_IN * TAPS * C_OUT) return;\n";
+    if (spec.to_planes) {
+        // Output element i is planes[ci, k * C_OUT + co].
+        ss << "  const unsigned long long ci = i / (TAPS * C_OUT);\n";
+        ss << "  const unsigned long long k = (i / C_OUT) % TAPS;\n";
+        ss << "  const unsigned long long co = i % C_OUT;\n";
+        ss << "  const unsigned long long from = (co * C_IN + ci) * TAPS + k;\n";
+    } else {
+        // Output element i is filter[co, ci, k].
+        ss << "  const unsigned long long co = i / (C_IN * TAPS);\n";
+        ss << "  const unsigned long long ci = (i / TAPS) % C_IN;\n";
+        ss << "  const unsigned long long k = i % TAPS;\n";
+        ss << "  const unsigned long long from = (ci * TAPS + k) * C_OUT + co;\n";
+    }
+    if (spec.input_dtype == spec.output_dtype) {
+        ss << "  out[i] = in[from];\n";
+    } else {
+        ss << "  out[i] = " << encode(decode("in[from]", spec.input_dtype), spec.output_dtype) << ";\n";
+    }
+    ss << "}\n";
+    out.source = ss.str();
+    return out;
+}
+
+}  // namespace ThorImplementation::DirectConv1d

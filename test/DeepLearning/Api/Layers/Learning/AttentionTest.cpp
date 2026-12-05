@@ -1132,7 +1132,7 @@ RaggedAttentionPoisonTrainingResult runRaggedQueryAttentionPoisonTrainingCase(
         .valueDim(features)
         .outputFeatures(features)
         .hasBias(false)
-        .dropoutProbability(0.0f)
+        .sdpaDropoutProbability(0.0f)
         .weightsDataType(dataType)
         .computeDataType(DataType::FP32)
         .outputDataType(dataType)
@@ -1455,7 +1455,7 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
         builder.keyInput(queryRivet.getFeatureOutput().value()).valueInput(queryRivet.getFeatureOutput().value());
     }
     if (dropoutProbability > 0.0f) {
-        builder.dropout(dropoutProbability, 1234, 5678);
+        builder.sdpaDropout(dropoutProbability, 1234, 5678);
     }
     if (useRope) {
         Impl::RotaryPositionEmbeddingOptions rope;
@@ -1721,7 +1721,7 @@ TEST(AttentionApi, A2RealForwardRetainsExactQkvoAndStatsWithoutRestamping) {
                                    .numHeads(2)
                                    .headDim(8)
                                    .hasBias(false)
-                                   .dropout(0.125f, 1234, 5678)
+                                   .sdpaDropout(0.125f, 1234, 5678)
                                    .optimizer(sgd)
                                    .build();
     Api::NetworkOutput output = Api::NetworkOutput::Builder()
@@ -1987,12 +1987,9 @@ TEST(AttentionApi, FirstClassResidualSeparatesSdpaAndOutputDropoutConfiguration)
                                    .build();
 
     EXPECT_FLOAT_EQ(attention.getSdpaDropoutProbability(), 0.20f);
-    EXPECT_FLOAT_EQ(attention.getDropoutProbability(), 0.20f);  // legacy alias
     EXPECT_FLOAT_EQ(attention.getOutputDropoutProbability(), 0.10f);
     EXPECT_EQ(attention.getSdpaDropoutSeed(), 11);
     EXPECT_EQ(attention.getSdpaDropoutOffset(), 13);
-    EXPECT_EQ(attention.getDropoutSeed(), 11);  // legacy alias
-    EXPECT_EQ(attention.getDropoutOffset(), 13);  // legacy alias
     EXPECT_EQ(attention.getOutputDropoutSeed(), 17);
     EXPECT_TRUE(attention.getUseResidual());
     ASSERT_TRUE(attention.getResidualInput().has_value());
@@ -2003,11 +2000,9 @@ TEST(AttentionApi, FirstClassResidualSeparatesSdpaAndOutputDropoutConfiguration)
     const nlohmann::json architecture = attention.architectureJson();
     EXPECT_EQ(architecture.at("version").get<std::string>(), "2.0.0");
     EXPECT_FLOAT_EQ(architecture.at("sdpa_dropout_probability").get<float>(), 0.20f);
-    EXPECT_FLOAT_EQ(architecture.at("dropout_probability").get<float>(), 0.20f);
+    EXPECT_FALSE(architecture.contains("dropout_probability") || architecture.contains("dropout_seed") || architecture.contains("dropout_offset"));
     EXPECT_EQ(architecture.at("sdpa_dropout_seed").get<int64_t>(), 11);
     EXPECT_EQ(architecture.at("sdpa_dropout_offset").get<int64_t>(), 13);
-    EXPECT_EQ(architecture.at("dropout_seed").get<int64_t>(), 11);
-    EXPECT_EQ(architecture.at("dropout_offset").get<int64_t>(), 13);
     EXPECT_FLOAT_EQ(architecture.at("output_dropout_probability").get<float>(), 0.10f);
     EXPECT_EQ(architecture.at("output_dropout_seed").get<int64_t>(), 17);
     EXPECT_TRUE(architecture.at("use_residual").get<bool>());
@@ -2637,7 +2632,7 @@ TEST(AttentionApi, A4DistinctPlacedAttentionStampsOwnDistinctForwardState) {
                                        .numHeads(2)
                                        .headDim(8)
                                        .hasBias(false)
-                                       .dropout(0.125f, 1234, 5678)
+                                       .sdpaDropout(0.125f, 1234, 5678)
                                        .optimizer(sgd)
                                        .build();
         // A4 is testing ownership of a stamped training backward, so provide an
@@ -3293,7 +3288,7 @@ TEST(AttentionApi, TrainingDropoutFusedAdamWUpdateBindsTensorRuntimeScalars) {
                                    .computeDataType(DataType::FP32)
                                    .outputDataType(dataType)
                                    .optimizer(adamw)
-                                   .dropout(0.25f, 1234, 0)
+                                   .sdpaDropout(0.25f, 1234, 0)
                                    .build();
     Api::GradientRivet outputRivet =
         Api::GradientRivet::Builder().network(network).tensor(attention.getFeatureOutput().value()).build();
@@ -3778,7 +3773,7 @@ TEST(AttentionApi, BuildsComposedGqaAttentionWithExplicitDimsBiasAndRope) {
                                    .ropeOptions(rope)
                                    .ropeInPlace(true)
                                    .attentionScale(0.25)
-                                   .dropout(0.125f, 123456789LL, 987654321LL)
+                                   .sdpaDropout(0.125f, 123456789LL, 987654321LL)
                                    .outputDataType(DataType::BF16)
                                    .build();
 
@@ -3793,9 +3788,9 @@ TEST(AttentionApi, BuildsComposedGqaAttentionWithExplicitDimsBiasAndRope) {
     EXPECT_TRUE(attention.getRopeInPlace());
     ASSERT_TRUE(attention.getAttentionScale().has_value());
     EXPECT_DOUBLE_EQ(attention.getAttentionScale().value(), 0.25);
-    EXPECT_FLOAT_EQ(attention.getDropoutProbability(), 0.125f);
-    EXPECT_EQ(attention.getDropoutSeed(), 123456789LL);
-    EXPECT_EQ(attention.getDropoutOffset(), 987654321LL);
+    EXPECT_FLOAT_EQ(attention.getSdpaDropoutProbability(), 0.125f);
+    EXPECT_EQ(attention.getSdpaDropoutSeed(), 123456789LL);
+    EXPECT_EQ(attention.getSdpaDropoutOffset(), 987654321LL);
 }
 
 TEST(AttentionApi, RopePositionOffsetsSupportSharedConvenienceAndIndependentQueryKeyOrigins) {
@@ -3894,7 +3889,7 @@ TEST(AttentionApi, ArchitectureJsonAndDeserializePreserveReleaseCriticalOptions)
                                    .diagonalLeftBound(3)
                                    .useAlibiMask(true)
                                    .attentionScale(0.25)
-                                   .dropout(0.2f, 424242LL, 31337LL)
+                                   .sdpaDropout(0.2f, 424242LL, 31337LL)
                                    .weightsDataType(DataType::BF16)
                                    .computeDataType(DataType::FP32)
                                    .outputDataType(DataType::BF16)
@@ -3918,11 +3913,9 @@ TEST(AttentionApi, ArchitectureJsonAndDeserializePreserveReleaseCriticalOptions)
     EXPECT_TRUE(arch.at("use_alibi_mask").get<bool>());
     EXPECT_DOUBLE_EQ(arch.at("attention_scale").get<double>(), 0.25);
     EXPECT_FLOAT_EQ(arch.at("sdpa_dropout_probability").get<float>(), 0.2f);
-    EXPECT_FLOAT_EQ(arch.at("dropout_probability").get<float>(), 0.2f);
+    EXPECT_FALSE(arch.contains("dropout_probability") || arch.contains("dropout_seed") || arch.contains("dropout_offset"));
     EXPECT_EQ(arch.at("sdpa_dropout_seed").get<int64_t>(), 424242LL);
     EXPECT_EQ(arch.at("sdpa_dropout_offset").get<int64_t>(), 31337LL);
-    EXPECT_EQ(arch.at("dropout_seed").get<int64_t>(), 424242LL);
-    EXPECT_EQ(arch.at("dropout_offset").get<int64_t>(), 31337LL);
     EXPECT_EQ(arch.at("parameters").size(), 8U);
 
     const nlohmann::json ropeJson = arch.at("rope_options");
@@ -3963,9 +3956,9 @@ TEST(AttentionApi, ArchitectureJsonAndDeserializePreserveReleaseCriticalOptions)
     EXPECT_EQ(restored->getUseAlibiMask(), attention.getUseAlibiMask());
     ASSERT_TRUE(restored->getAttentionScale().has_value());
     EXPECT_DOUBLE_EQ(restored->getAttentionScale().value(), 0.25);
-    EXPECT_FLOAT_EQ(restored->getDropoutProbability(), attention.getDropoutProbability());
-    EXPECT_EQ(restored->getDropoutSeed(), attention.getDropoutSeed());
-    EXPECT_EQ(restored->getDropoutOffset(), attention.getDropoutOffset());
+    EXPECT_FLOAT_EQ(restored->getSdpaDropoutProbability(), attention.getSdpaDropoutProbability());
+    EXPECT_EQ(restored->getSdpaDropoutSeed(), attention.getSdpaDropoutSeed());
+    EXPECT_EQ(restored->getSdpaDropoutOffset(), attention.getSdpaDropoutOffset());
 
     const Impl::RotaryPositionEmbeddingOptions& restoredRope = restored->getRopeOptions();
     EXPECT_EQ(restoredRope.rotary_dim, rope.rotary_dim);
@@ -4039,7 +4032,7 @@ TEST(AttentionApi, RejectsInvalidDropoutProbability) {
                      .network(network)
                      .queryInput(input.getFeatureOutput().value()).keyInput(input.getFeatureOutput().value()).valueInput(input.getFeatureOutput().value())
                      .numHeads(4)
-                     .dropoutProbability(-0.01f)
+                     .sdpaDropoutProbability(-0.01f)
                      .build(),
                  std::invalid_argument);
 
@@ -4047,7 +4040,7 @@ TEST(AttentionApi, RejectsInvalidDropoutProbability) {
                      .network(network)
                      .queryInput(input.getFeatureOutput().value()).keyInput(input.getFeatureOutput().value()).valueInput(input.getFeatureOutput().value())
                      .numHeads(4)
-                     .dropoutProbability(1.0f)
+                     .sdpaDropoutProbability(1.0f)
                      .build(),
                  std::invalid_argument);
 }
@@ -4088,7 +4081,7 @@ TEST(AttentionApi, RejectsBottomRightMaskWithDropout) {
                      .numHeads(4)
                      .maskKind(Impl::AttentionMaskKind::SlidingWindowBottomRight)
                      .diagonalLeftBound(4)
-                     .dropout(0.1f, 7, 11)
+                     .sdpaDropout(0.1f, 7, 11)
                      .build(),
                  std::invalid_argument);
 }
@@ -4224,7 +4217,7 @@ TEST(AttentionApi, BuildsRaggedCrossAttentionWithIndependentPartitionsWithoutRop
                                    .headDim(8)
                                    .valueDim(12)
                                    .outputFeatures(40)
-                                   .dropout(0.125f, 17, 23)
+                                   .sdpaDropout(0.125f, 17, 23)
                                    .build();
 
     EXPECT_EQ(attention.getRaggedKeyInput().value(), encoder);
@@ -4751,7 +4744,7 @@ TEST(AttentionApi, DenseQueryRaggedKvMatchesRightAlignedPaddedMaskedReference) {
                                       .ropeOptions(rope)
                                       .queryRopePositionOffset(historyExtent)
                                       .keyRopePositionOffsetsInput(keyOrigins.getFeatureOutput().value())
-                                      .dropoutProbability(0.0f)
+                                      .sdpaDropoutProbability(0.0f)
                                       .weightsDataType(DataType::FP16)
                                       .computeDataType(DataType::FP32)
                                       .outputDataType(DataType::FP16)
@@ -4769,7 +4762,7 @@ TEST(AttentionApi, DenseQueryRaggedKvMatchesRightAlignedPaddedMaskedReference) {
                                          .ropeOptions(rope)
                                          .queryRopePositionOffset(historyExtent)
                                          .keyRopePositionOffset(0)
-                                         .dropoutProbability(0.0f)
+                                         .sdpaDropoutProbability(0.0f)
                                          .weightsDataType(DataType::FP16)
                                          .computeDataType(DataType::FP32)
                                          .outputDataType(DataType::FP16)
@@ -4967,7 +4960,7 @@ TEST(AttentionApi, RaggedQueryDenseKvMatchesRightAlignedPaddedQueryReference) {
                                       .ropeOptions(rope)
                                       .queryRopePositionOffsetsInput(queryOrigins.getFeatureOutput().value())
                                       .keyRopePositionOffset(queryExtent)
-                                      .dropoutProbability(0.0f)
+                                      .sdpaDropoutProbability(0.0f)
                                       .weightsDataType(DataType::FP16)
                                       .computeDataType(DataType::FP32)
                                       .outputDataType(DataType::FP16)
@@ -4984,7 +4977,7 @@ TEST(AttentionApi, RaggedQueryDenseKvMatchesRightAlignedPaddedQueryReference) {
                                          .ropeOptions(rope)
                                          .queryRopePositionOffset(0)
                                          .keyRopePositionOffset(queryExtent)
-                                         .dropoutProbability(0.0f)
+                                         .sdpaDropoutProbability(0.0f)
                                          .weightsDataType(DataType::FP16)
                                          .computeDataType(DataType::FP32)
                                          .outputDataType(DataType::FP16)
@@ -6104,7 +6097,7 @@ TEST(AttentionApi, DropoutIsTrainingOnlyForValidationAndInference) {
             .outputDataType(c.dataType)
             .attentionScale(c.attentionScale);
         if (dropoutProbability > 0.0f) {
-            builder.dropout(dropoutProbability, 1234, 5678);
+            builder.sdpaDropout(dropoutProbability, 1234, 5678);
         }
         Api::Attention attention = builder.build();
         Api::NetworkOutput output = Api::NetworkOutput::Builder()

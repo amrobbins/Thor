@@ -529,10 +529,11 @@ TEST(RaggedNetworkInputApi, FlattenedTensorMapSubmissionIsRejectedButLogicalBatc
     offsetsPtr[1] = 1;
     offsetsPtr[2] = 3;
 
-    std::map<std::string, ThorImplementation::Tensor> flattened{
+    // The ragged input's physical values NetworkInput cannot be fed directly, bypassing its row partition.
+    const Batch flattened(std::map<std::string, ThorImplementation::Tensor>{
         {"labels.values", values},
         {"labels.offsets", offsets},
-    };
+    });
     EXPECT_THROW((void)placed->infer(flattened), std::logic_error);
 
     // FullyConnected requires the host-known active count to choose its packed-row

@@ -89,8 +89,12 @@ void bind_batch_normalization(nb::module_ &m) {
             feature_input : thor.Tensor
                 Input feature tensor for this layer.
             exponential_running_average_factor : float
-                FIXME.
+                Steady-state factor for updating the running mean and variance:
+                running = running * (1 - factor) + batch_statistic * factor. Training starts
+                with an exact cumulative average (factor 1 / batches seen) until that falls
+                below this value. Default 0.05.
             epsilon : float
-                FIXME.
+                Added to the variance before the square root in the normalization; at least
+                1e-5. Default 1e-4.
             )nbdoc";
 }

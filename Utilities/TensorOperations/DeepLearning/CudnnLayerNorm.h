@@ -43,7 +43,7 @@ struct CudnnLayerNormDescriptor {
     std::string debugName = "thor_layer_norm";
 
     // Optional explicit cuDNN 4-D physical view. When unset, Thor uses the
-    // legacy contiguous [outer, hidden, 1, 1] view. T8C uses this to expose
+    // contiguous [outer, hidden, 1, 1] view. Ragged Conv1D regions use this to expose
     // retained padded ragged storage directly as [B,C,1,W], with statistics
     // [B,1,1,W], so normalization is per timestep across channels without a
     // transpose/materialization. All six fields must be set together.

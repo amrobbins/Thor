@@ -22,39 +22,29 @@ shared_ptr<ThorImplementation::Optimizer> AdamW::stamp(shared_ptr<ThorImplementa
     return physicalAdamW;
 }
 
-void AdamW::setAlpha(float newAlpha, PlacedNetwork *placedNetwork) {
+void AdamW::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void AdamW::setBeta1(float newBeta1, PlacedNetwork *placedNetwork) {
+void AdamW::setBeta1(float newBeta1) {
     THOR_THROW_IF_FALSE(newBeta1 >= 0.0f && newBeta1 < 1.0f);
     beta1 = newBeta1;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void AdamW::setBeta2(float newBeta2, PlacedNetwork *placedNetwork) {
+void AdamW::setBeta2(float newBeta2) {
     THOR_THROW_IF_FALSE(newBeta2 >= 0.0f && newBeta2 < 1.0f);
     beta2 = newBeta2;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void AdamW::setEpsilon(float newEpsilon, PlacedNetwork *placedNetwork) {
+void AdamW::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void AdamW::setWeightDecay(float newWeightDecay, PlacedNetwork *placedNetwork) {
+void AdamW::setWeightDecay(float newWeightDecay) {
     THOR_THROW_IF_FALSE(newWeightDecay >= 0.0f);
     weightDecay = newWeightDecay;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float AdamW::getAlpha() { return alpha; }
@@ -68,13 +58,6 @@ float AdamW::getEpsilon() { return epsilon; }
 float AdamW::getWeightDecay() { return weightDecay; }
 
 shared_ptr<Optimizer> AdamW::clone() const { return make_shared<AdamW>(*this); }
-
-void AdamW::updateParameters(PlacedNetwork *placedNetwork) {
-    // FIXME: re-implement after the current per-parameter optimizer pattern is centralized.
-    // This mirrors Adam/Sgd's current placed-network update behavior.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement AdamW::updateParameters()");
-}
 
 json AdamW::architectureJson() const {
     json j;

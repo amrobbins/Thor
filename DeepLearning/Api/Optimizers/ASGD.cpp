@@ -24,39 +24,29 @@ shared_ptr<ThorImplementation::Optimizer> ASGD::stamp(shared_ptr<ThorImplementat
     return physicalASGD;
 }
 
-void ASGD::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void ASGD::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void ASGD::setLambd(float newLambd, PlacedNetwork* placedNetwork) {
+void ASGD::setLambd(float newLambd) {
     THOR_THROW_IF_FALSE(newLambd >= 0.0f);
     lambd = newLambd;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void ASGD::setPower(float newPower, PlacedNetwork* placedNetwork) {
+void ASGD::setPower(float newPower) {
     THOR_THROW_IF_FALSE(newPower >= 0.0f);
     power = newPower;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void ASGD::setT0(float newT0, PlacedNetwork* placedNetwork) {
+void ASGD::setT0(float newT0) {
     THOR_THROW_IF_FALSE(newT0 >= 1.0f);
     t0 = newT0;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void ASGD::setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork) {
+void ASGD::setWeightDecay(float newWeightDecay) {
     THOR_THROW_IF_FALSE(newWeightDecay >= 0.0f);
     weightDecay = newWeightDecay;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float ASGD::getAlpha() { return alpha; }
@@ -72,12 +62,6 @@ float ASGD::getWeightDecay() { return weightDecay; }
 float ASGD::getT() { return t; }
 
 shared_ptr<Optimizer> ASGD::clone() const { return make_shared<ASGD>(*this); }
-
-void ASGD::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement ASGD::updateParameters()");
-}
 
 json ASGD::architectureJson() const {
     json j;

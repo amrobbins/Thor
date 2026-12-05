@@ -4539,15 +4539,15 @@ TEST(RaggedExpression, CausalConv1dRequiresPlacementTimeMaxValuesPerRow) {
     }
 }
 
-TEST(RaggedExpression, Conv1dT6ARejectsNonCausalOrStridedGeometry) {
+TEST(RaggedExpression, CausalConv1dRejectsInvalidGeometry) {
     const RaggedExpression input = RaggedExpression::input("tokens", makeDescriptor(DataType::FP32, {3}, 2, 8));
     const Expression filter = Expression::input("filter");
 
-    EXPECT_THROW((void)input.conv1d(filter, 4, 3, ConvolutionSpatial1d::valid()), std::invalid_argument);
-    EXPECT_THROW((void)input.conv1d(filter, 4, 3, ConvolutionSpatial1d::sameUpper(8, 3)), std::invalid_argument);
-    EXPECT_THROW((void)input.conv1d(filter, 4, 3, ConvolutionSpatial1d::causal(3, 2, 1)), std::invalid_argument);
-    EXPECT_THROW((void)input.conv1d(filter, 0, 3, ConvolutionSpatial1d::causal(3)), std::invalid_argument);
-    EXPECT_THROW((void)input.conv1d(filter, 4, 0, ConvolutionSpatial1d::valid()), std::invalid_argument);
+    EXPECT_THROW((void)input.causalConv1d(filter, 0, 3), std::invalid_argument);
+    EXPECT_THROW((void)input.causalConv1d(filter, 4, 0), std::invalid_argument);
+    EXPECT_THROW((void)input.causalConv1d(filter, 4, 3, 0), std::invalid_argument);
+    EXPECT_THROW((void)input.causalConv1d(filter, 4, 3, 1, std::nullopt, std::nullopt, 0), std::invalid_argument);
+    EXPECT_THROW((void)input.causalConv1d(filter, 4, 3, 1, std::nullopt, std::nullopt, 2), std::invalid_argument);
 
     const RaggedExpression rank_two_trailing =
         RaggedExpression::input("matrix", makeDescriptor(DataType::FP32, {2, 3}, 2, 8));

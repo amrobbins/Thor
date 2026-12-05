@@ -53,12 +53,6 @@ class Convolution3d : public TrainableLayer {
     virtual uint32_t getPaddingBottom() { return static_cast<uint32_t>(spatial.post_padding_h); }
     virtual uint32_t getPaddingLeft() { return static_cast<uint32_t>(spatial.pre_padding_w); }
     virtual uint32_t getPaddingRight() { return static_cast<uint32_t>(spatial.post_padding_w); }
-    // Compatibility getters for the legacy symmetric-padding surface. For
-    // asymmetric padding these return the pre/front/top/left side; use the
-    // six side-specific getters above to inspect the complete geometry.
-    virtual uint32_t getDepthPadding() { return getPaddingFront(); }
-    virtual uint32_t getVerticalPadding() { return getPaddingTop(); }
-    virtual uint32_t getHorizontalPadding() { return getPaddingLeft(); }
     virtual Convolution3dPaddingMode getPaddingMode() const { return paddingMode; }
     virtual uint32_t getGroups() const { return groups; }
     DataType getComputeDataType() const { return computeDataType; }
@@ -483,32 +477,6 @@ class Convolution3d::Builder {
         _paddingBottom = bottom;
         _paddingLeft = left;
         _paddingRight = right;
-        return *this;
-    }
-    // Legacy symmetric per-axis padding aliases. They compose with one another,
-    // but cannot be mixed with VALID/SAME_UPPER or the six-sided padding() call.
-    virtual Convolution3d::Builder& depthPadding(uint32_t value) {
-        THOR_THROW_IF_FALSE(!_paddingMode.has_value() || _paddingMode.value() == Convolution3dPaddingMode::EXPLICIT);
-        THOR_THROW_IF_FALSE(!_paddingFront.has_value() && !_paddingBack.has_value());
-        _paddingMode = Convolution3dPaddingMode::EXPLICIT;
-        _paddingFront = value;
-        _paddingBack = value;
-        return *this;
-    }
-    virtual Convolution3d::Builder& verticalPadding(uint32_t value) {
-        THOR_THROW_IF_FALSE(!_paddingMode.has_value() || _paddingMode.value() == Convolution3dPaddingMode::EXPLICIT);
-        THOR_THROW_IF_FALSE(!_paddingTop.has_value() && !_paddingBottom.has_value());
-        _paddingMode = Convolution3dPaddingMode::EXPLICIT;
-        _paddingTop = value;
-        _paddingBottom = value;
-        return *this;
-    }
-    virtual Convolution3d::Builder& horizontalPadding(uint32_t value) {
-        THOR_THROW_IF_FALSE(!_paddingMode.has_value() || _paddingMode.value() == Convolution3dPaddingMode::EXPLICIT);
-        THOR_THROW_IF_FALSE(!_paddingLeft.has_value() && !_paddingRight.has_value());
-        _paddingMode = Convolution3dPaddingMode::EXPLICIT;
-        _paddingLeft = value;
-        _paddingRight = value;
         return *this;
     }
     virtual Convolution3d::Builder& hasBias(bool value) {

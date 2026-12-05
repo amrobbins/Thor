@@ -183,11 +183,11 @@ TEST(AdamWApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(adamw->getWeightDecay(), 0.01f);
     EXPECT_EQ(adamw->getOriginalId(), adamw->getId());
 
-    adamw->setAlpha(0.02f, nullptr);
-    adamw->setBeta1(0.75f, nullptr);
-    adamw->setBeta2(0.92f, nullptr);
-    adamw->setEpsilon(1e-5f, nullptr);
-    adamw->setWeightDecay(0.03f, nullptr);
+    adamw->setAlpha(0.02f);
+    adamw->setBeta1(0.75f);
+    adamw->setBeta2(0.92f);
+    adamw->setEpsilon(1e-5f);
+    adamw->setWeightDecay(0.03f);
 
     EXPECT_FLOAT_EQ(adamw->getAlpha(), 0.02f);
     EXPECT_FLOAT_EQ(adamw->getBeta1(), 0.75f);

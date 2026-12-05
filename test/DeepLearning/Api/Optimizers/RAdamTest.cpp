@@ -206,10 +206,10 @@ TEST(RAdamApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(radam->getEpsilon(), 1e-7f);
     EXPECT_EQ(radam->getOriginalId(), radam->getId());
 
-    radam->setAlpha(0.02f, nullptr);
-    radam->setBeta1(0.85f, nullptr);
-    radam->setBeta2(0.95f, nullptr);
-    radam->setEpsilon(1e-5f, nullptr);
+    radam->setAlpha(0.02f);
+    radam->setBeta1(0.85f);
+    radam->setBeta2(0.95f);
+    radam->setEpsilon(1e-5f);
 
     EXPECT_FLOAT_EQ(radam->getAlpha(), 0.02f);
     EXPECT_FLOAT_EQ(radam->getBeta1(), 0.85f);

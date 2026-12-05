@@ -123,9 +123,7 @@ def test_conv3d_groups_partition_channels_and_weight_shape():
         filter_depth=3,
         filter_height=3,
         filter_width=3,
-        depth_padding=1,
-        vertical_padding=1,
-        horizontal_padding=1,
+        padding=(1, 1, 1, 1, 1, 1),
         groups=4,
         activation=None,
     )
@@ -170,9 +168,7 @@ def test_conv3d_output_shape_matches_convolution_formula(input_shape, num_output
         depth_stride=sd,
         vertical_stride=sh,
         horizontal_stride=sw,
-        depth_padding=pd,
-        vertical_padding=ph,
-        horizontal_padding=pw,
+        padding=(pd, pd, ph, ph, pw, pw),
         activation=None,
     )
 
@@ -187,11 +183,7 @@ def test_conv3d_output_shape_matches_convolution_formula(input_shape, num_output
     assert arch["depth_dilation"] == 1
     assert arch["vertical_dilation"] == 1
     assert arch["horizontal_dilation"] == 1
-    # Legacy symmetric padding arguments have numeric zero defaults, so the
-    # binding cannot distinguish an explicitly supplied all-zero triplet from
-    # omitted padding. Normalize that geometry to semantic VALID; any nonzero
-    # legacy padding remains semantic EXPLICIT.
-    assert arch["padding_mode"] == ("explicit" if any((pd, ph, pw)) else "valid")
+    assert arch["padding_mode"] == "explicit"
     assert arch["padding_front"] == pd
     assert arch["padding_back"] == pd
     assert arch["padding_top"] == ph
@@ -313,12 +305,13 @@ def test_conv3d_valid_padding_with_scalar_dilation_uses_effective_kernel():
     assert [arch["depth_dilation"], arch["vertical_dilation"], arch["horizontal_dilation"]] == [2, 2, 2]
 
 
-def test_conv3d_rejects_mixing_modern_padding_with_legacy_padding_aliases():
-    n = _net("test_net_conv3d_mixed_padding")
+def test_conv3d_rejects_the_removed_symmetric_padding_keywords():
+    n = _net("test_net_conv3d_removed_padding_keywords")
     x = _cdhw_input(n, 2, 7, 7, 7)
 
-    with pytest.raises(ValueError, match=r"padding cannot be combined with depth_padding"):
-        thor.layers.Convolution3d(n, x, 4, 3, 3, 3, depth_padding=1, padding="same")
+    for keyword in ("depth_padding", "vertical_padding", "horizontal_padding"):
+        with pytest.raises(TypeError):
+            thor.layers.Convolution3d(n, x, 4, 3, 3, 3, **{keyword: 1})
 
 
 @pytest.mark.parametrize("padding", ["bogus", "explicit", (1, 2, 3), 7])
@@ -372,9 +365,7 @@ def test_conv3d_accepts_cudnn_frontend_floating_dtype_footprint_at_api_boundary(
         filter_depth=3,
         filter_height=3,
         filter_width=3,
-        depth_padding=1,
-        vertical_padding=1,
-        horizontal_padding=1,
+        padding=(1, 1, 1, 1, 1, 1),
         activation=None,
     )
 
@@ -395,9 +386,7 @@ def test_conv3d_has_bias_controls_architecture_and_parameter_set(has_bias: bool)
         3,
         3,
         3,
-        depth_padding=1,
-        vertical_padding=1,
-        horizontal_padding=1,
+        padding=(1, 1, 1, 1, 1, 1),
         has_bias=has_bias,
         activation=None,
     )
@@ -440,9 +429,7 @@ def test_conv3d_accepts_stitched_activation_without_extra_api_layer():
         depth_stride=1,
         vertical_stride=1,
         horizontal_stride=1,
-        depth_padding=1,
-        vertical_padding=1,
-        horizontal_padding=1,
+        padding=(1, 1, 1, 1, 1, 1),
         has_bias=True,
         activation=thor.activations.Tanh(),
     )
@@ -468,9 +455,7 @@ def test_conv3d_accepts_custom_initializers_and_serializes_parameter_initializer
         3,
         3,
         3,
-        depth_padding=1,
-        vertical_padding=1,
-        horizontal_padding=1,
+        padding=(1, 1, 1, 1, 1, 1),
         weights_initializer=weights_initializer,
         biases_initializer=biases_initializer,
         activation=None,
@@ -498,9 +483,7 @@ def test_conv3d_accepts_epilogue_expression_and_serializes_it():
         filter_depth=3,
         filter_height=3,
         filter_width=3,
-        depth_padding=1,
-        vertical_padding=1,
-        horizontal_padding=1,
+        padding=(1, 1, 1, 1, 1, 1),
         activation=None,
         epilogue=epilogue,
     )
@@ -582,9 +565,7 @@ def test_conv3d_rejects_filter_larger_than_padded_input_and_accepts_when_padding
         depth_stride=1,
         vertical_stride=1,
         horizontal_stride=1,
-        depth_padding=1,
-        vertical_padding=1,
-        horizontal_padding=1,
+        padding=(1, 1, 1, 1, 1, 1),
         activation=None,
     )
     assert isinstance(conv, thor.layers.Convolution3d)

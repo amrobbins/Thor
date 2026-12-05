@@ -115,12 +115,12 @@ TEST(LambApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(lamb->getTrustRatioEpsilon(), 1e-6f);
     EXPECT_EQ(lamb->getOriginalId(), lamb->getId());
 
-    lamb->setAlpha(0.02f, nullptr);
-    lamb->setBeta1(0.8f, nullptr);
-    lamb->setBeta2(0.99f, nullptr);
-    lamb->setEpsilon(1e-5f, nullptr);
-    lamb->setWeightDecay(0.02f, nullptr);
-    lamb->setTrustRatioEpsilon(1e-5f, nullptr);
+    lamb->setAlpha(0.02f);
+    lamb->setBeta1(0.8f);
+    lamb->setBeta2(0.99f);
+    lamb->setEpsilon(1e-5f);
+    lamb->setWeightDecay(0.02f);
+    lamb->setTrustRatioEpsilon(1e-5f);
 
     json j = lamb->architectureJson();
     ASSERT_EQ(j.at("optimizer_type").get<std::string>(), "lamb");

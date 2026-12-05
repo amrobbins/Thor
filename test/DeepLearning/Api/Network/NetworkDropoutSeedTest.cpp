@@ -338,7 +338,6 @@ TEST(NetworkDropoutSeed, UnsetSeedsAreSavedAsNullAndLoadUnset) {
     AttentionNetwork n = buildAttentionNetwork(5);
     const nlohmann::json attention = n.attention->architectureJson();
     EXPECT_TRUE(attention.at("sdpa_dropout_seed").is_null());
-    EXPECT_TRUE(attention.at("dropout_seed").is_null());
     EXPECT_TRUE(attention.at("output_dropout_seed").is_null());
 
     Api::NetworkInput input = Api::NetworkInput::Builder().network(*n.network).name("fc_features").dimensions({8})

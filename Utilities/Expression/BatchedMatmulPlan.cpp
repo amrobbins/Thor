@@ -320,6 +320,43 @@ MatmulTensorLayout denseMatmulTensorLayout(const std::vector<uint64_t>& dimensio
     return MatmulTensorLayout{dimensions, denseStrides(dimensions), storage_element_offset};
 }
 
+std::vector<uint64_t> columnGroupMatmulOutputDims(uint32_t groups,
+                                                  bool rows_of_both,
+                                                  const std::vector<uint64_t>& lhs_dims,
+                                                  const std::vector<uint64_t>& rhs_dims,
+                                                  bool transpose_lhs,
+                                                  bool transpose_rhs) {
+    if (groups < 2) {
+        throw std::invalid_argument("A MATMUL by column group has at least two groups.");
+    }
+    if (lhs_dims.size() != 2 || rhs_dims.size() != 2 || lhs_dims[0] == 0 || lhs_dims[1] == 0 || rhs_dims[0] == 0 || rhs_dims[1] == 0) {
+        throw std::invalid_argument("A MATMUL by column group takes non-empty rank-2 operands.");
+    }
+    const uint64_t g = groups;
+    if (rows_of_both) {
+        if (!transpose_lhs || transpose_rhs) {
+            throw std::invalid_argument("A MATMUL by column group over the rows of both operands is lhs^T x rhs.");
+        }
+        if (lhs_dims[0] != rhs_dims[0] || lhs_dims[1] % g != 0 || rhs_dims[1] % g != 0) {
+            throw std::invalid_argument("A MATMUL by column group over the rows of both operands takes [A, g k] and [A, g n].");
+        }
+        return {lhs_dims[1], rhs_dims[1] / g};
+    }
+    if (transpose_lhs) {
+        throw std::invalid_argument("A MATMUL by column group over the rows of lhs does not transpose lhs.");
+    }
+    if (!transpose_rhs) {
+        if (lhs_dims[1] != rhs_dims[0] || lhs_dims[1] % g != 0 || rhs_dims[1] > std::numeric_limits<uint64_t>::max() / g) {
+            throw std::invalid_argument("A MATMUL by column group takes lhs [A, g k] and rhs [g k, n].");
+        }
+        return {lhs_dims[0], g * rhs_dims[1]};
+    }
+    if (rhs_dims[0] % g != 0 || rhs_dims[1] > std::numeric_limits<uint64_t>::max() / g || lhs_dims[1] != g * rhs_dims[1]) {
+        throw std::invalid_argument("A MATMUL by column group with rhs transposed takes lhs [A, g n] and rhs [g k, n].");
+    }
+    return {lhs_dims[0], rhs_dims[0]};
+}
+
 BatchedMatmulLayoutPlan planBatchedMatmulLayout(const MatmulTensorLayout& lhs,
                                                 const MatmulTensorLayout& rhs,
                                                 const MatmulTensorLayout& output,

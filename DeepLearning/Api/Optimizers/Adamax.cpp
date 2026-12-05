@@ -24,32 +24,24 @@ shared_ptr<ThorImplementation::Optimizer> Adamax::stamp(shared_ptr<ThorImplement
     return physicalAdamax;
 }
 
-void Adamax::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void Adamax::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adamax::setBeta1(float newBeta1, PlacedNetwork* placedNetwork) {
+void Adamax::setBeta1(float newBeta1) {
     THOR_THROW_IF_FALSE(newBeta1 >= 0.0f && newBeta1 < 1.0f);
     beta1 = newBeta1;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adamax::setBeta2(float newBeta2, PlacedNetwork* placedNetwork) {
+void Adamax::setBeta2(float newBeta2) {
     THOR_THROW_IF_FALSE(newBeta2 >= 0.0f && newBeta2 < 1.0f);
     beta2 = newBeta2;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adamax::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void Adamax::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float Adamax::getAlpha() { return alpha; }
@@ -61,12 +53,6 @@ float Adamax::getBeta2() { return beta2; }
 float Adamax::getEpsilon() { return epsilon; }
 
 shared_ptr<Optimizer> Adamax::clone() const { return make_shared<Adamax>(*this); }
-
-void Adamax::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement Adamax::updateParameters()");
-}
 
 json Adamax::architectureJson() const {
     json j;

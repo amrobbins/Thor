@@ -24,7 +24,7 @@ struct TensorScalarBinding {
 // and matmul operands read it in place; see FusedEquation's runtimeInputTensor for every other consumer).
 using RuntimeInputValue = std::variant<Tensor, float, TensorScalarBinding, StridedSpan>;
 
-// T8B physical addressing mode for tensor inputs to a retained padded-ragged
+// Physical addressing mode for tensor inputs to a retained padded-ragged
 // pointwise fused kernel. PaddedValue follows the selected [B,C,1,W] storage
 // directly, ChannelBroadcast is a logical [C] / [1,C] bias-like operand,
 // ScalarTensor is a one-element tensor, and MetadataTensor is structural input
@@ -226,8 +226,8 @@ struct CompiledSegmentedBroadcast {
 };
 
 // Static compiler-side contract for one padded ragged sequence value. Runtime
-// selects one dense [B,C,1,W] width from a placement-defined family that covers max_values_per_row; T8 may later
-// retain this representation across compatible stage boundaries.
+// selects one dense [B,C,1,W] width from a placement-defined family that covers max_values_per_row; compatible
+// stages retain this representation across their boundaries.
 struct CompiledPaddedRaggedSequenceLayout {
     DataType values_dtype = DataType::FP32;
     DataType offset_dtype = DataType::UINT32;
@@ -709,6 +709,8 @@ struct CompiledMatmul {
     const uint64_t ragged_batch_size;
     const std::optional<DataType> epilogue_aux_dtype;
     const std::optional<DataType> bgrad_output_dtype;
+    // ExprNode::matmul_column_groups: 1, or the groups of a packed-row MATMUL by column group.
+    const uint32_t column_groups;
 
     [[nodiscard]] constexpr RaggedPartitionRequirement raggedPartitionRequirement() const noexcept {
         return ragged_offsets_input_slot != UINT32_MAX ? RaggedPartitionRequirement::HOST_EXTENT
@@ -741,7 +743,8 @@ struct CompiledMatmul {
                    std::optional<DataType> epilogue_aux_dtype = std::nullopt,
                    std::optional<DataType> bgrad_output_dtype = std::nullopt,
                    // Keep newly-added optional arguments at the end: tests and downstream code use this constructor positionally.
-                   bool forward_epilogue_aux = false)
+                   bool forward_epilogue_aux = false,
+                   uint32_t column_groups = 1)
         : op(op),
           transpose_lhs(transpose_lhs),
           transpose_rhs(transpose_rhs),
@@ -765,7 +768,8 @@ struct CompiledMatmul {
           ragged_offsets_input_slot(ragged_offsets_input_slot),
           ragged_batch_size(ragged_batch_size),
           epilogue_aux_dtype(epilogue_aux_dtype),
-          bgrad_output_dtype(bgrad_output_dtype) {}
+          bgrad_output_dtype(bgrad_output_dtype),
+          column_groups(column_groups) {}
 };
 
 }  // namespace ThorImplementation

@@ -479,9 +479,7 @@ TEST(Convolution3dApi, PlacedSaveLoadRoundTripRestoresBf16FilterBytesAndExecutio
                                       .filterDepth(1)
                                       .filterHeight(1)
                                       .filterWidth(1)
-                                      .depthPadding(0)
-                                      .verticalPadding(0)
-                                      .horizontalPadding(0)
+                                      .padding(0, 0, 0, 0, 0, 0)
                                       .hasBias(true)
                                       .noActivation()
                                       .build();
@@ -552,9 +550,7 @@ TEST(Convolution3dApi, DefaultsToGeluAndExplicitNoActivationShape) {
                                          .filterDepth(3)
                                          .filterHeight(3)
                                          .filterWidth(3)
-                                         .depthPadding(1)
-                                         .verticalPadding(1)
-                                         .horizontalPadding(1)
+                                         .padding(1, 1, 1, 1, 1, 1)
                                          .build();
 
     ASSERT_TRUE(defaultConv.isInitialized());
@@ -579,9 +575,7 @@ TEST(Convolution3dApi, DefaultsToGeluAndExplicitNoActivationShape) {
                                           .depthStride(2)
                                           .verticalStride(2)
                                           .horizontalStride(3)
-                                          .depthPadding(0)
-                                          .verticalPadding(1)
-                                          .horizontalPadding(0)
+                                          .padding(0, 0, 1, 1, 0, 0)
                                           .hasBias(true)
                                           .noActivation()
                                           .build();
@@ -687,8 +681,8 @@ TEST(Convolution3dApi, SameUpperUsesCeilOutputAndPlacesOddPaddingOnPostSide) {
     EXPECT_EQ(conv.getPaddingRight(), 2u);
 }
 
-TEST(Convolution3dApi, LegacySymmetricPaddingAliasesComposeAndAllowPaddingLargerThanKernel) {
-    Api::Network network("conv3dLegacyPaddingAliases");
+TEST(Convolution3dApi, ExplicitPaddingMayBeLargerThanKernel) {
+    Api::Network network("conv3dExplicitPaddingLargerThanKernel");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
@@ -703,17 +697,12 @@ TEST(Convolution3dApi, LegacySymmetricPaddingAliasesComposeAndAllowPaddingLarger
                                   .filterDepth(1)
                                   .filterHeight(1)
                                   .filterWidth(1)
-                                  .depthPadding(5)
-                                  .verticalPadding(3)
-                                  .horizontalPadding(4)
+                                  .padding(5, 5, 3, 3, 4, 4)
                                   .dilation(2)
                                   .noActivation()
                                   .build();
 
     EXPECT_EQ(conv.getPaddingMode(), Api::Convolution3dPaddingMode::EXPLICIT);
-    EXPECT_EQ(conv.getDepthPadding(), 5u);
-    EXPECT_EQ(conv.getVerticalPadding(), 3u);
-    EXPECT_EQ(conv.getHorizontalPadding(), 4u);
     EXPECT_EQ(conv.getPaddingFront(), 5u);
     EXPECT_EQ(conv.getPaddingBack(), 5u);
     EXPECT_EQ(conv.getPaddingTop(), 3u);
@@ -750,11 +739,11 @@ TEST(Convolution3dApi, RejectsInvalidEffectiveFilterAndConflictingPaddingModes) 
 
     Api::Convolution3d::Builder paddingBuilder;
     paddingBuilder.samePadding();
-    EXPECT_THROW(paddingBuilder.depthPadding(1), std::logic_error);
+    EXPECT_THROW(paddingBuilder.padding(1, 1, 1, 1, 1, 1), std::logic_error);
 
     Api::Convolution3d::Builder explicitPaddingBuilder;
     explicitPaddingBuilder.padding(1, 2, 3, 4, 5, 6);
-    EXPECT_THROW(explicitPaddingBuilder.horizontalPadding(1), std::logic_error);
+    EXPECT_THROW(explicitPaddingBuilder.padding(1, 1, 1, 1, 1, 1), std::logic_error);
 }
 
 TEST(Convolution3dApi, ExplicitTf32ComputeIsUserSelectableAndRequiresFp32Storage) {
@@ -805,9 +794,7 @@ TEST(Convolution3dApi, StampsAsPhysicalCustomLayerAllocatesParametersAndSerializ
                                   .filterDepth(2)
                                   .filterHeight(3)
                                   .filterWidth(2)
-                                  .depthPadding(0)
-                                  .verticalPadding(0)
-                                  .horizontalPadding(0)
+                                  .padding(0, 0, 0, 0, 0, 0)
                                   .hasBias(true)
                                   .weightsOptimizer(weightsSgd)
                                   .biasesOptimizer(biasesSgd)
@@ -890,9 +877,7 @@ TEST(Convolution3dApi, ThreePassForwardBackwardWithSgdUpdatesWeightsAndBiases) {
                                   .depthStride(strideD)
                                   .verticalStride(strideH)
                                   .horizontalStride(strideW)
-                                  .depthPadding(padD)
-                                  .verticalPadding(padH)
-                                  .horizontalPadding(padW)
+                                  .padding(padD, padD, padH, padH, padW, padW)
                                   .groups(groups)
                                   .hasBias(true)
                                   .weightsOptimizer(weightsSgd)
@@ -1013,9 +998,7 @@ TEST(Convolution3dApi, ArchitectureSaveLoadRoundTripPreservesConfigurationAndDes
                                       .filterDepth(Z)
                                       .filterHeight(R)
                                       .filterWidth(S)
-                                      .depthPadding(0)
-                                      .verticalPadding(0)
-                                      .horizontalPadding(0)
+                                      .padding(0, 0, 0, 0, 0, 0)
                                       .groups(groups)
                                       .hasBias(true)
                                       .noActivation()
@@ -1331,9 +1314,7 @@ TEST(Convolution3dApi, MultiInputEpilogueRunsForwardBackwardResidualAddAndUpdate
                                   .depthStride(strideD)
                                   .verticalStride(strideH)
                                   .horizontalStride(strideW)
-                                  .depthPadding(padD)
-                                  .verticalPadding(padH)
-                                  .horizontalPadding(padW)
+                                  .padding(padD, padD, padH, padH, padW, padW)
                                   .hasBias(false)
                                   .weightsOptimizer(weightsSgd)
                                   .noActivation()

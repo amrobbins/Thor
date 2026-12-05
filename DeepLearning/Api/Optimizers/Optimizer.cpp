@@ -31,23 +31,6 @@ void Optimizer::addToNetwork(Network *network) {
     network->addToNetwork(this);
 }
 
-unordered_map<string, float> Optimizer::getAllHyperParameters(PlacedNetwork *placedNetwork) {
-    THOR_THROW_IF_FALSE(placedNetwork->getNumStamps() >= 1);
-    THOR_THROW_IF_FALSE(placedNetwork->getNumTrainableLayers() >= 1);
-
-    // // All optimizer instances must have the same parameters.
-    // ThorImplementation::StampedNetwork &stampedNetwork = placedNetwork->getStampedNetwork(0);
-    //
-    // shared_ptr<ThorImplementation::TrainableLayer> trainableLayer = stampedNetwork.getTrainableLayer(0);
-    // if (trainableLayer->hasOptimizer()) {
-    //     shared_ptr<ThorImplementation::Optimizer> physicalOptimizer = trainableLayer->getOptimizer();
-    //     return physicalOptimizer->getAllHyperParameters();
-    // } else {
-    //     return {};
-    // }
-    return {{"FIXME optimizer pattern changed to per parameter", 0.0f}};
-}
-
 // Update all optimizers in the network, each belonging to a trainable layer.
 // The thought with this pattern is that the base optimizer keeps the knowledge about how to properly update all optimizers in the network.
 void Optimizer::updateHyperParameters(PlacedNetwork *placedNetwork, uint64_t epoch, uint64_t batch, uint64_t batchesPerEpoch) {

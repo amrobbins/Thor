@@ -23,18 +23,14 @@ shared_ptr<ThorImplementation::Optimizer> Adagrad::stamp(shared_ptr<ThorImplemen
     return physicalOptimizer;
 }
 
-void Adagrad::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void Adagrad::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adagrad::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void Adagrad::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float Adagrad::getAlpha() { return alpha; }
@@ -42,12 +38,6 @@ float Adagrad::getAlpha() { return alpha; }
 float Adagrad::getEpsilon() { return epsilon; }
 
 shared_ptr<Optimizer> Adagrad::clone() const { return make_shared<Adagrad>(*this); }
-
-void Adagrad::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement Adagrad::updateParameters()");
-}
 
 json Adagrad::architectureJson() const {
     json j;

@@ -5,6 +5,7 @@
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/Expression/DropOutMask.h"
 #include "test/DeepLearning/RaggedTestUtils.h"
 
 #include <stdio.h>
@@ -837,138 +838,72 @@ TEST(DropOut, RaggedValidationIsIdentityOverActivePrefixWithPoisonedInactiveStor
     LayerTestHelper::tearDownNetwork(layers);
 }
 
-TEST(DropOut, NativePhiloxForwardAndBackwardRegenerateTheSameMaskWithoutReserveSpace) {
+// The layer runs Expression::dropout: its masks are Thor's dropout mask (DropOutMask.h) for the layer's seed and the
+// forward's sequence (0, 1, ... per training forward), bit for bit, and backward regenerates the latest forward's mask.
+TEST(DropOut, LayerMasksAreThorsDropOutMaskAndBackwardRegeneratesTheForwardsMask) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
-    constexpr uint64_t fullElements = 256;
-    constexpr uint64_t activeElements = 157;
-    TensorDescriptor descriptor(DataType::FP32, {fullElements});
-
-    Tensor inputCpu(cpuPlacement, descriptor);
-    Tensor gradientCpu(cpuPlacement, descriptor);
-    for (uint64_t i = 0; i < fullElements; ++i) {
-        inputCpu.getMemPtr<float>()[i] = 1.0f;
-        gradientCpu.getMemPtr<float>()[i] = 1.0f;
-    }
-    Tensor inputGpu(gpuPlacement, descriptor);
-    Tensor gradientGpu(gpuPlacement, descriptor);
-    Tensor outputA(gpuPlacement, descriptor);
-    Tensor outputB(gpuPlacement, descriptor);
-    Tensor gradientOutput(gpuPlacement, descriptor);
-    Stream stream(0);
-    inputGpu.copyFromAsync(inputCpu, stream);
-    gradientGpu.copyFromAsync(gradientCpu, stream);
-
+    constexpr uint64_t numElements = 1031;  // not a multiple of any packet width
+    constexpr float probability = 0.5f;     // scale 2: every product exact
     constexpr uint64_t seed = 0xabcdef0123456789ULL;
-    constexpr uint64_t sequence = 7;
-    launchDropOutForward(inputGpu.getMemPtr(),
-                         outputA.getMemPtr(),
-                         DataType::FP32,
-                         activeElements,
-                         0.5f,
-                         seed,
-                         sequence,
-                         stream);
-    launchDropOutForward(inputGpu.getMemPtr(),
-                         outputB.getMemPtr(),
-                         DataType::FP32,
-                         activeElements,
-                         0.5f,
-                         seed,
-                         sequence,
-                         stream);
-    launchDropOutBackward(gradientGpu.getMemPtr(),
-                          gradientOutput.getMemPtr(),
-                          DataType::FP32,
-                          activeElements,
-                          0.5f,
-                          seed,
-                          sequence,
-                          stream);
+    TensorDescriptor descriptor(DataType::FP32, {numElements});
 
-    Tensor outputACpu(cpuPlacement, descriptor);
-    Tensor outputBCpu(cpuPlacement, descriptor);
-    Tensor gradientOutputCpu(cpuPlacement, descriptor);
-    outputACpu.copyFromAsync(outputA, stream);
-    outputBCpu.copyFromAsync(outputB, stream);
-    gradientOutputCpu.copyFromAsync(gradientOutput, stream);
-    stream.synchronize();
-
-    uint64_t kept = 0;
-    uint64_t dropped = 0;
-    for (uint64_t i = 0; i < activeElements; ++i) {
-        const float a = outputACpu.getMemPtr<float>()[i];
-        const float b = outputBCpu.getMemPtr<float>()[i];
-        const float gradient = gradientOutputCpu.getMemPtr<float>()[i];
-        EXPECT_FLOAT_EQ(a, b);
-        EXPECT_TRUE(a == 0.0f || a == 2.0f);
-        EXPECT_FLOAT_EQ(gradient, a);
-        if (a == 0.0f) ++dropped;
-        else ++kept;
+    Tensor sourceCpu(cpuPlacement, descriptor);
+    for (uint64_t i = 0; i < numElements; ++i) {
+        sourceCpu.getMemPtr<float>()[i] = static_cast<float>(static_cast<int64_t>(i % 97) - 48) / 16.0f;
     }
-    EXPECT_GT(kept, 0u);
-    EXPECT_GT(dropped, 0u);
+    Tensor sourceGpu(gpuPlacement, descriptor);
+
+    vector<shared_ptr<Layer>> layers;
+    layers.push_back(make_shared<NetworkInput>(sourceGpu));
+    Stream stream = layers.front()->getStream();
+    layers.push_back(make_shared<NoOpLayer>());
+    shared_ptr<DropOut> dropOutLayer = make_shared<DropOut>(probability, true);
+    dropOutLayer->seed(seed);
+    layers.push_back(dropOutLayer);
+    layers.push_back(make_shared<NoOpLayer>());
+    layers.push_back(make_shared<NetworkOutput>(gpuPlacement));
+    LayerTestHelper::connectAndInitializeNetwork(layers);
+    Tensor outputGpu = dynamic_pointer_cast<NetworkOutput>(layers.back())->getFeatureOutput().value();
+
+    Tensor destCpu(cpuPlacement, descriptor);
+    Tensor errorInput = dropOutLayer->getErrorInput().value();
+    Tensor errorOutput = dropOutLayer->getErrorOutput().value();
+    Tensor errorInputCpu(cpuPlacement, errorInput.getDescriptor());
+    Tensor errorOutputCpu(cpuPlacement, errorOutput.getDescriptor());
+    for (uint64_t i = 0; i < numElements; ++i) {
+        errorInputCpu.getMemPtr<float>()[i] = static_cast<float>(static_cast<int64_t>(i % 53) - 26) / 8.0f;
+    }
+
+    for (uint64_t sequence = 0; sequence < 2; ++sequence) {
+        layers[0]->forward(sourceCpu, false);
+        stream.waitEvent(dynamic_pointer_cast<NetworkOutput>(layers.back())->getOutputReadyEvent());
+        destCpu.copyFromAsync(outputGpu, stream);
+        errorInput.copyFromAsync(errorInputCpu, stream);
+        dropOutLayer->backward(errorInput);
+        errorOutputCpu.copyFromAsync(errorOutput, stream);
+        stream.synchronize();
+
+        uint64_t kept = 0;
+        for (uint64_t i = 0; i < numElements; ++i) {
+            const bool keeps = dropOutKeeps(i, seed, sequence, probability);
+            kept += keeps ? 1U : 0U;
+            ASSERT_EQ(destCpu.getMemPtr<float>()[i], keeps ? sourceCpu.getMemPtr<float>()[i] * 2.0f : 0.0f)
+                << "sequence " << sequence << " output " << i;
+            ASSERT_EQ(errorOutputCpu.getMemPtr<float>()[i], keeps ? errorInputCpu.getMemPtr<float>()[i] * 2.0f : 0.0f)
+                << "sequence " << sequence << " error output " << i;
+        }
+        EXPECT_GT(kept, numElements / 4U);
+        EXPECT_LT(kept, numElements * 3U / 4U);
+    }
+
+    LayerTestHelper::tearDownNetwork(layers);
 }
 
-TEST(DropOut, NativeFp64PreservesDoublePrecisionAndRegeneratesMask) {
-    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
-    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
-    constexpr uint64_t numElements = 129;
-    TensorDescriptor descriptor(DataType::FP64, {numElements});
-
-    Tensor inputCpu(cpuPlacement, descriptor);
-    Tensor gradientCpu(cpuPlacement, descriptor);
-    for (uint64_t i = 0; i < numElements; ++i) {
-        inputCpu.getMemPtr<double>()[i] = 1.0 + static_cast<double>(i) * 1.0e-10;
-        gradientCpu.getMemPtr<double>()[i] = 1.0;
-    }
-    Tensor inputGpu(gpuPlacement, descriptor);
-    Tensor gradientGpu(gpuPlacement, descriptor);
-    Tensor outputGpu(gpuPlacement, descriptor);
-    Tensor gradientOutputGpu(gpuPlacement, descriptor);
-    Stream stream(0);
-    inputGpu.copyFromAsync(inputCpu, stream);
-    gradientGpu.copyFromAsync(gradientCpu, stream);
-
-    constexpr uint64_t seed = 918273645ULL;
-    constexpr uint64_t sequence = 4;
-    launchDropOutForward(inputGpu.getMemPtr(),
-                         outputGpu.getMemPtr(),
-                         DataType::FP64,
-                         numElements,
-                         0.5f,
-                         seed,
-                         sequence,
-                         stream);
-    launchDropOutBackward(gradientGpu.getMemPtr(),
-                          gradientOutputGpu.getMemPtr(),
-                          DataType::FP64,
-                          numElements,
-                          0.5f,
-                          seed,
-                          sequence,
-                          stream);
-
-    Tensor outputCpu(cpuPlacement, descriptor);
-    Tensor gradientOutputCpu(cpuPlacement, descriptor);
-    outputCpu.copyFromAsync(outputGpu, stream);
-    gradientOutputCpu.copyFromAsync(gradientOutputGpu, stream);
-    stream.synchronize();
-
-    uint64_t kept = 0;
-    uint64_t dropped = 0;
-    for (uint64_t i = 0; i < numElements; ++i) {
-        const double value = outputCpu.getMemPtr<double>()[i];
-        const double gradient = gradientOutputCpu.getMemPtr<double>()[i];
-        if (gradient == 0.0) {
-            ++dropped;
-            EXPECT_DOUBLE_EQ(value, 0.0);
-        } else {
-            ++kept;
-            EXPECT_DOUBLE_EQ(gradient, 2.0);
-            EXPECT_DOUBLE_EQ(value, inputCpu.getMemPtr<double>()[i] * 2.0);
-        }
-    }
-    EXPECT_GT(kept, 0u);
-    EXPECT_GT(dropped, 0u);
+// Dropout runs as a fused Expression stage, which has no FP64.
+TEST(DropOut, SupportsHalfBfloatAndFloatStorageOnly) {
+    EXPECT_TRUE(DropOut::supportsDataType(DataType::FP16));
+    EXPECT_TRUE(DropOut::supportsDataType(DataType::BF16));
+    EXPECT_TRUE(DropOut::supportsDataType(DataType::FP32));
+    EXPECT_FALSE(DropOut::supportsDataType(DataType::FP64));
 }

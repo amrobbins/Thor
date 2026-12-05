@@ -23,25 +23,19 @@ shared_ptr<ThorImplementation::Optimizer> RMSprop::stamp(shared_ptr<ThorImplemen
     return physicalOptimizer;
 }
 
-void RMSprop::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void RMSprop::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void RMSprop::setRho(float newRho, PlacedNetwork* placedNetwork) {
+void RMSprop::setRho(float newRho) {
     THOR_THROW_IF_FALSE(newRho >= 0.0f && newRho < 1.0f);
     rho = newRho;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void RMSprop::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void RMSprop::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float RMSprop::getAlpha() { return alpha; }
@@ -51,12 +45,6 @@ float RMSprop::getRho() { return rho; }
 float RMSprop::getEpsilon() { return epsilon; }
 
 shared_ptr<Optimizer> RMSprop::clone() const { return make_shared<RMSprop>(*this); }
-
-void RMSprop::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement RMSprop::updateParameters()");
-}
 
 json RMSprop::architectureJson() const {
     json j;

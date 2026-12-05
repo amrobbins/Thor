@@ -179,7 +179,7 @@ CtcNetwork buildCtcNetwork(const std::string& name) {
 
     std::shared_ptr<Api::Sgd> optimizer =
         Api::Sgd::Builder().network(*network).initialLearningRate(0.01f).build();
-    optimizer->setConstantLearningRate(0.0f, nullptr);
+    optimizer->setConstantLearningRate(0.0f);
 
     Api::CtcLoss loss =
         Api::CtcLoss::Builder()

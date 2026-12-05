@@ -164,8 +164,8 @@ TEST(AdagradApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(adagrad->getEpsilon(), 1e-7f);
     EXPECT_EQ(adagrad->getOriginalId(), adagrad->getId());
 
-    adagrad->setAlpha(0.02f, nullptr);
-    adagrad->setEpsilon(1e-5f, nullptr);
+    adagrad->setAlpha(0.02f);
+    adagrad->setEpsilon(1e-5f);
 
     EXPECT_FLOAT_EQ(adagrad->getAlpha(), 0.02f);
     EXPECT_FLOAT_EQ(adagrad->getEpsilon(), 1e-5f);

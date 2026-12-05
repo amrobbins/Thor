@@ -1,15 +1,20 @@
 #pragma once
 
 #include <limits>
+#include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include "DeepLearning/Implementation/ThorError.h"
 
 #include "DeepLearning/Implementation/Layers/Layer.h"
 #include "DeepLearning/Implementation/Layers/TrainingDropoutControllable.h"
-#include "DeepLearning/Implementation/Layers/NeuralNetwork/DropOutKernel.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/TensorOperations/Scalar/SetScalar.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
 
@@ -19,7 +24,9 @@ inline constexpr RaggedPartitionRequirement kRaggedDropOutPartitionRequirement =
     RaggedPartitionRequirement::HOST_EXTENT;
 
 /**
- * Performs DropOut, and corresponding scaling, during training.
+ * Performs DropOut, and corresponding scaling, during training: Expression::dropout (DropOutMask.h), the mask every
+ * Thor dropout user shares, run as a stamped JIT stage. Backward is the same stage on the error, with the forward's
+ * sequence, so it regenerates the forward's mask.
  * Inference aliases the input tensor as the output tensor for both dense and ragged
  * execution. A zero-rate training layer is likewise a true identity. Row-partition
  * state lives on the offsets-owned RowPartitionRuntime, so aliasing packed values does
@@ -168,14 +175,10 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     }
     [[nodiscard]] uint64_t getSeed() const { return randomSeed; }
 
-    static bool nativeKernelSupportsDataType(DataType dataType) {
-        return dataType == DataType::FP16 || dataType == DataType::FP32 || dataType == DataType::FP64 ||
-               dataType == DataType::BF16;
+    // The storage dtypes Expression::dropout takes (fused pointwise stages have no FP64).
+    static bool supportsDataType(DataType dataType) {
+        return dataType == DataType::FP16 || dataType == DataType::FP32 || dataType == DataType::BF16;
     }
-    // Thor's native Philox dropout is the canonical implementation for every
-    // supported storage dtype.  Keeping one backend avoids dtype-dependent RNG,
-    // reserve-space, and performance semantics.
-    static bool usesNativeKernel(DataType dataType) { return nativeKernelSupportsDataType(dataType); }
     [[nodiscard]] bool isRagged() const { return raggedConfiguration.has_value(); }
 
     std::vector<PackedRowsLayout> getPackedRowsLayoutsOfInput(const Tensor &input) const override {
@@ -184,17 +187,6 @@ class DropOut : public Layer, public TrainingDropoutControllable {
             return {};
         return {PackedRowsLayout{rowPartitionInput.value(), raggedConfiguration->fullCapacityRows,
                                  raggedConfiguration->elementsPerValue}};
-    }
-
-    // Counter-based Philox allows backward to regenerate the forward mask from
-    // (seed, sequence), so native dropout requires no per-element reserve space.
-    static size_t getNativeReserveSpaceSizeInBytes(const std::vector<unsigned long> &) { return 0; }
-
-    // Retained as a compatibility helper for callers that used the old cuDNN-backed
-    // reserve-space query. Every supported dtype now uses the same stateless native path.
-    static size_t getReservedSpaceSizeInBytes(std::vector<unsigned long> featureInputDimensions, DataType dataType) {
-        THOR_THROW_IF_FALSE(nativeKernelSupportsDataType(dataType));
-        return getNativeReserveSpaceSizeInBytes(featureInputDimensions);
     }
 
     void compileImpl() override {
@@ -206,16 +198,21 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         THOR_THROW_IF_FALSE(featureInput.has_value());
 
         const DataType dataType = featureInput.value().getDescriptor().getDataType();
-        THOR_THROW_IF_FALSE(nativeKernelSupportsDataType(dataType));
+        THOR_THROW_IF_FALSE(supportsDataType(dataType));
         if (raggedConfiguration.has_value()) {
             THOR_THROW_IF_FALSE(rowPartitionInput.has_value());
             validateRaggedTensorShape(featureInput.value());
         }
         // No random-state or keep-mask allocation: Philox is counter based and
         // backward regenerates the exact forward mask from the saved sequence.
+        if (training && probabilityOfDroppingOut > 0.0f) {
+            stampDropOutPlans(dataType);
+        }
     }
 
     void cleanup() override {
+        forwardPlan.reset();
+        backwardPlan.reset();
         nativeForwardSequenceForBackward.reset();
         raggedActiveValueCountForBackward.reset();
         lastForwardAppliedDropoutForLogicalWorkAccounting = false;
@@ -242,16 +239,8 @@ class DropOut : public Layer, public TrainingDropoutControllable {
                     const uint64_t forwardSequence = nativeForwardSequence++;
                     nativeForwardSequenceForBackward = forwardSequence;
                     if (activeElements > 0) {
-                        THOR_THROW_IF_FALSE(inputTensor.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
-                        ScopedGpu scopedGpu(inputTensor.value().getPlacement().getDeviceNum());
-                        launchDropOutForward(inputTensor.value().getMemPtr(),
-                                             outputTensor.value().getMemPtr(),
-                                             inputTensor.value().getDescriptor().getDataType(),
-                                             activeElements,
-                                             probabilityOfDroppingOut,
-                                             randomSeed,
-                                             forwardSequence,
-                                             stream);
+                        THOR_THROW_IF_FALSE(inputTensor.value() == featureInput.value() && outputTensor.value() == featureOutput.value());
+                        runDropOutPlan(forwardPlan, forwardScalars, forwardActiveCount, forwardSequence, activeRows, stream);
                     }
                 } else {
                     copyActivePrefix(inputTensor.value(), outputTensor.value(), activeElements, stream);
@@ -261,21 +250,10 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         }
 
         if (applyDropoutThisForward) {
-            THOR_THROW_IF_FALSE(inputTensor.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
-            ScopedGpu scopedGpu(inputTensor.value().getPlacement().getDeviceNum());
-
-            const DataType dataType = inputTensor.value().getDescriptor().getDataType();
-            THOR_THROW_IF_FALSE(nativeKernelSupportsDataType(dataType));
+            THOR_THROW_IF_FALSE(inputTensor.value() == featureInput.value() && outputTensor.value() == featureOutput.value());
             const uint64_t forwardSequence = nativeForwardSequence++;
             nativeForwardSequenceForBackward = forwardSequence;
-            launchDropOutForward(inputTensor.value().getMemPtr(),
-                                 outputTensor.value().getMemPtr(),
-                                 dataType,
-                                 inputTensor.value().getTotalNumElements(),
-                                 probabilityOfDroppingOut,
-                                 randomSeed,
-                                 forwardSequence,
-                                 stream);
+            runDropOutPlan(forwardPlan, forwardScalars, forwardActiveCount, forwardSequence, 0, stream);
         } else if (outputTensor.value() != inputTensor.value()) {
             outputTensor.value().copyFromAsync(inputTensor.value(), stream);
         }
@@ -312,18 +290,11 @@ class DropOut : public Layer, public TrainingDropoutControllable {
 
             if (applyDropout) {
                 if (activeElements > 0) {
-                    THOR_THROW_IF_FALSE(errorIn.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
-                    ScopedGpu scopedGpu(errorIn.value().getPlacement().getDeviceNum());
                     if (!nativeForwardSequenceForBackward.has_value())
                         throw std::runtime_error("Ragged DropOut backward is missing its forward Philox sequence.");
-                    launchDropOutBackward(errorIn.value().getMemPtr(),
-                                          errorOut.value().getMemPtr(),
-                                          errorIn.value().getDescriptor().getDataType(),
-                                          activeElements,
-                                          probabilityOfDroppingOut,
-                                          randomSeed,
-                                          nativeForwardSequenceForBackward.value(),
-                                          stream);
+                    THOR_THROW_IF_FALSE(errorIn.value() == errorInput.value() && errorOut.value() == errorOutput.value());
+                    runDropOutPlan(backwardPlan, backwardScalars, backwardActiveCount, nativeForwardSequenceForBackward.value(),
+                                   activeRows, stream);
                 }
                 nativeForwardSequenceForBackward.reset();
             } else {
@@ -348,21 +319,10 @@ class DropOut : public Layer, public TrainingDropoutControllable {
             return;
         }
 
-        THOR_THROW_IF_FALSE(errorIn.value().getPlacement().getMemDevice() == TensorPlacement::MemDevices::GPU);
-        ScopedGpu scopedGpu(errorIn.value().getPlacement().getDeviceNum());
-
-        const DataType dataType = errorIn.value().getDescriptor().getDataType();
-        THOR_THROW_IF_FALSE(nativeKernelSupportsDataType(dataType));
         if (!nativeForwardSequenceForBackward.has_value())
             throw std::runtime_error("DropOut backward is missing its forward Philox sequence.");
-        launchDropOutBackward(errorIn.value().getMemPtr(),
-                              errorOut.value().getMemPtr(),
-                              dataType,
-                              errorIn.value().getTotalNumElements(),
-                              probabilityOfDroppingOut,
-                              randomSeed,
-                              nativeForwardSequenceForBackward.value(),
-                              stream);
+        THOR_THROW_IF_FALSE(errorIn.value() == errorInput.value() && errorOut.value() == errorOutput.value());
+        runDropOutPlan(backwardPlan, backwardScalars, backwardActiveCount, nativeForwardSequenceForBackward.value(), 0, stream);
         nativeForwardSequenceForBackward.reset();
     }
 
@@ -387,6 +347,75 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     float getDropOutRate() const { return probabilityOfDroppingOut; }
 
    private:
+    // One INT64 device buffer per direction: [seed, sequence]. Forward and backward each write their own sequence (and
+    // their own active count) right before their run, so neither waits on the other's values.
+    struct DropOutScalars {
+        Tensor buffer;
+        [[nodiscard]] int64_t* seed() { return buffer.getMemPtr<int64_t>(); }
+        [[nodiscard]] int64_t* sequence() { return buffer.getMemPtr<int64_t>() + 1; }
+        [[nodiscard]] std::unordered_map<std::string, TensorScalarBinding> bindings() const {
+            return {{"seed", TensorScalarBinding{buffer, 0, DataType::INT64}},
+                    {"sequence", TensorScalarBinding{buffer, sizeof(int64_t), DataType::INT64}}};
+        }
+    };
+
+    // y = x.dropout(seed, sequence, p), over the active values when ragged (a device active-count extent the layer fills
+    // from the host row partition), stamped once for forward (featureInput -> featureOutput) and once for backward
+    // (errorInput -> errorOutput): dropout's gradient is dropout with the forward's mask.
+    void stampDropOutPlans(DataType dataType) {
+        const TensorPlacement placement = featureInput.value().getPlacement();
+        THOR_THROW_IF_FALSE(placement.getMemDevice() == TensorPlacement::MemDevices::GPU);
+        Expression y = Expression::input("x", dataType, dataType)
+                           .dropout(Expression::tensorRuntimeScalar("seed", DataType::INT64, DataType::INT64),
+                                    Expression::tensorRuntimeScalar("sequence", DataType::INT64, DataType::INT64),
+                                    probabilityOfDroppingOut)
+                           .withOutputDType(dataType);
+        if (raggedConfiguration.has_value()) {
+            y = y.withRaggedRuntimeExtent(Expression::input("active_count", DataType::UINT64, DataType::UINT64),
+                                          /*batch_size=*/1,
+                                          raggedConfiguration->fullCapacityRows,
+                                          raggedConfiguration->elementsPerValue,
+                                          RaggedRuntimeExtentSource::DEVICE_ACTIVE_COUNT);
+        }
+        const FusedEquation equation =
+            FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), placement.getDeviceNum());
+
+        auto stampPlan = [&](const Tensor& in, const Tensor& out, DropOutScalars& scalars, Tensor& activeCount) {
+            scalars.buffer = Tensor(placement, TensorDescriptor(DataType::INT64, {2}));
+            std::unordered_map<std::string, Tensor> inputs{{"x", in}};
+            if (raggedConfiguration.has_value()) {
+                activeCount = Tensor(placement, TensorDescriptor(DataType::UINT64, {1}));
+                inputs.emplace("active_count", activeCount);
+            }
+            // The seed is fixed once compiled; each run writes only its sequence (and active count).
+            launchSetInt64Pair(scalars.seed(), static_cast<int64_t>(randomSeed), scalars.sequence(), 0, stream);
+            return std::make_unique<StampedExecutionPlan>(equation.stamp(inputs, stream, scalars.bindings(), {{"y", out}}));
+        };
+        THOR_THROW_IF_FALSE(featureOutput.has_value() && featureOutput.value() != featureInput.value());
+        forwardPlan = stampPlan(featureInput.value(), featureOutput.value(), forwardScalars, forwardActiveCount);
+        if (errorInput.has_value() && errorOutput.has_value()) {
+            backwardPlan = stampPlan(errorInput.value(), errorOutput.value(), backwardScalars, backwardActiveCount);
+        }
+    }
+
+    void runDropOutPlan(const std::unique_ptr<StampedExecutionPlan>& plan,
+                        DropOutScalars& scalars,
+                        Tensor& activeCount,
+                        uint64_t sequence,
+                        uint64_t activeRows,
+                        Stream& runStream) {
+        if (plan == nullptr) throw std::runtime_error("DropOut has no stamped dropout plan for this direction.");
+        int64_t* second = scalars.sequence();
+        int64_t secondValue = static_cast<int64_t>(sequence);
+        if (raggedConfiguration.has_value()) {
+            second = static_cast<int64_t*>(activeCount.getMemPtr());
+            secondValue = static_cast<int64_t>(activeRows);
+        }
+        ScopedGpu scopedGpu(runStream.getGpuNum());
+        launchSetInt64Pair(scalars.sequence(), static_cast<int64_t>(sequence), second, secondValue, runStream);
+        plan->runOn(runStream);
+    }
+
     [[nodiscard]] uint64_t raggedLogicalByteCount(const std::optional<Tensor>& input,
                                                    const std::optional<Tensor>& output,
                                                    uint64_t validExampleCount) const noexcept {
@@ -501,6 +530,12 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     bool lastBackwardAppliedDropoutForLogicalWorkAccounting = false;
 
     uint64_t randomSeed = 0;
+    std::unique_ptr<StampedExecutionPlan> forwardPlan;
+    std::unique_ptr<StampedExecutionPlan> backwardPlan;
+    DropOutScalars forwardScalars;
+    DropOutScalars backwardScalars;
+    Tensor forwardActiveCount;
+    Tensor backwardActiveCount;
     uint64_t nativeForwardSequence = 0;
     std::optional<uint64_t> nativeForwardSequenceForBackward;
     std::optional<RaggedConfiguration> raggedConfiguration;

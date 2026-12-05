@@ -254,7 +254,7 @@ class AdaptiveLayerNorm(MultiConnectionLayer):
     def get_use_ragged(self) -> bool: ...
 
 class Attention(CustomLayer):
-    def __init__(self, network: thor.Network, query_input: object, key_input: object, value_input: object, num_heads: int, num_key_value_heads: int | None = None, head_dim: int | None = None, value_dim: int | None = None, output_features: int | None = None, has_bias: bool | None = False, mask_kind: str = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, use_rope: bool | None = False, rope_rotary_dim: int = 0, rope_base: float = 10000.0, rope_position_offset: int = 0, rope_interleaved: bool = False, rope_scaling_kind: str = 'none', rope_scaling_factor: float = 1.0, rope_original_max_position_embeddings: int = 0, rope_attention_factor: float | None = None, rope_yarn_beta_fast: float | None = 32.0, rope_yarn_beta_slow: float = 1.0, rope_llama3_low_freq_factor: float = 1.0, rope_llama3_high_freq_factor: float = 4.0, rope_long_rope_short_factors: Sequence[float] = [], rope_long_rope_long_factors: Sequence[float] = [], weights_data_type: thor.DataType | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, weights_initializer: thor.initializers.Initializer | None = None, bias_initializer: thor.initializers.Initializer | None = None, optimizer: thor.optimizers.Optimizer | None = None, rope_in_place: bool = False, sdpa_dropout_probability: float = 0.0, sdpa_dropout_seed: int | None = None, sdpa_dropout_offset: int | None = 0, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, score_bias_input: thor.Tensor | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, rope_query_position_offset: int | None = None, rope_key_position_offset: int | None = None, rope_query_position_offsets: thor.Tensor | None = None, rope_key_position_offsets: thor.Tensor | None = None, output_dropout_probability: float | None = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None, dropout_probability: float | None = None, dropout_seed: int | None = None, dropout_offset: int | None = None) -> None:
+    def __init__(self, network: thor.Network, query_input: object, key_input: object, value_input: object, num_heads: int, num_key_value_heads: int | None = None, head_dim: int | None = None, value_dim: int | None = None, output_features: int | None = None, has_bias: bool | None = False, mask_kind: str = 'none', diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, use_alibi_mask: bool = False, attention_scale: float | None = None, use_rope: bool | None = False, rope_rotary_dim: int = 0, rope_base: float = 10000.0, rope_position_offset: int = 0, rope_interleaved: bool = False, rope_scaling_kind: str = 'none', rope_scaling_factor: float = 1.0, rope_original_max_position_embeddings: int = 0, rope_attention_factor: float | None = None, rope_yarn_beta_fast: float | None = 32.0, rope_yarn_beta_slow: float = 1.0, rope_llama3_low_freq_factor: float = 1.0, rope_llama3_high_freq_factor: float = 4.0, rope_long_rope_short_factors: Sequence[float] = [], rope_long_rope_long_factors: Sequence[float] = [], weights_data_type: thor.DataType | None = None, compute_data_type: thor.DataType | None = thor.DataType.fp32, output_data_type: thor.DataType | None = None, weights_initializer: thor.initializers.Initializer | None = None, bias_initializer: thor.initializers.Initializer | None = None, optimizer: thor.optimizers.Optimizer | None = None, rope_in_place: bool = False, sdpa_dropout_probability: float = 0.0, sdpa_dropout_seed: int | None = None, sdpa_dropout_offset: int | None = 0, query_sequence_lengths: thor.Tensor | None = None, key_value_sequence_lengths: thor.Tensor | None = None, score_bias_input: thor.Tensor | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, rope_query_position_offset: int | None = None, rope_key_position_offset: int | None = None, rope_query_position_offsets: thor.Tensor | None = None, rope_key_position_offsets: thor.Tensor | None = None, output_dropout_probability: float | None = 0.0, output_dropout_seed: int | None = None, residual_input: object | None = None) -> None:
         """
         Public transformer attention layer built from learned Q/K/V/O projections and the
         cuDNN scaled-dot-product attention stage.
@@ -306,8 +306,7 @@ class Attention(CustomLayer):
           output shape, storage dtype, and placement; Thor does not insert conversions.
         * ``sdpa_dropout_probability``, ``sdpa_dropout_seed``, and ``sdpa_dropout_offset``
           control cuDNN Philox dropout on the SDPA probability matrix. Thor advances the
-          runtime offset by ``B * Hq * Sq * Skv``. The legacy ``dropout_probability``,
-          ``dropout_seed``, and ``dropout_offset`` keywords remain accepted as aliases.
+          runtime offset by ``B * Hq * Sq * Skv``.
         * A dropout seed left as None (the default) is taken, for each stamp, from the
           network's seed (``Network.seed``): a seeded network repeats its masks, an unseeded
           one draws fresh ones. Layers and their two dropouts get independent seeds. A
@@ -394,8 +393,6 @@ class Attention(CustomLayer):
 
     def get_sdpa_dropout_probability(self) -> float: ...
 
-    def get_dropout_probability(self) -> float: ...
-
     def set_training_dropout_enabled(self, enabled: bool) -> None: ...
 
     def is_training_dropout_enabled(self) -> bool: ...
@@ -403,10 +400,6 @@ class Attention(CustomLayer):
     def get_sdpa_dropout_seed(self) -> int | None: ...
 
     def get_sdpa_dropout_offset(self) -> int: ...
-
-    def get_dropout_seed(self) -> int | None: ...
-
-    def get_dropout_offset(self) -> int: ...
 
     def get_output_dropout_probability(self) -> float: ...
 
@@ -459,9 +452,13 @@ class BatchNormalization(TrainableLayer):
     feature_input : thor.Tensor
         Input feature tensor for this layer.
     exponential_running_average_factor : float
-        FIXME.
+        Steady-state factor for updating the running mean and variance:
+        running = running * (1 - factor) + batch_statistic * factor. Training starts
+        with an exact cumulative average (factor 1 / batches seen) until that falls
+        below this value. Default 0.05.
     epsilon : float
-        FIXME.
+        Added to the variance before the square root in the normalization; at least
+        1e-5. Default 1e-4.
     """
 
     def __init__(self, network: thor.Network, feature_input: thor.Tensor, exponential_running_average_factor: float = 0.05, epsilon: float = 9.999999747378752e-05) -> None: ...
@@ -550,10 +547,31 @@ class Convolution1d(TrainableLayer):
 
     Dense inputs retain the existing padding surface: ``"valid"``, ``"same"``
     (SAME_UPPER), ``"causal"``, or an explicit ``(left, right)`` pair. Ragged
-    inputs deliberately support only stride-1 causal convolution and preserve
-    the exact input row partition while changing the trailing channel count.
-    The ragged path lowers to Thor's qualified ragged causal Conv1D backend; it
-    does not materialize a dense tensor or an im2col/unfold temporary.
+    inputs support stride-1 ``"causal"`` convolution, and ``"same"`` for
+    channel-mixing (every group count but depthwise) and depthwise convolutions;
+    both preserve the exact input row partition while changing the trailing
+    channel count.
+    Depthwise convolutions (``groups`` equal to the input and output channels),
+    and dense convolutions with up to 8 channels a group in and out and at most 28
+    taps (the larger channel count times the kernel width: 7 taps at 4 channels,
+    3 at 8),
+    in fp16, bf16 or fp32 with a pointwise
+    activation and epilogue, run on Thor's direct kernels: one launch per
+    direction, the bias and activation in the same launch, and no library plan
+    selection at placement (``get_uses_direct_kernel()``).
+    Ragged channel-mixing convolutions (every group count but depthwise) in fp16,
+    bf16 or fp32 run as one GEMM on the packed values and a fold along each row,
+    with the bias and a pointwise activation in the fold
+    (``get_uses_mixing_gemm()``): the cost follows the active values, there is no
+    padded batch and no library plan selection at placement, and fp32 storage
+    computes on TensorFloat-32. With groups the GEMM is by group, each group's
+    input channels into its own outputs. Such a layer holds its weights as the GEMM
+    reads them, ``[input_channels, filter_width * m]`` with ``m =
+    num_output_channels / groups``: element ``[ci, k * m + c]`` is tap ``k`` from
+    input channel ``ci`` to output channel ``c`` of its group (with one group,
+    ``[ci, k * num_output_channels + co]``). Every other layer's weights are
+    ``[num_output_channels, input_channels / groups, filter_width]``.
+    Other convolutions run on cuDNN.
     ``compute_data_type=thor.DataType.fp32`` requests strict FP32 convolution
     math. ``thor.DataType.tf32`` explicitly permits TensorFloat-32 execution
     for FP32 input, weight, and output storage.
@@ -570,6 +588,10 @@ class Convolution1d(TrainableLayer):
     def get_feature_output(self) -> object: ...
 
     def get_use_ragged(self) -> bool: ...
+
+    def get_uses_direct_kernel(self) -> bool: ...
+
+    def get_uses_mixing_gemm(self) -> bool: ...
 
     def get_compute_data_type(self) -> thor.DataType: ...
 
@@ -674,10 +696,7 @@ class Convolution3d(TrainableLayer):
     batch dimension and uses NCDHW. ``padding`` accepts ``"valid"``,
     ``"same"``/``"same_upper"`` (SAME_UPPER), or explicit
     ``(front, back, top, bottom, left, right)`` padding. ``dilation`` accepts
-    either one positive integer or ``(depth, height, width)``. The legacy
-    ``depth_padding``, ``vertical_padding``, and ``horizontal_padding``
-    arguments remain compatibility aliases for symmetric explicit padding
-    when ``padding`` is omitted. ``groups`` partitions input and output
+    either one positive integer or ``(depth, height, width)``. ``groups`` partitions input and output
     channels using standard grouped-convolution semantics. Activations are stitched into the
     expression before the implementation CustomLayer is constructed.
     ``epilogue`` may be a ``thor.physical.Expression`` built from
@@ -687,7 +706,7 @@ class Convolution3d(TrainableLayer):
     for FP32 input, weight, and output storage.
     """
 
-    def __init__(self, network: thor.Network, feature_input: thor.Tensor, num_output_channels: int, filter_depth: int, filter_height: int, filter_width: int, depth_stride: int = 1, vertical_stride: int = 1, horizontal_stride: int = 1, depth_padding: int = 0, vertical_padding: int = 0, horizontal_padding: int = 0, has_bias: bool = True, activation: object | None = '__thor_default_activation__', weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, groups: int = 1, compute_data_type: thor.DataType = thor.DataType.fp32, padding: object = 'valid', dilation: object = 1) -> None: ...
+    def __init__(self, network: thor.Network, feature_input: thor.Tensor, num_output_channels: int, filter_depth: int, filter_height: int, filter_width: int, depth_stride: int = 1, vertical_stride: int = 1, horizontal_stride: int = 1, has_bias: bool = True, activation: object | None = '__thor_default_activation__', weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, groups: int = 1, compute_data_type: thor.DataType = thor.DataType.fp32, padding: object = 'valid', dilation: object = 1) -> None: ...
 
     @staticmethod
     def epilogue_input(output_dtype: object | None = None, compute_dtype: object | None = None) -> thor.physical.Expression:

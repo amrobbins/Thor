@@ -135,10 +135,9 @@ TEST(AttentionWorkspaceOwnership, EquivalentOperationsShareOnlySelectionAndSurvi
     ASSERT_EQ(attention.cachedSelectionCount(), 2U);
     EXPECT_EQ(forwardPlanA.selection(), forwardPlanB.selection());
     EXPECT_EQ(backwardPlanA.selection(), backwardPlanB.selection());
-    EXPECT_EQ(forwardPlanA.selection().usesSerializedReplay(), true);
-    EXPECT_EQ(backwardPlanA.selection().usesSerializedReplay(), true);
-    EXPECT_EQ(forwardPlanA.selection().engine_id, -1);
-    EXPECT_EQ(backwardPlanA.selection().engine_id, -1);
+    // Thor's contest publishes the winner's engine/knob recipe (serialized only when its knobs are not replayable).
+    EXPECT_GE(forwardPlanA.selection().engine_id, 0);
+    EXPECT_GE(backwardPlanA.selection().engine_id, 0);
     EXPECT_NE(forwardPlanA.executableId(), forwardPlanB.executableId());
     EXPECT_NE(backwardPlanA.executableId(), backwardPlanB.executableId());
 

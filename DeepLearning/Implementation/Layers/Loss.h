@@ -253,6 +253,7 @@ class Loss : public Layer {
             finishBatchCardinality();
 
             const auto inferStart = emitDiagnostics ? layerSubmitDiagnosticNow() : LayerSubmitDiagnosticTimePoint();
+            gradientWantedThisPass = gradientWantedFor(validationPass);
             infer(featureInput, featureOutput, stream);
             maskInvalidLossTail();
             maskInvalidProbabilitiesTail();
@@ -454,6 +455,16 @@ class Loss : public Layer {
     void waitForLabelsReady() { stream.waitFor(labelsStream, labelsReadyEvent); }
     void markLabelsReusableAfterCompute() { labelsStream.waitFor(stream, labelsReusableEvent); }
 
+    // Whether a backward pass follows this forward pass and reads the prediction gradient: a training pass of an
+    // active loss. Validation passes and inactive losses compute the loss alone.
+    [[nodiscard]] bool gradientWantedFor(bool validationPass) const {
+        return !isInferenceOnly() && !validationPass && trainingActive;
+    }
+    // Set by forward() before infer() (and by subclasses that run infer() from their own forward). A loss that writes
+    // its gradient in infer() writes it only when this is true. True outside a forward pass, so a direct infer() call
+    // computes everything as before.
+    bool gradientWantedThisPass = true;
+
     bool featureInputReceived;
     bool labelsReceived;
     bool trainingActive = true;
@@ -512,13 +523,20 @@ class Loss : public Layer {
         zeroInvalidBatchTail(tensor, validExampleCount, stream);
     }
 
+    // A loss whose infer() already leaves a partial batch's raw loss rows past its valid examples at zero, or whose
+    // prediction-gradient tensor needs no zeroed tail (because infer() zeroes it, or nothing reads it), overrides these
+    // so the separate zeroing launch is skipped.
+    virtual bool lossTailNeedsZeroing() const { return true; }
+    virtual bool predictionGradientTailNeedsZeroing() const { return true; }
+
     void maskInvalidLossTail() {
         THOR_THROW_IF_FALSE(featureOutput.has_value());
-        maskInvalidBatchTail(featureOutput.value(), "the raw loss tensor");
+        if (lossTailNeedsZeroing())
+            maskInvalidBatchTail(featureOutput.value(), "the raw loss tensor");
     }
 
     void maskInvalidPredictionGradientTail() {
-        if (errorOutput.has_value())
+        if (errorOutput.has_value() && predictionGradientTailNeedsZeroing())
             maskInvalidBatchTail(errorOutput.value(), "the prediction-gradient tensor");
     }
 

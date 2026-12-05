@@ -568,15 +568,21 @@ void validateStridedBatchLayoutForGemm(const CublasStridedBatchConfig &batchConf
         return;
     }
 
-    // Only D is written, so only D's batches must not overlap: its stride must step past a whole matrix. A, B and C are
-    // read, so any stride works: zero (broadcast), or one under the matrix's span when the matrices interleave (an
+    // Only D is written, so only D's batches must not overlap. Either its stride steps past a whole matrix, or the batches
+    // are column blocks of the rows of one row-major matrix: each block within its stride, and all of them within the
+    // leading dimension (a grouped convolution's GEMM by group, written straight into the packed rows; 1871). A, B and C
+    // are read, so any stride works: zero (broadcast), or one under the matrix's span when the matrices interleave (an
     // einsum's bqhd heads, a column block of each row; Expression's BatchedMatmulPlan, 1764). Their storage is still
     // checked against the whole batch (stridedBatchStorageSpanElements). A C that is D has D's stride.
     (void)matrixStorageSpanElements(rowsA, colsA, ldA);
     (void)matrixStorageSpanElements(rowsB, colsB, ldB);
     (void)matrixStorageSpanElements(rowsC, colsC, ldC);
     const uint64_t spanD = matrixStorageSpanElements(rowsD, colsD, ldD);
-    THOR_THROW_IF_FALSE(static_cast<uint64_t>(batchConfig.strideD) >= spanD);
+    const uint64_t strideD = static_cast<uint64_t>(batchConfig.strideD);
+    const bool columnBlocksOfD = static_cast<uint64_t>(colsD) <= strideD &&
+                                 (static_cast<uint64_t>(batchConfig.batchCount) - 1) * strideD + static_cast<uint64_t>(colsD) <=
+                                     static_cast<uint64_t>(ldD);
+    THOR_THROW_IF_FALSE(strideD >= spanD || columnBlocksOfD);
 }
 
 uint64_t cudaDataTypeSizeInBytes(cudaDataType_t dataType) {
@@ -2069,22 +2075,6 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
     return plan;
 }
 
-void CublasMatrixMultiply::runGemmWithEpiloguePlan(Tensor A,
-                                                   Tensor B,
-                                                   std::optional<Tensor> addend,
-                                                   Tensor D,
-                                                   const float *alpha,
-                                                   const float *beta,
-                                                   Stream stream,
-                                                   CublasScalarPointerMode pointerMode,
-                                                   std::optional<Tensor> workspace,
-                                                   const LtMatmulPlan& plan,
-                                                   bool addendIsBiasVector,
-                                                   std::optional<Tensor> forwardEpilogueAux) {
-    plan.runGemmWithEpilogue(
-        A, B, addend, D, alpha, beta, stream, pointerMode, workspace, addendIsBiasVector, forwardEpilogueAux);
-}
-
 std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan(
     int gpuNum,
     const int32_t A_rows,
@@ -2201,136 +2191,6 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
     CHECK_CUBLAS(cublasLtMatrixLayoutSetAttribute(plan->d_desc, CUBLASLT_MATRIX_LAYOUT_LD, &ld, sizeof(ld)));
     lt_matmul_plan_build_count.fetch_add(1, std::memory_order_relaxed);
     return plan;
-}
-
-void CublasMatrixMultiply::runGemmWithBackwardEpiloguePlan(Tensor A,
-                                                           Tensor B,
-                                                           std::optional<Tensor> addend,
-                                                           Tensor epilogueAux,
-                                                           Tensor D,
-                                                           const float *alpha,
-                                                           const float *beta,
-                                                           Stream stream,
-                                                           CublasScalarPointerMode pointerMode,
-                                                           std::optional<Tensor> workspace,
-                                                           const LtMatmulPlan& plan) {
-    (void)epilogueAux;
-    plan.runGemmWithBackwardEpilogue(A, B, addend, D, alpha, beta, stream, pointerMode, workspace);
-}
-
-void CublasMatrixMultiply::gemmWithEpilogueUsingHeuristicKernelChoice(
-    Tensor A,
-    Tensor B,
-    std::optional<Tensor> addend,
-    Tensor D,
-    const int32_t A_rows,
-    const int32_t A_cols,
-    const int32_t B_rows,
-    const int32_t B_cols,
-    bool transposeA,
-    bool transposeB,
-    const float *alpha,
-    const float *beta,
-    const MatmulDataTypes dataTypes,
-    EpilogueFusion epilogue,
-    bool addendIsBiasVector,
-    Stream stream,
-    CublasScalarPointerMode pointerMode,
-    std::optional<Tensor> workspace,
-    std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> selectedAlgorithm) {
-    const int32_t C_rows = (transposeA == false ? A_rows : A_cols);
-    const int32_t C_cols = (transposeB == false ? B_cols : B_rows);
-    const int32_t D_rows = C_rows;
-    const int32_t D_cols = C_cols;
-    const int32_t ld_A = A.getDimensions()[1];
-    const int32_t ld_B = B.getDimensions()[1];
-    const int32_t ld_D = D.getDimensions()[1];
-    const int32_t ld_C = (addend.has_value() && !addendIsBiasVector) ? addend.value().getDimensions()[1] : ld_D;
-
-    THOR_THROW_IF_FALSE(A.getDimensions().size() == 2);
-    THOR_THROW_IF_FALSE(B.getDimensions().size() == 2);
-    THOR_THROW_IF_FALSE(D.getDimensions().size() == 2);
-    THOR_THROW_IF_FALSE(A.getDimensions()[0] == static_cast<uint32_t>(A_rows));
-    THOR_THROW_IF_FALSE(A.getDimensions()[1] == static_cast<uint32_t>(ld_A));
-    THOR_THROW_IF_FALSE(B.getDimensions()[0] == static_cast<uint32_t>(B_rows));
-    THOR_THROW_IF_FALSE(B.getDimensions()[1] == static_cast<uint32_t>(ld_B));
-    THOR_THROW_IF_FALSE(D.getDimensions()[0] == static_cast<uint32_t>(D_rows));
-    THOR_THROW_IF_FALSE(D.getDimensions()[1] == static_cast<uint32_t>(ld_D));
-
-    if (addendIsBiasVector) {
-        THOR_THROW_IF_FALSE(addend.has_value());
-        THOR_THROW_IF_FALSE(addend.value().getDimensions().size() == 1);
-        THOR_THROW_IF_FALSE(addend.value().getDimensions()[0] == static_cast<uint64_t>(D_cols));
-        THOR_THROW_IF_FALSE(addend.value().getDescriptor().getDataType() == D.getDescriptor().getDataType());
-    } else if (addend.has_value()) {
-        THOR_THROW_IF_FALSE(addend.value().getDimensions().size() == 2);
-        THOR_THROW_IF_FALSE(addend.value().getDimensions()[0] == static_cast<uint64_t>(D_rows));
-        THOR_THROW_IF_FALSE(addend.value().getDimensions()[1] == static_cast<uint64_t>(ld_C));
-    }
-
-    const std::optional<uint64_t> workspaceLimitBytes = workspace.has_value()
-                                                            ? std::optional<uint64_t>(workspace.value().getArraySizeInBytes())
-                                                            : std::optional<uint64_t>(0);
-    auto plan = buildGemmWithEpiloguePlan(stream.getGpuNum(),
-                                          A_rows,
-                                          A_cols,
-                                          B_rows,
-                                          B_cols,
-                                          ld_A,
-                                          ld_B,
-                                          ld_C,
-                                          ld_D,
-                                          transposeA,
-                                          transposeB,
-                                          dataTypes,
-                                          epilogue,
-                                          addend,
-                                          addendIsBiasVector,
-                                          selectedAlgorithm,
-                                          workspaceLimitBytes,
-                                          std::nullopt,
-                                          CublasKernel::operandAlignmentOf(A, B, matrixAddendOr(addend, addendIsBiasVector, D), D));
-    if (!plan) {
-        throw std::runtime_error("Unable to build cuBLASLt epilogue GEMM plan for legacy heuristic wrapper.");
-    }
-    plan->requireOperandAlignment(A, B, matrixAddendOr(addend, addendIsBiasVector, D), D);
-    plan->runGemmWithEpilogue(A, B, addend, D, alpha, beta, stream, pointerMode, workspace, addendIsBiasVector);
-}
-
-void CublasMatrixMultiply::gemmWithBiasUsingHeuristicKernelChoice(Tensor A,
-                                                                  Tensor B,
-                                                                  Tensor bias,
-                                                                  Tensor D,
-                                                                  const int32_t A_rows,
-                                                                  const int32_t A_cols,
-                                                                  const int32_t B_rows,
-                                                                  const int32_t B_cols,
-                                                                  bool transposeA,
-                                                                  bool transposeB,
-                                                                  const float *alpha,
-                                                                  const MatmulDataTypes dataTypes,
-                                                                  Stream stream,
-                                                                  CublasScalarPointerMode pointerMode,
-                                                                  std::optional<Tensor> workspace) {
-    const float betaOne = 1.0f;
-    gemmWithEpilogueUsingHeuristicKernelChoice(A,
-                                               B,
-                                               bias,
-                                               D,
-                                               A_rows,
-                                               A_cols,
-                                               B_rows,
-                                               B_cols,
-                                               transposeA,
-                                               transposeB,
-                                               alpha,
-                                               &betaOne,
-                                               dataTypes,
-                                               EpilogueFusion::Default,
-                                               true,
-                                               stream,
-                                               pointerMode,
-                                               workspace);
 }
 
 static cublasLtEpilogue_t toCublasLtBackwardEpilogue(CublasMatrixMultiply::BackwardEpilogueFusion epilogue, bool hasBgrad) {
@@ -3361,46 +3221,6 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
     return chooseLtMatmulAlgorithmSelection(selections.value(), maxWorkspaceSizeInBytes);
 }
 
-uint64_t CublasMatrixMultiply::getGemmWithEpilogueWorkspaceSizeInBytes(int gpuNum,
-                                                                       const int32_t A_rows,
-                                                                       const int32_t A_cols,
-                                                                       const int32_t B_rows,
-                                                                       const int32_t B_cols,
-                                                                       const int32_t ld_A,
-                                                                       const int32_t ld_B,
-                                                                       const int32_t ld_C,
-                                                                       const int32_t ld_D,
-                                                                       bool transposeA,
-                                                                       bool transposeB,
-                                                                       const MatmulDataTypes dataTypes,
-                                                                       EpilogueFusion epilogue,
-                                                                       bool hasAddend,
-                                                                       bool addendIsBiasVector,
-                                                                       bool &kernelWillRunOnGpu,
-                                                                       CublasOperandAlignment alignment) {
-    auto selection = selectGemmWithEpilogueAlgorithm(gpuNum,
-                                                     A_rows,
-                                                     A_cols,
-                                                     B_rows,
-                                                     B_cols,
-                                                     ld_A,
-                                                     ld_B,
-                                                     ld_C,
-                                                     ld_D,
-                                                     transposeA,
-                                                     transposeB,
-                                                     dataTypes,
-                                                     epilogue,
-                                                     hasAddend,
-                                                     addendIsBiasVector,
-                                                     std::nullopt,
-                                                     false,
-                                                     0,
-                                                     alignment);
-    kernelWillRunOnGpu = selection.has_value();
-    return selection.has_value() ? selection->workspace_size_in_bytes : 0;
-}
-
 std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMultiply::selectGemmWithBackwardEpilogueAlgorithm(
     int gpuNum,
     const int32_t A_rows,
@@ -3727,44 +3547,6 @@ void CublasMatrixMultiply::gemmWithBackwardEpilogueUsingHeuristicKernelChoice(
     plan->runGemmWithBackwardEpilogue(A, B, addend, D, alpha, beta, stream, pointerMode, workspace);
 }
 
-void CublasMatrixMultiply::gemmWithDReluUsingHeuristicKernelChoice(Tensor A,
-                                                                   Tensor B,
-                                                                   std::optional<Tensor> addend,
-                                                                   Tensor reluAux,
-                                                                   Tensor D,
-                                                                   const int32_t A_rows,
-                                                                   const int32_t A_cols,
-                                                                   const int32_t B_rows,
-                                                                   const int32_t B_cols,
-                                                                   bool transposeA,
-                                                                   bool transposeB,
-                                                                   const float *alpha,
-                                                                   const float *beta,
-                                                                   const MatmulDataTypes dataTypes,
-                                                                   Stream stream,
-                                                                   CublasScalarPointerMode pointerMode,
-                                                                   std::optional<Tensor> workspace) {
-    gemmWithBackwardEpilogueUsingHeuristicKernelChoice(A,
-                                                       B,
-                                                       addend,
-                                                       reluAux,
-                                                       D,
-                                                       std::nullopt,
-                                                       A_rows,
-                                                       A_cols,
-                                                       B_rows,
-                                                       B_cols,
-                                                       transposeA,
-                                                       transposeB,
-                                                       alpha,
-                                                       beta,
-                                                       dataTypes,
-                                                       BackwardEpilogueFusion::DRelu,
-                                                       stream,
-                                                       pointerMode,
-                                                       workspace);
-}
-
 void CublasMatrixMultiply::gemmWithDGeluUsingHeuristicKernelChoice(Tensor A,
                                                                    Tensor B,
                                                                    std::optional<Tensor> addend,
@@ -3798,45 +3580,6 @@ void CublasMatrixMultiply::gemmWithDGeluUsingHeuristicKernelChoice(Tensor A,
                                                        beta,
                                                        dataTypes,
                                                        BackwardEpilogueFusion::DGelu,
-                                                       stream,
-                                                       pointerMode,
-                                                       workspace);
-}
-
-void CublasMatrixMultiply::gemmWithDReluBgradUsingHeuristicKernelChoice(Tensor A,
-                                                                        Tensor B,
-                                                                        std::optional<Tensor> addend,
-                                                                        Tensor reluAux,
-                                                                        Tensor D,
-                                                                        Tensor biasGradient,
-                                                                        const int32_t A_rows,
-                                                                        const int32_t A_cols,
-                                                                        const int32_t B_rows,
-                                                                        const int32_t B_cols,
-                                                                        bool transposeA,
-                                                                        bool transposeB,
-                                                                        const float *alpha,
-                                                                        const float *beta,
-                                                                        const MatmulDataTypes dataTypes,
-                                                                        Stream stream,
-                                                                        CublasScalarPointerMode pointerMode,
-                                                                        std::optional<Tensor> workspace) {
-    gemmWithBackwardEpilogueUsingHeuristicKernelChoice(A,
-                                                       B,
-                                                       addend,
-                                                       reluAux,
-                                                       D,
-                                                       biasGradient,
-                                                       A_rows,
-                                                       A_cols,
-                                                       B_rows,
-                                                       B_cols,
-                                                       transposeA,
-                                                       transposeB,
-                                                       alpha,
-                                                       beta,
-                                                       dataTypes,
-                                                       BackwardEpilogueFusion::DRelu,
                                                        stream,
                                                        pointerMode,
                                                        workspace);
@@ -4435,6 +4178,11 @@ unsigned int CublasMatrixMultiply::getStridedBatchedGemmWorkspaceSizeInBytes(int
     return kernel.getWorkspaceSizeInBytes(gpuNum, kernelWillRunOnGpu);
 }
 
+CublasMatrixMultiply::ContestDiagnostics &CublasMatrixMultiply::contestDiagnosticsForTests() {
+    static ContestDiagnostics diagnostics;
+    return diagnostics;
+}
+
 bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                    const int rowsA,
                                                    const int colsA,
@@ -4483,19 +4231,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     if (printResults)
         optimizationStartEvent = stream.putEvent(true);
 
-    double opSize =
-        static_cast<double>(rowsA) * static_cast<double>(colsA) * static_cast<double>(finalColsC) * batchConfig.batchCount;
-    double targetCount;
-    if (opSize < pow(1024.0, 3)) {
-        targetCount = 10000;
-    } else {
-        // Following equation from best fit line from https://www.socscistatistics.com/tests/regression/default.aspx
-        targetCount = -0.000000052825 * opSize + 550;
-    }
-    if (printResults)
-        printf("target initial contestants %lf\n", targetCount);
-    // unsigned int initialContestantCount = maxl(100, targetCount);
-    uint32_t initialContestantCount = 100;
+    constexpr uint32_t initialContestantCount = 100;
 
     constexpr int initialRun = 5;
     constexpr int finalRun = 20;
@@ -4718,10 +4454,11 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     workspace.reserve(numWorkspaceInstances);
     for (int i = 0; i < numInstances; ++i) {
         if (batchConfig.isBatched()) {
-            A.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.A, {storageA}));
-            B.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.B, {storageB}));
-            C.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.C, {storageC}));
-            D.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.D, {storageD}));
+            const uint64_t *slack = contestDiagnosticsForTests().slackElements;
+            A.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.A, {storageA + slack[0]}));
+            B.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.B, {storageB + slack[1]}));
+            C.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.C, {storageC + slack[2]}));
+            D.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.D, {storageD + slack[3]}));
         } else {
             A.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum),
                            TensorDescriptor(dataTypes.A, {(uint64_t)rowsA, (uint64_t)ldA}));
@@ -4744,6 +4481,28 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     touchContestTensors(workspace, stream);
     stream.synchronize();
 
+    // Diagnostics: the launch about to run is recorded, and (afterContestLaunch) waited for.
+    ContestDiagnostics &contestDiagnostics = contestDiagnosticsForTests();
+    auto traceContestLaunch = [&](CublasKernel &kernel, long instance, const char *phase) {
+        if (contestDiagnostics.synchronous) {
+            contestDiagnostics.lastLaunch =
+                std::string(phase) + " on operand instance " + std::to_string(instance) + " of " + std::to_string(numInstances) + ": " + kernel.toString(gpuNum);
+        }
+    };
+    auto afterContestLaunch = [&]() {
+        if (contestDiagnostics.synchronous)
+            stream.synchronize();
+    };
+
+    if (contestDiagnostics.eachCandidate) {
+        for (CublasKernel &candidate : kernels) {
+            contestDiagnostics.eachCandidate(candidate);
+        }
+        if (contestDiagnostics.stopAfterCandidates) {
+            throw ContestStopped();
+        }
+    }
+
     vector<CublasKernel> prunedKernels;
     if (kernels.size() > initialContestantCount) {
         // Prune all but initialContestantCount provably working kernels
@@ -4763,6 +4522,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         for (unsigned int i = 0; i < kernels.size() && (abs(TARGET_WAVES - kernels[i].getWavesCount(gpuNum)) <= maxWavesDiff ||
                                                         prunedKernels.size() < initialContestantCount);
              ++i) {
+            traceContestLaunch(kernels[i], 0, "first run");
             cublasStatus = kernels[i].runWithoutChecks(
                 A[0], B[0], C[0], D[0], workspace[0], &ONE, &ZERO, stream, CublasScalarPointerMode::Host, fp8Scales);
             if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
@@ -4778,6 +4538,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         const float ONE = 1.0f;
         const float ZERO = 0.0f;
         for (unsigned int i = 0; i < kernels.size(); ++i) {
+            traceContestLaunch(kernels[i], 0, "first run");
             cublasStatus = kernels[i].runWithoutChecks(
                 A[0], B[0], C[0], D[0], workspace[0], &ONE, &ZERO, stream, CublasScalarPointerMode::Host, fp8Scales);
             if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
@@ -4810,16 +4571,19 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     const float ONE = 1.0f;
     const float ZERO = 0.0f;
     for (int i = 0; i < 5; ++i) {
-        kernels[nextWarmupKernelIndex()].runWithoutChecks(A[tensorInstance],
-                                                          B[tensorInstance],
-                                                          C[tensorInstance],
-                                                          D[tensorInstance],
-                                                          workspace[workspaceInstance],
-                                                          &ONE,
-                                                          &ZERO,
-                                                          stream,
-                                                          CublasScalarPointerMode::Host,
-                                                          fp8Scales);
+        CublasKernel &warmupKernel = kernels[nextWarmupKernelIndex()];
+        traceContestLaunch(warmupKernel, tensorInstance, "warm-up");
+        warmupKernel.runWithoutChecks(A[tensorInstance],
+                                      B[tensorInstance],
+                                      C[tensorInstance],
+                                      D[tensorInstance],
+                                      workspace[workspaceInstance],
+                                      &ONE,
+                                      &ZERO,
+                                      stream,
+                                      CublasScalarPointerMode::Host,
+                                      fp8Scales);
+        afterContestLaunch();
         tensorInstance += 1;
         if (tensorInstance >= numInstances)
             tensorInstance = 0;
@@ -4842,16 +4606,19 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
 
         warmupLaunches += static_cast<uint64_t>(kernelsToExecute);
         for (int i = 0; i < kernelsToExecute; ++i) {
-            kernels[nextWarmupKernelIndex()].runWithoutChecks(A[tensorInstance],
-                                                              B[tensorInstance],
-                                                              C[tensorInstance],
-                                                              D[tensorInstance],
-                                                              workspace[workspaceInstance],
-                                                              &ONE,
-                                                              &ZERO,
-                                                              stream,
-                                                              CublasScalarPointerMode::Host,
-                                                              fp8Scales);
+            CublasKernel &warmupKernel = kernels[nextWarmupKernelIndex()];
+            traceContestLaunch(warmupKernel, tensorInstance, "warm-up");
+            warmupKernel.runWithoutChecks(A[tensorInstance],
+                                          B[tensorInstance],
+                                          C[tensorInstance],
+                                          D[tensorInstance],
+                                          workspace[workspaceInstance],
+                                          &ONE,
+                                          &ZERO,
+                                          stream,
+                                          CublasScalarPointerMode::Host,
+                                          fp8Scales);
+            afterContestLaunch();
             tensorInstance += 1;
             if (tensorInstance >= numInstances)
                 tensorInstance = 0;
@@ -4875,6 +4642,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     auto launchKernel = [&](size_t kernelIndex) -> bool {
         const int launchedTensorInstance = tensorInstance;
         const int launchedWorkspaceInstance = workspaceInstance;
+        traceContestLaunch(kernels[kernelIndex], tensorInstance, "timed run");
         const cublasStatus_t status = kernels[kernelIndex].runWithoutChecks(A[tensorInstance],
                                                                             B[tensorInstance],
                                                                             C[tensorInstance],
@@ -4885,6 +4653,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                                             stream,
                                                                             CublasScalarPointerMode::Host,
                                                                             fp8Scales);
+        afterContestLaunch();
         tensorInstance += 1;
         if (tensorInstance >= numInstances)
             tensorInstance = 0;
@@ -4997,83 +4766,6 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     }
 
     return bestKernelHasWorkspace;
-}
-
-void CublasMatrixMultiply::getSupportedCublasAlgorithms(const OperationType &operationType,
-                                                        vector<cublasLtMatmulAlgo_t> &supportedAlgorithms,
-                                                        vector<int> &supportedAlgorithmIds,
-                                                        CublasKernelRequirement cublasKernelRequirement,
-                                                        int gpuNum) {
-    cublasStatus_t cublasStatus;
-
-    vector<int> allSupportedAlgorithmIds;
-
-    int numRequestedAlgos = 1000;
-    int numReturnedAlgos = 1001;
-    while (numReturnedAlgos >= numRequestedAlgos) {
-        numRequestedAlgos *= 2;
-        allSupportedAlgorithmIds = vector<int>(numRequestedAlgos);
-
-        CHECK_CUBLAS(cublasLtMatmulAlgoGetIds(compileTimeCublasLtHandle(gpuNum),
-                                              operationType.computeDataType,
-                                              operationType.scaleDataType,
-                                              operationType.ADataType,
-                                              operationType.BDataType,
-                                              operationType.CDataType,
-                                              operationType.DDataType,
-                                              numRequestedAlgos,
-                                              allSupportedAlgorithmIds.data(),
-                                              &numReturnedAlgos));
-    }
-
-    for (int i = 0; i < numReturnedAlgos; ++i) {
-        cublasLtMatmulAlgo_t algo;
-        cublasStatus = cublasLtMatmulAlgoInit(compileTimeCublasLtHandle(gpuNum),
-                                              operationType.computeDataType,
-                                              operationType.scaleDataType,
-                                              operationType.ADataType,
-                                              operationType.BDataType,
-                                              operationType.CDataType,
-                                              operationType.DDataType,
-                                              allSupportedAlgorithmIds[i],
-                                              &algo);
-        if (cublasStatus == CUBLAS_STATUS_SUCCESS && cublasLtAlgorithmSupportsOutOfPlaceResult(algo)) {
-            supportedAlgorithms.push_back(algo);
-            supportedAlgorithmIds.push_back(allSupportedAlgorithmIds[i]);
-        }
-    }
-}
-
-vector<cublasLtMatmulTile_t> CublasMatrixMultiply::getSupportedTileSizes(cublasLtMatmulAlgo_t algo) {
-    size_t sizeWritten = 0;
-
-    // By sending sizeInBytes==0 below, the sizeWritten parameter is filled with the number bytes in an
-    // array of cublasLtMatmulTile_t enums that would hold all of the supported tile configurations.
-    cublasLtMatmulAlgoCapGetAttribute(&algo, CUBLASLT_ALGO_CAP_TILE_IDS, NULL, 0, &sizeWritten);
-    unsigned int numSupportedTilesConfigurations = sizeWritten;
-    vector<cublasLtMatmulTile_t> supportedTileSizeEnums;
-    if (numSupportedTilesConfigurations == 0) {
-        supportedTileSizeEnums.push_back(CUBLASLT_MATMUL_TILE_UNDEFINED);
-    } else {
-        supportedTileSizeEnums = vector<cublasLtMatmulTile_t>(numSupportedTilesConfigurations);
-        cublasLtMatmulAlgoCapGetAttribute(&algo,
-                                          CUBLASLT_ALGO_CAP_TILE_IDS,
-                                          supportedTileSizeEnums.data(),
-                                          numSupportedTilesConfigurations * sizeof(cublasLtMatmulTile_t),
-                                          &sizeWritten);
-        THOR_THROW_IF_FALSE(sizeWritten == numSupportedTilesConfigurations);
-    }
-
-    return supportedTileSizeEnums;
-}
-
-bool CublasMatrixMultiply::isSplitKSupported(cublasLtMatmulAlgo_t algo) {
-    size_t sizeWritten = 0;
-    int splitKSupported;
-    cublasLtMatmulAlgoCapGetAttribute(&algo, CUBLASLT_ALGO_CAP_SPLITK_SUPPORT, &splitKSupported, sizeof(splitKSupported), &sizeWritten);
-    THOR_THROW_IF_FALSE(sizeWritten == sizeof(splitKSupported));
-
-    return splitKSupported ? true : false;
 }
 
 uint32_t CublasMatrixMultiply::getReductionSupportMask(cublasLtMatmulAlgo_t algo) {

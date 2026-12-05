@@ -29,14 +29,14 @@ class Sgd : public Optimizer {
                                   std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
                                   std::optional<Event> sisterOptimizerLoadedEvent) override;
 
-    virtual void setConstantLearningRate(float newCurrentLearningRate, PlacedNetwork *placedNetwork);
-    virtual void setInitialLearningRate(float newInitialLearningRate, PlacedNetwork *placedNetwork);
+    virtual void setConstantLearningRate(float newCurrentLearningRate);
+    virtual void setInitialLearningRate(float newInitialLearningRate);
     virtual float getInitialLearningRate();
-    virtual void setDecay(float newDecay, PlacedNetwork *placedNetwork);
+    virtual void setDecay(float newDecay);
     virtual float getDecay();
-    virtual void setMomentum(float newMomentum, PlacedNetwork *placedNetwork);
+    virtual void setMomentum(float newMomentum);
     virtual float getMomentum();
-    virtual void setUseNesterovMomentum(bool newUseNesterovMomentum, PlacedNetwork *placedNetwork);
+    virtual void setUseNesterovMomentum(bool newUseNesterovMomentum);
     virtual bool getUseNesterovMomentum();
     virtual uint64_t getEpoch();
 
@@ -55,8 +55,6 @@ class Sgd : public Optimizer {
 
    protected:
     std::shared_ptr<Optimizer> clone() const override;
-
-    void updateParameters(PlacedNetwork *placedNetwork);
 
    private:
     float initialLearningRate;

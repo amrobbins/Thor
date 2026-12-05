@@ -1233,37 +1233,19 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                                             .reshape(foldedOutputDimensions);
                 }
 
-                if (enableOutputDropout && outputDropoutProbability > 0.0f) {
-                    ThorImplementation::CudaKernelExpression outputDropout =
-                        ThorImplementation::makeDropOutPostOpKernel(outputDType,
-                                                                  outputDropoutProbability,
-                                                                  useResidual,
-                                                                  queryRagged,
-                                                                  queryRowPartitionDType,
-                                                                  queryRagged ? batch : 0,
-                                                                  outputFeatures,
-                                                                  "Attention output");
-                    std::unordered_map<std::string, Expression> dropoutInputs{
-                        {"projected", out},
-                        {"seed", Expression::tensorRuntimeScalar(
-                                     kAttentionOutputDropoutSeedInputName, DataType::INT64, DataType::INT64)},
-                        {"sequence", Expression::tensorRuntimeScalar(
-                                         kAttentionOutputDropoutSequenceInputName, DataType::INT64, DataType::INT64)},
-                    };
+                const bool outputDropoutActive = enableOutputDropout && outputDropoutProbability > 0.0f;
+                if (outputDropoutActive) {
+                    // Expression dropout fuses with the residual add and the epilogue into one pointwise stage. On
+                    // ragged queries an extent marker at the end bounds that stage to the active rows, and the mask
+                    // follows the packed index, as the dropout post-op's did.
+                    const Expression seed = Expression::tensorRuntimeScalar(
+                        kAttentionOutputDropoutSeedInputName, DataType::INT64, DataType::INT64);
+                    const Expression sequence = Expression::tensorRuntimeScalar(
+                        kAttentionOutputDropoutSequenceInputName, DataType::INT64, DataType::INT64);
+                    out = out.dropout(seed, sequence, outputDropoutProbability);
                     if (flattenedResidual.has_value()) {
-                        dropoutInputs.emplace("residual", flattenedResidual.value());
+                        out = out + flattenedResidual.value();
                     }
-                    if (queryRagged) {
-                        dropoutInputs.emplace(
-                            "offsets",
-                            Expression::input(kAttentionQueryRowPartitionInputName, queryRowPartitionDType, queryRowPartitionDType));
-                    }
-                    ThorImplementation::Outputs dropoutOutputs = outputDropout.apply(dropoutInputs);
-                    const std::vector<std::string> dropoutOutputNames = dropoutOutputs.outputNames();
-                    if (dropoutOutputNames.size() != 1 || dropoutOutputNames.front() != "output") {
-                        throw std::logic_error("Attention output-dropout kernel produced an unexpected output interface.");
-                    }
-                    out = dropoutOutputs.outputExpression("output");
                 } else if (flattenedResidual.has_value()) {
                     // With no active output dropout this add is intentionally kept adjacent to the
                     // projection so EquationCompiler can lower it into the output GEMM beta/residual path.
@@ -1289,6 +1271,10 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                 }
                 if (!queryRagged) {
                     out = out.reshape({batch, querySequenceLength, outputFeatures});
+                } else if (outputDropoutActive) {
+                    Expression offsets = Expression::input(
+                        kAttentionQueryRowPartitionInputName, queryRowPartitionDType, queryRowPartitionDType);
+                    out = out.withRaggedRuntimeExtent(offsets, batch, querySequenceLength, outputFeatures);
                 }
                 if (!epilogue.has_value()) {
                     // Preserve the historical non-epilogue expression exactly. Epilogue expressions must resolve
@@ -2158,13 +2144,10 @@ json Attention::architectureJson() const {
     j["use_alibi_mask"] = useAlibiMask;
     j["attention_scale"] = attentionScale.has_value() ? json(attentionScale.value()) : json(nullptr);
     j["sdpa_dropout_probability"] = sdpaDropoutProbability;
-    j["dropout_probability"] = sdpaDropoutProbability;
     // null: the seed comes from the network's seed (Network::setSeed). Older jsons always hold integers.
     const json sdpaSeedJson = dropoutSeed.has_value() ? json(dropoutSeed.value()) : json(nullptr);
     j["sdpa_dropout_seed"] = sdpaSeedJson;
     j["sdpa_dropout_offset"] = dropoutOffset;
-    j["dropout_seed"] = sdpaSeedJson;
-    j["dropout_offset"] = dropoutOffset;
     j["output_dropout_probability"] = outputDropoutProbability;
     j["output_dropout_seed"] = outputDropoutSeed.has_value() ? json(outputDropoutSeed.value()) : json(nullptr);
     j["use_residual"] = residualInput.has_value();

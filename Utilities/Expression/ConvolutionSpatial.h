@@ -66,6 +66,26 @@ struct ConvolutionSpatial1d {
                 .post_padding = checkedPadding(right)};
     }
 
+    // Output width over an input of input_width with a kernel of kernel_width taps. Throws when the dilated kernel is
+    // wider than the padded input.
+    [[nodiscard]] uint64_t outputWidth(uint64_t input_width, uint64_t kernel_width) const {
+        validateBase(stride, dilation);
+        validateExtent(input_width, "input_width");
+        validateExtent(kernel_width, "kernel_width");
+        if (pre_padding < 0 || post_padding < 0)
+            throw std::invalid_argument("ConvolutionSpatial1d padding must be non-negative.");
+        const uint64_t effective_kernel_minus_one = checkedEffectiveKernelMinusOne(kernel_width, dilation);
+        const uint64_t padding = static_cast<uint64_t>(pre_padding) + static_cast<uint64_t>(post_padding);
+        if (input_width > std::numeric_limits<uint64_t>::max() - padding)
+            throw std::overflow_error("ConvolutionSpatial1d padded input width overflows uint64_t.");
+        const uint64_t padded_input = input_width + padding;
+        if (effective_kernel_minus_one >= padded_input) {
+            throw std::invalid_argument("Convolution effective filter width " + std::to_string(effective_kernel_minus_one + 1) +
+                                        " is larger than the padded input width " + std::to_string(padded_input) + ".");
+        }
+        return 1 + (padded_input - effective_kernel_minus_one - 1) / static_cast<uint64_t>(stride);
+    }
+
    private:
     static void validateBase(int32_t stride, int32_t dilation) {
         if (stride <= 0)

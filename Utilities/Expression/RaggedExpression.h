@@ -89,17 +89,9 @@ class RaggedExpression {
                                              std::optional<DataType> compute_dtype = std::nullopt,
                                              std::optional<DataType> output_dtype = std::nullopt) const;
 
-    // Logical ragged causal Conv1D. Each row is convolved independently; packed
-    // adjacency across row boundaries is never temporal adjacency. The current
-    // executable lowering supports stride=1 causal geometry through one padded
-    // cuDNN batch selected from the placement-built width-capacity family.
-    [[nodiscard]] RaggedExpression conv1d(const Expression& filter,
-                                          uint64_t output_channels,
-                                          uint64_t kernel_width,
-                                          ConvolutionSpatial1d spatial,
-                                          std::optional<DataType> compute_dtype = std::nullopt,
-                                          std::optional<DataType> output_dtype = std::nullopt,
-                                          uint64_t groups = 1) const;
+    // Logical ragged causal Conv1D, stride 1. Each row is convolved independently; packed adjacency across row
+    // boundaries is never temporal adjacency. Executes as one padded cuDNN batch whose width is selected from the
+    // placement-built width-capacity family.
     [[nodiscard]] RaggedExpression causalConv1d(const Expression& filter,
                                                 uint64_t output_channels,
                                                 uint64_t kernel_width,
@@ -107,6 +99,70 @@ class RaggedExpression {
                                                 std::optional<DataType> compute_dtype = std::nullopt,
                                                 std::optional<DataType> output_dtype = std::nullopt,
                                                 uint64_t groups = 1) const;
+
+    // Thor's direct convolution (DIRECT_CONV1D) along each row: stride 1, `pre_padding` zeros before each row
+    // (0 ... dilation * (kernel_width - 1); causal is all of it, same half of it) and the rest after, so every row keeps
+    // its length. filter [output_channels, C / groups, kernel_width], an optional bias [output_channels], then
+    // `epilogue`, a pointwise expression of the input "z" (convolution + bias, FP32) run in the same kernel. Requires
+    // device offsets.
+    [[nodiscard]] RaggedExpression directConv1d(const Expression& filter,
+                                                const std::optional<Expression>& bias,
+                                                uint64_t output_channels,
+                                                uint64_t kernel_width,
+                                                uint32_t dilation,
+                                                uint32_t pre_padding,
+                                                uint64_t groups = 1,
+                                                const std::optional<Expression>& epilogue = std::nullopt,
+                                                std::optional<DataType> output_dtype = std::nullopt) const;
+
+    // A GEMM by column group on the packed values, in one stage and only over the active values: with g groups and
+    // values [A, g * k], group j's k columns times its own matrix, into columns j * n ... of the result [A, g * n]
+    // (output_columns = g * n). group_matrices is the groups' [k, n] matrices one after another, [g * k, n]. Its
+    // gradients are GEMMs by column group too: the values' written straight into their layout, and the matrices' as
+    // [g * k, n]. One group is the ordinary packed-row matmul. A grouped mixConv1d's products (the tap planes, group by
+    // group) are this.
+    [[nodiscard]] RaggedExpression columnGroupMatmul(const Expression& group_matrices,
+                                                     uint32_t groups,
+                                                     uint64_t output_columns,
+                                                     std::optional<DataType> compute_dtype = std::nullopt,
+                                                     std::optional<DataType> output_dtype = std::nullopt) const;
+
+    // The fold (DirectConv1dSource.h): these values are tap planes, [A, kernel_width * output_channels] with tap k's
+    // plane in channels k * output_channels ..., and
+    //   output[t, c] = epilogue(bias[c] + sum over k of planes[t - pre_padding + k * dilation, k * output_channels + c])
+    // with a tap outside t's row reading zero. `epilogue` as for directConv1d. Requires device offsets.
+    // Its gradients are the unfold's (the planes' and the bias's), with the epilogue's derivative taken at the output:
+    // for no epilogue, max(z, 0) (0 at z == 0) and epilogues whose derivative reads only their result (tanh). Others
+    // throw when their backward is compiled, until the fold keeps its pre-activation.
+    // With groups (which divide output_channels; m = output_channels / groups) the planes are laid by group, as a GEMM
+    // by column group writes them: plane k of channel c at column (c / m) * kernel_width * m + k * m + c mod m.
+    [[nodiscard]] RaggedExpression foldTapPlanes(const std::optional<Expression>& bias,
+                                                 uint64_t output_channels,
+                                                 uint64_t kernel_width,
+                                                 uint32_t dilation,
+                                                 uint32_t pre_padding,
+                                                 const std::optional<Expression>& epilogue = std::nullopt,
+                                                 std::optional<DataType> output_dtype = std::nullopt,
+                                                 uint64_t groups = 1) const;
+    // A channel-mixing convolution along each row (groups = 1; stride 1, padding as directConv1d) as one GEMM and a
+    // fold: planes = values [A, C_in] x filter_planes [C_in, kernel_width * output_channels], then foldTapPlanes.
+    // filter_planes[ci, k * output_channels + co] is the weight of input channel ci in tap k of output channel co (a
+    // [C_out, C_in, R] filter's element [co, ci, k]). compute_dtype is the GEMM's (std::nullopt: the values' dtype's
+    // default; TF32 for tensor cores on FP32 values).
+    // With groups (dividing both channel counts; cg = C_in / groups, m = output_channels / groups) each group's cg input
+    // channels mix into its own m outputs: the GEMM is by column group (columnGroupMatmul) and filter_planes is
+    // [C_in, kernel_width * m], filter_planes[ci, k * m + c] being the weight of input channel ci in tap k of output
+    // channel (ci / cg) * m + c (a [C_out, cg, R] filter's element [(ci / cg) * m + c, ci mod cg, k]).
+    [[nodiscard]] RaggedExpression mixConv1d(const Expression& filter_planes,
+                                             const std::optional<Expression>& bias,
+                                             uint64_t output_channels,
+                                             uint64_t kernel_width,
+                                             uint32_t dilation,
+                                             uint32_t pre_padding,
+                                             const std::optional<Expression>& epilogue = std::nullopt,
+                                             std::optional<DataType> compute_dtype = std::nullopt,
+                                             std::optional<DataType> output_dtype = std::nullopt,
+                                             uint64_t groups = 1) const;
 
     [[nodiscard]] RaggedExpression operator+(const RaggedExpression& other) const;
     [[nodiscard]] RaggedExpression operator-(const RaggedExpression& other) const;

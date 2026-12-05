@@ -25,8 +25,8 @@ inline constexpr uint64_t kConvolutionWorkspaceLimitFloorBytes = 256ULL << 20;
 inline constexpr uint64_t kConvolutionWorkspaceLimitFreeMemoryDivisor = 8;
 inline constexpr double kConvolutionWorkspaceTieBand = 0.02;
 inline constexpr uint64_t kConvolutionWorkspaceMinSavingBytes = 32ULL << 20;
-// Scores within this fraction are a tie, broken by cuDNN's heuristic rank (plan index).
-inline constexpr double kConvolutionScoreTieTolerance = 0.001;
+// Scores within 0.1% are a tie, broken by cuDNN's heuristic rank (plan index): the contest's rule
+// (CudnnFrontendPlanContest.h, kCudnnFrontendContestTieTolerance).
 
 // The workspace limit for a GPU with free_bytes free, or the environment override.
 [[nodiscard]] uint64_t convolutionWorkspaceLimitBytes(uint64_t free_bytes);

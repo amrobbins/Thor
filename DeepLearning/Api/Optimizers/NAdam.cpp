@@ -24,32 +24,24 @@ shared_ptr<ThorImplementation::Optimizer> NAdam::stamp(shared_ptr<ThorImplementa
     return physicalNAdam;
 }
 
-void NAdam::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void NAdam::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void NAdam::setBeta1(float newBeta1, PlacedNetwork* placedNetwork) {
+void NAdam::setBeta1(float newBeta1) {
     THOR_THROW_IF_FALSE(newBeta1 >= 0.0f && newBeta1 < 1.0f);
     beta1 = newBeta1;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void NAdam::setBeta2(float newBeta2, PlacedNetwork* placedNetwork) {
+void NAdam::setBeta2(float newBeta2) {
     THOR_THROW_IF_FALSE(newBeta2 >= 0.0f && newBeta2 < 1.0f);
     beta2 = newBeta2;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void NAdam::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void NAdam::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float NAdam::getAlpha() { return alpha; }
@@ -61,12 +53,6 @@ float NAdam::getBeta2() { return beta2; }
 float NAdam::getEpsilon() { return epsilon; }
 
 shared_ptr<Optimizer> NAdam::clone() const { return make_shared<NAdam>(*this); }
-
-void NAdam::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement NAdam::updateParameters()");
-}
 
 json NAdam::architectureJson() const {
     json j;

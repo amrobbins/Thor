@@ -30,15 +30,15 @@ class TestableDropOut : public DropOut {
 
 }  // namespace
 
-TEST(UtilityApiLayers, NativeDropOutUsesNoReserveSpaceForSupportedStorageTypes) {
+TEST(UtilityApiLayers, DropOutUsesNoReserveSpaceForSupportedStorageTypes) {
     const uint32_t batchSize = 7;
     const vector<uint64_t> dimensions = {3, 5};
-    for (DataType dataType : {DataType::FP16, DataType::FP32, DataType::FP64, DataType::BF16}) {
+    for (DataType dataType : {DataType::FP16, DataType::FP32, DataType::BF16}) {
         Network network("dropout_stateless_native_" + std::to_string(static_cast<int>(dataType)));
         Tensor featureInput(dataType, dimensions);
         DropOut dropOut = DropOut::Builder().network(network).featureInput(featureInput).dropProportion(0.25f).build();
         TestableDropOut testableDropOut(dropOut);
-        EXPECT_TRUE(ThorImplementation::DropOut::usesNativeKernel(dataType));
+        EXPECT_TRUE(ThorImplementation::DropOut::supportsDataType(dataType));
         EXPECT_EQ(testableDropOut.reservedStateSizeInBytes(batchSize), 0u);
     }
 }

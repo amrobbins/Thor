@@ -255,20 +255,33 @@ bool CustomOptimizer::hasStateFollowingStateDataType() const {
     return std::any_of(stateSpecs_.begin(), stateSpecs_.end(), [](const CustomOptimizerStateSpec& spec) { return spec.followsStateDataType; });
 }
 
+bool CustomOptimizer::usesRoundingStep() const { return hasStateFollowingStateDataType() || roundsState_ || roundsWeights_; }
+
 CustomOptimizerUpdateExpression CustomOptimizer::buildAndValidateUpdateExpression(const CustomOptimizerUpdateContext& context) {
     CustomOptimizerUpdateExpression updateExpression = updateExpressionBuilder_(context);
 
     // A state that follows the state dtype option is returned in FP32; it is rounded here into its storage's dtype: an
-    // accumulating state as the stochastic-rounding setting says for that dtype, any other to nearest. The rest of the
-    // update (the weights, other states) uses the FP32 value it was computed from.
+    // accumulating state as the stochastic-rounding setting says for that dtype, any other to nearest. A fixed-dtype
+    // Accumulating state computed in FP32 is rounded the same way. The rest of the update (the weights, other states)
+    // uses the FP32 value it was computed from.
     for (auto& [name, expression] : updateExpression.outputs) {
         auto specIt = std::find_if(stateSpecs_.begin(), stateSpecs_.end(), [&](const CustomOptimizerStateSpec& spec) {
             return spec.name == name;
         });
-        if (specIt == stateSpecs_.end() || !specIt->followsStateDataType) {
+        if (specIt == stateSpecs_.end()) {
             continue;
         }
         const DataType storageDType = context.stateDataType(name);
+        if (!specIt->followsStateDataType) {
+            // A fixed-dtype state (an optimizer's own state(name, dtype)): the update returns its new value as it chooses.
+            // An Accumulating one whose new value is computed in FP32 is stored as the setting says for its dtype, as the
+            // weights are; otherwise its store is the expression's own conversion (to nearest).
+            if (specIt->rounding == CustomOptimizerStateRounding::Accumulating && accumulatingStoreRoundsStochastically(storageDType) &&
+                isComputedInFp32(expression)) {
+                expression = expression.withOutputDType(DataType::FP32).stochasticRound(storageDType, context.stateRoundSeed());
+            }
+            continue;
+        }
         if (specIt->rounding == CustomOptimizerStateRounding::Accumulating && accumulatingStoreRoundsStochastically(storageDType)) {
             expression = expression.stochasticRound(storageDType, context.stateRoundSeed());
         } else if (storageDType != DataType::FP32) {
@@ -529,7 +542,7 @@ std::unordered_map<std::string, float> CustomOptimizer::denseUpdateRuntimeScalar
     }
     // The seed is named only when an update expression uses it (a runtime scalar the expression does not take is an
     // error downstream); the step advances with every update either way, so a restored step means the same thing.
-    if (hasStateFollowingStateDataType() || roundsWeights_) {
+    if (usesRoundingStep()) {
         if (roundsState_) {
             const std::string seedName = namePrefix + kStateRoundSeedName;
             if (scalars.contains(seedName)) {
@@ -595,7 +608,7 @@ std::unordered_map<std::string, float> CustomOptimizer::getAllHyperParameters() 
         hyperParameters = hyperParameterSnapshotBuilder_();
     }
     // The rounding step is runtime state like an update count (under 2^24, so a float holds it exactly).
-    if (hasStateFollowingStateDataType() || roundsWeights_) {
+    if (usesRoundingStep()) {
         hyperParameters[kStateRoundStepName] = static_cast<float>(getStateRoundStep());
     }
     return hyperParameters;

@@ -80,13 +80,24 @@ class CustomOptimizer::Builder {
         return *this;
     }
 
-    virtual CustomOptimizer::Builder& state(std::string name, DataType dtype = DataType::FP32) {
-        _stateSpecs.push_back(StateSpec::sameShapeAsWeights(std::move(name), dtype));
+    using StateRounding = ThorImplementation::CustomOptimizerStateRounding;
+
+    // A state of the weights' shape (or `shape`) in `dtype`. Stored narrower than FP32 (BF16, FP16, FP8), an
+    // Accumulating state (the default: one updated a little at a time, such as a moment or a velocity) is rounded as
+    // Thor's stochastic-rounding setting says for its dtype, wherever the update computes its new value in FP32; give
+    // StateRounding::Nearest for a state that is not accumulated, such as a running maximum.
+    virtual CustomOptimizer::Builder& state(std::string name,
+                                            DataType dtype = DataType::FP32,
+                                            StateRounding rounding = StateRounding::Accumulating) {
+        _stateSpecs.push_back(StateSpec::sameShapeAsWeights(std::move(name), dtype, rounding));
         return *this;
     }
 
-    virtual CustomOptimizer::Builder& state(std::string name, std::vector<uint64_t> shape, DataType dtype = DataType::FP32) {
-        _stateSpecs.push_back(StateSpec{std::move(name), dtype, std::move(shape)});
+    virtual CustomOptimizer::Builder& state(std::string name,
+                                            std::vector<uint64_t> shape,
+                                            DataType dtype = DataType::FP32,
+                                            StateRounding rounding = StateRounding::Accumulating) {
+        _stateSpecs.push_back(StateSpec::sameShapeAsWeights(std::move(name), dtype, rounding, std::move(shape)));
         return *this;
     }
 

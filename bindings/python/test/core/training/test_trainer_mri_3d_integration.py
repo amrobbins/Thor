@@ -686,9 +686,7 @@ def _conv3d_bn_relu(
         depth_stride=depth_stride,
         vertical_stride=vertical_stride,
         horizontal_stride=horizontal_stride,
-        depth_padding=depth_padding,
-        vertical_padding=vertical_padding,
-        horizontal_padding=horizontal_padding,
+        padding=(depth_padding, depth_padding, vertical_padding, vertical_padding, horizontal_padding, horizontal_padding),
         has_bias=False,
         activation=None,
     )
@@ -849,9 +847,7 @@ def _build_msd_brain_3d_segmentation_network(
         3,
         3,
         3,
-        depth_padding=1,
-        vertical_padding=1,
-        horizontal_padding=1,
+        padding=(1, 1, 1, 1, 1, 1),
         has_bias=True,
         activation=thor.activations.Sigmoid(),
     )

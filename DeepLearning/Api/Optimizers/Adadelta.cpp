@@ -23,25 +23,19 @@ shared_ptr<ThorImplementation::Optimizer> Adadelta::stamp(shared_ptr<ThorImpleme
     return physicalOptimizer;
 }
 
-void Adadelta::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void Adadelta::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adadelta::setRho(float newRho, PlacedNetwork* placedNetwork) {
+void Adadelta::setRho(float newRho) {
     THOR_THROW_IF_FALSE(newRho >= 0.0f && newRho < 1.0f);
     rho = newRho;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adadelta::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void Adadelta::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float Adadelta::getAlpha() { return alpha; }
@@ -51,12 +45,6 @@ float Adadelta::getRho() { return rho; }
 float Adadelta::getEpsilon() { return epsilon; }
 
 shared_ptr<Optimizer> Adadelta::clone() const { return make_shared<Adadelta>(*this); }
-
-void Adadelta::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement Adadelta::updateParameters()");
-}
 
 json Adadelta::architectureJson() const {
     json j;

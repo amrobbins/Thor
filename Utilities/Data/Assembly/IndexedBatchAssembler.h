@@ -377,7 +377,7 @@ class IndexedBatchAssembler {
 
     bool startNextBatch();
     bool canStartNextBatchWithoutBlocking();
-    bool pushLoadWorkWithDrain(const IndexedBatchLoadWork &work);
+    bool pushLoadWork(const IndexedBatchLoadWork &work);
     bool waitForCompletedBatch();
     void markAvailableCompletedBatches();
     bool markBatchLoaded(uint64_t batchOrdinal);

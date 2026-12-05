@@ -219,7 +219,7 @@ TopologyRun trainTopology(const std::string& name, const Topology& topology, boo
         const std::vector<float> y = deterministicValues(kBatch * kOutFeatures, 200 + batchIndex, 0.3f);
         std::copy(x.begin(), x.end(), featuresHost.getMemPtr<float>());
         std::copy(y.begin(), y.end(), labelsHost.getMemPtr<float>());
-        std::map<std::string, Impl::Tensor> inputs{{"features", featuresHost}, {"labels", labelsHost}};
+        const Batch inputs(std::map<std::string, Impl::Tensor>{{"features", featuresHost}, {"labels", labelsHost}});
         std::map<std::string, Impl::Tensor> outputs;
         std::map<std::string, Event> ready;
         Event done = run.placed->submitBatch(0, inputs, outputs, ready, /*isInferenceOnly=*/false);

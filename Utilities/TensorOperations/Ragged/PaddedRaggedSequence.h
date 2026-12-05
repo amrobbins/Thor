@@ -50,7 +50,7 @@ struct PaddedRaggedSequencePlan {
     DataType valuesDataType,
     uint64_t widthCapacity);
 
-// T8A runtime owner for one compiler-level padded ragged physical value. One
+// Runtime owner for one compiler-level padded ragged physical value. One
 // maximum-sized allocation is retained; the dense [B,C,1,W] batch at a width W
 // is its first B*C*W elements (paddedValuesForWidth / paddedDimensionsForWidth),
 // so consumers address it without a view. The active prefix of each row is semantically

@@ -24,32 +24,24 @@ shared_ptr<ThorImplementation::Optimizer> RAdam::stamp(shared_ptr<ThorImplementa
     return physicalRAdam;
 }
 
-void RAdam::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void RAdam::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void RAdam::setBeta1(float newBeta1, PlacedNetwork* placedNetwork) {
+void RAdam::setBeta1(float newBeta1) {
     THOR_THROW_IF_FALSE(newBeta1 >= 0.0f && newBeta1 < 1.0f);
     beta1 = newBeta1;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void RAdam::setBeta2(float newBeta2, PlacedNetwork* placedNetwork) {
+void RAdam::setBeta2(float newBeta2) {
     THOR_THROW_IF_FALSE(newBeta2 >= 0.0f && newBeta2 < 1.0f);
     beta2 = newBeta2;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void RAdam::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void RAdam::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float RAdam::getAlpha() { return alpha; }
@@ -61,12 +53,6 @@ float RAdam::getBeta2() { return beta2; }
 float RAdam::getEpsilon() { return epsilon; }
 
 shared_ptr<Optimizer> RAdam::clone() const { return make_shared<RAdam>(*this); }
-
-void RAdam::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement RAdam::updateParameters()");
-}
 
 json RAdam::architectureJson() const {
     json j;

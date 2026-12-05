@@ -25,6 +25,7 @@
 #include "Utilities/Expression/BatchedMatmulPlan.h"
 #include "Utilities/Expression/CompiledEquation.h"
 #include "Utilities/Expression/ConvolutionOperand.h"
+#include "Utilities/Expression/DirectConv1dStage.h"
 #include "Utilities/Expression/InPlaceRopeKernel.h"
 #include "Utilities/Expression/PackedLayerNormBackwardKernel.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
@@ -508,7 +509,6 @@ struct CompiledAttentionBackward {
 };
 
 struct BuiltConvolution final : AcceleratorBackendLocalExecutionStateTag {
-    bool use_cudnn_frontend = false;
     // A process-global cache may supply only the immutable engine/knob/serialized replay recipe.
     // Every stamped convolution recreates its own move-only Frontend executable from that recipe;
     // no graph, execution plan, descriptor, handle, or workspace is shared through the cache.
@@ -525,7 +525,7 @@ struct BuiltConvolution final : AcceleratorBackendLocalExecutionStateTag {
     ~BuiltConvolution() = default;
 };
 
-// Read-only ownership diagnostics for C13.  The selection is copied value
+// Read-only convolution ownership diagnostics. The selection is copied value
 // metadata; executable/workspace ids are observation-only addresses used to
 // prove independently stamped operations do not alias local backend state.
 struct CudnnFrontendConvolutionOwnershipDiagnostic {
@@ -538,7 +538,7 @@ struct CudnnFrontendConvolutionOwnershipDiagnostic {
     uint64_t workspace_scratch_stream_id = 0;
 };
 
-// C11/C13 diagnostics for the process-global immutable convolution-selection cache.
+// Diagnostics for the process-global immutable convolution-selection cache.
 // These functions never expose or mutate stamped executable state.
 void clearCudnnFrontendConvolutionSelectionCacheForTests();
 [[nodiscard]] size_t cachedCudnnFrontendConvolutionSelectionCountForTests();
@@ -865,7 +865,7 @@ struct RaggedConv1dStageDiagnostic {
     uint64_t allocated_padded_value_bytes = 0;
     uint64_t cudnn_workspace_bytes = 0;
     // Read-only identity of the operation-local cuDNN workspace allocation.
-    // Zero means this stage requires no workspace. T9F uses this to prove that
+    // Zero means this stage requires no workspace. Tests use this to check that
     // runtime width transitions never replace the stamp-time allocation.
     uintptr_t cudnn_workspace_state_id = 0;
     uint64_t width_capacity_count = 0;
@@ -880,7 +880,7 @@ struct RaggedConv1dPaddedForwardState;
 struct RaggedConv1dPaddedBackwardDataState;
 struct RaggedConv1dPaddedBackwardFilterState;
 
-// T8A representation-boundary adapters. Packing establishes the selected
+// Padded-region boundary adapters. Packing establishes the selected
 // [B,C,1,W] view and writes only logical active values; its inactive tail remains
 // undefined. Unpacking exports only logical active values and never reads or
 // writes the undefined padded tail.
@@ -961,7 +961,7 @@ class StampedPaddedRaggedUnpack {
     Stream stream;
 };
 
-// T8B retained padded-ragged valuewise execution. The compiled CUDA kernel is
+// Retained padded-ragged valuewise execution. The compiled CUDA kernel is
 // width-generic and pre-stamped once for every placement-defined W; runtime only
 // selects the already-built invocation for the current retained region width.
 // Padded inputs preserve undefined tails; no producer-side tail canonicalization
@@ -1296,11 +1296,17 @@ class StampedLayerNormBackward {
 // their own run methods.
 class StampedSanitizePackedTail {
    public:
+    // min_bucket_rows: the smallest bucket its consumers select (makeRaggedMatmulCapacityBuckets(capacity, min)).
     StampedSanitizePackedTail(const Tensor& tensor,
                               const Tensor& row_partition_offsets,
                               uint64_t ragged_batch_size,
                               uint64_t packed_row_capacity,
-                              const Stream& stream);
+                              const Stream& stream,
+                              uint64_t min_bucket_rows = 1);
+
+    // A consumer added while stamping selects buckets of at least min_bucket_rows rows: from then on the stage zeroes up
+    // to those buckets. Zeroing more rows past the active ones than another consumer reads is harmless.
+    void requireMinBucketRows(uint64_t min_bucket_rows);
 
     void run() { runOn(stream); }
     void runOn(Stream& run_stream) const;
@@ -1316,7 +1322,8 @@ class StampedSanitizePackedTail {
     const uint64_t ragged_batch_size;
     const uint64_t packed_row_capacity;
     const uint64_t elements_per_packed_row;
-    const std::vector<uint64_t> capacity_buckets;
+    uint64_t min_bucket_rows;
+    std::vector<uint64_t> capacity_buckets;
     Stream stream;
 };
 
@@ -2118,7 +2125,9 @@ struct StampedExecutionStage {
         Conditional,
         RaggedConv1dCausalBackwardFilter,
         DenseCopy,
-        BatchedDot
+        BatchedDot,
+        DirectConv1d,
+        DirectConv1dBackward
     };
     static std::string kindToString(const Kind kind) {
         switch (kind) {
@@ -2188,6 +2197,10 @@ struct StampedExecutionStage {
                 return "DenseCopy";
             case Kind::BatchedDot:
                 return "BatchedDot";
+            case Kind::DirectConv1d:
+                return "DirectConv1d";
+            case Kind::DirectConv1dBackward:
+                return "DirectConv1dBackward";
         }
         return "<unknown>";
     }
@@ -2256,6 +2269,8 @@ struct StampedExecutionStage {
     const std::shared_ptr<StampedConditional> conditional = nullptr;
     const std::shared_ptr<StampedDenseCopy> dense_copy = nullptr;
     const std::shared_ptr<StampedBatchedDot> batched_dot = nullptr;
+    const std::shared_ptr<StampedDirectConv1d> direct_conv1d = nullptr;
+    const std::shared_ptr<StampedDirectConv1dBackward> direct_conv1d_backward = nullptr;
 
     explicit StampedExecutionStage(
         const std::shared_ptr<StampedEquation>& fused,
@@ -2454,6 +2469,28 @@ struct StampedExecutionStage {
           flop_count(flop_count),
           logical_byte_count(logical_byte_count),
           batched_dot(batched_dot) {}
+
+    explicit StampedExecutionStage(const std::shared_ptr<StampedDirectConv1d>& direct_conv1d,
+                                   std::vector<uint32_t> dependency_stage_indices = {},
+                                   uint64_t flop_count = 0,
+                                   uint64_t logical_byte_count = 0)
+        : kind(Kind::DirectConv1d),
+          dependency_stage_indices(std::move(dependency_stage_indices)),
+          gpu_num(direct_conv1d->gpuNum()),
+          flop_count(flop_count),
+          logical_byte_count(logical_byte_count),
+          direct_conv1d(direct_conv1d) {}
+
+    explicit StampedExecutionStage(const std::shared_ptr<StampedDirectConv1dBackward>& direct_conv1d_backward,
+                                   std::vector<uint32_t> dependency_stage_indices = {},
+                                   uint64_t flop_count = 0,
+                                   uint64_t logical_byte_count = 0)
+        : kind(Kind::DirectConv1dBackward),
+          dependency_stage_indices(std::move(dependency_stage_indices)),
+          gpu_num(direct_conv1d_backward->gpuNum()),
+          flop_count(flop_count),
+          logical_byte_count(logical_byte_count),
+          direct_conv1d_backward(direct_conv1d_backward) {}
 
 
     explicit StampedExecutionStage(const std::shared_ptr<StampedRmsNorm>& rms_norm,
@@ -2707,10 +2744,32 @@ struct StampedExecutionStage {
                 return runtime_flops.value();
             }
         }
+        if (kind == Kind::DirectConv1d && direct_conv1d != nullptr) {
+            if (const std::optional<uint64_t> runtime_flops = direct_conv1d->runtimeLogicalFlopCount(); runtime_flops.has_value()) {
+                return runtime_flops.value();
+            }
+        }
+        if (kind == Kind::DirectConv1dBackward && direct_conv1d_backward != nullptr) {
+            if (const std::optional<uint64_t> runtime_flops = direct_conv1d_backward->runtimeLogicalFlopCount(); runtime_flops.has_value()) {
+                return runtime_flops.value();
+            }
+        }
         return flop_count;
     }
 
     [[nodiscard]] uint64_t logicalFlopCount(uint64_t valid_example_count = 0) const {
+        if (kind == Kind::DirectConv1d && direct_conv1d != nullptr) {
+            if (const std::optional<uint64_t> runtime_flops = direct_conv1d->runtimeLogicalFlopCount(valid_example_count);
+                runtime_flops.has_value()) {
+                return runtime_flops.value();
+            }
+        }
+        if (kind == Kind::DirectConv1dBackward && direct_conv1d_backward != nullptr) {
+            if (const std::optional<uint64_t> runtime_flops = direct_conv1d_backward->runtimeLogicalFlopCount(valid_example_count);
+                runtime_flops.has_value()) {
+                return runtime_flops.value();
+            }
+        }
         if (logical_runtime_ragged_fused_flop_accounting.has_value()) {
             if (const std::optional<uint64_t> runtime_flops =
                     logical_runtime_ragged_fused_flop_accounting->runtimeLogicalFlopCount(valid_example_count);
@@ -2823,6 +2882,18 @@ struct StampedExecutionStage {
     }
 
     [[nodiscard]] uint64_t logicalByteCount(uint64_t valid_example_count = 0) const noexcept {
+        if (kind == Kind::DirectConv1d && direct_conv1d != nullptr) {
+            if (const std::optional<uint64_t> runtime_bytes = direct_conv1d->runtimeLogicalByteCount(valid_example_count);
+                runtime_bytes.has_value()) {
+                return runtime_bytes.value();
+            }
+        }
+        if (kind == Kind::DirectConv1dBackward && direct_conv1d_backward != nullptr) {
+            if (const std::optional<uint64_t> runtime_bytes = direct_conv1d_backward->runtimeLogicalByteCount(valid_example_count);
+                runtime_bytes.has_value()) {
+                return runtime_bytes.value();
+            }
+        }
         if (logical_runtime_ragged_fused_byte_accounting.has_value()) {
             if (const std::optional<uint64_t> runtime_bytes =
                     logical_runtime_ragged_fused_byte_accounting->runtimeLogicalByteCount(valid_example_count);
@@ -2956,6 +3027,7 @@ struct StampedExecutionStage {
         if (layer_norm_backward != nullptr) layer_norm_backward->privatizeScratchForGraphCapture();
         if (rms_norm != nullptr) rms_norm->privatizeScratchForGraphCapture();
         if (rms_norm_backward != nullptr) rms_norm_backward->privatizeScratchForGraphCapture();
+        if (direct_conv1d_backward != nullptr) direct_conv1d_backward->privatizeScratchForGraphCapture();
     }
 
     // Swap a stage's private workspace for a lease on scratch_stream's shared scratch. Only for a stage that the plan
@@ -2968,6 +3040,7 @@ struct StampedExecutionStage {
         if (layer_norm_backward != nullptr) layer_norm_backward->bindScratchToStream(scratch_stream);
         if (rms_norm != nullptr) rms_norm->bindScratchToStream(scratch_stream);
         if (rms_norm_backward != nullptr) rms_norm_backward->bindScratchToStream(scratch_stream);
+        if (direct_conv1d_backward != nullptr) direct_conv1d_backward->bindScratchToStream(scratch_stream);
     }
 
     void runOn(Stream& run_stream) const { runOn(run_stream, {}); }
@@ -3126,6 +3199,12 @@ struct StampedExecutionStage {
         } else if (kind == Kind::BatchedDot) {
             THOR_THROW_IF_FALSE(batched_dot != nullptr);
             batched_dot->runOn(run_stream);
+        } else if (kind == Kind::DirectConv1d) {
+            THOR_THROW_IF_FALSE(direct_conv1d != nullptr);
+            direct_conv1d->runOn(run_stream);
+        } else if (kind == Kind::DirectConv1dBackward) {
+            THOR_THROW_IF_FALSE(direct_conv1d_backward != nullptr);
+            direct_conv1d_backward->runOn(run_stream);
         } else if (kind == Kind::Conditional) {
             THOR_THROW_IF_FALSE(conditional != nullptr);
             if (runtime_scalars.empty())

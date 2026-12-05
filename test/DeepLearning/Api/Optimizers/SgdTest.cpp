@@ -185,17 +185,17 @@ TEST(SgdApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_EQ(sgd->getEpoch(), 0u);
     EXPECT_EQ(sgd->getOriginalId(), sgd->getId());
 
-    sgd->setInitialLearningRate(0.2f, nullptr);
-    sgd->setDecay(0.3f, nullptr);
-    sgd->setMomentum(0.4f, nullptr);
-    sgd->setUseNesterovMomentum(true, nullptr);
+    sgd->setInitialLearningRate(0.2f);
+    sgd->setDecay(0.3f);
+    sgd->setMomentum(0.4f);
+    sgd->setUseNesterovMomentum(true);
 
     EXPECT_FLOAT_EQ(sgd->getInitialLearningRate(), 0.2f);
     EXPECT_FLOAT_EQ(sgd->getDecay(), 0.3f);
     EXPECT_FLOAT_EQ(sgd->getMomentum(), 0.4f);
     EXPECT_TRUE(sgd->getUseNesterovMomentum());
 
-    sgd->setConstantLearningRate(0.125f, nullptr);
+    sgd->setConstantLearningRate(0.125f);
     EXPECT_FLOAT_EQ(sgd->getInitialLearningRate(), 0.125f);
     EXPECT_FLOAT_EQ(sgd->getDecay(), 0.0f);
 

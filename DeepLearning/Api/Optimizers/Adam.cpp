@@ -19,28 +19,20 @@ shared_ptr<ThorImplementation::Optimizer> Adam::stamp(shared_ptr<ThorImplementat
     return physicalAdam;
 }
 
-void Adam::setAlpha(float newAlpha, PlacedNetwork *placedNetwork) {
+void Adam::setAlpha(float newAlpha) {
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adam::setBeta1(float newBeta1, PlacedNetwork *placedNetwork) {
+void Adam::setBeta1(float newBeta1) {
     beta1 = newBeta1;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adam::setBeta2(float newBeta2, PlacedNetwork *placedNetwork) {
+void Adam::setBeta2(float newBeta2) {
     beta2 = newBeta2;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adam::setEpsilon(float newEpsilon, PlacedNetwork *placedNetwork) {
+void Adam::setEpsilon(float newEpsilon) {
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float Adam::getAlpha() { return alpha; }
@@ -54,30 +46,6 @@ float Adam::getEpsilon() { return epsilon; }
 bool Adam::getAmsgrad() { return amsgrad; }
 
 shared_ptr<Optimizer> Adam::clone() const { return make_shared<Adam>(*this); }
-
-void Adam::updateParameters(PlacedNetwork *placedNetwork) {
-    // FIXME: re-implement
-    // THOR_THROW_IF_FALSE(placedNetwork != nullptr);
-    // uint32_t numStamps = placedNetwork->getNumStamps();
-    // for (uint32_t i = 0; i < numStamps; ++i) {
-    //     ThorImplementation::StampedNetwork &stampedNetwork = placedNetwork->getStampedNetwork(i);
-    //     uint32_t numTrainableLayers = stampedNetwork.getNumTrainableLayers();
-    //     for (uint32_t j = 0; j < numTrainableLayers; ++j) {
-    //         shared_ptr<ThorImplementation::TrainableLayer> &trainableLayer = stampedNetwork.getTrainableLayer(j);
-    //         std::optional<shared_ptr<ThorImplementation::Optimizer>> maybePhysicalOptimizer = trainableLayer->getOptimizer();
-    //         THOR_THROW_IF_FALSE(maybePhysicalOptimizer.has_value());
-    //         shared_ptr<ThorImplementation::Optimizer> optimizer = maybePhysicalOptimizer.value();
-    //         shared_ptr<ThorImplementation::Adam> physicalAdam = dynamic_pointer_cast<ThorImplementation::Adam>(optimizer);
-    //         if (physicalAdam == nullptr || physicalAdam->getId() != getId())
-    //             continue;
-    //         physicalAdam->setAlpha(alpha);
-    //         physicalAdam->setBeta1(beta1);
-    //         physicalAdam->setBeta2(beta2);
-    //         physicalAdam->setEpsilon(epsilon);
-    //     }
-    // }
-    throw runtime_error("FIXME: Implement Adam::updateParameters()");
-}
 
 json Adam::architectureJson() const {
     json j;

@@ -39,6 +39,9 @@ using GradientAccumulationTargets = std::unordered_set<std::string>;
 // artifact/binding.
 enum class ForwardValueRequirementKind : uint8_t {
     NodeOutput = 0,
+    // The pre-activation the node's own forward operation stores beside its output: a fused GELU matmul's
+    // (cuBLASLt GELU_AUX), or a direct Conv1D fold's (ExprNode::direct_conv1d_fold) for an epilogue whose derivative
+    // its output does not give.
     MatmulEpilogueAux = 1,
     // Graph-level conditional backward must consume the exact predicate value
     // produced by the matching real forward rather than re-evaluating the

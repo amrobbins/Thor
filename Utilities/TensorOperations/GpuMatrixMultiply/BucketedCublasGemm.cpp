@@ -50,6 +50,25 @@ BucketedCublasGemmShape shapeForCapacity(BucketedCublasGemmShape fullShape,
     return fullShape;
 }
 
+// A zeroed device tensor of `elements` elements.
+Tensor zeroedTensor(int gpuNum, DataType dataType, uint64_t elements) {
+    Tensor tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataType, {elements}));
+    ScopedGpu scopedGpu(gpuNum);
+    if (cudaMemset(tensor.getMemPtr(), 0, tensor.getArraySizeInBytes()) != cudaSuccess) {
+        throw std::runtime_error("BucketedCublasGemm could not zero a padded operand.");
+    }
+    return tensor;
+}
+
+// Copies the first `elements` elements of `source` to `destination` on `stream`.
+void copyElements(const Tensor &destination, const Tensor &source, uint64_t elements, Stream &stream) {
+    const uint64_t bytes = elements * (source.getArraySizeInBytes() / source.getTotalNumElements());
+    if (cudaMemcpyAsync(const_cast<void *>(destination.getMemPtr<void>()), source.getMemPtr<void>(), bytes, cudaMemcpyDeviceToDevice,
+                        stream.getStream()) != cudaSuccess) {
+        throw std::runtime_error("BucketedCublasGemm could not copy a padded operand.");
+    }
+}
+
 void validateBuildArguments(uint64_t fullCapacityRows,
                             const BucketedCublasGemmShape &fullShape,
                             BucketedCublasGemmRowBinding rowBinding) {
@@ -78,12 +97,16 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
                                               BucketedCublasGemmRowBinding rowBinding,
                                               CublasMatrixMultiply::MatmulDataTypes dataTypes,
                                               bool printResults,
-                                              CublasOperandAlignment alignment) {
+                                              CublasOperandAlignment alignment,
+                                              CublasStridedBatchConfig batchConfig) {
     validateBuildArguments(fullCapacityRows, fullCapacityShape, rowBinding);
+    batchConfig.validate();
 
     BucketedCublasGemm built;
     built.fullCapacityRows = fullCapacityRows;
-    built.capacityBuckets = makeRaggedMatmulCapacityBuckets(fullCapacityRows);
+    // A strided batch is never given fewer than kMinStridedBatchRows rows (see there).
+    built.capacityBuckets = batchConfig.isBatched() ? makeRaggedMatmulCapacityBuckets(fullCapacityRows, kMinStridedBatchRows)
+                                                    : makeRaggedMatmulCapacityBuckets(fullCapacityRows);
     built.buckets.reserve(built.capacityBuckets.size());
 
     //const auto optimizationStart = std::chrono::steady_clock::now();
@@ -119,21 +142,54 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
         //             shape.colsB);
         //std::fflush(stderr);
 
-        cublas.chooseOptimalGemmKernel(gpuNum,
-                                       shape.rowsA,
-                                       shape.colsA,
-                                       shape.rowsB,
-                                       shape.colsB,
-                                       shape.ldA,
-                                       shape.ldB,
-                                       shape.ldC,
-                                       shape.ldD,
-                                       shape.transposeA,
-                                       shape.transposeB,
-                                       shape.transposeC,
-                                       dataTypes,
-                                       printResults,
-                                       alignment);
+        // A strided batch's capacity under kMinStridedBatchRows rows multiplies that many rows of padded copies.
+        const bool padded = batchConfig.isBatched() && capacityRows < kMinStridedBatchRows;
+        const bool outputHasTheRows = rowBinding == BucketedCublasGemmRowBinding::RowsA && !fullCapacityShape.transposeA;
+        if (padded && !outputHasTheRows &&
+            !(rowBinding == BucketedCublasGemmRowBinding::RowsAAndRowsB && fullCapacityShape.transposeA && !fullCapacityShape.transposeB)) {
+            throw std::invalid_argument(
+                "BucketedCublasGemm buckets a strided batch by A's rows (A not transposed) or by A's and B's (A transposed) only.");
+        }
+        const BucketedCublasGemmShape bucketShape = shape;
+        if (padded) {
+            shape = shapeForCapacity(fullCapacityShape, rowBinding, kMinStridedBatchRows);
+        }
+        const CublasStridedBatchConfig &bucketBatch = batchConfig;
+        const CublasOperandAlignment &bucketAlignment = alignment;
+        if (bucketBatch.isBatched()) {
+            cublas.chooseOptimalStridedBatchedGemmKernel(gpuNum,
+                                                         shape.rowsA,
+                                                         shape.colsA,
+                                                         shape.rowsB,
+                                                         shape.colsB,
+                                                         shape.ldA,
+                                                         shape.ldB,
+                                                         shape.ldC,
+                                                         shape.ldD,
+                                                         shape.transposeA,
+                                                         shape.transposeB,
+                                                         shape.transposeC,
+                                                         dataTypes,
+                                                         bucketBatch,
+                                                         printResults,
+                                                         bucketAlignment);
+        } else {
+            cublas.chooseOptimalGemmKernel(gpuNum,
+                                           shape.rowsA,
+                                           shape.colsA,
+                                           shape.rowsB,
+                                           shape.colsB,
+                                           shape.ldA,
+                                           shape.ldB,
+                                           shape.ldC,
+                                           shape.ldD,
+                                           shape.transposeA,
+                                           shape.transposeB,
+                                           shape.transposeC,
+                                           dataTypes,
+                                           printResults,
+                                           bucketAlignment);
+        }
 
         CublasKernel kernel = cublas.materializeSelectedGemmKernel(gpuNum,
                                                          shape.rowsA,
@@ -149,12 +205,27 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
                                                          shape.transposeC,
                                                          dataTypes,
                                                          true,
-                                                         CublasStridedBatchConfig::single(),
-                                                         alignment);
+                                                         bucketBatch,
+                                                         bucketAlignment);
 
         const uint64_t bucketWorkspaceBytes = kernel.getWorkspaceSizeInBytes(gpuNum);
         built.workspaceSizeInBytes = std::max<uint64_t>(built.workspaceSizeInBytes, bucketWorkspaceBytes);
-        built.buckets.push_back(Bucket{capacityRows, shape, std::move(kernel)});
+        Bucket bucket{capacityRows, bucketShape, std::move(kernel)};
+        if (padded) {
+            // Whole rows of the operands: the bucket's to copy, kMinStridedBatchRows of them in the padded tensors.
+            const auto rowsOf = [](uint64_t rows, int ld) { return rows * static_cast<uint64_t>(ld); };
+            bucket.padded = true;
+            bucket.copyA = rowsOf(capacityRows, shape.ldA);
+            bucket.paddedA = zeroedTensor(gpuNum, dataTypes.A, rowsOf(kMinStridedBatchRows, shape.ldA));
+            if (outputHasTheRows) {
+                bucket.copyD = rowsOf(capacityRows, shape.ldD);
+                bucket.paddedD = zeroedTensor(gpuNum, dataTypes.D, rowsOf(kMinStridedBatchRows, shape.ldD));
+            } else {
+                bucket.copyB = rowsOf(capacityRows, shape.ldB);
+                bucket.paddedB = zeroedTensor(gpuNum, dataTypes.B, rowsOf(kMinStridedBatchRows, shape.ldB));
+            }
+        }
+        built.buckets.push_back(std::move(bucket));
 
         //std::fprintf(stderr,
         //             "INFO Thor bucketed GEMM optimized bucket: gpu=%d bucket=%zu/%zu capacity_rows=%llu "
@@ -179,6 +250,42 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
     //std::fflush(stderr);
 
     return built;
+}
+
+BucketedCublasGemm::ColumnGroupGemm BucketedCublasGemm::columnGroupGemm(uint64_t fullCapacityRows,
+                                                                        BucketedCublasGemmRowBinding rowBinding,
+                                                                        uint32_t groups,
+                                                                        uint32_t groupColsA,
+                                                                        uint32_t groupColsOther,
+                                                                        bool transposeB) {
+    if (groups < 2 || groupColsA == 0 || groupColsOther == 0) {
+        throw std::invalid_argument("BucketedCublasGemm::columnGroupGemm requires at least two groups and non-empty groups.");
+    }
+    const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<int>::max());
+    const uint64_t widthA = static_cast<uint64_t>(groups) * groupColsA, widthOther = static_cast<uint64_t>(groups) * groupColsOther;
+    if (fullCapacityRows == 0 || fullCapacityRows > limit || widthA > limit || widthOther > limit) {
+        throw std::invalid_argument("BucketedCublasGemm::columnGroupGemm dimensions exceed the cuBLASLt int range.");
+    }
+    const int rows = static_cast<int>(fullCapacityRows), g = static_cast<int>(groups);
+    const int colsA = static_cast<int>(groupColsA), other = static_cast<int>(groupColsOther);
+    ColumnGroupGemm gemm{};
+    if (rowBinding == BucketedCublasGemmRowBinding::RowsA) {
+        // B_j is [colsA, other], or [other, colsA] read transposed; D's block is `other` columns of g * other.
+        const int rowsB = transposeB ? other : colsA, colsB = transposeB ? colsA : other;
+        gemm.shape = BucketedCublasGemmShape{rows, colsA, rowsB, colsB, g * colsA, colsB, g * other, g * other, false, transposeB, false};
+        gemm.batchConfig = CublasStridedBatchConfig::strided(g, colsA, static_cast<int64_t>(rowsB) * colsB, other, other);
+    } else if (rowBinding == BucketedCublasGemmRowBinding::RowsAAndRowsB) {
+        if (transposeB) {
+            throw std::invalid_argument("BucketedCublasGemm::columnGroupGemm: the rows-of-both form takes no transposed B.");
+        }
+        // D_j [colsA, other] = A_j^T [colsA, rows] x B_j [rows, other].
+        gemm.shape = BucketedCublasGemmShape{rows, colsA, rows, other, g * colsA, g * other, other, other, true, false, false};
+        gemm.batchConfig =
+            CublasStridedBatchConfig::strided(g, colsA, other, static_cast<int64_t>(colsA) * other, static_cast<int64_t>(colsA) * other);
+    } else {
+        throw std::invalid_argument("BucketedCublasGemm::columnGroupGemm takes the rows of A, or of A and B.");
+    }
+    return gemm;
 }
 
 BucketedCublasGemm::Bucket &BucketedCublasGemm::selectBucket(uint64_t activeRows) {
@@ -228,7 +335,12 @@ uintptr_t BucketedCublasGemm::getSelectedExecutionStateIdForTests(uint64_t activ
 
 void BucketedCublasGemm::requireOperandAlignment(const Tensor &A, const Tensor &B, const Tensor &C, const Tensor &D) const {
     for (const Bucket &bucket : buckets) {
-        bucket.kernel.requireOperandAlignment(A, B, C, D);
+        if (bucket.padded) {
+            const Tensor &d = bucket.copyD != 0 ? bucket.paddedD : D;
+            bucket.kernel.requireOperandAlignment(bucket.paddedA, bucket.copyB != 0 ? bucket.paddedB : B, d, d);
+        } else {
+            bucket.kernel.requireOperandAlignment(A, B, C, D);
+        }
     }
 }
 
@@ -244,6 +356,21 @@ cublasStatus_t BucketedCublasGemm::launchUncheckedPrevalidated(uint64_t activeRo
                                                                 CublasScalarPointerMode pointerMode,
                                                                 CublasFp8MatmulScales fp8Scales) {
     Bucket &bucket = selectBucket(activeRows);
+    if (bucket.padded) {
+        // kMinStridedBatchRows rows: the bucket's rows of the row-bound inputs, then rows that stay zero (C is D).
+        ScopedGpu scopedGpu(stream.getGpuNum());
+        copyElements(bucket.paddedA, A, bucket.copyA, stream);
+        if (bucket.copyB != 0) {
+            copyElements(bucket.paddedB, B, bucket.copyB, stream);
+        }
+        const Tensor &d = bucket.copyD != 0 ? bucket.paddedD : D;
+        const cublasStatus_t status = bucket.kernel.launchUncheckedPrevalidated(
+            bucket.paddedA, bucket.copyB != 0 ? bucket.paddedB : B, d, d, workspace, alpha, beta, stream, pointerMode, fp8Scales);
+        if (status == CUBLAS_STATUS_SUCCESS && bucket.copyD != 0) {
+            copyElements(D, bucket.paddedD, bucket.copyD, stream);
+        }
+        return status;
+    }
     return bucket.kernel.launchUncheckedPrevalidated(A, B, C, D, workspace, alpha, beta, stream, pointerMode, fp8Scales);
 }
 

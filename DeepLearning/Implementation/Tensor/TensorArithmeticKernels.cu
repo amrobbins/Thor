@@ -1,5 +1,3 @@
-// FIXME: Any math ops here are deprecated. Fill and non-math ops stay, should be re-homed and this file deleted.
-
 #include <curand.h>
 #include <curand_kernel.h>
 #include <cmath>

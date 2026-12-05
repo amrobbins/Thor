@@ -85,7 +85,7 @@ void DropOut::deserialize(const json &j, Network *network) {
         Tensor values = network->getApiTensorByOriginalId(valuesId);
         if (values != raggedInput.getValues())
             throw runtime_error("DropOut reconstructed feature_input must match its ragged input values.");
-        if (!ThorImplementation::DropOut::nativeKernelSupportsDataType(values.getDataType()))
+        if (!ThorImplementation::DropOut::supportsDataType(values.getDataType()))
             throw runtime_error("Serialized ragged DropOut values dtype is unsupported.");
 
         Tensor outputValues = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(

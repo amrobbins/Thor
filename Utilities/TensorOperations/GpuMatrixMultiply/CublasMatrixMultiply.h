@@ -4,6 +4,8 @@
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasKernel.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasKernelRequirement.h"
 
+#include <functional>
+#include <stdexcept>
 #include <optional>
 #include "Utilities/Cache/LruCache.h"
 #include "Utilities/Common/ScopedGpu.h"
@@ -208,8 +210,6 @@ class CublasMatrixMultiply {
     // in this case the ldA/ldB etc facitilies of GEMM are used. The matrix size is instead specified by the number of columns.
     // Non-hot-path legacy/debug API: performs runtime global kernel-cache lookup. Stamped/layer code must use
     // a prebuilt CublasKernel stored in the built expression artifact instead.
-    // Non-hot-path legacy/debug API: performs runtime global kernel-cache lookup. Stamped/layer code must use
-    // a prebuilt CublasKernel stored in the built expression artifact instead.
     void multiply(Tensor A,
                   Tensor B,
                   Tensor C,
@@ -246,10 +246,6 @@ class CublasMatrixMultiply {
     // since you need to pass some compatible tensor and D is compatible.
     // When C and D are the same tensor transposeC must be false:
     // https://docs.nvidia.com/cuda/archive/10.2/cublas/index.html#cublasLtMatmulDescAttributes_t
-    // Non-hot-path legacy/debug API: performs runtime global kernel-cache lookup. Stamped/layer code must use
-    // a prebuilt CublasKernel stored in the built expression artifact instead.
-    // Non-hot-path legacy/debug API: performs runtime global kernel-cache lookup. Stamped/layer code must use
-    // a prebuilt CublasKernel stored in the built expression artifact instead.
     // Non-hot-path legacy/debug API: performs runtime global kernel-cache lookup. Stamped/layer code must use
     // a prebuilt CublasKernel stored in the built expression artifact instead.
     void gemm(Tensor A,
@@ -465,37 +461,6 @@ class CublasMatrixMultiply {
                                                             std::optional<Tensor> forwardEpilogueAux = std::nullopt,
                                                             CublasOperandAlignment alignment = {});
 
-    void runGemmWithEpiloguePlan(Tensor A,
-                                 Tensor B,
-                                 std::optional<Tensor> addend,
-                                 Tensor D,
-                                 const float *alpha,
-                                 const float *beta,
-                                 Stream stream,
-                                 CublasScalarPointerMode pointerMode,
-                                 std::optional<Tensor> workspace,
-                                 const LtMatmulPlan &plan,
-                                 bool addendIsBiasVector,
-                                 std::optional<Tensor> forwardEpilogueAux = std::nullopt);
-
-    uint64_t getGemmWithEpilogueWorkspaceSizeInBytes(int gpuNum,
-                                                     const int32_t A_rows,
-                                                     const int32_t A_cols,
-                                                     const int32_t B_rows,
-                                                     const int32_t B_cols,
-                                                     const int32_t ld_A,
-                                                     const int32_t ld_B,
-                                                     const int32_t ld_C,
-                                                     const int32_t ld_D,
-                                                     bool transposeA,
-                                                     bool transposeB,
-                                                     const MatmulDataTypes dataTypes,
-                                                     EpilogueFusion epilogue,
-                                                     bool hasAddend,
-                                                     bool addendIsBiasVector,
-                                                     bool &kernelWillRunOnGpu,
-                                                     CublasOperandAlignment alignment = {});
-
     std::optional<LtMatmulAlgorithmSelection> selectGemmWithBackwardEpilogueAlgorithm(
         int gpuNum,
         const int32_t A_rows,
@@ -537,18 +502,6 @@ class CublasMatrixMultiply {
         std::optional<uint64_t> maxWorkspaceSizeInBytes = std::nullopt,
         CublasOperandAlignment alignment = {});
 
-    void runGemmWithBackwardEpiloguePlan(Tensor A,
-                                         Tensor B,
-                                         std::optional<Tensor> addend,
-                                         Tensor epilogueAux,
-                                         Tensor D,
-                                         const float *alpha,
-                                         const float *beta,
-                                         Stream stream,
-                                         CublasScalarPointerMode pointerMode,
-                                         std::optional<Tensor> workspace,
-                                         const LtMatmulPlan &plan);
-
     uint64_t getGemmWithBackwardEpilogueWorkspaceSizeInBytes(int gpuNum,
                                                              const int32_t A_rows,
                                                              const int32_t A_cols,
@@ -567,53 +520,6 @@ class CublasMatrixMultiply {
                                                              int64_t epilogueAuxLd,
                                                              bool &kernelWillRunOnGpu,
                                                              CublasOperandAlignment alignment = {});
-
-    // Non-hot-path legacy/debug API: this helper may construct cuBLASLt descriptors/layouts and run
-    // heuristic selection in the call path. Stamped/layer code must use a prebuilt LtMatmulPlan instead.
-    //
-    // D = epilogue(alpha*(A*B) + optional addend). If addendIsBiasVector is true, addend must
-    // be a packed rank-1 vector with one element per output column and is applied through
-    // the cuBLASLt bias epilogue. Otherwise addend, when present, must be a rank-2 C tensor.
-    // The optional workspace is normally allocated by the stamped expression plan using
-    // getGemmWithEpilogueWorkspaceSizeInBytes(...), so fused epilogue GEMMs do not allocate
-    // scratch memory in the launch path.
-    void gemmWithEpilogueUsingHeuristicKernelChoice(Tensor A,
-                                                    Tensor B,
-                                                    std::optional<Tensor> addend,
-                                                    Tensor D,
-                                                    const int32_t A_rows,
-                                                    const int32_t A_cols,
-                                                    const int32_t B_rows,
-                                                    const int32_t B_cols,
-                                                    bool transposeA,
-                                                    bool transposeB,
-                                                    const float *alpha,
-                                                    const float *beta,
-                                                    const MatmulDataTypes dataTypes,
-                                                    EpilogueFusion epilogue,
-                                                    bool addendIsBiasVector,
-                                                    Stream stream,
-                                                    CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
-                                                    std::optional<Tensor> workspace = std::nullopt,
-                                                    std::optional<LtMatmulAlgorithmSelection> selectedAlgorithm = std::nullopt);
-
-    // D = alpha*(A*B) + bias, where bias has one element per output column.
-    // This uses the cuBLASLt bias epilogue instead of a separate broadcast add kernel.
-    void gemmWithBiasUsingHeuristicKernelChoice(Tensor A,
-                                                Tensor B,
-                                                Tensor bias,
-                                                Tensor D,
-                                                const int32_t A_rows,
-                                                const int32_t A_cols,
-                                                const int32_t B_rows,
-                                                const int32_t B_cols,
-                                                bool transposeA,
-                                                bool transposeB,
-                                                const float *alpha,
-                                                const MatmulDataTypes dataTypes,
-                                                Stream stream,
-                                                CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
-                                                std::optional<Tensor> workspace = std::nullopt);
 
     // D = dActivation(alpha*(A*B) + optional addend, epilogueAux).
     // epilogueAux is the cuBLASLt auxiliary input: a ReLU bit-mask for DRelu or
@@ -640,24 +546,6 @@ class CublasMatrixMultiply {
                                                             std::optional<Tensor> workspace = std::nullopt,
                                                             std::optional<LtMatmulAlgorithmSelection> selectedAlgorithm = std::nullopt);
 
-    void gemmWithDReluUsingHeuristicKernelChoice(Tensor A,
-                                                 Tensor B,
-                                                 std::optional<Tensor> addend,
-                                                 Tensor reluAux,
-                                                 Tensor D,
-                                                 const int32_t A_rows,
-                                                 const int32_t A_cols,
-                                                 const int32_t B_rows,
-                                                 const int32_t B_cols,
-                                                 bool transposeA,
-                                                 bool transposeB,
-                                                 const float *alpha,
-                                                 const float *beta,
-                                                 const MatmulDataTypes dataTypes,
-                                                 Stream stream,
-                                                 CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
-                                                 std::optional<Tensor> workspace = std::nullopt);
-
     void gemmWithDGeluUsingHeuristicKernelChoice(Tensor A,
                                                  Tensor B,
                                                  std::optional<Tensor> addend,
@@ -675,25 +563,6 @@ class CublasMatrixMultiply {
                                                  Stream stream,
                                                  CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
                                                  std::optional<Tensor> workspace = std::nullopt);
-
-    void gemmWithDReluBgradUsingHeuristicKernelChoice(Tensor A,
-                                                      Tensor B,
-                                                      std::optional<Tensor> addend,
-                                                      Tensor reluAux,
-                                                      Tensor D,
-                                                      Tensor biasGradient,
-                                                      const int32_t A_rows,
-                                                      const int32_t A_cols,
-                                                      const int32_t B_rows,
-                                                      const int32_t B_cols,
-                                                      bool transposeA,
-                                                      bool transposeB,
-                                                      const float *alpha,
-                                                      const float *beta,
-                                                      const MatmulDataTypes dataTypes,
-                                                      Stream stream,
-                                                      CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
-                                                      std::optional<Tensor> workspace = std::nullopt);
 
     void gemmWithDGeluBgradUsingHeuristicKernelChoice(Tensor A,
                                                       Tensor B,
@@ -714,7 +583,6 @@ class CublasMatrixMultiply {
                                                       CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
                                                       std::optional<Tensor> workspace = std::nullopt);
 
-    // Find any gpu of the specififed type and measure the optimal kernel for the matrix multiply operation
     // Find any gpu of the specififed type and measure the optimal kernel for the matrix multiply operation
     inline void chooseOptimalMatrixMultiplyKernel(std::string gpuType,
                                                   int rowsA,
@@ -1103,6 +971,24 @@ class CublasMatrixMultiply {
     // C13 diagnostic surface for the ordinary measured GEMM selection cache.
     // Clearing it must not invalidate already stamped/local CublasKernel state.
     void clearOptimalKernelSelectionCacheForTests();
+
+    // Diagnostics of a selection contest, for a benchmark's probes: extra elements allocated after each of a
+    // strided-batched contest's operands (A, B, C, D), and a synchronize after every contest launch with that launch
+    // recorded, so a device fault during a contest names its kernel and its operand instance. eachCandidate, when
+    // set, is given every candidate algorithm of a contest before the contest runs any (a probe launches each on
+    // operands of its own, such as ones that end at unmapped memory); with stopAfterCandidates the contest then
+    // throws ContestStopped instead of running (nothing is selected). Off by default.
+    struct ContestDiagnostics {
+        uint64_t slackElements[4] = {0, 0, 0, 0};
+        bool synchronous = false;
+        std::string lastLaunch;
+        std::function<void(CublasKernel &)> eachCandidate;
+        bool stopAfterCandidates = false;
+    };
+    struct ContestStopped : std::runtime_error {
+        ContestStopped() : std::runtime_error("the selection contest was stopped after its candidates (diagnostics)") {}
+    };
+    static ContestDiagnostics &contestDiagnosticsForTests();
     [[nodiscard]] size_t cachedOptimalKernelSelectionCountForTests() const;
 
    private:
@@ -1154,13 +1040,6 @@ class CublasMatrixMultiply {
                                  CublasStridedBatchConfig batchConfig = CublasStridedBatchConfig::single(),
                                  CublasOperandAlignment alignment = {});
 
-    void getSupportedCublasAlgorithms(const OperationType &operationType,
-                                      std::vector<cublasLtMatmulAlgo_t> &supportedAlgorithms,
-                                      std::vector<int> &supportedAlgorithmIds,
-                                      CublasKernelRequirement cublasKernelRequirement,
-                                      int gpuNum);
-    std::vector<cublasLtMatmulTile_t> getSupportedTileSizes(cublasLtMatmulAlgo_t algo);
-    bool isSplitKSupported(cublasLtMatmulAlgo_t algo);
     uint32_t getReductionSupportMask(cublasLtMatmulAlgo_t algo);
     int getSwizzleMaxValue(cublasLtMatmulAlgo_t algo);
     int getCustomKernelOptionMaxValue(cublasLtMatmulAlgo_t algo);

@@ -723,19 +723,6 @@ void PlacedNetwork::save(const std::string &directory, bool overwrite, bool save
     network.save(stampedNetworks, directory, overwrite, saveOptimizerState);
 }
 
-std::map<std::string, ThorImplementation::Tensor> PlacedNetwork::infer(std::map<std::string, ThorImplementation::Tensor> batchInputs,
-                                                                       uint64_t stampIndex) {
-    if (!network.getExternalRaggedNetworkOutputs().empty()) {
-        throw std::logic_error(
-            "PlacedNetwork::infer returns only dense Tensor outputs; this network has RaggedNetworkOutput values. Use inferLogical().");
-    }
-    std::map<std::string, ThorImplementation::Tensor> batchOutputs;
-    std::map<std::string, Event> outputReadyEvents;
-    Event done = submitBatch(stampIndex, std::move(batchInputs), batchOutputs, outputReadyEvents, true);
-    done.synchronize();
-    return batchOutputs;
-}
-
 std::map<std::string, ThorImplementation::Tensor> PlacedNetwork::infer(const Batch& batchInputs, uint64_t stampIndex) {
     if (!network.getExternalRaggedNetworkOutputs().empty()) {
         throw std::logic_error(
@@ -878,105 +865,6 @@ void PlacedNetwork::applyTrainingLossRoots(uint64_t stampIndex,
     }
     applied.rawRootCount = activeRawLossRoots.size();
     applied.valid = true;
-}
-
-Event PlacedNetwork::submitBatch(uint64_t stampIndex,
-                                 std::map<std::string, ThorImplementation::Tensor> batchInputs,
-                                 std::map<std::string, ThorImplementation::Tensor>& batchOutputs,
-                                 std::map<std::string, Event>& outputReadyEvents,
-                                 bool isInferenceOnly,
-                                 Event* reusableProcessingFinishedEvent,
-                                 bool waitForOutputsOnProcessingStream,
-                                 ThorImplementation::BatchSubmissionTiming* submitTiming,
-                                 std::optional<uint32_t> outputSlotIndex) {
-    THOR_THROW_IF_FALSE(stampIndex < stampedNetworks.size());
-    ScopedGpuCurrentDeviceCache currentDeviceCache;
-    const auto totalStart = timingNow(submitTiming);
-    if (!isInferenceOnly) {
-        applyTrainingLossRoots(stampIndex, nullptr, submitTiming);
-    }
-    const auto sendBatchStart = timingNow(submitTiming);
-    Event processingFinishedEvent = stampedNetworks[stampIndex].sendBatch(std::move(batchInputs),
-                                                                           batchOutputs,
-                                                                           outputReadyEvents,
-                                                                           isInferenceOnly,
-                                                                           reusableProcessingFinishedEvent,
-                                                                           waitForOutputsOnProcessingStream,
-                                                                           submitTiming,
-                                                                           outputSlotIndex);
-    const auto sendBatchFinish = timingNow(submitTiming);
-    if (submitTiming != nullptr) {
-        submitTiming->sendBatchMicros += elapsedMicros(sendBatchStart, sendBatchFinish);
-        submitTiming->totalMicros += elapsedMicros(totalStart, sendBatchFinish);
-    }
-    return processingFinishedEvent;
-}
-
-Event PlacedNetwork::submitBatch(uint64_t stampIndex,
-                                 std::map<std::string, ThorImplementation::Tensor> batchInputs,
-                                 const std::map<std::string, Event>& inputReadyEvents,
-                                 std::map<std::string, ThorImplementation::Tensor>& batchOutputs,
-                                 std::map<std::string, Event>& outputReadyEvents,
-                                 bool isInferenceOnly,
-                                 Event* reusableProcessingFinishedEvent,
-                                 bool waitForOutputsOnProcessingStream,
-                                 ThorImplementation::BatchSubmissionTiming* submitTiming,
-                                 std::optional<uint32_t> outputSlotIndex) {
-    THOR_THROW_IF_FALSE(stampIndex < stampedNetworks.size());
-    ScopedGpuCurrentDeviceCache currentDeviceCache;
-    const auto totalStart = timingNow(submitTiming);
-    if (!isInferenceOnly) {
-        applyTrainingLossRoots(stampIndex, nullptr, submitTiming);
-    }
-    const auto sendBatchStart = timingNow(submitTiming);
-    Event processingFinishedEvent = stampedNetworks[stampIndex].sendBatch(std::move(batchInputs),
-                                                                           inputReadyEvents,
-                                                                           batchOutputs,
-                                                                           outputReadyEvents,
-                                                                           isInferenceOnly,
-                                                                           reusableProcessingFinishedEvent,
-                                                                           waitForOutputsOnProcessingStream,
-                                                                           submitTiming,
-                                                                           outputSlotIndex);
-    const auto sendBatchFinish = timingNow(submitTiming);
-    if (submitTiming != nullptr) {
-        submitTiming->sendBatchMicros += elapsedMicros(sendBatchStart, sendBatchFinish);
-        submitTiming->totalMicros += elapsedMicros(totalStart, sendBatchFinish);
-    }
-    return processingFinishedEvent;
-}
-
-Event PlacedNetwork::submitBatch(uint64_t stampIndex,
-                                 std::map<std::string, ThorImplementation::Tensor> batchInputs,
-                                 std::map<std::string, ThorImplementation::Tensor>& batchOutputs,
-                                 std::map<std::string, Event>& outputReadyEvents,
-                                 bool isInferenceOnly,
-                                 const std::vector<Tensor>& activeTrainingLossRoots,
-                                 Event* reusableProcessingFinishedEvent,
-                                 bool waitForOutputsOnProcessingStream,
-                                 ThorImplementation::BatchSubmissionTiming* submitTiming,
-                                 std::optional<uint32_t> outputSlotIndex) {
-    THOR_THROW_IF_FALSE(stampIndex < stampedNetworks.size());
-    ScopedGpuCurrentDeviceCache currentDeviceCache;
-    const auto totalStart = timingNow(submitTiming);
-    if (!isInferenceOnly) {
-        applyTrainingLossRoots(stampIndex, &activeTrainingLossRoots, submitTiming);
-    }
-    const auto sendBatchStart = timingNow(submitTiming);
-    Event processingFinishedEvent = stampedNetworks[stampIndex].sendBatch(std::move(batchInputs),
-                                                                           batchOutputs,
-                                                                           outputReadyEvents,
-                                                                           isInferenceOnly,
-                                                                           reusableProcessingFinishedEvent,
-                                                                           waitForOutputsOnProcessingStream,
-                                                                           submitTiming,
-                                                                           outputSlotIndex);
-    const auto sendBatchFinish = timingNow(submitTiming);
-    if (submitTiming != nullptr) {
-        submitTiming->sendBatchMicros += elapsedMicros(sendBatchStart, sendBatchFinish);
-        submitTiming->totalMicros += elapsedMicros(totalStart, sendBatchFinish);
-    }
-    return processingFinishedEvent;
 }
 
 Event PlacedNetwork::submitBatch(uint64_t stampIndex,

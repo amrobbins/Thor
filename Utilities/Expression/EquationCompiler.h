@@ -48,7 +48,9 @@ struct PhysicalExecutionStage {
         ConvolutionBackward,
         ReduceMinMaxBackward,
         ScanMinMaxBackward,
-        RaggedConv1dCausalBackwardFilter
+        RaggedConv1dCausalBackwardFilter,
+        DirectConv1d,
+        DirectConv1dBackward
     };
 
     Kind kind;
@@ -88,7 +90,7 @@ class EquationCompiler {
         const std::vector<PaddedRaggedPointwiseInputAccess>& input_access,
         uint64_t batch_size,
         uint64_t channels);
-    // T9F placement/runtime diagnostics. These are read-only process-global
+    // Placement/runtime diagnostics. These are read-only process-global
     // counters for proving that stamped retained-width execution performs no
     // fused-kernel compilation or cache population at runtime.
     [[nodiscard]] static size_t compiledEquationCacheEntryCountForTests();

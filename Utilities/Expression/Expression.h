@@ -170,6 +170,24 @@ enum class ExprOp : uint16_t {
     STOCHASTIC_ROUND_FP16,
     STOCHASTIC_ROUND_FP8_E4M3,
     STOCHASTIC_ROUND_FP8_E5M2,
+    // Thor's direct convolution for few input channels per group (DirectConv1d.h): one launch, the bias and the epilogue
+    // fused. lhs: dense x [N, C_in, W], or packed ragged values [A, C_in] through a direct RAGGED_VALUEWISE_EXTENT over
+    // device offsets (stride 1; the output keeps the rows). rhs: the filter [C_out, C_in / groups, R]. aux: the bias
+    // [C_out], or SCALAR_FP 0 for none. Geometry in ragged_conv_spatial_1d and ragged_conv1d_*, ragged capacities in
+    // ragged_runtime_* (0 for dense), the epilogue in direct_conv1d_epilogue. Appended (serialized op values stay stable).
+    DIRECT_CONV1D,
+    // Its gradients, one route each, run together by one stage (the one-launch backward kernels): dX, dW and dBias.
+    // lhs, rhs: the forward's x and filter; aux: dY (the forward output's dtype); alpha_node: the forward's bias (or its
+    // SCALAR_FP). The forward's metadata and epilogue are copied; the pre-activation is recomputed from x.
+    DIRECT_CONV1D_BACKWARD_X,
+    DIRECT_CONV1D_BACKWARD_FILTER,
+    DIRECT_CONV1D_BACKWARD_BIAS,
+    // Elementwise (value, seed, sequence), drop probability p in scalar_fp: the value times 1 / (1 - p), or 0 where
+    // the element is dropped (DropOutMask.h). The mask is a function of the element's flat row-major index in this
+    // node's own dimensions, the seed and the sequence (each an INT64 scalar, normally a tensor runtime scalar), so an
+    // evaluation anywhere (fused into any pointwise stage, forward or backward) drops the same elements. Its gradient
+    // is the same op applied to the incoming gradient. Computed in FP32. Appended (serialized op values stay stable).
+    DROPOUT,
 };
 
 // Debug/profiling provenance for physical work produced by Expression
@@ -303,6 +321,10 @@ inline bool isExpressionCompilerStageBoundaryOp(ExprOp op) {
         case ExprOp::RAGGED_CONV1D_CAUSAL:
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
         case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
         case ExprOp::RMSNORM:
         case ExprOp::LAYERNORM:
         case ExprOp::RMSNORM_BACKWARD_X:
@@ -373,14 +395,44 @@ struct ExprNode {
     bool matmul_forward_epilogue_aux = false;
     MatmulPackedRowBinding matmul_packed_row_binding = MatmulPackedRowBinding::None;
     uint64_t matmul_packed_row_capacity = 0;
+    // A packed-row MATMUL by column group (a grouped convolution's GEMMs): `groups` products in one stage, each on its
+    // own column block of the packed-row operands, which stay rank-2 [rows, groups * columns] tensors. An operand that
+    // is not bound to the packed rows is the groups' matrices one after another. With g groups:
+    //   RowsA                        out[:, j n ...] = lhs[:, j k ...] x rhs_j       lhs [A, g k], rhs [g k, n], out [A, g n]
+    //   RowsA, transpose_rhs         out[:, j k ...] = lhs[:, j n ...] x rhs_j^T     lhs [A, g n], rhs [g k, n], out [A, g k]
+    //   RowsAAndRowsB, transpose_lhs out_j = lhs[:, j k ...]^T x rhs[:, j n ...]     lhs [A, g k], rhs [A, g n], out [g k, n]
+    // The second and third are the first's gradients, so autodiff stays within the three (columnGroupMatmulOutputDims).
+    uint32_t matmul_column_groups = 1;
     ConvolutionSpatial2d conv_spatial_2d{};
     ConvolutionSpatial3d conv_spatial_3d{};
     uint64_t conv_groups = 1;
+    // RAGGED_CONV1D_CAUSAL* and DIRECT_CONV1D. A dense DIRECT_CONV1D leaves the channel counts 0 (they come from the
+    // operands' dimensions).
     ConvolutionSpatial1d ragged_conv_spatial_1d{};
     uint64_t ragged_conv1d_input_channels = 0;
     uint64_t ragged_conv1d_output_channels = 0;
     uint64_t ragged_conv1d_kernel_width = 0;
     uint64_t ragged_conv1d_groups = 1;
+    // DIRECT_CONV1D: the epilogue applied to z = the convolution + the bias, in FP32, as the JSON
+    // of an ExpressionDefinition with one input "z" and one output (directConv1dEpilogueJson); empty for none.
+    std::string direct_conv1d_epilogue;
+    // DIRECT_CONV1D on ragged values: the node is a fold (DirectConv1dSource.h). Its input is [A, R * C_out], a plane of
+    // C_out channels for each tap (the output of the channel-mixing GEMM), its filter operand is a scalar constant that
+    // is not read, and output[t, c] = epilogue(bias + sum over k of input[t - pre + k * dilation, k * C_out + c]).
+    // ragged_conv1d_input_channels is R * C_out and ragged_conv1d_groups is 1.
+    // On a fold's gradient routes (DIRECT_CONV1D_BACKWARD_X: d input, the unfold; DIRECT_CONV1D_BACKWARD_BIAS) the
+    // input operand is what the epilogue's derivative is taken at, [A, C_out] behind the fold's extent marker: the
+    // fold's output y, or its pre-activation (direct_conv1d_fold_preactivation). The planes are not read. There is no
+    // DIRECT_CONV1D_BACKWARD_FILTER route.
+    bool direct_conv1d_fold = false;
+    // A fold's pre-activation z [A, C_out], the sums before the bias and the epilogue, in the fold's output dtype: what
+    // an epilogue's derivative is taken at when its result does not give it (Epilogue::result_derivative is empty).
+    // On a fold's gradient routes: the input operand carries z, not y.
+    // On a fold: its stage also stores z (one more output of the same kernel). Never set by a builder: a forward
+    // equation compiled to retain it sets it, with the node of the forward expression the retained value belongs to
+    // (not serialized; the compiler may renumber nodes).
+    bool direct_conv1d_fold_preactivation = false;
+    uint32_t direct_conv1d_fold_preactivation_node = UINT32_MAX;
     cudnnSoftmaxAlgorithm_t softmax_algorithm = CUDNN_SOFTMAX_ACCURATE;
     cudnnSoftmaxMode_t softmax_mode = CUDNN_SOFTMAX_MODE_CHANNEL;
 
@@ -722,6 +774,11 @@ class Outputs {
     // compiler/runtime packaging concern rather than an Expression DAG node.
     [[nodiscard]] static Outputs fromPhysicalOutputs(PhysicalOutputs physicalOutputs);
 
+    // Every named root of `parts`, in order, as one Outputs: lowered and compiled together, so outputs of the same
+    // shape come out of one kernel. Each output keeps its materialization contract. The parts must be ordinary (not
+    // conditional) and their output names distinct.
+    [[nodiscard]] static Outputs combine(const std::vector<Outputs>& parts);
+
     [[nodiscard]] static Outputs conditional(const Expression& predicate, const Outputs& then_outputs, const Outputs& else_outputs);
     [[nodiscard]] static Outputs ifElse(const Expression& predicate, const Outputs& then_outputs, const Outputs& else_outputs) {
         return conditional(predicate, then_outputs, else_outputs);
@@ -847,6 +904,11 @@ class Expression {
     [[nodiscard]] static Expression cast(const Expression& input, DataType output_dtype) { return input.cast(output_dtype); }
     [[nodiscard]] static Expression where(const Expression& condition, const Expression& true_value, const Expression& false_value);
     [[nodiscard]] static Expression select(const Expression& condition, const Expression& true_value, const Expression& false_value);
+    // Inverted dropout: each element kept with probability 1 - p and scaled by 1 / (1 - p), or 0 (DropOutMask.h).
+    // `seed` and `sequence` are INT64 scalars (normally tensor runtime scalars, DropOutRuntimeState's bindings): the
+    // mask is a function of them and of each element's flat index in this value's dimensions, so it fuses into any
+    // pointwise stage and its backward regenerates the same mask. p in [0, 1]; p = 0 is this value unchanged.
+    [[nodiscard]] Expression dropout(const Expression& seed, const Expression& sequence, double probability) const;
 
     [[nodiscard]] Expression abs() const;
     [[nodiscard]] Expression ceil() const;
@@ -1011,7 +1073,8 @@ class Expression {
                                            bool transpose_rhs = false,
                                            std::optional<DataType> compute_dtype = std::nullopt,
                                            std::optional<DataType> output_dtype = std::nullopt,
-                                           std::optional<uint64_t> packed_row_capacity = std::nullopt);
+                                           std::optional<uint64_t> packed_row_capacity = std::nullopt,
+                                           uint32_t column_groups = 1);
     [[nodiscard]] static Expression gemm(const Expression& lhs,
                                          const Expression& rhs,
                                          const Expression& addend,
@@ -1219,6 +1282,17 @@ class Expression {
                                            std::optional<DataType> compute_dtype = std::nullopt,
                                            std::optional<DataType> output_dtype = std::nullopt,
                                            uint64_t groups = 1);
+    // Thor's direct convolution (DIRECT_CONV1D): x [N, C_in, W], filter [C_out, C_in / groups, kernel_width], an optional
+    // bias [C_out], then `epilogue`, a pointwise expression of the single input "z" (z = convolution + bias, FP32) that
+    // runs in the same kernel; std::nullopt for none. Accumulates in FP32.
+    [[nodiscard]] static Expression directConv1d(const Expression& input,
+                                                 const Expression& filter,
+                                                 const std::optional<Expression>& bias,
+                                                 uint64_t kernel_width,
+                                                 ConvolutionSpatial1d spatial = {},
+                                                 uint64_t groups = 1,
+                                                 const std::optional<Expression>& epilogue = std::nullopt,
+                                                 std::optional<DataType> output_dtype = std::nullopt);
     [[nodiscard]] static Expression conv2d(const Expression& input,
                                            const Expression& filter,
                                            ConvolutionSpatial2d spatial,

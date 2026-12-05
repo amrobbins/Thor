@@ -40,19 +40,22 @@ struct ManagedRowPartitionOffsetsInput {
     bool activeCountOnly = false;
 };
 
+// The authoritative host row partition of a partition-owning ragged input, published by its packed-values
+// NetworkInput (so HOST_EXTENT consumers can route to an ordinary values tensor).
+struct RowPartitionHostState {
+    RowPartitionDescriptor descriptor;
+    RowPartitionId logicalRowPartitionId = 0;
+    std::vector<uint64_t> hostOffsets;
+};
+
 struct PhysicalBatchInput {
     // ManagedRowPartitionOffsetsInput is a Thor-managed carrier's batch: its bytes travel in the batch metadata ring
     // (written in sendBatch, one copy with the batch's other metadata) and reach the carrier tensor in one launch for
     // every carrier at the start of sendPhysicalBatch; the carrier NetworkInput then only publishes the host state.
     std::variant<Tensor, Thor::DeviceBatchReference, ManagedRowPartitionOffsetsInput> value;
     std::optional<Thor::BatchSourceReference> sourceReference;
-
-    // Transitional compatibility for callers that still submit a materialized
-    // physical offsets Tensor. Logical RaggedNetworkInput execution uses the managed
-    // variant above instead.
-    std::optional<RowPartitionDescriptor> rowPartitionDescriptor;
-    std::optional<std::vector<uint64_t>> rowPartitionHostOffsets;
-    std::optional<RowPartitionId> logicalRowPartitionId;
+    // Set only on a partition-owning ragged input's packed-values Tensor.
+    std::optional<RowPartitionHostState> rowPartitionHostState;
 };
 
 struct PartialBatchIncompatibility {
@@ -343,24 +346,6 @@ class StampedNetwork {
 
     // Note that all processing is finished at the end of any input stream of the stamp.
     // Note *input* stream - this is not the case for the batch-source streams
-    Event sendBatch(std::map<std::string, Tensor> batchInputs,
-                    std::map<std::string, Tensor> &batchOutputs,
-                    std::map<std::string, Event> &outputReadyEvents,
-                    bool isInferenceOnly,
-                    Event* reusableProcessingFinishedEvent = nullptr,
-                    bool waitForOutputsOnProcessingStream = true,
-                    BatchSubmissionTiming* submitTiming = nullptr,
-                    std::optional<uint32_t> outputSlotIndex = std::nullopt);
-    Event sendBatch(std::map<std::string, Tensor> batchInputs,
-                    const std::map<std::string, Event>& inputReadyEvents,
-                    std::map<std::string, Tensor> &batchOutputs,
-                    std::map<std::string, Event> &outputReadyEvents,
-                    bool isInferenceOnly,
-                    Event* reusableProcessingFinishedEvent = nullptr,
-                    bool waitForOutputsOnProcessingStream = true,
-                    BatchSubmissionTiming* submitTiming = nullptr,
-                    std::optional<uint32_t> outputSlotIndex = std::nullopt);
-
     Event sendBatch(const Batch& batchInputs,
                     std::map<std::string, Tensor> &batchOutputs,
                     std::map<std::string, Event> &outputReadyEvents,
@@ -371,7 +356,6 @@ class StampedNetwork {
                     std::optional<uint32_t> outputSlotIndex = std::nullopt);
 
     Event sendPhysicalBatch(std::map<std::string, PhysicalBatchInput> batchInputs,
-                            const std::map<std::string, Event>& inputReadyEvents,
                             std::map<std::string, Tensor> &batchOutputs,
                             std::map<std::string, Event> &outputReadyEvents,
                             bool isInferenceOnly,

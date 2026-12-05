@@ -18,6 +18,8 @@ void launchBoxIouLoss(void* labels_d,
                       void* loss_d,
                       void* gradient_d,
                       uint32_t numBoxes,
+                      // Boxes from numValidBoxes on (a partial batch's inactive examples) get zero loss and gradient.
+                      uint32_t numValidBoxes,
                       BoxIouLossKind kind,
                       float eps,
                       bool computeGradient,

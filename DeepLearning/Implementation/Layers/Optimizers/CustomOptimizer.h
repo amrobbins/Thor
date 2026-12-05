@@ -12,7 +12,9 @@
 
 namespace ThorImplementation {
 
-// How a state that follows the optimizer's state dtype option is rounded when it is stored narrower than FP32.
+// How an optimizer state is rounded when it is stored narrower than FP32: a state that follows the optimizer's state
+// dtype option, and a state of a fixed dtype (an optimizer's own state(name, dtype)) whose new value the update computes
+// in FP32.
 enum class CustomOptimizerStateRounding {
     // An accumulating store (the default): rounded as Thor's stochastic-rounding setting says for the storage dtype
     // (Utilities/Common/RoundingSetting.h; stochastically for BF16 and FP8 by default, to nearest for FP16). Rounded
@@ -34,12 +36,24 @@ struct CustomOptimizerStateSpec {
     bool followsStateDataType = false;
     CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Accumulating;
 
-    static CustomOptimizerStateSpec sameShapeAsWeights(std::string name, DataType dtype = DataType::FP32) {
-        return CustomOptimizerStateSpec{std::move(name), dtype, std::nullopt, false};
+    // A state of the weights' shape (or `shape`) in a fixed dtype. Stored narrower than FP32, an Accumulating one is
+    // rounded as Thor's stochastic-rounding setting says for that dtype wherever the update computes its new value in
+    // FP32 (as the weights are); a Nearest one, and any whose new value is not an FP32 value, to nearest.
+    static CustomOptimizerStateSpec sameShapeAsWeights(std::string name,
+                                                       DataType dtype = DataType::FP32,
+                                                       CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Accumulating,
+                                                       std::optional<std::vector<uint64_t>> shape = std::nullopt) {
+        CustomOptimizerStateSpec spec{std::move(name), dtype, std::move(shape), false};
+        spec.rounding = rounding;
+        return spec;
     }
 
-    static CustomOptimizerStateSpec sameShapeAndDTypeAsWeights(std::string name) {
-        return CustomOptimizerStateSpec{std::move(name), DataType::FP32, std::nullopt, true};
+    // A state of the weights' shape and dtype, rounded as sameShapeAsWeights says.
+    static CustomOptimizerStateSpec sameShapeAndDTypeAsWeights(
+        std::string name, CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Accumulating) {
+        CustomOptimizerStateSpec spec{std::move(name), DataType::FP32, std::nullopt, true};
+        spec.rounding = rounding;
+        return spec;
     }
 
     // A state of the weights' shape (or `shape`) stored in the optimizer's state dtype.
@@ -181,6 +195,9 @@ class CustomOptimizer : public Optimizer {
     void ensureStateParameters(const Tensor& weights);
     CustomOptimizerUpdateExpression buildAndValidateUpdateExpression(const CustomOptimizerUpdateContext& context);
     [[nodiscard]] bool hasStateFollowingStateDataType() const;
+    // Whether the optimizer keeps a rounding step: it has a state following the state dtype option, or an update
+    // expression rounds a state or the weights stochastically. The step advances with every update and is snapshotted.
+    [[nodiscard]] bool usesRoundingStep() const;
     std::unordered_map<std::string, Tensor> stateInputTensors(const std::string& namePrefix);
     std::unordered_map<std::string, DataType> stateDataTypes();
     std::unordered_map<std::string, Tensor> preallocatedOutputTensors(const CustomOptimizerUpdateExpression& updateExpression,
@@ -193,8 +210,8 @@ class CustomOptimizer : public Optimizer {
     HyperParameterSnapshotBuilder hyperParameterSnapshotBuilder_;
     HyperParameterRestoreBuilder hyperParameterRestoreBuilder_;
     bool supportsSparseRowGradients_ = false;
-    // Set once an update expression stores a state through the stochastic rounding: the runtime scalars then carry
-    // the seed.
+    // Set once an update expression stores a state (one following the state dtype option, or a fixed-dtype
+    // Accumulating one) through the stochastic rounding: the runtime scalars then carry the seed.
     bool roundsState_ = false;
     // Narrow weights whose new value the update computes in FP32, in a dtype the stochastic-rounding setting rounds
     // stochastically: stored rounded stochastically.

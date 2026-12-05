@@ -184,10 +184,10 @@ TEST(NAdamApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(nadam->getEpsilon(), 1e-7f);
     EXPECT_EQ(nadam->getOriginalId(), nadam->getId());
 
-    nadam->setAlpha(0.02f, nullptr);
-    nadam->setBeta1(0.85f, nullptr);
-    nadam->setBeta2(0.95f, nullptr);
-    nadam->setEpsilon(1e-5f, nullptr);
+    nadam->setAlpha(0.02f);
+    nadam->setBeta1(0.85f);
+    nadam->setBeta2(0.95f);
+    nadam->setEpsilon(1e-5f);
 
     EXPECT_FLOAT_EQ(nadam->getAlpha(), 0.02f);
     EXPECT_FLOAT_EQ(nadam->getBeta1(), 0.85f);

@@ -47,7 +47,6 @@ class Optimizer {
      * returns a map of updated parameters
      */
     static void updateHyperParameters(PlacedNetwork *placedNetwork, uint64_t epoch, uint64_t batch, uint64_t batchesPerEpoch);
-    virtual std::unordered_map<std::string, float> getAllHyperParameters(PlacedNetwork *placedNetwork);
 
     uint64_t getId() const { return id; }
     bool operator==(const Optimizer &other) const { return id == other.id; }

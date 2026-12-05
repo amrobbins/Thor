@@ -114,12 +114,12 @@ TEST(LarsApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FALSE(lars->getUseNesterovMomentum());
     EXPECT_EQ(lars->getOriginalId(), lars->getId());
 
-    lars->setAlpha(0.2f, nullptr);
-    lars->setMomentum(0.8f, nullptr);
-    lars->setWeightDecay(0.02f, nullptr);
-    lars->setTrustCoefficient(0.002f, nullptr);
-    lars->setEpsilon(1e-6f, nullptr);
-    lars->setUseNesterovMomentum(true, nullptr);
+    lars->setAlpha(0.2f);
+    lars->setMomentum(0.8f);
+    lars->setWeightDecay(0.02f);
+    lars->setTrustCoefficient(0.002f);
+    lars->setEpsilon(1e-6f);
+    lars->setUseNesterovMomentum(true);
 
     json j = lars->architectureJson();
     ASSERT_EQ(j.at("optimizer_type").get<std::string>(), "lars");

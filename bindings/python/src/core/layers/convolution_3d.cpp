@@ -114,41 +114,7 @@ struct PythonPaddingSpec {
     std::array<uint32_t, 6> explicitPadding = {0, 0, 0, 0, 0, 0};
 };
 
-PythonPaddingSpec paddingFromPython(const nb::object &padding,
-                                    uint32_t legacyDepthPadding,
-                                    uint32_t legacyVerticalPadding,
-                                    uint32_t legacyHorizontalPadding) {
-    const bool hasLegacyPadding = legacyDepthPadding != 0 || legacyVerticalPadding != 0 || legacyHorizontalPadding != 0;
-    auto legacyPaddingSpec = [&]() {
-        return PythonPaddingSpec{Convolution3dPaddingMode::EXPLICIT,
-                                 {legacyDepthPadding,
-                                  legacyDepthPadding,
-                                  legacyVerticalPadding,
-                                  legacyVerticalPadding,
-                                  legacyHorizontalPadding,
-                                  legacyHorizontalPadding}};
-    };
-
-    if (padding.is_none())
-        return hasLegacyPadding ? legacyPaddingSpec()
-                                : PythonPaddingSpec{Convolution3dPaddingMode::VALID, {0, 0, 0, 0, 0, 0}};
-
-    if (hasLegacyPadding) {
-        // ``padding`` defaults to "valid" so legacy callers can keep using the
-        // old symmetric padding keywords without having to opt out of the new
-        // argument. Any non-default modern policy is ambiguous and rejected.
-        if (nb::isinstance<nb::str>(padding)) {
-            std::string mode = pybind::castOrTypeError<std::string>(
-                padding, "Convolution3d() argument 'padding'", "'valid', 'same', or length-6 sequence[int]", false);
-            std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (mode == "valid")
-                return legacyPaddingSpec();
-        }
-        throw nb::value_error(
-            "Convolution3d instance: padding cannot be combined with depth_padding, vertical_padding, or horizontal_padding; "
-            "use padding=(front, back, top, bottom, left, right) instead.");
-    }
-
+PythonPaddingSpec paddingFromPython(const nb::object &padding) {
     if (nb::isinstance<nb::str>(padding)) {
         std::string mode = pybind::castOrTypeError<std::string>(
             padding, "Convolution3d() argument 'padding'", "'valid', 'same', or length-6 sequence[int]", false);
@@ -232,9 +198,6 @@ void bind_convolution_3d(nb::module_ &m) {
            uint32_t depthStride,
            uint32_t verticalStride,
            uint32_t horizontalStride,
-           uint32_t depthPadding,
-           uint32_t verticalPadding,
-           uint32_t horizontalPadding,
            bool hasBias,
            nb::object activation,
            shared_ptr<Initializer> weights_initializer,
@@ -279,8 +242,7 @@ void bind_convolution_3d(nb::module_ &m) {
             }
 
             const auto [dilationD, dilationH, dilationW] = dilationFromPython(dilation);
-            const PythonPaddingSpec paddingSpec =
-                paddingFromPython(padding, depthPadding, verticalPadding, horizontalPadding);
+            const PythonPaddingSpec paddingSpec = paddingFromPython(padding);
 
             const uint64_t effectiveFilterD = uint64_t(dilationD) * (uint64_t(filterDepth) - 1ULL) + 1ULL;
             const uint64_t effectiveFilterH = uint64_t(dilationH) * (uint64_t(filterHeight) - 1ULL) + 1ULL;
@@ -363,9 +325,6 @@ void bind_convolution_3d(nb::module_ &m) {
         "depth_stride"_a = 1,
         "vertical_stride"_a = 1,
         "horizontal_stride"_a = 1,
-        "depth_padding"_a = 0,
-        "vertical_padding"_a = 0,
-        "horizontal_padding"_a = 0,
         "has_bias"_a = true,
         "activation"_a.none() = nb::str(DEFAULT_ACTIVATION_SENTINEL),
         "weights_initializer"_a = nb::none(),
@@ -419,10 +378,7 @@ void bind_convolution_3d(nb::module_ &m) {
         batch dimension and uses NCDHW. ``padding`` accepts ``"valid"``,
         ``"same"``/``"same_upper"`` (SAME_UPPER), or explicit
         ``(front, back, top, bottom, left, right)`` padding. ``dilation`` accepts
-        either one positive integer or ``(depth, height, width)``. The legacy
-        ``depth_padding``, ``vertical_padding``, and ``horizontal_padding``
-        arguments remain compatibility aliases for symmetric explicit padding
-        when ``padding`` is omitted. ``groups`` partitions input and output
+        either one positive integer or ``(depth, height, width)``. ``groups`` partitions input and output
         channels using standard grouped-convolution semantics. Activations are stitched into the
         expression before the implementation CustomLayer is constructed.
         ``epilogue`` may be a ``thor.physical.Expression`` built from

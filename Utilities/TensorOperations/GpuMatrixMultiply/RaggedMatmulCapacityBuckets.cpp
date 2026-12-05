@@ -72,6 +72,19 @@ std::vector<uint64_t> makeRaggedMatmulCapacityBuckets(uint64_t fullCapacityRows)
     return buckets;
 }
 
+std::vector<uint64_t> makeRaggedMatmulCapacityBuckets(uint64_t fullCapacityRows, uint64_t minBucketRows) {
+    std::vector<uint64_t> buckets = makeRaggedMatmulCapacityBuckets(fullCapacityRows);
+    if (minBucketRows <= buckets.front())
+        return buckets;
+    const uint64_t smallest = std::min(minBucketRows, fullCapacityRows);
+    std::vector<uint64_t> raised{smallest};
+    for (const uint64_t bucket : buckets) {
+        if (bucket > smallest)
+            raised.push_back(bucket);
+    }
+    return raised;
+}
+
 std::vector<uint64_t> makeRaggedRmsNormCapacityBuckets(uint64_t fullCapacityRows) {
     if (fullCapacityRows == 0)
         throw std::invalid_argument("Ragged RMSNorm full row capacity must be non-zero.");

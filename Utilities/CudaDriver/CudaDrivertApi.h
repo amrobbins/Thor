@@ -44,6 +44,10 @@ class CudaDriverApi {
         return p_cuOccupancyMaxActiveBlocksPerMultiprocessor(numBlocks, function, blockSize, dynamicSmemSize);
     }
 
+    CUresult cuFuncGetAttribute(int* value, CUfunction_attribute attribute, CUfunction function) {
+        return p_cuFuncGetAttribute(value, attribute, function);
+    }
+
     CUresult cuLaunchKernel(CUfunction function,
                             unsigned int gridDimX,
                             unsigned int gridDimY,
@@ -125,6 +129,7 @@ class CudaDriverApi {
     using cuModuleGetFunction_t = CUresult (*)(CUfunction*, CUmodule, const char*);
     using cuModuleUnload_t = CUresult (*)(CUmodule);
     using cuOccupancyMaxActiveBlocksPerMultiprocessor_t = CUresult (*)(int*, CUfunction, int, std::size_t);
+    using cuFuncGetAttribute_t = CUresult (*)(int*, CUfunction_attribute, CUfunction);
     using cuLaunchKernel_t = CUresult (*)(CUfunction,
                                           unsigned int,
                                           unsigned int,
@@ -162,6 +167,7 @@ class CudaDriverApi {
     cuModuleGetFunction_t p_cuModuleGetFunction = nullptr;
     cuModuleUnload_t p_cuModuleUnload = nullptr;
     cuOccupancyMaxActiveBlocksPerMultiprocessor_t p_cuOccupancyMaxActiveBlocksPerMultiprocessor = nullptr;
+    cuFuncGetAttribute_t p_cuFuncGetAttribute = nullptr;
     cuLaunchKernel_t p_cuLaunchKernel = nullptr;
     cuLaunchKernelEx_t p_cuLaunchKernelEx = nullptr;
     cuGraphKernelNodeGetParams_v2_t p_cuGraphKernelNodeGetParams_v2 = nullptr;
@@ -196,6 +202,7 @@ class CudaDriverApi {
         p_cuModuleUnload = load<cuModuleUnload_t>("cuModuleUnload");
         p_cuOccupancyMaxActiveBlocksPerMultiprocessor =
             load<cuOccupancyMaxActiveBlocksPerMultiprocessor_t>("cuOccupancyMaxActiveBlocksPerMultiprocessor");
+        p_cuFuncGetAttribute = load<cuFuncGetAttribute_t>("cuFuncGetAttribute");
         p_cuLaunchKernel = load<cuLaunchKernel_t>("cuLaunchKernel");
         p_cuLaunchKernelEx = load<cuLaunchKernelEx_t>("cuLaunchKernelEx");
         p_cuGraphKernelNodeGetParams_v2 = load<cuGraphKernelNodeGetParams_v2_t>("cuGraphKernelNodeGetParams_v2");

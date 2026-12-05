@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -55,6 +56,28 @@ class Convolution1d : public TrainableLayer {
     bool getUseRagged() const { return raggedFeatureInput.has_value(); }
     std::optional<RaggedTensor> getRaggedFeatureInput() const { return raggedFeatureInput; }
     std::optional<RaggedTensor> getRaggedFeatureOutput() const { return raggedFeatureOutput; }
+    // Whether the layer runs on Thor's direct kernels (one launch per direction, bias and activation in the same launch)
+    // rather than the library. Rule T: in FP16, BF16 or FP32, within the kernels' limits, with an activation and
+    // epilogue that are pointwise in the convolution's value (no epilogue inputs):
+    //   - depthwise convolutions (groups == input channels == output channels), dense or ragged;
+    //   - dense convolutions with up to 8 channels a group in and out and at most 28 taps (the larger channel count
+    //     times the kernel width: 7 taps at 4 channels, 3 at 8), where they run at 2 to 6 times cuDNN's rate
+    //     (DirectConv1d::directKernelsPreferred).
+    bool usesDirectKernel() const { return directKernelEpilogue().has_value(); }
+    // Whether the layer is a ragged channel-mixing convolution that runs as one GEMM on the packed values and a fold
+    // (RaggedExpression::mixConv1d): every group count but depthwise on a ragged input in FP16, BF16 or FP32, within
+    // the fold's limits, where the direct kernels do not take it (they take one channel in and out). With groups the
+    // GEMM is by group: each group's C_in / groups channels into its own C_out / groups outputs, in one launch. Its cost
+    // follows the active values, and there is no padded batch and no library plan selection at placement.
+    // Its weights are held as the GEMM reads them, [C_in, R * m] with m = C_out / groups (getWeightsShape()):
+    //   weights[ci, k * m + c] is tap k's weight from input channel ci to output channel (ci / cg) * m + c of its group
+    // (cg = C_in / groups), what a [C_out, cg, R] filter holds at [(ci / cg) * m + c, ci mod cg, k]; with one group,
+    // weights[ci, k * C_out + co]. The bias and a pointwise activation run in the fold; another activation runs after
+    // it. FP32 storage computes on TF32 tensor cores, as a convolution's FP32 compute may.
+    // Ragged same padding needs this or the direct kernels.
+    bool usesMixingGemm() const;
+    // The weights parameter's shape: [C_out, C_in / groups, R], or [C_in, R * C_out / groups] where usesMixingGemm().
+    std::vector<uint64_t> getWeightsShape() const;
 
     std::string getLayerType() const override { return "Convolution1d"; }
     std::string getLayerVersion() const override { return "1.0.0"; }
@@ -133,27 +156,11 @@ class Convolution1d : public TrainableLayer {
     bool mustConnectAllInputsToDriveOutput() const override { return raggedFeatureInput.has_value() || !epilogueInputBindings.empty(); }
 
    protected:
-    void preOptimize(Tensor inputTensor, uint64_t batchSize, Stream stream) override {
-        (void)inputTensor;
-        (void)batchSize;
-        (void)stream;
-    }
-
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
                                                      std::shared_ptr<ThorImplementation::Layer> drivingLayer,
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,
                                                      Thor::Tensor connectingApiTensor,
                                                      const bool inferenceOnly) const override;
-
-    std::vector<Event> initialize(std::shared_ptr<ThorImplementation::TrainableLayer> layer,
-                                  bool isFirstStamp,
-                                  std::shared_ptr<ThorImplementation::TrainableLayer> sisterLayer,
-                                  std::optional<Event> sisterLayerLoadedEvent) {
-        return TrainableLayer::initialize(layer, isFirstStamp, sisterLayer, sisterLayerLoadedEvent);
-    }
-
-    std::vector<Tensor> standaloneLayerFeatureInputs;
-    std::vector<Tensor> standaloneLayerFeatureOutputs;
 
    private:
     uint32_t numOutputChannels = 0;
@@ -176,7 +183,18 @@ class Convolution1d : public TrainableLayer {
     std::optional<RaggedTensor> raggedFeatureOutput;
 
     std::vector<std::string> epilogueAuxInputNames() const;
+    // Rule T: the direct kernels' epilogue (the activation, then the epilogue) as an expression of the convolution's
+    // value "z" (kDirectConv1dEpilogueInput); z alone when there is neither. std::nullopt when the layer stays on the
+    // library.
+    std::optional<ThorImplementation::Expression> directKernelEpilogue() const;
+    // The activation as an expression of the convolution's value "z", where it is pointwise in z alone (it then runs in
+    // the direct kernel or the fold); z itself without an activation. std::nullopt otherwise.
+    std::optional<ThorImplementation::Expression> pointwiseActivationEpilogue() const;
     std::vector<uint32_t> inputPortIndicesForTensor(Tensor tensor) const;
+    // Shared by Builder::build() and deserialize(): checks the configuration against the feature input.
+    void validate() const;
+    // Shared by Builder::build() and deserialize(): records the feature output and wires the input/output maps.
+    void connectFeatureOutput(Tensor featureOutput);
 
     std::set<uint32_t> connectedInputPortIndices;
     bool emittedFeatureOutputAfterAllInputsConnected = false;
@@ -198,56 +216,53 @@ class Convolution1d::Builder {
     }
 
     Builder &featureInput(Tensor featureInput) {
-        THOR_THROW_IF_FALSE(featureInput.getDimensions().size() == 2);
-        THOR_THROW_IF_FALSE(_featureInputs.empty());
-        THOR_THROW_IF_FALSE(!_raggedFeatureInput.has_value());
-        THOR_THROW_IF_FALSE(featureInput.getDimensions()[0] > 0);
-        THOR_THROW_IF_FALSE(featureInput.getDimensions()[1] > 0);
-        _featureInputs.push_back(featureInput);
+        THOR_THROW_IF_FALSE(!_featureInput.has_value());
+        _featureInput = featureInput;
         return *this;
     }
 
     Builder &featureInput(RaggedTensor featureInput) {
-        THOR_THROW_IF_FALSE(_featureInputs.empty());
-        THOR_THROW_IF_FALSE(!_raggedFeatureInput.has_value());
-        THOR_THROW_IF_FALSE(featureInput.getValuesDimensions().size() == 2);
-        THOR_THROW_IF_FALSE(featureInput.getTrailingDimensions().size() == 1);
-        THOR_THROW_IF_FALSE(featureInput.getTrailingDimensions().front() > 0);
+        THOR_THROW_IF_FALSE(!_featureInput.has_value());
         _raggedFeatureInput = featureInput;
-        _featureInputs.push_back(featureInput.getValues());
+        _featureInput = featureInput.getValues();
         return *this;
     }
 
     Builder &numOutputChannels(uint32_t value) {
-        THOR_THROW_IF_FALSE(value > 0);
+        if (value == 0)
+            throw std::invalid_argument("Convolution1d numOutputChannels must be positive.");
         THOR_THROW_IF_FALSE(!_numOutputChannels.has_value());
         _numOutputChannels = value;
         return *this;
     }
 
     Builder &filterWidth(uint32_t value) {
-        THOR_THROW_IF_FALSE(value > 0);
+        if (value == 0)
+            throw std::invalid_argument("Convolution1d filterWidth must be positive.");
         THOR_THROW_IF_FALSE(!_filterWidth.has_value());
         _filterWidth = value;
         return *this;
     }
 
     Builder &groups(uint32_t value) {
-        THOR_THROW_IF_FALSE(value > 0);
+        if (value == 0)
+            throw std::invalid_argument("Convolution1d groups must be positive.");
         THOR_THROW_IF_FALSE(!_groups.has_value());
         _groups = value;
         return *this;
     }
 
     Builder &stride(uint32_t value) {
-        THOR_THROW_IF_FALSE(value > 0);
+        if (value == 0)
+            throw std::invalid_argument("Convolution1d stride must be positive.");
         THOR_THROW_IF_FALSE(!_stride.has_value());
         _stride = value;
         return *this;
     }
 
     Builder &dilation(uint32_t value) {
-        THOR_THROW_IF_FALSE(value > 0);
+        if (value == 0)
+            throw std::invalid_argument("Convolution1d dilation must be positive.");
         THOR_THROW_IF_FALSE(!_dilation.has_value());
         _dilation = value;
         return *this;
@@ -351,24 +366,9 @@ class Convolution1d::Builder {
         return *this;
     }
 
-    static uint32_t computeOutputWidth(uint32_t inputWidth,
-                                       uint32_t filterWidth,
-                                       const ThorImplementation::ConvolutionSpatial1d &spatial) {
-        THOR_THROW_IF_FALSE(spatial.stride > 0);
-        THOR_THROW_IF_FALSE(spatial.dilation > 0);
-        THOR_THROW_IF_FALSE(spatial.pre_padding >= 0);
-        THOR_THROW_IF_FALSE(spatial.post_padding >= 0);
-        const uint64_t effectiveFilter =
-            static_cast<uint64_t>(spatial.dilation) * (static_cast<uint64_t>(filterWidth) - 1ULL) + 1ULL;
-        const uint64_t paddedInput = static_cast<uint64_t>(inputWidth) + static_cast<uint64_t>(spatial.pre_padding) +
-                                     static_cast<uint64_t>(spatial.post_padding);
-        THOR_THROW_IF_FALSE(effectiveFilter <= paddedInput);
-        return static_cast<uint32_t>(1ULL + (paddedInput - effectiveFilter) / static_cast<uint64_t>(spatial.stride));
-    }
-
    private:
     std::optional<Network *> _network;
-    std::vector<Tensor> _featureInputs;
+    std::optional<Tensor> _featureInput;
     std::optional<RaggedTensor> _raggedFeatureInput;
     std::optional<uint32_t> _numOutputChannels;
     std::optional<uint32_t> _filterWidth;

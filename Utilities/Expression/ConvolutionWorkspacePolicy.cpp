@@ -1,5 +1,7 @@
 #include "Utilities/Expression/ConvolutionWorkspacePolicy.h"
 
+#include "Utilities/Common/CudnnFrontendPlanContest.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -18,14 +20,9 @@ uint64_t floorPowerOfTwo(uint64_t value) {
     return power;
 }
 
-// True when a's score beats b's: faster beyond the tie tolerance, or tied and ranked earlier by cuDNN.
+// True when a's score beats b's: the contest's tie rule (CudnnFrontendPlanContest.h).
 bool fasterContestant(const ConvolutionContestScore& a, const ConvolutionContestScore& b) {
-    const double tolerance = std::max(static_cast<double>(b.score_ms) * kConvolutionScoreTieTolerance, 1.0e-6);
-    if (static_cast<double>(a.score_ms) + tolerance < static_cast<double>(b.score_ms)) {
-        return true;
-    }
-    return std::fabs(static_cast<double>(a.score_ms) - static_cast<double>(b.score_ms)) <= tolerance &&
-           a.plan_index < b.plan_index;
+    return cudnnFrontendContestScoreBeats(a.score_ms, a.plan_index, b.score_ms, b.plan_index);
 }
 
 }  // namespace

@@ -233,9 +233,9 @@ def test_conv1d_accepts_ragged_input_and_preserves_logical_geometry():
     assert arch["dilation"] == 7
     assert arch["groups"] == 4
     assert arch["padding_mode"] == "causal"
-    assert arch["ragged_input"]["offsets"]["id"] == arch["ragged_output"]["offsets"]["id"]
-    assert arch["ragged_input"]["max_values_per_row"] == 48
-    assert arch["ragged_output"]["max_values_per_row"] == 48
+    assert arch["row_partition"]["id"] == x.offsets.get_id()
+    assert arch["inputs"][0]["dimensions"] == [48, 8]
+    assert arch["outputs"][0]["dimensions"] == [48, 12]
     assert arch["parameters"]["weights"]["shape"] == [12, 2, 5]
 
 
@@ -264,9 +264,8 @@ def test_conv1d_ragged_python_surface_preserves_dilation(dilation):
     ("kwargs", "message"),
     [
         ({"stride": 2, "padding": "causal"}, "stride=1"),
-        ({"padding": "valid"}, "padding='causal'"),
-        ({"padding": "same"}, "padding='causal'"),
-        ({"padding": (2, 0)}, "padding='causal'"),
+        ({"padding": "valid"}, "causal padding"),
+        ({"padding": (2, 0)}, "causal padding"),
     ],
 )
 def test_conv1d_ragged_rejects_unsupported_geometry(kwargs, message):
@@ -274,6 +273,57 @@ def test_conv1d_ragged_rejects_unsupported_geometry(kwargs, message):
     x = _ragged_input(n, channels=4)
     with pytest.raises(ValueError, match=message):
         thor.layers.Convolution1d(n, x, num_output_channels=6, filter_width=3, activation=None, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("channels", "num_output_channels", "groups", "mixing", "weights_shape"),
+    [
+        (8, 12, 1, True, [8, 36]),  # [input channels, filter width * output channels], as the GEMM reads them
+        (8, 12, 4, True, [8, 9]),  # groups: a GEMM by group, [input channels, filter width * outputs a group]
+        (8, 8, 8, False, [8, 1, 3]),  # depthwise: the direct kernels
+    ],
+)
+def test_conv1d_ragged_channel_mixing_runs_as_a_gemm_and_a_fold(channels, num_output_channels, groups, mixing, weights_shape):
+    n = _net(f"test_conv1d_ragged_mixing_rule_{groups}")
+    x = _ragged_input(n, channels=channels)
+    conv = thor.layers.Convolution1d(n, x, num_output_channels=num_output_channels, filter_width=3, groups=groups, padding="causal")
+    assert conv.get_uses_mixing_gemm() is mixing
+    assert _only_arch(n)["parameters"]["weights"]["shape"] == weights_shape
+
+
+def test_conv1d_dense_does_not_use_the_mixing_gemm():
+    n = _net("test_conv1d_dense_no_mixing_gemm")
+    conv = thor.layers.Convolution1d(n, _cw_input(n, 8, 16), num_output_channels=12, filter_width=3, padding="causal")
+    assert conv.get_uses_mixing_gemm() is False
+    assert _only_arch(n)["parameters"]["weights"]["shape"] == [12, 8, 3]
+
+
+def test_conv1d_ragged_same_padding_for_channel_mixing():
+    n = _net("test_conv1d_ragged_same_mixing")
+    x = _ragged_input(n, channels=4, max_values_per_row=48)
+    conv = thor.layers.Convolution1d(n, x, num_output_channels=6, filter_width=4, padding="same", dilation=3)
+    assert conv.get_uses_mixing_gemm() is True
+    assert isinstance(conv.get_feature_output(), thor.RaggedTensor)
+    arch = _only_arch(n)
+    assert arch["padding_mode"] == "same_upper"
+    assert arch["padding_left"] == 4
+    assert arch["padding_right"] == 5
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("padding", ["causal", "same"])
+def test_conv1d_ragged_channel_mixing_places_for_training(padding):
+    n = _net(f"test_conv1d_ragged_mixing_training_place_{padding}")
+    thor.optimizers.Sgd(initial_learning_rate=0.01, network=n)
+    x = _ragged_input(n, channels=8, max_values_per_row=48)
+    conv = thor.layers.Convolution1d(n, x, num_output_channels=12, filter_width=3, padding=padding, dilation=7)
+    assert conv.get_uses_mixing_gemm() is True
+    thor.layers.RaggedNetworkOutput(n, "output", conv.get_feature_output())
+
+    placed = n.place(3, inference_only=False, forced_devices=[0], forced_num_stamps_per_gpu=1)
+    assert isinstance(placed, thor.runtime.PlacedNetwork)
+    assert placed.get_num_trainable_layers() == 1
+    assert {parameter.name for parameter in conv.get_bound_parameters(placed)} == {"weights", "biases"}
 
 
 def test_conv1d_ragged_requires_max_values_per_row():
@@ -399,7 +449,58 @@ def test_conv1d_ragged_f2_style_public_layer_chain_preserves_partition_end_to_en
     assert [layer["dilation"] for layer in convs] == [1, 7, 28]
     assert all(layer["use_ragged"] for layer in convs)
     assert all(layer["padding_mode"] == "causal" and layer["stride"] == 1 for layer in convs)
-    assert all(
-        layer["ragged_input"]["offsets"]["id"] == layer["ragged_output"]["offsets"]["id"]
-        for layer in convs
+    assert all(layer["row_partition"]["id"] == root_offsets.get_id() for layer in convs)
+    assert all(layer["inputs"][0]["dimensions"] == [8, 8] for layer in convs)
+    assert all(layer["outputs"][0]["dimensions"] == [8, 8] for layer in convs)
+
+
+@pytest.mark.parametrize(
+    ("channels", "num_output_channels", "groups", "activation", "direct"),
+    [
+        (8, 8, 8, "__default__", True),
+        (8, 8, 8, None, True),
+        (8, 8, 4, "__default__", True),  # 2 in, 2 out a group, 8 filter taps an output channel
+        (8, 16, 8, "__default__", True),  # a depth multiplier
+        (8, 8, 2, "__default__", True),  # 4 in, 4 out a group, 4 taps wide: 16 of the 28 the rule takes
+        (8, 8, 1, "__default__", False),  # 8 in, 8 out, 4 taps wide: 32, past the 28 the rule takes
+    ],
+)
+def test_conv1d_rule_t_sends_depthwise_and_small_groups_to_the_direct_kernel(channels, num_output_channels, groups, activation, direct):
+    n = _net(f"test_conv1d_rule_t_{num_output_channels}_{groups}")
+    x = _cw_input(n, channels, 16)
+    kwargs = {} if activation == "__default__" else {"activation": activation}
+    conv = thor.layers.Convolution1d(
+        n, x, num_output_channels=num_output_channels, filter_width=4, groups=groups, padding="causal", **kwargs
     )
+    assert conv.get_uses_direct_kernel() is direct
+
+
+def test_conv1d_ragged_same_padding_for_depthwise():
+    n = _net("test_conv1d_ragged_same_depthwise")
+    x = _ragged_input(n, channels=8, max_values_per_row=48)
+    conv = thor.layers.Convolution1d(
+        n, x, num_output_channels=8, filter_width=4, groups=8, padding="same", dilation=3, activation=None
+    )
+    assert conv.get_uses_direct_kernel() is True
+    y = conv.get_feature_output()
+    assert isinstance(y, thor.RaggedTensor)
+    assert y.offsets == x.offsets
+    assert y.values.get_dimensions() == [48, 8]
+
+    arch = _only_arch(n)
+    assert arch["padding_mode"] == "same_upper"
+    assert arch["padding_left"] == 4
+    assert arch["padding_right"] == 5
+
+
+@pytest.mark.cuda
+def test_conv1d_ragged_same_depthwise_places_for_training():
+    n = _net("test_conv1d_ragged_same_training_place")
+    thor.optimizers.Sgd(initial_learning_rate=0.01, network=n)
+    x = _ragged_input(n, channels=8, max_values_per_row=48)
+    conv = thor.layers.Convolution1d(n, x, num_output_channels=8, filter_width=4, groups=8, padding="same")
+    thor.layers.RaggedNetworkOutput(n, "output", conv.get_feature_output())
+
+    placed = n.place(3, inference_only=False, forced_devices=[0], forced_num_stamps_per_gpu=1)
+    assert isinstance(placed, thor.runtime.PlacedNetwork)
+    assert placed.get_num_trainable_layers() == 1

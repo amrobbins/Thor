@@ -199,27 +199,26 @@ CudnnFrontendPlanSelection cudnnFrontendPlanSelectionAtIndex(cudnn_frontend::gra
     return CudnnFrontendPlanSelection(engine_id, std::move(knobs), workspace_bytes, std::move(serialized_plan));
 }
 
-CudnnFrontendPlanSelection cudnnFrontendSelectedSerializedPlanSelection(cudnn_frontend::graph::Graph& graph,
-                                                                         std::string_view operationName) {
-    const std::string operation = operationPrefix(operationName);
-    const int64_t reported_workspace_bytes = graph.get_workspace_size();
-    if (reported_workspace_bytes < 0) {
-        throw std::runtime_error(operation + " returned a negative workspace size for its selected plan.");
+std::optional<CudnnFrontendPlanConfigIdentity> cudnnFrontendPlanConfigIdentityAtIndex(cudnn_frontend::graph::Graph& graph,
+                                                                                    int64_t planIndex) {
+    if (planIndex < 0) {
+        return std::nullopt;
     }
-
-    std::vector<uint8_t> serialized_plan;
-    serializeReplayToken(graph, serialized_plan, operation);
-    if (serialized_plan.empty()) {
-        throw std::runtime_error(operation + " selected-plan serialization returned an empty replay token.");
+    int64_t engine_id = -1;
+    std::unordered_map<fe::KnobType_t, int64_t> knob_map;
+    auto status = graph.get_engine_and_knobs_at_index(planIndex, engine_id, knob_map);
+    if (!status.is_good() || engine_id < 0) {
+        return std::nullopt;
     }
-
-    // Empirical autotune can reorder execution_plans independently of the
-    // heuristic engine-config vector.  Do not publish a potentially stale
-    // engine/knob identity; the immutable serialized payload is the exact winner.
-    return CudnnFrontendPlanSelection(-1,
-                                      {},
-                                      static_cast<uint64_t>(reported_workspace_bytes),
-                                      std::move(serialized_plan));
+    std::vector<std::pair<int64_t, int64_t>> knobs;
+    knobs.reserve(knob_map.size());
+    for (const auto& [knob, value] : knob_map) {
+        knobs.emplace_back(static_cast<int64_t>(knob), value);
+    }
+    if (!structuredKnobsAreReplayable(knobs)) {
+        return std::nullopt;
+    }
+    return CudnnFrontendPlanConfigIdentity{engine_id, canonicalizeKnobs(std::move(knobs))};
 }
 
 CudnnFrontendExecutablePlan replayCudnnFrontendExecutablePlan(const CudnnFrontendGraphFactory& graphFactory,

@@ -262,17 +262,11 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
     int64_t getDiagonalRightBound() const { return diagonalRightBound; }
     bool getUseAlibiMask() const { return useAlibiMask; }
     std::optional<double> getAttentionScale() const { return attentionScale; }
-    // Canonical name: this is dropout on the SDPA probability matrix, not on
-    // the Attention output projection. getDropoutProbability() remains as a
-    // source-compatible alias for older callers.
+    // Dropout on the SDPA probability matrix (not on the Attention output projection; see getOutputDropout*).
     float getSdpaDropoutProbability() const { return sdpaDropoutProbability; }
-    float getDropoutProbability() const { return getSdpaDropoutProbability(); }
     // A dropout seed if one was given; unset, it comes from the network's seed (Network::setSeed).
     std::optional<int64_t> getSdpaDropoutSeed() const { return dropoutSeed; }
     int64_t getSdpaDropoutOffset() const { return dropoutOffset; }
-    // Backward-compatible aliases.
-    std::optional<int64_t> getDropoutSeed() const { return getSdpaDropoutSeed(); }
-    int64_t getDropoutOffset() const { return getSdpaDropoutOffset(); }
     float getOutputDropoutProbability() const { return outputDropoutProbability; }
     std::optional<int64_t> getOutputDropoutSeed() const { return outputDropoutSeed; }
     std::optional<Tensor> getResidualInput() const { return residualInput; }
@@ -508,9 +502,6 @@ class Attention::Builder {
         return *this;
     }
 
-    // Backward-compatible C++ alias. New code should use sdpaDropoutProbability().
-    virtual Attention::Builder& dropoutProbability(float value) { return sdpaDropoutProbability(value); }
-
     virtual Attention::Builder& sdpaDropoutSeed(int64_t value) {
         THOR_THROW_IF_FALSE(!this->_dropoutSeed.has_value());
         this->_dropoutSeed = value;
@@ -523,17 +514,8 @@ class Attention::Builder {
         return *this;
     }
 
-    // Backward-compatible C++ aliases.
-    virtual Attention::Builder& dropoutSeed(int64_t value) { return sdpaDropoutSeed(value); }
-    virtual Attention::Builder& dropoutOffset(int64_t value) { return sdpaDropoutOffset(value); }
-
     virtual Attention::Builder& sdpaDropout(float probability, int64_t seed, int64_t offset) {
         return sdpaDropoutProbability(probability).sdpaDropoutSeed(seed).sdpaDropoutOffset(offset);
-    }
-
-    // Backward-compatible C++ convenience alias.
-    virtual Attention::Builder& dropout(float probability, int64_t seed, int64_t offset) {
-        return sdpaDropout(probability, seed, offset);
     }
 
     // Dropout on the post-projection Attention branch. When residualInput() is

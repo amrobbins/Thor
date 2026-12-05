@@ -25,17 +25,17 @@ class Lars : public Optimizer {
                                   std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
                                   std::optional<Event> sisterOptimizerLoadedEvent) override;
 
-    virtual void setAlpha(float newAlpha, PlacedNetwork* placedNetwork);
+    virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
-    virtual void setMomentum(float newMomentum, PlacedNetwork* placedNetwork);
+    virtual void setMomentum(float newMomentum);
     virtual float getMomentum();
-    virtual void setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork);
+    virtual void setWeightDecay(float newWeightDecay);
     virtual float getWeightDecay();
-    virtual void setTrustCoefficient(float newTrustCoefficient, PlacedNetwork* placedNetwork);
+    virtual void setTrustCoefficient(float newTrustCoefficient);
     virtual float getTrustCoefficient();
-    virtual void setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork);
+    virtual void setEpsilon(float newEpsilon);
     virtual float getEpsilon();
-    virtual void setUseNesterovMomentum(bool newUseNesterovMomentum, PlacedNetwork* placedNetwork);
+    virtual void setUseNesterovMomentum(bool newUseNesterovMomentum);
     virtual bool getUseNesterovMomentum();
 
     nlohmann::json serialize(thor_file::TarWriter& archiveWriter,
@@ -52,8 +52,6 @@ class Lars : public Optimizer {
     std::string getType() const override { return "Lars"; }
 
    protected:
-    void updateParameters(PlacedNetwork* placedNetwork);
-
     std::shared_ptr<Optimizer> clone() const override;
 
    private:

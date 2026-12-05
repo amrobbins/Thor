@@ -25,17 +25,17 @@ class Lamb : public Optimizer {
                                   std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
                                   std::optional<Event> sisterOptimizerLoadedEvent) override;
 
-    virtual void setAlpha(float newAlpha, PlacedNetwork* placedNetwork);
+    virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
-    virtual void setBeta1(float newBeta1, PlacedNetwork* placedNetwork);
+    virtual void setBeta1(float newBeta1);
     virtual float getBeta1();
-    virtual void setBeta2(float newBeta2, PlacedNetwork* placedNetwork);
+    virtual void setBeta2(float newBeta2);
     virtual float getBeta2();
-    virtual void setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork);
+    virtual void setEpsilon(float newEpsilon);
     virtual float getEpsilon();
-    virtual void setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork);
+    virtual void setWeightDecay(float newWeightDecay);
     virtual float getWeightDecay();
-    virtual void setTrustRatioEpsilon(float newTrustRatioEpsilon, PlacedNetwork* placedNetwork);
+    virtual void setTrustRatioEpsilon(float newTrustRatioEpsilon);
     virtual float getTrustRatioEpsilon();
 
     nlohmann::json serialize(thor_file::TarWriter& archiveWriter,
@@ -52,8 +52,6 @@ class Lamb : public Optimizer {
     std::string getType() const override { return "Lamb"; }
 
    protected:
-    void updateParameters(PlacedNetwork* placedNetwork);
-
     std::shared_ptr<Optimizer> clone() const override;
 
    private:

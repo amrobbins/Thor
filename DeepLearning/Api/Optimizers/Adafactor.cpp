@@ -24,38 +24,28 @@ shared_ptr<ThorImplementation::Optimizer> Adafactor::stamp(shared_ptr<ThorImplem
     return physicalOptimizer;
 }
 
-void Adafactor::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void Adafactor::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adafactor::setBeta2(float newBeta2, PlacedNetwork* placedNetwork) {
+void Adafactor::setBeta2(float newBeta2) {
     THOR_THROW_IF_FALSE(newBeta2 >= 0.0f && newBeta2 < 1.0f);
     beta2 = newBeta2;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adafactor::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void Adafactor::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adafactor::setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork) {
+void Adafactor::setWeightDecay(float newWeightDecay) {
     THOR_THROW_IF_FALSE(newWeightDecay >= 0.0f);
     weightDecay = newWeightDecay;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Adafactor::setFactorSecondMoment(bool newFactorSecondMoment, PlacedNetwork* placedNetwork) {
+void Adafactor::setFactorSecondMoment(bool newFactorSecondMoment) {
     factorSecondMoment = newFactorSecondMoment;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float Adafactor::getAlpha() { return alpha; }
@@ -69,12 +59,6 @@ float Adafactor::getWeightDecay() { return weightDecay; }
 bool Adafactor::getFactorSecondMoment() { return factorSecondMoment; }
 
 shared_ptr<Optimizer> Adafactor::clone() const { return make_shared<Adafactor>(*this); }
-
-void Adafactor::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement Adafactor::updateParameters()");
-}
 
 json Adafactor::architectureJson() const {
     json j;

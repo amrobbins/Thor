@@ -6,6 +6,7 @@
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/TensorOperations/Loss/BoxIouLoss.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -42,6 +43,7 @@ void dispatchBoxIouLoss(void* labels,
                         void* loss,
                         void* gradient,
                         uint32_t numBoxes,
+                        uint32_t numValidBoxes,
                         BoxIouLoss::Kind kind,
                         float eps,
                         bool computeGradient,
@@ -49,7 +51,7 @@ void dispatchBoxIouLoss(void* labels,
                         std::optional<float> lossWeight,
                         Stream stream) {
     launchBoxIouLoss<LabelT, PredictionT, LossT>(
-        labels, predictions, loss, gradient, numBoxes, toKernelKind(kind), eps, computeGradient, lossScalingFactor, lossWeight, stream);
+        labels, predictions, loss, gradient, numBoxes, numValidBoxes, toKernelKind(kind), eps, computeGradient, lossScalingFactor, lossWeight, stream);
 }
 
 }  // namespace
@@ -119,7 +121,8 @@ void BoxIouLoss::infer(optional<Tensor> predictions, optional<Tensor> loss, Stre
     THOR_THROW_IF_FALSE(predictions.value() == featureInput.value());
     THOR_THROW_IF_FALSE(loss.value() == featureOutput.value());
 
-    launchKernel(!isInferenceOnly(), stream);
+    // The kernel writes the gradient with the loss, only when a backward pass will read it.
+    launchKernel(gradientWantedThisPass && !isInferenceOnly(), stream);
 }
 
 void BoxIouLoss::backProp(optional<Tensor> labels, optional<Tensor> predictions, optional<Tensor> lossGradient, Stream stream) {
@@ -141,6 +144,10 @@ void BoxIouLoss::launchKernel(bool computeGradient, Stream stream) {
     ScopedGpu scopedGpu(featureInput.value().getPlacement().getDeviceNum());
 
     void* gradient = computeGradient ? errorOutput.value().getMemPtr() : nullptr;
+    // The kernel writes zero loss and gradient for a partial batch's inactive boxes itself (no separate zeroing launch).
+    const uint32_t validExamples =
+        currentValidExampleCount == 0 ? batchSize : std::min(currentValidExampleCount, batchSize);
+    const uint32_t validBoxes = validExamples * boxesPerBatchElement;
     void* labels = labelsInput.value().getMemPtr();
     void* predictions = featureInput.value().getMemPtr();
     void* loss = featureOutput.value().getMemPtr();
@@ -150,21 +157,21 @@ void BoxIouLoss::launchKernel(bool computeGradient, Stream stream) {
     const DataType outputDType = featureOutput.value().getDescriptor().getDataType();
 
     if (predictionsDType == DataType::FP16 && labelsDType == DataType::FP16 && outputDType == DataType::FP16) {
-        dispatchBoxIouLoss<half, half, half>(labels, predictions, loss, gradient, totalBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
+        dispatchBoxIouLoss<half, half, half>(labels, predictions, loss, gradient, totalBoxes, validBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
     } else if (predictionsDType == DataType::FP16 && labelsDType == DataType::FP16 && outputDType == DataType::FP32) {
-        dispatchBoxIouLoss<half, half, float>(labels, predictions, loss, gradient, totalBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
+        dispatchBoxIouLoss<half, half, float>(labels, predictions, loss, gradient, totalBoxes, validBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
     } else if (predictionsDType == DataType::FP16 && labelsDType == DataType::FP32 && outputDType == DataType::FP16) {
-        dispatchBoxIouLoss<float, half, half>(labels, predictions, loss, gradient, totalBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
+        dispatchBoxIouLoss<float, half, half>(labels, predictions, loss, gradient, totalBoxes, validBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
     } else if (predictionsDType == DataType::FP16 && labelsDType == DataType::FP32 && outputDType == DataType::FP32) {
-        dispatchBoxIouLoss<float, half, float>(labels, predictions, loss, gradient, totalBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
+        dispatchBoxIouLoss<float, half, float>(labels, predictions, loss, gradient, totalBoxes, validBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
     } else if (predictionsDType == DataType::FP32 && labelsDType == DataType::FP16 && outputDType == DataType::FP16) {
-        dispatchBoxIouLoss<half, float, half>(labels, predictions, loss, gradient, totalBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
+        dispatchBoxIouLoss<half, float, half>(labels, predictions, loss, gradient, totalBoxes, validBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
     } else if (predictionsDType == DataType::FP32 && labelsDType == DataType::FP16 && outputDType == DataType::FP32) {
-        dispatchBoxIouLoss<half, float, float>(labels, predictions, loss, gradient, totalBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
+        dispatchBoxIouLoss<half, float, float>(labels, predictions, loss, gradient, totalBoxes, validBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
     } else if (predictionsDType == DataType::FP32 && labelsDType == DataType::FP32 && outputDType == DataType::FP16) {
-        dispatchBoxIouLoss<float, float, half>(labels, predictions, loss, gradient, totalBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
+        dispatchBoxIouLoss<float, float, half>(labels, predictions, loss, gradient, totalBoxes, validBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
     } else if (predictionsDType == DataType::FP32 && labelsDType == DataType::FP32 && outputDType == DataType::FP32) {
-        dispatchBoxIouLoss<float, float, float>(labels, predictions, loss, gradient, totalBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
+        dispatchBoxIouLoss<float, float, float>(labels, predictions, loss, gradient, totalBoxes, validBoxes, kind, eps, computeGradient, getLossScalingFactor(), lossWeight, stream);
     } else {
         THOR_UNREACHABLE();
     }

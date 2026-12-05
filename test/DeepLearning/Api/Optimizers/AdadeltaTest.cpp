@@ -171,9 +171,9 @@ TEST(AdadeltaApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(adadelta->getEpsilon(), 1e-7f);
     EXPECT_EQ(adadelta->getOriginalId(), adadelta->getId());
 
-    adadelta->setAlpha(0.5f, nullptr);
-    adadelta->setRho(0.9f, nullptr);
-    adadelta->setEpsilon(1e-5f, nullptr);
+    adadelta->setAlpha(0.5f);
+    adadelta->setRho(0.9f);
+    adadelta->setEpsilon(1e-5f);
 
     EXPECT_FLOAT_EQ(adadelta->getAlpha(), 0.5f);
     EXPECT_FLOAT_EQ(adadelta->getRho(), 0.9f);

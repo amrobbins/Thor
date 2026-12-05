@@ -4571,17 +4571,17 @@ def test_public_attention_exposes_dropout_configuration():
         has_bias=False,
         mask_kind="causal_top_left",
         attention_scale=1.0 / math.sqrt(8.0),
-        dropout_probability=0.125,
-        dropout_seed=123456789,
-        dropout_offset=987654321,
+        sdpa_dropout_probability=0.125,
+        sdpa_dropout_seed=123456789,
+        sdpa_dropout_offset=987654321,
         weights_data_type=dtype,
         compute_data_type=thor.DataType.fp32,
         output_data_type=dtype,
     )
 
-    assert layer.get_dropout_probability() == pytest.approx(0.125)
-    assert layer.get_dropout_seed() == 123456789
-    assert layer.get_dropout_offset() == 987654321
+    assert layer.get_sdpa_dropout_probability() == pytest.approx(0.125)
+    assert layer.get_sdpa_dropout_seed() == 123456789
+    assert layer.get_sdpa_dropout_offset() == 987654321
 
 
 def test_public_attention_rejects_invalid_dropout_configuration():
@@ -4599,7 +4599,7 @@ def test_public_attention_rejects_invalid_dropout_configuration():
             feature_input,
             feature_input,
             num_heads=2,
-            dropout_probability=1.0,
+            sdpa_dropout_probability=1.0,
         )
 
     with pytest.raises((RuntimeError, ValueError), match="dropout"):
@@ -4611,9 +4611,9 @@ def test_public_attention_rejects_invalid_dropout_configuration():
             num_heads=2,
             mask_kind="sliding_window_bottom_right",
             diagonal_left_bound=4,
-            dropout_probability=0.25,
-            dropout_seed=7,
-            dropout_offset=11,
+            sdpa_dropout_probability=0.25,
+            sdpa_dropout_seed=7,
+            sdpa_dropout_offset=11,
         )
 
 

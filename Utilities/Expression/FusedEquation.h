@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "Utilities/Cache/LruCache.h"
+#include "Utilities/Expression/DirectConv1dStage.h"
 #include "Utilities/Expression/EquationRunner.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/InPlaceRopeKernel.h"
@@ -58,7 +59,9 @@ struct CompiledExecutionStage {
         ConvolutionBackward,
         ReduceMinMaxBackward,
         ScanMinMaxBackward,
-        RaggedConv1dCausalBackwardFilter
+        RaggedConv1dCausalBackwardFilter,
+        DirectConv1d,
+        DirectConv1dBackward
     };
     static std::string kindToString(const Kind kind) {
         switch (kind) {
@@ -110,6 +113,10 @@ struct CompiledExecutionStage {
                 return "ReduceMinMaxBackward";
             case Kind::ScanMinMaxBackward:
                 return "ScanMinMaxBackward";
+            case Kind::DirectConv1d:
+                return "DirectConv1d";
+            case Kind::DirectConv1dBackward:
+                return "DirectConv1dBackward";
         }
         return "<unknown>";
     }
@@ -150,6 +157,8 @@ struct CompiledExecutionStage {
     const std::shared_ptr<CompiledConvolutionBackward> convolution_backward = nullptr;
     const std::shared_ptr<CompiledReduceMinMaxBackward> reduce_minmax_backward = nullptr;
     const std::shared_ptr<CompiledScanMinMaxBackward> scan_minmax_backward = nullptr;
+    const std::shared_ptr<CompiledDirectConv1d> direct_conv1d = nullptr;
+    const std::shared_ptr<CompiledDirectConv1dBackward> direct_conv1d_backward = nullptr;
 
     const std::vector<uint32_t> input_value_ids;
     const std::vector<CompiledStageOutput> outputs;
@@ -328,6 +337,16 @@ struct CompiledExecutionStage {
                     throw std::runtime_error("CompiledExecutionStage::outputDType missing scan-min/max-backward stage.");
                 }
                 return scan_minmax_backward->output_dtype;
+            case Kind::DirectConv1d:
+                if (!direct_conv1d) {
+                    throw std::runtime_error("CompiledExecutionStage::outputDType missing direct Conv1D stage.");
+                }
+                return direct_conv1d->output_dtype;
+            case Kind::DirectConv1dBackward:
+                if (!direct_conv1d_backward || outputs.at(output_idx).local_node_idx >= expr.nodes.size()) {
+                    throw std::runtime_error("CompiledExecutionStage::outputDType missing direct Conv1D backward route.");
+                }
+                return direct_conv1d_backward->outputDTypeFor(expr.nodes.at(outputs.at(output_idx).local_node_idx).op);
         }
 
         throw std::runtime_error("CompiledExecutionStage::outputDType encountered unknown stage kind.");
@@ -384,6 +403,10 @@ struct CompiledExecutionStage {
                 return reduce_minmax_backward ? reduce_minmax_backward->raggedPartitionRequirement() : missingPayload();
             case Kind::ScanMinMaxBackward:
                 return scan_minmax_backward ? scan_minmax_backward->raggedPartitionRequirement() : missingPayload();
+            case Kind::DirectConv1d:
+                return direct_conv1d ? direct_conv1d->raggedPartitionRequirement() : missingPayload();
+            case Kind::DirectConv1dBackward:
+                return direct_conv1d_backward ? direct_conv1d_backward->raggedPartitionRequirement() : missingPayload();
         }
         throw std::runtime_error("CompiledExecutionStage::raggedPartitionRequirement encountered unknown stage kind.");
     }
@@ -533,6 +556,30 @@ struct CompiledExecutionStage {
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
 
     CompiledExecutionStage(const PhysicalExpression& expr,
+                           const std::shared_ptr<CompiledDirectConv1d>& direct_conv1d,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(Kind::DirectConv1d),
+          expr(expr),
+          direct_conv1d(direct_conv1d),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
+    CompiledExecutionStage(const PhysicalExpression& expr,
+                           const std::shared_ptr<CompiledDirectConv1dBackward>& direct_conv1d_backward,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(Kind::DirectConv1dBackward),
+          expr(expr),
+          direct_conv1d_backward(direct_conv1d_backward),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
+    CompiledExecutionStage(const PhysicalExpression& expr,
                            const std::shared_ptr<CompiledLayerNormBackward>& backward,
                            std::vector<uint32_t> input_value_ids,
                            std::vector<CompiledStageOutput> outputs,
@@ -659,7 +706,7 @@ struct CompiledValueAlias {
     uint64_t element_offset = 0;
 };
 
-// T8A compiler-level physical representation for a logical packed ragged value.
+// Compiler-level physical representation for a logical packed ragged value.
 // The logical API remains [max_total_values, C] plus canonical offsets. While a
 // compatible region is executing, the value may remain materialized as exactly
 // one dense [B,C,1,W] allocation, where W is selected from width_capacities.
@@ -691,7 +738,7 @@ struct CompiledOutputs {
     std::vector<CompiledStageOutput> final_outputs;
     std::vector<CompiledValueAlias> value_aliases;
     std::unordered_map<uint64_t, CompiledPaddedRaggedValueRepresentation> padded_ragged_values;
-    // T8B fused stages that are proven shape-preserving/valuewise and belong to
+    // Fused stages that are proven shape-preserving/valuewise and belong to
     // a retained padded region anchored by at least one ragged Conv1D. The map
     // value is the canonical offsets value id for the region.
     std::unordered_map<uint32_t, uint32_t> padded_ragged_fused_stage_offsets;
@@ -835,6 +882,9 @@ class FusedEquation {
     // from logical node outputs. A MatmulEpilogueAux requirement names the fused
     // activation output node whose cuBLASLt GELU_AUX producer owns the exact
     // preactivation needed by DGELU backward.
+    // A direct Conv1D fold (ExprNode::direct_conv1d_fold) is the other provider: its stage stores its pre-activation
+    // beside its output when it is named here, for epilogues whose derivative the output does not give. Unlike the
+    // GELU node, the fold need not be a public output.
     [[nodiscard]] StampedExecutionPlan stampRetainingForwardValues(
         const std::vector<uint32_t>& logical_forward_node_indices,
         const std::vector<uint32_t>& logical_forward_epilogue_aux_node_indices,

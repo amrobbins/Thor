@@ -82,7 +82,6 @@ class CategoricalCrossEntropyWithLogits : public Loss {
 
     uint64_t numRows = 0;
     uint32_t numClasses = 0;
-    bool gradientWantedThisPass = true;  // false in a validation pass (set before forward runs infer)
     std::optional<float> lossWeight;
     std::optional<uint32_t> raggedBatchSize;
     std::optional<Tensor> activeCountInput;

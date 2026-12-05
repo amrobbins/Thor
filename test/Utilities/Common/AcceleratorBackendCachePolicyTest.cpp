@@ -315,16 +315,18 @@ TEST(AcceleratorBackendCachePolicy, MigratedAttentionGlobalStateIsSelectionOnly)
     EXPECT_NE(header.find("class CudnnAttentionExecutablePlan final"), string::npos);
 
     // Attention selection is intentionally more expensive than the normalization
-    // wrappers: Mode B ranks the candidates, Thor builds at most the first 16 successfully buildable
-    // plans, and cuDNN's own autotuner chooses the measured winner.  The
-    // winner is cached only as immutable serialized replay bytes because autotune
-    // reorders execution plans independently of the heuristic config vector.
+    // wrappers: heuristic modes A and B rank the candidates (no FALLBACK engines), Thor builds at most
+    // the first 16 successfully buildable distinct plans, and Thor's contest (shared with the
+    // convolutions) chooses the measured winner, cached as its engine/knob recipe. cuDNN Frontend's own
+    // autotune is not used.
     EXPECT_NE(source.find("kAutotuneCandidateLimit = 16"), string::npos);
-    EXPECT_NE(source.find("create_execution_plans({fe::HeurMode_t::B})"), string::npos);
-    EXPECT_EQ(source.find("create_execution_plans({fe::HeurMode_t::A})"), string::npos);
-    EXPECT_NE(source.find("builtCandidates < kAutotuneCandidateLimit"), string::npos);
-    EXPECT_NE(source.find("graph->autotune(stream.getCudnnHandle(), buffers.pack, workspacePtr)"), string::npos);
-    EXPECT_NE(source.find("cudnnFrontendSelectedSerializedPlanSelection(*graph, operation)"), string::npos);
+    EXPECT_NE(source.find("create_execution_plans({fe::HeurMode_t::A, fe::HeurMode_t::B})"), string::npos);
+    EXPECT_EQ(source.find("HeurMode_t::FALLBACK"), string::npos);
+    EXPECT_EQ(source.find("->autotune("), string::npos);
+    EXPECT_NE(source.find("contest.candidates.size() < kAutotuneCandidateLimit"), string::npos);
+    EXPECT_NE(source.find("return selectByContest(descriptor, graphFactory, stream, passName);"), string::npos);
+    EXPECT_NE(source.find("runCudnnFrontendPlanContest("), string::npos);
+    EXPECT_NE(source.find("cudnnFrontendPlanSelectionAtIndex(graph, planIndex, operation)"), string::npos);
 
     EXPECT_NE(stampedHeader.find("std::optional<CudnnAttentionExecutablePlan> forward_plan"), string::npos);
     EXPECT_NE(stampedHeader.find("std::optional<CudnnAttentionExecutablePlan> backward_plan"), string::npos);

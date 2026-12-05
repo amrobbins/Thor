@@ -662,9 +662,7 @@ def _conv3d_bn_relu(
         depth_stride=depth_stride,
         vertical_stride=vertical_stride,
         horizontal_stride=horizontal_stride,
-        depth_padding=depth_padding,
-        vertical_padding=vertical_padding,
-        horizontal_padding=horizontal_padding,
+        padding=(depth_padding, depth_padding, vertical_padding, vertical_padding, horizontal_padding, horizontal_padding),
         has_bias=False,
         activation=None,
     )

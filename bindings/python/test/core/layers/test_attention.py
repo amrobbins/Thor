@@ -788,9 +788,6 @@ def test_attention_exposes_transient_training_dropout_control():
     assert attention.get_sdpa_dropout_probability() == pytest.approx(0.25)
     assert attention.get_sdpa_dropout_seed() == 1234
     assert attention.get_sdpa_dropout_offset() == 5678
-    assert attention.get_dropout_probability() == pytest.approx(0.25)
-    assert attention.get_dropout_seed() == 1234
-    assert attention.get_dropout_offset() == 5678
     assert attention.is_training_dropout_enabled() is True
     assert n.get_num_training_dropout_controllable_layers() == 1
 
@@ -802,66 +799,16 @@ def test_attention_exposes_transient_training_dropout_control():
     assert architecture["sdpa_dropout_probability"] == pytest.approx(0.25)
     assert architecture["sdpa_dropout_seed"] == 1234
     assert architecture["sdpa_dropout_offset"] == 5678
-    assert architecture["dropout_probability"] == pytest.approx(0.25)
-    assert architecture["dropout_seed"] == 1234
-    assert architecture["dropout_offset"] == 5678
     assert "training_dropout_enabled" not in architecture
+    assert not {"dropout_probability", "dropout_seed", "dropout_offset"} & architecture.keys()
 
 
-def test_attention_legacy_sdpa_dropout_keywords_remain_aliases():
-    n = _net("test_net_attention_legacy_sdpa_dropout_aliases")
+def test_attention_rejects_the_removed_dropout_keywords():
+    n = _net("test_net_attention_removed_dropout_keywords")
     x = _input_tensor(n, "tokens", [4, 32], thor.DataType.fp16)
-    attention = thor.layers.Attention(
-        n,
-        x,
-        x,
-        x,
-        2,
-        head_dim=16,
-        dropout_probability=0.25,
-        dropout_seed=1234,
-        dropout_offset=5678,
-    )
-
-    assert attention.get_sdpa_dropout_probability() == pytest.approx(0.25)
-    assert attention.get_sdpa_dropout_seed() == 1234
-    assert attention.get_sdpa_dropout_offset() == 5678
-
-    with pytest.raises(ValueError, match="sdpa_dropout_probability and legacy dropout_probability disagree"):
-        thor.layers.Attention(
-            n,
-            x,
-            x,
-            x,
-            2,
-            head_dim=16,
-            sdpa_dropout_probability=0.10,
-            dropout_probability=0.20,
-        )
-    with pytest.raises(ValueError, match="sdpa_dropout_seed and legacy dropout_seed disagree"):
-        thor.layers.Attention(
-            n,
-            x,
-            x,
-            x,
-            2,
-            head_dim=16,
-            sdpa_dropout_probability=0.10,
-            sdpa_dropout_seed=3,
-            dropout_seed=4,
-        )
-    with pytest.raises(ValueError, match="sdpa_dropout_offset and legacy dropout_offset disagree"):
-        thor.layers.Attention(
-            n,
-            x,
-            x,
-            x,
-            2,
-            head_dim=16,
-            sdpa_dropout_probability=0.10,
-            sdpa_dropout_offset=5,
-            dropout_offset=6,
-        )
+    for keyword in ("dropout_probability", "dropout_seed", "dropout_offset"):
+        with pytest.raises(TypeError):
+            thor.layers.Attention(n, x, x, x, 2, head_dim=16, **{keyword: 1})
 
 
 def test_attention_dense_query_ragged_kv_infers_mixed_mode_and_key_rope_origins():

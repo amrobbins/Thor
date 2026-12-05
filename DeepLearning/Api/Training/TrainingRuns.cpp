@@ -44,6 +44,7 @@
 #include <stdexcept>
 #include <iomanip>
 #include <iostream>
+#include <deque>
 #include <limits>
 #include <thread>
 #include <cctype>
@@ -135,7 +136,8 @@ class InitialDeviceStartupOrder {
 std::shared_ptr<PlacedNetwork> placeInferenceNetworkWithSerializedStartup(
     Network& network,
     uint32_t batchSize,
-    bool networkOutputsOnGpu = false) {
+    bool networkOutputsOnGpu = false,
+    uint32_t inFlightSlots = 1) {
     constexpr int startupDeviceNum = 0;
     ThorImplementation::DeviceStartupGuard startupGuard =
         ThorImplementation::acquireDeviceStartupGuard(startupDeviceNum);
@@ -161,11 +163,13 @@ std::shared_ptr<PlacedNetwork> placeInferenceNetworkWithSerializedStartup(
                 event.synchronize();
             }
 
-            // Synchronous evaluator inference otherwise allocates NetworkInput
-            // slot zero lazily on the first batch. Make that allocation part of
-            // the serialized and memory-admitted startup transaction.
-            placed->preallocateOutputSlots(1);
-            placed->preallocateInputSlots(1);
+            // Inference otherwise allocates NetworkInput / NetworkOutput slots
+            // lazily on first use. Make that allocation part of the serialized
+            // and memory-admitted startup transaction: one slot per batch the
+            // caller keeps in flight.
+            THOR_THROW_IF_FALSE(inFlightSlots >= 1);
+            placed->preallocateOutputSlots(inFlightSlots);
+            placed->preallocateInputSlots(inFlightSlots);
             placed->synchronize();
             ThorImplementation::requireCleanDeviceStartupCudaErrorState(
                 startupDeviceNum);
@@ -4179,8 +4183,21 @@ struct TrainingRunsComposedEvaluatorArtifacts {
     std::vector<ResolvedEnsembleMetric> metrics{};
     TrainingRunsComposedEnsembleEvaluator evaluator{};
     std::shared_ptr<PlacedNetwork> placedEvaluator = nullptr;
+    // Input / output slots preallocated on placedEvaluator: at most this many evaluation batches are in flight.
+    uint32_t inFlightSlots = 1;
     mutable bool wrappedTailFallbackWarningEmitted = false;
 };
+
+// The members' largest queue depth (maxInFlightBatches): the evaluator's sessions are opened with a member's depth,
+// and evaluation keeps at most min(this, that session's depth) batches in flight.
+uint32_t composedEvaluatorInFlightSlots(const std::vector<EnsembleMemberSpecRef>& members) {
+    uint64_t slots = 1;
+    for (const EnsembleMemberSpecRef& member : members) {
+        if (member.spec != nullptr && member.spec->trainer != nullptr)
+            slots = std::max<uint64_t>(slots, member.spec->trainer->getRuntimeConfig().maxInFlightBatches);
+    }
+    return static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max()));
+}
 
 TrainingRunsComposedEvaluatorArtifacts loadTrainingRunsComposedEvaluatorArtifacts(
     const std::vector<EnsembleMemberSpecRef>& members,
@@ -4346,9 +4363,12 @@ TrainingRunsComposedEvaluatorArtifacts loadTrainingRunsComposedEvaluatorArtifact
     if (artifacts.losses.empty() && artifacts.metrics.empty()) {
         return artifacts;
     }
+    artifacts.inFlightSlots = composedEvaluatorInFlightSlots(members);
     artifacts.placedEvaluator = placeInferenceNetworkWithSerializedStartup(
         *artifacts.evaluator.network,
-        static_cast<uint32_t>(batchSize));
+        static_cast<uint32_t>(batchSize),
+        /*networkOutputsOnGpu=*/false,
+        artifacts.inFlightSlots);
     return artifacts;
 }
 
@@ -4597,9 +4617,11 @@ void configureComposedEvaluatorTailMode(
         << "losses and metrics.\n";
 }
 
+// sessionMaxInFlightBatches: the depth the session was opened with (how many leases it serves at once).
 ComposedEnsembleEvaluationMetrics evaluateComposedEnsembleReportsOnSession(
     const TrainingRunsComposedEvaluatorArtifacts& artifacts,
     BatchSession& session,
+    uint64_t sessionMaxInFlightBatches,
     ExampleType exampleType,
     const std::vector<TrainingInputBinding>& inputBindings) {
     ComposedEnsembleEvaluationMetrics metrics;
@@ -4632,31 +4654,32 @@ ComposedEnsembleEvaluationMetrics evaluateComposedEnsembleReportsOnSession(
         metricAccumulators.registerMetric(metric.metricName, metric.aggregation);
     }
 
-    const uint64_t batchesPerEpoch = session.getNumBatchesPerEpoch(exampleType);
-    // Evaluation reports are full-population reports. Request every batch in the
-    // split explicitly from this fresh session.
-    for (uint64_t batchNum = 0; batchNum < batchesPerEpoch; ++batchNum) {
-        uint64_t requestedBatchNum = batchNum;
-        BatchLease lease = session.leaseBatch(exampleType, requestedBatchNum);
-        if (requestedBatchNum != batchNum) {
-            throw std::runtime_error("TrainingRuns composed ensemble evaluation session did not return requested batch " +
-                                     std::to_string(batchNum) + " for full-population evaluation.");
-        }
-        const Batch& batch = lease.get();
-        Batch evaluatorBatch = inferenceBatchForInputBindings(artifacts.evaluator.externalInputNames,
-                                                              inputBindings,
-                                                              batch,
-                                                              "TrainingRuns composed ensemble evaluation batch");
-        const uint64_t rows = validBatchRowsForEvaluatorInputs(
-            evaluatorBatch,
-            artifacts.evaluator.externalInputNames,
-            "TrainingRuns composed ensemble evaluation batch");
-        std::map<std::string, ThorImplementation::Tensor> outputs =
-            artifacts.placedEvaluator->infer(evaluatorBatch);
-        std::map<std::string, ThorImplementation::MetricBatchStatisticTensors>
-            metricStatisticTensors =
-                artifacts.placedEvaluator->getMetricBatchStatisticTensorsForSlot(
-                    /*stampIndex=*/0, /*slotIndex=*/0);
+    // Evaluation batches are pipelined: up to `depth` are submitted ahead, each in its own input / output slot, and
+    // their results are read in submission order (so the sums are the same as one batch at a time). A batch's lease
+    // and its evaluator Batch live until its results are read, after its processing has finished.
+    struct InFlightEvaluationBatch {
+        BatchLease lease;
+        Batch evaluatorBatch;
+        std::map<std::string, ThorImplementation::Tensor> outputs;
+        std::map<std::string, Event> outputReadyEvents;
+        std::map<std::string, ThorImplementation::MetricBatchStatisticTensors> metricStatisticTensors;
+        Event done;
+        uint64_t rows = 0;
+    };
+    const uint32_t depth = static_cast<uint32_t>(
+        std::max<uint64_t>(1, std::min<uint64_t>(artifacts.inFlightSlots, sessionMaxInFlightBatches)));
+    std::deque<InFlightEvaluationBatch> inFlight;
+    uint32_t nextSlot = 0;
+
+    auto consumeOldest = [&]() {
+        InFlightEvaluationBatch completed = std::move(inFlight.front());
+        inFlight.pop_front();
+        // Outputs (and the metric statistics' host copies) are waited on by the processing-finished event.
+        completed.done.synchronize();
+        std::map<std::string, ThorImplementation::Tensor>& outputs = completed.outputs;
+        const uint64_t rows = completed.rows;
+        std::map<std::string, ThorImplementation::MetricBatchStatisticTensors>& metricStatisticTensors =
+            completed.metricStatisticTensors;
         for (const ResolvedEnsembleLoss& loss : artifacts.losses) {
             auto outputIt = outputs.find(loss.lossName);
             if (outputIt == outputs.end()) {
@@ -4680,6 +4703,56 @@ ComposedEnsembleEvaluationMetrics evaluateComposedEnsembleReportsOnSession(
         }
         metrics.batches += 1;
         metrics.rows += rows;
+    };
+
+    const uint64_t batchesPerEpoch = session.getNumBatchesPerEpoch(exampleType);
+    try {
+        // Evaluation reports are full-population reports. Request every batch in the
+        // split explicitly from this fresh session.
+        for (uint64_t batchNum = 0; batchNum < batchesPerEpoch; ++batchNum) {
+            // Free a slot (and that batch's session lease) before leasing the next batch.
+            if (inFlight.size() == depth)
+                consumeOldest();
+
+            InFlightEvaluationBatch submitted;
+            uint64_t requestedBatchNum = batchNum;
+            submitted.lease = session.leaseBatch(exampleType, requestedBatchNum);
+            if (requestedBatchNum != batchNum) {
+                throw std::runtime_error("TrainingRuns composed ensemble evaluation session did not return requested batch " +
+                                         std::to_string(batchNum) + " for full-population evaluation.");
+            }
+            submitted.evaluatorBatch = inferenceBatchForInputBindings(artifacts.evaluator.externalInputNames,
+                                                                      inputBindings,
+                                                                      submitted.lease.get(),
+                                                                      "TrainingRuns composed ensemble evaluation batch");
+            submitted.rows = validBatchRowsForEvaluatorInputs(
+                submitted.evaluatorBatch,
+                artifacts.evaluator.externalInputNames,
+                "TrainingRuns composed ensemble evaluation batch");
+            const uint32_t slot = nextSlot;
+            nextSlot = (nextSlot + 1) % depth;
+            submitted.done = artifacts.placedEvaluator->submitBatch(/*stampIndex=*/0,
+                                                                    submitted.evaluatorBatch,
+                                                                    submitted.outputs,
+                                                                    submitted.outputReadyEvents,
+                                                                    /*isInferenceOnly=*/true,
+                                                                    /*reusableProcessingFinishedEvent=*/nullptr,
+                                                                    /*waitForOutputsOnProcessingStream=*/true,
+                                                                    /*submitTiming=*/nullptr,
+                                                                    slot);
+            submitted.metricStatisticTensors =
+                artifacts.placedEvaluator->getMetricBatchStatisticTensorsForSlot(/*stampIndex=*/0, slot);
+            inFlight.push_back(std::move(submitted));
+        }
+        while (!inFlight.empty())
+            consumeOldest();
+    } catch (...) {
+        // Don't release a lease (or its evaluator Batch) while the GPU may still read it.
+        for (InFlightEvaluationBatch& pending : inFlight) {
+            if (pending.done.isInitialized())
+                pending.done.synchronize();
+        }
+        throw;
     }
 
     std::vector<std::optional<double>> namedValuesForOverall;
@@ -4929,7 +5002,11 @@ void TrainingRuns::evaluateEnsembles(std::vector<TrainingRunResult>& results,
             TrainingRunsComposedEvaluatorArtifacts& sourceArtifacts = composedArtifactsForBatchSize(
                 sourceSession->getBatchSize());
             ComposedEnsembleEvaluationMetrics sourceMetrics = evaluateComposedEnsembleReportsOnSession(
-                sourceArtifacts, *sourceSession, ExampleType::VALIDATE, sourceBindings.trainingInputBindings);
+                sourceArtifacts,
+                *sourceSession,
+                sourceMember.spec->trainer->getRuntimeConfig().maxInFlightBatches,
+                ExampleType::VALIDATE,
+                sourceBindings.trainingInputBindings);
             // The composed evaluator has already used ensemble member weights to
             // form predictions. Across source validation splits, losses retain
             // their valid-row mean semantics while graph metrics combine their
@@ -5003,7 +5080,11 @@ std::vector<MemberGraphEvaluationMetrics> evaluateMemberGraphReportsOnData(
                 member.spec->trainer->getRuntimeConfig().maxInFlightBatches,
                 memberBindings[memberIndex].fieldRequirements);
             ComposedEnsembleEvaluationMetrics metrics = evaluateComposedEnsembleReportsOnSession(
-                artifacts, *session, exampleType, memberBindings[memberIndex].trainingInputBindings);
+                artifacts,
+                *session,
+                member.spec->trainer->getRuntimeConfig().maxInFlightBatches,
+                exampleType,
+                memberBindings[memberIndex].trainingInputBindings);
             result.loss = metrics.overallLoss;
             result.lossValues = std::move(metrics.lossValues);
             result.metricValues = std::move(metrics.metricValues);
@@ -5144,7 +5225,11 @@ void TrainingRuns::evaluateEnsemblesOnTestData(
             members.front().spec->trainer->getRuntimeConfig().maxInFlightBatches,
             composedBindings.fieldRequirements);
         ComposedEnsembleEvaluationMetrics metrics = evaluateComposedEnsembleReportsOnSession(
-            composedArtifacts, *composedSession, ExampleType::TEST, composedBindings.trainingInputBindings);
+            composedArtifacts,
+            *composedSession,
+            members.front().spec->trainer->getRuntimeConfig().maxInFlightBatches,
+            ExampleType::TEST,
+            composedBindings.trainingInputBindings);
         applyComposedEvaluationMetricsToEnsemble(ensembleIt->second, metrics, /*testPhase=*/true);
 
         std::vector<MemberGraphEvaluationMetrics> memberMetrics = evaluateMemberGraphReportsOnData(

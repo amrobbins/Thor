@@ -24,45 +24,33 @@ shared_ptr<ThorImplementation::Optimizer> Lars::stamp(shared_ptr<ThorImplementat
     return physicalOptimizer;
 }
 
-void Lars::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void Lars::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lars::setMomentum(float newMomentum, PlacedNetwork* placedNetwork) {
+void Lars::setMomentum(float newMomentum) {
     THOR_THROW_IF_FALSE(newMomentum >= 0.0f);
     momentum = newMomentum;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lars::setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork) {
+void Lars::setWeightDecay(float newWeightDecay) {
     THOR_THROW_IF_FALSE(newWeightDecay >= 0.0f);
     weightDecay = newWeightDecay;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lars::setTrustCoefficient(float newTrustCoefficient, PlacedNetwork* placedNetwork) {
+void Lars::setTrustCoefficient(float newTrustCoefficient) {
     THOR_THROW_IF_FALSE(newTrustCoefficient > 0.0f);
     trustCoefficient = newTrustCoefficient;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lars::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void Lars::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Lars::setUseNesterovMomentum(bool newUseNesterovMomentum, PlacedNetwork* placedNetwork) {
+void Lars::setUseNesterovMomentum(bool newUseNesterovMomentum) {
     useNesterovMomentum = newUseNesterovMomentum;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float Lars::getAlpha() { return alpha; }
@@ -78,12 +66,6 @@ float Lars::getEpsilon() { return epsilon; }
 bool Lars::getUseNesterovMomentum() { return useNesterovMomentum; }
 
 shared_ptr<Optimizer> Lars::clone() const { return make_shared<Lars>(*this); }
-
-void Lars::updateParameters(PlacedNetwork* placedNetwork) {
-    // FIXME: re-implement once API-side post-placement optimizer mutation is restored for all optimizers.
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement Lars::updateParameters()");
-}
 
 json Lars::architectureJson() const {
     json j;

@@ -34,6 +34,33 @@ namespace {
 TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
 TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
 
+// Sets THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB for a scope and restores it however the scope exits. By default the limit
+// follows the GPU's free memory and is part of the selection cache key, so a test that expects equivalent stamps to
+// share one selection pins it: under parallel load another process's allocations can halve free memory between two
+// stamps and turn the second into a new key (an extra cache miss).
+class ScopedConvolutionWorkspaceLimit {
+   public:
+    explicit ScopedConvolutionWorkspaceLimit(const char* mib) {
+        if (const char* old = std::getenv(kName); old != nullptr) {
+            previous = old;
+        }
+        setenv(kName, mib, 1);
+    }
+    ~ScopedConvolutionWorkspaceLimit() {
+        if (previous.has_value()) {
+            setenv(kName, previous->c_str(), 1);
+        } else {
+            unsetenv(kName);
+        }
+    }
+    ScopedConvolutionWorkspaceLimit(const ScopedConvolutionWorkspaceLimit&) = delete;
+    ScopedConvolutionWorkspaceLimit& operator=(const ScopedConvolutionWorkspaceLimit&) = delete;
+
+   private:
+    static constexpr const char* kName = "THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB";
+    std::optional<std::string> previous;
+};
+
 uint64_t numel(const std::vector<uint64_t>& dims) {
     uint64_t result = 1;
     for (uint64_t dim : dims)
@@ -261,6 +288,7 @@ TEST(ExpressionConv1d, ExplicitTf32ComputeSurvivesDTypeResolution) {
 
 TEST(ExpressionConv1d, ForwardAndBackwardMatchIndependentCpuReference) {
     REQUIRE_CUDA_DEVICE();
+    const ScopedConvolutionWorkspaceLimit pinned_limit("256");
     Stream stream(0);
     cudaStream_t cudnn_stream = nullptr;
     ASSERT_EQ(cudnnGetStream(stream.getCudnnHandle(), &cudnn_stream), CUDNN_STATUS_SUCCESS);
@@ -360,6 +388,7 @@ TEST(ExpressionConv1d, ForwardAndBackwardMatchIndependentCpuReference) {
 
 TEST(ExpressionConv1d, C13EquivalentStampedPlansShareSelectionButRemainExecutionLocalAfterCacheClear) {
     REQUIRE_CUDA_DEVICE();
+    const ScopedConvolutionWorkspaceLimit pinned_limit("256");
     Stream streamA(0);
     Stream streamB(0);
 
@@ -457,6 +486,7 @@ TEST(ExpressionConv1d, PlansStampedOnOneStreamShareItsScratchAndFollowItWhenItGr
         forwardReference(input, filter, n_count, c_count, input_width, k_count, kernel_width, spatial);
 
     FusedEquation equation = FusedEquation::compile(conv1dOutputs(spatial).physicalOutputs(), 0);
+    const ScopedConvolutionWorkspaceLimit pinned_limit("256");  // both stamps take the same selection
     StampedExecutionPlan first = equation.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
     StampedExecutionPlan second = equation.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
 
@@ -529,23 +559,7 @@ TEST(ExpressionConv1d, WorkspaceLimitKeepsLargerPlansOutOfTheContestAndIsPartOfT
 
     std::optional<StampedExecutionPlan> limited;
     {
-        // Restores the variable however the stamp exits.
-        struct ScopedLimit {
-            std::optional<std::string> previous;
-            ScopedLimit() {
-                if (const char* old = std::getenv("THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB"); old != nullptr) {
-                    previous = old;
-                }
-                setenv("THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB", "0", 1);
-            }
-            ~ScopedLimit() {
-                if (previous.has_value()) {
-                    setenv("THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB", previous->c_str(), 1);
-                } else {
-                    unsetenv("THOR_CONVOLUTION_WORKSPACE_LIMIT_MIB");
-                }
-            }
-        } scoped_limit;
+        const ScopedConvolutionWorkspaceLimit zero_limit("0");
         limited.emplace(equation.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream));
     }
 

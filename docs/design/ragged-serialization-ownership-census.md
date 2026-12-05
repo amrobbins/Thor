@@ -88,7 +88,7 @@ The following production layer families directly call `RaggedTensor::architectur
 equivalent optional/vector member call) and therefore embed the current ragged schema:
 
 - Activations: `Activation`.
-- Learning: `Attention`, `Convolution1d`, `CustomLayer`, `Embedding`, `FullyConnected`,
+- Learning: `Attention`, `CustomLayer`, `Embedding`, `FullyConnected`,
   `ScaledDotProductAttention`.
 - Metrics: `BinaryAccuracy`, `CategoricalAccuracy`, `ReductionMetrics`.
 - Utility: `AdaptiveLayerNorm`, `Add`, `Concatenate`, `DropOut`, `FiniteCheck`, `Flatten`,
@@ -139,7 +139,7 @@ These production readers implement equivalent local reconstruction/validation an
 `batch_size` and/or `max_total_values` instead of using the common helper:
 
 - Activations: `Activation`.
-- Learning: `Attention`, `Convolution1d`, `CustomLayer`, `Embedding`, `FullyConnected`.
+- Learning: `Attention`, `CustomLayer`, `Embedding`, `FullyConnected`.
 - Loss: `CtcLoss`.
 - Utility: `AdaptiveLayerNorm`, `DropOut`, `FiniteCheck`, `Flatten`, `LayerNorm`,
   `RMSNorm`, `RaggedRowLengths`, `RaggedSequenceConcatenate`, `RaggedSequenceSlice`,

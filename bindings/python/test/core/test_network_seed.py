@@ -97,7 +97,6 @@ def test_unset_dropout_seeds_are_none():
         output_dropout_probability=0.25,
     )
     assert attention.get_sdpa_dropout_seed() is None
-    assert attention.get_dropout_seed() is None
     assert attention.get_output_dropout_seed() is None
 
     x = thor.layers.NetworkInput(n, "features", [8], thor.DataType.fp32).get_feature_output()

@@ -637,54 +637,17 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
                 }
 
                 if (enableOutputDropout && outputDropoutProbability > 0.0f) {
-                    const bool ragged = rowPartitionTensor.has_value();
-                    DataType offsetsDataType = DataType::UINT32;
-                    uint64_t raggedBatchSize = 0;
-                    uint64_t featuresPerValue = 0;
-                    if (ragged) {
-                        if (!applicationPartition.has_value()) {
-                            throw std::runtime_error(
-                                "Ragged FullyConnected output dropout is missing its logical row-partition descriptor.");
-                        }
-                        offsetsDataType = applicationPartition->getOffsetsDataType();
-                        raggedBatchSize = applicationPartition->getBatchSize();
-                        featuresPerValue = matmulOutputDimensions[1];
-                    }
-                    ThorImplementation::CudaKernelExpression outputDropout =
-                        ThorImplementation::makeDropOutPostOpKernel(outputDataType,
-                                                                  outputDropoutProbability,
-                                                                  useResidual,
-                                                                  ragged,
-                                                                  offsetsDataType,
-                                                                  raggedBatchSize,
-                                                                  featuresPerValue,
-                                                                  "FullyConnected output",
-                                                                  raggedRuntimeExtentSource);
-                    std::unordered_map<std::string, Expression> dropoutInputs{
-                        {"projected", branch},
-                        {"seed", Expression::tensorRuntimeScalar(
-                                     FC_OUTPUT_DROPOUT_SEED_INPUT_NAME, DataType::INT64, DataType::INT64)},
-                        {"sequence", Expression::tensorRuntimeScalar(
-                                         FC_OUTPUT_DROPOUT_SEQUENCE_INPUT_NAME, DataType::INT64, DataType::INT64)},
-                    };
+                    // Expression dropout fuses with the epilogue and the residual add into one pointwise stage. On
+                    // ragged values the output's extent marker below bounds that stage to the active rows, and the
+                    // mask follows the packed index, as the dropout post-op's did.
+                    const Expression seed =
+                        Expression::tensorRuntimeScalar(FC_OUTPUT_DROPOUT_SEED_INPUT_NAME, DataType::INT64, DataType::INT64);
+                    const Expression sequence =
+                        Expression::tensorRuntimeScalar(FC_OUTPUT_DROPOUT_SEQUENCE_INPUT_NAME, DataType::INT64, DataType::INT64);
+                    branch = branch.dropout(seed, sequence, outputDropoutProbability);
                     if (flattenedResidual.has_value()) {
-                        dropoutInputs.emplace("residual", flattenedResidual.value());
+                        branch = branch + flattenedResidual.value();
                     }
-                    if (ragged) {
-                        const char* partitionInputName =
-                            raggedRuntimeExtentSource == ThorImplementation::RaggedRuntimeExtentSource::DEVICE_ACTIVE_COUNT
-                                ? "active_count"
-                                : "offsets";
-                        dropoutInputs.emplace(
-                            partitionInputName,
-                            Expression::input(RAGGED_ROW_PARTITION_EXPRESSION_INPUT, offsetsDataType, offsetsDataType));
-                    }
-                    ThorImplementation::Outputs dropoutOutputs = outputDropout.apply(dropoutInputs);
-                    const std::vector<std::string> dropoutOutputNames = dropoutOutputs.outputNames();
-                    if (dropoutOutputNames.size() != 1 || dropoutOutputNames.front() != "output") {
-                        throw std::logic_error("FullyConnected output-dropout kernel produced an unexpected output interface.");
-                    }
-                    branch = dropoutOutputs.outputExpression("output");
                 } else if (flattenedResidual.has_value()) {
                     // Keep the residual add directly adjacent to the affine/activation branch. For the common
                     // Transformer final-projection case (no activation), EquationCompiler can lower this into

@@ -120,14 +120,25 @@ using CudnnFrontendGraphFactory = std::function<std::shared_ptr<cudnn_frontend::
                                                                             std::string_view operationName);
 
 /**
- * Capture Frontend's currently selected executable plan as an immutable serialized
- * replay recipe.  This is used after empirical autotuning because Frontend may
- * reorder its execution-plan vector without reordering the original heuristic
- * engine-config vector.  A serialized selected-plan recipe therefore intentionally
- * has engine_id == -1: replay identity is carried entirely by serialized_plan.
+ * A heuristic plan's engine and knobs (knobs in canonical order), read from Frontend's engine config without building
+ * the plan. Two plans of one graph with the same identity are the same configuration: heuristic modes A, B and FALLBACK
+ * can each return it, and Frontend lists every mode's configs without removing repeats. A contest checks this before
+ * building a plan, since building costs milliseconds and a repeat adds nothing.
+ *
+ * nullopt when Frontend cannot report the configuration, or when a knob has no structured form (two such plans could
+ * differ in a knob the identity cannot show): the caller builds the plan and compares its full selection instead.
  */
-[[nodiscard]] CudnnFrontendPlanSelection cudnnFrontendSelectedSerializedPlanSelection(
-    cudnn_frontend::graph::Graph& graph, std::string_view operationName);
+struct CudnnFrontendPlanConfigIdentity {
+    int64_t engine_id = -1;
+    std::vector<std::pair<int64_t, int64_t>> knobs;
+
+    bool operator==(const CudnnFrontendPlanConfigIdentity& other) const {
+        return engine_id == other.engine_id && knobs == other.knobs;
+    }
+};
+
+[[nodiscard]] std::optional<CudnnFrontendPlanConfigIdentity> cudnnFrontendPlanConfigIdentityAtIndex(
+    cudnn_frontend::graph::Graph& graph, int64_t planIndex);
 
 /**
  * Recreate exactly one selected recipe as a fresh operation-local executable.

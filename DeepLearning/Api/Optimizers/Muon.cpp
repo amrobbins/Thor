@@ -48,39 +48,29 @@ void Muon::clearInitializeStateAsNew() {
     }
 }
 
-void Muon::setAlpha(float newAlpha, PlacedNetwork* placedNetwork) {
+void Muon::setAlpha(float newAlpha) {
     THOR_THROW_IF_FALSE(newAlpha > 0.0f);
     alpha = newAlpha;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Muon::setBeta(float newBeta, PlacedNetwork* placedNetwork) {
+void Muon::setBeta(float newBeta) {
     THOR_THROW_IF_FALSE(newBeta >= 0.0f && newBeta < 1.0f);
     beta = newBeta;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Muon::setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork) {
+void Muon::setEpsilon(float newEpsilon) {
     THOR_THROW_IF_FALSE(newEpsilon > 0.0f);
     epsilon = newEpsilon;
     orthogonalizationOptions.epsilon = newEpsilon;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Muon::setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork) {
+void Muon::setWeightDecay(float newWeightDecay) {
     THOR_THROW_IF_FALSE(newWeightDecay >= 0.0f);
     weightDecay = newWeightDecay;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
-void Muon::setNesterov(bool newNesterov, PlacedNetwork* placedNetwork) {
+void Muon::setNesterov(bool newNesterov) {
     nesterov = newNesterov;
-    if (placedNetwork != nullptr)
-        updateParameters(placedNetwork);
 }
 
 float Muon::getAlpha() const { return alpha; }
@@ -100,11 +90,6 @@ shared_ptr<Optimizer> Muon::clone() const {
     if (fallbackOptimizer != nullptr)
         cloned->fallbackOptimizer = fallbackOptimizer->clone();
     return cloned;
-}
-
-void Muon::updateParameters(PlacedNetwork* placedNetwork) {
-    (void)placedNetwork;
-    throw runtime_error("FIXME: Implement Muon::updateParameters()");
 }
 
 json Muon::architectureJson() const {

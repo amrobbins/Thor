@@ -150,12 +150,15 @@ create a globally executable graph.
 Attention/SDPA completed the migration in C7. Its global repository contains only
 `CudnnFrontendPlanSelection` recipes. Attention intentionally uses a stronger placement-time
 selection policy than the normalization wrappers: on a cache miss Thor asks cuDNN Frontend
-for the Mode-B heuristic ranking, builds the first 16 successfully buildable candidates, and passes only
-those built candidates to Frontend's empirical `autotune()`. The measured winner is cached
-as an immutable serialized replay token because Frontend reorders its execution-plan vector
-after tuning independently of the original heuristic engine-config vector. Candidate plans,
-tuning buffers, and the tuning graph remain local to the cache-miss scope and are destroyed
-after the winner is captured. Each `StampedAttention` owns a private forward executable and
+for the heuristic modes A and B rankings (no FALLBACK engines; since 1857, Mode B alone before),
+builds the first 16 successfully buildable candidates with distinct engine/knob selections (a
+configuration both modes list is skipped before it is built), and
+times them in Thor's contest (`CudnnFrontendPlanContest.h`, shared with the convolution contest;
+since 1854, in place of Frontend's `autotune()`). The
+winner is cached as its engine/knob recipe (or Frontend's plan-only serialized token when its
+knobs cannot be replayed structurally). Candidate plans, the contest's rotating operand
+buffers, and the tuning graph remain local to the cache-miss scope and are destroyed after
+the winner is captured. Each `StampedAttention` owns a private forward executable and
 workspace; if backward later requires retained stats, stamping replaces that local executable
 with a local `generateStats=true` executable before runtime. Each `StampedAttentionBackward`
 owns a private backward executable and, only when no matching forward state is linked, an

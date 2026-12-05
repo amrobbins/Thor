@@ -2,6 +2,7 @@
 #include <optional>
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
+#include "Utilities/Expression/DropOutMask.h"
 #include "Utilities/Expression/StochasticRound.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
@@ -1045,6 +1046,20 @@ static void emitRequiredHeaders(const PhysicalExpression& expr, std::ostringstre
     }
     if (expressionUsesStochasticRound(expr)) {
         ss << stochasticRoundDeviceSource(stochasticRoundTargets(expr));
+    }
+    if (expressionUsesOp(expr, ExprOp::DROPOUT)) {
+        ss << dropOutMaskDeviceSource();
+    }
+}
+
+// Dropout's mask is a function of each element's flat index (DropOutMask.h). The flat and specialized-broadcast
+// emitters know that index; the others (index-mapped, transposed, RoPE-pair and padded ragged launches, nested
+// index-aware sources, scalar fragments) do not, and refuse a stage holding one. The planner keeps dropout out of
+// fused transposed materializations.
+static void requireNoDropOut(const PhysicalExpression& expr, const char* emitter) {
+    if (expressionUsesOp(expr, ExprOp::DROPOUT)) {
+        throw runtime_error(std::string("Dropout is not supported in ") + emitter +
+                            "; it fuses into flat and broadcast pointwise stages. Materialize the dropout's result first.");
     }
 }
 
@@ -2958,7 +2973,8 @@ static void emitScalarNodeSuffixed(std::ostringstream& ss,
                                    const std::string& indent,
                                    const std::string& flat_chunk_lane_expr,
                                    uint32_t flat_elements_per_thread,
-                                   const std::function<std::string(uint32_t)>& input_slot_value);
+                                   const std::function<std::string(uint32_t)>& input_slot_value,
+                                   const SpecializedBroadcastGroup* group);
 
 static std::string ropeAxisCoordVar(uint32_t axis) { return "c_" + std::to_string(axis); }
 static std::string ropeAxisDimVar(uint32_t axis) { return "out_dim_" + std::to_string(axis); }
@@ -4351,6 +4367,9 @@ static std::string emitScalarValueAtIndex(std::ostringstream& ss,
             break;
     }
 
+    if (n.op == ExprOp::DROPOUT) {
+        requireNoDropOut(expr, "an index-aware source (under take_along_axis, a strided view or a transpose)");
+    }
     if (n.op == ExprOp::RAGGED_VALUEWISE_EXTENT) {
         const std::string source_value = emitScalarValueAtIndex(ss, expr, n.lhs, idx_expr, suffix, indent, emitted, group);
         const DataType source_dtype = emittedScalarNodeValueDType(expr.nodes.at(n.lhs));
@@ -4988,6 +5007,45 @@ static void emitRopeSinCos(std::ostringstream& ss,
         }
 }
 
+// The flat index of a DROPOUT node at the domain index `idx_expr`: the domain index itself in a flat stage, and in a
+// broadcast group for a node of the group's size; otherwise the node's own row-major index, decoded from it.
+static std::string emitDropOutIndex(std::ostringstream& ss,
+                                    uint32_t node_idx,
+                                    const std::string& idx_expr,
+                                    const std::string& suffix,
+                                    const std::string& indent,
+                                    const SpecializedBroadcastGroup* group) {
+    if (group == nullptr || node_idx >= group->node_dims.size()) {
+        return idx_expr;
+    }
+    const std::vector<uint64_t>& node_dims = group->node_dims[node_idx];
+    if (productDims(node_dims) == productDims(group->output_dims)) {
+        return idx_expr;
+    }
+    const std::string var = "t" + std::to_string(node_idx) + suffix + "_dropout_idx";
+    emitBroadcastOffsetForDomain(ss, node_dims, group->output_dims, idx_expr, var, indent, /*use_uint32_index_math=*/false);
+    return var;
+}
+
+// A DROPOUT node's value (DropOutMask.h): `value` in FP32, kept and scaled, or 0.
+static std::string emitDropOutComputeExpr(const ExprNode& n,
+                                          const std::string& value,
+                                          const std::string& seed,
+                                          const std::string& sequence,
+                                          const std::string& index,
+                                          DataType compute_dtype) {
+    if (compute_dtype != DataType::FP32) {
+        throw runtime_error("Dropout computes in FP32.");
+    }
+    const float probability = static_cast<float>(n.scalar_fp);
+    if (probability >= 1.0f) {
+        return "0.0f";
+    }
+    return "(thor_dropout_keeps(static_cast<unsigned long long>(" + index + "), static_cast<unsigned long long>(" + seed +
+           "), static_cast<unsigned long long>(" + sequence + "), " + emitScalarFpLiteral(static_cast<double>(probability)) +
+           ") ? (" + value + ") * " + emitScalarFpLiteral(static_cast<double>(dropOutKeptScale(probability))) + " : 0.0f)";
+}
+
 static void emitScalarNode(std::ostringstream& ss,
                            const PhysicalExpression& expr,
                            uint32_t node_idx,
@@ -5134,7 +5192,7 @@ static void emitScalarNode(std::ostringstream& ss,
             if (!rope_required.contains(dep_idx) || !shouldEmitScalarNodeDefinition(expr, dep_idx)) {
                 continue;
             }
-            emitScalarNodeSuffixed(ss, expr, dep_idx, "rope_peer_idx", suffix, indent + "    ", "", 0, peer_input_value);
+            emitScalarNodeSuffixed(ss, expr, dep_idx, "rope_peer_idx", suffix, indent + "    ", "", 0, peer_input_value, nullptr);
         }
 
         emitRopeSinCos(ss, expr, node_idx, seq_coord, effective_seq_len_expr, indent, group);
@@ -5170,6 +5228,19 @@ static void emitScalarNode(std::ostringstream& ss,
 
     if (n.op == ExprOp::RESHAPE || n.op == ExprOp::UNSQUEEZE || n.op == ExprOp::SQUEEZE) {
         emitScalarAliasNode(ss, expr, node_idx, n.lhs, indent);
+        return;
+    }
+
+    if (n.op == ExprOp::DROPOUT) {
+        const std::string index = emitDropOutIndex(ss, node_idx, "idx", "", indent, broadcast_support ? group : nullptr);
+        const std::string compute_expr = emitDropOutComputeExpr(n,
+                                                                emitResolvedScalarValueExpr(expr, n.lhs, compute_dtype),
+                                                                emitResolvedScalarValueExpr(expr, n.rhs, DataType::INT64),
+                                                                emitResolvedScalarValueExpr(expr, n.aux, DataType::INT64),
+                                                                index,
+                                                                compute_dtype);
+        ss << indent << "const " << output_type << " t" << node_idx << " = " << castScalarExpr(compute_expr, compute_dtype, emitted_dtype)
+           << ";\n";
         return;
     }
 
@@ -5281,7 +5352,8 @@ static void emitScalarNodeSuffixed(std::ostringstream& ss,
                                    const std::string& indent,
                                    const std::string& flat_chunk_lane_expr = "",
                                    uint32_t flat_elements_per_thread = 0,
-                                   const std::function<std::string(uint32_t)>& input_slot_value = {}) {
+                                   const std::function<std::string(uint32_t)>& input_slot_value = {},
+                                   const SpecializedBroadcastGroup* group = nullptr) {
     const ExprNode& n = expr.nodes[node_idx];
     const DataType emitted_dtype = emittedScalarNodeValueDType(n);
     const std::string output_type = scalarStorageType(emitted_dtype);
@@ -5382,6 +5454,22 @@ static void emitScalarNodeSuffixed(std::ostringstream& ss,
 
     if (n.op == ExprOp::RESHAPE || n.op == ExprOp::UNSQUEEZE || n.op == ExprOp::SQUEEZE) {
         emitScalarAliasNodeSuffixed(ss, expr, node_idx, n.lhs, suffix, indent);
+        return;
+    }
+
+    if (n.op == ExprOp::DROPOUT) {
+        // In the packet emitters the lanes of a packet are consecutive and the packet starts on a multiple of four, so
+        // the lanes of one Philox group share one call once inlined.
+        const std::string index = emitDropOutIndex(ss, node_idx, idx_expr, suffix, indent, group);
+        const std::string compute_expr =
+            emitDropOutComputeExpr(n,
+                                   emitResolvedScalarValueExprSuffixed(expr, n.lhs, compute_dtype, suffix),
+                                   emitResolvedScalarValueExprSuffixed(expr, n.rhs, DataType::INT64, suffix),
+                                   emitResolvedScalarValueExprSuffixed(expr, n.aux, DataType::INT64, suffix),
+                                   index,
+                                   compute_dtype);
+        ss << indent << "const " << output_type << " " << refWithSuffix(node_idx, suffix) << " = "
+           << castScalarExpr(compute_expr, compute_dtype, emitted_dtype) << ";\n";
         return;
     }
 
@@ -7993,7 +8081,7 @@ static std::string emitWideScalarSpecializedBroadcast(const CompiledExecutionSta
                     !shouldEmitScalarNodeDefinition(fp8_pairing.lane_expr, node_idx)) {
                     continue;
                 }
-                emitScalarNodeSuffixed(ss, fp8_pairing.lane_expr, node_idx, lane_idx, suffix, "    ", "", 0, input_value);
+                emitScalarNodeSuffixed(ss, fp8_pairing.lane_expr, node_idx, lane_idx, suffix, "    ", "", 0, input_value, &group);
             }
 
             for (uint32_t out_idx : group.output_indices) {
@@ -8528,6 +8616,7 @@ static void applyStrengthReductions(PhysicalExpression& expr) {
 static std::string emitTiledTransposeMaterializedFused(const PhysicalExecutionStage& stage,
                                                        const std::string& kernel_name,
                                                        bool use_uint32_index_math) {
+    requireNoDropOut(stage.expr, "a fused transposed materialization");
     if (stage.kind != PhysicalExecutionStage::Kind::FusedKernel) {
         throw runtime_error("emitTiledTransposeMaterializedFused called on non-fused stage.");
     }
@@ -9165,6 +9254,7 @@ std::string CudaSourceEmitter::emitPaddedRaggedPointwise(
     uint64_t batch_size,
     uint64_t channels,
     const std::string& kernel_name) {
+    requireNoDropOut(original_stage.expr, "a padded ragged pointwise stage");
     PhysicalExecutionStage reduced_storage;
     const bool reduce = expressionHasStrengthReductions(original_stage.expr);
     if (reduce) {
@@ -9264,9 +9354,61 @@ std::string CudaSourceEmitter::emitPaddedRaggedPointwise(
 
 std::string CudaSourceEmitter::ref(uint32_t idx) { return "t" + to_string(idx); }
 
+CudaSourceEmitter::ScalarFragment CudaSourceEmitter::emitScalarFragment(const PhysicalExpression& expr,
+                                                                        uint32_t output_node,
+                                                                        const std::function<std::string(uint32_t)>& input_slot_value,
+                                                                        const std::string& suffix) {
+    requireNoDropOut(expr, "a scalar fragment (an epilogue evaluated inside another kernel)");
+    if (output_node >= expr.nodes.size()) {
+        throw runtime_error("emitScalarFragment output node is out of range.");
+    }
+    if (!input_slot_value) {
+        throw runtime_error("emitScalarFragment needs the value of each input slot.");
+    }
+    // The nodes the output reads (a pointwise node's parents are among lhs, rhs and aux, all earlier nodes).
+    std::vector<bool> needed(expr.nodes.size(), false);
+    needed[output_node] = true;
+    for (int64_t i = output_node; i >= 0; --i) {
+        if (!needed[static_cast<size_t>(i)]) {
+            continue;
+        }
+        const ExprNode& node = expr.nodes[static_cast<size_t>(i)];
+        for (const uint32_t parent : {node.lhs, node.rhs, node.aux}) {
+            if (parent == UINT32_MAX) {
+                continue;
+            }
+            if (parent >= static_cast<uint32_t>(i)) {
+                throw runtime_error("emitScalarFragment expression is not in topological order.");
+            }
+            needed[parent] = true;
+        }
+    }
+
+    ScalarFragment fragment;
+    for (uint32_t i = 0; i <= output_node; ++i) {
+        if (!needed[i]) {
+            continue;
+        }
+        std::ostringstream ss;
+        emitScalarNodeSuffixed(ss, expr, i, "0", suffix, "", "", 0, input_slot_value);
+        std::istringstream lines(ss.str());
+        for (std::string line; std::getline(lines, line);) {
+            if (line.find_first_not_of(" \t") != std::string::npos) {
+                fragment.statements.push_back(line);
+            }
+        }
+    }
+    const ExprNode& output = expr.nodes[output_node];
+    const DataType value_dtype = emittedScalarNodeValueDType(output);
+    const DataType output_dtype = output.output_dtype.value_or(value_dtype);
+    fragment.result = castScalarExpr(castScalarExpr(refWithSuffix(output_node, suffix), value_dtype, output_dtype), output_dtype, DataType::FP32);
+    return fragment;
+}
+
 static std::string emitTiledTransposeMaterializedSpecializedBroadcast(const CompiledExecutionStage& stage,
                                                                       const std::vector<SpecializedBroadcastGroup>& groups,
                                                                       const std::string& kernel_name) {
+    requireNoDropOut(stage.expr, "a fused transposed materialization");
     if (stage.kind != CompiledExecutionStage::Kind::FusedKernel) {
         throw runtime_error("emitTiledTransposeMaterializedSpecializedBroadcast called on non-fused stage.");
     }
@@ -9855,6 +9997,7 @@ static std::string emitTiledTransposeMaterializedSpecializedBroadcast(const Comp
 static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const CompiledExecutionStage& stage,
                                                                          const std::vector<SpecializedBroadcastGroup>& groups,
                                                                          const std::string& kernel_name) {
+    requireNoDropOut(stage.expr, "a stage with a logical transpose");
     if (stage.kind != CompiledExecutionStage::Kind::FusedKernel) {
         throw runtime_error("emitTiledLogicalTransposeConsumerSpecializedBroadcast called on non-fused stage.");
     }
@@ -10167,6 +10310,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
 [[maybe_unused]] static std::string emitIndexMappedSpecializedBroadcast(const CompiledExecutionStage& stage,
                                                                         const std::vector<SpecializedBroadcastGroup>& groups,
                                                                         const std::string& kernel_name) {
+    requireNoDropOut(stage.expr, "a stage with take_along_axis or a strided view");
     if (stage.kind != CompiledExecutionStage::Kind::FusedKernel) {
         throw runtime_error("emitIndexMappedSpecializedBroadcast called on non-fused stage.");
     }
@@ -10438,6 +10582,7 @@ static std::string emitRopePairSpecializedBroadcast(const CompiledExecutionStage
                                                     const SpecializedBroadcastGroup& group,
                                                     uint32_t rope_idx,
                                                     const std::string& kernel_name) {
+    requireNoDropOut(stage.expr, "a stage with RoPE");
     const PhysicalExpression& expr = stage.expr;
     const ExprNode& rope = expr.nodes.at(rope_idx);
     const std::vector<DataType> input_dtypes = collectInputSlotDTypes(expr);

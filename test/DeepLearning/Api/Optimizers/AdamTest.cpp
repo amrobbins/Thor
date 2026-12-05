@@ -134,10 +134,10 @@ TEST(AdamApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FALSE(adam->getStateDataType().has_value());  // by the weights
     EXPECT_EQ(adam->getOriginalId(), adam->getId());
 
-    adam->setAlpha(0.02f, nullptr);
-    adam->setBeta1(0.75f, nullptr);
-    adam->setBeta2(0.92f, nullptr);
-    adam->setEpsilon(1e-5f, nullptr);
+    adam->setAlpha(0.02f);
+    adam->setBeta1(0.75f);
+    adam->setBeta2(0.92f);
+    adam->setEpsilon(1e-5f);
 
     EXPECT_FLOAT_EQ(adam->getAlpha(), 0.02f);
     EXPECT_FLOAT_EQ(adam->getBeta1(), 0.75f);

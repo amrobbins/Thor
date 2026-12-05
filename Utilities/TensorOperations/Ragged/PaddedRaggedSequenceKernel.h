@@ -38,7 +38,7 @@ struct PaddedRaggedPackLaunchPlan {
     // may still widen at the final pointer arithmetic boundary.
     bool use32BitIndexing = false;
 
-    // PRS9: when C==1 there is no transpose. Copy each active row as one
+    // When C==1 there is no transpose. Copy each active row as one
     // contiguous byte span using the same payload-aware row grouping policy as
     // Thor's optimized materialization kernels. These fields are zero/false for
     // the general tiled-transpose path.

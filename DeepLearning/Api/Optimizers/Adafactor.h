@@ -25,15 +25,15 @@ class Adafactor : public Optimizer {
                                   std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
                                   std::optional<Event> sisterOptimizerLoadedEvent) override;
 
-    virtual void setAlpha(float newAlpha, PlacedNetwork* placedNetwork);
+    virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
-    virtual void setBeta2(float newBeta2, PlacedNetwork* placedNetwork);
+    virtual void setBeta2(float newBeta2);
     virtual float getBeta2();
-    virtual void setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork);
+    virtual void setEpsilon(float newEpsilon);
     virtual float getEpsilon();
-    virtual void setWeightDecay(float newWeightDecay, PlacedNetwork* placedNetwork);
+    virtual void setWeightDecay(float newWeightDecay);
     virtual float getWeightDecay();
-    virtual void setFactorSecondMoment(bool newFactorSecondMoment, PlacedNetwork* placedNetwork);
+    virtual void setFactorSecondMoment(bool newFactorSecondMoment);
     virtual bool getFactorSecondMoment();
 
     nlohmann::json serialize(thor_file::TarWriter& archiveWriter,
@@ -50,8 +50,6 @@ class Adafactor : public Optimizer {
     std::string getType() const override { return "Adafactor"; }
 
    protected:
-    void updateParameters(PlacedNetwork* placedNetwork);
-
     std::shared_ptr<Optimizer> clone() const override;
 
    private:

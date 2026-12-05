@@ -1,0 +1,2234 @@
+#include "Utilities/Expression/AutoDiff.h"
+#include "Utilities/Expression/BatchedMatmulPlan.h"
+#include "Utilities/Expression/DirectConv1dEpilogue.h"
+#include "Utilities/Expression/DirectConv1dStage.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/ExpressionDTypeResolution.h"
+#include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/RaggedExpression.h"
+
+#include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/PlanTemporaryArena.h"
+#include "Utilities/Common/Stream.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include "gtest/gtest.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace ThorImplementation;
+
+namespace {
+
+#define REQUIRE_CUDA_DEVICE()                                                              \
+    do {                                                                                    \
+        int cuda_device_count_for_test = 0;                                                 \
+        if (cudaGetDeviceCount(&cuda_device_count_for_test) != cudaSuccess ||               \
+            cuda_device_count_for_test <= 0) {                                              \
+            GTEST_SKIP() << "A CUDA device is required for direct Conv1D execution tests."; \
+        }                                                                                   \
+    } while (false)
+
+const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+const TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+
+// The value a float becomes when stored as dtype (round to nearest).
+float stored(DataType dtype, float value) {
+    switch (dtype) {
+        case DataType::FP16:
+            return __half2float(__float2half(value));
+        case DataType::BF16:
+            return __bfloat162float(__float2bfloat16(value));
+        default:
+            return value;
+    }
+}
+
+Tensor toGpu(DataType dtype, const std::vector<uint64_t>& dims, const std::vector<float>& values, Stream& stream) {
+    Tensor cpu(cpuPlacement, TensorDescriptor(dtype, dims));
+    EXPECT_EQ(cpu.getTotalNumElements(), values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        switch (dtype) {
+            case DataType::FP16:
+                cpu.getMemPtr<__half>()[i] = __float2half(values[i]);
+                break;
+            case DataType::BF16:
+                cpu.getMemPtr<__nv_bfloat16>()[i] = __float2bfloat16(values[i]);
+                break;
+            default:
+                cpu.getMemPtr<float>()[i] = values[i];
+                break;
+        }
+    }
+    Tensor gpu(gpuPlacement, TensorDescriptor(dtype, dims));
+    gpu.copyFromAsync(cpu, stream);
+    stream.synchronize();
+    return gpu;
+}
+
+std::vector<float> fromGpu(const Tensor& gpu, Stream& stream) {
+    Tensor cpu = gpu.clone(cpuPlacement);
+    cpu.copyFromAsync(gpu, stream);
+    stream.synchronize();
+    std::vector<float> values(cpu.getTotalNumElements());
+    for (size_t i = 0; i < values.size(); ++i) {
+        switch (gpu.getDataType()) {
+            case DataType::FP16:
+                values[i] = __half2float(cpu.getMemPtr<__half>()[i]);
+                break;
+            case DataType::BF16:
+                values[i] = __bfloat162float(cpu.getMemPtr<__nv_bfloat16>()[i]);
+                break;
+            default:
+                values[i] = cpu.getMemPtr<float>()[i];
+                break;
+        }
+    }
+    return values;
+}
+
+Tensor offsetsToGpu(const std::vector<uint64_t>& offsets, Stream& stream) {
+    Tensor cpu(cpuPlacement, TensorDescriptor(DataType::UINT32, {offsets.size()}));
+    for (size_t i = 0; i < offsets.size(); ++i) cpu.getMemPtr<uint32_t>()[i] = static_cast<uint32_t>(offsets[i]);
+    Tensor gpu(gpuPlacement, TensorDescriptor(DataType::UINT32, {offsets.size()}));
+    gpu.copyFromAsync(cpu, stream);
+    stream.synchronize();
+    return gpu;
+}
+
+// Values representable in every dtype the tests use, so inputs mean the same in all of them.
+std::vector<float> randomValues(size_t count, std::mt19937& rng) {
+    std::uniform_int_distribution<int> dist(-64, 64);
+    std::vector<float> values(count);
+    for (float& value : values) value = static_cast<float>(dist(rng)) / 64.0F;
+    return values;
+}
+
+struct Activation {
+    std::string name;
+    std::function<Expression(const Expression&)> expression;  // nullptr: none
+    std::function<double(double)> reference;
+    std::function<double(double)> derivative;
+};
+
+double normalPdf(double z) { return std::exp(-0.5 * z * z) / std::sqrt(2.0 * M_PI); }
+double normalCdf(double z) { return 0.5 * std::erfc(-z / std::sqrt(2.0)); }
+double logistic(double z) { return 1.0 / (1.0 + std::exp(-z)); }
+
+std::vector<Activation> activations() {
+    return {
+        {"none", nullptr, [](double z) { return z; }, [](double) { return 1.0; }},
+        // max's gradient at a tie is split evenly, as everywhere in Thor's autodiff.
+        {"relu", [](const Expression& z) { return z.max(Expression(0.0)); }, [](double z) { return std::max(z, 0.0); },
+         [](double z) { return z > 0.0 ? 1.0 : z < 0.0 ? 0.0 : 0.5; }},
+        {"gelu", [](const Expression& z) { return z.gelu(); }, [](double z) { return z * normalCdf(z); },
+         [](double z) { return normalCdf(z) + z * normalPdf(z); }},
+        {"tanh", [](const Expression& z) { return z.tanh(); }, [](double z) { return std::tanh(z); },
+         [](double z) { return 1.0 - std::tanh(z) * std::tanh(z); }},
+        {"swish", [](const Expression& z) { return z.swish(); }, [](double z) { return z * logistic(z); },
+         [](double z) { return logistic(z) * (1.0 + z * (1.0 - logistic(z))); }},
+        {"softplus", [](const Expression& z) { return z.softplus(); }, [](double z) { return std::log1p(std::exp(z)); },
+         [](double z) { return logistic(z); }},
+    };
+}
+
+float tolerance(DataType dtype, float reference) {
+    const float relative = dtype == DataType::FP32 ? 2e-5F : dtype == DataType::FP16 ? 2e-3F : 1.6e-2F;
+    return relative * std::max(1.0F, std::fabs(reference));
+}
+
+// Dense reference: y[n, co, wo] = act(bias[co] + sum over ci < cg, k < R of
+//   filter[co, ci, k] * x[n, (co / m) * cg + ci, wo * stride - pre + k * dilation]).
+std::vector<float> denseReference(const std::vector<float>& x,
+                                  const std::vector<float>& filter,
+                                  const std::vector<float>& bias,  // empty: none
+                                  uint64_t n,
+                                  uint64_t c_in,
+                                  uint64_t w_in,
+                                  uint64_t c_out,
+                                  uint64_t groups,
+                                  uint64_t r,
+                                  const ConvolutionSpatial1d& spatial,
+                                  const std::function<double(double)>& act) {
+    const uint64_t cg = c_in / groups;
+    const uint64_t m = c_out / groups;
+    const uint64_t w_out = spatial.outputWidth(w_in, r);
+    std::vector<float> y(n * c_out * w_out);
+    for (uint64_t b = 0; b < n; ++b) {
+        for (uint64_t co = 0; co < c_out; ++co) {
+            for (uint64_t wo = 0; wo < w_out; ++wo) {
+                double sum = bias.empty() ? 0.0 : bias[co];
+                for (uint64_t ci = 0; ci < cg; ++ci) {
+                    for (uint64_t k = 0; k < r; ++k) {
+                        const int64_t p = static_cast<int64_t>(wo * spatial.stride) - spatial.pre_padding +
+                                          static_cast<int64_t>(k) * spatial.dilation;
+                        if (p < 0 || p >= static_cast<int64_t>(w_in)) continue;
+                        sum += static_cast<double>(filter[(co * cg + ci) * r + k]) *
+                               x[(b * c_in + (co / m) * cg + ci) * w_in + static_cast<uint64_t>(p)];
+                    }
+                }
+                y[(b * c_out + co) * w_out + wo] = static_cast<float>(act(sum));
+            }
+        }
+    }
+    return y;
+}
+
+// Ragged depthwise reference: y[t, c] = act(bias[c] + sum over k of filter[c, 0, k] * x[t - pre + k * dilation, c]),
+// a tap outside t's row reading zero.
+std::vector<float> raggedReference(const std::vector<float>& x,
+                                   const std::vector<float>& filter,
+                                   const std::vector<float>& bias,
+                                   const std::vector<uint64_t>& offsets,
+                                   uint64_t c,
+                                   uint64_t r,
+                                   uint64_t dilation,
+                                   uint64_t pre,
+                                   const std::function<double(double)>& act) {
+    std::vector<float> y(offsets.back() * c);
+    for (size_t row = 0; row + 1 < offsets.size(); ++row) {
+        for (uint64_t t = offsets[row]; t < offsets[row + 1]; ++t) {
+            for (uint64_t ch = 0; ch < c; ++ch) {
+                double sum = bias.empty() ? 0.0 : bias[ch];
+                for (uint64_t k = 0; k < r; ++k) {
+                    const int64_t p = static_cast<int64_t>(t) - static_cast<int64_t>(pre) + static_cast<int64_t>(k * dilation);
+                    if (p < static_cast<int64_t>(offsets[row]) || p >= static_cast<int64_t>(offsets[row + 1])) continue;
+                    sum += static_cast<double>(filter[ch * r + k]) * x[static_cast<uint64_t>(p) * c + ch];
+                }
+                y[t * c + ch] = static_cast<float>(act(sum));
+            }
+        }
+    }
+    return y;
+}
+
+// The stages the compiler plans for y, every input taken as FP32.
+std::vector<PhysicalExecutionStage::Kind> plannedKinds(const Expression& y) {
+    PhysicalOutputs outputs = Expression::outputs({{"y", y}}).physicalOutputs();
+    resolveOutputsDTypesInPlace(outputs, std::vector<DataType>(outputs.expr->numInputs(), DataType::FP32));
+    std::vector<PhysicalExecutionStage::Kind> kinds;
+    for (const PhysicalExecutionStage& stage : EquationCompiler::splitAtReductionBoundaries(outputs)) {
+        kinds.push_back(stage.kind);
+    }
+    return kinds;
+}
+
+}  // namespace
+
+TEST(DirectConv1dExpression, AnEpilogueOfZAloneIsStoredAsNone) {
+    EXPECT_EQ(directConv1dEpilogueJson(Expression::input(kDirectConv1dEpilogueInput)), "");
+    const Expression z = Expression::input(kDirectConv1dEpilogueInput);
+    EXPECT_FALSE(directConv1dEpilogueJson(z.max(Expression(0.0))).empty());
+}
+
+TEST(DirectConv1dExpression, RejectsEpiloguesTheKernelCannotRun) {
+    const Expression z = Expression::input(kDirectConv1dEpilogueInput);
+    // Another input than z, two inputs, and an op that is not pointwise.
+    EXPECT_THROW((void)directConv1dEpilogueJson(Expression::input("x").tanh()), std::invalid_argument);
+    EXPECT_THROW((void)directConv1dEpilogueJson(z * Expression::input("scale")), std::invalid_argument);
+    EXPECT_THROW((void)directConv1dEpilogueJson(z.softmax(CUDNN_SOFTMAX_ACCURATE, CUDNN_SOFTMAX_MODE_CHANNEL)),
+                 std::invalid_argument);
+    EXPECT_THROW((void)directConv1dEpilogueJson(z.reshape({1, 1})), std::invalid_argument);
+}
+
+TEST(DirectConv1dExpression, EveryPointwiseActivationBecomesKernelStatements) {
+    const Expression z = Expression::input(kDirectConv1dEpilogueInput);
+    const std::vector<Expression> epilogues = {z.max(Expression(0.0)), z.gelu(),     z.tanh(),     z.sigmoid(),
+                                               z.swish(),              z.softplus(), z.elu(1.0),   z.selu(),
+                                               z.mish(),               z.relu6(),    z.hardTanh(), z.hardSwish(),
+                                               z.threshold(0.5, -1.0), z.exp(),      z / (z.abs() + Expression(1.0))};
+    for (const Expression& epilogue : epilogues) {
+        const std::string json = directConv1dEpilogueJson(epilogue);
+        ASSERT_FALSE(json.empty());
+        const DirectConv1d::Epilogue with_bias = directConv1dKernelEpilogue(json, DataType::BF16);
+        EXPECT_EQ(with_bias.channel_operands, std::vector<DataType>{DataType::BF16});
+        EXPECT_EQ(with_bias.bias_operand, 0);
+        ASSERT_FALSE(with_bias.statements.empty());
+        EXPECT_NE(with_bias.statements.front().find("{acc} + {e0}"), std::string::npos) << with_bias.statements.front();
+        EXPECT_FALSE(with_bias.result.empty());
+        const DirectConv1d::Epilogue without_bias = directConv1dKernelEpilogue(json, 0.0);
+        EXPECT_TRUE(without_bias.channel_operands.empty());
+        EXPECT_EQ(without_bias.bias_operand, -1);
+    }
+    // No epilogue: z itself.
+    EXPECT_EQ(directConv1dKernelEpilogue("", DataType::FP32).result, "({acc} + {e0})");
+    EXPECT_EQ(directConv1dKernelEpilogue("", 0.0).result, "{acc}");
+}
+
+TEST(DirectConv1dExpression, PlansOneStageAndRoundTripsThroughSerialization) {
+    const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+    const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
+    const Expression b = Expression::input("b", DataType::FP32, DataType::FP32);
+    const Expression y = Expression::directConv1d(x, w, b, 4, ConvolutionSpatial1d::causal(4), 8,
+                                                  Expression::input(kDirectConv1dEpilogueInput).gelu());
+    EXPECT_EQ(plannedKinds(y), std::vector<PhysicalExecutionStage::Kind>{PhysicalExecutionStage::Kind::DirectConv1d});
+
+    // A computed input and a consumer are stages of their own around it.
+    using Kind = PhysicalExecutionStage::Kind;
+    const Expression scaled = Expression::directConv1d(x * Expression(2.0), w, b, 4, ConvolutionSpatial1d::causal(4), 8);
+    EXPECT_EQ(plannedKinds(scaled + Expression(1.0)), (std::vector<Kind>{Kind::FusedKernel, Kind::DirectConv1d, Kind::FusedKernel}));
+
+    const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", y}}));
+    const ExpressionDefinition loaded = ExpressionDefinition::deserialize(definition.architectureJson());
+    EXPECT_EQ(loaded.architectureJson(), definition.architectureJson());
+    EXPECT_EQ(canonicalize(loaded.outputs), canonicalize(definition.outputs));
+
+    // A different epilogue is a different expression.
+    const Expression relu = Expression::directConv1d(x, w, b, 4, ConvolutionSpatial1d::causal(4), 8,
+                                                     Expression::input(kDirectConv1dEpilogueInput).max(Expression(0.0)));
+    EXPECT_NE(canonicalize(Expression::outputs({{"y", relu}}).physicalOutputs()), canonicalize(definition.outputs));
+}
+
+TEST(DirectConv1dExpression, DenseMatchesTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(1834);
+
+    struct Geometry {
+        std::string name;
+        uint64_t n, c_in, w_in, c_out, groups, r;
+        ConvolutionSpatial1d spatial;
+    };
+    const std::vector<Geometry> geometries = {
+        {"depthwise causal", 3, 8, 37, 8, 8, 4, ConvolutionSpatial1d::causal(4)},
+        {"depthwise same dilation 2", 2, 16, 40, 16, 16, 3, ConvolutionSpatial1d::explicitPadding(2, 2, 1, 2)},
+        {"depthwise valid stride 2", 2, 8, 33, 8, 8, 5, ConvolutionSpatial1d::valid(2)},
+        {"grouped cg 2 m 2", 2, 8, 24, 8, 4, 3, ConvolutionSpatial1d::explicitPadding(1, 1)},
+    };
+    for (const DataType dtype : {DataType::FP32, DataType::BF16, DataType::FP16}) {
+        for (const Geometry& g : geometries) {
+            for (const Activation& activation : activations()) {
+                for (const bool with_bias : {true, false}) {
+                    // Every activation once (FP32, the first geometry, with a bias); elsewhere none and GELU, the layer's
+                    // default, and no bias once. Each case compiles a kernel.
+                    const bool everything = dtype == DataType::FP32 && &g == &geometries.front() && with_bias;
+                    if (!everything && activation.name != "none" && activation.name != "gelu") continue;
+                    if (!with_bias && activation.name != "gelu") continue;
+                    SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype) + " " + activation.name +
+                                 (with_bias ? " bias" : ""));
+                    const std::vector<float> x = randomValues(g.n * g.c_in * g.w_in, rng);
+                    const std::vector<float> filter = randomValues(g.c_out * (g.c_in / g.groups) * g.r, rng);
+                    const std::vector<float> bias = with_bias ? randomValues(g.c_out, rng) : std::vector<float>{};
+
+                    const Expression x_expr = Expression::input("x");
+                    const Expression w_expr = Expression::input("w");
+                    std::optional<Expression> b_expr;
+                    if (with_bias) b_expr = Expression::input("b");
+                    std::optional<Expression> epilogue;
+                    if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
+                    const Expression y = Expression::directConv1d(x_expr, w_expr, b_expr, g.r, g.spatial, g.groups, epilogue);
+                    ASSERT_EQ(plannedKinds(y), std::vector<PhysicalExecutionStage::Kind>{PhysicalExecutionStage::Kind::DirectConv1d});
+
+                    std::unordered_map<std::string, Tensor> inputs = {
+                        {"x", toGpu(dtype, {g.n, g.c_in, g.w_in}, x, stream)},
+                        {"w", toGpu(dtype, {g.c_out, g.c_in / g.groups, g.r}, filter, stream)}};
+                    if (with_bias) inputs.emplace("b", toGpu(dtype, {g.c_out}, bias, stream));
+                    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+                    StampedExecutionPlan plan = equation.stamp(inputs, stream);
+                    plan.run();
+                    stream.synchronize();
+                    const Tensor output = plan.output("y");
+                    ASSERT_EQ(output.getDataType(), dtype);
+                    const uint64_t w_out = g.spatial.outputWidth(g.w_in, g.r);
+                    ASSERT_EQ(output.getDimensions(), (std::vector<uint64_t>{g.n, g.c_out, w_out}));
+
+                    // The reference reads the values the kernel reads: inputs as stored in dtype.
+                    std::vector<float> xs = x, fs = filter, bs = bias;
+                    for (float& v : xs) v = stored(dtype, v);
+                    for (float& v : fs) v = stored(dtype, v);
+                    for (float& v : bs) v = stored(dtype, v);
+                    const std::vector<float> expected =
+                        denseReference(xs, fs, bs, g.n, g.c_in, g.w_in, g.c_out, g.groups, g.r, g.spatial, activation.reference);
+                    const std::vector<float> got = fromGpu(output, stream);
+                    ASSERT_EQ(got.size(), expected.size());
+                    for (size_t i = 0; i < got.size(); ++i) {
+                        ASSERT_NEAR(got[i], expected[i], tolerance(dtype, expected[i])) << "element " << i;
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST(DirectConv1dExpression, DenseConstantBiasIsAddedInTheKernel) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18341);
+    const uint64_t n = 2, c = 8, w = 20, r = 3;
+    const std::vector<float> x = randomValues(n * c * w, rng);
+    const std::vector<float> filter = randomValues(c * r, rng);
+    const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), Expression(0.25), r,
+                                                  ConvolutionSpatial1d::causal(r), c);
+    EXPECT_EQ(plannedKinds(y), std::vector<PhysicalExecutionStage::Kind>{PhysicalExecutionStage::Kind::DirectConv1d});
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan =
+        equation.stamp({{"x", toGpu(DataType::FP32, {n, c, w}, x, stream)}, {"w", toGpu(DataType::FP32, {c, 1, r}, filter, stream)}},
+                       stream);
+    plan.run();
+    stream.synchronize();
+    const std::vector<float> expected = denseReference(x, filter, std::vector<float>(c, 0.25F), n, c, w, c, c, r,
+                                                       ConvolutionSpatial1d::causal(r), [](double v) { return v; });
+    const std::vector<float> got = fromGpu(plan.output("y"), stream);
+    ASSERT_EQ(got.size(), expected.size());
+    for (size_t i = 0; i < got.size(); ++i) ASSERT_NEAR(got[i], expected[i], tolerance(DataType::FP32, expected[i]));
+}
+
+TEST(DirectConv1dExpression, RaggedMatchesTheReferenceAndReadsOnlyActiveValues) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18342);
+
+    const uint64_t batch = 4, capacity = 40, c = 16;
+    // An empty row, a row shorter than the receptive field, 30 of 40 values active.
+    const std::vector<uint64_t> host_offsets{0, 5, 5, 7, 30};
+    struct Geometry {
+        std::string name;
+        uint64_t r, dilation, pre;
+    };
+    const std::vector<Geometry> geometries = {
+        {"causal 4 taps", 4, 1, 3}, {"same 4 taps", 4, 1, 1}, {"causal 3 taps dilation 2", 3, 2, 4}, {"same 8 taps", 8, 1, 3}};
+    constexpr float kUntouched = 512.0F;
+    for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
+        for (const Geometry& g : geometries) {
+            for (const Activation& activation : activations()) {
+                const bool everything = dtype == DataType::FP32 && &g == &geometries.front();
+                if (!everything && activation.name != "none" && activation.name != "gelu") continue;
+                SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype) + " " + activation.name);
+                std::vector<float> x = randomValues(capacity * c, rng);
+                // Values past the active ones are NaN: no output may read them.
+                for (uint64_t i = host_offsets.back() * c; i < x.size(); ++i) x[i] = std::numeric_limits<float>::quiet_NaN();
+                const std::vector<float> filter = randomValues(c * g.r, rng);
+                const std::vector<float> bias = randomValues(c, rng);
+
+                const RaggedTensorDescriptor descriptor(dtype, {c}, batch, capacity, DataType::UINT32);
+                const RaggedExpression input = RaggedExpression::input("x", "offsets", descriptor);
+                std::optional<Expression> epilogue;
+                if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
+                const RaggedExpression output = input.directConv1d(Expression::input("w"), Expression::input("b"), c, g.r,
+                                                                   static_cast<uint32_t>(g.dilation),
+                                                                   static_cast<uint32_t>(g.pre), c, epilogue);
+                EXPECT_EQ(output.getDescriptor().getRowPartition(), input.getDescriptor().getRowPartition());
+                EXPECT_EQ(output.getValuesDimensions(), (std::vector<uint64_t>{capacity, c}));
+
+                Tensor offsets = offsetsToGpu(host_offsets, stream);
+                RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+                partition.setHostOffsets(host_offsets);
+                Tensor y_tensor = toGpu(dtype, {capacity, c}, std::vector<float>(capacity * c, kUntouched), stream);
+
+                FusedEquation equation =
+                    FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+                StampedExecutionPlan plan = equation.stamp({{"x", toGpu(dtype, {capacity, c}, x, stream)},
+                                                            {"offsets", offsets},
+                                                            {"w", toGpu(dtype, {c, 1, g.r}, filter, stream)},
+                                                            {"b", toGpu(dtype, {c}, bias, stream)}},
+                                                           stream,
+                                                           {},
+                                                           {{"y", y_tensor}});
+                plan.run();
+                stream.synchronize();
+
+                std::vector<float> xs = x, fs = filter, bs = bias;
+                for (float& v : xs) v = stored(dtype, v);
+                for (float& v : fs) v = stored(dtype, v);
+                for (float& v : bs) v = stored(dtype, v);
+                const std::vector<float> expected =
+                    raggedReference(xs, fs, bs, host_offsets, c, g.r, g.dilation, g.pre, activation.reference);
+                const std::vector<float> got = fromGpu(plan.output("y"), stream);
+                ASSERT_EQ(got.size(), capacity * c);
+                for (size_t i = 0; i < expected.size(); ++i) {
+                    ASSERT_NEAR(got[i], expected[i], tolerance(dtype, expected[i])) << "element " << i;
+                }
+                for (size_t i = expected.size(); i < got.size(); ++i) {
+                    ASSERT_EQ(got[i], kUntouched) << "inactive element " << i << " was written";
+                }
+            }
+        }
+    }
+}
+
+TEST(DirectConv1dExpression, RaggedEmptyBatchWritesNothing) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    const uint64_t batch = 2, capacity = 8, c = 4, r = 3;
+    const RaggedTensorDescriptor descriptor(DataType::FP32, {c}, batch, capacity, DataType::UINT32);
+    const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                        .directConv1d(Expression::input("w"), std::nullopt, c, r, 1, r - 1, c);
+    const std::vector<uint64_t> host_offsets{0, 0, 0};
+    Tensor offsets = offsetsToGpu(host_offsets, stream);
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+    partition.setHostOffsets(host_offsets);
+    Tensor y_tensor = toGpu(DataType::FP32, {capacity, c}, std::vector<float>(capacity * c, 7.0F), stream);
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"x", toGpu(DataType::FP32, {capacity, c}, std::vector<float>(capacity * c, 1.0F), stream)},
+                                                {"offsets", offsets},
+                                                {"w", toGpu(DataType::FP32, {c, 1, r}, std::vector<float>(c * r, 1.0F), stream)}},
+                                               stream,
+                                               {},
+                                               {{"y", y_tensor}});
+    plan.run();
+    stream.synchronize();
+    for (float v : fromGpu(plan.output("y"), stream)) ASSERT_EQ(v, 7.0F);
+}
+
+TEST(DirectConv1dExpression, RaggedRejectsGeometryItDoesNotCover) {
+    const RaggedTensorDescriptor descriptor(DataType::FP32, {8}, 2, 16, DataType::UINT32);
+    const RaggedExpression input = RaggedExpression::input("x", "offsets", descriptor);
+    const Expression w = Expression::input("w");
+    // Pre-padding past the receptive field, zero dilation, channels not divisible by groups.
+    EXPECT_THROW((void)input.directConv1d(w, std::nullopt, 8, 3, 1, 3, 8), std::invalid_argument);
+    EXPECT_THROW((void)input.directConv1d(w, std::nullopt, 8, 3, 0, 0, 8), std::invalid_argument);
+    EXPECT_THROW((void)input.directConv1d(w, std::nullopt, 8, 3, 1, 2, 3), std::invalid_argument);
+}
+
+// Channel mixing on ragged values: one GEMM into tap planes, then the fold (RaggedExpression::mixConv1d).
+namespace {
+
+// Multiples of 1/4 in [-1, 1]: sums of up to 15 products of two of them are exact in BF16, and of any count the tests
+// use in FP32, so the tap planes a GEMM stores are exactly the products' sums.
+std::vector<float> quarterValues(size_t count, std::mt19937& rng) {
+    std::uniform_int_distribution<int> dist(-4, 4);
+    std::vector<float> values(count);
+    for (float& value : values) value = static_cast<float>(dist(rng)) / 4.0F;
+    return values;
+}
+
+// y[t, co] = act(bias[co] + sum over k, ci of planes[ci, k * C_out + co] * x[t - pre + k * dilation, ci]), a tap
+// outside t's row reading zero.
+std::vector<float> mixReference(const std::vector<float>& x,
+                                const std::vector<float>& planes,
+                                const std::vector<float>& bias,  // empty: none
+                                const std::vector<uint64_t>& offsets,
+                                uint64_t c_in,
+                                uint64_t c_out,
+                                uint64_t r,
+                                uint64_t dilation,
+                                uint64_t pre,
+                                const std::function<double(double)>& act) {
+    std::vector<float> y(offsets.back() * c_out);
+    for (size_t row = 0; row + 1 < offsets.size(); ++row) {
+        for (uint64_t t = offsets[row]; t < offsets[row + 1]; ++t) {
+            for (uint64_t co = 0; co < c_out; ++co) {
+                double sum = bias.empty() ? 0.0 : bias[co];
+                for (uint64_t k = 0; k < r; ++k) {
+                    const int64_t p = static_cast<int64_t>(t) - static_cast<int64_t>(pre) + static_cast<int64_t>(k * dilation);
+                    if (p < static_cast<int64_t>(offsets[row]) || p >= static_cast<int64_t>(offsets[row + 1])) continue;
+                    for (uint64_t ci = 0; ci < c_in; ++ci) {
+                        sum += static_cast<double>(planes[ci * (r * c_out) + k * c_out + co]) * x[static_cast<uint64_t>(p) * c_in + ci];
+                    }
+                }
+                y[t * c_out + co] = static_cast<float>(act(sum));
+            }
+        }
+    }
+    return y;
+}
+
+// The stages the compiler plans for a ragged output: offsets UINT32, every other input value_dtype.
+std::vector<PhysicalExecutionStage> plannedRaggedStages(const Expression& y, DataType value_dtype, PhysicalOutputs* resolved = nullptr) {
+    PhysicalOutputs outputs = Expression::outputs({{"y", y}}).physicalOutputs();
+    std::vector<DataType> dtypes(outputs.expr->numInputs(), value_dtype);
+    for (const NamedInput& input : outputs.expr->inputs) {
+        if (input.name == "offsets") dtypes.at(input.slot) = DataType::UINT32;
+    }
+    resolveOutputsDTypesInPlace(outputs, dtypes);
+    std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    if (resolved != nullptr) *resolved = std::move(outputs);
+    return stages;
+}
+
+size_t countNamed(const std::vector<std::string>& names, const std::string& name) {
+    return static_cast<size_t>(std::count(names.begin(), names.end(), name));
+}
+
+}  // namespace
+
+TEST(DirectConv1dExpression, MixingIsAGemmThenAFoldWithoutAFilter) {
+    using Kind = PhysicalExecutionStage::Kind;
+    const uint64_t batch = 4, capacity = 40, c_in = 12, c_out = 20, r = 4;
+    const RaggedTensorDescriptor descriptor(DataType::BF16, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression input = RaggedExpression::input("x", "offsets", descriptor);
+    const Expression gelu = Expression::input(kDirectConv1dEpilogueInput).gelu();
+    const RaggedExpression output = input.mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, 3, gelu);
+    EXPECT_EQ(output.getDescriptor().getRowPartition(), input.getDescriptor().getRowPartition());
+    EXPECT_EQ(output.getValuesDimensions(), (std::vector<uint64_t>{capacity, c_out}));
+
+    const std::vector<PhysicalExecutionStage> stages = plannedRaggedStages(output.getValues(), DataType::BF16);
+    ASSERT_EQ(stages.size(), 2U);
+    EXPECT_EQ(stages[0].kind, Kind::Matmul);
+    ASSERT_EQ(stages[1].kind, Kind::DirectConv1d);
+    // The fold's inputs: the planes, the bias, the offsets. No filter.
+    EXPECT_EQ(stages[1].input_value_ids.size(), 3U);
+    const std::shared_ptr<CompiledDirectConv1d> fold = compileDirectConv1dStage(stages[1].expr);
+    EXPECT_TRUE(fold->fold);
+    EXPECT_TRUE(fold->ragged());
+    EXPECT_TRUE(fold->hasBiasTensor());
+    EXPECT_EQ(fold->input_channels, r * c_out);
+    EXPECT_EQ(fold->output_channels, c_out);
+    EXPECT_EQ(fold->kernel_width, r);
+    EXPECT_EQ(fold->groups, 1U);
+    EXPECT_EQ(fold->input_dtype, DataType::BF16);
+    EXPECT_EQ(fold->output_dtype, DataType::BF16);
+    EXPECT_EQ(fold->outputDims({capacity, r * c_out}, {}), (std::vector<uint64_t>{capacity, c_out}));
+    EXPECT_EQ(fold->flopsPerOutputElement({}), r);
+    EXPECT_THROW((void)fold->outputDims({capacity, c_out}, {}), std::runtime_error);
+
+    // Without a bias the fold's inputs are the planes and the offsets.
+    const RaggedExpression plain = input.mixConv1d(Expression::input("w"), std::nullopt, c_out, r, 1, 3);
+    const std::vector<PhysicalExecutionStage> plain_stages = plannedRaggedStages(plain.getValues(), DataType::BF16);
+    ASSERT_EQ(plain_stages.size(), 2U);
+    ASSERT_EQ(plain_stages[1].kind, Kind::DirectConv1d);
+    EXPECT_EQ(plain_stages[1].input_value_ids.size(), 2U);
+    EXPECT_FALSE(compileDirectConv1dStage(plain_stages[1].expr)->hasBiasTensor());
+
+    // The fold survives serialization, and is another expression than a convolution with a filter.
+    const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", output.getValues()}}));
+    const ExpressionDefinition loaded = ExpressionDefinition::deserialize(definition.architectureJson());
+    EXPECT_EQ(loaded.architectureJson(), definition.architectureJson());
+    EXPECT_EQ(canonicalize(loaded.outputs), canonicalize(definition.outputs));
+    EXPECT_NE(canonicalize(definition.outputs).find(";fold"), std::string::npos);
+    EXPECT_NE(definition.architectureJson().dump().find("direct_conv1d_fold"), std::string::npos);
+
+}
+
+TEST(DirectConv1dExpression, MixingRejectsValuesThatAreNotItsPlanes) {
+    const RaggedTensorDescriptor descriptor(DataType::FP32, {24}, 2, 16, DataType::UINT32);
+    const RaggedExpression planes = RaggedExpression::input("p", "offsets", descriptor);
+    // 24 channels are 3 planes of 8 or 4 of 6, not 4 of 8; pre-padding past the receptive field; zero dilation.
+    EXPECT_NO_THROW((void)planes.foldTapPlanes(std::nullopt, 8, 3, 1, 2));
+    EXPECT_NO_THROW((void)planes.foldTapPlanes(std::nullopt, 6, 4, 2, 6));
+    EXPECT_THROW((void)planes.foldTapPlanes(std::nullopt, 8, 4, 1, 3), std::invalid_argument);
+    EXPECT_THROW((void)planes.foldTapPlanes(std::nullopt, 8, 3, 1, 3), std::invalid_argument);
+    EXPECT_THROW((void)planes.foldTapPlanes(std::nullopt, 8, 3, 0, 0), std::invalid_argument);
+    EXPECT_THROW((void)planes.foldTapPlanes(std::nullopt, 0, 3, 1, 0), std::invalid_argument);
+    EXPECT_THROW((void)planes.mixConv1d(Expression::input("w"), std::nullopt, 0, 3, 1, 0), std::invalid_argument);
+}
+
+TEST(DirectConv1dExpression, MixingMatchesTheReferenceAndWritesOnlyActiveValues) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18531);
+
+    const uint64_t batch = 4, capacity = 40, c_in = 12, c_out = 20;
+    // An empty row, a row shorter than the receptive field, 30 of 40 values active.
+    const std::vector<uint64_t> host_offsets{0, 5, 5, 7, 30};
+    struct Geometry {
+        std::string name;
+        uint64_t r, dilation, pre;
+    };
+    const std::vector<Geometry> geometries = {{"causal 4 taps", 4, 1, 3},
+                                              {"same 4 taps", 4, 1, 1},
+                                              {"causal 3 taps dilation 2", 3, 2, 4},
+                                              {"same 8 taps", 8, 1, 3},
+                                              {"1 tap", 1, 1, 0}};
+    struct Numeric {
+        std::string name;
+        DataType dtype;
+        std::optional<DataType> compute;
+    };
+    // The storage dtype's default compute type, and the convolution's other one (the first geometry only).
+    const std::vector<Numeric> numerics = {{"fp32", DataType::FP32, std::nullopt},
+                                           {"bf16", DataType::BF16, std::nullopt},
+                                           {"fp32 on tf32", DataType::FP32, DataType::TF32},
+                                           {"bf16 on fp32", DataType::BF16, DataType::FP32}};
+    constexpr float kUntouched = 512.0F;
+    for (const Geometry& g : geometries) {
+        for (const Numeric& numeric : numerics) {
+            if (numeric.compute.has_value() && &g != &geometries.front()) continue;
+            const DataType dtype = numeric.dtype;
+            for (const Activation& activation : activations()) {
+                const bool everything = dtype == DataType::FP32 && !numeric.compute.has_value() && &g == &geometries.front();
+                if (!everything && activation.name != "none" && activation.name != "gelu") continue;
+                // The first geometry's "none" also runs without a bias: the fold's bias is then a constant.
+                for (const bool with_bias : {true, false}) {
+                    if (!with_bias && (activation.name != "none" || &g != &geometries.front())) continue;
+                    SCOPED_TRACE(g.name + " " + numeric.name + " " + activation.name + (with_bias ? "" : " no bias"));
+                    std::vector<float> x = quarterValues(capacity * c_in, rng);
+                    // Values past the active ones are NaN: no output may come from them.
+                    for (uint64_t i = host_offsets.back() * c_in; i < x.size(); ++i) x[i] = std::numeric_limits<float>::quiet_NaN();
+                    const std::vector<float> planes = quarterValues(c_in * g.r * c_out, rng);
+                    const std::vector<float> bias = with_bias ? randomValues(c_out, rng) : std::vector<float>{};
+
+                    const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+                    const RaggedExpression input = RaggedExpression::input("x", "offsets", descriptor);
+                    std::optional<Expression> epilogue;
+                    if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
+                    const RaggedExpression output =
+                        input.mixConv1d(Expression::input("w"), with_bias ? std::optional<Expression>(Expression::input("b")) : std::nullopt,
+                                        c_out, g.r, static_cast<uint32_t>(g.dilation), static_cast<uint32_t>(g.pre), epilogue, numeric.compute);
+
+                    Tensor offsets = offsetsToGpu(host_offsets, stream);
+                    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+                    partition.setHostOffsets(host_offsets);
+                    Tensor y_tensor = toGpu(dtype, {capacity, c_out}, std::vector<float>(capacity * c_out, kUntouched), stream);
+
+                    FusedEquation equation =
+                        FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+                    std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, {capacity, c_in}, x, stream)},
+                                                                      {"offsets", offsets},
+                                                                      {"w", toGpu(dtype, {c_in, g.r * c_out}, planes, stream)}};
+                    if (with_bias) inputs.emplace("b", toGpu(dtype, {c_out}, bias, stream));
+                    StampedExecutionPlan plan = equation.stamp(inputs, stream, {}, {{"y", y_tensor}});
+                    const std::vector<std::string> kinds = plan.stageKindNames();
+                    EXPECT_EQ(countNamed(kinds, "Matmul"), 1U);
+                    EXPECT_EQ(countNamed(kinds, "DirectConv1d"), 1U);
+                    EXPECT_EQ(countNamed(kinds, "FusedKernel"), 0U);
+                    plan.run();
+                    stream.synchronize();
+
+                    std::vector<float> xs = x, bs = bias;
+                    for (float& v : xs) v = stored(dtype, v);
+                    for (float& v : bs) v = stored(dtype, v);
+                    const std::vector<float> expected =
+                        mixReference(xs, planes, bs, host_offsets, c_in, c_out, g.r, g.dilation, g.pre, activation.reference);
+                    const std::vector<float> got = fromGpu(plan.output("y"), stream);
+                    ASSERT_EQ(got.size(), capacity * c_out);
+                    for (size_t i = 0; i < expected.size(); ++i) {
+                        ASSERT_NEAR(got[i], expected[i], tolerance(dtype, expected[i])) << "element " << i;
+                    }
+                    for (size_t i = expected.size(); i < got.size(); ++i) {
+                        ASSERT_EQ(got[i], kUntouched) << "inactive element " << i << " was written";
+                    }
+                }
+            }
+        }
+    }
+}
+
+// As the layers stamp: the tap planes are a plan temporary, a segment of the stream's arena. More channels than a
+// packet, and rows that end inside one.
+TEST(DirectConv1dExpression, MixingRunsWithItsPlanesAsAPlanTemporary) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18532);
+    const uint64_t batch = 3, capacity = 64, c_in = 48, c_out = 40, r = 3;
+    const std::vector<uint64_t> host_offsets{0, 17, 18, 51};
+    const DataType dtype = DataType::FP32;
+    const std::vector<float> x = quarterValues(capacity * c_in, rng);
+    const std::vector<float> planes = quarterValues(c_in * r * c_out, rng);
+    const std::vector<float> bias = randomValues(c_out, rng);
+
+    const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                        .mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, 1,
+                                                   Expression::input(kDirectConv1dEpilogueInput).max(Expression(0.0)));
+    Tensor offsets = offsetsToGpu(host_offsets, stream);
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+    partition.setHostOffsets(host_offsets);
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+    const std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, {capacity, c_in}, x, stream)},
+                                                            {"offsets", offsets},
+                                                            {"w", toGpu(dtype, {c_in, r * c_out}, planes, stream)},
+                                                            {"b", toGpu(dtype, {c_out}, bias, stream)}};
+    const std::vector<float> expected =
+        mixReference(x, planes, bias, host_offsets, c_in, c_out, r, 1, 1, [](double z) { return std::max(z, 0.0); });
+    std::vector<float> first;
+    for (const bool temporaries : {false, true}) {
+        SCOPED_TRACE(temporaries ? "planes in the stream's arena" : "planes in a tensor of the plan's");
+        std::optional<ScopedPlanTemporaries> scope;
+        if (temporaries) scope.emplace();
+        StampedExecutionPlan plan = equation.stamp(inputs, stream);
+        if (temporaries) EXPECT_GE(scope->packedBytes(), capacity * r * c_out * sizeof(float));
+        scope.reset();
+        plan.run();
+        stream.synchronize();
+        const std::vector<float> got = fromGpu(plan.output("y"), stream);
+        ASSERT_GE(got.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            ASSERT_NEAR(got[i], expected[i], tolerance(dtype, expected[i])) << "element " << i;
+        }
+        // The same sums in the same order wherever the planes live.
+        if (first.empty()) {
+            first = got;
+        } else {
+            EXPECT_EQ(std::memcmp(first.data(), got.data(), expected.size() * sizeof(float)), 0);
+        }
+    }
+}
+
+TEST(DirectConv1dExpression, MixingAnEmptyBatchWritesNothing) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    const uint64_t batch = 2, capacity = 8, c_in = 4, c_out = 6, r = 3;
+    const RaggedTensorDescriptor descriptor(DataType::FP32, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression output =
+        RaggedExpression::input("x", "offsets", descriptor).mixConv1d(Expression::input("w"), std::nullopt, c_out, r, 1, r - 1);
+    const std::vector<uint64_t> host_offsets{0, 0, 0};
+    Tensor offsets = offsetsToGpu(host_offsets, stream);
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+    partition.setHostOffsets(host_offsets);
+    Tensor y_tensor = toGpu(DataType::FP32, {capacity, c_out}, std::vector<float>(capacity * c_out, 7.0F), stream);
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan =
+        equation.stamp({{"x", toGpu(DataType::FP32, {capacity, c_in}, std::vector<float>(capacity * c_in, 1.0F), stream)},
+                        {"offsets", offsets},
+                        {"w", toGpu(DataType::FP32, {c_in, r * c_out}, std::vector<float>(c_in * r * c_out, 1.0F), stream)}},
+                       stream,
+                       {},
+                       {{"y", y_tensor}});
+    plan.run();
+    stream.synchronize();
+    for (float v : fromGpu(plan.output("y"), stream)) ASSERT_EQ(v, 7.0F);
+}
+
+namespace {
+
+struct Gradients {
+    std::vector<float> dx, dw, db;
+};
+
+// Dense: c output channels in groups of m, each group reading cg input channels (depthwise: cg = m = 1).
+// z[n, co, wo] = bias[co] + sum over ci, k of w[co, ci, k] * x[n, (co / m) * cg + ci, wo * stride - pre + k * dilation],
+// dz = dy * act'(z), dX the transposed convolution of dz, dW and dBias its sums.
+Gradients denseBackwardReference(const std::vector<float>& x,
+                                 const std::vector<float>& filter,
+                                 const std::vector<float>& bias,
+                                 const std::vector<float>& dy,
+                                 uint64_t n,
+                                 uint64_t c,
+                                 uint64_t w_in,
+                                 uint64_t r,
+                                 const ConvolutionSpatial1d& spatial,
+                                 const std::function<double(double)>& derivative,
+                                 uint64_t cg = 1,
+                                 uint64_t m = 1) {
+    const uint64_t w_out = spatial.outputWidth(w_in, r);
+    const uint64_t c_in = c / m * cg;
+    std::vector<double> dx(n * c_in * w_in, 0.0), dw(c * cg * r, 0.0), db(c, 0.0);
+    for (uint64_t b = 0; b < n; ++b) {
+        for (uint64_t co = 0; co < c; ++co) {
+            for (uint64_t wo = 0; wo < w_out; ++wo) {
+                const auto position = [&](uint64_t k) {
+                    return static_cast<int64_t>(wo * spatial.stride) - spatial.pre_padding + static_cast<int64_t>(k) * spatial.dilation;
+                };
+                const auto inputRow = [&](uint64_t ci) { return (b * c_in + co / m * cg + ci) * w_in; };
+                double z = bias.empty() ? 0.0 : bias[co];
+                for (uint64_t ci = 0; ci < cg; ++ci) {
+                    for (uint64_t k = 0; k < r; ++k) {
+                        const int64_t p = position(k);
+                        if (p >= 0 && p < static_cast<int64_t>(w_in)) z += static_cast<double>(filter[(co * cg + ci) * r + k]) * x[inputRow(ci) + p];
+                    }
+                }
+                const double dz = dy[(b * c + co) * w_out + wo] * derivative(z);
+                db[co] += dz;
+                for (uint64_t ci = 0; ci < cg; ++ci) {
+                    for (uint64_t k = 0; k < r; ++k) {
+                        const int64_t p = position(k);
+                        if (p < 0 || p >= static_cast<int64_t>(w_in)) continue;
+                        dw[(co * cg + ci) * r + k] += dz * x[inputRow(ci) + p];
+                        dx[inputRow(ci) + p] += dz * filter[(co * cg + ci) * r + k];
+                    }
+                }
+            }
+        }
+    }
+    return {std::vector<float>(dx.begin(), dx.end()), std::vector<float>(dw.begin(), dw.end()), std::vector<float>(db.begin(), db.end())};
+}
+
+// Ragged depthwise, taps inside the value's row only.
+Gradients raggedBackwardReference(const std::vector<float>& x,
+                                  const std::vector<float>& filter,
+                                  const std::vector<float>& bias,
+                                  const std::vector<float>& dy,
+                                  const std::vector<uint64_t>& offsets,
+                                  uint64_t c,
+                                  uint64_t r,
+                                  uint64_t dilation,
+                                  uint64_t pre,
+                                  const std::function<double(double)>& derivative) {
+    std::vector<double> dx(offsets.back() * c, 0.0), dw(c * r, 0.0), db(c, 0.0);
+    for (size_t row = 0; row + 1 < offsets.size(); ++row) {
+        const int64_t begin = static_cast<int64_t>(offsets[row]), end = static_cast<int64_t>(offsets[row + 1]);
+        for (int64_t t = begin; t < end; ++t) {
+            for (uint64_t ch = 0; ch < c; ++ch) {
+                double z = bias.empty() ? 0.0 : bias[ch];
+                for (uint64_t k = 0; k < r; ++k) {
+                    const int64_t p = t - static_cast<int64_t>(pre) + static_cast<int64_t>(k * dilation);
+                    if (p >= begin && p < end) z += static_cast<double>(filter[ch * r + k]) * x[p * c + ch];
+                }
+                const double dz = dy[t * c + ch] * derivative(z);
+                db[ch] += dz;
+                for (uint64_t k = 0; k < r; ++k) {
+                    const int64_t p = t - static_cast<int64_t>(pre) + static_cast<int64_t>(k * dilation);
+                    if (p < begin || p >= end) continue;
+                    dw[ch * r + k] += dz * x[p * c + ch];
+                    dx[p * c + ch] += dz * filter[ch * r + k];
+                }
+            }
+        }
+    }
+    return {std::vector<float>(dx.begin(), dx.end()), std::vector<float>(dw.begin(), dw.end()), std::vector<float>(db.begin(), db.end())};
+}
+
+// Sums of many terms: the tolerance grows with the sum of the terms' magnitudes, which `scale` stands for.
+void expectNear(const std::vector<float>& got, const std::vector<float>& expected, DataType dtype, float scale, const char* what) {
+    ASSERT_GE(got.size(), expected.size()) << what;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const float relative = dtype == DataType::FP32 ? 1e-4F : 1.6e-2F;
+        ASSERT_NEAR(got[i], expected[i], relative * std::max({1.0F, std::fabs(expected[i]), scale})) << what << " element " << i;
+    }
+}
+
+std::vector<float> storedAll(DataType dtype, std::vector<float> values) {
+    for (float& v : values) v = stored(dtype, v);
+    return values;
+}
+
+size_t countKind(const PhysicalOutputs& outputs, PhysicalExecutionStage::Kind kind, size_t* stage_outputs = nullptr) {
+    PhysicalOutputs resolved = outputs;
+    resolveOutputsDTypesInPlace(resolved, std::vector<DataType>(resolved.expr->numInputs(), DataType::FP32));
+    size_t count = 0;
+    for (const PhysicalExecutionStage& stage : EquationCompiler::splitAtReductionBoundaries(resolved)) {
+        if (stage.kind != kind) continue;
+        ++count;
+        if (stage_outputs != nullptr) *stage_outputs = stage.outputs.size();
+    }
+    return count;
+}
+
+}  // namespace
+
+TEST(DirectConv1dExpression, EveryEpilogueHasItsDerivative) {
+    const Expression z = Expression::input(kDirectConv1dEpilogueInput);
+    for (const Activation& activation : activations()) {
+        SCOPED_TRACE(activation.name);
+        const DirectConv1d::Epilogue epilogue =
+            activation.expression ? directConv1dKernelEpilogue(activation.expression(z), DataType::FP32) : directConv1dKernelEpilogue(z, DataType::FP32);
+        if (!activation.expression) {
+            EXPECT_TRUE(epilogue.derivative.empty());  // 1: the backward does not recompute the convolution
+            EXPECT_TRUE(epilogue.derivative_statements.empty());
+            continue;
+        }
+        EXPECT_FALSE(epilogue.derivative.empty());
+        ASSERT_FALSE(epilogue.derivative_statements.empty());
+        EXPECT_NE(epilogue.derivative_statements.front().find("{acc} + {e0}"), std::string::npos);
+    }
+    // tanh's derivative reads the forward's output: its statements recompute it.
+    const DirectConv1d::Epilogue tanh_epilogue = directConv1dKernelEpilogue(z.tanh(), 0.0);
+    bool recomputes_tanh = false;
+    for (const std::string& statement : tanh_epilogue.derivative_statements) recomputes_tanh |= statement.find("tanhf(") != std::string::npos;
+    EXPECT_TRUE(recomputes_tanh);
+}
+
+TEST(DirectConv1dExpression, GradientsAreOneStageWithEveryRoute) {
+    const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+    const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
+    const Expression b = Expression::input("b", DataType::FP32, DataType::FP32);
+    const Expression y = Expression::directConv1d(x, w, b, 4, ConvolutionSpatial1d::causal(4), 8,
+                                                  Expression::input(kDirectConv1dEpilogueInput).gelu());
+    PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
+    resolveOutputsDTypesInPlace(forward, std::vector<DataType>(forward.expr->numInputs(), DataType::FP32));
+    const std::unordered_map<std::string, std::vector<uint64_t>> dims = {{"x", {2, 8, 20}}, {"w", {8, 1, 4}}, {"b", {8}}};
+    size_t outputs = 0;
+    EXPECT_EQ(countKind(buildBackwardOutputs(forward, {"x", "w", "b"}, std::string("dy"), dims), PhysicalExecutionStage::Kind::DirectConv1dBackward,
+                        &outputs),
+              1U);
+    EXPECT_EQ(outputs, 3U);
+    EXPECT_EQ(countKind(buildBackwardOutputs(forward, {"w"}, std::string("dy"), dims), PhysicalExecutionStage::Kind::DirectConv1dBackward, &outputs),
+              1U);
+    EXPECT_EQ(outputs, 1U);
+}
+
+TEST(DirectConv1dExpression, DenseGradientsMatchTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(1836);
+    struct Geometry {
+        std::string name;
+        uint64_t n, c, w_in, r;
+        ConvolutionSpatial1d spatial;
+    };
+    const std::vector<Geometry> geometries = {
+        {"causal", 3, 8, 37, 4, ConvolutionSpatial1d::causal(4)},
+        {"same dilation 2", 2, 16, 40, 3, ConvolutionSpatial1d::explicitPadding(2, 2, 1, 2)},
+        {"valid stride 2", 2, 8, 33, 5, ConvolutionSpatial1d::valid(2)},
+    };
+    for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
+        for (const Geometry& g : geometries) {
+            for (const Activation& activation : activations()) {
+                for (const bool with_bias : {true, false}) {
+                    const bool everything = dtype == DataType::FP32 && &g == &geometries.front() && with_bias;
+                    if (!everything && activation.name != "none" && activation.name != "gelu") continue;
+                    if (!with_bias && activation.name != "gelu") continue;
+                    SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype) + " " + activation.name +
+                                 (with_bias ? " bias" : ""));
+                    const uint64_t w_out = g.spatial.outputWidth(g.w_in, g.r);
+                    const std::vector<float> x = storedAll(dtype, randomValues(g.n * g.c * g.w_in, rng));
+                    const std::vector<float> filter = storedAll(dtype, randomValues(g.c * g.r, rng));
+                    const std::vector<float> bias = with_bias ? storedAll(dtype, randomValues(g.c, rng)) : std::vector<float>{};
+                    const std::vector<float> dy = storedAll(dtype, randomValues(g.n * g.c * w_out, rng));
+
+                    std::optional<Expression> b_expr;
+                    if (with_bias) b_expr = Expression::input("b");
+                    std::optional<Expression> epilogue;
+                    if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
+                    const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), b_expr, g.r, g.spatial, g.c,
+                                                                  epilogue);
+                    FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+                    std::vector<std::string> wrt = {"x", "w"};
+                    if (with_bias) wrt.push_back("b");
+                    FusedEquation backward = forward.compileBackward(wrt, "dy");
+
+                    std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, {g.n, g.c, g.w_in}, x, stream)},
+                                                                      {"w", toGpu(dtype, {g.c, 1, g.r}, filter, stream)},
+                                                                      {"dy", toGpu(dtype, {g.n, g.c, w_out}, dy, stream)}};
+                    if (with_bias) inputs.emplace("b", toGpu(dtype, {g.c}, bias, stream));
+                    StampedExecutionPlan plan = backward.stamp(inputs, stream);
+                    plan.run();
+                    stream.synchronize();
+
+                    const Gradients expected =
+                        denseBackwardReference(x, filter, bias, dy, g.n, g.c, g.w_in, g.r, g.spatial, activation.derivative);
+                    const float scale = static_cast<float>(g.n * w_out) * 0.25F;  // dW / dBias: N * W_out terms of about 0.25
+                    expectNear(fromGpu(plan.output("x_grad"), stream), expected.dx, dtype, 1.0F, "dX");
+                    expectNear(fromGpu(plan.output("w_grad"), stream), expected.dw, dtype, scale, "dW");
+                    if (with_bias) expectNear(fromGpu(plan.output("b_grad"), stream), expected.db, dtype, scale, "dBias");
+                }
+            }
+        }
+    }
+}
+
+TEST(DirectConv1dExpression, OneGradientAloneAndRepeatedRunsAreBitwiseEqual) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18361);
+    const uint64_t n = 4, c = 16, w = 300, r = 4;
+    const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::causal(r);
+    const std::vector<float> x = randomValues(n * c * w, rng), filter = randomValues(c * r, rng), bias = randomValues(c, rng),
+                             dy = randomValues(n * c * w, rng);
+    const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), Expression::input("b"), r, spatial, c,
+                                                  Expression::input(kDirectConv1dEpilogueInput).gelu());
+    FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+    const std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(DataType::FP32, {n, c, w}, x, stream)},
+                                                            {"w", toGpu(DataType::FP32, {c, 1, r}, filter, stream)},
+                                                            {"b", toGpu(DataType::FP32, {c}, bias, stream)},
+                                                            {"dy", toGpu(DataType::FP32, {n, c, w}, dy, stream)}};
+    const Gradients expected = denseBackwardReference(x, filter, bias, dy, n, c, w, r, spatial, activations()[2].derivative);
+    for (const std::string& only : {std::string("x"), std::string("w"), std::string("b")}) {
+        SCOPED_TRACE(only);
+        StampedExecutionPlan plan = forward.compileBackward({only}, "dy").stamp(inputs, stream);
+        plan.run();
+        stream.synchronize();
+        const std::vector<float> first = fromGpu(plan.output(only + "_grad"), stream);
+        expectNear(first, only == "x" ? expected.dx : only == "w" ? expected.dw : expected.db, DataType::FP32, n * w * 0.25F, "gradient");
+        plan.run();
+        stream.synchronize();
+        const std::vector<float> second = fromGpu(plan.output(only + "_grad"), stream);
+        ASSERT_EQ(first.size(), second.size());
+        EXPECT_EQ(std::memcmp(first.data(), second.data(), first.size() * sizeof(float)), 0) << "not bitwise reproducible";
+    }
+}
+
+TEST(DirectConv1dExpression, RaggedGradientsMatchTheReferenceAndTouchOnlyActiveValues) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18362);
+    const uint64_t batch = 4, capacity = 40, c = 16;
+    const std::vector<uint64_t> host_offsets{0, 5, 5, 7, 30};
+    const uint64_t active = host_offsets.back();
+    struct Geometry {
+        std::string name;
+        uint64_t r, dilation, pre;
+    };
+    const std::vector<Geometry> geometries = {
+        {"causal 4 taps", 4, 1, 3}, {"same 4 taps", 4, 1, 1}, {"causal 3 taps dilation 2", 3, 2, 4}, {"same 8 taps", 8, 1, 3}};
+    constexpr float kUntouched = 512.0F;
+    for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
+        for (const Geometry& g : geometries) {
+            for (const Activation& activation : activations()) {
+                const bool everything = dtype == DataType::FP32 && &g == &geometries.front();
+                if (!everything && activation.name != "none" && activation.name != "gelu") continue;
+                SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype) + " " + activation.name);
+                std::vector<float> x = storedAll(dtype, randomValues(capacity * c, rng));
+                std::vector<float> dy = storedAll(dtype, randomValues(capacity * c, rng));
+                for (uint64_t i = active * c; i < x.size(); ++i) x[i] = dy[i] = std::numeric_limits<float>::quiet_NaN();
+                const std::vector<float> filter = storedAll(dtype, randomValues(c * g.r, rng));
+                const std::vector<float> bias = storedAll(dtype, randomValues(c, rng));
+
+                const RaggedTensorDescriptor descriptor(dtype, {c}, batch, capacity, DataType::UINT32);
+                std::optional<Expression> epilogue;
+                if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
+                const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                                    .directConv1d(Expression::input("w"), Expression::input("b"), c, g.r,
+                                                                  static_cast<uint32_t>(g.dilation), static_cast<uint32_t>(g.pre), c, epilogue);
+                FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+                FusedEquation backward = forward.compileBackward({"x", "w", "b"}, "dy");
+
+                Tensor offsets = offsetsToGpu(host_offsets, stream);
+                RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+                partition.setHostOffsets(host_offsets);
+                Tensor dx_tensor = toGpu(dtype, {capacity, c}, std::vector<float>(capacity * c, kUntouched), stream);
+                StampedExecutionPlan plan = backward.stamp({{"x", toGpu(dtype, {capacity, c}, x, stream)},
+                                                            {"offsets", offsets},
+                                                            {"w", toGpu(dtype, {c, 1, g.r}, filter, stream)},
+                                                            {"b", toGpu(dtype, {c}, bias, stream)},
+                                                            {"dy", toGpu(dtype, {capacity, c}, dy, stream)}},
+                                                           stream,
+                                                           {},
+                                                           {{"x_grad", dx_tensor}});
+                plan.run();
+                stream.synchronize();
+                // One launch pair per direction: the output markers reuse the stages' outputs (no identity copy).
+                EXPECT_EQ(plan.stageKindNames(), std::vector<std::string>{"DirectConv1dBackward"});
+                if (&g == &geometries.front() && activation.name == "gelu") {
+                    StampedExecutionPlan forward_plan = forward.stamp({{"x", toGpu(dtype, {capacity, c}, x, stream)},
+                                                                       {"offsets", offsets},
+                                                                       {"w", toGpu(dtype, {c, 1, g.r}, filter, stream)},
+                                                                       {"b", toGpu(dtype, {c}, bias, stream)}},
+                                                                      stream);
+                    EXPECT_EQ(forward_plan.stageKindNames(), std::vector<std::string>{"DirectConv1d"});
+                }
+
+                const Gradients expected =
+                    raggedBackwardReference(x, filter, bias, dy, host_offsets, c, g.r, g.dilation, g.pre, activation.derivative);
+                const std::vector<float> dx = fromGpu(plan.output("x_grad"), stream);
+                expectNear(dx, expected.dx, dtype, 1.0F, "dX");
+                for (size_t i = expected.dx.size(); i < dx.size(); ++i) ASSERT_EQ(dx[i], kUntouched) << "inactive dX element " << i << " was written";
+                const float scale = static_cast<float>(active) * 0.25F;
+                expectNear(fromGpu(plan.output("w_grad"), stream), expected.dw, dtype, scale, "dW");
+                expectNear(fromGpu(plan.output("b_grad"), stream), expected.db, dtype, scale, "dBias");
+            }
+        }
+    }
+}
+
+TEST(DirectConv1dExpression, RaggedEmptyBatchHasZeroParameterGradients) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    const uint64_t batch = 2, capacity = 8, c = 4, r = 3;
+    const RaggedTensorDescriptor descriptor(DataType::FP32, {c}, batch, capacity, DataType::UINT32);
+    const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                        .directConv1d(Expression::input("w"), Expression::input("b"), c, r, 1, r - 1, c,
+                                                      Expression::input(kDirectConv1dEpilogueInput).gelu());
+    FusedEquation backward =
+        FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0).compileBackward({"x", "w", "b"}, "dy");
+    const std::vector<uint64_t> host_offsets{0, 0, 0};
+    Tensor offsets = offsetsToGpu(host_offsets, stream);
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+    partition.setHostOffsets(host_offsets);
+    Tensor dx = toGpu(DataType::FP32, {capacity, c}, std::vector<float>(capacity * c, 7.0F), stream);
+    Tensor dw = toGpu(DataType::FP32, {c, 1, r}, std::vector<float>(c * r, 7.0F), stream);
+    Tensor db = toGpu(DataType::FP32, {c}, std::vector<float>(c, 7.0F), stream);
+    StampedExecutionPlan plan =
+        backward.stamp({{"x", toGpu(DataType::FP32, {capacity, c}, std::vector<float>(capacity * c, 1.0F), stream)},
+                        {"offsets", offsets},
+                        {"w", toGpu(DataType::FP32, {c, 1, r}, std::vector<float>(c * r, 1.0F), stream)},
+                        {"b", toGpu(DataType::FP32, {c}, std::vector<float>(c, 1.0F), stream)},
+                        {"dy", toGpu(DataType::FP32, {capacity, c}, std::vector<float>(capacity * c, 1.0F), stream)}},
+                       stream,
+                       {},
+                       {{"x_grad", dx}, {"w_grad", dw}, {"b_grad", db}});
+    plan.run();
+    stream.synchronize();
+    for (float v : fromGpu(plan.output("x_grad"), stream)) ASSERT_EQ(v, 7.0F);
+    for (float v : fromGpu(plan.output("w_grad"), stream)) ASSERT_EQ(v, 0.0F);
+    for (float v : fromGpu(plan.output("b_grad"), stream)) ASSERT_EQ(v, 0.0F);
+}
+
+TEST(DirectConv1dExpression, EqualConvolutionsCompileOnce) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18391);
+    const uint64_t n = 2, c = 40, w = 50, r = 6;  // a shape no other test keeps alive
+    const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::causal(r);
+    const auto compile = [&]() {
+        const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), Expression::input("b"), r, spatial, c,
+                                                      Expression::input(kDirectConv1dEpilogueInput).gelu());
+        return FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+    };
+    // The forward takes x, w and b; the backward takes dy too (a stamp refuses inputs its equation does not read).
+    const std::unordered_map<std::string, Tensor> forward_inputs = {
+        {"x", toGpu(DataType::BF16, {n, c, w}, randomValues(n * c * w, rng), stream)},
+        {"w", toGpu(DataType::BF16, {c, 1, r}, randomValues(c * r, rng), stream)},
+        {"b", toGpu(DataType::BF16, {c}, randomValues(c, rng), stream)}};
+    std::unordered_map<std::string, Tensor> inputs = forward_inputs;
+    inputs.emplace("dy", toGpu(DataType::BF16, {n, c, w}, randomValues(n * c * w, rng), stream));
+    const uint64_t before = directConv1dModulesCompiled();
+    FusedEquation first = compile();
+    StampedExecutionPlan first_forward = first.stamp(forward_inputs, stream);
+    StampedExecutionPlan first_backward = first.compileBackward({"x", "w", "b"}, "dy").stamp(inputs, stream);
+    const uint64_t after_first = directConv1dModulesCompiled();
+    EXPECT_GT(after_first, before);
+
+    // An equal layer: the same sources, so no compile.
+    FusedEquation second = compile();
+    StampedExecutionPlan second_forward = second.stamp(forward_inputs, stream);
+    StampedExecutionPlan second_backward = second.compileBackward({"x", "w", "b"}, "dy").stamp(inputs, stream);
+    EXPECT_EQ(directConv1dModulesCompiled(), after_first);
+
+    first_forward.run();
+    second_forward.run();
+    stream.synchronize();
+    const std::vector<float> a = fromGpu(first_forward.output("y"), stream), b = fromGpu(second_forward.output("y"), stream);
+    ASSERT_EQ(a.size(), b.size());
+    EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0);
+}
+
+// Groups of several channels: dX takes dZ of the group's output channels from the block's shared memory. Not yet the
+// Convolution1d layer's choice (it sends depthwise convolutions here); the op and its stage take them.
+TEST(DirectConv1dExpression, DenseGroupedGradientsMatchTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(1841);
+    struct Geometry {
+        std::string name;
+        uint64_t n, c_out, cg, m, w_in, r;
+        ConvolutionSpatial1d spatial;
+    };
+    const std::vector<Geometry> geometries = {
+        {"2 in 2 out causal", 3, 8, 2, 2, 40, 3, ConvolutionSpatial1d::causal(3)},
+        {"4 in 4 out same", 2, 16, 4, 4, 48, 3, ConvolutionSpatial1d::explicitPadding(1, 1)},
+        {"4 in 1 out stride 2", 2, 4, 4, 1, 64, 3, ConvolutionSpatial1d::explicitPadding(0, 1, 2)},
+        {"1 in 2 out causal dilation 2", 2, 8, 1, 2, 40, 4, ConvolutionSpatial1d::causal(4, 1, 2)},
+    };
+    const Activation gelu = activations()[2];
+    ASSERT_EQ(gelu.name, "gelu");
+    for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
+        for (const Geometry& g : geometries) {
+            SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype));
+            const uint64_t c_in = g.c_out / g.m * g.cg, groups = g.c_out / g.m;
+            const uint64_t w_out = g.spatial.outputWidth(g.w_in, g.r);
+            const std::vector<float> x = storedAll(dtype, randomValues(g.n * c_in * g.w_in, rng));
+            const std::vector<float> filter = storedAll(dtype, randomValues(g.c_out * g.cg * g.r, rng));
+            const std::vector<float> bias = storedAll(dtype, randomValues(g.c_out, rng));
+            const std::vector<float> dy = storedAll(dtype, randomValues(g.n * g.c_out * w_out, rng));
+
+            const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), Expression::input("b"), g.r, g.spatial,
+                                                          groups, gelu.expression(Expression::input(kDirectConv1dEpilogueInput)));
+            FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+            FusedEquation backward = forward.compileBackward({"x", "w", "b"}, "dy");
+            StampedExecutionPlan plan = backward.stamp({{"x", toGpu(dtype, {g.n, c_in, g.w_in}, x, stream)},
+                                                        {"w", toGpu(dtype, {g.c_out, g.cg, g.r}, filter, stream)},
+                                                        {"b", toGpu(dtype, {g.c_out}, bias, stream)},
+                                                        {"dy", toGpu(dtype, {g.n, g.c_out, w_out}, dy, stream)}},
+                                                       stream);
+            EXPECT_EQ(plan.stageKindNames(), std::vector<std::string>{"DirectConv1dBackward"});
+            plan.run();
+            stream.synchronize();
+
+            const Gradients expected =
+                denseBackwardReference(x, filter, bias, dy, g.n, g.c_out, g.w_in, g.r, g.spatial, gelu.derivative, g.cg, g.m);
+            const float scale = static_cast<float>(g.n * w_out) * 0.25F;
+            expectNear(fromGpu(plan.output("x_grad"), stream), expected.dx, dtype, static_cast<float>(g.m), "dX");
+            expectNear(fromGpu(plan.output("w_grad"), stream), expected.dw, dtype, scale, "dW");
+            expectNear(fromGpu(plan.output("b_grad"), stream), expected.db, dtype, scale, "dBias");
+        }
+    }
+}
+
+// A channel-mixing convolution's gradients: the unfold (the fold's backward), then the GEMM's own two.
+namespace {
+
+// What the fold's backward computes, in its order: z, y as it is stored, dZ = dY * d result / d z taken at y, the
+// planes' gradient dZ stored in the planes' dtype (the GEMMs read that), and dBias from dZ itself.
+// With derivative_at_preactivation the derivative is taken where an epilogue that needs z has it taken: at the sum the
+// fold kept, which is stored without the bias in the output dtype, plus the bias.
+Gradients mixBackwardReference(const std::vector<float>& x,
+                               const std::vector<float>& planes,
+                               const std::vector<float>& bias,
+                               const std::vector<float>& dy,
+                               const std::vector<uint64_t>& offsets,
+                               uint64_t c_in,
+                               uint64_t c_out,
+                               uint64_t r,
+                               uint64_t dilation,
+                               uint64_t pre,
+                               DataType dtype,
+                               const std::function<double(double)>& act,
+                               const std::function<double(double)>& derivative_from_result,
+                               const std::function<double(double)>& derivative_at_preactivation = nullptr) {
+    std::vector<double> dx(offsets.back() * c_in, 0.0), dw(c_in * r * c_out, 0.0), db(c_out, 0.0);
+    for (size_t row = 0; row + 1 < offsets.size(); ++row) {
+        const int64_t begin = static_cast<int64_t>(offsets[row]), end = static_cast<int64_t>(offsets[row + 1]);
+        for (int64_t t = begin; t < end; ++t) {
+            for (uint64_t co = 0; co < c_out; ++co) {
+                const auto position = [&](uint64_t k) { return t - static_cast<int64_t>(pre) + static_cast<int64_t>(k * dilation); };
+                const double channel_bias = bias.empty() ? 0.0 : bias[co];
+                double sum = 0.0;
+                for (uint64_t k = 0; k < r; ++k) {
+                    const int64_t p = position(k);
+                    if (p < begin || p >= end) continue;
+                    for (uint64_t ci = 0; ci < c_in; ++ci) sum += static_cast<double>(planes[ci * (r * c_out) + k * c_out + co]) * x[p * c_in + ci];
+                }
+                const double y = stored(dtype, static_cast<float>(act(sum + channel_bias)));
+                const double dz =
+                    dy[t * c_out + co] * (derivative_at_preactivation
+                                              ? derivative_at_preactivation(stored(dtype, static_cast<float>(sum)) + channel_bias)
+                                              : derivative_from_result(y));
+                db[co] += dz;
+                const double plane_gradient = stored(dtype, static_cast<float>(dz));
+                for (uint64_t k = 0; k < r; ++k) {
+                    const int64_t p = position(k);
+                    if (p < begin || p >= end) continue;
+                    for (uint64_t ci = 0; ci < c_in; ++ci) {
+                        dw[ci * (r * c_out) + k * c_out + co] += plane_gradient * x[p * c_in + ci];
+                        dx[p * c_in + ci] += plane_gradient * planes[ci * (r * c_out) + k * c_out + co];
+                    }
+                }
+            }
+        }
+    }
+    return {std::vector<float>(dx.begin(), dx.end()), std::vector<float>(dw.begin(), dw.end()), std::vector<float>(db.begin(), db.end())};
+}
+
+// The epilogues whose derivative the result gives, with that derivative. max(z, 0) from its result is 0 at z == 0.
+struct ResultActivation {
+    std::string name;
+    std::function<Expression(const Expression&)> expression;  // nullptr: none
+    std::function<double(double)> reference;
+    std::function<double(double)> derivative_from_result;
+};
+
+std::vector<ResultActivation> resultActivations() {
+    return {{"none", nullptr, [](double z) { return z; }, [](double) { return 1.0; }},
+            {"relu", [](const Expression& z) { return z.max(Expression(0.0)); }, [](double z) { return std::max(z, 0.0); },
+             [](double y) { return y > 0.0 ? 1.0 : 0.0; }},
+            {"tanh", [](const Expression& z) { return z.tanh(); }, [](double z) { return std::tanh(z); }, [](double y) { return 1.0 - y * y; }}};
+}
+
+// Offsets UINT32, every other input value_dtype.
+void resolveRaggedDTypes(PhysicalOutputs& outputs, DataType value_dtype) {
+    std::vector<DataType> dtypes(outputs.expr->numInputs(), value_dtype);
+    for (const NamedInput& input : outputs.expr->inputs) {
+        if (input.name == "offsets") dtypes.at(input.slot) = DataType::UINT32;
+    }
+    resolveOutputsDTypesInPlace(outputs, dtypes);
+}
+
+}  // namespace
+
+TEST(DirectConv1dExpression, AnEpilogueGivesItsDerivativeFromItsResultWhereItCan) {
+    const Expression z = Expression::input(kDirectConv1dEpilogueInput);
+    // max(z, 0), either way round: positive exactly where the result is.
+    for (const Expression& relu : {z.max(Expression(0.0)), Expression(0.0).max(z), z.relu()}) {
+        const DirectConv1d::Epilogue epilogue = directConv1dKernelEpilogue(relu, DataType::BF16);
+        EXPECT_EQ(epilogue.result_derivative, "({y} > 0.0f ? 1.0f : 0.0f)");
+        EXPECT_TRUE(epilogue.result_derivative_statements.empty());
+        EXPECT_FALSE(epilogue.derivative.empty());
+    }
+    // tanh's derivative reads tanh's output and nothing else: the same expression at y, without recomputing tanh.
+    const DirectConv1d::Epilogue tanh_epilogue = directConv1dKernelEpilogue(z.tanh(), DataType::FP32);
+    ASSERT_FALSE(tanh_epilogue.result_derivative.empty());
+    std::string from_result = tanh_epilogue.result_derivative;
+    for (const std::string& statement : tanh_epilogue.result_derivative_statements) from_result += statement;
+    EXPECT_NE(from_result.find("{y}"), std::string::npos);
+    EXPECT_EQ(from_result.find("tanhf("), std::string::npos);
+    EXPECT_EQ(from_result.find("{acc}"), std::string::npos);
+    EXPECT_EQ(from_result.find("dc1dz"), std::string::npos);
+    // A derivative that reads z, or a value on the way to the result: not from the result.
+    for (const Expression& epilogue : {z.gelu(), z.swish(), z.max(Expression(1.0)), z.max(Expression(0.0)) * Expression(2.0)}) {
+        EXPECT_TRUE(directConv1dKernelEpilogue(epilogue, DataType::FP32).result_derivative.empty());
+    }
+    // No epilogue: the derivative is 1 and nothing is read.
+    const DirectConv1d::Epilogue none = directConv1dKernelEpilogue(z, DataType::FP32);
+    EXPECT_TRUE(none.derivative.empty());
+    EXPECT_TRUE(none.result_derivative.empty());
+}
+
+TEST(DirectConv1dExpression, MixingGradientsAreTheUnfoldAndTheGemmsOwn) {
+    using Kind = PhysicalExecutionStage::Kind;
+    const uint64_t batch = 4, capacity = 40, c_in = 12, c_out = 20, r = 4;
+    const RaggedTensorDescriptor descriptor(DataType::FP32, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression input = RaggedExpression::input("x", "offsets", descriptor);
+    const std::unordered_map<std::string, std::vector<uint64_t>> dims = {
+        {"x", {capacity, c_in}}, {"offsets", {batch + 1}}, {"w", {c_in, r * c_out}}, {"b", {c_out}}};
+    const auto backwardStages = [&](const Expression& epilogue, const std::vector<std::string>& wrt,
+                                    ForwardValueRequirementKind needed = ForwardValueRequirementKind::NodeOutput) {
+        const RaggedExpression output = input.mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, 3, epilogue);
+        PhysicalOutputs forward = Expression::outputs({{"y", output.getValues()}}).physicalOutputs();
+        resolveRaggedDTypes(forward, DataType::FP32);
+        // The one value the backward needs from the forward is what the derivative is taken at: the fold's output,
+        // or the pre-activation its stage stores beside it.
+        BackwardBuildResult built = buildBackwardOutputsWithForwardValueRequirements(forward, wrt, std::string("dy"), dims);
+        EXPECT_EQ(built.forward_value_requirements.size(), 1U);
+        for (const ForwardValueRequirement& requirement : built.forward_value_requirements) {
+            EXPECT_EQ(requirement.kind, needed);
+            EXPECT_LT(requirement.forward_node_index, forward.expr->nodes.size());
+            if (requirement.forward_node_index < forward.expr->nodes.size()) {
+                const ExprNode& retained = forward.expr->nodes[requirement.forward_node_index];
+                EXPECT_TRUE(retained.op == ExprOp::DIRECT_CONV1D && retained.direct_conv1d_fold);
+            }
+        }
+        PhysicalOutputs backward = std::move(built.outputs);
+        resolveRaggedDTypes(backward, DataType::FP32);
+        return EquationCompiler::splitAtReductionBoundaries(backward);
+    };
+    const auto only = [](const std::vector<PhysicalExecutionStage>& stages, Kind kind) -> const PhysicalExecutionStage* {
+        const PhysicalExecutionStage* found = nullptr;
+        for (const PhysicalExecutionStage& stage : stages) {
+            if (stage.kind != kind) continue;
+            if (found != nullptr) return nullptr;
+            found = &stage;
+        }
+        return found;
+    };
+    const auto count = [](const std::vector<PhysicalExecutionStage>& stages, Kind kind) {
+        return std::count_if(stages.begin(), stages.end(), [&](const PhysicalExecutionStage& stage) { return stage.kind == kind; });
+    };
+    const Expression z = Expression::input(kDirectConv1dEpilogueInput);
+
+    // Every gradient: one unfold stage with the planes' gradient and dBias, and the GEMM's dX and dW.
+    const std::vector<PhysicalExecutionStage> all = backwardStages(z.relu(), {"x", "w", "b"});
+    EXPECT_EQ(count(all, Kind::Matmul), 2);
+    // dX is the GEMM's own output: the extent marker over it is an alias, not a kernel that copies it.
+    EXPECT_EQ(count(all, Kind::FusedKernel), 0);
+    EXPECT_EQ(all.size(), 3U);
+    const PhysicalExecutionStage* unfold_stage = only(all, Kind::DirectConv1dBackward);
+    ASSERT_NE(unfold_stage, nullptr);
+    EXPECT_EQ(unfold_stage->outputs.size(), 2U);
+    // y, dY, the bias, the offsets: no planes and no filter.
+    EXPECT_EQ(unfold_stage->input_value_ids.size(), 4U);
+    const std::shared_ptr<CompiledDirectConv1dBackward> unfold = compileDirectConv1dBackwardStage(unfold_stage->expr);
+    EXPECT_TRUE(unfold->forward.fold);
+    EXPECT_TRUE(unfold->input_gradient);
+    EXPECT_FALSE(unfold->filter_gradient);
+    EXPECT_TRUE(unfold->bias_gradient);
+    EXPECT_EQ(unfold->stageInputCount(), 4U);
+    EXPECT_EQ(unfold->gradOutputInput(), 1U);
+    EXPECT_EQ(unfold->forward.input_dtype, DataType::FP32);
+    EXPECT_FALSE(unfold->forward.epilogue.result_derivative.empty());
+    EXPECT_FALSE(unfold->derivative_at_preactivation);
+    const std::vector<std::vector<uint64_t>> input_dims = {{capacity, c_out}, {capacity, c_out}, {c_out}, {batch + 1}};
+    EXPECT_EQ(unfold->outputDimsFor(ExprOp::DIRECT_CONV1D_BACKWARD_X, input_dims), (std::vector<uint64_t>{capacity, r * c_out}));
+    EXPECT_EQ(unfold->outputDimsFor(ExprOp::DIRECT_CONV1D_BACKWARD_BIAS, input_dims), (std::vector<uint64_t>{c_out}));
+    EXPECT_THROW((void)unfold->outputDimsFor(ExprOp::DIRECT_CONV1D_BACKWARD_FILTER, input_dims), std::runtime_error);
+
+    // dBias alone needs no GEMM.
+    const std::vector<PhysicalExecutionStage> bias_only = backwardStages(z.relu(), {"b"});
+    EXPECT_EQ(count(bias_only, Kind::Matmul), 0);
+    const PhysicalExecutionStage* bias_stage = only(bias_only, Kind::DirectConv1dBackward);
+    ASSERT_NE(bias_stage, nullptr);
+    EXPECT_EQ(bias_stage->outputs.size(), 1U);
+    const std::shared_ptr<CompiledDirectConv1dBackward> bias_unfold = compileDirectConv1dBackwardStage(bias_stage->expr);
+    EXPECT_FALSE(bias_unfold->input_gradient);
+    EXPECT_TRUE(bias_unfold->bias_gradient);
+
+    // An epilogue whose derivative needs z: the same plan, with the fold's kept pre-activation where y stood.
+    for (const Expression& epilogue : {z.gelu(), z.swish()}) {
+        const std::vector<PhysicalExecutionStage> stages = backwardStages(epilogue, {"x", "w", "b"}, ForwardValueRequirementKind::MatmulEpilogueAux);
+        EXPECT_EQ(count(stages, Kind::Matmul), 2);
+        EXPECT_EQ(stages.size(), 3U);
+        const PhysicalExecutionStage* stage = only(stages, Kind::DirectConv1dBackward);
+        ASSERT_NE(stage, nullptr);
+        EXPECT_EQ(stage->outputs.size(), 2U);
+        EXPECT_EQ(stage->input_value_ids.size(), 4U);
+        const std::shared_ptr<CompiledDirectConv1dBackward> from_z = compileDirectConv1dBackwardStage(stage->expr);
+        EXPECT_TRUE(from_z->derivative_at_preactivation);
+        EXPECT_TRUE(from_z->input_gradient);
+        EXPECT_TRUE(from_z->bias_gradient);
+        // The backward stores no pre-activation of its own.
+        EXPECT_FALSE(from_z->forward.keep_preactivation);
+        EXPECT_EQ(from_z->outputDimsFor(ExprOp::DIRECT_CONV1D_BACKWARD_X, input_dims), (std::vector<uint64_t>{capacity, r * c_out}));
+        // Routes that say y is their operand cannot take this epilogue's derivative.
+        PhysicalExpression at_result = stage->expr;
+        for (ExprNode& node : at_result.nodes) node.direct_conv1d_fold_preactivation = false;
+        EXPECT_THROW((void)compileDirectConv1dBackwardStage(at_result), std::runtime_error);
+    }
+    // And routes that say z is their operand, for an epilogue without a derivative: nothing would read it.
+    const std::vector<PhysicalExecutionStage> plain = backwardStages(z, {"x", "w", "b"});
+    const PhysicalExecutionStage* plain_stage = only(plain, Kind::DirectConv1dBackward);
+    ASSERT_NE(plain_stage, nullptr);
+    PhysicalExpression at_preactivation = plain_stage->expr;
+    for (ExprNode& node : at_preactivation.nodes) {
+        if (node.op == ExprOp::DIRECT_CONV1D_BACKWARD_X || node.op == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS) node.direct_conv1d_fold_preactivation = true;
+    }
+    EXPECT_THROW((void)compileDirectConv1dBackwardStage(at_preactivation), std::runtime_error);
+}
+
+// The fold stores its pre-activation only in a forward compiled to retain it, which only a backward whose epilogue
+// needs it asks for.
+TEST(DirectConv1dExpression, AFoldKeepsItsPreActivationOnlyWhereItsBackwardNeedsIt) {
+    using Kind = PhysicalExecutionStage::Kind;
+    const Expression z = Expression::input(kDirectConv1dEpilogueInput);
+    const DirectConv1dBias tensor_bias = DataType::FP32;
+    EXPECT_FALSE(directConv1dFoldBackwardNeedsPreactivation("", tensor_bias));
+    for (const Expression& epilogue : {z.max(Expression(0.0)), z.relu(), z.tanh()}) {
+        EXPECT_FALSE(directConv1dFoldBackwardNeedsPreactivation(directConv1dEpilogueJson(epilogue), tensor_bias));
+    }
+    for (const Expression& epilogue : {z.gelu(), z.swish(), z.softplus(), z.max(Expression(1.0))}) {
+        EXPECT_TRUE(directConv1dFoldBackwardNeedsPreactivation(directConv1dEpilogueJson(epilogue), tensor_bias));
+        EXPECT_TRUE(directConv1dFoldBackwardNeedsPreactivation(directConv1dEpilogueJson(epilogue), DirectConv1dBias(0.0)));
+    }
+
+    const uint64_t batch = 4, capacity = 40, c_in = 12, c_out = 20, r = 4;
+    const RaggedTensorDescriptor descriptor(DataType::BF16, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression output =
+        RaggedExpression::input("x", "offsets", descriptor).mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, 3, z.gelu());
+    PhysicalOutputs forward;
+    const std::vector<PhysicalExecutionStage> stages = plannedRaggedStages(output.getValues(), DataType::BF16, &forward);
+    ASSERT_EQ(stages.size(), 2U);
+    ASSERT_EQ(stages[1].kind, Kind::DirectConv1d);
+    // As the builders make it, and as an inference forward runs it: no pre-activation.
+    const std::shared_ptr<CompiledDirectConv1d> plain = compileDirectConv1dStage(stages[1].expr);
+    EXPECT_FALSE(plain->keep_preactivation);
+    EXPECT_EQ(plain->preactivation_node, UINT32_MAX);
+
+    // As a forward compiled to retain it marks the fold: the same two stages, the fold's still with its one output
+    // (the pre-activation is its stage's own tensor), named for the node it is kept for.
+    uint32_t fold_node = UINT32_MAX;
+    for (uint32_t i = 0; i < forward.expr->nodes.size(); ++i) {
+        if (forward.expr->nodes[i].op == ExprOp::DIRECT_CONV1D) fold_node = i;
+    }
+    ASSERT_NE(fold_node, UINT32_MAX);
+    PhysicalOutputs retaining = forward;
+    retaining.expr = std::make_shared<PhysicalExpression>(*forward.expr);
+    retaining.expr->nodes[fold_node].direct_conv1d_fold_preactivation = true;
+    retaining.expr->nodes[fold_node].direct_conv1d_fold_preactivation_node = fold_node;
+    EXPECT_NE(canonicalize(retaining), canonicalize(forward));
+    const std::vector<PhysicalExecutionStage> retaining_stages = EquationCompiler::splitAtReductionBoundaries(retaining);
+    ASSERT_EQ(retaining_stages.size(), 2U);
+    ASSERT_EQ(retaining_stages[1].kind, Kind::DirectConv1d);
+    EXPECT_EQ(retaining_stages[1].outputs.size(), 1U);
+    EXPECT_EQ(retaining_stages[1].input_value_ids.size(), 3U);
+    const std::shared_ptr<CompiledDirectConv1d> keeping = compileDirectConv1dStage(retaining_stages[1].expr);
+    EXPECT_TRUE(keeping->keep_preactivation);
+    EXPECT_EQ(keeping->preactivation_node, fold_node);
+    EXPECT_EQ(keeping->output_dtype, DataType::BF16);
+
+    // The mark without the node it is for is not a stage.
+    PhysicalExpression unnamed = retaining_stages[1].expr;
+    unnamed.nodes[unnamed.output_node].direct_conv1d_fold_preactivation_node = UINT32_MAX;
+    EXPECT_THROW((void)compileDirectConv1dStage(unnamed), std::runtime_error);
+}
+
+TEST(DirectConv1dExpression, MixingGradientsMatchTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18541);
+    const uint64_t batch = 4, capacity = 40, c_in = 12, c_out = 20;
+    const std::vector<uint64_t> host_offsets{0, 5, 5, 7, 30};
+    const uint64_t active = host_offsets.back();
+    struct Geometry {
+        std::string name;
+        uint64_t r, dilation, pre;
+    };
+    const std::vector<Geometry> geometries = {
+        {"causal 4 taps", 4, 1, 3}, {"same 4 taps", 4, 1, 1}, {"causal 3 taps dilation 2", 3, 2, 4}, {"1 tap", 1, 1, 0}};
+    struct Numeric {
+        std::string name;
+        DataType dtype;
+        std::optional<DataType> compute;
+        DataType tolerance;  // TF32 rounds a GEMM's operands to 10 bits: BF16's tolerance
+    };
+    const std::vector<Numeric> numerics = {{"fp32", DataType::FP32, std::nullopt, DataType::FP32},
+                                           {"bf16", DataType::BF16, std::nullopt, DataType::BF16},
+                                           {"fp32 on tf32", DataType::FP32, DataType::TF32, DataType::BF16},
+                                           {"bf16 on fp32", DataType::BF16, DataType::FP32, DataType::BF16}};
+    for (const Geometry& g : geometries) {
+        for (const Numeric& numeric : numerics) {
+            if (numeric.compute.has_value() && &g != &geometries.front()) continue;
+            const DataType dtype = numeric.dtype;
+            for (const ResultActivation& activation : resultActivations()) {
+                if (&g != &geometries.front() && activation.name != "relu") continue;
+                SCOPED_TRACE(g.name + " " + numeric.name + " " + activation.name);
+                std::vector<float> x = quarterValues(capacity * c_in, rng);
+                std::vector<float> dy = randomValues(capacity * c_out, rng);
+                // Nothing may come from the values past the active ones.
+                for (uint64_t i = active * c_in; i < x.size(); ++i) x[i] = std::numeric_limits<float>::quiet_NaN();
+                for (uint64_t i = active * c_out; i < dy.size(); ++i) dy[i] = std::numeric_limits<float>::quiet_NaN();
+                const std::vector<float> planes = quarterValues(c_in * g.r * c_out, rng);
+                const std::vector<float> bias = randomValues(c_out, rng);
+
+                const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+                std::optional<Expression> epilogue;
+                if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
+                const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                                    .mixConv1d(Expression::input("w"), Expression::input("b"), c_out, g.r,
+                                                               static_cast<uint32_t>(g.dilation), static_cast<uint32_t>(g.pre), epilogue,
+                                                               numeric.compute);
+                FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+                FusedEquation backward = forward.compileBackward({"x", "w", "b"}, "dy");
+                // The derivative is taken at the forward's own output.
+                ASSERT_TRUE(backward.requiresForwardExecutionForBackward());
+
+                Tensor offsets = offsetsToGpu(host_offsets, stream);
+                RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+                partition.setHostOffsets(host_offsets);
+                auto [forward_plan, plan] = backward.stampForwardBackwardPair({{"x", toGpu(dtype, {capacity, c_in}, x, stream)},
+                                                                               {"offsets", offsets},
+                                                                               {"w", toGpu(dtype, {c_in, g.r * c_out}, planes, stream)},
+                                                                               {"b", toGpu(dtype, {c_out}, bias, stream)},
+                                                                               {"dy", toGpu(dtype, {capacity, c_out}, dy, stream)}},
+                                                                              stream);
+                const std::vector<std::string> kinds = plan.stageKindNames();
+                EXPECT_EQ(countNamed(kinds, "DirectConv1dBackward"), 1U);
+                EXPECT_EQ(countNamed(kinds, "Matmul"), 2U);
+                // No copy of dX through its extent marker.
+                EXPECT_EQ(countNamed(kinds, "FusedKernel"), 0U);
+                forward_plan.run();
+                plan.run();
+                stream.synchronize();
+
+                const Gradients expected = mixBackwardReference(x, planes, bias, dy, host_offsets, c_in, c_out, g.r, g.dilation, g.pre, dtype,
+                                                                activation.reference, activation.derivative_from_result);
+                // dX sums R * C_out terms of at most 1, dW and dBias the active values'.
+                expectNear(fromGpu(plan.output("x_grad"), stream), expected.dx, numeric.tolerance, 8.0F, "dX");
+                const float scale = static_cast<float>(active) * 0.25F;
+                expectNear(fromGpu(plan.output("w_grad"), stream), expected.dw, numeric.tolerance, scale, "dW");
+                expectNear(fromGpu(plan.output("b_grad"), stream), expected.db, numeric.tolerance, scale, "dBias");
+            }
+        }
+    }
+}
+
+// A packed-row MATMUL by column group (the products of a grouped mixing convolution): the groups are on the node, its
+// gradients are the two other forms with the same groups, and it is a different expression from the ungrouped product.
+TEST(DirectConv1dExpression, AColumnGroupMatmulKeepsItsGroupsThroughItsGradients) {
+    const uint64_t batch = 4, capacity = 40, k = 3, n = 5;
+    const uint32_t groups = 4;
+    const uint64_t c_in = groups * k, c_out = groups * n;
+    const RaggedTensorDescriptor descriptor(DataType::FP32, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression input = RaggedExpression::input("x", "offsets", descriptor);
+    const RaggedExpression products = input.columnGroupMatmul(Expression::input("w"), groups, c_out);
+    EXPECT_EQ(products.getDescriptor().getTrailingDimensions(), std::vector<uint64_t>{c_out});
+
+    PhysicalOutputs forward = Expression::outputs({{"p", products.getValues()}}).physicalOutputs();
+    resolveRaggedDTypes(forward, DataType::FP32);
+    size_t matmuls = 0;
+    for (const ExprNode& node : forward.expr->nodes) {
+        if (node.op != ExprOp::MATMUL) continue;
+        ++matmuls;
+        EXPECT_EQ(node.matmul_column_groups, groups);
+        EXPECT_EQ(node.matmul_packed_row_binding, MatmulPackedRowBinding::RowsA);
+    }
+    EXPECT_EQ(matmuls, 1U);
+
+    const std::unordered_map<std::string, std::vector<uint64_t>> dims = {
+        {"x", {capacity, c_in}}, {"offsets", {batch + 1}}, {"w", {c_in, n}}, {"dp", {capacity, c_out}}};
+    BackwardBuildResult built = buildBackwardOutputsWithForwardValueRequirements(forward, {"x", "w"}, std::string("dp"), dims);
+    EXPECT_TRUE(built.forward_value_requirements.empty());
+    size_t rows_of_lhs = 0, rows_of_both = 0;
+    for (const ExprNode& node : built.outputs.expr->nodes) {
+        if (node.op != ExprOp::MATMUL) continue;
+        EXPECT_EQ(node.matmul_column_groups, groups);
+        if (node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsA) {
+            ++rows_of_lhs;
+            EXPECT_TRUE(!node.transpose_lhs && node.transpose_rhs);
+        } else if (node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB) {
+            ++rows_of_both;
+            EXPECT_TRUE(node.transpose_lhs && !node.transpose_rhs);
+        }
+    }
+    EXPECT_EQ(rows_of_lhs, 1U);
+    EXPECT_EQ(rows_of_both, 1U);
+
+    const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"p", products.getValues()}}));
+    const ExpressionDefinition loaded = ExpressionDefinition::deserialize(definition.architectureJson());
+    EXPECT_EQ(loaded.architectureJson(), definition.architectureJson());
+    EXPECT_EQ(canonicalize(loaded.outputs), canonicalize(definition.outputs));
+    const RaggedExpression other = input.columnGroupMatmul(Expression::input("w"), 2, c_out);
+    EXPECT_NE(canonicalize(Expression::outputs({{"p", other.getValues()}}).physicalOutputs()), canonicalize(definition.outputs));
+
+    using Dims = std::vector<uint64_t>;
+    EXPECT_EQ(columnGroupMatmulOutputDims(8, false, {1000, 512}, {512, 192}, false, false), (Dims{1000, 1536}));
+    EXPECT_EQ(columnGroupMatmulOutputDims(8, false, {1000, 1536}, {512, 192}, false, true), (Dims{1000, 512}));
+    EXPECT_EQ(columnGroupMatmulOutputDims(8, true, {1000, 512}, {1000, 1536}, true, false), (Dims{512, 192}));
+    EXPECT_THROW((void)columnGroupMatmulOutputDims(8, false, {1000, 510}, {510, 192}, false, false), std::invalid_argument);
+    EXPECT_THROW((void)columnGroupMatmulOutputDims(8, false, {1000, 512}, {256, 192}, false, false), std::invalid_argument);
+    EXPECT_THROW((void)columnGroupMatmulOutputDims(8, true, {1000, 512}, {999, 1536}, true, false), std::invalid_argument);
+    EXPECT_THROW((void)input.columnGroupMatmul(Expression::input("w"), 5, c_out), std::invalid_argument);
+    EXPECT_THROW((void)input.columnGroupMatmul(Expression::input("w"), groups, c_out + 1), std::invalid_argument);
+    EXPECT_THROW((void)Expression::matmul(Expression::input("a"), Expression::input("b"), false, false, std::nullopt, std::nullopt,
+                                          std::nullopt, 4),
+                 std::invalid_argument);
+}
+
+// On the GPU, with 30 active values of 40: the products and both gradients against host sums, for one group (the
+// ordinary packed-row matmul) and more, and nothing read from past the active values.
+TEST(DirectConv1dExpression, ColumnGroupMatmulAndItsGradientsMatchTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18730);
+    const uint64_t batch = 4, capacity = 40;
+    const std::vector<uint64_t> host_offsets{0, 5, 5, 7, 30};
+    const uint64_t active = host_offsets.back();
+    struct Shape {
+        uint32_t groups;
+        uint64_t k, n;
+    };
+    const std::vector<Shape> shapes = {{1, 12, 20}, {2, 6, 10}, {4, 3, 5}, {5, 2, 3}, {3, 4, 1}};
+    struct Numeric {
+        std::string name;
+        DataType dtype;
+        std::optional<DataType> compute;
+        DataType tolerance;
+    };
+    const std::vector<Numeric> numerics = {{"fp32", DataType::FP32, std::nullopt, DataType::FP32},
+                                           {"bf16", DataType::BF16, std::nullopt, DataType::BF16},
+                                           {"fp32 on tf32", DataType::FP32, DataType::TF32, DataType::BF16}};
+    for (const Shape& shape : shapes) {
+        for (const Numeric& numeric : numerics) {
+            SCOPED_TRACE(std::to_string(shape.groups) + " groups of " + std::to_string(shape.k) + " into " + std::to_string(shape.n) + ", " +
+                         numeric.name);
+            const DataType dtype = numeric.dtype;
+            const uint64_t g = shape.groups, k = shape.k, n = shape.n, c_in = g * k, c_out = g * n;
+            std::vector<float> x = quarterValues(capacity * c_in, rng);
+            std::vector<float> dp = storedAll(dtype, randomValues(capacity * c_out, rng));
+            for (uint64_t i = active * c_in; i < x.size(); ++i) x[i] = std::numeric_limits<float>::quiet_NaN();
+            for (uint64_t i = active * c_out; i < dp.size(); ++i) dp[i] = std::numeric_limits<float>::quiet_NaN();
+            const std::vector<float> w = quarterValues(c_in * n, rng);
+
+            const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+            const RaggedExpression products =
+                RaggedExpression::input("x", "offsets", descriptor).columnGroupMatmul(Expression::input("w"), shape.groups, c_out, numeric.compute);
+            FusedEquation forward = FusedEquation::compile(Expression::outputs({{"p", products.getValues()}}).physicalOutputs(), 0);
+            FusedEquation backward = forward.compileBackward({"x", "w"}, "dp");
+            ASSERT_FALSE(backward.requiresForwardExecutionForBackward());
+
+            Tensor offsets = offsetsToGpu(host_offsets, stream);
+            RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+            partition.setHostOffsets(host_offsets);
+            const Tensor x_gpu = toGpu(dtype, {capacity, c_in}, x, stream);
+            const Tensor w_gpu = toGpu(dtype, {c_in, n}, w, stream);
+            StampedExecutionPlan forward_plan = forward.stamp({{"x", x_gpu}, {"offsets", offsets}, {"w", w_gpu}}, stream);
+            EXPECT_EQ(countNamed(forward_plan.stageKindNames(), "Matmul"), 1U);
+            forward_plan.run();
+            StampedExecutionPlan plan = backward.stamp(
+                {{"x", x_gpu}, {"offsets", offsets}, {"w", w_gpu}, {"dp", toGpu(dtype, {capacity, c_out}, dp, stream)}}, stream);
+            EXPECT_EQ(countNamed(plan.stageKindNames(), "Matmul"), 2U);
+            plan.run();
+            stream.synchronize();
+
+            // products[t, j n + q] = sum over c of x[t, j k + c] * w[j k + c, q], and its gradients.
+            std::vector<float> expected_p(active * c_out, 0.0F), expected_dx(active * c_in, 0.0F), expected_dw(c_in * n, 0.0F);
+            for (uint64_t t = 0; t < active; ++t) {
+                for (uint64_t j = 0; j < g; ++j) {
+                    for (uint64_t c = 0; c < k; ++c) {
+                        for (uint64_t q = 0; q < n; ++q) {
+                            const float xv = x[t * c_in + j * k + c], wv = w[(j * k + c) * n + q], dv = dp[t * c_out + j * n + q];
+                            expected_p[t * c_out + j * n + q] += xv * wv;
+                            expected_dx[t * c_in + j * k + c] += dv * wv;
+                            expected_dw[(j * k + c) * n + q] += xv * dv;
+                        }
+                    }
+                }
+            }
+            EXPECT_EQ(forward_plan.output("p").getDimensions(), (std::vector<uint64_t>{capacity, c_out}));
+            EXPECT_EQ(plan.output("x_grad").getDimensions(), (std::vector<uint64_t>{capacity, c_in}));
+            EXPECT_EQ(plan.output("w_grad").getDimensions(), (std::vector<uint64_t>{c_in, n}));
+            expectNear(fromGpu(forward_plan.output("p"), stream), expected_p, numeric.tolerance, static_cast<float>(k), "products");
+            expectNear(fromGpu(plan.output("x_grad"), stream), expected_dx, numeric.tolerance, static_cast<float>(n), "dX");
+            expectNear(fromGpu(plan.output("w_grad"), stream), expected_dw, numeric.tolerance, static_cast<float>(active) * 0.25F, "dW");
+        }
+    }
+}
+
+// A grouped mixing convolution: a GEMM by column group, then a fold that reads the planes group by group; both carry
+// the groups, and so do the gradients' nodes.
+TEST(DirectConv1dExpression, GroupedMixingIsAGemmByColumnGroupThenAFoldOfItsGroups) {
+    const uint64_t batch = 4, capacity = 40, groups = 4, c_in = 12, c_out = 20, r = 3;
+    const RaggedTensorDescriptor descriptor(DataType::FP32, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression input = RaggedExpression::input("x", "offsets", descriptor);
+    const RaggedExpression output =
+        input.mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, 2, std::nullopt, std::nullopt, std::nullopt, groups);
+    PhysicalOutputs forward = Expression::outputs({{"y", output.getValues()}}).physicalOutputs();
+    resolveRaggedDTypes(forward, DataType::FP32);
+    size_t matmuls = 0, folds = 0;
+    for (const ExprNode& node : forward.expr->nodes) {
+        if (node.op == ExprOp::MATMUL) {
+            ++matmuls;
+            EXPECT_EQ(node.matmul_column_groups, groups);
+        } else if (node.op == ExprOp::DIRECT_CONV1D) {
+            ++folds;
+            EXPECT_TRUE(node.direct_conv1d_fold);
+            EXPECT_EQ(node.ragged_conv1d_groups, groups);
+        }
+    }
+    EXPECT_EQ(matmuls, 1U);
+    EXPECT_EQ(folds, 1U);
+    using Kind = PhysicalExecutionStage::Kind;
+    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(forward);
+    ASSERT_EQ(stages.size(), 2U);
+    EXPECT_EQ(stages[0].kind, Kind::Matmul);
+    EXPECT_EQ(stages[1].kind, Kind::DirectConv1d);
+    const std::shared_ptr<CompiledDirectConv1d> fold = compileDirectConv1dStage(stages[1].expr);
+    EXPECT_TRUE(fold->fold);
+    EXPECT_EQ(fold->groups, groups);
+
+    // The definition accepts a fold with groups and keeps them.
+    const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", output.getValues()}}));
+    const ExpressionDefinition loaded = ExpressionDefinition::deserialize(definition.architectureJson());
+    EXPECT_EQ(canonicalize(loaded.outputs), canonicalize(definition.outputs));
+    const RaggedExpression ungrouped = input.mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, 2);
+    EXPECT_NE(canonicalize(Expression::outputs({{"y", ungrouped.getValues()}}).physicalOutputs()), canonicalize(definition.outputs));
+
+    EXPECT_THROW((void)input.mixConv1d(Expression::input("w"), std::nullopt, c_out, r, 1, 2, std::nullopt, std::nullopt, std::nullopt, 5),
+                 std::invalid_argument);
+    EXPECT_THROW((void)input.mixConv1d(Expression::input("w"), std::nullopt, c_out, r, 1, 2, std::nullopt, std::nullopt, std::nullopt, 0),
+                 std::invalid_argument);
+
+    // The kernels: a packet stays within a group of the planes.
+    DirectConv1d::RaggedForwardSpec spec;
+    spec.channels = 8;
+    spec.kernel_width = 3;
+    spec.fold = true;
+    EXPECT_EQ(DirectConv1d::packetElements(spec), 4U);
+    spec.fold_group_channels = 4;
+    EXPECT_EQ(DirectConv1d::packetElements(spec), 4U);
+    spec.fold_group_channels = 2;
+    EXPECT_EQ(DirectConv1d::packetElements(spec), 2U);
+    spec.channels = 6;
+    spec.fold_group_channels = 3;
+    EXPECT_EQ(DirectConv1d::packetElements(spec), 1U);
+    spec.fold_group_channels = 4;
+    EXPECT_THROW((void)DirectConv1d::emitRaggedForward(spec), std::invalid_argument);
+    spec.fold_group_channels = 3;
+    spec.fold = false;
+    EXPECT_THROW((void)DirectConv1d::emitRaggedForward(spec), std::invalid_argument);
+}
+
+// On the GPU: a grouped mixing convolution is the ungrouped one whose filter is zero between groups, so its output
+// and gradients are the ungrouped reference's on that filter. Groups of 8, 5 and 2 outputs: whole packets, one channel
+// at a time, and packets of two.
+TEST(DirectConv1dExpression, GroupedMixingAndItsGradientsMatchTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18750);
+    const uint64_t batch = 4, capacity = 40;
+    const std::vector<uint64_t> host_offsets{0, 5, 5, 7, 30};
+    const uint64_t active = host_offsets.back();
+    struct Shape {
+        uint64_t groups, cg, m;
+    };
+    const std::vector<Shape> shapes = {{2, 6, 8}, {4, 3, 5}, {4, 2, 2}};
+    struct Geometry {
+        std::string name;
+        uint64_t r, dilation, pre;
+    };
+    const std::vector<Geometry> geometries = {{"causal 3 taps", 3, 1, 2}, {"same 4 taps", 4, 1, 1}, {"causal 3 taps dilation 2", 3, 2, 4}};
+    struct Numeric {
+        std::string name;
+        DataType dtype;
+        std::optional<DataType> compute;
+        DataType tolerance;
+    };
+    const std::vector<Numeric> numerics = {{"fp32", DataType::FP32, std::nullopt, DataType::FP32},
+                                           {"bf16", DataType::BF16, std::nullopt, DataType::BF16},
+                                           {"fp32 on tf32", DataType::FP32, DataType::TF32, DataType::BF16}};
+    for (const Shape& shape : shapes) {
+        const uint64_t groups = shape.groups, cg = shape.cg, m = shape.m, c_in = groups * cg, c_out = groups * m;
+        for (const Geometry& g : geometries) {
+            for (const Numeric& numeric : numerics) {
+                if (numeric.compute.has_value() && &g != &geometries.front()) continue;
+                const DataType dtype = numeric.dtype;
+                for (const ResultActivation& activation : resultActivations()) {
+                    if (activation.name == "tanh" || (&g != &geometries.front() && activation.name != "relu")) continue;
+                    SCOPED_TRACE(std::to_string(groups) + " groups of " + std::to_string(cg) + " into " + std::to_string(m) + ", " + g.name + " " +
+                                 numeric.name + " " + activation.name);
+                    std::vector<float> x = quarterValues(capacity * c_in, rng);
+                    std::vector<float> dy = randomValues(capacity * c_out, rng);
+                    for (uint64_t i = active * c_in; i < x.size(); ++i) x[i] = std::numeric_limits<float>::quiet_NaN();
+                    for (uint64_t i = active * c_out; i < dy.size(); ++i) dy[i] = std::numeric_limits<float>::quiet_NaN();
+                    // The layer's filter [C_in, R * m], and the ungrouped filter [C_in, R * C_out] it stands for.
+                    const std::vector<float> w = quarterValues(c_in * g.r * m, rng);
+                    std::vector<float> planes(c_in * g.r * c_out, 0.0F);
+                    for (uint64_t ci = 0; ci < c_in; ++ci) {
+                        for (uint64_t k = 0; k < g.r; ++k) {
+                            for (uint64_t c = 0; c < m; ++c) planes[ci * (g.r * c_out) + k * c_out + (ci / cg) * m + c] = w[ci * (g.r * m) + k * m + c];
+                        }
+                    }
+                    const std::vector<float> bias = randomValues(c_out, rng);
+
+                    const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+                    std::optional<Expression> epilogue;
+                    if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
+                    const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                                        .mixConv1d(Expression::input("w"), Expression::input("b"), c_out, g.r,
+                                                                   static_cast<uint32_t>(g.dilation), static_cast<uint32_t>(g.pre), epilogue,
+                                                                   numeric.compute, std::nullopt, groups);
+                    FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+                    FusedEquation backward = forward.compileBackward({"x", "w", "b"}, "dy");
+                    ASSERT_TRUE(backward.requiresForwardExecutionForBackward());
+
+                    Tensor offsets = offsetsToGpu(host_offsets, stream);
+                    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+                    partition.setHostOffsets(host_offsets);
+                    auto [forward_plan, plan] = backward.stampForwardBackwardPair({{"x", toGpu(dtype, {capacity, c_in}, x, stream)},
+                                                                                   {"offsets", offsets},
+                                                                                   {"w", toGpu(dtype, {c_in, g.r * m}, w, stream)},
+                                                                                   {"b", toGpu(dtype, {c_out}, bias, stream)},
+                                                                                   {"dy", toGpu(dtype, {capacity, c_out}, dy, stream)}},
+                                                                                  stream);
+                    const std::vector<std::string> forward_kinds = forward_plan.stageKindNames();
+                    EXPECT_EQ(countNamed(forward_kinds, "Matmul"), 1U);
+                    EXPECT_EQ(countNamed(forward_kinds, "DirectConv1d"), 1U);
+                    const std::vector<std::string> kinds = plan.stageKindNames();
+                    EXPECT_EQ(countNamed(kinds, "DirectConv1dBackward"), 1U);
+                    EXPECT_EQ(countNamed(kinds, "Matmul"), 2U);
+                    EXPECT_EQ(countNamed(kinds, "FusedKernel"), 0U);
+                    forward_plan.run();
+                    plan.run();
+                    stream.synchronize();
+
+                    const std::vector<float> bs = storedAll(dtype, bias);
+                    const std::vector<float> expected_y =
+                        mixReference(x, planes, bs, host_offsets, c_in, c_out, g.r, g.dilation, g.pre, activation.reference);
+                    expectNear(fromGpu(forward_plan.output("y"), stream), storedAll(dtype, expected_y), numeric.tolerance, 4.0F, "y");
+
+                    const Gradients expected = mixBackwardReference(x, planes, bias, dy, host_offsets, c_in, c_out, g.r, g.dilation, g.pre,
+                                                                    dtype, activation.reference, activation.derivative_from_result);
+                    std::vector<float> expected_dw(c_in * g.r * m);
+                    for (uint64_t ci = 0; ci < c_in; ++ci) {
+                        for (uint64_t k = 0; k < g.r; ++k) {
+                            for (uint64_t c = 0; c < m; ++c) {
+                                expected_dw[ci * (g.r * m) + k * m + c] = expected.dw[ci * (g.r * c_out) + k * c_out + (ci / cg) * m + c];
+                            }
+                        }
+                    }
+                    EXPECT_EQ(plan.output("w_grad").getDimensions(), (std::vector<uint64_t>{c_in, g.r * m}));
+                    expectNear(fromGpu(plan.output("x_grad"), stream), expected.dx, numeric.tolerance, 8.0F, "dX");
+                    const float scale = static_cast<float>(active) * 0.25F;
+                    expectNear(fromGpu(plan.output("w_grad"), stream), expected_dw, numeric.tolerance, scale, "dW");
+                    expectNear(fromGpu(plan.output("b_grad"), stream), expected.db, numeric.tolerance, scale, "dBias");
+                }
+            }
+        }
+    }
+}
+
+// The epilogues whose derivative needs z: the forward stamped for training stores the fold's pre-activation, the
+// backward takes the derivative there, and the forward's output is what a forward without it computes.
+TEST(DirectConv1dExpression, MixingGradientsThroughAKeptPreActivationMatchTheReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18611);
+    const uint64_t batch = 4, capacity = 40, c_in = 12, c_out = 20;
+    const std::vector<uint64_t> host_offsets{0, 5, 5, 7, 30};
+    const uint64_t active = host_offsets.back();
+    struct Geometry {
+        std::string name;
+        uint64_t r, dilation, pre;
+    };
+    const std::vector<Geometry> geometries = {
+        {"causal 4 taps", 4, 1, 3}, {"same 4 taps", 4, 1, 1}, {"causal 3 taps dilation 2", 3, 2, 4}, {"1 tap", 1, 1, 0}};
+    struct Numeric {
+        std::string name;
+        DataType dtype;
+        std::optional<DataType> compute;
+        DataType tolerance;
+    };
+    const std::vector<Numeric> numerics = {{"fp32", DataType::FP32, std::nullopt, DataType::FP32},
+                                           {"bf16", DataType::BF16, std::nullopt, DataType::BF16},
+                                           {"fp32 on tf32", DataType::FP32, DataType::TF32, DataType::BF16},
+                                           {"bf16 on fp32", DataType::BF16, DataType::FP32, DataType::BF16}};
+    for (const Geometry& g : geometries) {
+        for (const Numeric& numeric : numerics) {
+            if (numeric.compute.has_value() && &g != &geometries.front()) continue;
+            const DataType dtype = numeric.dtype;
+            for (const Activation& activation : activations()) {
+                if (activation.name != "gelu" && activation.name != "swish" && activation.name != "softplus") continue;
+                if (&g != &geometries.front() && activation.name != "gelu") continue;
+                for (const bool with_bias : {true, false}) {
+                    if (!with_bias && (&g != &geometries.front() || activation.name != "gelu")) continue;
+                    SCOPED_TRACE(g.name + " " + numeric.name + " " + activation.name + (with_bias ? "" : " without a bias"));
+                    std::vector<float> x = quarterValues(capacity * c_in, rng);
+                    std::vector<float> dy = randomValues(capacity * c_out, rng);
+                    // Nothing may come from the values past the active ones.
+                    for (uint64_t i = active * c_in; i < x.size(); ++i) x[i] = std::numeric_limits<float>::quiet_NaN();
+                    for (uint64_t i = active * c_out; i < dy.size(); ++i) dy[i] = std::numeric_limits<float>::quiet_NaN();
+                    const std::vector<float> planes = quarterValues(c_in * g.r * c_out, rng);
+                    const std::vector<float> bias = with_bias ? storedAll(dtype, randomValues(c_out, rng)) : std::vector<float>{};
+
+                    const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+                    const RaggedExpression output =
+                        RaggedExpression::input("x", "offsets", descriptor)
+                            .mixConv1d(Expression::input("w"), with_bias ? std::optional<Expression>(Expression::input("b")) : std::nullopt,
+                                       c_out, g.r, static_cast<uint32_t>(g.dilation), static_cast<uint32_t>(g.pre),
+                                       activation.expression(Expression::input(kDirectConv1dEpilogueInput)), numeric.compute);
+                    FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+                    std::vector<std::string> wrt = {"x", "w"};
+                    if (with_bias) wrt.push_back("b");
+                    FusedEquation backward = forward.compileBackward(wrt, "dy");
+                    ASSERT_TRUE(backward.requiresForwardExecutionForBackward());
+
+                    Tensor offsets = offsetsToGpu(host_offsets, stream);
+                    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+                    partition.setHostOffsets(host_offsets);
+                    std::unordered_map<std::string, Tensor> forward_inputs = {{"x", toGpu(dtype, {capacity, c_in}, x, stream)},
+                                                                              {"offsets", offsets},
+                                                                              {"w", toGpu(dtype, {c_in, g.r * c_out}, planes, stream)}};
+                    if (with_bias) forward_inputs.emplace("b", toGpu(dtype, {c_out}, bias, stream));
+                    std::unordered_map<std::string, Tensor> inputs = forward_inputs;
+                    inputs.emplace("dy", toGpu(dtype, {capacity, c_out}, dy, stream));
+
+                    // A forward alone keeps nothing.
+                    StampedExecutionPlan inference = forward.stamp(forward_inputs, stream);
+                    EXPECT_TRUE(inference.retainedForwardEpilogueAuxValues().empty());
+                    EXPECT_TRUE(inference.retainedForwardValues().empty());
+                    inference.run();
+                    stream.synchronize();
+                    const std::vector<float> inference_y = fromGpu(inference.output("y"), stream);
+
+                    auto [forward_plan, plan] = backward.stampForwardBackwardPair(inputs, stream);
+                    // The training forward is the inference forward's stages (the GEMM behind its tail sanitizer, then
+                    // the fold); the pre-activation is the one value it retains.
+                    const std::vector<std::string> forward_kinds = forward_plan.stageKindNames();
+                    EXPECT_EQ(forward_kinds, inference.stageKindNames());
+                    EXPECT_EQ(countNamed(forward_kinds, "Matmul"), 1U);
+                    EXPECT_EQ(countNamed(forward_kinds, "DirectConv1d"), 1U);
+                    ASSERT_EQ(forward_plan.retainedForwardEpilogueAuxValues().size(), 1U);
+                    EXPECT_TRUE(forward_plan.retainedForwardValues().empty());
+                    const Tensor kept = forward_plan.retainedForwardEpilogueAuxValues().begin()->second;
+                    EXPECT_EQ(kept.getDataType(), dtype);
+                    EXPECT_EQ(kept.getDimensions(), (std::vector<uint64_t>{capacity, c_out}));
+                    const std::vector<std::string> kinds = plan.stageKindNames();
+                    EXPECT_EQ(countNamed(kinds, "DirectConv1dBackward"), 1U);
+                    EXPECT_EQ(countNamed(kinds, "Matmul"), 2U);
+                    EXPECT_EQ(countNamed(kinds, "FusedKernel"), 0U);
+                    forward_plan.run();
+                    plan.run();
+                    stream.synchronize();
+
+                    // Storing the pre-activation changes nothing of the output.
+                    const std::vector<float> training_y = fromGpu(forward_plan.output("y"), stream);
+                    ASSERT_EQ(training_y.size(), inference_y.size());
+                    EXPECT_EQ(std::memcmp(training_y.data(), inference_y.data(), active * c_out * sizeof(float)), 0);
+                    // What is kept: the taps' sums, before the bias and the epilogue.
+                    const std::vector<float> sums =
+                        mixReference(x, planes, {}, host_offsets, c_in, c_out, g.r, g.dilation, g.pre, [](double z) { return z; });
+                    expectNear(fromGpu(kept, stream), storedAll(dtype, sums), numeric.tolerance, 1.0F, "the kept pre-activation");
+
+                    const Gradients expected = mixBackwardReference(x, planes, bias, dy, host_offsets, c_in, c_out, g.r, g.dilation, g.pre, dtype,
+                                                                    activation.reference, nullptr, activation.derivative);
+                    expectNear(fromGpu(plan.output("x_grad"), stream), expected.dx, numeric.tolerance, 8.0F, "dX");
+                    const float scale = static_cast<float>(active) * 0.25F;
+                    expectNear(fromGpu(plan.output("w_grad"), stream), expected.dw, numeric.tolerance, scale, "dW");
+                    if (with_bias) expectNear(fromGpu(plan.output("b_grad"), stream), expected.db, numeric.tolerance, scale, "dBias");
+                }
+            }
+        }
+    }
+}
+
+// As the layers stamp, with the planes and their gradient plan temporaries: the kept pre-activation is not one (the
+// next plan on the stream would overwrite it before the backward reads it). Also dBias alone, and a second step.
+TEST(DirectConv1dExpression, MixingAKeptPreActivationOutlivesThePlanTemporaries) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18612);
+    const uint64_t batch = 3, capacity = 64, c_in = 48, c_out = 40, r = 3;
+    const std::vector<uint64_t> host_offsets{0, 17, 18, 51};
+    const uint64_t active = host_offsets.back();
+    const DataType dtype = DataType::FP32;
+    const std::vector<float> x = quarterValues(capacity * c_in, rng);
+    const std::vector<float> planes = quarterValues(c_in * r * c_out, rng);
+    const std::vector<float> bias = randomValues(c_out, rng);
+    const std::vector<float> dy = randomValues(capacity * c_out, rng);
+
+    const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                        .mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, 1,
+                                                   Expression::input(kDirectConv1dEpilogueInput).gelu());
+    Tensor offsets = offsetsToGpu(host_offsets, stream);
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+    partition.setHostOffsets(host_offsets);
+    FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+    const std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, {capacity, c_in}, x, stream)},
+                                                            {"offsets", offsets},
+                                                            {"w", toGpu(dtype, {c_in, r * c_out}, planes, stream)},
+                                                            {"b", toGpu(dtype, {c_out}, bias, stream)},
+                                                            {"dy", toGpu(dtype, {capacity, c_out}, dy, stream)}};
+    const Activation gelu = activations().at(2);
+    ASSERT_EQ(gelu.name, "gelu");
+    const Gradients expected =
+        mixBackwardReference(x, planes, bias, dy, host_offsets, c_in, c_out, r, 1, 1, dtype, gelu.reference, nullptr, gelu.derivative);
+    const float scale = static_cast<float>(active) * 0.25F;
+
+    FusedEquation backward = forward.compileBackward({"x", "w", "b"}, "dy");
+    std::vector<float> first_dx, first_dw, first_db;
+    for (const bool temporaries : {false, true}) {
+        SCOPED_TRACE(temporaries ? "planes and their gradient in the stream's arena" : "planes and their gradient in tensors of the plans'");
+        std::optional<ScopedPlanTemporaries> scope;
+        if (temporaries) scope.emplace();
+        auto [forward_plan, plan] = backward.stampForwardBackwardPair(inputs, stream);
+        // The planes [capacity, R * C_out] forward and their gradient backward, and no more: not the pre-activation.
+        if (temporaries) EXPECT_GE(scope->packedBytes(), 2 * capacity * r * c_out * sizeof(float));
+        scope.reset();
+        ASSERT_EQ(forward_plan.retainedForwardEpilogueAuxValues().size(), 1U);
+        // Two steps: the second reads the pre-activation the second forward stored.
+        for (int step = 0; step < 2; ++step) {
+            forward_plan.run();
+            plan.run();
+            stream.synchronize();
+            const std::vector<float> dx = fromGpu(plan.output("x_grad"), stream);
+            const std::vector<float> dw = fromGpu(plan.output("w_grad"), stream);
+            const std::vector<float> db = fromGpu(plan.output("b_grad"), stream);
+            expectNear(dx, expected.dx, dtype, 8.0F, "dX");
+            expectNear(dw, expected.dw, dtype, scale, "dW");
+            expectNear(db, expected.db, dtype, scale, "dBias");
+            // The same sums in the same order at every step, wherever the planes' gradient lives.
+            if (first_dw.empty()) {
+                first_dx = dx;
+                first_dw = dw;
+                first_db = db;
+            } else {
+                EXPECT_EQ(std::memcmp(first_dx.data(), dx.data(), expected.dx.size() * sizeof(float)), 0);
+                EXPECT_EQ(std::memcmp(first_dw.data(), dw.data(), dw.size() * sizeof(float)), 0);
+                EXPECT_EQ(std::memcmp(first_db.data(), db.data(), db.size() * sizeof(float)), 0);
+            }
+        }
+    }
+
+    // dBias alone: the unfold at the pre-activation, without a GEMM.
+    FusedEquation bias_backward = forward.compileBackward({"b"}, "dy");
+    auto [bias_forward_plan, bias_plan] = bias_backward.stampForwardBackwardPair(inputs, stream);
+    EXPECT_EQ(countNamed(bias_plan.stageKindNames(), "Matmul"), 0U);
+    EXPECT_EQ(countNamed(bias_plan.stageKindNames(), "DirectConv1dBackward"), 1U);
+    EXPECT_EQ(bias_forward_plan.retainedForwardEpilogueAuxValues().size(), 1U);
+    bias_forward_plan.run();
+    bias_plan.run();
+    stream.synchronize();
+    const std::vector<float> db = fromGpu(bias_plan.output("b_grad"), stream);
+    expectNear(db, expected.db, dtype, scale, "dBias alone");
+    EXPECT_EQ(std::memcmp(first_db.data(), db.data(), db.size() * sizeof(float)), 0);
+
+    // An empty batch: no pre-activation is stored or read, and the parameter gradients are zero.
+    const std::vector<uint64_t> no_values(batch + 1, 0);
+    Tensor empty_offsets = offsetsToGpu(no_values, stream);
+    RowPartitionRuntime empty_partition(empty_offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+    empty_partition.setHostOffsets(no_values);
+    std::unordered_map<std::string, Tensor> empty_inputs = inputs;
+    empty_inputs["offsets"] = empty_offsets;
+    Tensor empty_dw = toGpu(dtype, {c_in, r * c_out}, std::vector<float>(c_in * r * c_out, 7.0F), stream);
+    Tensor empty_db = toGpu(dtype, {c_out}, std::vector<float>(c_out, 7.0F), stream);
+    auto [empty_forward_plan, empty_plan] =
+        backward.stampForwardBackwardPair(empty_inputs, stream, {}, {{"w_grad", empty_dw}, {"b_grad", empty_db}});
+    empty_forward_plan.run();
+    empty_plan.run();
+    stream.synchronize();
+    for (float v : fromGpu(empty_plan.output("w_grad"), stream)) ASSERT_EQ(v, 0.0F);
+    for (float v : fromGpu(empty_plan.output("b_grad"), stream)) ASSERT_EQ(v, 0.0F);
+}
+
+// As the layers stamp: the planes and their gradient are plan temporaries. Also dBias alone, which runs the unfold
+// without a GEMM.
+TEST(DirectConv1dExpression, MixingGradientsRunWithThePlaneGradientAsAPlanTemporary) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18542);
+    const uint64_t batch = 3, capacity = 64, c_in = 48, c_out = 40, r = 3;
+    const std::vector<uint64_t> host_offsets{0, 17, 18, 51};
+    const uint64_t active = host_offsets.back();
+    const DataType dtype = DataType::FP32;
+    const std::vector<float> x = quarterValues(capacity * c_in, rng);
+    const std::vector<float> planes = quarterValues(c_in * r * c_out, rng);
+    const std::vector<float> bias = randomValues(c_out, rng);
+    const std::vector<float> dy = randomValues(capacity * c_out, rng);
+
+    const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                        .mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, 1,
+                                                   Expression::input(kDirectConv1dEpilogueInput).max(Expression(0.0)));
+    Tensor offsets = offsetsToGpu(host_offsets, stream);
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+    partition.setHostOffsets(host_offsets);
+    FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0);
+    const std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, {capacity, c_in}, x, stream)},
+                                                            {"offsets", offsets},
+                                                            {"w", toGpu(dtype, {c_in, r * c_out}, planes, stream)},
+                                                            {"b", toGpu(dtype, {c_out}, bias, stream)},
+                                                            {"dy", toGpu(dtype, {capacity, c_out}, dy, stream)}};
+    const Gradients expected =
+        mixBackwardReference(x, planes, bias, dy, host_offsets, c_in, c_out, r, 1, 1, dtype, [](double z) { return std::max(z, 0.0); },
+                             [](double y) { return y > 0.0 ? 1.0 : 0.0; });
+    const float scale = static_cast<float>(active) * 0.25F;
+
+    FusedEquation backward = forward.compileBackward({"x", "w", "b"}, "dy");
+    std::vector<float> first_dx, first_dw, first_db;
+    for (const bool temporaries : {false, true}) {
+        SCOPED_TRACE(temporaries ? "planes and their gradient in the stream's arena" : "planes and their gradient in tensors of the plans'");
+        std::optional<ScopedPlanTemporaries> scope;
+        if (temporaries) scope.emplace();
+        auto [forward_plan, plan] = backward.stampForwardBackwardPair(inputs, stream);
+        // The planes [capacity, R * C_out] forward, and their gradient backward.
+        if (temporaries) EXPECT_GE(scope->packedBytes(), 2 * capacity * r * c_out * sizeof(float));
+        scope.reset();
+        forward_plan.run();
+        plan.run();
+        stream.synchronize();
+        const std::vector<float> dx = fromGpu(plan.output("x_grad"), stream);
+        const std::vector<float> dw = fromGpu(plan.output("w_grad"), stream);
+        const std::vector<float> db = fromGpu(plan.output("b_grad"), stream);
+        expectNear(dx, expected.dx, dtype, 8.0F, "dX");
+        expectNear(dw, expected.dw, dtype, scale, "dW");
+        expectNear(db, expected.db, dtype, scale, "dBias");
+        // The same sums in the same order wherever the planes' gradient lives.
+        if (first_dw.empty()) {
+            first_dx = dx;
+            first_dw = dw;
+            first_db = db;
+        } else {
+            EXPECT_EQ(std::memcmp(first_dx.data(), dx.data(), expected.dx.size() * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(first_dw.data(), dw.data(), dw.size() * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(first_db.data(), db.data(), db.size() * sizeof(float)), 0);
+        }
+    }
+
+    FusedEquation bias_backward = forward.compileBackward({"b"}, "dy");
+    auto [bias_forward_plan, bias_plan] = bias_backward.stampForwardBackwardPair(inputs, stream);
+    EXPECT_EQ(countNamed(bias_plan.stageKindNames(), "Matmul"), 0U);
+    EXPECT_EQ(countNamed(bias_plan.stageKindNames(), "DirectConv1dBackward"), 1U);
+    bias_forward_plan.run();
+    bias_plan.run();
+    stream.synchronize();
+    const std::vector<float> db = fromGpu(bias_plan.output("b_grad"), stream);
+    expectNear(db, expected.db, dtype, scale, "dBias alone");
+    EXPECT_EQ(std::memcmp(first_db.data(), db.data(), db.size() * sizeof(float)), 0);
+}
+
+// max(z, 0) from the result takes 0 at z == 0, where the result does not tell z == 0 from z < 0 (elsewhere in Thor a
+// tie of max splits its gradient evenly). And an empty batch writes zero parameter gradients.
+TEST(DirectConv1dExpression, MixingReluGradientIsZeroAtATieAndAnEmptyBatchHasZeroParameterGradients) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    const uint64_t batch = 2, capacity = 8, c_in = 4, c_out = 6, r = 3;
+    const DataType dtype = DataType::FP32;
+    const RaggedTensorDescriptor descriptor(dtype, {c_in}, batch, capacity, DataType::UINT32);
+    const RaggedExpression output = RaggedExpression::input("x", "offsets", descriptor)
+                                        .mixConv1d(Expression::input("w"), Expression::input("b"), c_out, r, 1, r - 1,
+                                                   Expression::input(kDirectConv1dEpilogueInput).max(Expression(0.0)));
+    FusedEquation backward =
+        FusedEquation::compile(Expression::outputs({{"y", output.getValues()}}).physicalOutputs(), 0).compileBackward({"x", "w", "b"}, "dy");
+    for (const bool empty : {false, true}) {
+        SCOPED_TRACE(empty ? "empty batch" : "every pre-activation zero");
+        const std::vector<uint64_t> host_offsets = empty ? std::vector<uint64_t>{0, 0, 0} : std::vector<uint64_t>{0, 3, 8};
+        Tensor offsets = offsetsToGpu(host_offsets, stream);
+        RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch, capacity, DataType::UINT32));
+        partition.setHostOffsets(host_offsets);
+        Tensor dw = toGpu(dtype, {c_in, r * c_out}, std::vector<float>(c_in * r * c_out, 7.0F), stream);
+        Tensor db = toGpu(dtype, {c_out}, std::vector<float>(c_out, 7.0F), stream);
+        // x zero and the bias zero: z == 0 at every value. The filter and dY are ones.
+        auto [forward_plan, plan] =
+            backward.stampForwardBackwardPair({{"x", toGpu(dtype, {capacity, c_in}, std::vector<float>(capacity * c_in, 0.0F), stream)},
+                                               {"offsets", offsets},
+                                               {"w", toGpu(dtype, {c_in, r * c_out}, std::vector<float>(c_in * r * c_out, 1.0F), stream)},
+                                               {"b", toGpu(dtype, {c_out}, std::vector<float>(c_out, 0.0F), stream)},
+                                               {"dy", toGpu(dtype, {capacity, c_out}, std::vector<float>(capacity * c_out, 1.0F), stream)}},
+                                              stream,
+                                              {},
+                                              {{"w_grad", dw}, {"b_grad", db}});
+        forward_plan.run();
+        plan.run();
+        stream.synchronize();
+        for (float v : fromGpu(plan.output("w_grad"), stream)) ASSERT_EQ(v, 0.0F);
+        for (float v : fromGpu(plan.output("b_grad"), stream)) ASSERT_EQ(v, 0.0F);
+        const std::vector<float> dx = fromGpu(plan.output("x_grad"), stream);
+        for (size_t i = 0; i < host_offsets.back() * c_in; ++i) ASSERT_EQ(dx[i], 0.0F) << "dX element " << i;
+    }
+}

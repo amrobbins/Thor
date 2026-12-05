@@ -133,8 +133,6 @@ struct ApiSubgraphCloneResult {
 class PlacedNetwork;
 class NetworkInput;
 
-class Executor;
-
 struct RaggedNetworkInputReference {
     std::string name;
     std::string valuesInputName;
@@ -523,7 +521,6 @@ class Network {
 
     friend void Layer::addToNetwork(Network *network);
     friend void Optimizer::addToNetwork(Network *network);
-    friend class Executor;
 };
 
 }  // namespace Thor

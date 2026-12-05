@@ -279,6 +279,7 @@ __global__ void boxIouLossKernel(const LABEL_TYPE* __restrict__ labels,
                                  LOSS_TYPE* __restrict__ loss,
                                  PREDICTION_TYPE* __restrict__ gradient,
                                  uint32_t numBoxes,
+                                 uint32_t numValidBoxes,
                                  BoxIouLossKind kind,
                                  float eps,
                                  bool computeGradient,
@@ -287,6 +288,16 @@ __global__ void boxIouLossKernel(const LABEL_TYPE* __restrict__ labels,
     const uint32_t boxIndex = blockIdx.x * blockDim.x + threadIdx.x;
     if (boxIndex >= numBoxes)
         return;
+
+    // A partial batch's inactive boxes (copies of the last valid example) report zero loss and zero gradient.
+    if (boxIndex >= numValidBoxes) {
+        loss[boxIndex] = ThorLowPrecision::castToStorage<LOSS_TYPE>(0.0f);
+        if (computeGradient) {
+            float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            storeBox4(gradient, boxIndex, zero);
+        }
+        return;
+    }
 
     const Box4f predictionBox = loadBox4(predictions, boxIndex);
     const Box4f labelBox = loadBox4(labels, boxIndex);
@@ -324,6 +335,7 @@ void launchBoxIouLoss(void* labels_d,
                       void* loss_d,
                       void* gradient_d,
                       uint32_t numBoxes,
+                      uint32_t numValidBoxes,
                       BoxIouLossKind kind,
                       float eps,
                       bool computeGradient,
@@ -342,6 +354,7 @@ void launchBoxIouLoss(void* labels_d,
             static_cast<LOSS_TYPE*>(loss_d),
             static_cast<PREDICTION_TYPE*>(gradient_d),
             numBoxes,
+            numValidBoxes,
             kind,
             eps,
             computeGradient,
@@ -354,6 +367,7 @@ void launchBoxIouLoss(void* labels_d,
             static_cast<LOSS_TYPE*>(loss_d),
             static_cast<PREDICTION_TYPE*>(gradient_d),
             numBoxes,
+            numValidBoxes,
             kind,
             eps,
             computeGradient,
@@ -362,11 +376,11 @@ void launchBoxIouLoss(void* labels_d,
     }
 }
 
-template void launchBoxIouLoss<half, half, half>(void*, void*, void*, void*, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
-template void launchBoxIouLoss<half, half, float>(void*, void*, void*, void*, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
-template void launchBoxIouLoss<float, half, half>(void*, void*, void*, void*, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
-template void launchBoxIouLoss<float, half, float>(void*, void*, void*, void*, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
-template void launchBoxIouLoss<half, float, half>(void*, void*, void*, void*, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
-template void launchBoxIouLoss<half, float, float>(void*, void*, void*, void*, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
-template void launchBoxIouLoss<float, float, half>(void*, void*, void*, void*, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
-template void launchBoxIouLoss<float, float, float>(void*, void*, void*, void*, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
+template void launchBoxIouLoss<half, half, half>(void*, void*, void*, void*, uint32_t, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
+template void launchBoxIouLoss<half, half, float>(void*, void*, void*, void*, uint32_t, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
+template void launchBoxIouLoss<float, half, half>(void*, void*, void*, void*, uint32_t, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
+template void launchBoxIouLoss<float, half, float>(void*, void*, void*, void*, uint32_t, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
+template void launchBoxIouLoss<half, float, half>(void*, void*, void*, void*, uint32_t, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
+template void launchBoxIouLoss<half, float, float>(void*, void*, void*, void*, uint32_t, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
+template void launchBoxIouLoss<float, float, half>(void*, void*, void*, void*, uint32_t, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);
+template void launchBoxIouLoss<float, float, float>(void*, void*, void*, void*, uint32_t, uint32_t, BoxIouLossKind, float, bool, float, std::optional<float>, Stream);

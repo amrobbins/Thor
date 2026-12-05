@@ -28,9 +28,8 @@ class NetworkInput : public Layer {
 
     NetworkInput(TensorPlacement networkPlacement,
                  std::optional<DataType> contentDataType,
-                 std::optional<std::vector<unsigned long>> contentDimensions,
-                 bool aliasSamePlacementInputs = false) {
-        construct(networkPlacement, contentDataType, contentDimensions, Mode::ExternalLoad, aliasSamePlacementInputs, std::nullopt);
+                 std::optional<std::vector<unsigned long>> contentDimensions) {
+        construct(networkPlacement, contentDataType, contentDimensions, Mode::ExternalLoad, std::nullopt);
     }
 
     NetworkInput(TensorPlacement networkPlacement,
@@ -38,16 +37,15 @@ class NetworkInput : public Layer {
                  std::optional<std::vector<unsigned long>> contentDimensions,
                  Mode mode,
                  std::optional<Tensor> passThroughSourceTensor = std::nullopt) {
-        construct(networkPlacement, contentDataType, contentDimensions, mode, false, passThroughSourceTensor);
+        construct(networkPlacement, contentDataType, contentDimensions, mode, passThroughSourceTensor);
     }
 
-    NetworkInput(Tensor exampleTensor, bool aliasSamePlacementInputs = false) {
+    NetworkInput(Tensor exampleTensor) {
         THOR_THROW_IF_FALSE(exampleTensor.isInitialized());
         construct(exampleTensor.getPlacement(),
                   exampleTensor.getDescriptor().getDataType(),
                   exampleTensor.getDescriptor().getDimensions(),
                   Mode::ExternalLoad,
-                  aliasSamePlacementInputs,
                   std::nullopt);
     }
 
@@ -62,10 +60,8 @@ class NetworkInput : public Layer {
                    std::optional<DataType> contentDataType,
                    std::optional<std::vector<unsigned long>> contentDimensions,
                    Mode mode = Mode::ExternalLoad,
-                   bool aliasSamePlacementInputs = false,
                    std::optional<Tensor> passThroughSourceTensor = std::nullopt) {
         THOR_THROW_IF_FALSE(contentDimensions.has_value() == contentDataType.has_value());
-        THOR_THROW_IF_FALSE(mode == Mode::ExternalLoad || !aliasSamePlacementInputs);
         THOR_THROW_IF_FALSE(mode == Mode::PassThrough || !passThroughSourceTensor.has_value());
         THOR_THROW_IF_FALSE((mode != Mode::DeviceLoad && mode != Mode::DeviceReference) ||
                             networkPlacement.getMemDevice() == TensorPlacement::MemDevices::GPU);
@@ -73,7 +69,6 @@ class NetworkInput : public Layer {
         this->contentDataType = contentDataType;
         this->contentDimensions = contentDimensions;
         this->mode = mode;
-        this->aliasSamePlacementInputs = aliasSamePlacementInputs;
         int gpuNum = 0;
         if (networkPlacement.getMemDevice() == TensorPlacement::MemDevices::GPU)
             gpuNum = networkPlacement.getDeviceNum();
@@ -161,11 +156,6 @@ class NetworkInput : public Layer {
     }
 
     [[nodiscard]] virtual uint32_t getNumInputSlots() const { return static_cast<uint32_t>(inputSlots.size()); }
-
-    // Deprecated compatibility flag from the old runtime-alias attempt.  It is intentionally
-    // not used to swap tensors in forward(); correct NetworkInput composition is pass-through
-    // mode, where the upstream tensor is bound before downstream layers are connected.
-    virtual bool getAliasSamePlacementInputs() const { return aliasSamePlacementInputs; }
 
     void connectToNextLayer(Layer *nextLayer, int driverConnectionType = 0, int loaderConnectionType = 0) override {
         THOR_THROW_IF_FALSE(!this->nextLayer.has_value());
@@ -763,7 +753,6 @@ class NetworkInput : public Layer {
     std::vector<InputSlot> inputSlots;
     Stream loadStream;
     Mode mode = Mode::ExternalLoad;
-    bool aliasSamePlacementInputs = false;
     bool partialBatchTailFill = false;
 
     // validExampleCount 0 means a full batch.

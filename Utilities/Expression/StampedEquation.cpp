@@ -3,7 +3,7 @@
 #include "Utilities/ComputeTopology/MachineEvaluator.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/ReusableEventPool.h"
-#include "Utilities/Common/TimingContestHold.h"
+#include "Utilities/Common/CudnnFrontendPlanContest.h"
 #include "Utilities/CudaDriver/CudaGraphConditional.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Expression/ConvolutionKernelValidation.h"
@@ -2682,54 +2682,49 @@ void StampedSegmentedBroadcast::runOn(Stream& run_stream) const {
                              run_stream);
 }
 
+// The cuDNN plans a ragged causal Conv1D stage prebuilds at stamping: one per placement-time padded width (the family
+// never grows at run time), sharing one workspace lease as large as the largest plan's.
+struct RaggedConv1dPlanFamily {
+    std::vector<uint64_t> widths;
+    std::vector<std::shared_ptr<BuiltConvolution>> plans;
+    // A lease on the stamping stream's scratch; the stage always runs on that stream.
+    StageScratch workspace;
+    uint64_t workspace_bytes = 0;
+};
+
 struct RaggedConv1dPaddedForwardState {
     std::shared_ptr<PaddedRaggedSequence> input_padded;
     std::shared_ptr<PaddedRaggedSequence> output_padded;
     std::shared_ptr<CompiledConvolution> dense_convolution;
     Tensor filter_2d;
-    // T7R5/T8A fixes both the runtime shape domain and every cuDNN execution
-    // plan during stamping. Runtime may only select from this immutable family.
-    std::vector<uint64_t> width_capacity_family;
-    std::vector<std::shared_ptr<BuiltConvolution>> prebuilt_convolutions;
-    // A lease on the stamping stream's scratch; the stage always runs on that stream.
-    StageScratch cudnn_workspace;
-    uint64_t cudnn_workspace_bytes = 0;
+    RaggedConv1dPlanFamily plans;
 };
 
 struct RaggedConv1dPaddedBackwardDataState {
-    // PRS3 inserts an explicit graph-visible sanitation stage before cuDNN.
-    // dgrad therefore consumes the retained dY generation directly.
+    // The sanitize stage before this one zeroes dY's tail, so dgrad reads the retained dY directly.
     std::shared_ptr<PaddedRaggedSequence> grad_output_padded;
     std::shared_ptr<PaddedRaggedSequence> output_padded;
     std::shared_ptr<CompiledConvolutionBackward> dense_dgrad;
     Tensor filter_2d;
-    std::vector<uint64_t> width_capacity_family;
-    std::vector<std::shared_ptr<BuiltConvolution>> prebuilt_dgrads;
-    // A lease on the stamping stream's scratch; the stage always runs on that stream.
-    StageScratch cudnn_workspace;
-    uint64_t cudnn_workspace_bytes = 0;
+    RaggedConv1dPlanFamily plans;
 };
 
 struct RaggedConv1dPaddedBackwardFilterState {
-    // PRS3 prepares both retained inputs in place before this vendor stage.
+    // The sanitize stages before this one zero both retained inputs' tails.
     std::shared_ptr<PaddedRaggedSequence> input_padded;
     std::shared_ptr<PaddedRaggedSequence> grad_output_padded;
     std::shared_ptr<CompiledConvolutionBackward> dense_wgrad;
-    std::vector<uint64_t> width_capacity_family;
-    std::vector<std::shared_ptr<BuiltConvolution>> prebuilt_wgrads;
-    // A lease on the stamping stream's scratch; the stage always runs on that stream.
-    StageScratch cudnn_workspace;
-    uint64_t cudnn_workspace_bytes = 0;
+    RaggedConv1dPlanFamily plans;
 };
 
 
 namespace {
 
-bool t7r5CudnnValueDTypeSupported(DataType dtype) {
+bool raggedConv1dCudnnDTypeSupported(DataType dtype) {
     return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP32;
 }
 
-uint64_t t7r5CheckedMul(uint64_t lhs, uint64_t rhs, const char* label) {
+uint64_t paddedRaggedCheckedMul(uint64_t lhs, uint64_t rhs, const char* label) {
     if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) {
         throw std::invalid_argument(std::string(label) + " overflows uint64_t.");
     }
@@ -2750,21 +2745,19 @@ std::optional<uint64_t> runtimeLogicalRaggedConv1dFlops(const Tensor& row_offset
                                  " has invalid grouped channel metadata while computing runtime logical FLOPs.");
     }
 
-    // LWA-4D: use only the authoritative host-published semantic prefix.
-    // This is O(1): complete batches read the cached active-value scalar and
-    // partial batches read exactly hostOffsets[valid_example_count]. No row
-    // scan, device observation, synchronization, or padded-width inspection is
-    // permitted in logical-work telemetry.
+    // Uses only the host-published partition prefix, in O(1): a complete batch reads the cached active-value count,
+    // a partial batch reads hostOffsets[valid_example_count]. Logical-work telemetry never scans rows, observes the
+    // device, synchronizes or looks at the padded width.
     const std::optional<uint64_t> active_values =
         runtimeRaggedActiveValueCount(row_offsets, batch_size, max_active_values, valid_example_count);
     if (!active_values.has_value()) {
         return std::nullopt;
     }
 
-    uint64_t macs = t7r5CheckedMul(active_values.value(), output_channels, operation_name);
-    macs = t7r5CheckedMul(macs, input_channels / groups, operation_name);
-    macs = t7r5CheckedMul(macs, kernel_width, operation_name);
-    return t7r5CheckedMul(macs, 2, operation_name);
+    uint64_t macs = paddedRaggedCheckedMul(active_values.value(), output_channels, operation_name);
+    macs = paddedRaggedCheckedMul(macs, input_channels / groups, operation_name);
+    macs = paddedRaggedCheckedMul(macs, kernel_width, operation_name);
+    return paddedRaggedCheckedMul(macs, 2, operation_name);
 }
 
 uint64_t logicalRaggedConv1dFilterElements(uint64_t input_channels,
@@ -2776,11 +2769,11 @@ uint64_t logicalRaggedConv1dFilterElements(uint64_t input_channels,
         throw std::runtime_error(std::string(operation_name) +
                                  " has invalid grouped channel metadata while computing logical bytes.");
     }
-    uint64_t elements = t7r5CheckedMul(output_channels, input_channels / groups, operation_name);
-    return t7r5CheckedMul(elements, kernel_width, operation_name);
+    uint64_t elements = paddedRaggedCheckedMul(output_channels, input_channels / groups, operation_name);
+    return paddedRaggedCheckedMul(elements, kernel_width, operation_name);
 }
 
-uint64_t t7r5ElementSizeBytes(DataType dtype) {
+uint64_t paddedRaggedElementSizeBytes(DataType dtype) {
     const float bytes = TensorDescriptor::getElementSizeInBytes(dtype);
     const uint64_t rounded = static_cast<uint64_t>(bytes);
     if (rounded == 0 || static_cast<float>(rounded) != bytes) {
@@ -2800,23 +2793,13 @@ PaddedRaggedSequencePlan makeStructuralPaddedPlan(const CompiledPaddedRaggedSequ
     plan.channels = layout.channels;
     plan.activeValues = 0;
     plan.widthCapacity = width_capacity;
-    plan.valueElements = t7r5CheckedMul(
-        t7r5CheckedMul(plan.batchSize, plan.channels, "padded ragged B*C"),
+    plan.valueElements = paddedRaggedCheckedMul(
+        paddedRaggedCheckedMul(plan.batchSize, plan.channels, "padded ragged B*C"),
         width_capacity,
         "padded ragged B*C*W");
     plan.valueBytes =
-        t7r5CheckedMul(plan.valueElements, t7r5ElementSizeBytes(layout.values_dtype), "padded ragged value bytes");
+        paddedRaggedCheckedMul(plan.valueElements, paddedRaggedElementSizeBytes(layout.values_dtype), "padded ragged value bytes");
     return plan;
-}
-
-PaddedRaggedSequencePlan makeT7r5StructuralPaddedPlan(const CompiledRaggedConv1dCausal& compiled,
-                                                      uint64_t channels,
-                                                      DataType dtype,
-                                                      uint64_t width_capacity) {
-    return makeStructuralPaddedPlan(
-        CompiledPaddedRaggedSequenceLayout{
-            dtype, compiled.offset_dtype, compiled.batch_size, compiled.max_active_values, compiled.max_values_per_row, channels},
-        width_capacity);
 }
 
 void preparePaddedForCurrentPartition(PaddedRaggedSequence& padded,
@@ -2834,51 +2817,15 @@ void preparePaddedForCurrentPartition(PaddedRaggedSequence& padded,
     padded.reconfigure(preparePaddedRaggedSequencePlan(row_partition, layout.channels, layout.values_dtype, width_capacity));
 }
 
-std::shared_ptr<CompiledConvolutionBackward> makeT9aDenseDgradDescriptor(
-    const CompiledRaggedConv1dCausalBackwardData& ragged) {
-    ConvolutionSpatial2d spatial;
-    spatial.stride_h = 1;
-    spatial.stride_w = 1;
-    spatial.dilation_h = 1;
-    spatial.dilation_w = ragged.dilation;
-    spatial.pre_padding_h = 0;
-    spatial.post_padding_h = 0;
-    const ConvolutionSpatial1d causal = ConvolutionSpatial1d::causal(ragged.kernel_width, 1, ragged.dilation);
-    spatial.pre_padding_w = causal.pre_padding;
-    spatial.post_padding_w = causal.post_padding;
-    return std::make_shared<CompiledConvolutionBackward>(ExprOp::CONV2D_BACKWARD_DATA,
-                                                          spatial,
-                                                          ragged.filter_dtype,
-                                                          ragged.grad_output_dtype,
-                                                          ragged.output_dtype,
-                                                          ragged.compute_dtype,
-                                                          std::vector<uint64_t>{},
-                                                          ragged.groups);
-}
-
-std::shared_ptr<CompiledConvolutionBackward> makeT9bDenseWgradDescriptor(
-    const CompiledRaggedConv1dCausalBackwardFilter& ragged) {
-    ConvolutionSpatial2d spatial;
-    spatial.stride_h = 1;
-    spatial.stride_w = 1;
-    spatial.dilation_h = 1;
-    spatial.dilation_w = ragged.dilation;
-    spatial.pre_padding_h = 0;
-    spatial.post_padding_h = 0;
-    const ConvolutionSpatial1d causal = ConvolutionSpatial1d::causal(ragged.kernel_width, 1, ragged.dilation);
-    spatial.pre_padding_w = causal.pre_padding;
-    spatial.post_padding_w = causal.post_padding;
-    return std::make_shared<CompiledConvolutionBackward>(ExprOp::CONV2D_BACKWARD_FILTER,
-                                                          spatial,
-                                                          ragged.input_dtype,
-                                                          ragged.grad_output_dtype,
-                                                          ragged.output_dtype,
-                                                          ragged.compute_dtype,
-                                                          std::vector<uint64_t>{ragged.output_channels,
-                                                                                ragged.input_channels / ragged.groups,
-                                                                                1,
-                                                                                ragged.kernel_width},
-                                                          ragged.groups);
+void validatePaddedLayoutMatches(const PaddedRaggedSequence& value,
+                                 const CompiledPaddedRaggedSequenceLayout& layout,
+                                 const char* role) {
+    const PaddedRaggedSequencePlan& plan = value.getPlan();
+    if (plan.valuesDataType != layout.values_dtype || plan.offsetsDataType != layout.offset_dtype ||
+        plan.batchSize != layout.batch_size || plan.maxTotalValues != layout.max_total_values ||
+        plan.maxValuesPerRow != layout.max_values_per_row || plan.channels != layout.channels) {
+        throw std::runtime_error(std::string("Padded ragged ") + role + " does not match its compiled representation.");
+    }
 }
 
 // A padded ragged value at width W as a cuDNN convolution operand: the first B*C*W elements of its retained storage,
@@ -2887,350 +2834,161 @@ ConvolutionOperand paddedConvolutionOperand(const PaddedRaggedSequence& value, u
     return ConvolutionOperand(value.paddedValuesForWidth(width_capacity), value.paddedDimensionsForWidth(width_capacity));
 }
 
-std::shared_ptr<CompiledConvolution> makeT7r5DenseConvolutionDescriptor(const CompiledRaggedConv1dCausal& ragged) {
+// The [B, C, 1, W] cuDNN geometry of a stride-1 causal Conv1D.
+ConvolutionSpatial2d raggedCausalConv1dSpatial(uint64_t kernel_width, int32_t dilation) {
+    const ConvolutionSpatial1d causal = ConvolutionSpatial1d::causal(kernel_width, 1, dilation);
     ConvolutionSpatial2d spatial;
-    spatial.stride_h = 1;
-    spatial.stride_w = 1;
-    spatial.dilation_h = 1;
-    spatial.dilation_w = ragged.dilation;
-    spatial.pre_padding_h = 0;
-    spatial.post_padding_h = 0;
-    const ConvolutionSpatial1d causal = ConvolutionSpatial1d::causal(ragged.kernel_width, 1, ragged.dilation);
+    spatial.dilation_w = dilation;
     spatial.pre_padding_w = causal.pre_padding;
     spatial.post_padding_w = causal.post_padding;
-    return std::make_shared<CompiledConvolution>(spatial,
-                                                 ragged.input_dtype,
-                                                 ragged.filter_dtype,
-                                                 ragged.output_dtype,
-                                                 ragged.compute_dtype,
-                                                 ragged.groups);
+    return spatial;
 }
 
-void allocateT7r5Workspace(RaggedConv1dPaddedForwardState& state,
-                           const Stream& stream,
-                           uint64_t required_bytes) {
-    state.cudnn_workspace_bytes = required_bytes;
-    state.cudnn_workspace = StageScratch::leased(stream,
-                                                 required_bytes,
-                                                 "ragged_conv1d_padded_cudnn_forward",
-                                                 "single max cuDNN workspace across placement-built padded-width plans");
+void requireRaggedConv1dCudnnDTypes(DataType a, DataType b, DataType c, const char* direction) {
+    if (!raggedConv1dCudnnDTypeSupported(a) || !raggedConv1dCudnnDTypeSupported(b) || !raggedConv1dCudnnDTypeSupported(c)) {
+        throw std::runtime_error(std::string("Ragged Conv1D padded cuDNN ") + direction +
+                                 " supports FP16, BF16, and FP32 dtypes; no alternate convolution backend is used.");
+    }
 }
 
-void buildT7r5PlanFamily(RaggedConv1dPaddedForwardState& state,
-                         const CompiledRaggedConv1dCausal& compiled,
-                         const Tensor& filter,
-                         const Stream& stream) {
-    if (!t7r5CudnnValueDTypeSupported(compiled.input_dtype) ||
-        !t7r5CudnnValueDTypeSupported(compiled.filter_dtype) ||
-        !t7r5CudnnValueDTypeSupported(compiled.output_dtype)) {
-        throw std::runtime_error(
-            "Ragged Conv1D padded cuDNN forward currently supports FP16, BF16, and FP32 value/filter/output dtypes; "
-            "no alternate convolution backend is used.");
-    }
-    if (!state.input_padded || !state.output_padded) {
-        throw std::runtime_error("T8A ragged Conv1D requires preallocated padded input and output values.");
-    }
-    if (state.width_capacity_family.empty()) {
-        throw std::runtime_error("Ragged Conv1D placement produced an empty width-capacity family.");
-    }
-
-    state.filter_2d = filter;
-    state.filter_2d.reshape(
-        {compiled.output_channels, compiled.input_channels / compiled.groups, 1, compiled.kernel_width});
-    state.dense_convolution = makeT7r5DenseConvolutionDescriptor(compiled);
-
+// Builds the family's plans, one per placement-time width (build_plan(width) builds the plan at width W), and leases
+// one workspace as large as the largest plan's.
+template <typename BuildPlan>
+void buildRaggedConv1dPlanFamily(RaggedConv1dPlanFamily& family,
+                                 uint64_t max_values_per_row,
+                                 const Stream& stream,
+                                 const char* category,
+                                 BuildPlan&& build_plan) {
+    family.widths = makeRaggedConv1dWidthCapacities(max_values_per_row);
     uint64_t max_workspace_bytes = 0;
-    for (uint64_t width_capacity : state.width_capacity_family) {
-        // Build every cuDNN plan against the width-W batch of the retained
-        // backing storage. Stamping must not change the runtime-selected W or
-        // active population carried by either retained physical value. This is
-        // the same non-mutating placement-time contract used by dgrad/wgrad.
-        const ConvolutionOperand padded_input = paddedConvolutionOperand(*state.input_padded, width_capacity);
-        const ConvolutionOperand padded_output = paddedConvolutionOperand(*state.output_padded, width_capacity);
-        std::shared_ptr<BuiltConvolution> built =
-            StampedEquation::buildConvolution(state.dense_convolution,
-                                              padded_input,
-                                              state.filter_2d,
-                                              padded_output,
-                                              stream,
-                                              padded_input.getPlacement().getDeviceNum());
+    for (uint64_t width : family.widths) {
+        std::shared_ptr<BuiltConvolution> built = build_plan(width);
         if (!built) {
-            throw std::runtime_error("Ragged Conv1D placement failed to build a cuDNN convolution plan.");
+            throw std::runtime_error(std::string("Ragged Conv1D placement failed to build a cuDNN plan for ") + category + ".");
         }
         max_workspace_bytes = std::max(max_workspace_bytes, static_cast<uint64_t>(built->workspace_bytes));
-        state.prebuilt_convolutions.push_back(std::move(built));
+        family.plans.push_back(std::move(built));
     }
-
-    if (state.prebuilt_convolutions.size() != state.width_capacity_family.size()) {
-        throw std::runtime_error("Ragged Conv1D placement did not prebuild the complete width-capacity plan family.");
-    }
-
-    allocateT7r5Workspace(state, stream, max_workspace_bytes);
+    family.workspace_bytes = max_workspace_bytes;
+    family.workspace = StageScratch::leased(
+        stream, max_workspace_bytes, category, "single max cuDNN workspace across placement-built padded-width plans");
 }
 
-void prepareT7r5OutputForRetainedInput(RaggedConv1dPaddedForwardState& state,
-                                        const CompiledRaggedConv1dCausal& compiled) {
-    if (!state.input_padded || !state.output_padded || !state.dense_convolution ||
-        state.prebuilt_convolutions.size() != state.width_capacity_family.size()) {
-        throw std::runtime_error(
-            "Ragged Conv1D padded cuDNN plan family was not completely prepared during stamping.");
+// The prebuilt plan for the width a retained padded value selected.
+const std::shared_ptr<BuiltConvolution>& raggedConv1dPlanForWidth(const RaggedConv1dPlanFamily& family, uint64_t width) {
+    const auto it = std::lower_bound(family.widths.begin(), family.widths.end(), width);
+    if (it == family.widths.end() || *it != width) {
+        throw std::runtime_error("Ragged Conv1D runtime selected a width outside its placement-time capacity family.");
     }
-
-    // T8A selects W exactly once when a packed value enters a retained padded
-    // region. Compatible producers preserve that selected physical width in
-    // their output value, so downstream Conv1D stages must not independently
-    // re-read extent metadata or re-select a shape.
-    const PaddedRaggedSequencePlan& input_plan = state.input_padded->getPlan();
-    if (input_plan.valuesDataType != compiled.input_dtype || input_plan.offsetsDataType != compiled.offset_dtype ||
-        input_plan.batchSize != compiled.batch_size || input_plan.maxTotalValues != compiled.max_active_values ||
-        input_plan.maxValuesPerRow != compiled.max_values_per_row || input_plan.channels != compiled.input_channels) {
-        throw std::runtime_error("Ragged Conv1D retained input plan does not match its compiled representation.");
-    }
-    if (input_plan.widthCapacity != 0) {
-        const auto capacity = std::lower_bound(
-            state.width_capacity_family.begin(), state.width_capacity_family.end(), input_plan.widthCapacity);
-        if (capacity == state.width_capacity_family.end() || *capacity != input_plan.widthCapacity) {
-            throw std::runtime_error(
-                "Ragged Conv1D retained input selected a width outside its placement-time capacity family.");
-        }
-        const uint64_t dense_value_capacity =
-            t7r5CheckedMul(input_plan.batchSize, input_plan.widthCapacity, "retained padded B*W capacity");
-        if (input_plan.activeValues > dense_value_capacity) {
-            throw std::runtime_error(
-                "Ragged Conv1D retained input active population exceeds its selected padded width capacity.");
-        }
-    } else if (input_plan.activeValues != 0) {
-        throw std::runtime_error("Ragged Conv1D retained width-0 input cannot contain active values.");
-    }
-
-    PaddedRaggedSequencePlan output_plan =
-        makeT7r5StructuralPaddedPlan(compiled, compiled.output_channels, compiled.output_dtype, input_plan.widthCapacity);
-    output_plan.activeValues = input_plan.activeValues;
-    state.output_padded->reconfigure(std::move(output_plan));
+    return family.plans[static_cast<size_t>(it - family.widths.begin())];
 }
 
-std::shared_ptr<BuiltConvolution> t7r5PrebuiltConvolutionForWidth(const RaggedConv1dPaddedForwardState& state,
-                                                                 uint64_t width_capacity) {
-    const auto capacity =
-        std::lower_bound(state.width_capacity_family.begin(), state.width_capacity_family.end(), width_capacity);
-    if (capacity == state.width_capacity_family.end() || *capacity != width_capacity) {
-        throw std::runtime_error(
-            "Ragged Conv1D runtime selected a width outside its placement-time capacity family.");
-    }
-    const size_t plan_index = static_cast<size_t>(capacity - state.width_capacity_family.begin());
-    if (plan_index >= state.prebuilt_convolutions.size() || !state.prebuilt_convolutions[plan_index]) {
-        throw std::runtime_error(
-            "Ragged Conv1D runtime selected a width whose cuDNN plan was not prebuilt during stamping.");
-    }
-    return state.prebuilt_convolutions[plan_index];
-}
-
-void allocateT9aWorkspace(RaggedConv1dPaddedBackwardDataState& state,
-                          const Stream& stream,
-                          uint64_t required_bytes) {
-    state.cudnn_workspace_bytes = required_bytes;
-    state.cudnn_workspace = StageScratch::leased(stream,
-                                                 required_bytes,
-                                                 "ragged_conv1d_padded_cudnn_backward_data",
-                                                 "single max cuDNN workspace across placement-built padded-width dgrad plans");
-}
-
-void buildT9aDgradPlanFamily(RaggedConv1dPaddedBackwardDataState& state,
-                             const CompiledRaggedConv1dCausalBackwardData& compiled,
-                             const Tensor& filter,
-                             const Stream& stream) {
-    if (!t7r5CudnnValueDTypeSupported(compiled.filter_dtype) ||
-        !t7r5CudnnValueDTypeSupported(compiled.grad_output_dtype) ||
-        !t7r5CudnnValueDTypeSupported(compiled.output_dtype)) {
-        throw std::runtime_error(
-            "Ragged Conv1D padded cuDNN dgrad currently supports FP16, BF16, and FP32 dtypes; no alternate backend is used.");
-    }
-    if (!state.grad_output_padded || !state.output_padded) {
-        throw std::runtime_error("T9A ragged Conv1D dgrad requires retained dY and padded dX.");
-    }
-    if (state.width_capacity_family.empty()) {
-        throw std::runtime_error("Ragged Conv1D dgrad placement produced an empty width-capacity family.");
-    }
-
-    state.filter_2d = filter;
-    state.filter_2d.reshape(
-        {compiled.output_channels, compiled.input_channels / compiled.groups, 1, compiled.kernel_width});
-    state.dense_dgrad = makeT9aDenseDgradDescriptor(compiled);
-
-    uint64_t max_workspace_bytes = 0;
-    for (uint64_t width_capacity : state.width_capacity_family) {
-        // Build every cuDNN plan directly against the retained backing storage,
-        // without changing the runtime-selected representation plan.
-        const ConvolutionOperand padded_dy = paddedConvolutionOperand(*state.grad_output_padded, width_capacity);
-        const ConvolutionOperand padded_dx = paddedConvolutionOperand(*state.output_padded, width_capacity);
-        std::shared_ptr<BuiltConvolution> built = StampedEquation::buildConvolutionBackward(
-            state.dense_dgrad,
-            state.filter_2d,
-            padded_dy,
-            padded_dx,
-            stream,
-            padded_dx.getPlacement().getDeviceNum());
-        if (!built) {
-            throw std::runtime_error("Ragged Conv1D dgrad placement failed to build a cuDNN backward-data plan.");
-        }
-        max_workspace_bytes = std::max(max_workspace_bytes, static_cast<uint64_t>(built->workspace_bytes));
-        state.prebuilt_dgrads.push_back(std::move(built));
-    }
-
-    if (state.prebuilt_dgrads.size() != state.width_capacity_family.size()) {
-        throw std::runtime_error("Ragged Conv1D dgrad placement did not prebuild the complete width-capacity plan family.");
-    }
-    allocateT9aWorkspace(state, stream, max_workspace_bytes);
-}
-
-void prepareT9aDgradForRetainedGradOutput(RaggedConv1dPaddedBackwardDataState& state,
-                                           const CompiledRaggedConv1dCausalBackwardData& compiled) {
-    if (!state.grad_output_padded || !state.output_padded || !state.dense_dgrad ||
-        state.prebuilt_dgrads.size() != state.width_capacity_family.size()) {
-        throw std::runtime_error("Ragged Conv1D dgrad plan family was not completely prepared during stamping.");
-    }
-
-    // The retained dY already carries the region's selected W. dgrad must inherit
-    // it verbatim; independently re-reading the partition would violate the T8A
-    // one-width-per-retained-region contract.
-    const PaddedRaggedSequencePlan& dy_plan = state.grad_output_padded->getPlan();
-    if (dy_plan.valuesDataType != compiled.grad_output_dtype || dy_plan.offsetsDataType != compiled.offset_dtype ||
-        dy_plan.batchSize != compiled.batch_size || dy_plan.maxTotalValues != compiled.max_active_values ||
-        dy_plan.maxValuesPerRow != compiled.max_values_per_row || dy_plan.channels != compiled.output_channels) {
-        throw std::runtime_error("Ragged Conv1D dgrad retained dY plan does not match its compiled representation.");
-    }
-    if (dy_plan.widthCapacity != 0) {
-        const auto capacity =
-            std::lower_bound(state.width_capacity_family.begin(), state.width_capacity_family.end(), dy_plan.widthCapacity);
-        if (capacity == state.width_capacity_family.end() || *capacity != dy_plan.widthCapacity) {
-            throw std::runtime_error("Ragged Conv1D dgrad retained dY selected W outside its placement-time family.");
-        }
-        const uint64_t dense_value_capacity =
-            t7r5CheckedMul(dy_plan.batchSize, dy_plan.widthCapacity, "T9A retained padded dY B*W capacity");
-        if (dy_plan.activeValues > dense_value_capacity) {
-            throw std::runtime_error("Ragged Conv1D dgrad active dY population exceeds its selected padded width.");
-        }
-    } else if (dy_plan.activeValues != 0) {
-        throw std::runtime_error("Ragged Conv1D dgrad width-0 dY cannot contain active values.");
-    }
-
-    PaddedRaggedSequencePlan dx_plan = makeStructuralPaddedPlan(compiled.padded_output_layout, dy_plan.widthCapacity);
-    dx_plan.activeValues = dy_plan.activeValues;
-    state.output_padded->reconfigure(std::move(dx_plan));
-}
-
-std::shared_ptr<BuiltConvolution> t9aPrebuiltDgradForWidth(const RaggedConv1dPaddedBackwardDataState& state,
-                                                           uint64_t width_capacity) {
-    const auto capacity =
-        std::lower_bound(state.width_capacity_family.begin(), state.width_capacity_family.end(), width_capacity);
-    if (capacity == state.width_capacity_family.end() || *capacity != width_capacity) {
-        throw std::runtime_error("Ragged Conv1D dgrad runtime selected W outside its placement-time family.");
-    }
-    const size_t plan_index = static_cast<size_t>(capacity - state.width_capacity_family.begin());
-    if (plan_index >= state.prebuilt_dgrads.size() || !state.prebuilt_dgrads[plan_index]) {
-        throw std::runtime_error("Ragged Conv1D dgrad selected W whose cuDNN plan was not prebuilt during stamping.");
-    }
-    return state.prebuilt_dgrads[plan_index];
-}
-
-void allocateT9bWorkspace(RaggedConv1dPaddedBackwardFilterState& state,
-                          const Stream& stream,
-                          uint64_t required_bytes) {
-    state.cudnn_workspace_bytes = required_bytes;
-    state.cudnn_workspace = StageScratch::leased(stream,
-                                                 required_bytes,
-                                                 "ragged_conv1d_padded_cudnn_backward_filter",
-                                                 "single max cuDNN workspace across placement-built padded-width wgrad plans");
-}
-
-void buildT9bWgradPlanFamily(RaggedConv1dPaddedBackwardFilterState& state,
-                             const CompiledRaggedConv1dCausalBackwardFilter& compiled,
-                             const Tensor& output,
-                             const Stream& stream) {
-    if (!t7r5CudnnValueDTypeSupported(compiled.input_dtype) ||
-        !t7r5CudnnValueDTypeSupported(compiled.grad_output_dtype) ||
-        !t7r5CudnnValueDTypeSupported(compiled.output_dtype)) {
-        throw std::runtime_error(
-            "Ragged Conv1D padded cuDNN wgrad currently supports FP16, BF16, and FP32 dtypes; no alternate backend is used.");
-    }
-    if (!state.input_padded || !state.grad_output_padded) {
-        throw std::runtime_error("T9B ragged Conv1D wgrad requires retained X and dY.");
-    }
-    state.dense_wgrad = makeT9bDenseWgradDescriptor(compiled);
-    Tensor output_2d = output;
-    output_2d.reshape({compiled.output_channels, compiled.input_channels / compiled.groups, 1, compiled.kernel_width});
-    uint64_t max_workspace_bytes = 0;
-    for (uint64_t width_capacity : state.width_capacity_family) {
-        // Build directly against retained X/dY storage without changing either
-        // value's runtime-selected W.
-        const ConvolutionOperand x = paddedConvolutionOperand(*state.input_padded, width_capacity);
-        const ConvolutionOperand dy = paddedConvolutionOperand(*state.grad_output_padded, width_capacity);
-        std::shared_ptr<BuiltConvolution> built = StampedEquation::buildConvolutionBackward(
-            state.dense_wgrad, x, dy, output_2d, stream, output.getPlacement().getDeviceNum());
-        if (!built) throw std::runtime_error("Ragged Conv1D wgrad placement failed to build a cuDNN backward-filter plan.");
-        max_workspace_bytes = std::max(max_workspace_bytes, static_cast<uint64_t>(built->workspace_bytes));
-        state.prebuilt_wgrads.push_back(std::move(built));
-    }
-    if (state.prebuilt_wgrads.size() != state.width_capacity_family.size()) {
-        throw std::runtime_error("Ragged Conv1D wgrad placement did not prebuild the complete width-capacity plan family.");
-    }
-    allocateT9bWorkspace(state, stream, max_workspace_bytes);
-}
-
-void prepareT9bWgradForRetainedInputs(RaggedConv1dPaddedBackwardFilterState& state,
-                                       const CompiledRaggedConv1dCausalBackwardFilter& compiled) {
-    const PaddedRaggedSequencePlan& x_plan = state.input_padded->getPlan();
-    const PaddedRaggedSequencePlan& dy_plan = state.grad_output_padded->getPlan();
-    if (x_plan.valuesDataType != compiled.input_dtype || x_plan.channels != compiled.input_channels ||
-        dy_plan.valuesDataType != compiled.grad_output_dtype || dy_plan.channels != compiled.output_channels ||
-        x_plan.offsetsDataType != compiled.offset_dtype || dy_plan.offsetsDataType != compiled.offset_dtype ||
-        x_plan.batchSize != compiled.batch_size || dy_plan.batchSize != compiled.batch_size ||
-        x_plan.maxTotalValues != compiled.max_active_values || dy_plan.maxTotalValues != compiled.max_active_values ||
-        x_plan.maxValuesPerRow != compiled.max_values_per_row || dy_plan.maxValuesPerRow != compiled.max_values_per_row) {
-        throw std::runtime_error("Ragged Conv1D wgrad retained X/dY plans do not match the compiled representation.");
-    }
-    // dY carries the backward region's selected W. Saved X must agree exactly;
-    // wgrad never independently selects a runtime width.
-    if (x_plan.widthCapacity != dy_plan.widthCapacity || x_plan.activeValues != dy_plan.activeValues) {
-        throw std::runtime_error("Ragged Conv1D wgrad retained X and dY must share selected W and active population.");
-    }
-    if (dy_plan.widthCapacity != 0) {
-        const auto it = std::lower_bound(state.width_capacity_family.begin(), state.width_capacity_family.end(), dy_plan.widthCapacity);
-        if (it == state.width_capacity_family.end() || *it != dy_plan.widthCapacity) {
-            throw std::runtime_error("Ragged Conv1D wgrad selected W outside its placement-time family.");
-        }
-        const uint64_t dense_value_capacity =
-            t7r5CheckedMul(dy_plan.batchSize, dy_plan.widthCapacity, "T9B retained padded B*W capacity");
-        if (dy_plan.activeValues > dense_value_capacity) {
-            throw std::runtime_error("Ragged Conv1D wgrad active population exceeds its selected padded width.");
-        }
-    } else if (dy_plan.activeValues != 0) {
-        throw std::runtime_error("Ragged Conv1D wgrad width-0 inputs cannot contain active values.");
-    }
-}
-
-std::shared_ptr<BuiltConvolution> t9bPrebuiltWgradForWidth(const RaggedConv1dPaddedBackwardFilterState& state,
-                                                           uint64_t width_capacity) {
-    const auto it = std::lower_bound(state.width_capacity_family.begin(), state.width_capacity_family.end(), width_capacity);
-    if (it == state.width_capacity_family.end() || *it != width_capacity) {
-        throw std::runtime_error("Ragged Conv1D wgrad runtime selected W outside its placement-time family.");
-    }
-    const size_t index = static_cast<size_t>(it - state.width_capacity_family.begin());
-    if (index >= state.prebuilt_wgrads.size() || !state.prebuilt_wgrads[index]) {
-        throw std::runtime_error("Ragged Conv1D wgrad selected W whose cuDNN plan was not prebuilt during stamping.");
-    }
-    return state.prebuilt_wgrads[index];
-}
-
-void validatePaddedLayoutMatches(const PaddedRaggedSequence& value,
-                                 const CompiledPaddedRaggedSequenceLayout& layout,
-                                 const char* role) {
+// Checks a retained padded value against its compiled layout and the family before a stage reads it. A retained region
+// selects its width once, where the packed value enters it; every stage in the region inherits that width.
+void requireRetainedPaddedValue(const PaddedRaggedSequence& value,
+                                const CompiledPaddedRaggedSequenceLayout& layout,
+                                const RaggedConv1dPlanFamily& family,
+                                const char* role) {
+    validatePaddedLayoutMatches(value, layout, role);
     const PaddedRaggedSequencePlan& plan = value.getPlan();
-    if (plan.valuesDataType != layout.values_dtype || plan.offsetsDataType != layout.offset_dtype ||
-        plan.batchSize != layout.batch_size || plan.maxTotalValues != layout.max_total_values ||
-        plan.maxValuesPerRow != layout.max_values_per_row || plan.channels != layout.channels) {
-        throw std::runtime_error(std::string("T8A padded ragged ") + role + " does not match its compiled representation.");
+    if (plan.widthCapacity == 0) {
+        if (plan.activeValues != 0)
+            throw std::runtime_error(std::string("Ragged Conv1D width-0 ") + role + " cannot contain active values.");
+        return;
     }
+    (void)raggedConv1dPlanForWidth(family, plan.widthCapacity);
+    if (plan.activeValues > paddedRaggedCheckedMul(plan.batchSize, plan.widthCapacity, "padded ragged B*W capacity")) {
+        throw std::runtime_error(std::string("Ragged Conv1D ") + role + " active population exceeds its selected padded width.");
+    }
+}
+
+// Gives the padded output the input's selected width and active population.
+void reconfigurePaddedOutputLike(PaddedRaggedSequence& output,
+                                 const CompiledPaddedRaggedSequenceLayout& output_layout,
+                                 const PaddedRaggedSequencePlan& input_plan) {
+    PaddedRaggedSequencePlan output_plan = makeStructuralPaddedPlan(output_layout, input_plan.widthCapacity);
+    output_plan.activeValues = input_plan.activeValues;
+    output.reconfigure(std::move(output_plan));
+}
+
+void buildRaggedConv1dForwardPlans(RaggedConv1dPaddedForwardState& state,
+                                   const CompiledRaggedConv1dCausal& compiled,
+                                   const Tensor& filter,
+                                   const Stream& stream) {
+    requireRaggedConv1dCudnnDTypes(compiled.input_dtype, compiled.filter_dtype, compiled.output_dtype, "forward");
+    state.filter_2d = filter;
+    state.filter_2d.reshape({compiled.output_channels, compiled.input_channels / compiled.groups, 1, compiled.kernel_width});
+    state.dense_convolution = std::make_shared<CompiledConvolution>(raggedCausalConv1dSpatial(compiled.kernel_width, compiled.dilation),
+                                                                    compiled.input_dtype,
+                                                                    compiled.filter_dtype,
+                                                                    compiled.output_dtype,
+                                                                    compiled.compute_dtype,
+                                                                    compiled.groups);
+    // Each plan is built against the width-W batch of the retained storage. Stamping does not change either value's
+    // runtime-selected W or active population.
+    buildRaggedConv1dPlanFamily(state.plans, compiled.max_values_per_row, stream, "ragged_conv1d_padded_cudnn_forward", [&](uint64_t width) {
+        const ConvolutionOperand x = paddedConvolutionOperand(*state.input_padded, width);
+        const ConvolutionOperand y = paddedConvolutionOperand(*state.output_padded, width);
+        return StampedEquation::buildConvolution(
+            state.dense_convolution, x, state.filter_2d, y, stream, x.getPlacement().getDeviceNum());
+    });
+}
+
+void buildRaggedConv1dBackwardDataPlans(RaggedConv1dPaddedBackwardDataState& state,
+                                        const CompiledRaggedConv1dCausalBackwardData& compiled,
+                                        const Tensor& filter,
+                                        const Stream& stream) {
+    requireRaggedConv1dCudnnDTypes(compiled.filter_dtype, compiled.grad_output_dtype, compiled.output_dtype, "data gradient");
+    state.filter_2d = filter;
+    state.filter_2d.reshape({compiled.output_channels, compiled.input_channels / compiled.groups, 1, compiled.kernel_width});
+    state.dense_dgrad = std::make_shared<CompiledConvolutionBackward>(ExprOp::CONV2D_BACKWARD_DATA,
+                                                                      raggedCausalConv1dSpatial(compiled.kernel_width, compiled.dilation),
+                                                                      compiled.filter_dtype,
+                                                                      compiled.grad_output_dtype,
+                                                                      compiled.output_dtype,
+                                                                      compiled.compute_dtype,
+                                                                      std::vector<uint64_t>{},
+                                                                      compiled.groups);
+    buildRaggedConv1dPlanFamily(state.plans, compiled.max_values_per_row, stream, "ragged_conv1d_padded_cudnn_backward_data", [&](uint64_t width) {
+        const ConvolutionOperand dy = paddedConvolutionOperand(*state.grad_output_padded, width);
+        const ConvolutionOperand dx = paddedConvolutionOperand(*state.output_padded, width);
+        return StampedEquation::buildConvolutionBackward(
+            state.dense_dgrad, state.filter_2d, dy, dx, stream, dx.getPlacement().getDeviceNum());
+    });
+}
+
+void buildRaggedConv1dBackwardFilterPlans(RaggedConv1dPaddedBackwardFilterState& state,
+                                          const CompiledRaggedConv1dCausalBackwardFilter& compiled,
+                                          const Tensor& output,
+                                          const Stream& stream) {
+    requireRaggedConv1dCudnnDTypes(compiled.input_dtype, compiled.grad_output_dtype, compiled.output_dtype, "filter gradient");
+    const std::vector<uint64_t> filter_2d_dimensions = {
+        compiled.output_channels, compiled.input_channels / compiled.groups, 1, compiled.kernel_width};
+    state.dense_wgrad = std::make_shared<CompiledConvolutionBackward>(ExprOp::CONV2D_BACKWARD_FILTER,
+                                                                      raggedCausalConv1dSpatial(compiled.kernel_width, compiled.dilation),
+                                                                      compiled.input_dtype,
+                                                                      compiled.grad_output_dtype,
+                                                                      compiled.output_dtype,
+                                                                      compiled.compute_dtype,
+                                                                      filter_2d_dimensions,
+                                                                      compiled.groups);
+    Tensor output_2d = output;
+    output_2d.reshape(filter_2d_dimensions);
+    buildRaggedConv1dPlanFamily(state.plans, compiled.max_values_per_row, stream, "ragged_conv1d_padded_cudnn_backward_filter", [&](uint64_t width) {
+        const ConvolutionOperand x = paddedConvolutionOperand(*state.input_padded, width);
+        const ConvolutionOperand dy = paddedConvolutionOperand(*state.grad_output_padded, width);
+        return StampedEquation::buildConvolutionBackward(
+            state.dense_wgrad, x, dy, output_2d, stream, output.getPlacement().getDeviceNum());
+    });
+}
+
+RaggedConv1dStageDiagnostic planFamilyDiagnostic(const RaggedConv1dPlanFamily& family) {
+    RaggedConv1dStageDiagnostic out;
+    out.cudnn_workspace_bytes = family.workspace_bytes;
+    out.cudnn_workspace_state_id = family.workspace.identity();
+    out.width_capacity_count = family.widths.size();
+    out.prebuilt_cudnn_plan_count = family.plans.size();
+    return out;
 }
 
 }  // namespace
@@ -3493,10 +3251,10 @@ StampedPaddedRaggedPointwise::StampedPaddedRaggedPointwise(
 
     const PaddedRaggedSequencePlan& structural_plan = (*first_input_it)->getPlan();
     for (uint64_t width_capacity : width_capacities) {
-        const uint64_t physical_numel = t7r5CheckedMul(
-            t7r5CheckedMul(structural_plan.batchSize, structural_plan.channels, "T8B padded pointwise B*C"),
+        const uint64_t physical_numel = paddedRaggedCheckedMul(
+            paddedRaggedCheckedMul(structural_plan.batchSize, structural_plan.channels, "Padded pointwise B*C"),
             width_capacity,
-            "T8B padded pointwise B*C*W");
+            "Padded pointwise B*C*W");
         if (physical_numel == 0 || physical_numel > UINT32_MAX) {
             throw std::invalid_argument(
                 "StampedPaddedRaggedPointwise placement-time physical element count must fit uint32_t.");
@@ -3609,9 +3367,9 @@ void StampedPaddedRaggedPointwise::runOn(
         throw std::runtime_error("Padded-ragged pointwise width-0 input cannot contain active values.");
     }
     if (source_plan.widthCapacity != 0 &&
-        source_plan.activeValues > t7r5CheckedMul(source_plan.batchSize,
+        source_plan.activeValues > paddedRaggedCheckedMul(source_plan.batchSize,
                                                    source_plan.widthCapacity,
-                                                   "T8B padded pointwise B*W active capacity")) {
+                                                   "Padded pointwise B*W active capacity")) {
         throw std::runtime_error(
             "Padded-ragged pointwise active_value_count exceeds B * selected_width_capacity.");
     }
@@ -3626,19 +3384,19 @@ void StampedPaddedRaggedPointwise::runOn(
             plan.activeValues != source_plan.activeValues || plan.widthCapacity != source_plan.widthCapacity ||
             padded_inputs[i]->getRowOffsets() != source->getRowOffsets()) {
             throw std::runtime_error(
-                "T8B padded-ragged pointwise inputs must share one row partition, channel width, active population, and selected W.");
+                "Padded-ragged pointwise inputs must share one row partition, channel width, active population, and selected W.");
         }
     }
 
     for (const auto& output : padded_outputs) {
         if (!output) {
-            throw std::runtime_error("T8B padded-ragged pointwise output is missing its physical value.");
+            throw std::runtime_error("Padded-ragged pointwise output is missing its physical value.");
         }
         const PaddedRaggedSequencePlan& old_plan = output->getPlan();
         if (old_plan.batchSize != source_plan.batchSize || old_plan.maxTotalValues != source_plan.maxTotalValues ||
             old_plan.maxValuesPerRow != source_plan.maxValuesPerRow || old_plan.channels != source_plan.channels ||
             output->getRowOffsets() != source->getRowOffsets()) {
-            throw std::runtime_error("T8B padded-ragged pointwise output does not preserve the input row partition/layout.");
+            throw std::runtime_error("Padded-ragged pointwise output does not preserve the input row partition/layout.");
         }
         PaddedRaggedSequencePlan output_plan = makeStructuralPaddedPlan(
             CompiledPaddedRaggedSequenceLayout{old_plan.valuesDataType,
@@ -3673,7 +3431,7 @@ void StampedPaddedRaggedPointwise::runOn(
     auto invocation_it = invocation_by_width.find(source_plan.widthCapacity);
     if (invocation_it == invocation_by_width.end() || !invocation_it->second) {
         throw std::runtime_error(
-            "T8B padded-ragged pointwise selected a runtime W that was not pre-stamped at placement.");
+            "Padded-ragged pointwise selected a runtime W that was not pre-stamped at placement.");
     }
     if (runtime_scalars.empty()) {
         invocation_it->second->runOn(run_stream);
@@ -3707,16 +3465,14 @@ StampedRaggedConv1dCausal::StampedRaggedConv1dCausal(std::shared_ptr<CompiledRag
         throw std::runtime_error("Ragged causal Conv1D requires dense filter and offsets tensors.");
     }
     if (padded_input->getRowOffsets() != row_offsets || padded_output->getRowOffsets() != row_offsets) {
-        throw std::runtime_error("T8A retained ragged Conv1D values must share the exact canonical offsets tensor.");
+        throw std::runtime_error("Retained ragged Conv1D values must share the exact canonical offsets tensor.");
     }
     validatePaddedLayoutMatches(*padded_input, compiled_ragged_conv1d_causal->padded_input_layout, "Conv1D input");
     validatePaddedLayoutMatches(*padded_output, compiled_ragged_conv1d_causal->padded_output_layout, "Conv1D output");
 
     padded_forward_state->input_padded = std::move(padded_input);
     padded_forward_state->output_padded = std::move(padded_output);
-    padded_forward_state->width_capacity_family =
-        makeRaggedConv1dWidthCapacities(compiled_ragged_conv1d_causal->max_values_per_row);
-    buildT7r5PlanFamily(*padded_forward_state, *compiled_ragged_conv1d_causal, filter, stream);
+    buildRaggedConv1dForwardPlans(*padded_forward_state, *compiled_ragged_conv1d_causal, filter, stream);
 }
 
 uint32_t StampedRaggedConv1dCausal::gpuNum() const {
@@ -3758,7 +3514,7 @@ std::optional<uint64_t> StampedRaggedConv1dCausal::runtimeLogicalByteCount(uint6
         }
 
         uint64_t bytes = logicalTensorBytesForElements(
-            t7r5CheckedMul(active_values.value(), conv.input_channels, "RaggedConv1d forward input elements"),
+            paddedRaggedCheckedMul(active_values.value(), conv.input_channels, "RaggedConv1d forward input elements"),
             conv.input_dtype,
             "StampedRaggedConv1dCausal::runtimeLogicalByteCount input");
         const uint64_t filter_elements = logicalRaggedConv1dFilterElements(
@@ -3771,7 +3527,7 @@ std::optional<uint64_t> StampedRaggedConv1dCausal::runtimeLogicalByteCount(uint6
         bytes = raggedFlopCheckedAdd(
             bytes,
             logicalTensorBytesForElements(
-                t7r5CheckedMul(active_values.value(), conv.output_channels, "RaggedConv1d forward output elements"),
+                paddedRaggedCheckedMul(active_values.value(), conv.output_channels, "RaggedConv1d forward output elements"),
                 conv.output_dtype,
                 "StampedRaggedConv1dCausal::runtimeLogicalByteCount output"),
             "StampedRaggedConv1dCausal::runtimeLogicalByteCount output");
@@ -3797,42 +3553,37 @@ void StampedRaggedConv1dCausal::runOn(Stream& run_stream) const {
     }
 
     RaggedConv1dPaddedForwardState& state = *padded_forward_state;
-    prepareT7r5OutputForRetainedInput(state, *compiled_ragged_conv1d_causal);
+    const CompiledRaggedConv1dCausal& compiled = *compiled_ragged_conv1d_causal;
+    requireRetainedPaddedValue(*state.input_padded, compiled.padded_input_layout, state.plans, "Conv1D input");
+    const PaddedRaggedSequencePlan& input_plan = state.input_padded->getPlan();
+    reconfigurePaddedOutputLike(*state.output_padded, compiled.padded_output_layout, input_plan);
 
-    const uint64_t width_capacity = state.input_padded->getPlan().widthCapacity;
+    const uint64_t width_capacity = input_plan.widthCapacity;
     if (width_capacity == 0) {
         return;
     }
-
-    std::shared_ptr<BuiltConvolution> built = t7r5PrebuiltConvolutionForWidth(state, width_capacity);
-    const ConvolutionOperand padded_input = paddedConvolutionOperand(*state.input_padded, width_capacity);
-    const ConvolutionOperand padded_output = paddedConvolutionOperand(*state.output_padded, width_capacity);
     StampedConvolution padded_convolution(state.dense_convolution,
-                                          built,
-                                          padded_input,
+                                          raggedConv1dPlanForWidth(state.plans, width_capacity),
+                                          paddedConvolutionOperand(*state.input_padded, width_capacity),
                                           state.filter_2d,
-                                          padded_output,
+                                          paddedConvolutionOperand(*state.output_padded, width_capacity),
                                           run_stream,
-                                          state.cudnn_workspace);
+                                          state.plans.workspace);
     padded_convolution.runOn(run_stream);
 }
 
 void StampedRaggedConv1dCausal::privatizeScratchForGraphCapture() const {
     if (padded_forward_state) {
-        padded_forward_state->cudnn_workspace.privatize("ragged_conv1d_padded_cudnn_forward_graph_capture");
+        padded_forward_state->plans.workspace.privatize("ragged_conv1d_padded_cudnn_forward_graph_capture");
     }
 }
 
 RaggedConv1dStageDiagnostic StampedRaggedConv1dCausal::diagnostic() const {
-    RaggedConv1dStageDiagnostic out;
     if (!padded_forward_state) {
-        return out;
+        return {};
     }
     const RaggedConv1dPaddedForwardState& state = *padded_forward_state;
-    out.cudnn_workspace_bytes = state.cudnn_workspace_bytes;
-    out.cudnn_workspace_state_id = state.cudnn_workspace.identity();
-    out.width_capacity_count = state.width_capacity_family.size();
-    out.prebuilt_cudnn_plan_count = state.prebuilt_convolutions.size();
+    RaggedConv1dStageDiagnostic out = planFamilyDiagnostic(state.plans);
     if (!state.input_padded || !state.output_padded) {
         return out;
     }
@@ -3872,7 +3623,7 @@ StampedRaggedConv1dCausalBackwardData::StampedRaggedConv1dCausalBackwardData(
         throw std::runtime_error("Ragged Conv1D backward-data requires dense filter and offsets tensors.");
     }
     if (padded_grad_output->getRowOffsets() != row_offsets || padded_output->getRowOffsets() != row_offsets) {
-        throw std::runtime_error("T9A retained dY and dX must share the exact canonical offsets tensor.");
+        throw std::runtime_error("Ragged Conv1D backward-data retained dY and dX must share the exact canonical offsets tensor.");
     }
     const TensorPlacement placement = padded_grad_output->getPaddedValuesStorage().getPlacement();
     if (placement.getMemDevice() != TensorPlacement::MemDevices::GPU ||
@@ -3890,12 +3641,7 @@ StampedRaggedConv1dCausalBackwardData::StampedRaggedConv1dCausalBackwardData(
     RaggedConv1dPaddedBackwardDataState& state = *padded_backward_data_state;
     state.grad_output_padded = std::move(padded_grad_output);
     state.output_padded = std::move(padded_output);
-    state.width_capacity_family =
-        makeRaggedConv1dWidthCapacities(compiled_ragged_conv1d_causal_backward_data->max_values_per_row);
-    if (state.width_capacity_family.empty()) {
-        throw std::runtime_error("Ragged Conv1D dgrad requires a non-empty placement-time width family.");
-    }
-    buildT9aDgradPlanFamily(state, *compiled_ragged_conv1d_causal_backward_data, filter, stream);
+    buildRaggedConv1dBackwardDataPlans(state, *compiled_ragged_conv1d_causal_backward_data, filter, stream);
 }
 
 uint32_t StampedRaggedConv1dCausalBackwardData::gpuNum() const {
@@ -3945,14 +3691,14 @@ std::optional<uint64_t> StampedRaggedConv1dCausalBackwardData::runtimeLogicalByt
         bytes = raggedFlopCheckedAdd(
             bytes,
             logicalTensorBytesForElements(
-                t7r5CheckedMul(active_values.value(), conv.output_channels, "RaggedConv1d dgrad dY elements"),
+                paddedRaggedCheckedMul(active_values.value(), conv.output_channels, "RaggedConv1d dgrad dY elements"),
                 conv.grad_output_dtype,
                 "StampedRaggedConv1dCausalBackwardData::runtimeLogicalByteCount dY"),
             "StampedRaggedConv1dCausalBackwardData::runtimeLogicalByteCount dY");
         bytes = raggedFlopCheckedAdd(
             bytes,
             logicalTensorBytesForElements(
-                t7r5CheckedMul(active_values.value(), conv.input_channels, "RaggedConv1d dgrad dX elements"),
+                paddedRaggedCheckedMul(active_values.value(), conv.input_channels, "RaggedConv1d dgrad dX elements"),
                 conv.output_dtype,
                 "StampedRaggedConv1dCausalBackwardData::runtimeLogicalByteCount dX"),
             "StampedRaggedConv1dCausalBackwardData::runtimeLogicalByteCount dX");
@@ -3978,43 +3724,38 @@ void StampedRaggedConv1dCausalBackwardData::runOn(Stream& run_stream) const {
     }
 
     RaggedConv1dPaddedBackwardDataState& state = *padded_backward_data_state;
-    prepareT9aDgradForRetainedGradOutput(state, *compiled_ragged_conv1d_causal_backward_data);
-    const uint64_t width_capacity = state.grad_output_padded->getPlan().widthCapacity;
+    const CompiledRaggedConv1dCausalBackwardData& compiled = *compiled_ragged_conv1d_causal_backward_data;
+    requireRetainedPaddedValue(*state.grad_output_padded, compiled.padded_grad_output_layout, state.plans, "backward-data dY");
+    const PaddedRaggedSequencePlan& dy_plan = state.grad_output_padded->getPlan();
+    reconfigurePaddedOutputLike(*state.output_padded, compiled.padded_output_layout, dy_plan);
+    const uint64_t width_capacity = dy_plan.widthCapacity;
     if (width_capacity == 0) {
         return;
     }
 
-    // PRS3 guarantees that this exact retained dY generation has already had
-    // its selected inactive tail canonicalized to zero.
-    std::shared_ptr<BuiltConvolution> built = t9aPrebuiltDgradForWidth(state, width_capacity);
-    const ConvolutionOperand padded_dy = paddedConvolutionOperand(*state.grad_output_padded, width_capacity);
-    const ConvolutionOperand padded_dx = paddedConvolutionOperand(*state.output_padded, width_capacity);
+    // The sanitize stage before this one has zeroed this retained dY's inactive tail.
     StampedConvolutionBackward dgrad(state.dense_dgrad,
-                                     built,
+                                     raggedConv1dPlanForWidth(state.plans, width_capacity),
                                      state.filter_2d,
-                                     padded_dy,
-                                     padded_dx,
+                                     paddedConvolutionOperand(*state.grad_output_padded, width_capacity),
+                                     paddedConvolutionOperand(*state.output_padded, width_capacity),
                                      run_stream,
-                                     state.cudnn_workspace);
+                                     state.plans.workspace);
     dgrad.runOn(run_stream);
 }
 
 void StampedRaggedConv1dCausalBackwardData::privatizeScratchForGraphCapture() const {
     if (padded_backward_data_state) {
-        padded_backward_data_state->cudnn_workspace.privatize("ragged_conv1d_padded_cudnn_backward_data_graph_capture");
+        padded_backward_data_state->plans.workspace.privatize("ragged_conv1d_padded_cudnn_backward_data_graph_capture");
     }
 }
 
 RaggedConv1dStageDiagnostic StampedRaggedConv1dCausalBackwardData::diagnostic() const {
-    RaggedConv1dStageDiagnostic out;
     if (!padded_backward_data_state) {
-        return out;
+        return {};
     }
     const RaggedConv1dPaddedBackwardDataState& state = *padded_backward_data_state;
-    out.cudnn_workspace_bytes = state.cudnn_workspace_bytes;
-    out.cudnn_workspace_state_id = state.cudnn_workspace.identity();
-    out.width_capacity_count = state.width_capacity_family.size();
-    out.prebuilt_cudnn_plan_count = state.prebuilt_dgrads.size();
+    RaggedConv1dStageDiagnostic out = planFamilyDiagnostic(state.plans);
     if (!state.grad_output_padded || !state.output_padded) {
         return out;
     }
@@ -4054,7 +3795,7 @@ StampedRaggedConv1dCausalBackwardFilter::StampedRaggedConv1dCausalBackwardFilter
         throw std::runtime_error("Ragged Conv1D backward-filter requires dense dW and offsets tensors.");
     }
     if (padded_input->getRowOffsets() != row_offsets || padded_grad_output->getRowOffsets() != row_offsets) {
-        throw std::runtime_error("T9B retained X and dY must share the exact canonical offsets tensor.");
+        throw std::runtime_error("Ragged Conv1D backward-filter retained X and dY must share the exact canonical offsets tensor.");
     }
     validatePaddedLayoutMatches(*padded_input, c.padded_input_layout, "wgrad X");
     validatePaddedLayoutMatches(*padded_grad_output, c.padded_grad_output_layout, "wgrad dY");
@@ -4068,9 +3809,7 @@ StampedRaggedConv1dCausalBackwardFilter::StampedRaggedConv1dCausalBackwardFilter
     auto& state = *padded_backward_filter_state;
     state.input_padded = std::move(padded_input);
     state.grad_output_padded = std::move(padded_grad_output);
-    state.width_capacity_family = makeRaggedConv1dWidthCapacities(c.max_values_per_row);
-    if (state.width_capacity_family.empty()) throw std::runtime_error("Ragged Conv1D wgrad requires a non-empty width family.");
-    buildT9bWgradPlanFamily(state, c, output, stream);
+    buildRaggedConv1dBackwardFilterPlans(state, c, output, stream);
 }
 
 uint32_t StampedRaggedConv1dCausalBackwardFilter::gpuNum() const { return output.getPlacement().getDeviceNum(); }
@@ -4105,10 +3844,8 @@ std::optional<uint64_t> StampedRaggedConv1dCausalBackwardFilter::runtimeLogicalB
             return std::nullopt;
         }
 
-        // dW is an authored fixed-size parameter-gradient result. As with the
-        // LWA-4B1 dScale rule, an empty semantic prefix still produces the
-        // zero gradient tensor, while X/dY reads disappear with the active
-        // prefix. Physical padded retained buffers are deliberately excluded.
+        // dW is a fixed-size parameter gradient: an empty batch still writes the zero gradient tensor, while the X and
+        // dY reads shrink with the active prefix. Physical padded retained buffers are deliberately excluded.
         const uint64_t filter_elements = logicalRaggedConv1dFilterElements(
             conv.input_channels, conv.output_channels, conv.kernel_width, conv.groups, "RaggedConv1d wgrad dW");
         uint64_t bytes = logicalTensorBytesForElements(
@@ -4117,14 +3854,14 @@ std::optional<uint64_t> StampedRaggedConv1dCausalBackwardFilter::runtimeLogicalB
             bytes = raggedFlopCheckedAdd(
                 bytes,
                 logicalTensorBytesForElements(
-                    t7r5CheckedMul(active_values.value(), conv.input_channels, "RaggedConv1d wgrad X elements"),
+                    paddedRaggedCheckedMul(active_values.value(), conv.input_channels, "RaggedConv1d wgrad X elements"),
                     conv.input_dtype,
                     "StampedRaggedConv1dCausalBackwardFilter::runtimeLogicalByteCount X"),
                 "StampedRaggedConv1dCausalBackwardFilter::runtimeLogicalByteCount X");
             bytes = raggedFlopCheckedAdd(
                 bytes,
                 logicalTensorBytesForElements(
-                    t7r5CheckedMul(active_values.value(), conv.output_channels, "RaggedConv1d wgrad dY elements"),
+                    paddedRaggedCheckedMul(active_values.value(), conv.output_channels, "RaggedConv1d wgrad dY elements"),
                     conv.grad_output_dtype,
                     "StampedRaggedConv1dCausalBackwardFilter::runtimeLogicalByteCount dY"),
                 "StampedRaggedConv1dCausalBackwardFilter::runtimeLogicalByteCount dY");
@@ -4143,38 +3880,44 @@ void StampedRaggedConv1dCausalBackwardFilter::runOn(Stream& run_stream) const {
             "assigns its operation-local cuDNN Frontend plan family to that stamping execution domain.");
     }
     auto& state = *padded_backward_filter_state;
-    prepareT9bWgradForRetainedInputs(state, *compiled_ragged_conv1d_causal_backward_filter);
-    const uint64_t width = state.grad_output_padded->getPlan().widthCapacity;
+    const auto& c = *compiled_ragged_conv1d_causal_backward_filter;
+    requireRetainedPaddedValue(*state.input_padded, c.padded_input_layout, state.plans, "backward-filter X");
+    requireRetainedPaddedValue(*state.grad_output_padded, c.padded_grad_output_layout, state.plans, "backward-filter dY");
+    // dY carries the backward region's selected W; the saved X must agree exactly.
+    const PaddedRaggedSequencePlan& x_plan = state.input_padded->getPlan();
+    const PaddedRaggedSequencePlan& dy_plan = state.grad_output_padded->getPlan();
+    if (x_plan.widthCapacity != dy_plan.widthCapacity || x_plan.activeValues != dy_plan.activeValues) {
+        throw std::runtime_error("Ragged Conv1D backward-filter retained X and dY must share selected W and active population.");
+    }
+    const uint64_t width = dy_plan.widthCapacity;
     if (width == 0) {
         output.memsetAsync(run_stream, 0);
         return;
     }
-    // PRS3 prepares both retained generations explicitly. Both are required:
-    // IEEE 0 * NaN is NaN, so zero dY alone cannot make an undefined X tail safe.
-    const ConvolutionOperand x = paddedConvolutionOperand(*state.input_padded, width);
-    const ConvolutionOperand dy = paddedConvolutionOperand(*state.grad_output_padded, width);
+    // The sanitize stages before this one zero both retained tails. Both are needed: 0 * NaN is NaN, so a zero dY
+    // tail alone cannot make an undefined X tail safe.
     Tensor dw = output;
-    const auto& c = *compiled_ragged_conv1d_causal_backward_filter;
     dw.reshape({c.output_channels, c.input_channels / c.groups, 1, c.kernel_width});
-    StampedConvolutionBackward wgrad(state.dense_wgrad, t9bPrebuiltWgradForWidth(state, width), x, dy, dw,
-                                     run_stream, state.cudnn_workspace);
+    StampedConvolutionBackward wgrad(state.dense_wgrad,
+                                     raggedConv1dPlanForWidth(state.plans, width),
+                                     paddedConvolutionOperand(*state.input_padded, width),
+                                     paddedConvolutionOperand(*state.grad_output_padded, width),
+                                     dw,
+                                     run_stream,
+                                     state.plans.workspace);
     wgrad.runOn(run_stream);
 }
 
 void StampedRaggedConv1dCausalBackwardFilter::privatizeScratchForGraphCapture() const {
     if (padded_backward_filter_state) {
-        padded_backward_filter_state->cudnn_workspace.privatize("ragged_conv1d_padded_cudnn_backward_filter_graph_capture");
+        padded_backward_filter_state->plans.workspace.privatize("ragged_conv1d_padded_cudnn_backward_filter_graph_capture");
     }
 }
 
 RaggedConv1dStageDiagnostic StampedRaggedConv1dCausalBackwardFilter::diagnostic() const {
-    RaggedConv1dStageDiagnostic out;
-    if (!padded_backward_filter_state) return out;
+    if (!padded_backward_filter_state) return {};
     const auto& state = *padded_backward_filter_state;
-    out.cudnn_workspace_bytes = state.cudnn_workspace_bytes;
-    out.cudnn_workspace_state_id = state.cudnn_workspace.identity();
-    out.width_capacity_count = state.width_capacity_family.size();
-    out.prebuilt_cudnn_plan_count = state.prebuilt_wgrads.size();
+    RaggedConv1dStageDiagnostic out = planFamilyDiagnostic(state.plans);
     if (!state.input_padded || !state.grad_output_padded) return out;
     const auto& plan = state.grad_output_padded->getPlan();
     out.active_values = plan.activeValues;
@@ -4525,17 +4268,12 @@ void StampedConvolution::runOn(Stream& run_stream) const {
             "operation-local cuDNN Frontend plan to that stamping execution domain.");
     }
 
-    if (built_convolution->use_cudnn_frontend) {
-        std::unordered_map<int64_t, void*> tensor_pack;
-        tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = input.address();
-        tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = filter.address();
-        tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = output.address();
-        executeFrontendConvolutionGraph(
-            *built_convolution, run_stream, tensor_pack, workspace, compiled_convolution->is_3d ? "CONV3D forward" : "CONV2D forward");
-        return;
-    }
-
-    throw std::runtime_error("StampedConvolution received non-frontend convolution payload unexpectedly.");
+    std::unordered_map<int64_t, void*> tensor_pack;
+    tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = input.address();
+    tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = filter.address();
+    tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = output.address();
+    executeFrontendConvolutionGraph(
+        *built_convolution, run_stream, tensor_pack, workspace, compiled_convolution->is_3d ? "CONV3D forward" : "CONV2D forward");
 }
 
 StampedConvolutionBackward::StampedConvolutionBackward(std::shared_ptr<CompiledConvolutionBackward> compiled,
@@ -4576,38 +4314,34 @@ void StampedConvolutionBackward::runOn(Stream& run_stream) const {
         throw std::runtime_error("StampedConvolutionBackward missing compiled convolution payload.");
     }
 
-    if (built_convolution->use_cudnn_frontend) {
-        std::unordered_map<int64_t, void*> tensor_pack;
-        if (compiled_convolution_backward->op == ExprOp::CONV2D_BACKWARD_DATA ||
-            compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_DATA) {
-            tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = input.address();
-            tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = grad_output.address();
-            tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = output.address();
-            executeFrontendConvolutionGraph(
-                *built_convolution,
-                run_stream,
-                tensor_pack,
-                workspace,
-                compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_DATA ? "CONV3D backward-data" : "CONV2D backward-data");
-            return;
-        }
-        if (compiled_convolution_backward->op == ExprOp::CONV2D_BACKWARD_FILTER ||
-            compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_FILTER) {
-            tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = input.address();
-            tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = grad_output.address();
-            tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = output.address();
-            executeFrontendConvolutionGraph(
-                *built_convolution,
-                run_stream,
-                tensor_pack,
-                workspace,
-                compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_FILTER ? "CONV3D backward-filter" : "CONV2D backward-filter");
-            return;
-        }
-        throw std::runtime_error("StampedConvolutionBackward received unsupported cuDNN Frontend convolution backward op.");
+    std::unordered_map<int64_t, void*> tensor_pack;
+    if (compiled_convolution_backward->op == ExprOp::CONV2D_BACKWARD_DATA ||
+        compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_DATA) {
+        tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = input.address();
+        tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = grad_output.address();
+        tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = output.address();
+        executeFrontendConvolutionGraph(
+            *built_convolution,
+            run_stream,
+            tensor_pack,
+            workspace,
+            compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_DATA ? "CONV3D backward-data" : "CONV2D backward-data");
+        return;
     }
-
-    throw std::runtime_error("StampedConvolutionBackward received non-frontend convolution payload unexpectedly.");
+    if (compiled_convolution_backward->op == ExprOp::CONV2D_BACKWARD_FILTER ||
+        compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_FILTER) {
+        tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = input.address();
+        tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = grad_output.address();
+        tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = output.address();
+        executeFrontendConvolutionGraph(
+            *built_convolution,
+            run_stream,
+            tensor_pack,
+            workspace,
+            compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_FILTER ? "CONV3D backward-filter" : "CONV2D backward-filter");
+        return;
+    }
+    throw std::runtime_error("StampedConvolutionBackward received unsupported cuDNN Frontend convolution backward op.");
 }
 
 // Standalone stamped-operation fallback sanitation for bucketed cuDNN RMSNorm.
@@ -4658,14 +4392,16 @@ StampedSanitizePackedTail::StampedSanitizePackedTail(const Tensor& tensor,
                                                      const Tensor& row_partition_offsets,
                                                      uint64_t ragged_batch_size,
                                                      uint64_t packed_row_capacity,
-                                                     const Stream& stream)
+                                                     const Stream& stream,
+                                                     uint64_t min_bucket_rows)
     : tensor(tensor),
       row_partition_offsets(row_partition_offsets),
       ragged_batch_size(ragged_batch_size),
       packed_row_capacity(packed_row_capacity),
       elements_per_packed_row(packed_row_capacity == 0 ? 0 : tensor.getTotalNumElements() / packed_row_capacity),
+      min_bucket_rows(min_bucket_rows),
       capacity_buckets(packed_row_capacity == 0 ? std::vector<uint64_t>{}
-                                                : makeRaggedMatmulCapacityBuckets(packed_row_capacity)),
+                                                : makeRaggedMatmulCapacityBuckets(packed_row_capacity, min_bucket_rows)),
       stream(stream) {
     if (packed_row_capacity == 0 || ragged_batch_size == 0) {
         throw std::invalid_argument("SANITIZE_PACKED_TAIL requires non-zero packed-row capacity and ragged batch size.");
@@ -4678,6 +4414,14 @@ StampedSanitizePackedTail::StampedSanitizePackedTail(const Tensor& tensor,
     if (tensor.getPlacement() != row_partition_offsets.getPlacement()) {
         throw std::runtime_error("SANITIZE_PACKED_TAIL tensor and row-partition offsets must share placement.");
     }
+}
+
+void StampedSanitizePackedTail::requireMinBucketRows(uint64_t rows) {
+    if (rows <= min_bucket_rows) {
+        return;
+    }
+    min_bucket_rows = rows;
+    capacity_buckets = makeRaggedMatmulCapacityBuckets(packed_row_capacity, min_bucket_rows);
 }
 
 void StampedSanitizePackedTail::runOn(Stream& run_stream) const {
@@ -8637,9 +8381,6 @@ static void buildFrontendConvolutionCandidatePlans(fe::graph::Graph& graph,
 }
 
 namespace {
-constexpr int kConvolutionAutotuneWarmupIterations = 2;
-constexpr int kConvolutionAutotuneTimedIterations = 10;
-constexpr int kConvolutionAutotuneMaxRotationSlots = kConvolutionAutotuneWarmupIterations + kConvolutionAutotuneTimedIterations;
 constexpr int64_t kConvolutionAutotuneMaxCandidatePlans = 16;
 
 // The contest's candidate cap: kConvolutionAutotuneMaxCandidatePlans, or THOR_CONVOLUTION_AUTOTUNE_MAX_CANDIDATES (a
@@ -8659,9 +8400,6 @@ int64_t convolutionAutotuneMaxCandidatePlans() {
     }();
     return cap;
 }
-constexpr uint64_t kConvolutionAutotuneTargetRotationBytes = 512ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kConvolutionAutotuneMinFreeMemReserveBytes = 512ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kConvolutionAutotuneMaxFreeMemFractionDivisor = 4;
 constexpr size_t kConvolutionSelectionCacheCapacity = 1024;
 
 struct FrontendConvolutionAutotuneBinding {
@@ -8671,15 +8409,11 @@ struct FrontendConvolutionAutotuneBinding {
     bool rotate_for_timing = true;
 };
 
-struct FrontendConvolutionAutotuneCandidate {
-    int64_t plan_index = -1;
+// The contest's fields (plan index, failure, score, samples) are CudnnFrontendContestCandidate's
+// (CudnnFrontendPlanContest.h).
+struct FrontendConvolutionAutotuneCandidate : CudnnFrontendContestCandidate {
     CudnnFrontendPlanSelection selection;
-    bool failed = false;
     bool correctness_validated = false;
-    float score_ms = std::numeric_limits<float>::infinity();
-    std::string rejection_reason;
-    std::vector<float> samples_ms;
-    uint32_t launches_per_sample = 1;
 };
 
 struct FrontendConvolutionAutotuneTensorPool {
@@ -8689,8 +8423,6 @@ struct FrontendConvolutionAutotuneTensorPool {
     // stream's shared scratch, reused by every launch on that stream, so the timing does not rotate it either.
     std::optional<Tensor> workspace;
 };
-
-static void selectFrontendConvolutionPlan(fe::graph::Graph& graph, const Stream& stream, int64_t plan_index, const char* op_name);
 
 constexpr double kConvolutionValidationOutputSentinel = 1.0 / 512.0;
 
@@ -8916,43 +8648,25 @@ static uint64_t safeAddAutotuneBytes(uint64_t a, uint64_t b) {
 
 static int chooseFrontendConvolutionAutotuneRotationSlots(const std::vector<FrontendConvolutionAutotuneBinding>& bindings,
                                                           const TensorPlacement& placement,
-                                                          uint64_t workspace_bytes) {
+                                                          uint64_t workspace_bytes,
+                                                          size_t candidate_count) {
     uint64_t rotating_slot_bytes = 0;
     for (const FrontendConvolutionAutotuneBinding& binding : bindings) {
-        const uint64_t tensor_bytes = binding.reference.bytes();
         if (binding.rotate_for_timing) {
-            rotating_slot_bytes = safeAddAutotuneBytes(rotating_slot_bytes, tensor_bytes);
+            rotating_slot_bytes = safeAddAutotuneBytes(rotating_slot_bytes, binding.reference.bytes());
         }
     }
-
-    if (rotating_slot_bytes == 0) {
-        return 1;
-    }
-
-    uint64_t available_for_autotune = 0;
-    if (placement.getMemDevice() == TensorPlacement::MemDevices::GPU) {
-        const uint64_t free_bytes = static_cast<uint64_t>(MachineEvaluator::instance().getFreeMemBytes(placement.getDeviceNum()));
-        const uint64_t reserve_bytes = std::min(free_bytes, kConvolutionAutotuneMinFreeMemReserveBytes);
-        const uint64_t after_reserve = free_bytes > reserve_bytes ? free_bytes - reserve_bytes : 0;
-        available_for_autotune = after_reserve / kConvolutionAutotuneMaxFreeMemFractionDivisor;
-        // The single shared workspace comes out of the same budget, once.
-        available_for_autotune = available_for_autotune > workspace_bytes ? available_for_autotune - workspace_bytes : 0;
-    } else {
-        available_for_autotune = std::numeric_limits<uint64_t>::max();
-    }
-
-    const uint64_t max_affordable_slots = std::max<uint64_t>(1, available_for_autotune / rotating_slot_bytes);
-    const uint64_t target_slots =
-        std::max<uint64_t>(1, (kConvolutionAutotuneTargetRotationBytes + rotating_slot_bytes - 1) / rotating_slot_bytes);
-    const uint64_t bounded_slots =
-        std::min<uint64_t>(static_cast<uint64_t>(kConvolutionAutotuneMaxRotationSlots), std::min(target_slots, max_affordable_slots));
-    return static_cast<int>(std::max<uint64_t>(1, bounded_slots));
+    return cudnnFrontendContestRotationSlots(rotating_slot_bytes, placement, workspace_bytes, candidate_count);
 }
 
 static FrontendConvolutionAutotuneTensorPool createFrontendConvolutionAutotuneTensorPool(
-    const std::vector<FrontendConvolutionAutotuneBinding>& bindings, const TensorPlacement& workspace_placement, uint64_t workspace_bytes) {
+    const std::vector<FrontendConvolutionAutotuneBinding>& bindings,
+    const TensorPlacement& workspace_placement,
+    uint64_t workspace_bytes,
+    size_t candidate_count) {
     FrontendConvolutionAutotuneTensorPool pool;
-    const int rotation_slots = chooseFrontendConvolutionAutotuneRotationSlots(bindings, workspace_placement, workspace_bytes);
+    const int rotation_slots =
+        chooseFrontendConvolutionAutotuneRotationSlots(bindings, workspace_placement, workspace_bytes, candidate_count);
 
     pool.rotating_tensors_by_binding.resize(bindings.size());
     pool.tensor_packs.resize(rotation_slots);
@@ -9005,11 +8719,6 @@ static void* frontendConvolutionAutotuneWorkspacePointer(FrontendConvolutionAuto
     return const_cast<void*>(static_cast<const void*>(pool.workspace->getMemPtr<void>()));
 }
 
-static void selectFrontendConvolutionPlan(fe::graph::Graph& graph, const Stream& stream, int64_t plan_index, const char* op_name) {
-    auto status = graph.build_plan_at_index(stream.getCudnnHandle(), plan_index);
-    checkFrontendStatus(status, std::string("Failed to build cuDNN Frontend ") + op_name + " execution plan during autotune");
-}
-
 static void executeFrontendConvolutionPlanOnce(fe::graph::Graph& graph,
                                                const Stream& stream,
                                                FrontendConvolutionAutotuneTensorPool& pool,
@@ -9026,97 +8735,6 @@ static void executeFrontendConvolutionPlanOnce(fe::graph::Graph& graph,
         throw std::runtime_error(std::string("Failed to execute cuDNN Frontend ") + op_name +
                                  " plan during autotune: " + status.get_message());
     }
-}
-
-// Contest timing, as in the cuBLASLt contest (CublasMatrixMultiply.cpp, runGemmContestRounds).
-//
-// A sample is one event pair around launches_per_sample back-to-back executions of one plan, each on the next rotation
-// slot, and its time is the pair's elapsed time over the executions. Before the executions a hold kernel keeps the GPU
-// busy while the host queues them, so the GPU reaches them with all of them queued and runs them back to back. The hold
-// is sized from the host's time per execution in the previous sample; a sample whose queueing outlasted its hold is
-// queued once more with the longer hold before it counts. The graph has one selected plan at a time, so every sample
-// ends with a synchronize before the next candidate's plan is selected (as before).
-//
-// Timing each execution with its own new pair of events and a synchronize, as the contest used to, measured the host
-// for small convolutions: the start event fires as soon as it is recorded on an idle GPU, and the sample then includes
-// the host's time to launch the plan (cuDNN Frontend's execute) as well as the kernels.
-constexpr double kConvolutionAutotuneSampleTargetMicroseconds = 20.0;
-constexpr uint32_t kConvolutionAutotuneMaxLaunchesPerSample = 8;
-constexpr double kConvolutionAutotuneMaxHoldMicroseconds = 20000.0;
-// The host's time to queue one execution, assumed until a sample has measured it.
-constexpr double kConvolutionAutotuneFirstQueueMicrosecondsPerLaunch = 50.0;
-
-struct FrontendConvolutionAutotuneTimer {
-    explicit FrontendConvolutionAutotuneTimer(int gpu_num)
-        : start(gpu_num, /*enableTiming=*/true), stop(gpu_num, /*enableTiming=*/true, /*expectingHostToWaitOnThisOne=*/true) {}
-
-    Event start;
-    Event stop;
-    double queue_microseconds_per_launch = kConvolutionAutotuneFirstQueueMicrosecondsPerLaunch;
-};
-
-// Milliseconds per execution of the graph's selected plan.
-static float timeFrontendConvolutionPlanSample(fe::graph::Graph& graph,
-                                               const Stream& stream,
-                                               FrontendConvolutionAutotuneTensorPool& pool,
-                                               FrontendConvolutionAutotuneTimer& timer,
-                                               int& iteration,
-                                               uint32_t launches,
-                                               const char* op_name) {
-    launches = std::max(launches, 1u);
-    float milliseconds = std::numeric_limits<float>::infinity();
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const double hold_microseconds = std::clamp(1.5 * timer.queue_microseconds_per_launch * static_cast<double>(launches) + 20.0,
-                                                    20.0,
-                                                    kConvolutionAutotuneMaxHoldMicroseconds);
-        holdStreamForTimingContest(stream, static_cast<uint32_t>(hold_microseconds));
-        const auto queue_start = std::chrono::steady_clock::now();
-        timer.start.record(stream);
-        for (uint32_t i = 0; i < launches; ++i) {
-            executeFrontendConvolutionPlanOnce(graph, stream, pool, iteration++, op_name);
-        }
-        timer.stop.record(stream);
-        const double queue_microseconds =
-            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
-        timer.queue_microseconds_per_launch = queue_microseconds / static_cast<double>(launches);
-        milliseconds = timer.stop.synchronizeAndReportElapsedTimeInMilliseconds(timer.start) / static_cast<float>(launches);
-        if (queue_microseconds <= hold_microseconds) {
-            break;
-        }
-    }
-    return milliseconds;
-}
-
-static uint32_t frontendConvolutionAutotuneLaunchesPerSample(float launch_milliseconds) {
-    if (!(launch_milliseconds > 0.0f) || !std::isfinite(launch_milliseconds)) {
-        return 1;
-    }
-    const double launches = std::ceil(kConvolutionAutotuneSampleTargetMicroseconds / (1000.0 * static_cast<double>(launch_milliseconds)));
-    return static_cast<uint32_t>(std::clamp(launches, 1.0, static_cast<double>(kConvolutionAutotuneMaxLaunchesPerSample)));
-}
-
-static float scoreFrontendConvolutionAutotuneSamples(const std::vector<float>& samples_ms) {
-    if (samples_ms.empty()) {
-        return std::numeric_limits<float>::infinity();
-    }
-    std::vector<float> sorted = samples_ms;
-    std::sort(sorted.begin(), sorted.end());
-    const size_t drop_each_side = sorted.size() >= 5 ? 1 : 0;
-    const size_t begin = drop_each_side;
-    const size_t end = sorted.size() - drop_each_side;
-    double total_ms = 0.0;
-    size_t count = 0;
-    for (size_t i = begin; i < end; ++i) {
-        if (!std::isfinite(sorted[i])) {
-            continue;
-        }
-        total_ms += static_cast<double>(sorted[i]);
-        ++count;
-    }
-    if (count == 0) {
-        return std::numeric_limits<float>::infinity();
-    }
-    return static_cast<float>(total_ms / static_cast<double>(count));
 }
 
 }  // namespace
@@ -9173,9 +8791,21 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     // Numerical-note and support filtering may bar some of the highest-ranked raw
     // plan indices. Scan the heuristic list until we have the desired number of
     // buildable eligible candidates rather than letting barred plans consume the cap.
+    // Modes A, B and FALLBACK can list one configuration more than once: a repeat is skipped before it is built.
+    std::vector<CudnnFrontendPlanConfigIdentity> seen_configs;
+    size_t repeated_config_count = 0;
     for (int64_t plan_index = 0; plan_index < plan_count &&
                                  static_cast<int64_t>(candidates.size()) < candidate_limit;
          ++plan_index) {
+        if (const std::optional<CudnnFrontendPlanConfigIdentity> config =
+                cudnnFrontendPlanConfigIdentityAtIndex(*autotune_graph, plan_index);
+            config.has_value()) {
+            if (std::find(seen_configs.begin(), seen_configs.end(), config.value()) != seen_configs.end()) {
+                ++repeated_config_count;
+                continue;
+            }
+            seen_configs.push_back(config.value());
+        }
         auto status = autotune_graph->build_plan_at_index(stream.getCudnnHandle(), plan_index);
         if (!status.is_good()) {
             continue;
@@ -9200,7 +8830,6 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         if (duplicate_identity) {
             continue;
         }
-        candidate.samples_ms.reserve(kConvolutionAutotuneTimedIterations);
         if (candidate.selection.expected_workspace_bytes > workspace_limit_bytes) {
             ++over_limit_count;
             if (!smallest_over_limit.has_value() ||
@@ -9232,29 +8861,20 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
                                  " autotune could not build any eligible heuristic-ranked execution plan.");
     }
 
-    auto mark_candidate_failed = [&](FrontendConvolutionAutotuneCandidate& candidate, std::string reason = {}) {
-        candidate.failed = true;
+    auto mark_candidate_failed = [&](FrontendConvolutionAutotuneCandidate& candidate, std::string reason) {
         candidate.correctness_validated = false;
-        candidate.score_ms = std::numeric_limits<float>::infinity();
-        candidate.rejection_reason = std::move(reason);
-        candidate.samples_ms.clear();
-        Stream recovery_stream = stream;
-        try {
-            recovery_stream.synchronize();
-        } catch (const std::exception&) {
-            // If the failed cuDNN plan left an asynchronous runtime error behind, the next concrete execution
-            // will report it. Do not let one autotune candidate select a bad plan for this convolution.
-        }
+        markCudnnFrontendContestCandidateFailed(candidate, stream, std::move(reason));
     };
 
     if (thorConvolutionDiagnosticsVerbose()) {
         std::fprintf(stderr,
-                     "[thor convolution] %s stream=%llu cudnn=%zu plans=%lld candidates=%zu (cap %lld) "
+                     "[thor convolution] %s stream=%llu cudnn=%zu plans=%lld repeats=%zu candidates=%zu (cap %lld) "
                      "workspace_limit=%llu over_limit=%zu\n",
                      op_name,
                      static_cast<unsigned long long>(stream.getId()),
                      static_cast<size_t>(cudnnGetVersion()),
                      static_cast<long long>(plan_count),
+                     repeated_config_count,
                      candidates.size(),
                      static_cast<long long>(convolutionAutotuneMaxCandidatePlans()),
                      static_cast<unsigned long long>(workspace_limit_bytes),
@@ -9273,81 +8893,23 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     // requirement for the production plan.
     {
         FrontendConvolutionAutotuneTensorPool timing_pool =
-            createFrontendConvolutionAutotuneTensorPool(autotune_bindings, workspace_placement, max_workspace_bytes);
+            createFrontendConvolutionAutotuneTensorPool(autotune_bindings, workspace_placement, max_workspace_bytes, candidates.size());
         touchFrontendConvolutionAutotuneTensorPool(timing_pool, stream);
 
-        int iteration = 0;
-        for (int warmup = 0; warmup < kConvolutionAutotuneWarmupIterations; ++warmup) {
-            for (size_t offset = 0; offset < candidates.size(); ++offset) {
-                const size_t candidate_index = (offset + static_cast<size_t>(warmup)) % candidates.size();
-                FrontendConvolutionAutotuneCandidate& candidate = candidates[candidate_index];
-                if (candidate.failed) {
-                    continue;
-                }
-
-                try {
-                    selectFrontendConvolutionPlan(*autotune_graph, stream, candidate.plan_index, op_name);
-                    executeFrontendConvolutionPlanOnce(*autotune_graph, stream, timing_pool, iteration++, op_name);
-                    // build_plan_at_index() mutates the graph's selected execution plan. Do not
-                    // switch that plan while a previously selected plan can still be executing
-                    // asynchronously on this same graph. Timed iterations synchronize through
-                    // their stop event; warm-up iterations need the equivalent barrier here.
-                    Stream warmup_stream = stream;
-                    warmup_stream.synchronize();
-                } catch (const std::exception& e) {
-                    mark_candidate_failed(candidate, std::string("warmup execution failed: ") + e.what());
-                }
-            }
-        }
-
-        Stream timing_stream = stream;
-        timing_stream.synchronize();
-
-        // Each candidate's launches per sample, from one untimed two-execution sample: about
-        // kConvolutionAutotuneSampleTargetMicroseconds of GPU time a sample.
-        FrontendConvolutionAutotuneTimer timer(stream.getGpuNum());
+        // The contest (CudnnFrontendPlanContest.h): warm-up, calibration and timed rounds on rotating operands.
+        std::vector<CudnnFrontendContestCandidate*> contestants;
+        contestants.reserve(candidates.size());
         for (FrontendConvolutionAutotuneCandidate& candidate : candidates) {
-            if (candidate.failed) {
-                continue;
-            }
-            try {
-                selectFrontendConvolutionPlan(*autotune_graph, stream, candidate.plan_index, op_name);
-                const float launch_milliseconds =
-                    timeFrontendConvolutionPlanSample(*autotune_graph, stream, timing_pool, timer, iteration, 2, op_name);
-                candidate.launches_per_sample = frontendConvolutionAutotuneLaunchesPerSample(launch_milliseconds);
-            } catch (const std::exception& e) {
-                mark_candidate_failed(candidate, std::string("calibration execution failed: ") + e.what());
-            }
+            contestants.push_back(&candidate);
         }
-
-        for (int timed_round = 0; timed_round < kConvolutionAutotuneTimedIterations; ++timed_round) {
-            for (size_t offset = 0; offset < candidates.size(); ++offset) {
-                const size_t candidate_index = (offset + static_cast<size_t>(timed_round)) % candidates.size();
-                FrontendConvolutionAutotuneCandidate& candidate = candidates[candidate_index];
-                if (candidate.failed) {
-                    continue;
-                }
-
-                try {
-                    selectFrontendConvolutionPlan(*autotune_graph, stream, candidate.plan_index, op_name);
-                    const float milliseconds = timeFrontendConvolutionPlanSample(
-                        *autotune_graph, stream, timing_pool, timer, iteration, candidate.launches_per_sample, op_name);
-                    if (std::isfinite(milliseconds)) {
-                        candidate.samples_ms.push_back(milliseconds);
-                    } else {
-                        mark_candidate_failed(candidate, "timing produced a non-finite latency");
-                    }
-                } catch (const std::exception& e) {
-                    mark_candidate_failed(candidate, std::string("timed execution failed: ") + e.what());
-                }
-            }
-        }
-
-        for (FrontendConvolutionAutotuneCandidate& candidate : candidates) {
-            if (!candidate.failed && !candidate.samples_ms.empty()) {
-                candidate.score_ms = scoreFrontendConvolutionAutotuneSamples(candidate.samples_ms);
-            }
-        }
+        runCudnnFrontendPlanContest(
+            *autotune_graph,
+            stream,
+            contestants,
+            [&](fe::graph::Graph& graph, int iteration) {
+                executeFrontendConvolutionPlanOnce(graph, stream, timing_pool, iteration, op_name);
+            },
+            op_name);
     }
 
     // The timing pool can be hundreds of MiB.  It is intentionally out of scope before
@@ -9787,7 +9349,49 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
     bool backend_transpose_c = compiled_matmul->transpose_aux;
     CublasStridedBatchConfig batch_config = CublasStridedBatchConfig::single();
 
-    if (plain_matmul) {
+    const bool column_groups = compiled_matmul->column_groups != 1;
+    if (column_groups) {
+        // A packed-row MATMUL by column group: one strided batch of the groups a row bucket, the packed-row operands
+        // read and written as column blocks of their rows (BucketedCublasGemm::columnGroupGemm).
+        if (!bucketed_packed_rows || group.has_value() || !lhs.isDenseContiguous() || !rhs.isDenseContiguous()) {
+            throw std::runtime_error("A MATMUL by column group is a packed-row MATMUL over dense rank-2 operands.");
+        }
+        const bool rows_of_both = compiled_matmul->packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB;
+        const std::vector<uint64_t>& lhs_dims = lhs.getDimensions();
+        const std::vector<uint64_t>& rhs_dims = rhs.getDimensions();
+        if (output.getDimensions() != columnGroupMatmulOutputDims(compiled_matmul->column_groups,
+                                                                  rows_of_both,
+                                                                  lhs_dims,
+                                                                  rhs_dims,
+                                                                  compiled_matmul->transpose_lhs,
+                                                                  compiled_matmul->transpose_rhs)) {
+            throw std::runtime_error("A MATMUL by column group received an output of the wrong dimensions.");
+        }
+        const uint64_t groups = compiled_matmul->column_groups;
+        // A's columns a group, and D's (rows of lhs) or B's (rows of both).
+        const uint64_t group_cols_a = lhs_dims[1] / groups;
+        const uint64_t group_cols_other =
+            rows_of_both ? rhs_dims[1] / groups : (compiled_matmul->transpose_rhs ? rhs_dims[0] / groups : rhs_dims[1]);
+        const BucketedCublasGemm::ColumnGroupGemm form =
+            BucketedCublasGemm::columnGroupGemm(compiled_matmul->packed_row_capacity,
+                                                toBucketedRowBinding(compiled_matmul->packed_row_binding),
+                                                compiled_matmul->column_groups,
+                                                static_cast<uint32_t>(checkedMatmulInt32(group_cols_a, "group columns")),
+                                                static_cast<uint32_t>(checkedMatmulInt32(group_cols_other, "group columns")),
+                                                compiled_matmul->transpose_rhs);
+        a_rows = checkedMatmulInt32(lhs_dims[0], "lhs rows");
+        a_cols = form.shape.colsA;
+        b_rows = rows_of_both ? checkedMatmulInt32(rhs_dims[0], "rhs rows") : form.shape.rowsB;
+        b_cols = form.shape.colsB;
+        ld_a = form.shape.ldA;
+        ld_b = form.shape.ldB;
+        ld_c = form.shape.ldC;
+        ld_d = form.shape.ldD;
+        backend_transpose_a = form.shape.transposeA;
+        backend_transpose_b = form.shape.transposeB;
+        backend_transpose_c = false;
+        batch_config = form.batchConfig;
+    } else if (plain_matmul) {
         // One group of a grouped MATMUL is planned over its own [batch, rows, cols] layouts.
         const BatchedMatmulLayoutPlan layout_plan =
             group.has_value()
@@ -9846,7 +9450,7 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
     }
 
     if (bucketed_packed_rows) {
-        if (batch_config.isBatched()) {
+        if (batch_config.isBatched() && !column_groups) {
             throw std::runtime_error("Packed-row bucketed expression matmul does not support strided-batched layouts.");
         }
         const int32_t capacity = checkedMatmulInt32(compiled_matmul->packed_row_capacity, "packed row capacity");
@@ -9958,7 +9562,8 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                                                                  toBucketedRowBinding(compiled_matmul->packed_row_binding),
                                                                  dataTypes,
                                                                  print_verbose_matmul_diagnostics,
-                                                                 alignment);
+                                                                 alignment,
+                                                                 batch_config);
         built->workspace_bytes = built->bucketed_cublas_gemm->getWorkspaceSizeInBytes();
         kernelWillRunOnGpu = true;
         diagnostic_path = "packed-row-bucketed-matmul";
@@ -10212,8 +9817,6 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolution(const std::s
     }
 
     auto built = std::make_shared<BuiltConvolution>();
-    built->use_cudnn_frontend = true;
-
     const char* prefix = is_3d ? "conv3d" : "conv2d";
     if (is_3d) {
         validateConv3dSpatial(compiled_convolution->spatial_3d);
@@ -10347,8 +9950,6 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolutionBackward(
     }
 
     auto built = std::make_shared<BuiltConvolution>();
-    built->use_cudnn_frontend = true;
-
     const char* prefix = is_3d ? "conv3d" : "conv2d";
     if (is_3d) {
         validateConv3dSpatial(compiled_convolution_backward->spatial_3d);

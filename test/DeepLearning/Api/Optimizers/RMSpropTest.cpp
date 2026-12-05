@@ -166,9 +166,9 @@ TEST(RMSpropApi, BuilderDefaultsSettersAndArchitectureJson) {
     EXPECT_FLOAT_EQ(rmsprop->getEpsilon(), 1e-7f);
     EXPECT_EQ(rmsprop->getOriginalId(), rmsprop->getId());
 
-    rmsprop->setAlpha(0.02f, nullptr);
-    rmsprop->setRho(0.95f, nullptr);
-    rmsprop->setEpsilon(1e-5f, nullptr);
+    rmsprop->setAlpha(0.02f);
+    rmsprop->setRho(0.95f);
+    rmsprop->setEpsilon(1e-5f);
 
     EXPECT_FLOAT_EQ(rmsprop->getAlpha(), 0.02f);
     EXPECT_FLOAT_EQ(rmsprop->getRho(), 0.95f);

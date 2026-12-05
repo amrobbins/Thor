@@ -334,16 +334,16 @@ void SparseCategoricalCrossEntropyWithLogits::forward(optional<Tensor> inputTens
     activeCountReceived = false;
     finishCurrentBatchCardinality();
 
-    // The gradient is written with the loss, by the same launch. A validation pass has no backward pass to read it,
-    // so that launch computes the loss alone.
-    gradientWantedThisPass = !validationPass;
+    // The gradient is written with the loss, by the same launch. A validation pass, or an inactive loss, has no
+    // backward pass to read it, so that launch computes the loss alone.
+    gradientWantedThisPass = gradientWantedFor(validationPass);
     infer(featureInput, featureOutput, stream);
     if (!usesRaggedActiveCount()) {
         maskInvalidLossTail();
         maskInvalidProbabilitiesTail();
     }
 
-    const bool releaseLabelsAfterForward = isInferenceOnly() || validationPass;
+    const bool releaseLabelsAfterForward = !gradientWantedThisPass;
     detail::recordCompletionAndWaitOnDistinctTargetStreams(
         stream,
         auxiliaryInputsReusableEvent,
@@ -363,7 +363,8 @@ void SparseCategoricalCrossEntropyWithLogits::forward(optional<Tensor> inputTens
         nextLayer.value()->forward(featureOutput, validationPass, currentValidExampleCount);
     forwardProbabilitiesOutput(validationPass);
 
-    if (isInferenceOnly() || validationPass)
+    // No backward pass in validation, inference, or for an inactive loss (as in Loss::advanceDataIfReady).
+    if (!gradientWantedThisPass)
         return;
 
     THOR_THROW_IF_FALSE(previousLayer.has_value());

@@ -25,11 +25,11 @@ class Adadelta : public Optimizer {
                                   std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
                                   std::optional<Event> sisterOptimizerLoadedEvent) override;
 
-    virtual void setAlpha(float newAlpha, PlacedNetwork* placedNetwork);
+    virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
-    virtual void setRho(float newRho, PlacedNetwork* placedNetwork);
+    virtual void setRho(float newRho);
     virtual float getRho();
-    virtual void setEpsilon(float newEpsilon, PlacedNetwork* placedNetwork);
+    virtual void setEpsilon(float newEpsilon);
     virtual float getEpsilon();
 
     nlohmann::json serialize(thor_file::TarWriter& archiveWriter,
@@ -46,8 +46,6 @@ class Adadelta : public Optimizer {
     std::string getType() const override { return "Adadelta"; }
 
    protected:
-    void updateParameters(PlacedNetwork* placedNetwork);
-
     std::shared_ptr<Optimizer> clone() const override;
 
    private:

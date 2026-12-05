@@ -145,6 +145,19 @@ struct MatmulOperands {
 // The planner layout of an operand: a whole tensor (which converts) or a strided span of one.
 [[nodiscard]] MatmulTensorLayout matmulTensorLayout(const StridedSpan& operand);
 
+// The output dimensions of a packed-row MATMUL by column group (ExprNode::matmul_column_groups), and the check of its
+// operands. rows_of_both: the packed rows are the rows of lhs and of rhs (lhs transposed), the filter gradient's form;
+// otherwise they are the rows of lhs.
+//   rows of lhs                  lhs [A, g k], rhs [g k, n]  ->  [A, g n]
+//   rows of lhs, transpose_rhs   lhs [A, g n], rhs [g k, n]  ->  [A, g k]
+//   rows of both                 lhs [A, g k], rhs [A, g n]  ->  [g k, n]
+[[nodiscard]] std::vector<uint64_t> columnGroupMatmulOutputDims(uint32_t groups,
+                                                                bool rows_of_both,
+                                                                const std::vector<uint64_t>& lhs_dims,
+                                                                const std::vector<uint64_t>& rhs_dims,
+                                                                bool transpose_lhs,
+                                                                bool transpose_rhs);
+
 [[nodiscard]] BatchedMatmulLayoutPlan planBatchedMatmulLayout(const MatmulTensorLayout& lhs,
                                                               const MatmulTensorLayout& rhs,
                                                               const MatmulTensorLayout& output,
