@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import pytest
 import thor
@@ -582,18 +583,17 @@ def test_gemm_backward_arbitrary_scalar_expression_wrt_all_inputs_numerical(dtyp
     _assert_close(got_beta_src_grad, _cast_reference_to_storage_dtype(expected_beta_src_grad, dtype), dtype)
 
 
-def _cublaslt_gelu_approx_derivative_np(x: np.ndarray) -> np.ndarray:
-    x = x.astype(np.float32)
-    c = np.sqrt(np.float32(2.0 / np.pi)).astype(np.float32)
-    t = c * (x + np.float32(0.044715) * x * x * x)
-    tanh_t = np.tanh(t)
-    sech2_t = np.float32(1.0) - tanh_t * tanh_t
-    dt_dx = c * (np.float32(1.0) + np.float32(3.0 * 0.044715) * x * x)
-    return np.float32(0.5) * (np.float32(1.0) + tanh_t) + np.float32(0.5) * x * sech2_t * dt_dx
+def _gelu_derivative_np(x: np.ndarray) -> np.ndarray:
+    # d/dx [x * Phi(x)] = Phi(x) + x * phi(x), the exact GELU Thor computes.
+    x = x.astype(np.float64)
+    erf = np.vectorize(math.erf)
+    cdf = 0.5 * (1.0 + erf(x / math.sqrt(2.0)))
+    pdf = np.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+    return (cdf + x * pdf).astype(np.float32)
 
 
 @pytest.mark.cuda
-def test_fused_gelu_matmul_bias_backward_uses_retained_forward_aux_and_matches_bias_grad_numerically():
+def test_gelu_matmul_bias_backward_matches_bias_grad_numerically():
     dtype = thor.DataType.fp32
     upstream_name = "__grad_output"
 
@@ -624,55 +624,18 @@ def test_fused_gelu_matmul_bias_backward_uses_retained_forward_aux_and_matches_b
     forward_stage_kinds = forward_stamped._debug_stage_kinds()
     backward_stage_kinds = stamped._debug_stage_kinds()
 
-    # The real forward owns the cuBLASLt GELU auxiliary preactivation required by
-    # backward. stamp_forward_backward_pair() requests that auxiliary explicitly,
-    # and stamping fails if the optimized real-forward Matmul cannot provide it.
-    # StampedExecutionPlan._debug_stage_kinds() intentionally reports only concrete
-    # runtime stage kinds, so it says "Matmul" rather than exposing compile-time
-    # epilogue metadata. Successful paired stamping plus the single Matmul stage and
-    # the numerical gradient below verify the retained-aux path. Because GELU is the
-    # public forward output here, there is no downstream backward GEMM into which
-    # DGELU+bias-reduction could be folded.
-    assert forward_stage_kinds == ["Matmul"]
-    assert not any("backward_epilogue=dgelu" in kind for kind in backward_stage_kinds)
+    # Thor fuses no activation into a cuBLASLt epilogue: the forward is the GEMM (bias riding along as its bias
+    # epilogue) and one fused kernel for the GELU; the backward takes GELU's derivative in Thor's own kernels and
+    # reduces the bias gradient there.
+    assert forward_stage_kinds == ["Matmul", "FusedKernel"]
+    assert not any("backward_epilogue" in kind for kind in backward_stage_kinds)
     assert any(kind.startswith("Reduction") for kind in backward_stage_kinds)
 
     pre_np = x_np @ w1_np + b1_np
-    expected_b1_grad = np.sum(grad_np * _cublaslt_gelu_approx_derivative_np(pre_np), axis=0)
+    expected_b1_grad = np.sum(grad_np * _gelu_derivative_np(pre_np), axis=0)
 
     forward_stamped.run()
     stamped.run()
 
     got_b1_grad = _copy_to_host(stamped.output("b1_grad"), dtype, stream)
     _assert_close(got_b1_grad, expected_b1_grad.astype(np.float32), dtype)
-
-
-@pytest.mark.cuda
-def test_dgelu_backward_epilogue_requires_forward_gelu_cublaslt_epilogue_eligibility():
-    dtype = thor.DataType.fp32
-    upstream_name = "__grad_output"
-
-    a = ex.input("a")
-    b = ex.input("b")
-    # The transposed projection is intentionally outside the currently allowed forward cuBLASLt GELU epilogue path.
-    # Backward must therefore keep the exact expression derivative and must not silently substitute cuBLASLt DGELU.
-    pre = ex.matmul(a, b, transpose_a=True)
-    out = pre * ex.normcdf(pre)
-
-    fwd_eq = ex.compile(out, device_num=0)
-    bwd_eq = fwd_eq.compile_backward(["a"], error_input_name=upstream_name)
-
-    a_np = (np.arange(12, dtype=np.float32).reshape(3, 4) - 5.0) / 7.0
-    b_np = (np.arange(48, dtype=np.float32).reshape(3, 16) - 21.0) / 17.0
-    grad_np = (np.arange(64, dtype=np.float32).reshape(4, 16) - 29.0) / 19.0
-
-    stream = Stream(gpu_num=0)
-    inputs_gpu = {
-        "a": _host_to_gpu(a_np, dtype, stream),
-        "b": _host_to_gpu(b_np, dtype, stream),
-        upstream_name: _host_to_gpu(grad_np, dtype, stream),
-    }
-
-    forward_stamped, stamped = bwd_eq.stamp_forward_backward_pair(inputs_gpu, stream)
-    stage_kinds = stamped._debug_stage_kinds()
-    assert not any("backward_epilogue=dgelu" in kind for kind in stage_kinds)

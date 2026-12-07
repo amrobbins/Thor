@@ -59,7 +59,9 @@ class Convolution1d : public TrainableLayer {
     // Whether the layer runs on Thor's direct kernels (one launch per direction, bias and activation in the same launch)
     // rather than the library. Rule T: in FP16, BF16 or FP32, within the kernels' limits, with an activation and
     // epilogue that are pointwise in the convolution's value (no epilogue inputs):
-    //   - depthwise convolutions (groups == input channels == output channels), dense or ragged;
+    //   - depthwise convolutions (groups == input channels == output channels), dense or ragged: a dense one to 64 taps
+    //     (wider is the library's), a ragged one to 4,096 (past 64 on kernels that read the filter by tap instead of
+    //     holding it, DirectConv1d::isWide);
     //   - dense convolutions with up to 8 channels a group in and out and at most 28 taps (the larger channel count
     //     times the kernel width: 7 taps at 4 channels, 3 at 8), where they run at 2 to 6 times cuDNN's rate
     //     (DirectConv1d::directKernelsPreferred).

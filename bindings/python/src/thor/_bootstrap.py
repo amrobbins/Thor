@@ -12,7 +12,8 @@ import re as _re
 from typing import Iterable as _Iterable
 from typing import Sequence as _Sequence
 
-from ._cuda_stack import CUDA_VERSION as _SOURCE_CUDA_VERSION
+from ._cuda_stack import cuda_toolkit_requirement as _source_cuda_toolkit_requirement
+from ._cuda_stack import supports_cuda_family as _source_supports_cuda_family
 from ._nvrtc_headers import nvrtc_bundled_headers_dir as _nvrtc_bundled_headers_dir
 from ._cuda_stack_resolved import CUDA_STACK as _CUDA_STACK
 from ._cuda_stack_resolved import LibrarySpec as _LibrarySpec
@@ -148,9 +149,9 @@ def _running_under_nanobind_stubgen() -> bool:
 
 
 def _validate_resolved_manifest_matches_source_selection() -> None:
-    if _SOURCE_CUDA_VERSION != _CUDA_STACK.cuda_version:
+    if not _source_supports_cuda_family(_CUDA_STACK.cuda_version):
         _raise_bootstrap_error(
-            f"resolved CUDA manifest is stale: source selects CUDA {_SOURCE_CUDA_VERSION!r}, "
+            f"resolved CUDA manifest is stale: source selects {_source_cuda_toolkit_requirement()!r}, "
             f"but the resolved wheel manifest was generated for CUDA {_CUDA_STACK.cuda_version!r}; "
             "rebuild the Thor wheel so _cuda_stack_resolved.py is regenerated"
         )

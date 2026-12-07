@@ -2628,7 +2628,7 @@ outputs: dict[str, PhysicalTensor]
             std::vector<std::string> result;
             result.reserve(compiled->stages.size());
             for (const auto& stage : compiled->stages) {
-                std::string label = ThorImplementation::CompiledExecutionStage::kindToString(stage.kind);
+                std::string label = ThorImplementation::executionStageKindName(stage.kind);
                 if (stage.kind == ThorImplementation::CompiledExecutionStage::Kind::Matmul && stage.matmul) {
                     auto epilogue_name = [](ThorImplementation::MatmulEpilogue epilogue) {
                         switch (epilogue) {

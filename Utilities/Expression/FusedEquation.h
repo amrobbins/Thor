@@ -10,10 +10,20 @@
 #include <vector>
 
 #include "Utilities/Cache/LruCache.h"
+#include "Utilities/Expression/AttentionStage.h"
+#include "Utilities/Expression/ConvolutionStage.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
+#include "Utilities/Expression/EmbeddingLookupStage.h"
 #include "Utilities/Expression/EquationRunner.h"
+#include "Utilities/Expression/ExecutionStageKind.h"
 #include "Utilities/Expression/Expression.h"
-#include "Utilities/Expression/InPlaceRopeKernel.h"
+#include "Utilities/Expression/InPlaceRopeStage.h"
+#include "Utilities/Expression/MatmulStage.h"
+#include "Utilities/Expression/ReductionStage.h"
+#include "Utilities/Expression/NormStage.h"
+#include "Utilities/Expression/ScanStage.h"
+#include "Utilities/Expression/SegmentedStage.h"
+#include "Utilities/Expression/SoftmaxStage.h"
 #include "Utilities/Expression/SqueezeAxes.h"
 #include "Utilities/Expression/StampedEquation.h"
 
@@ -35,91 +45,7 @@ struct ParameterFanOverride {
 };
 
 struct CompiledExecutionStage {
-    enum class Kind {
-        FusedKernel,
-        CudaKernel,
-        Reduction,
-        ArgMinMax,
-        SegmentedReduction,
-        SegmentedBroadcast,
-        RaggedConv1dCausal,
-        RaggedConv1dCausalBackwardData,
-        Scan,
-        Softmax,
-        RmsNorm,
-        LayerNorm,
-        LayerNormBackward,
-        RmsNormBackward,
-        EmbeddingLookup,
-        Matmul,
-        InPlaceRope,
-        Attention,
-        AttentionBackward,
-        Convolution,
-        ConvolutionBackward,
-        ReduceMinMaxBackward,
-        ScanMinMaxBackward,
-        RaggedConv1dCausalBackwardFilter,
-        DirectConv1d,
-        DirectConv1dBackward
-    };
-    static std::string kindToString(const Kind kind) {
-        switch (kind) {
-            case Kind::FusedKernel:
-                return "FusedKernel";
-            case Kind::CudaKernel:
-                return "CudaKernel";
-            case Kind::Reduction:
-                return "Reduction";
-            case Kind::ArgMinMax:
-                return "ArgMinMax";
-            case Kind::SegmentedReduction:
-                return "SegmentedReduction";
-            case Kind::SegmentedBroadcast:
-                return "SegmentedBroadcast";
-            case Kind::RaggedConv1dCausal:
-                return "RaggedConv1dCausal";
-            case Kind::RaggedConv1dCausalBackwardData:
-                return "RaggedConv1dCausalBackwardData";
-            case Kind::RaggedConv1dCausalBackwardFilter:
-                return "RaggedConv1dCausalBackwardFilter";
-            case Kind::Scan:
-                return "Scan";
-            case Kind::Softmax:
-                return "Softmax";
-            case Kind::RmsNorm:
-                return "RmsNorm";
-            case Kind::LayerNorm:
-                return "LayerNorm";
-            case Kind::LayerNormBackward:
-                return "LayerNormBackward";
-            case Kind::RmsNormBackward:
-                return "RmsNormBackward";
-            case Kind::EmbeddingLookup:
-                return "EmbeddingLookup";
-            case Kind::Matmul:
-                return "Matmul";
-            case Kind::InPlaceRope:
-                return "InPlaceRope";
-            case Kind::Attention:
-                return "Attention";
-            case Kind::AttentionBackward:
-                return "AttentionBackward";
-            case Kind::Convolution:
-                return "Convolution";
-            case Kind::ConvolutionBackward:
-                return "ConvolutionBackward";
-            case Kind::ReduceMinMaxBackward:
-                return "ReduceMinMaxBackward";
-            case Kind::ScanMinMaxBackward:
-                return "ScanMinMaxBackward";
-            case Kind::DirectConv1d:
-                return "DirectConv1d";
-            case Kind::DirectConv1dBackward:
-                return "DirectConv1dBackward";
-        }
-        return "<unknown>";
-    }
+    using Kind = ExecutionStageKind;
 
     const Kind kind;
 
@@ -139,9 +65,6 @@ struct CompiledExecutionStage {
     const std::shared_ptr<CompiledArgMinMax> arg_minmax = nullptr;
     const std::shared_ptr<CompiledSegmentedReduction> segmented_reduction = nullptr;
     const std::shared_ptr<CompiledSegmentedBroadcast> segmented_broadcast = nullptr;
-    const std::shared_ptr<CompiledRaggedConv1dCausal> ragged_conv1d_causal = nullptr;
-    const std::shared_ptr<CompiledRaggedConv1dCausalBackwardData> ragged_conv1d_causal_backward_data = nullptr;
-    const std::shared_ptr<CompiledRaggedConv1dCausalBackwardFilter> ragged_conv1d_causal_backward_filter = nullptr;
     const std::shared_ptr<CompiledScan> scan = nullptr;
     const std::shared_ptr<CompiledSoftmax> softmax = nullptr;
     const std::shared_ptr<CompiledRmsNorm> rms_norm = nullptr;
@@ -159,6 +82,9 @@ struct CompiledExecutionStage {
     const std::shared_ptr<CompiledScanMinMaxBackward> scan_minmax_backward = nullptr;
     const std::shared_ptr<CompiledDirectConv1d> direct_conv1d = nullptr;
     const std::shared_ptr<CompiledDirectConv1dBackward> direct_conv1d_backward = nullptr;
+    // The one of the pointers above that this stage's kind uses, as its payload: what answers for the kind. Null only
+    // where that pointer is (a fused stage built before its kernel is compiled, as the emitter tests build them).
+    const std::shared_ptr<const CompiledStagePayload> payload = nullptr;
 
     const std::vector<uint32_t> input_value_ids;
     const std::vector<CompiledStageOutput> outputs;
@@ -171,244 +97,22 @@ struct CompiledExecutionStage {
 
     [[nodiscard]] DataType outputDType(size_t output_idx) const {
         if (output_idx >= outputs.size()) {
-            throw std::runtime_error("CompiledExecutionStage::outputDType output index out of range for stage kind " + kindToString(kind) +
-                                     ".");
+            throw std::runtime_error("CompiledExecutionStage::outputDType output index out of range for stage kind " +
+                                     executionStageKindName(kind) + ".");
         }
-
-        switch (kind) {
-            case Kind::FusedKernel:
-                if (!flat) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing fused stage kernel.");
-                }
-                return flat->output_dtypes.at(output_idx);
-
-            case Kind::CudaKernel:
-                if (!cuda_kernel) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing CUDA kernel stage.");
-                }
-                return cuda_kernel_output_dtypes.at(output_idx);
-
-            case Kind::Reduction:
-                if (!reduction) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing reduction stage.");
-                }
-                return reduction->output_dtype;
-
-            case Kind::ArgMinMax:
-                if (!arg_minmax) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing arg-min/max stage.");
-                }
-                return arg_minmax->output_dtype;
-
-            case Kind::SegmentedReduction:
-                if (!segmented_reduction) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing segmented-reduction stage.");
-                }
-                return segmented_reduction->output_dtype;
-
-            case Kind::SegmentedBroadcast:
-                if (!segmented_broadcast) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing segmented-broadcast stage.");
-                }
-                return segmented_broadcast->output_dtype;
-
-            case Kind::RaggedConv1dCausal:
-                if (!ragged_conv1d_causal) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing ragged Conv1D stage.");
-                }
-                return ragged_conv1d_causal->output_dtype;
-
-            case Kind::RaggedConv1dCausalBackwardData:
-                if (!ragged_conv1d_causal_backward_data) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing ragged Conv1D backward-data stage.");
-                }
-                return ragged_conv1d_causal_backward_data->output_dtype;
-
-            case Kind::RaggedConv1dCausalBackwardFilter:
-                if (!ragged_conv1d_causal_backward_filter) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing ragged Conv1D backward-filter stage.");
-                }
-                return ragged_conv1d_causal_backward_filter->output_dtype;
-
-            case Kind::Scan: {
-                if (!scan) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing scan stage.");
-                }
-                if (outputs[output_idx].local_node_idx < expr.nodes.size()) {
-                    const ExprNode& output_node = expr.nodes[outputs[output_idx].local_node_idx];
-                    if (output_node.output_dtype.has_value()) {
-                        return output_node.output_dtype.value();
-                    }
-                }
-                return scan->output_dtype;
-            }
-
-            case Kind::Softmax:
-                if (!softmax) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing softmax stage.");
-                }
-                return softmax->output_dtype;
-
-            case Kind::RmsNorm:
-                if (!rms_norm) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing RMSNorm stage.");
-                }
-                return rms_norm->output_dtype;
-
-            case Kind::LayerNorm:
-                if (!layer_norm) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing LayerNorm stage.");
-                }
-                return layer_norm->output_dtype;
-
-            case Kind::LayerNormBackward:
-                if (!layer_norm_backward || outputs[output_idx].local_node_idx >= expr.nodes.size()) {
-                    throw std::runtime_error("LayerNorm-backward stage missing compiled route.");
-                }
-                return layer_norm_backward->outputDTypeFor(expr.nodes[outputs[output_idx].local_node_idx].op);
-
-            case Kind::RmsNormBackward:
-                if (!rms_norm_backward) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing RMSNorm-backward stage.");
-                }
-                if (outputs.at(output_idx).local_node_idx >= expr.nodes.size()) {
-                    throw std::runtime_error("RMSNorm-backward output node index out of range while resolving dtype.");
-                }
-                return rms_norm_backward->outputDTypeFor(expr.nodes.at(outputs.at(output_idx).local_node_idx).op);
-
-            case Kind::EmbeddingLookup:
-                if (!embedding_lookup) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing EmbeddingLookup stage.");
-                }
-                return embedding_lookup->output_dtype;
-
-            case Kind::Matmul:
-                if (!matmul) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing matmul/gemm stage.");
-                }
-                if (output_idx == 0) {
-                    return matmul->output_dtype;
-                }
-                if (matmul->bgrad_output_dtype.has_value()) {
-                    return matmul->bgrad_output_dtype.value();
-                }
-                throw std::runtime_error("Matmul stage secondary output requested but no bias-gradient output dtype is available.");
-
-            case Kind::InPlaceRope:
-                if (!in_place_rope) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing in-place RoPE stage.");
-                }
-                return in_place_rope->outputDType(output_idx);
-
-            case Kind::Attention:
-                if (!attention) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing attention stage.");
-                }
-                return attention->output_dtype;
-
-            case Kind::AttentionBackward:
-                if (!attention_backward) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing attention-backward stage.");
-                }
-                if (outputs.at(output_idx).local_node_idx >= expr.nodes.size()) {
-                    throw std::runtime_error("Attention-backward output node index out of range while resolving dtype.");
-                }
-                return attention_backward->outputDTypeFor(expr.nodes.at(outputs.at(output_idx).local_node_idx).op);
-
-            case Kind::Convolution:
-                if (!convolution) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing convolution stage.");
-                }
-                return convolution->output_dtype;
-
-            case Kind::ConvolutionBackward:
-                if (!convolution_backward) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing convolution-backward stage.");
-                }
-                return convolution_backward->output_dtype;
-
-            case Kind::ReduceMinMaxBackward:
-                if (!reduce_minmax_backward) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing reduce-min/max-backward stage.");
-                }
-                return reduce_minmax_backward->output_dtype;
-            case Kind::ScanMinMaxBackward:
-                if (!scan_minmax_backward) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing scan-min/max-backward stage.");
-                }
-                return scan_minmax_backward->output_dtype;
-            case Kind::DirectConv1d:
-                if (!direct_conv1d) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing direct Conv1D stage.");
-                }
-                return direct_conv1d->output_dtype;
-            case Kind::DirectConv1dBackward:
-                if (!direct_conv1d_backward || outputs.at(output_idx).local_node_idx >= expr.nodes.size()) {
-                    throw std::runtime_error("CompiledExecutionStage::outputDType missing direct Conv1D backward route.");
-                }
-                return direct_conv1d_backward->outputDTypeFor(expr.nodes.at(outputs.at(output_idx).local_node_idx).op);
+        if (payload == nullptr) {
+            throw std::runtime_error("CompiledExecutionStage::outputDType missing payload for stage kind " +
+                                     executionStageKindName(kind) + ".");
         }
-
-        throw std::runtime_error("CompiledExecutionStage::outputDType encountered unknown stage kind.");
+        return payload->stageOutputDType(*this, output_idx);
     }
 
     [[nodiscard]] RaggedPartitionRequirement raggedPartitionRequirement() const {
-        auto missingPayload = [&]() -> RaggedPartitionRequirement {
+        if (payload == nullptr) {
             throw std::runtime_error("CompiledExecutionStage::raggedPartitionRequirement missing payload for stage kind " +
-                                     kindToString(kind) + ".");
-        };
-
-        switch (kind) {
-            case Kind::FusedKernel:
-                return flat ? flat->raggedPartitionRequirement() : missingPayload();
-            case Kind::CudaKernel:
-            case Kind::Reduction:
-            case Kind::ArgMinMax:
-            case Kind::EmbeddingLookup:
-            case Kind::InPlaceRope:
-            case Kind::Convolution:
-            case Kind::ConvolutionBackward:
-                return RaggedPartitionRequirement::NONE;
-            case Kind::SegmentedReduction:
-                return segmented_reduction ? segmented_reduction->raggedPartitionRequirement() : missingPayload();
-            case Kind::SegmentedBroadcast:
-                return segmented_broadcast ? segmented_broadcast->raggedPartitionRequirement() : missingPayload();
-            case Kind::RaggedConv1dCausal:
-                return ragged_conv1d_causal ? ragged_conv1d_causal->raggedPartitionRequirement() : missingPayload();
-            case Kind::RaggedConv1dCausalBackwardData:
-                return ragged_conv1d_causal_backward_data ? ragged_conv1d_causal_backward_data->raggedPartitionRequirement()
-                                                          : missingPayload();
-            case Kind::RaggedConv1dCausalBackwardFilter:
-                return ragged_conv1d_causal_backward_filter ? ragged_conv1d_causal_backward_filter->raggedPartitionRequirement()
-                                                            : missingPayload();
-            case Kind::Scan:
-                return scan ? scan->raggedPartitionRequirement() : missingPayload();
-            case Kind::Softmax:
-                return softmax ? softmax->raggedPartitionRequirement() : missingPayload();
-            case Kind::RmsNorm:
-                return rms_norm ? rms_norm->raggedPartitionRequirement() : missingPayload();
-            case Kind::LayerNorm:
-                return layer_norm ? layer_norm->raggedPartitionRequirement() : missingPayload();
-            case Kind::LayerNormBackward:
-                return layer_norm_backward ? layer_norm_backward->raggedPartitionRequirement() : missingPayload();
-            case Kind::RmsNormBackward:
-                return rms_norm_backward ? rms_norm_backward->raggedPartitionRequirement() : missingPayload();
-            case Kind::Matmul:
-                return matmul ? matmul->raggedPartitionRequirement() : missingPayload();
-            case Kind::Attention:
-                return attention ? attention->raggedPartitionRequirement() : missingPayload();
-            case Kind::AttentionBackward:
-                return attention_backward ? attention_backward->raggedPartitionRequirement() : missingPayload();
-            case Kind::ReduceMinMaxBackward:
-                return reduce_minmax_backward ? reduce_minmax_backward->raggedPartitionRequirement() : missingPayload();
-            case Kind::ScanMinMaxBackward:
-                return scan_minmax_backward ? scan_minmax_backward->raggedPartitionRequirement() : missingPayload();
-            case Kind::DirectConv1d:
-                return direct_conv1d ? direct_conv1d->raggedPartitionRequirement() : missingPayload();
-            case Kind::DirectConv1dBackward:
-                return direct_conv1d_backward ? direct_conv1d_backward->raggedPartitionRequirement() : missingPayload();
+                                     executionStageKindName(kind) + ".");
         }
-        throw std::runtime_error("CompiledExecutionStage::raggedPartitionRequirement encountered unknown stage kind.");
+        return payload->raggedPartitionRequirement();
     }
 
     const std::vector<ParameterFanOverride> parameter_fan_overrides;
@@ -422,6 +126,7 @@ struct CompiledExecutionStage {
         : kind(Kind::FusedKernel),
           expr(expr),
           flat(flat),
+          payload(flat),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           logical_node_multiplicities(std::move(logical_node_multiplicities)),
@@ -439,6 +144,7 @@ struct CompiledExecutionStage {
           cuda_kernel_expression(cuda_kernel_expression),
           cuda_kernel(cuda_kernel),
           cuda_kernel_output_dtypes(std::move(output_dtypes)),
+          payload(cuda_kernel),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -449,6 +155,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::Reduction),
           reduction(reduction),
+          payload(reduction),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -459,6 +166,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::ArgMinMax),
           arg_minmax(arg_minmax),
+          payload(arg_minmax),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -469,6 +177,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::SegmentedReduction),
           segmented_reduction(segmented_reduction),
+          payload(segmented_reduction),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -479,36 +188,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::SegmentedBroadcast),
           segmented_broadcast(segmented_broadcast),
-          input_value_ids(std::move(input_value_ids)),
-          outputs(std::move(outputs)),
-          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
-
-    CompiledExecutionStage(const std::shared_ptr<CompiledRaggedConv1dCausal>& ragged_conv1d_causal,
-                           std::vector<uint32_t> input_value_ids,
-                           std::vector<CompiledStageOutput> outputs,
-                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
-        : kind(Kind::RaggedConv1dCausal),
-          ragged_conv1d_causal(ragged_conv1d_causal),
-          input_value_ids(std::move(input_value_ids)),
-          outputs(std::move(outputs)),
-          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
-
-    CompiledExecutionStage(const std::shared_ptr<CompiledRaggedConv1dCausalBackwardData>& ragged_conv1d_causal_backward_data,
-                           std::vector<uint32_t> input_value_ids,
-                           std::vector<CompiledStageOutput> outputs,
-                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
-        : kind(Kind::RaggedConv1dCausalBackwardData),
-          ragged_conv1d_causal_backward_data(ragged_conv1d_causal_backward_data),
-          input_value_ids(std::move(input_value_ids)),
-          outputs(std::move(outputs)),
-          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
-
-    CompiledExecutionStage(const std::shared_ptr<CompiledRaggedConv1dCausalBackwardFilter>& ragged_conv1d_causal_backward_filter,
-                           std::vector<uint32_t> input_value_ids,
-                           std::vector<CompiledStageOutput> outputs,
-                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
-        : kind(Kind::RaggedConv1dCausalBackwardFilter),
-          ragged_conv1d_causal_backward_filter(ragged_conv1d_causal_backward_filter),
+          payload(segmented_broadcast),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -521,6 +201,7 @@ struct CompiledExecutionStage {
         : kind(Kind::Scan),
           expr(expr),
           scan(scan),
+          payload(scan),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -531,6 +212,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::Softmax),
           softmax(softmax),
+          payload(softmax),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -541,6 +223,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::RmsNorm),
           rms_norm(rms_norm),
+          payload(rms_norm),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -551,6 +234,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::LayerNorm),
           layer_norm(layer_norm),
+          payload(layer_norm),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -563,6 +247,7 @@ struct CompiledExecutionStage {
         : kind(Kind::DirectConv1d),
           expr(expr),
           direct_conv1d(direct_conv1d),
+          payload(direct_conv1d),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -575,6 +260,7 @@ struct CompiledExecutionStage {
         : kind(Kind::DirectConv1dBackward),
           expr(expr),
           direct_conv1d_backward(direct_conv1d_backward),
+          payload(direct_conv1d_backward),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -587,6 +273,7 @@ struct CompiledExecutionStage {
         : kind(Kind::LayerNormBackward),
           expr(expr),
           layer_norm_backward(backward),
+          payload(backward),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -599,6 +286,7 @@ struct CompiledExecutionStage {
         : kind(Kind::RmsNormBackward),
           expr(expr),
           rms_norm_backward(rms_norm_backward),
+          payload(rms_norm_backward),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -609,6 +297,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::EmbeddingLookup),
           embedding_lookup(embedding_lookup),
+          payload(embedding_lookup),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -619,6 +308,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::Matmul),
           matmul(matmul),
+          payload(matmul),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -629,6 +319,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::InPlaceRope),
           in_place_rope(in_place_rope),
+          payload(in_place_rope),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -639,6 +330,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::Attention),
           attention(attention),
+          payload(attention),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -651,6 +343,7 @@ struct CompiledExecutionStage {
         : kind(Kind::AttentionBackward),
           expr(expr),
           attention_backward(attention_backward),
+          payload(attention_backward),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -661,6 +354,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::Convolution),
           convolution(convolution),
+          payload(convolution),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -671,6 +365,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::ConvolutionBackward),
           convolution_backward(convolution_backward),
+          payload(convolution_backward),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -681,6 +376,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::ReduceMinMaxBackward),
           reduce_minmax_backward(reduce_minmax_backward),
+          payload(reduce_minmax_backward),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -691,6 +387,7 @@ struct CompiledExecutionStage {
                            std::vector<ParameterFanOverride> parameter_fan_overrides = {})
         : kind(Kind::ScanMinMaxBackward),
           scan_minmax_backward(scan_minmax_backward),
+          payload(scan_minmax_backward),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -706,30 +403,6 @@ struct CompiledValueAlias {
     uint64_t element_offset = 0;
 };
 
-// Compiler-level physical representation for a logical packed ragged value.
-// The logical API remains [max_total_values, C] plus canonical offsets. While a
-// compatible region is executing, the value may remain materialized as exactly
-// one dense [B,C,1,W] allocation, where W is selected from width_capacities.
-// Only each row's active prefix is semantically valid. The inactive [L_i,W)
-// tail is deliberately undefined; consumers that can observe it are responsible
-// for canonicalizing the region they read before doing so.
-struct CompiledPaddedRaggedValueRepresentation {
-    uint32_t offsets_value_id = UINT32_MAX;
-    CompiledPaddedRaggedSequenceLayout layout;
-    std::vector<uint64_t> width_capacities;
-
-    bool operator==(const CompiledPaddedRaggedValueRepresentation& other) const = default;
-};
-
-// A packed logical value may legally participate in more than one ragged row
-// partition before it enters a retained region, so representation capability is
-// keyed by both the value and its canonical offsets identity. Conv1D-produced
-// values normally have one authoritative key, while packed roots may have more
-// than one placement-time capability.
-[[nodiscard]] constexpr uint64_t paddedRaggedRepresentationKey(uint32_t value_id, uint32_t offsets_value_id) {
-    return (static_cast<uint64_t>(value_id) << 32U) | static_cast<uint64_t>(offsets_value_id);
-}
-
 struct CompiledOutputs {
     EquationSignature signature;
     bool broadcast_support = false;
@@ -737,11 +410,6 @@ struct CompiledOutputs {
     std::vector<CompiledExecutionStage> stages;
     std::vector<CompiledStageOutput> final_outputs;
     std::vector<CompiledValueAlias> value_aliases;
-    std::unordered_map<uint64_t, CompiledPaddedRaggedValueRepresentation> padded_ragged_values;
-    // Fused stages that are proven shape-preserving/valuewise and belong to
-    // a retained padded region anchored by at least one ragged Conv1D. The map
-    // value is the canonical offsets value id for the region.
-    std::unordered_map<uint32_t, uint32_t> padded_ragged_fused_stage_offsets;
 
     [[nodiscard]] RaggedPartitionRequirement raggedPartitionRequirement() const {
         RaggedPartitionRequirement requirements = RaggedPartitionRequirement::NONE;
@@ -1042,6 +710,10 @@ class FusedEquation {
         const std::unordered_map<std::string, Tensor>& preallocated_outputs,
         const std::unordered_map<std::string, std::vector<uint64_t>>& requestedOutputShapes,
         bool allow_unlinked_backward_for_cross_plan_linking) const;
+
+    // The state one stampImpl call shares between its stages, and the helpers that read and extend it
+    // (FusedEquation.cpp).
+    struct StampContext;
 
     [[nodiscard]] StampedExecutionPlan stampImpl(
         const std::unordered_map<std::string, Tensor>& inputs,

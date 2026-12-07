@@ -32,6 +32,29 @@ void requireGpuTensor(const Tensor& tensor, int device_num, DataType dtype, uint
         throw std::invalid_argument(std::string("Direct conv1d ") + what + " is smaller than the launch needs.");
 }
 
+uint64_t dtypeBytes(DataType dtype) { return TensorDescriptor::getArraySizeInBytes(1, dtype); }
+
+// A span of `dtype` elements on the kernel's GPU, at least min_elements long and aligned to alignment_bytes: of a
+// tensor of that dtype, or of raw bytes (a UINT8 tensor: a stage's scratch), the span then counted in bytes.
+void requireGpuSpan(const TensorSpan& span, int device_num, DataType dtype, uint64_t element_bytes, uint64_t min_elements,
+                    uint64_t alignment_bytes, const char* what) {
+    if (!span.isInitialized()) throw std::invalid_argument(std::string("Direct conv1d ") + what + " is not initialized.");
+    const TensorPlacement placement = span.getPlacement();
+    if (placement.getMemDevice() != TensorPlacement::MemDevices::GPU || placement.getDeviceNum() != device_num)
+        throw std::invalid_argument(std::string("Direct conv1d ") + what + " is not on the kernel's GPU.");
+    span.validate(std::string("Direct conv1d ") + what);
+    if (span.getDataType() == dtype) {
+        if (span.count < min_elements) throw std::invalid_argument(std::string("Direct conv1d ") + what + " is smaller than the launch needs.");
+    } else if (span.getDataType() == DataType::UINT8) {
+        if (min_elements > std::numeric_limits<uint64_t>::max() / element_bytes || span.count < min_elements * element_bytes)
+            throw std::invalid_argument(std::string("Direct conv1d ") + what + " is smaller than the launch needs.");
+    } else {
+        throw std::invalid_argument(std::string("Direct conv1d ") + what + " has the wrong dtype.");
+    }
+    if (alignment_bytes > 1 && (reinterpret_cast<uintptr_t>(span.address()) & static_cast<uintptr_t>(alignment_bytes - 1)) != 0)
+        throw std::invalid_argument(std::string("Direct conv1d ") + what + " is not aligned to its packet size.");
+}
+
 }  // namespace
 
 // A compiled and loaded module and what the device says of its kernel; unloaded with the last kernel using it.
@@ -314,7 +337,8 @@ DirectConv1dLaunch layoutLaunch(uint64_t active,
                                 uint64_t lane_slots,
                                 const DirectConv1dKernel& kernel,
                                 uint32_t set_min_values_per_lane,
-                                double resident_grid_multiple) {
+                                double resident_grid_multiple,
+                                uint32_t default_min_values_per_lane = RaggedDirectConv1dForward::kDefaultMinValuesPerLane) {
     const uint64_t kThreads = kernel.threads_per_block;
     DirectConv1dLaunch launch;
     if (active == 0) return launch;
@@ -327,7 +351,7 @@ DirectConv1dLaunch layoutLaunch(uint64_t active,
     uint64_t min_values_per_lane = set_min_values_per_lane;
     if (min_values_per_lane == 0) {
         const uint64_t sm_lanes = std::max<uint64_t>(1, static_cast<uint64_t>(kernel.sm_count) * kThreads / lane_slots);
-        min_values_per_lane = std::min<uint64_t>(RaggedDirectConv1dForward::kDefaultMinValuesPerLane, ceilDiv(active, sm_lanes));
+        min_values_per_lane = std::min<uint64_t>(default_min_values_per_lane, ceilDiv(active, sm_lanes));
     }
     const uint64_t values_per_lane = std::max<uint64_t>(min_values_per_lane, ceilDiv(active, budget_lanes));
     if (values_per_lane > std::numeric_limits<uint32_t>::max())
@@ -342,8 +366,44 @@ DirectConv1dLaunch layoutLaunch(uint64_t active,
     return launch;
 }
 
+// The most lanes a wide filter gradient's blocks hold: 8, so that a warp's 32 threads are one lane's strands, adjacent
+// channels of one chunk, and its loads are contiguous. Measured on an RTX 5090 (zip 1915) with up to 256: 768 channels
+// in BF16 took 41.6 us at 65 taps (32 lanes, a warp over 4 of them) and 38.5 at 128 taps (16 lanes, a warp over 2),
+// twice the multiply-adds in less time: the kernel is bound by the cache lines its loads touch. 8 is not measured.
+constexpr uint64_t kWideGradientLanes = 8;
+
+// The lane length a wide kernel's launch prefers where the values allow it: two of its passes of values_per_step values
+// (what a lane has left after its passes goes one value at a time, every tap a load). The usual floor at one value a pass.
+uint32_t wideMinValuesPerLane(uint32_t values_per_step) {
+    return values_per_step > 1 ? 2 * values_per_step : RaggedDirectConv1dForward::kDefaultMinValuesPerLane;
+}
+
 void requireGridMultiple(double multiple) {
     if (!(multiple > 0.0) || multiple > 1024.0) throw std::invalid_argument("Direct conv1d: resident grid multiple must be in (0, 1024].");
+}
+
+// A wide depthwise filter [C, 1, R] by tap, in FP32: [R, C], what the wide kernels read (DirectConv1d::isWide).
+DirectConv1dKernel compileByTap(DataType filter_dtype, uint64_t channels, uint32_t kernel_width, int device_num) {
+    DirectConv1d::FilterPlanesSpec spec;
+    spec.input_dtype = filter_dtype;
+    spec.output_dtype = DataType::FP32;
+    spec.input_channels = 1;
+    spec.output_channels = channels;
+    spec.kernel_width = kernel_width;
+    const DirectConv1d::FilterPlanesSource source = DirectConv1d::emitFilterPlanes(spec);
+    return compileKernel(source.source, source.kernel_name, 2, device_num);
+}
+
+// FP32 elements the filter by tap takes of scratch: whole 16-byte groups, so that what follows it stays aligned.
+uint64_t byTapElements(uint64_t channels, uint32_t kernel_width) { return (channels * kernel_width + 3) / 4 * 4; }
+
+// The caller holds the GPU.
+void launchByTap(const DirectConv1dKernel& kernel, const void* filter_pointer, void* by_tap_pointer, uint64_t elements, Stream& stream) {
+    void* arguments[] = {&filter_pointer, &by_tap_pointer};
+    constexpr uint64_t kThreads = RaggedDirectConv1dForward::kThreadsPerBlock;
+    const uint64_t blocks = elements / kThreads + (elements % kThreads != 0);
+    if (blocks > std::numeric_limits<uint32_t>::max()) throw std::invalid_argument("Direct conv1d: the filter has too many elements.");
+    CU_CHECK(cuLaunchKernel(kernel.function, static_cast<uint32_t>(blocks), 1, 1, kThreads, 1, 1, 0, stream, arguments, nullptr));
 }
 
 }  // namespace
@@ -353,21 +413,37 @@ RaggedDirectConv1dForward::RaggedDirectConv1dForward(const DirectConv1d::RaggedF
       source_(DirectConv1d::emitRaggedForward(spec)),
       device_num_(device_num),
       kernel_(compileKernel(source_.source, source_.kernel_name,
-                            static_cast<uint32_t>((spec_.fold ? 2 : 3) + spec_.epilogue.channel_operands.size()), device_num)) {}
+                            static_cast<uint32_t>((spec_.fold ? 2 : 3) + (spec_.running_sum ? 1 : 0) + spec_.epilogue.channel_operands.size()),
+                            device_num)) {
+    try {
+        // Value operands are the wide backward's (RaggedDirectConv1dBackward launches that kernel itself).
+        if (!spec_.epilogue.value_operands.empty()) throw std::invalid_argument("Direct conv1d: run() takes no value operands.");
+        if (DirectConv1d::isWide(spec_)) by_tap_ = compileByTap(spec_.filter_dtype, spec_.channels, spec_.kernel_width, device_num);
+    } catch (...) {
+        unloadKernel(kernel_);
+        throw;
+    }
+}
 
-void RaggedDirectConv1dForward::run(const Tensor& x,
+uint64_t RaggedDirectConv1dForward::scratchBytes() const {
+    return DirectConv1d::isWide(spec_) ? byTapElements(spec_.channels, spec_.kernel_width) * sizeof(float) : 0;
+}
+
+void RaggedDirectConv1dForward::run(const TensorSpan& x,
                                     const Tensor& offsets,
                                     const Tensor& filter,
                                     const std::vector<Tensor>& channel_operands,
                                     Tensor& y,
                                     uint64_t active_values,
                                     uint64_t num_rows,
-                                    Stream& stream) const {
+                                    Stream& stream,
+                                    const Tensor* scratch) const {
     if (spec_.keep_preactivation) throw std::invalid_argument("Direct conv1d: this fold keeps its pre-activation (runKeeping).");
-    launch(x, offsets, filter, channel_operands, y, nullptr, active_values, num_rows, stream);
+    if (spec_.tap_chunk || spec_.running_sum) throw std::invalid_argument("Direct conv1d: this fold is a chunk of a wider one (runChunk).");
+    launch(x, offsets, filter, nullptr, channel_operands, y, nullptr, 0, active_values, num_rows, stream, scratch);
 }
 
-void RaggedDirectConv1dForward::runKeeping(const Tensor& x,
+void RaggedDirectConv1dForward::runKeeping(const TensorSpan& x,
                                            const Tensor& offsets,
                                            const std::vector<Tensor>& channel_operands,
                                            Tensor& y,
@@ -376,10 +452,33 @@ void RaggedDirectConv1dForward::runKeeping(const Tensor& x,
                                            uint64_t num_rows,
                                            Stream& stream) const {
     if (!spec_.keep_preactivation) throw std::invalid_argument("Direct conv1d: this kernel does not keep a pre-activation.");
-    launch(x, offsets, Tensor(), channel_operands, y, &preactivation, active_values, num_rows, stream);
+    if (spec_.tap_chunk || spec_.running_sum) throw std::invalid_argument("Direct conv1d: this fold is a chunk of a wider one (runChunk).");
+    launch(x, offsets, Tensor(), nullptr, channel_operands, y, &preactivation, 0, active_values, num_rows, stream);
 }
 
-RaggedDirectConv1dForward::~RaggedDirectConv1dForward() { unloadKernel(kernel_); }
+void RaggedDirectConv1dForward::runChunk(const TensorSpan& x,
+                                         const Tensor& offsets,
+                                         const TensorSpan& running_sum,
+                                         const std::vector<Tensor>& channel_operands,
+                                         const TensorSpan& y,
+                                         Tensor* preactivation,
+                                         uint32_t first_tap,
+                                         uint64_t active_values,
+                                         uint64_t num_rows,
+                                         Stream& stream) const {
+    if (!spec_.tap_chunk) throw std::invalid_argument("Direct conv1d: this kernel is not a chunk of a wider fold.");
+    if (spec_.keep_preactivation != (preactivation != nullptr))
+        throw std::invalid_argument("Direct conv1d: a chunk takes a pre-activation exactly when it keeps one.");
+    if (first_tap > DirectConv1d::kMaxFoldKernelWidth - spec_.kernel_width)
+        throw std::invalid_argument("Direct conv1d: the chunk's taps go past the widest fold.");
+    launch(x, offsets, Tensor(), spec_.running_sum ? &running_sum : nullptr, channel_operands, y, preactivation, first_tap, active_values, num_rows,
+           stream);
+}
+
+RaggedDirectConv1dForward::~RaggedDirectConv1dForward() {
+    unloadKernel(kernel_);
+    unloadKernel(by_tap_);
+}
 
 void RaggedDirectConv1dForward::setMinValuesPerLane(uint32_t values) { min_values_per_lane_ = values; }
 
@@ -395,18 +494,25 @@ void RaggedDirectConv1dForward::setResidentGridMultiple(double multiple) {
 }
 
 RaggedDirectConv1dForward::Launch RaggedDirectConv1dForward::launchFor(uint64_t active_values) const {
+    if (DirectConv1d::isWide(spec_)) {
+        return layoutLaunch(active_values, source_.lane_slots, kernel_, min_values_per_lane_, resident_grid_multiple_,
+                            wideMinValuesPerLane(source_.values_per_step));
+    }
     return layoutLaunch(active_values, source_.lane_slots, kernel_, min_values_per_lane_, resident_grid_multiple_);
 }
 
-void RaggedDirectConv1dForward::launch(const Tensor& x,
+void RaggedDirectConv1dForward::launch(const TensorSpan& x,
                                        const Tensor& offsets,
                                        const Tensor& filter,
+                                       const TensorSpan* running_sum,
                                        const std::vector<Tensor>& channel_operands,
-                                       Tensor& y,
+                                       const TensorSpan& y,
                                        Tensor* preactivation,
+                                       uint32_t first_tap,
                                        uint64_t active_values,
                                        uint64_t num_rows,
-                                       Stream& stream) const {
+                                       Stream& stream,
+                                       const Tensor* scratch) const {
     if (active_values == 0) return;
     if (num_rows == 0 || num_rows >= std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("Direct conv1d: active values need 1 ... 2^32 - 2 rows.");
@@ -416,28 +522,36 @@ void RaggedDirectConv1dForward::launch(const Tensor& x,
     if (channel_operands.size() != spec_.epilogue.channel_operands.size())
         throw std::invalid_argument("Direct conv1d: wrong number of epilogue channel operands.");
     const uint64_t active_elements = active_values * spec_.channels;
-    requireGpuTensor(x, device_num_, spec_.input_dtype, active_elements * planes, "x");
-    requireGpuTensor(y, device_num_, spec_.output_dtype, active_elements, "y");
+    // Packets are loaded and stored at multiples of their size from the operand's start.
+    requireGpuSpan(x, device_num_, spec_.input_dtype, dtypeBytes(spec_.input_dtype), active_elements * planes, source_.input_packet_bytes, "x");
+    requireGpuSpan(y, device_num_, spec_.output_dtype, dtypeBytes(spec_.output_dtype), active_elements, source_.output_packet_bytes, "y");
     requireGpuTensor(offsets, device_num_, spec_.offsets_dtype, num_rows + 1, "offsets");
     if (!spec_.fold) requireGpuTensor(filter, device_num_, spec_.filter_dtype, spec_.channels * spec_.kernel_width, "filter");
     for (size_t i = 0; i < channel_operands.size(); ++i)
         requireGpuTensor(channel_operands[i], device_num_, spec_.epilogue.channel_operands[i], spec_.channels, "channel operand");
-    // Packets are loaded and stored at multiples of their size from the tensor's start.
-    if (!x.isAligned(source_.input_packet_bytes) || !y.isAligned(source_.output_packet_bytes))
-        throw std::invalid_argument("Direct conv1d: x and y must be aligned to their packet size.");
     if (preactivation != nullptr) {
         requireGpuTensor(*preactivation, device_num_, spec_.output_dtype, active_elements, "pre-activation");
         if (!preactivation->isAligned(source_.output_packet_bytes))
             throw std::invalid_argument("Direct conv1d: the pre-activation must be aligned to its packet size.");
     }
+    if (running_sum != nullptr) requireGpuSpan(*running_sum, device_num_, DataType::FP32, sizeof(float), active_elements, 16, "running sum");
+    // A wide filter is read by tap, from scratch.
+    const bool wide = DirectConv1d::isWide(spec_);
+    if (wide) {
+        if (scratch == nullptr) throw std::invalid_argument("Direct conv1d: a filter this wide is read by tap and needs scratch.");
+        requireGpuSpan(TensorSpan(*scratch), device_num_, DataType::FP32, sizeof(float), byTapElements(spec_.channels, spec_.kernel_width), 16,
+                       "scratch");
+    }
     if (stream.getGpuNum() != device_num_) throw std::invalid_argument("Direct conv1d: the stream is on another GPU.");
 
     const Launch launch = launchFor(active_values);
 
-    const void* x_pointer = x.getMemPtr<void>();
+    const void* x_pointer = x.address();
     const void* offsets_pointer = offsets.getMemPtr<void>();
-    const void* filter_pointer = spec_.fold ? nullptr : filter.getMemPtr<void>();
-    void* y_pointer = y.getMemPtr<void>();
+    const void* filter_pointer = spec_.fold ? nullptr : wide ? scratch->getMemPtr<void>() : filter.getMemPtr<void>();
+    const void* sum_pointer = running_sum != nullptr ? running_sum->address() : nullptr;
+    unsigned int first_tap_argument = first_tap;
+    void* y_pointer = y.address();
     void* z_pointer = preactivation != nullptr ? preactivation->getMemPtr<void>() : nullptr;
     constexpr size_t kMaxOperands = 8;
     if (channel_operands.size() > kMaxOperands) throw std::invalid_argument("Direct conv1d: at most 8 epilogue channel operands.");
@@ -446,11 +560,12 @@ void RaggedDirectConv1dForward::launch(const Tensor& x,
     unsigned int rows_argument = static_cast<unsigned int>(num_rows);
     unsigned int lane_argument = launch.values_per_lane;
 
-    void* arguments[8 + kMaxOperands];
+    void* arguments[10 + kMaxOperands];
     size_t count = 0;
     arguments[count++] = &x_pointer;
     arguments[count++] = &offsets_pointer;
     if (!spec_.fold) arguments[count++] = &filter_pointer;
+    if (spec_.running_sum) arguments[count++] = &sum_pointer;
     for (size_t i = 0; i < channel_operands.size(); ++i) {
         operand_pointers[i] = channel_operands[i].getMemPtr<void>();
         arguments[count++] = &operand_pointers[i];
@@ -460,38 +575,109 @@ void RaggedDirectConv1dForward::launch(const Tensor& x,
     arguments[count++] = &active_argument;
     arguments[count++] = &rows_argument;
     arguments[count++] = &lane_argument;
+    if (spec_.tap_chunk) arguments[count++] = &first_tap_argument;
 
     ScopedGpu scoped(device_num_);
+    if (wide) {
+        Tensor by_tap = *scratch;  // the same memory: written here, read by the kernel below
+        launchByTap(by_tap_, filter.getMemPtr<void>(), by_tap.getMemPtr<void>(), spec_.channels * spec_.kernel_width, stream);
+    }
     CU_CHECK(cuLaunchKernel(kernel_.function, launch.grid_blocks, 1, 1, kThreadsPerBlock, 1, 1, kernel_.dynamic_shared_bytes, stream, arguments,
                             nullptr));
 }
 
 RaggedDirectConv1dBackward::RaggedDirectConv1dBackward(const DirectConv1d::RaggedBackwardSpec& spec, int device_num)
-    : spec_(spec),
-      source_(DirectConv1d::emitRaggedBackward(spec)),
-      device_num_(device_num),
-      kernel_(compileKernel(source_.source, source_.kernel_name,
-                            static_cast<uint32_t>(4 + spec_.forward.epilogue.channel_operands.size()), device_num)) {
-    if (!source_.finish_source.empty()) {
-        try {
-            finish_ = compileKernel(source_.finish_source, source_.finish_kernel_name, 1, device_num);
-        } catch (...) {
-            unloadKernel(kernel_);
-            throw;
+    : spec_(spec), device_num_(device_num) {
+    if (!DirectConv1d::isWide(spec_.forward)) {
+        source_ = DirectConv1d::emitRaggedBackward(spec_);
+        kernel_ = compileKernel(source_.source, source_.kernel_name, static_cast<uint32_t>(4 + spec_.forward.epilogue.channel_operands.size()),
+                                device_num);
+        if (!source_.finish_source.empty()) {
+            try {
+                finish_ = compileKernel(source_.finish_source, source_.finish_kernel_name, 1, device_num);
+            } catch (...) {
+                unloadKernel(kernel_);
+                throw;
+            }
         }
+        return;
     }
+
+    // A wide filter: the plan's kernels.
+    const DirectConv1d::RaggedForwardSpec& forward = spec_.forward;
+    auto wide = std::make_unique<Wide>();
+    wide->plan = DirectConv1d::planRaggedWideBackward(spec_);
+    const DirectConv1d::RaggedWideBackwardPlan& plan = wide->plan;
+    const uint32_t operands = static_cast<uint32_t>(forward.epilogue.channel_operands.size());
+    try {
+        if (plan.preactivation_gradient || plan.input_gradient) {
+            wide->by_tap = compileByTap(forward.filter_dtype, forward.channels, forward.kernel_width, device_num);
+            wide->by_tap_elements = byTapElements(forward.channels, forward.kernel_width);
+        }
+        if (plan.preactivation_gradient) {
+            wide->preactivation_gradient_source = DirectConv1d::emitRaggedForward(plan.preactivation_gradient_spec);
+            wide->preactivation_gradient = compileKernel(wide->preactivation_gradient_source.source,
+                                                         wide->preactivation_gradient_source.kernel_name, 5 + operands, device_num);
+        }
+        if (plan.input_gradient) {
+            wide->input_gradient_source = DirectConv1d::emitRaggedForward(plan.input_gradient_spec);
+            wide->input_gradient =
+                compileKernel(wide->input_gradient_source.source, wide->input_gradient_source.kernel_name, 4, device_num);
+        }
+        if (plan.filter_gradient) {
+            wide->filter_gradient_source = DirectConv1d::emitRaggedWideFilterGradient(plan.filter_gradient_spec);
+            wide->filter_gradient =
+                compileKernel(wide->filter_gradient_source.source, wide->filter_gradient_source.kernel_name, 5, device_num);
+        }
+    } catch (...) {
+        unloadKernel(wide->by_tap);
+        unloadKernel(wide->preactivation_gradient);
+        unloadKernel(wide->input_gradient);
+        unloadKernel(wide->filter_gradient);
+        throw;
+    }
+    // What the accessors report: the first forward-shaped kernel's, or the filter gradient's alone.
+    const bool shaped = plan.preactivation_gradient || plan.input_gradient;
+    const DirectConv1d::RaggedForwardSource& main = plan.preactivation_gradient ? wide->preactivation_gradient_source : wide->input_gradient_source;
+    source_.kernel_name = shaped ? main.kernel_name : wide->filter_gradient_source.kernel_name;
+    source_.source = wide->preactivation_gradient_source.source + wide->input_gradient_source.source + wide->filter_gradient_source.source;
+    source_.packet_elements = shaped ? main.packet_elements : 1;
+    source_.packets_per_row = forward.channels / source_.packet_elements;
+    source_.lane_slots = shaped ? main.lane_slots : wide->filter_gradient_source.slots;
+    source_.lanes_per_sum = 1;
+    source_.input_loads = forward.kernel_width;
+    source_.gradient_loads = 1;
+    source_.input_packet_bytes = shaped ? main.input_packet_bytes : 0;
+    source_.output_packet_bytes = shaped ? main.output_packet_bytes : 0;
+    source_.bias_gradient = plan.filter_gradient && plan.filter_gradient_spec.bias_gradient;
+    kernel_ = plan.preactivation_gradient ? wide->preactivation_gradient : plan.input_gradient ? wide->input_gradient : wide->filter_gradient;
+    wide_ = std::move(wide);
 }
 
 RaggedDirectConv1dBackward::~RaggedDirectConv1dBackward() {
     unloadKernel(kernel_);
     unloadKernel(finish_);
+    if (wide_) {
+        unloadKernel(wide_->by_tap);
+        unloadKernel(wide_->preactivation_gradient);
+        unloadKernel(wide_->input_gradient);
+        unloadKernel(wide_->filter_gradient);
+    }
 }
 
 void RaggedDirectConv1dBackward::setMinValuesPerLane(uint32_t values) { min_values_per_lane_ = values; }
 
-void RaggedDirectConv1dBackward::setMaxBlocksPerSm(uint32_t blocks) { capBlocksPerSm(kernel_, blocks, device_num_); }
+void RaggedDirectConv1dBackward::setMaxBlocksPerSm(uint32_t blocks) {
+    if (wide_) return;  // several kernels: no one cap
+    capBlocksPerSm(kernel_, blocks, device_num_);
+}
 
 DirectConv1dTuning RaggedDirectConv1dBackward::tuneBlocksPerSm(const std::function<void()>& run, Stream& stream, double min_gain) {
+    if (wide_) {
+        DirectConv1dTuning tuning;
+        tuning.natural_blocks_per_sm = kernel_.natural_blocks_per_sm;
+        return tuning;
+    }
     return tuneCap(kernel_, device_num_, run, stream, min_gain);
 }
 
@@ -501,11 +687,47 @@ void RaggedDirectConv1dBackward::setResidentGridMultiple(double multiple) {
 }
 
 RaggedDirectConv1dBackward::Launch RaggedDirectConv1dBackward::launchFor(uint64_t active_values) const {
+    if (wide_ && !wide_->plan.preactivation_gradient && !wide_->plan.input_gradient) {
+        // The filter gradient alone: its blocks hold every lane.
+        Launch launch;
+        if (active_values == 0) return launch;
+        const uint64_t lanes = wideGradientLanes(active_values);
+        const uint64_t slots_per_block = kThreadsPerBlock / lanes;
+        launch.lanes = lanes;
+        launch.values_per_lane = static_cast<uint32_t>(active_values / lanes + (active_values % lanes != 0));
+        launch.grid_blocks = static_cast<uint32_t>(wide_->filter_gradient_source.slots / slots_per_block +
+                                                   (wide_->filter_gradient_source.slots % slots_per_block != 0));
+        return launch;
+    }
+    if (wide_) {
+        const DirectConv1d::RaggedForwardSource& main =
+            wide_->plan.preactivation_gradient ? wide_->preactivation_gradient_source : wide_->input_gradient_source;
+        return layoutLaunch(active_values, main.lane_slots, kernel_, min_values_per_lane_, resident_grid_multiple_,
+                            wideMinValuesPerLane(main.values_per_step));
+    }
     return layoutLaunch(active_values, source_.lane_slots, kernel_, min_values_per_lane_, resident_grid_multiple_);
+}
+
+uint32_t RaggedDirectConv1dBackward::wideGradientLanes(uint64_t active_values) const {
+    if (!wide_ || !wide_->plan.filter_gradient || active_values == 0) return 0;
+    // As many lanes as the device holds of the kernel's strands at once, each of at least the minimum lane length, and
+    // at most kWideGradientLanes; a power of two, so that they divide a block.
+    const uint64_t slots = wide_->filter_gradient_source.slots;
+    const uint64_t budget_blocks = std::max<uint64_t>(
+        1, static_cast<uint64_t>(std::llround(static_cast<double>(wide_->filter_gradient.resident_blocks) * resident_grid_multiple_)));
+    const uint64_t by_device = std::max<uint64_t>(1, budget_blocks * kThreadsPerBlock / slots);
+    const uint64_t min_values =
+        min_values_per_lane_ != 0 ? min_values_per_lane_ : wideMinValuesPerLane(wide_->filter_gradient_source.values_per_step);
+    const uint64_t by_values = std::max<uint64_t>(1, active_values / min_values);
+    const uint64_t most = std::min<uint64_t>({kWideGradientLanes, by_device, by_values});
+    uint32_t lanes = 1;
+    while (static_cast<uint64_t>(lanes) * 2 <= most) lanes *= 2;
+    return lanes;
 }
 
 uint64_t RaggedDirectConv1dBackward::sumSets(uint64_t active_values) const {
     if (!spec_.filter_gradient || active_values == 0) return 0;
+    if (wide_) return 1;  // a block adds its strands' lanes: one set, stored by the kernel
     const uint64_t lanes = launchFor(active_values).lanes;
     return lanes / source_.lanes_per_sum + (lanes % source_.lanes_per_sum != 0);
 }
@@ -516,10 +738,21 @@ bool RaggedDirectConv1dBackward::needsFinish(uint64_t active_values) const {
 }
 
 uint64_t RaggedDirectConv1dBackward::scratchElements(uint64_t active_values) const {
+    if (wide_) {
+        if (active_values == 0) return 0;
+        // The filter by tap, then dZ (whole 16-byte groups).
+        const uint64_t dz = wide_->plan.preactivation_gradient ? (active_values * spec_.forward.channels + 3) / 4 * 4 : 0;
+        return wide_->by_tap_elements + dz;
+    }
     return needsFinish(active_values) ? sumSets(active_values) * source_.scratch_values_per_sum : 0;
 }
 
-uint64_t RaggedDirectConv1dBackward::maxScratchElements() const {
+uint64_t RaggedDirectConv1dBackward::maxScratchElements(uint64_t max_active_values) const {
+    if (wide_) {
+        if (max_active_values == 0 && wide_->plan.preactivation_gradient)
+            throw std::invalid_argument("Direct conv1d: a wide backward's scratch holds dZ and is sized by the most active values.");
+        return scratchElements(std::max<uint64_t>(max_active_values, 1));
+    }
     if (!spec_.filter_gradient) return 0;
     const uint64_t lanes = maxLayoutLanes(source_.lane_slots, kernel_, resident_grid_multiple_);
     const uint64_t sets = lanes / source_.lanes_per_sum + (lanes % source_.lanes_per_sum != 0);
@@ -539,6 +772,10 @@ void RaggedDirectConv1dBackward::run(const Tensor& x,
                                      uint64_t num_rows,
                                      Stream& stream) const {
     if (active_values == 0) return;
+    if (wide_) {
+        runWide(x, dy, offsets, filter, channel_operands, dx, dw, dbias, scratch, active_values, num_rows, stream);
+        return;
+    }
     const DirectConv1d::RaggedForwardSpec& forward = spec_.forward;
     if (num_rows == 0 || num_rows >= std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("Direct conv1d: active values need 1 ... 2^32 - 2 rows.");
@@ -611,6 +848,121 @@ void RaggedDirectConv1dBackward::run(const Tensor& x,
     if (!finish_needed) return;
 
     launchFinish(scratch_pointer, dw_pointer, dbias_pointer, sets, stream);
+}
+
+// A wide filter's gradients: the filter by tap, dZ where the epilogue has a derivative, dX, then dW with dBias.
+void RaggedDirectConv1dBackward::runWide(const Tensor& x,
+                                         const Tensor& dy,
+                                         const Tensor& offsets,
+                                         const Tensor& filter,
+                                         const std::vector<Tensor>& channel_operands,
+                                         Tensor& dx,
+                                         Tensor& dw,
+                                         Tensor& dbias,
+                                         Tensor& scratch,
+                                         uint64_t active_values,
+                                         uint64_t num_rows,
+                                         Stream& stream) const {
+    const DirectConv1d::RaggedForwardSpec& forward = spec_.forward;
+    const DirectConv1d::RaggedWideBackwardPlan& plan = wide_->plan;
+    if (num_rows == 0 || num_rows >= std::numeric_limits<uint32_t>::max())
+        throw std::invalid_argument("Direct conv1d: active values need 1 ... 2^32 - 2 rows.");
+    if (active_values > (1ULL << 62) / forward.channels) throw std::invalid_argument("Direct conv1d: too many active elements.");
+    if (channel_operands.size() != forward.epilogue.channel_operands.size())
+        throw std::invalid_argument("Direct conv1d: wrong number of epilogue channel operands.");
+    const uint64_t active_elements = active_values * forward.channels;
+    requireGpuTensor(x, device_num_, forward.input_dtype, active_elements, "x");
+    requireGpuTensor(dy, device_num_, forward.output_dtype, active_elements, "dy");
+    requireGpuTensor(offsets, device_num_, forward.offsets_dtype, num_rows + 1, "offsets");
+    requireGpuTensor(filter, device_num_, forward.filter_dtype, forward.channels * forward.kernel_width, "filter");
+    for (size_t i = 0; i < channel_operands.size(); ++i)
+        requireGpuTensor(channel_operands[i], device_num_, forward.epilogue.channel_operands[i], forward.channels, "channel operand");
+    // The kernels' packets differ; every one is at most 16 bytes.
+    if (!x.isAligned(16) || !dy.isAligned(16)) throw std::invalid_argument("Direct conv1d: x and dy must be 16-byte aligned.");
+    if (plan.input_gradient) {
+        requireGpuTensor(dx, device_num_, forward.input_dtype, active_elements, "dx");
+        if (!dx.isAligned(16)) throw std::invalid_argument("Direct conv1d: dx must be 16-byte aligned.");
+    }
+    if (plan.filter_gradient) {
+        requireGpuTensor(dw, device_num_, spec_.filter_gradient_dtype, forward.channels * forward.kernel_width, "dw");
+        if (source_.bias_gradient) requireGpuTensor(dbias, device_num_, spec_.bias_gradient_dtype, forward.channels, "dbias");
+    }
+    const uint64_t scratch_elements = scratchElements(active_values);
+    if (scratch_elements > 0) {
+        requireGpuTensor(scratch, device_num_, DataType::FP32, scratch_elements, "scratch");
+        if (!scratch.isAligned(16)) throw std::invalid_argument("Direct conv1d: scratch must be 16-byte aligned.");
+    }
+    if (stream.getGpuNum() != device_num_) throw std::invalid_argument("Direct conv1d: the stream is on another GPU.");
+    constexpr size_t kMaxOperands = 8;
+    if (channel_operands.size() > kMaxOperands) throw std::invalid_argument("Direct conv1d: at most 8 epilogue channel operands.");
+
+    const void* x_pointer = x.getMemPtr<void>();
+    const void* dy_pointer = dy.getMemPtr<void>();
+    const void* offsets_pointer = offsets.getMemPtr<void>();
+    float* const scratch_base = scratch_elements > 0 ? scratch.getMemPtr<float>() : nullptr;
+    const void* by_tap_pointer = scratch_base;
+    void* dz_pointer = plan.preactivation_gradient ? static_cast<void*>(scratch_base + wide_->by_tap_elements) : nullptr;
+    // dZ as dX's and dW's kernels read it: from scratch, or dY itself where the epilogue has no derivative.
+    const void* gradient_pointer = plan.preactivation_gradient ? dz_pointer : dy_pointer;
+    unsigned long long active_argument = active_values;
+    unsigned int rows_argument = static_cast<unsigned int>(num_rows);
+
+    ScopedGpu scoped(device_num_);
+    if (plan.preactivation_gradient || plan.input_gradient) {
+        launchByTap(wide_->by_tap, filter.getMemPtr<void>(), scratch_base, forward.channels * forward.kernel_width, stream);
+    }
+    if (plan.preactivation_gradient) {
+        const Launch launch = layoutLaunch(active_values, wide_->preactivation_gradient_source.lane_slots, wide_->preactivation_gradient,
+                                           min_values_per_lane_, resident_grid_multiple_,
+                                           wideMinValuesPerLane(wide_->preactivation_gradient_source.values_per_step));
+        unsigned int lane_argument = launch.values_per_lane;
+        const void* operand_pointers[kMaxOperands];
+        void* arguments[8 + kMaxOperands];
+        size_t count = 0;
+        arguments[count++] = &x_pointer;
+        arguments[count++] = &offsets_pointer;
+        arguments[count++] = &by_tap_pointer;
+        for (size_t i = 0; i < channel_operands.size(); ++i) {
+            operand_pointers[i] = channel_operands[i].getMemPtr<void>();
+            arguments[count++] = &operand_pointers[i];
+        }
+        arguments[count++] = &dy_pointer;  // value operand 0
+        arguments[count++] = &dz_pointer;
+        arguments[count++] = &active_argument;
+        arguments[count++] = &rows_argument;
+        arguments[count++] = &lane_argument;
+        CU_CHECK(cuLaunchKernel(wide_->preactivation_gradient.function, launch.grid_blocks, 1, 1, kThreadsPerBlock, 1, 1,
+                                wide_->preactivation_gradient.dynamic_shared_bytes, stream, arguments, nullptr));
+    }
+    if (plan.input_gradient) {
+        const Launch launch = layoutLaunch(active_values, wide_->input_gradient_source.lane_slots, wide_->input_gradient, min_values_per_lane_,
+                                           resident_grid_multiple_, wideMinValuesPerLane(wide_->input_gradient_source.values_per_step));
+        unsigned int lane_argument = launch.values_per_lane;
+        void* dx_pointer = dx.getMemPtr<void>();
+        void* arguments[] = {&gradient_pointer, &offsets_pointer, &by_tap_pointer, &dx_pointer, &active_argument, &rows_argument, &lane_argument};
+        CU_CHECK(cuLaunchKernel(wide_->input_gradient.function, launch.grid_blocks, 1, 1, kThreadsPerBlock, 1, 1,
+                                wide_->input_gradient.dynamic_shared_bytes, stream, arguments, nullptr));
+    }
+    if (plan.filter_gradient) {
+        const uint64_t lanes = wideGradientLanes(active_values);
+        const uint64_t values_per_lane = active_values / lanes + (active_values % lanes != 0);
+        if (values_per_lane > std::numeric_limits<uint32_t>::max())
+            throw std::invalid_argument("Direct conv1d: the launch needs more than 2^32 values per lane.");
+        const uint64_t slots_per_block = kThreadsPerBlock / lanes;
+        const uint64_t slots = wide_->filter_gradient_source.slots;
+        const uint64_t blocks = slots / slots_per_block + (slots % slots_per_block != 0);
+        if (blocks > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+            throw std::invalid_argument("Direct conv1d: the launch needs more than 2^31 blocks.");
+        void* dw_pointer = dw.getMemPtr<void>();
+        void* dbias_pointer = source_.bias_gradient ? dbias.getMemPtr<void>() : nullptr;
+        unsigned int lane_argument = static_cast<unsigned int>(values_per_lane);
+        unsigned int lanes_argument = static_cast<unsigned int>(lanes);
+        void* arguments[] = {&x_pointer,       &gradient_pointer, &offsets_pointer, &dw_pointer,     &dbias_pointer,
+                             &active_argument, &rows_argument,    &lane_argument,   &lanes_argument};
+        // The kernel's shared sums are sized for blocks of 256 threads.
+        CU_CHECK(cuLaunchKernel(wide_->filter_gradient.function, static_cast<uint32_t>(blocks), 1, 1, kThreadsPerBlock, 1, 1, 0, stream,
+                                arguments, nullptr));
+    }
 }
 
 void RaggedDirectConv1dBackward::finish(const Tensor& scratch, Tensor& dw, Tensor& dbias, uint64_t active_values, Stream& stream) const {
@@ -698,14 +1050,17 @@ void RaggedDirectConv1dUnfold::run(const Tensor& derivative_at,
                                    const Tensor& dy,
                                    const Tensor& offsets,
                                    const std::vector<Tensor>& channel_operands,
-                                   Tensor& dp,
+                                   const TensorSpan& dp,
                                    Tensor& dbias,
-                                   Tensor& scratch,
+                                   const TensorSpan& scratch,
                                    uint64_t active_values,
                                    uint64_t num_rows,
-                                   Stream& stream) const {
+                                   Stream& stream,
+                                   uint32_t first_tap) const {
     if (active_values == 0) return;
     const DirectConv1d::RaggedForwardSpec& fold = spec_.fold;
+    if (fold.tap_chunk ? first_tap > DirectConv1d::kMaxFoldKernelWidth - fold.kernel_width : first_tap != 0)
+        throw std::invalid_argument("Direct conv1d: a first tap is a chunk's, within the widest fold.");
     if (num_rows == 0 || num_rows >= std::numeric_limits<uint32_t>::max())
         throw std::invalid_argument("Direct conv1d: active values need 1 ... 2^32 - 2 rows.");
     if (active_values > (1ULL << 62) / (fold.channels * fold.kernel_width)) throw std::invalid_argument("Direct conv1d: too many active elements.");
@@ -714,9 +1069,9 @@ void RaggedDirectConv1dUnfold::run(const Tensor& derivative_at,
     const uint64_t active_elements = active_values * fold.channels;
     requireGpuTensor(dy, device_num_, fold.output_dtype, active_elements, "dy");
     requireGpuTensor(offsets, device_num_, fold.offsets_dtype, num_rows + 1, "offsets");
-    requireGpuTensor(dp, device_num_, fold.input_dtype, active_elements * fold.kernel_width, "dp");
-    if (!dy.isAligned(source_.gradient_packet_bytes) || !dp.isAligned(source_.plane_packet_bytes))
-        throw std::invalid_argument("Direct conv1d: dy and dp must be aligned to their packet size.");
+    requireGpuSpan(dp, device_num_, fold.input_dtype, dtypeBytes(fold.input_dtype), active_elements * fold.kernel_width, source_.plane_packet_bytes,
+                   "dp");
+    if (!dy.isAligned(source_.gradient_packet_bytes)) throw std::invalid_argument("Direct conv1d: dy must be aligned to its packet size.");
     if (source_.derivative) {
         requireGpuTensor(derivative_at, device_num_, fold.output_dtype, active_elements, "what the derivative is taken at");
         if (!derivative_at.isAligned(source_.gradient_packet_bytes))
@@ -729,17 +1084,14 @@ void RaggedDirectConv1dUnfold::run(const Tensor& derivative_at,
     const bool finish_needed = sets > 1;
     if (sets > std::numeric_limits<uint32_t>::max()) throw std::invalid_argument("Direct conv1d: the launch has too many lanes.");
     if (source_.bias_gradient) requireGpuTensor(dbias, device_num_, spec_.bias_gradient_dtype, fold.channels, "dbias");
-    if (finish_needed) {
-        requireGpuTensor(scratch, device_num_, DataType::FP32, sets * source_.scratch_values_per_sum, "scratch");
-        if (!scratch.isAligned(16)) throw std::invalid_argument("Direct conv1d: scratch must be 16-byte aligned.");
-    }
+    if (finish_needed) requireGpuSpan(scratch, device_num_, DataType::FP32, sizeof(float), sets * source_.scratch_values_per_sum, 16, "scratch");
     if (stream.getGpuNum() != device_num_) throw std::invalid_argument("Direct conv1d: the stream is on another GPU.");
 
     const void* at_pointer = source_.derivative ? derivative_at.getMemPtr<void>() : nullptr;
     const void* dy_pointer = dy.getMemPtr<void>();
     const void* offsets_pointer = offsets.getMemPtr<void>();
-    void* dp_pointer = dp.getMemPtr<void>();
-    void* scratch_pointer = finish_needed ? scratch.getMemPtr<void>() : nullptr;
+    void* dp_pointer = dp.address();
+    void* scratch_pointer = finish_needed ? scratch.address() : nullptr;
     void* dbias_pointer = source_.bias_gradient ? dbias.getMemPtr<void>() : nullptr;
     constexpr size_t kMaxOperands = 8;
     if (channel_operands.size() > kMaxOperands) throw std::invalid_argument("Direct conv1d: at most 8 epilogue channel operands.");
@@ -747,8 +1099,9 @@ void RaggedDirectConv1dUnfold::run(const Tensor& derivative_at,
     unsigned long long active_argument = active_values;
     unsigned int rows_argument = static_cast<unsigned int>(num_rows);
     unsigned int lane_argument = launch.values_per_lane;
+    unsigned int first_tap_argument = first_tap;
 
-    void* arguments[9 + kMaxOperands];
+    void* arguments[10 + kMaxOperands];
     size_t count = 0;
     if (source_.derivative) arguments[count++] = &at_pointer;
     arguments[count++] = &dy_pointer;
@@ -763,6 +1116,7 @@ void RaggedDirectConv1dUnfold::run(const Tensor& derivative_at,
     arguments[count++] = &active_argument;
     arguments[count++] = &rows_argument;
     arguments[count++] = &lane_argument;
+    if (fold.tap_chunk) arguments[count++] = &first_tap_argument;
 
     ScopedGpu scoped(device_num_);
     CU_CHECK(cuLaunchKernel(kernel_.function, launch.grid_blocks, 1, 1, kThreadsPerBlock, 1, 1, kernel_.dynamic_shared_bytes, stream, arguments,

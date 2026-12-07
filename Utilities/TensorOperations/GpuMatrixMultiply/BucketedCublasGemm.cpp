@@ -50,25 +50,6 @@ BucketedCublasGemmShape shapeForCapacity(BucketedCublasGemmShape fullShape,
     return fullShape;
 }
 
-// A zeroed device tensor of `elements` elements.
-Tensor zeroedTensor(int gpuNum, DataType dataType, uint64_t elements) {
-    Tensor tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataType, {elements}));
-    ScopedGpu scopedGpu(gpuNum);
-    if (cudaMemset(tensor.getMemPtr(), 0, tensor.getArraySizeInBytes()) != cudaSuccess) {
-        throw std::runtime_error("BucketedCublasGemm could not zero a padded operand.");
-    }
-    return tensor;
-}
-
-// Copies the first `elements` elements of `source` to `destination` on `stream`.
-void copyElements(const Tensor &destination, const Tensor &source, uint64_t elements, Stream &stream) {
-    const uint64_t bytes = elements * (source.getArraySizeInBytes() / source.getTotalNumElements());
-    if (cudaMemcpyAsync(const_cast<void *>(destination.getMemPtr<void>()), source.getMemPtr<void>(), bytes, cudaMemcpyDeviceToDevice,
-                        stream.getStream()) != cudaSuccess) {
-        throw std::runtime_error("BucketedCublasGemm could not copy a padded operand.");
-    }
-}
-
 void validateBuildArguments(uint64_t fullCapacityRows,
                             const BucketedCublasGemmShape &fullShape,
                             BucketedCublasGemmRowBinding rowBinding) {
@@ -104,9 +85,7 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
 
     BucketedCublasGemm built;
     built.fullCapacityRows = fullCapacityRows;
-    // A strided batch is never given fewer than kMinStridedBatchRows rows (see there).
-    built.capacityBuckets = batchConfig.isBatched() ? makeRaggedMatmulCapacityBuckets(fullCapacityRows, kMinStridedBatchRows)
-                                                    : makeRaggedMatmulCapacityBuckets(fullCapacityRows);
+    built.capacityBuckets = makeRaggedMatmulCapacityBuckets(fullCapacityRows);
     built.buckets.reserve(built.capacityBuckets.size());
 
     //const auto optimizationStart = std::chrono::steady_clock::now();
@@ -142,21 +121,7 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
         //             shape.colsB);
         //std::fflush(stderr);
 
-        // A strided batch's capacity under kMinStridedBatchRows rows multiplies that many rows of padded copies.
-        const bool padded = batchConfig.isBatched() && capacityRows < kMinStridedBatchRows;
-        const bool outputHasTheRows = rowBinding == BucketedCublasGemmRowBinding::RowsA && !fullCapacityShape.transposeA;
-        if (padded && !outputHasTheRows &&
-            !(rowBinding == BucketedCublasGemmRowBinding::RowsAAndRowsB && fullCapacityShape.transposeA && !fullCapacityShape.transposeB)) {
-            throw std::invalid_argument(
-                "BucketedCublasGemm buckets a strided batch by A's rows (A not transposed) or by A's and B's (A transposed) only.");
-        }
-        const BucketedCublasGemmShape bucketShape = shape;
-        if (padded) {
-            shape = shapeForCapacity(fullCapacityShape, rowBinding, kMinStridedBatchRows);
-        }
-        const CublasStridedBatchConfig &bucketBatch = batchConfig;
-        const CublasOperandAlignment &bucketAlignment = alignment;
-        if (bucketBatch.isBatched()) {
+        if (batchConfig.isBatched()) {
             cublas.chooseOptimalStridedBatchedGemmKernel(gpuNum,
                                                          shape.rowsA,
                                                          shape.colsA,
@@ -170,9 +135,9 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
                                                          shape.transposeB,
                                                          shape.transposeC,
                                                          dataTypes,
-                                                         bucketBatch,
+                                                         batchConfig,
                                                          printResults,
-                                                         bucketAlignment);
+                                                         alignment);
         } else {
             cublas.chooseOptimalGemmKernel(gpuNum,
                                            shape.rowsA,
@@ -188,7 +153,7 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
                                            shape.transposeC,
                                            dataTypes,
                                            printResults,
-                                           bucketAlignment);
+                                           alignment);
         }
 
         CublasKernel kernel = cublas.materializeSelectedGemmKernel(gpuNum,
@@ -205,27 +170,12 @@ BucketedCublasGemm BucketedCublasGemm::build(int gpuNum,
                                                          shape.transposeC,
                                                          dataTypes,
                                                          true,
-                                                         bucketBatch,
-                                                         bucketAlignment);
+                                                         batchConfig,
+                                                         alignment);
 
         const uint64_t bucketWorkspaceBytes = kernel.getWorkspaceSizeInBytes(gpuNum);
         built.workspaceSizeInBytes = std::max<uint64_t>(built.workspaceSizeInBytes, bucketWorkspaceBytes);
-        Bucket bucket{capacityRows, bucketShape, std::move(kernel)};
-        if (padded) {
-            // Whole rows of the operands: the bucket's to copy, kMinStridedBatchRows of them in the padded tensors.
-            const auto rowsOf = [](uint64_t rows, int ld) { return rows * static_cast<uint64_t>(ld); };
-            bucket.padded = true;
-            bucket.copyA = rowsOf(capacityRows, shape.ldA);
-            bucket.paddedA = zeroedTensor(gpuNum, dataTypes.A, rowsOf(kMinStridedBatchRows, shape.ldA));
-            if (outputHasTheRows) {
-                bucket.copyD = rowsOf(capacityRows, shape.ldD);
-                bucket.paddedD = zeroedTensor(gpuNum, dataTypes.D, rowsOf(kMinStridedBatchRows, shape.ldD));
-            } else {
-                bucket.copyB = rowsOf(capacityRows, shape.ldB);
-                bucket.paddedB = zeroedTensor(gpuNum, dataTypes.B, rowsOf(kMinStridedBatchRows, shape.ldB));
-            }
-        }
-        built.buckets.push_back(std::move(bucket));
+        built.buckets.push_back(Bucket{capacityRows, shape, std::move(kernel)});
 
         //std::fprintf(stderr,
         //             "INFO Thor bucketed GEMM optimized bucket: gpu=%d bucket=%zu/%zu capacity_rows=%llu "
@@ -335,12 +285,7 @@ uintptr_t BucketedCublasGemm::getSelectedExecutionStateIdForTests(uint64_t activ
 
 void BucketedCublasGemm::requireOperandAlignment(const Tensor &A, const Tensor &B, const Tensor &C, const Tensor &D) const {
     for (const Bucket &bucket : buckets) {
-        if (bucket.padded) {
-            const Tensor &d = bucket.copyD != 0 ? bucket.paddedD : D;
-            bucket.kernel.requireOperandAlignment(bucket.paddedA, bucket.copyB != 0 ? bucket.paddedB : B, d, d);
-        } else {
-            bucket.kernel.requireOperandAlignment(A, B, C, D);
-        }
+        bucket.kernel.requireOperandAlignment(A, B, C, D);
     }
 }
 
@@ -356,21 +301,6 @@ cublasStatus_t BucketedCublasGemm::launchUncheckedPrevalidated(uint64_t activeRo
                                                                 CublasScalarPointerMode pointerMode,
                                                                 CublasFp8MatmulScales fp8Scales) {
     Bucket &bucket = selectBucket(activeRows);
-    if (bucket.padded) {
-        // kMinStridedBatchRows rows: the bucket's rows of the row-bound inputs, then rows that stay zero (C is D).
-        ScopedGpu scopedGpu(stream.getGpuNum());
-        copyElements(bucket.paddedA, A, bucket.copyA, stream);
-        if (bucket.copyB != 0) {
-            copyElements(bucket.paddedB, B, bucket.copyB, stream);
-        }
-        const Tensor &d = bucket.copyD != 0 ? bucket.paddedD : D;
-        const cublasStatus_t status = bucket.kernel.launchUncheckedPrevalidated(
-            bucket.paddedA, bucket.copyB != 0 ? bucket.paddedB : B, d, d, workspace, alpha, beta, stream, pointerMode, fp8Scales);
-        if (status == CUBLAS_STATUS_SUCCESS && bucket.copyD != 0) {
-            copyElements(D, bucket.paddedD, bucket.copyD, stream);
-        }
-        return status;
-    }
     return bucket.kernel.launchUncheckedPrevalidated(A, B, C, D, workspace, alpha, beta, stream, pointerMode, fp8Scales);
 }
 

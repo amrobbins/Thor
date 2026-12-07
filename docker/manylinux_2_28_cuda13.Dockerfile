@@ -1,7 +1,11 @@
 FROM quay.io/pypa/manylinux_2_28_x86_64:latest
 
+# The host CUDA toolkit (nvcc) for AOT compilation. Keep it at the CUDA family
+# the wheel build resolves from PyPI (bindings/python/src/thor/_cuda_stack.py
+# takes the newest CUDA 13): Thor's CMake requires nvcc from the same family as
+# the Python CUDA stack. Override with --build-arg CUDA_MINOR=N.
 ARG CUDA_MAJOR=13
-ARG CUDA_MINOR=3
+ARG CUDA_MINOR=5
 
 ENV PIP_ROOT_USER_ACTION=ignore
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -76,7 +80,7 @@ RUN /opt/python/cp312-cp312/bin/python -m pip install -U \
       numpy \
       ml_dtypes \
       twine \
-      nvidia-cudnn-frontend==1.23.0
+      "nvidia-cudnn-frontend>=1.25,<2"
 
 RUN printf '#include <omp.h>\nint main() { return omp_get_max_threads() < 1; }\n' > /tmp/thor_openmp_smoke.cpp \
     && g++ -fopenmp /tmp/thor_openmp_smoke.cpp -o /tmp/thor_openmp_smoke \
@@ -107,16 +111,9 @@ RUN git config --global --add safe.directory /io
 #
 ## 1. native
 #/opt/python/cp312-cp312/bin/python -m pip install -U pip setuptools wheel
-#/opt/python/cp312-cp312/bin/python -m pip install \
-#  nvidia-cuda-runtime==13.3.29 \
-#  nvidia-cuda-nvrtc==13.3.33 \
-#  nvidia-nvjitlink==13.4.52 \
-#  nvidia-cublas==13.6.0.2 \
-#  nvidia-cusparse==12.8.2.51 \
-#  nvidia-cusolver==12.2.6.9 \
-#  nvidia-cuda-cccl==13.3.3.4.1 \
-#  nvidia-cudnn-cu13==9.26.0.51 \
-#  nvidia-cudnn-frontend==1.29.0
+## The exact NVIDIA wheels frozen in the resolved manifest (written by the last wheel build).
+#/opt/python/cp312-cp312/bin/python -m pip install $(/opt/python/cp312-cp312/bin/python -c \
+#  "import sys; sys.path.insert(0, 'bindings/python/src/thor'); import _cuda_stack_resolved as m; print(' '.join(m.dependency_specifiers()))")
 #export CMAKE_GENERATOR=Ninja
 #export CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release \
 #    -DTHOR_USE_PROJECT_VENV=OFF \

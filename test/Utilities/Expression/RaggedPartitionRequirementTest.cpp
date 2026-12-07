@@ -10,10 +10,7 @@
 #include "Utilities/TensorOperations/GpuAttention/CudnnRaggedAttentionMetadata.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/BucketedCublasGemm.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/RaggedMatmulCapacityBuckets.h"
-#include "Utilities/TensorOperations/Ragged/PaddedRaggedSequence.h"
-#include "Utilities/TensorOperations/Ragged/PaddedRaggedSequenceKernel.h"
 #include "Utilities/TensorOperations/Ragged/RaggedAccuracy.h"
-#include "Utilities/TensorOperations/Ragged/RaggedConv1dWidthCapacity.h"
 #include "Utilities/TensorOperations/Ragged/RaggedConcatenate.h"
 #include "Utilities/TensorOperations/Ragged/RaggedDenseAdapters.h"
 #include "Utilities/TensorOperations/Ragged/RaggedGather.h"
@@ -57,8 +54,6 @@ TEST(RaggedPartitionRequirementRP5, DirectRaggedOperatorsDeclareOnlyThePhysicalI
     EXPECT_EQ(kCudnnRaggedSoftmaxPartitionRequirement, RaggedPartitionRequirement::HOST_EXTENT);
     EXPECT_EQ(kRaggedMatmulCapacitySelectionPartitionRequirement, RaggedPartitionRequirement::HOST_EXTENT);
     EXPECT_EQ(kBucketedCublasGemmPartitionRequirement, RaggedPartitionRequirement::HOST_EXTENT);
-    EXPECT_EQ(kRaggedConv1dWidthSelectionPartitionRequirement, RaggedPartitionRequirement::HOST_EXTENT);
-    EXPECT_EQ(kPaddedRaggedSequencePlanningPartitionRequirement, RaggedPartitionRequirement::HOST_EXTENT);
 
     EXPECT_EQ(kCtcLossLabelPartitionRequirement, RaggedPartitionRequirement::DEVICE_OFFSETS);
     EXPECT_EQ(kRaggedGatherPartitionRequirement, RaggedPartitionRequirement::DEVICE_OFFSETS);
@@ -67,15 +62,9 @@ TEST(RaggedPartitionRequirementRP5, DirectRaggedOperatorsDeclareOnlyThePhysicalI
     EXPECT_EQ(kRaggedSequenceSlicePartitionRequirement, RaggedPartitionRequirement::DEVICE_OFFSETS);
     EXPECT_EQ(kRaggedSequenceConcatenatePartitionRequirement, RaggedPartitionRequirement::HOST_EXTENT);
     EXPECT_EQ(kRaggedDenseAdapterPartitionRequirement, RaggedPartitionRequirement::DEVICE_OFFSETS);
-    EXPECT_EQ(kPaddedRaggedSequenceKernelPartitionRequirement, RaggedPartitionRequirement::DEVICE_OFFSETS);
     EXPECT_EQ(kRowPartitionOffsetsTransformRequirement, RaggedPartitionRequirement::DEVICE_OFFSETS);
 
-    EXPECT_EQ(StampedPaddedRaggedPack::raggedPartitionRequirement(),
-              RaggedPartitionRequirement::HOST_EXTENT | RaggedPartitionRequirement::DEVICE_OFFSETS);
-    EXPECT_EQ(StampedPaddedRaggedUnpack::raggedPartitionRequirement(), RaggedPartitionRequirement::DEVICE_OFFSETS);
-    EXPECT_EQ(StampedPaddedRaggedPointwise::raggedPartitionRequirement(), RaggedPartitionRequirement::NONE);
     EXPECT_EQ(StampedSanitizePackedTail::raggedPartitionRequirement(), RaggedPartitionRequirement::HOST_EXTENT);
-    EXPECT_EQ(StampedSanitizePaddedRaggedTail::raggedPartitionRequirement(), RaggedPartitionRequirement::DEVICE_OFFSETS);
 }
 
 TEST(RaggedPartitionRequirementRP5, CompilerPayloadsDistinguishScalarExtentFromFullOffsets) {
@@ -165,7 +154,7 @@ TEST(RaggedPartitionRequirementRP5, CompilerPayloadsDistinguishScalarExtentFromF
     EXPECT_EQ(attentionBackward.raggedPartitionRequirement(), RaggedPartitionRequirement::DEVICE_OFFSETS);
 }
 
-TEST(RaggedPartitionRequirementRP5, StructuralAndPaddedCompilerStagesDeclareFullBoundaryNeeds) {
+TEST(RaggedPartitionRequirementRP5, StructuralCompilerStagesDeclareFullBoundaryNeeds) {
     CompiledSegmentedReduction segmentedReduction(
         ExprOp::SEGMENTED_REDUCE_SUM, DataType::FP32, DataType::FP32, DataType::UINT32, 1);
     CompiledSegmentedBroadcast segmentedBroadcast(DataType::FP32, DataType::FP32, DataType::UINT32, 64, 1, false);
@@ -183,22 +172,6 @@ TEST(RaggedPartitionRequirementRP5, StructuralAndPaddedCompilerStagesDeclareFull
     EXPECT_EQ(segmentedBroadcast.raggedPartitionRequirement(), RaggedPartitionRequirement::DEVICE_OFFSETS);
     EXPECT_EQ(segmentedScan.raggedPartitionRequirement(), RaggedPartitionRequirement::DEVICE_OFFSETS);
     EXPECT_EQ(denseScan.raggedPartitionRequirement(), RaggedPartitionRequirement::NONE);
-
-    CompiledRaggedConv1dCausal conv(DataType::FP16,
-                                    DataType::FP16,
-                                    DataType::FP16,
-                                    DataType::FP32,
-                                    DataType::UINT32,
-                                    8,
-                                    64,
-                                    16,
-                                    4,
-                                    8,
-                                    3,
-                                    1,
-                                    1);
-    EXPECT_EQ(conv.raggedPartitionRequirement(),
-              RaggedPartitionRequirement::HOST_EXTENT | RaggedPartitionRequirement::DEVICE_OFFSETS);
 }
 
 TEST(RaggedPartitionRequirementRP5, CompiledExecutionPlanAggregatesStageRequirementsForLaterPhysicalization) {

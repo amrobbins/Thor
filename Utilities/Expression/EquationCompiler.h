@@ -16,42 +16,16 @@
 #include <vector>
 
 #include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/Expression/ExecutionStageKind.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
-#include "Utilities/Expression/InPlaceRopeKernel.h"
+#include "Utilities/Expression/InPlaceRopeStage.h"
 #include "Utilities/Expression/StampedEquation.h"
 
 namespace ThorImplementation {
 
 struct PhysicalExecutionStage {
-    enum class Kind {
-        FusedKernel,
-        CudaKernel,
-        Reduction,
-        ArgMinMax,
-        SegmentedReduction,
-        SegmentedBroadcast,
-        RaggedConv1dCausal,
-        RaggedConv1dCausalBackwardData,
-        Scan,
-        Softmax,
-        RmsNorm,
-        LayerNorm,
-        LayerNormBackward,
-        RmsNormBackward,
-        EmbeddingLookup,
-        Matmul,
-        InPlaceRope,
-        Attention,
-        AttentionBackward,
-        Convolution,
-        ConvolutionBackward,
-        ReduceMinMaxBackward,
-        ScanMinMaxBackward,
-        RaggedConv1dCausalBackwardFilter,
-        DirectConv1d,
-        DirectConv1dBackward
-    };
+    using Kind = ExecutionStageKind;
 
     Kind kind;
     PhysicalExpression expr;
@@ -84,27 +58,12 @@ class EquationCompiler {
     static std::shared_ptr<CompiledEquation> compileFusedStage(const PhysicalExecutionStage& stage,
                                                                const EquationSignature& sig,
                                                                bool use_uint32_index_math = true);
-    static std::shared_ptr<CompiledEquation> compilePaddedRaggedPointwiseStage(
-        const PhysicalExecutionStage& stage,
-        const EquationSignature& sig,
-        const std::vector<PaddedRaggedPointwiseInputAccess>& input_access,
-        uint64_t batch_size,
-        uint64_t channels);
-    // Placement/runtime diagnostics. These are read-only process-global
-    // counters for proving that stamped retained-width execution performs no
-    // fused-kernel compilation or cache population at runtime.
-    [[nodiscard]] static size_t compiledEquationCacheEntryCountForTests();
-    [[nodiscard]] static uint64_t compiledEquationBuildCountForTests();
     static std::vector<PhysicalExecutionStage> splitAtReductionBoundaries(const PhysicalOutputs& outputs);
 
     static std::shared_ptr<CompiledReduction> compileReduction(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledArgMinMax> compileArgMinMax(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledSegmentedReduction> compileSegmentedReduction(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledSegmentedBroadcast> compileSegmentedBroadcast(const PhysicalExpression& expr);
-    static std::shared_ptr<CompiledRaggedConv1dCausal> compileRaggedConv1dCausal(const PhysicalExpression& expr);
-    static std::shared_ptr<CompiledRaggedConv1dCausalBackwardData> compileRaggedConv1dCausalBackwardData(const PhysicalExpression& expr);
-    static std::shared_ptr<CompiledRaggedConv1dCausalBackwardFilter>
-    compileRaggedConv1dCausalBackwardFilter(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledScan> compileScan(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledSoftmax> compileSoftmax(const PhysicalExpression& expr);
     static std::shared_ptr<CompiledRmsNorm> compileRmsNorm(const PhysicalExpression& expr);

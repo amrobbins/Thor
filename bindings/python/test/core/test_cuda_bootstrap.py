@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import importlib.machinery
 import os
@@ -67,11 +68,11 @@ def test_pyproject_uses_dynamic_dependencies_from_thor_cuda_stack_provider():
     assert pyproject["tool"]["scikit-build"]["metadata"]["dependencies"]["provider"] == "thor_build.dynamic_metadata"
 
 
-def test_build_requirements_are_derived_from_single_cuda_version():
+def test_build_requirements_take_any_cuda_toolkit_of_the_major_from_the_minimum():
     requirements = build_cuda_stack.cuda_build_requirements()
 
     assert requirements[0] == (
-        "cuda-toolkit[cccl,cublas,cudart,nvjitlink,nvrtc]>=13.3,<13.4"
+        "cuda-toolkit[cccl,cublas,cudart,nvjitlink,nvrtc]>=13.3,<14"
     )
     assert "nvidia-cudnn-cu13>=9.23,<10" in requirements
     assert "nvidia-cudnn-frontend>=1.25,<2" in requirements
@@ -123,6 +124,7 @@ def test_wheel_backend_uses_explicit_cxx_as_cuda_host_compiler(monkeypatch):
 
 def test_dynamic_dependencies_freeze_exact_installed_cuda_stack(monkeypatch, tmp_path):
     versions = {
+        "cuda-toolkit": "13.5.0",
         "nvidia-cuda-runtime": "13.3.30",
         "nvidia-cuda-nvrtc": "13.3.34",
         "nvidia-nvjitlink": "13.3.34",
@@ -140,10 +142,15 @@ def test_dynamic_dependencies_freeze_exact_installed_cuda_stack(monkeypatch, tmp
     assert "numpy>=2.3.4" in dependencies
     assert "ml_dtypes>=0.5.4" in dependencies
     for name, version in versions.items():
+        if name == "cuda-toolkit":
+            # The metapackage only resolves the components; the wheel does not require it.
+            assert not any(dependency.startswith("cuda-toolkit") for dependency in dependencies)
+            continue
         assert f"{name}=={version}" in dependencies
 
     generated = (tmp_path / "_cuda_stack_resolved.py").read_text()
-    assert 'CUDA_VERSION = "13.3"' in generated
+    assert 'CUDA_VERSION = "13.5"' in generated
+    assert 'CUDA_STACK_NAME = "CUDA 13.5"' in generated
     assert 'CudaDistribution("nvidia-cuda-runtime", "13.3.30")' in generated
     assert 'CudaDistribution("nvidia-cudnn-frontend", "1.25.1")' in generated
 
@@ -152,7 +159,7 @@ def test_resolved_runtime_dependencies_are_exact_pins():
     pins = resolved_cuda_stack.dependency_specifiers()
     resolved_distributions = resolved_cuda_stack.CUDA_STACK.distributions
 
-    assert resolved_cuda_stack.CUDA_STACK.cuda_version == source_cuda_stack.CUDA_VERSION
+    assert source_cuda_stack.supports_cuda_family(resolved_cuda_stack.CUDA_STACK.cuda_version)
     assert tuple(dist.name for dist in resolved_distributions) == source_cuda_stack.resolved_distribution_names()
     assert pins == tuple(f"{dist.name}=={dist.version}" for dist in resolved_distributions)
     assert all(dist.version for dist in resolved_distributions)
@@ -165,11 +172,33 @@ def test_runtime_bootstrap_requires_exact_resolved_versions():
     assert not bootstrap._version_satisfies("13.3.29.0", "==13.3.29")
 
 
-def test_runtime_bootstrap_rejects_stale_resolved_manifest(monkeypatch):
-    monkeypatch.setattr(bootstrap, "_SOURCE_CUDA_VERSION", "13.4")
+@pytest.mark.parametrize("cuda_version", ["13.2", "12.9", "14.0"])
+def test_runtime_bootstrap_rejects_resolved_manifest_outside_source_range(monkeypatch, cuda_version):
+    monkeypatch.setattr(bootstrap, "_CUDA_STACK", dataclasses.replace(bootstrap._CUDA_STACK, cuda_version=cuda_version))
 
     with pytest.raises(bootstrap.CudaBootstrapError, match="resolved CUDA manifest is stale"):
         bootstrap._validate_resolved_manifest_matches_source_selection()
+
+
+@pytest.mark.parametrize("cuda_version", ["13.3", "13.5", "13.12"])
+def test_runtime_bootstrap_accepts_resolved_manifest_inside_source_range(monkeypatch, cuda_version):
+    monkeypatch.setattr(bootstrap, "_CUDA_STACK", dataclasses.replace(bootstrap._CUDA_STACK, cuda_version=cuda_version))
+
+    bootstrap._validate_resolved_manifest_matches_source_selection()
+
+
+def test_cuda_family_comes_from_the_toolkit_version():
+    assert source_cuda_stack.cuda_family_from_toolkit_version("13.5.0") == "13.5"
+    assert source_cuda_stack.cuda_family_from_toolkit_version("13.10.2") == "13.10"
+    assert not source_cuda_stack.supports_cuda_family("13")
+    assert not source_cuda_stack.supports_cuda_family("garbage")
+
+
+def test_wheel_build_refuses_a_toolkit_outside_the_source_range(monkeypatch):
+    monkeypatch.setattr(build_cuda_stack.metadata, "version", lambda name: "14.0.0")
+
+    with pytest.raises(RuntimeError, match="outside the supported range"):
+        build_cuda_stack.resolve_cuda_family()
 
 
 def test_runtime_bootstrap_detects_source_tree_test_bypass(monkeypatch):
@@ -340,17 +369,6 @@ def test_metadata_distribution_rejects_missing_required_distribution(monkeypatch
     monkeypatch.setattr(bootstrap._metadata, "distribution", missing)
 
     with pytest.raises(bootstrap.CudaBootstrapError, match="missing required distribution 'nvidia-cuda-runtime'"):
-        bootstrap._metadata_distribution("nvidia-cuda-runtime")
-
-
-def test_metadata_distribution_rejects_version_mismatch(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        bootstrap._metadata,
-        "distribution",
-        lambda _name: _dist(tmp_path, "13.3.30", "nvidia/cu13/lib/libcudart.so.13"),
-    )
-
-    with pytest.raises(bootstrap.CudaBootstrapError, match="expected '==13.3.29'"):
         bootstrap._metadata_distribution("nvidia-cuda-runtime")
 
 

@@ -435,13 +435,6 @@ std::vector<bool> computeNodeReachesRequestedInputs(const PhysicalExpression& ex
                 // Offsets are structural launch metadata and are never differentiable.
                 reaches[i] = reaches.at(node.lhs);
                 break;
-            case ExprOp::RAGGED_CONV1D_CAUSAL:
-            case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-            case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
-                // Ragged convolution numeric operands are differentiable. Canonical offsets
-                // are structural row-boundary metadata and never receive gradients.
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs);
-                break;
             case ExprOp::SEGMENTED_BROADCAST:
                 // Offsets are structural metadata; only per-segment values differentiate.
                 reaches[i] = reaches.at(node.lhs);
@@ -822,19 +815,6 @@ class BackwardGraphBuilder {
                     return std::vector<uint64_t>{n.ragged_runtime_max_active_values};
                 }
                 return std::vector<uint64_t>{n.ragged_runtime_max_active_values, n.ragged_runtime_elements_per_value};
-            case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-                if (n.ragged_runtime_max_active_values == 0 || n.ragged_conv1d_input_channels == 0) {
-                    return std::nullopt;
-                }
-                return std::vector<uint64_t>{n.ragged_runtime_max_active_values, n.ragged_conv1d_input_channels};
-            case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
-                if (n.ragged_conv1d_output_channels == 0 || n.ragged_conv1d_input_channels == 0 ||
-                    n.ragged_conv1d_groups == 0 || n.ragged_conv1d_kernel_width == 0) {
-                    return std::nullopt;
-                }
-                return std::vector<uint64_t>{n.ragged_conv1d_output_channels,
-                                             n.ragged_conv1d_input_channels / n.ragged_conv1d_groups,
-                                             n.ragged_conv1d_kernel_width};
             case ExprOp::ADD:
             case ExprOp::SUB: {
                 const auto lhs_dims = tryInferKnownGradientDims(n.lhs);
@@ -1481,74 +1461,6 @@ class BackwardGraphBuilder {
         }
         if (compute_dtype.has_value()) {
             node.compute_dtype = compute_dtype.value();
-        }
-        return push(std::move(node));
-    }
-
-    uint32_t raggedConv1dCausalBackwardData(uint32_t filter,
-                                            uint32_t grad_output,
-                                            uint32_t offsets,
-                                            const ExprNode& forward_conv,
-                                            std::optional<DataType> output_dtype = std::nullopt,
-                                            std::optional<DataType> compute_dtype = std::nullopt) {
-        if (forward_conv.op != ExprOp::RAGGED_CONV1D_CAUSAL) {
-            throw std::runtime_error("raggedConv1dCausalBackwardData requires a forward ragged causal Conv1D node.");
-        }
-        ExprNode node{};
-        node.op = ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA;
-        node.lhs = filter;
-        node.rhs = grad_output;
-        node.aux = offsets;
-        node.ragged_conv_spatial_1d = forward_conv.ragged_conv_spatial_1d;
-        node.ragged_conv1d_input_channels = forward_conv.ragged_conv1d_input_channels;
-        node.ragged_conv1d_output_channels = forward_conv.ragged_conv1d_output_channels;
-        node.ragged_conv1d_kernel_width = forward_conv.ragged_conv1d_kernel_width;
-        node.ragged_conv1d_groups = forward_conv.ragged_conv1d_groups;
-        node.ragged_runtime_batch_size = forward_conv.ragged_runtime_batch_size;
-        node.ragged_runtime_max_active_values = forward_conv.ragged_runtime_max_active_values;
-        node.ragged_runtime_max_values_per_row = forward_conv.ragged_runtime_max_values_per_row;
-        node.ragged_runtime_elements_per_value = forward_conv.ragged_conv1d_input_channels;
-        if (output_dtype.has_value()) {
-            node.output_dtype = output_dtype.value();
-        }
-        if (compute_dtype.has_value()) {
-            node.compute_dtype = compute_dtype.value();
-        } else if (forward_conv.compute_dtype.has_value()) {
-            node.compute_dtype = forward_conv.compute_dtype.value();
-        }
-        return push(std::move(node));
-    }
-
-    uint32_t raggedConv1dCausalBackwardFilter(uint32_t input,
-                                              uint32_t grad_output,
-                                              uint32_t offsets,
-                                              const ExprNode& forward_conv,
-                                              std::optional<DataType> output_dtype = std::nullopt,
-                                              std::optional<DataType> compute_dtype = std::nullopt) {
-        if (forward_conv.op != ExprOp::RAGGED_CONV1D_CAUSAL) {
-            throw std::runtime_error("raggedConv1dCausalBackwardFilter requires a forward ragged causal Conv1D node.");
-        }
-        ExprNode node{};
-        node.op = ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER;
-        node.lhs = input;
-        node.rhs = grad_output;
-        node.aux = offsets;
-        node.ragged_conv_spatial_1d = forward_conv.ragged_conv_spatial_1d;
-        node.ragged_conv1d_input_channels = forward_conv.ragged_conv1d_input_channels;
-        node.ragged_conv1d_output_channels = forward_conv.ragged_conv1d_output_channels;
-        node.ragged_conv1d_kernel_width = forward_conv.ragged_conv1d_kernel_width;
-        node.ragged_conv1d_groups = forward_conv.ragged_conv1d_groups;
-        node.ragged_runtime_batch_size = forward_conv.ragged_runtime_batch_size;
-        node.ragged_runtime_max_active_values = forward_conv.ragged_runtime_max_active_values;
-        node.ragged_runtime_max_values_per_row = forward_conv.ragged_runtime_max_values_per_row;
-        node.ragged_runtime_elements_per_value = forward_conv.ragged_conv1d_output_channels;
-        if (output_dtype.has_value()) {
-            node.output_dtype = output_dtype.value();
-        }
-        if (compute_dtype.has_value()) {
-            node.compute_dtype = compute_dtype.value();
-        } else if (forward_conv.compute_dtype.has_value()) {
-            node.compute_dtype = forward_conv.compute_dtype.value();
         }
         return push(std::move(node));
     }
@@ -3701,75 +3613,6 @@ std::vector<std::vector<uint64_t>> inferForwardNodeDims(
             case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
                 node_dims[i] = node_dims[node.alpha_node];
                 break;
-            case ExprOp::RAGGED_CONV1D_CAUSAL: {
-                const std::vector<uint64_t>& values_dims = node_dims[node.lhs];
-                const std::vector<uint64_t>& filter_dims = node_dims[node.rhs];
-                const std::vector<uint64_t>& offsets_dims = node_dims[node.aux];
-                if (values_dims != std::vector<uint64_t>({node.ragged_runtime_max_active_values,
-                                                          node.ragged_conv1d_input_channels})) {
-                    throw std::runtime_error("inferForwardNodeDims ragged Conv1D packed values shape does not match logical metadata.");
-                }
-                if (node.ragged_conv1d_groups == 0 || node.ragged_conv1d_input_channels % node.ragged_conv1d_groups != 0 ||
-                    node.ragged_conv1d_output_channels % node.ragged_conv1d_groups != 0 ||
-                    filter_dims != std::vector<uint64_t>({node.ragged_conv1d_output_channels,
-                                                          node.ragged_conv1d_input_channels / node.ragged_conv1d_groups,
-                                                          node.ragged_conv1d_kernel_width})) {
-                    throw std::runtime_error("inferForwardNodeDims ragged Conv1D filter shape must be [K,C/groups,R].");
-                }
-                if (offsets_dims != std::vector<uint64_t>({node.ragged_runtime_batch_size + 1})) {
-                    throw std::runtime_error("inferForwardNodeDims ragged Conv1D offsets shape must be [batch+1].");
-                }
-                node_dims[i] = {node.ragged_runtime_max_active_values, node.ragged_conv1d_output_channels};
-                break;
-            }
-            case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA: {
-                const std::vector<uint64_t>& filter_dims = node_dims[node.lhs];
-                const std::vector<uint64_t>& grad_output_dims = node_dims[node.rhs];
-                const std::vector<uint64_t>& offsets_dims = node_dims[node.aux];
-                if (grad_output_dims != std::vector<uint64_t>({node.ragged_runtime_max_active_values,
-                                                               node.ragged_conv1d_output_channels})) {
-                    throw std::runtime_error(
-                        "inferForwardNodeDims ragged Conv1D dgrad dY shape does not match logical metadata.");
-                }
-                if (node.ragged_conv1d_groups == 0 || node.ragged_conv1d_input_channels % node.ragged_conv1d_groups != 0 ||
-                    node.ragged_conv1d_output_channels % node.ragged_conv1d_groups != 0 ||
-                    filter_dims != std::vector<uint64_t>({node.ragged_conv1d_output_channels,
-                                                          node.ragged_conv1d_input_channels / node.ragged_conv1d_groups,
-                                                          node.ragged_conv1d_kernel_width})) {
-                    throw std::runtime_error("inferForwardNodeDims ragged Conv1D dgrad filter shape must be [K,C/groups,R].");
-                }
-                if (offsets_dims != std::vector<uint64_t>({node.ragged_runtime_batch_size + 1})) {
-                    throw std::runtime_error("inferForwardNodeDims ragged Conv1D dgrad offsets shape must be [batch+1].");
-                }
-                node_dims[i] = {node.ragged_runtime_max_active_values, node.ragged_conv1d_input_channels};
-                break;
-            }
-            case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER: {
-                const std::vector<uint64_t>& input_dims = node_dims[node.lhs];
-                const std::vector<uint64_t>& grad_output_dims = node_dims[node.rhs];
-                const std::vector<uint64_t>& offsets_dims = node_dims[node.aux];
-                if (input_dims != std::vector<uint64_t>({node.ragged_runtime_max_active_values,
-                                                         node.ragged_conv1d_input_channels})) {
-                    throw std::runtime_error(
-                        "inferForwardNodeDims ragged Conv1D wgrad X shape does not match logical metadata.");
-                }
-                if (grad_output_dims != std::vector<uint64_t>({node.ragged_runtime_max_active_values,
-                                                               node.ragged_conv1d_output_channels})) {
-                    throw std::runtime_error(
-                        "inferForwardNodeDims ragged Conv1D wgrad dY shape does not match logical metadata.");
-                }
-                if (node.ragged_conv1d_groups == 0 || node.ragged_conv1d_input_channels % node.ragged_conv1d_groups != 0 ||
-                    node.ragged_conv1d_output_channels % node.ragged_conv1d_groups != 0) {
-                    throw std::runtime_error("inferForwardNodeDims ragged Conv1D wgrad has invalid grouped channel geometry.");
-                }
-                if (offsets_dims != std::vector<uint64_t>({node.ragged_runtime_batch_size + 1})) {
-                    throw std::runtime_error("inferForwardNodeDims ragged Conv1D wgrad offsets shape must be [batch+1].");
-                }
-                node_dims[i] = {node.ragged_conv1d_output_channels,
-                                node.ragged_conv1d_input_channels / node.ragged_conv1d_groups,
-                                node.ragged_conv1d_kernel_width};
-                break;
-            }
             case ExprOp::SEGMENTED_BROADCAST: {
                 if (node.ragged_runtime_max_active_values == 0 || node.ragged_runtime_elements_per_value == 0) {
                     throw std::runtime_error("inferForwardNodeDims segmented broadcast is missing packed capacity metadata.");
@@ -6422,64 +6265,6 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
                 throw std::runtime_error(
                     "Thor expressions autodiff does not support second derivatives through segmented min/max backward yet.");
-
-            case ExprOp::RAGGED_CONV1D_CAUSAL: {
-                const bool need_dgrad = node_reaches_requested_inputs.at(node.lhs);
-                const bool need_wgrad = node_reaches_requested_inputs.at(node.rhs);
-                if (!need_dgrad && !need_wgrad) {
-                    break;
-                }
-                if (node.ragged_runtime_batch_size == 0 || node.ragged_runtime_max_active_values == 0 ||
-                    node.ragged_runtime_max_values_per_row == 0 || node.ragged_conv1d_input_channels == 0 ||
-                    node.ragged_conv1d_output_channels == 0 || node.ragged_conv1d_groups == 0) {
-                    throw std::runtime_error(
-                        "Ragged causal Conv1D backward requires complete retained-representation metadata.");
-                }
-                const uint32_t grad_like_output =
-                    shapeGradLikeNodeOutput(grad, static_cast<uint32_t>(node_idx), node_dims);
-                const uint32_t offsets = builder.forwardValue(node.aux);
-
-                if (need_dgrad) {
-                    const uint32_t filter = builder.forwardValue(node.rhs);
-                    const auto dx_dtype = preferredGradValueDType(forward_expr.nodes.at(node.lhs));
-                    uint32_t dx = builder.raggedConv1dCausalBackwardData(
-                        filter, grad_like_output, offsets, node, dx_dtype, node.compute_dtype);
-                    dx = builder.raggedValuewiseExtent(dx,
-                                                       offsets,
-                                                       node.ragged_runtime_batch_size,
-                                                       node.ragged_runtime_max_active_values,
-                                                       node.ragged_conv1d_input_channels,
-                                                       dx_dtype);
-                    const std::vector<uint64_t> lhs_dims = has_forward_dims
-                        ? forward_node_dims.at(node.lhs)
-                        : std::vector<uint64_t>{node.ragged_runtime_max_active_values, node.ragged_conv1d_input_channels};
-                    addContributionToChild(node.lhs, dx, lhs_dims, dx_dtype);
-                }
-
-                if (need_wgrad) {
-                    uint32_t input = builder.forwardValue(node.lhs);
-                    input = builder.raggedValuewiseExtent(input,
-                                                          offsets,
-                                                          node.ragged_runtime_batch_size,
-                                                          node.ragged_runtime_max_active_values,
-                                                          node.ragged_conv1d_input_channels);
-                    const auto dw_dtype = preferredGradValueDType(forward_expr.nodes.at(node.rhs));
-                    const uint32_t dw = builder.raggedConv1dCausalBackwardFilter(
-                        input, grad_like_output, offsets, node, dw_dtype, node.compute_dtype);
-                    const std::vector<uint64_t> filter_dims = has_forward_dims
-                        ? forward_node_dims.at(node.rhs)
-                        : std::vector<uint64_t>{node.ragged_conv1d_output_channels,
-                                                node.ragged_conv1d_input_channels / node.ragged_conv1d_groups,
-                                                node.ragged_conv1d_kernel_width};
-                    addContributionToChild(node.rhs, dw, filter_dims, dw_dtype);
-                }
-                break;
-            }
-
-            case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-            case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
-                throw std::runtime_error(
-                    "Thor expressions autodiff does not support second derivatives through ragged Conv1D backward stages yet.");
 
             case ExprOp::SEGMENTED_BROADCAST: {
                 if (!node_reaches_requested_inputs.at(node.lhs)) {

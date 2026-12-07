@@ -1,0 +1,197 @@
+# gpu="NVIDIA GeForce RTX 5090" sm=120 cuda_runtime=13050 driver=13050 cublasLt=131000 cudnn=92900 cudnn_frontend=13400
+section,case,thor,status,error,reason
+cublaslt,f32xf32->f32/f32 32F TN,allowed,ok,2.29119e-07,
+cublaslt,f32xf32->f32/f32 TF32 TN,allowed,ok,0.000243416,
+cublaslt,f32xf32->f32/f32 FAST_16F TN,allowed,ok,0.000243416,
+cublaslt,f32xf32->f32/f32 FAST_16BF TN,allowed,ok,0.000243416,
+cublaslt,f16xf16->f16/f16 32F TN,allowed,ok,0,
+cublaslt,f16xf16->f32/f32 32F TN,allowed,ok,9.16498e-08,
+cublaslt,bf16xbf16->bf16/bf16 32F TN,allowed,ok,0,
+cublaslt,bf16xbf16->f32/f32 32F TN,allowed,ok,9.17057e-08,
+cublaslt,f16xbf16->f32/f32 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,bf16xf16->f32/f32 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_INVALID_VALUE
+cublaslt,i8xi8->f32/f32 32F TN,allowed,ok,0,
+cublaslt,i8xi8->f32/f32 32I TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,i8xi8->i8/i8 32I TN,allowed,ok,0,
+cublaslt,e4m3xe4m3->f32/f32 32F TN,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN,allowed,ok,0,
+cublaslt,e4m3xe4m3->f16/f16 32F TN,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN,allowed,ok,0,
+cublaslt,e4m3xe4m3->f16/e4m3 32F TN,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/e5m2 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f16/e5m2 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f32/bf16 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe5m2->f32/f32 32F TN,allowed,ok,0,
+cublaslt,e4m3xe5m2->bf16/bf16 32F TN,allowed,ok,0,
+cublaslt,e4m3xe5m2->f16/f16 32F TN,allowed,ok,0,
+cublaslt,e4m3xe5m2->bf16/e4m3 32F TN,allowed,ok,0,
+cublaslt,e4m3xe5m2->f16/e4m3 32F TN,allowed,ok,0,
+cublaslt,e4m3xe5m2->bf16/e5m2 32F TN,allowed,ok,0,
+cublaslt,e4m3xe5m2->f16/e5m2 32F TN,allowed,ok,0,
+cublaslt,e4m3xe5m2->f32/bf16 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe4m3->f32/f32 32F TN,allowed,ok,0,
+cublaslt,e5m2xe4m3->bf16/bf16 32F TN,allowed,ok,0,
+cublaslt,e5m2xe4m3->f16/f16 32F TN,allowed,ok,0,
+cublaslt,e5m2xe4m3->bf16/e4m3 32F TN,allowed,ok,0,
+cublaslt,e5m2xe4m3->f16/e4m3 32F TN,allowed,ok,0,
+cublaslt,e5m2xe4m3->bf16/e5m2 32F TN,allowed,ok,0,
+cublaslt,e5m2xe4m3->f16/e5m2 32F TN,allowed,ok,0,
+cublaslt,e5m2xe4m3->f32/bf16 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe5m2->f32/f32 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe5m2->bf16/bf16 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe5m2->f16/f16 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe5m2->bf16/e4m3 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe5m2->f16/e4m3 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe5m2->bf16/e5m2 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe5m2->f16/e5m2 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e5m2xe5m2->f32/bf16 32F TN,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->f32/f32 32F NN,allowed,ok,0,
+cublaslt,e4m3xe4m3->f32/f32 32F NT,allowed,ok,0,
+cublaslt,e4m3xe4m3->f32/f32 32F TT,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F NT,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F TT,allowed,ok,0,
+cublaslt,e4m3xe4m3->f16/f16 32F NN,allowed,ok,0,
+cublaslt,e4m3xe4m3->f16/f16 32F NT,allowed,ok,0,
+cublaslt,e4m3xe4m3->f16/f16 32F TT,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NT,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TT,allowed,ok,0,
+cublaslt,e4m3xe4m3->f16/e4m3 32F NN,allowed,ok,0,
+cublaslt,e4m3xe4m3->f16/e4m3 32F NT,allowed,ok,0,
+cublaslt,e4m3xe4m3->f16/e4m3 32F TT,allowed,ok,0,
+cublaslt,e4m3xe5m2->bf16/bf16 32F NN,allowed,ok,0,
+cublaslt,e4m3xe5m2->bf16/bf16 32F NT,allowed,ok,0,
+cublaslt,e4m3xe5m2->bf16/bf16 32F TT,allowed,ok,0,
+cublaslt,e5m2xe4m3->bf16/e5m2 32F NN,allowed,ok,0,
+cublaslt,e5m2xe4m3->bf16/e5m2 32F NT,allowed,ok,0,
+cublaslt,e5m2xe4m3->bf16/e5m2 32F TT,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n47 k64,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m64 n48 k63,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN lda+16,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN ldb+16,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN ldd+16,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m47 n48 k64,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN m47 n48 k64 ldd+1,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n47 k64,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m64 n48 k63,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN lda+16,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN ldb+16,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN ldd+16,allowed,ok,0,
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m47 n48 k64,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN m47 n48 k64 lda+1 ldd+1,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,f32xf32->f32/f32 32F TN epilogue=bias,allowed,ok,2.40365e-07,D 2.40365e-07; 7 algorithm(s)
+cublaslt,f32xf32->f32/f32 32F TN epilogue=relu_bias,allowed,ok,2.17364e-07,D 2.17364e-07; 7 algorithm(s)
+cublaslt,f32xf32->f32/f32 32F TN epilogue=gelu_bias,allowed,ok,5.9775e-07,D 5.9775e-07; 7 algorithm(s)
+cublaslt,f32xf32->f32/f32 32F TN epilogue=gelu_aux_bias,allowed,ok,5.9775e-07,D 5.9775e-07; aux 2.40365e-07; 7 algorithm(s)
+cublaslt,f32xf32->f32/f32 32F TN epilogue=drelu,allowed,ok,1.83295e-07,D 1.83295e-07; 7 algorithm(s)
+cublaslt,f32xf32->f32/f32 32F TN epilogue=dgelu,allowed,ok,5.31464e-06,D 5.31464e-06; 7 algorithm(s)
+cublaslt,f32xf32->f32/f32 32F TN epilogue=drelu_bgrad,allowed,ok,1.83295e-07,D 1.83295e-07; bgrad 1.11459e-07; 7 algorithm(s)
+cublaslt,f32xf32->f32/f32 32F TN epilogue=dgelu_bgrad,allowed,ok,5.31464e-06,D 5.31464e-06; bgrad 3.16178e-06; 7 algorithm(s)
+cublaslt,bf16xbf16->bf16/bf16 32F TN epilogue=bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,bf16xbf16->bf16/bf16 32F TN epilogue=relu_bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,bf16xbf16->bf16/bf16 32F TN epilogue=gelu_bias,allowed,ok,0.00357143,D 0.00357143; 8 algorithm(s)
+cublaslt,bf16xbf16->bf16/bf16 32F TN epilogue=gelu_aux_bias,allowed,ok,0.00628931,D 0.00357143; aux 0.00628931; 4 algorithm(s)
+cublaslt,bf16xbf16->bf16/bf16 32F TN epilogue=drelu,allowed,ok,0,D 0; 1 algorithm(s)
+cublaslt,bf16xbf16->bf16/bf16 32F TN epilogue=dgelu,allowed,ok,0.00326797,D 0.00326797; 1 algorithm(s)
+cublaslt,bf16xbf16->bf16/bf16 32F TN epilogue=drelu_bgrad,allowed,ok,0,D 0; bgrad 0; 3 algorithm(s)
+cublaslt,bf16xbf16->bf16/bf16 32F TN epilogue=dgelu_bgrad,allowed,ok,0.00326797,D 0.00326797; bgrad 0; 3 algorithm(s)
+cublaslt,f16xf16->f16/f16 32F TN epilogue=bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,f16xf16->f16/f16 32F TN epilogue=relu_bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,f16xf16->f16/f16 32F TN epilogue=gelu_bias,allowed,ok,0.000890472,D 0.000890472; 8 algorithm(s)
+cublaslt,f16xf16->f16/f16 32F TN epilogue=gelu_aux_bias,allowed,ok,0.000890472,D 0.000890472; aux 0.000787402; 4 algorithm(s)
+cublaslt,f16xf16->f16/f16 32F TN epilogue=drelu,allowed,ok,0,D 0; 1 algorithm(s)
+cublaslt,f16xf16->f16/f16 32F TN epilogue=dgelu,allowed,ok,0.000408831,D 0.000408831; 1 algorithm(s)
+cublaslt,f16xf16->f16/f16 32F TN epilogue=drelu_bgrad,allowed,ok,0,D 0; bgrad 0; 3 algorithm(s)
+cublaslt,f16xf16->f16/f16 32F TN epilogue=dgelu_bgrad,allowed,ok,0.000408831,D 0.000408831; bgrad 4.12923e-06; 3 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=relu_bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=gelu_bias,guarded,ok,0.000110035,D 0.000110035; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=gelu_aux_bias,guarded,ok,0.000110035,D 0.000110035; aux 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=drelu,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=dgelu,guarded,ok,0.00324675,D 0.00324675; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=drelu_bgrad,guarded,ok,0.00178571,D 0; bgrad 0.00178571; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=dgelu_bgrad,guarded,ok,0.00649351,D 0.00649351; bgrad 0.00421941; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=relu_bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=gelu_bias,guarded,ok,1.37908e-05,D 1.37908e-05; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=gelu_aux_bias,guarded,ok,1.37908e-05,D 1.37908e-05; aux 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=drelu,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=dgelu,guarded,ok,0.000405186,D 0.000405186; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=drelu_bgrad,guarded,ok,0.000222618,D 0; bgrad 0.000222618; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=dgelu_bgrad,guarded,ok,0.000810373,D 0.000810373; bgrad 0.000527983; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=relu_bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=gelu_bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=gelu_aux_bias,guarded,ok,0,D 0; aux 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=drelu,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=dgelu,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=drelu_bgrad,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=dgelu_bgrad,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+attention,f16 fwd+bwd,allowed,ok,0.0003106,
+attention,bf16 causal fwd+bwd,allowed,ok,0.00390625,
+attention,f16 gqa causal_br fwd+bwd,allowed,ok,0.000346959,
+attention,"f16 bias[B,H,Sq,Skv] fwd+bwd dBias",allowed,ok,0.000488281,
+attention,"bf16 bias[1,H,Sq,Skv] fwd+bwd dBias",allowed,ok,0.00226516,
+attention,f16 alibi causal fwd,allowed,ok,0.000488281,
+attention,f16 padding fwd+bwd,allowed,ok,0.000488281,
+attention,f16 paged_kv q1 fwd,allowed,ok,0.000244141,
+attention,f16 alibi no_mask fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: When alibi mask is used, diagonal_band_right_bound needs to be set to 0."
+attention,f16 alibi causal right_bound=2 fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: When alibi mask is used, diagonal_band_right_bound needs to be set to 0."
+attention,f16 alibi padding fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: When alibi mask is used, diagonal_band_right_bound needs to be set to 0."
+attention,f16 alibi causal fwd+bwd,allowed,ok,0.000488281,
+attention,f16 causal_br bias fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: Bottom right causal mask is only supported with is_bias=False, is_alibi=False, is_dropout=False."
+attention,f16 causal_br alibi fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: Bottom right causal mask is only supported with is_bias=False, is_alibi=False, is_dropout=False."
+attention,f16 causal_br dropout fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: Bottom right causal mask is only supported with is_bias=False, is_alibi=False, is_dropout=False."
+attention,f16 sliding_br bias fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: Bottom right causal mask is only supported with is_bias=False, is_alibi=False, is_dropout=False."
+attention,f16 sliding_br alibi fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: Bottom right causal mask is only supported with is_bias=False, is_alibi=False, is_dropout=False."
+attention,f16 sliding_br dropout fwd,guarded,rejected,,"Failed to validate cuDNN Frontend SDPA forward graph: Bottom right causal mask is only supported with is_bias=False, is_alibi=False, is_dropout=False."
+attention,"f16 bias[1,1,1,16] bwd dBias",workaround,wrong,0.302593,o 0.000488281; dQ 0.0683359; dK 0.09831; dV 0.222815; dBias 0.302593
+attention,"f16 bias[1,1,1,16] fwd",allowed,ok,0.000488281,
+attention,"f16 bias[1,4,1,16] bwd dBias",workaround,wrong,0.562461,o 0.000488281; dQ 0.100962; dK 0.143563; dV 0.408974; dBias 0.562461
+attention,"f16 bias[1,4,1,16] fwd",allowed,ok,0.000488281,
+attention,"f16 bias[2,1,1,16] bwd dBias",workaround,wrong,0.562461,o 0.000488281; dQ 0.100962; dK 0.173814; dV 0.481844; dBias 0.562461
+attention,"f16 bias[2,1,1,16] fwd",allowed,ok,0.000488281,
+attention,"f16 bias[2,4,1,16] bwd dBias",workaround,wrong,0.454923,o 0.000488281; dQ 0.072725; dK 0.132537; dV 0.408974; dBias 0.454923
+attention,"f16 bias[2,4,1,16] fwd",allowed,ok,0.000488281,
+attention,"f16 bias[1,1,16,1] bwd dBias",workaround,rejected,,Only 2 sq broadcasted vectors are supported on SM80
+attention,"f16 bias[1,1,16,1] fwd",allowed,ok,0.000244141,
+attention,"f16 bias[2,4,16,1] bwd dBias",workaround,rejected,,Only 2 sq broadcasted vectors are supported on SM80
+attention,"f16 bias[2,4,16,1] fwd",allowed,ok,0.000244141,
+attention,"f16 bias[1,1,1,1] bwd dBias",workaround,ok,0.0003106,
+attention,"f16 bias[1,1,1,1] fwd",allowed,ok,0.000244141,
+attention,"f16 bias[2,4,1,1] bwd dBias",workaround,wrong,0.10342,o 0.039917; dQ 0.0104239; dK 0.0206676; dV 0.10342; dBias 0.0650088
+attention,"f16 bias[2,4,1,1] fwd",allowed,ok,0.039917,
+attention,f16 paged_kv q1 bias fwd,guarded,ok,0.000244141,
+attention,f16 paged_kv q1 dropout fwd,guarded,ran,,dropout: not checked against a reference
+attention,f16 paged_kv q1 fwd+bwd,guarded,rejected,,"Failed to build cuDNN Frontend SDPA backward operation graph: detail::finalize(matmul_operation.get_raw_desc()) failed with message: cPort.tensor.getDimA()[bIdx] != cuMax(aPort.tensor.getDimA()[bIdx], bPort.tensor.getDimA()[bIdx]), and code: CUDNN_STATUS_BAD_PARAM"
+attention,e4m3 fwd,allowed,ok,0.03125,
+attention,e4m3 gqa causal fwd,allowed,ok,0.0625,
+attention,e4m3 causal_br fwd,allowed,ok,0.0625,
+attention,e4m3 d128 fwd,allowed,ok,0.03125,
+attention,e4m3 padding fwd,allowed,ok,0.0625,
+attention,e4m3 d256 fwd,guarded,rejected,,"SDPA only supports FP16/BF16 I/O for selected engine config | Embedding dim per head for q,k,v is not less than equal to 128"
+attention,e4m3 qk192 v128 fwd,guarded,rejected,,"SDPA only supports FP16/BF16 I/O for selected engine config | Embedding dim per head for q,k,v is not less than equal to 128"
+attention,e4m3 q1 kv64 causal fwd,guarded,rejected,,SDPA only supports FP16/BF16 I/O for selected engine config | s_q=1 on SM12x should go into sm80
+attention,e4m3 bias fwd,guarded,rejected,,Failed to validate cuDNN Frontend SDPA forward graph: SDPA FP8 does not support bias
+attention,e4m3 dropout fwd,guarded,rejected,,SDPA only supports FP16/BF16 I/O for selected engine config | Dropout is not supported with sm120 prefill backend
+attention,e4m3 alibi causal fwd,guarded,wrong,0.449219,o 0.449219
+attention,e4m3 sliding_tl fwd,guarded,thor_guard,,Thor: FP8 cuDNN SDPA currently supports no mask or causal mask in this wrapper
+attention,e4m3 paged_kv q1 fwd,guarded,rejected,,"Failed to build cuDNN Frontend SDPA forward operation graph: detail::finalize(unified_sdpa_operation->get_backend_descriptor()) failed with message: K tensor batch dimension must match Q at: kDim[0] != b, and code: CUDNN_STATUS_BAD_PARAM"
+attention,e4m3 fwd+bwd,guarded,rejected,,FP8 Flash Attention is not supported for sm_80 instructions or cuda TK < 12.0
+attention,e4m3 causal fwd+bwd,guarded,rejected,,FP8 Flash Attention is not supported for sm_80 instructions or cuda TK < 12.0
+attention,e5m2 fwd,allowed,ok,0.0625,
+attention,e5m2 gqa causal fwd,allowed,ok,0.125,
+attention,e5m2 causal_br fwd,allowed,ok,0.125,
+attention,e5m2 d128 fwd,allowed,ok,0.0625,
+attention,e5m2 padding fwd,allowed,ok,0.125,
+attention,e5m2 d256 fwd,guarded,rejected,,"SDPA only supports FP16/BF16 I/O for selected engine config | Embedding dim per head for q,k,v is not less than equal to 128"
+attention,e5m2 qk192 v128 fwd,guarded,rejected,,"SDPA only supports FP16/BF16 I/O for selected engine config | Embedding dim per head for q,k,v is not less than equal to 128"
+attention,e5m2 q1 kv64 causal fwd,guarded,rejected,,SDPA only supports FP16/BF16 I/O for selected engine config | s_q=1 on SM12x should go into sm80
+attention,e5m2 bias fwd,guarded,rejected,,Failed to validate cuDNN Frontend SDPA forward graph: SDPA FP8 does not support bias
+attention,e5m2 dropout fwd,guarded,rejected,,SDPA only supports FP16/BF16 I/O for selected engine config | Dropout is not supported with sm120 prefill backend
+attention,e5m2 alibi causal fwd,guarded,wrong,0.414062,o 0.414062
+attention,e5m2 sliding_tl fwd,guarded,thor_guard,,Thor: FP8 cuDNN SDPA currently supports no mask or causal mask in this wrapper
+attention,e5m2 paged_kv q1 fwd,guarded,rejected,,"Failed to build cuDNN Frontend SDPA forward operation graph: detail::finalize(unified_sdpa_operation->get_backend_descriptor()) failed with message: K tensor batch dimension must match Q at: kDim[0] != b, and code: CUDNN_STATUS_BAD_PARAM"
+attention,e5m2 fwd+bwd,guarded,rejected,,FP8 Flash Attention is not supported for sm_80 instructions or cuda TK < 12.0
+attention,e5m2 causal fwd+bwd,guarded,rejected,,FP8 Flash Attention is not supported for sm_80 instructions or cuda TK < 12.0

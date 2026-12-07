@@ -42,26 +42,13 @@ struct CudnnLayerNormDescriptor {
     bool training = true;
     std::string debugName = "thor_layer_norm";
 
-    // Optional explicit cuDNN 4-D physical view. When unset, Thor uses the
-    // contiguous [outer, hidden, 1, 1] view. Ragged Conv1D regions use this to expose
-    // retained padded ragged storage directly as [B,C,1,W], with statistics
-    // [B,1,1,W], so normalization is per timestep across channels without a
-    // transpose/materialization. All six fields must be set together.
-    std::optional<std::array<int64_t, 4>> ioDimensions;
-    std::optional<std::array<int64_t, 4>> ioStrides;
-    std::optional<std::array<int64_t, 4>> parameterDimensions;
-    std::optional<std::array<int64_t, 4>> parameterStrides;
-    std::optional<std::array<int64_t, 4>> statsDimensions;
-    std::optional<std::array<int64_t, 4>> statsStrides;
-
     void validateForward() const;
     void validateBackward() const;
     std::string cacheKey(std::string_view passName, int gpuNum) const;
 };
 
 // x, y, dy, dx, mean and invVariance may hold more rows than descriptor.outerSize (a capacity-sized
-// buffer running a smaller bucket's plan): the plan uses only the leading rows. Not with an explicit
-// physical layout, where every count must match exactly.
+// buffer running a smaller bucket's plan): the plan uses only the leading rows.
 struct CudnnLayerNormForwardArgs {
     Tensor x;
     Tensor scale;

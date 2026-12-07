@@ -54,7 +54,7 @@ struct FusedStageFlopCountsForTests {
     const std::vector<std::vector<uint64_t>>& stage_input_dims,
     const std::vector<std::optional<DataType>>& stage_input_dtypes);
 
-// Exercises the production pre-planner GEMM/activation specialization without
+// Exercises the production pre-planner GEMM specialization without
 // constructing a device-bound FusedEquation. No alternate test rewrite exists.
 [[nodiscard]] PhysicalOutputs optimizeGemmPatternsForTests(
     const PhysicalOutputs& outputs,

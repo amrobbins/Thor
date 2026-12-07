@@ -5,8 +5,8 @@
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasKernelRequirement.h"
 
 #include <functional>
-#include <stdexcept>
 #include <optional>
+#include <stdexcept>
 #include "Utilities/Cache/LruCache.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Common/Stream.h"
@@ -718,7 +718,8 @@ class CublasMatrixMultiply {
                                                const MatmulDataTypes dataTypes,
                                                const CublasStridedBatchConfig batchConfig,
                                                const bool printResults = false,
-                                               const CublasOperandAlignment alignment = {});
+                                               const CublasOperandAlignment alignment = {},
+                                               const CublasOperandReuse reuse = {});
 
     unsigned int getStridedBatchedGemmWorkspaceSizeInBytes(int gpuNum,
                                                             int rowsA,
@@ -782,7 +783,8 @@ class CublasMatrixMultiply {
                                  const bool transposeC,
                                  const MatmulDataTypes dataTypes,
                                  const bool printResults = false,
-                                 const CublasOperandAlignment alignment = {});
+                                 const CublasOperandAlignment alignment = {},
+                                 const CublasOperandReuse reuse = {});
     void chooseOptimalGemmKernel(const int gpuNum,
                                  const int rowsA,
                                  const int colsA,
@@ -798,7 +800,8 @@ class CublasMatrixMultiply {
                                  const MatmulDataTypes dataTypes,
                                  const Fp8MatmulScales fp8Scales,
                                  const bool printResults = false,
-                                 const CublasOperandAlignment alignment = {});
+                                 const CublasOperandAlignment alignment = {},
+                                 const CublasOperandReuse reuse = {});
 
     inline unsigned int getMatrixMultiplyWorkspaceSizeInBytes(int gpuNum,
                                                               int rowsA,
@@ -848,7 +851,8 @@ class CublasMatrixMultiply {
                                      MatmulDataTypes dataTypes,
                                      bool workspaceAllowed,
                                      CublasStridedBatchConfig batchConfig = CublasStridedBatchConfig::single(),
-                                     CublasOperandAlignment alignment = {});
+                                     CublasOperandAlignment alignment = {},
+                                     CublasOperandReuse reuse = {});
 
     unsigned int getGemmWorkspaceSizeInBytes(int gpuNum,
                                              int rowsA,
@@ -972,16 +976,11 @@ class CublasMatrixMultiply {
     // Clearing it must not invalidate already stamped/local CublasKernel state.
     void clearOptimalKernelSelectionCacheForTests();
 
-    // Diagnostics of a selection contest, for a benchmark's probes: extra elements allocated after each of a
-    // strided-batched contest's operands (A, B, C, D), and a synchronize after every contest launch with that launch
-    // recorded, so a device fault during a contest names its kernel and its operand instance. eachCandidate, when
-    // set, is given every candidate algorithm of a contest before the contest runs any (a probe launches each on
-    // operands of its own, such as ones that end at unmapped memory); with stopAfterCandidates the contest then
-    // throws ContestStopped instead of running (nothing is selected). Off by default.
+    // For a test that checks how far cuBLASLt's candidates read past their operands: eachCandidate, when set, is given
+    // every candidate algorithm of a selection contest before the contest runs any (the test launches each on operands
+    // of its own that end at unmapped memory); with stopAfterCandidates the contest then throws ContestStopped instead
+    // of running (nothing is selected). Off by default.
     struct ContestDiagnostics {
-        uint64_t slackElements[4] = {0, 0, 0, 0};
-        bool synchronous = false;
-        std::string lastLaunch;
         std::function<void(CublasKernel &)> eachCandidate;
         bool stopAfterCandidates = false;
     };
@@ -1038,7 +1037,8 @@ class CublasMatrixMultiply {
                                  bool allowWorkspaces,
                                  bool printResults,
                                  CublasStridedBatchConfig batchConfig = CublasStridedBatchConfig::single(),
-                                 CublasOperandAlignment alignment = {});
+                                 CublasOperandAlignment alignment = {},
+                                 CublasOperandReuse reuse = {});
 
     uint32_t getReductionSupportMask(cublasLtMatmulAlgo_t algo);
     int getSwizzleMaxValue(cublasLtMatmulAlgo_t algo);

@@ -13,6 +13,7 @@
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
+#include "Utilities/Expression/DirectConv1dSource.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
 #include "cuda_runtime.h"
 
@@ -1855,7 +1856,8 @@ MixingStepReference mixingStepReference(const vector<float> &x,
 TEST(Convolution1dApi, RaggedChannelMixingUsesTheGemmWithItsWeightsInTheGemmsLayout) {
     // Each convolution on an input of its own (a network's inputs have distinct names).
     uint32_t inputCount = 0;
-    auto ragged = [&inputCount](Api::Network &network, DataType dtype, uint64_t channels, uint64_t outputs, uint64_t groups, auto configure) {
+    auto ragged = [&inputCount](Api::Network &network, DataType dtype, uint64_t channels, uint64_t outputs, uint64_t groups, auto configure,
+                                uint32_t filterWidth = 4, uint32_t dilation = 3) {
         Api::RaggedTensor input = Api::RaggedNetworkInput::Builder()
                                       .network(network)
                                       .name("tokens" + std::to_string(inputCount++))
@@ -1865,7 +1867,7 @@ TEST(Convolution1dApi, RaggedChannelMixingUsesTheGemmWithItsWeightsInTheGemmsLay
                                       .maxValuesPerRow(16)
                                       .build();
         Api::Convolution1d::Builder builder;
-        builder.network(network).featureInput(input).numOutputChannels(outputs).filterWidth(4).dilation(3).groups(groups);
+        builder.network(network).featureInput(input).numOutputChannels(outputs).filterWidth(filterWidth).dilation(dilation).groups(groups);
         configure(builder);
         return builder.build();
     };
@@ -1913,6 +1915,39 @@ TEST(Convolution1dApi, RaggedChannelMixingUsesTheGemmWithItsWeightsInTheGemmsLay
         EXPECT_EQ(same.getPaddingRight(), 5u);
         EXPECT_EQ(same.getRaggedFeatureOutput()->getValuesDimensions(), (vector<uint64_t>{16, 12}));
         EXPECT_EQ(same.architectureJson().at("padding_mode").get<string>(), "same_upper");
+
+        // Wider than the direct kernels' 64 taps: the fold holds no taps and takes it, causal or same, grouped or not.
+        const Api::Convolution1d wide = ragged(network, DataType::FP32, 8, 12, 1, causal, 65, 1);
+        EXPECT_TRUE(wide.usesMixingGemm());
+        EXPECT_EQ(wide.getWeightsShape(), (vector<uint64_t>{8, 65 * 12}));
+        const Api::Convolution1d wideGrouped = ragged(network, DataType::BF16, 8, 12, 4, [](auto &b) { b.samePadding(); }, 128, 2);
+        EXPECT_TRUE(wideGrouped.usesMixingGemm());
+        EXPECT_EQ(wideGrouped.getWeightsShape(), (vector<uint64_t>{8, 128 * 3}));
+        EXPECT_EQ(wideGrouped.getPaddingLeft(), 127u);
+        EXPECT_EQ(wideGrouped.getPaddingRight(), 127u);
+        EXPECT_TRUE(ragged(network, DataType::FP32, 8, 12, 1, causal, ThorImplementation::DirectConv1d::kMaxFoldKernelWidth, 1).usesMixingGemm());
+        // Depthwise is the direct kernels' at every width: past the 64 taps a strand holds, the wide ones, causal or same,
+        // with the filter in the convolution's own layout.
+        const Api::Convolution1d wideDepthwise = ragged(network, DataType::FP32, 8, 8, 8, causal, 65, 1);
+        EXPECT_FALSE(wideDepthwise.usesMixingGemm());
+        EXPECT_TRUE(wideDepthwise.usesDirectKernel());
+        EXPECT_EQ(wideDepthwise.getWeightsShape(), (vector<uint64_t>{8, 1, 65}));
+        const Api::Convolution1d wideDepthwiseSame = ragged(network, DataType::BF16, 8, 8, 8, [](auto &b) { b.samePadding(); }, 128, 2);
+        EXPECT_TRUE(wideDepthwiseSame.usesDirectKernel());
+        EXPECT_EQ(wideDepthwiseSame.getPaddingLeft(), 127u);
+        EXPECT_EQ(wideDepthwiseSame.getPaddingRight(), 127u);
+        EXPECT_TRUE(
+            ragged(network, DataType::FP32, 8, 8, 8, causal, ThorImplementation::DirectConv1d::kMaxWideKernelWidth, 1).usesDirectKernel());
+        // What neither engine takes is refused at build: a ragged convolution has no padded library path behind them.
+        // The limits are 4,096 taps and a dilation of 2^20.
+        EXPECT_TRUE(ragged(network, DataType::FP32, 8, 12, 1, causal, 4, 1u << 20).usesMixingGemm());
+        EXPECT_TRUE(ragged(network, DataType::FP32, 8, 8, 8, causal, 4, 1u << 20).usesDirectKernel());
+        EXPECT_THROW((void)ragged(network, DataType::FP32, 8, 12, 1, causal, 4, (1u << 20) + 1), std::invalid_argument);
+        EXPECT_THROW((void)ragged(network, DataType::FP32, 8, 8, 8, causal, 4, (1u << 20) + 1), std::invalid_argument);
+        EXPECT_THROW((void)ragged(network, DataType::FP32, 8, 12, 1, causal, ThorImplementation::DirectConv1d::kMaxFoldKernelWidth + 1, 1),
+                     std::invalid_argument);
+        EXPECT_THROW((void)ragged(network, DataType::FP32, 8, 8, 8, causal, ThorImplementation::DirectConv1d::kMaxWideKernelWidth + 1, 1),
+                     std::invalid_argument);
     }
     {
         // A dense convolution is not one, whatever its groups.
@@ -2159,6 +2194,8 @@ TEST(Convolution1dApi, EveryEngineInitializesItsFilterWithAConvolutionsFans) {
         {"ragged depthwise, direct kernel", true, 64, 64, 64, 3, true, false},
         {"ragged channel mixing, GEMM and fold", true, 32, 48, 1, 3, false, true},
         {"ragged grouped, GEMM by group and fold", true, 32, 48, 4, 3, false, true},
+        {"ragged grouped, wider than 64 taps", true, 32, 48, 4, 70, false, true},
+        {"ragged depthwise, wider than 64 taps", true, 64, 64, 64, 70, true, false},
     };
     for (const Case &c : cases) {
         SCOPED_TRACE(c.name);

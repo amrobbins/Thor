@@ -1,9 +1,10 @@
 """Build-time CUDA stack resolver for Thor wheels.
 
-The source tree selects a CUDA family such as ``13.3``.  During wheel builds,
-PEP 517 installs broad CUDA-family build requirements, this module records the
-exact installed NVIDIA component versions, and the wheel metadata pins those
-exact versions.  Runtime import code must consume the generated resolved
+The source tree selects a range of CUDA toolkits (a major version and a minimum
+minor release).  During wheel builds, PEP 517 installs the latest toolkit in
+that range, this module records the CUDA family it got (from the cuda-toolkit
+metapackage's version) and the exact installed NVIDIA component versions, and
+the wheel metadata pins those exact versions.  Runtime import code must consume the generated resolved
 manifest and must not re-resolve newer package versions for an existing wheel.
 """
 
@@ -64,6 +65,19 @@ def _distribution_version(name: str) -> str:
         ) from error
 
 
+def resolve_cuda_family() -> str:
+    """The CUDA family (``MAJOR.MINOR``) of the cuda-toolkit installed in the build environment."""
+
+    toolkit_version = _distribution_version(_SOURCE_STACK.CUDA_TOOLKIT_DISTRIBUTION)
+    cuda_version = _SOURCE_STACK.cuda_family_from_toolkit_version(toolkit_version)
+    if not _SOURCE_STACK.supports_cuda_family(cuda_version):
+        raise RuntimeError(
+            f"Thor CUDA stack resolution failed: {_SOURCE_STACK.CUDA_TOOLKIT_DISTRIBUTION} {toolkit_version} "
+            f"is outside the supported range {_SOURCE_STACK.cuda_toolkit_requirement()!r}"
+        )
+    return cuda_version
+
+
 def resolve_cuda_stack() -> tuple[ResolvedDistribution, ...]:
     return tuple(
         ResolvedDistribution(name, _distribution_version(name))
@@ -79,7 +93,7 @@ def exact_cuda_dependency_pins(distributions: Iterable[ResolvedDistribution] | N
 
 def runtime_dependencies() -> list[str]:
     distributions = resolve_cuda_stack()
-    write_resolved_cuda_stack(distributions)
+    write_resolved_cuda_stack(distributions, resolve_cuda_family())
     return base_dependencies() + exact_cuda_dependency_pins(distributions)
 
 
@@ -91,10 +105,15 @@ def _render_patterns(patterns: tuple[str, ...]) -> str:
     return "".join(f'"{pattern}", ' for pattern in patterns)
 
 
-def write_resolved_cuda_stack(distributions: Iterable[ResolvedDistribution] | None = None) -> Path:
+def write_resolved_cuda_stack(
+    distributions: Iterable[ResolvedDistribution] | None = None,
+    cuda_version: str | None = None,
+) -> Path:
     if distributions is None:
         distributions = resolve_cuda_stack()
     distributions = tuple(distributions)
+    if cuda_version is None:
+        cuda_version = resolve_cuda_family()
 
     include_lines = "\n".join(
         f'        IncludeSpec("{spec.env_name}", "{spec.distribution}", Path({str(spec.sentinel)!r})),'
@@ -111,8 +130,8 @@ def write_resolved_cuda_stack(distributions: Iterable[ResolvedDistribution] | No
     text = f'''"""Resolved CUDA stack frozen into this Thor wheel.
 
 This file is generated during wheel builds from ``thor._cuda_stack`` after the
-build environment has installed the latest compatible NVIDIA CUDA dependencies
-for the selected CUDA family.  Import-time code must use this exact manifest and
+build environment has installed the latest NVIDIA CUDA dependencies in the
+source tree's supported CUDA range; CUDA_VERSION is the family it resolved.  Import-time code must use this exact manifest and
 must not resolve newer package versions for an already-built wheel.
 """
 
@@ -122,8 +141,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-CUDA_VERSION = "{_SOURCE_STACK.CUDA_VERSION}"
-CUDA_STACK_NAME = "CUDA {_SOURCE_STACK.CUDA_VERSION}"
+CUDA_VERSION = "{cuda_version}"
+CUDA_STACK_NAME = "CUDA {cuda_version}"
 
 
 @dataclass(frozen=True)
@@ -303,7 +322,7 @@ def configure_build_environment() -> None:
     """
 
     distributions = resolve_cuda_stack()
-    write_resolved_cuda_stack(distributions)
+    write_resolved_cuda_stack(distributions, resolve_cuda_family())
 
     include_roots = resolved_include_roots()
     library_paths = resolved_library_paths()

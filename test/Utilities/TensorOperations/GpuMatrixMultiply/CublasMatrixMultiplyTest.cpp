@@ -3109,7 +3109,13 @@ const char *fp8LayoutName(bool transposeA, bool transposeB) {
     return "TT";
 }
 
-bool fp8LayoutNeedsTemporaryTransposeWorkspace(bool transposeA, bool transposeB) { return transposeA || !transposeB; }
+PackedFp8GemmShape padLeadingDimensions(PackedFp8GemmShape shape, int padding) {
+    shape.ldA += padding;
+    shape.ldB += padding;
+    shape.ldC += padding;
+    shape.ldD += padding;
+    return shape;
+}
 
 void expectRuntimeErrorContains(const std::function<void()> &fn, const std::string &expectedText) {
     try {
@@ -3174,7 +3180,9 @@ void expectFp8GemmSetupRejectsShape(const PackedFp8GemmShape &shape, const std::
         expectedText);
 }
 
-void runPackedFp8ToFp32OptimalGemmLayoutCase(int gpuNum, bool transposeA, bool transposeB) {
+// FP8 inputs into FP32 C and D, in the shape's layout and leading dimensions, through chooseOptimalGemmKernel + gemm or
+// through gemmUsingHeuristicKernelChoice; checked against the CPU.
+void runFp8ToFp32GemmCase(int gpuNum, const PackedFp8GemmShape &shape, bool heuristic) {
     if (!gpuSupportsFp8TensorCores(gpuNum)) {
         GTEST_SKIP() << "FP8 GEMM kernels require an FP8-capable GPU.";
     }
@@ -3182,7 +3190,8 @@ void runPackedFp8ToFp32OptimalGemmLayoutCase(int gpuNum, bool transposeA, bool t
     ScopedGpu scopedGpu(gpuNum);
     Stream stream(gpuNum);
 
-    const PackedFp8GemmShape shape = makePackedFp8GemmShape(64, 64, 64, transposeA, transposeB);
+    const bool transposeA = shape.transposeA;
+    const bool transposeB = shape.transposeB;
     constexpr float alpha = 0.75f;
     constexpr float beta = -0.25f;
 
@@ -3225,6 +3234,12 @@ void runPackedFp8ToFp32OptimalGemmLayoutCase(int gpuNum, bool transposeA, bool t
                                                                                                        shape.transposeB,
                                                                                                        alpha,
                                                                                                        beta);
+    // The FP8 inputs are exact and the products accumulate in FP32: a tight tolerance, so a misread layout fails.
+    float largest = 1.0f;
+    for (const float value : expected) {
+        largest = std::max(largest, std::fabs(value));
+    }
+    const float tolerance = 1.0e-3f * largest;
 
     A_d.copyFromAsync(A, stream);
     B_d.copyFromAsync(B, stream);
@@ -3241,6 +3256,29 @@ void runPackedFp8ToFp32OptimalGemmLayoutCase(int gpuNum, bool transposeA, bool t
     };
 
     try {
+        if (heuristic) {
+            CublasMatrixMultiply::instance().gemmUsingHeuristicKernelChoice(A_d,
+                                                                            B_d,
+                                                                            C_d,
+                                                                            D_d,
+                                                                            shape.rowsA,
+                                                                            shape.colsA,
+                                                                            shape.rowsB,
+                                                                            shape.colsB,
+                                                                            shape.transposeA,
+                                                                            shape.transposeB,
+                                                                            shape.transposeC,
+                                                                            &alpha,
+                                                                            &beta,
+                                                                            dataTypes,
+                                                                            scales.inputAndCScales(),
+                                                                            stream);
+            D_h.copyFromAsync(D_d, stream);
+            stream.synchronize();
+            assertFp32MatrixClose(D_h, expected, shape.m, shape.n, shape.ldD, tolerance);
+            return;
+        }
+
         CublasMatrixMultiply::instance().chooseOptimalGemmKernel(gpuNum,
                                                                  shape.rowsA,
                                                                  shape.colsA,
@@ -3309,60 +3347,7 @@ void runPackedFp8ToFp32OptimalGemmLayoutCase(int gpuNum, bool transposeA, bool t
     D_h.copyFromAsync(D_d, stream);
     stream.synchronize();
 
-    assertFp32MatrixClose(D_h, expected, shape.m, shape.n, shape.ldD, 1.0f);
-}
-
-void expectFp8HeuristicGemmRejectsTemporaryTransposeLayout(int gpuNum, bool transposeA, bool transposeB) {
-    ASSERT_TRUE(fp8LayoutNeedsTemporaryTransposeWorkspace(transposeA, transposeB));
-
-    ScopedGpu scopedGpu(gpuNum);
-    Stream stream(gpuNum);
-
-    const PackedFp8GemmShape shape = makePackedFp8GemmShape(32, 32, 32, transposeA, transposeB);
-    constexpr float alpha = 1.0f;
-    constexpr float beta = 0.0f;
-
-    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, gpuNum);
-    TensorDescriptor ADescriptor(DataType::FP8_E4M3,
-                                 {static_cast<uint64_t>(shape.rowsA), static_cast<uint64_t>(shape.ldA)});
-    TensorDescriptor BDescriptor(DataType::FP8_E5M2,
-                                 {static_cast<uint64_t>(shape.rowsB), static_cast<uint64_t>(shape.ldB)});
-    TensorDescriptor CDescriptor(DataType::FP32, {static_cast<uint64_t>(shape.m), static_cast<uint64_t>(shape.ldC)});
-    TensorDescriptor DDescriptor(DataType::FP32, {static_cast<uint64_t>(shape.m), static_cast<uint64_t>(shape.ldD)});
-
-    Tensor A_d(gpuPlacement, ADescriptor);
-    Tensor B_d(gpuPlacement, BDescriptor);
-    Tensor C_d(gpuPlacement, CDescriptor);
-    Tensor D_d(gpuPlacement, DDescriptor);
-
-    ScopedDeviceFp8MatmulScales scales(stream, 1.0f, 1.0f);
-    const CublasMatrixMultiply::MatmulDataTypes dataTypes{
-        DataType::FP8_E4M3,
-        DataType::FP8_E5M2,
-        DataType::FP32,
-        DataType::FP32,
-    };
-
-    expectRuntimeErrorContains(
-        [&]() {
-            CublasMatrixMultiply::instance().gemmUsingHeuristicKernelChoice(A_d,
-                                                                            B_d,
-                                                                            C_d,
-                                                                            D_d,
-                                                                            shape.rowsA,
-                                                                            shape.colsA,
-                                                                            shape.rowsB,
-                                                                            shape.colsB,
-                                                                            shape.transposeA,
-                                                                            shape.transposeB,
-                                                                            shape.transposeC,
-                                                                            &alpha,
-                                                                            &beta,
-                                                                            dataTypes,
-                                                                            scales.inputScales(),
-                                                                            stream);
-        },
-        "FP8 row-major path requires chooseOptimalGemmKernel/gemm with workspace");
+    assertFp32MatrixClose(D_h, expected, shape.m, shape.n, shape.ldD, tolerance);
 }
 
 }  // namespace
@@ -3383,20 +3368,33 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp8E5m2OutputWhe
     runSupportedFp8OptimalGemmCase<__nv_fp8_e5m2, __nv_fp8_e4m3, __nv_bfloat16, __nv_fp8_e5m2>(0, 0.75f, 0.25f, 1.5f);
 }
 
-TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInNNLayoutWithWorkspace) {
-    runPackedFp8ToFp32OptimalGemmLayoutCase(0, false, false);  // NN materializes B for the internal FP8 COL/TN path.
+// FP8 runs in every layout as stored: cuBLASLt reads B then A column-major, with no transpose into a temporary.
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInNNLayout) {
+    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, false, false), false);
 }
 
-TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInNTLayoutWithoutHelperWorkspace) {
-    runPackedFp8ToFp32OptimalGemmLayoutCase(0, false, true);  // NT is the zero-copy external layout.
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInNTLayout) {
+    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, false, true), false);
 }
 
-TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInTNLayoutWithWorkspace) {
-    runPackedFp8ToFp32OptimalGemmLayoutCase(0, true, false);  // TN materializes A and B.
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInTNLayout) {
+    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, true, false), false);
 }
 
-TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInTTLayoutWithWorkspace) {
-    runPackedFp8ToFp32OptimalGemmLayoutCase(0, true, true);  // TT materializes A.
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInTTLayout) {
+    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, true, true), false);
+}
+
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8NonSquareShapesInEveryLayout) {
+    for (const bool transposeA : {false, true}) {
+        for (const bool transposeB : {false, true}) {
+            SCOPED_TRACE(fp8LayoutName(transposeA, transposeB));
+            runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(96, 32, 160, transposeA, transposeB), false);
+            if (HasFatalFailure() || IsSkipped()) {
+                return;
+            }
+        }
+    }
 }
 
 TEST(CublasMatrixMultiply, Fp8GemmRejectsOddNAndOddKBeforeCublasLt) {
@@ -3412,38 +3410,32 @@ TEST(CublasMatrixMultiply, Fp8GemmRejectsOddNAndOddKBeforeCublasLt) {
     expectFp8GemmSetupRejectsShape(oddK, "requires even K");
 }
 
-TEST(CublasMatrixMultiply, Fp8GemmRejectsUnpackedLeadingDimensionsBeforeCublasLt) {
-    constexpr int gpuNum = 0;
-    if (!gpuSupportsFp8TensorCores(gpuNum)) {
-        GTEST_SKIP() << "FP8 tensors require an FP8-capable GPU for this validation test.";
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8PaddedLeadingDimensionsInEveryLayout) {
+    for (const bool transposeA : {false, true}) {
+        for (const bool transposeB : {false, true}) {
+            SCOPED_TRACE(fp8LayoutName(transposeA, transposeB));
+            runFp8ToFp32GemmCase(0, padLeadingDimensions(makePackedFp8GemmShape(64, 64, 64, transposeA, transposeB), 16), false);
+            if (HasFatalFailure() || IsSkipped()) {
+                return;
+            }
+        }
     }
-
-    PackedFp8GemmShape unpackedA = makePackedFp8GemmShape(64, 64, 64, true, false);
-    unpackedA.ldA += 1;
-    expectFp8GemmSetupRejectsShape(unpackedA, "requires packed A");
-
-    PackedFp8GemmShape unpackedB = makePackedFp8GemmShape(64, 64, 64, true, false);
-    unpackedB.ldB += 1;
-    expectFp8GemmSetupRejectsShape(unpackedB, "requires packed B");
-
-    PackedFp8GemmShape unpackedC = makePackedFp8GemmShape(64, 64, 64, true, false);
-    unpackedC.ldC += 1;
-    expectFp8GemmSetupRejectsShape(unpackedC, "requires packed C");
-
-    PackedFp8GemmShape unpackedD = makePackedFp8GemmShape(64, 64, 64, true, false);
-    unpackedD.ldD += 1;
-    expectFp8GemmSetupRejectsShape(unpackedD, "requires packed D");
 }
 
-TEST(CublasMatrixMultiply, HeuristicGemmRejectsFp8LayoutsThatNeedTemporaryTransposeWorkspace) {
-    constexpr int gpuNum = 0;
-    if (!gpuSupportsFp8TensorCores(gpuNum)) {
-        GTEST_SKIP() << "FP8 tensors require an FP8-capable GPU for this validation test.";
+TEST(CublasMatrixMultiply, HeuristicGemmSupportsFp8InEveryLayout) {
+    for (const bool transposeA : {false, true}) {
+        for (const bool transposeB : {false, true}) {
+            SCOPED_TRACE(fp8LayoutName(transposeA, transposeB));
+            runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 32, 96, transposeA, transposeB), true);
+            if (HasFatalFailure() || IsSkipped()) {
+                return;
+            }
+            runFp8ToFp32GemmCase(0, padLeadingDimensions(makePackedFp8GemmShape(64, 32, 96, transposeA, transposeB), 16), true);
+            if (HasFatalFailure() || IsSkipped()) {
+                return;
+            }
+        }
     }
-
-    expectFp8HeuristicGemmRejectsTemporaryTransposeLayout(gpuNum, false, false);  // NN needs B materialization.
-    expectFp8HeuristicGemmRejectsTemporaryTransposeLayout(gpuNum, true, false);   // TN needs A and B materialization.
-    expectFp8HeuristicGemmRejectsTemporaryTransposeLayout(gpuNum, true, true);    // TT needs A materialization.
 }
 
 static float geluApproxDerivativeForCublasLt(float x) {
@@ -3910,5 +3902,258 @@ TEST(CublasMatrixMultiply, StridedBatchedGemmSupportsTransposeAndZeroStrideBroad
                 ASSERT_NEAR(actual[index], expected[index], 3.0e-3f);
             }
         }
+    }
+}
+
+// FP8 GEMM epilogues (cuBLASLt 13.10, thor_library_support_probe): FP8 inputs into a BF16 D, through the same plans the
+// expression compiler stamps for bias / ReLU / GELU / GELU aux forward and dGELU + bias gradient backward.
+namespace {
+
+const CublasMatrixMultiply::MatmulDataTypes fp8IntoBf16{DataType::FP8_E4M3, DataType::FP8_E4M3, DataType::BF16, DataType::BF16};
+
+float geluTanhForCublasLt(float x) {
+    constexpr float sqrt_2_over_pi = 0.7978845608028654f;
+    return 0.5f * x * (1.0f + std::tanh(sqrt_2_over_pi * (x + 0.044715f * x * x * x)));
+}
+
+void fillFp8E4m3(Tensor &tensor, int rows, int cols, int salt) {
+    __nv_fp8_e4m3 *values = reinterpret_cast<__nv_fp8_e4m3 *>(tensor.getMemPtr());
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < cols; ++col) {
+            values[row * cols + col] = __nv_fp8_e4m3(static_cast<float>(((row * 7 + col * 3 + salt) % 17) - 8) / 32.0f);
+        }
+    }
+}
+
+// A [m, k] * B [k, n], from the FP8 values as stored, in FP32.
+std::vector<float> fp8E4m3Product(const Tensor &A, const Tensor &B, int m, int k, int n) {
+    const __nv_fp8_e4m3 *a = reinterpret_cast<const __nv_fp8_e4m3 *>(A.getMemPtr());
+    const __nv_fp8_e4m3 *b = reinterpret_cast<const __nv_fp8_e4m3 *>(B.getMemPtr());
+    std::vector<float> product(static_cast<size_t>(m) * n, 0.0f);
+    for (int row = 0; row < m; ++row) {
+        for (int col = 0; col < n; ++col) {
+            float sum = 0.0f;
+            for (int kk = 0; kk < k; ++kk) {
+                sum += static_cast<float>(a[row * k + kk]) * static_cast<float>(b[kk * n + col]);
+            }
+            product[static_cast<size_t>(row) * n + col] = sum;
+        }
+    }
+    return product;
+}
+
+// Within 1% of the largest expected magnitude (at least 1): BF16 rounding plus the library's accumulation order.
+void expectBf16Near(const Tensor &actual, const std::vector<float> &expected, const std::string &what) {
+    float largest = 1.0f;
+    for (const float value : expected) {
+        largest = std::max(largest, std::fabs(value));
+    }
+    const __nv_bfloat16 *values = reinterpret_cast<const __nv_bfloat16 *>(actual.getMemPtr());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_NEAR(__bfloat162float(values[i]), expected[i], 1.0e-2f * largest) << what << " at " << i;
+    }
+}
+
+struct Fp8ForwardEpilogueCase {
+    CublasMatrixMultiply::EpilogueFusion epilogue;
+    bool bias;
+    bool aux;
+    const char *name;
+};
+
+void runFp8ForwardEpilogueCase(const Fp8ForwardEpilogueCase &c) {
+    constexpr int gpuNum = 0;
+    if (!gpuSupportsFp8TensorCores(gpuNum)) {
+        GTEST_SKIP() << "FP8 GEMM kernels require an FP8-capable GPU.";
+    }
+    SCOPED_TRACE(c.name);
+    ScopedGpu scopedGpu(gpuNum);
+    Stream stream(gpuNum);
+
+    constexpr int m = 64;
+    constexpr int k = 96;
+    constexpr int n = 48;
+    const TensorPlacement cpu(TensorPlacement::MemDevices::CPU, 0);
+    const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, gpuNum);
+    const TensorDescriptor aDescriptor(DataType::FP8_E4M3, {m, k});
+    const TensorDescriptor bDescriptor(DataType::FP8_E4M3, {k, n});
+    const TensorDescriptor dDescriptor(DataType::BF16, {m, n});
+    const TensorDescriptor biasDescriptor(DataType::BF16, {n});
+
+    Tensor A(cpu, aDescriptor), B(cpu, bDescriptor), bias(cpu, biasDescriptor), D(cpu, dDescriptor), aux(cpu, dDescriptor);
+    fillFp8E4m3(A, m, k, 0);
+    fillFp8E4m3(B, k, n, 5);
+    __nv_bfloat16 *biasValues = reinterpret_cast<__nv_bfloat16 *>(bias.getMemPtr());
+    for (int col = 0; col < n; ++col) {
+        biasValues[col] = __float2bfloat16(static_cast<float>((col % 9) - 4) * 0.125f);
+    }
+
+    const std::vector<float> product = fp8E4m3Product(A, B, m, k, n);
+    std::vector<float> expectedPre(product.size());
+    std::vector<float> expected(product.size());
+    for (int row = 0; row < m; ++row) {
+        for (int col = 0; col < n; ++col) {
+            const size_t i = static_cast<size_t>(row) * n + col;
+            expectedPre[i] = product[i] + (c.bias ? __bfloat162float(biasValues[col]) : 0.0f);
+            switch (c.epilogue) {
+                case CublasMatrixMultiply::EpilogueFusion::Default:
+                    expected[i] = expectedPre[i];
+                    break;
+                case CublasMatrixMultiply::EpilogueFusion::Relu:
+                    expected[i] = std::max(expectedPre[i], 0.0f);
+                    break;
+                case CublasMatrixMultiply::EpilogueFusion::Gelu:
+                    expected[i] = geluTanhForCublasLt(expectedPre[i]);
+                    break;
+            }
+        }
+    }
+
+    Tensor A_d(gpu, aDescriptor), B_d(gpu, bDescriptor), bias_d(gpu, biasDescriptor), D_d(gpu, dDescriptor), aux_d(gpu, dDescriptor);
+    A_d.copyFromAsync(A, stream);
+    B_d.copyFromAsync(B, stream);
+    bias_d.copyFromAsync(bias, stream);
+    stream.synchronize();
+
+    const std::optional<Tensor> addend = c.bias ? std::optional<Tensor>(bias_d) : std::nullopt;
+    const std::optional<Tensor> auxOutput = c.aux ? std::optional<Tensor>(aux_d) : std::nullopt;
+    std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> plan = CublasMatrixMultiply::instance().buildGemmWithEpiloguePlan(
+        gpuNum, m, k, k, n, k, n, n, n, false, false, fp8IntoBf16, c.epilogue, addend, c.bias, std::nullopt, std::nullopt, auxOutput);
+    ASSERT_TRUE(plan) << "no cuBLASLt algorithm for the FP8 epilogue";
+    std::optional<Tensor> workspace;
+    if (plan->algorithm.workspace_size_in_bytes > 0) {
+        workspace = Tensor(gpu, TensorDescriptor(DataType::UINT8, {plan->algorithm.workspace_size_in_bytes}));
+    }
+
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    plan->runGemmWithEpilogue(A_d, B_d, addend, D_d, &alpha, &beta, stream, CublasScalarPointerMode::Host, workspace, c.bias, auxOutput);
+    D.copyFromAsync(D_d, stream);
+    if (c.aux) {
+        aux.copyFromAsync(aux_d, stream);
+    }
+    stream.synchronize();
+
+    expectBf16Near(D, expected, "D");
+    if (c.aux) {
+        expectBf16Near(aux, expectedPre, "GELU aux");
+    }
+}
+
+}  // namespace
+
+TEST(CublasMatrixMultiply, Fp8GemmForwardEpiloguesIntoBf16MatchCpu) {
+    using E = CublasMatrixMultiply::EpilogueFusion;
+    for (const Fp8ForwardEpilogueCase &c : {Fp8ForwardEpilogueCase{E::Default, true, false, "bias"},
+                                            Fp8ForwardEpilogueCase{E::Relu, false, false, "relu"},
+                                            Fp8ForwardEpilogueCase{E::Relu, true, false, "relu+bias"},
+                                            Fp8ForwardEpilogueCase{E::Gelu, true, false, "gelu+bias"},
+                                            Fp8ForwardEpilogueCase{E::Gelu, true, true, "gelu aux+bias"}}) {
+        runFp8ForwardEpilogueCase(c);
+        if (HasFatalFailure() || IsSkipped()) {
+            return;
+        }
+    }
+}
+
+TEST(CublasMatrixMultiply, Fp8GemmDGeluBgradBackwardEpilogueIntoBf16MatchesCpu) {
+    constexpr int gpuNum = 0;
+    if (!gpuSupportsFp8TensorCores(gpuNum)) {
+        GTEST_SKIP() << "FP8 GEMM kernels require an FP8-capable GPU.";
+    }
+    ScopedGpu scopedGpu(gpuNum);
+    Stream stream(gpuNum);
+
+    constexpr int m = 64;
+    constexpr int k = 96;
+    constexpr int n = 48;
+    const TensorPlacement cpu(TensorPlacement::MemDevices::CPU, 0);
+    const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, gpuNum);
+    const TensorDescriptor aDescriptor(DataType::FP8_E4M3, {m, k});
+    const TensorDescriptor bDescriptor(DataType::FP8_E4M3, {k, n});
+    const TensorDescriptor dDescriptor(DataType::BF16, {m, n});
+    const TensorDescriptor biasDescriptor(DataType::BF16, {n});
+
+    Tensor A(cpu, aDescriptor), B(cpu, bDescriptor), geluInput(cpu, dDescriptor), D(cpu, dDescriptor), biasGradient(cpu, biasDescriptor);
+    fillFp8E4m3(A, m, k, 2);
+    fillFp8E4m3(B, k, n, 11);
+    __nv_bfloat16 *geluInputValues = reinterpret_cast<__nv_bfloat16 *>(geluInput.getMemPtr());
+    for (int i = 0; i < m * n; ++i) {
+        geluInputValues[i] = __float2bfloat16(static_cast<float>((i * 13 % 23) - 11) / 5.0f);
+    }
+
+    const std::vector<float> product = fp8E4m3Product(A, B, m, k, n);
+    std::vector<float> expected(product.size());
+    std::vector<float> expectedBiasGradient(n, 0.0f);
+    for (int row = 0; row < m; ++row) {
+        for (int col = 0; col < n; ++col) {
+            const size_t i = static_cast<size_t>(row) * n + col;
+            expected[i] = product[i] * geluApproxDerivativeForCublasLt(__bfloat162float(geluInputValues[i]));
+            expectedBiasGradient[col] += expected[i];
+        }
+    }
+
+    Tensor A_d(gpu, aDescriptor), B_d(gpu, bDescriptor), geluInput_d(gpu, dDescriptor), D_d(gpu, dDescriptor),
+        biasGradient_d(gpu, biasDescriptor);
+    A_d.copyFromAsync(A, stream);
+    B_d.copyFromAsync(B, stream);
+    geluInput_d.copyFromAsync(geluInput, stream);
+    stream.synchronize();
+
+    bool kernelWillRunOnGpu = false;
+    const uint64_t workspaceBytes = CublasMatrixMultiply::instance().getGemmWithBackwardEpilogueWorkspaceSizeInBytes(
+        gpuNum, m, k, k, n, k, n, n, n, false, false, fp8IntoBf16, CublasMatrixMultiply::BackwardEpilogueFusion::DGelu, false, true, n,
+        kernelWillRunOnGpu);
+    ASSERT_TRUE(kernelWillRunOnGpu) << "no cuBLASLt algorithm for the FP8 dGELU + bias gradient epilogue";
+    std::optional<Tensor> workspace;
+    if (workspaceBytes > 0) {
+        workspace = Tensor(gpu, TensorDescriptor(DataType::UINT8, {workspaceBytes}));
+    }
+
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    CublasMatrixMultiply::instance().gemmWithDGeluBgradUsingHeuristicKernelChoice(A_d,
+                                                                                   B_d,
+                                                                                   std::nullopt,
+                                                                                   geluInput_d,
+                                                                                   D_d,
+                                                                                   biasGradient_d,
+                                                                                   m,
+                                                                                   k,
+                                                                                   k,
+                                                                                   n,
+                                                                                   false,
+                                                                                   false,
+                                                                                   &alpha,
+                                                                                   &beta,
+                                                                                   fp8IntoBf16,
+                                                                                   stream,
+                                                                                   CublasScalarPointerMode::Host,
+                                                                                   workspace);
+    D.copyFromAsync(D_d, stream);
+    biasGradient.copyFromAsync(biasGradient_d, stream);
+    stream.synchronize();
+
+    expectBf16Near(D, expected, "dGELU");
+    expectBf16Near(biasGradient, expectedBiasGradient, "bias gradient");
+}
+
+TEST(CublasMatrixMultiply, Fp8GemmEpilogueIntoFp8OutputIsRefused) {
+    constexpr int gpuNum = 0;
+    if (!gpuSupportsFp8TensorCores(gpuNum)) {
+        GTEST_SKIP() << "FP8 GEMM kernels require an FP8-capable GPU.";
+    }
+    const CublasMatrixMultiply::MatmulDataTypes fp8IntoE4m3{DataType::FP8_E4M3, DataType::FP8_E4M3, DataType::BF16, DataType::FP8_E4M3};
+
+    EXPECT_FALSE(CublasMatrixMultiply::instance()
+                     .selectGemmWithEpilogueAlgorithm(
+                         gpuNum, 64, 96, 96, 48, 96, 48, 48, 48, false, false, fp8IntoE4m3, CublasMatrixMultiply::EpilogueFusion::Relu, false, false)
+                     .has_value());
+    try {
+        (void)CublasMatrixMultiply::instance().buildGemmWithEpiloguePlan(
+            gpuNum, 64, 96, 96, 48, 96, 48, 48, 48, false, false, fp8IntoE4m3, CublasMatrixMultiply::EpilogueFusion::Relu, std::nullopt, false);
+        FAIL() << "An FP8 epilogue into an FP8 D should be refused.";
+    } catch (const std::runtime_error &e) {
+        EXPECT_NE(std::string(e.what()).find("runs only into a BF16 or FP16 D"), std::string::npos) << e.what();
     }
 }

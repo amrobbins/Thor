@@ -111,6 +111,9 @@ std::string packetLane(const std::string& packet, uint32_t packet_bytes, DataTyp
            std::to_string(lane) + "]";
 }
 
+// The most value operands an epilogue has (Epilogue::value_operands).
+constexpr size_t kMaxValueOperands = 4;
+
 void replaceAll(std::string& text, const std::string& from, const std::string& to) {
     for (size_t at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) text.replace(at, from.size(), to);
 }
@@ -119,6 +122,8 @@ std::string substitute(std::string text, uint32_t lane, size_t operands) {
     const std::string suffix = "_" + std::to_string(lane);
     replaceAll(text, "{acc}", "acc" + suffix);
     for (size_t i = 0; i < operands; ++i) replaceAll(text, "{e" + std::to_string(i) + "}", "e" + std::to_string(i) + suffix);
+    // Value operands (the wide ragged forward's): vN_j, declared by the kernel before the epilogue.
+    for (size_t i = 0; i < kMaxValueOperands; ++i) replaceAll(text, "{v" + std::to_string(i) + "}", "v" + std::to_string(i) + suffix);
     replaceAll(text, "{j}", suffix);
     return text;
 }
@@ -245,30 +250,60 @@ void validate(const RaggedForwardSpec& spec) {
     if (spec.offsets_dtype != DataType::UINT32 && spec.offsets_dtype != DataType::UINT64)
         throw std::invalid_argument("Direct conv1d row offsets must be UINT32 or UINT64.");
     if (spec.channels == 0 || spec.channels > (1ULL << 31)) throw std::invalid_argument("Direct conv1d channels must be 1 ... 2^31.");
-    if (spec.kernel_width == 0 || spec.kernel_width > kMaxKernelWidth)
-        throw std::invalid_argument("Direct conv1d kernel width must be 1 ... " + std::to_string(kMaxKernelWidth) + ".");
+    // A fold holds no taps and takes wider filters (kMaxFoldKernelWidth), and so does the wide form (isWide).
+    const uint32_t widest = spec.fold ? kMaxFoldKernelWidth : kMaxWideKernelWidth;
+    if (spec.kernel_width == 0 || spec.kernel_width > widest)
+        throw std::invalid_argument("Direct conv1d kernel width must be 1 ... " + std::to_string(widest) + (spec.fold ? " for a fold." : "."));
+    const bool wide = isWide(spec);
+    if (spec.filter_by_tap && (spec.fold || spec.kernel_width < kWideTapChunk))
+        throw std::invalid_argument("Direct conv1d: a filter is read by tap from " + std::to_string(kWideTapChunk) + " taps, and not by a fold.");
+    if (spec.reversed_filter && !wide) throw std::invalid_argument("Direct conv1d: only a wide filter is read reversed.");
+    if (!spec.epilogue.value_operands.empty() && !wide)
+        throw std::invalid_argument("Direct conv1d: only the wide ragged forward takes value operands.");
+    if (spec.epilogue.value_operands.size() > kMaxValueOperands)
+        throw std::invalid_argument("Direct conv1d: at most " + std::to_string(kMaxValueOperands) + " value operands.");
+    for (DataType dtype : spec.epilogue.value_operands) {
+        if (!isValueDType(dtype)) throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 value operands.");
+    }
     if (spec.dilation == 0 || spec.dilation > (1U << 20)) throw std::invalid_argument("Direct conv1d dilation must be 1 ... 2^20.");
-    const uint64_t span = static_cast<uint64_t>(spec.dilation) * (spec.kernel_width - 1);
+    // A chunk's pre_padding is its whole filter's.
+    const uint64_t span = static_cast<uint64_t>(spec.dilation) * ((spec.tap_chunk ? kMaxFoldKernelWidth : spec.kernel_width) - 1);
     if (spec.pre_padding > span)
         throw std::invalid_argument("Direct conv1d pre_padding must be at most dilation * (kernel_width - 1).");
+    if (spec.tap_chunk && !spec.fold) throw std::invalid_argument("Direct conv1d: only a fold is a chunk of taps.");
+    if (spec.running_sum && !spec.tap_chunk) throw std::invalid_argument("Direct conv1d: only a chunk of taps continues a running sum.");
+    // A fold's planes of one value, and the elements between two of its taps, are element offsets in the source.
+    if (spec.fold && static_cast<uint64_t>(spec.kernel_width) * spec.channels > (1ULL << 31))
+        throw std::invalid_argument("Direct conv1d: a fold's planes are at most 2^31 elements a value.");
     if (spec.epilogue.result.empty()) throw std::invalid_argument("Direct conv1d epilogue result must not be empty.");
     if (spec.max_packet_elements != 1 && spec.max_packet_elements != 2 && spec.max_packet_elements != 4 && spec.max_packet_elements != 8)
         throw std::invalid_argument("Direct conv1d max_packet_elements must be 1, 2, 4 or 8.");
     if (spec.taps != Taps::GATHER && spec.taps != Taps::WINDOW) throw std::invalid_argument("Direct conv1d: unknown tap form.");
     if (spec.taps == Taps::WINDOW && !windowTapsApply(spec))
-        throw std::invalid_argument("Direct conv1d window taps need dilation 1 and a kernel width of at least 2.");
+        throw std::invalid_argument("Direct conv1d window taps need dilation 1 and a kernel width of 2 ... " + std::to_string(kMaxKernelWidth) +
+                                    ".");
     if (spec.values_per_step != 1 && spec.values_per_step != 2 && spec.values_per_step != 4 && spec.values_per_step != 8 &&
         spec.values_per_step != 16)
         throw std::invalid_argument("Direct conv1d values_per_step must be 1, 2, 4, 8 or 16.");
-    if (spec.values_per_step != 1 && spec.taps != Taps::WINDOW)
-        throw std::invalid_argument("Direct conv1d values_per_step above 1 needs window taps.");
+    if (spec.values_per_step != 1 && spec.taps != Taps::WINDOW && !(wide && spec.dilation == 1))
+        throw std::invalid_argument("Direct conv1d values_per_step above 1 needs window taps, or a wide filter at dilation 1.");
     if (spec.fold && spec.taps != Taps::GATHER) throw std::invalid_argument("Direct conv1d: a fold takes gather taps.");
     if (spec.keep_preactivation && !spec.fold) throw std::invalid_argument("Direct conv1d: only a fold keeps its pre-activation.");
     if (spec.fold_group_channels != 0 && (!spec.fold || spec.channels % spec.fold_group_channels != 0))
         throw std::invalid_argument("Direct conv1d: a fold's group channels divide its channels.");
 }
 
-bool windowTapsApply(const RaggedForwardSpec& spec) { return spec.dilation == 1 && spec.kernel_width >= 2; }
+bool isWide(const RaggedForwardSpec& spec) { return !spec.fold && (spec.kernel_width > kMaxKernelWidth || spec.filter_by_tap); }
+
+bool windowTapsApply(const RaggedForwardSpec& spec) {
+    return spec.dilation == 1 && spec.kernel_width >= 2 && !isWide(spec);
+}
+
+bool wideBackwardPreferred(const RaggedForwardSpec& forward, uint32_t min_taps) {
+    if (forward.fold) return false;
+    if (forward.kernel_width > kMaxKernelWidth) return true;
+    return forward.dilation == 1 && forward.kernel_width >= std::max(min_taps, kWideTapChunk);
+}
 
 uint64_t laneSlots(const RaggedForwardSpec& spec) {
     const uint64_t packets_per_row = spec.channels / packetElements(spec);
@@ -287,18 +322,28 @@ Taps preferredTaps(const RaggedForwardSpec& spec) {
 
 uint32_t packetElements(const RaggedForwardSpec& spec) {
     validate(spec);
-    const uint32_t widest = std::max(elementBytes(spec.input_dtype), elementBytes(spec.output_dtype));
+    uint32_t widest = std::max(elementBytes(spec.input_dtype), elementBytes(spec.output_dtype));
+    // A wide filter is read by tap in FP32, a packet of it a load, and so are its value operands.
+    const bool wide = isWide(spec);
+    if (wide) {
+        widest = std::max(widest, 4U);
+        for (DataType dtype : spec.epilogue.value_operands) widest = std::max(widest, elementBytes(dtype));
+    }
     uint32_t packet = 1;
     // A fold's packet stays within a group of its planes.
     const uint64_t group = spec.fold_group_channels != 0 ? spec.fold_group_channels : spec.channels;
-    while (packet * 2 <= spec.max_packet_elements && spec.channels % (packet * 2) == 0 && group % (packet * 2) == 0 &&
-           packet * 2 * widest <= 16 && (spec.fold || packet * 2 * spec.kernel_width <= kPacketTapBudget)) {
+    // A fold and a wide filter hold no taps: the tap budget does not bound their packets.
+    const uint32_t most = wide ? std::min(spec.max_packet_elements, kWidePacketElements) : spec.max_packet_elements;
+    while (packet * 2 <= most && spec.channels % (packet * 2) == 0 && group % (packet * 2) == 0 &&
+           packet * 2 * widest <= 16 && (spec.fold || wide || packet * 2 * spec.kernel_width <= kPacketTapBudget)) {
         packet *= 2;
     }
     return packet;
 }
 
 uint32_t preferredValuesPerStep(const RaggedForwardSpec& spec) {
+    // A wide filter: its values share their taps' loads where the taps are adjacent values.
+    if (isWide(spec)) return spec.dilation == 1 ? kWideValuesPerStep : 1;
     if (spec.taps != Taps::WINDOW) return 1;
     return spec.kernel_width <= 8 ? 4 : 8;
 }
@@ -332,10 +377,13 @@ RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
         fp16 = fp16 || dtype == DataType::FP16;
         bf16 = bf16 || dtype == DataType::BF16;
     };
+    const bool wide = isWide(spec);
+    const size_t value_operands = spec.epilogue.value_operands.size();
     note(spec.input_dtype);
-    if (!spec.fold) note(spec.filter_dtype);
+    if (!spec.fold && !wide) note(spec.filter_dtype);
     note(spec.output_dtype);
     for (DataType dtype : spec.epilogue.channel_operands) note(dtype);
+    for (DataType dtype : spec.epilogue.value_operands) note(dtype);
 
     std::ostringstream ss;
     if (fp16) ss << "#include <cuda_fp16.h>\n";
@@ -344,16 +392,25 @@ RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
     ss << "\n";
     ss << "extern \"C\" __global__\n";
     ss << "void " << out.kernel_name << "(const " << in_type << "* x, const " << storageType(spec.offsets_dtype) << "* offsets";
-    if (!spec.fold) ss << ", const " << storageType(spec.filter_dtype) << "* filter";
+    // A wide filter is read by tap, in FP32.
+    if (!spec.fold) ss << ", const " << (wide ? std::string("float") : storageType(spec.filter_dtype)) << "* filter";
+    if (spec.running_sum) ss << ", const float* s";
     for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(spec.epilogue.channel_operands[i]) << "* e" << i;
+    for (size_t i = 0; i < value_operands; ++i) ss << ", const " << storageType(spec.epilogue.value_operands[i]) << "* v" << i;
     ss << ", " << out_type << "* y" << (spec.keep_preactivation ? ", " + out_type + "* z" : std::string())
-       << ", unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane) {\n";
+       << ", unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane"
+       << (spec.tap_chunk ? ", unsigned int first_tap" : "") << ") {\n";
     ss << "  constexpr long long CHANNELS = " << spec.channels << "LL;\n";
     ss << "  constexpr unsigned long long PACKETS_PER_ROW = " << out.packets_per_row << "ULL;\n";
     ss << "  constexpr unsigned long long LANE_SLOTS = " << out.lane_slots << "ULL;\n";
     ss << "  constexpr unsigned int PACKET = " << P << "U;\n";
     ss << "  constexpr unsigned long long TAPS = " << R << "ULL;\n";
-    ss << "  constexpr long long PRE = " << spec.pre_padding << "LL;\n";
+    if (spec.tap_chunk) {
+        // The chunk's first tap is the whole filter's tap first_tap: PRE values back from there.
+        ss << "  const long long PRE = " << spec.pre_padding << "LL - static_cast<long long>(first_tap) * " << spec.dilation << "LL;\n";
+    } else {
+        ss << "  constexpr long long PRE = " << spec.pre_padding << "LL;\n";
+    }
     ss << "  constexpr long long SPAN = " << static_cast<uint64_t>(spec.dilation) * (R - 1) << "LL;\n";
     // A fold's x has R planes of CHANNELS elements per value.
     if (spec.fold) ss << "  constexpr long long PLANES = " << static_cast<uint64_t>(R) * spec.channels << "LL;\n";
@@ -370,8 +427,8 @@ RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
     ss << "  if (t_begin >= active) return;\n";
     ss << "  const long long t_end = (t_begin + values_per_lane < active) ? (t_begin + values_per_lane) : active;\n\n";
 
-    // The strand's filter taps and channel operands, read once.
-    for (uint32_t j = 0; !spec.fold && j < P; ++j) {
+    // The strand's filter taps and channel operands, read once. A wide filter's taps are read as they are used.
+    for (uint32_t j = 0; !spec.fold && !wide && j < P; ++j) {
         for (uint32_t k = 0; k < R; ++k) {
             ss << "  const float w" << k << "_" << j << " = "
                << decode("filter[static_cast<unsigned long long>(c0 + " + std::to_string(j) + "U) * TAPS + " + std::to_string(k) + "ULL]",
@@ -408,10 +465,16 @@ RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
     }
     ss << "  " << out_type << "* const y_packet = y + c0;\n";
     if (spec.keep_preactivation) ss << "  " << out_type << "* const z_packet = z + c0;\n";
+    if (spec.running_sum) ss << "  const float* const s_packet = s + c0;\n";
+    if (wide) ss << "  const float* const w_packet = filter + c0;  // tap k of the packet's channels: k * CHANNELS on\n";
+    for (size_t i = 0; i < value_operands; ++i) {
+        ss << "  const " << storageType(spec.epilogue.value_operands[i]) << "* const v" << i << "_packet = v" << i << " + c0;\n";
+    }
     // Value t's packet is at element `at` of x_packet and y_packet. `at` steps with t, so no address is a product.
     ss << "  long long at = t_begin * CHANNELS;\n";
-    // A fold's x steps by its own value size.
-    if (spec.fold) ss << "  long long x_at = t_begin * PLANES;\n";
+    // A fold's x steps by its own value size. A chunk's starts PRE values back (PRE is not a constant there), so its
+    // loads are constants off x_at like any fold's.
+    if (spec.fold) ss << "  long long x_at = " << (spec.tap_chunk ? "(t_begin - PRE)" : "t_begin") << " * PLANES;\n";
 
     const long long channels = static_cast<long long>(spec.channels);
     // The packet `values` values after value t's (negative: before); a fold's from the plane of `tap`. Only read where
@@ -434,14 +497,37 @@ RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
         ss << indent << "  row_end = static_cast<long long>(offsets[row + 1U]);\n";
         ss << indent << "}\n";
     };
-    // Value t's convolution in FP32 (taps in ascending order, tap(k, j) being tap k of packet element j), the
-    // epilogue, then one packet store. 16-bit outputs are converted two at a time.
+    // What follows value t's sums acc_j: the pre-activation's store where it is kept, the epilogue, one packet store.
+    // 16-bit outputs are converted two at a time.
+    std::function<void(const std::string&)> storeResult;
+    // Value t's convolution in FP32 (taps in ascending order, tap(k, j) being tap k of packet element j), then
+    // storeResult.
+    // The running sum of value t's packet, loaded: element j as text. Four elements a load where the packet has them.
+    const auto loadRunningSum = [&](const std::string& indent) {
+        std::vector<std::string> values;
+        static const char* const components[4] = {"x", "y", "z", "w"};
+        for (uint32_t j = 0; j < P; ++j) {
+            if (P % 4 == 0) {
+                if (j % 4 == 0) {
+                    ss << indent << "const float4 s" << j / 4 << " = *reinterpret_cast<const float4*>(s_packet + (at + " << j << "LL));\n";
+                }
+                values.push_back("s" + std::to_string(j / 4) + "." + components[j % 4]);
+            } else {
+                ss << indent << "const float s" << j << " = s_packet[at + " << j << "LL];\n";
+                values.push_back("s" + std::to_string(j));
+            }
+        }
+        return values;
+    };
     const auto resultAndStore = [&](const std::string& indent, const auto& tap) {
+        const std::vector<std::string> sums = spec.running_sum ? loadRunningSum(indent) : std::vector<std::string>();
         for (uint32_t j = 0; j < P; ++j) {
             const std::string suffix = "_" + std::to_string(j);
             if (spec.fold) {
-                ss << indent << "float acc" << suffix << " = " << tap(0U, j) << ";\n";
-                for (uint32_t k = 1; k < R; ++k) ss << indent << "acc" << suffix << " = acc" << suffix << " + " << tap(k, j) << ";\n";
+                ss << indent << "float acc" << suffix << " = " << (spec.running_sum ? sums[j] : tap(0U, j)) << ";\n";
+                for (uint32_t k = spec.running_sum ? 0 : 1; k < R; ++k) {
+                    ss << indent << "acc" << suffix << " = acc" << suffix << " + " << tap(k, j) << ";\n";
+                }
                 continue;
             }
             ss << indent << "float acc" << suffix << " = w0" << suffix << " * " << tap(0U, j) << ";\n";
@@ -449,6 +535,9 @@ RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
                 ss << indent << "acc" << suffix << " = fmaf(w" << k << suffix << ", " << tap(k, j) << ", acc" << suffix << ");\n";
             }
         }
+        storeResult(indent);
+    };
+    const auto storeResultImpl = [&](const std::string& indent) {
         if (spec.keep_preactivation) {
             // The sums before the epilogue, as the output stores them.
             encodePacket(ss, indent, P, spec.output_dtype, "z_out", [](uint32_t j) { return "acc_" + std::to_string(j); });
@@ -456,9 +545,247 @@ RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
         }
         epilogueAndStore(ss, indent, P, spec.epilogue, spec.output_dtype, "y_packet + at");
     };
+    storeResult = storeResultImpl;
 
-    const long long pre = static_cast<long long>(spec.pre_padding);
-    if (spec.taps == Taps::GATHER) {
+    // A chunk's x_at already starts PRE values back.
+    const long long pre = spec.tap_chunk ? 0 : static_cast<long long>(spec.pre_padding);
+    if (spec.fold && R > kMaxKernelWidth) {
+        // A wide fold: the taps a chunk at a time. Tap k of value t is TAP_STRIDE elements after tap k - 1 (dilation
+        // values on, one plane up) and dilation values after it along the row, so a chunk's loads are constants off
+        // the chunk's first tap. Inside the row every load is issued; at a row's ends each tap is checked.
+        const uint32_t chunk_taps = kFoldTapChunk;
+        const long long tap_stride = static_cast<long long>(spec.dilation) * static_cast<long long>(R) * channels + plane_step;
+        const long long dilation = static_cast<long long>(spec.dilation);
+        const auto chunkLoad = [&](uint32_t i) {
+            const std::string address = "x_packet + (tap_at + (" + std::to_string(static_cast<long long>(i) * tap_stride) + "LL))";
+            if (in_bytes == elementBytes(spec.input_dtype)) return "*(" + address + ")";
+            return "*reinterpret_cast<const " + in_packet + "*>(" + address + ")";
+        };
+        // `taps` taps from the one at tap_at (value tap_position of the row), added to acc_j in ascending order. The
+        // first chunk starts the sums with tap 0.
+        const auto chunk = [&](const std::string& indent, uint32_t taps, bool first) {
+            ss << indent << "{\n";
+            for (uint32_t i = 0; i < taps; ++i) ss << indent << "  " << in_packet << " x" << i << "{};\n";
+            ss << indent << "  if (inside) {\n";
+            for (uint32_t i = 0; i < taps; ++i) ss << indent << "    x" << i << " = " << chunkLoad(i) << ";\n";
+            ss << indent << "  } else {\n";
+            for (uint32_t i = 0; i < taps; ++i) {
+                const std::string position = "tap_position + " + std::to_string(static_cast<long long>(i) * dilation) + "LL";
+                ss << indent << "    if (" << position << " >= row_begin && " << position << " < row_end) x" << i << " = " << chunkLoad(i) << ";\n";
+            }
+            ss << indent << "  }\n";
+            for (uint32_t j = 0; j < P; ++j) {
+                const std::string sum = "acc_" + std::to_string(j);
+                for (uint32_t i = 0; i < taps; ++i) {
+                    const std::string value = decoded("x" + std::to_string(i), j);
+                    if (first && i == 0) {
+                        ss << indent << "  " << sum << " = " << value << ";\n";
+                    } else {
+                        ss << indent << "  " << sum << " = " << sum << " + " << value << ";\n";
+                    }
+                }
+            }
+            ss << indent << "}\n";
+        };
+        const std::string chunk_step = "tap_at += " + std::to_string(static_cast<long long>(chunk_taps) * tap_stride) + "LL, tap_position += " +
+                                       std::to_string(static_cast<long long>(chunk_taps) * dilation) + "LL";
+        ss << "  for (long long t = t_begin; t < t_end; ++t, at += CHANNELS, x_at += PLANES) {\n";
+        advanceRow("    ");
+        ss << "    const long long p0 = t - PRE;\n";
+        ss << "    const bool inside = p0 >= row_begin && p0 + SPAN < row_end;\n";
+        // Tap 0 of value t: PRE values back, in plane 0.
+        ss << "    long long tap_at = x_at - " << pre * static_cast<long long>(R) * channels << "LL;\n";
+        ss << "    long long tap_position = p0;\n";
+        ss << "   ";
+        for (uint32_t j = 0; j < P; ++j) ss << " float acc_" << j << ";";
+        ss << "\n";
+        if (spec.running_sum) {
+            const std::vector<std::string> sums = loadRunningSum("    ");
+            for (uint32_t j = 0; j < P; ++j) ss << "    acc_" << j << " = " << sums[j] << ";\n";
+        }
+        chunk("    ", chunk_taps, /*first=*/!spec.running_sum);
+        ss << "    " << chunk_step << ";\n";
+        ss << "    for (unsigned int chunk = 1U; chunk < " << R / chunk_taps << "U; ++chunk, " << chunk_step << ") {\n";
+        chunk("      ", chunk_taps, /*first=*/false);
+        ss << "    }\n";
+        if (R % chunk_taps != 0) chunk("    ", R % chunk_taps, /*first=*/false);
+        storeResult("    ");
+        ss << "  }\n";
+    } else if (wide) {
+        // A wide filter: the taps a chunk at a time, a packet of x and a packet of the filter by tap for each. Tap k of
+        // value t is dilation values after tap k - 1 and its weights one tap (CHANNELS elements) on in the filter, or
+        // back where the filter is read reversed, so a chunk's loads are constants off its first tap. Inside the row
+        // every load of x is issued; at a row's ends each tap is checked. The products are added in ascending taps,
+        // starting from tap 0's: the sum the kernels that hold their taps make.
+        const uint32_t chunk_taps = kWideTapChunk;
+        const long long dilation = static_cast<long long>(spec.dilation);
+        const long long tap_stride = dilation * channels;
+        const long long weight_stride = spec.reversed_filter ? -channels : channels;
+        const uint32_t w_bytes = P * 4U;
+        const std::string w_packet_type = packetType(w_bytes, DataType::FP32);
+        const auto chunkLoad = [&](uint32_t i) {
+            const std::string address = "x_packet + (tap_at + (" + std::to_string(static_cast<long long>(i) * tap_stride) + "LL))";
+            if (in_bytes == elementBytes(spec.input_dtype)) return "*(" + address + ")";
+            return "*reinterpret_cast<const " + in_packet + "*>(" + address + ")";
+        };
+        const auto weightLoad = [&](uint32_t i) {
+            const std::string address = "w_packet + (w_at + (" + std::to_string(static_cast<long long>(i) * weight_stride) + "LL))";
+            if (w_bytes == 4U) return "*(" + address + ")";
+            return "*reinterpret_cast<const " + w_packet_type + "*>(" + address + ")";
+        };
+        const auto weight = [&](uint32_t i, uint32_t j) {
+            return packetLane("w" + std::to_string(i), w_bytes, DataType::FP32, j, /*for_write=*/false);
+        };
+        const auto chunk = [&](const std::string& indent, uint32_t taps, bool first) {
+            ss << indent << "{\n";
+            for (uint32_t i = 0; i < taps; ++i) ss << indent << "  " << in_packet << " x" << i << "{};\n";
+            ss << indent << "  if (inside) {\n";
+            for (uint32_t i = 0; i < taps; ++i) ss << indent << "    x" << i << " = " << chunkLoad(i) << ";\n";
+            ss << indent << "  } else {\n";
+            for (uint32_t i = 0; i < taps; ++i) {
+                const std::string position = "tap_position + " + std::to_string(static_cast<long long>(i) * dilation) + "LL";
+                ss << indent << "    if (" << position << " >= row_begin && " << position << " < row_end) x" << i << " = " << chunkLoad(i) << ";\n";
+            }
+            ss << indent << "  }\n";
+            for (uint32_t i = 0; i < taps; ++i) ss << indent << "  const " << w_packet_type << " w" << i << " = " << weightLoad(i) << ";\n";
+            for (uint32_t j = 0; j < P; ++j) {
+                const std::string sum = "acc_" + std::to_string(j);
+                for (uint32_t i = 0; i < taps; ++i) {
+                    const std::string value = decoded("x" + std::to_string(i), j);
+                    if (first && i == 0) {
+                        ss << indent << "  " << sum << " = " << weight(i, j) << " * " << value << ";\n";
+                    } else {
+                        ss << indent << "  " << sum << " = fmaf(" << weight(i, j) << ", " << value << ", " << sum << ");\n";
+                    }
+                }
+            }
+            ss << indent << "}\n";
+        };
+        const std::string chunk_step = "tap_at += " + std::to_string(static_cast<long long>(chunk_taps) * tap_stride) + "LL, tap_position += " +
+                                       std::to_string(static_cast<long long>(chunk_taps) * dilation) + "LL, w_at += " +
+                                       std::to_string(static_cast<long long>(chunk_taps) * weight_stride) + "LL";
+        // The value operands at the value `ahead` values after t, for the epilogue.
+        const auto valueOperands = [&](const std::string& indent, uint32_t ahead) {
+            for (size_t i = 0; i < value_operands; ++i) {
+                const DataType dtype = spec.epilogue.value_operands[i];
+                const uint32_t bytes = P * elementBytes(dtype);
+                const std::string name = "v" + std::to_string(i);
+                const std::string address =
+                    ahead == 0 ? name + "_packet + at" : name + "_packet + (at + (" + std::to_string(static_cast<long long>(ahead) * channels) + "LL))";
+                ss << indent << "const " << packetType(bytes, dtype) << " " << name << "_loaded = "
+                   << (bytes == elementBytes(dtype) ? "*(" + address + ")" : "*reinterpret_cast<const " + packetType(bytes, dtype) + "*>(" + address + ")")
+                   << ";\n";
+                for (uint32_t j = 0; j < P; ++j) {
+                    ss << indent << "const float " << name << "_" << j << " = "
+                       << decode(packetLane(name + "_loaded", bytes, dtype, j, /*for_write=*/false), dtype) << ";\n";
+                }
+            }
+        };
+        // Tap 0 of value t: PRE values back; its weights are the filter's first tap, or its last.
+        const auto firstTap = [&](const std::string& indent) {
+            ss << indent << "long long tap_at = at - " << pre * channels << "LL;\n";
+            ss << indent << "long long tap_position = p0;\n";
+            ss << indent << "long long w_at = " << (spec.reversed_filter ? static_cast<long long>(R - 1) * channels : 0LL) << "LL;\n";
+        };
+        // One value: its taps a chunk at a time, the epilogue, the store.
+        const auto single = [&](const std::string& indent) {
+            ss << indent << "const long long p0 = t - PRE;\n";
+            ss << indent << "const bool inside = p0 >= row_begin && p0 + SPAN < row_end;\n";
+            firstTap(indent);
+            ss << indent;
+            for (uint32_t j = 0; j < P; ++j) ss << "float acc_" << j << "; ";
+            ss << "\n";
+            chunk(indent, chunk_taps, /*first=*/true);
+            ss << indent << chunk_step << ";\n";
+            ss << indent << "for (unsigned int chunk = 1U; chunk < " << R / chunk_taps << "U; ++chunk, " << chunk_step << ") {\n";
+            chunk(indent + "  ", chunk_taps, /*first=*/false);
+            ss << indent << "}\n";
+            if (R % chunk_taps != 0) chunk(indent, R % chunk_taps, /*first=*/false);
+            valueOperands(indent, 0);
+            storeResult(indent);
+        };
+        if (V == 1) {
+            ss << "  for (long long t = t_begin; t < t_end; ++t, at += CHANNELS) {\n";
+            advanceRow("    ");
+            single("    ");
+            ss << "  }\n";
+        } else {
+            // V values a pass (dilation 1): values t ... t + V - 1 of one row read the taps' values p0 ... p0 + R + V - 2
+            // between them, so a chunk of `taps` taps is taps + V - 1 loads of x, decoded once, and `taps` of the filter
+            // for taps * V * P multiply-adds, the V sums side by side. Each sum is the one value's sum in its order:
+            // bitwise equal to one value a pass. Where a row or a lane has fewer than V values left, the pass computes
+            // V all the same (its loads are checked against the row, so it reads nothing outside it) and stores the ones
+            // left: no value goes a tap a load.
+            const auto passChunk = [&](const std::string& indent, uint32_t taps, bool first) {
+                const uint32_t loads = taps + V - 1;
+                ss << indent << "{\n";
+                for (uint32_t m = 0; m < loads; ++m) ss << indent << "  " << in_packet << " x" << m << "{};\n";
+                ss << indent << "  if (inside) {\n";
+                for (uint32_t m = 0; m < loads; ++m) ss << indent << "    x" << m << " = " << chunkLoad(m) << ";\n";
+                ss << indent << "  } else {\n";
+                for (uint32_t m = 0; m < loads; ++m) {
+                    const std::string position = "tap_position + " + std::to_string(m) + "LL";
+                    ss << indent << "    if (" << position << " >= row_begin && " << position << " < row_end) x" << m << " = " << chunkLoad(m) << ";\n";
+                }
+                ss << indent << "  }\n";
+                for (uint32_t i = 0; i < taps; ++i) ss << indent << "  const " << w_packet_type << " w" << i << " = " << weightLoad(i) << ";\n";
+                for (uint32_t m = 0; m < loads; ++m) {
+                    for (uint32_t j = 0; j < P; ++j) {
+                        ss << indent << "  const float d" << m << "_" << j << " = " << decoded("x" + std::to_string(m), j) << ";\n";
+                    }
+                }
+                for (uint32_t i = 0; i < taps; ++i) {
+                    for (uint32_t v = 0; v < V; ++v) {
+                        for (uint32_t j = 0; j < P; ++j) {
+                            const std::string sum = "a" + std::to_string(v) + "_" + std::to_string(j);
+                            const std::string value = "d" + std::to_string(v + i) + "_" + std::to_string(j);
+                            if (first && i == 0) {
+                                ss << indent << "  " << sum << " = " << weight(i, j) << " * " << value << ";\n";
+                            } else {
+                                ss << indent << "  " << sum << " = fmaf(" << weight(i, j) << ", " << value << ", " << sum << ");\n";
+                            }
+                        }
+                    }
+                }
+                ss << indent << "}\n";
+            };
+            ss << "  long long t = t_begin;\n";
+            ss << "  while (t < t_end) {\n";
+            advanceRow("    ");
+            ss << "    const long long run_end = row_end < t_end ? row_end : t_end;\n";
+            ss << "    for (; t < run_end; t += " << V << "LL, at += " << static_cast<long long>(V) * channels << "LL) {\n";
+            ss << "      const long long left = run_end - t;  // values this pass stores: " << V << ", or the row's or the lane's last\n";
+            ss << "      const long long p0 = t - PRE;\n";
+            ss << "      const bool inside = p0 >= row_begin && p0 + " << (static_cast<uint64_t>(R - 1) + V - 1) << "LL < row_end;\n";
+            firstTap("      ");
+            for (uint32_t v = 0; v < V; ++v) {
+                ss << "     ";
+                for (uint32_t j = 0; j < P; ++j) ss << " float a" << v << "_" << j << ";";
+                ss << "\n";
+            }
+            passChunk("      ", chunk_taps, /*first=*/true);
+            ss << "      " << chunk_step << ";\n";
+            ss << "      for (unsigned int chunk = 1U; chunk < " << R / chunk_taps << "U; ++chunk, " << chunk_step << ") {\n";
+            passChunk("        ", chunk_taps, /*first=*/false);
+            ss << "      }\n";
+            if (R % chunk_taps != 0) passChunk("      ", R % chunk_taps, /*first=*/false);
+            for (uint32_t v = 0; v < V; ++v) {
+                ss << "      " << (v == 0 ? std::string("{") : "if (left > " + std::to_string(v) + "LL) {") << "\n";
+                for (uint32_t j = 0; j < P; ++j) ss << "        float acc_" << j << " = a" << v << "_" << j << ";\n";
+                valueOperands("        ", v);
+                epilogueAndStore(ss, "        ", P, spec.epilogue, spec.output_dtype,
+                                 v == 0 ? std::string("y_packet + at") : "y_packet + (at + (" + std::to_string(static_cast<long long>(v) * channels) + "LL))");
+                ss << "      }\n";
+            }
+            ss << "    }\n";
+            // The last pass may have stepped past the run's end.
+            ss << "    if (t > run_end) {\n";
+            ss << "      t = run_end;\n";
+            ss << "      at = t * CHANNELS;\n";
+            ss << "    }\n";
+            ss << "  }\n";
+        }
+    } else if (spec.taps == Taps::GATHER) {
         ss << "  for (long long t = t_begin; t < t_end; ++t, at += CHANNELS" << (spec.fold ? ", x_at += PLANES" : "") << ") {\n";
         advanceRow("    ");
         // The taps: tap k is the value at p0 + k * dilation, zero outside the row.
@@ -600,6 +927,8 @@ void validate(const DenseForwardSpec& spec) {
     for (DataType dtype : spec.epilogue.channel_operands) {
         if (!isValueDType(dtype)) throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 channel operands.");
     }
+    if (!spec.epilogue.value_operands.empty())
+        throw std::invalid_argument("Direct conv1d: only the wide ragged forward takes value operands.");
     if (spec.channels == 0 || spec.channels > (1ULL << 31)) throw std::invalid_argument("Direct conv1d channels must be 1 ... 2^31.");
     if (spec.outputs_per_group == 0 || spec.channels % spec.outputs_per_group != 0)
         throw std::invalid_argument("Direct conv1d outputs_per_group must divide the output channels.");
@@ -1530,7 +1859,8 @@ void validate(const RaggedBackwardSpec& spec) {
 
 uint32_t raggedLanesPerSum(const RaggedBackwardSpec& spec) {
     validate(spec);
-    if (!spec.filter_gradient) return 1;
+    // A wide backward's filter gradient adds every lane in its blocks (RaggedWideFilterGradientSpec).
+    if (!spec.filter_gradient || isWide(spec.forward)) return 1;
     // Lanes are whole in a block of 256 where their slots divide it.
     const uint64_t slots = laneSlots(spec.forward);
     if (slots > 128 || 256 % slots != 0) return 1;
@@ -1544,7 +1874,8 @@ Taps preferredTaps(const RaggedBackwardSpec& spec) {
 
 uint32_t preferredMaxPacketElements(const RaggedBackwardSpec& spec) {
     validate(spec);
-    if (!spec.filter_gradient) return spec.forward.max_packet_elements;
+    // A wide backward's forward-shaped kernels hand over no sums.
+    if (!spec.filter_gradient || isWide(spec.forward)) return spec.forward.max_packet_elements;
     const uint32_t floats_per_thread = spec.input_gradient ? 12U : 6U;
     RaggedBackwardSpec candidate = spec;
     for (uint32_t most = spec.forward.max_packet_elements; most > 1; most /= 2) {
@@ -1567,6 +1898,9 @@ uint32_t preferredValuesPerStep(const RaggedBackwardSpec& spec) {
 
 RaggedBackwardSource emitRaggedBackward(const RaggedBackwardSpec& spec) {
     validate(spec);
+    if (isWide(spec.forward))
+        throw std::invalid_argument("Direct conv1d: past " + std::to_string(kMaxKernelWidth) +
+                                    " taps, or with the filter by tap, the backward is planRaggedWideBackward's kernels.");
     const RaggedForwardSpec& f = spec.forward;
     const uint32_t P = packetElements(f);
     const uint32_t R = f.kernel_width;
@@ -2094,6 +2428,267 @@ RaggedBackwardSource emitRaggedBackward(const RaggedBackwardSpec& spec) {
     return out;
 }
 
+void validate(const RaggedWideFilterGradientSpec& spec) {
+    if (!isValueDType(spec.input_dtype) || !isValueDType(spec.gradient_dtype) || !isValueDType(spec.filter_gradient_dtype) ||
+        !isValueDType(spec.bias_gradient_dtype))
+        throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 values and gradients.");
+    if (spec.offsets_dtype != DataType::UINT32 && spec.offsets_dtype != DataType::UINT64)
+        throw std::invalid_argument("Direct conv1d row offsets must be UINT32 or UINT64.");
+    if (spec.channels == 0 || spec.channels > (1ULL << 31)) throw std::invalid_argument("Direct conv1d channels must be 1 ... 2^31.");
+    if (spec.kernel_width == 0 || spec.kernel_width > kMaxWideKernelWidth)
+        throw std::invalid_argument("Direct conv1d: the wide filter gradient takes 1 ... " + std::to_string(kMaxWideKernelWidth) + " taps.");
+    if (spec.dilation == 0 || spec.dilation > (1U << 20)) throw std::invalid_argument("Direct conv1d dilation must be 1 ... 2^20.");
+    if (spec.pre_padding > static_cast<uint64_t>(spec.dilation) * (spec.kernel_width - 1))
+        throw std::invalid_argument("Direct conv1d pre_padding must be at most dilation * (kernel_width - 1).");
+    if (spec.values_per_step != 1 && spec.values_per_step != 2 && spec.values_per_step != 4 && spec.values_per_step != 8 &&
+        spec.values_per_step != 16)
+        throw std::invalid_argument("Direct conv1d values_per_step must be 1, 2, 4, 8 or 16.");
+    if (spec.values_per_step != 1 && spec.dilation != 1)
+        throw std::invalid_argument("Direct conv1d: the wide filter gradient takes several outputs a pass at dilation 1.");
+}
+
+RaggedWideFilterGradientSource emitRaggedWideFilterGradient(const RaggedWideFilterGradientSpec& spec) {
+    validate(spec);
+    const uint32_t R = spec.kernel_width;
+    const uint32_t chunk_taps = kWideGradientTapChunk;
+    const long long channels = static_cast<long long>(spec.channels);
+    const long long dilation = static_cast<long long>(spec.dilation);
+    const uint32_t sums = chunk_taps + (spec.bias_gradient ? 1U : 0U);
+    const std::string x_type = storageType(spec.input_dtype);
+    const std::string g_type = storageType(spec.gradient_dtype);
+
+    RaggedWideFilterGradientSource out;
+    out.kernel_name = "thor_direct_conv1d_ragged_wide_filter_gradient";
+    out.chunks = (R + chunk_taps - 1) / chunk_taps;
+    out.slots = spec.channels * out.chunks;
+    out.values_per_step = spec.values_per_step;
+
+    std::vector<DataType> dtypes = {spec.input_dtype, spec.gradient_dtype, spec.filter_gradient_dtype};
+    if (spec.bias_gradient) dtypes.push_back(spec.bias_gradient_dtype);
+    std::ostringstream ss;
+    ss << formatIncludes(dtypes) << "\n";
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << out.kernel_name << "(const " << x_type << "* x, const " << g_type << "* dz, const " << storageType(spec.offsets_dtype)
+       << "* offsets, " << storageType(spec.filter_gradient_dtype) << "* dw, " << storageType(spec.bias_gradient_dtype)
+       << "* dbias, unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane, unsigned int lanes) {\n";
+    ss << "  constexpr long long CHANNELS = " << channels << "LL;\n";
+    ss << "  constexpr unsigned long long TAPS = " << R << "ULL;\n";
+    ss << "  constexpr unsigned int CHUNK = " << chunk_taps << "U;  // taps a strand sums\n";
+    ss << "  constexpr unsigned long long SLOTS = " << out.slots << "ULL;  // a lane's strands: a chunk of taps of a channel each\n";
+    ss << "  constexpr long long PRE = " << spec.pre_padding << "LL;\n";
+    ss << "  constexpr long long DILATION = " << dilation << "LL;\n";
+    ss << "  constexpr unsigned int THREADS = 256U;  // a block\n";
+    ss << "  __shared__ float sums[" << sums << "U * THREADS];  // sum i of thread t at i * THREADS + t\n\n";
+
+    // A block holds every lane of its strands: lane by lane, the same strands at the same places.
+    ss << "  const unsigned int slots_per_block = THREADS / lanes;\n";
+    ss << "  const unsigned int lane = threadIdx.x / slots_per_block;\n";
+    ss << "  const unsigned long long slot = static_cast<unsigned long long>(blockIdx.x) * slots_per_block + threadIdx.x % slots_per_block;\n";
+    // Adjacent strands are adjacent channels of one chunk: a warp's loads are contiguous.
+    ss << "  const unsigned int chunk = static_cast<unsigned int>(slot / static_cast<unsigned long long>(CHANNELS));\n";
+    ss << "  const unsigned long long c = slot % static_cast<unsigned long long>(CHANNELS);\n";
+    ss << "  const unsigned int k0 = chunk * CHUNK;  // the chunk's first tap\n";
+    ss << "  const long long active = static_cast<long long>(active_values);\n";
+    ss << "  const long long t_begin = static_cast<long long>(lane) * static_cast<long long>(values_per_lane);\n";
+    ss << "  const long long t_end = (t_begin + values_per_lane < active) ? (t_begin + values_per_lane) : active;\n";
+    // Every thread reaches the barrier: a strand with nothing to do hands over sums of zero.
+    ss << "  const bool live = slot < SLOTS && t_begin < active;\n";
+    ss << " ";
+    for (uint32_t i = 0; i < chunk_taps; ++i) ss << " float s" << i << " = 0.0f;";
+    ss << "\n";
+    if (spec.bias_gradient) ss << "  float db = 0.0f;\n";
+    ss << "  if (live) {\n";
+    // The row holding t_begin, as in the forward.
+    ss << "    unsigned int row = 0U;\n";
+    ss << "    unsigned int row_above = num_rows;\n";
+    ss << "    while (row_above - row > 1U) {\n";
+    ss << "      const unsigned int middle = row + ((row_above - row) >> 1);\n";
+    ss << "      if (static_cast<long long>(offsets[middle]) <= t_begin) row = middle; else row_above = middle;\n";
+    ss << "    }\n";
+    ss << "    long long row_begin = static_cast<long long>(offsets[row]);\n";
+    ss << "    long long row_end = static_cast<long long>(offsets[row + 1U]);\n";
+    ss << "    const " << x_type << "* const x_c = x + c;\n";
+    ss << "    const " << g_type << "* const dz_c = dz + c;\n";
+    // Tap k0 of output t is the value `shift` values after t.
+    ss << "    const long long shift = static_cast<long long>(k0) * DILATION - PRE;\n";
+    ss << "    long long at = t_begin * CHANNELS;       // output t's element of dz_c\n";
+    ss << "    long long tap_at = at + shift * CHANNELS;  // its tap k0's element of x_c\n";
+    // A lane's outputs for a chunk of `taps` taps. One output's terms: dZ once, the taps of x (zero outside the row),
+    // `taps` multiply-adds. With V outputs a pass (dilation 1) the V outputs of one row read taps + V - 1 values of x
+    // between them: those loads and V of dZ for taps * V multiply-adds, each tap's sum taking its outputs in ascending
+    // order, as one output a pass does. What a row or the lane has left after its passes is one more pass that loads
+    // and adds the outputs left alone.
+    const uint32_t V = spec.values_per_step;
+    const auto walk = [&](const std::string& indent, uint32_t taps) {
+        const auto advanceRow = [&](const std::string& in) {
+            ss << in << "while (t >= row_end && row + 1U < num_rows) {\n";
+            ss << in << "  ++row;\n";
+            ss << in << "  row_begin = row_end;\n";
+            ss << in << "  row_end = static_cast<long long>(offsets[row + 1U]);\n";
+            ss << in << "}\n";
+        };
+        const auto loadX = [&](uint32_t m) { return "x_c[tap_at + (" + std::to_string(static_cast<long long>(m) * dilation * channels) + "LL)]"; };
+        const auto single = [&](const std::string& in) {
+            ss << in << "const float g = " << decode("dz_c[at]", spec.gradient_dtype) << ";\n";
+            ss << in << "const long long p0 = t + shift;\n";
+            for (uint32_t i = 0; i < taps; ++i) ss << in << x_type << " x" << i << "{};\n";
+            ss << in << "if (p0 >= row_begin && p0 + " << static_cast<long long>(taps - 1) * dilation << "LL < row_end) {\n";
+            for (uint32_t i = 0; i < taps; ++i) ss << in << "  x" << i << " = " << loadX(i) << ";\n";
+            ss << in << "} else {\n";
+            for (uint32_t i = 0; i < taps; ++i) {
+                const std::string position = "p0 + " + std::to_string(static_cast<long long>(i) * dilation) + "LL";
+                ss << in << "  if (" << position << " >= row_begin && " << position << " < row_end) x" << i << " = " << loadX(i) << ";\n";
+            }
+            ss << in << "}\n";
+            for (uint32_t i = 0; i < taps; ++i) {
+                ss << in << "s" << i << " = fmaf(g, " << decode("x" + std::to_string(i), spec.input_dtype) << ", s" << i << ");\n";
+            }
+            if (spec.bias_gradient) ss << in << "db += g;\n";
+        };
+        if (V == 1) {
+            ss << indent << "for (long long t = t_begin; t < t_end; ++t, at += CHANNELS, tap_at += CHANNELS) {\n";
+            advanceRow(indent + "  ");
+            single(indent + "  ");
+            ss << indent << "}\n";
+            return;
+        }
+        const uint32_t loads = taps + V - 1;
+        const std::string step = std::to_string(static_cast<long long>(V) * channels) + "LL";
+        // One pass at output t: all V outputs, or (rest) the `left` < V that the row or the lane has left: their dZ is
+        // loaded and their terms added; nothing is read or added for the others.
+        const auto pass = [&](const std::string& in, bool rest) {
+            for (uint32_t v = 0; v < V; ++v) {
+                const std::string load = decode("dz_c[at + (" + std::to_string(static_cast<long long>(v) * channels) + "LL)]", spec.gradient_dtype);
+                ss << in << "const float g" << v << " = " << (rest && v > 0 ? "left > " + std::to_string(v) + "LL ? " + load + " : 0.0f" : load) << ";\n";
+            }
+            ss << in << "const long long p0 = t + shift;\n";
+            for (uint32_t m = 0; m < loads; ++m) ss << in << x_type << " x" << m << "{};\n";
+            ss << in << "if (p0 >= row_begin && p0 + " << (loads - 1) << "LL < row_end) {\n";
+            for (uint32_t m = 0; m < loads; ++m) ss << in << "  x" << m << " = " << loadX(m) << ";\n";
+            ss << in << "} else {\n";
+            for (uint32_t m = 0; m < loads; ++m) {
+                const std::string position = "p0 + " + std::to_string(m) + "LL";
+                ss << in << "  if (" << position << " >= row_begin && " << position << " < row_end) x" << m << " = " << loadX(m) << ";\n";
+            }
+            ss << in << "}\n";
+            for (uint32_t m = 0; m < loads; ++m) ss << in << "const float d" << m << " = " << decode("x" + std::to_string(m), spec.input_dtype) << ";\n";
+            if (!rest) {
+                for (uint32_t i = 0; i < taps; ++i) {
+                    for (uint32_t v = 0; v < V; ++v) ss << in << "s" << i << " = fmaf(g" << v << ", d" << (v + i) << ", s" << i << ");\n";
+                }
+                for (uint32_t v = 0; spec.bias_gradient && v < V; ++v) ss << in << "db += g" << v << ";\n";
+                return;
+            }
+            // Output by output, so that one test covers an output's terms; each tap's sum still takes them ascending.
+            for (uint32_t v = 0; v < V; ++v) {
+                ss << in << (v == 0 ? std::string("{") : "if (left > " + std::to_string(v) + "LL) {") << "\n";
+                for (uint32_t i = 0; i < taps; ++i) ss << in << "  s" << i << " = fmaf(g" << v << ", d" << (v + i) << ", s" << i << ");\n";
+                if (spec.bias_gradient) ss << in << "  db += g" << v << ";\n";
+                ss << in << "}\n";
+            }
+        };
+        ss << indent << "long long t = t_begin;\n";
+        ss << indent << "while (t < t_end) {\n";
+        advanceRow(indent + "  ");
+        ss << indent << "  const long long run_end = row_end < t_end ? row_end : t_end;\n";
+        ss << indent << "  for (; t + " << V << "LL <= run_end; t += " << V << "LL, at += " << step << ", tap_at += " << step << ") {\n";
+        pass(indent + "    ", /*rest=*/false);
+        ss << indent << "  }\n";
+        ss << indent << "  if (t < run_end) {\n";
+        ss << indent << "    const long long left = run_end - t;\n";
+        pass(indent + "    ", /*rest=*/true);
+        ss << indent << "    at += left * CHANNELS;\n";
+        ss << indent << "    tap_at += left * CHANNELS;\n";
+        ss << indent << "    t = run_end;\n";
+        ss << indent << "  }\n";
+        ss << indent << "}\n";
+    };
+    if (R % chunk_taps == 0) {
+        walk("    ", chunk_taps);
+    } else {
+        // The last chunk has the taps left.
+        ss << "    if (k0 + CHUNK <= TAPS) {\n";
+        walk("      ", chunk_taps);
+        ss << "    } else {\n";
+        walk("      ", R % chunk_taps);
+        ss << "    }\n";
+    }
+    ss << "  }\n";
+    for (uint32_t i = 0; i < chunk_taps; ++i) ss << "  sums[" << i << "U * THREADS + threadIdx.x] = s" << i << ";\n";
+    if (spec.bias_gradient) ss << "  sums[" << chunk_taps << "U * THREADS + threadIdx.x] = db;\n";
+    ss << "  __syncthreads();\n";
+    // The first lane's strands add the lanes' sums, in lane order, and store their taps (and the first chunk's the bias).
+    ss << "  if (lane != 0U || slot >= SLOTS || active <= 0) return;\n";
+    ss << "  for (unsigned int i = 0U; i < " << sums << "U; ++i) {\n";
+    ss << "    if (i < CHUNK ? k0 + i >= TAPS : chunk != 0U) continue;\n";
+    ss << "    float sum = sums[i * THREADS + threadIdx.x];\n";
+    ss << "    for (unsigned int other = 1U; other < lanes; ++other) sum += sums[i * THREADS + threadIdx.x + other * slots_per_block];\n";
+    ss << "    if (i < CHUNK) {\n";
+    ss << "      dw[c * TAPS + k0 + i] = " << encode("sum", spec.filter_gradient_dtype) << ";\n";
+    ss << "    }";
+    if (spec.bias_gradient) ss << " else {\n      dbias[c] = " << encode("sum", spec.bias_gradient_dtype) << ";\n    }";
+    ss << "\n  }\n";
+    ss << "}\n";
+    out.source = ss.str();
+    return out;
+}
+
+RaggedWideBackwardPlan planRaggedWideBackward(const RaggedBackwardSpec& spec) {
+    validate(spec);
+    const RaggedForwardSpec& f = spec.forward;
+    if (!isWide(f))
+        throw std::invalid_argument("Direct conv1d: the wide backward is for filters past " + std::to_string(kMaxKernelWidth) +
+                                    " taps, or read by tap.");
+    RaggedWideBackwardPlan plan;
+    plan.preactivation_gradient = !f.epilogue.derivative.empty();
+    plan.gradient_dtype = plan.preactivation_gradient ? DataType::FP32 : f.output_dtype;
+    plan.input_gradient = spec.input_gradient;
+    plan.filter_gradient = spec.filter_gradient;
+
+    RaggedForwardSpec shape = f;
+    shape.taps = Taps::GATHER;
+    shape.reversed_filter = false;
+    shape.values_per_step = preferredValuesPerStep(shape);
+    if (plan.preactivation_gradient) {
+        // The forward, with dY * derivative(Z) in place of the epilogue's result.
+        RaggedForwardSpec& g = plan.preactivation_gradient_spec;
+        g = shape;
+        g.output_dtype = DataType::FP32;
+        Epilogue epilogue;
+        epilogue.channel_operands = f.epilogue.channel_operands;
+        epilogue.statements = f.epilogue.derivative_statements;
+        epilogue.result = "({v0} * " + f.epilogue.derivative + ")";
+        epilogue.value_operands = {f.output_dtype};
+        g.epilogue = epilogue;
+    }
+    if (plan.input_gradient) {
+        // dX[u] = sum over k of filter[k] * dZ[u + PRE - k * dilation]: the forward on dZ, its taps the filter's
+        // reversed, with the zeros before a row that the convolution leaves after it.
+        RaggedForwardSpec& g = plan.input_gradient_spec;
+        g = shape;
+        g.input_dtype = plan.gradient_dtype;
+        g.output_dtype = f.input_dtype;
+        g.epilogue = Epilogue::none();
+        g.reversed_filter = true;
+        g.pre_padding = f.dilation * (f.kernel_width - 1) - f.pre_padding;
+    }
+    if (plan.filter_gradient) {
+        RaggedWideFilterGradientSpec& g = plan.filter_gradient_spec;
+        g.input_dtype = f.input_dtype;
+        g.gradient_dtype = plan.gradient_dtype;
+        g.offsets_dtype = f.offsets_dtype;
+        g.channels = f.channels;
+        g.kernel_width = f.kernel_width;
+        g.dilation = f.dilation;
+        g.pre_padding = f.pre_padding;
+        g.bias_gradient = f.epilogue.bias_operand >= 0;
+        g.values_per_step = shape.values_per_step;
+        g.filter_gradient_dtype = spec.filter_gradient_dtype;
+        g.bias_gradient_dtype = spec.bias_gradient_dtype;
+    }
+    return plan;
+}
+
 void validate(const RaggedUnfoldSpec& spec) {
     validate(spec.fold);
     if (!spec.fold.fold) throw std::invalid_argument("Direct conv1d unfold: the forward spec must be a fold.");
@@ -2164,14 +2759,21 @@ RaggedUnfoldSource emitRaggedUnfold(const RaggedUnfoldSpec& spec) {
     ss << "const " << gradient_type << "* dy, const " << storageType(f.offsets_dtype) << "* offsets";
     for (size_t i = 0; i < operands; ++i) ss << ", const " << storageType(f.epilogue.channel_operands[i]) << "* e" << i;
     ss << ", " << plane_type << "* dp, float* scratch, " << storageType(spec.bias_gradient_dtype)
-       << "* dbias, unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane) {\n";
+       << "* dbias, unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane"
+       << (f.tap_chunk ? ", unsigned int first_tap" : "") << ") {\n";
     ss << "  constexpr long long CHANNELS = " << channels << "LL;\n";
     ss << "  constexpr long long PLANES = " << static_cast<long long>(R) * channels << "LL;  // elements of dp a value\n";
     ss << "  constexpr unsigned long long PACKETS_PER_ROW = " << out.packets_per_row << "ULL;\n";
     ss << "  constexpr unsigned long long LANE_SLOTS = " << out.lane_slots << "ULL;\n";
     ss << "  constexpr unsigned int PACKET = " << P << "U;\n";
-    ss << "  constexpr long long PRE = " << PRE << "LL;\n";
-    ss << "  constexpr long long EDGE = " << EDGE << "LL;\n";
+    if (f.tap_chunk) {
+        // The chunk's first tap is the whole filter's tap first_tap: neither PRE nor EDGE is a constant.
+        ss << "  const long long PRE = " << PRE << "LL - static_cast<long long>(first_tap) * " << D << "LL;\n";
+        ss << "  const long long EDGE = PRE > " << SPAN << "LL - PRE ? PRE : " << SPAN << "LL - PRE;\n";
+    } else {
+        ss << "  constexpr long long PRE = " << PRE << "LL;\n";
+        ss << "  constexpr long long EDGE = " << EDGE << "LL;\n";
+    }
     if (reduce) {
         ss << "  constexpr unsigned int THREADS = 256U;  // a block\n";
         ss << "  constexpr unsigned int LANES_PER_BLOCK = " << out.lanes_per_sum << "U;\n";
@@ -2233,6 +2835,23 @@ RaggedUnfoldSource emitRaggedUnfold(const RaggedUnfoldSpec& spec) {
     // Value t's packets are at element `at` of dy (and z or y) and at element `p_at` of dp, plane 0.
     ss << "  long long at = t_begin * CHANNELS;\n";
     ss << "  long long p_at = t_begin * PLANES;\n";
+    // A chunk: plane 0 of the value PRE values before t, where output t's first tap is.
+    if (f.tap_chunk) ss << "  long long q_at = (t_begin - PRE) * PLANES;\n";
+    const long long tap_stride = D * static_cast<long long>(R) * channels + plane_step;
+    // Where output t's tap k is stored, the position of that value, and the output that reads plane k of value t.
+    const auto tapPlace = [&](uint32_t k) {
+        if (f.tap_chunk) return "dp_packet + (q_at + (" + std::to_string(static_cast<long long>(k) * tap_stride) + "LL))";
+        return "dp_packet + (p_at + (" + std::to_string((static_cast<long long>(k) * D - PRE) * R * channels + static_cast<long long>(k) * plane_step) +
+               "LL))";
+    };
+    const auto tapPosition = [&](uint32_t k) {
+        if (f.tap_chunk) return "t - PRE + (" + std::to_string(static_cast<long long>(k) * D) + "LL)";
+        return "t + (" + std::to_string(static_cast<long long>(k) * D - PRE) + "LL)";
+    };
+    const auto tapReader = [&](uint32_t k) {
+        if (f.tap_chunk) return "t + PRE - (" + std::to_string(static_cast<long long>(k) * D) + "LL)";
+        return "t + (" + std::to_string(PRE - static_cast<long long>(k) * D) + "LL)";
+    };
     const auto loadPacket = [&](const std::string& pointer) {
         if (gradient_bytes == elementBytes(gradient_dtype)) return "*(" + pointer + " + at)";
         return "*reinterpret_cast<const " + gradient_packet + "*>(" + pointer + " + at)";
@@ -2241,7 +2860,7 @@ RaggedUnfoldSource emitRaggedUnfold(const RaggedUnfoldSpec& spec) {
     const auto planeAt = [&](long long values, uint32_t tap) {
         return "dp_packet + (p_at + (" + std::to_string(values * R * channels + static_cast<long long>(tap) * plane_step) + "LL))";
     };
-    ss << "  for (long long t = t_begin; t < t_end; ++t, at += CHANNELS, p_at += PLANES) {\n";
+    ss << "  for (long long t = t_begin; t < t_end; ++t, at += CHANNELS, p_at += PLANES" << (f.tap_chunk ? ", q_at += PLANES" : "") << ") {\n";
     ss << "    while (t >= row_end && row + 1U < num_rows) {\n";
     ss << "      ++row;\n";
     ss << "      row_begin = row_end;\n";
@@ -2280,18 +2899,37 @@ RaggedUnfoldSource emitRaggedUnfold(const RaggedUnfoldSpec& spec) {
     // Inside the row every tap of output t is in the row, and every plane of value t is read by an output of the row:
     // R stores. Near the row's ends each is checked, and the planes of value t that no output reads get zeros.
     ss << "    if (t - EDGE >= row_begin && t + EDGE < row_end) {\n";
-    for (uint32_t k = 0; k < R; ++k) ss << "      " << storeAt(planeAt(static_cast<long long>(k) * D - PRE, k), plane_bytes, plane_dtype) << "q;\n";
-    ss << "    } else {\n";
-    for (uint32_t k = 0; k < R; ++k) {
-        const long long step = static_cast<long long>(k) * D - PRE;
-        const std::string position = "t + (" + std::to_string(step) + "LL)";
-        ss << "      if (" << position << " >= row_begin && " << position << " < row_end) " << storeAt(planeAt(step, k), plane_bytes, plane_dtype)
-           << "q;\n";
-    }
-    for (uint32_t k = 0; k < R; ++k) {
-        const std::string reader = "t + (" + std::to_string(PRE - static_cast<long long>(k) * D) + "LL)";
-        ss << "      if (" << reader << " < row_begin || " << reader << " >= row_end) " << storeAt(planeAt(0, k), plane_bytes, plane_dtype)
-           << "zero;\n";
+    if (R > kMaxKernelWidth) {
+        // A wide unfold: the same stores as loops. Tap k's place is TAP_STRIDE elements after tap k - 1's (dilation
+        // values on, one plane up); the plane of value t itself that tap k reads is one plane up from tap k - 1's.
+        const std::string first_tap = f.tap_chunk ? std::string("q_at") : "p_at - " + std::to_string(PRE * static_cast<long long>(R) * channels) + "LL";
+        ss << "      long long tap_at = " << first_tap << ";\n";
+        ss << "      for (unsigned int k = 0U; k < " << R << "U; ++k, tap_at += " << tap_stride << "LL) "
+           << storeAt("dp_packet + tap_at", plane_bytes, plane_dtype) << "q;\n";
+        ss << "    } else {\n";
+        ss << "      long long tap_at = " << first_tap << ";\n";
+        ss << "      long long position = t - PRE;\n";
+        ss << "      for (unsigned int k = 0U; k < " << R << "U; ++k, tap_at += " << tap_stride << "LL, position += " << D << "LL) {\n";
+        ss << "        if (position >= row_begin && position < row_end) " << storeAt("dp_packet + tap_at", plane_bytes, plane_dtype) << "q;\n";
+        ss << "      }\n";
+        ss << "      long long own_at = p_at;\n";
+        ss << "      long long reader = t + PRE;\n";
+        ss << "      for (unsigned int k = 0U; k < " << R << "U; ++k, own_at += " << plane_step << "LL, reader -= " << D << "LL) {\n";
+        ss << "        if (reader < row_begin || reader >= row_end) " << storeAt("dp_packet + own_at", plane_bytes, plane_dtype) << "zero;\n";
+        ss << "      }\n";
+    } else {
+        for (uint32_t k = 0; k < R; ++k) ss << "      " << storeAt(tapPlace(k), plane_bytes, plane_dtype) << "q;\n";
+        ss << "    } else {\n";
+        for (uint32_t k = 0; k < R; ++k) {
+            const std::string position = tapPosition(k);
+            ss << "      if (" << position << " >= row_begin && " << position << " < row_end) " << storeAt(tapPlace(k), plane_bytes, plane_dtype)
+               << "q;\n";
+        }
+        for (uint32_t k = 0; k < R; ++k) {
+            const std::string reader = tapReader(k);
+            ss << "      if (" << reader << " < row_begin || " << reader << " >= row_end) " << storeAt(planeAt(0, k), plane_bytes, plane_dtype)
+               << "zero;\n";
+        }
     }
     ss << "    }\n";
     ss << "  }\n";
@@ -2342,8 +2980,8 @@ void validate(const FilterPlanesSpec& spec) {
     if (!isValueDType(spec.input_dtype) || !isValueDType(spec.output_dtype))
         throw std::invalid_argument("Direct conv1d supports FP16, BF16 and FP32 filters.");
     if (spec.input_channels == 0 || spec.output_channels == 0) throw std::invalid_argument("Direct conv1d needs at least one channel.");
-    if (spec.kernel_width == 0 || spec.kernel_width > kMaxKernelWidth)
-        throw std::invalid_argument("Direct conv1d kernel_width must be 1 ... " + std::to_string(kMaxKernelWidth) + ".");
+    if (spec.kernel_width == 0 || spec.kernel_width > kMaxFoldKernelWidth)
+        throw std::invalid_argument("Direct conv1d kernel_width must be 1 ... " + std::to_string(kMaxFoldKernelWidth) + ".");
     if (spec.input_channels > (1ULL << 40) / spec.kernel_width / spec.output_channels)
         throw std::invalid_argument("Direct conv1d: the filter has too many elements.");
 }

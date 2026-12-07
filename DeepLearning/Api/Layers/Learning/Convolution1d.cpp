@@ -257,13 +257,8 @@ ThorImplementation::DynamicExpression buildRaggedConvolution1dExpression(
         if (!mixingEpilogue.has_value() && activation != nullptr)
             output = activation->toRaggedExpression(output);
     } else {
-        if (prePadding != dilation * (filterWidth - 1))
-            throw runtime_error("Ragged Convolution1d on the library supports causal padding only.");
-        output = input.causalConv1d(filter, outputChannels, filterWidth, dilation, computeDataType, storageDType, groups);
-        if (bias.has_value())
-            output = output.mapValues([&](const Expression &values) { return values + bias.value(); });
-        if (activation != nullptr)
-            output = activation->toRaggedExpression(output);
+        // The layer refuses at build what neither engine takes; there is no padded library path behind them.
+        throw runtime_error("Ragged Convolution1d runs on the direct kernels or on the GEMM and fold; this layer is neither's.");
     }
 
     if (output.getDescriptor() != featureOutput.getDescriptorForPlacement(placementBatchSize)) {
@@ -397,6 +392,13 @@ void Convolution1d::validate() const {
             throw invalid_argument("Convolution1d(RaggedTensor) requires an activation that supports ragged learning-layer fusion.");
         if (!supportedRaggedConvolutionStorageType(input.getDataType()))
             throw invalid_argument("Convolution1d(RaggedTensor) currently supports FP16, BF16, and FP32 values/weights/output storage only.");
+        // A ragged convolution runs on Thor's own kernels, whose cost follows the active values: the direct kernels
+        // (depthwise) or the GEMM and fold (every other group count). What neither takes is refused here.
+        if (!usesDirectKernel() && !usesMixingGemm()) {
+            throw invalid_argument(
+                "Convolution1d(RaggedTensor) supports filters of up to 4096 taps and dilations of up to 1048576 (2^20), and "
+                "a depthwise convolution (groups equal to the input and output channels) takes a pointwise activation.");
+        }
     } else {
         (void)spatial.outputWidth(inputDimensions[1], filterWidth);
     }
@@ -420,8 +422,10 @@ optional<ThorImplementation::Expression> Convolution1d::directKernelEpilogue() c
         return nullopt;
     if (groups == 0 || channels % groups != 0 || numOutputChannels % groups != 0 || channels > (1ULL << 31))
         return nullopt;
-    // The kernels' limits (DirectConv1dSource.cpp).
-    if (filterWidth > Direct::kMaxKernelWidth || spatial.stride < 1 || spatial.stride > (1 << 16) || spatial.dilation < 1 ||
+    // The kernels' limits (DirectConv1dSource.cpp). A ragged depthwise filter past the 64 taps a strand holds runs on the
+    // wide kernels, as wide as a fold goes; a dense one that wide is cuDNN's.
+    const uint32_t widest = ragged ? Direct::kMaxWideKernelWidth : Direct::kMaxKernelWidth;
+    if (filterWidth > widest || spatial.stride < 1 || spatial.stride > (1 << 16) || spatial.dilation < 1 ||
         spatial.dilation > (1 << 20) || spatial.pre_padding < 0 ||
         static_cast<uint64_t>(spatial.pre_padding) > static_cast<uint64_t>(spatial.dilation) * (filterWidth - 1))
         return nullopt;
@@ -486,15 +490,16 @@ bool Convolution1d::usesMixingGemm() const {
     if (dimensions.size() != 2 || dimensions[1] == 0 || numOutputChannels == 0)
         return false;
     // Every group count mixes its groups' channels with a GEMM by group, but depthwise: one channel a group is the
-    // direct kernels' (and, with an activation they do not take, still the padded path's).
+    // direct kernels', at every filter width.
     if (dimensions[1] % groups != 0 || numOutputChannels % groups != 0)
         return false;
     if (groups != 1 && groups == dimensions[1] && numOutputChannels == dimensions[1])
         return false;
     if (!supportedRaggedConvolutionStorageType(input.getDataType()))
         return false;
-    // The fold's limits (DirectConv1dSource.cpp), and a filter the GEMM can address.
-    if (filterWidth == 0 || filterWidth > Direct::kMaxKernelWidth || spatial.stride != 1 || spatial.dilation < 1 ||
+    // The fold's limits (DirectConv1dSource.cpp: it holds no filter taps, so its filters go past the direct kernels' 64
+    // taps), and a filter the GEMM can address.
+    if (filterWidth == 0 || filterWidth > Direct::kMaxFoldKernelWidth || spatial.stride != 1 || spatial.dilation < 1 ||
         spatial.dilation > (1 << 20) || spatial.pre_padding < 0 ||
         static_cast<uint64_t>(spatial.pre_padding) > static_cast<uint64_t>(spatial.dilation) * (filterWidth - 1) ||
         numOutputChannels > (1ULL << 31) / filterWidth || dimensions[1] > (1ULL << 31))

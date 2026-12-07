@@ -697,36 +697,6 @@ TEST(ExpressionBooleanComparisonOps, LogicalNotTransposePushThroughNormalizesTra
     EXPECT_EQ(outputs.expr->nodes.at(root.lhs).op, ExprOp::GREATER);
 }
 
-TEST(ExpressionBooleanComparisonOps, LogicalNotSubexpressionsDoNotBlockMatmulGeluEpilogueMatching) {
-    REQUIRE_CUDA_DEVICE();
-    Stream stream(0);
-
-    Tensor x = makeGpuTensor({2, 2}, {1.0f, -2.0f, 3.0f, 4.0f}, stream);
-    Tensor gate = makeGpuTensor({2, 2}, {-1.0f, 1.0f, -2.0f, 2.0f}, stream);
-    Tensor w = makeGpuTensor({2, 2}, {0.5f, 1.0f, -1.0f, 2.0f}, stream);
-
-    auto x_expr = Expression::input("x");
-    auto gate_expr = Expression::input("gate");
-    auto use_full_value = (gate_expr > Expression::constantScalar(0.0)).logicalNot();
-    auto gated = Expression::where(use_full_value, x_expr, x_expr * Expression::constantScalar(0.5));
-    auto projection =
-        Expression::matmul(gated, Expression::input("w"), false, false, DataType::FP32, DataType::FP32);
-    auto expression_outputs = Expression::outputs({{"y", projection.gelu()}});
-
-    FusedEquation eq = FusedEquation::compile(expression_outputs.physicalOutputs(), 0);
-    auto compiled = eq.compileForInputs({{"x", x}, {"gate", gate}, {"w", w}});
-
-    bool found_gelu_matmul_epilogue = false;
-    for (const CompiledExecutionStage& stage : compiled->stages) {
-        if (stage.kind == CompiledExecutionStage::Kind::Matmul && stage.matmul &&
-            stage.matmul->epilogue == MatmulEpilogue::Gelu) {
-            found_gelu_matmul_epilogue = true;
-            break;
-        }
-    }
-    EXPECT_TRUE(found_gelu_matmul_epilogue);
-}
-
 TEST(ExpressionBooleanComparisonOps, AutodiffRejectsNondifferentiableBooleanOps) {
     auto x = Expression::input("x");
     auto y = Expression::input("y");

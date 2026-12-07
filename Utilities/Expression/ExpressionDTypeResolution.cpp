@@ -63,9 +63,7 @@ static bool isReductionComputeOp(ExprOp op) {
 static bool isMatmulOp(ExprOp op) { return op == ExprOp::MATMUL || op == ExprOp::GEMM; }
 static bool isConvolutionOp(ExprOp op) {
     return op == ExprOp::CONV2D || op == ExprOp::CONV3D || op == ExprOp::CONV2D_BACKWARD_DATA ||
-           op == ExprOp::CONV2D_BACKWARD_FILTER || op == ExprOp::CONV3D_BACKWARD_DATA || op == ExprOp::CONV3D_BACKWARD_FILTER ||
-           op == ExprOp::RAGGED_CONV1D_CAUSAL || op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
-           op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER;
+           op == ExprOp::CONV2D_BACKWARD_FILTER || op == ExprOp::CONV3D_BACKWARD_DATA || op == ExprOp::CONV3D_BACKWARD_FILTER;
 }
 static bool isDirectConv1dOp(ExprOp op) {
     return op == ExprOp::DIRECT_CONV1D || op == ExprOp::DIRECT_CONV1D_BACKWARD_X || op == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ||
@@ -617,20 +615,6 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         return promoteTensorValueDTypes(resolved_output_dtypes[node.lhs], resolved_output_dtypes[node.rhs]);
     }
 
-    if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
-        node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {
-        if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size() ||
-            node.aux >= resolved_output_dtypes.size()) {
-            throw std::runtime_error("ragged Conv1D node has parent index out of range in resolveNodeLogicalInputDType.");
-        }
-        const DataType offsets_dtype = resolved_output_dtypes[node.aux];
-        if (!isCanonicalRowPartitionOffsetDataType(offsets_dtype)) {
-            throw std::runtime_error("ragged Conv1D offsets must have UINT32 or UINT64 dtype, received: " +
-                                     TensorDescriptor::getElementTypeName(offsets_dtype));
-        }
-        return promoteTensorValueDTypes(resolved_output_dtypes[node.lhs], resolved_output_dtypes[node.rhs]);
-    }
-
     if (isBroadcastToOp(node.op)) {
         if (node.lhs >= resolved_output_dtypes.size()) {
             throw std::runtime_error("BROADCAST_TO node has parent index out of range in resolveNodeLogicalInputDType.");
@@ -927,21 +911,6 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
             default:
                 return promoteTensorValueDTypes(resolved_output_dtypes[node.lhs], resolved_output_dtypes[node.rhs]);
         }
-    }
-
-    if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
-        node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {
-        if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size() ||
-            node.aux >= resolved_output_dtypes.size()) {
-            throw std::runtime_error("ragged Conv1D node has parent index out of range in resolveNodeOutputDType.");
-        }
-        const DataType offsets_dtype = resolved_output_dtypes[node.aux];
-        if (!isCanonicalRowPartitionOffsetDataType(offsets_dtype)) {
-            throw std::runtime_error("ragged Conv1D offsets must have UINT32 or UINT64 dtype, received: " +
-                                     TensorDescriptor::getElementTypeName(offsets_dtype));
-        }
-        const DataType default_output = promoteTensorValueDTypes(resolved_output_dtypes[node.lhs], resolved_output_dtypes[node.rhs]);
-        return node.output_dtype.has_value() ? node.output_dtype.value() : default_output;
     }
 
     if (node.op == ExprOp::TAKE_ALONG_AXIS) {
@@ -1288,14 +1257,6 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             propagate_to_parent(node.rhs);
         } else if (isDirectConv1dOp(node.op)) {
             // x, the filter, the bias and dY are read into FP32 sums. None of them needs a wider producer.
-        } else if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL ||
-                   node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
-                   node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {
-            // Ragged convolution numeric operands participate in compute dtype propagation. Canonical
-            // offsets are structural row-boundary metadata and must never inherit
-            // the materialized floating-point compute requirement.
-            propagate_to_parent(node.lhs);
-            propagate_to_parent(node.rhs);
         } else if (isSegmentedReduceOp(node.op)) {
             // Like ordinary CUB reductions, segmented reductions own their FP32
             // accumulation policy. Do not propagate an FP32 result/accumulator

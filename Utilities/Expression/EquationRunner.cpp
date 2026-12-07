@@ -34,16 +34,14 @@ static size_t runtimeInputScalarSizeBytes(DataType dtype) {
 void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquation,
                          const std::vector<RuntimeInputValue>& inputs,
                          const std::vector<Tensor>& outputs,
-                         Stream& stream,
-                         std::optional<uint64_t> numElements) {
-    run(compiledEquation, inputs, outputs, stream, numElements, std::span<const float>());
+                         Stream& stream) {
+    run(compiledEquation, inputs, outputs, stream, std::span<const float>());
 }
 
 void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquation,
                          const std::vector<RuntimeInputValue>& inputs,
                          const std::vector<Tensor>& outputs,
                          Stream& stream,
-                         std::optional<uint64_t> numElements,
                          std::span<const float> runtimeScalarValues) {
     if (!compiledEquation) {
         throw std::runtime_error("EquationInstance has no compiled equation.");
@@ -144,18 +142,6 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
                                  " runtime scalar values for " + std::to_string(runtimeScalarSlots) + " runtime scalar slots.");
     }
 
-    if (numElements.has_value()) {
-        if (is_fused_tiled_transpose_launch) {
-            throw std::runtime_error("An explicit element count applies only to flat fused kernels, not tiled transposes.");
-        }
-        for (const Tensor& output : outputs) {
-            if (numElements.value() > output.getTotalNumElements()) {
-                throw std::runtime_error("Fused equation element count " + std::to_string(numElements.value()) +
-                                         " exceeds an output's " + std::to_string(output.getTotalNumElements()) + " elements.");
-            }
-        }
-        max_numel = numElements.value();
-    }
     if (!is_fused_tiled_transpose_launch) {
         THOR_THROW_IF_FALSE(max_numel != 0);
     }

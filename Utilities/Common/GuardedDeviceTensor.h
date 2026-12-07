@@ -3,6 +3,7 @@
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "DeepLearning/Implementation/Tensor/TensorSpan.h"
 #include "Utilities/Common/GpuTailPageAllocation.h"
+#include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/CudaHelpers.h"
 
 #include <cuda.h>
@@ -36,8 +37,10 @@ class GuardedDeviceTensor {
         if (!tensor.paddingUsesSharedTailPage()) {
             throw std::runtime_error("GuardedDeviceTensor: the tensor is not on pages of its own.");
         }
-        CUDA_CHECK(cudaMemset(tensor.getMemPtr(), 0, bytes));
-        CUDA_CHECK(cudaDeviceSynchronize());
+        // Zeroed on a Thor stream (Thor's streams are non-blocking: a default-stream memset is not ordered with them).
+        Stream stream(gpuNum);
+        tensor.memsetAsync(stream, 0);
+        stream.synchronize();
         tail = reinterpret_cast<CUdeviceptr>(tensor.getMemPtr()) + bytes;
         CU_CHECK(cuMemUnmap(tail, granularity));
     }

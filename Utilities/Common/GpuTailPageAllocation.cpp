@@ -34,6 +34,9 @@ uint64_t granularityLocked(int gpu_num) {
     if (found != granularity_by_gpu.end())
         return found->second;
 
+    // The driver API is not initialized until something initializes it: a tensor allocated (or this asked) before any
+    // CUDA runtime call in the process would otherwise fail with CUDA_ERROR_NOT_INITIALIZED. cuInit is idempotent.
+    CU_CHECK(cuInit(0));
     CUdevice device = 0;
     CU_CHECK(cuDeviceGet(&device, gpu_num));
     int supported = 0;

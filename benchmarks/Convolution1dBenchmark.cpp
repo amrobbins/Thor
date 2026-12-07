@@ -52,22 +52,33 @@
 //                       (a cap at or above what a kernel reaches by itself is skipped): fewer threads at work at once.
 //                       --blocks-per-sm=0,tune adds a row where tuneBlocksPerSm, timing the kernel, picks a cap.
 //
+// --wide-backward-from=N: the layer's ragged depthwise backward runs the wide form's kernels (dZ, dX, dW with dBias, the
+// filter read by tap) from N taps instead of the rule's width (DirectConv1d::kWideBackwardMinTaps); 65 for never.
+// --layer-gradients=all,nodx,nodw adds, on the ragged cases of --paths=layer, the layer's backward with some of its
+// gradients: rows of mode bwd_nodx (dW and dBias) and bwd_nodw (dX), which show what a backward's launches cost apart.
 // --paths=layer times the equations the Convolution1d layer builds for the cases its rule sends to the direct kernels
 // (rule T: depthwise, and dense groups of up to 8 channels in and out with at most 28 taps, channels times kernel width;
 // through Expression::directConv1d / RaggedExpression::directConv1d, bias and activation fused), with the dense and
 // ragged columns below; rows layer_dense and layer_ragged. They should equal the direct paths' rows; stamp_ms is the
 // layer's cold stamp. --epilogues takes bias_gelu (the layer's default activation) too.
 // --paths=ragged_gemm times the GEMMs of channel mixing on packed ragged values done as X x W for every tap at once
-// (the redo plan's engine B1, described where it is timed), with the ragged columns; the mixing cases of --paths=ragged.
+// (the redo plan's engine B1, described where it is timed), with the ragged columns; the mixing cases of the ragged cases.
 // Its rows name the compute type in the path column: ragged_gemm_bf16, ragged_gemm_fp32 and ragged_gemm_tf32; a
 // _native suffix marks the rows that start from the layer's [C_out, C_in, R] filter.
-// --paths=ragged_group_gemm times the same for the grouped cases of --paths=ragged (groups other than 1, not depthwise)
+// --paths=ragged_group_gemm times the same for the grouped cases of the ragged cases (groups other than 1, not depthwise)
 // as a GEMM by group over column blocks of the packed values, described where it is timed.
-// --paths=ragged_group_buckets probes those GEMMs at every row bucket a layer builds, described where it runs.
-// --no-arena: ragged_mix without a plan-temporary scope.
-// --paths=ragged_group_trigger --trial=NAME --rows=N [--csv-append]: one of those GEMMs in one layout, a process a
-// trial, described where it runs.
-// --contest-slack=A,B,C,D and --contest-sync: diagnostics of the cuBLASLt selection contests (any path).
+// --paths=ragged_mix_chunked [--plane-cap-mib=rule[,N...]] [--chunk-taps=N[,N...]] times that convolution with its taps
+// in chunks, so that the tap planes stay under a cap (RaggedMixConv1d.h; described where it is timed).
+// --gemm-compute=storage[,fp32] is the compute dtype of the mixing GEMMs of ragged_mix and ragged_mix_chunked on 16-bit
+// values: storage is the values' own (what an expression resolves and the layer runs: cuBLASLt's 32F_FAST_16BF for
+// BF16, 32F_FAST_16F for FP16), fp32 is cuBLASLt's 32F on the same operands. The last column names it (gemm ...).
+// FP32 values compute on TF32 either way and are timed once.
+// --contests=N (ragged_mix_chunked) builds each convolution N times, forgetting the GEMM selections before each build so
+// that every build holds its contests anew, and times each: how the selected kernels and the time they give vary from
+// contest to contest. Every ragged_mix_chunked row names the kernels its GEMMs run (after "picks").
+// --gemm-contest=reuse[,cold] (ragged_mix_chunked): reuse tells the GEMMs' contests which operands are the same memory
+// on every launch (CublasOperandReuse; what the classes do), cold holds them on cold operands as before patch 1912
+// (RaggedMixConv1dSpec::cold_gemm_contests). The last column names it (operands reused / operands cold).
 // --paths=ragged_group_blocks times those GEMMs straight on cuBLASLt with every packed operand, the outputs too, as
 // column blocks of its rows and only the active rows multiplied, described where it is timed.
 // --paths=ragged_fold times the kernel that finishes that forward: the GEMM's tap planes summed into the output, with
@@ -75,65 +86,61 @@
 // kernel that starts the backward: the tap planes' gradient and the bias gradient from dY. --max-packet,
 // --grid-multiple and --blocks-per-sm apply to both. --paths=ragged_filter times the filter's copy to the GEMM's layout
 // and back.
-// --paths=ragged_mix times those two as the layer will run them: one equation, RaggedExpression::mixConv1d (the GEMM
-// into tap planes, then the fold with the bias and the activation), stamped with the planes as a plan temporary. The
-// mixing and grouped cases of --paths=ragged with the same columns, so a row compares with the ragged row of its case, dtype,
-// mode, epilogue and lengths. The backward is the unfold and the GEMM's own two gradients. Where the result does not
+// --paths=ragged_mix times those two as the layer runs them: one equation, RaggedExpression::mixConv1d (the GEMM
+// into tap planes, then the fold with the bias and the activation), which the plan joins into one stage that runs the
+// taps in chunks by the rule (RaggedMixConv1d.h); the stages column shows it (DirectConv1d, no Matmul). The
+// mixing and grouped cases of the ragged cases with the same columns, so a row compares with the ragged row of its case, dtype,
+// mode, epilogue and lengths, and with the ragged_mix_chunked row at --plane-cap-mib=rule, the same classes without
+// the plan. The backward is the unfold and the GEMM's own two gradients, joined the same way. Where the result does not
 // give the epilogue's derivative (bias_gelu), the forward stamped with a backward also stores the fold's
 // pre-activation: its bwd rows are followed by fwd_keep rows, that training forward, to set against the fwd rows
 // (the forward alone, which stores none). FP32 values compute on TF32 tensor cores, as a convolution may.
-// The older paths are timed only when asked for (--paths=dense,ragged): cuDNN's contests make them slow to stamp.
+// The library path is timed only when asked for (--paths=dense): cuDNN's contests make it slow to stamp.
 //   dense   Expression::conv1d on [N, C, W] (NCW): a reshape to [N, C, 1, W] and one cuDNN convolution.
-//   ragged  RaggedExpression::causalConv1d: packs the rows into a padded [B, C, 1, W] batch (W picked from the
-//           placement-time width family by the longest row), zeroes the tail, runs cuDNN, unpacks.
-//   Modes: fwd; bwd (the data and the filter gradient). Their columns: active is N x W_out for dense; width is the
-//   padded width W the ragged run selected (W_out for dense); tflops is useful multiply-adds x 2 / us; padded_us is a
-//   dense conv1d of the same convolution at the selected W (the cuDNN part of the ragged run); stamp_ms is the first
-//   stamp with an empty convolution-selection cache (dense, and the first ragged lengths mix of a case); stages is the
-//   plan's stage kinds.
+//   Modes: fwd; bwd (the data and the filter gradient). Its columns: active is N x W_out; width is W_out; tflops is
+//   useful multiply-adds x 2 / us; stamp_ms is the first stamp with an empty convolution-selection cache; stages is
+//   the plan's stage kinds.
+// The padded cuDNN path of ragged convolutions (--paths=ragged: rows packed into a padded [B, C, 1, W] batch) is gone;
+// its last timings are in plans/Thor_Convolution1d_Redo_Log89 (128-tap depthwise) and Log75 (mixing). The ragged rows'
+// width and padded_us columns are 0.
 //
-// --paths=ragged_group_guard [--trial=family|batched|dense|dense_in] [--form=fwd|dx|dw] [--rows=N] [--guard-bytes=K] [--csv-append]: every candidate
-// algorithm of those GEMMs' selection contests, launched on operands that end K bytes before unmapped memory (a read
-// or a write further on faults and ends the process).
-//
-// Usage: thor_conv1d_benchmark [--paths=direct,direct_dense[,layer,dense,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_group_buckets,ragged_group_trigger,ragged_group_guard,ragged_fold,ragged_unfold,ragged_filter,ragged_mix]] [--dtypes=bf16,fp32] [--epilogues=bias_relu[,none,bias_gelu]]
+// Usage: thor_conv1d_benchmark [--paths=direct,direct_dense[,layer,dense,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix]] [--dtypes=bf16,fp32] [--epilogues=bias_relu[,none,bias_gelu]]
 //            [--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window]]
 //            [--neighbors=rule[,recompute,shared]]
 //            [--max-packet=rule[,N...]] [--steps=rule[,N...]] [--min-lane=0[,N...]] [--grid-multiple=1[,X...]]
-//            [--blocks-per-sm=0[,N...|,tune]] [--modes=fwd,bwd] [--csv=FILE]
+//            [--blocks-per-sm=0[,N...|,tune]] [--plane-cap-mib=rule[,whole,N...]] [--chunk-taps=N[,N...]]
+//            [--gemm-compute=storage[,fp32]] [--contests=N] [--gemm-contest=reuse[,cold]] [--modes=fwd,bwd] [--csv=FILE]
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "DeepLearning/Implementation/Tensor/RaggedTensorDescriptor.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Event.h"
-#include "Utilities/Common/GpuTailPageAllocation.h"
-#include "Utilities/Common/GuardedDeviceTensor.h"
 #include "Utilities/Common/PlanTemporaryArena.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/ConvolutionSpatial.h"
-#include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Expression/DirectConv1d.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
+#include "Utilities/Expression/DirectConv1dStage.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/RaggedExpression.h"
+#include "Utilities/Expression/RaggedMixConv1d.h"
 #include "Utilities/Expression/StampedEquation.h"
-#include "Utilities/TensorOperations/GpuMatrixMultiply/BucketedCublasGemm.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasKernel.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 
-#include <cuda.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -187,6 +194,34 @@ std::optional<DataType> dtypeOf(const std::string& name) {
 }
 
 uint64_t elementBytes(DataType dtype) { return dtype == DataType::FP32 ? 4 : 2; }
+
+// A storage dtype with the compute dtype of its mixing GEMMs (--gemm-compute). FP32 values: TF32, once.
+struct DTypeCompute {
+    DataType dtype;
+    std::optional<DataType> expression_compute;  // RaggedExpression::mixConv1d's compute_dtype (std::nullopt: resolved, the storage dtype)
+    DataType gemm_compute;                       // RaggedMixConv1dSpec::gemm_compute_dtype
+    std::string name;
+};
+
+std::vector<DTypeCompute> dtypeComputes(const std::vector<DataType>& dtypes, const std::vector<std::string>& gemm_computes) {
+    std::vector<DTypeCompute> out;
+    for (const DataType dtype : dtypes) {
+        if (dtype == DataType::FP32) {
+            out.push_back(DTypeCompute{dtype, DataType::TF32, DataType::TF32, "tf32"});
+            continue;
+        }
+        for (const std::string& compute : gemm_computes) {
+            if (compute == "storage") {
+                out.push_back(DTypeCompute{dtype, std::nullopt, dtype, dtypeName(dtype)});
+            } else if (compute == "fp32") {
+                out.push_back(DTypeCompute{dtype, DataType::FP32, DataType::FP32, "fp32"});
+            } else {
+                throw std::invalid_argument("--gemm-compute takes storage and fp32.");
+            }
+        }
+    }
+    return out;
+}
 
 std::vector<std::string> splitList(const std::string& text) {
     std::vector<std::string> items;
@@ -249,7 +284,7 @@ double hostMicroseconds(const std::function<void()>& run, Stream& stream) {
     return us;
 }
 
-// A GPU tensor's values on the host (FP32 or BF16).
+// A GPU tensor's values on the host (FP32, BF16 or FP16).
 std::vector<float> hostValues(const Tensor& gpu, Stream& stream) {
     Tensor cpu = gpu.clone(TensorPlacement(TensorPlacement::MemDevices::CPU));
     cpu.copyFromAsync(gpu, stream);
@@ -263,8 +298,18 @@ std::vector<float> hostValues(const Tensor& gpu, Stream& stream) {
             const uint32_t bits = static_cast<uint32_t>(raw[i]) << 16;
             std::memcpy(&values[i], &bits, sizeof(float));
         }
+    } else if (gpu.getDataType() == DataType::FP16) {
+        const uint16_t* raw = static_cast<const uint16_t*>(cpu.getMemPtr());
+        for (size_t i = 0; i < values.size(); ++i) {
+            // IEEE binary16: 1 sign, 5 exponent, 10 mantissa bits.
+            const uint32_t sign = (raw[i] >> 15) & 1U, exponent = (raw[i] >> 10) & 0x1FU, mantissa = raw[i] & 0x3FFU;
+            const float magnitude = exponent == 0    ? std::ldexp(static_cast<float>(mantissa), -24)
+                                    : exponent == 31 ? (mantissa == 0 ? std::numeric_limits<float>::infinity() : std::numeric_limits<float>::quiet_NaN())
+                                                     : std::ldexp(static_cast<float>(mantissa | 0x400U), static_cast<int>(exponent) - 25);
+            values[i] = sign != 0 ? -magnitude : magnitude;
+        }
     } else {
-        throw std::invalid_argument("hostValues: FP32 or BF16.");
+        throw std::invalid_argument("hostValues: FP32, BF16 or FP16.");
     }
     return values;
 }
@@ -307,7 +352,6 @@ struct Timed {
     double stamp_ms = 0.0;
     size_t instances = 0;
     std::string stages;
-    std::vector<RaggedConv1dStageDiagnostic> ragged_diagnostics;
 };
 
 // Stamps one instance per input set, then times the plans in rotation. With clear_selection_cache the first stamp
@@ -343,7 +387,6 @@ Timed timeInstances(const FusedEquation& equation,
     timed.instances = instances.size();
     const StampedExecutionPlan& shown = time_paired_forward ? *instances.front().forward : instances.front().plan;
     timed.stages = joinStages(shown);
-    timed.ragged_diagnostics = shown.raggedConv1dStageDiagnostics();
     return timed;
 }
 
@@ -387,7 +430,7 @@ FusedEquation compileDense(DataType dtype,
 }
 
 // Ragged causal conv1d: values [B*M, C_in], offsets [B+1], filter [C_out, C_in / groups, R], bias [C_out]. direct:
-// RaggedExpression::directConv1d, as the layer builds a depthwise convolution; otherwise causalConv1d.
+// RaggedExpression::directConv1d, as the layer builds a depthwise convolution (the only form there is).
 FusedEquation compileRagged(DataType dtype, const RaggedCase& c, const std::string& epilogue, bool direct, int gpu) {
     const RaggedTensorDescriptor descriptor(
         dtype, {c.c_in}, c.batch, c.batch * c.max_row, c.max_row, DataType::UINT32);
@@ -400,10 +443,7 @@ FusedEquation compileRagged(DataType dtype, const RaggedCase& c, const std::stri
         output = input.directConv1d(filter, bias, c.c_out, c.r, static_cast<uint32_t>(c.dilation),
                                     static_cast<uint32_t>(c.dilation * (c.r - 1)), c.groups, directEpilogue(epilogue), dtype);
     } else {
-        output = input.causalConv1d(filter, c.c_out, c.r, c.dilation, DataType::FP32, dtype, c.groups);
-        if (bias.has_value()) {
-            output = output.mapValues([&](const Expression& values) { return activated(values + *bias, epilogue); });
-        }
+        throw std::invalid_argument("the padded cuDNN path of ragged convolutions is gone: --paths=layer, ragged_mix");
     }
     return FusedEquation::compile(Expression::outputs({{"output", output.getValues()}}).physicalOutputs(), gpu);
 }
@@ -422,7 +462,7 @@ std::vector<uint64_t> rowLengths(const std::string& mix, uint64_t batch, uint64_
         } else if (mix == "short") {
             lengths[b] = uniform(max_row / 4);
         } else if (mix == "tiny") {
-            // A few values a row: a batch of under 128 packed rows (not in the default mixes).
+            // A few values a row: a batch of a few dozen packed rows (not in the default mixes).
             lengths[b] = std::min<uint64_t>(max_row, 3);
         } else {
             throw std::invalid_argument("unknown lengths mix " + mix);
@@ -473,6 +513,7 @@ std::string format(const char* fmt, ...) {
 int main(int argc, char** argv) {
     std::vector<std::string> paths = {"direct", "direct_dense"};
     std::vector<std::string> modes = {"fwd", "bwd"};
+    std::vector<std::string> layer_gradients = {"all"};  // --layer-gradients: all, nodx, nodw
     std::vector<std::string> dtype_names = {"bf16", "fp32"};
     std::vector<std::string> epilogues = {"bias_relu"};
     std::vector<std::string> length_mixes = {"full", "uniform", "skewed", "short"};
@@ -481,6 +522,18 @@ int main(int argc, char** argv) {
     std::vector<std::string> neighbor_forms = {"rule"};
     // 0: the rule (the ragged backward's DirectConv1d::preferredMaxPacketElements; 8 elsewhere).
     std::vector<uint32_t> max_packets = {0};
+    // ragged_mix_chunked: the most the tap planes of one chunk may take at a row bucket's rows, in MiB. Negative: the
+    // rule (half of the device's L2); 0: one chunk.
+    std::vector<double> plane_caps_mib = {-1.0};
+    // ragged_mix_chunked: when given, chunks of exactly these many taps at every bucket, in place of the caps.
+    std::vector<uint32_t> chunk_taps_list;
+    // ragged_mix, ragged_mix_chunked: the compute dtypes of the mixing GEMMs on 16-bit values (dtypeComputes).
+    std::vector<std::string> gemm_computes = {"storage"};
+    // ragged_mix_chunked: builds of each convolution, each after the GEMM selections are forgotten (1: built once, with
+    // whatever selections the process already holds).
+    uint32_t contests = 1;
+    // ragged_mix_chunked: the operands of the GEMMs' contests: reuse (as the classes ask) or cold (as before patch 1912).
+    std::vector<std::string> gemm_contests = {"reuse"};
     // 0: the rule (DirectConv1d::preferredValuesPerStep).
     std::vector<uint32_t> steps = {0};
     std::vector<uint32_t> min_lanes = {0};
@@ -489,27 +542,24 @@ int main(int argc, char** argv) {
     constexpr uint32_t kTuneCap = std::numeric_limits<uint32_t>::max();
     std::vector<uint32_t> sm_caps = {0};
     std::string csv_path;
-    // --no-arena: ragged_mix stamps its equations without a plan-temporary scope, so the tap planes and their gradient
-    // are tensors of their own.
-    bool no_arena = false;
-    // --csv-append: rows are added to the CSV file (a run a process, one file). --trial and --rows: ragged_group_trigger's.
-    bool csv_append = false;
-    std::string trial = "blocks_blocks";
-    uint64_t trial_rows = 16;
-    // --contest-slack=A,B,C,D: elements allocated after each operand of a strided-batched selection contest;
-    // --contest-sync: every contest launch waited for and recorded, so a fault's row names its kernel
-    // (CublasMatrixMultiply::contestDiagnosticsForTests).
-    std::vector<uint64_t> contest_slack;
-    bool contest_sync = false;
-    // ragged_group_guard: the readable bytes between an operand's end and unmapped memory.
-    uint64_t guard_bytes = 0;
-    std::string guard_form;  // fwd, dx or dw; empty: all three
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg.rfind("--paths=", 0) == 0) {
             paths = splitList(arg.substr(8));
         } else if (arg.rfind("--modes=", 0) == 0) {
             modes = splitList(arg.substr(8));
+        } else if (arg.rfind("--wide-backward-from=", 0) == 0) {
+            // The filter width from which the layer's ragged depthwise backward runs the wide form's kernels (the rule's
+            // own without this): to time that form below the rule's width, or (65) the one kernel above it.
+            setRaggedWideBackwardMinTapsForTests(static_cast<uint32_t>(std::stoul(arg.substr(21))));
+        } else if (arg.rfind("--layer-gradients=", 0) == 0) {
+            layer_gradients = splitList(arg.substr(18));
+            for (const std::string& gradients : layer_gradients) {
+                if (gradients != "all" && gradients != "nodx" && gradients != "nodw") {
+                    std::fprintf(stderr, "unknown --layer-gradients %s (all, nodx, nodw)\n", gradients.c_str());
+                    return 2;
+                }
+            }
         } else if (arg.rfind("--dtypes=", 0) == 0) {
             dtype_names = splitList(arg.substr(9));
         } else if (arg.rfind("--epilogues=", 0) == 0) {
@@ -526,6 +576,25 @@ int main(int argc, char** argv) {
             max_packets.clear();
             for (const std::string& item : splitList(arg.substr(13)))
                 max_packets.push_back(item == "rule" ? 0U : static_cast<uint32_t>(std::stoul(item)));
+        } else if (arg.rfind("--plane-cap-mib=", 0) == 0) {
+            plane_caps_mib.clear();
+            for (const std::string& item : splitList(arg.substr(16)))
+                plane_caps_mib.push_back(item == "rule" ? -1.0 : item == "whole" ? 0.0 : std::stod(item));
+        } else if (arg.rfind("--chunk-taps=", 0) == 0) {
+            chunk_taps_list.clear();
+            for (const std::string& item : splitList(arg.substr(13))) chunk_taps_list.push_back(static_cast<uint32_t>(std::stoul(item)));
+        } else if (arg.rfind("--gemm-compute=", 0) == 0) {
+            gemm_computes = splitList(arg.substr(15));
+        } else if (arg.rfind("--contests=", 0) == 0) {
+            contests = std::max<uint32_t>(1, static_cast<uint32_t>(std::stoul(arg.substr(11))));
+        } else if (arg.rfind("--gemm-contest=", 0) == 0) {
+            gemm_contests = splitList(arg.substr(15));
+            for (const std::string& item : gemm_contests) {
+                if (item != "reuse" && item != "cold") {
+                    std::fprintf(stderr, "--gemm-contest takes reuse and cold\n");
+                    return 2;
+                }
+            }
         } else if (arg.rfind("--steps=", 0) == 0) {
             steps.clear();
             for (const std::string& item : splitList(arg.substr(8)))
@@ -540,59 +609,21 @@ int main(int argc, char** argv) {
             sm_caps.clear();
             for (const std::string& item : splitList(arg.substr(16)))
                 sm_caps.push_back(item == "tune" ? kTuneCap : static_cast<uint32_t>(std::stoul(item)));
-        } else if (arg == "--no-arena") {
-            no_arena = true;
-        } else if (arg == "--csv-append") {
-            csv_append = true;
-        } else if (arg.rfind("--trial=", 0) == 0) {
-            trial = arg.substr(8);
-        } else if (arg.rfind("--rows=", 0) == 0) {
-            trial_rows = std::stoull(arg.substr(7));
-        } else if (arg.rfind("--guard-bytes=", 0) == 0) {
-            guard_bytes = std::stoull(arg.substr(14));
-        } else if (arg.rfind("--form=", 0) == 0) {
-            guard_form = arg.substr(7);
-        } else if (arg.rfind("--contest-slack=", 0) == 0) {
-            for (const std::string& item : splitList(arg.substr(16))) contest_slack.push_back(std::stoull(item));
-            if (contest_slack.size() != 4) {
-                std::fprintf(stderr, "--contest-slack takes four element counts: A,B,C,D\n");
-                return 2;
-            }
-        } else if (arg == "--contest-sync") {
-            contest_sync = true;
         } else if (arg.rfind("--csv=", 0) == 0) {
             csv_path = arg.substr(6);
         } else {
             std::fprintf(stderr,
-                         "usage: %s [--paths=direct,direct_dense[,layer,dense,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_group_buckets,ragged_group_trigger,ragged_group_guard,ragged_fold,ragged_unfold,ragged_filter,ragged_mix]] [--dtypes=bf16,fp16,fp32] [--epilogues=bias_relu[,none,bias_gelu]] "
-                         "[--lengths=full,uniform,skewed,short] [--case=NAME[,NAME...]] [--taps=rule[,gather,window]] "
+                         "usage: %s [--paths=direct,direct_dense[,layer,dense,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix]] [--dtypes=bf16,fp16,fp32] [--epilogues=bias_relu[,none,bias_gelu]] "
+                         "[--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window]] "
                          "[--neighbors=rule[,recompute,shared]] "
                          "[--max-packet=rule[,N...]] [--steps=rule[,N...]] [--min-lane=0[,N...]] [--grid-multiple=1[,X...]] "
-                         "[--blocks-per-sm=0[,N...|,tune]] "
-                         "[--modes=fwd,bwd] [--no-arena] "
+                         "[--blocks-per-sm=0[,N...|,tune]] [--plane-cap-mib=rule[,whole,N...]] [--chunk-taps=N[,N...]] "
+                         "[--gemm-compute=storage[,fp32]] [--contests=N] [--gemm-contest=reuse[,cold]] [--modes=fwd,bwd] "
                          "[--csv=FILE]\n",
                          argv[0]);
             return 2;
         }
     }
-    {
-        CublasMatrixMultiply::ContestDiagnostics& diagnostics = CublasMatrixMultiply::contestDiagnosticsForTests();
-        for (size_t i = 0; i < contest_slack.size(); ++i) diagnostics.slackElements[i] = contest_slack[i];
-        diagnostics.synchronous = contest_sync;
-    }
-    // What a row of a faulted run adds: the diagnostics in force and, with --contest-sync, the contest launch it was in.
-    const auto contestNote = [&]() {
-        std::string note;
-        if (!contest_slack.empty()) {
-            note += " | contest slack " + std::to_string(contest_slack[0]) + " " + std::to_string(contest_slack[1]) + " " +
-                    std::to_string(contest_slack[2]) + " " + std::to_string(contest_slack[3]);
-        }
-        if (contest_sync) note += " | contest sync; last launch: " + CublasMatrixMultiply::contestDiagnosticsForTests().lastLaunch;
-        for (char& ch : note) {
-            if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
-        }
-        return note;
-    };
     std::vector<DataType> dtypes;
     for (const std::string& name : dtype_names) {
         const std::optional<DataType> dtype = dtypeOf(name);
@@ -601,6 +632,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         dtypes.push_back(*dtype);
+    }
+    if (contains(paths, "ragged")) {
+        std::fprintf(stderr, "--paths=ragged timed the padded cuDNN path of ragged convolutions, which is gone: use layer or ragged_mix\n");
+        return 2;
     }
     for (const std::string& mode : modes) {
         if (mode != "fwd" && mode != "bwd") {
@@ -623,7 +658,7 @@ int main(int argc, char** argv) {
 
     Output out;
     if (!csv_path.empty()) {
-        out.csv = std::fopen(csv_path.c_str(), csv_append ? "a" : "w");
+        out.csv = std::fopen(csv_path.c_str(), "w");
         if (out.csv == nullptr) {
             std::fprintf(stderr, "cannot open %s\n", csv_path.c_str());
             return 2;
@@ -661,6 +696,21 @@ int main(int argc, char** argv) {
     const std::vector<RaggedCase> ragged_cases = {
         {"dw_c1024_r4", 16, 2048, 1024, 1024, 4, 1, 1024},
         {"dw_c4096_r4", 8, 2048, 4096, 4096, 4, 1, 4096},
+        // Depthwise past the 64 taps a strand holds: the wide kernels (--paths=layer), which read the filter by tap and
+        // are bound by arithmetic. 768 channels at 128 and 65 taps on the wide mixing cases' batch, 63 taps beside them
+        // on the kernels that hold their taps, and a larger batch.
+        {"wide_dw_c768_r128", 4, 512, 768, 768, 128, 1, 768},
+        {"wide_dw_c768_r65", 4, 512, 768, 768, 65, 1, 768},
+        {"dw_c768_r63", 4, 512, 768, 768, 63, 1, 768},
+        // The same batch at 16 to 56 taps, for the one-kernel backward against its two gradients as two launches
+        // (--layer-gradients): at 63 taps the one kernel took 350 us in BF16 where dW alone and dX alone took 55 and 46.
+        {"dw_c768_r16", 4, 512, 768, 768, 16, 1, 768},
+        {"dw_c768_r24", 4, 512, 768, 768, 24, 1, 768},
+        {"dw_c768_r32", 4, 512, 768, 768, 32, 1, 768},
+        {"dw_c768_r40", 4, 512, 768, 768, 40, 1, 768},
+        {"dw_c768_r48", 4, 512, 768, 768, 48, 1, 768},
+        {"dw_c768_r56", 4, 512, 768, 768, 56, 1, 768},
+        {"wide_dw_c512_r128_large", 16, 1024, 512, 512, 128, 1, 512},
         {"mix_c256_r3_d1", 32, 1024, 256, 256, 3, 1, 1},
         {"mix_c256_r3_d28", 32, 1024, 256, 256, 3, 28, 1},
         {"mix_c1024_r3", 16, 1024, 1024, 1024, 3, 1, 1},
@@ -671,10 +721,34 @@ int main(int argc, char** argv) {
         {"grp_c512_g128_r3", 16, 1024, 512, 512, 3, 1, 128},
         // An odd group width (15 channels a group): the grouped fold and unfold then go one channel a packet.
         {"grp_c480_g32_r3", 16, 1024, 480, 480, 3, 1, 32},
-        // Wider matrices and more taps, for the guard probe of the grouped GEMM (does its row minimum hold there?).
+        // Wider matrices and more taps.
         {"grp_c1024_g2_r3", 4, 1024, 1024, 1024, 3, 1, 2},
         {"grp_c2048_g8_r3", 4, 1024, 2048, 2048, 3, 1, 8},
         {"grp_c512_g8_r7", 16, 1024, 512, 512, 7, 1, 8},
+        // Filters wider than the direct kernels' 64 taps, where the fold's and the unfold's taps are loops: a channel-mixing
+        // one, and a wav2vec 2.0-style positional convolution (768 channels in 16 groups of 48, 128 taps). Their tap
+        // planes are 128 times the output, so the batches are small.
+        {"wide_c256_r128", 8, 512, 256, 256, 128, 1, 1},
+        {"wide_c768_g16_r128", 4, 512, 768, 768, 128, 1, 16},
+        // The same two convolutions at 7 to 63 taps: where, as the filter widens, the tap planes' traffic (written and
+        // read once a tap) overtakes what the padded path pays to pack and unpack.
+        {"width_c256_r7", 8, 512, 256, 256, 7, 1, 1},
+        {"width_c256_r15", 8, 512, 256, 256, 15, 1, 1},
+        {"width_c256_r31", 8, 512, 256, 256, 31, 1, 1},
+        {"width_c256_r63", 8, 512, 256, 256, 63, 1, 1},
+        {"width_c768_g16_r7", 4, 512, 768, 768, 7, 1, 16},
+        {"width_c768_g16_r15", 4, 512, 768, 768, 15, 1, 16},
+        {"width_c768_g16_r31", 4, 512, 768, 768, 31, 1, 16},
+        {"width_c768_g16_r63", 4, 512, 768, 768, 63, 1, 16},
+        // The same 768 channels in fewer, wider groups (96, 128 and 192 channels a group): where between 48 channels a
+        // group, whose time is its tap planes', and ungrouped C 256, whose time is its GEMMs' arithmetic, chunking the
+        // taps stops paying, forward and backward.
+        {"width_c768_g8_r63", 4, 512, 768, 768, 63, 1, 8},
+        {"width_c768_g6_r63", 4, 512, 768, 768, 63, 1, 6},
+        {"width_c768_g4_r63", 4, 512, 768, 768, 63, 1, 4},
+        {"wide_c768_g8_r128", 4, 512, 768, 768, 128, 1, 8},
+        {"wide_c768_g6_r128", 4, 512, 768, 768, 128, 1, 6},
+        {"wide_c768_g4_r128", 4, 512, 768, 768, 128, 1, 4},
         {"small_c64_r3", 8, 128, 64, 64, 3, 1, 1},
     };
 
@@ -1179,10 +1253,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (contains(paths, "dense") || contains(paths, "ragged") || contains(paths, "layer") || contains(paths, "ragged_gemm") ||
-        contains(paths, "ragged_group_gemm") || contains(paths, "ragged_group_blocks") || contains(paths, "ragged_group_buckets") ||
-        contains(paths, "ragged_fold") || contains(paths, "ragged_unfold") || contains(paths, "ragged_filter") ||
-        contains(paths, "ragged_mix")) {
+    if (contains(paths, "dense") || contains(paths, "layer") || contains(paths, "ragged_gemm") ||
+        contains(paths, "ragged_group_gemm") || contains(paths, "ragged_group_blocks") || contains(paths, "ragged_fold") || contains(paths, "ragged_unfold") || contains(paths, "ragged_filter") ||
+        contains(paths, "ragged_mix") || contains(paths, "ragged_mix_chunked")) {
         out.row("path,case,dtype,mode,epilogue,lengths,n,c_in,c_out,r,dilation,groups,active,width,us,tbps,tflops,padded_us,"
                 "host_us,stamp_ms,instances,stages");
     }
@@ -1248,7 +1321,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    for (const std::string& path : {std::string("ragged"), std::string("layer")}) {
+    for (const std::string& path : {std::string("layer")}) {
         const bool layer = path == "layer";
         if (!contains(paths, path)) continue;
         const char* row_path = layer ? "layer_ragged" : "ragged";
@@ -1262,10 +1335,19 @@ int main(int argc, char** argv) {
                 const uint64_t w_bytes = c.c_out * (c.c_in / c.groups) * c.r * eb;
                 for (const std::string& epilogue : epilogues) {
                     const FusedEquation forward = compileRagged(dtype, c, epilogue, layer, gpu);
-                    for (const std::string& mode : modes) {
-                        const bool backward = mode == "bwd";
-                        std::vector<std::string> wrt = {"tokens.values", "filter"};
-                        if (epilogue != "none") wrt.push_back("bias");
+                    // --layer-gradients: the layer's backward with some of its gradients, as rows of mode bwd_nodx (dW
+                    // and dBias) and bwd_nodw (dX), to see what each of a backward's launches costs.
+                    std::vector<std::string> row_modes = modes;
+                    for (const std::string& gradients : layer_gradients) {
+                        if (layer && contains(modes, "bwd") && gradients != "all") row_modes.push_back("bwd_" + gradients);
+                    }
+                    for (const std::string& mode : row_modes) {
+                        const bool backward = mode.rfind("bwd", 0) == 0;
+                        if (mode == "bwd" && layer && !contains(layer_gradients, "all")) continue;
+                        std::vector<std::string> wrt;
+                        if (mode != "bwd_nodx") wrt.push_back("tokens.values");
+                        if (mode != "bwd_nodw") wrt.push_back("filter");
+                        if (mode != "bwd_nodw" && epilogue != "none") wrt.push_back("bias");
                         const std::optional<FusedEquation> backward_equation =
                             backward ? std::optional<FusedEquation>(forward.compileBackward(wrt, std::string("doutput")))
                                      : std::nullopt;
@@ -1295,32 +1377,9 @@ int main(int argc, char** argv) {
                             stream.synchronize();
                             const Timed timed = timeInstances(equation, backward, input_sets, stream, mix == length_mixes.front());
 
-                            uint64_t width = 0;
-                            for (const RaggedConv1dStageDiagnostic& diagnostic : timed.ragged_diagnostics) {
-                                width = std::max<uint64_t>(width, diagnostic.selected_width_capacity);
-                            }
-
-                            // The cuDNN part alone: the same convolution, dense, on [B, C, W] at the selected width.
-                            double padded_us = 0.0;
-                            if (width != 0) {
-                                const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::causal(c.r, 1, c.dilation);
-                                const FusedEquation dense_forward = compileDense(dtype, spatial, c.groups, c.r, "none", false, gpu);
-                                const std::optional<FusedEquation> dense_backward =
-                                    backward ? std::optional<FusedEquation>(
-                                                   dense_forward.compileBackward({"input", "filter"}, std::string("doutput")))
-                                             : std::nullopt;
-                                const FusedEquation& dense_equation = backward ? *dense_backward : dense_forward;
-                                std::vector<std::unordered_map<std::string, Tensor>> dense_sets;
-                                for (size_t i = 0; i < input_sets.size(); ++i) {
-                                    std::unordered_map<std::string, Tensor> set = {
-                                        {"input", randomTensor(dtype, {c.batch, c.c_in, width}, stream)},
-                                        {"filter", randomTensor(dtype, filter_dims, stream)}};
-                                    if (backward) set.emplace("doutput", randomTensor(dtype, {c.batch, c.c_out, width}, stream));
-                                    dense_sets.push_back(std::move(set));
-                                }
-                                stream.synchronize();
-                                padded_us = timeInstances(dense_equation, backward, dense_sets, stream, false).us;
-                            }
+                            // The columns of the padded cuDNN path this row used to stand beside (deleted: log 93).
+                            const uint64_t width = 0;
+                            const double padded_us = 0.0;
 
                             const double passes = backward ? 2.0 : 1.0;
                             const uint64_t fmas = active * c.c_out * (c.c_in / c.groups) * c.r;
@@ -1470,10 +1529,11 @@ int main(int argc, char** argv) {
             const uint64_t capacity = c.batch * c.max_row;
             const uint64_t tap_columns = c.r * c.c_out;
             const uint64_t filter_columns = tap_columns / c.groups;
-            for (DataType dtype : dtypes) {
+            for (const DTypeCompute& dtype_compute : dtypeComputes(dtypes, gemm_computes)) {
+                const DataType dtype = dtype_compute.dtype;
                 const uint64_t eb = elementBytes(dtype);
                 const uint64_t w_bytes = c.c_in * filter_columns * eb;
-                const std::optional<DataType> compute = dtype == DataType::FP32 ? std::optional<DataType>(DataType::TF32) : std::nullopt;
+                const std::optional<DataType> compute = dtype_compute.expression_compute;
                 for (const std::string& epilogue : epilogues) {
                     try {
                         const RaggedTensorDescriptor descriptor(dtype, {c.c_in}, c.batch, capacity, c.max_row, DataType::UINT32);
@@ -1504,8 +1564,10 @@ int main(int argc, char** argv) {
                                 const uint64_t x_bytes = active * c.c_in * eb;
                                 const uint64_t y_bytes = active * c.c_out * eb;
                                 const uint64_t bytes = backward ? 2 * x_bytes + 2 * w_bytes + y_bytes : x_bytes + w_bytes + y_bytes;
-                                // Rotation covers the storage each instance owns, its tap planes included.
-                                const uint64_t instance_bytes = capacity * (c.c_in + c.c_out + tap_columns) * eb * (backward ? 2 : 1);
+                                // Rotation covers the storage each instance owns: the values, the filter and their
+                                // gradients, as ragged_mix_chunked counts them. The tap planes are no instance's: the
+                                // joined stage holds a chunk of them in the stream's scratch.
+                                const uint64_t instance_bytes = (backward ? 2 : 1) * (capacity * (c.c_in + c.c_out) * eb + w_bytes);
                                 std::vector<std::unordered_map<std::string, Tensor>> input_sets;
                                 for (size_t i = 0; i < instancesFor(instance_bytes, l2_bytes); ++i) {
                                     std::unordered_map<std::string, Tensor> set = {
@@ -1522,23 +1584,22 @@ int main(int argc, char** argv) {
                                     Timed timed;
                                     uint64_t temporary_bytes = 0;
                                     {
-                                        std::optional<ScopedPlanTemporaries> temporaries;
-                                        if (!no_arena) temporaries.emplace();
+                                        ScopedPlanTemporaries temporaries;
                                         timed = timeInstances(equation, backward, input_sets, stream, false, paired_forward);
-                                        temporary_bytes = temporaries.has_value() ? temporaries->packedBytes() : 0;
+                                        temporary_bytes = temporaries.packedBytes();
                                     }
                                     const double tbps = static_cast<double>(row_bytes) / (timed.us * 1e6);
                                     const double tflops = 2.0 * static_cast<double>(fmas) / (timed.us * 1e6);
-                                    out.row(format("ragged_mix,%s,%s,%s,%s,%s,%lu,%lu,%lu,%lu,%d,%lu,%lu,0,%.2f,%.3f,%.2f,,%.1f,%.1f,%zu,%s",
+                                    out.row(format("ragged_mix,%s,%s,%s,%s,%s,%lu,%lu,%lu,%lu,%d,%lu,%lu,0,%.2f,%.3f,%.2f,,%.1f,%.1f,%zu,%s; gemm %s",
                                                    c.name.c_str(), dtypeName(dtype), row_mode.c_str(), epilogue.c_str(), mix.c_str(), c.batch,
                                                    c.c_in, c.c_out, c.r, c.dilation, c.groups, active, timed.us, tbps, tflops, timed.host_us,
-                                                   timed.stamp_ms, timed.instances, timed.stages.c_str()));
+                                                   timed.stamp_ms, timed.instances, timed.stages.c_str(), dtype_compute.name.c_str()));
                                     summary.push_back(format(
                                         "ragged_mix   %-16s %s %-8s %-9s %-7s: %9.2f us, %6.3f TB/s, %7.2f TFLOP/s, host %.1f us, stamp %.0f ms, "
-                                        "%.1f MB of plan temporaries over %zu instances, %s",
+                                        "%.1f MB of plan temporaries over %zu instances, %s; gemm %s",
                                         c.name.c_str(), dtypeName(dtype), row_mode.c_str(), epilogue.c_str(), mix.c_str(), timed.us, tbps, tflops,
                                         timed.host_us, timed.stamp_ms, static_cast<double>(temporary_bytes) / 1e6, timed.instances,
-                                        timed.stages.c_str()));
+                                        timed.stages.c_str(), dtype_compute.name.c_str()));
                                 };
                                 const uint64_t forward_fmas = active * c.c_out * (c.c_in / c.groups) * c.r;
                                 timeRow(mode, false, bytes, backward ? 2 * forward_fmas : forward_fmas);
@@ -1549,8 +1610,9 @@ int main(int argc, char** argv) {
                             }
                         }
                     } catch (const std::exception& e) {
-                        std::printf("# ragged_mix %s %s %s: %s\n", c.name.c_str(), dtypeName(dtype), epilogue.c_str(), e.what());
-                        std::string reason = e.what() + contestNote();
+                        std::printf("# ragged_mix %s %s %s gemm %s: %s\n", c.name.c_str(), dtypeName(dtype), epilogue.c_str(),
+                                    dtype_compute.name.c_str(), e.what());
+                        std::string reason = e.what();
                         for (char& ch : reason) {
                             if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
                         }
@@ -1897,560 +1959,296 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ragged_group_trigger: one GEMM by group at --rows rows, in the layout --trial names, a process a trial (a fault in
-    // cuBLASLt ends the process; --csv-append collects the trials in one file). It tells which operand's layout a fault
-    // at a small row count comes from. With g groups, cg = C_in / g and n = R * C_out / g, "blocks" is column blocks of
-    // the rows of one matrix (batches that interleave) and "dense" the groups' matrices one after another:
-    //   blocks_blocks  P from X: X blocks, P blocks (what the layer runs)
-    //   blocks_dense   X blocks, P dense          dense_blocks  X dense, P blocks          dense_dense  neither
-    //   loop           one rank-2 GEMM a group over column blocks (no batch), the kernel selected once
-    //   dx_blocks      dX from dP and W^T: dP blocks, dX blocks      dx_dense  dP blocks, dX dense
-    //   dw_blocks      dW = X^T dP: X blocks, dP blocks, dW dense
-    // Rows: path,case,dtype,trial,rows,stage,text with stage start, contest (the selection ran; text the algorithm),
-    // run (the selected kernel ran on tensors of exactly the layout's size), ok (sampled entries match host sums) or
-    // error. The last stage written is how far the trial got.
-    if (contains(paths, "ragged_group_trigger")) {
-        CublasMatrixMultiply& mm = CublasMatrixMultiply::instance();
-        const float one = 1.0f, zero = 0.0f;
-        // Every row says which diagnostics the run had.
-        std::string run_label;
-        if (!contest_slack.empty()) {
-            run_label += " [slack " + std::to_string(contest_slack[0]) + " " + std::to_string(contest_slack[1]) + " " +
-                         std::to_string(contest_slack[2]) + " " + std::to_string(contest_slack[3]) + "]";
-        }
-        if (contest_sync) run_label += " [sync]";
-        struct Layout {
-            uint64_t elements;
-            int rows, cols, ld;
-            int64_t stride;
-        };
+    // ragged_mix_chunked: the channel-mixing convolution of ragged_mix with its taps in chunks, on the library's
+    // RaggedMixConv1dForward and RaggedMixConv1dBackward (RaggedMixConv1d.h) directly: no equation, no plan. Per chunk
+    // the forward is a GEMM on that chunk's columns of the filter and a fold into a running sum, the backward an unfold
+    // and the two gradient GEMMs; every chunk goes through one plane buffer. The chunks are sized for the row bucket a
+    // batch selects, so that a chunk's planes at the bucket's rows stay within --plane-cap-mib (rule:
+    // mixConv1dPlaneCapBytes, half of L2 forward and, for groups narrower than 128 channels, backward; whole or 0: one
+    // chunk; else MiB for both directions). --chunk-taps=N[,N...] instead times chunks of exactly N taps at every
+    // bucket, whatever their planes' size: the tuning that shows how the time follows the chunk's width.
+    // The GEMMs' compute dtype is --gemm-compute's (default storage, as the layer's plans; until patch 1909 this path
+    // timed 16-bit values with fp32 compute).
+    // Rows as ragged_mix's; width is the taps a chunk for the batch's bucket, stages the layout, stamp_ms what building
+    // both directions took (every bucket's GEMM contests and kernels), on the first lengths mix.
+    // Every lengths mix checks sampled outputs and gradients against host sums before it is timed.
+    if (contains(paths, "ragged_mix_chunked")) {
+        const TensorPlacement gpu_placement(TensorPlacement::MemDevices::GPU, gpu);
         for (const RaggedCase& c : ragged_cases) {
-            if (!only_cases.empty() && !contains(only_cases, c.name)) continue;
-            if (c.groups == 1 || (c.groups == c.c_in && c.c_out == c.c_in)) continue;
-            const int groups = static_cast<int>(c.groups), cg = static_cast<int>(c.c_in / c.groups), c_in = static_cast<int>(c.c_in);
-            const int n = static_cast<int>(c.r * (c.c_out / c.groups)), rows = static_cast<int>(trial_rows);
-            const uint64_t urows = trial_rows, ug = c.groups;
-            const Layout x_blocks{urows * c.c_in, rows, cg, c_in, cg}, x_dense{ug * urows * cg, rows, cg, cg, static_cast<int64_t>(urows) * cg};
-            const Layout p_blocks{urows * ug * n, rows, n, groups * n, n}, p_dense{ug * urows * n, rows, n, n, static_cast<int64_t>(urows) * n};
-            const Layout w{ug * cg * n, cg, n, n, static_cast<int64_t>(cg) * n};
-            Layout a = x_blocks, b = w, d = p_blocks;
-            bool transpose_a = false, transpose_b = false;
-            if (trial == "blocks_blocks" || trial == "loop") {
-            } else if (trial == "blocks_dense") {
-                d = p_dense;
-            } else if (trial == "dense_blocks") {
-                a = x_dense;
-            } else if (trial == "dense_dense") {
-                a = x_dense;
-                d = p_dense;
-            } else if (trial == "dx_blocks" || trial == "dx_dense") {
-                a = p_blocks;
-                transpose_b = true;
-                d = trial == "dx_blocks" ? x_blocks : x_dense;
-            } else if (trial == "dw_blocks") {
-                b = p_blocks;
-                transpose_a = true;
-                d = w;
-            } else {
-                std::fprintf(stderr, "unknown trial %s\n", trial.c_str());
-                return 2;
-            }
-            const int d_rows = transpose_a ? a.cols : a.rows, inner = transpose_a ? a.rows : a.cols, d_cols = transpose_b ? b.rows : b.cols;
-            for (DataType dtype : dtypes) {
-                const auto row = [&](const char* stage, const std::string& text) {
-                    const std::string note = std::string(stage) == "error" ? contestNote() : std::string();
-                    out.row(format("ragged_group_trigger,%s,%s,%s,%lu,%s,%s%s%s", c.name.c_str(), dtypeName(dtype), trial.c_str(),
-                                   static_cast<unsigned long>(urows), stage, text.c_str(), run_label.c_str(), note.c_str()));
-                };
-                const auto clean = [](std::string text) {
-                    const size_t measured = text.find(" kernelTime:");
-                    if (measured != std::string::npos) text.erase(measured);
-                    for (char& ch : text) {
-                        if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
-                    }
-                    return text;
-                };
-                row("start", "");
-                try {
-                    const CublasMatrixMultiply::MatmulDataTypes types =
-                        dtype == DataType::FP32 ? CublasMatrixMultiply::MatmulDataTypes(dtype, dtype, dtype, dtype, DataType::TF32)
-                                                : CublasMatrixMultiply::MatmulDataTypes(dtype, dtype, dtype, dtype);
-                    Tensor ta = randomTensor(dtype, {a.elements}, stream), tb = randomTensor(dtype, {b.elements}, stream);
-                    Tensor td = randomTensor(dtype, {d.elements}, stream);
-                    stream.synchronize();
-                    const bool loop = trial == "loop";
-                    // A group's operands: the whole batch's storage, or (loop) one group's span.
-                    const auto span = [&](const Tensor& tensor, const Layout& layout, int group) {
-                        if (!loop) return TensorSpan(tensor);
-                        return TensorSpan(tensor, static_cast<uint64_t>(group) * layout.stride,
-                                          static_cast<uint64_t>(layout.rows - 1) * layout.ld + layout.cols);
-                    };
-                    const CublasStridedBatchConfig batch =
-                        loop ? CublasStridedBatchConfig::single() : CublasStridedBatchConfig::strided(groups, a.stride, b.stride, d.stride, d.stride);
-                    // A group's blocks start inside the tensors: the least aligned group's pointers (the second's).
-                    const CublasOperandAlignment alignment =
-                        loop ? CublasKernel::operandAlignmentOf(span(ta, a, 1), span(tb, b, 1), span(td, d, 1), span(td, d, 1))
-                             : CublasOperandAlignment{};
-                    if (loop) {
-                        mm.chooseOptimalMatrixMultiplyKernel(gpu, a.rows, a.cols, b.rows, b.cols, a.ld, b.ld, d.ld, transpose_a, transpose_b, types,
-                                                             false, alignment);
-                    } else {
-                        mm.chooseOptimalStridedBatchedGemmKernel(gpu, a.rows, a.cols, b.rows, b.cols, a.ld, b.ld, d.ld, d.ld, transpose_a,
-                                                                 transpose_b, false, types, batch);
-                    }
-                    CublasKernel kernel = mm.materializeSelectedGemmKernel(gpu, a.rows, a.cols, b.rows, b.cols, a.ld, b.ld, d.ld, d.ld, transpose_a,
-                                                                           transpose_b, false, types, true, batch, alignment);
-                    stream.synchronize();
-                    row("contest", clean(kernel.toString(gpu)));
-                    std::optional<Tensor> workspace;
-                    const uint64_t workspace_bytes = kernel.getWorkspaceSizeInBytes(gpu);
-                    if (workspace_bytes > 0) {
-                        workspace = Tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpu), TensorDescriptor(DataType::UINT8, {workspace_bytes}));
-                    }
-                    for (int group = 0; group < (loop ? groups : 1); ++group) {
-                        if (kernel.runWithoutChecks(span(ta, a, group), span(tb, b, group), span(td, d, group), span(td, d, group), workspace, &one,
-                                                    &zero, stream) != CUBLAS_STATUS_SUCCESS) {
-                            throw std::runtime_error("cuBLASLt returned a failure");
-                        }
-                    }
-                    stream.synchronize();
-                    row("run", "");
-                    const std::vector<float> ha = hostValues(ta, stream), hb = hostValues(tb, stream), hd = hostValues(td, stream);
-                    std::mt19937_64 rng(1880);
-                    for (int sample = 0; sample < 64; ++sample) {
-                        const uint64_t j = rng() % ug, i = rng() % d_rows, q = rng() % d_cols;
-                        double sum = 0.0, magnitude = 0.0;
-                        for (int k = 0; k < inner; ++k) {
-                            const double av = ha[j * a.stride + (transpose_a ? static_cast<uint64_t>(k) * a.ld + i : i * a.ld + k)];
-                            const double bv = hb[j * b.stride + (transpose_b ? q * b.ld + k : static_cast<uint64_t>(k) * b.ld + q)];
-                            sum += av * bv;
-                            magnitude += std::abs(av * bv);
-                        }
-                        const double got = hd[j * d.stride + i * d.ld + q];
-                        if (!(std::abs(got - sum) <= 2e-2 * magnitude + 1e-3)) {
-                            throw std::runtime_error(format("wrong result at group %lu row %lu column %lu: %g for %g", static_cast<unsigned long>(j),
-                                                            static_cast<unsigned long>(i), static_cast<unsigned long>(q), got, sum));
-                        }
-                    }
-                    row("ok", "");
-                } catch (const std::exception& e) {
-                    row("error", clean(e.what()));
-                }
-            }
-        }
-    }
-
-    // ragged_group_guard: whether cuBLASLt stays inside the operands of the GEMMs by column group. Every candidate
-    // algorithm of every row bucket's selection contest is launched once on operands that end --guard-bytes bytes
-    // before unmapped address space (a tensor on whole pages whose shared tail page is unmapped for the probe), so a
-    // read or a write further past an operand's end than that is a device fault, whatever the process's memory layout.
-    // A Thor tensor has 128 readable bytes behind it; --guard-bytes=0 (the default) allows none.
-    //   --trial=family   the form BucketedCublasGemm runs: the strided batch at every bucket from kMinStridedBatchRows
-    //                    rows (smaller buckets multiply that many rows of padded copies, so they add nothing)
-    //   --trial=batched  the strided batch at every bucket of --rows rows or more (--rows=8 is the positive control:
-    //                    the batch under kMinStridedBatchRows rows is what faults)
-    //   --trial=dense    the strided batch with the groups' matrices one after another instead of as column blocks
-    //                    (what a gather of the input by group would give), at every bucket of --rows rows or more.
-    //                    An ungrouped case runs too: its one GEMM (the channel-mixing GEMMs of an ungrouped layer)
-    //   --trial=dense_in the inputs as in dense, the output as column blocks (planes and the input's gradient written
-    //                    where the fold and the layer read them)
-    //   --trial=heads    not the cases: attention-shaped batches, a [S, H*D] tensor's heads read as column blocks (the
-    //                    layout a MATMUL over heads reads without a copy), S from 512 rows down to 8, H x D of 8 x 64,
-    //                    16 x 64 and 16 x 128. Forms (--form): qk scores_h = Q_h K_h^T; pv out_h = P_h V_h, written as
-    //                    column blocks; dv dV_h = P_h^T dO_h. Not bucketed: these are the plain MATMUL's strided batches.
-    // The contests themselves do not run (ContestDiagnostics::stopAfterCandidates).
-    // --form=fwd|dx|dw runs one of the three GEMMs (a fault ends the process, so a process a form). Buckets run largest
-    // first. Rows: path,case,dtype,form,trial,rows,stage,text with stage start, ok (text: how many candidates ran) or
-    // error (text: the guarded launch that faulted, or that the contest itself did after them).
-    if (contains(paths, "ragged_group_guard")) {
-        CublasMatrixMultiply& mm = CublasMatrixMultiply::instance();
-        const float one = 1.0f, zero = 0.0f;
-        if (!GuardedDeviceTensor::supported(gpu)) {
-            std::fprintf(stderr, "ragged_group_guard needs CUDA virtual memory support\n");
-            return 2;
-        }
-        const uint64_t quantum = CublasOperandAlignment::of(guard_bytes);
-        if (trial == "heads") {
-            for (DataType dtype : dtypes) {
-                const CublasMatrixMultiply::MatmulDataTypes types =
-                    dtype == DataType::FP32 ? CublasMatrixMultiply::MatmulDataTypes(dtype, dtype, dtype, dtype, DataType::TF32)
-                                            : CublasMatrixMultiply::MatmulDataTypes(dtype, dtype, dtype, dtype);
-                for (const std::pair<int, int> heads : {std::pair<int, int>{8, 64}, std::pair<int, int>{16, 64}, std::pair<int, int>{16, 128}}) {
-                    const int h = heads.first, d = heads.second;
-                    const std::string case_name = "heads_h" + std::to_string(h) + "_d" + std::to_string(d);
-                    const uint64_t most = static_cast<uint64_t>(h) * 512 * 512 + static_cast<uint64_t>(512) * h * d;
-                    GuardedDeviceTensor ga(dtype, most, gpu), gb(dtype, most, gpu), gd(dtype, most, gpu);
-                    std::optional<Tensor> workspace;
-                    std::string launch;
-                    uint64_t ran = 0, skipped = 0;
-                    bool in_guarded_launch = false;
-                    CublasMatrixMultiply::contestDiagnosticsForTests().stopAfterCandidates = true;
-                    CublasMatrixMultiply::contestDiagnosticsForTests().eachCandidate = [&](CublasKernel& kernel) {
-                        const KernelRequirement r = kernel.getCublasKernelRequirement().kernelRequirement;
-                        const uint64_t count = static_cast<uint64_t>(r.batchConfig.batchCount);
-                        const auto storage = [&](int rows, int cols, int ld, int64_t stride) {
-                            return (count - 1) * static_cast<uint64_t>(stride) + static_cast<uint64_t>(rows - 1) * static_cast<uint64_t>(ld) +
-                                   static_cast<uint64_t>(cols);
-                        };
-                        const int d_rows = r.transposeA ? r.colsA : r.rowsA, d_cols = r.transposeB ? r.rowsB : r.colsB;
-                        const TensorSpan a = ga.endingBefore(storage(r.rowsA, r.colsA, r.ldA, r.batchConfig.strideA), guard_bytes, quantum);
-                        const TensorSpan b = gb.endingBefore(storage(r.rowsB, r.colsB, r.ldB, r.batchConfig.strideB), guard_bytes, quantum);
-                        const TensorSpan o = gd.endingBefore(storage(d_rows, d_cols, r.ldD, r.batchConfig.strideD), guard_bytes, quantum);
-                        if (!kernel.getAlgorithmAlignment().satisfiedBy(CublasKernel::operandAlignmentOf(a, b, o, o))) {
-                            ++skipped;
-                            return;
-                        }
-                        const uint64_t workspace_bytes = kernel.getWorkspaceSizeInBytes(gpu);
-                        if (workspace_bytes > 0 && (!workspace.has_value() || workspace->getArraySizeInBytes() < workspace_bytes)) {
-                            workspace = Tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpu), TensorDescriptor(DataType::UINT8, {workspace_bytes}));
-                        }
-                        launch = kernel.toString(gpu);
-                        in_guarded_launch = true;
-                        if (kernel.runWithoutChecks(a, b, o, o, workspace, &one, &zero, stream) != CUBLAS_STATUS_SUCCESS) {
-                            in_guarded_launch = false;
-                            ++skipped;
-                            return;
-                        }
-                        stream.synchronize();
-                        in_guarded_launch = false;
-                        ++ran;
-                    };
-                    for (const char* form : {"qk", "pv", "dv"}) {
-                        if (!guard_form.empty() && guard_form != form) continue;
-                        for (const int rows : {512, 256, 128, 64, 32, 16, 8}) {
-                            const auto row = [&](const char* stage, const std::string& text) {
-                                out.row(format("ragged_group_guard,%s,%s,%s,heads,%d,%s,%s [guard %lu]", case_name.c_str(), dtypeName(dtype), form, rows,
-                                               stage, text.c_str(), static_cast<unsigned long>(guard_bytes)));
-                            };
-                            row("start", "");
-                            ran = skipped = 0;
-                            launch.clear();
-                            const int s_rows = rows, hd = h * d;
-                            const int64_t ss = static_cast<int64_t>(s_rows) * s_rows;
-                            try {
-                                if (std::string(form) == "qk") {
-                                    mm.chooseOptimalStridedBatchedGemmKernel(gpu, s_rows, d, s_rows, d, hd, hd, s_rows, s_rows, false, true, false, types,
-                                                                             CublasStridedBatchConfig::strided(h, d, d, ss, ss));
-                                } else if (std::string(form) == "pv") {
-                                    mm.chooseOptimalStridedBatchedGemmKernel(gpu, s_rows, s_rows, s_rows, d, s_rows, hd, hd, hd, false, false, false, types,
-                                                                             CublasStridedBatchConfig::strided(h, ss, d, d, d));
-                                } else {
-                                    mm.chooseOptimalStridedBatchedGemmKernel(gpu, s_rows, s_rows, s_rows, d, s_rows, hd, hd, hd, true, false, false, types,
-                                                                             CublasStridedBatchConfig::strided(h, ss, d, d, d));
-                                }
-                                throw std::runtime_error("the contest ran: it was to stop after its candidates");
-                            } catch (const CublasMatrixMultiply::ContestStopped&) {
-                                stream.synchronize();
-                                row("ok", format("%lu candidates ran; %lu not run", static_cast<unsigned long>(ran), static_cast<unsigned long>(skipped)));
-                            } catch (const std::exception& e) {
-                                std::string text = std::string(e.what()) +
-                                                   (in_guarded_launch ? " | guarded launch of candidate " + std::to_string(ran + skipped + 1) + ": " + launch
-                                                                      : " | not in a guarded launch: " + std::to_string(ran) + " guarded candidates had run");
-                                const size_t measured = text.find(" kernelTime:");
-                                if (measured != std::string::npos) text.erase(measured);
-                                for (char& ch : text) {
-                                    if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
-                                }
-                                row("error", text);
-                                std::fflush(nullptr);
-                                std::_Exit(3);
-                            }
-                        }
-                    }
-                    CublasMatrixMultiply::contestDiagnosticsForTests().eachCandidate = nullptr;
-                    CublasMatrixMultiply::contestDiagnosticsForTests().stopAfterCandidates = false;
-                }
-            }
-        }
-        const bool dense_output = trial == "dense";
-        const bool dense_batches = dense_output || trial == "dense_in";
-        const bool batched_everywhere = trial == "batched" || dense_batches;
-        for (const RaggedCase& c : ragged_cases) {
-            if (trial == "heads") break;
             if (!only_cases.empty() && !contains(only_cases, c.name)) continue;
             if (c.groups != 1 && c.groups == c.c_in && c.c_out == c.c_in) continue;
-            // An ungrouped case has one GEMM and nothing to interleave: only the dense trial runs it.
-            if (c.groups == 1 && !dense_output) continue;
-            const uint64_t capacity = c.batch * c.max_row, groups = c.groups, cg = c.c_in / groups, n = c.r * (c.c_out / groups);
-            const std::vector<uint64_t> buckets = makeRaggedMatmulCapacityBuckets(capacity);
-            struct Form {
-                const char* name;
-                BucketedCublasGemmRowBinding binding;
-                uint32_t cols_a, other;
-                bool transpose_b;
-            };
-            const std::vector<Form> forms = {
-                {"fwd", BucketedCublasGemmRowBinding::RowsA, static_cast<uint32_t>(cg), static_cast<uint32_t>(n), false},
-                {"dx", BucketedCublasGemmRowBinding::RowsA, static_cast<uint32_t>(n), static_cast<uint32_t>(cg), true},
-                {"dw", BucketedCublasGemmRowBinding::RowsAAndRowsB, static_cast<uint32_t>(cg), static_cast<uint32_t>(n), false},
-            };
-            for (DataType dtype : dtypes) {
-                const CublasMatrixMultiply::MatmulDataTypes types =
-                    dtype == DataType::FP32 ? CublasMatrixMultiply::MatmulDataTypes(dtype, dtype, dtype, dtype, DataType::TF32)
-                                            : CublasMatrixMultiply::MatmulDataTypes(dtype, dtype, dtype, dtype);
-                // Room for the widest operand at full capacity.
-                const uint64_t most = capacity * groups * std::max(cg, n) + c.c_in * n;
-                GuardedDeviceTensor ga(dtype, most, gpu), gb(dtype, most, gpu), gd(dtype, most, gpu);
-                std::optional<Tensor> workspace;
-                std::string launch;
-                uint64_t ran = 0, skipped = 0;
-                bool in_guarded_launch = false;
-                CublasMatrixMultiply::contestDiagnosticsForTests().stopAfterCandidates = true;
-                CublasMatrixMultiply::contestDiagnosticsForTests().eachCandidate = [&](CublasKernel& kernel) {
-                    const KernelRequirement r = kernel.getCublasKernelRequirement().kernelRequirement;
-                    const uint64_t count = static_cast<uint64_t>(r.batchConfig.batchCount);
-                    const auto storage = [&](int rows, int cols, int ld, int64_t stride) {
-                        return (count - 1) * static_cast<uint64_t>(stride) + static_cast<uint64_t>(rows - 1) * static_cast<uint64_t>(ld) + static_cast<uint64_t>(cols);
+            const uint64_t capacity = c.batch * c.max_row;
+            const int cg = static_cast<int>(c.c_in / c.groups), m = static_cast<int>(c.c_out / c.groups);
+            const uint64_t R = c.r, D = static_cast<uint64_t>(c.dilation), pre = D * (R - 1);
+            const int n = static_cast<int>(R) * m;  // the filter's columns a group
+            for (const DTypeCompute& dtype_compute : dtypeComputes(dtypes, gemm_computes)) {
+                const DataType dtype = dtype_compute.dtype;
+                const uint64_t eb = elementBytes(dtype);
+                const uint64_t w_elements = c.c_in * static_cast<uint64_t>(n), w_bytes = w_elements * eb;
+                for (const std::string& epilogue : epilogues) {
+                    const DirectConv1d::Epilogue kernel_epilogue = kernelEpilogue(epilogue, dtype);
+                    const bool derivative = !kernel_epilogue.derivative.empty();
+                    // The backward here takes the derivative at the output; an epilogue that needs z has none.
+                    const bool backward_exists = !derivative || !kernel_epilogue.result_derivative.empty();
+                    // What to time: the caps, or the chunk widths asked for.
+                    struct Variant {
+                        double cap_mib;
+                        uint32_t chunk_taps;
+                        uint32_t contest = 0;  // --contests: which build this is, from 1; 0 without it
+                        bool cold_contests = false;  // --gemm-contest=cold
                     };
-                    const int d_rows = r.transposeA ? r.colsA : r.rowsA, d_cols = r.transposeB ? r.rowsB : r.colsB;
-                    const TensorSpan a = ga.endingBefore(storage(r.rowsA, r.colsA, r.ldA, r.batchConfig.strideA), guard_bytes, quantum);
-                    const TensorSpan b = gb.endingBefore(storage(r.rowsB, r.colsB, r.ldB, r.batchConfig.strideB), guard_bytes, quantum);
-                    const TensorSpan d = gd.endingBefore(storage(d_rows, d_cols, r.ldD, r.batchConfig.strideD), guard_bytes, quantum);
-                    if (!kernel.getAlgorithmAlignment().satisfiedBy(CublasKernel::operandAlignmentOf(a, b, d, d))) {
-                        ++skipped;
-                        return;
+                    std::vector<Variant> variants;
+                    for (const uint32_t taps : chunk_taps_list) variants.push_back(Variant{0.0, taps});
+                    if (variants.empty()) {
+                        for (const double cap_mib : plane_caps_mib) variants.push_back(Variant{cap_mib, 0});
                     }
-                    const uint64_t workspace_bytes = kernel.getWorkspaceSizeInBytes(gpu);
-                    if (workspace_bytes > 0 && (!workspace.has_value() || workspace->getArraySizeInBytes() < workspace_bytes)) {
-                        workspace = Tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpu), TensorDescriptor(DataType::UINT8, {workspace_bytes}));
-                    }
-                    launch = kernel.toString(gpu);
-                    in_guarded_launch = true;
-                    if (kernel.runWithoutChecks(a, b, d, d, workspace, &one, &zero, stream) != CUBLAS_STATUS_SUCCESS) {
-                        in_guarded_launch = false;
-                        ++skipped;
-                        return;
-                    }
-                    stream.synchronize();
-                    in_guarded_launch = false;
-                    ++ran;
-                };
-                for (const Form& f : forms) {
-                    if (!guard_form.empty() && guard_form != f.name) continue;
-                    const bool rows_of_both = f.binding == BucketedCublasGemmRowBinding::RowsAAndRowsB;
-                    // Two groups give the shape of one group's matrices when the case has one group.
-                    const BucketedCublasGemm::ColumnGroupGemm full = BucketedCublasGemm::columnGroupGemm(
-                        capacity, f.binding, static_cast<uint32_t>(std::max<uint64_t>(groups, 2)), f.cols_a, f.other, f.transpose_b);
-                    for (auto bucket_it = buckets.rbegin(); bucket_it != buckets.rend(); ++bucket_it) {
-                        const uint64_t bucket = *bucket_it;
-                        const bool single = groups == 1;
-                        // The family runs the strided batch from kMinStridedBatchRows rows (and padded copies at a
-                        // capacity under it, which read nothing of the operands' own).
-                        if (!batched_everywhere && bucket < BucketedCublasGemm::kMinStridedBatchRows) continue;
-                        if (batched_everywhere && bucket < trial_rows) continue;
-                        const auto row = [&](const char* stage, const std::string& text) {
-                            out.row(format("ragged_group_guard,%s,%s,%s,%s,%lu,%s,%s [guard %lu]", c.name.c_str(), dtypeName(dtype), f.name,
-                                           groups == 1 ? "one_dense_gemm" : single ? "one_gemm_a_group" : dense_batches ? trial.c_str() : "batched", static_cast<unsigned long>(bucket), stage, text.c_str(),
-                                           static_cast<unsigned long>(guard_bytes)));
-                        };
-                        row("start", "");
-                        ran = skipped = 0;
-                        launch.clear();
-                        try {
-                            BucketedCublasGemmShape shape = full.shape;
-                            shape.rowsA = static_cast<int>(bucket);
-                            if (rows_of_both) shape.rowsB = static_cast<int>(bucket);
-                            CublasStridedBatchConfig batch = full.batchConfig;
-                            if (dense_batches) {
-                                // Every matrix is as wide as its leading dimension, and the next starts where it ends.
-                                const int64_t rows = static_cast<int64_t>(bucket), cols_a = f.cols_a, other = f.other;
-                                // dense_in keeps a packed-row output as column blocks (the filter gradient is dense anyway).
-                                const bool blocks_out = !dense_output && !rows_of_both;
-                                shape.ldA = shape.colsA;
-                                shape.ldB = shape.colsB;
-                                if (!blocks_out) shape.ldC = shape.ldD = static_cast<int>(other);
-                                const int64_t stride_d = rows_of_both ? cols_a * other : blocks_out ? other : rows * other;
-                                if (groups > 1) {
-                                    batch = CublasStridedBatchConfig::strided(static_cast<int32_t>(groups), rows * cols_a,
-                                                                              static_cast<int64_t>(shape.rowsB) * shape.colsB, stride_d, stride_d);
-                                }
-                            }
-                            if (single) {
-                                // The second group's pointers are the least aligned of the batch's.
-                                const uint64_t element_bytes = static_cast<uint64_t>(TensorDescriptor::getElementSizeInBytes(dtype));
-                                const auto item = [&](int64_t stride) {
-                                    return stride == 0 ? CublasOperandAlignment::MAX_BYTES
-                                                       : CublasOperandAlignment::of(static_cast<uint64_t>(stride) * element_bytes);
-                                };
-                                const CublasOperandAlignment alignment =
-                                    groups == 1 ? CublasOperandAlignment{}
-                                                : CublasOperandAlignment{item(full.batchConfig.strideA), item(full.batchConfig.strideB),
-                                                                         item(full.batchConfig.strideD), item(full.batchConfig.strideD)};
-                                mm.chooseOptimalGemmKernel(gpu, shape.rowsA, shape.colsA, shape.rowsB, shape.colsB, shape.ldA, shape.ldB, shape.ldC,
-                                                           shape.ldD, shape.transposeA, shape.transposeB, shape.transposeC, types, false, alignment);
-                            } else {
-                                mm.chooseOptimalStridedBatchedGemmKernel(gpu, shape.rowsA, shape.colsA, shape.rowsB, shape.colsB, shape.ldA,
-                                                                         shape.ldB, shape.ldC, shape.ldD, shape.transposeA, shape.transposeB,
-                                                                         shape.transposeC, types, batch);
-                            }
-                            throw std::runtime_error("the contest ran: it was to stop after its candidates");
-                        } catch (const CublasMatrixMultiply::ContestStopped&) {
-                            stream.synchronize();
-                            row("ok", format("%lu candidates ran; %lu not run", static_cast<unsigned long>(ran), static_cast<unsigned long>(skipped)));
-                        } catch (const std::exception& e) {
-                            std::string text = std::string(e.what()) +
-                                               (in_guarded_launch ? " | guarded launch of candidate " + std::to_string(ran + skipped + 1) + ": " + launch
-                                                                  : " | not in a guarded launch: the contest itself; " + std::to_string(ran) +
-                                                                        " guarded candidates had run");
-                            const size_t measured = text.find(" kernelTime:");
-                            if (measured != std::string::npos) text.erase(measured);
-                            for (char& ch : text) {
-                                if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
-                            }
-                            row("error", text);
-                            // The device context is gone: nothing more can run, and nothing can be freed.
-                            std::fflush(nullptr);
-                            std::_Exit(3);
+                    {
+                        std::vector<Variant> regimes;
+                        for (const Variant& variant : variants) {
+                            for (const std::string& regime : gemm_contests) regimes.push_back(Variant{variant.cap_mib, variant.chunk_taps, 0, regime == "cold"});
                         }
+                        variants = std::move(regimes);
                     }
-                }
-                CublasMatrixMultiply::contestDiagnosticsForTests().eachCandidate = nullptr;
-                CublasMatrixMultiply::contestDiagnosticsForTests().stopAfterCandidates = false;
-            }
-        }
-    }
-
-    // ragged_group_buckets: a probe of the GEMMs by column group at every row bucket a layer builds
-    // (BucketedCublasGemm's family for the case's capacity), largest first: the products (fwd), the input's gradient (dx)
-    // and the filter's gradient (dw). For each bucket a row with mode "start" is written before anything runs, then the
-    // selection contest, the selected kernel once on capacity-sized tensors, and a host check: sampled entries against
-    // host sums and, for fwd and dx, every row past the bucket untouched. Then a row with the form as its mode and the
-    // algorithm in stages, or an "error" row. A fault in cuBLASLt ends the process: the last "start" row names the
-    // bucket. us is the contest's time in milliseconds here.
-    if (contains(paths, "ragged_group_buckets")) {
-        CublasMatrixMultiply& mm = CublasMatrixMultiply::instance();
-        const float one = 1.0f, zero = 0.0f;
-        for (const RaggedCase& c : ragged_cases) {
-            if (!only_cases.empty() && !contains(only_cases, c.name)) continue;
-            if (c.groups == 1 || (c.groups == c.c_in && c.c_out == c.c_in)) continue;
-            const uint64_t capacity = c.batch * c.max_row, groups = c.groups, cg = c.c_in / groups, n = c.r * (c.c_out / groups);
-            const std::vector<uint64_t> buckets = makeRaggedMatmulCapacityBuckets(capacity);
-            for (DataType dtype : dtypes) {
-                const CublasMatrixMultiply::MatmulDataTypes types =
-                    dtype == DataType::FP32 ? CublasMatrixMultiply::MatmulDataTypes(dtype, dtype, dtype, dtype, DataType::TF32)
-                                            : CublasMatrixMultiply::MatmulDataTypes(dtype, dtype, dtype, dtype);
-                Tensor x = randomTensor(dtype, {capacity, c.c_in}, stream);
-                Tensor w = randomTensor(dtype, {c.c_in, n}, stream);
-                Tensor p = randomTensor(dtype, {capacity, groups * n}, stream);
-                stream.synchronize();
-                const std::vector<float> hx = hostValues(x, stream), hw = hostValues(w, stream), hp = hostValues(p, stream);
-                struct Form {
-                    const char* mode;
-                    BucketedCublasGemmRowBinding binding;
-                    uint32_t cols_a, other;
-                    bool transpose_b;
-                    const Tensor* a;
-                    const Tensor* b;
-                    std::vector<uint64_t> d_dims;
-                };
-                const std::vector<Form> forms = {
-                    {"fwd", BucketedCublasGemmRowBinding::RowsA, static_cast<uint32_t>(cg), static_cast<uint32_t>(n), false, &x, &w, {capacity, groups * n}},
-                    {"dx", BucketedCublasGemmRowBinding::RowsA, static_cast<uint32_t>(n), static_cast<uint32_t>(cg), true, &p, &w, {capacity, c.c_in}},
-                    {"dw", BucketedCublasGemmRowBinding::RowsAAndRowsB, static_cast<uint32_t>(cg), static_cast<uint32_t>(n), false, &x, &p, {c.c_in, n}},
-                };
-                for (const Form& f : forms) {
-                    if (!contains(modes, std::string(f.mode) == "fwd" ? std::string("fwd") : std::string("bwd"))) continue;
-                    const bool rows_of_both = f.binding == BucketedCublasGemmRowBinding::RowsAAndRowsB;
-                    const BucketedCublasGemm::ColumnGroupGemm full = BucketedCublasGemm::columnGroupGemm(
-                        capacity, f.binding, static_cast<uint32_t>(groups), f.cols_a, f.other, f.transpose_b);
-                    // What the output holds before each run, to see what a run leaves alone.
-                    Tensor d0 = randomTensor(dtype, f.d_dims, stream);
-                    Tensor d = randomTensor(dtype, f.d_dims, stream);
-                    stream.synchronize();
-                    const std::vector<float> hd0 = hostValues(d0, stream);
-                    const uint64_t d_columns = f.d_dims[1];
-                    for (auto bucket_it = buckets.rbegin(); bucket_it != buckets.rend(); ++bucket_it) {
-                        const uint64_t bucket = *bucket_it;
-                        const auto row = [&](const char* mode, double ms, const std::string& text) {
-                            out.row(format("ragged_group_buckets,%s,%s,%s,none,%s,%lu,%lu,%lu,%lu,%d,%lu,%lu,0,%.2f,,,,,,,%s", c.name.c_str(),
-                                           dtypeName(dtype), mode, f.mode, c.batch, c.c_in, c.c_out, c.r, c.dilation, c.groups, bucket, ms,
-                                           text.c_str()));
-                        };
-                        row("start", 0.0, "");
+                    if (contests > 1) {
+                        std::vector<Variant> repeated;
+                        for (const Variant& variant : variants) {
+                            for (uint32_t contest = 1; contest <= contests; ++contest) {
+                                repeated.push_back(Variant{variant.cap_mib, variant.chunk_taps, contest, variant.cold_contests});
+                            }
+                        }
+                        variants = std::move(repeated);
+                    }
+                    for (const Variant& variant : variants) {
+                        const double cap_mib = variant.cap_mib;
+                        uint64_t active = 0;
+                        std::string mix_name;
+                        const std::string cap_name = variant.chunk_taps != 0 ? format("%u taps asked", variant.chunk_taps)
+                                                     : cap_mib < 0.0        ? "rule"
+                                                     : cap_mib == 0.0       ? "whole"
+                                                                            : format("%.0f MiB", cap_mib);
                         try {
-                            BucketedCublasGemmShape shape = full.shape;
-                            shape.rowsA = static_cast<int>(bucket);
-                            if (rows_of_both) shape.rowsB = static_cast<int>(bucket);
-                            stream.synchronize();
-                            const auto select_start = std::chrono::steady_clock::now();
-                            mm.chooseOptimalStridedBatchedGemmKernel(gpu, shape.rowsA, shape.colsA, shape.rowsB, shape.colsB, shape.ldA, shape.ldB,
-                                                                     shape.ldC, shape.ldD, shape.transposeA, shape.transposeB, false, types,
-                                                                     full.batchConfig);
-                            CublasKernel kernel = mm.materializeSelectedGemmKernel(gpu, shape.rowsA, shape.colsA, shape.rowsB, shape.colsB,
-                                                                                   shape.ldA, shape.ldB, shape.ldC, shape.ldD, shape.transposeA,
-                                                                                   shape.transposeB, false, types, true, full.batchConfig);
-                            stream.synchronize();
-                            const double select_ms =
-                                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - select_start).count();
-                            std::optional<Tensor> workspace;
-                            const uint64_t workspace_bytes = kernel.getWorkspaceSizeInBytes(gpu);
-                            if (workspace_bytes > 0) {
-                                workspace = Tensor(TensorPlacement(TensorPlacement::MemDevices::GPU, gpu),
-                                                   TensorDescriptor(DataType::UINT8, {workspace_bytes}));
+                            RaggedMixConv1dSpec spec;
+                            spec.dtype = spec.output_dtype = dtype;
+                            spec.capacity = capacity;
+                            spec.input_channels = c.c_in;
+                            spec.output_channels = c.c_out;
+                            spec.groups = static_cast<uint32_t>(c.groups);
+                            spec.kernel_width = static_cast<uint32_t>(R);
+                            spec.dilation = static_cast<uint32_t>(D);
+                            spec.pre_padding = static_cast<uint32_t>(pre);
+                            spec.epilogue = kernel_epilogue;
+                            spec.gemm_compute_dtype = dtype_compute.gemm_compute;
+                            spec.cold_gemm_contests = variant.cold_contests;
+                            spec.chunk_taps = variant.chunk_taps;
+                            // The rule's cap is by direction.
+                            const auto capFor = [&](bool backward_direction) {
+                                return cap_mib < 0.0 ? mixConv1dPlaneCapBytes(gpu, backward_direction, c.c_in / c.groups)
+                                                     : static_cast<uint64_t>(cap_mib * 1048576.0);
+                            };
+
+                            const bool run_forward = contains(modes, "fwd") || contains(modes, "bwd");  // the backward's check reads y
+                            const bool run_backward = contains(modes, "bwd") && backward_exists;
+                            // A build of --contests holds its GEMM contests anew; kernels already built keep theirs.
+                            if (variant.contest != 0) CublasMatrixMultiply::instance().clearOptimalKernelSelectionCacheForTests();
+                            const auto setup_start = std::chrono::steady_clock::now();
+                            std::unique_ptr<RaggedMixConv1dForward> forward_engine;
+                            std::unique_ptr<RaggedMixConv1dBackward> backward_engine;
+                            if (run_forward) {
+                                spec.plane_cap_bytes = capFor(false);
+                                forward_engine = std::make_unique<RaggedMixConv1dForward>(spec, false, gpu);
                             }
-                            d.copyFromAsync(d0, stream);
-                            stream.synchronize();
-                            if (kernel.runWithoutChecks(*f.a, *f.b, d, d, workspace, &one, &zero, stream) != CUBLAS_STATUS_SUCCESS) {
-                                throw std::runtime_error("cuBLASLt returned a failure");
+                            if (run_backward) {
+                                spec.plane_cap_bytes = capFor(true);
+                                backward_engine = std::make_unique<RaggedMixConv1dBackward>(spec, RaggedMixConv1dBackward::Gradients{}, gpu);
                             }
                             stream.synchronize();
-                            const std::vector<float> hd = hostValues(d, stream);
-                            // Rows past the bucket are untouched (the packed-row outputs).
-                            if (!rows_of_both) {
-                                for (uint64_t i = bucket * d_columns; i < hd.size(); ++i) {
-                                    if (std::memcmp(&hd[i], &hd0[i], sizeof(float)) != 0) {
-                                        throw std::runtime_error(format("row %lu column %lu, past the bucket, was written",
-                                                                        static_cast<unsigned long>(i / d_columns),
-                                                                        static_cast<unsigned long>(i % d_columns)));
+                            double setup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - setup_start).count();
+                            const size_t kernels = (forward_engine ? forward_engine->kernelCount() : 0) + (backward_engine ? backward_engine->kernelCount() : 0);
+
+                            Tensor bias = randomTensor(dtype, {c.c_out}, stream);
+                            Tensor dbias = randomTensor(DataType::FP32, {c.c_out}, stream);
+                            const std::vector<Tensor> operands = epilogue != "none" ? std::vector<Tensor>{bias} : std::vector<Tensor>{};
+                            const bool bias_gradient = backward_engine && backward_engine->biasGradient();
+                            const uint64_t scratch_bytes =
+                                std::max<uint64_t>(forward_engine ? forward_engine->scratchBytes() : 0, backward_engine ? backward_engine->scratchBytes() : 0);
+                            Tensor scratch(gpu_placement, TensorDescriptor(DataType::UINT8, {std::max<uint64_t>(scratch_bytes, 1)}));
+                            struct Set {
+                                Tensor x, w, y, dy, dx, dw;
+                            };
+                            std::vector<Set> sets;
+                            const uint64_t set_bytes = (run_backward ? 2 : 1) * (capacity * (c.c_in + c.c_out) * eb + w_bytes);
+                            for (size_t i = 0; i < instancesFor(set_bytes, l2_bytes); ++i) {
+                                Set set{randomTensor(dtype, {capacity, c.c_in}, stream), randomTensor(dtype, {c.c_in, static_cast<uint64_t>(n)}, stream),
+                                        randomTensor(dtype, {capacity, c.c_out}, stream), Tensor(), Tensor(), Tensor()};
+                                if (run_backward) {
+                                    set.dy = randomTensor(dtype, {capacity, c.c_out}, stream);
+                                    set.dx = randomTensor(dtype, {capacity, c.c_in}, stream);
+                                    set.dw = randomTensor(dtype, {c.c_in, static_cast<uint64_t>(n)}, stream);
+                                }
+                                sets.push_back(std::move(set));
+                            }
+                            stream.synchronize();
+
+                            for (const std::string& mix : length_mixes) {
+                                mix_name = mix;
+                                const std::vector<uint64_t> lengths = rowLengths(mix, c.batch, c.max_row, 1813);
+                                std::vector<uint64_t> host_offsets(c.batch + 1, 0);
+                                for (uint64_t b = 0; b < c.batch; ++b) host_offsets[b + 1] = host_offsets[b] + lengths[b];
+                                active = host_offsets.back();
+                                Tensor offsets = raggedOffsets(host_offsets, c.max_row, stream);
+                                // The two directions may cut the taps differently (the rule's caps).
+                                const auto layoutOf = [&](const RaggedMixConv1dBucket& bucket) {
+                                    return format(
+                                        "%u chunks of %u taps (last %u) at the bucket of %lu rows; planes %.1f MiB; cap %s; %zu kernels; operands %s; gemm %s",
+                                        bucket.chunks.chunks, bucket.chunks.chunk_taps, bucket.chunks.last_taps, bucket.rows,
+                                        static_cast<double>(bucket.rows * bucket.chunks.chunk_taps * c.c_out * eb) / 1048576.0, cap_name.c_str(), kernels,
+                                        variant.cold_contests ? "cold" : "reused", dtype_compute.name.c_str());
+                                };
+                                const RaggedMixConv1dBucket forward_bucket = forward_engine ? forward_engine->bucketFor(active) : RaggedMixConv1dBucket{};
+                                const RaggedMixConv1dBucket backward_bucket = backward_engine ? backward_engine->bucketFor(active) : RaggedMixConv1dBucket{};
+                                const uint64_t chunks = backward_bucket.chunks.chunks;
+
+                                const auto forward = [&](Set& set) {
+                                    forward_engine->run(set.x, offsets, set.w, operands, set.y, nullptr, scratch, active, c.batch, stream);
+                                };
+                                const auto backward = [&](Set& set) {
+                                    backward_engine->run(set.y, set.dy, set.x, offsets, set.w, operands, &set.dx, &set.dw, bias_gradient ? &dbias : nullptr,
+                                                         scratch, active, c.batch, stream);
+                                };
+
+                                if (dtype == DataType::FP32 || dtype == DataType::BF16 || dtype == DataType::FP16) {
+                                    // Sampled entries against host sums, on the first set, at every lengths mix: the mixes that
+                                    // do not fill their bucket are the ones with zeroed tails.
+                                    Set& set = sets[0];
+                                    forward(set);
+                                    if (run_backward) backward(set);
+                                    stream.synchronize();
+                                    const std::vector<float> hx = hostValues(set.x, stream), hw = hostValues(set.w, stream), hy = hostValues(set.y, stream);
+                                    const std::vector<float> hb = hostValues(bias, stream);
+                                    std::vector<uint64_t> row_begin(active), row_end(active);
+                                    for (uint64_t b = 0; b < c.batch; ++b) {
+                                        for (uint64_t t = host_offsets[b]; t < host_offsets[b + 1]; ++t) {
+                                            row_begin[t] = host_offsets[b];
+                                            row_end[t] = host_offsets[b + 1];
+                                        }
+                                    }
+                                    const auto inRow = [&](uint64_t t, int64_t position) {
+                                        return position >= static_cast<int64_t>(row_begin[t]) && position < static_cast<int64_t>(row_end[t]);
+                                    };
+                                    const auto require = [&](const char* what, double got, double want, double magnitude, double relative) {
+                                        if (!(std::abs(got - want) <= relative * magnitude + 1e-3)) {
+                                            throw std::runtime_error(format("wrong %s: %g for %g (terms of %g)", what, got, want, magnitude));
+                                        }
+                                    };
+                                    std::mt19937_64 rng(1895);
+                                    for (int sample = 0; sample < 48 && active > 0; ++sample) {
+                                        const uint64_t t = rng() % active, co = rng() % c.c_out, group = co / m, column = co % m;
+                                        double total = 0.0, magnitude = 0.0;
+                                        for (uint64_t k = 0; k < R; ++k) {
+                                            const int64_t position = static_cast<int64_t>(t) - static_cast<int64_t>(pre) + static_cast<int64_t>(k * D);
+                                            if (!inRow(t, position)) continue;
+                                            for (int ci = 0; ci < cg; ++ci) {
+                                                const uint64_t channel = group * cg + ci;
+                                                const double term = static_cast<double>(hx[static_cast<uint64_t>(position) * c.c_in + channel]) * hw[channel * n + k * m + column];
+                                                total += term;
+                                                magnitude += std::abs(term);
+                                            }
+                                        }
+                                        if (epilogue != "none") total += hb[co];
+                                        if (epilogue == "bias_relu") total = std::max(total, 0.0);
+                                        if (epilogue == "none" || epilogue == "bias_relu") require("output", hy[t * c.c_out + co], total, magnitude + 1.0, 2e-2);
+                                    }
+                                    if (run_backward) {
+                                        const std::vector<float> hdy = hostValues(set.dy, stream), hdx = hostValues(set.dx, stream);
+                                        const std::vector<float> hdw = hostValues(set.dw, stream), hdb = hostValues(dbias, stream);
+                                        const auto dz = [&](uint64_t t, uint64_t co) {
+                                            return derivative && !(hy[t * c.c_out + co] > 0.0f) ? 0.0 : static_cast<double>(hdy[t * c.c_out + co]);
+                                        };
+                                        for (int sample = 0; sample < 48 && active > 0; ++sample) {
+                                            // dX[t, channel]: the outputs that read value t, over the group's output channels.
+                                            const uint64_t t = rng() % active, channel = rng() % c.c_in, group = channel / cg;
+                                            double total = 0.0, magnitude = 0.0;
+                                            for (uint64_t k = 0; k < R; ++k) {
+                                                const int64_t reader = static_cast<int64_t>(t) + static_cast<int64_t>(pre) - static_cast<int64_t>(k * D);
+                                                if (!inRow(t, reader)) continue;
+                                                for (int column = 0; column < m; ++column) {
+                                                    const double term = dz(static_cast<uint64_t>(reader), group * m + column) * hw[channel * n + k * m + column];
+                                                    total += term;
+                                                    magnitude += std::abs(term);
+                                                }
+                                            }
+                                            // dX is added to once a chunk in its own dtype.
+                                            require("input gradient", hdx[t * c.c_in + channel], total, magnitude + 1.0, 2e-2 + 5e-3 * static_cast<double>(chunks));
+                                        }
+                                        for (int sample = 0; sample < 24 && active > 0; ++sample) {
+                                            // dW[channel, k m + column]: every output whose tap k is in its row.
+                                            const uint64_t channel = rng() % c.c_in, k = rng() % R, column = rng() % m, co = (channel / cg) * m + column;
+                                            double total = 0.0, magnitude = 0.0;
+                                            for (uint64_t t = 0; t < active; ++t) {
+                                                const int64_t position = static_cast<int64_t>(t) - static_cast<int64_t>(pre) + static_cast<int64_t>(k * D);
+                                                if (!inRow(t, position)) continue;
+                                                const double term = dz(t, co) * hx[static_cast<uint64_t>(position) * c.c_in + channel];
+                                                total += term;
+                                                magnitude += std::abs(term);
+                                            }
+                                            require("filter gradient", hdw[channel * n + k * m + column], total, magnitude + 1.0, 2e-2);
+                                        }
+                                        if (bias_gradient) {
+                                            for (int sample = 0; sample < 8; ++sample) {
+                                                const uint64_t co = rng() % c.c_out;
+                                                double total = 0.0, magnitude = 0.0;
+                                                for (uint64_t t = 0; t < active; ++t) {
+                                                    total += dz(t, co);
+                                                    magnitude += std::abs(dz(t, co));
+                                                }
+                                                require("bias gradient", hdb[co], total, magnitude + 1.0, 1e-3);
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                            std::mt19937_64 rng(1879 + bucket);
-                            for (int sample = 0; sample < 32; ++sample) {
-                                const uint64_t j = rng() % groups;
-                                double sum = 0.0, magnitude = 0.0, got = 0.0;
-                                if (std::string(f.mode) == "fwd") {
-                                    const uint64_t r = rng() % bucket, q = rng() % n;
-                                    for (uint64_t k = 0; k < cg; ++k) {
-                                        const double term = static_cast<double>(hx[r * c.c_in + j * cg + k]) * hw[(j * cg + k) * n + q];
-                                        sum += term;
-                                        magnitude += std::abs(term);
+
+                                size_t next = 0;
+                                const uint64_t x_bytes = active * c.c_in * eb, y_bytes = active * c.c_out * eb;
+                                const uint64_t fmas = active * c.c_out * (c.c_in / c.groups) * c.r;
+                                const auto timeRow = [&](const char* mode, const RaggedMixConv1dBucket& bucket, std::string picks,
+                                                         const std::function<void()>& run, uint64_t bytes, uint64_t row_fmas) {
+                                    for (char& ch : picks) {
+                                        if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
                                     }
-                                    got = hd[r * groups * n + j * n + q];
-                                } else if (std::string(f.mode) == "dx") {
-                                    const uint64_t r = rng() % bucket, k = rng() % cg;
-                                    for (uint64_t q = 0; q < n; ++q) {
-                                        const double term = static_cast<double>(hp[r * groups * n + j * n + q]) * hw[(j * cg + k) * n + q];
-                                        sum += term;
-                                        magnitude += std::abs(term);
-                                    }
-                                    got = hd[r * c.c_in + j * cg + k];
-                                } else {
-                                    const uint64_t k = rng() % cg, q = rng() % n;
-                                    for (uint64_t r = 0; r < bucket; ++r) {
-                                        const double term = static_cast<double>(hx[r * c.c_in + j * cg + k]) * hp[r * groups * n + j * n + q];
-                                        sum += term;
-                                        magnitude += std::abs(term);
-                                    }
-                                    got = hd[(j * cg + k) * n + q];
+                                    const std::string layout =
+                                        layoutOf(bucket) + (variant.contest != 0 ? format("; contest %u of %u", variant.contest, contests) : std::string()) +
+                                        "; picks " + picks;
+                                    const double us = medianMicroseconds(run, stream);
+                                    const double host_us = hostMicroseconds(run, stream);
+                                    const double tbps = static_cast<double>(bytes) / (us * 1e6);
+                                    const double tflops = 2.0 * static_cast<double>(row_fmas) / (us * 1e6);
+                                    out.row(format("ragged_mix_chunked,%s,%s,%s,%s,%s,%lu,%lu,%lu,%lu,%d,%lu,%lu,%u,%.2f,%.3f,%.2f,,%.1f,%.1f,%zu,%s",
+                                                   c.name.c_str(), dtypeName(dtype), mode, epilogue.c_str(), mix.c_str(), c.batch, c.c_in, c.c_out, c.r,
+                                                   c.dilation, c.groups, active, bucket.chunks.chunk_taps, us, tbps, tflops, host_us, setup_ms, sets.size(),
+                                                   layout.c_str()));
+                                    summary.push_back(format("ragged_mix_chunked %-18s %s %-3s %-9s %-7s: %9.2f us, %6.3f TB/s, %7.2f TFLOP/s, host %.1f us, %s",
+                                                             c.name.c_str(), dtypeName(dtype), mode, epilogue.c_str(), mix.c_str(), us, tbps, tflops, host_us,
+                                                             layout.c_str()));
+                                };
+                                if (contains(modes, "fwd")) {
+                                    timeRow("fwd", forward_bucket, forward_engine->gemmDescription(active), [&]() { forward(sets[next++ % sets.size()]); },
+                                            x_bytes + w_bytes + y_bytes, fmas);
                                 }
-                                if (!(std::abs(got - sum) <= 2e-2 * magnitude + 1e-3)) {
-                                    throw std::runtime_error(format("wrong result in group %lu: %g for %g", static_cast<unsigned long>(j), got, sum));
+                                if (run_backward) {
+                                    timeRow("bwd", backward_bucket, backward_engine->gemmDescription(active),
+                                            [&]() { backward(sets[next++ % sets.size()]); }, 2 * x_bytes + 2 * w_bytes + y_bytes, 2 * fmas);
                                 }
+                                setup_ms = 0.0;  // building the convolution is the first mix's
                             }
-                            std::string algorithm = kernel.toString(gpu);
-                            const size_t measured = algorithm.find(" kernelTime:");
-                            if (measured != std::string::npos) algorithm.erase(measured);
-                            for (char& ch : algorithm) {
-                                if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
-                            }
-                            row(f.mode, select_ms, algorithm);
                         } catch (const std::exception& e) {
-                            std::string reason = e.what();
+                            std::printf("# ragged_mix_chunked %s %s %s %s cap %s: %s\n", c.name.c_str(), dtypeName(dtype), epilogue.c_str(),
+                                        mix_name.c_str(), cap_name.c_str(), e.what());
+                            std::string reason = format("cap %s: %s", cap_name.c_str(), e.what());
                             for (char& ch : reason) {
                                 if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
                             }
-                            row("error", 0.0, reason);
+                            out.row(format("ragged_mix_chunked,%s,%s,error,%s,%s,%lu,%lu,%lu,%lu,%d,%lu,%lu,0,,,,,,,,%s", c.name.c_str(), dtypeName(dtype),
+                                           epilogue.c_str(), mix_name.c_str(), c.batch, c.c_in, c.c_out, c.r, c.dilation, c.groups, active, reason.c_str()));
                         }
                     }
                 }

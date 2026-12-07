@@ -83,6 +83,23 @@ struct CublasOperandAlignment {
     bool operator==(const CublasOperandAlignment &other) const = default;
 };
 
+// Which operands of a GEMM are the same memory on every launch: a scratch buffer that is written and read again, an
+// input that a run of launches reads. In Thor's operand order. The selection contest times its candidates accordingly:
+// a reused operand stays on one instance, where the others rotate over more memory than L2 holds. It is part of a
+// selection's key, because the ranking depends on it: kernels that tie on cold operands were up to 24 % apart where
+// the output stays in L2 (the chunked ragged Conv1D, plans/Thor_Convolution1d_Redo_Log86). The default, nothing
+// reused, is the contest on cold operands.
+struct CublasOperandReuse {
+    bool a = false;
+    bool b = false;
+    bool c = false;
+    bool d = false;
+
+    bool any() const { return a || b || c || d; }
+
+    bool operator==(const CublasOperandReuse &other) const = default;
+};
+
 // Sets the four MIN_ALIGNMENT search preferences, so heuristics only return algorithms whose
 // alignment requirement the operands meet. `alignment` is in cuBLASLt operand order (see swappedAB).
 inline cublasStatus_t setCublasLtOperandAlignmentPreferences(cublasLtMatmulPreference_t preference,
@@ -148,7 +165,8 @@ struct KernelRequirement {
                       const int ldD,
                       const bool allowWorkspace,
                       const CublasStridedBatchConfig batchConfig = CublasStridedBatchConfig::single(),
-                      const CublasOperandAlignment alignment = CublasOperandAlignment{})
+                      const CublasOperandAlignment alignment = CublasOperandAlignment{},
+                      const CublasOperandReuse reuse = CublasOperandReuse{})
         : gpuType(gpuType),
           rowsA(rowsA),
           colsA(colsA),
@@ -163,7 +181,8 @@ struct KernelRequirement {
           ldD(ldD),
           allowWorkspace(allowWorkspace),
           batchConfig(batchConfig),
-          alignment(alignment) {
+          alignment(alignment),
+          reuse(reuse) {
         THOR_THROW_IF_FALSE(rowsA > 0);
         THOR_THROW_IF_FALSE(colsA > 0);
         THOR_THROW_IF_FALSE(rowsB > 0);
@@ -213,18 +232,19 @@ struct KernelRequirement {
     const bool allowWorkspace;
     const CublasStridedBatchConfig batchConfig;
     const CublasOperandAlignment alignment;
+    const CublasOperandReuse reuse;
 
     // A copy of this requirement for operands with the given alignment.
     KernelRequirement withAlignment(const CublasOperandAlignment &operandAlignment) const {
         return KernelRequirement(gpuType, rowsA, colsA, rowsB, colsB, transposeA, transposeB, transposeC, ldA, ldB, ldC, ldD,
-                                 allowWorkspace, batchConfig, operandAlignment);
+                                 allowWorkspace, batchConfig, operandAlignment, reuse);
     }
 
     bool operator==(const KernelRequirement &other) const {
         return gpuType == other.gpuType && rowsA == other.rowsA && colsA == other.colsA && rowsB == other.rowsB && colsB == other.colsB &&
                transposeA == other.transposeA && transposeB == other.transposeB && transposeC == other.transposeC && ldA == other.ldA &&
                ldB == other.ldB && ldC == other.ldC && ldD == other.ldD && allowWorkspace == other.allowWorkspace &&
-               batchConfig == other.batchConfig && alignment == other.alignment;
+               batchConfig == other.batchConfig && alignment == other.alignment && reuse == other.reuse;
     }
 
     bool operator<(const KernelRequirement &other) const {
@@ -257,6 +277,7 @@ struct hash<KernelRequirement> {
         hashValue = (hashValue ^ (hash<int64_t>()(k.batchConfig.strideD))) << 1;
         hashValue = (hashValue ^ (hash<uint64_t>()((uint64_t(k.alignment.a) << 48) ^ (uint64_t(k.alignment.b) << 32) ^
                                                     (uint64_t(k.alignment.c) << 16) ^ uint64_t(k.alignment.d)))) << 1;
+        hashValue = (hashValue ^ (hash<int>()((int(k.reuse.a) << 3) | (int(k.reuse.b) << 2) | (int(k.reuse.c) << 1) | int(k.reuse.d)))) << 1;
         hashValue = hashValue ^ hash<std::string>()(k.gpuType);
 
         return hashValue;

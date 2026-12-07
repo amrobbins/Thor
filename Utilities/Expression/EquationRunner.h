@@ -13,13 +13,11 @@ namespace ThorImplementation {
 
 class EquationRunner {
    public:
-    // numElements is the element count the flat kernel covers: by default the largest output's. A padded ragged
-    // pointwise stage gives its selected width's B*C*W, over outputs that are its reserved storage.
+    // A flat kernel covers the largest output's elements.
     static void run(const std::shared_ptr<CompiledEquation>& compiledEquation,
                     const std::vector<RuntimeInputValue>& inputs,
                     const std::vector<Tensor>& outputs,
-                    Stream& stream,
-                    std::optional<uint64_t> numElements = std::nullopt);
+                    Stream& stream);
 
     // runtimeScalarValues: the values of the RuntimeScalarFp32 slots, in slot order, in place of whatever `inputs`
     // holds in those slots, so a caller with per-launch values need not copy `inputs`. One value per such slot.
@@ -27,7 +25,6 @@ class EquationRunner {
                     const std::vector<RuntimeInputValue>& inputs,
                     const std::vector<Tensor>& outputs,
                     Stream& stream,
-                    std::optional<uint64_t> numElements,
                     std::span<const float> runtimeScalarValues);
 };
 

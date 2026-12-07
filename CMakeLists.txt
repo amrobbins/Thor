@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.28)
 # CUDA language is enabled. Thor intentionally still uses host nvcc for local
 # builds. The CUDA runtime libraries come from the exact Python wheel stack.
 # Host CUDA Toolkit headers are used only to compile Thor's AOT C++/CUDA code;
-# runtime NVRTC JIT uses CUDA 13.3's bundled headers from the resolved NVRTC
+# runtime NVRTC JIT uses the bundled headers of the resolved NVRTC
 # wheel/libnvrtc-builtins stack so installed wheels do not require host CUDA
 # headers and local source-tree testing matches wheel runtime behavior.
 option(THOR_USE_PROJECT_VENV "Use project .venv Python when present" ON)
@@ -175,7 +175,7 @@ endif ()
 # ============================================================
 # C++23 host compiler bootstrap
 # ============================================================
-# CUDA 13.3 requires a C++23-capable host compiler for nvcc's C++23 mode.
+# CUDA 13.3+ requires a C++23-capable host compiler for nvcc's C++23 mode.
 # On Ubuntu 24.04 the system default may still be GCC 13 even when GCC 14 is
 # installed side by side. Prefer the versioned GCC 14 toolchain for a clean
 # build unless the caller selected compilers explicitly through CMake or the
@@ -388,8 +388,9 @@ set_property(
 )
 
 # Do not require /usr/local/cuda to be a valid symlink. Prefer an explicitly
-# requested compiler, then CUDA_HOME/CUDA_PATH, then the versioned CUDA 13.3
-# install path, and finally PATH. Setting this before project() avoids CMake
+# requested compiler, then CUDA_HOME/CUDA_PATH, then the install path of the
+# Python stack's CUDA family (for example /usr/local/cuda-13.5), then
+# /usr/local/cuda-13 and /usr/local/cuda, and finally PATH. Setting this before project() avoids CMake
 # caching a stale /usr/local/cuda/bin/nvcc path.
 if (NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})
     set(_thor_nvcc_hints "")
@@ -399,9 +400,11 @@ if (NOT DEFINED CMAKE_CUDA_COMPILER AND NOT DEFINED ENV{CUDACXX})
     if (DEFINED ENV{CUDA_PATH} AND NOT "$ENV{CUDA_PATH}" STREQUAL "")
         list(APPEND _thor_nvcc_hints "$ENV{CUDA_PATH}/bin")
     endif ()
+    if (THOR_CUDA_STACK STREQUAL "python")
+        list(APPEND _thor_nvcc_hints "/usr/local/cuda-${THOR_PYTHON_CUDA_VERSION}/bin")
+    endif ()
     list(APPEND _thor_nvcc_hints
             "/usr/local/cuda-13/bin"
-            "/usr/local/cuda-13.3/bin"
             "/usr/local/cuda/bin"
     )
 
@@ -527,7 +530,7 @@ set(CMAKE_CXX_COMPILER_LAUNCHER ccache)
 set(CMAKE_CUDA_COMPILER_LAUNCHER ccache)
 
 # ============================================================
-# CUDA 13.3 / CompileIQ settings
+# CUDA / CompileIQ settings
 # ============================================================
 set(THOR_CUDA_CXX_STANDARD 23 CACHE STRING "C++ dialect used for CUDA translation units and NVRTC generated kernels")
 set_property(CACHE THOR_CUDA_CXX_STANDARD PROPERTY STRINGS 23)
@@ -541,7 +544,7 @@ set(
 
 if (CMAKE_CUDA_COMPILER_VERSION VERSION_LESS THOR_MIN_CUDA_TOOLKIT_VERSION)
     message(FATAL_ERROR
-            "Thor now requires CUDA ${THOR_MIN_CUDA_TOOLKIT_VERSION}+ for CUDA 13.3 libraries, C++23 CUDA, and CompileIQ ACF support. "
+            "Thor requires CUDA ${THOR_MIN_CUDA_TOOLKIT_VERSION}+ for C++23 CUDA, NVRTC bundled headers, and CompileIQ ACF support. "
             "Detected CUDA compiler ${CMAKE_CUDA_COMPILER_VERSION} at ${CMAKE_CUDA_COMPILER}.")
 endif ()
 
@@ -1376,7 +1379,8 @@ if (THOR_CUDA_STACK STREQUAL "python")
     set(THOR_NVRTC_BUNDLED_HEADERS_DIR
             "${CMAKE_BINARY_DIR}/generated/thor_nvrtc_bundled_headers/cuda-${THOR_PYTHON_CUDA_VERSION}"
             CACHE PATH
-            "Directory where NVRTC should install/use bundled CUDA headers for source-tree JIT")
+            "Directory where NVRTC should install/use bundled CUDA headers for source-tree JIT"
+            FORCE)
 
     set(THOR_CUDA_INCLUDE_DIRS
             "${THOR_CUDA_INCLUDE_DIR}"
@@ -1879,9 +1883,8 @@ add_custom_target(check-release-shared-ownership
 )
 
 # M11 expression materialization/broadcast production gate. This intentionally
-# gathers the structural contract tests, runtime output-ownership checks, explicit
-# dense/ragged broadcast tests, and retained-ragged T9A/B/C coverage into one
-# qualification target before T9D. The disabled preflight prevents a GPU-less
+# gathers the structural contract tests, runtime output-ownership checks and explicit
+# dense/ragged broadcast tests into one qualification target. The disabled preflight prevents a GPU-less
 # machine from passing the gate merely because CUDA-backed tests skipped.
 set(THOR_MATERIALIZATION_BROADCAST_GTEST_FILTER
         "MaterializationBroadcastProductionGate.*:
@@ -1905,11 +1908,7 @@ EinsumLayer.BackwardExpandsSingletonAndTargetOnlyAxes:
 EinsumLayer.BackwardRestoresForwardReducedTargetOnlyAxis:
 EinsumLayer.BackwardReducesEquationBroadcastBackToSingletonOperandExtent:
 RaggedExpression.BroadcastParameterGradientReducesOnlyAuthoritativePackedRows:
-RaggedExpression.SegmentSumAndMeanAutodiffLowerThroughSegmentedBroadcast:
-RaggedExpression.CausalConv1dT9A*:
-RaggedExpression.CausalConv1dT9B*:
-RaggedExpression.CausalConv1dM7*:
-RaggedExpression.CausalConv1dT9C*")
+RaggedExpression.SegmentSumAndMeanAutodiffLowerThroughSegmentedBroadcast")
 string(REPLACE "\n" "" THOR_MATERIALIZATION_BROADCAST_GTEST_FILTER "${THOR_MATERIALIZATION_BROADCAST_GTEST_FILTER}")
 
 add_custom_target(check-materialization-broadcast-cpp
@@ -1923,39 +1922,12 @@ add_custom_target(check-materialization-broadcast-cpp
         VERBATIM
 )
 
-# T10 retained-ragged training production gate. T9A-T9G establish the individual
-# correctness/ownership/runtime-family contracts; the T10 tests add mixed-dtype,
-# grouped/depthwise multilayer qualification and an explicit retained-vs-packed
-# timing comparison. The disabled preflight prevents a GPU-less machine from
-# passing the gate because the ordinary CUDA tests skipped.
-set(THOR_RETAINED_RAGGED_TRAINING_GTEST_FILTER
-        "RetainedRaggedTrainingProductionGate.DISABLED_RequiresCudaDevice:
-RaggedExpression.*T9*:
-RaggedExpression.CausalConv1dM7*:
-RaggedExpression.*T10*:
-RaggedCapacityPerformance.*T10*")
-string(REPLACE "\n" "" THOR_RETAINED_RAGGED_TRAINING_GTEST_FILTER "${THOR_RETAINED_RAGGED_TRAINING_GTEST_FILTER}")
-
-add_custom_target(check-retained-ragged-training-production-gate
-        COMMAND ${CMAKE_COMMAND} -E env
-        "THOR_T10_RETAINED_RAGGED_TRAINING_GATE=1"
-        $<TARGET_FILE:thor_tests>
-        --gtest_color=yes
-        --gtest_also_run_disabled_tests
-        "--gtest_filter=${THOR_RETAINED_RAGGED_TRAINING_GTEST_FILTER}"
-        DEPENDS thor_tests
-        USES_TERMINAL
-        COMMENT "Thor: running T10 retained-ragged training production qualification"
-        VERBATIM
-)
-
 # R11D rank-1 ragged support closure qualification. This gathers the canonical boundary,
 # public API, partition-preservation, poisoned-tail, changing-runtime-extent,
 # save/load/clone, mixed-attention and representative backward regressions into
 # one executable contract gate. The disabled preflight prevents a GPU-less
 # machine from passing because constituent CUDA tests skipped. R11D gathers the
 # shipped rank-1 ragged surface here rather than duplicating its numerical tests.
-# The heavier retained-Conv1D performance qualification remains its own gate.
 set(THOR_RAGGED_SUPPORT_CONTRACT_GTEST_FILTER
         "RaggedSupportContract.*:
 RaggedTensorApi.*:
@@ -2566,6 +2538,19 @@ target_link_libraries(thor_attention_selection_benchmark PRIVATE Thor ${THOR_CUD
 target_link_libraries(thor_attention_selection_benchmark PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(thor_attention_selection_benchmark PRIVATE PkgConfig::LIBURING)
 target_compile_options(thor_attention_selection_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+add_executable(thor_library_support_probe EXCLUDE_FROM_ALL
+        benchmarks/LibrarySupportProbe.cpp
+)
+thor_apply_linker_settings(thor_library_support_probe)
+target_link_libraries(thor_library_support_probe PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_library_support_probe PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_library_support_probe PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_library_support_probe PRIVATE
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0 -ggdb>

@@ -43,17 +43,6 @@ inline constexpr RaggedPartitionRequirement kRaggedMatmulCapacitySelectionPartit
 [[nodiscard]] std::vector<uint64_t> makeRaggedMatmulCapacityBuckets(uint64_t fullCapacityRows);
 
 /**
- * The same schedule with no bucket under minBucketRows: its smallest bucket is minBucketRows (or the full capacity,
- * when that is smaller), then the schedule's buckets above it. A GEMM that must not be given fewer rows uses it, and
- * so does the SANITIZE_PACKED_TAIL stage that prepares the GEMM's operands, so both select the same bucket.
- *
- * Examples with minBucketRows 128:
- *   66   -> {66}
- *   1000 -> {128, 256, 512, 768, 1000}
- */
-[[nodiscard]] std::vector<uint64_t> makeRaggedMatmulCapacityBuckets(uint64_t fullCapacityRows, uint64_t minBucketRows);
-
-/**
  * Build the packed-row capacity classes used by ragged RMSNorm.
  *
  * RMSNorm mirrors the GEMM bucket schedule exactly.  Global cuDNN state is

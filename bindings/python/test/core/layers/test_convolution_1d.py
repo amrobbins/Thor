@@ -236,7 +236,9 @@ def test_conv1d_accepts_ragged_input_and_preserves_logical_geometry():
     assert arch["row_partition"]["id"] == x.offsets.get_id()
     assert arch["inputs"][0]["dimensions"] == [48, 8]
     assert arch["outputs"][0]["dimensions"] == [48, 12]
-    assert arch["parameters"]["weights"]["shape"] == [12, 2, 5]
+    # Grouped, not depthwise: a GEMM by group, weights [input channels, filter width * outputs a group].
+    assert conv.get_uses_mixing_gemm() is True
+    assert arch["parameters"]["weights"]["shape"] == [8, 15]
 
 
 @pytest.mark.parametrize("dilation", [1, 7, 28])

@@ -44,6 +44,9 @@ TEST(ConvolutionSpatial3d, SourceUsesCanonicalDescriptorInsteadOfLegacyGeometryF
     expectSourceDoesNotContain(source_root / "Utilities/Expression/CompiledEquation.h",
                                {"int32_t conv_stride_d", "int32_t conv_stride_h", "int32_t conv_stride_w",
                                 "int32_t conv_pad_d", "int32_t conv_pad_h", "int32_t conv_pad_w"});
+    expectSourceDoesNotContain(source_root / "Utilities/Expression/ConvolutionStage.h",
+                               {"int32_t conv_stride_d", "int32_t conv_stride_h", "int32_t conv_stride_w",
+                                "int32_t conv_pad_d", "int32_t conv_pad_h", "int32_t conv_pad_w"});
 #endif
 }
 
@@ -51,9 +54,9 @@ TEST(ConvolutionSpatial3d, SourceDoesNotHardcodeLegacyThreeDimensionalCudnnGeome
 #ifndef SOURCE_DIR
     GTEST_SKIP() << "SOURCE_DIR is not defined for Conv3D source guard test.";
 #else
-    const std::filesystem::path stamped_equation =
-        std::filesystem::path(SOURCE_DIR) / "Utilities/Expression/StampedEquation.cpp";
-    const std::string contents = readSourceFile(stamped_equation);
+    const std::filesystem::path convolution_stage =
+        std::filesystem::path(SOURCE_DIR) / "Utilities/Expression/ConvolutionStage.cpp";
+    const std::string contents = readSourceFile(convolution_stage);
 
     EXPECT_EQ(contents.find(".set_dilation({1, 1, 1})"), std::string::npos);
     EXPECT_NE(contents.find("convolutionFrontendPrePadding(const ConvolutionSpatial3d& spatial)"), std::string::npos);

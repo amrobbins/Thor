@@ -1,10 +1,12 @@
 """Source-level CUDA stack selection for Thor wheel builds.
 
-Only the CUDA toolkit family is selected here.  A wheel build resolves the
-latest compatible NVIDIA Python wheels for this family, freezes their exact
-versions into ``thor._cuda_stack_resolved``, and emits those exact pins in the
-wheel metadata.  Import-time bootstrap must use the resolved manifest only; it
-must never re-resolve newer NVIDIA packages for an already-built wheel.
+Only the range of CUDA toolkits Thor accepts is selected here: a CUDA major
+version and the oldest minor release Thor supports within it.  A wheel build
+resolves the latest NVIDIA Python wheels in that range, records the CUDA family
+it got (for example ``13.5``) and the exact component versions in
+``thor._cuda_stack_resolved``, and emits those exact pins in the wheel
+metadata.  Import-time bootstrap must use the resolved manifest only; it must
+never re-resolve newer NVIDIA packages for an already-built wheel.
 """
 
 from __future__ import annotations
@@ -13,11 +15,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-# Change this one value when moving the Thor wheel to a different CUDA stack.
-# For example, move from "13.3" to "13.4" and build in a clean isolated build
-# environment; the build backend will resolve and freeze the latest compatible
-# component wheels for that family.
-CUDA_VERSION = "13.3"
+# Thor builds against the newest CUDA toolkit of this major version.  Moving to
+# a new major (14) also means new library sonames and cuDNN distributions below.
+CUDA_MAJOR = "13"
+
+# The oldest CUDA toolkit Thor supports within CUDA_MAJOR (C++23 CUDA, NVRTC's
+# bundled CUDA/CCCL headers, CompileIQ ACF support).
+MIN_CUDA_VERSION = "13.3"
+
+# The cuda-toolkit metapackage resolves the component wheels at build time; its
+# installed version names the CUDA family recorded in the resolved manifest.
+CUDA_TOOLKIT_DISTRIBUTION = "cuda-toolkit"
 
 # Non-CUDA runtime dependencies that should remain in the final wheel metadata.
 BASE_DEPENDENCIES = (
@@ -100,14 +108,37 @@ LIBRARY_SPECS = (
 
 
 def cuda_major() -> str:
-    return CUDA_VERSION.split(".", 1)[0]
+    return CUDA_MAJOR
 
 
 def cuda_toolkit_requirement() -> str:
     extras = ",".join(CUDA_TOOLKIT_EXTRAS)
-    major, minor = CUDA_VERSION.split(".", 1)
-    next_minor = int(minor) + 1
-    return f"cuda-toolkit[{extras}]>={CUDA_VERSION},<{major}.{next_minor}"
+    next_major = int(CUDA_MAJOR) + 1
+    return f"{CUDA_TOOLKIT_DISTRIBUTION}[{extras}]>={MIN_CUDA_VERSION},<{next_major}"
+
+
+def _major_minor(version: str) -> tuple[int, int]:
+    parts = version.split(".")
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"CUDA version {version!r} is not of the form MAJOR.MINOR[...]")
+    return int(parts[0]), int(parts[1])
+
+
+def cuda_family_from_toolkit_version(toolkit_version: str) -> str:
+    """Return the CUDA family (``MAJOR.MINOR``) of a cuda-toolkit version such as ``13.5.0``."""
+
+    major, minor = _major_minor(toolkit_version)
+    return f"{major}.{minor}"
+
+
+def supports_cuda_family(cuda_version: str) -> bool:
+    """True when a resolved CUDA family lies in the range this source tree accepts."""
+
+    try:
+        major, minor = _major_minor(cuda_version)
+    except ValueError:
+        return False
+    return major == int(CUDA_MAJOR) and (major, minor) >= _major_minor(MIN_CUDA_VERSION)
 
 
 def cudnn_build_requirements() -> tuple[str, ...]:

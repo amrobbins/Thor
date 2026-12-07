@@ -621,63 +621,35 @@ CublasMatrixMultiply::Fp8MatmulScales getLtFp8Scales(const OperationType &operat
                                                              fp8Scales.DAmaxDevicePointer);
 }
 
-bool fp8NeedsRowMajorTransposeWorkspace(const OperationType &operationType, bool transposeA, bool transposeB) {
-    return usesFp8ColumnMajorLtPath(operationType) && (transposeA || !transposeB);
-}
-
-uint64_t fp8RowMajorTransposeWorkspaceUpperBoundBytes(
-    const OperationType &operationType, int rowsA, int colsA, int rowsB, int colsB, bool transposeA, bool transposeB) {
-    if (!fp8NeedsRowMajorTransposeWorkspace(operationType, transposeA, transposeB)) {
-        return 0;
-    }
-
-    uint64_t bytes = 0;
-    if (transposeA) {
-        bytes += static_cast<uint64_t>(rowsA) * static_cast<uint64_t>(colsA) * cudaDataTypeSizeInBytes(operationType.ADataType);
-    }
-    if (!transposeB) {
-        bytes += static_cast<uint64_t>(rowsB) * static_cast<uint64_t>(colsB) * cudaDataTypeSizeInBytes(operationType.BDataType);
-    }
-    // Match CublasKernel's conservative workspace alignment between temporary regions.
-    return bytes + 512;
-}
-
-void validateFp8RowMajorGemmShapeAndLayoutOrThrow(const OperationType &operationType,
-                                                  int32_t rowsA,
-                                                  int32_t colsA,
-                                                  int32_t rowsB,
-                                                  int32_t colsB,
-                                                  int32_t ldA,
-                                                  int32_t ldB,
-                                                  int32_t ldC,
-                                                  int32_t ldD,
-                                                  bool transposeA,
-                                                  bool transposeB,
-                                                  const std::string &context) {
+void validateFp8GemmShapeOrThrow(const OperationType &operationType,
+                                 int32_t rowsA,
+                                 int32_t colsA,
+                                 int32_t rowsB,
+                                 int32_t colsB,
+                                 int32_t ldA,
+                                 int32_t ldB,
+                                 int32_t ldC,
+                                 int32_t ldD,
+                                 bool transposeA,
+                                 bool transposeB,
+                                 const std::string &context) {
     if (!usesFp8ColumnMajorLtPath(operationType)) {
         return;
     }
+    (void)ldA;
+    (void)ldB;
+    (void)ldC;
+    (void)ldD;
 
+    // cuBLASLt 13.10 runs FP8 in every layout and with padded leading dimensions (thor_library_support_probe). It has
+    // no FP8 algorithm for an odd K, nor for an odd N (cuBLASLt's M), even with its rows padded back to 16 bytes.
     const int32_t k = transposeA ? rowsA : colsA;
     const int32_t n = transposeB ? rowsB : colsB;
-
     if ((n % 2) != 0) {
-        throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires even N.");
+        throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even N.");
     }
     if ((k % 2) != 0) {
-        throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires even K.");
-    }
-    if (ldA != colsA) {
-        throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires packed A: ldA must equal colsA.");
-    }
-    if (ldB != colsB) {
-        throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires packed B: ldB must equal colsB.");
-    }
-    if (ldC != n) {
-        throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires packed C: ldC must equal N.");
-    }
-    if (ldD != n) {
-        throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires packed D: ldD must equal N.");
+        throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even K.");
     }
 }
 
@@ -719,10 +691,12 @@ void configureTensorwideFp8Scales(cublasLtMatmulDesc_t operationDesc,
 void configureLtOperationTransposes(
     cublasLtMatmulDesc_t operationDesc, const OperationType &operationType, bool transposeA, bool transposeB, bool transposeC) {
     if (usesFp8ColumnMajorLtPath(operationType)) {
-        // cuBLASLt exposes the usable FP8 kernels as column-major TN.  With row-major Thor buffers,
-        // this computes D^T = (op(B))^T * (op(A))^T while preserving the public D = op(A) * op(B) API.
-        cublasOperation_t transpose = CUBLAS_OP_T;
-        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose)));
+        // FP8 runs column-major: with row-major Thor buffers cuBLASLt computes D^T = op(B)^T * op(A)^T, its first operand
+        // being B's storage and its second A's, each read the way it is stored (no transpose into a temporary).
+        const cublasOperation_t first = transposeB ? CUBLAS_OP_T : CUBLAS_OP_N;
+        const cublasOperation_t second = transposeA ? CUBLAS_OP_T : CUBLAS_OP_N;
+        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_TRANSA, &first, sizeof(first)));
+        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_TRANSB, &second, sizeof(second)));
         return;
     }
 
@@ -780,24 +754,20 @@ void createLtMatrixLayoutsForRowMajorGemm(cublasLtMatrixLayout_t *ADesc,
     if (usesFp8ColumnMajorLtPath(operationType)) {
         const cublasLtOrder_t columnMajorOrder = CUBLASLT_ORDER_COL;
 
-        // Internal cuBLASLt A operand is X=(op(B))^T, presented as column-major X^T and used with TRANSA=T.
-        const int32_t internalARowMajorRows = transposeB ? B_rows : B_cols;
-        const int32_t internalARowMajorCols = transposeB ? B_cols : B_rows;
-        const int32_t internalALd = transposeB ? ld_B : B_rows;
+        (void)transposeA;
+        (void)transposeB;
+        // cuBLASLt's first operand is B's row-major [B_rows, B_cols] storage, read column-major as [B_cols, B_rows].
+        const int32_t internalALd = ld_B;
 
-        CHECK_CUBLAS(cublasLtMatrixLayoutCreate(
-            ADesc, getLtADescDataType(operationType), internalARowMajorCols, internalARowMajorRows, internalALd));
+        CHECK_CUBLAS(cublasLtMatrixLayoutCreate(ADesc, getLtADescDataType(operationType), B_cols, B_rows, internalALd));
         CHECK_CUBLAS(cublasLtMatrixLayoutSetAttribute(*ADesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &columnMajorOrder, sizeof(columnMajorOrder)));
         ld = internalALd;
         CHECK_CUBLAS(cublasLtMatrixLayoutSetAttribute(*ADesc, CUBLASLT_MATRIX_LAYOUT_LD, &ld, sizeof(ld)));
 
-        // Internal cuBLASLt B operand is Y=op(A), presented as column-major Y^T and used with TRANSB=N.
-        const int32_t internalBRowMajorRows = transposeA ? A_cols : A_rows;
-        const int32_t internalBRowMajorCols = transposeA ? A_rows : A_cols;
-        const int32_t internalBLd = transposeA ? A_rows : ld_A;
+        // Its second operand is A's row-major [A_rows, A_cols] storage, read column-major as [A_cols, A_rows].
+        const int32_t internalBLd = ld_A;
 
-        CHECK_CUBLAS(cublasLtMatrixLayoutCreate(
-            BDesc, getLtBDescDataType(operationType), internalBRowMajorCols, internalBRowMajorRows, internalBLd));
+        CHECK_CUBLAS(cublasLtMatrixLayoutCreate(BDesc, getLtBDescDataType(operationType), A_cols, A_rows, internalBLd));
         CHECK_CUBLAS(cublasLtMatrixLayoutSetAttribute(*BDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &columnMajorOrder, sizeof(columnMajorOrder)));
         ld = internalBLd;
         CHECK_CUBLAS(cublasLtMatrixLayoutSetAttribute(*BDesc, CUBLASLT_MATRIX_LAYOUT_LD, &ld, sizeof(ld)));
@@ -812,7 +782,7 @@ void createLtMatrixLayoutsForRowMajorGemm(cublasLtMatrixLayout_t *ADesc,
         ld = ld_D;
         CHECK_CUBLAS(cublasLtMatrixLayoutSetAttribute(*DDesc, CUBLASLT_MATRIX_LAYOUT_LD, &ld, sizeof(ld)));
 
-        // The FP8 row-major adapter swaps external A/B when presenting operands to cuBLASLt.
+        // cuBLASLt's operands are external B then A, so their batch strides swap too.
         configureStridedBatch(*ADesc, batchConfig.strideB);
         configureStridedBatch(*BDesc, batchConfig.strideA);
         configureStridedBatch(*CDesc, batchConfig.strideC);
@@ -1073,11 +1043,8 @@ void CublasMatrixMultiply::gemm(Tensor A,
                                         workspace.has_value());
 
     OperationType operationType = makeOperationType(dataTypes);
-    validateFp8RowMajorGemmShapeAndLayoutOrThrow(
+    validateFp8GemmShapeOrThrow(
         operationType, A_rows, A_cols, B_rows, B_cols, ld_A, ld_B, ld_C, ld_D, transposeA, transposeB, "CublasMatrixMultiply::gemm");
-    if (!workspace.has_value() && fp8NeedsRowMajorTransposeWorkspace(operationType, transposeA, transposeB)) {
-        throw std::runtime_error("CublasMatrixMultiply::gemm FP8 row-major path requires a workspace tensor for temporary A/B transposes.");
-    }
 
     // Prefer a kernel chosen for these operands' real alignment; else one chosen for the default
     // (fully aligned) operands, which executeKernel only runs if its algorithm's needs are met.
@@ -1665,29 +1632,24 @@ void CublasMatrixMultiply::gemmUsingHeuristicKernelChoice(
     cublasLtMatrixLayout_t DDesc;
 
     OperationType operationType = makeOperationType(dataTypes);
-    validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                 A_rows,
-                                                 A_cols,
-                                                 B_rows,
-                                                 B_cols,
-                                                 ld_A,
-                                                 ld_B,
-                                                 ld_C,
-                                                 ld_D,
-                                                 transposeA,
-                                                 transposeB,
-                                                 "CublasMatrixMultiply::gemmUsingHeuristicKernelChoice");
+    validateFp8GemmShapeOrThrow(operationType,
+                                A_rows,
+                                A_cols,
+                                B_rows,
+                                B_cols,
+                                ld_A,
+                                ld_B,
+                                ld_C,
+                                ld_D,
+                                transposeA,
+                                transposeB,
+                                "CublasMatrixMultiply::gemmUsingHeuristicKernelChoice");
     CHECK_CUBLAS(cublasLtMatmulDescCreate(&operationDesc, operationType.computeDataType, operationType.scaleDataType));
     const cublasLtMatmulDescAttributes_t pointerModeAttribute = CUBLASLT_MATMUL_DESC_POINTER_MODE;
     const cublasLtPointerMode_t cublasPointerMode =
         (pointerMode == CublasScalarPointerMode::Device) ? CUBLASLT_POINTER_MODE_DEVICE : CUBLASLT_POINTER_MODE_HOST;
     CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, pointerModeAttribute, &cublasPointerMode, sizeof(cublasPointerMode)));
     configureTensorwideFp8Scales(operationDesc, operationType, fp8Scales);
-    if (fp8NeedsRowMajorTransposeWorkspace(operationType, transposeA, transposeB)) {
-        throw std::runtime_error(
-            "CublasMatrixMultiply::gemmUsingHeuristicKernelChoice FP8 row-major path requires chooseOptimalGemmKernel/gemm with workspace "
-            "when temporary A/B transposes are needed.");
-    }
     configureLtOperationTransposes(operationDesc, operationType, transposeA, transposeB, transposeC);
     createLtMatrixLayoutsForRowMajorGemm(&ADesc,
                                          &BDesc,
@@ -1909,6 +1871,44 @@ void CublasMatrixMultiply::gemmUsingHeuristicKernelChoice(
 
 static cublasLtEpilogue_t toCublasLtBackwardEpilogue(CublasMatrixMultiply::BackwardEpilogueFusion epilogue, bool hasBgrad);
 
+// FP8 GEMM epilogues. cuBLASLt 13.10 runs bias, ReLU / GELU (+ bias), GELU aux, dReLU / dGELU (+ bias gradient) on FP8 inputs
+// correctly into a BF16 or FP16 D (thor_library_support_probe). Thor runs them there, with C the same type as D. Not with an
+// FP8 D: the bias and aux would go in C's 16-bit type, cuBLASLt has no bias-gradient epilogue, and the epilogue path
+// carries no D scale or amax. Not with an FP32 D: FP8 into FP32 needs A and B scale pointers, which it does not carry either.
+static bool isFp8MatmulInput(DataType dataType) { return dataType == DataType::FP8_E4M3 || dataType == DataType::FP8_E5M2; }
+
+static bool fp8EpilogueInputs(const CublasMatrixMultiply::MatmulDataTypes &dataTypes) {
+    return isFp8MatmulInput(dataTypes.A) || isFp8MatmulInput(dataTypes.B);
+}
+
+static bool fp8EpilogueRuns(const CublasMatrixMultiply::MatmulDataTypes &dataTypes) {
+    return (dataTypes.D == DataType::BF16 || dataTypes.D == DataType::FP16) && dataTypes.C == dataTypes.D;
+}
+
+// With FP8 inputs, name the bias (or bias gradient) and GELU aux types, D's, rather than lean on cuBLASLt's defaults.
+static void setFp8EpilogueVectorTypes(cublasLtMatmulDesc_t desc,
+                                      const CublasMatrixMultiply::MatmulDataTypes &dataTypes,
+                                      const OperationType &operationType,
+                                      bool usesBiasVector,
+                                      bool usesGeluAux) {
+    if (!fp8EpilogueInputs(dataTypes)) {
+        return;
+    }
+    const cudaDataType_t vectorType = operationType.DDataType;
+    if (usesBiasVector) {
+        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &vectorType, sizeof(vectorType)));
+    }
+    if (usesGeluAux) {
+        CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_DATA_TYPE, &vectorType, sizeof(vectorType)));
+    }
+}
+
+static void requireRunnableFp8EpilogueOrThrow(const CublasMatrixMultiply::MatmulDataTypes &dataTypes, const std::string &context) {
+    if (fp8EpilogueInputs(dataTypes) && !fp8EpilogueRuns(dataTypes)) {
+        throw std::runtime_error(context + ": an FP8 GEMM epilogue runs only into a BF16 or FP16 D, with C the same type.");
+    }
+}
+
 static cublasLtEpilogue_t toCublasLtEpilogue(CublasMatrixMultiply::EpilogueFusion epilogue,
                                                 bool hasBias,
                                                 bool produceEpilogueAux = false) {
@@ -1977,21 +1977,19 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
 
     ScopedGpu scopedGpu(gpuNum);
     OperationType operationType = makeOperationType(dataTypes);
-    validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                 A_rows,
-                                                 A_cols,
-                                                 B_rows,
-                                                 B_cols,
-                                                 ld_A,
-                                                 ld_B,
-                                                 ld_C,
-                                                 ld_D,
-                                                 transposeA,
-                                                 transposeB,
-                                                 "CublasMatrixMultiply::buildGemmWithEpiloguePlan");
-    if (fp8NeedsRowMajorTransposeWorkspace(operationType, transposeA, transposeB)) {
-        throw std::runtime_error("CublasMatrixMultiply::buildGemmWithEpiloguePlan FP8 row-major path requires non-epilogue workspace support.");
-    }
+    validateFp8GemmShapeOrThrow(operationType,
+                                A_rows,
+                                A_cols,
+                                B_rows,
+                                B_cols,
+                                ld_A,
+                                ld_B,
+                                ld_C,
+                                ld_D,
+                                transposeA,
+                                transposeB,
+                                "CublasMatrixMultiply::buildGemmWithEpiloguePlan");
+    requireRunnableFp8EpilogueOrThrow(dataTypes, "CublasMatrixMultiply::buildGemmWithEpiloguePlan");
 
     auto selection = selectedAlgorithm.has_value()
                          ? selectedAlgorithm
@@ -2033,6 +2031,7 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pointerMode, sizeof(pointerMode)));
         configureTensorwideFp8Scales(*desc, operationType, Fp8MatmulScales::none());
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &cublasEpilogue, sizeof(cublasEpilogue)));
+        setFp8EpilogueVectorTypes(*desc, dataTypes, operationType, addendIsBiasVector, forwardEpilogueAux.has_value());
         if (addendIsBiasVector) {
             void *biasPtr = addend.value().getMemPtr();
             CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasPtr, sizeof(biasPtr)));
@@ -2103,21 +2102,19 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
 
     ScopedGpu scopedGpu(gpuNum);
     OperationType operationType = makeOperationType(dataTypes);
-    validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                 A_rows,
-                                                 A_cols,
-                                                 B_rows,
-                                                 B_cols,
-                                                 ld_A,
-                                                 ld_B,
-                                                 ld_C,
-                                                 ld_D,
-                                                 transposeA,
-                                                 transposeB,
-                                                 "CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan");
-    if (fp8NeedsRowMajorTransposeWorkspace(operationType, transposeA, transposeB)) {
-        throw std::runtime_error("CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan FP8 row-major path requires non-epilogue workspace support.");
-    }
+    validateFp8GemmShapeOrThrow(operationType,
+                                A_rows,
+                                A_cols,
+                                B_rows,
+                                B_cols,
+                                ld_A,
+                                ld_B,
+                                ld_C,
+                                ld_D,
+                                transposeA,
+                                transposeB,
+                                "CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan");
+    requireRunnableFp8EpilogueOrThrow(dataTypes, "CublasMatrixMultiply::buildGemmWithBackwardEpiloguePlan");
 
     const int64_t epilogueAuxLd = static_cast<int64_t>(epilogueAux.getDimensions()[1]);
     auto selection = selectedAlgorithm.has_value()
@@ -2156,6 +2153,7 @@ std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> CublasMatrixMultiply::buildG
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &pointerMode, sizeof(pointerMode)));
         configureTensorwideFp8Scales(*desc, operationType, Fp8MatmulScales::none());
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &cublasEpilogue, sizeof(cublasEpilogue)));
+        setFp8EpilogueVectorTypes(*desc, dataTypes, operationType, biasGradient.has_value(), epilogue == BackwardEpilogueFusion::DGelu);
         const void *auxPtr = epilogueAux.getMemPtr();
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &auxPtr, sizeof(auxPtr)));
         CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD, &epilogueAuxLd, sizeof(epilogueAuxLd)));
@@ -3057,19 +3055,19 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
         selectionKey, [&]() -> std::optional<LtMatmulAlgorithmSelectionSet> {
             ScopedGpu scopedGpu(gpuNum);
             OperationType operationType = makeOperationType(dataTypes);
-            validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                         A_rows,
-                                                         A_cols,
-                                                         B_rows,
-                                                         B_cols,
-                                                         ld_A,
-                                                         ld_B,
-                                                         ld_C,
-                                                         ld_D,
-                                                         transposeA,
-                                                         transposeB,
-                                                         "CublasMatrixMultiply::selectGemmWithEpilogueAlgorithm");
-            if (fp8NeedsRowMajorTransposeWorkspace(operationType, transposeA, transposeB)) {
+            validateFp8GemmShapeOrThrow(operationType,
+                                        A_rows,
+                                        A_cols,
+                                        B_rows,
+                                        B_cols,
+                                        ld_A,
+                                        ld_B,
+                                        ld_C,
+                                        ld_D,
+                                        transposeA,
+                                        transposeB,
+                                        "CublasMatrixMultiply::selectGemmWithEpilogueAlgorithm");
+            if (fp8EpilogueInputs(dataTypes) && !fp8EpilogueRuns(dataTypes)) {
                 return std::nullopt;
             }
 
@@ -3141,9 +3139,11 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
             cublasLtMatrixLayout_t DDesc;
 
             CHECK_CUBLAS(cublasLtMatmulDescCreate(&operationDesc, operationType.computeDataType, operationType.scaleDataType));
+            configureTensorwideFp8Scales(operationDesc, operationType, Fp8MatmulScales::none());  // as the plan's descriptor
             const cublasLtEpilogue_t cublasEpilogue =
                 toCublasLtEpilogue(epilogue, addendIsBiasVector, produceEpilogueAux);
             CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &cublasEpilogue, sizeof(cublasEpilogue)));
+            setFp8EpilogueVectorTypes(operationDesc, dataTypes, operationType, addendIsBiasVector, produceEpilogueAux);
             if (produceEpilogueAux) {
                 void *auxPtr = contestAux[0].getMemPtr();
                 CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(
@@ -3271,19 +3271,19 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
         selectionKey, [&]() -> std::optional<LtMatmulAlgorithmSelectionSet> {
             ScopedGpu scopedGpu(gpuNum);
             OperationType operationType = makeOperationType(dataTypes);
-            validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                         A_rows,
-                                                         A_cols,
-                                                         B_rows,
-                                                         B_cols,
-                                                         ld_A,
-                                                         ld_B,
-                                                         ld_C,
-                                                         ld_D,
-                                                         transposeA,
-                                                         transposeB,
-                                                         "CublasMatrixMultiply::selectGemmWithBackwardEpilogueAlgorithm");
-            if (fp8NeedsRowMajorTransposeWorkspace(operationType, transposeA, transposeB)) {
+            validateFp8GemmShapeOrThrow(operationType,
+                                        A_rows,
+                                        A_cols,
+                                        B_rows,
+                                        B_cols,
+                                        ld_A,
+                                        ld_B,
+                                        ld_C,
+                                        ld_D,
+                                        transposeA,
+                                        transposeB,
+                                        "CublasMatrixMultiply::selectGemmWithBackwardEpilogueAlgorithm");
+            if (fp8EpilogueInputs(dataTypes) && !fp8EpilogueRuns(dataTypes)) {
                 return std::nullopt;
             }
 
@@ -3348,8 +3348,10 @@ std::optional<CublasMatrixMultiply::LtMatmulAlgorithmSelection> CublasMatrixMult
             cublasLtMatrixLayout_t DDesc;
 
             CHECK_CUBLAS(cublasLtMatmulDescCreate(&operationDesc, operationType.computeDataType, operationType.scaleDataType));
+            configureTensorwideFp8Scales(operationDesc, operationType, Fp8MatmulScales::none());  // as the plan's descriptor
             const cublasLtEpilogue_t cublasEpilogue = toCublasLtBackwardEpilogue(epilogue, hasBiasGradient);
             CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE, &cublasEpilogue, sizeof(cublasEpilogue)));
+            setFp8EpilogueVectorTypes(operationDesc, dataTypes, operationType, hasBiasGradient, epilogue == BackwardEpilogueFusion::DGelu);
             const void *auxPtr = contestEpilogueAux[0].getMemPtr();
             CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(operationDesc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &auxPtr, sizeof(auxPtr)));
             CHECK_CUBLAS(
@@ -3678,22 +3680,22 @@ vector<CublasKernel> CublasMatrixMultiply::getHeuristicGemmKernels(const int32_t
     OperationType operationType = makeOperationType(dataTypes);
     if (batchConfig.isBatched() && usesFp8ColumnMajorLtPath(operationType)) {
         throw std::runtime_error(
-            "CublasMatrixMultiply strided-batched GEMM currently does not support the FP8 row-major adapter.");
+            "CublasMatrixMultiply strided-batched GEMM is not enabled for FP8 yet.");
     }
     validateStridedBatchLayoutForGemm(
         batchConfig, A_rows, A_cols, B_rows, B_cols, C_rows, C_cols, D_rows, D_cols, ld_A, ld_B, ld_C, ld_D);
-    validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                 A_rows,
-                                                 A_cols,
-                                                 B_rows,
-                                                 B_cols,
-                                                 ld_A,
-                                                 ld_B,
-                                                 ld_C,
-                                                 ld_D,
-                                                 transposeA,
-                                                 transposeB,
-                                                 "CublasMatrixMultiply::getHeuristicGemmKernels");
+    validateFp8GemmShapeOrThrow(operationType,
+                                A_rows,
+                                A_cols,
+                                B_rows,
+                                B_cols,
+                                ld_A,
+                                ld_B,
+                                ld_C,
+                                ld_D,
+                                transposeA,
+                                transposeB,
+                                "CublasMatrixMultiply::getHeuristicGemmKernels");
     CHECK_CUBLAS(cublasLtMatmulDescCreate(&operationDesc, operationType.computeDataType, operationType.scaleDataType));
 
     const cublasLtMatmulDescAttributes_t pointerModeAttribute = CUBLASLT_MATMUL_DESC_POINTER_MODE;
@@ -3905,7 +3907,8 @@ void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
                                                    bool transposeC,
                                                    MatmulDataTypes dataTypes,
                                                    bool printResults,
-                                                   const CublasOperandAlignment alignment) {
+                                                   const CublasOperandAlignment alignment,
+                                                   const CublasOperandReuse reuse) {
     chooseOptimalGemmKernel(gpuNum,
                             rowsA,
                             colsA,
@@ -3921,7 +3924,8 @@ void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
                             dataTypes,
                             Fp8MatmulScales::none(),
                             printResults,
-                            alignment);
+                            alignment,
+                            reuse);
 }
 
 void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
@@ -3939,9 +3943,9 @@ void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
                                                    MatmulDataTypes dataTypes,
                                                    const Fp8MatmulScales fp8Scales,
                                                    bool printResults,
-                                                   const CublasOperandAlignment alignment) {
+                                                   const CublasOperandAlignment alignment,
+                                                   const CublasOperandReuse reuse) {
     const OperationType operationType = makeOperationType(dataTypes);
-    const bool fp8TemporaryWorkspaceRequired = fp8NeedsRowMajorTransposeWorkspace(operationType, transposeA, transposeB);
 
     bool bestKernelHasWorkspace = chooseOptimalGemmKernel(gpuNum,
                                                           rowsA,
@@ -3960,10 +3964,11 @@ void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
                                                           true,
                                                           printResults,
                                                           CublasStridedBatchConfig::single(),
-                                                          alignment);
+                                                          alignment,
+                                                          reuse);
 
     // If the best kernel did not have a workspace, then it will be used for the no workspace version of the computation also
-    if (bestKernelHasWorkspace && !fp8TemporaryWorkspaceRequired) {
+    if (bestKernelHasWorkspace) {
         chooseOptimalGemmKernel(gpuNum,
                                 rowsA,
                                 colsA,
@@ -3981,7 +3986,8 @@ void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
                                 false,
                                 printResults,
                                 CublasStridedBatchConfig::single(),
-                                alignment);
+                                alignment,
+                                reuse);
 
         // The heuristic that is being used to choose kernels tries to get a kernel as close as possible to 1 wave,
         // for smaller operations this can be achieved by adding a workspace, but this doesn't create a faster kernel.
@@ -4002,7 +4008,8 @@ void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
                                                        ldD,
                                                        false,
                                                        CublasStridedBatchConfig::single(),
-                                                       alignment);
+                                                       alignment,
+                                                       reuse);
         CublasKernelRequirement noWorkspaceCublasKernelRequirement(kernelRequirementNoWorkspace, operationType);
         KernelRequirement kernelRequirementWithWorkspace(MachineEvaluator::instance().getGpuType(gpuNum),
                                                          rowsA,
@@ -4018,7 +4025,8 @@ void CublasMatrixMultiply::chooseOptimalGemmKernel(int gpuNum,
                                                          ldD,
                                                          true,
                                                          CublasStridedBatchConfig::single(),
-                                                         alignment);
+                                                         alignment,
+                                                         reuse);
         CublasKernelRequirement workspaceCublasKernelRequirement(kernelRequirementWithWorkspace, operationType);
         std::lock_guard<std::mutex> lock(CublasMatrixMultiply::instance().mtx);
         auto noWorkspaceSelection = CublasMatrixMultiply::instance().optimalKernelSelections.get(noWorkspaceCublasKernelRequirement);
@@ -4047,7 +4055,8 @@ void CublasMatrixMultiply::chooseOptimalStridedBatchedGemmKernel(const int gpuNu
                                                                  const MatmulDataTypes dataTypes,
                                                                  const CublasStridedBatchConfig batchConfig,
                                                                  const bool printResults,
-                                                                 const CublasOperandAlignment alignment) {
+                                                                 const CublasOperandAlignment alignment,
+                                                                 const CublasOperandReuse reuse) {
     batchConfig.validate();
     THOR_THROW_IF_FALSE(batchConfig.isBatched());
     THOR_THROW_IF_FALSE(!isFp8Matmul(dataTypes));
@@ -4072,7 +4081,8 @@ void CublasMatrixMultiply::chooseOptimalStridedBatchedGemmKernel(const int gpuNu
                                                           true,
                                                           printResults,
                                                           batchConfig,
-                                                          alignment);
+                                                          alignment,
+                                                          reuse);
 
     if (!bestKernelHasWorkspace) {
         return;
@@ -4095,7 +4105,8 @@ void CublasMatrixMultiply::chooseOptimalStridedBatchedGemmKernel(const int gpuNu
                             false,
                             printResults,
                             batchConfig,
-                            alignment);
+                            alignment,
+                            reuse);
 
     KernelRequirement kernelRequirementNoWorkspace(MachineEvaluator::instance().getGpuType(gpuNum),
                                                    rowsA,
@@ -4111,7 +4122,8 @@ void CublasMatrixMultiply::chooseOptimalStridedBatchedGemmKernel(const int gpuNu
                                                    ldD,
                                                    false,
                                                    batchConfig,
-                                                   alignment);
+                                                   alignment,
+                                                   reuse);
     CublasKernelRequirement noWorkspaceCublasKernelRequirement(kernelRequirementNoWorkspace, operationType);
 
     KernelRequirement kernelRequirementWithWorkspace(MachineEvaluator::instance().getGpuType(gpuNum),
@@ -4128,7 +4140,8 @@ void CublasMatrixMultiply::chooseOptimalStridedBatchedGemmKernel(const int gpuNu
                                                      ldD,
                                                      true,
                                                      batchConfig,
-                                                     alignment);
+                                                     alignment,
+                                                     reuse);
     CublasKernelRequirement workspaceCublasKernelRequirement(kernelRequirementWithWorkspace, operationType);
 
     std::lock_guard<std::mutex> lock(CublasMatrixMultiply::instance().mtx);
@@ -4200,7 +4213,8 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                    const bool allowWorkspaces,
                                                    const bool printResults,
                                                    const CublasStridedBatchConfig batchConfig,
-                                                   const CublasOperandAlignment alignment) {
+                                                   const CublasOperandAlignment alignment,
+                                                   const CublasOperandReuse reuse) {
     lock_guard<mutex> lck(CublasMatrixMultiply::instance().mtx);
 
     THOR_THROW_IF_FALSE(gpuNum >= 0);
@@ -4261,12 +4275,13 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                         ldD,
                                         allowWorkspaces,
                                         batchConfig,
-                                        alignment);
+                                        alignment,
+                                        reuse);
 
     OperationType operationType = makeOperationType(dataTypes);
     if (batchConfig.isBatched() && usesFp8ColumnMajorLtPath(operationType)) {
         throw std::runtime_error(
-            "CublasMatrixMultiply strided-batched GEMM currently does not support the FP8 row-major adapter.");
+            "CublasMatrixMultiply strided-batched GEMM is not enabled for FP8 yet.");
     }
     const int32_t rowsCForBatchValidation = finalRowsA;
     const int32_t colsCForBatchValidation = finalColsB;
@@ -4283,24 +4298,18 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                       ldB,
                                       ldC,
                                       ldD);
-    validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                 rowsA,
-                                                 colsA,
-                                                 rowsB,
-                                                 colsB,
-                                                 ldA,
-                                                 ldB,
-                                                 ldC,
-                                                 ldD,
-                                                 transposeA,
-                                                 transposeB,
-                                                 "CublasMatrixMultiply::chooseOptimalGemmKernel");
-    const uint64_t fp8TemporaryWorkspaceSizeInBytes =
-        fp8RowMajorTransposeWorkspaceUpperBoundBytes(operationType, rowsA, colsA, rowsB, colsB, transposeA, transposeB);
-    if (!allowWorkspaces && fp8TemporaryWorkspaceSizeInBytes > 0) {
-        throw std::runtime_error(
-            "CublasMatrixMultiply::chooseOptimalGemmKernel FP8 row-major path requires workspace for temporary A/B transposes.");
-    }
+    validateFp8GemmShapeOrThrow(operationType,
+                                rowsA,
+                                colsA,
+                                rowsB,
+                                colsB,
+                                ldA,
+                                ldB,
+                                ldC,
+                                ldD,
+                                transposeA,
+                                transposeB,
+                                "CublasMatrixMultiply::chooseOptimalGemmKernel");
 
     CublasKernelRequirement cublasKernelRequirement(kernelRequirement, operationType);
 
@@ -4337,7 +4346,7 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                   : static_cast<uint64_t>(rowsD) * ldD;
     uint64_t maxMatrixBytes = max({storageA * A_ELEMENT_SIZE, storageB * B_ELEMENT_SIZE, storageC * C_ELEMENT_SIZE, storageD * D_ELEMENT_SIZE});
     const uint64_t maxCublasWorkspaceSizeInBytes = allowWorkspaces ? maxMatrixBytes : 0;
-    const uint64_t maxAllowedWorkspaceSizeInBytes = allowWorkspaces ? maxMatrixBytes + fp8TemporaryWorkspaceSizeInBytes : 0;
+    const uint64_t maxAllowedWorkspaceSizeInBytes = allowWorkspaces ? maxMatrixBytes : 0;
     float maxWaves = 0.0f;
     vector<CublasKernel> preCheckedKernels;
     preCheckedKernels = getHeuristicGemmKernels(initialContestantCount,
@@ -4454,11 +4463,10 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     workspace.reserve(numWorkspaceInstances);
     for (int i = 0; i < numInstances; ++i) {
         if (batchConfig.isBatched()) {
-            const uint64_t *slack = contestDiagnosticsForTests().slackElements;
-            A.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.A, {storageA + slack[0]}));
-            B.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.B, {storageB + slack[1]}));
-            C.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.C, {storageC + slack[2]}));
-            D.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.D, {storageD + slack[3]}));
+            A.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.A, {storageA}));
+            B.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.B, {storageB}));
+            C.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.C, {storageC}));
+            D.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum), TensorDescriptor(dataTypes.D, {storageD}));
         } else {
             A.emplace_back(TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum),
                            TensorDescriptor(dataTypes.A, {(uint64_t)rowsA, (uint64_t)ldA}));
@@ -4481,24 +4489,11 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     touchContestTensors(workspace, stream);
     stream.synchronize();
 
-    // Diagnostics: the launch about to run is recorded, and (afterContestLaunch) waited for.
-    ContestDiagnostics &contestDiagnostics = contestDiagnosticsForTests();
-    auto traceContestLaunch = [&](CublasKernel &kernel, long instance, const char *phase) {
-        if (contestDiagnostics.synchronous) {
-            contestDiagnostics.lastLaunch =
-                std::string(phase) + " on operand instance " + std::to_string(instance) + " of " + std::to_string(numInstances) + ": " + kernel.toString(gpuNum);
-        }
-    };
-    auto afterContestLaunch = [&]() {
-        if (contestDiagnostics.synchronous)
-            stream.synchronize();
-    };
-
-    if (contestDiagnostics.eachCandidate) {
+    if (ContestDiagnostics &diagnostics = contestDiagnosticsForTests(); diagnostics.eachCandidate) {
         for (CublasKernel &candidate : kernels) {
-            contestDiagnostics.eachCandidate(candidate);
+            diagnostics.eachCandidate(candidate);
         }
-        if (contestDiagnostics.stopAfterCandidates) {
+        if (diagnostics.stopAfterCandidates) {
             throw ContestStopped();
         }
     }
@@ -4522,7 +4517,6 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         for (unsigned int i = 0; i < kernels.size() && (abs(TARGET_WAVES - kernels[i].getWavesCount(gpuNum)) <= maxWavesDiff ||
                                                         prunedKernels.size() < initialContestantCount);
              ++i) {
-            traceContestLaunch(kernels[i], 0, "first run");
             cublasStatus = kernels[i].runWithoutChecks(
                 A[0], B[0], C[0], D[0], workspace[0], &ONE, &ZERO, stream, CublasScalarPointerMode::Host, fp8Scales);
             if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
@@ -4538,7 +4532,6 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
         const float ONE = 1.0f;
         const float ZERO = 0.0f;
         for (unsigned int i = 0; i < kernels.size(); ++i) {
-            traceContestLaunch(kernels[i], 0, "first run");
             cublasStatus = kernels[i].runWithoutChecks(
                 A[0], B[0], C[0], D[0], workspace[0], &ONE, &ZERO, stream, CublasScalarPointerMode::Host, fp8Scales);
             if (cublasStatus == CUBLAS_STATUS_SUCCESS) {
@@ -4558,6 +4551,9 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
 
     int tensorInstance = 0;
     int workspaceInstance = 0;
+    // A reused operand (CublasOperandReuse) is the same instance on every launch, as it is where the kernel will run:
+    // after the first launch it is in L2 as far as it fits. The others take the next instance each launch.
+    auto operandInstance = [&](bool reused) { return reused ? 0 : tensorInstance; };
     size_t warmupKernelPosition = 0;
     auto nextWarmupKernelIndex = [&]() -> size_t {
         const size_t kernelIndex = warmupKernelPosition % kernels.size();
@@ -4571,19 +4567,16 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     const float ONE = 1.0f;
     const float ZERO = 0.0f;
     for (int i = 0; i < 5; ++i) {
-        CublasKernel &warmupKernel = kernels[nextWarmupKernelIndex()];
-        traceContestLaunch(warmupKernel, tensorInstance, "warm-up");
-        warmupKernel.runWithoutChecks(A[tensorInstance],
-                                      B[tensorInstance],
-                                      C[tensorInstance],
-                                      D[tensorInstance],
-                                      workspace[workspaceInstance],
-                                      &ONE,
-                                      &ZERO,
-                                      stream,
-                                      CublasScalarPointerMode::Host,
-                                      fp8Scales);
-        afterContestLaunch();
+        kernels[nextWarmupKernelIndex()].runWithoutChecks(A[operandInstance(reuse.a)],
+                                                          B[operandInstance(reuse.b)],
+                                                          C[operandInstance(reuse.c)],
+                                                          D[operandInstance(reuse.d)],
+                                                          workspace[workspaceInstance],
+                                                          &ONE,
+                                                          &ZERO,
+                                                          stream,
+                                                          CublasScalarPointerMode::Host,
+                                                          fp8Scales);
         tensorInstance += 1;
         if (tensorInstance >= numInstances)
             tensorInstance = 0;
@@ -4606,19 +4599,16 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
 
         warmupLaunches += static_cast<uint64_t>(kernelsToExecute);
         for (int i = 0; i < kernelsToExecute; ++i) {
-            CublasKernel &warmupKernel = kernels[nextWarmupKernelIndex()];
-            traceContestLaunch(warmupKernel, tensorInstance, "warm-up");
-            warmupKernel.runWithoutChecks(A[tensorInstance],
-                                          B[tensorInstance],
-                                          C[tensorInstance],
-                                          D[tensorInstance],
-                                          workspace[workspaceInstance],
-                                          &ONE,
-                                          &ZERO,
-                                          stream,
-                                          CublasScalarPointerMode::Host,
-                                          fp8Scales);
-            afterContestLaunch();
+            kernels[nextWarmupKernelIndex()].runWithoutChecks(A[operandInstance(reuse.a)],
+                                                              B[operandInstance(reuse.b)],
+                                                              C[operandInstance(reuse.c)],
+                                                              D[operandInstance(reuse.d)],
+                                                              workspace[workspaceInstance],
+                                                              &ONE,
+                                                              &ZERO,
+                                                              stream,
+                                                              CublasScalarPointerMode::Host,
+                                                              fp8Scales);
             tensorInstance += 1;
             if (tensorInstance >= numInstances)
                 tensorInstance = 0;
@@ -4642,18 +4632,16 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
     auto launchKernel = [&](size_t kernelIndex) -> bool {
         const int launchedTensorInstance = tensorInstance;
         const int launchedWorkspaceInstance = workspaceInstance;
-        traceContestLaunch(kernels[kernelIndex], tensorInstance, "timed run");
-        const cublasStatus_t status = kernels[kernelIndex].runWithoutChecks(A[tensorInstance],
-                                                                            B[tensorInstance],
-                                                                            C[tensorInstance],
-                                                                            D[tensorInstance],
+        const cublasStatus_t status = kernels[kernelIndex].runWithoutChecks(A[operandInstance(reuse.a)],
+                                                                            B[operandInstance(reuse.b)],
+                                                                            C[operandInstance(reuse.c)],
+                                                                            D[operandInstance(reuse.d)],
                                                                             workspace[workspaceInstance],
                                                                             &ONE,
                                                                             &ZERO,
                                                                             stream,
                                                                             CublasScalarPointerMode::Host,
                                                                             fp8Scales);
-        afterContestLaunch();
         tensorInstance += 1;
         if (tensorInstance >= numInstances)
             tensorInstance = 0;
@@ -4748,7 +4736,8 @@ bool CublasMatrixMultiply::chooseOptimalGemmKernel(const int gpuNum,
                                                             ldD,
                                                             false,
                                                             batchConfig,
-                                                            alignment);
+                                                            alignment,
+                                                            reuse);
 
         CublasKernelRequirement noWorkspaceCublasKernelRequirement(kernelRequirementWithoutWorkspace, operationType);
         optimalKernelSelections.put(noWorkspaceCublasKernelRequirement, bestSelection);
@@ -4813,7 +4802,8 @@ CublasKernel CublasMatrixMultiply::materializeSelectedGemmKernel(int gpuNum,
                                                                     MatmulDataTypes dataTypes,
                                                                     bool workspaceAllowed,
                                                                     CublasStridedBatchConfig batchConfig,
-                                                                    CublasOperandAlignment alignment) {
+                                                                    CublasOperandAlignment alignment,
+                                                                    CublasOperandReuse reuse) {
     validateMatmulDataTypesOrThrow(dataTypes, "CublasMatrixMultiply::materializeSelectedGemmKernel");
     validateFp8MatmulScaleConfigurationOrThrow(dataTypes, Fp8MatmulScales::none(), "CublasMatrixMultiply::materializeSelectedGemmKernel");
     batchConfig.validate();
@@ -4832,7 +4822,8 @@ CublasKernel CublasMatrixMultiply::materializeSelectedGemmKernel(int gpuNum,
                                         ldD,
                                         workspaceAllowed,
                                         batchConfig,
-                                        alignment);
+                                        alignment,
+                                        reuse);
     OperationType operationType = makeOperationType(dataTypes);
     CublasKernelRequirement cublasKernelRequirement(kernelRequirement, operationType);
 
@@ -4938,18 +4929,18 @@ unsigned int CublasMatrixMultiply::getGemmWorkspaceSizeInBytes(int gpuNum,
                                         true);
 
     OperationType operationType = makeOperationType(dataTypes);
-    validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                 rowsA,
-                                                 colsA,
-                                                 rowsB,
-                                                 colsB,
-                                                 ldA,
-                                                 ldB,
-                                                 ldC,
-                                                 ldD,
-                                                 transposeA,
-                                                 transposeB,
-                                                 "CublasMatrixMultiply::getGemmWorkspaceSizeInBytes");
+    validateFp8GemmShapeOrThrow(operationType,
+                                rowsA,
+                                colsA,
+                                rowsB,
+                                colsB,
+                                ldA,
+                                ldB,
+                                ldC,
+                                ldD,
+                                transposeA,
+                                transposeB,
+                                "CublasMatrixMultiply::getGemmWorkspaceSizeInBytes");
 
     CublasKernelRequirement cublasKernelRequirement(kernelRequirement, operationType);
 
@@ -5009,18 +5000,18 @@ double CublasMatrixMultiply::getOptimalKernelTime(string gpuType,
         gpuType, rowsA, colsA, rowsB, colsB, transposeA, transposeB, transposeC, ldA, ldB, ldC, ldD, workspaceAllowed);
 
     OperationType operationType = makeOperationType(dataTypes);
-    validateFp8RowMajorGemmShapeAndLayoutOrThrow(operationType,
-                                                 rowsA,
-                                                 colsA,
-                                                 rowsB,
-                                                 colsB,
-                                                 ldA,
-                                                 ldB,
-                                                 ldC,
-                                                 ldD,
-                                                 transposeA,
-                                                 transposeB,
-                                                 "CublasMatrixMultiply::getOptimalKernelTime");
+    validateFp8GemmShapeOrThrow(operationType,
+                                rowsA,
+                                colsA,
+                                rowsB,
+                                colsB,
+                                ldA,
+                                ldB,
+                                ldC,
+                                ldD,
+                                transposeA,
+                                transposeB,
+                                "CublasMatrixMultiply::getOptimalKernelTime");
     CublasKernelRequirement cublasKernelRequirement(kernelRequirement, operationType);
 
     string dataTypesString = dataTypesToString(dataTypes);

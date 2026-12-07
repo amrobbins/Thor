@@ -412,12 +412,6 @@ std::string exprOpExternalName(ExprOp op) {
             return "segmented_reduce_max_backward";
         case ExprOp::RAGGED_VALUEWISE_EXTENT:
             return "ragged_valuewise_extent";
-        case ExprOp::RAGGED_CONV1D_CAUSAL:
-            return "ragged_conv1d_causal";
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-            return "ragged_conv1d_causal_backward_data";
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
-            return "ragged_conv1d_causal_backward_filter";
         case ExprOp::DIRECT_CONV1D:
             return "direct_conv1d";
         case ExprOp::DIRECT_CONV1D_BACKWARD_X:
@@ -578,9 +572,6 @@ ExprOp exprOpFromExternalName(const std::string& op) {
         {"segmented_reduce_min_backward", ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD},
         {"segmented_reduce_max_backward", ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD},
         {"ragged_valuewise_extent", ExprOp::RAGGED_VALUEWISE_EXTENT},
-        {"ragged_conv1d_causal", ExprOp::RAGGED_CONV1D_CAUSAL},
-        {"ragged_conv1d_causal_backward_data", ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA},
-        {"ragged_conv1d_causal_backward_filter", ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER},
         {"direct_conv1d", ExprOp::DIRECT_CONV1D},
         {"direct_conv1d_backward_x", ExprOp::DIRECT_CONV1D_BACKWARD_X},
         {"direct_conv1d_backward_filter", ExprOp::DIRECT_CONV1D_BACKWARD_FILTER},
@@ -854,6 +845,12 @@ json exprNodeToJson(const ExprNode& node) {
     if (node.direct_conv1d_fold_preactivation) {
         j["direct_conv1d_fold_preactivation"] = true;
     }
+    if (node.direct_conv1d_mix) {
+        j["direct_conv1d_mix"] = true;
+        if (node.direct_conv1d_mix_gemm_compute_dtype.has_value()) {
+            j["direct_conv1d_mix_gemm_compute_dtype"] = node.direct_conv1d_mix_gemm_compute_dtype.value();
+        }
+    }
     j["cuda_kernel_spec_index"] = node.cuda_kernel_spec_index;
     j["cuda_kernel_output_index"] = node.cuda_kernel_output_index;
     j["cuda_kernel_input_nodes"] = node.cuda_kernel_input_nodes;
@@ -863,32 +860,6 @@ json exprNodeToJson(const ExprNode& node) {
 ExprNode exprNodeFromJson(const json& j) {
     ExprNode node;
     node.op = exprOpFromExternalName(j.at("op").get<std::string>());
-    if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
-        node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {
-        constexpr const char* required_fields[] = {
-            "ragged_conv_stride",
-            "ragged_conv_dilation",
-            "ragged_conv_pre_padding",
-            "ragged_conv_post_padding",
-            "ragged_conv1d_input_channels",
-            "ragged_conv1d_output_channels",
-            "ragged_conv1d_kernel_width",
-            "ragged_conv1d_groups",
-            "ragged_runtime_batch_size",
-            "ragged_runtime_max_active_values",
-            "ragged_runtime_max_values_per_row",
-            "ragged_runtime_elements_per_value",
-            "output_dtype",
-            "compute_dtype",
-        };
-        for (const char* field : required_fields) {
-            if (!j.contains(field)) {
-                throw std::runtime_error(
-                    std::string("Serialized ragged causal Conv1D requires current field '") + field +
-                    "'; legacy convolution serialization is not supported.");
-            }
-        }
-    }
     node.lhs = j.value("lhs", UINT32_MAX);
     node.rhs = j.value("rhs", UINT32_MAX);
     node.aux = j.value("aux", UINT32_MAX);
@@ -923,26 +894,22 @@ ExprNode exprNodeFromJson(const json& j) {
         throw std::runtime_error("Serialized direct_conv1d_fold is valid only on direct_conv1d nodes and their input and bias gradients.");
     }
     node.direct_conv1d_fold_preactivation = j.value("direct_conv1d_fold_preactivation", false);
-    if (node.direct_conv1d_fold_preactivation && !node.direct_conv1d_fold) {
+    node.direct_conv1d_mix = j.value("direct_conv1d_mix", false);
+    if (node.direct_conv1d_mix) {
+        if (node.direct_conv1d_fold || (node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
+                                        node.op != ExprOp::DIRECT_CONV1D_BACKWARD_FILTER && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS)) {
+            throw std::runtime_error("Serialized direct_conv1d_mix is valid only on direct_conv1d nodes and their gradients, and is not a fold.");
+        }
+        if (j.contains("direct_conv1d_mix_gemm_compute_dtype")) {
+            node.direct_conv1d_mix_gemm_compute_dtype = j.at("direct_conv1d_mix_gemm_compute_dtype").get<DataType>();
+        }
+    }
+    if (node.direct_conv1d_fold_preactivation && !node.direct_conv1d_fold && !node.direct_conv1d_mix) {
         throw std::runtime_error("Serialized direct_conv1d_fold_preactivation is valid only on a direct_conv1d fold and its gradients.");
     }
     if (!node.direct_conv1d_epilogue.empty() && node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
         node.op != ExprOp::DIRECT_CONV1D_BACKWARD_FILTER && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS) {
         throw std::runtime_error("Serialized direct_conv1d_epilogue is valid only on direct_conv1d nodes.");
-    }
-    if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
-        node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {
-        if (node.ragged_conv_spatial_1d.stride != 1 || node.ragged_conv_spatial_1d.dilation <= 0 ||
-            node.ragged_conv1d_input_channels == 0 || node.ragged_conv1d_output_channels == 0 || node.ragged_conv1d_kernel_width == 0 ||
-            node.ragged_conv1d_groups == 0 || node.ragged_conv1d_input_channels % node.ragged_conv1d_groups != 0 ||
-            node.ragged_conv1d_output_channels % node.ragged_conv1d_groups != 0) {
-            throw std::runtime_error("Serialized ragged causal Conv1D metadata is invalid.");
-        }
-        const ConvolutionSpatial1d causal = ConvolutionSpatial1d::causal(
-            node.ragged_conv1d_kernel_width, 1, node.ragged_conv_spatial_1d.dilation);
-        if (node.ragged_conv_spatial_1d != causal) {
-            throw std::runtime_error("Serialized ragged Conv1D must use stride-1 causal padding.");
-        }
     }
     if (isConv2dExpressionOp(node.op)) {
         if (!j.contains("conv_pre_padding_h") || !j.contains("conv_post_padding_h") ||
@@ -1459,12 +1426,6 @@ std::string opName(ExprOp op) {
             return "SEG_REDUCE_MAX_BW";
         case ExprOp::RAGGED_VALUEWISE_EXTENT:
             return "RAGGED_VALUEWISE_EXTENT";
-        case ExprOp::RAGGED_CONV1D_CAUSAL:
-            return "RAGGED_CONV1D_CAUSAL";
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-            return "RAGGED_CONV1D_CAUSAL_BWD_DATA";
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
-            return "RAGGED_CONV1D_CAUSAL_BWD_FILTER";
         case ExprOp::DIRECT_CONV1D:
             return "DIRECT_CONV1D";
         case ExprOp::DIRECT_CONV1D_BACKWARD_X:
@@ -1787,27 +1748,6 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
             break;
         }
 
-        case ExprOp::RAGGED_CONV1D_CAUSAL:
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER: {
-            std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string c = canonicalizeNode(expr, n.aux, memo, memoReady);
-            out = opName(n.op) + "(" + a + "," + b + "," + c +
-                  ";stride=" + std::to_string(n.ragged_conv_spatial_1d.stride) +
-                  ";dilation=" + std::to_string(n.ragged_conv_spatial_1d.dilation) +
-                  ";left=" + std::to_string(n.ragged_conv_spatial_1d.pre_padding) +
-                  ";right=" + std::to_string(n.ragged_conv_spatial_1d.post_padding) +
-                  ";inC=" + std::to_string(n.ragged_conv1d_input_channels) +
-                  ";outC=" + std::to_string(n.ragged_conv1d_output_channels) +
-                  ";kernel=" + std::to_string(n.ragged_conv1d_kernel_width) +
-                  ";groups=" + std::to_string(n.ragged_conv1d_groups) +
-                  ";batch=" + std::to_string(n.ragged_runtime_batch_size) +
-                  ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values) +
-                  ";maxPerRow=" + std::to_string(n.ragged_runtime_max_values_per_row) + ")";
-            break;
-        }
-
         case ExprOp::DIRECT_CONV1D:
         case ExprOp::DIRECT_CONV1D_BACKWARD_X:
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
@@ -1827,6 +1767,13 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
                    ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values) +
                    ";maxPerRow=" + std::to_string(n.ragged_runtime_max_values_per_row) +
                    ";epilogue=" + n.direct_conv1d_epilogue + (n.direct_conv1d_fold ? ";fold" : "") +
+                   (n.direct_conv1d_mix ? ";mix" : "") +
+                   (n.direct_conv1d_mix && n.direct_conv1d_mix_gemm_compute_dtype.has_value()
+                        ? ";gemm=" + std::to_string(static_cast<int>(n.direct_conv1d_mix_gemm_compute_dtype.value()))
+                        : std::string()) +
+                   (n.direct_conv1d_mix && n.op != ExprOp::DIRECT_CONV1D && n.beta_node != UINT32_MAX
+                        ? ";at=" + canonicalizeNode(expr, n.beta_node, memo, memoReady)
+                        : std::string()) +
                    (n.direct_conv1d_fold_preactivation ? ";z" : "") +
                    (n.direct_conv1d_fold_preactivation_node != UINT32_MAX
                         ? ";zOf=" + std::to_string(n.direct_conv1d_fold_preactivation_node)
@@ -2152,9 +2099,6 @@ std::string canonicalize(const PhysicalExecutionStage& stage) {
             break;
         case PhysicalExecutionStage::Kind::ArgMinMax:
             ss << "argminmax";
-            break;
-        case PhysicalExecutionStage::Kind::RaggedConv1dCausal:
-            ss << "ragged_conv1d_causal";
             break;
         case PhysicalExecutionStage::Kind::Scan:
             ss << "scan";
@@ -2559,25 +2503,6 @@ void ExpressionDefinition::validate() const {
         if ((node.op == ExprOp::GEMM) && node.beta_node != UINT32_MAX && node.beta_node >= node_index_u32) {
             throw std::runtime_error("ExpressionDefinition GEMM beta_node must reference an earlier node.");
         }
-        if (node.op == ExprOp::RAGGED_CONV1D_CAUSAL || node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ||
-            node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER) {
-            const uint64_t expected_elements_per_value =
-                node.op == ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA ? node.ragged_conv1d_input_channels
-                                                                      : node.ragged_conv1d_output_channels;
-            if (node.ragged_conv_spatial_1d.stride != 1 || node.ragged_conv_spatial_1d.dilation <= 0 ||
-                node.ragged_conv1d_input_channels == 0 || node.ragged_conv1d_output_channels == 0 ||
-                node.ragged_conv1d_kernel_width == 0 || node.ragged_runtime_batch_size == 0 ||
-                node.ragged_runtime_max_active_values == 0 || node.ragged_runtime_max_values_per_row == 0 ||
-                node.ragged_runtime_max_values_per_row > node.ragged_runtime_max_active_values ||
-                node.ragged_runtime_elements_per_value != expected_elements_per_value) {
-                throw std::runtime_error("ExpressionDefinition ragged causal Conv1D metadata is invalid.");
-            }
-            const ConvolutionSpatial1d causal = ConvolutionSpatial1d::causal(
-                node.ragged_conv1d_kernel_width, 1, node.ragged_conv_spatial_1d.dilation);
-            if (node.ragged_conv_spatial_1d != causal) {
-                throw std::runtime_error("ExpressionDefinition ragged Conv1D must use stride-1 causal padding.");
-            }
-        }
         const bool direct_conv1d_backward = node.op == ExprOp::DIRECT_CONV1D_BACKWARD_X ||
                                             node.op == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ||
                                             node.op == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS;
@@ -2614,8 +2539,11 @@ void ExpressionDefinition::validate() const {
                     "ExpressionDefinition direct Conv1D fold must be ragged, with R * C_out input channels (C_out divisible by its "
                     "groups, its planes' layout) and no filter gradient.");
             }
+            if (node.direct_conv1d_mix && (node.direct_conv1d_fold || !ragged)) {
+                throw std::runtime_error("ExpressionDefinition direct Conv1D mixing stage node must be ragged and is not a fold.");
+            }
             if ((node.direct_conv1d_fold_preactivation || node.direct_conv1d_fold_preactivation_node != UINT32_MAX) &&
-                (!node.direct_conv1d_fold ||
+                ((!node.direct_conv1d_fold && !node.direct_conv1d_mix) ||
                  (node.direct_conv1d_fold_preactivation_node != UINT32_MAX &&
                   (node.op != ExprOp::DIRECT_CONV1D || !node.direct_conv1d_fold_preactivation)))) {
                 throw std::runtime_error("ExpressionDefinition direct Conv1D pre-activation belongs to a fold and its gradients.");
@@ -3278,9 +3206,6 @@ bool Expression::isTernaryOp(const ExprOp op) {
         case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
         case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
         case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
-        case ExprOp::RAGGED_CONV1D_CAUSAL:
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
         case ExprOp::WHERE:
         case ExprOp::DROPOUT:
             return true;

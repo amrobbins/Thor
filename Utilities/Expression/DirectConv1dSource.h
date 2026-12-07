@@ -3,7 +3,8 @@
 // Source generator for Thor's direct 1D convolution kernels (no GEMM lowering, no padded batch): convolutions with few
 // channels per group, which are bound by memory, not arithmetic. So far: forward, depthwise (channels == groups), on
 // packed ragged values (below); forward, depthwise and grouped, on dense [N, C, W] (DenseForwardSpec); backward,
-// depthwise, on dense [N, C, W] (DenseBackwardSpec).
+// depthwise, on dense [N, C, W] (DenseBackwardSpec). Past 64 taps the ragged depthwise kernels are the wide forms
+// (isWide, RaggedWideBackwardPlan), which are bound by arithmetic.
 //
 // The ragged kernel reads the layer's own layout: packed values [A, C] (value major, channels last) and the device
 // row offsets [rows + 1]. Stride is 1 and each row keeps its length:
@@ -68,6 +69,10 @@ struct Epilogue {
     std::string result_derivative;
     // Statements result_derivative needs first, over {y}, {eN} and {j} as derivative_statements are over {acc}.
     std::vector<std::string> result_derivative_statements;
+    // Value operands: tensors [A, C] of these dtypes, read at the output's own value (one packet a value), {vN} in
+    // statements and result. Only the wide ragged forward takes them (RaggedForwardSpec, past kMaxKernelWidth taps):
+    // its backward's first kernel is that forward with dY as a value operand and dY * derivative as its result.
+    std::vector<DataType> value_operands;
 
     static Epilogue none();
     static Epilogue bias(DataType bias_dtype);
@@ -118,6 +123,9 @@ struct RaggedForwardSpec {
     //   y[t, c] = epilogue(sum over k < R of x[t - pre_padding + k * dilation, k * C + c])
     // There is no filter (the kernel has no filter argument; filter_dtype is not read) and no multiply. Gather taps
     // only: no two outputs share a load.
+    // A fold holds nothing per tap, so it takes filters up to kMaxFoldKernelWidth wide. Past kMaxKernelWidth its taps
+    // are a loop over chunks of kFoldTapChunk taps (a chunk's loads issued together, then added in ascending order)
+    // instead of R statements: the same sum in the same order, and a source that does not grow with R.
     bool fold = false;
     // A fold's planes laid by group (a grouped convolution's, from a GEMM by column group): 0 or C for one group, the
     // layout above; otherwise m, the channels a group, which divides C, and plane k of channel c is at column
@@ -125,11 +133,44 @@ struct RaggedForwardSpec {
     // of its value: group by group, each group's R planes of m channels together. A packet stays within a group, so the
     // packet size also divides m (one channel at a time when m is odd).
     uint64_t fold_group_channels = 0;
+    // A fold only: a chunk of a wider fold, so that a wide filter's planes can be made and summed a few taps at a time
+    // (planes that fit the GPU's L2 move about 1.5 times faster than ones that do not). kernel_width is the chunk's
+    // taps and x holds its planes alone, [A, kernel_width * C]. The chunk's first tap is a launch argument, so one
+    // kernel serves every chunk of its size: its tap k is the whole filter's tap first_tap + k and reads the value at
+    //   t - pre_padding + (first_tap + k) * dilation
+    // pre_padding is the whole filter's (it is not bounded by this chunk's taps).
+    bool tap_chunk = false;
+    // A fold only: the sums start from s [A, C] (FP32, a kernel argument), the running sum of the chunks before this
+    // one, instead of with the first tap. A chunk that is not the last has no epilogue and an FP32 output, which is
+    // that sum (it may be s itself). Adding the taps a chunk at a time, ascending, is the same FP32 sum in the same
+    // order as one fold of them all: the result is bitwise equal.
+    bool running_sum = false;
     // A fold only, for training: also store {acc}, the sum before the epilogue, to a second output z [A, C] in the
     // output dtype. It is what the unfold takes the epilogue's derivative at where the result does not give it
     // (DerivativeFrom::PREACTIVATION): one more packet store per value, (R + 2) * |y| bytes.
     bool keep_preactivation = false;
+    // A wide filter only (isWide): tap k is weighted by the filter's tap R - 1 - k. With pre_padding set to
+    // dilation * (R - 1) minus the convolution's, the kernel run on dZ is the convolution's input gradient.
+    bool reversed_filter = false;
+    // The wide form (isWide) for a filter of kWideTapChunk to kMaxKernelWidth taps, which would otherwise be held in
+    // registers: the backward of such a filter can be the wide form's kernels (wideBackwardPreferred). Not for a fold.
+    bool filter_by_tap = false;
 };
+
+// A filter wider than the kernels that hold their taps in registers take (kMaxKernelWidth), or one that asks for it
+// (RaggedForwardSpec::filter_by_tap), and not a fold: the wide form. A strand holds no tap. Its filter argument is the filter by tap in FP32, [R, C] (tap k of channel c at
+// k * C + c: FilterPlanesSpec with one input channel, C output channels and an FP32 output makes it from [C, 1, R]),
+// so that a tap's weights for a packet of channels are one aligned load beside the tap's packet of x, and a warp's
+// loads of either are contiguous. The taps are a loop over chunks of kWideTapChunk: a chunk's loads of x and of the
+// filter are issued together (those of x checked at a row's ends), then multiplied and added in ascending order,
+// starting from tap 0's product: the sum the narrower kernels make, in their order. Gather taps, any dilation. A
+// packet is at most kWidePacketElements channels.
+// At dilation 1, values_per_step = V > 1 takes V values of one row a pass: between them they read a chunk's taps at
+// taps + V - 1 values, so those loads (decoded once) and the chunk's of the filter serve taps * V * P multiply-adds,
+// the V sums side by side. Where a row or a lane has fewer than V values left, the pass computes V and stores the ones
+// left (measured on zip 1915, where those went one value at a time: a batch of uniform row lengths ran slower than
+// full rows of 2.5 times the values). Every sum keeps its order: bitwise equal to V = 1.
+[[nodiscard]] bool isWide(const RaggedForwardSpec& spec);
 
 struct RaggedForwardSource {
     std::string source;
@@ -143,12 +184,33 @@ struct RaggedForwardSource {
     uint32_t window_slots = 0;      // window taps: packets a strand keeps decoded
 };
 
+// The widest filter of the kernels that hold their taps in registers (every kernel but the fold, the unfold and the
+// wide ragged depthwise kernels).
 inline constexpr uint32_t kMaxKernelWidth = 64;
+// The widest filter of a fold and of its unfold (RaggedForwardSpec::fold). With the dilation's limit of 2^20 a row's
+// receptive field still fits pre_padding's 32 bits.
+inline constexpr uint32_t kMaxFoldKernelWidth = 4096;
+// Taps a wide fold loads together.
+inline constexpr uint32_t kFoldTapChunk = 16;
+// The widest ragged depthwise filter (isWide), the fold's limit: a mixing convolution and a depthwise one take the
+// same widths.
+inline constexpr uint32_t kMaxWideKernelWidth = kMaxFoldKernelWidth;
+// Taps a wide depthwise kernel loads together: a packet of x and one of the filter each.
+inline constexpr uint32_t kWideTapChunk = 8;
+// Values a wide depthwise kernel takes a pass at dilation 1 (preferredValuesPerStep), and the most channels its strands
+// take. Measured on an RTX 5090 (zip 1914) at one value a pass and four channels: every tap of every value a load of x
+// and one of the filter, 2 T multiply-adds a second where the kernel that holds 63 taps makes 9 (768 channels, 65 taps,
+// BF16, full rows: 52 us against 10.6 at 63 taps), and FP32 slower than BF16: bound by its loads. With V values a pass
+// a chunk's loads serve V values. These two settings are not measured.
+inline constexpr uint32_t kWideValuesPerStep = 8;
+inline constexpr uint32_t kWidePacketElements = 2;
+// Taps a strand of the wide filter gradient sums (RaggedWideFilterGradientSpec).
+inline constexpr uint32_t kWideGradientTapChunk = 16;
 
 // Throws std::invalid_argument for a spec the kernel does not cover.
 void validate(const RaggedForwardSpec& spec);
 
-// Whether Taps::WINDOW covers the spec's geometry (dilation 1, R >= 2).
+// Whether Taps::WINDOW covers the spec's geometry (dilation 1, 2 <= R <= kMaxKernelWidth).
 [[nodiscard]] bool windowTapsApply(const RaggedForwardSpec& spec);
 
 // Threads per lane for the spec: C / P, rounded up to a multiple of the warp size for window taps.
@@ -181,8 +243,10 @@ inline constexpr uint32_t kPacketTapBudget = 16;
 // 101.2, 102.8. At 4 to 8 taps the gain is 1-5 % on full rows and up to 20 % on short ones at 8 taps.
 [[nodiscard]] uint32_t preferredValuesPerStep(const RaggedForwardSpec& spec);
 
-// Kernel arguments, in order: x, offsets, filter (not for a fold), one pointer per channel operand, y, z (with
-// keep_preactivation), then unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane.
+// Kernel arguments, in order: x, offsets, filter (not for a fold; const float*, by tap, for a wide filter), const
+// float* s (with running_sum), one pointer per channel operand, one per value operand, y, z (with keep_preactivation),
+// then unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane, and unsigned int
+// first_tap (with tap_chunk).
 // A launch covers lanes * lane_slots threads. A fold's kernel is named thor_direct_conv1d_ragged_fold.
 [[nodiscard]] RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec);
 
@@ -431,6 +495,9 @@ struct RaggedBackwardSource {
 
 void validate(const RaggedBackwardSpec& spec);
 
+// Past kMaxKernelWidth taps (isWide(spec.forward)) there is no such kernel: emitRaggedBackward throws, and the
+// backward is the kernels of planRaggedWideBackward, below.
+//
 // Main kernel arguments, in order: x, dy, offsets, filter, one pointer per channel operand, dx, float* scratch, dw,
 // dbias, then unsigned long long active_values, unsigned int num_rows, unsigned int values_per_lane. Blocks of 256
 // threads (required where lanes_per_sum > 1), lanes * lane_slots threads. dx may be null without input_gradient. With
@@ -480,6 +547,92 @@ void validate(const RaggedBackwardSpec& spec);
 [[nodiscard]] uint32_t preferredValuesPerStep(const RaggedBackwardSpec& spec);
 
 // ---------------------------------------------------------------------------------------------------------------------
+// Packed ragged values, depthwise, backward, past kMaxKernelWidth taps: a strand cannot hold the filter, two windows
+// and R partial sums, so the gradients are up to three kernels, each one pass over the values with nothing held per
+// tap but a chunk's loads:
+//
+//   dZ   = dY * derivative(Z) to an FP32 scratch [A, C]: the wide forward with dY as a value operand and that product
+//          as its result. Not run where the epilogue has no derivative (dZ is dY, read in its own dtype).
+//   dX   the wide forward on dZ with the filter reversed (RaggedForwardSpec::reversed_filter) and no epilogue.
+//   dW and dBias from x and dZ (RaggedWideFilterGradientSpec): a strand is one channel's chunk of
+//          kWideGradientTapChunk taps over one lane of outputs. Per output it loads dZ once and the chunk's taps of x
+//          (checked at a row's ends) and adds the products to the chunk's sums; the first chunk's strand also sums dZ
+//          for the bias. A block holds every lane of its strands: when the lanes are walked they hand their sums over
+//          in shared memory, and the first lane's threads add them in lane order and store dW and dBias. One launch,
+//          no scratch, no atomics: bitwise reproducible for a given number of lanes.
+//
+// dX's sum runs over the filter's taps descending (the reversed forward's ascending); dW's and dBias's over a lane's
+// outputs ascending, then the lanes ascending.
+struct RaggedWideFilterGradientSpec {
+    DataType input_dtype = DataType::FP32;     // x
+    DataType gradient_dtype = DataType::FP32;  // dZ as the kernel reads it: FP32 (the scratch), or dY's dtype
+    DataType offsets_dtype = DataType::UINT32;
+    uint64_t channels = 0;
+    uint32_t kernel_width = 0;  // R
+    uint32_t dilation = 1;
+    uint32_t pre_padding = 0;   // the convolution's
+    bool bias_gradient = false;
+    // Outputs a strand takes a pass (1, 2, 4, 8 or 16; above 1 at dilation 1 only): V outputs of one row share the
+    // loads of their taps, kWideGradientTapChunk + V - 1 values of x and V of dZ for 16 * V multiply-adds; a row's or a
+    // lane's last outputs are one more pass over the ones left. Each tap's sum takes its outputs in ascending order
+    // either way: bitwise equal to V = 1.
+    uint32_t values_per_step = 1;
+    DataType filter_gradient_dtype = DataType::FP32;
+    DataType bias_gradient_dtype = DataType::FP32;
+};
+
+struct RaggedWideFilterGradientSource {
+    std::string source;
+    std::string kernel_name;
+    uint32_t chunks = 0;  // ceil(R / kWideGradientTapChunk)
+    uint64_t slots = 0;   // strands a lane: C * chunks
+    uint32_t values_per_step = 1;  // V
+};
+
+void validate(const RaggedWideFilterGradientSpec& spec);
+
+// Kernel arguments, in order: x, dz, offsets, dw ([C, 1, R]), dbias (null without a bias gradient), then unsigned
+// long long active_values, unsigned int num_rows, unsigned int values_per_lane, unsigned int lanes. Blocks of 256
+// threads, required; lanes divides 256, values_per_lane * lanes covers the active values, and a block holds 256 / lanes
+// strands: ceil(slots * lanes / 256) blocks.
+[[nodiscard]] RaggedWideFilterGradientSource emitRaggedWideFilterGradient(const RaggedWideFilterGradientSpec& spec);
+
+// The kernels of a wide backward. The forward-shaped kernels take gather taps and spec.forward's packet limit; they and
+// the filter gradient take preferredValuesPerStep's values a pass (spec.forward.values_per_step is not read).
+struct RaggedWideBackwardPlan {
+    bool preactivation_gradient = false;            // the epilogue has a derivative: the dZ kernel runs
+    RaggedForwardSpec preactivation_gradient_spec;  // emitRaggedForward's: x, the filter by tap, dY as value operand 0
+    bool input_gradient = false;
+    RaggedForwardSpec input_gradient_spec;          // emitRaggedForward's: dZ as x, the filter by tap, dX as y
+    bool filter_gradient = false;
+    RaggedWideFilterGradientSpec filter_gradient_spec;
+    DataType gradient_dtype = DataType::FP32;       // dZ as dX's and dW's kernels read it
+};
+
+// Throws std::invalid_argument unless isWide(spec.forward).
+[[nodiscard]] RaggedWideBackwardPlan planRaggedWideBackward(const RaggedBackwardSpec& spec);
+
+// The narrowest filter whose backward is better as the wide form's kernels than as the one kernel that holds its taps,
+// two windows and R sums, at dilation 1. Measured on an RTX 5090 (zips 1915 and 1916; 768 channels, 4 x 512 values,
+// bias + ReLU, dX + dW + dBias, microseconds in BF16 / FP32 on full rows):
+//   taps                      16        24        32        40        48        56          63        65 (wide)
+//   the one kernel         28 / 31   30 / 32   42 / 44   57 / 57   77 / 80   203 / 105   347 / 152
+//   dW alone + dX alone    35 / 42   37 / 43   51 / 58   59 / 65   69 / 75    92 / 95    102 / 105
+//   the wide form's        35 / 39   39 / 42   43 / 47   47 / 52   51 / 57    56 / 63     57 / 64     60 / 69
+// and at 41 % of the values active (835 of 2048):
+//   the one kernel         24 / 25   25 / 25   35 / 36   48 / 48   66 / 67   164 / 89    238 / 109
+//   the wide form's        22 / 23   24 / 26   27 / 29   30 / 32   33 / 35    36 / 38     36 / 37     37 / 40
+// (zip 1917 for the wide form below 65 taps). The one kernel runs out of registers from about 48 taps, and its stamps
+// reach 2 to 4 s where the wide form's are 0.3 to 0.5. At 32 taps the two are level on full rows (the one kernel 2 to
+// 6 % ahead) and the wide form is 1.2 to 1.3 times faster on rows of uneven length; at 24 the one kernel is about 1.3 times
+// faster on full rows and level otherwise. 25 to 31 taps are not measured.
+inline constexpr uint32_t kWideBackwardMinTaps = 32;
+
+// Whether spec's backward should be the wide form's (spec.forward.filter_by_tap set, or the filter past
+// kMaxKernelWidth): from min_taps taps at dilation 1, and always past kMaxKernelWidth.
+[[nodiscard]] bool wideBackwardPreferred(const RaggedForwardSpec& forward, uint32_t min_taps = kWideBackwardMinTaps);
+
+// ---------------------------------------------------------------------------------------------------------------------
 // The unfold: a fold's backward, the memory-bound half of a channel-mixing convolution's backward on ragged values.
 // With dZ[t, c] = dY[t, c] * derivative (the fold's epilogue's, below):
 //
@@ -492,7 +645,8 @@ void validate(const RaggedBackwardSpec& spec);
 // value t it loads one dY packet (and one packet of what the derivative is taken at), and stores dZ to the R places
 // the fold read for output t (tap k: value t - pre_padding + k * dilation of plane k, where that is in the row), and
 // zeros to the planes of its own value that no output reads (near a row's ends). Every element of dP is written
-// exactly once: (R + 2) * |y| bytes, (R + 1) without a derivative.
+// exactly once: (R + 2) * |y| bytes, (R + 1) without a derivative. Past kMaxKernelWidth taps (to kMaxFoldKernelWidth,
+// as the fold) the stores are loops over the taps instead of R statements.
 //
 // The derivative. The fold's sum is not recomputed (that would read the R planes again, and they are a GEMM's output
 // that is not kept). It is taken at
@@ -535,9 +689,13 @@ void validate(const RaggedUnfoldSpec& spec);
 // Lanes whose sums of dBias the main kernel adds itself, as raggedLanesPerSum.
 [[nodiscard]] uint32_t raggedUnfoldLanesPerSum(const RaggedUnfoldSpec& spec);
 
+// A chunk of a wider unfold (fold.tap_chunk; fold.running_sum is not read): dp holds the chunk's planes alone and its
+// first tap is a launch argument, as the fold's. Every chunk takes the same dY and derivative; one of them reduces
+// dBias.
+//
 // Main kernel arguments, in order: z or y (only where the epilogue has a derivative), dy, offsets, one pointer per
 // channel operand, dp, float* scratch, dbias, then unsigned long long active_values, unsigned int num_rows,
-// unsigned int values_per_lane. Blocks of 256 threads (required where lanes_per_sum > 1), lanes * lane_slots threads.
+// unsigned int values_per_lane, and unsigned int first_tap (with fold.tap_chunk). Blocks of 256 threads (required where lanes_per_sum > 1), lanes * lane_slots threads.
 // With a bias gradient the kernel stores one set of sums per lanes_per_sum lanes: a launch of at most lanes_per_sum
 // lanes writes dbias (scratch may be null); a larger one writes scratch (ceil(lanes / lanes_per_sum) *
 // scratch_values_per_sum values; dbias may be null) and needs the finish.
@@ -553,7 +711,8 @@ void validate(const RaggedUnfoldSpec& spec);
 //
 // No leading dimension or transpose of the GEMM gives one from the other (tap k's matrix has a stride of R inside the
 // filter), so it is a copy of C_in * R * C_out elements: a thread per element of the output, reading the other
-// layout's element and converting it to the output dtype.
+// layout's element and converting it to the output dtype. With one input channel the planes are a depthwise filter
+// [C, 1, R] by tap, [R, C]: what the wide ragged depthwise kernels read (isWide). To kMaxFoldKernelWidth taps.
 struct FilterPlanesSpec {
     DataType input_dtype = DataType::FP32;
     DataType output_dtype = DataType::FP32;

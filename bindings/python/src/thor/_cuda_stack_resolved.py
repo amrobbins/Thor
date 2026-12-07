@@ -1,8 +1,8 @@
 """Resolved CUDA stack frozen into this Thor wheel.
 
 This file is generated during wheel builds from ``thor._cuda_stack`` after the
-build environment has installed the latest compatible NVIDIA CUDA dependencies
-for the selected CUDA family.  Import-time code must use this exact manifest and
+build environment has installed the latest NVIDIA CUDA dependencies in the
+source tree's supported CUDA range; CUDA_VERSION is the family it resolved.  Import-time code must use this exact manifest and
 must not resolve newer package versions for an already-built wheel.
 """
 
@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-CUDA_VERSION = "13.3"
-CUDA_STACK_NAME = "CUDA 13.3"
+CUDA_VERSION = "13.5"
+CUDA_STACK_NAME = "CUDA 13.5"
 
 
 @dataclass(frozen=True)
@@ -48,11 +48,11 @@ CUDA_STACK = CudaStack(
     cuda_version=CUDA_VERSION,
     name=CUDA_STACK_NAME,
     distributions=(
-        CudaDistribution("nvidia-cuda-runtime", "13.3.29"),
-        CudaDistribution("nvidia-cuda-nvrtc", "13.3.33"),
+        CudaDistribution("nvidia-cuda-runtime", "13.5.37"),
+        CudaDistribution("nvidia-cuda-nvrtc", "13.5.37"),
         CudaDistribution("nvidia-nvjitlink", "13.5.37"),
-        CudaDistribution("nvidia-cublas", "13.6.0.2"),
-        CudaDistribution("nvidia-cuda-cccl", "13.3.3.4.1"),
+        CudaDistribution("nvidia-cublas", "13.10.0.20"),
+        CudaDistribution("nvidia-cuda-cccl", "13.3.5.0.6"),
         CudaDistribution("nvidia-cudnn-cu13", "9.29.0.40"),
         CudaDistribution("nvidia-cudnn-frontend", "1.34.0"),
     ),

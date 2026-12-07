@@ -145,13 +145,10 @@ enum class ExprOp : uint16_t {
     SEGMENTED_REDUCE_MIN,
     SEGMENTED_REDUCE_MAX,
     RAGGED_VALUEWISE_EXTENT,
-    RAGGED_CONV1D_CAUSAL,
-    RAGGED_CONV1D_CAUSAL_BACKWARD_DATA,
     SEGMENTED_REDUCE_MEAN,
     SEGMENTED_BROADCAST,
     SEGMENTED_REDUCE_MIN_BACKWARD,
     SEGMENTED_REDUCE_MAX_BACKWARD,
-    RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER,
     BROADCAST_TO,
     REDUCE_SUM_SQUARES,
     // Internal R11A.2 exact-prefix backward boundary. Keep new internal ops at
@@ -318,9 +315,6 @@ inline bool isExpressionCompilerStageBoundaryOp(ExprOp op) {
         case ExprOp::SEGMENTED_REDUCE_MAX:
         case ExprOp::SEGMENTED_REDUCE_MEAN:
         case ExprOp::SEGMENTED_BROADCAST:
-        case ExprOp::RAGGED_CONV1D_CAUSAL:
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D:
         case ExprOp::DIRECT_CONV1D_BACKWARD_X:
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
@@ -406,7 +400,7 @@ struct ExprNode {
     ConvolutionSpatial2d conv_spatial_2d{};
     ConvolutionSpatial3d conv_spatial_3d{};
     uint64_t conv_groups = 1;
-    // RAGGED_CONV1D_CAUSAL* and DIRECT_CONV1D. A dense DIRECT_CONV1D leaves the channel counts 0 (they come from the
+    // DIRECT_CONV1D and its routes. A dense DIRECT_CONV1D leaves the channel counts 0 (they come from the
     // operands' dimensions).
     ConvolutionSpatial1d ragged_conv_spatial_1d{};
     uint64_t ragged_conv1d_input_channels = 0;
@@ -433,6 +427,17 @@ struct ExprNode {
     // (not serialized; the compiler may renumber nodes).
     bool direct_conv1d_fold_preactivation = false;
     uint32_t direct_conv1d_fold_preactivation_node = UINT32_MAX;
+    // A stage-local DIRECT_CONV1D and its DIRECT_CONV1D_BACKWARD_* routes: a ragged channel-mixing convolution whose
+    // packed GEMM and fold were joined into one stage when its plan was compiled (EquationCompiler's
+    // fuseMixConv1dStages; RaggedMixConv1d.h runs it). Never built by a builder and never in an expression that
+    // AutoDiff sees: those hold the MATMUL and the fold. Its operands are x [A, C_in], the filter in the GEMM's layout
+    // [C_in, R * C_out / groups] and the bias; ragged_conv1d_input_channels is 0 (it is x's, known when stamped), and
+    // the pre-activation fields are the fold's. On its routes x, the filter, dY and the bias are where a
+    // convolution's routes have them, and beta_node is what the epilogue's derivative is taken at (the forward's
+    // output, or its pre-activation with direct_conv1d_fold_preactivation).
+    bool direct_conv1d_mix = false;
+    // The GEMMs' compute dtype (the MATMUL's that was joined); std::nullopt: the values' own.
+    std::optional<DataType> direct_conv1d_mix_gemm_compute_dtype;
     cudnnSoftmaxAlgorithm_t softmax_algorithm = CUDNN_SOFTMAX_ACCURATE;
     cudnnSoftmaxMode_t softmax_mode = CUDNN_SOFTMAX_MODE_CHANNEL;
 

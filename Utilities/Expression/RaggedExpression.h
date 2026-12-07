@@ -76,9 +76,7 @@ class RaggedExpression {
     [[nodiscard]] RaggedExpression transposeTrailingDimensions() const;
     [[nodiscard]] RaggedExpression cast(DataType output_dtype) const;
     // Normalize channels independently at each logical timestep while preserving
-    // the row partition. Normalization is currently an explicit representation
-    // boundary for retained padded Conv1D regions: the current cuDNN normalization
-    // plans reject the strided channel dimension of [B,C,1,W] storage.
+    // the row partition.
     [[nodiscard]] RaggedExpression rmsNorm(const Expression& scale,
                                            double epsilon = 1.0e-5,
                                            std::optional<DataType> compute_dtype = std::nullopt,
@@ -88,17 +86,6 @@ class RaggedExpression {
                                              double epsilon = 1.0e-5,
                                              std::optional<DataType> compute_dtype = std::nullopt,
                                              std::optional<DataType> output_dtype = std::nullopt) const;
-
-    // Logical ragged causal Conv1D, stride 1. Each row is convolved independently; packed adjacency across row
-    // boundaries is never temporal adjacency. Executes as one padded cuDNN batch whose width is selected from the
-    // placement-built width-capacity family.
-    [[nodiscard]] RaggedExpression causalConv1d(const Expression& filter,
-                                                uint64_t output_channels,
-                                                uint64_t kernel_width,
-                                                int32_t dilation = 1,
-                                                std::optional<DataType> compute_dtype = std::nullopt,
-                                                std::optional<DataType> output_dtype = std::nullopt,
-                                                uint64_t groups = 1) const;
 
     // Thor's direct convolution (DIRECT_CONV1D) along each row: stride 1, `pre_padding` zeros before each row
     // (0 ... dilation * (kernel_width - 1); causal is all of it, same half of it) and the rest after, so every row keeps

@@ -31,6 +31,23 @@ atomic<int> numCudnnHandles{0};
 atomic<int> numCublasHandles{0};
 atomic<int> numCublasLtHandles{0};
 
+// cuBLASLt before 13.10.0 has BF16 kernels on sm120 and sm121 that read kilobytes past the end of an input addressed
+// with a leading dimension wider than its matrix (column blocks of one matrix: a grouped convolution's GEMMs, attention
+// heads) when it has 64 rows or fewer, and fault where nothing is mapped behind it. Measured on 13.6.0, gone in 13.10.0
+// (Convolution1d redo logs 59 to 71); Thor ships 13.10.0, and a build on a host CUDA stack must not load an older one.
+constexpr size_t kMinCublasLtVersionOnSm12x = 131000;
+
+void requireCublasLtForGpu(int gpuNum) {
+    int major = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gpuNum));
+    const size_t version = cublasLtGetVersion();
+    if (major == 12 && version < kMinCublasLtVersionOnSm12x) {
+        throw std::runtime_error("Thor needs cuBLASLt 13.10.0 or newer on sm_12x GPUs (GPU " + to_string(gpuNum) +
+                                 "), and the cuBLASLt loaded is " + to_string(version) +
+                                 ": older ones read past the end of the batched operands Thor gives them.");
+    }
+}
+
 void reportCudaCleanupFailure(const char *operation, cudaError_t status) noexcept {
     if (status == cudaSuccess)
         return;
@@ -764,6 +781,7 @@ void Stream::construct(int gpuNum) {
 
     ScopedGpu scopedGpu(gpuNum);
 
+    requireCublasLtForGpu(gpuNum);
     CUDA_CHECK(cudaStreamCreateWithFlags(&newState->cudaStream, cudaStreamNonBlocking));
 
     cublasLtHandle_t ltHandle = nullptr;

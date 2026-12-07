@@ -237,5 +237,3 @@ short-long-short reuse, save/load with changed partitions, clone remapping, forw
 and backward, partial batches, weighted/ratio metric aggregation, no-contribution
 extrema, ordinary-vs-segmented Softmax semantics, and intentional unsupported dtype
 rejection.
-
-The heavier retained ragged Conv1D performance/timing gate remains separate.

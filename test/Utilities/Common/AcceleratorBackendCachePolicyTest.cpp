@@ -263,8 +263,8 @@ TEST(AcceleratorBackendCachePolicy, MigratedRmsNormGlobalStateIsSelectionOnly) {
     const string source = readTextFile(root / "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.cpp");
     const string layerHeader = readTextFile(root / "DeepLearning/Implementation/Layers/NeuralNetwork/RMSNorm.h");
     const string layerSource = readTextFile(root / "DeepLearning/Implementation/Layers/NeuralNetwork/RMSNorm.cpp");
-    const string stampedHeader = readTextFile(root / "Utilities/Expression/StampedEquation.h");
-    const string stampedSource = readTextFile(root / "Utilities/Expression/StampedEquation.cpp");
+    const string stampedHeader = readTextFile(root / "Utilities/Expression/NormStage.h");
+    const string stampedSource = readTextFile(root / "Utilities/Expression/NormStage.cpp");
 
     EXPECT_NE(source.find("CudnnFrontendPlanSelectionCache<string> selections"), string::npos);
     EXPECT_EQ(source.find("unordered_map<string, BuiltGraph>"), string::npos);
@@ -288,7 +288,7 @@ TEST(AcceleratorBackendCachePolicy, MigratedRmsNormGlobalStateIsSelectionOnly) {
     const size_t forwardRun = stampedSource.find("void StampedRmsNorm::runOn(Stream& run_stream) const");
     const size_t forwardEnd = stampedSource.find("void StampedRmsNorm::retainForwardStateForBackward()", forwardRun);
     const size_t backwardRun = stampedSource.find("void StampedRmsNormBackward::runOn(Stream& run_stream) const");
-    const size_t backwardEnd = stampedSource.find("StampedEmbeddingLookup::", backwardRun);
+    const size_t backwardEnd = stampedSource.find("\n}\n", backwardRun);
     ASSERT_NE(forwardRun, string::npos);
     ASSERT_NE(forwardEnd, string::npos);
     ASSERT_NE(backwardRun, string::npos);
@@ -306,8 +306,8 @@ TEST(AcceleratorBackendCachePolicy, MigratedAttentionGlobalStateIsSelectionOnly)
     const filesystem::path root = findThorSourceRoot();
     const string source = readTextFile(root / "Utilities/TensorOperations/GpuAttention/CudnnAttention.cpp");
     const string header = readTextFile(root / "Utilities/TensorOperations/GpuAttention/CudnnAttention.h");
-    const string stampedHeader = readTextFile(root / "Utilities/Expression/StampedEquation.h");
-    const string stampedSource = readTextFile(root / "Utilities/Expression/StampedEquation.cpp");
+    const string stampedHeader = readTextFile(root / "Utilities/Expression/AttentionStage.h");
+    const string stampedSource = readTextFile(root / "Utilities/Expression/AttentionStage.cpp");
 
     EXPECT_NE(source.find("CudnnFrontendPlanSelectionCache<string> selections"), string::npos);
     EXPECT_EQ(source.find("unordered_map<string, BuiltGraph>"), string::npos);
@@ -357,8 +357,8 @@ TEST(AcceleratorBackendCachePolicy, MigratedAttentionGlobalStateIsSelectionOnly)
 
 TEST(AcceleratorBackendCachePolicy, C11ConvolutionGlobalStateIsValidatedSelectionOnly) {
     const filesystem::path root = findThorSourceRoot();
-    const string header = readTextFile(root / "Utilities/Expression/StampedEquation.h");
-    const string source = readTextFile(root / "Utilities/Expression/StampedEquation.cpp");
+    const string header = readTextFile(root / "Utilities/Expression/ConvolutionStage.h");
+    const string source = readTextFile(root / "Utilities/Expression/ConvolutionStage.cpp");
 
     // The only process-global convolution value is the immutable C2 selection
     // recipe.  Placement-time scratch graphs are local variables and completed
@@ -392,7 +392,7 @@ TEST(AcceleratorBackendCachePolicy, KnownGlobalSelectionCachesRemainSelectionOnl
 
     expectOnlyListedCacheSites(root,
                                  "CudnnFrontendPlanSelectionCache<",
-                                 {"Utilities/Expression/StampedEquation.cpp",
+                                 {"Utilities/Expression/ConvolutionStage.cpp",
                                   "Utilities/TensorOperations/DeepLearning/CudnnAdaptiveLayerNorm.cpp",
                                   "Utilities/TensorOperations/DeepLearning/CudnnInstanceNorm.cpp",
                                   "Utilities/TensorOperations/DeepLearning/CudnnLayerNorm.cpp",
@@ -452,8 +452,8 @@ TEST(AcceleratorBackendCachePolicy, C9ExpressionAndEpilogueMatmulStateIsOperatio
         readTextFile(root / "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h");
     const string matrixSource =
         readTextFile(root / "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.cpp");
-    const string stampedHeader = readTextFile(root / "Utilities/Expression/StampedEquation.h");
-    const string stampedSource = readTextFile(root / "Utilities/Expression/StampedEquation.cpp");
+    const string stampedHeader = readTextFile(root / "Utilities/Expression/MatmulStage.h");
+    const string stampedSource = readTextFile(root / "Utilities/Expression/MatmulStage.cpp");
 
     EXPECT_EQ(stampedSource.find("builtMatmulCache"), string::npos);
     EXPECT_NE(stampedHeader.find("struct BuiltMatmul : AcceleratorBackendLocalExecutionStateTag"), string::npos);
@@ -484,7 +484,7 @@ TEST(AcceleratorBackendCachePolicy, C9ExpressionAndEpilogueMatmulStateIsOperatio
     EXPECT_EQ(runBody.find("buildGemmWithBackwardEpiloguePlan"), string::npos);
 
     const size_t conditionalBegin = stampedSource.find("void StampedMatmul::runOnConditionalGraphCapture", runEnd);
-    const size_t conditionalEnd = stampedSource.find("StampedScanMinMaxBackward::StampedScanMinMaxBackward", conditionalBegin);
+    const size_t conditionalEnd = stampedSource.find("\n}\n", conditionalBegin);
     ASSERT_NE(conditionalBegin, string::npos);
     ASSERT_NE(conditionalEnd, string::npos);
     const string conditionalBody = stampedSource.substr(conditionalBegin, conditionalEnd - conditionalBegin);
@@ -537,16 +537,21 @@ TEST(AcceleratorBackendCachePolicy, C13ConstructionCountersArePlacementOnly) {
 
 TEST(AcceleratorBackendCachePolicy, ClassicCudnnSoftmaxDescriptorsAreStampLocal) {
     const filesystem::path root = findThorSourceRoot();
-    const string header = readTextFile(root / "Utilities/Expression/StampedEquation.h");
-    const string source = readTextFile(root / "Utilities/Expression/StampedEquation.cpp");
-    const string stamping = readTextFile(root / "Utilities/Expression/FusedEquation.cpp");
+    const string header = readTextFile(root / "Utilities/Expression/SoftmaxStage.h");
+    const string stampedHeader = readTextFile(root / "Utilities/Expression/StampedEquation.h");
+    const string source = readTextFile(root / "Utilities/Expression/SoftmaxStage.cpp");
+    const string stampedSource = readTextFile(root / "Utilities/Expression/StampedEquation.cpp");
+    // FusedEquation::stampSoftmax is defined in SoftmaxStage.cpp too.
+    const string& stamping = source;
 
     EXPECT_NE(header.find("struct BuiltSoftmax final : AcceleratorBackendLocalExecutionStateTag"), string::npos);
     EXPECT_NE(header.find("const std::unique_ptr<BuiltSoftmax> built_softmax"), string::npos);
-    EXPECT_NE(header.find("static std::unique_ptr<BuiltSoftmax> buildSoftmax"), string::npos);
+    EXPECT_NE(stampedHeader.find("static std::unique_ptr<BuiltSoftmax> buildSoftmax"), string::npos);
     EXPECT_NE(stamping.find("std::unique_ptr<BuiltSoftmax> built = StampedEquation::buildSoftmax"), string::npos);
-    EXPECT_EQ(source.find("builtSoftmaxCache"), string::npos);
-    EXPECT_EQ(source.find("shared_ptr<BuiltSoftmax>"), string::npos);
+    for (const string* text : {&source, &stampedSource}) {
+        EXPECT_EQ(text->find("builtSoftmaxCache"), string::npos);
+        EXPECT_EQ(text->find("shared_ptr<BuiltSoftmax>"), string::npos);
+    }
 }
 
 TEST(AcceleratorBackendCachePolicy, LegacyGpuConvolutionProductionFacilityIsRemoved) {

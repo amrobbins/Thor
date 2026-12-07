@@ -237,9 +237,6 @@ void expectColumnGroupsMultiply(uint64_t rows, uint64_t active, uint64_t bucket)
     ScopedGpu scopedGpu(0);
     Stream stream(0);
     constexpr uint64_t groups = 3, k = 5, n = 4;
-    // A bucket under kMinStridedBatchRows rows (only a capacity under it has one) multiplies that many rows of
-    // zero-padded copies.
-    const bool padded = bucket < BucketedCublasGemm::kMinStridedBatchRows;
     const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
     const TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
 
@@ -259,10 +256,8 @@ void expectColumnGroupsMultiply(uint64_t rows, uint64_t active, uint64_t bucket)
         BucketedCublasGemm gemm = BucketedCublasGemm::build(
             0, rows, form.shape, binding, CublasMatrixMultiply::MatmulDataTypes::same(DataType::FP32), false, {}, form.batchConfig);
         EXPECT_EQ(gemm.getSelectedShape(active).rowsA, static_cast<int>(bucket));
-        EXPECT_EQ(gemm.isPaddedToBatchMinimum(active), padded);
         EXPECT_EQ(gemm.getSelectedKernelRequirement(active).kernelRequirement.batchConfig, form.batchConfig);
-        EXPECT_EQ(gemm.getSelectedKernelRequirement(active).kernelRequirement.rowsA,
-                  static_cast<int>(padded ? BucketedCublasGemm::kMinStridedBatchRows : bucket));
+        EXPECT_EQ(gemm.getSelectedKernelRequirement(active).kernelRequirement.rowsA, static_cast<int>(bucket));
         EXPECT_NO_THROW(gemm.requireOperandAlignment(Tensor(gpuPlacement, TensorDescriptor(DataType::FP32, {a.size()})),
                                                      Tensor(gpuPlacement, TensorDescriptor(DataType::FP32, {b.size()})),
                                                      Tensor(gpuPlacement, TensorDescriptor(DataType::FP32, {dElements})),
@@ -340,26 +335,21 @@ void expectColumnGroupsMultiply(uint64_t rows, uint64_t active, uint64_t bucket)
     }
 }
 
-// A bucket of kMinStridedBatchRows rows runs the strided batch.
-TEST(BucketedCublasGemm, ColumnGroupsMultiplyColumnBlocksOfThePackedRows) { expectColumnGroupsMultiply(200, 100, 128); }
+// 20 active rows of 66 select the 32-row bucket.
+TEST(BucketedCublasGemm, ColumnGroupsMultiplyColumnBlocksOfThePackedRows) { expectColumnGroupsMultiply(66, 20, 32); }
 
-// cuBLASLt reads far past an input addressed as column blocks when it has fewer than 128 rows, so a strided batch's
-// smallest bucket is 128 rows: fewer active rows run it on the operands themselves (rows 40 to 127 of a 200-row
-// capacity sanitized like any bucket's), and only a capacity under 128 rows has a smaller bucket, which multiplies 128
-// rows of zero-padded copies and reads and writes the bucket's rows and no others.
-TEST(BucketedCublasGemm, AStridedBatchIsNeverGivenFewerThanTheBatchMinimumOfRows) {
-    EXPECT_EQ(BucketedCublasGemm::kMinStridedBatchRows, 128u);
-    expectColumnGroupsMultiply(200, 40, 128);
-    expectColumnGroupsMultiply(200, 1, 128);
-    expectColumnGroupsMultiply(200, 129, 200);
+// Every bucket runs the strided batch on the operands themselves, the smallest ones and the whole capacity included.
+TEST(BucketedCublasGemm, ColumnGroupsMultiplyInEveryBucket) {
+    expectColumnGroupsMultiply(66, 1, 8);
+    expectColumnGroupsMultiply(66, 5, 8);
+    expectColumnGroupsMultiply(66, 12, 16);
     expectColumnGroupsMultiply(66, 66, 66);
-    expectColumnGroupsMultiply(66, 20, 66);
-    expectColumnGroupsMultiply(66, 5, 66);
+    expectColumnGroupsMultiply(200, 129, 200);
 }
 
 // The same three GEMMs at the width of a real layer (C 512 in 8 groups, 3 taps, BF16): every bucket's selection
-// contest runs, and the family multiplies right at 16 and 64 active rows (both in the 128-row bucket), at 128 and at
-// full capacity. Tests at a few channels never reached the fault above.
+// contest runs, and the family multiplies right at 8, 16, 64 and 128 active rows (each its own bucket) and at full
+// capacity.
 TEST(BucketedCublasGemm, ColumnGroupFamiliesBuildAndMultiplyAtARealWidth) {
     ScopedGpu scopedGpu(0);
     Stream stream(0);
@@ -426,11 +416,10 @@ TEST(BucketedCublasGemm, ColumnGroupFamiliesBuildAndMultiplyAtARealWidth) {
         if (gemm.getWorkspaceSizeInBytes() > 0) {
             workspace = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {gemm.getWorkspaceSizeInBytes()}));
         }
-        for (const uint64_t active : {uint64_t(16), uint64_t(64), uint64_t(128), rows}) {
+        for (const uint64_t active : {uint64_t(8), uint64_t(16), uint64_t(64), uint64_t(128), rows}) {
             SCOPED_TRACE("active rows " + std::to_string(active));
-            EXPECT_FALSE(gemm.isPaddedToBatchMinimum(active));
             const uint64_t selected = gemm.getSelectedCapacityRows(active);
-            EXPECT_EQ(selected, std::max<uint64_t>(active, BucketedCublasGemm::kMinStridedBatchRows));
+            EXPECT_EQ(selected, active);
             const float alpha = 1.0f, beta = 0.0f;
             ASSERT_EQ(gemm.launchUncheckedPrevalidated(active, form.a, form.b, dDevice, dDevice, workspace, &alpha, &beta, stream),
                       CUBLAS_STATUS_SUCCESS);
@@ -442,7 +431,6 @@ TEST(BucketedCublasGemm, ColumnGroupFamiliesBuildAndMultiplyAtARealWidth) {
                 float got = 0.0f;
                 if (form.binding == BucketedCublasGemmRowBinding::RowsAAndRowsB) {
                     const uint64_t c = (sample * 13) % k, q = (sample * 29) % n;
-                    // Over the bucket's rows: a plan sanitizes the rows past the active ones, this test does not.
                     for (uint64_t r = 0; r < selected; ++r) expected += static_cast<double>(x[r * groups * k + j * k + c]) * p[r * groups * n + j * n + q];
                     got = d[(j * k + c) * n + q];
                 } else if (form.transposeB) {
@@ -460,12 +448,13 @@ TEST(BucketedCublasGemm, ColumnGroupFamiliesBuildAndMultiplyAtARealWidth) {
     }
 }
 
-// How far cuBLASLt reads past an input at small row counts (see BucketedCublasGemm::kMinStridedBatchRows) is a property
-// of the GPU and the cuBLAS build, so this checks the bound where the tests run. Every candidate algorithm of every
-// bucket of the column-group GEMMs of two layers (C 512 in 32 groups, 3 taps; C 1024 in 2 groups, 3 taps) is launched
-// once, in BF16, on operands that end 128 bytes (Thor's tensor contract) before unmapped memory: what a selection
-// contest and a layer's own tensors may give it. A candidate that reads further faults the device, and this test (and
-// the GPU work of the rest of the run) fails. The contests stop after their candidates and select nothing.
+// cuBLASLt 13.6.0's BF16 kernels on sm120 read kilobytes past the end of an input addressed as column blocks (a leading
+// dimension wider than the matrix) when it had 64 rows or fewer, and faulted where nothing was mapped behind it;
+// 13.10.0 does not (Convolution1d redo logs 59 to 71). This guards the cuBLAS Thor ships against that coming back: every
+// candidate algorithm of every bucket of the column-group GEMMs of three layers (C 512 in 8 and in 32 groups, C 1024 in
+// 2 groups, 3 taps), and of the GEMMs of one chunk of their taps at three buckets, is launched once, in BF16, on
+// operands that end 128 bytes (Thor's tensor contract) before unmapped memory. A candidate that reads further faults the device, and this test (and the GPU work of the rest of the run)
+// fails. The contests stop after their candidates and select nothing.
 TEST(BucketedCublasGemm, ColumnGroupFamiliesReadNothingPastTheirOperands) {
     if (!GuardedDeviceTensor::supported(0)) {
         GTEST_SKIP() << "needs CUDA virtual memory support";
@@ -488,7 +477,9 @@ TEST(BucketedCublasGemm, ColumnGroupFamiliesReadNothingPastTheirOperands) {
         const char* name;
         uint64_t capacity, groups, cg, n;
     };
-    for (const Layer layer : {Layer{"C 512 in 32 groups", 1024, 32, 16, 48}, Layer{"C 1024 in 2 groups", 512, 2, 512, 1536}}) {
+    for (const Layer layer : {Layer{"C 512 in 8 groups", 1024, 8, 64, 192},
+                              Layer{"C 512 in 32 groups", 1024, 32, 16, 48},
+                              Layer{"C 1024 in 2 groups", 512, 2, 512, 1536}}) {
         SCOPED_TRACE(layer.name);
         const uint64_t most = layer.capacity * layer.groups * std::max(layer.cg, layer.n) + layer.groups * layer.cg * layer.n;
         GuardedDeviceTensor ga(DataType::BF16, most, 0), gb(DataType::BF16, most, 0), gd(DataType::BF16, most, 0);
@@ -521,6 +512,35 @@ TEST(BucketedCublasGemm, ColumnGroupFamiliesReadNothingPastTheirOperands) {
             ++ran;
         };
 
+        // Every candidate of one contest, on the guarded operands.
+        const auto contest = [&](const std::string& what, const BucketedCublasGemmShape& shape, const CublasStridedBatchConfig& batch,
+                                 const CublasOperandAlignment& alignment) {
+            SCOPED_TRACE(what);
+            ran = 0;
+            // An earlier test (the real-width one has this C 512 in 8 groups layer's shapes) may have cached a
+            // selection, and a cached selection skips the contest.
+            CublasMatrixMultiply::instance().clearOptimalKernelSelectionCacheForTests();
+            EXPECT_THROW(CublasMatrixMultiply::instance().chooseOptimalStridedBatchedGemmKernel(0,
+                                                                                                  shape.rowsA,
+                                                                                                  shape.colsA,
+                                                                                                  shape.rowsB,
+                                                                                                  shape.colsB,
+                                                                                                  shape.ldA,
+                                                                                                  shape.ldB,
+                                                                                                  shape.ldC,
+                                                                                                  shape.ldD,
+                                                                                                  shape.transposeA,
+                                                                                                  shape.transposeB,
+                                                                                                  shape.transposeC,
+                                                                                                  types,
+                                                                                                  batch,
+                                                                                                  false,
+                                                                                                  alignment),
+                         CublasMatrixMultiply::ContestStopped);
+            stream.synchronize();
+            EXPECT_GT(ran, 0u) << "no candidate ran";
+        };
+
         struct Form {
             const char* name;
             BucketedCublasGemmRowBinding binding;
@@ -533,32 +553,42 @@ TEST(BucketedCublasGemm, ColumnGroupFamiliesReadNothingPastTheirOperands) {
                                 Form{"filter gradient", BucketedCublasGemmRowBinding::RowsAAndRowsB, cg, n, false}}) {
             const BucketedCublasGemm::ColumnGroupGemm full = BucketedCublasGemm::columnGroupGemm(
                 layer.capacity, form.binding, static_cast<uint32_t>(layer.groups), form.colsA, form.other, form.transposeB);
-            for (const uint64_t bucket : makeRaggedMatmulCapacityBuckets(layer.capacity, BucketedCublasGemm::kMinStridedBatchRows)) {
-                SCOPED_TRACE(std::string(form.name) + ", bucket of " + std::to_string(bucket) + " rows");
+            for (const uint64_t bucket : makeRaggedMatmulCapacityBuckets(layer.capacity)) {
                 BucketedCublasGemmShape shape = full.shape;
                 shape.rowsA = static_cast<int>(bucket);
                 if (form.binding == BucketedCublasGemmRowBinding::RowsAAndRowsB) {
                     shape.rowsB = static_cast<int>(bucket);
                 }
-                ran = 0;
-                EXPECT_THROW(CublasMatrixMultiply::instance().chooseOptimalStridedBatchedGemmKernel(0,
-                                                                                                      shape.rowsA,
-                                                                                                      shape.colsA,
-                                                                                                      shape.rowsB,
-                                                                                                      shape.colsB,
-                                                                                                      shape.ldA,
-                                                                                                      shape.ldB,
-                                                                                                      shape.ldC,
-                                                                                                      shape.ldD,
-                                                                                                      shape.transposeA,
-                                                                                                      shape.transposeB,
-                                                                                                      shape.transposeC,
-                                                                                                      types,
-                                                                                                      full.batchConfig),
-                             CublasMatrixMultiply::ContestStopped);
-                stream.synchronize();
-                EXPECT_GT(ran, 0u) << "no candidate ran (a selection for this shape cached by an earlier test skips the contest)";
+                contest(std::string(form.name) + ", bucket of " + std::to_string(bucket) + " rows", shape, full.batchConfig, {});
             }
+        }
+
+        // A chunk of a mixing convolution's taps (RaggedMixConv1d.h): the GEMMs take a column window of each group's
+        // filter matrix, the first tap's of the layer's three here. The filter operand then has a leading dimension
+        // wider than its matrix whatever the bucket, and as few rows as a group has channels; the planes are the
+        // chunk's alone. The operands end where the last group's window ends.
+        const int groups = static_cast<int>(layer.groups), window = static_cast<int>(layer.n / 3), wide = static_cast<int>(layer.n);
+        const int channels = static_cast<int>(layer.cg);
+        const int64_t groupMatrix = static_cast<int64_t>(layer.cg) * static_cast<int64_t>(layer.n);
+        CublasOperandAlignment windowAlignment;
+        windowAlignment.b = CublasOperandAlignment::of(static_cast<uint64_t>(window) * 2);
+        CublasOperandAlignment windowOutputAlignment;
+        windowOutputAlignment.c = windowOutputAlignment.d = windowAlignment.b;
+        for (const uint64_t bucket : {uint64_t(8), uint64_t(64), layer.capacity}) {
+            const int rows = static_cast<int>(bucket);
+            const std::string at = ", bucket of " + std::to_string(bucket) + " rows";
+            // P[:, j window ...] = X[:, j cg ...] x W_j[:, window]
+            contest("a chunk's planes" + at,
+                    BucketedCublasGemmShape{rows, channels, channels, window, groups * channels, wide, groups * window, groups * window, false, false, false},
+                    CublasStridedBatchConfig::strided(groups, channels, groupMatrix, window, window), windowAlignment);
+            // dX[:, j cg ...] = dP[:, j window ...] x W_j[:, window]^T
+            contest("a chunk's input gradient" + at,
+                    BucketedCublasGemmShape{rows, window, channels, window, groups * window, wide, groups * channels, groups * channels, false, true, false},
+                    CublasStridedBatchConfig::strided(groups, window, groupMatrix, channels, channels), windowAlignment);
+            // dW_j[:, window] = X[:, j cg ...]^T x dP[:, j window ...]
+            contest("a chunk's filter gradient" + at,
+                    BucketedCublasGemmShape{rows, channels, rows, window, groups * channels, groups * window, wide, wide, true, false, false},
+                    CublasStridedBatchConfig::strided(groups, channels, window, groupMatrix, groupMatrix), windowOutputAlignment);
         }
     }
 }

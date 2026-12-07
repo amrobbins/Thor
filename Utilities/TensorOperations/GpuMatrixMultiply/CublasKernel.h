@@ -9,8 +9,6 @@
 #include "Utilities/Common/SharedOwnership.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasKernelOptions.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasKernelRequirement.h"
-#include "DeepLearning/Implementation/Tensor/StridedSpan.h"
-#include "Utilities/TensorOperations/Copy/StridedCopy.h"
 
 #include <cublasLt.h>
 #include <cuda.h>
@@ -286,7 +284,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         // The stamped expression path has already validated tensor shape/dtype and workspace capacity in the
         // build/stamp phase.  Keep the common FP16/FP32/BF16 launch path as close to submit-only as possible:
         // no descriptor/dimension validation, no workspace-size recomputation, and no descriptor mutation.
-        // FP8 still needs the older path for per-launch scale pointers and optional row-major transpose workspace.
+        // FP8 still needs the older path for per-launch scale pointers.
         if (usesFp8ColumnMajorLtPath() || fp8Scales.hasAnyScalePointer()) {
             return runWithoutChecks(A, B, C, D, workspace, alpha, beta, stream, pointerMode, fp8Scales);
         }
@@ -338,55 +336,15 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
 
         const void *ltA = A.address();
         const void *ltB = B.address();
-        void *ltWorkspace = nullptr;
-        size_t ltWorkspaceSizeInBytes = state->cublasKernelOptions.workspaceSizeInBytes;
+        const size_t ltWorkspaceSizeInBytes = state->cublasKernelOptions.workspaceSizeInBytes;
+        void *ltWorkspace = ltWorkspaceSizeInBytes > 0 ? workspace.value().getMemPtr() : nullptr;
 
         if (usesFp8ColumnMajorLtPath()) {
-            validateFp8RowMajorGemmShapeAndLayoutOrThrow("CublasKernel::runWithoutChecks");
-
-            if (fp8NeedsTransposedAWorkspace() &&
-                state->cublasKernelRequirement.kernelRequirement.ldA != state->cublasKernelRequirement.kernelRequirement.colsA) {
-                throw std::runtime_error(
-                    "CublasKernel FP8 row-major TN path currently requires contiguous A rows when A must be materialized transposed.");
-            }
-            if (fp8NeedsTransposedBWorkspace() &&
-                state->cublasKernelRequirement.kernelRequirement.ldB != state->cublasKernelRequirement.kernelRequirement.colsB) {
-                throw std::runtime_error(
-                    "CublasKernel FP8 row-major TN path currently requires contiguous B rows when B must be materialized transposed.");
-            }
-
-            void *workspaceBase = requiredWorkspaceSize > 0 ? workspace.value().getMemPtr() : nullptr;
-
-            // Internal FP8 cuBLASLt uses column-major TN.  The first cuBLASLt operand is derived from external B,
-            // and the second cuBLASLt operand is derived from external A, so the row-major public contract still computes
-            // D = alpha * op(A) * op(B) + beta * C.
-            if (fp8NeedsTransposedBWorkspace()) {
-                ltA = transposeFp8OperandIntoWorkspace(B,
-                                                       state->cublasKernelRequirement.kernelRequirement.rowsB,
-                                                       state->cublasKernelRequirement.kernelRequirement.colsB,
-                                                       state->cublasKernelRequirement.operationType.BDataType,
-                                                       workspace.value(),
-                                                       fp8TransposedBWorkspaceOffsetInBytes(),
-                                                       stream);
-            } else {
-                ltA = B.address();
-            }
-
-            if (fp8NeedsTransposedAWorkspace()) {
-                ltB = transposeFp8OperandIntoWorkspace(A,
-                                                       state->cublasKernelRequirement.kernelRequirement.rowsA,
-                                                       state->cublasKernelRequirement.kernelRequirement.colsA,
-                                                       state->cublasKernelRequirement.operationType.ADataType,
-                                                       workspace.value(),
-                                                       fp8TransposedAWorkspaceOffsetInBytes(),
-                                                       stream);
-            } else {
-                ltB = A.address();
-            }
-
-            ltWorkspace = ltWorkspaceSizeInBytes > 0 ? addBytes(workspaceBase, cublasWorkspaceOffsetInBytes()) : nullptr;
-        } else {
-            ltWorkspace = ltWorkspaceSizeInBytes > 0 ? workspace.value().getMemPtr() : nullptr;
+            validateFp8GemmShapeOrThrow("CublasKernel::runWithoutChecks");
+            // FP8 runs column-major, D^T = op(B)^T * op(A)^T: cuBLASLt's first operand is external B and its second is
+            // external A, each read as stored, so the row-major contract D = alpha * op(A) * op(B) + beta * C holds.
+            ltA = B.address();
+            ltB = A.address();
         }
 
         cublasStatus_t cublasStatus;
@@ -592,53 +550,6 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         }
     }
 
-    static constexpr size_t WORKSPACE_ALIGNMENT_BYTES = 256;
-
-    static size_t alignWorkspaceSize(size_t value) { return (value + WORKSPACE_ALIGNMENT_BYTES - 1) & ~(WORKSPACE_ALIGNMENT_BYTES - 1); }
-
-    static void *addBytes(void *ptr, size_t byteOffset) { return static_cast<void *>(static_cast<unsigned char *>(ptr) + byteOffset); }
-
-    static const void *addBytes(const void *ptr, size_t byteOffset) {
-        return static_cast<const void *>(static_cast<const unsigned char *>(ptr) + byteOffset);
-    }
-
-    static size_t cudaDataTypeSizeInBytes(cudaDataType_t dataType) {
-        switch (dataType) {
-            case CUDA_R_32F:
-                return 4;
-            case CUDA_R_16BF:
-            case CUDA_R_16F:
-                return 2;
-            case CUDA_R_8F_E4M3:
-            case CUDA_R_8F_E5M2:
-            case CUDA_R_8I:
-                return 1;
-            default:
-                THOR_UNREACHABLE();
-                return 1;
-        }
-    }
-
-    static DataType thorDataTypeForCudaDataType(cudaDataType_t dataType) {
-        switch (dataType) {
-            case CUDA_R_32F:
-                return DataType::FP32;
-            case CUDA_R_16BF:
-                return DataType::BF16;
-            case CUDA_R_16F:
-                return DataType::FP16;
-            case CUDA_R_8F_E4M3:
-                return DataType::FP8_E4M3;
-            case CUDA_R_8F_E5M2:
-                return DataType::FP8_E5M2;
-            case CUDA_R_8I:
-                return DataType::INT8;
-            default:
-                THOR_UNREACHABLE();
-                return DataType::UINT8;
-        }
-    }
-
     bool usesFp8ColumnMajorLtPath() const { return isCublasLtFp8OperationType(state->cublasKernelRequirement.operationType); }
 
     cudaDataType_t getLtADescDataType() const {
@@ -662,94 +573,24 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
                                                  fp8Scales.DAmaxDevicePointer);
     }
 
-    // 1394: the dense [cols, rows] transpose of the packed row-major [rows, cols] operand, written at `offset` bytes
-    // into the workspace, by Thor's dense copy (copyToDenseAsync's plan and launch, StridedCopy.h; through 1393
-    // gpuMatrixTranspose's launchMatrixTransposeByType, deleted). The copy moves the bytes as they are. Returns the
-    // transpose's address.
-    static const void *transposeFp8OperandIntoWorkspace(const TensorSpan &operand,
-                                                        int rows,
-                                                        int cols,
-                                                        cudaDataType_t operandDataType,
-                                                        const Tensor &workspace,
-                                                        size_t offset,
-                                                        Stream stream) {
-        if (operand.elementBytes() != cudaDataTypeSizeInBytes(operandDataType)) {
-            throw std::runtime_error("CublasKernel FP8 operand transpose: the operand's element size is not its "
-                                     "cuBLASLt data type's.");
-        }
-        const uint64_t r = static_cast<uint64_t>(rows), c = static_cast<uint64_t>(cols);
-        const StridedSpan source(operand.tensor, operand.offset, {c, r}, {1, c});
-        const StridedSpan transposed = StridedSpan(workspace).bytesAs(offset, operand.getDataType(), {c, r});
-        launchCopyToDense(planCopyToDense(source, transposed), source, transposed, stream);
-        return transposed.getMemPtr<void>();
-    }
-
-    bool fp8NeedsTransposedAWorkspace() const {
-        return usesFp8ColumnMajorLtPath() && state->cublasKernelRequirement.kernelRequirement.transposeA;
-    }
-
-    bool fp8NeedsTransposedBWorkspace() const {
-        return usesFp8ColumnMajorLtPath() && !state->cublasKernelRequirement.kernelRequirement.transposeB;
-    }
-
-    void validateFp8RowMajorGemmShapeAndLayoutOrThrow(const std::string &context) const {
+    // cuBLASLt 13.10 runs FP8 in every layout and with padded leading dimensions (thor_library_support_probe). It has
+    // no FP8 algorithm for an odd K, nor for an odd N (cuBLASLt's M), even with its rows padded back to 16 bytes.
+    void validateFp8GemmShapeOrThrow(const std::string &context) const {
         if (!usesFp8ColumnMajorLtPath()) {
             return;
         }
-
         const KernelRequirement &kr = state->cublasKernelRequirement.kernelRequirement;
-        const int n = kr.transposeB ? kr.rowsB : kr.colsB;
         const int k = kr.transposeA ? kr.rowsA : kr.colsA;
-
+        const int n = kr.transposeB ? kr.rowsB : kr.colsB;
         if ((n % 2) != 0) {
-            throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires even N.");
+            throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even N.");
         }
         if ((k % 2) != 0) {
-            throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires even K.");
-        }
-        if (kr.ldA != kr.colsA) {
-            throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires packed A: ldA must equal colsA.");
-        }
-        if (kr.ldB != kr.colsB) {
-            throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires packed B: ldB must equal colsB.");
-        }
-        if (kr.ldC != n) {
-            throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires packed C: ldC must equal N.");
-        }
-        if (kr.ldD != n) {
-            throw std::runtime_error(context + " FP8 row-major cuBLASLt path requires packed D: ldD must equal N.");
+            throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even K.");
         }
     }
 
-    size_t fp8TransposedAWorkspaceSizeInBytes() const {
-        if (!fp8NeedsTransposedAWorkspace()) {
-            return 0;
-        }
-        return static_cast<size_t>(state->cublasKernelRequirement.kernelRequirement.rowsA) *
-               static_cast<size_t>(state->cublasKernelRequirement.kernelRequirement.colsA) *
-               cudaDataTypeSizeInBytes(state->cublasKernelRequirement.operationType.ADataType);
-    }
-
-    size_t fp8TransposedBWorkspaceSizeInBytes() const {
-        if (!fp8NeedsTransposedBWorkspace()) {
-            return 0;
-        }
-        return static_cast<size_t>(state->cublasKernelRequirement.kernelRequirement.rowsB) *
-               static_cast<size_t>(state->cublasKernelRequirement.kernelRequirement.colsB) *
-               cudaDataTypeSizeInBytes(state->cublasKernelRequirement.operationType.BDataType);
-    }
-
-    size_t fp8TransposedAWorkspaceOffsetInBytes() const { return 0; }
-
-    size_t fp8TransposedBWorkspaceOffsetInBytes() const { return alignWorkspaceSize(fp8TransposedAWorkspaceSizeInBytes()); }
-
-    size_t cublasWorkspaceOffsetInBytes() const {
-        return fp8TransposedBWorkspaceOffsetInBytes() + alignWorkspaceSize(fp8TransposedBWorkspaceSizeInBytes());
-    }
-
-    size_t totalWorkspaceSizeInBytes() const {
-        return cublasWorkspaceOffsetInBytes() + static_cast<size_t>(state->cublasKernelOptions.workspaceSizeInBytes);
-    }
+    size_t totalWorkspaceSizeInBytes() const { return static_cast<size_t>(state->cublasKernelOptions.workspaceSizeInBytes); }
 
     void configureTensorwideFp8Scales(cublasLtMatmulDesc_t desc, CublasFp8MatmulScales fp8Scales) {
         const OperationType &operationType = state->cublasKernelRequirement.operationType;
@@ -799,10 +640,14 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
             THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
 
             if (usesFp8ColumnMajorLtPath()) {
-                // For FP8, cuBLASLt exposes the usable kernels as column-major TN.  CublasKernel keeps Thor's
-                // external row-major API by making cuBLASLt compute D^T = (op(B))^T * (op(A))^T.
-                cublasOperation_t transpose = CUBLAS_OP_T;
-                cublasStatus = cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_TRANSA, &transpose, sizeof(transpose));
+                // FP8 runs column-major: CublasKernel keeps Thor's external row-major API by making cuBLASLt compute
+                // D^T = op(B)^T * op(A)^T, its first operand B's storage and its second A's, each read as stored.
+                const KernelRequirement &kr = state->cublasKernelRequirement.kernelRequirement;
+                const cublasOperation_t first = kr.transposeB ? CUBLAS_OP_T : CUBLAS_OP_N;
+                const cublasOperation_t second = kr.transposeA ? CUBLAS_OP_T : CUBLAS_OP_N;
+                cublasStatus = cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_TRANSA, &first, sizeof(first));
+                THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
+                cublasStatus = cublasLtMatmulDescSetAttribute(*desc, CUBLASLT_MATMUL_DESC_TRANSB, &second, sizeof(second));
                 THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
                 return;
             }
@@ -851,13 +696,10 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
             const KernelRequirement &kr = state->cublasKernelRequirement.kernelRequirement;
             const cublasLtOrder_t columnMajorOrder = CUBLASLT_ORDER_COL;
 
-            // Internal cuBLASLt A operand is the row-major matrix X=(op(B))^T presented as column-major X^T.
-            const int internalARowMajorRows = kr.transposeB ? kr.rowsB : kr.colsB;
-            const int internalARowMajorCols = kr.transposeB ? kr.colsB : kr.rowsB;
-            const int internalALd = kr.transposeB ? kr.ldB : kr.rowsB;
+            // cuBLASLt's first operand is B's row-major [rowsB, colsB] storage, read column-major as [colsB, rowsB].
+            const int internalALd = kr.ldB;
 
-            cublasStatus =
-                cublasLtMatrixLayoutCreate(&state->ADesc, getLtADescDataType(), internalARowMajorCols, internalARowMajorRows, internalALd);
+            cublasStatus = cublasLtMatrixLayoutCreate(&state->ADesc, getLtADescDataType(), kr.colsB, kr.rowsB, internalALd);
             THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
             cublasStatus =
                 cublasLtMatrixLayoutSetAttribute(state->ADesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &columnMajorOrder, sizeof(columnMajorOrder));
@@ -866,13 +708,10 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
             cublasStatus = cublasLtMatrixLayoutSetAttribute(state->ADesc, CUBLASLT_MATRIX_LAYOUT_LD, &ld, sizeof(ld));
             THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
 
-            // Internal cuBLASLt B operand is the row-major matrix Y=op(A) presented as column-major Y^T.
-            const int internalBRowMajorRows = kr.transposeA ? kr.colsA : kr.rowsA;
-            const int internalBRowMajorCols = kr.transposeA ? kr.rowsA : kr.colsA;
-            const int internalBLd = kr.transposeA ? kr.rowsA : kr.ldA;
+            // Its second operand is A's row-major [rowsA, colsA] storage, read column-major as [colsA, rowsA].
+            const int internalBLd = kr.ldA;
 
-            cublasStatus =
-                cublasLtMatrixLayoutCreate(&state->BDesc, getLtBDescDataType(), internalBRowMajorCols, internalBRowMajorRows, internalBLd);
+            cublasStatus = cublasLtMatrixLayoutCreate(&state->BDesc, getLtBDescDataType(), kr.colsA, kr.rowsA, internalBLd);
             THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
             cublasStatus =
                 cublasLtMatrixLayoutSetAttribute(state->BDesc, CUBLASLT_MATRIX_LAYOUT_ORDER, &columnMajorOrder, sizeof(columnMajorOrder));
@@ -902,7 +741,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
             cublasStatus = cublasLtMatrixLayoutSetAttribute(state->DDesc, CUBLASLT_MATRIX_LAYOUT_LD, &ld, sizeof(ld));
             THOR_THROW_IF_FALSE(cublasStatus == CUBLAS_STATUS_SUCCESS);
 
-            // The FP8 row-major adapter swaps external A/B when presenting the operation to cuBLASLt.
+            // cuBLASLt's operands are external B then A, so their batch strides swap too.
             configureStridedBatch(state->ADesc, batchConfig.strideB);
             configureStridedBatch(state->BDesc, batchConfig.strideA);
             configureStridedBatch(state->CDesc, batchConfig.strideC);
@@ -969,11 +808,9 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
     void construct(CublasKernelRequirement cublasKernelRequirement, CublasKernelOptions cublasKernelOptions, std::string gpuType) {
         state = std::make_unique<State>(std::move(cublasKernelRequirement), cublasKernelOptions, std::move(gpuType));
 
-        validateFp8RowMajorGemmShapeAndLayoutOrThrow("CublasKernel::construct");
+        validateFp8GemmShapeOrThrow("CublasKernel::construct");
         if (state->cublasKernelRequirement.kernelRequirement.batchConfig.isBatched() && usesFp8ColumnMajorLtPath()) {
-            throw std::runtime_error(
-                "CublasKernel strided-batched GEMM currently supports FP16, BF16, FP32, and other non-FP8 Lt paths; "
-                "the FP8 row-major adapter needs a batched transpose-workspace implementation first.");
+            throw std::runtime_error("CublasKernel strided-batched GEMM is not enabled for FP8 yet.");
         }
         allocateCublasResources();
         state->algorithmAlignment = queryAlgorithmAlignment();

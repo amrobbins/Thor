@@ -1,4 +1,5 @@
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/PlanTemporaryArena.h"
 #include "Utilities/Common/RoundingSetting.h"
@@ -20,7 +21,6 @@
 #include "Utilities/Expression/StampedEquation.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
-#include "Utilities/TensorOperations/Ragged/PaddedRaggedSequence.h"
 #include "Utilities/Exceptions.h"
 
 #include <cuda_runtime.h>
@@ -320,17 +320,8 @@ static void appendRetainedForwardOutputs(PhysicalOutputs& outputs, const std::ve
     }
 }
 
-// A stage's private workspace. A StampedExecutionPlan swaps it for a lease on its stream's shared scratch when its
-// schedule runs the stage on that stream (StageScratch::bindToStream).
-static StageScratch allocateExpressionWorkspace(const TensorPlacement& placement,
-                                                uint64_t workspace_bytes,
-                                                std::string_view category,
-                                                std::string_view detail) {
-    return StageScratch::privateBuffer(placement, workspace_bytes, category, detail);
-}
-
 // A tensor value: a Tensor, or a StridedSpan (an expression strided view of another value).
-static bool runtimeInputIsTensor(const RuntimeInputValue& value) {
+bool runtimeInputIsTensor(const RuntimeInputValue& value) {
     return std::holds_alternative<Tensor>(value) || std::holds_alternative<StridedSpan>(value);
 }
 static bool runtimeInputIsRuntimeScalar(const RuntimeInputValue& value) { return std::holds_alternative<float>(value); }
@@ -343,12 +334,7 @@ static const TensorScalarBinding& runtimeInputTensorScalarBinding(const RuntimeI
     return std::get<TensorScalarBinding>(value);
 }
 
-static bool optionalRuntimeInputIsTensorLike(const std::optional<RuntimeInputValue>& value) {
-    return value.has_value() &&
-           (runtimeInputIsTensor(value.value()) || std::holds_alternative<TensorScalarBinding>(value.value()));
-}
-
-static size_t dataTypeSizeBytes(DataType dtype) {
+size_t dataTypeSizeBytes(DataType dtype) {
     switch (dtype) {
         case DataType::FP32:
             return 4;
@@ -385,7 +371,7 @@ static size_t dataTypeSizeBytes(DataType dtype) {
 
 // The value as a Tensor, for a consumer of dense storage. Such a consumer never receives a span: the stage-input gather
 // hands it the span's dense copy (denseTensorForValue in stampEquation).
-static Tensor runtimeInputTensor(const RuntimeInputValue& value) {
+Tensor runtimeInputTensor(const RuntimeInputValue& value) {
     if (std::holds_alternative<StridedSpan>(value)) {
         throw std::logic_error("A strided span reached a consumer of dense storage without its dense copy.");
     }
@@ -397,7 +383,7 @@ static Tensor runtimeInputTensor(const RuntimeInputValue& value) {
 
 // The value as a StridedSpan, for the consumers that read strides in place (fused kernels, matmul operands): a whole
 // Tensor converts with its own layout.
-static StridedSpan runtimeInputStridedSpan(const RuntimeInputValue& value) {
+StridedSpan runtimeInputStridedSpan(const RuntimeInputValue& value) {
     if (const StridedSpan* span = std::get_if<StridedSpan>(&value)) {
         return *span;
     }
@@ -407,35 +393,7 @@ static StridedSpan runtimeInputStridedSpan(const RuntimeInputValue& value) {
     return StridedSpan(std::get<Tensor>(value));
 }
 
-// The cuDNN [1,1,1,1] tensor for a tensor-or-tensor-runtime-scalar input. A scalar binding must be its own
-// one-element allocation (byte offset 0): cuDNN gets a real Thor tensor, never a view into a larger buffer.
-static Tensor runtimeInputCudnnScalarTensor(const RuntimeInputValue& value, const char* label) {
-    if (runtimeInputIsTensor(value)) {
-        return runtimeInputTensor(value);
-    }
-    if (!std::holds_alternative<TensorScalarBinding>(value)) {
-        throw std::runtime_error(std::string("Expected tensor or tensor-runtime-scalar runtime input for ") + label + ".");
-    }
-
-    const TensorScalarBinding& binding = std::get<TensorScalarBinding>(value);
-    if (!binding.buffer.isInitialized()) {
-        throw std::runtime_error(std::string("Tensor-runtime-scalar buffer is not initialized for ") + label + ".");
-    }
-    if (binding.buffer.getDataType() != binding.sourceDType) {
-        throw std::runtime_error(std::string("Tensor-runtime-scalar binding for ") + label +
-                                 " must use a backing buffer with the same dtype as the scalar source dtype.");
-    }
-    if (binding.byteOffset != 0 || binding.buffer.getTotalNumElements() != 1) {
-        throw std::runtime_error(std::string("Tensor-runtime-scalar binding for ") + label +
-                                 " must be a one-element tensor of its own (byte offset 0): cuDNN takes it as a tensor.");
-    }
-
-    Tensor scalar = binding.buffer;
-    scalar.reshape({1, 1, 1, 1});
-    return scalar;
-}
-
-static std::vector<uint64_t> runtimeInputDims(const RuntimeInputValue& value) {
+std::vector<uint64_t> runtimeInputDims(const RuntimeInputValue& value) {
     if (std::holds_alternative<Tensor>(value)) {
         return std::get<Tensor>(value).getDimensions();
     }
@@ -492,7 +450,7 @@ static std::vector<uint32_t> narrowedReductionAxes(const std::vector<uint64_t>& 
 // cost less than its packed copy, run in two parts: the reduction of the bytes, then the dense copy of its output
 // (ViewSplit::copiesOutput). Any other view the reducer does not run reads its dense copy, in its own
 // dtype (stageInputTakesStridedSpan).
-static std::optional<ViewSplit> outputCopyReductionSplit(const CompiledReduction& reduction,
+std::optional<ViewSplit> outputCopyReductionSplit(const CompiledReduction& reduction,
                                                          const StridedSpan& span) {
     if (span.isDenseContiguous()) {
         return std::nullopt;
@@ -979,7 +937,6 @@ static bool tryGetLowerableScaleNode(const PhysicalExpression& expr, uint32_t no
 static bool expressionHasPotentialGemmLoweringPattern(const PhysicalExpression& expr) {
     bool saw_matmul = false;
     bool saw_gemm_or_add_sub = false;
-    bool saw_activation_candidate = false;
 
     for (const ExprNode& node : expr.nodes) {
         switch (node.op) {
@@ -993,18 +950,12 @@ static bool expressionHasPotentialGemmLoweringPattern(const PhysicalExpression& 
                 saw_gemm_or_add_sub = true;
                 break;
 
-            case ExprOp::MAX:
-            case ExprOp::MUL:
-            case ExprOp::NORMCDF:
-                saw_activation_candidate = true;
-                break;
-
             default:
                 break;
         }
     }
 
-    return saw_matmul && (saw_gemm_or_add_sub || saw_activation_candidate);
+    return saw_matmul && saw_gemm_or_add_sub;
 }
 
 static std::vector<uint64_t> inferExpressionMatmulOutputDims(const ExprNode& node,
@@ -1062,7 +1013,7 @@ static bool isConv3DOp(ExprOp op) {
     return op == ExprOp::CONV3D || op == ExprOp::CONV3D_BACKWARD_DATA || op == ExprOp::CONV3D_BACKWARD_FILTER;
 }
 
-static std::vector<uint64_t> inferExpressionConvolutionOutputDims(const ExprNode& node,
+std::vector<uint64_t> inferExpressionConvolutionOutputDims(const ExprNode& node,
                                                                   const std::vector<uint64_t>& input_dims,
                                                                   const std::vector<uint64_t>& filter_dims) {
     const bool is_3d = isConv3DOp(node.op);
@@ -1109,7 +1060,7 @@ static std::vector<uint64_t> inferExpressionConvolutionOutputDims(const ExprNode
     return out_dims;
 }
 
-static std::vector<uint64_t> inferExpressionConvolutionBackwardDataOutputDims(const ExprNode& node,
+std::vector<uint64_t> inferExpressionConvolutionBackwardDataOutputDims(const ExprNode& node,
                                                                               const std::vector<uint64_t>& filter_dims,
                                                                               const std::vector<uint64_t>& grad_output_dims) {
     const bool is_3d = isConv3DOp(node.op);
@@ -1172,7 +1123,7 @@ static std::vector<uint64_t> inferExpressionConvolutionBackwardDataOutputDims(co
     return out_dims;
 }
 
-static std::vector<uint64_t> inferExpressionConvolutionBackwardFilterOutputDims(const ExprNode& node,
+std::vector<uint64_t> inferExpressionConvolutionBackwardFilterOutputDims(const ExprNode& node,
                                                                                 const std::vector<uint64_t>& input_dims,
                                                                                 const std::vector<uint64_t>& grad_output_dims) {
     const bool is_3d = isConv3DOp(node.op);
@@ -1235,22 +1186,7 @@ static std::vector<uint64_t> inferExpressionConvolutionBackwardFilterOutputDims(
     return out_dims;
 }
 
-static std::vector<uint64_t> inferRmsNormOutputDims(const ExprNode& node,
-                                                    const std::vector<uint64_t>& input_dims,
-                                                    const std::vector<uint64_t>& scale_dims);
-static std::vector<uint64_t> inferRmsNormOutputDims(uint64_t normalized_feature_count,
-                                                    const std::vector<uint64_t>& input_dims,
-                                                    const std::vector<uint64_t>& scale_dims);
-static std::vector<uint64_t> inferLayerNormOutputDims(const ExprNode& node,
-                                                      const std::vector<uint64_t>& input_dims,
-                                                      const std::vector<uint64_t>& scale_dims,
-                                                      const std::vector<uint64_t>& bias_dims);
-static std::vector<uint64_t> inferLayerNormBackwardOutputDims(const ExprNode& node,
-                                                              const std::vector<uint64_t>& x_dims,
-                                                              const std::vector<uint64_t>& scale_dims,
-                                                              const std::vector<uint64_t>& dy_dims);
-
-static std::vector<uint64_t> inferEmbeddingLookupOutputDims(const std::vector<uint64_t>& index_dims,
+std::vector<uint64_t> inferEmbeddingLookupOutputDims(const std::vector<uint64_t>& index_dims,
                                                              const std::vector<uint64_t>& weights_dims) {
     if (weights_dims.size() != 2 || weights_dims[0] == 0 || weights_dims[1] == 0) {
         throw std::runtime_error("EmbeddingLookup shape inference requires weights shape [vocabulary_size, embedding_dim].");
@@ -1269,7 +1205,7 @@ static std::vector<uint64_t> inferTransposeOutputDims(const std::vector<uint64_t
     return out_dims;
 }
 
-static std::vector<uint64_t> resolveReductionAxesForInputRank(const std::vector<uint64_t>& reduction_axes, size_t input_rank) {
+std::vector<uint64_t> resolveReductionAxesForInputRank(const std::vector<uint64_t>& reduction_axes, size_t input_rank) {
     if (!reduction_axes.empty()) {
         return reduction_axes;
     }
@@ -1397,7 +1333,7 @@ static std::vector<uint64_t> thorAttentionDims(AttentionTensorLayout layout,
     }
 }
 
-static uint64_t numelFromDims(const std::vector<uint64_t>& dims);
+uint64_t numelFromDims(const std::vector<uint64_t>& dims);
 
 static void validateRopeEffectiveSequenceLengthDims(const ExprNode& node,
                                                     const std::vector<std::vector<uint64_t>>& node_dims) {
@@ -1975,120 +1911,8 @@ struct GemmLoweringPattern {
     std::optional<DataType> inherited_backward_compute_dtype = std::nullopt;
 };
 
-struct MatmulActivationEpiloguePattern {
-    uint32_t source_idx = UINT32_MAX;
-    MatmulEpilogue epilogue = MatmulEpilogue::Default;
-};
-
 static bool isMatmulOp(ExprOp op) {
     return op == ExprOp::MATMUL || op == ExprOp::GEMM;
-}
-
-static bool isZeroScalarNode(const PhysicalExpression& expr, uint32_t node_idx) {
-    if (node_idx >= expr.nodes.size()) {
-        return false;
-    }
-    const ExprNode& node = expr.nodes[node_idx];
-    return node.op == ExprOp::SCALAR_FP && node.scalar_fp == 0.0;
-}
-
-static bool canFuseMatmulActivationEpilogue(const PhysicalExpression& expr,
-                                            uint32_t node_idx,
-                                            const std::vector<std::vector<uint64_t>>& node_dims) {
-    if (node_idx >= expr.nodes.size() || node_idx >= node_dims.size()) {
-        return false;
-    }
-    const ExprNode& node = expr.nodes[node_idx];
-    if (!isMatmulOp(node.op) || node.matmul_epilogue != MatmulEpilogue::Default ||
-        node.matmul_backward_epilogue != MatmulBackwardEpilogue::Default || node.matmul_epilogue_aux != UINT32_MAX ||
-        node.matmul_forward_epilogue_aux || node.matmul_packed_row_binding != MatmulPackedRowBinding::None ||
-        node_dims[node_idx].size() != 2) {
-        return false;
-    }
-
-    // The current cuBLASLt epilogue wrapper presents Thor row-major matrices through
-    // a column-major transposed view. Keep activation epilogue fusion on the same
-    // well-tested non-transposed projection path as the existing bias epilogue.
-    if (node.transpose_lhs || node.transpose_rhs || node.transpose_aux) {
-        return false;
-    }
-    return true;
-}
-
-static bool tryBuildMatmulActivationEpiloguePattern(const PhysicalExpression& expr,
-                                                    uint32_t node_idx,
-                                                    const std::vector<std::vector<uint64_t>>& node_dims,
-                                                    MatmulActivationEpiloguePattern& out) {
-    if (node_idx >= expr.nodes.size() || node_idx >= node_dims.size()) {
-        return false;
-    }
-
-    const ExprNode& node = expr.nodes[node_idx];
-    if (node.op == ExprOp::MAX) {
-        uint32_t source_idx = UINT32_MAX;
-        if (isZeroScalarNode(expr, node.lhs)) {
-            source_idx = node.rhs;
-        } else if (isZeroScalarNode(expr, node.rhs)) {
-            source_idx = node.lhs;
-        } else {
-            return false;
-        }
-
-        if (!canFuseMatmulActivationEpilogue(expr, source_idx, node_dims)) {
-            return false;
-        }
-        out.source_idx = source_idx;
-        out.epilogue = MatmulEpilogue::Relu;
-        return true;
-    }
-
-    if (node.op != ExprOp::MUL) {
-        return false;
-    }
-
-    auto attempt_gelu = [&](uint32_t source_idx, uint32_t normcdf_idx) -> bool {
-        if (normcdf_idx >= expr.nodes.size() || expr.nodes[normcdf_idx].op != ExprOp::NORMCDF) {
-            return false;
-        }
-        if (!canFuseMatmulActivationEpilogue(expr, source_idx, node_dims)) {
-            return false;
-        }
-        if (source_idx != expr.nodes[normcdf_idx].lhs) {
-            return false;
-        }
-        out.source_idx = source_idx;
-        out.epilogue = MatmulEpilogue::Gelu;
-        return true;
-    };
-
-    return attempt_gelu(node.lhs, node.rhs) || attempt_gelu(node.rhs, node.lhs);
-}
-
-static void rewriteAsMatmulActivationEpilogue(PhysicalExpression& expr,
-                                              uint32_t node_idx,
-                                              const MatmulActivationEpiloguePattern& pattern) {
-    if (node_idx >= expr.nodes.size() || pattern.source_idx >= expr.nodes.size()) {
-        throw std::runtime_error("Matmul activation epilogue rewrite received an out-of-range node index.");
-    }
-
-    const ExprNode activation_node = expr.nodes[node_idx];
-    ExprNode replacement = expr.nodes[pattern.source_idx];
-    replacement.matmul_epilogue = pattern.epilogue;
-
-    if (activation_node.output_dtype.has_value()) {
-        replacement.output_dtype = activation_node.output_dtype;
-    }
-    if (activation_node.compute_dtype.has_value()) {
-        replacement.compute_dtype = activation_node.compute_dtype;
-    }
-    if (activation_node.backward_output_dtype.has_value()) {
-        replacement.backward_output_dtype = activation_node.backward_output_dtype;
-    }
-    if (activation_node.backward_compute_dtype.has_value()) {
-        replacement.backward_compute_dtype = activation_node.backward_compute_dtype;
-    }
-
-    expr.nodes[node_idx] = std::move(replacement);
 }
 
 static bool tryMatchScaledMatmulPattern(const PhysicalExpression& expr, uint32_t node_idx, ScaledMatmulPattern& out) {
@@ -2433,151 +2257,6 @@ static bool gemmRewriteWouldBypassRetainedDescendant(
     return false;
 }
 
-static bool denseRowMajorTensorForGeluAuxProbe(const PhysicalExpression& expr,
-                                                uint32_t node_idx,
-                                                const std::unordered_map<uint32_t, RuntimeInputValue>& root_values,
-                                                Tensor& out) {
-    if (node_idx >= expr.nodes.size()) {
-        return false;
-    }
-    const ExprNode& node = expr.nodes[node_idx];
-    if (node.op != ExprOp::INPUT || node.input_slot == UINT32_MAX) {
-        return false;
-    }
-    auto it = root_values.find(node.input_slot);
-    if (it == root_values.end() || !std::holds_alternative<Tensor>(it->second)) {
-        return false;
-    }
-    out = std::get<Tensor>(it->second);
-    const std::vector<uint64_t> dims = out.getDimensions();
-    const std::vector<uint64_t> strides = out.getStridesElements();
-    return dims.size() == 2 && strides.size() == 2 && strides[1] == 1 && strides[0] == dims[1];
-}
-
-static bool canProvideForwardGeluAux(const PhysicalExpression& expr,
-                                     const PhysicalExpression& dtype_view,
-                                     uint32_t activation_root_idx,
-                                     const MatmulActivationEpiloguePattern& pattern,
-                                     const std::vector<std::vector<uint64_t>>& node_dims,
-                                     const std::unordered_map<uint32_t, RuntimeInputValue>& root_values) {
-    if (pattern.epilogue != MatmulEpilogue::Gelu || pattern.source_idx >= expr.nodes.size() ||
-        activation_root_idx >= expr.nodes.size() || pattern.source_idx >= node_dims.size()) {
-        return false;
-    }
-    const ExprNode& source = expr.nodes[pattern.source_idx];
-    if (!isMatmulOp(source.op) || source.transpose_lhs || source.transpose_rhs || source.transpose_aux ||
-        source.matmul_packed_row_binding != MatmulPackedRowBinding::None ||
-        source.matmul_backward_epilogue != MatmulBackwardEpilogue::Default ||
-        source.matmul_epilogue_aux != UINT32_MAX) {
-        return false;
-    }
-    const std::vector<uint64_t>& output_dims = node_dims[pattern.source_idx];
-    if (output_dims.size() != 2 || output_dims[1] == 0 || (output_dims[1] % 8U) != 0U) {
-        // cuBLASLt documents GELU_AUX AUX_LD as a multiple-of-eight contract.
-        // BR4 intentionally falls back to the BR3 unfused path rather than
-        // allocating a second producer or replaying the affine operation.
-        return false;
-    }
-
-    Tensor lhs;
-    Tensor rhs;
-    if (!denseRowMajorTensorForGeluAuxProbe(expr, source.lhs, root_values, lhs) ||
-        !denseRowMajorTensorForGeluAuxProbe(expr, source.rhs, root_values, rhs)) {
-        return false;
-    }
-    const std::vector<uint64_t> lhs_dims = lhs.getDimensions();
-    const std::vector<uint64_t> rhs_dims = rhs.getDimensions();
-    if (lhs_dims[1] != rhs_dims[0] || lhs_dims[0] != output_dims[0] || rhs_dims[1] != output_dims[1]) {
-        return false;
-    }
-
-    bool has_addend = false;
-    bool addend_is_bias = false;
-    DataType c_dtype = dtype_view.nodes.at(pattern.source_idx).output_dtype.value_or(lhs.getDataType());
-    if (source.op == ExprOp::GEMM) {
-        if (source.aux >= expr.nodes.size()) {
-            return false;
-        }
-        const ExprNode& aux_node = expr.nodes[source.aux];
-        if (aux_node.op != ExprOp::INPUT || aux_node.input_slot == UINT32_MAX) {
-            return false;
-        }
-        auto aux_it = root_values.find(aux_node.input_slot);
-        if (aux_it == root_values.end() || !std::holds_alternative<Tensor>(aux_it->second)) {
-            return false;
-        }
-        const Tensor& addend = std::get<Tensor>(aux_it->second);
-        const std::vector<uint64_t> addend_dims = addend.getDimensions();
-        has_addend = true;
-        addend_is_bias = addend_dims.size() == 1 && addend_dims[0] == output_dims[1];
-        if (!addend_is_bias) {
-            // BR4's first provider contract deliberately targets the common FC
-            // bias/no-bias epilogue. Matrix-C fusion can be enabled later after
-            // its beta/layout cases receive the same qualification coverage.
-            return false;
-        }
-        c_dtype = addend.getDataType();
-    }
-
-    const ExprNode& dtype_source = dtype_view.nodes.at(pattern.source_idx);
-    const DataType output_dtype = dtype_source.output_dtype.value_or(lhs.getDataType());
-    const DataType compute_dtype = source.compute_dtype.value_or(output_dtype);
-    const CublasMatrixMultiply::MatmulDataTypes data_types{
-        lhs.getDataType(), rhs.getDataType(), has_addend && !addend_is_bias ? c_dtype : output_dtype, output_dtype, compute_dtype};
-
-    const int32_t a_rows = static_cast<int32_t>(lhs_dims[0]);
-    const int32_t a_cols = static_cast<int32_t>(lhs_dims[1]);
-    const int32_t b_rows = static_cast<int32_t>(rhs_dims[0]);
-    const int32_t b_cols = static_cast<int32_t>(rhs_dims[1]);
-    if (static_cast<uint64_t>(a_rows) != lhs_dims[0] || static_cast<uint64_t>(a_cols) != lhs_dims[1] ||
-        static_cast<uint64_t>(b_rows) != rhs_dims[0] || static_cast<uint64_t>(b_cols) != rhs_dims[1]) {
-        return false;
-    }
-    const int32_t ld_a = a_cols;
-    const int32_t ld_b = b_cols;
-    const int32_t ld_c = b_cols;
-    const int32_t ld_d = b_cols;
-
-    try {
-        return CublasMatrixMultiply::instance()
-            .selectGemmWithEpilogueAlgorithm(lhs.getPlacement().getDeviceNum(),
-                                             a_rows,
-                                             a_cols,
-                                             b_rows,
-                                             b_cols,
-                                             ld_a,
-                                             ld_b,
-                                             ld_c,
-                                             ld_d,
-                                             false,
-                                             false,
-                                             data_types,
-                                             CublasMatrixMultiply::EpilogueFusion::Gelu,
-                                             has_addend,
-                                             addend_is_bias,
-                                             std::nullopt,
-                                             true,
-                                             b_cols)
-            .has_value();
-    } catch (const std::invalid_argument&) {
-        // Unsupported dtype/scale combinations are a capability miss, not a
-        // reason to make training fail. BR3 remains the qualified fallback.
-        return false;
-    } catch (const std::runtime_error& error) {
-        // Some cuBLASLt versions report unsupported epilogue/dtype combinations
-        // through descriptor setup rather than by returning zero heuristics.
-        // Only swallow capability-style statuses; allocation/device failures
-        // must remain visible to the caller.
-        const std::string message = error.what();
-        if (message.find("CUBLAS_STATUS_NOT_SUPPORTED") != std::string::npos ||
-            message.find("CUBLAS_STATUS_INVALID_VALUE") != std::string::npos ||
-            message.find("CUBLAS_STATUS_ARCH_MISMATCH") != std::string::npos) {
-            return false;
-        }
-        throw;
-    }
-}
-
 enum class GemmOptimizationPurpose : uint8_t {
     Ordinary = 0,
     TrainingBackwardPreview = 1,
@@ -2652,52 +2331,6 @@ static void optimizeExpressionGemmPatternsInPlace(
             node.backward_compute_dtype = pattern.inherited_backward_compute_dtype.value();
         }
     }
-
-    for (uint32_t node_idx = 0; node_idx < expr.nodes.size(); ++node_idx) {
-        MatmulActivationEpiloguePattern pattern;
-        if (!tryBuildMatmulActivationEpiloguePattern(expr, node_idx, node_dims, pattern)) {
-            continue;
-        }
-        const bool bypasses_retained =
-            gemmRewriteWouldBypassRetainedDescendant(expr, node_idx, retained_forward_nodes);
-        const bool aux_requested = retained_forward_epilogue_aux_nodes != nullptr &&
-                                   retained_forward_epilogue_aux_nodes->contains(node_idx);
-        const bool training_preview = purpose == GemmOptimizationPurpose::TrainingBackwardPreview;
-        const bool training_retained = purpose == GemmOptimizationPurpose::TrainingRetainedForward;
-
-        bool provide_forward_aux = false;
-        const bool aux_node_allowed = allowed_forward_epilogue_aux_nodes == nullptr ||
-                                      allowed_forward_epilogue_aux_nodes->contains(node_idx);
-        if (aux_node_allowed && pattern.epilogue == MatmulEpilogue::Gelu && (training_preview || aux_requested)) {
-            provide_forward_aux = canProvideForwardGeluAux(
-                expr, dtype_view, node_idx, pattern, node_dims, root_values);
-        }
-
-        if (training_preview) {
-            // A training preview must only expose an activation epilogue to
-            // AutoDiff if its backward prerequisite can be produced by the same
-            // real forward operation. Otherwise keep the exact expression graph
-            // so BR1/BR2 request ordinary retained values and BR3 preserves one
-            // affine producer. ReLU has no forward-aux provider in BR4.
-            if (!provide_forward_aux) {
-                continue;
-            }
-        } else if (training_retained) {
-            if (aux_requested) {
-                if (!provide_forward_aux) {
-                    continue;
-                }
-            } else if (bypasses_retained) {
-                continue;
-            }
-        } else if (bypasses_retained) {
-            continue;
-        }
-
-        rewriteAsMatmulActivationEpilogue(expr, node_idx, pattern);
-        expr.nodes[node_idx].matmul_forward_epilogue_aux = provide_forward_aux;
-        node_dims[node_idx] = node_dims[pattern.source_idx];
-    }
 }
 
 std::unordered_map<std::string, std::vector<uint64_t>> FusedEquation::makeSingleOutputRequestedShapeMap(
@@ -2718,92 +2351,6 @@ std::unordered_map<std::string, std::vector<uint64_t>> FusedEquation::makeSingle
     return requested;
 }
 
-static bool dimsResolveToSingleElement(const std::vector<uint64_t>& dims) {
-    if (dims.empty()) {
-        return true;
-    }
-    uint64_t numel = 1;
-    for (uint64_t d : dims) {
-        numel *= d;
-    }
-    return numel == 1;
-}
-
-static std::vector<uint64_t> resolveMatmulOutputDimsFromInputs(const CompiledMatmul& compiled_stage,
-                                                               const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    const size_t min_expected_inputs = compiled_stage.op == ExprOp::MATMUL ? 2u : 3u;
-    if (stage_input_dims.size() < min_expected_inputs) {
-        throw std::runtime_error("Matmul/gemm stage expected at least " + std::to_string(min_expected_inputs) + " input shapes.");
-    }
-
-    const auto& a_dims = stage_input_dims[0];
-    const auto& b_dims = stage_input_dims[1];
-
-    std::vector<uint64_t> out_dims;
-    if (compiled_stage.op == ExprOp::MATMUL && compiled_stage.column_groups != 1) {
-        out_dims = columnGroupMatmulOutputDims(compiled_stage.column_groups,
-                                               compiled_stage.packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB,
-                                               a_dims,
-                                               b_dims,
-                                               compiled_stage.transpose_lhs,
-                                               compiled_stage.transpose_rhs);
-    } else if (compiled_stage.op == ExprOp::MATMUL) {
-        out_dims = planBatchedMatmulShape(a_dims, b_dims, compiled_stage.transpose_lhs, compiled_stage.transpose_rhs).output_dimensions;
-    } else {
-        if (a_dims.size() != 2 || b_dims.size() != 2) {
-            throw std::runtime_error("GEMM stage currently only supports rank-2 matrix operands.");
-        }
-        const uint64_t a_rows = compiled_stage.transpose_lhs ? a_dims[1] : a_dims[0];
-        const uint64_t a_cols = compiled_stage.transpose_lhs ? a_dims[0] : a_dims[1];
-        const uint64_t b_rows = compiled_stage.transpose_rhs ? b_dims[1] : b_dims[0];
-        const uint64_t b_cols = compiled_stage.transpose_rhs ? b_dims[0] : b_dims[1];
-        if (a_cols != b_rows) {
-            throw std::runtime_error("GEMM stage has incompatible matrix dimensions.");
-        }
-        out_dims = {a_rows, b_cols};
-    }
-
-    if (compiled_stage.op == ExprOp::GEMM) {
-        const auto& c_dims = stage_input_dims[2];
-        if (c_dims.size() == 1) {
-            if (compiled_stage.transpose_aux || c_dims[0] != out_dims[1]) {
-                throw std::runtime_error("GEMM bias epilogue addend must have shape [output_columns].");
-            }
-        } else if (c_dims.size() == 2) {
-            std::vector<uint64_t> expected_c = compiled_stage.transpose_aux ? std::vector<uint64_t>{out_dims[1], out_dims[0]} : out_dims;
-            if (c_dims != expected_c) {
-                throw std::runtime_error("GEMM addend tensor dimensions are incompatible with the matmul output.");
-            }
-        } else {
-            throw std::runtime_error("GEMM addend currently must be rank-2 or a rank-1 bias epilogue vector.");
-        }
-    }
-
-    auto validate_scalar_input_dims = [&](uint32_t input_slot, const char* label) {
-        if (input_slot == UINT32_MAX) {
-            return;
-        }
-        if (input_slot >= stage_input_dims.size()) {
-            throw std::runtime_error(std::string("Matmul/gemm ") + label + " scale input slot is out of range.");
-        }
-        if (!dimsResolveToSingleElement(stage_input_dims[input_slot])) {
-            throw std::runtime_error(std::string("Matmul/gemm ") + label + " scale expression must resolve to a single element.");
-        }
-    };
-
-    validate_scalar_input_dims(compiled_stage.alpha_input_slot, "alpha");
-    validate_scalar_input_dims(compiled_stage.beta_input_slot, "beta");
-    if (compiled_stage.backward_epilogue != MatmulBackwardEpilogue::Default) {
-        if (compiled_stage.epilogue_aux_input_slot == UINT32_MAX || compiled_stage.epilogue_aux_input_slot >= stage_input_dims.size()) {
-            throw std::runtime_error("Matmul/gemm backward epilogue aux input slot is out of range.");
-        }
-        if (stage_input_dims[compiled_stage.epilogue_aux_input_slot] != out_dims) {
-            throw std::runtime_error("Matmul/gemm backward epilogue aux dimensions must match the matrix output dimensions.");
-        }
-    }
-    return out_dims;
-}
-
 static uint64_t ceilDivPositive(uint64_t numerator, uint64_t denominator) {
     if (numerator == 0 || denominator == 0) {
         throw std::runtime_error("ceilDivPositive requires positive operands.");
@@ -2811,7 +2358,7 @@ static uint64_t ceilDivPositive(uint64_t numerator, uint64_t denominator) {
     return (numerator + denominator - 1) / denominator;
 }
 
-static std::vector<uint64_t> resolveAttentionOutputDimsFromInputs(const CompiledAttention& compiled_stage,
+std::vector<uint64_t> resolveAttentionOutputDimsFromInputs(const CompiledAttention& compiled_stage,
                                                                   const std::vector<std::vector<uint64_t>>& stage_input_dims) {
     if (stage_input_dims.size() < 3) {
         throw std::runtime_error("Attention stage expected q/k/v input shapes.");
@@ -3069,7 +2616,7 @@ static CompiledAttention makeForwardAttentionView(const CompiledAttentionBackwar
     return forward;
 }
 
-static std::vector<uint64_t> resolveAttentionBackwardOutputDimsFromInputs(const CompiledAttentionBackward& compiled_stage,
+std::vector<uint64_t> resolveAttentionBackwardOutputDimsFromInputs(const CompiledAttentionBackward& compiled_stage,
                                                                           const std::vector<std::vector<uint64_t>>& stage_input_dims,
                                                                           ExprOp output_op) {
     if (stage_input_dims.size() < 4) {
@@ -3126,50 +2673,9 @@ static std::vector<uint64_t> resolveAttentionBackwardOutputDimsFromInputs(const 
     }
 }
 
-static std::vector<uint64_t> resolveConvolutionOutputDimsFromInputs(const CompiledConvolution& compiled_stage,
-                                                                    const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    if (stage_input_dims.size() < 2) {
-        throw std::runtime_error("Convolution stage expected at least two input shapes.");
-    }
-
-    ExprNode node{};
-    node.op = compiled_stage.is_3d ? ExprOp::CONV3D : ExprOp::CONV2D;
-    node.conv_groups = compiled_stage.groups;
-    if (compiled_stage.is_3d) {
-        node.conv_spatial_3d = compiled_stage.spatial_3d;
-    } else {
-        node.conv_spatial_2d = compiled_stage.spatial_2d;
-    }
-    return inferExpressionConvolutionOutputDims(node, stage_input_dims[0], stage_input_dims[1]);
-}
-
-static std::vector<uint64_t> resolveConvolutionBackwardOutputDimsFromInputs(const CompiledConvolutionBackward& compiled_stage,
-                                                                            const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    if (stage_input_dims.size() < 2) {
-        throw std::runtime_error("Convolution backward stage expected at least two input shapes.");
-    }
-
-    ExprNode node{};
-    node.op = compiled_stage.op;
-    node.conv_groups = compiled_stage.groups;
-    if (compiled_stage.op == ExprOp::CONV2D_BACKWARD_DATA || compiled_stage.op == ExprOp::CONV2D_BACKWARD_FILTER) {
-        node.conv_spatial_2d = compiled_stage.spatial_2d;
-    } else {
-        node.conv_spatial_3d = compiled_stage.spatial_3d;
-    }
-    node.fill_dims = compiled_stage.explicit_output_dims;
-    if (compiled_stage.op == ExprOp::CONV2D_BACKWARD_DATA || compiled_stage.op == ExprOp::CONV3D_BACKWARD_DATA) {
-        return inferExpressionConvolutionBackwardDataOutputDims(node, stage_input_dims[0], stage_input_dims[1]);
-    }
-    if (compiled_stage.op == ExprOp::CONV2D_BACKWARD_FILTER || compiled_stage.op == ExprOp::CONV3D_BACKWARD_FILTER) {
-        return inferExpressionConvolutionBackwardFilterOutputDims(node, stage_input_dims[0], stage_input_dims[1]);
-    }
-    throw std::runtime_error("resolveConvolutionBackwardOutputDimsFromInputs received unsupported op.");
-}
-
 static void collectReachableLocalNodes(const PhysicalExpression& expr, uint32_t node_idx, std::unordered_set<uint32_t>& nodes);
 
-static void mergeParameterFanOverride(FusedEquation::ParameterFanOverrideMap& result, const ParameterFanOverride& hint) {
+void mergeParameterFanOverride(FusedEquation::ParameterFanOverrideMap& result, const ParameterFanOverride& hint) {
     auto [it, inserted] = result.emplace(hint.input_name, hint);
     if (!inserted) {
         it->second.input_name = hint.input_name;
@@ -3282,157 +2788,6 @@ static void addFusedKernelParameterFanOverrides(const CompiledExecutionStage& st
     }
 }
 
-static void addMatmulParameterFanOverrides(const CompiledExecutionStage& stage,
-                                           const std::vector<std::vector<uint64_t>>& stage_input_dims,
-                                           const std::unordered_map<uint32_t, std::string>& root_input_name_by_slot,
-                                           const std::unordered_set<std::string>& parameter_names,
-                                           FusedEquation::ParameterFanOverrideMap& result) {
-    if (stage.kind != CompiledExecutionStage::Kind::Matmul || !stage.matmul) {
-        return;
-    }
-    if (stage_input_dims.size() < 2 || stage.input_value_ids.size() < 2) {
-        throw std::runtime_error("Matmul/gemm stage expected at least two inputs for parameter fan override inference.");
-    }
-
-    const CompiledMatmul& compiled = *stage.matmul;
-    const std::vector<uint64_t>& lhs_dims = stage_input_dims[0];
-    const std::vector<uint64_t>& rhs_dims = stage_input_dims[1];
-
-    uint64_t lhs_rows = 0;
-    uint64_t lhs_cols = 0;
-    uint64_t rhs_rows = 0;
-    uint64_t rhs_cols = 0;
-    if (compiled.op == ExprOp::MATMUL && compiled.column_groups != 1) {
-        // A MATMUL by column group: a group's matrix has the group's fans. Its gradients' forms hold no parameter.
-        if (compiled.packed_row_binding != MatmulPackedRowBinding::RowsA || compiled.transpose_lhs || compiled.transpose_rhs) {
-            return;
-        }
-        (void)columnGroupMatmulOutputDims(compiled.column_groups, false, lhs_dims, rhs_dims, false, false);
-        lhs_rows = lhs_dims[0];
-        lhs_cols = lhs_dims[1] / compiled.column_groups;
-        rhs_rows = lhs_cols;
-        rhs_cols = rhs_dims[1];
-    } else if (compiled.op == ExprOp::MATMUL) {
-        const BatchedMatmulShapePlan shape =
-            planBatchedMatmulShape(lhs_dims, rhs_dims, compiled.transpose_lhs, compiled.transpose_rhs);
-        lhs_rows = shape.m;
-        lhs_cols = shape.k;
-        rhs_rows = shape.k;
-        rhs_cols = shape.n;
-    } else {
-        if (lhs_dims.size() != 2 || rhs_dims.size() != 2) {
-            throw std::runtime_error("GEMM parameter fan override inference currently only supports rank-2 inputs.");
-        }
-        lhs_rows = compiled.transpose_lhs ? lhs_dims[1] : lhs_dims[0];
-        lhs_cols = compiled.transpose_lhs ? lhs_dims[0] : lhs_dims[1];
-        rhs_rows = compiled.transpose_rhs ? rhs_dims[1] : rhs_dims[0];
-        rhs_cols = compiled.transpose_rhs ? rhs_dims[0] : rhs_dims[1];
-        if (lhs_cols != rhs_rows) {
-            throw std::runtime_error("GEMM parameter fan override inference found incompatible matrix dimensions.");
-        }
-    }
-
-    auto maybe_add = [&](size_t operand_idx, uint64_t fan_in, uint64_t fan_out) {
-        if (operand_idx >= stage.input_value_ids.size()) {
-            return;
-        }
-
-        auto name_it = root_input_name_by_slot.find(stage.input_value_ids[operand_idx]);
-        if (name_it == root_input_name_by_slot.end()) {
-            return;
-        }
-        if (!parameter_names.contains(name_it->second)) {
-            return;
-        }
-
-        mergeParameterFanOverride(result,
-                                  ParameterFanOverride{
-                                      .input_name = name_it->second,
-                                      .fan_in = std::max<uint64_t>(1, fan_in),
-                                      .fan_out = std::max<uint64_t>(1, fan_out),
-                                  });
-    };
-
-    // For effective op(A)[m, k] @ op(B)[k, n], dense-initializer semantics are:
-    //  - lhs parameter: fan_in = k, fan_out = m
-    //  - rhs parameter: fan_in = k, fan_out = n
-    maybe_add(0, lhs_cols, lhs_rows);
-    maybe_add(1, rhs_rows, rhs_cols);
-}
-
-static void addConvolutionParameterFanOverrides(const CompiledExecutionStage& stage,
-                                                const std::vector<std::vector<uint64_t>>& stage_input_dims,
-                                                const std::unordered_map<uint32_t, std::string>& root_input_name_by_slot,
-                                                const std::unordered_set<std::string>& parameter_names,
-                                                FusedEquation::ParameterFanOverrideMap& result) {
-    if (stage.kind != CompiledExecutionStage::Kind::Convolution || !stage.convolution) {
-        return;
-    }
-    if (stage_input_dims.size() < 2 || stage.input_value_ids.size() < 2) {
-        throw std::runtime_error("Convolution stage expected at least two inputs for parameter fan override inference.");
-    }
-
-    const std::vector<uint64_t>& input_dims = stage_input_dims[0];
-    const std::vector<uint64_t>& filter_dims = stage_input_dims[1];
-    if (input_dims.size() != filter_dims.size() || (input_dims.size() != 4 && input_dims.size() != 5)) {
-        throw std::runtime_error(
-            "Convolution parameter fan override inference currently only supports rank-4 NCHW/KCRS and rank-5 NCDHW/KCDHW "
-            "input/filter tensors.");
-    }
-
-    const uint64_t input_channels = input_dims[1];
-    const uint64_t filter_out_channels = filter_dims[0];
-    const uint64_t filter_in_channels = filter_dims[1];
-
-    uint64_t receptive_field = 1;
-    for (size_t dim = 2; dim < filter_dims.size(); ++dim) {
-        receptive_field *= filter_dims[dim];
-    }
-
-    const uint64_t groups = stage.convolution->groups;
-    if (groups == 0 || input_channels != filter_in_channels * groups || filter_out_channels % groups != 0) {
-        throw std::runtime_error("Convolution parameter fan override inference found invalid grouped channel geometry.");
-    }
-
-    auto maybe_add = [&](size_t operand_idx, uint64_t fan_in, uint64_t fan_out) {
-        if (operand_idx >= stage.input_value_ids.size()) {
-            return;
-        }
-
-        auto name_it = root_input_name_by_slot.find(stage.input_value_ids[operand_idx]);
-        if (name_it == root_input_name_by_slot.end()) {
-            return;
-        }
-        if (!parameter_names.contains(name_it->second)) {
-            return;
-        }
-
-        mergeParameterFanOverride(result,
-                                  ParameterFanOverride{
-                                      .input_name = name_it->second,
-                                      .fan_in = std::max<uint64_t>(1, fan_in),
-                                      .fan_out = std::max<uint64_t>(1, fan_out),
-                                  });
-    };
-
-    receptive_field = std::max<uint64_t>(1, receptive_field);
-
-    // For filter[K, C, spatial...], convolution initializer semantics match standard conv kernels:
-    //  - filter parameter: fan_in = C * product(spatial dims)
-    //  - filter parameter: fan_out = K * product(spatial dims)
-    // If someone intentionally makes the activation tensor itself a parameterized stage input,
-    // give it the symmetric swapped interpretation.
-    maybe_add(0, (filter_out_channels / groups) * receptive_field, filter_in_channels * receptive_field);
-    maybe_add(1, filter_in_channels * receptive_field, (filter_out_channels / groups) * receptive_field);
-}
-
-// What a ragged fold's planes come from: the packed GEMM X [A, k] x W [k, n], by the GEMM's output value.
-struct FoldPlanesGemm {
-    uint32_t filter_value_id = UINT32_MAX;  // W, the GEMM's rhs
-    uint64_t input_channels = 0;            // k
-    uint64_t tap_columns = 0;               // n = R * C_out
-};
-
 // A direct Conv1D stage's filter and bias, with a convolution's fans (as addConvolutionParameterFanOverrides gives a
 // cuDNN convolution's): filter [C_out, C_in / groups, R] has fan_in (C_in / groups) * R and fan_out (C_out / groups) *
 // R. A fold has no filter: its convolution's filter is the rhs [C_in, R * C_out] of the GEMM that made its planes, to
@@ -3475,6 +2830,13 @@ static void addDirectConv1dParameterFanOverrides(const CompiledExecutionStage& s
         if (gemm_it != gemm_by_output_value.end() && gemm_it->second.tap_columns * groups == taps * conv.output_channels) {
             maybe_add(gemm_it->second.filter_value_id, gemm_it->second.input_channels / groups * taps, conv.output_channels / groups * taps);
         }
+    } else if (conv.mix) {
+        // The filter in the GEMM's layout, [C_in, R * C_out / groups], with a convolution's fans.
+        filter_dims = stage_input_dims[1];
+        if (filter_dims.size() != 2 || conv.groups == 0) {
+            throw std::runtime_error("Direct Conv1D parameter fan override inference expects a mixing stage's rank-2 filter.");
+        }
+        maybe_add(stage.input_value_ids[1], filter_dims[0] / conv.groups * taps, conv.output_channels / conv.groups * taps);
     } else {
         filter_dims = stage_input_dims[1];
         if (filter_dims.size() != 3 || conv.groups == 0) {
@@ -3488,33 +2850,6 @@ static void addDirectConv1dParameterFanOverrides(const CompiledExecutionStage& s
         const uint64_t output_numel_per_example = computeNumelPerExample(conv.outputDims(stage_input_dims[0], filter_dims));
         maybe_add(stage.input_value_ids[bias_input], 1, bias_numel == 0 ? 1 : output_numel_per_example / bias_numel);
     }
-}
-
-// The padded ragged convolution's filter [C_out, C_in / groups, R] (stage input 1), with a convolution's fans.
-static void addRaggedConv1dCausalParameterFanOverrides(const CompiledExecutionStage& stage,
-                                                       const std::vector<std::vector<uint64_t>>& stage_input_dims,
-                                                       const std::unordered_map<uint32_t, std::string>& root_input_name_by_slot,
-                                                       const std::unordered_set<std::string>& parameter_names,
-                                                       FusedEquation::ParameterFanOverrideMap& result) {
-    if (stage.kind != CompiledExecutionStage::Kind::RaggedConv1dCausal || !stage.ragged_conv1d_causal) {
-        return;
-    }
-    if (stage_input_dims.size() < 2 || stage.input_value_ids.size() < 2) {
-        throw std::runtime_error("Ragged Conv1D parameter fan override inference expects values and a filter.");
-    }
-    const std::vector<uint64_t>& filter_dims = stage_input_dims[1];
-    const uint64_t groups = stage.ragged_conv1d_causal->groups;
-    auto name_it = root_input_name_by_slot.find(stage.input_value_ids[1]);
-    if (filter_dims.size() != 3 || groups == 0 || name_it == root_input_name_by_slot.end() ||
-        !parameter_names.contains(name_it->second)) {
-        return;
-    }
-    mergeParameterFanOverride(result,
-                              ParameterFanOverride{
-                                  .input_name = name_it->second,
-                                  .fan_in = std::max<uint64_t>(1, filter_dims[1] * filter_dims[2]),
-                                  .fan_out = std::max<uint64_t>(1, (filter_dims[0] / groups) * filter_dims[2]),
-                              });
 }
 
 static RuntimeDTypeKey makeRuntimeDTypeKey(const std::vector<NamedInput>& root_inputs,
@@ -3623,7 +2958,7 @@ static std::vector<std::string> inferBackwardWrtNamesFromOutputs(const PhysicalO
     return wrt_names;
 }
 
-static std::vector<uint64_t> inferRmsNormBackwardOutputDims(const CompiledRmsNormBackward& compiled,
+std::vector<uint64_t> inferRmsNormBackwardOutputDims(const CompiledRmsNormBackward& compiled,
                                                             const std::vector<std::vector<uint64_t>>& input_dims,
                                                             ExprOp output_op) {
     const bool packed = compiled.packed_row_capacity != 0;
@@ -3645,7 +2980,6 @@ static std::vector<uint64_t> inferRmsNormBackwardOutputDims(const CompiledRmsNor
 }
 
 static std::string dimsToString(const std::vector<uint64_t>& dims);
-static void verifyRequestedOutputLayout(const std::vector<uint64_t>& outputDimensions, const std::vector<uint64_t>& expectedDimensions);
 
 static std::optional<DataType> preferredBackwardGradBufferDTypeInTree(const PhysicalOutputs& outputs,
                                                                       const std::string& wrt_name) {
@@ -3724,7 +3058,7 @@ static std::vector<uint64_t> stripSingletonDimensions(const std::vector<uint64_t
     return stripped;
 }
 
-static bool outputDimensionsMatchIgnoringSingletons(const std::vector<uint64_t>& actual, const std::vector<uint64_t>& expected) {
+bool outputDimensionsMatchIgnoringSingletons(const std::vector<uint64_t>& actual, const std::vector<uint64_t>& expected) {
     return stripSingletonDimensions(actual) == stripSingletonDimensions(expected);
 }
 
@@ -3815,7 +3149,7 @@ static std::unordered_map<std::string, std::vector<uint64_t>> mergeRequestedOutp
     return effective;
 }
 
-static void verifyRequestedOutputLayout(const std::vector<uint64_t>& outputDimensions, const std::vector<uint64_t>& expectedDimensions) {
+void verifyRequestedOutputLayout(const std::vector<uint64_t>& outputDimensions, const std::vector<uint64_t>& expectedDimensions) {
     if (!outputDimensionsMatchIgnoringSingletons(outputDimensions, expectedDimensions)) {
         throw std::runtime_error("Output tensor dimensions are incompatible with the fused equation result.");
     }
@@ -4041,7 +3375,7 @@ static void collectReachableLocalNodes(const PhysicalExpression& expr, uint32_t 
 //     return out_dims;
 // }
 
-static std::vector<uint64_t> inferRmsNormOutputDims(uint64_t normalized_feature_count,
+std::vector<uint64_t> inferRmsNormOutputDims(uint64_t normalized_feature_count,
                                                     const std::vector<uint64_t>& input_dims,
                                                     const std::vector<uint64_t>& scale_dims) {
     if (input_dims.size() != 2) {
@@ -4062,19 +3396,19 @@ static std::vector<uint64_t> inferRmsNormOutputDims(uint64_t normalized_feature_
     return input_dims;
 }
 
-static std::vector<uint64_t> inferRmsNormOutputDims(const ExprNode& node,
+std::vector<uint64_t> inferRmsNormOutputDims(const ExprNode& node,
                                                     const std::vector<uint64_t>& input_dims,
                                                     const std::vector<uint64_t>& scale_dims) {
     return inferRmsNormOutputDims(node.rms_norm_normalized_feature_count, input_dims, scale_dims);
 }
 
-static std::vector<uint64_t> inferRmsNormOutputDims(const CompiledRmsNorm& compiled,
+std::vector<uint64_t> inferRmsNormOutputDims(const CompiledRmsNorm& compiled,
                                                     const std::vector<uint64_t>& input_dims,
                                                     const std::vector<uint64_t>& scale_dims) {
     return inferRmsNormOutputDims(compiled.normalized_feature_count, input_dims, scale_dims);
 }
 
-static std::vector<uint64_t> inferLayerNormOutputDims(uint64_t normalized_feature_count,
+std::vector<uint64_t> inferLayerNormOutputDims(uint64_t normalized_feature_count,
                                                       const std::vector<uint64_t>& input_dims,
                                                       const std::vector<uint64_t>& scale_dims,
                                                       const std::vector<uint64_t>& bias_dims) {
@@ -4086,14 +3420,14 @@ static std::vector<uint64_t> inferLayerNormOutputDims(uint64_t normalized_featur
     return output_dims;
 }
 
-static std::vector<uint64_t> inferLayerNormOutputDims(const ExprNode& node,
+std::vector<uint64_t> inferLayerNormOutputDims(const ExprNode& node,
                                                       const std::vector<uint64_t>& input_dims,
                                                       const std::vector<uint64_t>& scale_dims,
                                                       const std::vector<uint64_t>& bias_dims) {
     return inferLayerNormOutputDims(node.layer_norm_normalized_feature_count, input_dims, scale_dims, bias_dims);
 }
 
-static std::vector<uint64_t> inferLayerNormBackwardOutputDims(const ExprNode& node,
+std::vector<uint64_t> inferLayerNormBackwardOutputDims(const ExprNode& node,
                                                               const std::vector<uint64_t>& x_dims,
                                                               const std::vector<uint64_t>& scale_dims,
                                                               const std::vector<uint64_t>& dy_dims) {
@@ -4105,7 +3439,7 @@ static std::vector<uint64_t> inferLayerNormBackwardOutputDims(const ExprNode& no
     return node.op == ExprOp::LAYERNORM_BACKWARD_X ? x_dims : scale_dims;
 }
 
-static std::vector<uint64_t> inferLayerNormBackwardOutputDims(
+std::vector<uint64_t> inferLayerNormBackwardOutputDims(
     const CompiledLayerNormBackward& compiled,
     const std::vector<std::vector<uint64_t>>& input_dims,
     ExprOp route) {
@@ -4119,7 +3453,7 @@ static std::vector<uint64_t> inferLayerNormBackwardOutputDims(
     return inferLayerNormBackwardOutputDims(node, input_dims[0], input_dims[1], input_dims[2]);
 }
 
-static std::vector<uint64_t> inferLayerNormOutputDims(const CompiledLayerNorm& compiled,
+std::vector<uint64_t> inferLayerNormOutputDims(const CompiledLayerNorm& compiled,
                                                       const std::vector<uint64_t>& input_dims,
                                                       const std::vector<uint64_t>& scale_dims,
                                                       const std::vector<uint64_t>& bias_dims) {
@@ -4615,7 +3949,7 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDims(const Physical
     return node_dims;
 }
 
-static uint64_t checkedAddU64(uint64_t a, uint64_t b, const char* what) {
+uint64_t checkedAddU64(uint64_t a, uint64_t b, const char* what) {
     unsigned __int128 s = static_cast<unsigned __int128>(a) + static_cast<unsigned __int128>(b);
     if (s > std::numeric_limits<uint64_t>::max()) {
         throw std::runtime_error(std::string("FLOP count overflow in ") + what + ".");
@@ -4623,7 +3957,7 @@ static uint64_t checkedAddU64(uint64_t a, uint64_t b, const char* what) {
     return static_cast<uint64_t>(s);
 }
 
-static uint64_t checkedMulU64(uint64_t a, uint64_t b, const char* what) {
+uint64_t checkedMulU64(uint64_t a, uint64_t b, const char* what) {
     unsigned __int128 p = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
     if (p > std::numeric_limits<uint64_t>::max()) {
         throw std::runtime_error(std::string("FLOP count overflow in ") + what + ".");
@@ -4631,7 +3965,7 @@ static uint64_t checkedMulU64(uint64_t a, uint64_t b, const char* what) {
     return static_cast<uint64_t>(p);
 }
 
-static uint64_t numelFromDims(const std::vector<uint64_t>& dims) {
+uint64_t numelFromDims(const std::vector<uint64_t>& dims) {
     uint64_t n = 1;
     for (uint64_t d : dims) {
         n = checkedMulU64(n, d, "numelFromDims");
@@ -4639,7 +3973,7 @@ static uint64_t numelFromDims(const std::vector<uint64_t>& dims) {
     return n;
 }
 
-static uint64_t reductionExtent(const std::vector<uint64_t>& input_dims, const std::vector<uint64_t>& reduction_axes) {
+uint64_t reductionExtent(const std::vector<uint64_t>& input_dims, const std::vector<uint64_t>& reduction_axes) {
     const std::vector<uint64_t> axes = resolveReductionAxesForInputRank(reduction_axes, input_dims.size());
     uint64_t n = 1;
     for (uint64_t axis : axes) {
@@ -4651,7 +3985,7 @@ static uint64_t reductionExtent(const std::vector<uint64_t>& input_dims, const s
     return n;
 }
 
-static uint64_t reductionSemanticFlops(ExprOp op, uint64_t output_numel, uint64_t reduce_extent) {
+uint64_t reductionSemanticFlops(ExprOp op, uint64_t output_numel, uint64_t reduce_extent) {
     if (output_numel == 0 || reduce_extent == 0) {
         return 0;
     }
@@ -5188,9 +4522,6 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::CONV3D:
         case ExprOp::CONV3D_BACKWARD_DATA:
         case ExprOp::CONV3D_BACKWARD_FILTER:
-        case ExprOp::RAGGED_CONV1D_CAUSAL:
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_DATA:
-        case ExprOp::RAGGED_CONV1D_CAUSAL_BACKWARD_FILTER:
         case ExprOp::DIRECT_CONV1D:
         case ExprOp::DIRECT_CONV1D_BACKWARD_X:
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
@@ -5451,14 +4782,6 @@ static uint64_t computeFusedStageLogicalBytes(
     return total;
 }
 
-struct RaggedFusedStageByteModelSpec {
-    uint32_t offsets_input_slot = UINT32_MAX;
-    uint64_t batch_size = 0;
-    uint64_t max_active_values = 0;
-    uint64_t bytes_per_active_value = 0;
-    uint64_t fixed_bytes_when_nonempty = 0;
-};
-
 static std::optional<RaggedFusedStageByteModelSpec> computeActiveExtentFusedStageLogicalByteModel(
     const PhysicalExpression& expr,
     const std::vector<std::vector<uint64_t>>& stage_input_dims,
@@ -5584,14 +4907,6 @@ static std::optional<RaggedFusedStageByteModelSpec> computeActiveExtentFusedStag
         .fixed_bytes_when_nonempty = fixed_bytes_when_nonempty,
     };
 }
-
-struct RaggedFusedStageFlopModelSpec {
-    uint32_t offsets_input_slot = UINT32_MAX;
-    uint64_t batch_size = 0;
-    uint64_t max_active_values = 0;
-    uint64_t flops_per_active_value = 0;
-    uint64_t fixed_flops_when_nonempty = 0;
-};
 
 static std::optional<RaggedFusedStageFlopModelSpec> computeActiveExtentFusedStageFlopModel(
     const PhysicalExpression& expr,
@@ -5854,8 +5169,7 @@ static std::optional<RaggedFusedStageByteModelSpec> computeRaggedFusedStageLogic
     const MarkerMetadata& metadata = marker_metadata.value();
     if (metadata.source == RaggedRuntimeExtentSource::HOST_EXTENT) {
         // Generic fused HOST_EXTENT markers are metadata-only and can alias a
-        // non-partition tensor. Retained padded-ragged pointwise stages have a
-        // dedicated host-state carrier and are modeled separately below.
+        // non-partition tensor.
         return std::nullopt;
     }
     if (metadata.source == RaggedRuntimeExtentSource::DEVICE_OFFSETS) {
@@ -5906,71 +5220,7 @@ static std::optional<RaggedFusedStageByteModelSpec> computeRaggedFusedStageLogic
     return model;
 }
 
-static uint64_t computeReductionStageFlops(const CompiledReduction& reduction, const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    if (stage_input_dims.empty()) {
-        throw std::runtime_error("Reduction stage missing input dims while computing FLOPs.");
-    }
-
-    const std::vector<uint64_t> axes = resolveReductionAxesForInputRank(reduction.reduction_axes, stage_input_dims[0].size());
-    const std::vector<uint64_t> out_dims = StampedEquation::computeReductionOutputDims(stage_input_dims[0], axes, reduction.squeeze_axes);
-
-    return reductionSemanticFlops(reduction.op, numelFromDims(out_dims), reductionExtent(stage_input_dims[0], axes));
-}
-
-static uint64_t computeArgMinMaxStageFlops(const CompiledArgMinMax& argminmax, const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    if (stage_input_dims.empty()) {
-        throw std::runtime_error("ArgMinMax stage missing input dims while computing FLOPs.");
-    }
-
-    const std::vector<uint64_t> axes = resolveReductionAxesForInputRank(argminmax.reduction_axes, stage_input_dims[0].size());
-    const std::vector<uint64_t> out_dims = StampedEquation::computeReductionOutputDims(stage_input_dims[0], axes, argminmax.squeeze_axes);
-
-    return reductionSemanticFlops(argminmax.op, numelFromDims(out_dims), reductionExtent(stage_input_dims[0], axes));
-}
-
-static uint64_t computeMatmulStageFlops(const CompiledMatmul& matmul, const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    const std::vector<uint64_t> out_dims = resolveMatmulOutputDimsFromInputs(matmul, stage_input_dims);
-    const uint64_t out_numel = numelFromDims(out_dims);
-
-    const auto& a_dims = stage_input_dims.at(0);
-    if (a_dims.size() < 2) {
-        throw std::runtime_error("Matmul/gemm FLOP accounting requires rank >= 2 matrix operands.");
-    }
-    uint64_t k = matmul.transpose_lhs ? a_dims.at(a_dims.size() - 2) : a_dims.back();
-    // A group of a MATMUL by column group contracts its own block of lhs's columns.
-    if (matmul.column_groups != 1 && !matmul.transpose_lhs) k /= matmul.column_groups;
-
-    const bool alpha_dynamic = (matmul.alpha_input_slot != UINT32_MAX);
-    const bool beta_dynamic = (matmul.beta_input_slot != UINT32_MAX);
-
-    const bool has_matmul_term = alpha_dynamic || (matmul.alpha != 0.0);
-    const bool has_beta_term = (matmul.op == ExprOp::GEMM) && (beta_dynamic || (matmul.beta != 0.0));
-
-    uint64_t total = 0;
-
-    if (has_matmul_term) {
-        total = checkedAddU64(total,
-                              checkedMulU64(checkedMulU64(out_numel, k, "computeMatmulStageFlops"), 2, "computeMatmulStageFlops"),
-                              "computeMatmulStageFlops");
-
-        if (alpha_dynamic || (matmul.alpha != 1.0)) {
-            total = checkedAddU64(total, out_numel, "computeMatmulStageFlops");
-        }
-    }
-
-    if (has_beta_term) {
-        if (beta_dynamic || (matmul.beta != 1.0)) {
-            total = checkedAddU64(total, out_numel, "computeMatmulStageFlops");
-        }
-        if (has_matmul_term) {
-            total = checkedAddU64(total, out_numel, "computeMatmulStageFlops");
-        }
-    }
-
-    return total;
-}
-
-static uint64_t computeAttentionStageFlops(const CompiledAttention& attention, const std::vector<std::vector<uint64_t>>& stage_input_dims) {
+uint64_t computeAttentionStageFlops(const CompiledAttention& attention, const std::vector<std::vector<uint64_t>>& stage_input_dims) {
     const std::vector<uint64_t> out_dims = resolveAttentionOutputDimsFromInputs(attention, stage_input_dims);
     const auto& q_dims = stage_input_dims.at(0);
     const auto& k_dims = stage_input_dims.at(1);
@@ -6045,14 +5295,7 @@ static uint64_t computeAttentionStageFlops(const CompiledAttention& attention, c
     return checkedAddU64(checkedAddU64(qk_flops, pv_flops, "computeAttentionStageFlops"), softmax_flops, "computeAttentionStageFlops");
 }
 
-static uint64_t multiplyDimsForFlops(uint64_t value, const std::vector<uint64_t>& dims, size_t begin, const char* where) {
-    for (size_t i = begin; i < dims.size(); ++i) {
-        value = checkedMulU64(value, dims.at(i), where);
-    }
-    return value;
-}
-
-static uint64_t computeAttentionBackwardStageFlops(const CompiledAttentionBackward& attention_backward,
+uint64_t computeAttentionBackwardStageFlops(const CompiledAttentionBackward& attention_backward,
                                                    const std::vector<std::vector<uint64_t>>& stage_input_dims) {
     std::vector<std::vector<uint64_t>> forward_input_dims{stage_input_dims.at(0), stage_input_dims.at(1), stage_input_dims.at(2)};
     size_t next_optional_idx = 4;  // q, k, v, dO are always present in the backward stage input list.
@@ -6091,275 +5334,74 @@ static uint64_t computeAttentionBackwardStageFlops(const CompiledAttentionBackwa
     return checkedMulU64(forward, 4, "computeAttentionBackwardStageFlops");
 }
 
-static uint64_t computeConvolutionStageFlops(const CompiledConvolution& convolution,
-                                             const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    const std::vector<uint64_t> out_dims = resolveConvolutionOutputDimsFromInputs(convolution, stage_input_dims);
-    const auto& filter_dims = stage_input_dims.at(1);
+// CompiledStagePayload::stageOutputDType, one per payload class: the dtype of a compiled stage's output.
 
-    uint64_t macs = 1;
-    macs = multiplyDimsForFlops(macs, out_dims, 0, "computeConvolutionStageFlops");
-    macs = checkedMulU64(macs, filter_dims.at(1), "computeConvolutionStageFlops");
-    macs = multiplyDimsForFlops(macs, filter_dims, 2, "computeConvolutionStageFlops");
-
-    return checkedMulU64(macs, 2, "computeConvolutionStageFlops");
+DataType CompiledEquation::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
+    (void)stage;
+    return output_dtypes.at(output_idx);
 }
 
-static uint64_t computeConvolutionBackwardStageFlops(const CompiledConvolutionBackward& convolution_backward,
-                                                     const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    if (convolution_backward.op == ExprOp::CONV2D_BACKWARD_DATA || convolution_backward.op == ExprOp::CONV3D_BACKWARD_DATA) {
-        const auto& filter_dims = stage_input_dims.at(0);
-        const auto& grad_dims = stage_input_dims.at(1);
-
-        uint64_t macs = 1;
-        macs = multiplyDimsForFlops(macs, grad_dims, 0, "computeConvolutionBackwardStageFlops");
-        macs = checkedMulU64(macs, filter_dims.at(1), "computeConvolutionBackwardStageFlops");
-        macs = multiplyDimsForFlops(macs, filter_dims, 2, "computeConvolutionBackwardStageFlops");
-
-        return checkedMulU64(macs, 2, "computeConvolutionBackwardStageFlops");
-    }
-
-    if (convolution_backward.op == ExprOp::CONV2D_BACKWARD_FILTER || convolution_backward.op == ExprOp::CONV3D_BACKWARD_FILTER) {
-        const auto& input_dims = stage_input_dims.at(0);
-        const auto& grad_dims = stage_input_dims.at(1);
-        const std::vector<uint64_t> filter_dims = resolveConvolutionBackwardOutputDimsFromInputs(convolution_backward, stage_input_dims);
-
-        uint64_t macs = 1;
-        macs = checkedMulU64(macs, input_dims.at(0), "computeConvolutionBackwardStageFlops");
-        macs = checkedMulU64(macs, grad_dims.at(1), "computeConvolutionBackwardStageFlops");
-        macs = multiplyDimsForFlops(macs, grad_dims, 2, "computeConvolutionBackwardStageFlops");
-        macs = checkedMulU64(macs, input_dims.at(1), "computeConvolutionBackwardStageFlops");
-        macs = multiplyDimsForFlops(macs, filter_dims, 2, "computeConvolutionBackwardStageFlops");
-
-        return checkedMulU64(macs, 2, "computeConvolutionBackwardStageFlops");
-    }
-
-    throw std::runtime_error("Unsupported convolution backward op while computing FLOPs.");
+DataType CompiledCudaKernel::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
+    return stage.cuda_kernel_output_dtypes.at(output_idx);
 }
 
-static uint64_t computeReduceMinMaxBackwardStageFlops(const CompiledReduceMinMaxBackward& backward,
-                                                      const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    (void)backward;
+DataType CompiledDirectConv1d::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
+    (void)stage;
+    (void)output_idx;
+    return output_dtype;
+}
+
+DataType CompiledDirectConv1dBackward::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
+    if (stage.outputs.at(output_idx).local_node_idx >= stage.expr.nodes.size()) {
+        throw std::runtime_error("CompiledExecutionStage::outputDType missing direct Conv1D backward route.");
+    }
+    return outputDTypeFor(stage.expr.nodes.at(stage.outputs.at(output_idx).local_node_idx).op);
+}
+
+// CompiledStagePayload::stageFlops, one per payload class: a compiled stage's FLOPs at its input dims.
+
+uint64_t CompiledEquation::stageFlops(const CompiledExecutionStage& stage,
+                                      const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    return computeFusedStageFlops(stage.expr, stage_input_dims, stage.outputs);
+}
+
+uint64_t CompiledCudaKernel::stageFlops(const CompiledExecutionStage& stage,
+                                        const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    (void)stage;
+    (void)stage_input_dims;
+    return 0;
+}
+
+uint64_t CompiledDirectConv1d::stageFlops(const CompiledExecutionStage& stage,
+                                          const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    (void)stage;
+    // Full capacity; a ragged stage reports its active values' FLOPs at run time.
     if (stage_input_dims.size() < 2) {
-        throw std::runtime_error("ReduceMinMaxBackward stage missing input dims while computing FLOPs.");
+        throw std::runtime_error("DirectConv1d stage missing payload/input dims while computing FLOPs.");
     }
+    const std::vector<uint64_t> output_dims = outputDims(stage_input_dims[0], stage_input_dims[1]);
+    return checkedMulU64(numelFromDims(output_dims),
+                         flopsPerOutputElement(stage_input_dims[1]),
+                         "computeDirectConv1dStageFlops");
+}
 
-    // Min/max backward first finds one deterministic winner per logical reduction and then routes the
-    // upstream gradient to that winner. Treat the arg-reduction comparison plus gradient routing as
-    // approximately two operations per packed input element for the existing FLOP accounting model.
-    return checkedMulU64(numelFromDims(stage_input_dims[0]), 2, "computeReduceMinMaxBackwardStageFlops");
+uint64_t CompiledDirectConv1dBackward::stageFlops(const CompiledExecutionStage& stage,
+                                                  const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    (void)stage;
+    // Full capacity; a ragged stage reports its active values' FLOPs at run time.
+    if (stage_input_dims.size() < 3) {
+        throw std::runtime_error("DirectConv1dBackward stage missing payload/input dims while computing FLOPs.");
+    }
+    return checkedMulU64(numelFromDims(stage_input_dims.at(gradOutputInput())),
+                         flopsPerOutputElement(filterDimsFrom(stage_input_dims)),
+                         "computeDirectConv1dBackwardStageFlops");
 }
 
 static uint64_t computeStageFlops(const CompiledExecutionStage& stage, const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    switch (stage.kind) {
-        case CompiledExecutionStage::Kind::FusedKernel:
-            return computeFusedStageFlops(stage.expr, stage_input_dims, stage.outputs);
-
-        case CompiledExecutionStage::Kind::CudaKernel:
-            return 0;
-
-        case CompiledExecutionStage::Kind::Reduction:
-            if (!stage.reduction)
-                throw std::runtime_error("Reduction stage missing payload while computing FLOPs.");
-            return computeReductionStageFlops(*stage.reduction, stage_input_dims);
-
-        case CompiledExecutionStage::Kind::ArgMinMax:
-            if (!stage.arg_minmax)
-                throw std::runtime_error("ArgMinMax stage missing payload while computing FLOPs.");
-            return computeArgMinMaxStageFlops(*stage.arg_minmax, stage_input_dims);
-
-        case CompiledExecutionStage::Kind::SegmentedReduction: {
-            if (!stage.segmented_reduction) {
-                throw std::runtime_error("SegmentedReduction stage missing payload while computing FLOPs.");
-            }
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error("SegmentedReduction stage missing input dims while computing FLOPs.");
-            }
-            uint64_t flops = numelFromDims(stage_input_dims[0]);
-            if (stage.segmented_reduction->op == ExprOp::SEGMENTED_REDUCE_MEAN) {
-                if (stage_input_dims.size() != 2 || stage_input_dims[1].size() != 1 || stage_input_dims[1][0] == 0) {
-                    throw std::runtime_error("Segmented mean stage requires a non-empty rank-1 offsets shape while computing FLOPs.");
-                }
-                const uint64_t mean_divisions = checkedMulU64(stage_input_dims[1][0] - 1,
-                                                               stage.segmented_reduction->elements_per_value,
-                                                               "computeSegmentedMeanStageFlops");
-                flops = checkedAddU64(flops, mean_divisions, "computeSegmentedMeanStageFlops");
-            }
-            return flops;
-        }
-
-        case CompiledExecutionStage::Kind::SegmentedBroadcast: {
-            if (!stage.segmented_broadcast) {
-                throw std::runtime_error("SegmentedBroadcast stage missing payload while computing FLOPs.");
-            }
-            uint64_t flops = checkedMulU64(stage.segmented_broadcast->max_output_values,
-                                           stage.segmented_broadcast->elements_per_value,
-                                           "computeSegmentedBroadcastStageFlops");
-            if (stage.segmented_broadcast->normalize_by_segment_length) {
-                flops = checkedAddU64(flops, flops, "computeSegmentedBroadcastStageFlops");
-            }
-            return flops;
-        }
-
-        case CompiledExecutionStage::Kind::RaggedConv1dCausal: {
-            if (!stage.ragged_conv1d_causal) {
-                throw std::runtime_error("RaggedConv1dCausal stage missing payload while computing FLOPs.");
-            }
-            const auto& conv = *stage.ragged_conv1d_causal;
-            if (conv.groups == 0 || conv.input_channels % conv.groups != 0 || conv.output_channels % conv.groups != 0) {
-                throw std::runtime_error(
-                    "RaggedConv1dCausal stage has invalid grouped channel metadata while computing FLOPs.");
-            }
-            uint64_t macs = checkedMulU64(conv.max_active_values, conv.output_channels, "computeRaggedConv1dStageFlops");
-            macs = checkedMulU64(macs, conv.input_channels / conv.groups, "computeRaggedConv1dStageFlops");
-            macs = checkedMulU64(macs, conv.kernel_width, "computeRaggedConv1dStageFlops");
-            return checkedMulU64(macs, 2, "computeRaggedConv1dStageFlops");
-        }
-
-        case CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardData: {
-            if (!stage.ragged_conv1d_causal_backward_data) {
-                throw std::runtime_error("RaggedConv1dCausalBackwardData stage missing payload while computing FLOPs.");
-            }
-            const auto& conv = *stage.ragged_conv1d_causal_backward_data;
-            if (conv.groups == 0 || conv.input_channels % conv.groups != 0 || conv.output_channels % conv.groups != 0) {
-                throw std::runtime_error(
-                    "RaggedConv1dCausalBackwardData stage has invalid grouped channel metadata while computing FLOPs.");
-            }
-            uint64_t macs = checkedMulU64(conv.max_active_values, conv.output_channels, "computeRaggedConv1dDgradStageFlops");
-            macs = checkedMulU64(macs, conv.input_channels / conv.groups, "computeRaggedConv1dDgradStageFlops");
-            macs = checkedMulU64(macs, conv.kernel_width, "computeRaggedConv1dDgradStageFlops");
-            return checkedMulU64(macs, 2, "computeRaggedConv1dDgradStageFlops");
-        }
-
-        case CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardFilter: {
-            if (!stage.ragged_conv1d_causal_backward_filter) {
-                throw std::runtime_error("RaggedConv1dCausalBackwardFilter stage missing payload while computing FLOPs.");
-            }
-            const auto& conv = *stage.ragged_conv1d_causal_backward_filter;
-            if (conv.groups == 0 || conv.input_channels % conv.groups != 0 || conv.output_channels % conv.groups != 0) {
-                throw std::runtime_error(
-                    "RaggedConv1dCausalBackwardFilter stage has invalid grouped channel metadata while computing FLOPs.");
-            }
-            uint64_t macs = checkedMulU64(conv.max_active_values, conv.output_channels, "computeRaggedConv1dWgradStageFlops");
-            macs = checkedMulU64(macs, conv.input_channels / conv.groups, "computeRaggedConv1dWgradStageFlops");
-            macs = checkedMulU64(macs, conv.kernel_width, "computeRaggedConv1dWgradStageFlops");
-            return checkedMulU64(macs, 2, "computeRaggedConv1dWgradStageFlops");
-        }
-
-        case CompiledExecutionStage::Kind::Scan:
-            if (stage_input_dims.empty())
-                throw std::runtime_error("Scan stage missing input dims while computing FLOPs.");
-            return numelFromDims(stage_input_dims[0]);
-
-        case CompiledExecutionStage::Kind::Softmax:
-            if (stage_input_dims.empty())
-                throw std::runtime_error("Softmax stage missing input dims while computing FLOPs.");
-            return numelFromDims(stage_input_dims[0]) * 5;
-
-        case CompiledExecutionStage::Kind::RmsNorm: {
-            if (!stage.rms_norm) {
-                throw std::runtime_error("RMSNorm stage missing payload while computing FLOPs.");
-            }
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error("RMSNorm stage missing input dims while computing FLOPs.");
-            }
-            const uint64_t base_flops = checkedMulU64(numelFromDims(stage_input_dims[0]), 6, "computeRmsNormStageFlops");
-            if (stage.rms_norm->fused_activation == CudnnRmsNormFusedActivation::SWISH) {
-                return checkedAddU64(base_flops, checkedMulU64(numelFromDims(stage_input_dims[0]), 5, "computeRmsNormStageFlops"), "computeRmsNormStageFlops");
-            }
-            return base_flops;
-        }
-
-        case CompiledExecutionStage::Kind::LayerNorm: {
-            if (!stage.layer_norm || stage_input_dims.empty()) {
-                throw std::runtime_error("LayerNorm stage missing payload/input dims while computing FLOPs.");
-            }
-            // mean + centered variance + affine transform; this is logical FLOP
-            // accounting, not an assertion about cuDNN's exact instruction mix.
-            return checkedMulU64(numelFromDims(stage_input_dims[0]), 8, "computeLayerNormStageFlops");
-        }
-
-        case CompiledExecutionStage::Kind::LayerNormBackward: {
-            if (!stage.layer_norm_backward || stage_input_dims.empty()) {
-                throw std::runtime_error("LayerNormBackward stage missing payload/input dims while computing FLOPs.");
-            }
-            return checkedMulU64(numelFromDims(stage_input_dims[0]), 16, "computeLayerNormBackwardStageFlops");
-        }
-
-        case CompiledExecutionStage::Kind::RmsNormBackward: {
-            if (!stage.rms_norm_backward || stage_input_dims.empty()) {
-                throw std::runtime_error("RMSNormBackward stage missing payload/input dims while computing FLOPs.");
-            }
-            return checkedMulU64(numelFromDims(stage_input_dims[0]), 12, "computeRmsNormBackwardStageFlops");
-        }
-
-        case CompiledExecutionStage::Kind::EmbeddingLookup:
-            return 0;
-
-        case CompiledExecutionStage::Kind::Matmul:
-            if (!stage.matmul)
-                throw std::runtime_error("Matmul stage missing payload while computing FLOPs.");
-            return computeMatmulStageFlops(*stage.matmul, stage_input_dims);
-
-        case CompiledExecutionStage::Kind::InPlaceRope:
-            // RoPE FLOPs are intentionally approximate and are not part of the attention benchmark TFLOP estimate.
-            return stage_input_dims.empty() ? 0 : checkedMulU64(numelFromDims(stage_input_dims[0]), 8, "computeInPlaceRopeStageFlops");
-
-        case CompiledExecutionStage::Kind::Attention:
-            if (!stage.attention)
-                throw std::runtime_error("Attention stage missing payload while computing FLOPs.");
-            return computeAttentionStageFlops(*stage.attention, stage_input_dims);
-
-        case CompiledExecutionStage::Kind::AttentionBackward:
-            if (!stage.attention_backward)
-                throw std::runtime_error("AttentionBackward stage missing payload while computing FLOPs.");
-            return computeAttentionBackwardStageFlops(*stage.attention_backward, stage_input_dims);
-
-        case CompiledExecutionStage::Kind::Convolution:
-            if (!stage.convolution)
-                throw std::runtime_error("Convolution stage missing payload while computing FLOPs.");
-            return computeConvolutionStageFlops(*stage.convolution, stage_input_dims);
-
-        case CompiledExecutionStage::Kind::DirectConv1d: {
-            // Full capacity; a ragged stage reports its active values' FLOPs at run time.
-            if (!stage.direct_conv1d || stage_input_dims.size() < 2) {
-                throw std::runtime_error("DirectConv1d stage missing payload/input dims while computing FLOPs.");
-            }
-            const std::vector<uint64_t> output_dims = stage.direct_conv1d->outputDims(stage_input_dims[0], stage_input_dims[1]);
-            return checkedMulU64(numelFromDims(output_dims),
-                                 stage.direct_conv1d->flopsPerOutputElement(stage_input_dims[1]),
-                                 "computeDirectConv1dStageFlops");
-        }
-
-        case CompiledExecutionStage::Kind::DirectConv1dBackward:
-            // Full capacity; a ragged stage reports its active values' FLOPs at run time.
-            if (!stage.direct_conv1d_backward || stage_input_dims.size() < 3) {
-                throw std::runtime_error("DirectConv1dBackward stage missing payload/input dims while computing FLOPs.");
-            }
-            return checkedMulU64(numelFromDims(stage_input_dims[stage.direct_conv1d_backward->gradOutputInput()]),
-                                 stage.direct_conv1d_backward->flopsPerOutputElement(
-                                     stage.direct_conv1d_backward->forward.fold ? std::vector<uint64_t>{} : stage_input_dims[1]),
-                                 "computeDirectConv1dBackwardStageFlops");
-
-        case CompiledExecutionStage::Kind::ConvolutionBackward:
-            if (!stage.convolution_backward) {
-                throw std::runtime_error("ConvolutionBackward stage missing payload while computing FLOPs.");
-            }
-            return computeConvolutionBackwardStageFlops(*stage.convolution_backward, stage_input_dims);
-
-        case CompiledExecutionStage::Kind::ReduceMinMaxBackward:
-            if (!stage.reduce_minmax_backward) {
-                throw std::runtime_error("ReduceMinMaxBackward stage missing payload while computing FLOPs.");
-            }
-            return computeReduceMinMaxBackwardStageFlops(*stage.reduce_minmax_backward, stage_input_dims);
-
-        case CompiledExecutionStage::Kind::ScanMinMaxBackward:
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error("ScanMinMaxBackward stage missing input dims while computing FLOPs.");
-            }
-            return checkedMulU64(numelFromDims(stage_input_dims[0]), 4, "computeScanMinMaxBackwardStageFlops");
+    if (stage.payload == nullptr) {
+        throw std::runtime_error(executionStageKindName(stage.kind) + " stage missing payload while computing FLOPs.");
     }
-
-    throw std::runtime_error("Unknown stage kind while computing FLOPs.");
+    return stage.payload->stageFlops(stage, stage_input_dims);
 }
 
 static uint64_t computeLogicalStageFlops(
@@ -6385,13 +5427,85 @@ static uint64_t bestEffortComputeLogicalStageFlops(
 }
 
 
-static std::vector<uint64_t> resolveOutputDimsForStageOutput(
+std::vector<uint64_t> resolveOutputDimsForStageOutput(
     const CompiledExecutionStage& stage,
     size_t output_idx,
     const std::vector<std::vector<uint64_t>>& stage_input_dims);
 
-static uint64_t logicalTensorBytesForShape(const std::vector<uint64_t>& dims, DataType dtype, const char* where) {
+uint64_t logicalTensorBytesForShape(const std::vector<uint64_t>& dims, DataType dtype, const char* where) {
     return checkedMulU64(numelFromDims(dims), dataTypeSizeBytes(dtype), where);
+}
+
+void StageLogicalByteTally::addInput(size_t input_idx) {
+    if (input_idx >= stage_input_dims.size()) {
+        throw std::runtime_error("Dedicated-stage logical byte accounting input index is out of range.");
+    }
+    if (!stage_input_dtypes[input_idx].has_value()) {
+        // Host runtime scalars are not tensor traffic.
+        return;
+    }
+    total = checkedAddU64(
+        total,
+        logicalTensorBytesForShape(
+            stage_input_dims[input_idx], stage_input_dtypes[input_idx].value(), "computeDedicatedStageLogicalBytes"),
+        "computeDedicatedStageLogicalBytes");
+}
+
+void StageLogicalByteTally::addAllOutputs() {
+    for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+        total = checkedAddU64(
+            total,
+            logicalTensorBytesForShape(
+                resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims),
+                stage.outputDType(output_idx),
+                "computeDedicatedStageLogicalBytes"),
+            "computeDedicatedStageLogicalBytes");
+    }
+}
+
+void StageLogicalByteTally::addAllTensorInputs() {
+    for (size_t input_idx = 0; input_idx < stage_input_dims.size(); ++input_idx) {
+        addInput(input_idx);
+    }
+}
+
+// CompiledStagePayload::stageLogicalBytes: the default and the payload classes that differ from it.
+
+// The CUDA kernel, the reductions, arg-min/max, scan, softmax, matmul, RoPE, the cuDNN convolutions and the min/max
+// backwards. (A custom CUDA application is one authored logical operation: its tensor ABI is the semantic boundary,
+// tensor and tensor-scalar operands are reads and declared tensor outputs are writes.)
+uint64_t CompiledStagePayload::stageLogicalBytes(StageLogicalByteTally& tally) const {
+    tally.addAllTensorInputs();
+    tally.addAllOutputs();
+    return tally.total;
+}
+
+uint64_t CompiledDirectConv1d::stageLogicalBytes(StageLogicalByteTally& tally) const {
+    if (ragged()) {
+        // Runtime-active extent is supplied by the stamped stage's accounting.
+        return 0;
+    }
+    // x + filter (+ bias) -> y.
+    tally.addInput(0);
+    tally.addInput(1);
+    if (hasBiasTensor()) {
+        tally.addInput(2);
+    }
+    tally.addAllOutputs();
+    return tally.total;
+}
+
+uint64_t CompiledDirectConv1dBackward::stageLogicalBytes(StageLogicalByteTally& tally) const {
+    if (ragged()) {
+        // Runtime-active extent is supplied by the stamped stage's accounting.
+        return 0;
+    }
+    // x, filter, dY (and the bias) -> the gradients asked for.
+    for (size_t input_idx = 0; input_idx < 3u + (forward.hasBiasTensor() ? 1u : 0u); ++input_idx) {
+        tally.addInput(input_idx);
+    }
+    tally.addAllOutputs();
+    return tally.total;
 }
 
 static uint64_t computeDedicatedStageLogicalBytes(
@@ -6413,236 +5527,8 @@ static uint64_t computeDedicatedStageLogicalBytes(
         return 0;
     }
 
-    uint64_t total = 0;
-    auto add_input = [&](size_t input_idx) {
-        if (input_idx >= stage_input_dims.size()) {
-            throw std::runtime_error("Dedicated-stage logical byte accounting input index is out of range.");
-        }
-        if (!stage_input_dtypes[input_idx].has_value()) {
-            // Host runtime scalars are not tensor traffic.
-            return;
-        }
-        total = checkedAddU64(
-            total,
-            logicalTensorBytesForShape(
-                stage_input_dims[input_idx], stage_input_dtypes[input_idx].value(), "computeDedicatedStageLogicalBytes"),
-            "computeDedicatedStageLogicalBytes");
-    };
-    auto add_all_outputs = [&]() {
-        for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-            total = checkedAddU64(
-                total,
-                logicalTensorBytesForShape(
-                    resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims),
-                    stage.outputDType(output_idx),
-                    "computeDedicatedStageLogicalBytes"),
-                "computeDedicatedStageLogicalBytes");
-        }
-    };
-    auto add_all_tensor_inputs = [&]() {
-        for (size_t input_idx = 0; input_idx < stage_input_dims.size(); ++input_idx) {
-            add_input(input_idx);
-        }
-    };
-
-    switch (stage.kind) {
-        case CompiledExecutionStage::Kind::CudaKernel:
-            // A custom CUDA application is one authored logical operation.
-            // Its tensor ABI is the semantic boundary: tensor/tensor-scalar
-            // operands are reads and declared tensor outputs are writes.
-            add_all_tensor_inputs();
-            add_all_outputs();
-            return total;
-
-        case CompiledExecutionStage::Kind::Reduction:
-        case CompiledExecutionStage::Kind::ArgMinMax:
-        case CompiledExecutionStage::Kind::Scan:
-        case CompiledExecutionStage::Kind::Softmax:
-        case CompiledExecutionStage::Kind::Matmul:
-        case CompiledExecutionStage::Kind::InPlaceRope:
-        case CompiledExecutionStage::Kind::Convolution:
-        case CompiledExecutionStage::Kind::ConvolutionBackward:
-        case CompiledExecutionStage::Kind::ReduceMinMaxBackward:
-        case CompiledExecutionStage::Kind::ScanMinMaxBackward:
-            add_all_tensor_inputs();
-            add_all_outputs();
-            return total;
-
-        case CompiledExecutionStage::Kind::EmbeddingLookup: {
-            if (!stage.embedding_lookup || stage_input_dims.size() < 2 || !stage_input_dtypes[0].has_value() ||
-                !stage_input_dtypes[1].has_value() || stage.outputs.size() != 1) {
-                throw std::runtime_error("EmbeddingLookup logical byte accounting contract mismatch.");
-            }
-            // Embedding lookup does not logically read the entire parameter
-            // table. It reads one index per lookup and one selected embedding
-            // row per output row, then writes the result. Counting the full
-            // weights operand would make logical bytes depend on vocabulary
-            // capacity rather than submitted model work. Padding-index
-            // short-circuiting is an execution optimization, so reference work
-            // still charges one selected row per requested lookup.
-            add_input(0);
-            const std::vector<uint64_t> output_dims =
-                resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-            const uint64_t output_elements = numelFromDims(output_dims);
-            total = checkedAddU64(
-                total,
-                checkedMulU64(
-                    output_elements,
-                    dataTypeSizeBytes(stage_input_dtypes[1].value()),
-                    "computeDedicatedStageLogicalBytes embedding selected-weight reads"),
-                "computeDedicatedStageLogicalBytes embedding selected-weight reads");
-            total = checkedAddU64(
-                total,
-                logicalTensorBytesForShape(
-                    output_dims, stage.outputDType(0), "computeDedicatedStageLogicalBytes embedding output"),
-                "computeDedicatedStageLogicalBytes embedding output");
-            return total;
-        }
-
-        case CompiledExecutionStage::Kind::RmsNorm:
-            // x + scale -> y. cuDNN workspace and retained inverse-variance
-            // state are implementation details, not logical tensor traffic.
-            add_input(0);
-            add_input(1);
-            add_all_outputs();
-            return total;
-
-        case CompiledExecutionStage::Kind::LayerNorm:
-            // x + scale + bias -> y. Saved backend statistics/workspace are
-            // excluded because equivalent implementations need not materialize
-            // them.
-            add_input(0);
-            add_input(1);
-            add_input(2);
-            add_all_outputs();
-            return total;
-
-        case CompiledExecutionStage::Kind::DirectConv1d:
-            if (!stage.direct_conv1d) {
-                throw std::runtime_error("DirectConv1d stage missing payload while computing logical bytes.");
-            }
-            if (stage.direct_conv1d->ragged()) {
-                // Runtime-active extent is supplied by the stamped stage's accounting.
-                return 0;
-            }
-            // x + filter (+ bias) -> y.
-            add_input(0);
-            add_input(1);
-            if (stage.direct_conv1d->hasBiasTensor()) {
-                add_input(2);
-            }
-            add_all_outputs();
-            return total;
-
-        case CompiledExecutionStage::Kind::DirectConv1dBackward:
-            if (!stage.direct_conv1d_backward) {
-                throw std::runtime_error("DirectConv1dBackward stage missing payload while computing logical bytes.");
-            }
-            if (stage.direct_conv1d_backward->ragged()) {
-                // Runtime-active extent is supplied by the stamped stage's accounting.
-                return 0;
-            }
-            // x, filter, dY (and the bias) -> the gradients asked for.
-            for (size_t input_idx = 0; input_idx < 3u + (stage.direct_conv1d_backward->forward.hasBiasTensor() ? 1u : 0u); ++input_idx) {
-                add_input(input_idx);
-            }
-            add_all_outputs();
-            return total;
-
-        case CompiledExecutionStage::Kind::LayerNormBackward:
-            // x + scale + dY -> requested gradients; saved statistics are runtime scratch.
-            add_input(0);
-            add_input(1);
-            add_input(2);
-            add_all_outputs();
-            return total;
-
-        case CompiledExecutionStage::Kind::RmsNormBackward:
-            // x + scale + dY -> requested dX/dScale results. A retained
-            // forward statistic is a backend optimization and is not charged.
-            add_input(0);
-            add_input(1);
-            add_input(2);
-            add_all_outputs();
-            return total;
-
-        case CompiledExecutionStage::Kind::Attention: {
-            if (!stage.attention) {
-                throw std::runtime_error("Attention stage missing payload while computing logical bytes.");
-            }
-            // q/k/v and optional bias are semantic tensor operands. Sequence
-            // lengths, page tables, and dropout RNG carriers are structural
-            // control metadata and intentionally excluded. FP8 scale/descale
-            // and amax tensors are numerical operands/results, so each counts
-            // one logical tensor movement.
-            add_input(0);
-            add_input(1);
-            add_input(2);
-            size_t next = 3;
-            if (stage.attention->use_bias) {
-                add_input(next++);
-            }
-            if (stage.attention->use_padding_mask) {
-                next += 2;
-            }
-            if (stage.attention->use_paged_kv_cache) {
-                next += 2;
-            }
-            if (stage.attention->dropout_probability > 0.0f) {
-                next += 2;
-            }
-            if (stage.attention->use_fp8_forward_scaling) {
-                for (size_t i = 0; i < 8; ++i) {
-                    add_input(next++);
-                }
-            }
-            if (next != stage_input_dims.size()) {
-                throw std::runtime_error("Attention logical byte accounting input contract mismatch.");
-            }
-            add_all_outputs();
-            return total;
-        }
-
-        case CompiledExecutionStage::Kind::AttentionBackward: {
-            if (!stage.attention_backward) {
-                throw std::runtime_error("Attention-backward stage missing payload while computing logical bytes.");
-            }
-            // q/k/v/dO and optional bias are the semantic data operands.
-            // Sequence-length and dropout RNG carriers are structural metadata;
-            // retained cuDNN forward statistics are implementation state.
-            add_input(0);
-            add_input(1);
-            add_input(2);
-            add_input(3);
-            size_t next = 4;
-            if (stage.attention_backward->use_bias) {
-                add_input(next++);
-            }
-            if (stage.attention_backward->use_padding_mask) {
-                next += 2;
-            }
-            if (stage.attention_backward->dropout_probability > 0.0f) {
-                next += 2;
-            }
-            if (next != stage_input_dims.size()) {
-                throw std::runtime_error("Attention-backward logical byte accounting input contract mismatch.");
-            }
-            add_all_outputs();
-            return total;
-        }
-
-        case CompiledExecutionStage::Kind::SegmentedReduction:
-        case CompiledExecutionStage::Kind::SegmentedBroadcast:
-        case CompiledExecutionStage::Kind::RaggedConv1dCausal:
-        case CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardData:
-        case CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardFilter:
-            // Runtime-active extent is supplied by their stamped stage accounting.
-            return 0;
-
-        case CompiledExecutionStage::Kind::FusedKernel:
-            break;
-    }
-    throw std::runtime_error("Unknown dedicated stage kind while computing logical bytes.");
+    StageLogicalByteTally tally{.stage = stage, .stage_input_dims = stage_input_dims, .stage_input_dtypes = stage_input_dtypes};
+    return stage.payload->stageLogicalBytes(tally);
 }
 
 static uint64_t bestEffortComputeLogicalStageBytes(
@@ -6686,26 +5572,6 @@ static uint64_t bestEffortComputeStageFlops(
     }
 }
 
-static std::optional<RaggedFusedStageFlopModelSpec> bestEffortComputeActiveExtentFusedStageFlopModel(
-    const PhysicalExpression& expr,
-    const std::vector<std::vector<uint64_t>>& stage_input_dims,
-    const std::vector<CompiledStageOutput>& outputs,
-    uint64_t max_active_values,
-    const std::unordered_set<uint32_t>& active_extent_input_slots,
-    const std::vector<uint32_t>& logical_node_multiplicities = {}) noexcept {
-    try {
-        return computeActiveExtentFusedStageFlopModel(
-            expr,
-            stage_input_dims,
-            outputs,
-            max_active_values,
-            active_extent_input_slots,
-            logical_node_multiplicities);
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
 static std::optional<RaggedFusedStageFlopModelSpec> bestEffortComputeRaggedFusedStageFlopModel(
     const PhysicalExpression& expr,
     const std::vector<std::vector<uint64_t>>& stage_input_dims,
@@ -6714,26 +5580,6 @@ static std::optional<RaggedFusedStageFlopModelSpec> bestEffortComputeRaggedFused
     try {
         return computeRaggedFusedStageFlopModel(
             expr, stage_input_dims, outputs, logical_node_multiplicities);
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-static std::optional<RaggedFusedStageByteModelSpec> bestEffortComputeActiveExtentFusedStageLogicalByteModel(
-    const PhysicalExpression& expr,
-    const std::vector<std::vector<uint64_t>>& stage_input_dims,
-    const std::vector<CompiledStageOutput>& outputs,
-    uint64_t max_active_values,
-    const std::unordered_set<uint32_t>& active_extent_input_slots,
-    const std::vector<uint32_t>& logical_node_multiplicities = {}) noexcept {
-    try {
-        return computeActiveExtentFusedStageLogicalByteModel(
-            expr,
-            stage_input_dims,
-            outputs,
-            max_active_values,
-            active_extent_input_slots,
-            logical_node_multiplicities);
     } catch (...) {
         return std::nullopt;
     }
@@ -6792,330 +5638,11 @@ LogicalWorkCount detail::dedicatedStageLogicalWorkForTests(
     };
 }
 
-static std::vector<uint64_t> resolveOutputDimsForStageOutput(const CompiledExecutionStage& stage,
-                                                             size_t output_idx,
-                                                             const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    if (output_idx >= stage.outputs.size()) {
-        throw std::runtime_error("resolveOutputDimsForStageOutput output_idx out of range.");
-    }
+// CompiledStagePayload::stageOutputDims, one per payload class: the dims of a compiled stage's output for its input dims.
 
-    switch (stage.kind) {
-        case CompiledExecutionStage::Kind::Reduction: {
-            if (!stage.reduction) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput reduction stage missing payload.");
-            }
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput reduction stage expected at least one input shape.");
-            }
-
-            const auto reduction_axes = resolveReductionAxesForInputRank(stage.reduction->reduction_axes, stage_input_dims[0].size());
-
-            return StampedEquation::computeReductionOutputDims(stage_input_dims[0], reduction_axes, stage.reduction->squeeze_axes);
-        }
-
-        case CompiledExecutionStage::Kind::ArgMinMax: {
-            if (!stage.arg_minmax) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput argmin/argmax stage missing payload.");
-            }
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput argmin/argmax stage expected at least one input shape.");
-            }
-
-            const auto reduction_axes = resolveReductionAxesForInputRank(stage.arg_minmax->reduction_axes, stage_input_dims[0].size());
-
-            return StampedEquation::computeReductionOutputDims(stage_input_dims[0], reduction_axes, stage.arg_minmax->squeeze_axes);
-        }
-
-        case CompiledExecutionStage::Kind::SegmentedReduction: {
-            if (!stage.segmented_reduction) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput segmented-reduction stage missing payload.");
-            }
-            if (stage_input_dims.size() != 2) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput segmented-reduction stage expected values and offsets shapes.");
-            }
-            if (stage_input_dims[0].empty() || stage_input_dims[1].size() != 1 || stage_input_dims[1][0] == 0) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput segmented-reduction requires values [N,D...] and non-empty rank-1 offsets.");
-            }
-            std::vector<uint64_t> output_dims = stage_input_dims[0];
-            output_dims[0] = stage_input_dims[1][0] - 1;
-            if (numelFromDims(stage_input_dims[0]) !=
-                    checkedMulU64(stage_input_dims[0][0],
-                                  stage.segmented_reduction->elements_per_value,
-                                  "segmentedReductionInputNumel") ||
-                numelFromDims(output_dims) !=
-                    checkedMulU64(output_dims[0],
-                                  stage.segmented_reduction->elements_per_value,
-                                  "segmentedReductionOutputNumel")) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput segmented-reduction elements-per-value metadata mismatch.");
-            }
-            return output_dims;
-        }
-
-        case CompiledExecutionStage::Kind::SegmentedBroadcast: {
-            if (!stage.segmented_broadcast) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput segmented-broadcast stage missing payload.");
-            }
-            if (stage_input_dims.size() != 2 || stage_input_dims[0].empty() || stage_input_dims[1].size() != 1) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput segmented-broadcast requires values [B,D...] and offsets [B+1].");
-            }
-            if (stage_input_dims[1][0] != stage_input_dims[0][0] + 1) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput segmented-broadcast offsets must have batch_size + 1 elements.");
-            }
-            std::vector<uint64_t> output_dims = stage_input_dims[0];
-            output_dims[0] = stage.segmented_broadcast->max_output_values;
-            if (numelFromDims(stage_input_dims[0]) !=
-                    checkedMulU64(stage_input_dims[0][0],
-                                  stage.segmented_broadcast->elements_per_value,
-                                  "segmentedBroadcastInputNumel") ||
-                numelFromDims(output_dims) !=
-                    checkedMulU64(output_dims[0],
-                                  stage.segmented_broadcast->elements_per_value,
-                                  "segmentedBroadcastOutputNumel")) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput segmented-broadcast elements-per-value metadata mismatch.");
-            }
-            return output_dims;
-        }
-
-        case CompiledExecutionStage::Kind::RaggedConv1dCausal: {
-            if (!stage.ragged_conv1d_causal) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput ragged Conv1D stage missing payload.");
-            }
-            if (stage_input_dims.size() != 3) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput ragged Conv1D requires values, filter, and offsets.");
-            }
-            const auto& conv = *stage.ragged_conv1d_causal;
-            if (conv.groups == 0 || conv.input_channels % conv.groups != 0 || conv.output_channels % conv.groups != 0) {
-                throw std::runtime_error(
-                    "resolveOutputDimsForStageOutput ragged Conv1D has invalid grouped channel metadata.");
-            }
-            const uint64_t input_channels_per_group = conv.input_channels / conv.groups;
-            if (stage_input_dims[0] != std::vector<uint64_t>({conv.max_active_values, conv.input_channels}) ||
-                stage_input_dims[1] !=
-                    std::vector<uint64_t>({conv.output_channels, input_channels_per_group, conv.kernel_width}) ||
-                stage_input_dims[2] != std::vector<uint64_t>({conv.batch_size + 1})) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput ragged Conv1D input shapes do not match logical metadata.");
-            }
-            return {conv.max_active_values, conv.output_channels};
-        }
-
-        case CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardData: {
-            if (!stage.ragged_conv1d_causal_backward_data || stage_input_dims.size() != 3) {
-                throw std::runtime_error(
-                    "resolveOutputDimsForStageOutput ragged Conv1D backward-data requires filter, grad_output, and offsets.");
-            }
-            const auto& conv = *stage.ragged_conv1d_causal_backward_data;
-            const uint64_t input_channels_per_group = conv.input_channels / conv.groups;
-            if (stage_input_dims[0] !=
-                    std::vector<uint64_t>({conv.output_channels, input_channels_per_group, conv.kernel_width}) ||
-                stage_input_dims[1] != std::vector<uint64_t>({conv.max_active_values, conv.output_channels}) ||
-                stage_input_dims[2] != std::vector<uint64_t>({conv.batch_size + 1})) {
-                throw std::runtime_error(
-                    "resolveOutputDimsForStageOutput ragged Conv1D backward-data input shapes do not match logical metadata.");
-            }
-            return {conv.max_active_values, conv.input_channels};
-        }
-
-        case CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardFilter: {
-            if (!stage.ragged_conv1d_causal_backward_filter || stage_input_dims.size() != 3) {
-                throw std::runtime_error(
-                    "resolveOutputDimsForStageOutput ragged Conv1D backward-filter requires input, grad_output, and offsets.");
-            }
-            const auto& conv = *stage.ragged_conv1d_causal_backward_filter;
-            if (stage_input_dims[0] != std::vector<uint64_t>({conv.max_active_values, conv.input_channels}) ||
-                stage_input_dims[1] != std::vector<uint64_t>({conv.max_active_values, conv.output_channels}) ||
-                stage_input_dims[2] != std::vector<uint64_t>({conv.batch_size + 1})) {
-                throw std::runtime_error(
-                    "resolveOutputDimsForStageOutput ragged Conv1D backward-filter input shapes do not match logical metadata.");
-            }
-            return {conv.output_channels, conv.input_channels / conv.groups, conv.kernel_width};
-        }
-
-        case CompiledExecutionStage::Kind::Scan: {
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput scan stage expected one input shape.");
-            }
-            return stage_input_dims[0];
-        }
-
-        case CompiledExecutionStage::Kind::Softmax: {
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput softmax stage expected one input shape.");
-            }
-            return stage_input_dims[0];
-        }
-
-        case CompiledExecutionStage::Kind::RmsNorm: {
-            if (!stage.rms_norm) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput RMSNorm stage missing payload.");
-            }
-            const size_t expected_rms_norm_inputs = stage.rms_norm->ragged_offsets_input_slot == UINT32_MAX ? 2u : 3u;
-            if (stage_input_dims.size() != expected_rms_norm_inputs) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput RMSNorm stage input count does not match its compiled row-partition binding.");
-            }
-            return inferRmsNormOutputDims(*stage.rms_norm, stage_input_dims[0], stage_input_dims[1]);
-        }
-
-        case CompiledExecutionStage::Kind::DirectConv1d: {
-            if (!stage.direct_conv1d || stage_input_dims.size() < 2) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput DirectConv1d stage missing payload or inputs.");
-            }
-            return stage.direct_conv1d->outputDims(stage_input_dims[0], stage_input_dims[1]);
-        }
-
-        case CompiledExecutionStage::Kind::DirectConv1dBackward: {
-            if (!stage.direct_conv1d_backward || stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput DirectConv1dBackward route missing.");
-            }
-            return stage.direct_conv1d_backward->outputDimsFor(stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op,
-                                                               stage_input_dims);
-        }
-
-        case CompiledExecutionStage::Kind::LayerNorm: {
-            if (!stage.layer_norm) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput LayerNorm stage missing payload.");
-            }
-            const size_t expected_layer_norm_inputs = stage.layer_norm->ragged_offsets_input_slot == UINT32_MAX ? 3u : 4u;
-            if (stage_input_dims.size() != expected_layer_norm_inputs) {
-                throw std::runtime_error(
-                    "resolveOutputDimsForStageOutput LayerNorm stage input count does not match its compiled row-partition binding.");
-            }
-            return inferLayerNormOutputDims(
-                *stage.layer_norm, stage_input_dims[0], stage_input_dims[1], stage_input_dims[2]);
-        }
-
-        case CompiledExecutionStage::Kind::LayerNormBackward: {
-            if (!stage.layer_norm_backward || output_idx >= stage.outputs.size() ||
-                stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput LayerNorm backward route missing.");
-            }
-            return inferLayerNormBackwardOutputDims(*stage.layer_norm_backward, stage_input_dims,
-                stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op);
-        }
-
-        case CompiledExecutionStage::Kind::RmsNormBackward: {
-            if (!stage.rms_norm_backward) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput RMSNorm-backward stage missing payload.");
-            }
-            if (output_idx >= stage.outputs.size() || stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput RMSNorm-backward output node index out of range.");
-            }
-            return inferRmsNormBackwardOutputDims(
-                *stage.rms_norm_backward, stage_input_dims, stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op);
-        }
-
-        case CompiledExecutionStage::Kind::EmbeddingLookup: {
-            if (!stage.embedding_lookup) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput EmbeddingLookup stage missing payload.");
-            }
-            if (stage_input_dims.size() < 2) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput EmbeddingLookup stage expected at least indices and weights shapes.");
-            }
-            return inferEmbeddingLookupOutputDims(stage_input_dims[0], stage_input_dims[1]);
-        }
-
-        case CompiledExecutionStage::Kind::ReduceMinMaxBackward: {
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error(
-                    "resolveOutputDimsForStageOutput reduce-min/max-backward stage expected at least one input shape.");
-            }
-            return stage_input_dims[0];
-        }
-
-        case CompiledExecutionStage::Kind::ScanMinMaxBackward: {
-            if (stage_input_dims.empty()) {
-                throw std::runtime_error(
-                    "resolveOutputDimsForStageOutput scan-min/max-backward stage expected at least one input shape.");
-            }
-            return stage_input_dims[0];
-        }
-
-        case CompiledExecutionStage::Kind::Matmul: {
-            if (!stage.matmul) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput matmul stage missing payload.");
-            }
-            const std::vector<uint64_t> matrix_dims = resolveMatmulOutputDimsFromInputs(*stage.matmul, stage_input_dims);
-            if (output_idx == 0) {
-                return matrix_dims;
-            }
-            if (stage.matmul->bgrad_output_dtype.has_value()) {
-                if (matrix_dims.size() != 2) {
-                    throw std::runtime_error("Matmul bias-gradient output requires a rank-2 matrix output.");
-                }
-                return std::vector<uint64_t>{matrix_dims[1]};
-            }
-            throw std::runtime_error("Matmul stage requested secondary output but has no bias-gradient epilogue.");
-        }
-
-        case CompiledExecutionStage::Kind::InPlaceRope: {
-            if (!stage.in_place_rope) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput in-place RoPE stage missing payload.");
-            }
-            if (output_idx >= stage.in_place_rope->tensors.size()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput in-place RoPE output index out of range.");
-            }
-            return stage.in_place_rope->tensors[output_idx].logical_dims;
-        }
-
-        case CompiledExecutionStage::Kind::Attention: {
-            if (!stage.attention) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput attention stage missing payload.");
-            }
-            return resolveAttentionOutputDimsFromInputs(*stage.attention, stage_input_dims);
-        }
-
-        case CompiledExecutionStage::Kind::AttentionBackward: {
-            if (!stage.attention_backward) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput attention-backward stage missing payload.");
-            }
-            if (stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput attention-backward output node index out of range.");
-            }
-            return resolveAttentionBackwardOutputDimsFromInputs(
-                *stage.attention_backward, stage_input_dims, stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op);
-        }
-
-        case CompiledExecutionStage::Kind::Convolution: {
-            if (!stage.convolution) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput convolution stage missing payload.");
-            }
-            return resolveConvolutionOutputDimsFromInputs(*stage.convolution, stage_input_dims);
-        }
-
-        case CompiledExecutionStage::Kind::ConvolutionBackward: {
-            if (!stage.convolution_backward) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput convolution-backward stage missing payload.");
-            }
-            return resolveConvolutionBackwardOutputDimsFromInputs(*stage.convolution_backward, stage_input_dims);
-        }
-
-        case CompiledExecutionStage::Kind::CudaKernel: {
-            if (!stage.cuda_kernel_expression) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel stage missing expression spec.");
-            }
-            std::unordered_map<std::string, std::vector<uint64_t>> input_shapes;
-            const auto& input_specs = stage.cuda_kernel_expression->inputs();
-            if (input_specs.size() != stage_input_dims.size()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel input shape count mismatch.");
-            }
-            for (size_t i = 0; i < input_specs.size(); ++i) {
-                input_shapes.emplace(input_specs[i].name, stage_input_dims[i]);
-            }
-            const std::vector<std::vector<uint64_t>> output_shapes =
-                stage.cuda_kernel_expression->inferOutputShapesFromInputShapes(input_shapes);
-            if (stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel output node index out of range.");
-            }
-            const ExprNode& output_node = stage.expr.nodes[stage.outputs[output_idx].local_node_idx];
-            if (output_node.cuda_kernel_output_index >= output_shapes.size()) {
-                throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel output spec index out of range.");
-            }
-            return output_shapes[output_node.cuda_kernel_output_index];
-        }
-
-        case CompiledExecutionStage::Kind::FusedKernel:
-            break;
-    }
-
+std::vector<uint64_t> CompiledEquation::stageOutputDims(const CompiledExecutionStage& stage,
+                                                        size_t output_idx,
+                                                        const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     const uint32_t local_node_idx = stage.outputs[output_idx].local_node_idx;
     std::unordered_set<uint32_t> reachable_nodes;
     collectReachableLocalNodes(stage.expr, local_node_idx, reachable_nodes);
@@ -7149,7 +5676,65 @@ static std::vector<uint64_t> resolveOutputDimsForStageOutput(const CompiledExecu
     return output_dims;
 }
 
-static std::vector<uint64_t> resolveOutputDimsForStageOutput(const CompiledExecutionStage& stage,
+std::vector<uint64_t> CompiledDirectConv1d::stageOutputDims(const CompiledExecutionStage& stage,
+                                                            size_t output_idx,
+                                                            const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    (void)stage;
+    (void)output_idx;
+    if (stage_input_dims.size() < 2) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput DirectConv1d stage missing payload or inputs.");
+    }
+    return outputDims(stage_input_dims[0], stage_input_dims[1]);
+}
+
+std::vector<uint64_t> CompiledDirectConv1dBackward::stageOutputDims(const CompiledExecutionStage& stage,
+                                                                    size_t output_idx,
+                                                                    const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    if (stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput DirectConv1dBackward route missing.");
+    }
+    return outputDimsFor(stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op, stage_input_dims);
+}
+
+std::vector<uint64_t> CompiledCudaKernel::stageOutputDims(const CompiledExecutionStage& stage,
+                                                          size_t output_idx,
+                                                          const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    if (!stage.cuda_kernel_expression) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel stage missing expression spec.");
+    }
+    std::unordered_map<std::string, std::vector<uint64_t>> input_shapes;
+    const auto& input_specs = stage.cuda_kernel_expression->inputs();
+    if (input_specs.size() != stage_input_dims.size()) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel input shape count mismatch.");
+    }
+    for (size_t i = 0; i < input_specs.size(); ++i) {
+        input_shapes.emplace(input_specs[i].name, stage_input_dims[i]);
+    }
+    const std::vector<std::vector<uint64_t>> output_shapes =
+        stage.cuda_kernel_expression->inferOutputShapesFromInputShapes(input_shapes);
+    if (stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel output node index out of range.");
+    }
+    const ExprNode& output_node = stage.expr.nodes[stage.outputs[output_idx].local_node_idx];
+    if (output_node.cuda_kernel_output_index >= output_shapes.size()) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel output spec index out of range.");
+    }
+    return output_shapes[output_node.cuda_kernel_output_index];
+}
+
+std::vector<uint64_t> resolveOutputDimsForStageOutput(const CompiledExecutionStage& stage,
+                                                             size_t output_idx,
+                                                             const std::vector<std::vector<uint64_t>>& stage_input_dims) {
+    if (output_idx >= stage.outputs.size()) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput output_idx out of range.");
+    }
+    if (stage.payload == nullptr) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput " + executionStageKindName(stage.kind) + " stage missing payload.");
+    }
+    return stage.payload->stageOutputDims(stage, output_idx, stage_input_dims);
+}
+
+std::vector<uint64_t> resolveOutputDimsForStageOutput(const CompiledExecutionStage& stage,
                                                              size_t output_idx,
                                                              const std::vector<RuntimeInputValue>& stage_inputs) {
     std::vector<std::vector<uint64_t>> stage_input_dims;
@@ -7193,7 +5778,7 @@ static bool stageHasShapeOnlyOps(const CompiledExecutionStage& stage) {
     }
     return false;
 }
-static TensorPlacement pickStageOutputPlacement(const std::vector<RuntimeInputValue>& stage_inputs,
+TensorPlacement pickStageOutputPlacement(const std::vector<RuntimeInputValue>& stage_inputs,
                                                 const std::unordered_map<uint32_t, RuntimeInputValue>& available_values) {
     for (const RuntimeInputValue& input : stage_inputs) {
         std::optional<TensorPlacement> placement = runtimeInputPlacementOrNull(input);
@@ -8337,6 +6922,26 @@ std::vector<uint64_t> FusedEquation::getOutputShape(const std::unordered_map<std
     return output_shapes.begin()->second;
 }
 
+// CompiledStagePayload::checkStageArity: the input and output counts each kind's compiled stage must have.
+
+void CompiledCudaKernel::checkStageArity(const CompiledExecutionStage& stage) const {
+    if (!stage.cuda_kernel_expression) {
+        throw std::runtime_error("Missing compiled CUDA kernel expression stage.");
+    }
+}
+
+void CompiledDirectConv1d::checkStageArity(const CompiledExecutionStage& stage) const {
+    if (stage.input_value_ids.size() < 2 || stage.outputs.size() != 1) {
+        throw std::runtime_error("DirectConv1d stage expected input, filter and one output.");
+    }
+}
+
+void CompiledDirectConv1dBackward::checkStageArity(const CompiledExecutionStage& stage) const {
+    if (stage.outputs.empty()) {
+        throw std::runtime_error("DirectConv1dBackward stage expected its inputs and at least one output.");
+    }
+}
+
 std::unordered_map<std::string, std::vector<uint64_t>> FusedEquation::getOutputShapes(const Tensor& input) const {
     const auto tensor_inputs = externalRootTensorInputs(root_inputs, backward_config);
     if (tensor_inputs.size() != 1) {
@@ -8443,273 +7048,12 @@ std::unordered_map<std::string, std::vector<uint64_t>> FusedEquation::getOutputS
             stage_input_dims.push_back(it->second);
         }
 
-        if (stage.kind == CompiledExecutionStage::Kind::FusedKernel) {
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                value_dims[stage.outputs[output_idx].value_id] = resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::CudaKernel) {
-            if (!stage.cuda_kernel_expression) {
-                throw std::runtime_error("Missing compiled CUDA kernel expression stage.");
-            }
-            std::unordered_map<std::string, std::vector<uint64_t>> input_shapes;
-            const auto& input_specs = stage.cuda_kernel_expression->inputs();
-            if (input_specs.size() != stage_input_dims.size()) {
-                throw std::runtime_error("CUDA kernel stage input shape count mismatch.");
-            }
-            for (size_t i = 0; i < input_specs.size(); ++i) {
-                input_shapes.emplace(input_specs[i].name, stage_input_dims[i]);
-            }
-            const std::vector<std::vector<uint64_t>> output_shapes =
-                stage.cuda_kernel_expression->inferOutputShapesFromInputShapes(input_shapes);
-            for (const CompiledStageOutput& output : stage.outputs) {
-                if (output.local_node_idx >= stage.expr.nodes.size()) {
-                    throw std::runtime_error("CUDA kernel stage output node index out of range.");
-                }
-                const ExprNode& output_node = stage.expr.nodes[output.local_node_idx];
-                if (output_node.cuda_kernel_output_index >= output_shapes.size()) {
-                    throw std::runtime_error("CUDA kernel stage output spec index out of range.");
-                }
-                value_dims[output.value_id] = output_shapes[output_node.cuda_kernel_output_index];
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::Reduction) {
-            if (!stage.reduction) {
-                throw std::runtime_error("Missing compiled reduction stage.");
-            }
-
-            if (stage.input_value_ids.size() != 1 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Reduction stage expected exactly one input and one output.");
-            }
-
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::ArgMinMax) {
-            if (!stage.arg_minmax) {
-                throw std::runtime_error("Missing compiled arg-min/max stage.");
-            }
-
-            if (stage.input_value_ids.size() != 1 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Arg-min/max stage expected exactly one input and one output.");
-            }
-
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::SegmentedReduction) {
-            if (!stage.segmented_reduction) {
-                throw std::runtime_error("Missing compiled segmented-reduction stage.");
-            }
-            if (stage.input_value_ids.size() != 2 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Segmented-reduction stage expected values, offsets, and one output.");
-            }
-            if (stage_input_dims[0].empty() || stage_input_dims[1].size() != 1 || stage_input_dims[1][0] == 0) {
-                throw std::runtime_error("Segmented-reduction stage requires values [N,D...] and non-empty rank-1 offsets.");
-            }
-            std::vector<uint64_t> output_dims = stage_input_dims[0];
-            output_dims[0] = stage_input_dims[1][0] - 1;
-            if (numelFromDims(stage_input_dims[0]) !=
-                    checkedMulU64(stage_input_dims[0][0],
-                                  stage.segmented_reduction->elements_per_value,
-                                  "segmentedReductionInputNumel") ||
-                numelFromDims(output_dims) !=
-                    checkedMulU64(output_dims[0],
-                                  stage.segmented_reduction->elements_per_value,
-                                  "segmentedReductionOutputNumel")) {
-                throw std::runtime_error("Segmented-reduction elements-per-value metadata does not match values trailing dimensions.");
-            }
-            value_dims[stage.outputs[0].value_id] = std::move(output_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::SegmentedBroadcast) {
-            if (!stage.segmented_broadcast) {
-                throw std::runtime_error("Missing compiled segmented-broadcast stage.");
-            }
-            if (stage.input_value_ids.size() != 2 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Segmented-broadcast stage expected per-segment values, offsets, and one output.");
-            }
-            if (stage_input_dims[0].empty() || stage_input_dims[1].size() != 1 ||
-                stage_input_dims[1][0] != stage_input_dims[0][0] + 1) {
-                throw std::runtime_error("Segmented-broadcast stage requires per-segment values [B,D...] and [B+1] offsets.");
-            }
-            std::vector<uint64_t> output_dims = stage_input_dims[0];
-            output_dims[0] = stage.segmented_broadcast->max_output_values;
-            if (numelFromDims(stage_input_dims[0]) !=
-                    checkedMulU64(stage_input_dims[0][0],
-                                  stage.segmented_broadcast->elements_per_value,
-                                  "segmentedBroadcastInputNumel") ||
-                numelFromDims(output_dims) !=
-                    checkedMulU64(output_dims[0],
-                                  stage.segmented_broadcast->elements_per_value,
-                                  "segmentedBroadcastOutputNumel")) {
-                throw std::runtime_error("Segmented-broadcast elements-per-value metadata does not match values trailing dimensions.");
-            }
-            value_dims[stage.outputs[0].value_id] = std::move(output_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausal) {
-            if (!stage.ragged_conv1d_causal || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Ragged Conv1D stage expected values, filter, offsets, and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardData) {
-            if (!stage.ragged_conv1d_causal_backward_data || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                throw std::runtime_error(
-                    "Ragged Conv1D backward-data stage expected filter, grad_output, offsets, and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardFilter) {
-            if (!stage.ragged_conv1d_causal_backward_filter || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                throw std::runtime_error(
-                    "Ragged Conv1D backward-filter stage expected input, grad_output, offsets, and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::Scan) {
-            if (!stage.scan) {
-                throw std::runtime_error("Missing compiled scan stage.");
-            }
-            const size_t expected_scan_inputs = stage.scan->segmented_by_offsets ? 2 : 1;
-            if (stage.input_value_ids.size() != expected_scan_inputs || stage.outputs.empty() || stage.outputs.size() > 2) {
-                throw std::runtime_error("Scan stage expected its compiled input count and one or two outputs.");
-            }
-            for (const CompiledStageOutput& output : stage.outputs) {
-                value_dims[output.value_id] = stage_input_dims[0];
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::Softmax) {
-            if (!stage.softmax) {
-                throw std::runtime_error("Missing compiled softmax stage.");
-            }
-            const size_t expected_softmax_inputs =
-                stage.softmax->backward ? 3u : (stage.softmax->isRagged() ? 2u : 1u);
-            if (stage.input_value_ids.size() != expected_softmax_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error(
-                    "Softmax stage input count does not match its compiled dense/ragged forward/backward contract.");
-            }
-            value_dims[stage.outputs[0].value_id] = stage_input_dims[0];
-        } else if (stage.kind == CompiledExecutionStage::Kind::RmsNorm) {
-            if (!stage.rms_norm) {
-                throw std::runtime_error("Missing compiled RMSNorm stage.");
-            }
-            const size_t expected_rms_norm_inputs = stage.rms_norm->ragged_offsets_input_slot == UINT32_MAX ? 2u : 3u;
-            if (stage.input_value_ids.size() != expected_rms_norm_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error("RMSNorm stage input count does not match its compiled row-partition binding.");
-            }
-            value_dims[stage.outputs[0].value_id] = inferRmsNormOutputDims(*stage.rms_norm, stage_input_dims[0], stage_input_dims[1]);
-        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1d) {
-            if (!stage.direct_conv1d || stage.input_value_ids.size() < 2 || stage.outputs.size() != 1) {
-                throw std::runtime_error("DirectConv1d stage expected input, filter and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = stage.direct_conv1d->outputDims(stage_input_dims[0], stage_input_dims[1]);
-        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1dBackward) {
-            if (!stage.direct_conv1d_backward || stage.outputs.empty()) {
-                throw std::runtime_error("DirectConv1dBackward stage expected its inputs and at least one output.");
-            }
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                value_dims[stage.outputs[output_idx].value_id] = resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::LayerNorm) {
-            if (!stage.layer_norm) {
-                throw std::runtime_error("Missing compiled LayerNorm stage.");
-            }
-            const size_t expected_layer_norm_inputs = stage.layer_norm->ragged_offsets_input_slot == UINT32_MAX ? 3u : 4u;
-            if (stage.input_value_ids.size() != expected_layer_norm_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error("LayerNorm stage input count does not match its compiled row-partition binding.");
-            }
-            value_dims[stage.outputs[0].value_id] =
-                inferLayerNormOutputDims(*stage.layer_norm, stage_input_dims[0], stage_input_dims[1], stage_input_dims[2]);
-        } else if (stage.kind == CompiledExecutionStage::Kind::LayerNormBackward) {
-            const size_t expected_inputs = stage.layer_norm_backward && stage.layer_norm_backward->packed_row_capacity != 0 ? 4u : 3u;
-            if (!stage.layer_norm_backward || stage.input_value_ids.size() != expected_inputs ||
-                stage.outputs.empty() || stage.outputs.size() > 3) {
-                throw std::runtime_error("LayerNorm-backward stage has incompatible input/output arity.");
-            }
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                value_dims[stage.outputs[output_idx].value_id] =
-                    resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::RmsNormBackward) {
-            const size_t expected_rms_norm_backward_inputs =
-                stage.rms_norm_backward && stage.rms_norm_backward->packed_row_capacity != 0 ? 4u : 3u;
-            if (!stage.rms_norm_backward || stage.input_value_ids.size() != expected_rms_norm_backward_inputs ||
-                stage.outputs.empty() || stage.outputs.size() > 2) {
-                throw std::runtime_error(
-                    "RMSNorm-backward stage input count does not match its compiled row-partition binding.");
-            }
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                if (stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
-                    throw std::runtime_error("RMSNorm-backward stage output node index out of range.");
-                }
-                value_dims[stage.outputs[output_idx].value_id] = inferRmsNormBackwardOutputDims(
-                    *stage.rms_norm_backward, stage_input_dims, stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::ReduceMinMaxBackward) {
-            if (!stage.reduce_minmax_backward) {
-                throw std::runtime_error("Missing compiled reduce-min/max-backward stage.");
-            }
-
-            const size_t expected_inputs = stage.reduce_minmax_backward->segmented_by_offsets ? 3 : 2;
-            if (stage.input_value_ids.size() != expected_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error("Reduce-min/max-backward stage expected input/grad[/offsets] and one output.");
-            }
-
-            value_dims[stage.outputs[0].value_id] = stage_input_dims[0];
-        } else if (stage.kind == CompiledExecutionStage::Kind::Matmul) {
-            if (!stage.matmul) {
-                throw std::runtime_error("Missing compiled matmul stage.");
-            }
-            if (stage.outputs.empty() || stage.outputs.size() > 2) {
-                throw std::runtime_error("Matmul/gemm stage expected one matrix output and at most one bias-gradient output.");
-            }
-            const std::vector<uint64_t> matrix_dims = resolveMatmulOutputDimsFromInputs(*stage.matmul, stage_input_dims);
-            value_dims[stage.outputs[0].value_id] = matrix_dims;
-            if (stage.outputs.size() > 1) {
-                if (!stage.matmul->bgrad_output_dtype.has_value()) {
-                    throw std::runtime_error("Matmul/gemm stage has a secondary output but no compiled bias-gradient output dtype.");
-                }
-                if (matrix_dims.size() != 2) {
-                    throw std::runtime_error("Matmul/gemm bias-gradient output requires a rank-2 matrix output.");
-                }
-                value_dims[stage.outputs[1].value_id] = std::vector<uint64_t>{matrix_dims[1]};
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::InPlaceRope) {
-            if (!stage.in_place_rope) {
-                throw std::runtime_error("Missing compiled in-place RoPE stage.");
-            }
-            if (stage.outputs.size() != stage.in_place_rope->tensors.size()) {
-                throw std::runtime_error("In-place RoPE stage output count mismatch.");
-            }
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                value_dims[stage.outputs[output_idx].value_id] = stage.in_place_rope->tensors[output_idx].logical_dims;
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::Attention) {
-            if (!stage.attention) {
-                throw std::runtime_error("Missing compiled attention stage.");
-            }
-            if (stage.outputs.size() != 1) {
-                throw std::runtime_error("Attention stage expected exactly one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveAttentionOutputDimsFromInputs(*stage.attention, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::AttentionBackward) {
-            if (!stage.attention_backward) {
-                throw std::runtime_error("Missing compiled attention-backward stage.");
-            }
-            for (size_t i = 0; i < stage.outputs.size(); ++i) {
-                if (stage.outputs[i].local_node_idx >= stage.expr.nodes.size()) {
-                    throw std::runtime_error("Attention-backward stage output node index out of range.");
-                }
-                value_dims[stage.outputs[i].value_id] = resolveAttentionBackwardOutputDimsFromInputs(
-                    *stage.attention_backward, stage_input_dims, stage.expr.nodes[stage.outputs[i].local_node_idx].op);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::Convolution) {
-            if (!stage.convolution) {
-                throw std::runtime_error("Missing compiled convolution stage.");
-            }
-            if (stage.outputs.size() != 1) {
-                throw std::runtime_error("Convolution stage expected exactly one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveConvolutionOutputDimsFromInputs(*stage.convolution, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::ConvolutionBackward) {
-            if (!stage.convolution_backward) {
-                throw std::runtime_error("Missing compiled convolution-backward stage.");
-            }
-            if (stage.outputs.size() != 1) {
-                throw std::runtime_error("Convolution-backward stage expected exactly one output.");
-            }
-            value_dims[stage.outputs[0].value_id] =
-                resolveConvolutionBackwardOutputDimsFromInputs(*stage.convolution_backward, stage_input_dims);
-        } else {
-            throw std::runtime_error("Unknown execution stage kind in getOutputShapes.");
+        if (stage.payload == nullptr) {
+            throw std::runtime_error("Missing compiled " + executionStageKindName(stage.kind) + " stage.");
+        }
+        stage.payload->checkStageArity(stage);
+        for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+            value_dims[stage.outputs[output_idx].value_id] = resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims);
         }
         applyAvailableValueAliases(compiled_outputs->value_aliases, value_dims);
     }
@@ -9187,7 +7531,7 @@ std::shared_ptr<PreparedConvenienceRunPlan> FusedEquation::prepareConvenienceRun
     for (const CompiledExecutionStage& stage : compiled_outputs->stages) {
         if (stage.kind != CompiledExecutionStage::Kind::FusedKernel) {
             throw std::runtime_error("FusedEquation::run only supports fused-kernel stages, but found stage kind: " +
-                                     stage.kindToString(stage.kind) + ". Use stamp(...).run() for staged expressions.");
+                                     executionStageKindName(stage.kind) + ". Use stamp(...).run() for staged expressions.");
         }
 
         applyAvailableValueAliases(compiled_outputs->value_aliases, available_values);
@@ -9759,829 +8103,6 @@ std::shared_ptr<StampedEquation> FusedEquation::stampEquation(const std::shared_
     return make_shared<StampedEquation>(compiledEquation, inputNames, inputs, outputs, stream);
 }
 
-std::shared_ptr<StampedReduction> FusedEquation::stampReduction(const std::shared_ptr<CompiledReduction>& compiledReduction,
-                                                                const StridedSpan& input,
-                                                                const Stream& stream,
-                                                                const std::vector<uint64_t>& requested_output_shape) const {
-    return stampReduction(compiledReduction, input, std::nullopt, stream, requested_output_shape);
-}
-
-std::shared_ptr<StampedReduction> FusedEquation::stampReduction(const std::shared_ptr<CompiledReduction>& compiledReduction,
-                                                                const StridedSpan& input,
-                                                                const std::optional<Tensor>& preallocatedOutput,
-                                                                const Stream& stream,
-                                                                const std::vector<uint64_t>& requested_output_shape) const {
-    if (!compiledReduction)
-        throw std::runtime_error("Tried to stamp reduction on a non-reduction FusedEquation.");
-
-    if (input.getDataType() != compiledReduction->input_dtype) {
-        throw std::runtime_error("Runtime reduction input dtype does not match the compiled reduction input dtype.");
-    }
-    std::shared_ptr<BuiltReduction> built = StampedEquation::buildReduction(compiledReduction, input, stream.getGpuNum());
-    if (built->key.result_kind != ReductionResultKind::Value) {
-        throw std::runtime_error("Dense value reduction produced an unexpected reduction result kind.");
-    }
-
-    std::vector<uint64_t> resolved_output_dimensions =
-        StampedEquation::computeReductionOutputDims(input.getDimensions(), built->key.reduction_axes, built->key.squeeze_axes);
-
-    std::vector<uint64_t> output_dimensions = resolved_output_dimensions;
-    if (!requested_output_shape.empty()) {
-        verifyRequestedOutputLayout(requested_output_shape, resolved_output_dimensions);
-        output_dimensions = requested_output_shape;
-    }
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-
-        if (output.getPlacement() != input.getPlacement()) {
-            throw std::runtime_error("Preallocated reduction output tensor placement does not match the reduction input placement.");
-        }
-
-        if (output.getDescriptor().getDataType() != compiledReduction->output_dtype) {
-            throw std::runtime_error("Preallocated reduction output tensor dtype does not match the compiled reduction output dtype.");
-        }
-
-        verifyRequestedOutputLayout(output.getDimensions(), resolved_output_dimensions);
-
-        if (!requested_output_shape.empty() && output.getDimensions() != output_dimensions) {
-            throw std::runtime_error("Preallocated reduction output tensor shape does not match the requested output shape.");
-        }
-    } else {
-        TensorDescriptor outputDescriptor(compiledReduction->output_dtype, output_dimensions);
-        output = Tensor(input.getPlacement(), outputDescriptor);
-    }
-
-    return make_shared<StampedReduction>(std::move(built), input, output, stream);
-}
-
-std::shared_ptr<StampedArgMinMax> FusedEquation::stampArgMinMax(const std::shared_ptr<CompiledArgMinMax>& compiledStage,
-                                                                const StridedSpan& input,
-                                                                const Stream& stream,
-                                                                const std::vector<uint64_t>& requested_output_shape) const {
-    return stampArgMinMax(compiledStage, input, std::nullopt, stream, requested_output_shape);
-}
-
-std::shared_ptr<StampedArgMinMax> FusedEquation::stampArgMinMax(const std::shared_ptr<CompiledArgMinMax>& compiledStage,
-                                                                const StridedSpan& input,
-                                                                const std::optional<Tensor>& preallocatedOutput,
-                                                                const Stream& stream,
-                                                                const std::vector<uint64_t>& requested_output_shape) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampArgMinMax requires non-null compiled stage.");
-    }
-    if (input.getDataType() != compiledStage->input_dtype) {
-        throw std::runtime_error("Runtime argmin/argmax input dtype does not match the compiled reduction input dtype.");
-    }
-    std::shared_ptr<BuiltReduction> built = StampedEquation::buildReduction(compiledStage->op,
-                                                                            compiledStage->reduction_axes,
-                                                                            compiledStage->squeeze_axes,
-                                                                            compiledStage->input_dtype,
-                                                                            DataType::FP32,
-                                                                            compiledStage->compute_dtype,
-                                                                            ReductionResultKind::Indices,
-                                                                            input,
-                                                                            stream.getGpuNum());
-    if (built->key.result_kind != ReductionResultKind::Indices) {
-        throw std::runtime_error("Dense argmin/argmax produced an unexpected reduction result kind.");
-    }
-
-    std::vector<uint64_t> resolved_output_dimensions =
-        StampedEquation::computeReductionOutputDims(input.getDimensions(), built->key.reduction_axes, built->key.squeeze_axes);
-    std::vector<uint64_t> output_dimensions = resolved_output_dimensions;
-    if (!requested_output_shape.empty()) {
-        verifyRequestedOutputLayout(requested_output_shape, resolved_output_dimensions);
-        output_dimensions = requested_output_shape;
-    }
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-
-        if (output.getPlacement() != input.getPlacement()) {
-            throw std::runtime_error(
-                "Preallocated argmin/argmax output tensor placement does not match the argmin/argmax input placement.");
-        }
-
-        if (output.getDescriptor().getDataType() != compiledStage->output_dtype) {
-            throw std::runtime_error(
-                "Preallocated argmin/argmax output tensor dtype does not match the compiled argmin/argmax output dtype.");
-        }
-
-        verifyRequestedOutputLayout(output.getDimensions(), resolved_output_dimensions);
-
-        if (!requested_output_shape.empty() && output.getDimensions() != output_dimensions) {
-            throw std::runtime_error("Preallocated argmin/argmax output tensor shape does not match the requested output shape.");
-        }
-    } else {
-        TensorDescriptor outputDescriptor(compiledStage->output_dtype, output_dimensions);
-        output = Tensor(input.getPlacement(), outputDescriptor);
-    }
-
-    return make_shared<StampedArgMinMax>(std::move(built), input, output, stream);
-}
-
-std::shared_ptr<StampedSoftmax> FusedEquation::stampSoftmax(const std::shared_ptr<CompiledSoftmax>& compiledStage,
-                                                            const std::vector<Tensor>& inputs,
-                                                            const std::optional<Tensor>& preallocatedOutput,
-                                                            const Stream& stream,
-                                                            const std::vector<uint64_t>& requested_output_shape) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampSoftmax requires non-null compiled stage.");
-    }
-    const size_t expected_inputs = compiledStage->backward ? 3u : (compiledStage->isRagged() ? 2u : 1u);
-    if (inputs.size() != expected_inputs) {
-        throw std::runtime_error("stampSoftmax input count does not match compiled dense/ragged forward/backward contract.");
-    }
-
-    Tensor primaryInput = inputs[0];
-    if (primaryInput.getDataType() != compiledStage->input_dtype) {
-        throw std::runtime_error(
-            "Softmax input dtype does not match the compiled input dtype; implicit dtype adapters are not supported.");
-    }
-
-    const std::vector<uint64_t> resolved_output_dimensions = primaryInput.getDimensions();
-    std::vector<uint64_t> output_dimensions = resolved_output_dimensions;
-    if (!requested_output_shape.empty()) {
-        verifyRequestedOutputLayout(requested_output_shape, resolved_output_dimensions);
-        output_dimensions = requested_output_shape;
-    }
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-        if (output.getPlacement() != primaryInput.getPlacement()) {
-            throw std::runtime_error("Preallocated softmax output tensor placement does not match the softmax input placement.");
-        }
-        if (output.getDescriptor().getDataType() != compiledStage->output_dtype) {
-            throw std::runtime_error("Preallocated softmax output tensor dtype does not match the compiled softmax output dtype.");
-        }
-        verifyRequestedOutputLayout(output.getDimensions(), resolved_output_dimensions);
-        if (!requested_output_shape.empty() && output.getDimensions() != output_dimensions) {
-            throw std::runtime_error("Preallocated softmax output tensor shape does not match the requested output shape.");
-        }
-    } else {
-        TensorDescriptor outputDescriptor(compiledStage->output_dtype, output_dimensions);
-        output = Tensor(primaryInput.getPlacement(), outputDescriptor);
-    }
-
-    if (!compiledStage->isRagged()) {
-        std::unique_ptr<BuiltSoftmax> built = StampedEquation::buildSoftmax(compiledStage, primaryInput, output);
-        return make_shared<StampedSoftmax>(compiledStage, std::move(built), primaryInput, output, stream);
-    }
-
-    const std::vector<uint64_t>& packed_dims = primaryInput.getDimensions();
-    if (packed_dims.size() < 2 || packed_dims.front() != compiledStage->ragged_max_active_values) {
-        throw std::runtime_error("Ragged Softmax packed input shape does not match max_active_values or lacks a trailing axis.");
-    }
-    std::vector<uint64_t> trailing_dims(packed_dims.begin() + 1, packed_dims.end());
-    if (numelFromDims(trailing_dims) != compiledStage->ragged_elements_per_value) {
-        throw std::runtime_error("Ragged Softmax packed trailing shape does not match the row-partition extent metadata.");
-    }
-    CudnnRaggedSoftmaxDescriptor descriptor;
-    descriptor.maxTotalValues = compiledStage->ragged_max_active_values;
-    descriptor.trailingDimensions = trailing_dims;
-    descriptor.dataType = compiledStage->input_dtype;
-    descriptor.kind = compiledStage->algorithm == CUDNN_SOFTMAX_LOG ? CudnnRaggedSoftmaxKind::LogSoftmax
-                                                                    : CudnnRaggedSoftmaxKind::Softmax;
-    descriptor.debugName = compiledStage->backward ? "expression_ragged_softmax_backward" : "expression_ragged_softmax_forward";
-    CudnnRaggedSoftmaxExecutionState state = CudnnRaggedSoftmax::instance().prepare(descriptor, stream);
-
-    if (compiledStage->backward) {
-        const Tensor& dy = inputs[1];
-        const Tensor& offsets = inputs[2];
-        if (dy.getDimensions() != packed_dims || dy.getDataType() != compiledStage->input_dtype) {
-            throw std::runtime_error("Ragged Softmax backward dY must match Y shape and dtype.");
-        }
-        return make_shared<StampedSoftmax>(compiledStage, std::move(state), primaryInput, dy, output, offsets, stream);
-    }
-
-    return make_shared<StampedSoftmax>(compiledStage, std::move(state), primaryInput, output, inputs[1], stream);
-}
-
-std::shared_ptr<StampedRmsNorm> FusedEquation::stampRmsNorm(const std::shared_ptr<CompiledRmsNorm>& compiledStage,
-                                                               Tensor& input,
-                                                               Tensor& scale,
-                                                               const std::optional<Tensor>& preallocatedOutput,
-                                                               const Stream& stream,
-                                                               const std::optional<Tensor>& rowPartitionOffsets,
-                                                               bool packedTailPreparedExternally) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampRmsNorm requires non-null compiled stage.");
-    }
-
-    if (input.getDataType() != compiledStage->input_dtype) {
-        throw std::runtime_error(
-            "RMSNorm input tensor dtype does not match the compiled RMSNorm input dtype. "
-            "Thor will not implicitly convert RMSNorm activations during stamping.");
-    }
-    if (scale.getDataType() != compiledStage->scale_dtype) {
-        throw std::runtime_error(
-            "RMSNorm scale tensor dtype does not match the compiled RMSNorm scale dtype. "
-            "Thor will not implicitly convert RMSNorm parameters during stamping.");
-    }
-
-    const Tensor& adaptedInput = input;
-    const Tensor& adaptedScale = scale;
-    ExprNode rmsNormNode{};
-    rmsNormNode.op = ExprOp::RMSNORM;
-    rmsNormNode.rms_norm_normalized_feature_count = compiledStage->normalized_feature_count;
-    const std::vector<uint64_t> output_dims =
-        inferRmsNormOutputDims(rmsNormNode, adaptedInput.getDimensions(), adaptedScale.getDimensions());
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-        if (output.getPlacement() != adaptedInput.getPlacement()) {
-            throw std::runtime_error("Preallocated RMSNorm output tensor placement does not match input placement.");
-        }
-        if (output.getDescriptor().getDataType() != compiledStage->output_dtype) {
-            throw std::runtime_error("Preallocated RMSNorm output tensor dtype does not match compiled output dtype.");
-        }
-        if (output.getDimensions() != output_dims) {
-            throw std::runtime_error("Preallocated RMSNorm output tensor dimensions are incompatible with the RMSNorm output shape.");
-        }
-    } else {
-        TensorDescriptor outputDescriptor(compiledStage->output_dtype, output_dims);
-        output = Tensor(adaptedInput.getPlacement(), outputDescriptor);
-    }
-
-    return std::make_shared<StampedRmsNorm>(
-        compiledStage, adaptedInput, adaptedScale, output, stream, rowPartitionOffsets, nullptr, packedTailPreparedExternally);
-}
-
-std::shared_ptr<StampedLayerNorm> FusedEquation::stampLayerNorm(
-    const std::shared_ptr<CompiledLayerNorm>& compiledStage,
-    Tensor& input,
-    Tensor& scale,
-    Tensor& bias,
-    const std::optional<Tensor>& preallocatedOutput,
-    const Stream& stream,
-    const std::optional<Tensor>& rowPartitionOffsets) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampLayerNorm requires non-null compiled stage.");
-    }
-    if (input.getDataType() != compiledStage->input_dtype ||
-        scale.getDataType() != compiledStage->scale_dtype || bias.getDataType() != compiledStage->bias_dtype) {
-        throw std::runtime_error("LayerNorm input/parameter dtype does not match compiled metadata.");
-    }
-    const std::vector<uint64_t> output_dims =
-        inferLayerNormOutputDims(*compiledStage, input.getDimensions(), scale.getDimensions(), bias.getDimensions());
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-        if (output.getPlacement() != input.getPlacement()) {
-            throw std::runtime_error("Preallocated LayerNorm output placement does not match input placement.");
-        }
-        if (output.getDataType() != compiledStage->output_dtype || output.getDimensions() != output_dims) {
-            throw std::runtime_error("Preallocated LayerNorm output does not match compiled dtype/shape.");
-        }
-    } else {
-        output = Tensor(input.getPlacement(), TensorDescriptor(compiledStage->output_dtype, output_dims));
-    }
-    return std::make_shared<StampedLayerNorm>(compiledStage, input, scale, bias, output, stream, rowPartitionOffsets);
-}
-
-std::shared_ptr<StampedLayerNormBackward> FusedEquation::stampLayerNormBackward(
-    const std::shared_ptr<CompiledLayerNormBackward>& compiledStage,
-    const Tensor& input, const Tensor& scale, const Tensor& dY,
-    const std::vector<std::optional<Tensor>>& preallocatedOutputs,
-    const Stream& stream, const std::optional<Tensor>& rowPartitionOffsets) const {
-    if (!compiledStage || preallocatedOutputs.size() != 3) {
-        throw std::runtime_error("LayerNorm backward requires compiled metadata and three semantic output slots.");
-    }
-    if ((compiledStage->packed_row_capacity != 0) != rowPartitionOffsets.has_value()) {
-        throw std::runtime_error("LayerNorm backward packed host-extent binding is incompatible.");
-    }
-    std::vector<std::vector<uint64_t>> input_dims{input.getDimensions(), scale.getDimensions(), dY.getDimensions()};
-    if (rowPartitionOffsets.has_value()) input_dims.push_back(rowPartitionOffsets->getDimensions());
-    const std::vector<ExprOp> routes{
-        ExprOp::LAYERNORM_BACKWARD_X, ExprOp::LAYERNORM_BACKWARD_SCALE, ExprOp::LAYERNORM_BACKWARD_BIAS};
-    std::vector<Tensor> gradients;
-    gradients.reserve(3);
-    for (size_t i = 0; i < 3; ++i) {
-        const std::vector<uint64_t> dims = inferLayerNormBackwardOutputDims(*compiledStage, input_dims, routes[i]);
-        const DataType dtype = compiledStage->outputDTypeFor(routes[i]);
-        if (preallocatedOutputs[i].has_value()) {
-            const Tensor& tensor = preallocatedOutputs[i].value();
-            if (tensor.getPlacement() != input.getPlacement() || tensor.getDataType() != dtype ||
-                tensor.getDimensions() != dims) {
-                throw std::runtime_error("Preallocated LayerNorm backward gradient tensor is incompatible.");
-            }
-            gradients.push_back(tensor);
-        } else {
-            // The cuDNN backward ABI always writes all three gradients. Internal
-            // scratch outputs are not exposed as requested logical gradients.
-            gradients.emplace_back(input.getPlacement(), TensorDescriptor(dtype, dims));
-        }
-    }
-    return std::make_shared<StampedLayerNormBackward>(compiledStage, input, scale, dY,
-        gradients[0], gradients[1], gradients[2], stream, rowPartitionOffsets);
-}
-
-std::shared_ptr<StampedRmsNormBackward> FusedEquation::stampRmsNormBackward(
-    const std::shared_ptr<CompiledRmsNormBackward>& compiledStage,
-    const Tensor& input,
-    const Tensor& scale,
-    const Tensor& dY,
-    const std::vector<std::optional<Tensor>>& preallocatedOutputs,
-    const Stream& stream,
-    const std::optional<Tensor>& rowPartitionOffsets,
-    std::shared_ptr<RmsNormForwardState> saved_forward_state,
-    bool packedTailsPreparedExternally) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampRmsNormBackward requires non-null compiled stage.");
-    }
-    if (preallocatedOutputs.size() != 2) {
-        throw std::runtime_error("stampRmsNormBackward expects semantic dX/dScale preallocation slots.");
-    }
-    const bool packed = compiledStage->packed_row_capacity != 0;
-    if (packed != rowPartitionOffsets.has_value()) {
-        throw std::runtime_error(
-            "RMSNorm backward row-partition binding does not match the compiled packed-row contract.");
-    }
-    std::vector<std::vector<uint64_t>> input_dims = {input.getDimensions(), scale.getDimensions(), dY.getDimensions()};
-    if (rowPartitionOffsets.has_value()) {
-        input_dims.push_back(rowPartitionOffsets->getDimensions());
-    }
-    const std::vector<uint64_t> dx_dims =
-        inferRmsNormBackwardOutputDims(*compiledStage, input_dims, ExprOp::RMSNORM_BACKWARD_X);
-    const std::vector<uint64_t> dscale_dims =
-        inferRmsNormBackwardOutputDims(*compiledStage, input_dims, ExprOp::RMSNORM_BACKWARD_SCALE);
-
-    auto allocate_or_validate = [&](const std::optional<Tensor>& preallocated,
-                                    DataType dtype,
-                                    const std::vector<uint64_t>& dims,
-                                    const char* name) {
-        if (preallocated.has_value()) {
-            Tensor tensor = preallocated.value();
-            if (tensor.getPlacement() != input.getPlacement() || tensor.getDataType() != dtype || tensor.getDimensions() != dims) {
-                throw std::runtime_error(std::string("Preallocated RMSNorm backward ") + name + " tensor is incompatible.");
-            }
-            return tensor;
-        }
-        return Tensor(input.getPlacement(), TensorDescriptor(dtype, dims));
-    };
-
-    Tensor dX = allocate_or_validate(preallocatedOutputs[0], compiledStage->dx_dtype, dx_dims, "dX");
-    Tensor dScale = allocate_or_validate(preallocatedOutputs[1], compiledStage->dscale_dtype, dscale_dims, "dScale");
-    // Dense backward has one physical extent. Packed backward pre-warms its finite
-    // bucket family in StampedRmsNormBackward instead of building the full-capacity graph.
-    (void)compiledStage->descriptorFor(input, scale, dY, dX, dScale);
-    if (compiledStage->packed_row_capacity == 0) {
-        CudnnRmsNormDescriptor warm_descriptor = compiledStage->descriptorFor(input, scale, dY, dX, dScale);
-        CudnnRmsNorm::instance().warmBackward(warm_descriptor, stream.getGpuNum());
-    }
-    return std::make_shared<StampedRmsNormBackward>(
-        compiledStage,
-        input,
-        scale,
-        dY,
-        dX,
-        dScale,
-        stream,
-        rowPartitionOffsets,
-        std::move(saved_forward_state),
-        packedTailsPreparedExternally);
-}
-
-std::shared_ptr<StampedConvolution> FusedEquation::stampConvolution(const std::shared_ptr<CompiledConvolution>& compiledStage,
-                                                                    Tensor& input,
-                                                                    Tensor& filter,
-                                                                    const std::optional<Tensor>& preallocatedOutput,
-                                                                    const Stream& stream) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampConvolution requires non-null compiled stage.");
-    }
-    if (input.getDataType() != compiledStage->input_dtype) {
-        throw std::runtime_error(
-            "Convolution input tensor dtype does not match the compiled convolution input dtype. "
-            "Thor will not implicitly convert convolution operands during stamping.");
-    }
-    if (filter.getDataType() != compiledStage->filter_dtype) {
-        throw std::runtime_error(
-            "Convolution filter tensor dtype does not match the compiled convolution filter dtype. "
-            "Thor will not implicitly convert convolution parameters during stamping.");
-    }
-
-    const std::vector<std::vector<uint64_t>> stage_input_dims = {input.getDimensions(), filter.getDimensions()};
-    const std::vector<uint64_t> output_dims = resolveConvolutionOutputDimsFromInputs(*compiledStage, stage_input_dims);
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-        if (output.getPlacement() != input.getPlacement()) {
-            throw std::runtime_error("Preallocated convolution output tensor placement does not match input placement.");
-        }
-        if (output.getDescriptor().getDataType() != compiledStage->output_dtype) {
-            throw std::runtime_error("Preallocated convolution output tensor dtype does not match compiled output dtype.");
-        }
-        if (output.getDimensions() != output_dims) {
-            throw std::runtime_error(
-                "Preallocated convolution output tensor dimensions are incompatible with the convolution output shape.");
-        }
-    } else {
-        TensorDescriptor outputDescriptor(compiledStage->output_dtype, output_dims);
-        output = Tensor(input.getPlacement(), outputDescriptor);
-    }
-
-    std::shared_ptr<BuiltConvolution> built =
-        StampedEquation::buildConvolution(compiledStage, input, filter, output, stream, input.getPlacement().getDeviceNum());
-
-    // Convolution stages always run on their stamping stream, so they share its scratch buffer.
-    StageScratch workspace = StageScratch::leased(
-        stream, built->workspace_bytes, "convolution_forward", "input=" + input.getDescriptor().toString());
-
-    return std::make_shared<StampedConvolution>(compiledStage, built, input, filter, output, stream, std::move(workspace));
-}
-
-std::shared_ptr<StampedConvolutionBackward> FusedEquation::stampConvolutionBackward(
-    const std::shared_ptr<CompiledConvolutionBackward>& compiledStage,
-    Tensor& input,
-    Tensor& grad_output,
-    const std::optional<Tensor>& preallocatedOutput,
-    const Stream& stream) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampConvolutionBackward requires non-null compiled stage.");
-    }
-    if (input.getDataType() != compiledStage->input_dtype) {
-        throw std::runtime_error(
-            "Convolution-backward input tensor dtype does not match the compiled input dtype. "
-            "Thor will not implicitly convert convolution operands during stamping.");
-    }
-    if (grad_output.getDataType() != compiledStage->grad_output_dtype) {
-        throw std::runtime_error(
-            "Convolution-backward gradient tensor dtype does not match the compiled gradient dtype. "
-            "Thor will not implicitly convert convolution operands during stamping.");
-    }
-
-    const std::vector<std::vector<uint64_t>> stage_input_dims = {input.getDimensions(), grad_output.getDimensions()};
-    const std::vector<uint64_t> output_dims = resolveConvolutionBackwardOutputDimsFromInputs(*compiledStage, stage_input_dims);
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-        if (output.getPlacement() != input.getPlacement()) {
-            throw std::runtime_error("Preallocated convolution-backward output tensor placement does not match input placement.");
-        }
-        if (output.getDescriptor().getDataType() != compiledStage->output_dtype) {
-            throw std::runtime_error("Preallocated convolution-backward output tensor dtype does not match compiled output dtype.");
-        }
-        if (output.getDimensions() != output_dims) {
-            throw std::runtime_error(
-                "Preallocated convolution-backward output tensor dimensions are incompatible with the convolution-backward output shape.");
-        }
-    } else {
-        TensorDescriptor outputDescriptor(compiledStage->output_dtype, output_dims);
-        output = Tensor(input.getPlacement(), outputDescriptor);
-    }
-
-    std::shared_ptr<BuiltConvolution> built = StampedEquation::buildConvolutionBackward(
-        compiledStage, input, grad_output, output, stream, input.getPlacement().getDeviceNum());
-
-    StageScratch workspace = StageScratch::leased(
-        stream, built->workspace_bytes, "convolution_backward", "input=" + input.getDescriptor().toString());
-
-    return std::make_shared<StampedConvolutionBackward>(
-        compiledStage, built, input, grad_output, output, stream, std::move(workspace));
-}
-
-std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<CompiledMatmul>& compiledStage,
-                                                          const StridedSpan& lhs,
-                                                          const StridedSpan& rhs,
-                                                          const std::optional<Tensor>& preallocatedOutput,
-                                                          const Stream& stream,
-                                                          const std::optional<RuntimeInputValue>& alpha_input,
-                                                          const std::optional<RuntimeInputValue>& beta_input,
-                                                          const std::optional<std::string>& alpha_runtime_name,
-                                                          const std::optional<std::string>& beta_runtime_name,
-                                                          const std::optional<Tensor>& epilogue_aux,
-                                                          const std::optional<Tensor>& preallocatedBgradOutput,
-                                                          const std::optional<Tensor>& rowPartitionOffsets,
-                                                          bool packedTailsPreparedExternally,
-                                                          const std::optional<MatmulOperands>& group) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampMatmul requires non-null compiled stage.");
-    }
-    if (compiledStage->op != ExprOp::MATMUL) {
-        throw std::runtime_error("stampMatmul(lhs, rhs, ...) called for a non-matmul stage.");
-    }
-    if (group.has_value() && !preallocatedOutput.has_value()) {
-        throw std::runtime_error("stampMatmul for one grouped MATMUL group requires the whole output tensor it writes into.");
-    }
-
-    if (lhs.getDataType() != compiledStage->lhs_dtype) {
-        throw std::runtime_error(
-            "Matmul lhs tensor dtype does not match the compiled lhs dtype. "
-            "Thor will not implicitly convert matmul operands during stamping.");
-    }
-    if (rhs.getDataType() != compiledStage->rhs_dtype) {
-        throw std::runtime_error(
-            "Matmul rhs tensor dtype does not match the compiled rhs dtype. "
-            "Thor will not implicitly convert matmul operands or parameter storage during stamping.");
-    }
-
-    std::vector<std::vector<uint64_t>> stage_input_dims(2);
-    stage_input_dims[0] = lhs.getDimensions();
-    stage_input_dims[1] = rhs.getDimensions();
-
-    auto assign_scale_dims = [&](uint32_t slot, const std::optional<RuntimeInputValue>& input, const char* label) {
-        if (slot == UINT32_MAX) {
-            return;
-        }
-        if (!input.has_value()) {
-            throw std::runtime_error(std::string("Matmul stage missing bound ") + label + " scale input.");
-        }
-        if (stage_input_dims.size() <= slot) {
-            stage_input_dims.resize(slot + 1);
-        }
-        stage_input_dims[slot] = runtimeInputDims(input.value());
-    };
-
-    assign_scale_dims(compiledStage->alpha_input_slot, alpha_input, "alpha");
-    assign_scale_dims(compiledStage->beta_input_slot, beta_input, "beta");
-    if (compiledStage->epilogue_aux_input_slot != UINT32_MAX) {
-        if (!epilogue_aux.has_value()) {
-            throw std::runtime_error("Matmul stage missing backward epilogue aux tensor.");
-        }
-        if (stage_input_dims.size() <= compiledStage->epilogue_aux_input_slot) {
-            stage_input_dims.resize(compiledStage->epilogue_aux_input_slot + 1);
-        }
-        stage_input_dims[compiledStage->epilogue_aux_input_slot] = epilogue_aux->getDimensions();
-    }
-
-    const std::vector<uint64_t> output_dims = resolveMatmulOutputDimsFromInputs(*compiledStage, stage_input_dims);
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-        if (output.getPlacement() != lhs.getPlacement()) {
-            throw std::runtime_error("Preallocated matmul output tensor placement does not match the input placement.");
-        }
-        if (output.getDescriptor().getDataType() != compiledStage->output_dtype) {
-            throw std::runtime_error("Preallocated matmul output tensor dtype does not match the compiled output dtype.");
-        }
-        if (output.getDimensions() != output_dims) {
-            throw std::runtime_error("Preallocated matmul output tensor dimensions are incompatible with the matmul output shape.");
-        }
-    } else {
-        TensorDescriptor outputDescriptor(compiledStage->output_dtype, output_dims);
-        output = Tensor(lhs.getPlacement(), outputDescriptor);
-    }
-
-    std::optional<Tensor> effective_epilogue_aux = epilogue_aux;
-    if (compiledStage->forward_epilogue_aux) {
-        if (epilogue_aux.has_value()) {
-            throw std::runtime_error("Forward MATMUL GELU auxiliary output cannot alias a backward epilogue auxiliary input.");
-        }
-        if (output_dims.size() != 2 || (output_dims[1] % 8U) != 0U) {
-            throw std::runtime_error("Forward MATMUL GELU auxiliary output requires output columns divisible by 8.");
-        }
-        effective_epilogue_aux = Tensor(lhs.getPlacement(), TensorDescriptor(compiledStage->output_dtype, output_dims));
-    }
-
-    std::optional<Tensor> bgrad_output = std::nullopt;
-    if (compiledStage->bgrad_output_dtype.has_value()) {
-        if (output_dims.size() != 2) {
-            throw std::runtime_error("Matmul bias-gradient epilogue requires a rank-2 output matrix.");
-        }
-        const std::vector<uint64_t> bgrad_dims{output_dims[1]};
-        if (preallocatedBgradOutput.has_value()) {
-            bgrad_output = preallocatedBgradOutput.value();
-            if (bgrad_output->getPlacement() != lhs.getPlacement()) {
-                throw std::runtime_error("Preallocated matmul bias-gradient output tensor placement does not match the input placement.");
-            }
-            if (bgrad_output->getDescriptor().getDataType() != compiledStage->bgrad_output_dtype.value()) {
-                throw std::runtime_error("Preallocated matmul bias-gradient output tensor dtype does not match the compiled dtype.");
-            }
-            if (bgrad_output->getDimensions() != bgrad_dims) {
-                throw std::runtime_error("Preallocated matmul bias-gradient output tensor dimensions are incompatible with the output shape.");
-            }
-        } else {
-            bgrad_output = Tensor(lhs.getPlacement(), TensorDescriptor(compiledStage->bgrad_output_dtype.value(), bgrad_dims));
-        }
-    }
-
-    std::unique_ptr<BuiltMatmul> built = StampedEquation::buildMatmul(compiledStage,
-                                                                      lhs,
-                                                                      rhs,
-                                                                      std::nullopt,
-                                                                      output,
-                                                                      lhs.getPlacement().getDeviceNum(),
-                                                                      effective_epilogue_aux,
-                                                                      bgrad_output,
-                                                                      group);
-
-    StageScratch workspace = allocateExpressionWorkspace(
-        lhs.getPlacement(),
-        built->workspace_bytes,
-        "matmul",
-        "lhs=" + lhs.getDescriptor().toString() + " rhs=" + rhs.getDescriptor().toString() +
-            " output=" + output.getDescriptor().toString());
-
-    return make_shared<StampedMatmul>(compiledStage,
-                                      std::move(built),
-                                      lhs,
-                                      rhs,
-                                      std::nullopt,
-                                      output,
-                                      stream,
-                                      workspace,
-                                      alpha_input,
-                                      beta_input,
-                                      alpha_runtime_name,
-                                      beta_runtime_name,
-                                      std::nullopt,
-                                      std::nullopt,
-                                      std::nullopt,
-                                      std::nullopt,
-                                      effective_epilogue_aux,
-                                      bgrad_output,
-                                      rowPartitionOffsets,
-                                      packedTailsPreparedExternally,
-                                      group);
-}
-
-std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<CompiledMatmul>& compiledStage,
-                                                          Tensor& lhs,
-                                                          Tensor& rhs,
-                                                          Tensor& addend,
-                                                          const std::optional<Tensor>& preallocatedOutput,
-                                                          const Stream& stream,
-                                                          const std::optional<RuntimeInputValue>& alpha_input,
-                                                          const std::optional<RuntimeInputValue>& beta_input,
-                                                          const std::optional<std::string>& alpha_runtime_name,
-                                                          const std::optional<std::string>& beta_runtime_name,
-                                                          const std::optional<Tensor>& epilogue_aux,
-                                                          const std::optional<Tensor>& preallocatedBgradOutput,
-                                                          const std::optional<Tensor>& rowPartitionOffsets,
-                                                          bool packedTailsPreparedExternally) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampMatmul requires non-null compiled stage.");
-    }
-    if (compiledStage->op != ExprOp::GEMM) {
-        throw std::runtime_error("stampMatmul(lhs, rhs, addend, ...) called for a non-gemm stage.");
-    }
-
-    if (lhs.getDataType() != compiledStage->lhs_dtype) {
-        throw std::runtime_error(
-            "GEMM lhs tensor dtype does not match the compiled lhs dtype. "
-            "Thor will not implicitly convert matmul operands during stamping.");
-    }
-    if (rhs.getDataType() != compiledStage->rhs_dtype) {
-        throw std::runtime_error(
-            "GEMM rhs tensor dtype does not match the compiled rhs dtype. "
-            "Thor will not implicitly convert matmul operands or parameter storage during stamping.");
-    }
-    const bool use_bias_epilogue = addend.getDimensions().size() == 1;
-    if (use_bias_epilogue && addend.getDataType() != compiledStage->output_dtype) {
-        throw std::runtime_error(
-            "GEMM bias epilogue requires the bias tensor dtype to match the matmul output dtype; Thor will not insert an implicit conversion for a cuBLASLt bias epilogue.");
-    }
-    if (!use_bias_epilogue && addend.getDataType() != compiledStage->aux_dtype) {
-        throw std::runtime_error(
-            "GEMM addend tensor dtype does not match the compiled auxiliary dtype. "
-            "Thor will not implicitly convert GEMM operands during stamping.");
-    }
-
-    std::vector<std::vector<uint64_t>> stage_input_dims(3);
-    stage_input_dims[0] = lhs.getDimensions();
-    stage_input_dims[1] = rhs.getDimensions();
-    stage_input_dims[2] = addend.getDimensions();
-
-    auto assign_scale_dims = [&](uint32_t slot, const std::optional<RuntimeInputValue>& input, const char* label) {
-        if (slot == UINT32_MAX) {
-            return;
-        }
-        if (!input.has_value()) {
-            throw std::runtime_error(std::string("Matmul stage missing bound ") + label + " scale input.");
-        }
-        if (stage_input_dims.size() <= slot) {
-            stage_input_dims.resize(slot + 1);
-        }
-        stage_input_dims[slot] = runtimeInputDims(input.value());
-    };
-
-    assign_scale_dims(compiledStage->alpha_input_slot, alpha_input, "alpha");
-    assign_scale_dims(compiledStage->beta_input_slot, beta_input, "beta");
-    if (compiledStage->epilogue_aux_input_slot != UINT32_MAX) {
-        if (!epilogue_aux.has_value()) {
-            throw std::runtime_error("Matmul stage missing backward epilogue aux tensor.");
-        }
-        if (stage_input_dims.size() <= compiledStage->epilogue_aux_input_slot) {
-            stage_input_dims.resize(compiledStage->epilogue_aux_input_slot + 1);
-        }
-        stage_input_dims[compiledStage->epilogue_aux_input_slot] = epilogue_aux->getDimensions();
-    }
-
-    const std::vector<uint64_t> output_dims = resolveMatmulOutputDimsFromInputs(*compiledStage, stage_input_dims);
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-        if (output.getPlacement() != lhs.getPlacement()) {
-            throw std::runtime_error("Preallocated gemm output tensor placement does not match the input placement.");
-        }
-        if (output.getDescriptor().getDataType() != compiledStage->output_dtype) {
-            throw std::runtime_error("Preallocated gemm output tensor dtype does not match the compiled output dtype.");
-        }
-        if (output.getDimensions() != output_dims) {
-            throw std::runtime_error("Preallocated gemm output tensor dimensions are incompatible with the gemm output shape.");
-        }
-    } else {
-        TensorDescriptor outputDescriptor(compiledStage->output_dtype, output_dims);
-        output = Tensor(lhs.getPlacement(), outputDescriptor);
-    }
-
-    std::optional<Tensor> effective_epilogue_aux = epilogue_aux;
-    if (compiledStage->forward_epilogue_aux) {
-        if (epilogue_aux.has_value()) {
-            throw std::runtime_error("Forward MATMUL GELU auxiliary output cannot alias a backward epilogue auxiliary input.");
-        }
-        if (output_dims.size() != 2 || (output_dims[1] % 8U) != 0U) {
-            throw std::runtime_error("Forward MATMUL GELU auxiliary output requires output columns divisible by 8.");
-        }
-        effective_epilogue_aux = Tensor(lhs.getPlacement(), TensorDescriptor(compiledStage->output_dtype, output_dims));
-    }
-
-    std::optional<Tensor> bgrad_output = std::nullopt;
-    if (compiledStage->bgrad_output_dtype.has_value()) {
-        if (output_dims.size() != 2) {
-            throw std::runtime_error("GEMM bias-gradient epilogue requires a rank-2 output matrix.");
-        }
-        const std::vector<uint64_t> bgrad_dims{output_dims[1]};
-        if (preallocatedBgradOutput.has_value()) {
-            bgrad_output = preallocatedBgradOutput.value();
-            if (bgrad_output->getPlacement() != lhs.getPlacement()) {
-                throw std::runtime_error("Preallocated GEMM bias-gradient output tensor placement does not match the input placement.");
-            }
-            if (bgrad_output->getDescriptor().getDataType() != compiledStage->bgrad_output_dtype.value()) {
-                throw std::runtime_error("Preallocated GEMM bias-gradient output tensor dtype does not match the compiled dtype.");
-            }
-            if (bgrad_output->getDimensions() != bgrad_dims) {
-                throw std::runtime_error("Preallocated GEMM bias-gradient output tensor dimensions are incompatible with the output shape.");
-            }
-        } else {
-            bgrad_output = Tensor(lhs.getPlacement(), TensorDescriptor(compiledStage->bgrad_output_dtype.value(), bgrad_dims));
-        }
-    }
-
-    std::unique_ptr<BuiltMatmul> built = StampedEquation::buildMatmul(compiledStage,
-                                                                      lhs,
-                                                                      rhs,
-                                                                      std::optional<Tensor>(addend),
-                                                                      output,
-                                                                      lhs.getPlacement().getDeviceNum(),
-                                                                      effective_epilogue_aux,
-                                                                      bgrad_output);
-
-    StageScratch workspace = allocateExpressionWorkspace(
-        lhs.getPlacement(),
-        built->workspace_bytes,
-        "matmul",
-        "lhs=" + lhs.getDescriptor().toString() + " rhs=" + rhs.getDescriptor().toString() +
-            " output=" + output.getDescriptor().toString());
-
-    std::optional<Tensor> alpha_device_scratch = std::nullopt;
-    std::optional<Tensor> beta_device_scratch = std::nullopt;
-    std::optional<Tensor> alpha_host_scratch = std::nullopt;
-    std::optional<Tensor> beta_host_scratch = std::nullopt;
-    const bool any_device_scale_scratch_required = optionalRuntimeInputIsTensorLike(alpha_input) ||
-                                                  optionalRuntimeInputIsTensorLike(beta_input) ||
-                                                  alpha_runtime_name.has_value() || beta_runtime_name.has_value();
-    if (any_device_scale_scratch_required) {
-        TensorDescriptor scalarDescriptor(DataType::FP32, {1});
-        alpha_device_scratch = Tensor(lhs.getPlacement(), scalarDescriptor);
-        beta_device_scratch = Tensor(lhs.getPlacement(), scalarDescriptor);
-        const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
-        alpha_host_scratch = Tensor(cpuPlacement, scalarDescriptor);
-        beta_host_scratch = Tensor(cpuPlacement, scalarDescriptor);
-    }
-
-    return make_shared<StampedMatmul>(compiledStage,
-                                      std::move(built),
-                                      lhs,
-                                      rhs,
-                                      std::optional<Tensor>(addend),
-                                      output,
-                                      stream,
-                                      workspace,
-                                      alpha_input,
-                                      beta_input,
-                                      alpha_runtime_name,
-                                      beta_runtime_name,
-                                      alpha_device_scratch,
-                                      beta_device_scratch,
-                                      alpha_host_scratch,
-                                      beta_host_scratch,
-                                      effective_epilogue_aux,
-                                      bgrad_output,
-                                      rowPartitionOffsets,
-                                      packedTailsPreparedExternally);
-}
-
 static CudnnRaggedAttentionScratch makeRaggedAttentionScratch(const TensorPlacement& placement, uint64_t batchSize) {
     if (batchSize == 0) {
         throw std::runtime_error("Ragged attention scratch requires a non-zero batch size.");
@@ -11132,174 +8653,6 @@ std::shared_ptr<StampedAttentionBackward> FusedEquation::stampAttentionBackward(
                                                  std::move(saved_forward_state));
 }
 
-std::shared_ptr<StampedReduceMinMaxBackward> FusedEquation::stampReduceMinMaxBackward(
-    const std::shared_ptr<CompiledReduceMinMaxBackward>& compiledStage, const StridedSpan& input, Tensor& grad_output, const Stream& stream) const {
-    return stampReduceMinMaxBackward(compiledStage, input, grad_output, std::nullopt, std::nullopt, stream);
-}
-
-std::shared_ptr<StampedReduceMinMaxBackward> FusedEquation::stampReduceMinMaxBackward(
-    const std::shared_ptr<CompiledReduceMinMaxBackward>& compiledStage,
-    const StridedSpan& input,
-    Tensor& grad_output,
-    const std::optional<Tensor>& preallocatedOutput,
-    const Stream& stream) const {
-    return stampReduceMinMaxBackward(compiledStage, input, grad_output, std::nullopt, preallocatedOutput, stream);
-}
-
-std::shared_ptr<StampedReduceMinMaxBackward> FusedEquation::stampReduceMinMaxBackward(
-    const std::shared_ptr<CompiledReduceMinMaxBackward>& compiledStage,
-    const StridedSpan& input,
-    Tensor& grad_output,
-    const std::optional<Tensor>& offsets,
-    const std::optional<Tensor>& preallocatedOutput,
-    const Stream& stream) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampReduceMinMaxBackward requires non-null compiled stage.");
-    }
-
-    if (input.getDataType() != compiledStage->input_dtype) {
-        throw std::runtime_error("Runtime reduce-min/max-backward input dtype does not match the compiled reduction input dtype.");
-    }
-    if (grad_output.getDataType() != compiledStage->grad_output_dtype) {
-        throw std::runtime_error("Grad-output dtype does not match compiled reduce-min/max-backward grad-output dtype.");
-    }
-
-    Tensor output;
-    if (preallocatedOutput.has_value()) {
-        output = preallocatedOutput.value();
-        if (output.getPlacement() != input.getPlacement()) {
-            throw std::runtime_error("Preallocated reduce-min/max-backward output tensor placement does not match the input placement.");
-        }
-        if (output.getDescriptor().getDataType() != compiledStage->output_dtype) {
-            throw std::runtime_error("Preallocated reduce-min/max-backward output tensor dtype does not match the compiled output dtype.");
-        }
-        if (output.getDimensions() != input.getDimensions()) {
-            throw std::runtime_error("Preallocated reduce-min/max-backward output tensor dimensions do not match the input dimensions.");
-        }
-    } else {
-        output = Tensor(input.getPlacement(), TensorDescriptor(compiledStage->output_dtype, input.getDimensions()));
-    }
-
-    if (compiledStage->segmented_by_offsets) {
-        if (!offsets.has_value() || !compiledStage->offset_dtype.has_value()) {
-            throw std::runtime_error("Segmented reduce-min/max backward requires row-partition offsets.");
-        }
-        if (input.getDimensions().empty() || grad_output.getDimensions().empty() || offsets->getDimensions().size() != 1) {
-            throw std::runtime_error(
-                "Segmented reduce-min/max backward requires input [N,D...], grad [B,D...], and rank-1 offsets tensors.");
-        }
-        if (offsets->getDataType() != compiledStage->offset_dtype.value()) {
-            throw std::runtime_error("Runtime segmented reduce-min/max-backward offsets dtype does not match compiled dtype.");
-        }
-        const uint64_t batch_size = offsets->getDimensions()[0] - 1;
-        if (batch_size == 0 || input.getDimensions()[0] == 0 || grad_output.getDimensions()[0] != batch_size) {
-            throw std::runtime_error("Segmented reduce-min/max backward received inconsistent batch dimensions.");
-        }
-        if (input.getTotalNumElements() % input.getDimensions()[0] != 0 ||
-            grad_output.getTotalNumElements() % batch_size != 0 ||
-            input.getTotalNumElements() / input.getDimensions()[0] != grad_output.getTotalNumElements() / batch_size) {
-            throw std::runtime_error("Segmented reduce-min/max backward input and upstream gradient trailing extents must match.");
-        }
-        if (offsets->getPlacement() != input.getPlacement()) {
-            throw std::runtime_error("Segmented reduce-min/max-backward offsets placement must match packed input placement.");
-        }
-
-        if (!SegmentedArgReducer::isInputDataTypeSupported(compiledStage->input_dtype)) {
-            throw std::runtime_error(
-                "Segmented reduce-min/max backward input dtype is not supported by the CUB arg-reduction backend.");
-        }
-        if (!SegmentedArgReducer::isOffsetDataTypeSupported(offsets->getDataType())) {
-            throw std::runtime_error(
-                "Segmented reduce-min/max backward offsets dtype is not supported by the CUB arg-reduction backend.");
-        }
-        const DataType winner_index_dtype =
-            input.getTotalNumElements() <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())
-                ? DataType::UINT32
-                : DataType::UINT64;
-        Tensor indices(input.getPlacement(), TensorDescriptor(winner_index_dtype, grad_output.getDimensions()));
-        const ArgReductionOp arg_op =
-            compiledStage->op == ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD ? ArgReductionOp::ArgMin : ArgReductionOp::ArgMax;
-        // The segmented scatter reads dense storage: its input is a whole tensor (a span's dense copy).
-        if (!input.isWholeTensor()) {
-            throw std::invalid_argument("Segmented reduce-min/max backward requires a dense tensor input.");
-        }
-        return make_shared<StampedReduceMinMaxBackward>(
-            arg_op, input.getSourceTensor(), grad_output, output, indices, offsets.value(), stream);
-    }
-
-    if (offsets.has_value()) {
-        throw std::runtime_error("Dense reduce-min/max backward does not accept row-partition offsets.");
-    }
-
-    const std::vector<uint64_t> expected_grad_dims = StampedEquation::computeReductionOutputDims(
-        input.getDimensions(), compiledStage->reduction_axes, compiledStage->squeeze_axes);
-    if (!outputDimensionsMatchIgnoringSingletons(grad_output.getDimensions(), expected_grad_dims)) {
-        throw std::runtime_error("Grad-output tensor dimensions are incompatible with reduce-min/max-backward stage.");
-    }
-
-    const ExprOp reduce_op = compiledStage->op == ExprOp::REDUCE_MIN_BACKWARD ? ExprOp::REDUCE_MIN : ExprOp::REDUCE_MAX;
-    std::shared_ptr<BuiltReduction> built = StampedEquation::buildReduction(reduce_op,
-                                                                            compiledStage->reduction_axes,
-                                                                            compiledStage->squeeze_axes,
-                                                                            compiledStage->input_dtype,
-                                                                            DataType::FP32,
-                                                                            compiledStage->compute_dtype,
-                                                                            ReductionResultKind::Indices,
-                                                                            input,
-                                                                            stream.getGpuNum());
-
-    if (built->key.result_kind != ReductionResultKind::Indices) {
-        throw std::runtime_error("Dense reduce-min/max backward produced an unexpected reduction result kind.");
-    }
-
-    const std::vector<uint64_t> unsqueezed_output_dims =
-        StampedEquation::computeReductionOutputDims(input.getDimensions(), built->key.reduction_axes, {});
-    Tensor indices(input.getPlacement(), TensorDescriptor(DataType::UINT32, unsqueezed_output_dims));
-
-    return make_shared<StampedReduceMinMaxBackward>(
-        std::move(built), input, grad_output, output, indices, stream);
-}
-
-std::shared_ptr<StampedScanMinMaxBackward> FusedEquation::stampScanMinMaxBackward(
-    const std::shared_ptr<CompiledScanMinMaxBackward>& compiledStage,
-    Tensor& input,
-    Tensor& grad_output,
-    const std::optional<Tensor>& offsets,
-    Tensor& output,
-    const Stream& stream) const {
-    if (!compiledStage) {
-        throw std::runtime_error("stampScanMinMaxBackward requires non-null compiled stage.");
-    }
-    if (compiledStage->value_op != ScanOp::Min && compiledStage->value_op != ScanOp::Max) {
-        throw std::runtime_error("stampScanMinMaxBackward supports only min/max scans.");
-    }
-    if (input.getDataType() != compiledStage->input_dtype) {
-        throw std::runtime_error("Scan-min/max-backward input dtype does not match compiled dtype.");
-    }
-    if (grad_output.getDataType() != compiledStage->grad_output_dtype || output.getDataType() != compiledStage->output_dtype) {
-        throw std::runtime_error("Scan-min/max-backward grad/output dtype does not match compiled dtype.");
-    }
-    if (grad_output.getDimensions() != input.getDimensions() || output.getDimensions() != input.getDimensions()) {
-        throw std::runtime_error("Scan-min/max-backward grad/output dimensions must match input dimensions.");
-    }
-    if (input.getPlacement() != grad_output.getPlacement() || input.getPlacement() != output.getPlacement()) {
-        throw std::runtime_error("Scan-min/max-backward tensors must be on the same placement.");
-    }
-    if (compiledStage->segmented_by_offsets != offsets.has_value()) {
-        throw std::runtime_error("Scan-min/max-backward segmented-offset presence does not match compiled descriptor.");
-    }
-    if (offsets.has_value()) {
-        if (!compiledStage->offset_dtype.has_value() || offsets->getDataType() != compiledStage->offset_dtype.value()) {
-            throw std::runtime_error("Scan-min/max-backward offsets dtype does not match compiled descriptor.");
-        }
-        if (offsets->getPlacement() != input.getPlacement()) {
-            throw std::runtime_error("Scan-min/max-backward offsets placement must match input placement.");
-        }
-    }
-
-    return std::make_shared<StampedScanMinMaxBackward>(compiledStage, input, grad_output, output, stream, offsets);
-}
-
 StampedExecutionPlan FusedEquation::stampSingleOutput(const std::unordered_map<std::string, Tensor>& inputs,
                                                       const Stream& stream,
                                                       const std::unordered_map<std::string, TensorScalarBinding>& tensor_scalar_inputs,
@@ -11764,6 +9117,312 @@ std::pair<StampedExecutionPlan, StampedExecutionPlan> FusedEquation::stampForwar
     return {std::move(forward_plan), std::move(backward_plan)};
 }
 
+std::optional<uint32_t> FusedEquation::StampContext::ultimateAliasSourceValueId(uint32_t value_id) const {
+    uint32_t current = value_id;
+    bool traversed_alias = false;
+    std::unordered_set<uint32_t> visited;
+    while (true) {
+        auto alias_it = alias_by_value_id.find(current);
+        if (alias_it == alias_by_value_id.end()) {
+            return traversed_alias ? std::optional<uint32_t>(current) : std::nullopt;
+        }
+        if (!visited.insert(current).second) {
+            throw std::runtime_error("Cycle detected while resolving reshape alias source value.");
+        }
+        current = alias_it->second.source_value_id;
+        traversed_alias = true;
+    }
+}
+
+std::optional<Tensor> FusedEquation::StampContext::preallocatedDestinationForStageOutput(const CompiledStageOutput& stage_output) const {
+    auto named_it = preallocated_final_outputs_by_name.find(stage_output.name);
+    if (named_it != preallocated_final_outputs_by_name.end()) {
+        return named_it->second;
+    }
+    auto direct_it = direct_preallocated_final_by_value_id.find(stage_output.value_id);
+    if (direct_it != direct_preallocated_final_by_value_id.end()) {
+        return direct_it->second;
+    }
+    auto value_it = preallocated_outputs_by_source_value_id.find(stage_output.value_id);
+    if (value_it != preallocated_outputs_by_source_value_id.end()) {
+        return value_it->second;
+    }
+    return std::nullopt;
+}
+
+std::optional<Tensor> FusedEquation::StampContext::preallocatedForStageOutput(const CompiledStageOutput& stage_output,
+                                                                              const std::vector<uint64_t>& output_dims) const {
+    std::optional<Tensor> destination = preallocatedDestinationForStageOutput(stage_output);
+    if (!destination.has_value()) {
+        return std::nullopt;
+    }
+    Tensor tensor = destination.value();
+    std::vector<uint64_t> resolved_output_dims =
+        resolveDynamicAliasDims(tensor.getDimensions(), output_dims, true, "Preallocated stage output alias");
+    tensor.reshape(resolved_output_dims);
+    return tensor;
+}
+
+std::optional<Tensor> FusedEquation::StampContext::planTemporaryForStageOutput(const CompiledStageOutput& stage_output,
+                                                                               DataType dtype,
+                                                                               const std::vector<uint64_t>& output_dims,
+                                                                               const TensorPlacement& output_placement) {
+    if (plan_temporaries == nullptr || persistent_value_ids.contains(stage_output.value_id) || output_dims.empty()) {
+        return std::nullopt;
+    }
+    if (output_placement.getMemDevice() != TensorPlacement::MemDevices::GPU ||
+        output_placement.getDeviceNum() != stream.getGpuNum()) {
+        return std::nullopt;
+    }
+    const TensorDescriptor descriptor(dtype, output_dims);
+    if (descriptor.getTotalNumElements() == 0) {
+        return std::nullopt;
+    }
+    uint64_t offset = 0;
+    std::shared_ptr<PlanTemporaryArena> arena =
+        plan_temporaries->reserve(stream, descriptor.getArraySizeInBytes(), offset);
+    if (arena == nullptr) {
+        return std::nullopt;
+    }
+    plan_temporary_arena = arena;
+    return Tensor::onBorrowedMemory(output_placement, descriptor, static_cast<char*>(arena->base()) + offset, arena);
+}
+
+bool FusedEquation::StampContext::readByActiveRowsAlone(uint32_t value_id) const {
+    for (const auto& [alias_value_id, alias] : alias_by_value_id) {
+        if (alias_value_id == value_id || alias.source_value_id == value_id) {
+            return false;
+        }
+    }
+    bool read = false;
+    for (const CompiledExecutionStage& consumer : compiled_outputs->stages) {
+        const size_t uses = static_cast<size_t>(std::count(consumer.input_value_ids.begin(), consumer.input_value_ids.end(), value_id));
+        if (uses == 0) {
+            continue;
+        }
+        if (consumer.kind != CompiledExecutionStage::Kind::DirectConv1d || !consumer.direct_conv1d || !consumer.direct_conv1d->ragged() ||
+            uses != 1 || consumer.input_value_ids.front() != value_id) {
+            return false;
+        }
+        read = true;
+    }
+    return read;
+}
+
+bool FusedEquation::StampContext::readByPackedRowMatmulsAlone(uint32_t value_id) const {
+    std::unordered_set<uint32_t> ids = {value_id};
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const auto& [alias_value_id, alias] : alias_by_value_id) {
+            if (ids.contains(alias.source_value_id) && ids.insert(alias_value_id).second) {
+                grew = true;
+            }
+        }
+    }
+    bool read = false;
+    for (const CompiledExecutionStage& consumer : compiled_outputs->stages) {
+        for (size_t i = 0; i < consumer.input_value_ids.size(); ++i) {
+            if (!ids.contains(consumer.input_value_ids[i])) {
+                continue;
+            }
+            if (consumer.kind != CompiledExecutionStage::Kind::Matmul || !consumer.matmul ||
+                consumer.matmul->ragged_offsets_input_slot == UINT32_MAX) {
+                return false;
+            }
+            const MatmulPackedRowBinding binding = consumer.matmul->packed_row_binding;
+            const bool packed = (i == 0 && (binding == MatmulPackedRowBinding::RowsA || binding == MatmulPackedRowBinding::RowsAAndRowsB)) ||
+                                (i == 1 && (binding == MatmulPackedRowBinding::RowsB || binding == MatmulPackedRowBinding::RowsAAndRowsB));
+            if (!packed) {
+                return false;
+            }
+            read = true;
+        }
+    }
+    return read;
+}
+
+std::optional<uint64_t> FusedEquation::StampContext::runtimeInputTensorId(const RuntimeInputValue& value) {
+    if (const Tensor* tensor = std::get_if<Tensor>(&value)) {
+        return tensor->getTensorId();
+    }
+    if (const StridedSpan* span = std::get_if<StridedSpan>(&value)) {
+        return span->getSourceTensor().getTensorId();  // reading a span reads its source
+    }
+    if (const TensorScalarBinding* binding = std::get_if<TensorScalarBinding>(&value)) {
+        return binding->buffer.getTensorId();
+    }
+    return std::nullopt;
+}
+
+void FusedEquation::StampContext::appendUniqueTensorId(std::vector<uint64_t>& tensor_ids, uint64_t tensor_id) {
+    if (std::find(tensor_ids.begin(), tensor_ids.end(), tensor_id) == tensor_ids.end()) {
+        tensor_ids.push_back(tensor_id);
+    }
+}
+
+FusedEquation::StampContext::DenseValue FusedEquation::StampContext::denseTensorForValue(uint32_t value_id) {
+    auto value_it = values.find(value_id);
+    if (value_it == values.end()) {
+        throw std::runtime_error("Missing value for a dense-storage consumer.");
+    }
+    std::optional<uint32_t> producer_stage_idx;
+    auto producer_it = producer_stage_by_value_id.find(value_id);
+    if (producer_it != producer_stage_by_value_id.end()) {
+        producer_stage_idx = producer_it->second;
+    }
+    if (const Tensor* tensor = std::get_if<Tensor>(&value_it->second)) {
+        return DenseValue{*tensor, producer_stage_idx};
+    }
+    const StridedSpan* span = std::get_if<StridedSpan>(&value_it->second);
+    if (span == nullptr) {
+        throw std::runtime_error("A dense-storage consumer expected a tensor value.");
+    }
+    const Tensor& source = span->getSourceTensor();
+    if (span->isDenseContiguous() && span->getStorage().offset == 0 &&
+        span->getTotalNumElements() == source.getTotalNumElements()) {
+        Tensor reshaped = source;
+        reshaped.reshape(span->getDimensions());
+        return DenseValue{reshaped, producer_stage_idx};
+    }
+    auto copy_it = dense_copy_by_value_id.find(value_id);
+    if (copy_it != dense_copy_by_value_id.end()) {
+        return copy_it->second;
+    }
+
+    Tensor dense(span->getPlacement(), span->getDescriptor());
+    const uint32_t copy_stage_idx = static_cast<uint32_t>(stampedStages.size());
+    std::vector<uint32_t> copy_dependencies;
+    if (producer_stage_idx.has_value()) {
+        copy_dependencies.push_back(producer_stage_idx.value());
+    }
+    stampedStages.emplace_back(std::make_shared<StampedDenseCopy>(*span, dense, stream), std::move(copy_dependencies));
+    if (!aliased_preallocated_tensor_ids.empty()) {
+        while (external_read_tensor_ids_by_stage.size() < stampedStages.size()) {
+            external_read_tensor_ids_by_stage.emplace_back();
+            preallocated_write_tensor_ids_by_stage.emplace_back();
+        }
+        if (!producer_stage_idx.has_value() && aliased_preallocated_tensor_ids.contains(source.getTensorId())) {
+            appendUniqueTensorId(external_read_tensor_ids_by_stage[copy_stage_idx], source.getTensorId());
+        }
+    }
+    DenseValue copied{dense, copy_stage_idx};
+    dense_copy_by_value_id.emplace(value_id, copied);
+    return copied;
+}
+
+bool FusedEquation::StampContext::stageDependsOn(const std::vector<uint32_t>& direct_dependencies, uint32_t candidate_stage_idx) const {
+    std::unordered_set<uint32_t> visited;
+    std::function<bool(uint32_t)> visit = [&](uint32_t stage_idx) -> bool {
+        if (stage_idx == candidate_stage_idx) {
+            return true;
+        }
+        if (stage_idx >= stampedStages.size() || !visited.insert(stage_idx).second) {
+            return false;
+        }
+        for (uint32_t dep : stampedStages[stage_idx].dependency_stage_indices) {
+            if (visit(dep)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for (uint32_t dep : direct_dependencies) {
+        if (visit(dep)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void FusedEquation::StampContext::ensurePackedValue(uint32_t value_id) {
+    if (values.contains(value_id)) {
+        return;
+    }
+
+    auto alias_it = alias_by_value_id.find(value_id);
+    if (alias_it != alias_by_value_id.end()) {
+        ensurePackedValue(alias_it->second.source_value_id);
+        applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
+        if (values.contains(value_id)) {
+            return;
+        }
+    }
+
+    throw std::runtime_error("Missing logical packed value for staged execution plan.");
+}
+
+uint32_t FusedEquation::StampContext::ensurePackedTailSanitized(uint32_t value_id,
+                                                                uint32_t offsets_value_id,
+                                                                const Tensor& tensor,
+                                                                const Tensor& offsets,
+                                                                uint64_t ragged_batch_size,
+                                                                uint64_t packed_row_capacity,
+                                                                std::vector<uint32_t>& consumer_dependencies) {
+    if (ragged_batch_size == 0 || packed_row_capacity == 0) {
+        throw std::runtime_error("SANITIZE_PACKED_TAIL requires compiled packed-row metadata.");
+    }
+
+    auto producer_it = producer_stage_by_value_id.find(value_id);
+    const uint64_t producer_generation =
+        producer_it == producer_stage_by_value_id.end() ? 0 : static_cast<uint64_t>(producer_it->second) + 1;
+
+    for (const PackedTailSanitizationBinding& binding : packed_tail_sanitizations) {
+        const bool same_physical_generation =
+            binding.tensor_id == tensor.getTensorId() &&
+            binding.total_num_elements == tensor.getTotalNumElements() &&
+            binding.producer_generation == producer_generation;
+        if (!same_physical_generation) {
+            continue;
+        }
+        if (binding.offsets_tensor_id != offsets.getTensorId() ||
+            binding.offsets_total_num_elements != offsets.getTotalNumElements() ||
+            binding.ragged_batch_size != ragged_batch_size ||
+            binding.packed_row_capacity != packed_row_capacity) {
+            throw std::runtime_error(
+                "One packed physical value cannot be sanitized against conflicting row-partition metadata.");
+        }
+        if (std::find(consumer_dependencies.begin(), consumer_dependencies.end(), binding.stage_index) ==
+            consumer_dependencies.end()) {
+            consumer_dependencies.push_back(binding.stage_index);
+        }
+        return binding.stage_index;
+    }
+
+    std::vector<uint32_t> sanitize_dependencies;
+    if (producer_it != producer_stage_by_value_id.end()) {
+        sanitize_dependencies.push_back(producer_it->second);
+    }
+    auto offsets_producer_it = producer_stage_by_value_id.find(offsets_value_id);
+    if (offsets_producer_it != producer_stage_by_value_id.end() &&
+        std::find(sanitize_dependencies.begin(), sanitize_dependencies.end(), offsets_producer_it->second) ==
+            sanitize_dependencies.end()) {
+        sanitize_dependencies.push_back(offsets_producer_it->second);
+    }
+    std::sort(sanitize_dependencies.begin(), sanitize_dependencies.end());
+
+    const uint32_t sanitize_stage_idx = static_cast<uint32_t>(stampedStages.size());
+    std::shared_ptr<StampedSanitizePackedTail> sanitize = std::make_shared<StampedSanitizePackedTail>(
+        tensor, offsets, ragged_batch_size, packed_row_capacity, stream);
+    stampedStages.emplace_back(sanitize, std::move(sanitize_dependencies));
+    packed_tail_sanitizations.push_back(PackedTailSanitizationBinding{
+        .tensor_id = tensor.getTensorId(),
+        .total_num_elements = tensor.getTotalNumElements(),
+        .offsets_tensor_id = offsets.getTensorId(),
+        .offsets_total_num_elements = offsets.getTotalNumElements(),
+        .producer_generation = producer_generation,
+        .ragged_batch_size = ragged_batch_size,
+        .packed_row_capacity = packed_row_capacity,
+        .stage_index = sanitize_stage_idx,
+    });
+    if (std::find(consumer_dependencies.begin(), consumer_dependencies.end(), sanitize_stage_idx) ==
+        consumer_dependencies.end()) {
+        consumer_dependencies.push_back(sanitize_stage_idx);
+    }
+    return sanitize_stage_idx;
+}
+
+
 StampedExecutionPlan FusedEquation::stampImpl(
     const std::unordered_map<std::string, Tensor>& inputs,
     const Stream& stream,
@@ -11949,7 +9608,18 @@ StampedExecutionPlan FusedEquation::stampImpl(
         return StampedExecutionPlan(std::move(stages), std::move(shared_outputs), stream);
     }
 
-    if (accumulatesIntoGradOutputs(backward_config) && preallocated_outputs.empty()) {
+    StampContext context(*this,
+                         inputs,
+                         stream,
+                         tensor_scalar_inputs,
+                         preallocated_outputs,
+                         requestedOutputShapes,
+                         allow_unlinked_backward_for_cross_plan_linking);
+    return context.stamp();
+}
+
+StampedExecutionPlan FusedEquation::StampContext::stamp() {
+    if (accumulatesIntoGradOutputs(equation.backward_config) && preallocated_outputs.empty()) {
         throw std::runtime_error(
             "Backward equations compiled with accumulate_grad_outputs=true require caller-provided gradient output tensors when stamping.");
     }
@@ -11957,61 +9627,42 @@ StampedExecutionPlan FusedEquation::stampImpl(
     static const std::unordered_map<std::string, float> empty_scalar_inputs;
 
     const std::unordered_map<std::string, std::vector<uint64_t>> requestedOutputShapesWithOutputs =
-        mergeRequestedOutputShapesWithProvidedOutputs(preallocated_outputs, requestedOutputShapes, backward_config);
+        mergeRequestedOutputShapesWithProvidedOutputs(preallocated_outputs, requestedOutputShapes, equation.backward_config);
 
     std::unordered_map<uint32_t, RuntimeInputValue> compile_root_values =
-        accumulatesIntoGradOutputs(backward_config)
-            ? bindRootInputs(inputs, empty_scalar_inputs, tensor_scalar_inputs, &preallocated_outputs)
-            : bindRootInputsForCompilation(inputs, empty_scalar_inputs, tensor_scalar_inputs, requestedOutputShapesWithOutputs);
-    const auto effectiveRequestedOutputShapes =
-        defaultBackwardRequestedOutputShapes(backward_config, root_inputs, compile_root_values, requestedOutputShapesWithOutputs);
+        accumulatesIntoGradOutputs(equation.backward_config)
+            ? equation.bindRootInputs(inputs, empty_scalar_inputs, tensor_scalar_inputs, &preallocated_outputs)
+            : equation.bindRootInputsForCompilation(inputs, empty_scalar_inputs, tensor_scalar_inputs, requestedOutputShapesWithOutputs);
+    effectiveRequestedOutputShapes =
+        defaultBackwardRequestedOutputShapes(equation.backward_config, equation.root_inputs, compile_root_values, requestedOutputShapesWithOutputs);
 
-    if (accumulatesIntoGradOutputs(backward_config)) {
-        validateBackwardAccumulationOutputs(backward_config, inputs, preallocated_outputs, effectiveRequestedOutputShapes);
+    if (accumulatesIntoGradOutputs(equation.backward_config)) {
+        validateBackwardAccumulationOutputs(equation.backward_config, inputs, preallocated_outputs, effectiveRequestedOutputShapes);
     }
 
-    const std::shared_ptr<CompiledOutputs> compiled_outputs = compileForRootValues(compile_root_values);
+    compiled_outputs = equation.compileForRootValues(compile_root_values);
 
-    std::unordered_map<uint32_t, RuntimeInputValue> values = accumulatesIntoGradOutputs(backward_config)
-                                                                 ? compile_root_values
-                                                                 : bindRootInputs(inputs, empty_scalar_inputs, tensor_scalar_inputs, {});
+    values = accumulatesIntoGradOutputs(equation.backward_config)
+                 ? compile_root_values
+                 : equation.bindRootInputs(inputs, empty_scalar_inputs, tensor_scalar_inputs, {});
 
-    std::unordered_map<std::string, Tensor> preallocated_final_outputs_by_name = preallocated_outputs;
+    preallocated_final_outputs_by_name = preallocated_outputs;
 
-    std::unordered_map<uint32_t, CompiledValueAlias> alias_by_value_id;
     alias_by_value_id.reserve(compiled_outputs->value_aliases.size());
     for (const CompiledValueAlias& alias : compiled_outputs->value_aliases) {
         alias_by_value_id.emplace(alias.value_id, alias);
     }
 
-    auto ultimateAliasSourceValueId = [&](uint32_t value_id) -> std::optional<uint32_t> {
-        uint32_t current = value_id;
-        bool traversed_alias = false;
-        std::unordered_set<uint32_t> visited;
-        while (true) {
-            auto alias_it = alias_by_value_id.find(current);
-            if (alias_it == alias_by_value_id.end()) {
-                return traversed_alias ? std::optional<uint32_t>(current) : std::nullopt;
-            }
-            if (!visited.insert(current).second) {
-                throw std::runtime_error("Cycle detected while resolving reshape alias source value.");
-            }
-            current = alias_it->second.source_value_id;
-            traversed_alias = true;
-        }
-    };
-
     // BR4 maps each requested logical GELU output to the compiled value produced
     // by its fused MATMUL/GEMM stage. Capture the stamped operation's auxiliary
     // tensor at stage-construction time; producer indices can be reordered later.
-    std::unordered_map<uint32_t, uint32_t> retained_forward_epilogue_aux_node_by_value_id;
-    if (!retained_forward_epilogue_aux_node_indices.empty()) {
+    if (!equation.retained_forward_epilogue_aux_node_indices.empty()) {
         std::unordered_map<std::string, uint32_t> requested_aux_node_by_output_name;
-        requested_aux_node_by_output_name.reserve(retained_forward_epilogue_aux_node_indices.size());
-        const std::unordered_set<uint32_t> requested_aux_nodes(retained_forward_epilogue_aux_node_indices.begin(),
-                                                               retained_forward_epilogue_aux_node_indices.end());
-        for (const NamedOutput& output : outputs_template.outputs) {
-            if (requested_aux_nodes.contains(output.node_idx) && !isDirectConv1dFoldNode(*outputs_template.expr, output.node_idx)) {
+        requested_aux_node_by_output_name.reserve(equation.retained_forward_epilogue_aux_node_indices.size());
+        const std::unordered_set<uint32_t> requested_aux_nodes(equation.retained_forward_epilogue_aux_node_indices.begin(),
+                                                               equation.retained_forward_epilogue_aux_node_indices.end());
+        for (const NamedOutput& output : equation.outputs_template.outputs) {
+            if (requested_aux_nodes.contains(output.node_idx) && !isDirectConv1dFoldNode(*equation.outputs_template.expr, output.node_idx)) {
                 requested_aux_node_by_output_name.emplace(output.name, output.node_idx);
             }
         }
@@ -12031,16 +9682,15 @@ StampedExecutionPlan FusedEquation::stampImpl(
         }
         // A fold's request is not mapped here: its stage names the node it keeps its pre-activation for.
         size_t fold_requests = 0;
-        for (uint32_t node_idx : retained_forward_epilogue_aux_node_indices) {
-            if (isDirectConv1dFoldNode(*outputs_template.expr, node_idx)) ++fold_requests;
+        for (uint32_t node_idx : equation.retained_forward_epilogue_aux_node_indices) {
+            if (isDirectConv1dFoldNode(*equation.outputs_template.expr, node_idx)) ++fold_requests;
         }
-        if (retained_forward_epilogue_aux_node_by_value_id.size() + fold_requests != retained_forward_epilogue_aux_node_indices.size()) {
+        if (retained_forward_epilogue_aux_node_by_value_id.size() + fold_requests != equation.retained_forward_epilogue_aux_node_indices.size()) {
             throw std::runtime_error(
                 "Could not map every retained forward GELU epilogue auxiliary request to a compiled public-output producer.");
         }
     }
-    std::unordered_map<uint32_t, Tensor> retained_forward_epilogue_aux_values;
-    retained_forward_epilogue_aux_values.reserve(retained_forward_epilogue_aux_node_indices.size());
+    retained_forward_epilogue_aux_values.reserve(equation.retained_forward_epilogue_aux_node_indices.size());
 
     // A specialized stage should write directly into a caller-preallocated final output
     // whenever that final logical value has a unique destination.  Stage-local output names
@@ -12068,7 +9718,6 @@ StampedExecutionPlan FusedEquation::stampImpl(
     // Keep duplicate public outputs of the same mathematical value on the existing
     // materialization path unless they intentionally share the exact same destination.  One
     // producer cannot directly target two distinct caller-provided allocations.
-    std::unordered_map<uint32_t, Tensor> direct_preallocated_final_by_value_id;
     std::unordered_set<uint32_t> ambiguous_direct_preallocated_value_ids;
     for (const CompiledStageOutput& final_output : compiled_outputs->final_outputs) {
         if (alias_by_value_id.contains(final_output.value_id)) {
@@ -12093,7 +9742,6 @@ StampedExecutionPlan FusedEquation::stampImpl(
         }
     }
 
-    std::unordered_map<uint32_t, Tensor> preallocated_outputs_by_source_value_id;
     for (const CompiledStageOutput& final_output : compiled_outputs->final_outputs) {
         auto preallocated_it = preallocated_final_outputs_by_name.find(final_output.name);
         if (preallocated_it == preallocated_final_outputs_by_name.end()) {
@@ -12108,45 +9756,14 @@ StampedExecutionPlan FusedEquation::stampImpl(
         }
     }
 
-    auto preallocatedDestinationForStageOutput = [&](const CompiledStageOutput& stage_output) -> std::optional<Tensor> {
-        auto named_it = preallocated_final_outputs_by_name.find(stage_output.name);
-        if (named_it != preallocated_final_outputs_by_name.end()) {
-            return named_it->second;
-        }
-        auto direct_it = direct_preallocated_final_by_value_id.find(stage_output.value_id);
-        if (direct_it != direct_preallocated_final_by_value_id.end()) {
-            return direct_it->second;
-        }
-        auto value_it = preallocated_outputs_by_source_value_id.find(stage_output.value_id);
-        if (value_it != preallocated_outputs_by_source_value_id.end()) {
-            return value_it->second;
-        }
-        return std::nullopt;
-    };
-
-    auto preallocatedForStageOutput = [&](const CompiledStageOutput& stage_output,
-                                          const std::vector<uint64_t>& output_dims) -> std::optional<Tensor> {
-        std::optional<Tensor> destination = preallocatedDestinationForStageOutput(stage_output);
-        if (!destination.has_value()) {
-            return std::nullopt;
-        }
-        Tensor tensor = destination.value();
-        std::vector<uint64_t> resolved_output_dims =
-            resolveDynamicAliasDims(tensor.getDimensions(), output_dims, true, "Preallocated stage output alias");
-        tensor.reshape(resolved_output_dims);
-        return tensor;
-    };
-
     // Plan temporaries (PlanTemporaryArena.h). Inside a ScopedPlanTemporaries, a value no output keeps (not a final
     // output, retained forward value or the source a final output aliases) and that a dense stage writes whole on every
     // run goes to a segment of the stamping stream's arena, which every plan on that stream reuses.
-    ScopedPlanTemporaries* const plan_temporaries = ScopedPlanTemporaries::active();
-    std::shared_ptr<PlanTemporaryArena> plan_temporary_arena;
+    plan_temporaries = ScopedPlanTemporaries::active();
     // A value is persistent when it shares storage with something the plan hands out. Storage is shared along
     // aliases (a view and its source) and in-place stages (InPlaceRope writes output i into input i's tensor), so a
     // retained RoPE'd projection keeps the projection out of the arena too. Every value in such a group is
     // persistent once any of them is a final output (outputs and retained forward values alike).
-    std::unordered_set<uint32_t> persistent_value_ids;
     if (plan_temporaries != nullptr) {
         std::unordered_map<uint32_t, std::vector<uint32_t>> shares_storage_with;
         auto link = [&](uint32_t a, uint32_t b) {
@@ -12184,143 +9801,10 @@ StampedExecutionPlan FusedEquation::stampImpl(
             }
         }
     }
-    auto planTemporaryForStageOutput = [&](const CompiledStageOutput& stage_output,
-                                           DataType dtype,
-                                           const std::vector<uint64_t>& output_dims,
-                                           const TensorPlacement& output_placement) -> std::optional<Tensor> {
-        if (plan_temporaries == nullptr || persistent_value_ids.contains(stage_output.value_id) || output_dims.empty()) {
-            return std::nullopt;
-        }
-        if (output_placement.getMemDevice() != TensorPlacement::MemDevices::GPU ||
-            output_placement.getDeviceNum() != stream.getGpuNum()) {
-            return std::nullopt;
-        }
-        const TensorDescriptor descriptor(dtype, output_dims);
-        if (descriptor.getTotalNumElements() == 0) {
-            return std::nullopt;
-        }
-        uint64_t offset = 0;
-        std::shared_ptr<PlanTemporaryArena> arena =
-            plan_temporaries->reserve(stream, descriptor.getArraySizeInBytes(), offset);
-        if (arena == nullptr) {
-            return std::nullopt;
-        }
-        plan_temporary_arena = arena;
-        return Tensor::onBorrowedMemory(output_placement, descriptor, static_cast<char*>(arena->base()) + offset, arena);
-    };
 
-    // A packed-row stage writes only the rows of its selected bucket, so its output is a plan temporary only when
-    // everything that reads it reads the active rows alone: it is the values of ragged direct Conv1D stages (a fold
-    // reads its tap planes so) and of nothing else, and no view of it exists.
-    auto readByActiveRowsAlone = [&](uint32_t value_id) {
-        for (const auto& [alias_value_id, alias] : alias_by_value_id) {
-            if (alias_value_id == value_id || alias.source_value_id == value_id) {
-                return false;
-            }
-        }
-        bool read = false;
-        for (const CompiledExecutionStage& consumer : compiled_outputs->stages) {
-            const size_t uses = static_cast<size_t>(std::count(consumer.input_value_ids.begin(), consumer.input_value_ids.end(), value_id));
-            if (uses == 0) {
-                continue;
-            }
-            if (consumer.kind != CompiledExecutionStage::Kind::DirectConv1d || !consumer.direct_conv1d || !consumer.direct_conv1d->ragged() ||
-                uses != 1 || consumer.input_value_ids.front() != value_id) {
-                return false;
-            }
-            read = true;
-        }
-        return read;
-    };
-
-    // The other way round: a value whose producer writes its active rows and nothing past them (a fold's plane
-    // gradient) is a plan temporary when everything that reads it, directly or through a view, is a matmul stage that
-    // takes it as packed rows. Such a stage zeroes the rows between the active ones and its bucket (SanitizePackedTail)
-    // and reads none past the bucket.
-    auto readByPackedRowMatmulsAlone = [&](uint32_t value_id) {
-        std::unordered_set<uint32_t> ids = {value_id};
-        for (bool grew = true; grew;) {
-            grew = false;
-            for (const auto& [alias_value_id, alias] : alias_by_value_id) {
-                if (ids.contains(alias.source_value_id) && ids.insert(alias_value_id).second) {
-                    grew = true;
-                }
-            }
-        }
-        bool read = false;
-        for (const CompiledExecutionStage& consumer : compiled_outputs->stages) {
-            for (size_t i = 0; i < consumer.input_value_ids.size(); ++i) {
-                if (!ids.contains(consumer.input_value_ids[i])) {
-                    continue;
-                }
-                if (consumer.kind != CompiledExecutionStage::Kind::Matmul || !consumer.matmul ||
-                    consumer.matmul->ragged_offsets_input_slot == UINT32_MAX) {
-                    return false;
-                }
-                const MatmulPackedRowBinding binding = consumer.matmul->packed_row_binding;
-                const bool packed = (i == 0 && (binding == MatmulPackedRowBinding::RowsA || binding == MatmulPackedRowBinding::RowsAAndRowsB)) ||
-                                    (i == 1 && (binding == MatmulPackedRowBinding::RowsB || binding == MatmulPackedRowBinding::RowsAAndRowsB));
-                if (!packed) {
-                    return false;
-                }
-                read = true;
-            }
-        }
-        return read;
-    };
-
-    std::vector<StampedExecutionStage> stampedStages;
     stampedStages.reserve(compiled_outputs->stages.size());
 
-    std::unordered_map<uint32_t, uint32_t> producer_stage_by_value_id;
     producer_stage_by_value_id.reserve(compiled_outputs->stages.size() * 2);
-
-    // Padded-ragged physical values are kept separate from the logical packed
-    // tensor map. A logical value becomes authoritative in this map when a
-    // compatible stage produces it; values[] is populated only if/when an
-    // incompatible consumer or a public output requires a packed boundary.
-    struct RuntimePaddedRaggedValue {
-        std::shared_ptr<PaddedRaggedSequence> value;
-        CompiledPaddedRaggedValueRepresentation representation;
-    };
-    std::unordered_map<uint64_t, RuntimePaddedRaggedValue> padded_ragged_values;
-    std::unordered_map<uint64_t, uint32_t> padded_producer_stage_by_key;
-    std::unordered_map<uint32_t, uint64_t> authoritative_padded_key_by_value_id;
-
-    auto makePaddedRaggedValue = [&](const CompiledPaddedRaggedValueRepresentation& representation,
-                                     const Tensor& offsets,
-                                     const TensorPlacement& placement) -> std::shared_ptr<PaddedRaggedSequence> {
-        if (representation.width_capacities.empty()) {
-            throw std::runtime_error("Padded ragged representation has no placement-time width capacities.");
-        }
-        const CompiledPaddedRaggedSequenceLayout& layout = representation.layout;
-        if (offsets.getDataType() != layout.offset_dtype ||
-            offsets.getDimensions() != std::vector<uint64_t>({layout.batch_size + 1})) {
-            throw std::runtime_error("Padded ragged representation offsets do not match its compiled layout.");
-        }
-        const uint64_t reserved_width = representation.width_capacities.back();
-        PaddedRaggedSequencePlan plan;
-        plan.valuesDataType = layout.values_dtype;
-        plan.offsetsDataType = layout.offset_dtype;
-        plan.batchSize = layout.batch_size;
-        plan.maxTotalValues = layout.max_total_values;
-        plan.maxValuesPerRow = layout.max_values_per_row;
-        plan.channels = layout.channels;
-        plan.activeValues = 0;
-        plan.widthCapacity = reserved_width;
-        plan.valueElements = checkedMulU64(
-            checkedMulU64(layout.batch_size, layout.channels, "Padded-ragged reserved B*C"),
-            reserved_width,
-            "Padded-ragged reserved B*C*W");
-        const float element_bytes = TensorDescriptor::getElementSizeInBytes(layout.values_dtype);
-        const uint64_t whole_element_bytes = static_cast<uint64_t>(element_bytes);
-        if (whole_element_bytes == 0 || static_cast<float>(whole_element_bytes) != element_bytes) {
-            throw std::runtime_error("Padded ragged representation requires a whole-byte value dtype.");
-        }
-        plan.valueBytes = checkedMulU64(
-            plan.valueElements, whole_element_bytes, "Padded-ragged reserved value bytes");
-        return std::make_shared<PaddedRaggedSequence>(plan, offsets, placement, reserved_width);
-    };
 
     // Caller-provided final outputs can intentionally alias root inputs. Optimizers rely on this for in-place
     // weights/state updates. The logical Expression DAG is SSA-like, so a root input remains the old value even when
@@ -12329,27 +9813,6 @@ StampedExecutionPlan FusedEquation::stampImpl(
     // once all stages are stamped, add the missing anti-dependencies and stably topologically reorder the stages.
     // This keeps genuine branch parallelism while preventing an in-place optimizer-state output from racing a sibling
     // branch that still consumes the old state.
-    std::vector<std::vector<uint64_t>> external_read_tensor_ids_by_stage;
-    std::vector<std::vector<uint64_t>> preallocated_write_tensor_ids_by_stage;
-
-    auto runtimeInputTensorId = [](const RuntimeInputValue& value) -> std::optional<uint64_t> {
-        if (const Tensor* tensor = std::get_if<Tensor>(&value)) {
-            return tensor->getTensorId();
-        }
-        if (const StridedSpan* span = std::get_if<StridedSpan>(&value)) {
-            return span->getSourceTensor().getTensorId();  // reading a span reads its source
-        }
-        if (const TensorScalarBinding* binding = std::get_if<TensorScalarBinding>(&value)) {
-            return binding->buffer.getTensorId();
-        }
-        return std::nullopt;
-    };
-
-    auto appendUniqueTensorId = [](std::vector<uint64_t>& tensor_ids, uint64_t tensor_id) {
-        if (std::find(tensor_ids.begin(), tensor_ids.end(), tensor_id) == tensor_ids.end()) {
-            tensor_ids.push_back(tensor_id);
-        }
-    };
 
     std::unordered_set<uint64_t> input_tensor_ids;
     input_tensor_ids.reserve(inputs.size() + tensor_scalar_inputs.size());
@@ -12360,7 +9823,6 @@ StampedExecutionPlan FusedEquation::stampImpl(
         input_tensor_ids.insert(tensor_scalar_input.second.buffer.getTensorId());
     }
 
-    std::unordered_set<uint64_t> aliased_preallocated_tensor_ids;
     aliased_preallocated_tensor_ids.reserve(preallocated_final_outputs_by_name.size());
     for (const auto& preallocated_output : preallocated_final_outputs_by_name) {
         const uint64_t tensor_id = preallocated_output.second.getTensorId();
@@ -12369,446 +9831,9 @@ StampedExecutionPlan FusedEquation::stampImpl(
         }
     }
 
-    // A span value that a consumer of dense storage reads (every consumer but fused kernels, plain MATMUL operands and
-    // reductions) is copied once into a dense tensor of its own, which all such consumers then read; the layers are
-    // not taught strides. A span that is its whole source in the source's dense layout is the source, reshaped: no copy.
-    struct DenseValue {
-        Tensor tensor;
-        // The stage a consumer depends on for it: the copy, else the value's producer (none for a root input).
-        std::optional<uint32_t> stage_index;
-    };
-    std::unordered_map<uint32_t, DenseValue> dense_copy_by_value_id;
-    auto denseTensorForValue = [&](uint32_t value_id) -> DenseValue {
-        auto value_it = values.find(value_id);
-        if (value_it == values.end()) {
-            throw std::runtime_error("Missing value for a dense-storage consumer.");
-        }
-        std::optional<uint32_t> producer_stage_idx;
-        auto producer_it = producer_stage_by_value_id.find(value_id);
-        if (producer_it != producer_stage_by_value_id.end()) {
-            producer_stage_idx = producer_it->second;
-        }
-        if (const Tensor* tensor = std::get_if<Tensor>(&value_it->second)) {
-            return DenseValue{*tensor, producer_stage_idx};
-        }
-        const StridedSpan* span = std::get_if<StridedSpan>(&value_it->second);
-        if (span == nullptr) {
-            throw std::runtime_error("A dense-storage consumer expected a tensor value.");
-        }
-        const Tensor& source = span->getSourceTensor();
-        if (span->isDenseContiguous() && span->getStorage().offset == 0 &&
-            span->getTotalNumElements() == source.getTotalNumElements()) {
-            Tensor reshaped = source;
-            reshaped.reshape(span->getDimensions());
-            return DenseValue{reshaped, producer_stage_idx};
-        }
-        auto copy_it = dense_copy_by_value_id.find(value_id);
-        if (copy_it != dense_copy_by_value_id.end()) {
-            return copy_it->second;
-        }
-
-        Tensor dense(span->getPlacement(), span->getDescriptor());
-        const uint32_t copy_stage_idx = static_cast<uint32_t>(stampedStages.size());
-        std::vector<uint32_t> copy_dependencies;
-        if (producer_stage_idx.has_value()) {
-            copy_dependencies.push_back(producer_stage_idx.value());
-        }
-        stampedStages.emplace_back(std::make_shared<StampedDenseCopy>(*span, dense, stream), std::move(copy_dependencies));
-        if (!aliased_preallocated_tensor_ids.empty()) {
-            while (external_read_tensor_ids_by_stage.size() < stampedStages.size()) {
-                external_read_tensor_ids_by_stage.emplace_back();
-                preallocated_write_tensor_ids_by_stage.emplace_back();
-            }
-            if (!producer_stage_idx.has_value() && aliased_preallocated_tensor_ids.contains(source.getTensorId())) {
-                appendUniqueTensorId(external_read_tensor_ids_by_stage[copy_stage_idx], source.getTensorId());
-            }
-        }
-        DenseValue copied{dense, copy_stage_idx};
-        dense_copy_by_value_id.emplace(value_id, copied);
-        return copied;
-    };
-
-    std::unordered_map<uint32_t, std::shared_ptr<AttentionForwardState>> attention_forward_state_by_stage_idx;
     attention_forward_state_by_stage_idx.reserve(compiled_outputs->stages.size());
 
-
-    auto stageDependsOn = [&](const std::vector<uint32_t>& direct_dependencies, uint32_t candidate_stage_idx) {
-        std::unordered_set<uint32_t> visited;
-        std::function<bool(uint32_t)> visit = [&](uint32_t stage_idx) -> bool {
-            if (stage_idx == candidate_stage_idx) {
-                return true;
-            }
-            if (stage_idx >= stampedStages.size() || !visited.insert(stage_idx).second) {
-                return false;
-            }
-            for (uint32_t dep : stampedStages[stage_idx].dependency_stage_indices) {
-                if (visit(dep)) {
-                    return true;
-                }
-            }
-            return false;
-        };
-
-        for (uint32_t dep : direct_dependencies) {
-            if (visit(dep)) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    auto purePaddedRaggedExtentAlias = [&](const CompiledExecutionStage& stage)
-        -> std::optional<std::pair<uint32_t, uint32_t>> {
-        if (stage.kind != CompiledExecutionStage::Kind::FusedKernel || stage.outputs.size() != 1 ||
-            stage.outputs[0].local_node_idx >= stage.expr.nodes.size()) {
-            return std::nullopt;
-        }
-        const ExprNode& marker = stage.expr.nodes[stage.outputs[0].local_node_idx];
-        if (marker.op != ExprOp::RAGGED_VALUEWISE_EXTENT || marker.lhs >= stage.expr.nodes.size() ||
-            marker.rhs >= stage.expr.nodes.size()) {
-            return std::nullopt;
-        }
-        size_t non_input_nodes = 0;
-        for (const ExprNode& node : stage.expr.nodes) {
-            if (node.op != ExprOp::INPUT) {
-                ++non_input_nodes;
-            }
-        }
-        if (non_input_nodes != 1) {
-            return std::nullopt;
-        }
-        const ExprNode& values_input = stage.expr.nodes[marker.lhs];
-        const ExprNode& offsets_input = stage.expr.nodes[marker.rhs];
-        if (values_input.op != ExprOp::INPUT || offsets_input.op != ExprOp::INPUT ||
-            values_input.input_slot >= stage.input_value_ids.size() || offsets_input.input_slot >= stage.input_value_ids.size()) {
-            return std::nullopt;
-        }
-        return std::pair<uint32_t, uint32_t>{stage.input_value_ids[values_input.input_slot],
-                                              stage.input_value_ids[offsets_input.input_slot]};
-    };
-
-    std::function<void(uint32_t)> ensurePackedValue;
-    ensurePackedValue = [&](uint32_t value_id) {
-        if (values.contains(value_id)) {
-            return;
-        }
-
-        auto alias_it = alias_by_value_id.find(value_id);
-        if (alias_it != alias_by_value_id.end()) {
-            ensurePackedValue(alias_it->second.source_value_id);
-            applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
-            if (values.contains(value_id)) {
-                return;
-            }
-        }
-
-        auto authoritative_it = authoritative_padded_key_by_value_id.find(value_id);
-        if (authoritative_it == authoritative_padded_key_by_value_id.end()) {
-            throw std::runtime_error("Missing logical packed value and no retained padded-ragged representation is available.");
-        }
-        const uint64_t key = authoritative_it->second;
-        auto padded_it = padded_ragged_values.find(key);
-        auto producer_it = padded_producer_stage_by_key.find(key);
-        if (padded_it == padded_ragged_values.end() || producer_it == padded_producer_stage_by_key.end() ||
-            !padded_it->second.value) {
-            throw std::runtime_error("Retained padded-ragged value is missing its physical value or producer stage.");
-        }
-
-        const CompiledPaddedRaggedSequenceLayout& layout = padded_it->second.representation.layout;
-        Tensor packed;
-        auto preallocated_it = direct_preallocated_final_by_value_id.find(value_id);
-        if (preallocated_it != direct_preallocated_final_by_value_id.end()) {
-            packed = preallocated_it->second;
-        } else {
-            auto source_preallocated_it = preallocated_outputs_by_source_value_id.find(value_id);
-            if (source_preallocated_it != preallocated_outputs_by_source_value_id.end()) {
-                packed = source_preallocated_it->second;
-                packed.reshape({layout.max_total_values, layout.channels});
-            } else {
-                Tensor storage = padded_it->second.value->getPaddedValuesStorage();
-                packed = Tensor(storage.getPlacement(),
-                                TensorDescriptor(layout.values_dtype, {layout.max_total_values, layout.channels}));
-            }
-        }
-        if (packed.getDataType() != layout.values_dtype ||
-            packed.getDimensions() != std::vector<uint64_t>({layout.max_total_values, layout.channels})) {
-            throw std::runtime_error("Preallocated padded-ragged exit tensor does not match the logical packed layout.");
-        }
-
-        const uint32_t unpack_stage_idx = static_cast<uint32_t>(stampedStages.size());
-        std::shared_ptr<StampedPaddedRaggedUnpack> unpack =
-            std::make_shared<StampedPaddedRaggedUnpack>(layout,
-                                                       padded_it->second.representation.width_capacities,
-                                                       padded_it->second.value,
-                                                       packed,
-                                                       stream);
-        stampedStages.emplace_back(unpack, std::vector<uint32_t>{producer_it->second}, 0);
-        values[value_id] = packed;
-        producer_stage_by_value_id[value_id] = unpack_stage_idx;
-
-        if (!aliased_preallocated_tensor_ids.empty()) {
-            while (external_read_tensor_ids_by_stage.size() < stampedStages.size()) {
-                external_read_tensor_ids_by_stage.emplace_back();
-                preallocated_write_tensor_ids_by_stage.emplace_back();
-            }
-            if (aliased_preallocated_tensor_ids.contains(packed.getTensorId())) {
-                appendUniqueTensorId(preallocated_write_tensor_ids_by_stage[unpack_stage_idx], packed.getTensorId());
-            }
-        }
-    };
-
-    auto ensurePaddedValue = [&](uint32_t value_id,
-                                 const CompiledPaddedRaggedValueRepresentation& representation,
-                                 const Tensor& offsets_tensor) -> RuntimePaddedRaggedValue& {
-        const uint64_t key = paddedRaggedRepresentationKey(value_id, representation.offsets_value_id);
-        auto existing_it = padded_ragged_values.find(key);
-        if (existing_it != padded_ragged_values.end()) {
-            if (existing_it->second.representation != representation || !existing_it->second.value) {
-                throw std::runtime_error("Retained padded value has a conflicting physical representation.");
-            }
-            return existing_it->second;
-        }
-
-        ensurePackedValue(value_id);
-        auto packed_it = values.find(value_id);
-        if (packed_it == values.end() || !runtimeInputIsTensor(packed_it->second)) {
-            throw std::runtime_error("Padded-region entry requires a materialized packed tensor value.");
-        }
-        // The pack reads dense storage: a span value enters through its dense copy.
-        const DenseValue packed_dense = denseTensorForValue(value_id);
-        Tensor packed_values = packed_dense.tensor;
-        const std::vector<uint64_t> expected_dims{representation.layout.max_total_values,
-                                                  representation.layout.channels};
-        if (packed_values.getDataType() != representation.layout.values_dtype ||
-            packed_values.getDimensions() != expected_dims) {
-            throw std::runtime_error("Packed-region entry tensor does not match its padded representation.");
-        }
-        std::shared_ptr<PaddedRaggedSequence> padded =
-            makePaddedRaggedValue(representation, offsets_tensor, packed_values.getPlacement());
-
-        std::vector<uint32_t> dependencies;
-        if (packed_dense.stage_index.has_value()) {
-            dependencies.push_back(packed_dense.stage_index.value());
-        }
-        auto offsets_producer_it = producer_stage_by_value_id.find(representation.offsets_value_id);
-        if (offsets_producer_it != producer_stage_by_value_id.end() &&
-            std::find(dependencies.begin(), dependencies.end(), offsets_producer_it->second) == dependencies.end()) {
-            dependencies.push_back(offsets_producer_it->second);
-        }
-        std::sort(dependencies.begin(), dependencies.end());
-
-        const uint32_t pack_stage_idx = static_cast<uint32_t>(stampedStages.size());
-        std::shared_ptr<StampedPaddedRaggedPack> pack =
-            std::make_shared<StampedPaddedRaggedPack>(representation.layout,
-                                                     representation.width_capacities,
-                                                     packed_values,
-                                                     padded,
-                                                     stream);
-        stampedStages.emplace_back(pack, std::move(dependencies), 0);
-        auto [it, inserted] = padded_ragged_values.emplace(
-            key, RuntimePaddedRaggedValue{padded, representation});
-        if (!inserted) {
-            throw std::runtime_error("Padded-region entry was materialized more than once.");
-        }
-        padded_producer_stage_by_key[key] = pack_stage_idx;
-
-        if (!aliased_preallocated_tensor_ids.empty() &&
-            !packed_dense.stage_index.has_value() &&
-            aliased_preallocated_tensor_ids.contains(packed_values.getTensorId())) {
-            while (external_read_tensor_ids_by_stage.size() < stampedStages.size()) {
-                external_read_tensor_ids_by_stage.emplace_back();
-                preallocated_write_tensor_ids_by_stage.emplace_back();
-            }
-            appendUniqueTensorId(external_read_tensor_ids_by_stage[pack_stage_idx], packed_values.getTensorId());
-        }
-        return it->second;
-    };
-
     applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
-
-    struct PackedTailSanitizationBinding {
-        uint64_t tensor_id = 0;
-        uint64_t total_num_elements = 0;
-        uint64_t offsets_tensor_id = 0;
-        uint64_t offsets_total_num_elements = 0;
-        uint64_t producer_generation = 0;
-        uint64_t ragged_batch_size = 0;
-        uint64_t packed_row_capacity = 0;
-        uint32_t stage_index = 0;
-        std::shared_ptr<StampedSanitizePackedTail> stage;
-    };
-    std::vector<PackedTailSanitizationBinding> packed_tail_sanitizations;
-
-    auto ensurePackedTailSanitized = [&](uint32_t value_id,
-                                         uint32_t offsets_value_id,
-                                         const Tensor& tensor,
-                                         const Tensor& offsets,
-                                         uint64_t ragged_batch_size,
-                                         uint64_t packed_row_capacity,
-                                         std::vector<uint32_t>& consumer_dependencies,
-                                         uint64_t min_bucket_rows = 1) -> uint32_t {
-        if (ragged_batch_size == 0 || packed_row_capacity == 0) {
-            throw std::runtime_error("SANITIZE_PACKED_TAIL requires compiled packed-row metadata.");
-        }
-
-        auto producer_it = producer_stage_by_value_id.find(value_id);
-        const uint64_t producer_generation =
-            producer_it == producer_stage_by_value_id.end() ? 0 : static_cast<uint64_t>(producer_it->second) + 1;
-
-        for (const PackedTailSanitizationBinding& binding : packed_tail_sanitizations) {
-            const bool same_physical_generation =
-                binding.tensor_id == tensor.getTensorId() &&
-                binding.total_num_elements == tensor.getTotalNumElements() &&
-                binding.producer_generation == producer_generation;
-            if (!same_physical_generation) {
-                continue;
-            }
-            if (binding.offsets_tensor_id != offsets.getTensorId() ||
-                binding.offsets_total_num_elements != offsets.getTotalNumElements() ||
-                binding.ragged_batch_size != ragged_batch_size ||
-                binding.packed_row_capacity != packed_row_capacity) {
-                throw std::runtime_error(
-                    "One packed physical value cannot be sanitized against conflicting row-partition metadata.");
-            }
-            // A consumer that selects larger small buckets: the shared stage zeroes up to its buckets.
-            binding.stage->requireMinBucketRows(min_bucket_rows);
-            if (std::find(consumer_dependencies.begin(), consumer_dependencies.end(), binding.stage_index) ==
-                consumer_dependencies.end()) {
-                consumer_dependencies.push_back(binding.stage_index);
-            }
-            return binding.stage_index;
-        }
-
-        std::vector<uint32_t> sanitize_dependencies;
-        if (producer_it != producer_stage_by_value_id.end()) {
-            sanitize_dependencies.push_back(producer_it->second);
-        }
-        auto offsets_producer_it = producer_stage_by_value_id.find(offsets_value_id);
-        if (offsets_producer_it != producer_stage_by_value_id.end() &&
-            std::find(sanitize_dependencies.begin(), sanitize_dependencies.end(), offsets_producer_it->second) ==
-                sanitize_dependencies.end()) {
-            sanitize_dependencies.push_back(offsets_producer_it->second);
-        }
-        std::sort(sanitize_dependencies.begin(), sanitize_dependencies.end());
-
-        const uint32_t sanitize_stage_idx = static_cast<uint32_t>(stampedStages.size());
-        std::shared_ptr<StampedSanitizePackedTail> sanitize = std::make_shared<StampedSanitizePackedTail>(
-            tensor, offsets, ragged_batch_size, packed_row_capacity, stream, min_bucket_rows);
-        stampedStages.emplace_back(sanitize, std::move(sanitize_dependencies));
-        packed_tail_sanitizations.push_back(PackedTailSanitizationBinding{
-            .tensor_id = tensor.getTensorId(),
-            .total_num_elements = tensor.getTotalNumElements(),
-            .offsets_tensor_id = offsets.getTensorId(),
-            .offsets_total_num_elements = offsets.getTotalNumElements(),
-            .producer_generation = producer_generation,
-            .ragged_batch_size = ragged_batch_size,
-            .packed_row_capacity = packed_row_capacity,
-            .stage_index = sanitize_stage_idx,
-            .stage = sanitize,
-        });
-        if (std::find(consumer_dependencies.begin(), consumer_dependencies.end(), sanitize_stage_idx) ==
-            consumer_dependencies.end()) {
-            consumer_dependencies.push_back(sanitize_stage_idx);
-        }
-        return sanitize_stage_idx;
-    };
-
-    struct PaddedTailSanitizationBinding {
-        uint64_t tensor_id = 0;
-        uint64_t total_num_elements = 0;
-        uint64_t offsets_tensor_id = 0;
-        uint64_t offsets_total_num_elements = 0;
-        uint32_t producer_stage_index = UINT32_MAX;
-        CompiledPaddedRaggedSequenceLayout layout;
-        std::vector<uint64_t> width_capacities;
-        uint32_t stage_index = 0;
-    };
-    std::vector<PaddedTailSanitizationBinding> padded_tail_sanitizations;
-
-    auto ensurePaddedTailSanitized = [&](const std::shared_ptr<PaddedRaggedSequence>& padded_value,
-                                         const CompiledPaddedRaggedValueRepresentation& representation,
-                                         uint32_t producer_stage_index,
-                                         const Tensor& offsets,
-                                         std::vector<uint32_t>& consumer_dependencies) -> uint32_t {
-        if (!padded_value) {
-            throw std::runtime_error("SANITIZE_PADDED_RAGGED_TAIL requires a physical padded value.");
-        }
-        if (producer_stage_index >= stampedStages.size()) {
-            throw std::runtime_error("SANITIZE_PADDED_RAGGED_TAIL requires the padded producer to precede sanitation.");
-        }
-        if (representation.width_capacities.empty()) {
-            throw std::runtime_error("SANITIZE_PADDED_RAGGED_TAIL requires a placement-time width family.");
-        }
-
-        const Tensor storage = padded_value->getPaddedValuesStorage();
-        const Tensor canonical_offsets = padded_value->getRowOffsets();
-        const PaddedRaggedSequencePlan& plan = padded_value->getPlan();
-        const CompiledPaddedRaggedSequenceLayout& layout = representation.layout;
-        if (canonical_offsets.getTensorId() != offsets.getTensorId() ||
-            canonical_offsets.getTotalNumElements() != offsets.getTotalNumElements()) {
-            throw std::runtime_error(
-                "SANITIZE_PADDED_RAGGED_TAIL padded value does not use the requested canonical offsets slice.");
-        }
-        if (plan.valuesDataType != layout.values_dtype || plan.offsetsDataType != layout.offset_dtype ||
-            plan.batchSize != layout.batch_size || plan.maxTotalValues != layout.max_total_values ||
-            plan.maxValuesPerRow != layout.max_values_per_row || plan.channels != layout.channels) {
-            throw std::runtime_error(
-                "SANITIZE_PADDED_RAGGED_TAIL physical value does not match its compiler representation.");
-        }
-
-        // The producer stage is part of the identity intentionally. A later
-        // producer may reuse the same allocation/slice, but that is a new
-        // physical generation whose inactive tail is undefined again.
-        for (const PaddedTailSanitizationBinding& binding : padded_tail_sanitizations) {
-            const bool same_physical_generation =
-                binding.tensor_id == storage.getTensorId() &&
-                binding.total_num_elements == storage.getTotalNumElements() &&
-                binding.producer_stage_index == producer_stage_index;
-            if (!same_physical_generation) {
-                continue;
-            }
-            if (binding.offsets_tensor_id != offsets.getTensorId() ||
-                binding.offsets_total_num_elements != offsets.getTotalNumElements() || binding.layout != layout ||
-                binding.width_capacities != representation.width_capacities) {
-                throw std::runtime_error(
-                    "One padded physical generation cannot be sanitized against conflicting ragged representation metadata.");
-            }
-            if (std::find(consumer_dependencies.begin(), consumer_dependencies.end(), binding.stage_index) ==
-                consumer_dependencies.end()) {
-                consumer_dependencies.push_back(binding.stage_index);
-            }
-            return binding.stage_index;
-        }
-
-        std::vector<uint32_t> sanitize_dependencies{producer_stage_index};
-        auto offsets_producer_it = producer_stage_by_value_id.find(representation.offsets_value_id);
-        if (offsets_producer_it != producer_stage_by_value_id.end() &&
-            std::find(sanitize_dependencies.begin(), sanitize_dependencies.end(), offsets_producer_it->second) ==
-                sanitize_dependencies.end()) {
-            sanitize_dependencies.push_back(offsets_producer_it->second);
-        }
-        std::sort(sanitize_dependencies.begin(), sanitize_dependencies.end());
-
-        const uint32_t sanitize_stage_idx = static_cast<uint32_t>(stampedStages.size());
-        auto sanitize = std::make_shared<StampedSanitizePaddedRaggedTail>(
-            padded_value, representation.width_capacities, stream);
-        stampedStages.emplace_back(sanitize, std::move(sanitize_dependencies));
-        padded_tail_sanitizations.push_back(PaddedTailSanitizationBinding{
-            .tensor_id = storage.getTensorId(),
-            .total_num_elements = storage.getTotalNumElements(),
-            .offsets_tensor_id = offsets.getTensorId(),
-            .offsets_total_num_elements = offsets.getTotalNumElements(),
-            .producer_stage_index = producer_stage_index,
-            .layout = layout,
-            .width_capacities = representation.width_capacities,
-            .stage_index = sanitize_stage_idx,
-        });
-        if (std::find(consumer_dependencies.begin(), consumer_dependencies.end(), sanitize_stage_idx) ==
-            consumer_dependencies.end()) {
-            consumer_dependencies.push_back(sanitize_stage_idx);
-        }
-        return sanitize_stage_idx;
-    };
 
     for (size_t stage_idx = 0; stage_idx < compiled_outputs->stages.size(); ++stage_idx) {
         const CompiledExecutionStage& stage = compiled_outputs->stages.at(stage_idx);
@@ -12816,404 +9841,10 @@ StampedExecutionPlan FusedEquation::stampImpl(
 
         // Row-partition carrier shape is a runtime physical contract, not
         // output-shape metadata or FLOP telemetry. Validate it at the real
-        // execution-plan stamping boundary, before any ragged marker can be
-        // elided as a retained padded alias.
+        // execution-plan stamping boundary.
         validateRaggedValuewiseExtentCarriersForStamp(stage, values);
 
-        const std::optional<std::pair<uint32_t, uint32_t>> extent_alias = purePaddedRaggedExtentAlias(stage);
-        if (extent_alias.has_value()) {
-            const auto output_representation_it =
-                compiled_outputs->padded_ragged_values.find(
-                    paddedRaggedRepresentationKey(stage.outputs[0].value_id, extent_alias->second));
-            if (output_representation_it != compiled_outputs->padded_ragged_values.end()) {
-                const auto [source_value_id, offsets_value_id] = extent_alias.value();
-                const uint64_t source_key = paddedRaggedRepresentationKey(source_value_id, offsets_value_id);
-                auto source_it = padded_ragged_values.find(source_key);
-                // Elide the metadata marker only when the source currently
-                // exists solely in retained padded form. If packed storage is
-                // already available (for example a root/output branch), keep
-                // that packed branch packed instead of manufacturing a needless
-                // padded exit later.
-                if (source_it != padded_ragged_values.end() && !values.contains(source_value_id)) {
-                    auto source_producer_it = padded_producer_stage_by_key.find(source_key);
-                    if (source_producer_it == padded_producer_stage_by_key.end()) {
-                        throw std::runtime_error(
-                            "Retained padded extent-marker source is missing its producer stage.");
-                    }
-                    const uint64_t output_key = paddedRaggedRepresentationKey(stage.outputs[0].value_id, offsets_value_id);
-                    if (padded_ragged_values.contains(output_key) ||
-                        authoritative_padded_key_by_value_id.contains(stage.outputs[0].value_id)) {
-                        throw std::runtime_error("Extent-marker padded output was produced more than once.");
-                    }
-                    padded_ragged_values.emplace(
-                        output_key,
-                        RuntimePaddedRaggedValue{source_it->second.value, output_representation_it->second});
-                    padded_producer_stage_by_key[output_key] = source_producer_it->second;
-                    authoritative_padded_key_by_value_id[stage.outputs[0].value_id] = output_key;
-                    values.erase(stage.outputs[0].value_id);
-                    producer_stage_by_value_id.erase(stage.outputs[0].value_id);
-                    applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
-                    continue;
-                }
-                // The compiler records padded representation capability even
-                // for a packed region entry. If that capability has not become
-                // authoritative yet, execute the metadata marker normally on
-                // the packed value; a later compatible consumer will insert
-                // the single entry pack at its actual representation boundary.
-            }
-        }
-
-        auto t8b_stage_it = compiled_outputs->padded_ragged_fused_stage_offsets.find(static_cast<uint32_t>(stage_idx));
-        if (t8b_stage_it != compiled_outputs->padded_ragged_fused_stage_offsets.end()) {
-            if (stage.kind != CompiledExecutionStage::Kind::FusedKernel || !stage.flat || stage.outputs.size() != 1 ||
-                stage.input_value_ids.size() != stage.expr.inputs.size()) {
-                throw std::runtime_error("Padded-ragged fused-stage metadata points at an invalid stage.");
-            }
-            const uint32_t offsets_value_id = t8b_stage_it->second;
-            ensurePackedValue(offsets_value_id);
-            auto offsets_it = values.find(offsets_value_id);
-            if (offsets_it == values.end() || !std::holds_alternative<Tensor>(offsets_it->second)) {
-                throw std::runtime_error(
-                    "Padded-ragged pointwise stage is missing canonical row offsets (a tensor, not a strided view).");
-            }
-            Tensor offsets_tensor = std::get<Tensor>(offsets_it->second);
-
-            const auto first_output_rep_it = compiled_outputs->padded_ragged_values.find(
-                paddedRaggedRepresentationKey(stage.outputs.front().value_id, offsets_value_id));
-            if (first_output_rep_it == compiled_outputs->padded_ragged_values.end()) {
-                throw std::runtime_error("Padded-ragged pointwise output is missing its compiler representation.");
-            }
-            const CompiledPaddedRaggedValueRepresentation anchor_representation = first_output_rep_it->second;
-            const CompiledPaddedRaggedSequenceLayout& anchor_layout = anchor_representation.layout;
-            if (anchor_layout.channels == 0 || anchor_layout.batch_size == 0 || anchor_representation.width_capacities.empty()) {
-                throw std::runtime_error("Padded-ragged pointwise representation is structurally incomplete.");
-            }
-
-            std::vector<PaddedRaggedPointwiseInputAccess> input_access(
-                stage.input_value_ids.size(), PaddedRaggedPointwiseInputAccess::ScalarTensor);
-            std::vector<RuntimeInputValue> static_inputs(stage.input_value_ids.size(), RuntimeInputValue{0.0F});
-            std::vector<std::shared_ptr<PaddedRaggedSequence>> padded_inputs(stage.input_value_ids.size(), nullptr);
-            std::vector<std::optional<CompiledPaddedRaggedValueRepresentation>> requested_padded_inputs(
-                stage.input_value_ids.size());
-            bool padded_compatible = true;
-
-            auto structuralInputRepresentation = [&](DataType dtype) {
-                CompiledPaddedRaggedValueRepresentation representation = anchor_representation;
-                representation.layout.values_dtype = dtype;
-                return representation;
-            };
-
-            for (size_t input_idx = 0; input_idx < stage.input_value_ids.size(); ++input_idx) {
-                const uint32_t value_id = stage.input_value_ids[input_idx];
-                const NamedInput::Kind input_kind = stage.expr.inputs[input_idx].kind;
-                if (value_id == offsets_value_id && input_kind == NamedInput::Kind::Tensor) {
-                    input_access[input_idx] = PaddedRaggedPointwiseInputAccess::MetadataTensor;
-                    static_inputs[input_idx] = offsets_tensor;
-                    continue;
-                }
-                if (input_kind != NamedInput::Kind::Tensor) {
-                    ensurePackedValue(value_id);
-                    auto value_it = values.find(value_id);
-                    if (value_it == values.end()) {
-                        throw std::runtime_error("Padded pointwise fused stage is missing a runtime scalar input.");
-                    }
-                    static_inputs[input_idx] = value_it->second;
-                    input_access[input_idx] = PaddedRaggedPointwiseInputAccess::ScalarTensor;
-                    continue;
-                }
-
-                const uint64_t key = paddedRaggedRepresentationKey(value_id, offsets_value_id);
-                auto retained_it = padded_ragged_values.find(key);
-                if (retained_it != padded_ragged_values.end()) {
-                    const CompiledPaddedRaggedValueRepresentation& representation = retained_it->second.representation;
-                    if (representation.offsets_value_id != offsets_value_id ||
-                        representation.layout.values_dtype != stage.flat->input_dtypes[input_idx] ||
-                        representation.layout.offset_dtype != anchor_layout.offset_dtype ||
-                        representation.layout.batch_size != anchor_layout.batch_size ||
-                        representation.layout.max_total_values != anchor_layout.max_total_values ||
-                        representation.layout.max_values_per_row != anchor_layout.max_values_per_row ||
-                        representation.layout.channels != anchor_layout.channels ||
-                        representation.width_capacities != anchor_representation.width_capacities) {
-                        padded_compatible = false;
-                        break;
-                    }
-                    input_access[input_idx] = PaddedRaggedPointwiseInputAccess::PaddedValue;
-                    padded_inputs[input_idx] = retained_it->second.value;
-                    continue;
-                }
-
-                ensurePackedValue(value_id);
-                auto value_it = values.find(value_id);
-                // A strided span takes the ordinary fused path, which reads its strides in place.
-                if (value_it == values.end() || !std::holds_alternative<Tensor>(value_it->second)) {
-                    padded_compatible = false;
-                    break;
-                }
-                Tensor tensor = std::get<Tensor>(value_it->second);
-                if (tensor.getDataType() != stage.flat->input_dtypes[input_idx]) {
-                    padded_compatible = false;
-                    break;
-                }
-                const std::vector<uint64_t>& dims = tensor.getDimensions();
-                if (dims == std::vector<uint64_t>({anchor_layout.max_total_values, anchor_layout.channels})) {
-                    CompiledPaddedRaggedValueRepresentation representation = structuralInputRepresentation(tensor.getDataType());
-                    requested_padded_inputs[input_idx] = std::move(representation);
-                    input_access[input_idx] = PaddedRaggedPointwiseInputAccess::PaddedValue;
-                } else if (dims == std::vector<uint64_t>({anchor_layout.channels}) ||
-                           dims == std::vector<uint64_t>({1, anchor_layout.channels})) {
-                    input_access[input_idx] = PaddedRaggedPointwiseInputAccess::ChannelBroadcast;
-                    static_inputs[input_idx] = tensor;
-                } else if (tensor.getTotalNumElements() == 1) {
-                    input_access[input_idx] = PaddedRaggedPointwiseInputAccess::ScalarTensor;
-                    static_inputs[input_idx] = tensor;
-                } else {
-                    padded_compatible = false;
-                    break;
-                }
-            }
-
-            bool has_padded_operand = false;
-            for (size_t input_idx = 0; input_idx < padded_inputs.size(); ++input_idx) {
-                if (padded_inputs[input_idx] || requested_padded_inputs[input_idx].has_value()) {
-                    has_padded_operand = true;
-                    break;
-                }
-            }
-            if (!has_padded_operand) {
-                // Backward compiler region discovery may conservatively reach a
-                // bias/scalar producer. Without an actual full-shape ragged
-                // operand there is no selected W to inherit, so keep that stage
-                // on the ordinary packed/dense path.
-                padded_compatible = false;
-            }
-
-            // An otherwise valuewise expression can contain a broadcast shape we
-            // have not declared compatible yet (for example per-packed-row [M,1]).
-            // In that case preserve correctness by taking the existing packed
-            // boundary rather than guessing at padded semantics.
-            if (padded_compatible) {
-                std::vector<uint32_t> dependencies;
-                std::vector<uint64_t> external_reads;
-                for (size_t input_idx = 0; input_idx < stage.input_value_ids.size(); ++input_idx) {
-                    const uint32_t value_id = stage.input_value_ids[input_idx];
-                    if (requested_padded_inputs[input_idx].has_value()) {
-                        RuntimePaddedRaggedValue& padded = ensurePaddedValue(
-                            value_id, requested_padded_inputs[input_idx].value(), offsets_tensor);
-                        padded_inputs[input_idx] = padded.value;
-                    }
-                    if (input_access[input_idx] == PaddedRaggedPointwiseInputAccess::PaddedValue) {
-                        const uint64_t key = paddedRaggedRepresentationKey(value_id, offsets_value_id);
-                        auto producer_it = padded_producer_stage_by_key.find(key);
-                        if (producer_it == padded_producer_stage_by_key.end()) {
-                            throw std::runtime_error("Retained padded input is missing its producer stage.");
-                        }
-                        if (std::find(dependencies.begin(), dependencies.end(), producer_it->second) == dependencies.end()) {
-                            dependencies.push_back(producer_it->second);
-                        }
-                        continue;
-                    }
-                    auto producer_it = producer_stage_by_value_id.find(value_id);
-                    if (producer_it != producer_stage_by_value_id.end()) {
-                        if (std::find(dependencies.begin(), dependencies.end(), producer_it->second) == dependencies.end()) {
-                            dependencies.push_back(producer_it->second);
-                        }
-                    } else if (std::holds_alternative<Tensor>(static_inputs[input_idx])) {
-                        const uint64_t tensor_id = std::get<Tensor>(static_inputs[input_idx]).getTensorId();
-                        if (aliased_preallocated_tensor_ids.contains(tensor_id)) {
-                            appendUniqueTensorId(external_reads, tensor_id);
-                        }
-                    } else if (runtimeInputIsTensorScalarBinding(static_inputs[input_idx])) {
-                        const uint64_t tensor_id = runtimeInputTensorScalarBinding(static_inputs[input_idx]).buffer.getTensorId();
-                        if (aliased_preallocated_tensor_ids.contains(tensor_id)) {
-                            appendUniqueTensorId(external_reads, tensor_id);
-                        }
-                    }
-                }
-                std::sort(dependencies.begin(), dependencies.end());
-
-                std::shared_ptr<PaddedRaggedSequence> first_padded_input;
-                for (const auto& input : padded_inputs) {
-                    if (input) {
-                        first_padded_input = input;
-                        break;
-                    }
-                }
-                if (!first_padded_input) {
-                    throw std::runtime_error("Padded pointwise stage has no physical ragged operand after classification.");
-                }
-
-                std::vector<std::shared_ptr<PaddedRaggedSequence>> padded_outputs;
-                padded_outputs.reserve(stage.outputs.size());
-                for (const CompiledStageOutput& output : stage.outputs) {
-                    auto representation_it = compiled_outputs->padded_ragged_values.find(
-                        paddedRaggedRepresentationKey(output.value_id, offsets_value_id));
-                    if (representation_it == compiled_outputs->padded_ragged_values.end()) {
-                        throw std::runtime_error("Padded pointwise output is missing its retained representation.");
-                    }
-                    const CompiledPaddedRaggedValueRepresentation& representation = representation_it->second;
-                    if (representation.layout.batch_size != anchor_layout.batch_size ||
-                        representation.layout.max_total_values != anchor_layout.max_total_values ||
-                        representation.layout.max_values_per_row != anchor_layout.max_values_per_row ||
-                        representation.layout.channels != anchor_layout.channels ||
-                        representation.width_capacities != anchor_representation.width_capacities) {
-                        throw std::runtime_error("Padded pointwise outputs must preserve one padded row-partition layout.");
-                    }
-                    padded_outputs.push_back(makePaddedRaggedValue(
-                        representation, offsets_tensor, first_padded_input->getPaddedValuesStorage().getPlacement()));
-                }
-
-                PhysicalExecutionStage physical_stage;
-                physical_stage.kind = PhysicalExecutionStage::Kind::FusedKernel;
-                physical_stage.expr = stage.expr;
-                physical_stage.input_value_ids = stage.input_value_ids;
-                physical_stage.outputs = stage.outputs;
-                std::shared_ptr<CompiledEquation> padded_kernel = EquationCompiler::compilePaddedRaggedPointwiseStage(
-                    physical_stage,
-                    compiled_outputs->signature,
-                    input_access,
-                    anchor_layout.batch_size,
-                    anchor_layout.channels);
-                std::vector<std::string> input_names;
-                input_names.reserve(stage.expr.inputs.size());
-                for (const NamedInput& input : stage.expr.inputs) {
-                    input_names.push_back(input.name);
-                }
-
-                std::vector<std::vector<uint64_t>> logical_input_dims;
-                logical_input_dims.reserve(stage.input_value_ids.size());
-                for (size_t input_idx = 0; input_idx < stage.input_value_ids.size(); ++input_idx) {
-                    if (input_access[input_idx] == PaddedRaggedPointwiseInputAccess::PaddedValue) {
-                        logical_input_dims.push_back({anchor_layout.max_total_values, anchor_layout.channels});
-                    } else {
-                        logical_input_dims.push_back(runtimeInputDims(static_inputs[input_idx]));
-                    }
-                }
-                const uint64_t stage_flops = bestEffortComputeStageFlops(stage, logical_input_dims);
-                const uint64_t logical_stage_flops = bestEffortComputeLogicalStageFlops(stage, logical_input_dims);
-                std::unordered_set<uint32_t> padded_value_input_slots;
-                for (uint32_t input_idx = 0; input_idx < input_access.size(); ++input_idx) {
-                    if (input_access[input_idx] == PaddedRaggedPointwiseInputAccess::PaddedValue) {
-                        padded_value_input_slots.insert(input_idx);
-                    }
-                }
-                const std::optional<RaggedFusedStageFlopModelSpec> ragged_flop_model =
-                    bestEffortComputeActiveExtentFusedStageFlopModel(stage.expr,
-                                                                     logical_input_dims,
-                                                                     stage.outputs,
-                                                                     anchor_layout.max_total_values,
-                                                                     padded_value_input_slots);
-                const std::optional<RaggedFusedStageFlopModelSpec> logical_ragged_flop_model =
-                    bestEffortComputeActiveExtentFusedStageFlopModel(stage.expr,
-                                                                     logical_input_dims,
-                                                                     stage.outputs,
-                                                                     anchor_layout.max_total_values,
-                                                                     padded_value_input_slots,
-                                                                     stage.logical_node_multiplicities);
-                const std::optional<RaggedFusedStageByteModelSpec> logical_ragged_byte_model =
-                    bestEffortComputeActiveExtentFusedStageLogicalByteModel(stage.expr,
-                                                                            logical_input_dims,
-                                                                            stage.outputs,
-                                                                            anchor_layout.max_total_values,
-                                                                            padded_value_input_slots,
-                                                                            stage.logical_node_multiplicities);
-                std::optional<RuntimeRaggedFusedFlopAccounting> runtime_flop_accounting;
-                if (ragged_flop_model.has_value()) {
-                    runtime_flop_accounting = RuntimeRaggedFusedFlopAccounting{
-                        .row_partition_offsets = offsets_tensor,
-                        .batch_size = anchor_layout.batch_size,
-                        .max_active_values = anchor_layout.max_total_values,
-                        .flops_per_active_value = ragged_flop_model->flops_per_active_value,
-                        .fixed_flops_when_nonempty = ragged_flop_model->fixed_flops_when_nonempty,
-                    };
-                }
-
-                std::optional<RuntimeRaggedFusedFlopAccounting> logical_runtime_flop_accounting;
-                if (logical_ragged_flop_model.has_value()) {
-                    logical_runtime_flop_accounting = RuntimeRaggedFusedFlopAccounting{
-                        .row_partition_offsets = offsets_tensor,
-                        .batch_size = anchor_layout.batch_size,
-                        .max_active_values = anchor_layout.max_total_values,
-                        .flops_per_active_value = logical_ragged_flop_model->flops_per_active_value,
-                        .fixed_flops_when_nonempty = logical_ragged_flop_model->fixed_flops_when_nonempty,
-                    };
-                }
-                std::optional<RuntimeRaggedFusedByteAccounting> logical_runtime_byte_accounting;
-                if (logical_ragged_byte_model.has_value()) {
-                    logical_runtime_byte_accounting = RuntimeRaggedFusedByteAccounting{
-                        .row_partition_offsets = offsets_tensor,
-                        .batch_size = anchor_layout.batch_size,
-                        .max_active_values = anchor_layout.max_total_values,
-                        .bytes_per_active_value = logical_ragged_byte_model->bytes_per_active_value,
-                        .fixed_bytes_when_nonempty = logical_ragged_byte_model->fixed_bytes_when_nonempty,
-                    };
-                }
-
-                const uint32_t pointwise_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                std::shared_ptr<StampedPaddedRaggedPointwise> stamped_pointwise =
-                    std::make_shared<StampedPaddedRaggedPointwise>(padded_kernel,
-                                                                  std::move(input_names),
-                                                                  input_access,
-                                                                  static_inputs,
-                                                                  padded_inputs,
-                                                                  padded_outputs,
-                                                                  anchor_representation.width_capacities,
-                                                                  stream);
-                stampedStages.emplace_back(stamped_pointwise,
-                                             std::move(dependencies),
-                                             stage_flops,
-                                             std::move(runtime_flop_accounting),
-                                             logical_stage_flops,
-                                             std::move(logical_runtime_flop_accounting),
-                                             std::move(logical_runtime_byte_accounting));
-#ifdef THOR_DEBUG
-                stampedStages.back().execution_provenance = stage.execution_provenance;
-#endif
-
-                for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                    const CompiledStageOutput& output = stage.outputs[output_idx];
-                    const auto representation_it = compiled_outputs->padded_ragged_values.find(
-                        paddedRaggedRepresentationKey(output.value_id, offsets_value_id));
-                    const uint64_t output_key = paddedRaggedRepresentationKey(output.value_id, offsets_value_id);
-                    if (padded_ragged_values.contains(output_key) ||
-                        authoritative_padded_key_by_value_id.contains(output.value_id)) {
-                        throw std::runtime_error("Padded pointwise output was produced more than once.");
-                    }
-                    padded_ragged_values.emplace(
-                        output_key,
-                        RuntimePaddedRaggedValue{padded_outputs[output_idx], representation_it->second});
-                    padded_producer_stage_by_key[output_key] = pointwise_stage_idx;
-                    authoritative_padded_key_by_value_id[output.value_id] = output_key;
-                    values.erase(output.value_id);
-                    producer_stage_by_value_id.erase(output.value_id);
-                }
-
-                if (!aliased_preallocated_tensor_ids.empty()) {
-                    while (external_read_tensor_ids_by_stage.size() < stampedStages.size()) {
-                        external_read_tensor_ids_by_stage.emplace_back();
-                        preallocated_write_tensor_ids_by_stage.emplace_back();
-                    }
-                    for (uint64_t tensor_id : external_reads) {
-                        appendUniqueTensorId(external_read_tensor_ids_by_stage[pointwise_stage_idx], tensor_id);
-                    }
-                }
-                applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
-                continue;
-            }
-        }
-
         const uint32_t stamped_stage_begin = static_cast<uint32_t>(stampedStages.size());
-        const auto is_retained_ragged_input = [&](size_t input_idx) {
-            if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausal) return input_idx == 0;
-            if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardData) return input_idx == 1;
-            if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardFilter) return input_idx == 0 || input_idx == 1;
-            return false;
-        };
-        const bool is_logical_reduction_consumer =
-            stage.kind == CompiledExecutionStage::Kind::Reduction ||
-            stage.kind == CompiledExecutionStage::Kind::ArgMinMax ||
-            stage.kind == CompiledExecutionStage::Kind::SegmentedReduction ||
-            stage.kind == CompiledExecutionStage::Kind::ReduceMinMaxBackward;
-
         std::vector<RuntimeInputValue> stageInputs;
         stageInputs.reserve(stage.input_value_ids.size());
 
@@ -13222,31 +9853,7 @@ StampedExecutionPlan FusedEquation::stampImpl(
 
         for (size_t input_idx = 0; input_idx < stage.input_value_ids.size(); ++input_idx) {
             const uint32_t value_id = stage.input_value_ids[input_idx];
-            if (is_retained_ragged_input(input_idx)) {
-                // The logical values input may be authoritative only in padded
-                // form. Keep a placeholder in stageInputs; the ragged stage
-                // handles its physical input explicitly below.
-                stageInputs.emplace_back(0.0f);
-                continue;
-            }
-
-            // Consumer-responsibility contract: reductions are logical-value
-            // consumers, never padded-storage consumers. If an active-local producer
-            // exists only in retained [B,C,1,W] form, materialize its packed logical
-            // view here before the reduction sees it. ensurePackedValue() inserts the
-            // unpack without invalidating the authoritative padded sibling, so a dX
-            // branch may continue through retained backward stages while a parameter-
-            // gradient fanout exits through this reduction boundary.
-            //
-            // Generic non-retained consumers use the same packed materialization path;
-            // spelling the reduction case out here makes it an enforced ownership
-            // boundary rather than relying on undefined padded tails being benign.
             ensurePackedValue(value_id);
-            if (is_logical_reduction_consumer && authoritative_padded_key_by_value_id.contains(value_id) &&
-                !values.contains(value_id)) {
-                throw std::runtime_error(
-                    "Logical reduction consumer failed to materialize its retained ragged input as packed values.");
-            }
             auto it = values.find(value_id);
             if (it == values.end()) {
                 throw std::runtime_error("Missing input value for staged execution plan.");
@@ -13288,30 +9895,6 @@ StampedExecutionPlan FusedEquation::stampImpl(
                 stage_input_dtypes.push_back(std::nullopt);
             }
         }
-        if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausal) {
-            if (!stage.ragged_conv1d_causal || stage_input_dims.size() != 3) {
-                throw std::runtime_error("Ragged Conv1D stage is missing its logical physical-representation metadata.");
-            }
-            stage_input_dims[0] = {stage.ragged_conv1d_causal->max_active_values,
-                                   stage.ragged_conv1d_causal->input_channels};
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardData) {
-            if (!stage.ragged_conv1d_causal_backward_data || stage_input_dims.size() != 3) {
-                throw std::runtime_error(
-                    "Ragged Conv1D backward-data stage is missing its logical physical-representation metadata.");
-            }
-            stage_input_dims[1] = {stage.ragged_conv1d_causal_backward_data->max_active_values,
-                                   stage.ragged_conv1d_causal_backward_data->output_channels};
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardFilter) {
-            if (!stage.ragged_conv1d_causal_backward_filter || stage_input_dims.size() != 3) {
-                throw std::runtime_error(
-                    "Ragged Conv1D backward-filter stage is missing its logical physical-representation metadata.");
-            }
-            stage_input_dims[0] = {stage.ragged_conv1d_causal_backward_filter->max_active_values,
-                                   stage.ragged_conv1d_causal_backward_filter->input_channels};
-            stage_input_dims[1] = {stage.ragged_conv1d_causal_backward_filter->max_active_values,
-                                   stage.ragged_conv1d_causal_backward_filter->output_channels};
-        }
-
         std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
 
         std::vector<uint64_t> external_read_tensor_ids;
@@ -13341,2108 +9924,115 @@ StampedExecutionPlan FusedEquation::stampImpl(
         }
 
         switch (stage.kind) {
-            case CompiledExecutionStage::Kind::FusedKernel: {
-                if (stage.outputs.empty()) {
-                    throw std::runtime_error("Fused stage requires at least one output.");
-                }
-                // A stage that only copies its input in logical order is Thor's dense copy instead
-                // (denseCopySourceForFusedStage). The output is the same tensor the fused kernel would write.
-                if (const std::optional<StridedSpan> copy_source = denseCopySourceForFusedStage(stage, stageInputs);
-                    copy_source.has_value() && !ragged_fused_flop_model.has_value() &&
-                    !logical_ragged_fused_flop_model.has_value() && !logical_ragged_fused_byte_model.has_value()) {
-                    const CompiledStageOutput& stageOutput = stage.outputs[0];
-                    std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                    auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                    if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                        verifyRequestedOutputLayout(requested_it->second, output_dims);
-                        output_dims = requested_it->second;
-                    }
-                    uint64_t output_elements = 1;
-                    for (uint64_t dim : output_dims) {
-                        output_elements *= dim;
-                    }
-                    const DataType output_dtype = stage.outputDType(0);
-                    const TensorPlacement outputPlacement = pickStageOutputPlacement(stageInputs, values);
-                    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
-                    // A caller's output that the copy cannot write (another layout, or the source itself) goes to
-                    // the fused path, which checks it as before.
-                    const bool copies = !output_dims.empty() && output_elements == copy_source->getTotalNumElements() &&
-                                        outputPlacement == copy_source->getPlacement() &&
-                                        (!preallocated.has_value() ||
-                                         (preallocated->isInitialized() && preallocated->isDenseContiguous() &&
-                                          preallocated->getDataType() == output_dtype &&
-                                          preallocated->getDimensions() == output_dims &&
-                                          preallocated->getPlacement() == outputPlacement &&
-                                          preallocated->getTensorId() != copy_source->getSourceTensor().getTensorId()));
-                    if (copies) {
-                        std::optional<Tensor> temporary =
-                            preallocated.has_value()
-                                ? std::nullopt
-                                : planTemporaryForStageOutput(stageOutput, output_dtype, output_dims, outputPlacement);
-                        const Tensor outputTensor =
-                            preallocated.has_value()  ? preallocated.value()
-                            : temporary.has_value() ? temporary.value()
-                                                    : Tensor(outputPlacement, TensorDescriptor(output_dtype, output_dims));
-                        Tensor destination = outputTensor;
-                        destination.reshape(copy_source->getDimensions());
-                        values[stageOutput.value_id] = outputTensor;
-                        producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                        stampedStages.emplace_back(std::make_shared<StampedDenseCopy>(*copy_source, destination, stream),
-                                                   std::move(dependency_stage_indices),
-                                                   stage_flops,
-                                                   logical_stage_flops,
-                                                   logical_stage_bytes);
-                        break;
-                    }
-                }
-                std::vector<std::vector<uint64_t>> expected_output_dims(stage.outputs.size());
-                std::shared_ptr<CompiledEquation> compiledEq;
-
-                std::vector<uint64_t> resolved_output_dims;
-                const bool requires_broadcast = fusedStageRequiresBroadcastLaunch(
-                    stage, stageInputs, effectiveRequestedOutputShapes, backward_config.has_value(), resolved_output_dims);
-
-                if (!requires_broadcast) {
-                    for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                        std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, output_idx, stageInputs);
-                        auto requested_it = effectiveRequestedOutputShapes.find(stage.outputs[output_idx].name);
-                        if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                            if (!(stageInputs.empty() && output_dims.empty())) {
-                                verifyRequestedOutputLayout(requested_it->second, output_dims);
-                            }
-                            output_dims = requested_it->second;
-                        }
-                        expected_output_dims[output_idx] = std::move(output_dims);
-                    }
-                    compiledEq = selectFlatCompiledEquation(stage, compiled_outputs->signature, maxNumel(expected_output_dims));
-                } else {
-                    std::vector<ResolvedBroadcastGroup> groups = buildResolvedBroadcastGroups(stage, stageInputs);
-                    if (groups.empty()) {
-                        throw std::runtime_error("Fused stage expected at least one broadcast group.");
-                    }
-
-                    std::vector<SpecializedBroadcastGroup> specialized_groups;
-                    specialized_groups.reserve(groups.size());
-                    for (const ResolvedBroadcastGroup& group : groups) {
-                        specialized_groups.push_back(group.specialized);
-                        for (uint32_t output_idx : group.specialized.output_indices) {
-                            if (output_idx >= expected_output_dims.size()) {
-                                throw std::runtime_error("Broadcast group output index out of range.");
-                            }
-                            std::vector<uint64_t> output_dims =
-                                stage.outputs[output_idx].materialized_layout == MaterializedTensorLayout::Transposed
-                                    ? resolveOutputDimsForStageOutput(stage, output_idx, stageInputs)
-                                    : group.specialized.output_dims;
-                            auto requested_it = effectiveRequestedOutputShapes.find(stage.outputs[output_idx].name);
-                            if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                                if (!(stageInputs.empty() && output_dims.empty())) {
-                                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                                }
-                                output_dims = requested_it->second;
-                            }
-                            expected_output_dims[output_idx] = std::move(output_dims);
-                        }
-                    }
-
-                    compiledEq = EquationCompiler::compileSpecializedBroadcastStage(stage, compiled_outputs->signature, specialized_groups);
-                }
-
-                std::vector<Tensor> stageOutputs;
-                stageOutputs.reserve(stage.outputs.size());
-                const TensorPlacement outputPlacement = pickStageOutputPlacement(stageInputs, values);
-                for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                    const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
-                    // Stage-local names are an implementation detail and need not match the
-                    // public output name. Route a unique caller-preallocated final value by
-                    // logical value id as well, otherwise an active-aware ragged fused stage
-                    // can write a temporary and the final full-capacity materialization copy
-                    // defeats bucketed execution by touching the entire allocation.
-                    std::optional<Tensor> preallocated =
-                        preallocatedForStageOutput(stageOutput, expected_output_dims[output_idx]);
-                    if (preallocated.has_value()) {
-                        const Tensor& outputTensor = preallocated.value();
-
-                        if (!outputTensor.isInitialized()) {
-                            throw std::runtime_error("Preallocated fused-stage output tensor is not initialized.");
-                        }
-                        if (outputTensor.getPlacement() != outputPlacement) {
-                            throw std::runtime_error(
-                                "Preallocated fused-stage output tensor placement does not match the expected output placement.");
-                        }
-                        if (outputTensor.getDescriptor().getDataType() != compiledEq->output_dtypes.at(output_idx)) {
-                            throw std::runtime_error(
-                                "Preallocated fused-stage output tensor dtype does not match the compiled output dtype for output '" +
-                                stageOutput.name + "': preallocated=" +
-                                TensorDescriptor::getElementTypeName(outputTensor.getDescriptor().getDataType()) +
-                                ", compiled=" + TensorDescriptor::getElementTypeName(compiledEq->output_dtypes.at(output_idx)) + ".");
-                        }
-                        if (outputTensor.getDimensions() != expected_output_dims[output_idx]) {
-                            throw std::runtime_error(
-                                "Preallocated fused-stage output tensor dimensions are incompatible with the staged output shape.");
-                        }
-
-                        stageOutputs.push_back(outputTensor);
-                        values[stageOutput.value_id] = outputTensor;
-                    } else {
-                        // A ragged stage may leave rows unwritten, so only a dense one writes a plan temporary.
-                        const bool dense_stage = !ragged_fused_flop_model.has_value() &&
-                                                 !logical_ragged_fused_flop_model.has_value() &&
-                                                 !logical_ragged_fused_byte_model.has_value();
-                        std::optional<Tensor> temporary =
-                            dense_stage ? planTemporaryForStageOutput(stageOutput,
-                                                                      compiledEq->output_dtypes.at(output_idx),
-                                                                      expected_output_dims[output_idx],
-                                                                      outputPlacement)
-                                        : std::nullopt;
-                        Tensor outputTensor =
-                            temporary.has_value()
-                                ? temporary.value()
-                                : Tensor(outputPlacement,
-                                         TensorDescriptor(compiledEq->output_dtypes.at(output_idx),
-                                                          expected_output_dims[output_idx]));
-                        stageOutputs.push_back(outputTensor);
-                        values[stageOutput.value_id] = outputTensor;
-                    }
-                    producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                }
-
-                std::vector<std::string> stageInputNames;
-                stageInputNames.reserve(stage.expr.inputs.size());
-                for (const NamedInput& input : stage.expr.inputs) {
-                    stageInputNames.push_back(input.name);
-                }
-                std::shared_ptr<StampedEquation> stampedKernel =
-                    stampEquation(compiledEq, stageInputNames, stageInputs, stageOutputs, stream);
-                std::optional<RuntimeRaggedFusedFlopAccounting> runtime_flop_accounting;
-                if (ragged_fused_flop_model.has_value()) {
-                    const uint32_t offsets_slot = ragged_fused_flop_model->offsets_input_slot;
-                    if (offsets_slot >= stageInputs.size() || !runtimeInputIsTensor(stageInputs[offsets_slot])) {
-                        throw std::runtime_error("Ragged fused FLOP accounting could not bind the runtime offsets tensor.");
-                    }
-                    runtime_flop_accounting = RuntimeRaggedFusedFlopAccounting{
-                        .row_partition_offsets = runtimeInputTensor(stageInputs[offsets_slot]),
-                        .batch_size = ragged_fused_flop_model->batch_size,
-                        .max_active_values = ragged_fused_flop_model->max_active_values,
-                        .flops_per_active_value = ragged_fused_flop_model->flops_per_active_value,
-                        .fixed_flops_when_nonempty = ragged_fused_flop_model->fixed_flops_when_nonempty,
-                    };
-                }
-                std::optional<RuntimeRaggedFusedFlopAccounting> logical_runtime_flop_accounting;
-                if (logical_ragged_fused_flop_model.has_value()) {
-                    const uint32_t offsets_slot = logical_ragged_fused_flop_model->offsets_input_slot;
-                    if (offsets_slot >= stageInputs.size() || !runtimeInputIsTensor(stageInputs[offsets_slot])) {
-                        throw std::runtime_error("Logical ragged fused FLOP accounting could not bind the runtime offsets tensor.");
-                    }
-                    logical_runtime_flop_accounting = RuntimeRaggedFusedFlopAccounting{
-                        .row_partition_offsets = runtimeInputTensor(stageInputs[offsets_slot]),
-                        .batch_size = logical_ragged_fused_flop_model->batch_size,
-                        .max_active_values = logical_ragged_fused_flop_model->max_active_values,
-                        .flops_per_active_value = logical_ragged_fused_flop_model->flops_per_active_value,
-                        .fixed_flops_when_nonempty = logical_ragged_fused_flop_model->fixed_flops_when_nonempty,
-                    };
-                }
-                std::optional<RuntimeRaggedFusedByteAccounting> logical_runtime_byte_accounting;
-                if (logical_ragged_fused_byte_model.has_value()) {
-                    const uint32_t offsets_slot = logical_ragged_fused_byte_model->offsets_input_slot;
-                    if (offsets_slot >= stageInputs.size() || !runtimeInputIsTensor(stageInputs[offsets_slot])) {
-                        throw std::runtime_error("Logical ragged fused byte accounting could not bind the runtime partition carrier.");
-                    }
-                    logical_runtime_byte_accounting = RuntimeRaggedFusedByteAccounting{
-                        .row_partition_offsets = runtimeInputTensor(stageInputs[offsets_slot]),
-                        .batch_size = logical_ragged_fused_byte_model->batch_size,
-                        .max_active_values = logical_ragged_fused_byte_model->max_active_values,
-                        .bytes_per_active_value = logical_ragged_fused_byte_model->bytes_per_active_value,
-                        .fixed_bytes_when_nonempty = logical_ragged_fused_byte_model->fixed_bytes_when_nonempty,
-                    };
-                }
-                stampedStages.emplace_back(stampedKernel,
-                                           std::move(dependency_stage_indices),
-                                           stage_flops,
-                                           std::move(runtime_flop_accounting),
-                                           logical_stage_flops,
-                                           std::move(logical_runtime_flop_accounting),
-                                           logical_stage_bytes,
-                                           std::move(logical_runtime_byte_accounting));
+            case CompiledExecutionStage::Kind::FusedKernel:
+                stampFusedKernelStage(stage,
+                                      stageInputs,
+                                      dependency_stage_indices,
+                                      stage_flops,
+                                      logical_stage_flops,
+                                      logical_stage_bytes,
+                                      ragged_fused_flop_model,
+                                      logical_ragged_fused_flop_model,
+                                      logical_ragged_fused_byte_model);
                 break;
-            }
-            case CompiledExecutionStage::Kind::CudaKernel: {
-                if (!stage.cuda_kernel_expression || !stage.cuda_kernel) {
-                    throw std::runtime_error("CudaKernel compiled stage missing expression or compiled kernel.");
-                }
-                const auto& input_specs = stage.cuda_kernel_expression->inputs();
-                if (input_specs.size() != stageInputs.size()) {
-                    throw std::runtime_error("CudaKernel stage input count mismatch while stamping.");
-                }
-
-                std::unordered_map<std::string, Tensor> bound_inputs;
-                std::unordered_map<std::string, TensorScalarBinding> bound_tensor_scalar_inputs;
-                bound_inputs.reserve(input_specs.size());
-                bound_tensor_scalar_inputs.reserve(input_specs.size());
-                for (size_t i = 0; i < input_specs.size(); ++i) {
-                    if (input_specs[i].kind == CudaKernelExpression::TensorParamSpec::Kind::TensorRuntimeScalar) {
-                        if (!runtimeInputIsTensorScalarBinding(stageInputs[i])) {
-                            throw std::runtime_error("CudaKernel stage expected tensor runtime scalar input: " + input_specs[i].name);
-                        }
-                        bound_tensor_scalar_inputs.emplace(input_specs[i].name, runtimeInputTensorScalarBinding(stageInputs[i]));
-                    } else if (input_specs[i].kind == CudaKernelExpression::TensorParamSpec::Kind::HostRuntimeScalar) {
-                        if (!runtimeInputIsRuntimeScalar(stageInputs[i])) {
-                            throw std::runtime_error("CudaKernel stage expected host runtime scalar input: " + input_specs[i].name);
-                        }
-                    } else {
-                        if (!runtimeInputIsTensor(stageInputs[i])) {
-                            throw std::runtime_error("CudaKernel stage expected tensor input: " + input_specs[i].name);
-                        }
-                        bound_inputs.emplace(input_specs[i].name, runtimeInputTensor(stageInputs[i]));
-                    }
-                }
-
-                std::unordered_map<std::string, Tensor> preallocated_outputs;
-                std::unordered_map<std::string, std::vector<uint64_t>> requested_output_shapes;
-                for (const CompiledStageOutput& stage_output : stage.outputs) {
-                    if (stage_output.local_node_idx >= stage.expr.nodes.size()) {
-                        throw std::runtime_error("CudaKernel stage output local node index out of range.");
-                    }
-                    const ExprNode& output_node = stage.expr.nodes[stage_output.local_node_idx];
-                    if (output_node.cuda_kernel_output_index >= stage.cuda_kernel_expression->outputs().size()) {
-                        throw std::runtime_error("CudaKernel stage output spec index out of range.");
-                    }
-                    const std::string& output_name = stage.cuda_kernel_expression->outputs()[output_node.cuda_kernel_output_index].name;
-                    if (!stage_output.name.empty()) {
-                        auto preallocated_it = preallocated_final_outputs_by_name.find(stage_output.name);
-                        if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                            preallocated_outputs.emplace(output_name, preallocated_it->second);
-                        }
-                        auto requested_it = effectiveRequestedOutputShapes.find(stage_output.name);
-                        if (requested_it != effectiveRequestedOutputShapes.end()) {
-                            requested_output_shapes.emplace(output_name, requested_it->second);
-                        }
-                    }
-                }
-
-                std::unordered_map<std::string, Tensor> resolved_outputs;
-                std::shared_ptr<StampedCudaKernel> stampedCudaKernel = stage.cuda_kernel_expression->stampCompiled(
-                    stage.cuda_kernel,
-                    bound_inputs,
-                    preallocated_outputs,
-                    requested_output_shapes,
-                    stream,
-                    resolved_outputs,
-                    bound_tensor_scalar_inputs);
-
-                const uint32_t cuda_kernel_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                for (const CompiledStageOutput& stage_output : stage.outputs) {
-                    const ExprNode& output_node = stage.expr.nodes.at(stage_output.local_node_idx);
-                    const std::string& output_name = stage.cuda_kernel_expression->outputs()[output_node.cuda_kernel_output_index].name;
-                    auto output_it = resolved_outputs.find(output_name);
-                    if (output_it == resolved_outputs.end()) {
-                        throw std::runtime_error("CudaKernel stage did not resolve requested output '" + output_name + "'.");
-                    }
-                    values[stage_output.value_id] = output_it->second;
-                    producer_stage_by_value_id[stage_output.value_id] = cuda_kernel_stage_idx;
-                }
-
-                stampedStages.emplace_back(stampedCudaKernel, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::CudaKernel:
+                stampCudaKernelStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-
-            case CompiledExecutionStage::Kind::Reduction: {
-                if (!stage.reduction) {
-                    throw std::runtime_error("Reduction stage missing compiled reduction payload.");
-                }
-                if (stageInputs.size() != 1) {
-                    throw std::runtime_error("Reduction stage expects exactly one input.");
-                }
-                const StridedSpan inputSpan = runtimeInputStridedSpan(stageInputs[0]);
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Reduction stage expects exactly one output.");
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-
-                std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                    output_dims = requested_it->second;
-                }
-
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                Tensor outputTensor;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    outputTensor = preallocated_it->second;
-                } else {
-                    TensorDescriptor outputDescriptor(stage.reduction->output_dtype, output_dims);
-                    outputTensor = Tensor(inputSpan.getPlacement(), outputDescriptor);
-                }
-
-                // 1390: a rotated view (F / G) in two parts: the reduction of its bytes in physical order into a
-                // dense [a, b x p], then the dense copy of that read as the output's [b, a, p]. 1391: a sliced
-                // pitched view (H) the same way: [O, R, Sr] into [O, Sr], then the copy of its [O, I] columns.
-                if (const std::optional<ViewSplit> split =
-                        outputCopyReductionSplit(*stage.reduction, inputSpan);
-                    split.has_value()) {
-                    std::vector<uint64_t> physical_axes(split->dense_axes.begin(), split->dense_axes.end());
-                    auto physical = std::make_shared<CompiledReduction>(stage.reduction->op,
-                                                                        physical_axes,
-                                                                        physical_axes,
-                                                                        stage.reduction->input_dtype,
-                                                                        stage.reduction->output_dtype,
-                                                                        stage.reduction->compute_dtype);
-                    const std::vector<uint64_t>& physical_output_dims = split->buffer_dimensions;
-                    Tensor physical_output(inputSpan.getPlacement(),
-                                           TensorDescriptor(stage.reduction->output_dtype, physical_output_dims));
-                    std::shared_ptr<StampedReduction> stampedReduction = stampReduction(
-                        physical, split->reducedInput(inputSpan), physical_output, stream, physical_output_dims);
-                    const uint32_t reduction_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                    stampedStages.emplace_back(
-                        stampedReduction, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
-
-                    Tensor copied_output = outputTensor;
-                    copied_output.reshape(split->copy_dimensions);
-                    values[stageOutput.value_id] = outputTensor;
-                    producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                    stampedStages.emplace_back(
-                        std::make_shared<StampedDenseCopy>(split->copySource(physical_output), copied_output, stream),
-                        std::vector<uint32_t>{reduction_stage_idx});
-                    break;
-                }
-
-                std::shared_ptr<StampedReduction> stampedReduction =
-                    stampReduction(stage.reduction, inputSpan, outputTensor, stream, output_dims);
-
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedReduction, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::Reduction:
+                stampReductionStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::ArgMinMax: {
-                if (!stage.arg_minmax) {
-                    throw std::runtime_error("Argmin/argmax stage missing compiled payload.");
-                }
-                if (stageInputs.size() != 1) {
-                    throw std::runtime_error("Argmin/argmax stage expects exactly one input.");
-                }
-                const StridedSpan inputSpan = runtimeInputStridedSpan(stageInputs[0]);
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Argmin/argmax stage expects exactly one output.");
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-
-                std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                    output_dims = requested_it->second;
-                }
-
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                Tensor outputTensor;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    outputTensor = preallocated_it->second;
-                } else {
-                    TensorDescriptor outputDescriptor(stage.arg_minmax->output_dtype, output_dims);
-                    outputTensor = Tensor(inputSpan.getPlacement(), outputDescriptor);
-                }
-
-                std::shared_ptr<StampedArgMinMax> stampedArgMinMax =
-                    stampArgMinMax(stage.arg_minmax, inputSpan, outputTensor, stream, output_dims);
-
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedArgMinMax, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::ArgMinMax:
+                stampArgMinMaxStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::SegmentedReduction: {
-                if (!stage.segmented_reduction) {
-                    throw std::runtime_error("Segmented-reduction stage missing compiled payload.");
-                }
-                if (stageInputs.size() != 2) {
-                    throw std::runtime_error("Segmented-reduction stage expects values and offsets inputs.");
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Segmented-reduction stage expects exactly one output.");
-                }
-
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor offsetsTensor = runtimeInputTensor(stageInputs[1]);
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-
-                std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                    output_dims = requested_it->second;
-                }
-
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                Tensor outputTensor;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    outputTensor = preallocated_it->second;
-                } else {
-                    TensorDescriptor outputDescriptor(stage.segmented_reduction->output_dtype, output_dims);
-                    outputTensor = Tensor(inputTensor.getPlacement(), outputDescriptor);
-                }
-
-                std::shared_ptr<StampedSegmentedReduction> stampedSegmentedReduction =
-                    std::make_shared<StampedSegmentedReduction>(stage.segmented_reduction, inputTensor, outputTensor, offsetsTensor, stream);
-
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedSegmentedReduction, std::move(dependency_stage_indices), stage_flops);
+            case CompiledExecutionStage::Kind::SegmentedReduction:
+                stampSegmentedReductionStage(stage, stageInputs, dependency_stage_indices, stage_flops);
                 break;
-            }
-            case CompiledExecutionStage::Kind::SegmentedBroadcast: {
-                if (!stage.segmented_broadcast) {
-                    throw std::runtime_error("Segmented-broadcast stage missing compiled payload.");
-                }
-                if (stageInputs.size() != 2 || stage.outputs.size() != 1) {
-                    throw std::runtime_error("Segmented-broadcast stage expects per-segment values, offsets, and one output.");
-                }
-
-                Tensor perSegmentValues = runtimeInputTensor(stageInputs[0]);
-                Tensor offsetsTensor = runtimeInputTensor(stageInputs[1]);
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-
-                std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                    output_dims = requested_it->second;
-                }
-
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                Tensor outputTensor;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    outputTensor = preallocated_it->second;
-                } else {
-                    TensorDescriptor outputDescriptor(stage.segmented_broadcast->output_dtype, output_dims);
-                    outputTensor = Tensor(perSegmentValues.getPlacement(), outputDescriptor);
-                }
-
-                std::shared_ptr<StampedSegmentedBroadcast> stampedSegmentedBroadcast =
-                    std::make_shared<StampedSegmentedBroadcast>(stage.segmented_broadcast,
-                                                               perSegmentValues,
-                                                               offsetsTensor,
-                                                               outputTensor,
-                                                               stream);
-
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedSegmentedBroadcast, std::move(dependency_stage_indices), stage_flops);
+            case CompiledExecutionStage::Kind::SegmentedBroadcast:
+                stampSegmentedBroadcastStage(stage, stageInputs, dependency_stage_indices, stage_flops);
                 break;
-            }
-            case CompiledExecutionStage::Kind::RaggedConv1dCausal: {
-                if (!stage.ragged_conv1d_causal) {
-                    throw std::runtime_error("Ragged Conv1D stage missing compiled payload.");
-                }
-                if (stageInputs.size() != 3 || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                    throw std::runtime_error("Ragged Conv1D stage expects values, filter, offsets, and one output.");
-                }
-
-                const uint32_t input_value_id = stage.input_value_ids[0];
-                const uint32_t offsets_value_id = stage.input_value_ids[2];
-                Tensor filterTensor = runtimeInputTensor(stageInputs[1]);
-                Tensor offsetsTensor = runtimeInputTensor(stageInputs[2]);
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-
-                const std::vector<uint64_t> output_dims{stage.ragged_conv1d_causal->max_active_values,
-                                                        stage.ragged_conv1d_causal->output_channels};
-                auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                }
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    if (preallocated_it->second.getDataType() != stage.ragged_conv1d_causal->output_dtype ||
-                        preallocated_it->second.getDimensions() != output_dims) {
-                        throw std::runtime_error("Preallocated ragged Conv1D output does not match its logical packed layout.");
-                    }
-                }
-
-                auto input_representation_it = compiled_outputs->padded_ragged_values.find(
-                    paddedRaggedRepresentationKey(input_value_id, offsets_value_id));
-                if (input_representation_it == compiled_outputs->padded_ragged_values.end()) {
-                    throw std::runtime_error("Ragged Conv1D input is missing its compiler padded-ragged representation.");
-                }
-                const CompiledPaddedRaggedValueRepresentation& input_representation = input_representation_it->second;
-                if (input_representation.offsets_value_id != offsets_value_id ||
-                    input_representation.layout != stage.ragged_conv1d_causal->padded_input_layout) {
-                    throw std::runtime_error("Ragged Conv1D input padded representation does not match its compiled stage.");
-                }
-                const uint64_t input_key = paddedRaggedRepresentationKey(input_value_id, offsets_value_id);
-
-                auto padded_input_it = padded_ragged_values.find(input_key);
-                if (padded_input_it != padded_ragged_values.end() &&
-                    padded_input_it->second.representation != input_representation) {
-                    throw std::runtime_error("Retained ragged Conv1D input has a conflicting padded physical representation.");
-                }
-                if (padded_input_it == padded_ragged_values.end()) {
-                    // This is an entry into a padded-compatible region. Materialize
-                    // packed form only if the value currently exists solely under a
-                    // different retained representation, then insert exactly one pack.
-                    ensurePackedValue(input_value_id);
-                    auto packed_it = values.find(input_value_id);
-                    if (packed_it == values.end()) {
-                        throw std::runtime_error("Ragged Conv1D could not materialize a packed value at a padded-region entry.");
-                    }
-                    // The pack reads dense storage: a span value enters through its dense copy.
-                    const DenseValue packedValues_dense = denseTensorForValue(input_value_id);
-                    Tensor packedValues = packedValues_dense.tensor;
-                    std::shared_ptr<PaddedRaggedSequence> padded_input =
-                        makePaddedRaggedValue(input_representation, offsetsTensor, packedValues.getPlacement());
-
-                    std::vector<uint32_t> pack_dependencies;
-                    if (packedValues_dense.stage_index.has_value()) {
-                        pack_dependencies.push_back(packedValues_dense.stage_index.value());
-                    } else if (aliased_preallocated_tensor_ids.contains(packedValues.getTensorId())) {
-                        appendUniqueTensorId(external_read_tensor_ids, packedValues.getTensorId());
-                    }
-                    auto offsets_producer_it = producer_stage_by_value_id.find(offsets_value_id);
-                    if (offsets_producer_it != producer_stage_by_value_id.end() &&
-                        std::find(pack_dependencies.begin(), pack_dependencies.end(), offsets_producer_it->second) ==
-                            pack_dependencies.end()) {
-                        pack_dependencies.push_back(offsets_producer_it->second);
-                    }
-                    std::sort(pack_dependencies.begin(), pack_dependencies.end());
-
-                    const uint32_t pack_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                    std::shared_ptr<StampedPaddedRaggedPack> pack =
-                        std::make_shared<StampedPaddedRaggedPack>(input_representation.layout,
-                                                                 input_representation.width_capacities,
-                                                                 packedValues,
-                                                                 padded_input,
-                                                                 stream);
-                    stampedStages.emplace_back(pack, std::move(pack_dependencies), 0);
-                    padded_ragged_values.emplace(
-                        input_key, RuntimePaddedRaggedValue{padded_input, input_representation});
-                    padded_producer_stage_by_key[input_key] = pack_stage_idx;
-                    padded_input_it = padded_ragged_values.find(input_key);
-                }
-
-                if (!padded_input_it->second.value) {
-                    throw std::runtime_error("Retained ragged Conv1D input is missing its physical padded value.");
-                }
-                auto padded_input_producer_it = padded_producer_stage_by_key.find(input_key);
-                if (padded_input_producer_it == padded_producer_stage_by_key.end()) {
-                    throw std::runtime_error("Retained ragged Conv1D input is missing its producer stage.");
-                }
-                ensurePaddedTailSanitized(padded_input_it->second.value,
-                                          input_representation,
-                                          padded_input_producer_it->second,
-                                          offsetsTensor,
-                                          dependency_stage_indices);
-                std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
-
-                auto representation_it = compiled_outputs->padded_ragged_values.find(
-                    paddedRaggedRepresentationKey(stageOutput.value_id, offsets_value_id));
-                if (representation_it == compiled_outputs->padded_ragged_values.end()) {
-                    throw std::runtime_error("Ragged Conv1D output is missing its compiler padded-ragged representation.");
-                }
-                const CompiledPaddedRaggedValueRepresentation& output_representation = representation_it->second;
-                if (output_representation.offsets_value_id != offsets_value_id) {
-                    throw std::runtime_error("Ragged Conv1D output representation does not preserve its canonical offsets.");
-                }
-                const uint64_t output_key = paddedRaggedRepresentationKey(stageOutput.value_id, offsets_value_id);
-                if (padded_ragged_values.contains(output_key) ||
-                    authoritative_padded_key_by_value_id.contains(stageOutput.value_id)) {
-                    throw std::runtime_error("Ragged Conv1D output physical value was produced more than once.");
-                }
-                std::shared_ptr<PaddedRaggedSequence> padded_output =
-                    makePaddedRaggedValue(output_representation,
-                                          offsetsTensor,
-                                          padded_input_it->second.value->getPaddedValuesStorage().getPlacement());
-
-                const uint32_t conv_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                std::shared_ptr<StampedRaggedConv1dCausal> stampedRaggedConv1d =
-                    std::make_shared<StampedRaggedConv1dCausal>(stage.ragged_conv1d_causal,
-                                                               padded_input_it->second.value,
-                                                               filterTensor,
-                                                               offsetsTensor,
-                                                               padded_output,
-                                                               stream);
-                stampedStages.emplace_back(stampedRaggedConv1d, std::move(dependency_stage_indices), stage_flops);
-
-                padded_ragged_values.emplace(
-                    output_key, RuntimePaddedRaggedValue{padded_output, output_representation});
-                padded_producer_stage_by_key[output_key] = conv_stage_idx;
-                authoritative_padded_key_by_value_id[stageOutput.value_id] = output_key;
-                // No packed output is allocated or written here. A later
-                // incompatible consumer/public output inserts one exit adapter.
-                values.erase(stageOutput.value_id);
-                producer_stage_by_value_id.erase(stageOutput.value_id);
+            case CompiledExecutionStage::Kind::Scan:
+                stampScanStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardData: {
-                if (!stage.ragged_conv1d_causal_backward_data) {
-                    throw std::runtime_error("Ragged Conv1D backward-data stage missing compiled payload.");
-                }
-                if (stageInputs.size() != 3 || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                    throw std::runtime_error(
-                        "Ragged Conv1D backward-data stage expects filter, grad_output, offsets, and one output.");
-                }
-
-                const uint32_t grad_output_value_id = stage.input_value_ids[1];
-                const uint32_t offsets_value_id = stage.input_value_ids[2];
-                Tensor filterTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor offsetsTensor = runtimeInputTensor(stageInputs[2]);
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims{stage.ragged_conv1d_causal_backward_data->max_active_values,
-                                                        stage.ragged_conv1d_causal_backward_data->input_channels};
-                auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                }
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    if (preallocated_it->second.getDataType() != stage.ragged_conv1d_causal_backward_data->output_dtype ||
-                        preallocated_it->second.getDimensions() != output_dims) {
-                        throw std::runtime_error(
-                            "Preallocated ragged Conv1D backward-data output does not match its logical packed layout.");
-                    }
-                }
-
-                auto dy_representation_it = compiled_outputs->padded_ragged_values.find(
-                    paddedRaggedRepresentationKey(grad_output_value_id, offsets_value_id));
-                if (dy_representation_it == compiled_outputs->padded_ragged_values.end()) {
-                    throw std::runtime_error("Ragged Conv1D backward-data dY is missing its compiler padded representation.");
-                }
-                const CompiledPaddedRaggedValueRepresentation& dy_representation = dy_representation_it->second;
-                if (dy_representation.offsets_value_id != offsets_value_id ||
-                    dy_representation.layout != stage.ragged_conv1d_causal_backward_data->padded_grad_output_layout) {
-                    throw std::runtime_error("Ragged Conv1D backward-data dY representation does not match its compiled stage.");
-                }
-                const uint64_t dy_key = paddedRaggedRepresentationKey(grad_output_value_id, offsets_value_id);
-                auto padded_dy_it = padded_ragged_values.find(dy_key);
-                if (padded_dy_it != padded_ragged_values.end() &&
-                    padded_dy_it->second.representation != dy_representation) {
-                    throw std::runtime_error("Retained ragged Conv1D backward-data dY has a conflicting representation.");
-                }
-                if (padded_dy_it == padded_ragged_values.end()) {
-                    ensurePackedValue(grad_output_value_id);
-                    auto packed_it = values.find(grad_output_value_id);
-                    if (packed_it == values.end()) {
-                        throw std::runtime_error("Ragged Conv1D backward-data could not materialize packed dY at a padded-region entry.");
-                    }
-                    // The pack reads dense storage: a span value enters through its dense copy.
-                    const DenseValue packed_dy_dense = denseTensorForValue(grad_output_value_id);
-                    Tensor packed_dy = packed_dy_dense.tensor;
-                    std::shared_ptr<PaddedRaggedSequence> padded_dy =
-                        makePaddedRaggedValue(dy_representation, offsetsTensor, packed_dy.getPlacement());
-                    std::vector<uint32_t> pack_dependencies;
-                    if (packed_dy_dense.stage_index.has_value()) {
-                        pack_dependencies.push_back(packed_dy_dense.stage_index.value());
-                    } else if (aliased_preallocated_tensor_ids.contains(packed_dy.getTensorId())) {
-                        appendUniqueTensorId(external_read_tensor_ids, packed_dy.getTensorId());
-                    }
-                    auto offsets_producer_it = producer_stage_by_value_id.find(offsets_value_id);
-                    if (offsets_producer_it != producer_stage_by_value_id.end() &&
-                        std::find(pack_dependencies.begin(), pack_dependencies.end(), offsets_producer_it->second) ==
-                            pack_dependencies.end()) {
-                        pack_dependencies.push_back(offsets_producer_it->second);
-                    }
-                    std::sort(pack_dependencies.begin(), pack_dependencies.end());
-                    const uint32_t pack_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                    auto pack = std::make_shared<StampedPaddedRaggedPack>(dy_representation.layout,
-                                                                         dy_representation.width_capacities,
-                                                                         packed_dy,
-                                                                         padded_dy,
-                                                                         stream);
-                    stampedStages.emplace_back(pack, std::move(pack_dependencies), 0);
-                    padded_ragged_values.emplace(dy_key, RuntimePaddedRaggedValue{padded_dy, dy_representation});
-                    padded_producer_stage_by_key[dy_key] = pack_stage_idx;
-                    padded_dy_it = padded_ragged_values.find(dy_key);
-                }
-                if (!padded_dy_it->second.value) {
-                    throw std::runtime_error("Retained ragged Conv1D backward-data dY is missing its physical value.");
-                }
-                auto dy_producer_it = padded_producer_stage_by_key.find(dy_key);
-                if (dy_producer_it == padded_producer_stage_by_key.end()) {
-                    throw std::runtime_error("Retained ragged Conv1D backward-data dY is missing its producer stage.");
-                }
-                ensurePaddedTailSanitized(padded_dy_it->second.value,
-                                          dy_representation,
-                                          dy_producer_it->second,
-                                          offsetsTensor,
-                                          dependency_stage_indices);
-                std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
-
-                auto output_representation_it = compiled_outputs->padded_ragged_values.find(
-                    paddedRaggedRepresentationKey(stageOutput.value_id, offsets_value_id));
-                if (output_representation_it == compiled_outputs->padded_ragged_values.end()) {
-                    throw std::runtime_error("Ragged Conv1D backward-data dX is missing its compiler padded representation.");
-                }
-                const CompiledPaddedRaggedValueRepresentation& output_representation = output_representation_it->second;
-                if (output_representation.offsets_value_id != offsets_value_id ||
-                    output_representation.layout != stage.ragged_conv1d_causal_backward_data->padded_output_layout) {
-                    throw std::runtime_error("Ragged Conv1D backward-data dX representation does not match its compiled stage.");
-                }
-                const uint64_t output_key = paddedRaggedRepresentationKey(stageOutput.value_id, offsets_value_id);
-                if (padded_ragged_values.contains(output_key) ||
-                    authoritative_padded_key_by_value_id.contains(stageOutput.value_id)) {
-                    throw std::runtime_error("Ragged Conv1D backward-data dX physical value was produced more than once.");
-                }
-                std::shared_ptr<PaddedRaggedSequence> padded_dx =
-                    makePaddedRaggedValue(output_representation,
-                                          offsetsTensor,
-                                          padded_dy_it->second.value->getPaddedValuesStorage().getPlacement());
-
-                const uint32_t dgrad_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                auto stamped_dgrad = std::make_shared<StampedRaggedConv1dCausalBackwardData>(
-                    stage.ragged_conv1d_causal_backward_data,
-                    filterTensor,
-                    padded_dy_it->second.value,
-                    offsetsTensor,
-                    padded_dx,
-                    stream);
-                stampedStages.emplace_back(stamped_dgrad, std::move(dependency_stage_indices), stage_flops);
-                padded_ragged_values.emplace(
-                    output_key, RuntimePaddedRaggedValue{padded_dx, output_representation});
-                padded_producer_stage_by_key[output_key] = dgrad_stage_idx;
-                authoritative_padded_key_by_value_id[stageOutput.value_id] = output_key;
-                values.erase(stageOutput.value_id);
-                producer_stage_by_value_id.erase(stageOutput.value_id);
+            case CompiledExecutionStage::Kind::Softmax:
+                stampSoftmaxStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardFilter: {
-                if (!stage.ragged_conv1d_causal_backward_filter) {
-                    throw std::runtime_error("Ragged Conv1D backward-filter stage missing compiled payload.");
-                }
-                if (stageInputs.size() != 3 || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                    throw std::runtime_error(
-                        "Ragged Conv1D backward-filter stage expects input, grad_output, offsets, and one output.");
-                }
-                const uint32_t input_value_id = stage.input_value_ids[0];
-                const uint32_t grad_output_value_id = stage.input_value_ids[1];
-                const uint32_t offsets_value_id = stage.input_value_ids[2];
-                Tensor offsetsTensor = runtimeInputTensor(stageInputs[2]);
-                const auto& compiled_wgrad = *stage.ragged_conv1d_causal_backward_filter;
-
-                auto ensure_padded_operand = [&](uint32_t value_id,
-                                                const CompiledPaddedRaggedSequenceLayout& expected_layout,
-                                                const char* label) -> std::shared_ptr<PaddedRaggedSequence> {
-                    const uint64_t key = paddedRaggedRepresentationKey(value_id, offsets_value_id);
-                    auto representation_it = compiled_outputs->padded_ragged_values.find(key);
-                    if (representation_it == compiled_outputs->padded_ragged_values.end()) {
-                        throw std::runtime_error(std::string("Ragged Conv1D backward-filter ") + label +
-                                                 " is missing its compiler padded representation.");
-                    }
-                    const CompiledPaddedRaggedValueRepresentation& representation = representation_it->second;
-                    if (representation.offsets_value_id != offsets_value_id || representation.layout != expected_layout) {
-                        throw std::runtime_error(std::string("Ragged Conv1D backward-filter ") + label +
-                                                 " representation does not match its compiled stage.");
-                    }
-                    auto padded_it = padded_ragged_values.find(key);
-                    if (padded_it != padded_ragged_values.end() && padded_it->second.representation != representation) {
-                        throw std::runtime_error(std::string("Retained ragged Conv1D backward-filter ") + label +
-                                                 " has a conflicting representation.");
-                    }
-                    if (padded_it == padded_ragged_values.end()) {
-                        ensurePackedValue(value_id);
-                        auto packed_it = values.find(value_id);
-                        if (packed_it == values.end()) {
-                            throw std::runtime_error(std::string("Ragged Conv1D backward-filter could not materialize packed ") + label +
-                                                     " at a padded-region entry.");
-                        }
-                        // The pack reads dense storage: a span value enters through its dense copy.
-                        const DenseValue packed_dense = denseTensorForValue(value_id);
-                        Tensor packed = packed_dense.tensor;
-                        std::shared_ptr<PaddedRaggedSequence> padded =
-                            makePaddedRaggedValue(representation, offsetsTensor, packed.getPlacement());
-                        std::vector<uint32_t> pack_dependencies;
-                        if (packed_dense.stage_index.has_value()) {
-                            pack_dependencies.push_back(packed_dense.stage_index.value());
-                        } else if (aliased_preallocated_tensor_ids.contains(packed.getTensorId())) {
-                            appendUniqueTensorId(external_read_tensor_ids, packed.getTensorId());
-                        }
-                        auto offsets_producer_it = producer_stage_by_value_id.find(offsets_value_id);
-                        if (offsets_producer_it != producer_stage_by_value_id.end() &&
-                            std::find(pack_dependencies.begin(), pack_dependencies.end(), offsets_producer_it->second) ==
-                                pack_dependencies.end()) {
-                            pack_dependencies.push_back(offsets_producer_it->second);
-                        }
-                        std::sort(pack_dependencies.begin(), pack_dependencies.end());
-                        const uint32_t pack_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                        auto pack = std::make_shared<StampedPaddedRaggedPack>(representation.layout,
-                                                                             representation.width_capacities,
-                                                                             packed,
-                                                                             padded,
-                                                                             stream);
-                        stampedStages.emplace_back(pack, std::move(pack_dependencies), 0);
-                        padded_ragged_values.emplace(key, RuntimePaddedRaggedValue{padded, representation});
-                        padded_producer_stage_by_key[key] = pack_stage_idx;
-                        padded_it = padded_ragged_values.find(key);
-                    }
-                    if (!padded_it->second.value) {
-                        throw std::runtime_error(std::string("Retained ragged Conv1D backward-filter ") + label +
-                                                 " is missing its physical value.");
-                    }
-                    auto producer_it = padded_producer_stage_by_key.find(key);
-                    if (producer_it == padded_producer_stage_by_key.end()) {
-                        throw std::runtime_error(std::string("Retained ragged Conv1D backward-filter ") + label +
-                                                 " is missing its producer stage.");
-                    }
-                    ensurePaddedTailSanitized(padded_it->second.value,
-                                              representation,
-                                              producer_it->second,
-                                              offsetsTensor,
-                                              dependency_stage_indices);
-                    return padded_it->second.value;
-                };
-
-                std::shared_ptr<PaddedRaggedSequence> padded_x =
-                    ensure_padded_operand(input_value_id, compiled_wgrad.padded_input_layout, "X");
-                std::shared_ptr<PaddedRaggedSequence> padded_dy =
-                    ensure_padded_operand(grad_output_value_id, compiled_wgrad.padded_grad_output_layout, "dY");
-                std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
-
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims{compiled_wgrad.output_channels,
-                                                        compiled_wgrad.input_channels / compiled_wgrad.groups,
-                                                        compiled_wgrad.kernel_width};
-                auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                }
-                Tensor outputTensor;
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    outputTensor = preallocated_it->second;
-                    if (outputTensor.getDataType() != compiled_wgrad.output_dtype || outputTensor.getDimensions() != output_dims) {
-                        throw std::runtime_error(
-                            "Preallocated ragged Conv1D backward-filter output does not match dense dW layout.");
-                    }
-                } else {
-                    outputTensor = Tensor(padded_x->getPaddedValuesStorage().getPlacement(),
-                                          TensorDescriptor(compiled_wgrad.output_dtype, output_dims));
-                }
-                const uint32_t wgrad_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                auto stamped_wgrad = std::make_shared<StampedRaggedConv1dCausalBackwardFilter>(
-                    stage.ragged_conv1d_causal_backward_filter,
-                    padded_x,
-                    padded_dy,
-                    offsetsTensor,
-                    outputTensor,
-                    stream);
-                stampedStages.emplace_back(stamped_wgrad, std::move(dependency_stage_indices), stage_flops);
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = wgrad_stage_idx;
+            case CompiledExecutionStage::Kind::RmsNorm:
+                stampRmsNormStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::Scan: {
-                if (!stage.scan) {
-                    throw std::runtime_error("Scan stage missing compiled payload.");
-                }
-                const size_t expected_scan_inputs = stage.scan->segmented_by_offsets ? 2 : 1;
-                if (stageInputs.size() != expected_scan_inputs) {
-                    throw std::runtime_error("Scan stage expects its compiled input count.");
-                }
-                if (stage.outputs.empty() || stage.outputs.size() > 2) {
-                    throw std::runtime_error("Scan stage expects one output, or paired value/index outputs.");
-                }
-
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                auto allocateScanOutput = [&](size_t output_idx) -> Tensor {
-                    const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
-                    std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, output_idx, stageInputs);
-                    auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                    if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                        verifyRequestedOutputLayout(requested_it->second, output_dims);
-                        output_dims = requested_it->second;
-                    }
-
-                    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                        return preallocated_it->second;
-                    }
-                    TensorDescriptor outputDescriptor(stage.outputDType(output_idx), output_dims);
-                    return Tensor(inputTensor.getPlacement(), outputDescriptor);
-                };
-
-                std::vector<Tensor> outputTensors;
-                outputTensors.reserve(stage.outputs.size());
-                for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                    outputTensors.push_back(allocateScanOutput(output_idx));
-                }
-
-                size_t index_output_idx = 0;
-                std::optional<size_t> value_output_idx = std::nullopt;
-                if (stage.outputs.size() == 2) {
-                    for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                        const ExprNode& outputNode = stage.expr.nodes.at(stage.outputs[output_idx].local_node_idx);
-                        if (outputNode.scan_op == ScanOp::ArgMin || outputNode.scan_op == ScanOp::ArgMax) {
-                            index_output_idx = output_idx;
-                        } else {
-                            value_output_idx = output_idx;
-                        }
-                    }
-                    if (!value_output_idx.has_value()) {
-                        throw std::runtime_error("Paired scan stage is missing its value output.");
-                    }
-                }
-
-                std::optional<Tensor> segmentOffsets = std::nullopt;
-                if (stage.scan->segmented_by_offsets) {
-                    segmentOffsets = runtimeInputTensor(stageInputs[1]);
-                }
-                std::optional<Tensor> valueOutput =
-                    value_output_idx.has_value() ? std::optional<Tensor>(outputTensors[*value_output_idx]) : std::nullopt;
-                std::shared_ptr<StampedScan> stampedScan = std::make_shared<StampedScan>(
-                    stage.scan, inputTensor, outputTensors[index_output_idx], stream, segmentOffsets, valueOutput);
-
-                const uint32_t producer_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                    const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
-                    values[stageOutput.value_id] = outputTensors[output_idx];
-                    producer_stage_by_value_id[stageOutput.value_id] = producer_stage_idx;
-                }
-                stampedStages.emplace_back(stampedScan, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::DirectConv1d:
+                stampDirectConv1dStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::Softmax: {
-                if (!stage.softmax) {
-                    throw std::runtime_error("Softmax stage missing compiled payload.");
-                }
-                const size_t expected_inputs = stage.softmax->backward ? 3u : (stage.softmax->isRagged() ? 2u : 1u);
-                if (stageInputs.size() != expected_inputs) {
-                    throw std::runtime_error("Softmax stage input count does not match compiled dense/ragged forward/backward contract.");
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Softmax stage expects exactly one output.");
-                }
-
-                std::vector<Tensor> softmaxInputs;
-                softmaxInputs.reserve(stageInputs.size());
-                for (const RuntimeInputValue& stageInput : stageInputs) {
-                    softmaxInputs.push_back(runtimeInputTensor(stageInput));
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
-                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
-                    verifyRequestedOutputLayout(requested_it->second, output_dims);
-                    output_dims = requested_it->second;
-                }
-
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                std::optional<Tensor> preallocated = std::nullopt;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    preallocated = preallocated_it->second;
-                }
-
-                std::shared_ptr<StampedSoftmax> stampedSoftmax =
-                    stampSoftmax(stage.softmax, softmaxInputs, preallocated, stream, output_dims);
-                Tensor outputTensor = stampedSoftmax->getOutputTensor();
-
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedSoftmax, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::DirectConv1dBackward:
+                stampDirectConv1dBackwardStage(stage,
+                                               stageInputs,
+                                               dependency_stage_indices,
+                                               stage_flops,
+                                               logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::RmsNorm: {
-                if (!stage.rms_norm) {
-                    throw std::runtime_error("RMSNorm stage missing compiled payload.");
-                }
-                const size_t expectedRmsNormInputs = stage.rms_norm->ragged_offsets_input_slot == UINT32_MAX ? 2u : 3u;
-                if (stageInputs.size() != expectedRmsNormInputs) {
-                    throw std::runtime_error("RMSNorm stage input count does not match its compiled row-partition binding.");
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("RMSNorm stage expects exactly one output.");
-                }
-
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor scaleTensor = runtimeInputTensor(stageInputs[1]);
-                std::optional<Tensor> rowPartitionOffsets = std::nullopt;
-                if (stage.rms_norm->ragged_offsets_input_slot != UINT32_MAX) {
-                    if (stage.rms_norm->ragged_offsets_input_slot >= stageInputs.size()) {
-                        throw std::runtime_error("RMSNorm row-partition runtime input slot is out of range.");
-                    }
-                    rowPartitionOffsets = runtimeInputTensor(stageInputs[stage.rms_norm->ragged_offsets_input_slot]);
-                }
-                bool packedTailPreparedExternally = false;
-                if (rowPartitionOffsets.has_value()) {
-                    const uint32_t offsets_value_id =
-                        stage.input_value_ids.at(stage.rms_norm->ragged_offsets_input_slot);
-                    ensurePackedTailSanitized(stage.input_value_ids.at(0),
-                                              offsets_value_id,
-                                              inputTensor,
-                                              rowPartitionOffsets.value(),
-                                              stage.rms_norm->ragged_batch_size,
-                                              stage.rms_norm->packed_row_capacity,
-                                              dependency_stage_indices);
-                    packedTailPreparedExternally = true;
-                    std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
-
-                std::shared_ptr<StampedRmsNorm> stampedRmsNorm =
-                    stampRmsNorm(stage.rms_norm,
-                                 inputTensor,
-                                 scaleTensor,
-                                 preallocated,
-                                 stream,
-                                 rowPartitionOffsets,
-                                 packedTailPreparedExternally);
-                Tensor outputTensor = stampedRmsNorm->getOutputTensor();
-
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedRmsNorm, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::LayerNorm:
+                stampLayerNormStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::DirectConv1d: {
-                if (!stage.direct_conv1d) {
-                    throw std::runtime_error("DirectConv1d stage missing compiled payload.");
-                }
-                const CompiledDirectConv1d& conv = *stage.direct_conv1d;
-                // A fold has no filter input: its bias, when a tensor, is local input 1.
-                const size_t filterInputs = conv.fold ? 0u : 1u;
-                const size_t expectedInputs = 1u + filterInputs + (conv.hasBiasTensor() ? 1u : 0u) + (conv.ragged() ? 1u : 0u);
-                if (stageInputs.size() != expectedInputs || stage.outputs.size() != 1) {
-                    throw std::runtime_error("DirectConv1d stage input count does not match its compiled binding.");
-                }
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor filterTensor = conv.fold ? Tensor() : runtimeInputTensor(stageInputs[1]);
-                std::optional<Tensor> biasTensor;
-                if (conv.hasBiasTensor()) {
-                    biasTensor = runtimeInputTensor(stageInputs[1 + filterInputs]);
-                }
-                std::optional<Tensor> rowPartitionOffsets;
-                if (conv.ragged()) {
-                    if (conv.ragged_offsets_input_slot >= stageInputs.size()) {
-                        throw std::runtime_error("DirectConv1d row-partition runtime input slot is out of range.");
-                    }
-                    rowPartitionOffsets = runtimeInputTensor(stageInputs[conv.ragged_offsets_input_slot]);
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims =
-                    conv.outputDims(inputTensor.getDimensions(), conv.fold ? std::vector<uint64_t>{} : filterTensor.getDimensions());
-                std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
-                Tensor outputTensor = preallocated.has_value()
-                                          ? preallocated.value()
-                                          : Tensor(inputTensor.getPlacement(), TensorDescriptor(conv.output_dtype, output_dims));
-                std::shared_ptr<StampedDirectConv1d> stampedConv = std::make_shared<StampedDirectConv1d>(
-                    stage.direct_conv1d, inputTensor, filterTensor, biasTensor, rowPartitionOffsets, outputTensor, stream);
-                if (conv.keep_preactivation) {
-                    // The fold's pre-activation, retained for its backward: the stage's own tensor, which the plan
-                    // hands out for the node the forward was compiled to keep it for.
-                    const std::optional<Tensor> preactivationTensor = stampedConv->getPreactivationTensor();
-                    const bool requested =
-                        std::find(retained_forward_epilogue_aux_node_indices.begin(),
-                                  retained_forward_epilogue_aux_node_indices.end(),
-                                  conv.preactivation_node) != retained_forward_epilogue_aux_node_indices.end();
-                    if (!preactivationTensor.has_value() || !requested) {
-                        throw std::runtime_error(
-                            "A direct Conv1D fold keeps its pre-activation for a node this forward was not asked to retain it for.");
-                    }
-                    auto [existing_it, inserted] =
-                        retained_forward_epilogue_aux_values.emplace(conv.preactivation_node, preactivationTensor.value());
-                    if (!inserted && !(existing_it->second == preactivationTensor.value())) {
-                        throw std::runtime_error("One retained direct Conv1D fold pre-activation resolved to multiple physical tensors.");
-                    }
-                }
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedConv, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::LayerNormBackward:
+                stampLayerNormBackwardStage(stage,
+                                            stageInputs,
+                                            dependency_stage_indices,
+                                            stage_flops,
+                                            logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::DirectConv1dBackward: {
-                if (!stage.direct_conv1d_backward) {
-                    throw std::runtime_error("DirectConv1dBackward stage missing compiled payload.");
-                }
-                const CompiledDirectConv1dBackward& conv = *stage.direct_conv1d_backward;
-                if (stageInputs.size() != conv.stageInputCount() || stage.outputs.empty() || stage.outputs.size() > 3) {
-                    throw std::runtime_error("DirectConv1dBackward stage input or output count does not match its compiled binding.");
-                }
-                // A fold's routes have no filter input: y, dY, the bias.
-                const bool fold = conv.forward.fold;
-                const size_t gradOutputInput = conv.gradOutputInput();
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor filterTensor = fold ? Tensor() : runtimeInputTensor(stageInputs[1]);
-                Tensor gradOutputTensor = runtimeInputTensor(stageInputs[gradOutputInput]);
-                std::optional<Tensor> biasTensor;
-                if (conv.forward.hasBiasTensor()) {
-                    biasTensor = runtimeInputTensor(stageInputs[gradOutputInput + 1]);
-                }
-                std::optional<Tensor> rowPartitionOffsets;
-                if (conv.ragged()) {
-                    if (conv.forward.ragged_offsets_input_slot >= stageInputs.size()) {
-                        throw std::runtime_error("DirectConv1dBackward row-partition runtime input slot is out of range.");
-                    }
-                    rowPartitionOffsets = runtimeInputTensor(stageInputs[conv.forward.ragged_offsets_input_slot]);
-                }
-                std::array<std::optional<Tensor>, 3> gradients;  // dX, dW, dBias
-                for (size_t i = 0; i < stage.outputs.size(); ++i) {
-                    const CompiledStageOutput& output = stage.outputs[i];
-                    if (output.local_node_idx >= stage.expr.nodes.size()) {
-                        throw std::runtime_error("DirectConv1dBackward output route index out of range.");
-                    }
-                    const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
-                    const size_t slot = route == ExprOp::DIRECT_CONV1D_BACKWARD_X        ? 0u
-                                        : route == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ? 1u
-                                        : route == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS   ? 2u
-                                                                                         : 3u;
-                    if (slot == 3u || gradients[slot].has_value()) {
-                        throw std::runtime_error("DirectConv1dBackward stage contains a duplicate or invalid output route.");
-                    }
-                    const std::vector<uint64_t> dims = resolveOutputDimsForStageOutput(stage, i, stageInputs);
-                    std::optional<Tensor> preallocated = preallocatedForStageOutput(output, dims);
-                    // A fold's plane gradient between the unfold and the GEMMs that read it: the unfold writes its
-                    // active values, and those GEMMs take packed rows with their tails sanitized.
-                    if (!preallocated.has_value() && fold && slot == 0u && readByPackedRowMatmulsAlone(output.value_id)) {
-                        preallocated = planTemporaryForStageOutput(output, conv.outputDTypeFor(route), dims, gradOutputTensor.getPlacement());
-                    }
-                    gradients[slot] = preallocated.has_value()
-                                          ? preallocated.value()
-                                          : Tensor(gradOutputTensor.getPlacement(), TensorDescriptor(conv.outputDTypeFor(route), dims));
-                }
-                std::shared_ptr<StampedDirectConv1dBackward> stampedBackward =
-                    std::make_shared<StampedDirectConv1dBackward>(stage.direct_conv1d_backward,
-                                                                  inputTensor,
-                                                                  filterTensor,
-                                                                  gradOutputTensor,
-                                                                  biasTensor,
-                                                                  rowPartitionOffsets,
-                                                                  gradients[0],
-                                                                  gradients[1],
-                                                                  gradients[2],
-                                                                  stream);
-                for (const CompiledStageOutput& output : stage.outputs) {
-                    const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
-                    const size_t slot = route == ExprOp::DIRECT_CONV1D_BACKWARD_X ? 0u : route == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ? 1u : 2u;
-                    values[output.value_id] = gradients[slot].value();
-                    producer_stage_by_value_id[output.value_id] = static_cast<uint32_t>(stampedStages.size());
-                }
-                stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::RmsNormBackward:
+                stampRmsNormBackwardStage(stage,
+                                          stageInputs,
+                                          dependency_stage_indices,
+                                          stage_flops,
+                                          logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::LayerNorm: {
-                if (!stage.layer_norm) {
-                    throw std::runtime_error("LayerNorm stage missing compiled payload.");
-                }
-                const size_t expectedLayerNormInputs =
-                    stage.layer_norm->ragged_offsets_input_slot == UINT32_MAX ? 3u : 4u;
-                if (stageInputs.size() != expectedLayerNormInputs || stage.outputs.size() != 1) {
-                    throw std::runtime_error(
-                        "LayerNorm stage input count does not match its compiled row-partition binding.");
-                }
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor scaleTensor = runtimeInputTensor(stageInputs[1]);
-                Tensor biasTensor = runtimeInputTensor(stageInputs[2]);
-                std::optional<Tensor> rowPartitionOffsets = std::nullopt;
-                if (stage.layer_norm->ragged_offsets_input_slot != UINT32_MAX) {
-                    if (stage.layer_norm->ragged_offsets_input_slot >= stageInputs.size()) {
-                        throw std::runtime_error("LayerNorm row-partition runtime input slot is out of range.");
-                    }
-                    rowPartitionOffsets = runtimeInputTensor(stageInputs[stage.layer_norm->ragged_offsets_input_slot]);
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
-
-                std::shared_ptr<StampedLayerNorm> stampedLayerNorm =
-                    stampLayerNorm(stage.layer_norm, inputTensor, scaleTensor, biasTensor, preallocated, stream, rowPartitionOffsets);
-                Tensor outputTensor = stampedLayerNorm->getOutputTensor();
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedLayerNorm, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::EmbeddingLookup:
+                stampEmbeddingLookupStage(stage,
+                                          stageInputs,
+                                          dependency_stage_indices,
+                                          stage_flops,
+                                          logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::LayerNormBackward: {
-                const bool packed = stage.layer_norm_backward && stage.layer_norm_backward->packed_row_capacity != 0;
-                if (!stage.layer_norm_backward || stageInputs.size() != (packed ? 4u : 3u) ||
-                    stage.outputs.empty() || stage.outputs.size() > 3) {
-                    throw std::runtime_error("LayerNorm-backward stage has incompatible input/output count.");
-                }
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor scaleTensor = runtimeInputTensor(stageInputs[1]);
-                Tensor dYTensor = runtimeInputTensor(stageInputs[2]);
-                std::optional<Tensor> rowPartitionOffsets;
-                if (packed) rowPartitionOffsets = runtimeInputTensor(stageInputs[3]);
-                std::vector<std::optional<Tensor>> preallocated(3, std::nullopt);
-                std::array<bool, 3> seen_routes{false, false, false};
-                for (size_t i = 0; i < stage.outputs.size(); ++i) {
-                    const CompiledStageOutput& output = stage.outputs[i];
-                    if (output.local_node_idx >= stage.expr.nodes.size()) {
-                        throw std::runtime_error("LayerNorm-backward output local route index out of range.");
-                    }
-                    const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
-                    size_t semantic = route == ExprOp::LAYERNORM_BACKWARD_X ? 0u :
-                                      route == ExprOp::LAYERNORM_BACKWARD_SCALE ? 1u :
-                                      route == ExprOp::LAYERNORM_BACKWARD_BIAS ? 2u : 3u;
-                    if (semantic == 3u || seen_routes.at(semantic)) {
-                        throw std::runtime_error("LayerNorm-backward stage contains duplicate/invalid output route.");
-                    }
-                    seen_routes[semantic] = true;
-                    const auto dims = resolveOutputDimsForStageOutput(stage, i, stageInputs);
-                    preallocated[semantic] = preallocatedForStageOutput(output, dims);
-                }
-                const auto stampedBackward = stampLayerNormBackward(
-                    stage.layer_norm_backward, inputTensor, scaleTensor, dYTensor, preallocated, stream, rowPartitionOffsets);
-                const auto& semanticOutputs = stampedBackward->getOutputTensors();
-                const uint32_t producer = static_cast<uint32_t>(stampedStages.size());
-                for (const auto& output : stage.outputs) {
-                    const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
-                    const size_t semantic = route == ExprOp::LAYERNORM_BACKWARD_X ? 0u :
-                                            route == ExprOp::LAYERNORM_BACKWARD_SCALE ? 1u : 2u;
-                    values[output.value_id] = semanticOutputs.at(semantic);
-                    producer_stage_by_value_id[output.value_id] = producer;
-                }
-                stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::Matmul:
+                stampMatmulStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::RmsNormBackward: {
-                const bool packedRmsNormBackward = stage.rms_norm_backward && stage.rms_norm_backward->packed_row_capacity != 0;
-                const size_t expectedRmsNormBackwardInputs = packedRmsNormBackward ? 4u : 3u;
-                if (!stage.rms_norm_backward || stageInputs.size() != expectedRmsNormBackwardInputs || stage.outputs.empty() ||
-                    stage.outputs.size() > 2) {
-                    throw std::runtime_error(
-                        "RMSNorm-backward stage expects x/scale/dY, optional packed row-partition offsets, and one or two requested outputs.");
-                }
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor scaleTensor = runtimeInputTensor(stageInputs[1]);
-                Tensor dYTensor = runtimeInputTensor(stageInputs[2]);
-                std::optional<Tensor> rowPartitionOffsets = std::nullopt;
-                if (packedRmsNormBackward) {
-                    rowPartitionOffsets = runtimeInputTensor(stageInputs[3]);
-                }
-
-                bool packedTailsPreparedExternally = false;
-                if (packedRmsNormBackward) {
-                    const uint32_t offsets_value_id = stage.input_value_ids.at(3);
-                    ensurePackedTailSanitized(stage.input_value_ids.at(0),
-                                              offsets_value_id,
-                                              inputTensor,
-                                              rowPartitionOffsets.value(),
-                                              stage.rms_norm_backward->ragged_batch_size,
-                                              stage.rms_norm_backward->packed_row_capacity,
-                                              dependency_stage_indices);
-                    ensurePackedTailSanitized(stage.input_value_ids.at(2),
-                                              offsets_value_id,
-                                              dYTensor,
-                                              rowPartitionOffsets.value(),
-                                              stage.rms_norm_backward->ragged_batch_size,
-                                              stage.rms_norm_backward->packed_row_capacity,
-                                              dependency_stage_indices);
-                    packedTailsPreparedExternally = true;
-                    std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
-                }
-
-                std::vector<std::optional<Tensor>> semanticPreallocated(2, std::nullopt);
-                for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                    const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
-                    if (stageOutput.local_node_idx >= stage.expr.nodes.size()) {
-                        throw std::runtime_error("RMSNorm-backward output node index out of range while stamping.");
-                    }
-                    const ExprOp output_op = stage.expr.nodes[stageOutput.local_node_idx].op;
-                    const size_t semantic_idx = output_op == ExprOp::RMSNORM_BACKWARD_X
-                                                    ? 0u
-                                                    : output_op == ExprOp::RMSNORM_BACKWARD_SCALE ? 1u : 2u;
-                    if (semantic_idx >= 2) {
-                        throw std::runtime_error("RMSNorm-backward stage has unsupported output route while stamping.");
-                    }
-                    const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, output_idx, stageInputs);
-                    semanticPreallocated[semantic_idx] = preallocatedForStageOutput(stageOutput, output_dims);
-                }
-
-                std::shared_ptr<StampedRmsNormBackward> stampedRmsNormBackward = stampRmsNormBackward(
-                    stage.rms_norm_backward,
-                    inputTensor,
-                    scaleTensor,
-                    dYTensor,
-                    semanticPreallocated,
-                    stream,
-                    rowPartitionOffsets,
-                    nullptr,
-                    packedTailsPreparedExternally);
-                const std::vector<Tensor>& semanticOutputs = stampedRmsNormBackward->getOutputTensors();
-                const uint32_t producer_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                    const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
-                    const ExprOp output_op = stage.expr.nodes[stageOutput.local_node_idx].op;
-                    const size_t semantic_idx = output_op == ExprOp::RMSNORM_BACKWARD_X ? 0u : 1u;
-                    values[stageOutput.value_id] = semanticOutputs.at(semantic_idx);
-                    producer_stage_by_value_id[stageOutput.value_id] = producer_stage_idx;
-                }
-                stampedStages.emplace_back(stampedRmsNormBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::InPlaceRope:
+                stampInPlaceRopeStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::EmbeddingLookup: {
-                if (!stage.embedding_lookup) {
-                    throw std::runtime_error("EmbeddingLookup stage missing compiled payload.");
-                }
-                if (stageInputs.size() < 2) {
-                    throw std::runtime_error("EmbeddingLookup stage expects at least two inputs: indices and weights.");
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("EmbeddingLookup stage expects exactly one output.");
-                }
-                Tensor indicesTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor weightsTensor = runtimeInputTensor(stageInputs[1]);
-                std::vector<Tensor> epilogueInputs;
-                epilogueInputs.reserve(stageInputs.size() > 2 ? stageInputs.size() - 2 : 0);
-                for (size_t i = 2; i < stageInputs.size(); ++i) {
-                    Tensor epilogueTensor = runtimeInputTensor(stageInputs[i]);
-                    epilogueInputs.push_back(epilogueTensor);
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                Tensor outputTensor;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    outputTensor = preallocated_it->second;
-                } else {
-                    outputTensor = Tensor(weightsTensor.getPlacement(), TensorDescriptor(stage.embedding_lookup->output_dtype, output_dims));
-                }
-                for (const Tensor& epilogueTensor : epilogueInputs) {
-                    if (epilogueTensor.getDimensions() != output_dims) {
-                        throw std::runtime_error("EmbeddingLookup fused epilogue tensor inputs must have exactly the output dimensions.");
-                    }
-                    if (epilogueTensor.getDataType() != stage.embedding_lookup->output_dtype) {
-                        throw std::runtime_error("EmbeddingLookup fused epilogue tensor inputs must match the output dtype.");
-                    }
-                }
-                std::shared_ptr<StampedEmbeddingLookup> stampedEmbeddingLookup =
-                    std::make_shared<StampedEmbeddingLookup>(stage.embedding_lookup,
-                                                             indicesTensor,
-                                                             weightsTensor,
-                                                             outputTensor,
-                                                             stream,
-                                                             std::move(epilogueInputs));
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedEmbeddingLookup, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::Attention:
+                stampAttentionStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::Matmul: {
-                if (!stage.matmul) {
-                    throw std::runtime_error("Matmul/gemm stage missing compiled payload.");
-                }
-                if (stage.outputs.empty() || stage.outputs.size() > 2) {
-                    throw std::runtime_error("Matmul/gemm stage expects one matrix output and at most one bias-gradient output.");
-                }
-                const CompiledStageOutput& matrixStageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                std::optional<Tensor> preallocated = preallocatedForStageOutput(matrixStageOutput, output_dims);
-                // A dense matmul writes its whole output on every run, unless it accumulates into it (beta on a MATMUL).
-                // A packed-row one writes its bucket's rows: a temporary where only active rows are read (a
-                // channel-mixing convolution's tap planes, between its GEMM and its fold).
-                const bool dense_matmul = stage.matmul->ragged_offsets_input_slot == UINT32_MAX &&
-                                          stage.matmul->packed_row_binding == MatmulPackedRowBinding::None;
-                if (!preallocated.has_value() && (dense_matmul || readByActiveRowsAlone(matrixStageOutput.value_id)) &&
-                    (stage.matmul->op != ExprOp::MATMUL ||
-                     (stage.matmul->beta == 0.0 && stage.matmul->beta_input_slot == UINT32_MAX))) {
-                    preallocated = planTemporaryForStageOutput(
-                        matrixStageOutput, stage.matmul->output_dtype, output_dims, pickStageOutputPlacement(stageInputs, values));
-                }
-                std::optional<Tensor> preallocated_bgrad = std::nullopt;
-                std::vector<uint64_t> bgrad_output_dims;
-                if (stage.outputs.size() > 1) {
-                    bgrad_output_dims = resolveOutputDimsForStageOutput(stage, 1, stageInputs);
-                    preallocated_bgrad = preallocatedForStageOutput(stage.outputs[1], bgrad_output_dims);
-                }
-
-                std::shared_ptr<StampedMatmul> stampedMatmul;
-                std::optional<RuntimeInputValue> alpha_input = std::nullopt;
-                std::optional<RuntimeInputValue> beta_input = std::nullopt;
-                std::optional<std::string> alpha_runtime_name = std::nullopt;
-                std::optional<std::string> beta_runtime_name = std::nullopt;
-                std::optional<Tensor> epilogue_aux = std::nullopt;
-                std::optional<Tensor> rowPartitionOffsets = std::nullopt;
-                bool packedTailsPreparedExternally = false;
-                if (stage.matmul->ragged_offsets_input_slot != UINT32_MAX) {
-                    if (stage.matmul->ragged_offsets_input_slot >= stageInputs.size()) {
-                        throw std::runtime_error("Matmul row-partition runtime input slot is out of range.");
-                    }
-                    rowPartitionOffsets = runtimeInputTensor(stageInputs[stage.matmul->ragged_offsets_input_slot]);
-                }
-
-                auto preparePackedMatmulTails = [&](const Tensor& lhsTensor, const Tensor& rhsTensor) {
-                    if (!rowPartitionOffsets.has_value() || stage.matmul->packed_row_binding == MatmulPackedRowBinding::None) {
-                        return;
-                    }
-                    const uint32_t offsets_value_id =
-                        stage.input_value_ids.at(stage.matmul->ragged_offsets_input_slot);
-                    const bool binds_lhs = stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsA ||
-                                           stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB;
-                    const bool binds_rhs = stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsB ||
-                                           stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB;
-                    // A MATMUL by column groups is a strided batch, whose smallest bucket is
-                    // BucketedCublasGemm::kMinStridedBatchRows rows: its operands are zeroed up to the bucket it runs.
-                    const uint64_t min_bucket_rows =
-                        stage.matmul->column_groups > 1 ? BucketedCublasGemm::kMinStridedBatchRows : uint64_t(1);
-                    if (binds_lhs) {
-                        ensurePackedTailSanitized(stage.input_value_ids.at(0),
-                                                  offsets_value_id,
-                                                  lhsTensor,
-                                                  rowPartitionOffsets.value(),
-                                                  stage.matmul->ragged_batch_size,
-                                                  stage.matmul->packed_row_capacity,
-                                                  dependency_stage_indices,
-                                                  min_bucket_rows);
-                    }
-                    if (binds_rhs) {
-                        ensurePackedTailSanitized(stage.input_value_ids.at(1),
-                                                  offsets_value_id,
-                                                  rhsTensor,
-                                                  rowPartitionOffsets.value(),
-                                                  stage.matmul->ragged_batch_size,
-                                                  stage.matmul->packed_row_capacity,
-                                                  dependency_stage_indices,
-                                                  min_bucket_rows);
-                    }
-                    packedTailsPreparedExternally = true;
-                    std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
-                };
-
-                auto runtimeScalarNameForStageLocalSlot = [&](uint32_t local_slot) -> std::optional<std::string> {
-                    if (local_slot == UINT32_MAX) {
-                        return std::nullopt;
-                    }
-                    if (local_slot >= stage.input_value_ids.size()) {
-                        throw std::runtime_error("Matmul stage runtime scalar local slot is out of range.");
-                    }
-
-                    const uint32_t root_value_id = stage.input_value_ids[local_slot];
-                    if (root_value_id >= root_inputs.size()) {
-                        return std::nullopt;
-                    }
-
-                    const NamedInput& root_input = root_inputs[root_value_id];
-                    if (root_input.kind != NamedInput::Kind::RuntimeScalarFp32) {
-                        return std::nullopt;
-                    }
-
-                    return root_input.name;
-                };
-
-                if (stage.matmul->alpha_input_slot != UINT32_MAX) {
-                    if (stage.matmul->alpha_input_slot >= stageInputs.size()) {
-                        throw std::runtime_error("Matmul stage alpha runtime scalar slot is out of range.");
-                    }
-                    alpha_input = stageInputs[stage.matmul->alpha_input_slot];
-                    alpha_runtime_name = runtimeScalarNameForStageLocalSlot(stage.matmul->alpha_input_slot);
-                }
-
-                if (stage.matmul->beta_input_slot != UINT32_MAX) {
-                    if (stage.matmul->beta_input_slot >= stageInputs.size()) {
-                        throw std::runtime_error("Matmul stage beta runtime scalar slot is out of range.");
-                    }
-                    beta_input = stageInputs[stage.matmul->beta_input_slot];
-                    beta_runtime_name = runtimeScalarNameForStageLocalSlot(stage.matmul->beta_input_slot);
-                }
-
-                if (stage.matmul->epilogue_aux_input_slot != UINT32_MAX) {
-                    if (stage.matmul->epilogue_aux_input_slot >= stageInputs.size()) {
-                        throw std::runtime_error("Matmul stage backward epilogue aux input slot is out of range.");
-                    }
-                    epilogue_aux = runtimeInputTensor(stageInputs[stage.matmul->epilogue_aux_input_slot]);
-                }
-
-                if (stage.matmul->op == ExprOp::MATMUL) {
-                    if (stageInputs.size() < 2) {
-                        throw std::runtime_error("Matmul stage expects at least two inputs.");
-                    }
-                    // A plain, unpacked MATMUL reads strided operands in place (spans of their sources); every other
-                    // matmul receives dense tensors here (a span's dense copy; see stageInputTakesStridedSpan).
-                    const StridedSpan lhsOperand = runtimeInputStridedSpan(stageInputs[0]);
-                    const StridedSpan rhsOperand = runtimeInputStridedSpan(stageInputs[1]);
-                    if (stage.matmul->packed_row_binding != MatmulPackedRowBinding::None) {
-                        preparePackedMatmulTails(runtimeInputTensor(stageInputs[0]), runtimeInputTensor(stageInputs[1]));
-                    }
-
-                    // A MATMUL by column group is not a batched layout to plan: its operands are rank-2, and its one
-                    // stage takes its shape and its batch from its groups (StampedEquation::buildMatmul).
-                    const bool plain_groupable_matmul =
-                        stage.matmul->epilogue == MatmulEpilogue::Default &&
-                        stage.matmul->backward_epilogue == MatmulBackwardEpilogue::Default &&
-                        !stage.matmul->bgrad_output_dtype.has_value() && stage.matmul->column_groups == 1;
-                    if (plain_groupable_matmul) {
-                        Tensor fullOutput;
-                        if (preallocated.has_value()) {
-                            fullOutput = preallocated.value();
-                            if (fullOutput.getPlacement() != lhsOperand.getPlacement()) {
-                                throw std::runtime_error(
-                                    "Preallocated grouped matmul output tensor placement does not match the input placement.");
-                            }
-                            if (fullOutput.getDataType() != stage.matmul->output_dtype) {
-                                throw std::runtime_error(
-                                    "Preallocated grouped matmul output tensor dtype does not match the compiled output dtype.");
-                            }
-                            if (fullOutput.getDimensions() != output_dims) {
-                                throw std::runtime_error(
-                                    "Preallocated grouped matmul output tensor dimensions are incompatible with the matmul output shape.");
-                            }
-                        } else {
-                            fullOutput =
-                                Tensor(lhsOperand.getPlacement(), TensorDescriptor(stage.matmul->output_dtype, output_dims));
-                        }
-
-                        const BatchedMatmulLayoutPlan layoutPlan =
-                            planBatchedMatmulLayout(lhsOperand,
-                                                   rhsOperand,
-                                                   fullOutput,
-                                                   stage.matmul->transpose_lhs,
-                                                   stage.matmul->transpose_rhs);
-                        if (!layoutPlan.canLowerWithoutMaterialization()) {
-                            throw std::runtime_error(
-                                "Expression MATMUL layout cannot be consumed directly by cuBLASLt without "
-                                "materialization/postprocessing. Grouped MATMUL lowering does not materialize operands.");
-                        }
-
-                        // A row by a column (M = N = 1) is one dot product per batch entry: Thor's kernel
-                        // (BatchedDot.h) reads the operands at the device's rate, where cuBLASLt does not. Few dots stay
-                        // on cuBLASLt, as do scaled-by-runtime-scalar, accumulating and packed-row matmuls.
-                        if (!alpha_input.has_value() && !beta_input.has_value() && stage.matmul->beta == 0.0 &&
-                            stage.matmul->packed_row_binding == MatmulPackedRowBinding::None &&
-                            !rowPartitionOffsets.has_value() && stage.matmul->compute_dtype == DataType::FP32) {
-                            if (const std::optional<BatchedDotPlan> dotPlan =
-                                    planBatchedDot(layoutPlan, lhsOperand, rhsOperand, fullOutput, stage.matmul->alpha)) {
-                                auto stampedDot = std::make_shared<StampedBatchedDot>(
-                                    *dotPlan, lhsOperand, rhsOperand, fullOutput, stream);
-                                values[matrixStageOutput.value_id] = fullOutput;
-                                producer_stage_by_value_id[matrixStageOutput.value_id] =
-                                    static_cast<uint32_t>(stampedStages.size());
-                                stampedStages.emplace_back(
-                                    stampedDot, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
-                                break;
-                            }
-                        }
-
-                        if (!layoutPlan.grouping.isSingleStridedBatch()) {
-                            const std::vector<MatmulBatchGroup> groups = materializeBatchedMatmulGroups(layoutPlan);
-                            if (groups.empty()) {
-                                throw std::runtime_error("Grouped MATMUL planner returned no execution groups.");
-                            }
-                            if (stage_flops % groups.size() != 0) {
-                                throw std::runtime_error("Grouped MATMUL FLOP accounting does not divide evenly across groups.");
-                            }
-                            const uint64_t group_flops = stage_flops / groups.size();
-
-                            std::vector<uint32_t> group_stage_indices;
-                            group_stage_indices.reserve(groups.size());
-                            for (const MatmulBatchGroup& group : groups) {
-                                // Each group reads and writes spans of the whole operands, addressed with the group's
-                                // own [batch, rows, cols] layout: no view and no copy.
-                                std::shared_ptr<StampedMatmul> groupMatmul =
-                                    stampMatmul(stage.matmul,
-                                                lhsOperand,
-                                                rhsOperand,
-                                                std::optional<Tensor>(fullOutput),
-                                                stream,
-                                                alpha_input,
-                                                beta_input,
-                                                alpha_runtime_name,
-                                                beta_runtime_name,
-                                                epilogue_aux,
-                                                std::nullopt,
-                                                rowPartitionOffsets,
-                                                packedTailsPreparedExternally,
-                                                matmulGroupOperands(lhsOperand, rhsOperand, fullOutput, group));
-                                if (!(groupMatmul->getOutputTensor() == fullOutput)) {
-                                    throw std::runtime_error("Grouped MATMUL group did not write into the planned output tensor.");
-                                }
-
-                                const uint32_t group_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                                group_stage_indices.push_back(group_stage_idx);
-                                stampedStages.emplace_back(groupMatmul, dependency_stage_indices, group_flops);
-                            }
-
-                            const uint32_t barrier_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                            stampedStages.emplace_back(StampedExecutionStage::dependencyBarrier(
-                                lhsOperand.getPlacement().getDeviceNum(),
-                                std::move(group_stage_indices),
-                                logical_stage_bytes));
-
-                            values[matrixStageOutput.value_id] = fullOutput;
-                            producer_stage_by_value_id[matrixStageOutput.value_id] = barrier_stage_idx;
-                            break;
-                        }
-                    }
-
-                    stampedMatmul = stampMatmul(stage.matmul,
-                                                lhsOperand,
-                                                rhsOperand,
-                                                preallocated,
-                                                stream,
-                                                alpha_input,
-                                                beta_input,
-                                                alpha_runtime_name,
-                                                beta_runtime_name,
-                                                epilogue_aux,
-                                                preallocated_bgrad,
-                                                rowPartitionOffsets,
-                                                packedTailsPreparedExternally);
-                } else {
-                    if (stageInputs.size() < 3) {
-                        throw std::runtime_error("GEMM stage expects at least three inputs.");
-                    }
-                    Tensor lhsTensor = runtimeInputTensor(stageInputs[0]);
-                    Tensor rhsTensor = runtimeInputTensor(stageInputs[1]);
-                    Tensor addendTensor = runtimeInputTensor(stageInputs[2]);
-                    preparePackedMatmulTails(lhsTensor, rhsTensor);
-                    stampedMatmul = stampMatmul(stage.matmul,
-                                                lhsTensor,
-                                                rhsTensor,
-                                                addendTensor,
-                                                preallocated,
-                                                stream,
-                                                alpha_input,
-                                                beta_input,
-                                                alpha_runtime_name,
-                                                beta_runtime_name,
-                                                epilogue_aux,
-                                                preallocated_bgrad,
-                                                rowPartitionOffsets,
-                                                packedTailsPreparedExternally);
-                }
-                Tensor outputTensor = stampedMatmul->getOutputTensor();
-                if (outputTensor.getDimensions() != output_dims) {
-                    throw std::runtime_error("Stamped matmul/gemm output tensor dimensions are incompatible with the staged output shape.");
-                }
-                values[matrixStageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[matrixStageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-
-                auto retained_aux_it = retained_forward_epilogue_aux_node_by_value_id.find(matrixStageOutput.value_id);
-                if (retained_aux_it != retained_forward_epilogue_aux_node_by_value_id.end()) {
-                    std::optional<Tensor> auxTensor = stampedMatmul->getEpilogueAuxTensor();
-                    if (!auxTensor.has_value() || !stage.matmul->forward_epilogue_aux ||
-                        stage.matmul->epilogue != MatmulEpilogue::Gelu) {
-                        throw std::runtime_error(
-                            "BR4 expected a fused forward GELU matmul auxiliary tensor, but the stamped producer did not provide one.");
-                    }
-                    auto [existing_it, inserted] =
-                        retained_forward_epilogue_aux_values.emplace(retained_aux_it->second, auxTensor.value());
-                    if (!inserted && !(existing_it->second == auxTensor.value())) {
-                        throw std::runtime_error(
-                            "One retained forward GELU auxiliary node resolved to multiple physical tensors.");
-                    }
-                }
-
-                if (stage.outputs.size() > 1) {
-                    std::optional<Tensor> bgradTensor = stampedMatmul->getBiasGradientTensor();
-                    if (!bgradTensor.has_value()) {
-                        throw std::runtime_error("Matmul stage expected a fused bias-gradient output but none was stamped.");
-                    }
-                    if (bgradTensor->getDimensions() != bgrad_output_dims) {
-                        throw std::runtime_error("Stamped matmul/gemm bias-gradient tensor dimensions are incompatible with the staged output shape.");
-                    }
-                    values[stage.outputs[1].value_id] = bgradTensor.value();
-                    producer_stage_by_value_id[stage.outputs[1].value_id] = static_cast<uint32_t>(stampedStages.size());
-                }
-
-                stampedStages.emplace_back(stampedMatmul, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::AttentionBackward:
+                stampAttentionBackwardStage(stage,
+                                            stageInputs,
+                                            dependency_stage_indices,
+                                            stage_flops,
+                                            logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::InPlaceRope: {
-                if (!stage.in_place_rope) {
-                    throw std::runtime_error("In-place RoPE stage missing compiled payload.");
-                }
-                if (stageInputs.size() != stage.in_place_rope->tensors.size() || stage.outputs.size() != stage.in_place_rope->tensors.size()) {
-                    throw std::runtime_error("In-place RoPE stage input/output count mismatch.");
-                }
-
-                std::vector<Tensor> ropeTensors;
-                ropeTensors.reserve(stageInputs.size());
-                for (size_t i = 0; i < stageInputs.size(); ++i) {
-                    Tensor tensor = runtimeInputTensor(stageInputs[i]);
-                    if (tensor.getDimensions() != stage.in_place_rope->tensors[i].logical_dims) {
-                        tensor.reshape(stage.in_place_rope->tensors[i].logical_dims);
-                    }
-                    if (tensor.getDataType() != stage.in_place_rope->tensors[i].dtype) {
-                        throw std::runtime_error("In-place RoPE tensor dtype mismatch.");
-                    }
-                    ropeTensors.push_back(tensor);
-                }
-
-                auto stampedRope = std::make_shared<StampedInPlaceRope>(stage.in_place_rope, ropeTensors, stream);
-                const uint32_t rope_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                for (size_t i = 0; i < stage.outputs.size(); ++i) {
-                    values[stage.outputs[i].value_id] = stampedRope->outputTensor(i);
-                    producer_stage_by_value_id[stage.outputs[i].value_id] = rope_stage_idx;
-                }
-                stampedStages.emplace_back(stampedRope, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::Convolution:
+                stampConvolutionStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::Attention: {
-                if (!stage.attention) {
-                    throw std::runtime_error("Attention stage missing compiled payload.");
-                }
-                const size_t expected_attention_stage_inputs =
-                    3 + (stage.attention->use_bias ? 1 : 0) + (stage.attention->use_padding_mask ? 2 : 0) +
-                    (stage.attention->use_ragged_offsets ? 2 : 0) + (stage.attention->use_paged_kv_cache ? 2 : 0) +
-                    (stage.attention->dropout_probability > 0.0f ? 2 : 0) + (stage.attention->use_fp8_forward_scaling ? 8 : 0);
-                if (stageInputs.size() != expected_attention_stage_inputs) {
-                    throw std::runtime_error(
-                        "Attention stage input count mismatch for q/k/v plus optional bias, optional q/kv sequence lengths, optional "
-                        "ragged offsets, optional paged-KV page tables, optional dropout seed/offset, and optional FP8 scale/descale/amax tensors.");
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Attention stage expects exactly one output.");
-                }
-                Tensor qTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor kTensor = runtimeInputTensor(stageInputs[1]);
-                Tensor vTensor = runtimeInputTensor(stageInputs[2]);
-                size_t next_attention_input = 3;
-                std::optional<Tensor> biasTensor = std::nullopt;
-                if (stage.attention->use_bias) {
-                    biasTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                }
-                std::optional<Tensor> seqLenQTensor = std::nullopt;
-                std::optional<Tensor> seqLenKvTensor = std::nullopt;
-                if (stage.attention->use_padding_mask) {
-                    seqLenQTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    seqLenKvTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                }
-                std::optional<Tensor> qRaggedOffsetsTensor = std::nullopt;
-                std::optional<Tensor> kvRaggedOffsetsTensor = std::nullopt;
-                if (stage.attention->use_ragged_offsets) {
-                    qRaggedOffsetsTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    kvRaggedOffsetsTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                }
-                std::optional<Tensor> pageTableKTensor = std::nullopt;
-                std::optional<Tensor> pageTableVTensor = std::nullopt;
-                if (stage.attention->use_paged_kv_cache) {
-                    pageTableKTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    pageTableVTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                }
-                std::optional<Tensor> dropoutSeedTensor = std::nullopt;
-                std::optional<Tensor> dropoutOffsetTensor = std::nullopt;
-                if (stage.attention->dropout_probability > 0.0f) {
-                    dropoutSeedTensor = runtimeInputCudnnScalarTensor(stageInputs[next_attention_input++], "attention dropout seed");
-                    dropoutOffsetTensor = runtimeInputCudnnScalarTensor(stageInputs[next_attention_input++], "attention dropout offset");
-                }
-                std::optional<Tensor> descaleQTensor = std::nullopt;
-                std::optional<Tensor> descaleKTensor = std::nullopt;
-                std::optional<Tensor> descaleVTensor = std::nullopt;
-                std::optional<Tensor> descaleSTensor = std::nullopt;
-                std::optional<Tensor> scaleSTensor = std::nullopt;
-                std::optional<Tensor> scaleOTensor = std::nullopt;
-                std::optional<Tensor> amaxSTensor = std::nullopt;
-                std::optional<Tensor> amaxOTensor = std::nullopt;
-                if (stage.attention->use_fp8_forward_scaling) {
-                    descaleQTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    descaleKTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    descaleVTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    descaleSTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    scaleSTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    scaleOTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    amaxSTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                    amaxOTensor = runtimeInputTensor(stageInputs[next_attention_input++]);
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                std::optional<Tensor> preallocated = std::nullopt;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    preallocated = preallocated_it->second;
-                }
-                std::shared_ptr<AttentionForwardState> forwardState = std::make_shared<AttentionForwardState>();
-                std::shared_ptr<StampedAttention> stampedAttention = stampAttention(stage.attention,
-                                                                                    qTensor,
-                                                                                    kTensor,
-                                                                                    vTensor,
-                                                                                    biasTensor,
-                                                                                    seqLenQTensor,
-                                                                                    seqLenKvTensor,
-                                                                                    qRaggedOffsetsTensor,
-                                                                                    kvRaggedOffsetsTensor,
-                                                                                    pageTableKTensor,
-                                                                                    pageTableVTensor,
-                                                                                    dropoutSeedTensor,
-                                                                                    dropoutOffsetTensor,
-                                                                                    descaleQTensor,
-                                                                                    descaleKTensor,
-                                                                                    descaleVTensor,
-                                                                                    descaleSTensor,
-                                                                                    scaleSTensor,
-                                                                                    scaleOTensor,
-                                                                                    amaxSTensor,
-                                                                                    amaxOTensor,
-                                                                                    preallocated,
-                                                                                    stream,
-                                                                                    forwardState);
-                Tensor outputTensor = stampedAttention->getOutputTensor();
-                if (outputTensor.getDimensions() != output_dims) {
-                    throw std::runtime_error("Stamped attention output tensor dimensions are incompatible with the staged output shape.");
-                }
-                values[stageOutput.value_id] = outputTensor;
-                const uint32_t attention_stage_idx = static_cast<uint32_t>(stampedStages.size());
-                producer_stage_by_value_id[stageOutput.value_id] = attention_stage_idx;
-                attention_forward_state_by_stage_idx[attention_stage_idx] = std::move(forwardState);
-                stampedStages.emplace_back(stampedAttention, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::ConvolutionBackward:
+                stampConvolutionBackwardStage(stage,
+                                              stageInputs,
+                                              dependency_stage_indices,
+                                              stage_flops,
+                                              logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::AttentionBackward: {
-                if (!stage.attention_backward) {
-                    throw std::runtime_error("Attention-backward stage missing compiled payload.");
-                }
-                const size_t expected_attention_backward_stage_inputs =
-                    4 + (stage.attention_backward && stage.attention_backward->use_bias ? 1 : 0) +
-                    (stage.attention_backward && stage.attention_backward->use_padding_mask ? 2 : 0) +
-                    (stage.attention_backward && stage.attention_backward->use_ragged_offsets ? 2 : 0) +
-                    (stage.attention_backward && stage.attention_backward->dropout_probability > 0.0f ? 2 : 0);
-                if (stageInputs.size() != expected_attention_backward_stage_inputs) {
-                    throw std::runtime_error(
-                        "Attention-backward stage input count mismatch for q/k/v/dO plus optional bias, optional q/kv sequence lengths, "
-                        "optional ragged offsets, and optional dropout seed/offset.");
-                }
-                Tensor qTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor kTensor = runtimeInputTensor(stageInputs[1]);
-                Tensor vTensor = runtimeInputTensor(stageInputs[2]);
-                Tensor dOTensor = runtimeInputTensor(stageInputs[3]);
-                size_t next_attention_backward_input = 4;
-                std::optional<Tensor> biasTensor = std::nullopt;
-                if (stage.attention_backward && stage.attention_backward->use_bias) {
-                    biasTensor = runtimeInputTensor(stageInputs[next_attention_backward_input++]);
-                }
-                std::optional<Tensor> seqLenQTensor = std::nullopt;
-                std::optional<Tensor> seqLenKvTensor = std::nullopt;
-                if (stage.attention_backward && stage.attention_backward->use_padding_mask) {
-                    seqLenQTensor = runtimeInputTensor(stageInputs[next_attention_backward_input++]);
-                    seqLenKvTensor = runtimeInputTensor(stageInputs[next_attention_backward_input++]);
-                }
-                std::optional<Tensor> qRaggedOffsetsTensor = std::nullopt;
-                std::optional<Tensor> kvRaggedOffsetsTensor = std::nullopt;
-                if (stage.attention_backward && stage.attention_backward->use_ragged_offsets) {
-                    qRaggedOffsetsTensor = runtimeInputTensor(stageInputs[next_attention_backward_input++]);
-                    kvRaggedOffsetsTensor = runtimeInputTensor(stageInputs[next_attention_backward_input++]);
-                }
-                std::optional<Tensor> dropoutSeedTensor = std::nullopt;
-                std::optional<Tensor> dropoutOffsetTensor = std::nullopt;
-                if (stage.attention_backward && stage.attention_backward->dropout_probability > 0.0f) {
-                    dropoutSeedTensor =
-                        runtimeInputCudnnScalarTensor(stageInputs[next_attention_backward_input++], "attention-backward dropout seed");
-                    dropoutOffsetTensor =
-                        runtimeInputCudnnScalarTensor(stageInputs[next_attention_backward_input++], "attention-backward dropout offset");
-                }
-
-                std::vector<std::optional<Tensor>> preallocated(4, std::nullopt);
-                for (size_t i = 0; i < stage.outputs.size(); ++i) {
-                    if (stage.outputs[i].local_node_idx >= stage.expr.nodes.size()) {
-                        throw std::runtime_error("Attention-backward stage output node index out of range while stamping.");
-                    }
-                    const ExprOp out_op = stage.expr.nodes[stage.outputs[i].local_node_idx].op;
-                    size_t slot = out_op == ExprOp::ATTENTION_BACKWARD_Q      ? 0
-                                  : out_op == ExprOp::ATTENTION_BACKWARD_K    ? 1
-                                  : out_op == ExprOp::ATTENTION_BACKWARD_V    ? 2
-                                  : out_op == ExprOp::ATTENTION_BACKWARD_BIAS ? 3
-                                                                              : 4;
-                    if (slot >= 4) {
-                        throw std::runtime_error("Attention-backward stage output op is invalid while stamping.");
-                    }
-                    auto preallocated_it = preallocated_final_outputs_by_name.find(stage.outputs[i].name);
-                    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                        preallocated[slot] = preallocated_it->second;
-                    }
-                }
-
-                std::shared_ptr<AttentionForwardState> savedForwardState = nullptr;
-                for (const auto& [candidate_stage_idx, candidate_state] : attention_forward_state_by_stage_idx) {
-                    if (!candidate_state || !stageDependsOn(dependency_stage_indices, candidate_stage_idx)) {
-                        continue;
-                    }
-                    const StampedExecutionStage& candidate_stage = stampedStages.at(candidate_stage_idx);
-                    if (candidate_stage.kind != StampedExecutionStage::Kind::Attention || !candidate_stage.attention) {
-                        continue;
-                    }
-                    if (candidate_stage.attention->canProvideForwardStateFor(*stage.attention_backward,
-                                                                             qTensor,
-                                                                             kTensor,
-                                                                             vTensor,
-                                                                             biasTensor,
-                                                                             seqLenQTensor,
-                                                                             seqLenKvTensor,
-                                                                             qRaggedOffsetsTensor,
-                                                                             kvRaggedOffsetsTensor,
-                                                                             dropoutSeedTensor,
-                                                                             dropoutOffsetTensor,
-                                                                             dOTensor)) {
-                        candidate_stage.attention->retainForwardStateForBackward();
-                        savedForwardState = candidate_stage.attention->getForwardState();
-                        break;
-                    }
-                }
-
-                if (savedForwardState == nullptr && !allow_unlinked_backward_for_cross_plan_linking) {
-                    throw std::runtime_error(
-                        "Standalone Attention backward stamping is unsupported. Attention backward must be stamped "
-                        "with its matching forward in the same execution plan so it can consume the real forward's "
-                        "retained output/statistics.");
-                }
-
-                std::shared_ptr<StampedAttentionBackward> stampedAttentionBackward = stampAttentionBackward(stage.attention_backward,
-                                                                                                            qTensor,
-                                                                                                            kTensor,
-                                                                                                            vTensor,
-                                                                                                            biasTensor,
-                                                                                                            seqLenQTensor,
-                                                                                                            seqLenKvTensor,
-                                                                                                            qRaggedOffsetsTensor,
-                                                                                                            kvRaggedOffsetsTensor,
-                                                                                                            dropoutSeedTensor,
-                                                                                                            dropoutOffsetTensor,
-                                                                                                            dOTensor,
-                                                                                                            preallocated,
-                                                                                                            stream,
-                                                                                                            savedForwardState);
-                const std::vector<Tensor>& outputTensors = stampedAttentionBackward->getOutputTensors();
-                const size_t expected_attention_backward_outputs = stage.attention_backward->use_bias ? 4 : 3;
-                if (outputTensors.size() != expected_attention_backward_outputs) {
-                    throw std::runtime_error("Stamped attention-backward exposed an unexpected number of output tensors.");
-                }
-                for (size_t i = 0; i < stage.outputs.size(); ++i) {
-                    const ExprOp out_op = stage.expr.nodes[stage.outputs[i].local_node_idx].op;
-                    size_t slot = out_op == ExprOp::ATTENTION_BACKWARD_Q      ? 0
-                                  : out_op == ExprOp::ATTENTION_BACKWARD_K    ? 1
-                                  : out_op == ExprOp::ATTENTION_BACKWARD_V    ? 2
-                                  : out_op == ExprOp::ATTENTION_BACKWARD_BIAS ? 3
-                                                                              : 4;
-                    if (slot >= outputTensors.size()) {
-                        throw std::runtime_error("Attention-backward stage output op is invalid while wiring outputs.");
-                    }
-                    const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, i, stageInputs);
-                    if (outputTensors.at(slot).getDimensions() != output_dims) {
-                        throw std::runtime_error("Stamped attention-backward output tensor dimensions are incompatible with staged shape.");
-                    }
-                    values[stage.outputs[i].value_id] = outputTensors.at(slot);
-                    producer_stage_by_value_id[stage.outputs[i].value_id] = static_cast<uint32_t>(stampedStages.size());
-                }
-                stampedStages.emplace_back(stampedAttentionBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::ReduceMinMaxBackward:
+                stampReduceMinMaxBackwardStage(stage,
+                                               stageInputs,
+                                               dependency_stage_indices,
+                                               stage_flops,
+                                               logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::Convolution: {
-                if (!stage.convolution) {
-                    throw std::runtime_error("Convolution stage missing compiled payload.");
-                }
-                if (stageInputs.size() != 2) {
-                    throw std::runtime_error("Convolution stage expects exactly two inputs.");
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Convolution stage expects exactly one output.");
-                }
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor filterTensor = runtimeInputTensor(stageInputs[1]);
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                std::optional<Tensor> preallocated = std::nullopt;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    preallocated = preallocated_it->second;
-                }
-                std::shared_ptr<StampedConvolution> stampedConvolution =
-                    stampConvolution(stage.convolution, inputTensor, filterTensor, preallocated, stream);
-                Tensor outputTensor = stampedConvolution->getOutputTensor();
-                if (outputTensor.getDimensions() != output_dims) {
-                    throw std::runtime_error("Stamped convolution output tensor dimensions are incompatible with the staged output shape.");
-                }
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedConvolution, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+            case CompiledExecutionStage::Kind::ScanMinMaxBackward:
+                stampScanMinMaxBackwardStage(stage,
+                                             stageInputs,
+                                             dependency_stage_indices,
+                                             stage_flops,
+                                             logical_stage_bytes);
                 break;
-            }
-            case CompiledExecutionStage::Kind::ConvolutionBackward: {
-                if (!stage.convolution_backward) {
-                    throw std::runtime_error("Convolution-backward stage missing compiled payload.");
-                }
-                if (stageInputs.size() != 2) {
-                    throw std::runtime_error("Convolution-backward stage expects exactly two inputs.");
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Convolution-backward stage expects exactly one output.");
-                }
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor gradOutputTensor = runtimeInputTensor(stageInputs[1]);
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                std::optional<Tensor> preallocated = std::nullopt;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    preallocated = preallocated_it->second;
-                }
-                std::shared_ptr<StampedConvolutionBackward> stampedConvolutionBackward =
-                    stampConvolutionBackward(stage.convolution_backward, inputTensor, gradOutputTensor, preallocated, stream);
-                Tensor outputTensor = stampedConvolutionBackward->getOutputTensor();
-                if (outputTensor.getDimensions() != output_dims) {
-                    throw std::runtime_error(
-                        "Stamped convolution-backward output tensor dimensions are incompatible with the staged output shape.");
-                }
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedConvolutionBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
-                break;
-            }
-            case CompiledExecutionStage::Kind::ReduceMinMaxBackward: {
-                if (!stage.reduce_minmax_backward) {
-                    throw std::runtime_error("Reduce-min/max-backward stage missing compiled payload.");
-                }
-                const size_t expected_inputs = stage.reduce_minmax_backward->segmented_by_offsets ? 3 : 2;
-                if (stageInputs.size() != expected_inputs) {
-                    throw std::runtime_error(
-                        "Reduce-min/max-backward stage expects input, grad, and optional offsets inputs.");
-                }
-                const StridedSpan inputSpan = runtimeInputStridedSpan(stageInputs[0]);
-                Tensor gradOutputTensor = runtimeInputTensor(stageInputs[1]);
-                std::optional<Tensor> offsetsTensor = std::nullopt;
-                if (stage.reduce_minmax_backward->segmented_by_offsets) {
-                    offsetsTensor = runtimeInputTensor(stageInputs[2]);
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Reduce-min/max-backward stage expects exactly one output.");
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                Tensor outputTensor;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    outputTensor = preallocated_it->second;
-                } else {
-                    TensorDescriptor outputDescriptor(stage.reduce_minmax_backward->output_dtype, output_dims);
-                    outputTensor = Tensor(inputSpan.getPlacement(), outputDescriptor);
-                }
-                std::shared_ptr<StampedReduceMinMaxBackward> stampedReduceMinMaxBackward =
-                    stampReduceMinMaxBackward(
-                        stage.reduce_minmax_backward, inputSpan, gradOutputTensor, offsetsTensor, outputTensor, stream);
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedReduceMinMaxBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
-                break;
-            }
-            case CompiledExecutionStage::Kind::ScanMinMaxBackward: {
-                if (!stage.scan_minmax_backward) {
-                    throw std::runtime_error("Scan-min/max-backward stage missing compiled payload.");
-                }
-                const size_t expected_inputs = stage.scan_minmax_backward->segmented_by_offsets ? 3 : 2;
-                if (stageInputs.size() != expected_inputs) {
-                    throw std::runtime_error("Scan-min/max-backward stage expects input, grad, and optional offsets inputs.");
-                }
-                if (stage.outputs.size() != 1) {
-                    throw std::runtime_error("Scan-min/max-backward stage expects exactly one output.");
-                }
-                Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
-                Tensor gradOutputTensor = runtimeInputTensor(stageInputs[1]);
-                std::optional<Tensor> offsetsTensor = std::nullopt;
-                if (stage.scan_minmax_backward->segmented_by_offsets) {
-                    offsetsTensor = runtimeInputTensor(stageInputs[2]);
-                }
-                const CompiledStageOutput& stageOutput = stage.outputs[0];
-                const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-                auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-                Tensor outputTensor;
-                if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                    outputTensor = preallocated_it->second;
-                } else {
-                    TensorDescriptor outputDescriptor(stage.scan_minmax_backward->output_dtype, output_dims);
-                    outputTensor = Tensor(inputTensor.getPlacement(), outputDescriptor);
-                }
-                std::shared_ptr<StampedScanMinMaxBackward> stampedScanMinMaxBackward =
-                    stampScanMinMaxBackward(stage.scan_minmax_backward, inputTensor, gradOutputTensor, offsetsTensor, outputTensor, stream);
-                values[stageOutput.value_id] = outputTensor;
-                producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-                stampedStages.emplace_back(stampedScanMinMaxBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
-                break;
-            }
         }
 
         const uint32_t stamped_stage_end = static_cast<uint32_t>(stampedStages.size());
@@ -15487,9 +10077,8 @@ StampedExecutionPlan FusedEquation::stampImpl(
         applyAvailableValueAliases(compiled_outputs->value_aliases, values, &producer_stage_by_value_id);
     }
 
-    // A retained padded region is exited only when a public logical output
-    // requires packed storage. Alias outputs recursively materialize their
-    // retained source once and then reuse the normal alias machinery.
+    // Every public logical output has packed storage by now; an alias output resolves through its source and the
+    // normal alias machinery.
     for (const CompiledStageOutput& final_output : compiled_outputs->final_outputs) {
         ensurePackedValue(final_output.value_id);
     }
@@ -15615,27 +10204,27 @@ StampedExecutionPlan FusedEquation::stampImpl(
     };
 
     std::unordered_map<std::string, OutputMaterializationContract> output_materialization_by_name;
-    output_materialization_by_name.reserve(outputs_template.outputs.size());
-    for (const NamedOutput& output : outputs_template.outputs) {
+    output_materialization_by_name.reserve(equation.outputs_template.outputs.size());
+    for (const NamedOutput& output : equation.outputs_template.outputs) {
         output_materialization_by_name.emplace(output.name, output.materialization);
     }
 
-    std::unordered_set<uint32_t> requested_retained_forward_nodes(retained_forward_value_node_indices.begin(),
-                                                                 retained_forward_value_node_indices.end());
+    std::unordered_set<uint32_t> requested_retained_forward_nodes(equation.retained_forward_value_node_indices.begin(),
+                                                                 equation.retained_forward_value_node_indices.end());
     std::unordered_map<std::string, uint32_t> retained_forward_node_by_hidden_output_name;
-    retained_forward_node_by_hidden_output_name.reserve(retained_forward_value_node_indices.size());
-    for (uint32_t logical_node_index : retained_forward_value_node_indices) {
+    retained_forward_node_by_hidden_output_name.reserve(equation.retained_forward_value_node_indices.size());
+    for (uint32_t logical_node_index : equation.retained_forward_value_node_indices) {
         retained_forward_node_by_hidden_output_name.emplace(retainedForwardOutputName(logical_node_index), logical_node_index);
     }
     std::unordered_map<std::string, uint32_t> retained_forward_node_by_public_output_name;
-    retained_forward_node_by_public_output_name.reserve(outputs_template.outputs.size());
-    for (const NamedOutput& output : outputs_template.outputs) {
+    retained_forward_node_by_public_output_name.reserve(equation.outputs_template.outputs.size());
+    for (const NamedOutput& output : equation.outputs_template.outputs) {
         if (requested_retained_forward_nodes.contains(output.node_idx)) {
             retained_forward_node_by_public_output_name.emplace(output.name, output.node_idx);
         }
     }
     std::unordered_map<uint32_t, Tensor> retained_forward_values;
-    retained_forward_values.reserve(retained_forward_value_node_indices.size());
+    retained_forward_values.reserve(equation.retained_forward_value_node_indices.size());
 
     std::vector<StampedOutputMaterialization> outputMaterializations;
     outputMaterializations.reserve(compiled_outputs->final_outputs.size() * 2);
@@ -15770,10 +10359,10 @@ StampedExecutionPlan FusedEquation::stampImpl(
         finalOutputsByName.emplace(std::move(resolved.name), std::move(resolved.result));
     }
 
-    if (retained_forward_values.size() != retained_forward_value_node_indices.size()) {
+    if (retained_forward_values.size() != equation.retained_forward_value_node_indices.size()) {
         throw std::runtime_error("Forward stamping did not materialize every requested retained forward value.");
     }
-    if (retained_forward_epilogue_aux_values.size() != retained_forward_epilogue_aux_node_indices.size()) {
+    if (retained_forward_epilogue_aux_values.size() != equation.retained_forward_epilogue_aux_node_indices.size()) {
         throw std::runtime_error(
             "Forward stamping did not capture every requested retained forward GELU epilogue auxiliary value.");
     }
@@ -15804,6 +10393,463 @@ StampedExecutionPlan FusedEquation::stampImpl(
                                 std::move(retained_forward_values),
                                 std::move(retained_forward_epilogue_aux_values),
                                 plan_temporary_arena != nullptr);
+}
+
+void FusedEquation::StampContext::stampFusedKernelStage(const CompiledExecutionStage& stage,
+                                                        std::vector<RuntimeInputValue>& stageInputs,
+                                                        std::vector<uint32_t>& dependency_stage_indices,
+                                                        uint64_t stage_flops,
+                                                        uint64_t logical_stage_flops,
+                                                        uint64_t logical_stage_bytes,
+                                                        std::optional<RaggedFusedStageFlopModelSpec>& ragged_fused_flop_model,
+                                                        std::optional<RaggedFusedStageFlopModelSpec>& logical_ragged_fused_flop_model,
+                                                        std::optional<RaggedFusedStageByteModelSpec>& logical_ragged_fused_byte_model) {
+    if (stage.outputs.empty()) {
+        throw std::runtime_error("Fused stage requires at least one output.");
+    }
+    // A stage that only copies its input in logical order is Thor's dense copy instead
+    // (denseCopySourceForFusedStage). The output is the same tensor the fused kernel would write.
+    if (const std::optional<StridedSpan> copy_source = denseCopySourceForFusedStage(stage, stageInputs);
+        copy_source.has_value() && !ragged_fused_flop_model.has_value() &&
+        !logical_ragged_fused_flop_model.has_value() && !logical_ragged_fused_byte_model.has_value()) {
+        const CompiledStageOutput& stageOutput = stage.outputs[0];
+        std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
+        auto requested_it = effectiveRequestedOutputShapes.find(stageOutput.name);
+        if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
+            verifyRequestedOutputLayout(requested_it->second, output_dims);
+            output_dims = requested_it->second;
+        }
+        uint64_t output_elements = 1;
+        for (uint64_t dim : output_dims) {
+            output_elements *= dim;
+        }
+        const DataType output_dtype = stage.outputDType(0);
+        const TensorPlacement outputPlacement = pickStageOutputPlacement(stageInputs, values);
+        const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+        // A caller's output that the copy cannot write (another layout, or the source itself) goes to
+        // the fused path, which checks it as before.
+        const bool copies = !output_dims.empty() && output_elements == copy_source->getTotalNumElements() &&
+                            outputPlacement == copy_source->getPlacement() &&
+                            (!preallocated.has_value() ||
+                             (preallocated->isInitialized() && preallocated->isDenseContiguous() &&
+                              preallocated->getDataType() == output_dtype &&
+                              preallocated->getDimensions() == output_dims &&
+                              preallocated->getPlacement() == outputPlacement &&
+                              preallocated->getTensorId() != copy_source->getSourceTensor().getTensorId()));
+        if (copies) {
+            std::optional<Tensor> temporary =
+                preallocated.has_value()
+                    ? std::nullopt
+                    : planTemporaryForStageOutput(stageOutput, output_dtype, output_dims, outputPlacement);
+            const Tensor outputTensor =
+                preallocated.has_value()  ? preallocated.value()
+                : temporary.has_value() ? temporary.value()
+                                        : Tensor(outputPlacement, TensorDescriptor(output_dtype, output_dims));
+            Tensor destination = outputTensor;
+            destination.reshape(copy_source->getDimensions());
+            values[stageOutput.value_id] = outputTensor;
+            producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+            stampedStages.emplace_back(std::make_shared<StampedDenseCopy>(*copy_source, destination, stream),
+                                       std::move(dependency_stage_indices),
+                                       stage_flops,
+                                       logical_stage_flops,
+                                       logical_stage_bytes);
+            return;
+        }
+    }
+    std::vector<std::vector<uint64_t>> expected_output_dims(stage.outputs.size());
+    std::shared_ptr<CompiledEquation> compiledEq;
+
+    std::vector<uint64_t> resolved_output_dims;
+    const bool requires_broadcast = fusedStageRequiresBroadcastLaunch(
+        stage, stageInputs, effectiveRequestedOutputShapes, equation.backward_config.has_value(), resolved_output_dims);
+
+    if (!requires_broadcast) {
+        for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+            std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, output_idx, stageInputs);
+            auto requested_it = effectiveRequestedOutputShapes.find(stage.outputs[output_idx].name);
+            if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
+                if (!(stageInputs.empty() && output_dims.empty())) {
+                    verifyRequestedOutputLayout(requested_it->second, output_dims);
+                }
+                output_dims = requested_it->second;
+            }
+            expected_output_dims[output_idx] = std::move(output_dims);
+        }
+        compiledEq = selectFlatCompiledEquation(stage, compiled_outputs->signature, maxNumel(expected_output_dims));
+    } else {
+        std::vector<ResolvedBroadcastGroup> groups = buildResolvedBroadcastGroups(stage, stageInputs);
+        if (groups.empty()) {
+            throw std::runtime_error("Fused stage expected at least one broadcast group.");
+        }
+
+        std::vector<SpecializedBroadcastGroup> specialized_groups;
+        specialized_groups.reserve(groups.size());
+        for (const ResolvedBroadcastGroup& group : groups) {
+            specialized_groups.push_back(group.specialized);
+            for (uint32_t output_idx : group.specialized.output_indices) {
+                if (output_idx >= expected_output_dims.size()) {
+                    throw std::runtime_error("Broadcast group output index out of range.");
+                }
+                std::vector<uint64_t> output_dims =
+                    stage.outputs[output_idx].materialized_layout == MaterializedTensorLayout::Transposed
+                        ? resolveOutputDimsForStageOutput(stage, output_idx, stageInputs)
+                        : group.specialized.output_dims;
+                auto requested_it = effectiveRequestedOutputShapes.find(stage.outputs[output_idx].name);
+                if (requested_it != effectiveRequestedOutputShapes.end() && !requested_it->second.empty()) {
+                    if (!(stageInputs.empty() && output_dims.empty())) {
+                        verifyRequestedOutputLayout(requested_it->second, output_dims);
+                    }
+                    output_dims = requested_it->second;
+                }
+                expected_output_dims[output_idx] = std::move(output_dims);
+            }
+        }
+
+        compiledEq = EquationCompiler::compileSpecializedBroadcastStage(stage, compiled_outputs->signature, specialized_groups);
+    }
+
+    std::vector<Tensor> stageOutputs;
+    stageOutputs.reserve(stage.outputs.size());
+    const TensorPlacement outputPlacement = pickStageOutputPlacement(stageInputs, values);
+    for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+        const CompiledStageOutput& stageOutput = stage.outputs[output_idx];
+        // Stage-local names are an implementation detail and need not match the
+        // public output name. Route a unique caller-preallocated final value by
+        // logical value id as well, otherwise an active-aware ragged fused stage
+        // can write a temporary and the final full-capacity materialization copy
+        // defeats bucketed execution by touching the entire allocation.
+        std::optional<Tensor> preallocated =
+            preallocatedForStageOutput(stageOutput, expected_output_dims[output_idx]);
+        if (preallocated.has_value()) {
+            const Tensor& outputTensor = preallocated.value();
+
+            if (!outputTensor.isInitialized()) {
+                throw std::runtime_error("Preallocated fused-stage output tensor is not initialized.");
+            }
+            if (outputTensor.getPlacement() != outputPlacement) {
+                throw std::runtime_error(
+                    "Preallocated fused-stage output tensor placement does not match the expected output placement.");
+            }
+            if (outputTensor.getDescriptor().getDataType() != compiledEq->output_dtypes.at(output_idx)) {
+                throw std::runtime_error(
+                    "Preallocated fused-stage output tensor dtype does not match the compiled output dtype for output '" +
+                    stageOutput.name + "': preallocated=" +
+                    TensorDescriptor::getElementTypeName(outputTensor.getDescriptor().getDataType()) +
+                    ", compiled=" + TensorDescriptor::getElementTypeName(compiledEq->output_dtypes.at(output_idx)) + ".");
+            }
+            if (outputTensor.getDimensions() != expected_output_dims[output_idx]) {
+                throw std::runtime_error(
+                    "Preallocated fused-stage output tensor dimensions are incompatible with the staged output shape.");
+            }
+
+            stageOutputs.push_back(outputTensor);
+            values[stageOutput.value_id] = outputTensor;
+        } else {
+            // A ragged stage may leave rows unwritten, so only a dense one writes a plan temporary.
+            const bool dense_stage = !ragged_fused_flop_model.has_value() &&
+                                     !logical_ragged_fused_flop_model.has_value() &&
+                                     !logical_ragged_fused_byte_model.has_value();
+            std::optional<Tensor> temporary =
+                dense_stage ? planTemporaryForStageOutput(stageOutput,
+                                                          compiledEq->output_dtypes.at(output_idx),
+                                                          expected_output_dims[output_idx],
+                                                          outputPlacement)
+                            : std::nullopt;
+            Tensor outputTensor =
+                temporary.has_value()
+                    ? temporary.value()
+                    : Tensor(outputPlacement,
+                             TensorDescriptor(compiledEq->output_dtypes.at(output_idx),
+                                              expected_output_dims[output_idx]));
+            stageOutputs.push_back(outputTensor);
+            values[stageOutput.value_id] = outputTensor;
+        }
+        producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+    }
+
+    std::vector<std::string> stageInputNames;
+    stageInputNames.reserve(stage.expr.inputs.size());
+    for (const NamedInput& input : stage.expr.inputs) {
+        stageInputNames.push_back(input.name);
+    }
+    std::shared_ptr<StampedEquation> stampedKernel =
+        equation.stampEquation(compiledEq, stageInputNames, stageInputs, stageOutputs, stream);
+    std::optional<RuntimeRaggedFusedFlopAccounting> runtime_flop_accounting;
+    if (ragged_fused_flop_model.has_value()) {
+        const uint32_t offsets_slot = ragged_fused_flop_model->offsets_input_slot;
+        if (offsets_slot >= stageInputs.size() || !runtimeInputIsTensor(stageInputs[offsets_slot])) {
+            throw std::runtime_error("Ragged fused FLOP accounting could not bind the runtime offsets tensor.");
+        }
+        runtime_flop_accounting = RuntimeRaggedFusedFlopAccounting{
+            .row_partition_offsets = runtimeInputTensor(stageInputs[offsets_slot]),
+            .batch_size = ragged_fused_flop_model->batch_size,
+            .max_active_values = ragged_fused_flop_model->max_active_values,
+            .flops_per_active_value = ragged_fused_flop_model->flops_per_active_value,
+            .fixed_flops_when_nonempty = ragged_fused_flop_model->fixed_flops_when_nonempty,
+        };
+    }
+    std::optional<RuntimeRaggedFusedFlopAccounting> logical_runtime_flop_accounting;
+    if (logical_ragged_fused_flop_model.has_value()) {
+        const uint32_t offsets_slot = logical_ragged_fused_flop_model->offsets_input_slot;
+        if (offsets_slot >= stageInputs.size() || !runtimeInputIsTensor(stageInputs[offsets_slot])) {
+            throw std::runtime_error("Logical ragged fused FLOP accounting could not bind the runtime offsets tensor.");
+        }
+        logical_runtime_flop_accounting = RuntimeRaggedFusedFlopAccounting{
+            .row_partition_offsets = runtimeInputTensor(stageInputs[offsets_slot]),
+            .batch_size = logical_ragged_fused_flop_model->batch_size,
+            .max_active_values = logical_ragged_fused_flop_model->max_active_values,
+            .flops_per_active_value = logical_ragged_fused_flop_model->flops_per_active_value,
+            .fixed_flops_when_nonempty = logical_ragged_fused_flop_model->fixed_flops_when_nonempty,
+        };
+    }
+    std::optional<RuntimeRaggedFusedByteAccounting> logical_runtime_byte_accounting;
+    if (logical_ragged_fused_byte_model.has_value()) {
+        const uint32_t offsets_slot = logical_ragged_fused_byte_model->offsets_input_slot;
+        if (offsets_slot >= stageInputs.size() || !runtimeInputIsTensor(stageInputs[offsets_slot])) {
+            throw std::runtime_error("Logical ragged fused byte accounting could not bind the runtime partition carrier.");
+        }
+        logical_runtime_byte_accounting = RuntimeRaggedFusedByteAccounting{
+            .row_partition_offsets = runtimeInputTensor(stageInputs[offsets_slot]),
+            .batch_size = logical_ragged_fused_byte_model->batch_size,
+            .max_active_values = logical_ragged_fused_byte_model->max_active_values,
+            .bytes_per_active_value = logical_ragged_fused_byte_model->bytes_per_active_value,
+            .fixed_bytes_when_nonempty = logical_ragged_fused_byte_model->fixed_bytes_when_nonempty,
+        };
+    }
+    stampedStages.emplace_back(stampedKernel,
+                               std::move(dependency_stage_indices),
+                               stage_flops,
+                               std::move(runtime_flop_accounting),
+                               logical_stage_flops,
+                               std::move(logical_runtime_flop_accounting),
+                               logical_stage_bytes,
+                               std::move(logical_runtime_byte_accounting));
+}
+
+void FusedEquation::StampContext::stampCudaKernelStage(const CompiledExecutionStage& stage,
+                                                       std::vector<RuntimeInputValue>& stageInputs,
+                                                       std::vector<uint32_t>& dependency_stage_indices,
+                                                       uint64_t stage_flops,
+                                                       uint64_t logical_stage_bytes) {
+    if (!stage.cuda_kernel_expression || !stage.cuda_kernel) {
+        throw std::runtime_error("CudaKernel compiled stage missing expression or compiled kernel.");
+    }
+    const auto& input_specs = stage.cuda_kernel_expression->inputs();
+    if (input_specs.size() != stageInputs.size()) {
+        throw std::runtime_error("CudaKernel stage input count mismatch while stamping.");
+    }
+
+    std::unordered_map<std::string, Tensor> bound_inputs;
+    std::unordered_map<std::string, TensorScalarBinding> bound_tensor_scalar_inputs;
+    bound_inputs.reserve(input_specs.size());
+    bound_tensor_scalar_inputs.reserve(input_specs.size());
+    for (size_t i = 0; i < input_specs.size(); ++i) {
+        if (input_specs[i].kind == CudaKernelExpression::TensorParamSpec::Kind::TensorRuntimeScalar) {
+            if (!runtimeInputIsTensorScalarBinding(stageInputs[i])) {
+                throw std::runtime_error("CudaKernel stage expected tensor runtime scalar input: " + input_specs[i].name);
+            }
+            bound_tensor_scalar_inputs.emplace(input_specs[i].name, runtimeInputTensorScalarBinding(stageInputs[i]));
+        } else if (input_specs[i].kind == CudaKernelExpression::TensorParamSpec::Kind::HostRuntimeScalar) {
+            if (!runtimeInputIsRuntimeScalar(stageInputs[i])) {
+                throw std::runtime_error("CudaKernel stage expected host runtime scalar input: " + input_specs[i].name);
+            }
+        } else {
+            if (!runtimeInputIsTensor(stageInputs[i])) {
+                throw std::runtime_error("CudaKernel stage expected tensor input: " + input_specs[i].name);
+            }
+            bound_inputs.emplace(input_specs[i].name, runtimeInputTensor(stageInputs[i]));
+        }
+    }
+
+    std::unordered_map<std::string, Tensor> preallocated_outputs;
+    std::unordered_map<std::string, std::vector<uint64_t>> requested_output_shapes;
+    for (const CompiledStageOutput& stage_output : stage.outputs) {
+        if (stage_output.local_node_idx >= stage.expr.nodes.size()) {
+            throw std::runtime_error("CudaKernel stage output local node index out of range.");
+        }
+        const ExprNode& output_node = stage.expr.nodes[stage_output.local_node_idx];
+        if (output_node.cuda_kernel_output_index >= stage.cuda_kernel_expression->outputs().size()) {
+            throw std::runtime_error("CudaKernel stage output spec index out of range.");
+        }
+        const std::string& output_name = stage.cuda_kernel_expression->outputs()[output_node.cuda_kernel_output_index].name;
+        if (!stage_output.name.empty()) {
+            auto preallocated_it = preallocated_final_outputs_by_name.find(stage_output.name);
+            if (preallocated_it != preallocated_final_outputs_by_name.end()) {
+                preallocated_outputs.emplace(output_name, preallocated_it->second);
+            }
+            auto requested_it = effectiveRequestedOutputShapes.find(stage_output.name);
+            if (requested_it != effectiveRequestedOutputShapes.end()) {
+                requested_output_shapes.emplace(output_name, requested_it->second);
+            }
+        }
+    }
+
+    std::unordered_map<std::string, Tensor> resolved_outputs;
+    std::shared_ptr<StampedCudaKernel> stampedCudaKernel = stage.cuda_kernel_expression->stampCompiled(
+        stage.cuda_kernel,
+        bound_inputs,
+        preallocated_outputs,
+        requested_output_shapes,
+        stream,
+        resolved_outputs,
+        bound_tensor_scalar_inputs);
+
+    const uint32_t cuda_kernel_stage_idx = static_cast<uint32_t>(stampedStages.size());
+    for (const CompiledStageOutput& stage_output : stage.outputs) {
+        const ExprNode& output_node = stage.expr.nodes.at(stage_output.local_node_idx);
+        const std::string& output_name = stage.cuda_kernel_expression->outputs()[output_node.cuda_kernel_output_index].name;
+        auto output_it = resolved_outputs.find(output_name);
+        if (output_it == resolved_outputs.end()) {
+            throw std::runtime_error("CudaKernel stage did not resolve requested output '" + output_name + "'.");
+        }
+        values[stage_output.value_id] = output_it->second;
+        producer_stage_by_value_id[stage_output.value_id] = cuda_kernel_stage_idx;
+    }
+
+    stampedStages.emplace_back(stampedCudaKernel, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void FusedEquation::StampContext::stampDirectConv1dStage(const CompiledExecutionStage& stage,
+                                                         std::vector<RuntimeInputValue>& stageInputs,
+                                                         std::vector<uint32_t>& dependency_stage_indices,
+                                                         uint64_t stage_flops,
+                                                         uint64_t logical_stage_bytes) {
+    if (!stage.direct_conv1d) {
+        throw std::runtime_error("DirectConv1d stage missing compiled payload.");
+    }
+    const CompiledDirectConv1d& conv = *stage.direct_conv1d;
+    // A fold has no filter input: its bias, when a tensor, is local input 1.
+    const size_t filterInputs = conv.fold ? 0u : 1u;
+    const size_t expectedInputs = 1u + filterInputs + (conv.hasBiasTensor() ? 1u : 0u) + (conv.ragged() ? 1u : 0u);
+    if (stageInputs.size() != expectedInputs || stage.outputs.size() != 1) {
+        throw std::runtime_error("DirectConv1d stage input count does not match its compiled binding.");
+    }
+    Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
+    Tensor filterTensor = conv.fold ? Tensor() : runtimeInputTensor(stageInputs[1]);
+    std::optional<Tensor> biasTensor;
+    if (conv.hasBiasTensor()) {
+        biasTensor = runtimeInputTensor(stageInputs[1 + filterInputs]);
+    }
+    std::optional<Tensor> rowPartitionOffsets;
+    if (conv.ragged()) {
+        if (conv.ragged_offsets_input_slot >= stageInputs.size()) {
+            throw std::runtime_error("DirectConv1d row-partition runtime input slot is out of range.");
+        }
+        rowPartitionOffsets = runtimeInputTensor(stageInputs[conv.ragged_offsets_input_slot]);
+    }
+    const CompiledStageOutput& stageOutput = stage.outputs[0];
+    const std::vector<uint64_t> output_dims =
+        conv.outputDims(inputTensor.getDimensions(), conv.fold ? std::vector<uint64_t>{} : filterTensor.getDimensions());
+    std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+    Tensor outputTensor = preallocated.has_value()
+                              ? preallocated.value()
+                              : Tensor(inputTensor.getPlacement(), TensorDescriptor(conv.output_dtype, output_dims));
+    std::shared_ptr<StampedDirectConv1d> stampedConv = std::make_shared<StampedDirectConv1d>(
+        stage.direct_conv1d, inputTensor, filterTensor, biasTensor, rowPartitionOffsets, outputTensor, stream);
+    if (conv.keep_preactivation) {
+        // The fold's pre-activation, retained for its backward: the stage's own tensor, which the plan
+        // hands out for the node the forward was compiled to keep it for.
+        const std::optional<Tensor> preactivationTensor = stampedConv->getPreactivationTensor();
+        const bool requested =
+            std::find(equation.retained_forward_epilogue_aux_node_indices.begin(),
+                      equation.retained_forward_epilogue_aux_node_indices.end(),
+                      conv.preactivation_node) != equation.retained_forward_epilogue_aux_node_indices.end();
+        if (!preactivationTensor.has_value() || !requested) {
+            throw std::runtime_error(
+                "A direct Conv1D fold keeps its pre-activation for a node this forward was not asked to retain it for.");
+        }
+        auto [existing_it, inserted] =
+            retained_forward_epilogue_aux_values.emplace(conv.preactivation_node, preactivationTensor.value());
+        if (!inserted && !(existing_it->second == preactivationTensor.value())) {
+            throw std::runtime_error("One retained direct Conv1D fold pre-activation resolved to multiple physical tensors.");
+        }
+    }
+    values[stageOutput.value_id] = outputTensor;
+    producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+    stampedStages.emplace_back(stampedConv, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void FusedEquation::StampContext::stampDirectConv1dBackwardStage(const CompiledExecutionStage& stage,
+                                                                 std::vector<RuntimeInputValue>& stageInputs,
+                                                                 std::vector<uint32_t>& dependency_stage_indices,
+                                                                 uint64_t stage_flops,
+                                                                 uint64_t logical_stage_bytes) {
+    if (!stage.direct_conv1d_backward) {
+        throw std::runtime_error("DirectConv1dBackward stage missing compiled payload.");
+    }
+    const CompiledDirectConv1dBackward& conv = *stage.direct_conv1d_backward;
+    if (stageInputs.size() != conv.stageInputCount() || stage.outputs.empty() || stage.outputs.size() > 3) {
+        throw std::runtime_error("DirectConv1dBackward stage input or output count does not match its compiled binding.");
+    }
+    // A fold's routes have no filter input: y, dY, the bias. A mixing stage has x where it holds dW and the
+    // filter where it holds dX, in that order.
+    const bool fold = conv.forward.fold;
+    const size_t gradOutputInput = conv.gradOutputInput();
+    const bool hasInput = !conv.forward.mix || conv.forward.mix_has_input;
+    const bool hasFilter = !fold && (!conv.forward.mix || conv.forward.mix_has_filter);
+    Tensor inputTensor = hasInput ? runtimeInputTensor(stageInputs[0]) : Tensor();
+    Tensor filterTensor = hasFilter ? runtimeInputTensor(stageInputs[hasInput ? 1 : 0]) : Tensor();
+    Tensor gradOutputTensor = runtimeInputTensor(stageInputs[gradOutputInput]);
+    std::optional<Tensor> biasTensor;
+    if (conv.forward.hasBiasTensor()) {
+        biasTensor = runtimeInputTensor(stageInputs[gradOutputInput + 1]);
+    }
+    std::optional<Tensor> rowPartitionOffsets;
+    if (conv.ragged()) {
+        if (conv.forward.ragged_offsets_input_slot >= stageInputs.size()) {
+            throw std::runtime_error("DirectConv1dBackward row-partition runtime input slot is out of range.");
+        }
+        rowPartitionOffsets = runtimeInputTensor(stageInputs[conv.forward.ragged_offsets_input_slot]);
+    }
+    std::array<std::optional<Tensor>, 3> gradients;  // dX, dW, dBias
+    for (size_t i = 0; i < stage.outputs.size(); ++i) {
+        const CompiledStageOutput& output = stage.outputs[i];
+        if (output.local_node_idx >= stage.expr.nodes.size()) {
+            throw std::runtime_error("DirectConv1dBackward output route index out of range.");
+        }
+        const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
+        const size_t slot = route == ExprOp::DIRECT_CONV1D_BACKWARD_X        ? 0u
+                            : route == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ? 1u
+                            : route == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS   ? 2u
+                                                                             : 3u;
+        if (slot == 3u || gradients[slot].has_value()) {
+            throw std::runtime_error("DirectConv1dBackward stage contains a duplicate or invalid output route.");
+        }
+        const std::vector<uint64_t> dims = resolveOutputDimsForStageOutput(stage, i, stageInputs);
+        std::optional<Tensor> preallocated = preallocatedForStageOutput(output, dims);
+        // A fold's plane gradient between the unfold and the GEMMs that read it: the unfold writes its
+        // active values, and those GEMMs take packed rows with their tails sanitized.
+        if (!preallocated.has_value() && fold && slot == 0u && readByPackedRowMatmulsAlone(output.value_id)) {
+            preallocated = planTemporaryForStageOutput(output, conv.outputDTypeFor(route), dims, gradOutputTensor.getPlacement());
+        }
+        gradients[slot] = preallocated.has_value()
+                              ? preallocated.value()
+                              : Tensor(gradOutputTensor.getPlacement(), TensorDescriptor(conv.outputDTypeFor(route), dims));
+    }
+    std::shared_ptr<StampedDirectConv1dBackward> stampedBackward =
+        std::make_shared<StampedDirectConv1dBackward>(stage.direct_conv1d_backward,
+                                                      inputTensor,
+                                                      filterTensor,
+                                                      gradOutputTensor,
+                                                      biasTensor,
+                                                      rowPartitionOffsets,
+                                                      gradients[0],
+                                                      gradients[1],
+                                                      gradients[2],
+                                                      stream,
+                                                      // A mixing stage's: what its derivative is taken at.
+                                                      conv.forward.mix
+                                                          ? std::optional<Tensor>(runtimeInputTensor(
+                                                                stageInputs.at(conv.mix_derivative_input_slot)))
+                                                          : std::nullopt);
+    for (const CompiledStageOutput& output : stage.outputs) {
+        const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
+        const size_t slot = route == ExprOp::DIRECT_CONV1D_BACKWARD_X ? 0u : route == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ? 1u : 2u;
+        values[output.value_id] = gradients[slot].value();
+        producer_stage_by_value_id[output.value_id] = static_cast<uint32_t>(stampedStages.size());
+    }
+    stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
 void FusedEquation::run(const Tensor& input, Tensor& output, Stream& stream) const {
@@ -16032,6 +11078,27 @@ void FusedEquation::run(const std::unordered_map<std::string, Tensor>& inputs,
     }
 }
 
+// CompiledStagePayload::addStageParameterFans: the payload classes that infer initializer fans. The others (the CUDA
+// kernel, RoPE, Attention and its backward, the backward convolutions and the rest) infer none.
+
+void CompiledEquation::addStageParameterFans(StageParameterFanContext& context) const {
+    addFusedKernelParameterFanOverrides(context.stage,
+                                        context.stage_input_dims,
+                                        context.stage_output_dims,
+                                        context.root_input_name_by_slot,
+                                        context.parameter_names,
+                                        context.result);
+}
+
+void CompiledDirectConv1d::addStageParameterFans(StageParameterFanContext& context) const {
+    addDirectConv1dParameterFanOverrides(context.stage,
+                                         context.stage_input_dims,
+                                         context.root_input_name_by_slot,
+                                         context.parameter_names,
+                                         context.gemm_by_output_value,
+                                         context.result);
+}
+
 FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
     const std::unordered_map<std::string, Tensor>& named_inputs,
     const std::unordered_set<std::string>& parameter_names,
@@ -16120,43 +11187,27 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
             stage_input_dims.push_back(it->second);
         }
 
-        std::vector<std::vector<uint64_t>> resolved_stage_output_dims;
-        if (stage.kind == CompiledExecutionStage::Kind::FusedKernel) {
-            resolved_stage_output_dims.reserve(stage.outputs.size());
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                resolved_stage_output_dims.push_back(resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims));
-            }
-            addFusedKernelParameterFanOverrides(
-                stage, stage_input_dims, resolved_stage_output_dims, root_input_name_by_slot, parameter_names, result);
-        } else if (stage.kind == CompiledExecutionStage::Kind::CudaKernel) {
-            // User-defined CUDA kernels do not currently infer initializer fan overrides.
-        } else if (stage.kind == CompiledExecutionStage::Kind::Matmul) {
-            addMatmulParameterFanOverrides(stage, stage_input_dims, root_input_name_by_slot, parameter_names, result);
-            if (stage.matmul && stage.matmul->op == ExprOp::MATMUL && !stage.matmul->transpose_lhs && !stage.matmul->transpose_rhs &&
-                stage_input_dims.size() >= 2 && stage_input_dims[0].size() == 2 && stage_input_dims[1].size() == 2 &&
-                !stage.outputs.empty()) {
-                gemm_by_output_value[stage.outputs[0].value_id] = FoldPlanesGemm{
-                    .filter_value_id = stage.input_value_ids[1],
-                    .input_channels = stage_input_dims[1][0],
-                    .tap_columns = stage_input_dims[1][1],
-                };
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1d) {
-            addDirectConv1dParameterFanOverrides(
-                stage, stage_input_dims, root_input_name_by_slot, parameter_names, gemm_by_output_value, result);
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausal) {
-            addRaggedConv1dCausalParameterFanOverrides(stage, stage_input_dims, root_input_name_by_slot, parameter_names, result);
-        } else if (stage.kind == CompiledExecutionStage::Kind::InPlaceRope) {
-            // In-place RoPE has no trainable parameters.
-        } else if (stage.kind == CompiledExecutionStage::Kind::Attention) {
-            // Attention stages do not currently infer initializer fan overrides for q/k/v inputs.
-        } else if (stage.kind == CompiledExecutionStage::Kind::AttentionBackward) {
-            // Attention-backward stages do not infer initializer fan overrides.
-        } else if (stage.kind == CompiledExecutionStage::Kind::Convolution) {
-            addConvolutionParameterFanOverrides(stage, stage_input_dims, root_input_name_through_reshapes, parameter_names, result);
-        } else if (stage.kind == CompiledExecutionStage::Kind::ConvolutionBackward) {
-            // No parameter fan overrides are inferred from backward convolution stages.
+        if (stage.payload == nullptr) {
+            throw std::runtime_error("Missing compiled " + executionStageKindName(stage.kind) + " stage.");
         }
+        stage.payload->checkStageArity(stage);
+        std::vector<std::vector<uint64_t>> resolved_stage_output_dims;
+        resolved_stage_output_dims.reserve(stage.outputs.size());
+        for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+            resolved_stage_output_dims.push_back(resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims));
+        }
+
+        StageParameterFanContext fan_context{
+            .stage = stage,
+            .stage_input_dims = stage_input_dims,
+            .stage_output_dims = resolved_stage_output_dims,
+            .root_input_name_by_slot = root_input_name_by_slot,
+            .root_input_name_through_reshapes = root_input_name_through_reshapes,
+            .parameter_names = parameter_names,
+            .gemm_by_output_value = gemm_by_output_value,
+            .result = result,
+        };
+        stage.payload->addStageParameterFans(fan_context);
 
         for (const ParameterFanOverride& hint : stage.parameter_fan_overrides) {
             if (!parameter_names.contains(hint.input_name)) {
@@ -16165,273 +11216,8 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
             mergeParameterFanOverride(result, hint);
         }
 
-        if (stage.kind == CompiledExecutionStage::Kind::FusedKernel) {
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                value_dims[stage.outputs[output_idx].value_id] = resolved_stage_output_dims[output_idx];
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::CudaKernel) {
-            if (!stage.cuda_kernel_expression) {
-                throw std::runtime_error("Missing compiled CUDA kernel expression stage.");
-            }
-            std::unordered_map<std::string, std::vector<uint64_t>> input_shapes;
-            const auto& input_specs = stage.cuda_kernel_expression->inputs();
-            if (input_specs.size() != stage_input_dims.size()) {
-                throw std::runtime_error("CUDA kernel stage input shape count mismatch.");
-            }
-            for (size_t i = 0; i < input_specs.size(); ++i) {
-                input_shapes.emplace(input_specs[i].name, stage_input_dims[i]);
-            }
-            const std::vector<std::vector<uint64_t>> output_shapes =
-                stage.cuda_kernel_expression->inferOutputShapesFromInputShapes(input_shapes);
-            for (const CompiledStageOutput& output : stage.outputs) {
-                if (output.local_node_idx >= stage.expr.nodes.size()) {
-                    throw std::runtime_error("CUDA kernel stage output node index out of range.");
-                }
-                const ExprNode& output_node = stage.expr.nodes[output.local_node_idx];
-                if (output_node.cuda_kernel_output_index >= output_shapes.size()) {
-                    throw std::runtime_error("CUDA kernel stage output spec index out of range.");
-                }
-                value_dims[output.value_id] = output_shapes[output_node.cuda_kernel_output_index];
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::Reduction) {
-            if (!stage.reduction) {
-                throw std::runtime_error("Missing compiled reduction stage.");
-            }
-            if (stage.input_value_ids.size() != 1 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Reduction stage expected exactly one input and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::ArgMinMax) {
-            if (!stage.arg_minmax) {
-                throw std::runtime_error("Missing compiled arg-min/max stage.");
-            }
-            if (stage.input_value_ids.size() != 1 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Arg-min/max stage expected exactly one input and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::SegmentedReduction) {
-            if (!stage.segmented_reduction) {
-                throw std::runtime_error("Missing compiled segmented-reduction stage.");
-            }
-            if (stage.input_value_ids.size() != 2 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Segmented-reduction stage expected values, offsets, and one output.");
-            }
-            if (stage_input_dims[0].empty() || stage_input_dims[1].size() != 1 || stage_input_dims[1][0] == 0) {
-                throw std::runtime_error("Segmented-reduction stage requires values [N,D...] and non-empty rank-1 offsets.");
-            }
-            std::vector<uint64_t> output_dims = stage_input_dims[0];
-            output_dims[0] = stage_input_dims[1][0] - 1;
-            if (numelFromDims(stage_input_dims[0]) !=
-                    checkedMulU64(stage_input_dims[0][0],
-                                  stage.segmented_reduction->elements_per_value,
-                                  "segmentedReductionInputNumel") ||
-                numelFromDims(output_dims) !=
-                    checkedMulU64(output_dims[0],
-                                  stage.segmented_reduction->elements_per_value,
-                                  "segmentedReductionOutputNumel")) {
-                throw std::runtime_error("Segmented-reduction elements-per-value metadata does not match values trailing dimensions.");
-            }
-            value_dims[stage.outputs[0].value_id] = std::move(output_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::SegmentedBroadcast) {
-            if (!stage.segmented_broadcast) {
-                throw std::runtime_error("Missing compiled segmented-broadcast stage.");
-            }
-            if (stage.input_value_ids.size() != 2 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Segmented-broadcast stage expected per-segment values, offsets, and one output.");
-            }
-            if (stage_input_dims[0].empty() || stage_input_dims[1].size() != 1 ||
-                stage_input_dims[1][0] != stage_input_dims[0][0] + 1) {
-                throw std::runtime_error("Segmented-broadcast stage requires per-segment values [B,D...] and [B+1] offsets.");
-            }
-            std::vector<uint64_t> output_dims = stage_input_dims[0];
-            output_dims[0] = stage.segmented_broadcast->max_output_values;
-            if (numelFromDims(stage_input_dims[0]) !=
-                    checkedMulU64(stage_input_dims[0][0],
-                                  stage.segmented_broadcast->elements_per_value,
-                                  "segmentedBroadcastInputNumel") ||
-                numelFromDims(output_dims) !=
-                    checkedMulU64(output_dims[0],
-                                  stage.segmented_broadcast->elements_per_value,
-                                  "segmentedBroadcastOutputNumel")) {
-                throw std::runtime_error("Segmented-broadcast elements-per-value metadata does not match values trailing dimensions.");
-            }
-            value_dims[stage.outputs[0].value_id] = std::move(output_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausal) {
-            if (!stage.ragged_conv1d_causal || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                throw std::runtime_error("Ragged Conv1D stage expected values, filter, offsets, and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardData) {
-            if (!stage.ragged_conv1d_causal_backward_data || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                throw std::runtime_error(
-                    "Ragged Conv1D backward-data stage expected filter, grad_output, offsets, and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::RaggedConv1dCausalBackwardFilter) {
-            if (!stage.ragged_conv1d_causal_backward_filter || stage.input_value_ids.size() != 3 || stage.outputs.size() != 1) {
-                throw std::runtime_error(
-                    "Ragged Conv1D backward-filter stage expected input, grad_output, offsets, and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveOutputDimsForStageOutput(stage, 0, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::Scan) {
-            if (!stage.scan) {
-                throw std::runtime_error("Missing compiled scan stage.");
-            }
-            const size_t expected_scan_inputs = stage.scan->segmented_by_offsets ? 2 : 1;
-            if (stage.input_value_ids.size() != expected_scan_inputs || stage.outputs.empty() || stage.outputs.size() > 2) {
-                throw std::runtime_error("Scan stage expected its compiled input count and one or two outputs.");
-            }
-            for (const CompiledStageOutput& output : stage.outputs) {
-                value_dims[output.value_id] = stage_input_dims[0];
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::Softmax) {
-            if (!stage.softmax) {
-                throw std::runtime_error("Missing compiled softmax stage.");
-            }
-            const size_t expected_softmax_inputs =
-                stage.softmax->backward ? 3u : (stage.softmax->isRagged() ? 2u : 1u);
-            if (stage.input_value_ids.size() != expected_softmax_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error(
-                    "Softmax stage input count does not match its compiled dense/ragged forward/backward contract.");
-            }
-            value_dims[stage.outputs[0].value_id] = stage_input_dims[0];
-        } else if (stage.kind == CompiledExecutionStage::Kind::RmsNorm) {
-            if (!stage.rms_norm) {
-                throw std::runtime_error("Missing compiled RMSNorm stage.");
-            }
-            const size_t expected_rms_norm_inputs = stage.rms_norm->ragged_offsets_input_slot == UINT32_MAX ? 2u : 3u;
-            if (stage.input_value_ids.size() != expected_rms_norm_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error("RMSNorm stage input count does not match its compiled row-partition binding.");
-            }
-            value_dims[stage.outputs[0].value_id] = inferRmsNormOutputDims(*stage.rms_norm, stage_input_dims[0], stage_input_dims[1]);
-        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1d) {
-            if (!stage.direct_conv1d || stage.input_value_ids.size() < 2 || stage.outputs.size() != 1) {
-                throw std::runtime_error("DirectConv1d stage expected input, filter and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = stage.direct_conv1d->outputDims(stage_input_dims[0], stage_input_dims[1]);
-        } else if (stage.kind == CompiledExecutionStage::Kind::DirectConv1dBackward) {
-            if (!stage.direct_conv1d_backward || stage.outputs.empty()) {
-                throw std::runtime_error("DirectConv1dBackward stage expected its inputs and at least one output.");
-            }
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                value_dims[stage.outputs[output_idx].value_id] = resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::LayerNorm) {
-            if (!stage.layer_norm) {
-                throw std::runtime_error("Missing compiled LayerNorm stage.");
-            }
-            const size_t expected_layer_norm_inputs = stage.layer_norm->ragged_offsets_input_slot == UINT32_MAX ? 3u : 4u;
-            if (stage.input_value_ids.size() != expected_layer_norm_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error("LayerNorm stage input count does not match its compiled row-partition binding.");
-            }
-            value_dims[stage.outputs[0].value_id] =
-                inferLayerNormOutputDims(*stage.layer_norm, stage_input_dims[0], stage_input_dims[1], stage_input_dims[2]);
-        } else if (stage.kind == CompiledExecutionStage::Kind::LayerNormBackward) {
-            const size_t expected_inputs = stage.layer_norm_backward && stage.layer_norm_backward->packed_row_capacity != 0 ? 4u : 3u;
-            if (!stage.layer_norm_backward || stage.input_value_ids.size() != expected_inputs ||
-                stage.outputs.empty() || stage.outputs.size() > 3) {
-                throw std::runtime_error("LayerNorm-backward stage has incompatible input/output arity.");
-            }
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                value_dims[stage.outputs[output_idx].value_id] =
-                    resolveOutputDimsForStageOutput(stage, output_idx, stage_input_dims);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::RmsNormBackward) {
-            const size_t expected_rms_norm_backward_inputs =
-                stage.rms_norm_backward && stage.rms_norm_backward->packed_row_capacity != 0 ? 4u : 3u;
-            if (!stage.rms_norm_backward || stage.input_value_ids.size() != expected_rms_norm_backward_inputs ||
-                stage.outputs.empty() || stage.outputs.size() > 2) {
-                throw std::runtime_error(
-                    "RMSNorm-backward stage input count does not match its compiled row-partition binding.");
-            }
-            for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
-                if (stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
-                    throw std::runtime_error("RMSNorm-backward stage output node index out of range.");
-                }
-                value_dims[stage.outputs[output_idx].value_id] = inferRmsNormBackwardOutputDims(
-                    *stage.rms_norm_backward, stage_input_dims, stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::ReduceMinMaxBackward) {
-            if (!stage.reduce_minmax_backward) {
-                throw std::runtime_error("Missing compiled reduce-min/max-backward stage.");
-            }
-            const size_t expected_inputs = stage.reduce_minmax_backward->segmented_by_offsets ? 3 : 2;
-            if (stage.input_value_ids.size() != expected_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error("Reduce-min/max-backward stage expected input/grad[/offsets] and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = stage_input_dims[0];
-        } else if (stage.kind == CompiledExecutionStage::Kind::ScanMinMaxBackward) {
-            if (!stage.scan_minmax_backward) {
-                throw std::runtime_error("Missing compiled scan-min/max-backward stage.");
-            }
-            const size_t expected_inputs = stage.scan_minmax_backward->segmented_by_offsets ? 3 : 2;
-            if (stage.input_value_ids.size() != expected_inputs || stage.outputs.size() != 1) {
-                throw std::runtime_error("Scan-min/max-backward stage expected input/grad[/offsets] and one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = stage_input_dims[0];
-        } else if (stage.kind == CompiledExecutionStage::Kind::Matmul) {
-            if (!stage.matmul) {
-                throw std::runtime_error("Missing compiled matmul stage.");
-            }
-            if (stage.outputs.empty() || stage.outputs.size() > 2) {
-                throw std::runtime_error("Matmul/gemm stage expected one matrix output and at most one bias-gradient output.");
-            }
-            const std::vector<uint64_t> matrix_dims = resolveMatmulOutputDimsFromInputs(*stage.matmul, stage_input_dims);
-            value_dims[stage.outputs[0].value_id] = matrix_dims;
-            if (stage.outputs.size() > 1) {
-                if (!stage.matmul->bgrad_output_dtype.has_value()) {
-                    throw std::runtime_error("Matmul/gemm stage has a secondary output but no compiled bias-gradient output dtype.");
-                }
-                if (matrix_dims.size() != 2) {
-                    throw std::runtime_error("Matmul/gemm bias-gradient output requires a rank-2 matrix output.");
-                }
-                value_dims[stage.outputs[1].value_id] = std::vector<uint64_t>{matrix_dims[1]};
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::InPlaceRope) {
-            if (!stage.in_place_rope) {
-                throw std::runtime_error("Missing compiled in-place RoPE stage.");
-            }
-            for (size_t i = 0; i < stage.outputs.size(); ++i) {
-                value_dims[stage.outputs[i].value_id] = stage.in_place_rope->tensors[i].logical_dims;
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::Attention) {
-            if (!stage.attention) {
-                throw std::runtime_error("Missing compiled attention stage.");
-            }
-            if (stage.outputs.size() != 1) {
-                throw std::runtime_error("Attention stage expected exactly one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveAttentionOutputDimsFromInputs(*stage.attention, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::AttentionBackward) {
-            if (!stage.attention_backward) {
-                throw std::runtime_error("Missing compiled attention-backward stage.");
-            }
-            for (size_t i = 0; i < stage.outputs.size(); ++i) {
-                if (stage.outputs[i].local_node_idx >= stage.expr.nodes.size()) {
-                    throw std::runtime_error("Attention-backward stage output node index out of range.");
-                }
-                value_dims[stage.outputs[i].value_id] = resolveAttentionBackwardOutputDimsFromInputs(
-                    *stage.attention_backward, stage_input_dims, stage.expr.nodes[stage.outputs[i].local_node_idx].op);
-            }
-        } else if (stage.kind == CompiledExecutionStage::Kind::Convolution) {
-            if (!stage.convolution) {
-                throw std::runtime_error("Missing compiled convolution stage.");
-            }
-            if (stage.outputs.size() != 1) {
-                throw std::runtime_error("Convolution stage expected exactly one output.");
-            }
-            value_dims[stage.outputs[0].value_id] = resolveConvolutionOutputDimsFromInputs(*stage.convolution, stage_input_dims);
-        } else if (stage.kind == CompiledExecutionStage::Kind::ConvolutionBackward) {
-            if (!stage.convolution_backward) {
-                throw std::runtime_error("Missing compiled convolution-backward stage.");
-            }
-            if (stage.outputs.size() != 1) {
-                throw std::runtime_error("Convolution-backward stage expected exactly one output.");
-            }
-            value_dims[stage.outputs[0].value_id] =
-                resolveConvolutionBackwardOutputDimsFromInputs(*stage.convolution_backward, stage_input_dims);
-        } else {
-            throw std::runtime_error("Unknown execution stage kind in getParameterFanOverrides.");
+        for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
+            value_dims[stage.outputs[output_idx].value_id] = std::move(resolved_stage_output_dims[output_idx]);
         }
         applyAvailableValueAliases(compiled_outputs->value_aliases, value_dims);
     }

@@ -868,7 +868,6 @@ TEST(LogicalExpressionRoundTrip, RepresentativeNormalizationEmbeddingConditional
         ExprOp::SEGMENTED_REDUCE_SUM,
         ExprOp::SEGMENTED_BROADCAST,
         ExprOp::RAGGED_VALUEWISE_EXTENT,
-        ExprOp::RAGGED_CONV1D_CAUSAL,
     };
     for (ExprOp op : ops) {
         SCOPED_TRACE(static_cast<int>(op));

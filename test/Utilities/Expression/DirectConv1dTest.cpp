@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <random>
@@ -154,7 +155,8 @@ struct Case {
     uint32_t min_values_per_lane;  // 0: the launch's own rule
     double grid_multiple = 1.0;
     uint32_t max_packet_elements = 8;
-    uint32_t values_per_step = 1;  // window taps only
+    uint32_t values_per_step = 1;  // window taps, and a wide filter at dilation 1
+    bool filter_by_tap = false;    // the wide form at 8 to 64 taps
 };
 
 uint32_t causal(uint32_t kernel_width, uint32_t dilation) { return dilation * (kernel_width - 1); }
@@ -199,6 +201,9 @@ std::vector<float> runCaseWith(const Case& c, uint32_t seed, Taps taps) {
     spec.taps = taps;
     spec.max_packet_elements = c.max_packet_elements;
     spec.values_per_step = taps == Taps::WINDOW ? c.values_per_step : 1;
+    spec.filter_by_tap = c.filter_by_tap;
+    // A wide filter takes several values a pass with gather taps, at dilation 1.
+    if (DirectConv1d::isWide(spec) && c.dilation == 1) spec.values_per_step = c.values_per_step;
 
     RaggedDirectConv1dForward conv(spec, 0);
     conv.setMinValuesPerLane(c.min_values_per_lane);
@@ -211,7 +216,16 @@ std::vector<float> runCaseWith(const Case& c, uint32_t seed, Taps taps) {
     if (c.epilogue != 0) operands.push_back(toGpu(c.input_dtype, {C}, bias, stream));
     Tensor gpu_y = toGpu(c.output_dtype, {capacity, C}, std::vector<float>(capacity * C, kUntouched), stream);
 
-    conv.run(gpu_x, gpu_offsets, gpu_filter, operands, gpu_y, active, c.valid_rows, stream);
+    // A filter past 64 taps is read by tap, from scratch (NaN here: the run fills what it reads).
+    EXPECT_EQ(conv.scratchBytes() > 0, DirectConv1d::isWide(spec));
+    if (conv.scratchBytes() > 0) {
+        const uint64_t scratch_elements = conv.scratchBytes() / sizeof(float);
+        Tensor gpu_scratch = toGpu(DataType::FP32, {scratch_elements},
+                                   std::vector<float>(scratch_elements, std::numeric_limits<float>::quiet_NaN()), stream);
+        conv.run(gpu_x, gpu_offsets, gpu_filter, operands, gpu_y, active, c.valid_rows, stream, &gpu_scratch);
+    } else {
+        conv.run(gpu_x, gpu_offsets, gpu_filter, operands, gpu_y, active, c.valid_rows, stream);
+    }
     stream.synchronize();
     const std::vector<float> y = fromGpu(gpu_y, stream);
 
@@ -522,6 +536,156 @@ void runUnfoldCase(const Case& c, uint32_t seed, DirectConv1d::DerivativeFrom fr
 
 }  // namespace
 
+namespace {
+
+// A fold that keeps its pre-activation and its unfold, whole and in chunks of chunk_taps taps (the last chunk takes what
+// is left), on the same planes: the fold's outputs and the planes' gradient must be bitwise equal.
+// The chunks add their taps to one running FP32 sum in the same order as the whole fold, and every chunk's unfold
+// stores the same dZ. (The bias gradient is the same terms, to rounding.)
+void runChunkedCase(const Case& c, uint32_t seed, uint32_t chunk_taps) {
+    SCOPED_TRACE(c.name + " [in chunks of " + std::to_string(chunk_taps) + " taps]");
+    Stream stream(0);
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> uniform(-1.0F, 1.0F);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    const std::vector<uint64_t> offsets = makeOffsets(c.lengths, c.rows, c.max_row, rng);
+    const uint64_t capacity = c.rows * c.max_row;
+    const uint64_t active = offsets[c.valid_rows];
+    const uint64_t C = c.channels;
+    const uint32_t R = c.kernel_width;
+    const uint64_t planes = R * C;
+    const uint32_t chunks = (R + chunk_taps - 1) / chunk_taps, last_taps = R - (chunks - 1) * chunk_taps;
+
+    std::vector<float> p(capacity * planes), dy(capacity * C);
+    for (uint64_t i = 0; i < p.size(); ++i) p[i] = i < active * planes ? stored(c.input_dtype, uniform(rng)) : nan;
+    for (uint64_t i = 0; i < dy.size(); ++i) dy[i] = i < active * C ? stored(c.output_dtype, uniform(rng)) : nan;
+    std::vector<float> bias(C);
+    for (float& value : bias) value = stored(c.input_dtype, uniform(rng));
+
+    DirectConv1d::RaggedUnfoldSpec whole;
+    whole.fold.input_dtype = c.input_dtype;
+    whole.fold.output_dtype = c.output_dtype;
+    whole.fold.offsets_dtype = c.offsets_dtype;
+    whole.fold.channels = C;
+    whole.fold.kernel_width = R;
+    whole.fold.dilation = c.dilation;
+    whole.fold.pre_padding = c.pre_padding;
+    whole.fold.epilogue = c.epilogue == 0 ? Epilogue::none() : c.epilogue == 1 ? Epilogue::bias(c.input_dtype) : Epilogue::biasRelu(c.input_dtype);
+    whole.fold.max_packet_elements = c.max_packet_elements;
+    whole.fold.fold = true;
+    whole.derivative_from = DirectConv1d::DerivativeFrom::RESULT;
+
+    Tensor gpu_dy = toGpu(c.output_dtype, {capacity, C}, dy, stream);
+    Tensor gpu_offsets = offsetsToGpu(c.offsets_dtype, offsets, c.valid_rows, stream);
+    std::vector<Tensor> operands;
+    if (c.epilogue != 0) operands.push_back(toGpu(c.input_dtype, {C}, bias, stream));
+    const std::vector<Tensor> no_operands;
+    const auto untouched = [&](DataType dtype, uint64_t columns) {
+        return toGpu(dtype, {capacity, columns}, std::vector<float>(capacity * columns, kUntouched), stream);
+    };
+    const auto runUnfold = [&](RaggedDirectConv1dUnfold& unfold, const Tensor& y, Tensor& dp, Tensor& dbias, uint32_t first_tap) {
+        unfold.setMinValuesPerLane(c.min_values_per_lane);
+        const uint64_t scratch_elements = unfold.scratchElements(active);
+        Tensor scratch;
+        if (scratch_elements > 0) scratch = toGpu(DataType::FP32, {scratch_elements}, std::vector<float>(scratch_elements, nan), stream);
+        unfold.run(y, gpu_dy, gpu_offsets, operands, dp, dbias, scratch, active, c.valid_rows, stream, first_tap);
+        stream.synchronize();
+    };
+
+    // Whole.
+    RaggedForwardSpec keeping = whole.fold;
+    keeping.keep_preactivation = true;
+    RaggedDirectConv1dForward fold(keeping, 0);
+    fold.setMinValuesPerLane(c.min_values_per_lane);
+    RaggedDirectConv1dUnfold unfold(whole, 0);
+    Tensor gpu_p = toGpu(c.input_dtype, {capacity, planes}, p, stream);
+    Tensor gpu_y = untouched(c.output_dtype, C), gpu_z = untouched(c.output_dtype, C), gpu_dp = untouched(c.input_dtype, planes);
+    Tensor gpu_dbias = toGpu(DataType::FP32, {C}, std::vector<float>(C, kUntouched), stream);
+    fold.runKeeping(gpu_p, gpu_offsets, operands, gpu_y, gpu_z, active, c.valid_rows, stream);
+    runUnfold(unfold, gpu_y, gpu_dp, gpu_dbias, 0);
+    const std::vector<float> y = fromGpu(gpu_y, stream), z = fromGpu(gpu_z, stream), dp = fromGpu(gpu_dp, stream);
+    const std::vector<float> dbias = fromGpu(gpu_dbias, stream);
+
+    // In chunks. The folds: the first starts the running sum, the ones between continue it, the last finishes.
+    RaggedForwardSpec chunk = whole.fold;
+    chunk.tap_chunk = true;
+    chunk.kernel_width = chunk_taps;
+    chunk.output_dtype = DataType::FP32;
+    chunk.epilogue = Epilogue::none();
+    RaggedForwardSpec continuing = chunk;
+    continuing.running_sum = true;
+    RaggedForwardSpec finishing = keeping;
+    finishing.tap_chunk = true;
+    finishing.kernel_width = last_taps;
+    finishing.running_sum = chunks > 1;
+    DirectConv1d::RaggedUnfoldSpec unfold_chunk = whole;
+    unfold_chunk.fold.tap_chunk = true;
+
+    Tensor chunk_y = untouched(c.output_dtype, C), chunk_z = untouched(c.output_dtype, C), sum = untouched(DataType::FP32, C);
+    Tensor chunk_dbias = toGpu(DataType::FP32, {C}, std::vector<float>(C, kUntouched), stream);
+    uint64_t plane_differences = 0, planes_written_past_active = 0;
+    for (uint32_t j = 0; j < chunks; ++j) {
+        const uint32_t first_tap = j * chunk_taps, taps = j + 1 == chunks ? last_taps : chunk_taps;
+        const uint64_t chunk_planes = static_cast<uint64_t>(taps) * C;
+        // The planes of this chunk's taps alone.
+        std::vector<float> pc(capacity * chunk_planes, nan);
+        for (uint64_t t = 0; t < active; ++t) {
+            for (uint64_t i = 0; i < chunk_planes; ++i) pc[t * chunk_planes + i] = p[t * planes + first_tap * C + i];
+        }
+        Tensor gpu_pc = toGpu(c.input_dtype, {capacity, chunk_planes}, pc, stream);
+        if (j + 1 == chunks) {
+            RaggedDirectConv1dForward last(finishing, 0);
+            last.setMinValuesPerLane(c.min_values_per_lane);
+            last.runChunk(gpu_pc, gpu_offsets, sum, operands, chunk_y, &chunk_z, first_tap, active, c.valid_rows, stream);
+        } else {
+            RaggedDirectConv1dForward part(j == 0 ? chunk : continuing, 0);
+            part.setMinValuesPerLane(c.min_values_per_lane);
+            part.runChunk(gpu_pc, gpu_offsets, sum, no_operands, sum, nullptr, first_tap, active, c.valid_rows, stream);
+        }
+        stream.synchronize();
+
+        // This chunk's unfold; the first one reduces dBias.
+        unfold_chunk.fold.kernel_width = taps;
+        unfold_chunk.bias_gradient = j == 0;
+        RaggedDirectConv1dUnfold part(unfold_chunk, 0);
+        Tensor gpu_dpc = untouched(c.input_dtype, chunk_planes);
+        runUnfold(part, gpu_y, gpu_dpc, chunk_dbias, first_tap);
+        const std::vector<float> dpc = fromGpu(gpu_dpc, stream);
+        for (uint64_t t = 0; t < capacity; ++t) {
+            for (uint64_t i = 0; i < chunk_planes; ++i) {
+                const float got = dpc[t * chunk_planes + i];
+                if (t >= active) {
+                    planes_written_past_active += got != kUntouched;
+                } else if (std::memcmp(&got, &dp[t * planes + first_tap * C + i], sizeof(float)) != 0) {
+                    if (plane_differences++ < 8) {
+                        ADD_FAILURE() << "dP of chunk " << j << " value " << t << " tap " << first_tap + i / C << " channel " << i % C << ": " << got
+                                      << ", whole " << dp[t * planes + first_tap * C + i];
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ(plane_differences, 0U);
+    EXPECT_EQ(planes_written_past_active, 0U);
+    const std::vector<float> y_chunks = fromGpu(chunk_y, stream), z_chunks = fromGpu(chunk_z, stream);
+    EXPECT_EQ(std::memcmp(y_chunks.data(), y.data(), y.size() * sizeof(float)), 0) << "the fold's output";
+    EXPECT_EQ(std::memcmp(z_chunks.data(), z.data(), z.size() * sizeof(float)), 0) << "the fold's pre-activation";
+    // The same terms; the two kernels' launches may cut the values into different lanes, so not the same order.
+    const std::vector<float> dbias_chunks = fromGpu(chunk_dbias, stream);
+    for (uint64_t channel = 0; channel < C; ++channel) {
+        ASSERT_NEAR(dbias_chunks[channel], dbias[channel], 1.0e-3F + 1.0e-5F * std::fabs(dbias[channel])) << "dBias of channel " << channel;
+    }
+    if (chunks > 1) {
+        const std::vector<float> running = fromGpu(sum, stream);
+        uint64_t written_past_active = 0;
+        for (uint64_t i = active * C; i < capacity * C; ++i) written_past_active += running[i] != kUntouched;
+        EXPECT_EQ(written_past_active, 0U) << "the running sum was written past the active values";
+    }
+}
+
+}  // namespace
+
 TEST(DirectConv1dSource, PacketsFollowTheChannelCountDtypesAndKernelWidth) {
     RaggedForwardSpec spec;
     spec.input_dtype = spec.filter_dtype = spec.output_dtype = DataType::BF16;
@@ -777,7 +941,60 @@ TEST(DirectConv1dSource, RejectsSpecsTheKernelDoesNotCover) {
     bad.kernel_width = 0;
     EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
     bad = spec;
-    bad.kernel_width = DirectConv1d::kMaxKernelWidth + 1;
+    bad.kernel_width = DirectConv1d::kMaxWideKernelWidth + 1;
+    EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
+    // Past the taps a strand holds the kernel is the wide form: gather taps, and the only one that reads its filter
+    // reversed or takes value operands.
+    RaggedForwardSpec wide = spec;
+    wide.kernel_width = DirectConv1d::kMaxKernelWidth + 1;
+    wide.pre_padding = DirectConv1d::kMaxKernelWidth;
+    EXPECT_NO_THROW(DirectConv1d::validate(wide));
+    EXPECT_TRUE(DirectConv1d::isWide(wide));
+    EXPECT_FALSE(DirectConv1d::isWide(spec));
+    EXPECT_FALSE(DirectConv1d::windowTapsApply(wide));
+    EXPECT_EQ(DirectConv1d::preferredTaps(wide), Taps::GATHER);
+    wide.reversed_filter = true;
+    wide.epilogue.value_operands = {DataType::BF16};
+    EXPECT_NO_THROW(DirectConv1d::validate(wide));
+    wide.taps = Taps::WINDOW;
+    EXPECT_THROW(DirectConv1d::validate(wide), std::invalid_argument);
+    wide.taps = Taps::GATHER;
+    wide.kernel_width = DirectConv1d::kMaxWideKernelWidth;
+    EXPECT_NO_THROW(DirectConv1d::validate(wide));
+    bad = spec;
+    bad.reversed_filter = true;
+    EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
+    // A filter of 8 to 64 taps may ask for the wide form (its backward is that form's from kWideBackwardMinTaps taps).
+    RaggedForwardSpec by_tap = spec;
+    by_tap.kernel_width = DirectConv1d::kWideTapChunk;
+    by_tap.pre_padding = 3;
+    by_tap.filter_by_tap = true;
+    EXPECT_NO_THROW(DirectConv1d::validate(by_tap));
+    EXPECT_TRUE(DirectConv1d::isWide(by_tap));
+    EXPECT_FALSE(DirectConv1d::windowTapsApply(by_tap));
+    EXPECT_EQ(DirectConv1d::emitRaggedForward(by_tap).source.find("const float w0_0"), std::string::npos);
+    by_tap.kernel_width = DirectConv1d::kWideTapChunk - 1;
+    EXPECT_THROW(DirectConv1d::validate(by_tap), std::invalid_argument);
+    by_tap.kernel_width = 16;
+    by_tap.fold = true;
+    EXPECT_THROW(DirectConv1d::validate(by_tap), std::invalid_argument);
+    // The backward's rule: the wide form from 32 taps at dilation 1, and wherever the taps do not fit.
+    ASSERT_EQ(DirectConv1d::kWideBackwardMinTaps, 32U);
+    RaggedForwardSpec rule = spec;
+    rule.kernel_width = 32;
+    EXPECT_TRUE(DirectConv1d::wideBackwardPreferred(rule));
+    rule.kernel_width = 31;
+    EXPECT_FALSE(DirectConv1d::wideBackwardPreferred(rule));
+    EXPECT_TRUE(DirectConv1d::wideBackwardPreferred(rule, 16));
+    rule.kernel_width = 7;
+    EXPECT_FALSE(DirectConv1d::wideBackwardPreferred(rule, 1));  // under a chunk of taps
+    rule.kernel_width = 60;
+    rule.dilation = 2;
+    EXPECT_FALSE(DirectConv1d::wideBackwardPreferred(rule));
+    rule.kernel_width = 65;
+    EXPECT_TRUE(DirectConv1d::wideBackwardPreferred(rule));
+    bad = spec;
+    bad.epilogue.value_operands = {DataType::FP32};
     EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
     bad = spec;
     bad.dilation = 0;
@@ -797,6 +1014,21 @@ TEST(DirectConv1dSource, RejectsSpecsTheKernelDoesNotCover) {
     bad = spec;
     bad.max_packet_elements = 16;
     EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
+
+    // A fold holds no filter taps: its filters go on to kMaxFoldKernelWidth.
+    RaggedForwardSpec fold = spec;
+    fold.fold = true;
+    fold.kernel_width = DirectConv1d::kMaxKernelWidth + 1;
+    EXPECT_NO_THROW(DirectConv1d::validate(fold));
+    EXPECT_FALSE(DirectConv1d::isWide(fold));
+    fold.kernel_width = DirectConv1d::kMaxFoldKernelWidth;
+    EXPECT_NO_THROW(DirectConv1d::validate(fold));
+    fold.kernel_width = DirectConv1d::kMaxFoldKernelWidth + 1;
+    EXPECT_THROW(DirectConv1d::validate(fold), std::invalid_argument);
+    // Its planes of one value are offsets in the source: at most 2^31 elements.
+    fold.kernel_width = DirectConv1d::kMaxFoldKernelWidth;
+    fold.channels = 1ULL << 20;
+    EXPECT_THROW(DirectConv1d::validate(fold), std::invalid_argument);
 
     // Window taps: dilation 1 and at least two taps.
     RaggedForwardSpec window = spec;
@@ -1072,6 +1304,368 @@ TEST(DirectConv1d, RaggedFoldMatchesReferenceAcrossDtypesAndGeometries) {
     for (const Case& c : cases) runFoldCase(c, seed++);
 }
 
+// Past kMaxKernelWidth taps a fold's taps are a loop over chunks of 16 and its unfold's stores loops over the taps: the
+// sources stop growing with R.
+TEST(DirectConv1dSource, AWideFoldAndItsUnfoldLoopOverTheirTaps) {
+    RaggedForwardSpec spec;
+    spec.input_dtype = spec.output_dtype = DataType::BF16;
+    spec.channels = 1024;
+    spec.kernel_width = 100;
+    spec.dilation = 2;
+    spec.pre_padding = 198;
+    spec.epilogue = Epilogue::biasRelu(DataType::BF16);
+    spec.fold = true;
+    EXPECT_EQ(DirectConv1d::packetElements(spec), 8U);
+    const DirectConv1d::RaggedForwardSource fold = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_EQ(fold.kernel_name, "thor_direct_conv1d_ragged_fold");
+    // A value's planes are 100 * 1024 elements; tap k is 2 values and one plane after tap k - 1: 2 * 102400 + 1024.
+    // Tap 0 of value t is 198 values back.
+    EXPECT_NE(fold.source.find("constexpr long long PLANES = 102400LL;"), std::string::npos);
+    EXPECT_NE(fold.source.find("long long tap_at = x_at - " + std::to_string(198LL * 102400) + "LL;"), std::string::npos);
+    EXPECT_NE(fold.source.find("const bool inside = p0 >= row_begin && p0 + SPAN < row_end;"), std::string::npos);
+    // Six whole chunks (the first starts the sums, five in the loop) and a last one of 4 taps: 16 + 16 + 4 loads in the
+    // source, each once inside a row and once checked.
+    const std::string step = "tap_at += " + std::to_string(16LL * 205824) + "LL, tap_position += 32LL";
+    EXPECT_NE(fold.source.find("for (unsigned int chunk = 1U; chunk < 6U; ++chunk, " + step + ") {"), std::string::npos);
+    EXPECT_EQ(occurrences(fold.source, step), 2U);
+    EXPECT_EQ(occurrences(fold.source, "x_packet + (tap_at + ("), 72U);
+    EXPECT_EQ(occurrences(fold.source, "x_packet + (tap_at + (" + std::to_string(15LL * 205824) + "LL))"), 4U);
+    EXPECT_EQ(occurrences(fold.source, "if (tap_position + 30LL >= row_begin && tap_position + 30LL < row_end) x15 = "), 2U);
+    EXPECT_EQ(occurrences(fold.source, "x_packet + (x_at + ("), 0U);
+    // Still the taps added in ascending order, tap 0 first, with no filter and no multiply.
+    EXPECT_EQ(occurrences(fold.source, "acc_0 = acc_0 + "), 35U);
+    EXPECT_EQ(fold.source.find("fmaf"), std::string::npos);
+    EXPECT_EQ(fold.source.find("filter"), std::string::npos);
+    EXPECT_NE(fold.source.find("fmaxf(acc_0 + e0_0, 0.0f)"), std::string::npos);
+
+    // A whole number of chunks has no last one.
+    spec.kernel_width = 96;
+    spec.pre_padding = 190;
+    const DirectConv1d::RaggedForwardSource whole = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_NE(whole.source.find("for (unsigned int chunk = 1U; chunk < 6U;"), std::string::npos);
+    EXPECT_EQ(occurrences(whole.source, "x_packet + (tap_at + ("), 64U);
+
+    // Planes laid by group (4 channels a group): the group's own planes, a plane 4 channels wide.
+    spec.kernel_width = 100;
+    spec.pre_padding = 198;
+    spec.fold_group_channels = 4;
+    EXPECT_EQ(DirectConv1d::packetElements(spec), 4U);
+    const DirectConv1d::RaggedForwardSource grouped = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_NE(grouped.source.find("static_cast<unsigned long long>(c0 / 4U) * 396ULL;"), std::string::npos);
+    EXPECT_NE(grouped.source.find("x_packet + (tap_at + (" + std::to_string(2LL * 102400 + 4) + "LL))"), std::string::npos);
+    spec.fold_group_channels = 0;
+
+    // At kMaxKernelWidth taps the fold is still a statement a tap.
+    spec.kernel_width = DirectConv1d::kMaxKernelWidth;
+    spec.dilation = 1;
+    spec.pre_padding = DirectConv1d::kMaxKernelWidth - 1;
+    const DirectConv1d::RaggedForwardSource narrow = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_EQ(narrow.source.find("tap_at"), std::string::npos);
+    EXPECT_EQ(occurrences(narrow.source, "x_packet + (x_at + ("), 128U);
+
+    // The unfold: the stores as loops over the taps, inside a row unchecked, at its ends checked, and the zeros.
+    DirectConv1d::RaggedUnfoldSpec unfold_spec;
+    unfold_spec.fold = spec;
+    const DirectConv1d::RaggedUnfoldSource narrow_unfold = DirectConv1d::emitRaggedUnfold(unfold_spec);
+    EXPECT_EQ(narrow_unfold.source.find("tap_at"), std::string::npos);
+    EXPECT_EQ(occurrences(narrow_unfold.source, ") = q;"), 128U);
+    unfold_spec.fold.kernel_width = 100;
+    unfold_spec.fold.dilation = 2;
+    unfold_spec.fold.pre_padding = 198;
+    const DirectConv1d::RaggedUnfoldSource unfold = DirectConv1d::emitRaggedUnfold(unfold_spec);
+    EXPECT_EQ(unfold.packet_elements, 8U);
+    EXPECT_NE(unfold.source.find("constexpr long long EDGE = 198LL;"), std::string::npos);
+    EXPECT_EQ(occurrences(unfold.source, "long long tap_at = p_at - " + std::to_string(198LL * 102400) + "LL;"), 2U);
+    EXPECT_NE(unfold.source.find("for (unsigned int k = 0U; k < 100U; ++k, tap_at += 205824LL) *reinterpret_cast<float4*>(dp_packet + tap_at) = q;"),
+              std::string::npos);
+    EXPECT_NE(unfold.source.find("for (unsigned int k = 0U; k < 100U; ++k, tap_at += 205824LL, position += 2LL) {"), std::string::npos);
+    EXPECT_NE(unfold.source.find("if (position >= row_begin && position < row_end) *reinterpret_cast<float4*>(dp_packet + tap_at) = q;"),
+              std::string::npos);
+    EXPECT_NE(unfold.source.find("for (unsigned int k = 0U; k < 100U; ++k, own_at += 1024LL, reader -= 2LL) {"), std::string::npos);
+    EXPECT_NE(unfold.source.find("if (reader < row_begin || reader >= row_end) *reinterpret_cast<float4*>(dp_packet + own_at) = zero;"),
+              std::string::npos);
+    EXPECT_EQ(occurrences(unfold.source, ") = q;"), 2U);
+    EXPECT_EQ(occurrences(unfold.source, ") = zero;"), 1U);
+}
+
+// Folds wider than kMaxKernelWidth taps, on the GPU against the CPU: rows longer than the filter (the unchecked loads),
+// shorter (every tap checked), widths that are and are not whole chunks of 16 taps, dilation, and both paddings.
+TEST(DirectConv1d, AWideRaggedFoldMatchesReference) {
+    const DataType F32 = DataType::FP32, B16 = DataType::BF16, F16 = DataType::FP16;
+    const DataType U32 = DataType::UINT32, U64 = DataType::UINT64;
+    const std::vector<Case> cases = {
+        // name, in, (filter), out, offsets, C, R, d, pre, epilogue, lengths, rows, max_row, valid_rows, min lane
+        {"bf16 causal r65 bias relu", B16, B16, B16, U32, 16, 65, 1, causal(65, 1), 2, Lengths::UNIFORM, 6, 200, 6, 4},
+        {"fp32 same r80 (whole chunks)", F32, F32, F32, U32, 8, 80, 1, same(80, 1), 1, Lengths::UNIFORM, 5, 300, 5, 8},
+        {"bf16 causal r97 dilation 2", B16, B16, B16, U32, 12, 97, 2, causal(97, 2), 2, Lengths::UNIFORM, 4, 500, 4, 16},
+        {"fp16 same r128 full rows", F16, F16, F16, U64, 24, 128, 1, same(128, 1), 1, Lengths::FULL, 3, 400, 3, 0},
+        {"fp32 no pre padding r66", F32, F32, F32, U32, 5, 66, 1, 0, 0, Lengths::UNIFORM, 5, 200, 5, 4},
+        {"rows shorter than the kernel", F32, F32, F32, U32, 16, 70, 1, causal(70, 1), 2, Lengths::SHORT, 40, 9, 40, 1},
+        {"bf16 same r200, one channel", B16, B16, B16, U32, 1, 200, 1, same(200, 1), 0, Lengths::UNIFORM, 4, 600, 4, 4},
+        {"partial batch, packets capped at 2", B16, B16, B16, U32, 32, 66, 1, causal(66, 1), 2, Lengths::UNIFORM, 8, 150, 3, 16, 1.0, 2},
+        {"bf16 values, fp32 output, one long lane", B16, B16, F32, U32, 8, 129, 1, causal(129, 1), 2, Lengths::UNIFORM, 4, 300, 4, 100000},
+        {"bf16 C 256 r72, the launch's own lanes", B16, B16, B16, U32, 256, 72, 1, same(72, 1), 2, Lengths::UNIFORM, 6, 256, 6, 0},
+    };
+    uint32_t seed = 1893;
+    for (const Case& c : cases) runFoldCase(c, seed++);
+}
+
+// Past kMaxKernelWidth taps a depthwise kernel holds no tap: its filter is an FP32 argument laid by tap, and its taps
+// are a loop over chunks of kWideTapChunk, a packet of x and a packet of the filter a tap.
+TEST(DirectConv1dSource, AWideDepthwiseFilterIsReadByTapAChunkAtATime) {
+    RaggedForwardSpec spec;
+    spec.input_dtype = spec.filter_dtype = spec.output_dtype = DataType::BF16;
+    spec.channels = 24;
+    spec.kernel_width = 100;  // 12 chunks of 8 and 4 taps
+    spec.dilation = 2;
+    spec.pre_padding = 198;
+    spec.epilogue = Epilogue::biasRelu(DataType::BF16);
+    ASSERT_EQ(DirectConv1d::kWideTapChunk, 8U);
+    ASSERT_EQ(DirectConv1d::kWidePacketElements, 2U);
+    EXPECT_EQ(DirectConv1d::preferredValuesPerStep(spec), 1U);  // dilation 2: no two values share a tap's load
+    const DirectConv1d::RaggedForwardSource wide = DirectConv1d::emitRaggedForward(spec);
+    // Two channels a packet, whatever the tap budget of the kernels that hold their taps says.
+    EXPECT_EQ(wide.packet_elements, 2U);
+    EXPECT_EQ(wide.lane_slots, 12U);
+    EXPECT_EQ(wide.input_packet_bytes, 4U);
+    const std::string& source = wide.source;
+    // The filter is FP32 whatever the layer stores, and no tap is read into a register ahead of the loop.
+    EXPECT_NE(source.find("const float* filter, const __nv_bfloat16* e0, __nv_bfloat16* y,"), std::string::npos);
+    EXPECT_NE(source.find("const float* const w_packet = filter + c0;"), std::string::npos);
+    EXPECT_EQ(source.find("const float w0_0"), std::string::npos);
+    // A first chunk, a loop over ten more and a last one of four taps: 8 + 8 + 4 loads of x unchecked, as many checked,
+    // and 20 loads of the filter.
+    EXPECT_NE(source.find("for (unsigned int chunk = 1U; chunk < 12U; ++chunk, tap_at += 384LL, tap_position += 16LL, w_at += 192LL) {"),
+              std::string::npos);
+    EXPECT_EQ(occurrences(source, "*reinterpret_cast<const unsigned int*>(x_packet + (tap_at + ("), 2U * 20U);
+    EXPECT_EQ(occurrences(source, "*reinterpret_cast<const unsigned long long*>(w_packet + (w_at + ("), 20U);
+    EXPECT_EQ(occurrences(source, ">= row_begin && tap_position + "), 20U);
+    // Tap 0 of a value: PRE values back, the filter's first tap; tap 1 two values on and one tap up.
+    EXPECT_NE(source.find("long long tap_at = at - 4752LL;"), std::string::npos);
+    EXPECT_NE(source.find("long long w_at = 0LL;"), std::string::npos);
+    EXPECT_NE(source.find("x1 = *reinterpret_cast<const unsigned int*>(x_packet + (tap_at + (48LL)));"), std::string::npos);
+    EXPECT_NE(source.find("const unsigned long long w1 = *reinterpret_cast<const unsigned long long*>(w_packet + (w_at + (24LL)));"),
+              std::string::npos);
+    // The sums start from tap 0's product and take every other tap as a multiply-add.
+    EXPECT_EQ(occurrences(source, "acc_0 = reinterpret_cast<const float*>(&w0)[0] * "), 1U);
+    EXPECT_EQ(occurrences(source, "acc_0 = fmaf("), 7U + 8U + 4U);
+
+    // Dilation 1, eight values a pass: a chunk of 8 taps is 15 loads of x, decoded once, and 8 of the filter for
+    // 8 x 8 x 2 multiply-adds; the eight results are stored a value apart, the ones the row or the lane still has.
+    RaggedForwardSpec several = spec;
+    several.dilation = 1;
+    several.pre_padding = 99;
+    ASSERT_EQ(DirectConv1d::preferredValuesPerStep(several), DirectConv1d::kWideValuesPerStep);
+    ASSERT_EQ(DirectConv1d::kWideValuesPerStep, 8U);
+    several.values_per_step = 8;
+    const DirectConv1d::RaggedForwardSource stepped = DirectConv1d::emitRaggedForward(several);
+    EXPECT_EQ(stepped.values_per_step, 8U);
+    const std::string& pass = stepped.source;
+    EXPECT_NE(pass.find("for (; t < run_end; t += 8LL, at += 192LL) {"), std::string::npos);
+    EXPECT_NE(pass.find("const long long left = run_end - t;"), std::string::npos);
+    EXPECT_EQ(occurrences(pass, "if (left > "), 7U);
+    EXPECT_NE(pass.find("if (left > 7LL) {"), std::string::npos);
+    EXPECT_NE(pass.find("const bool inside = p0 >= row_begin && p0 + 106LL < row_end;"), std::string::npos);  // 99 taps on, 7 values on
+    // No value goes a tap a load: the pass is the only code. Chunks of 8, 8 and 4 taps load 15 + 15 + 11 packets of x,
+    // unchecked and checked, and 20 of the filter.
+    EXPECT_EQ(pass.find("for (; t < run_end; ++t, at += CHANNELS) {"), std::string::npos);
+    EXPECT_EQ(occurrences(pass, "*reinterpret_cast<const unsigned int*>(x_packet + (tap_at + ("), 2U * 41U);
+    EXPECT_EQ(occurrences(pass, "*reinterpret_cast<const unsigned long long*>(w_packet + (w_at + ("), 20U);
+    EXPECT_NE(pass.find("if (t > run_end) {"), std::string::npos);
+    EXPECT_EQ(occurrences(pass, "const float d14_1 = "), 2U);
+    EXPECT_NE(pass.find("a7_1 = reinterpret_cast<const float*>(&w0)[1] * d7_1;"), std::string::npos);
+    EXPECT_NE(pass.find("a7_1 = fmaf(reinterpret_cast<const float*>(&w7)[1], d14_1, a7_1);"), std::string::npos);
+    EXPECT_NE(pass.find("*reinterpret_cast<unsigned int*>(y_packet + (at + (168LL))) = y_out;"), std::string::npos);
+    // Several values a pass is the wide form's and window taps' alone.
+    several.dilation = 2;
+    several.pre_padding = 198;
+    EXPECT_THROW(DirectConv1d::validate(several), std::invalid_argument);
+
+    // Reversed: the first tap's weights are the filter's last, and the taps step back through it.
+    RaggedForwardSpec reversed = spec;
+    reversed.reversed_filter = true;
+    reversed.pre_padding = 0;
+    reversed.epilogue = Epilogue::none();
+    const std::string backward = DirectConv1d::emitRaggedForward(reversed).source;
+    EXPECT_NE(backward.find("long long w_at = 2376LL;"), std::string::npos);
+    EXPECT_NE(backward.find("const unsigned long long w1 = *reinterpret_cast<const unsigned long long*>(w_packet + (w_at + (-24LL)));"),
+              std::string::npos);
+    EXPECT_NE(backward.find("w_at += -192LL) {"), std::string::npos);
+
+    // A value operand is a pointer after the channel operands, loaded at the value itself for the epilogue.
+    RaggedForwardSpec scaled = spec;
+    scaled.output_dtype = DataType::FP32;
+    scaled.epilogue.value_operands = {DataType::BF16};
+    scaled.epilogue.result = "({v0} * {acc})";
+    const std::string with_operand = DirectConv1d::emitRaggedForward(scaled).source;
+    EXPECT_NE(with_operand.find("const __nv_bfloat16* e0, const __nv_bfloat16* v0, float* y,"), std::string::npos);
+    EXPECT_NE(with_operand.find("const unsigned int v0_loaded = *reinterpret_cast<const unsigned int*>(v0_packet + at);"), std::string::npos);
+    EXPECT_NE(with_operand.find("const float r_1 = (v0_1 * acc_1);"), std::string::npos);
+
+    // 64 taps is still the kernel that holds them.
+    spec.kernel_width = DirectConv1d::kMaxKernelWidth;
+    spec.dilation = 1;
+    spec.pre_padding = DirectConv1d::kMaxKernelWidth - 1;
+    const DirectConv1d::RaggedForwardSource narrow = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_EQ(narrow.packet_elements, 1U);
+    EXPECT_NE(narrow.source.find("const __nv_bfloat16* filter"), std::string::npos);
+    EXPECT_NE(narrow.source.find("const float w63_0"), std::string::npos);
+    EXPECT_EQ(narrow.source.find("w_packet"), std::string::npos);
+}
+
+// Depthwise filters wider than kMaxKernelWidth taps, on the GPU against the CPU: rows longer than the filter (the
+// unchecked loads) and shorter (every tap checked), widths that are and are not whole chunks of 8 taps, dilation, both
+// paddings, every packet size.
+TEST(DirectConv1d, AWideRaggedDepthwiseMatchesReference) {
+    const DataType F32 = DataType::FP32, B16 = DataType::BF16, F16 = DataType::FP16;
+    const DataType U32 = DataType::UINT32, U64 = DataType::UINT64;
+    const std::vector<Case> cases = {
+        // name, in, filter, out, offsets, C, R, d, pre, epilogue, lengths, rows, max_row, valid_rows, min lane
+        {"bf16 causal r65 bias relu", B16, B16, B16, U32, 16, 65, 1, causal(65, 1), 2, Lengths::UNIFORM, 6, 200, 6, 4},
+        {"fp32 same r80 (whole chunks)", F32, F32, F32, U32, 8, 80, 1, same(80, 1), 1, Lengths::UNIFORM, 5, 300, 5, 8},
+        {"bf16 causal r97 dilation 2", B16, B16, B16, U32, 12, 97, 2, causal(97, 2), 2, Lengths::UNIFORM, 4, 500, 4, 16},
+        {"fp16 same r128 full rows", F16, F16, F16, U64, 24, 128, 1, same(128, 1), 1, Lengths::FULL, 3, 400, 3, 0},
+        {"fp32 no pre padding r66, odd channels", F32, F32, F32, U32, 5, 66, 1, 0, 0, Lengths::UNIFORM, 5, 200, 5, 4},
+        {"rows shorter than the kernel", F32, F32, F32, U32, 16, 70, 1, causal(70, 1), 2, Lengths::SHORT, 40, 9, 40, 1},
+        {"bf16 same r200, one channel", B16, B16, B16, U32, 1, 200, 1, same(200, 1), 0, Lengths::UNIFORM, 4, 600, 4, 4},
+        {"partial batch, packets capped at 2", B16, B16, B16, U32, 32, 66, 1, causal(66, 1), 2, Lengths::UNIFORM, 8, 150, 3, 16, 1.0, 2},
+        {"bf16 values, fp16 filter, fp32 output, one long lane", B16, F16, F32, U32, 8, 129, 1, causal(129, 1), 2, Lengths::UNIFORM, 4, 300, 4, 100000},
+        {"bf16 C 256 r72, the launch's own lanes", B16, B16, B16, U32, 256, 72, 1, same(72, 1), 2, Lengths::UNIFORM, 6, 256, 6, 0},
+        {"mostly empty rows", F32, F32, F32, U64, 8, 67, 1, causal(67, 1), 2, Lengths::MOSTLY_EMPTY, 30, 90, 30, 4},
+        // The wide form where the taps would fit in registers.
+        {"bf16 by tap at 50 taps", B16, B16, B16, U32, 16, 50, 1, causal(50, 1), 2, Lengths::UNIFORM, 6, 200, 6, 16, 1.0, 8, 1, true},
+        {"fp32 by tap at 8 taps, same", F32, F32, F32, U32, 12, 8, 1, same(8, 1), 1, Lengths::UNIFORM, 6, 60, 6, 4, 1.0, 8, 1, true},
+        {"fp16 by tap at 17 taps, dilation 3", F16, F16, F16, U64, 6, 17, 3, causal(17, 3), 2, Lengths::UNIFORM, 5, 120, 5, 8, 1.0, 8, 1, true},
+    };
+    uint32_t seed = 1914;
+    for (const Case& c : cases) {
+        const std::vector<float> first = runCaseWith(c, seed, Taps::GATHER);
+        const std::vector<float> second = runCaseWith(c, seed, Taps::GATHER);
+        EXPECT_EQ(first, second) << c.name << ": not bitwise reproducible";
+        // Several values a pass (dilation 1): the same sums in the same order, so the same bits.
+        for (uint32_t values_per_step : c.dilation == 1 ? std::vector<uint32_t>{8U, 2U, 16U} : std::vector<uint32_t>{}) {
+            Case stepped = c;
+            stepped.values_per_step = values_per_step;
+            EXPECT_EQ(runCaseWith(stepped, seed, Taps::GATHER), first) << c.name << ": " << values_per_step << " values a pass differ from one";
+        }
+        ++seed;
+    }
+}
+
+// A chunk of a wider fold: its first tap is a launch argument, so its place along the row is not a constant, and it
+// starts from a running sum.
+TEST(DirectConv1dSource, AChunkOfAFoldTakesItsFirstTapAtLaunchAndContinuesARunningSum) {
+    RaggedForwardSpec spec;
+    spec.input_dtype = DataType::BF16;
+    spec.output_dtype = DataType::FP32;
+    spec.channels = 1024;
+    spec.kernel_width = 8;
+    spec.dilation = 2;
+    spec.pre_padding = 254;  // of a causal filter of 128 taps: past this chunk's own 14
+    spec.fold = true;
+    EXPECT_THROW(DirectConv1d::validate(spec), std::invalid_argument);
+    spec.tap_chunk = true;
+    EXPECT_NO_THROW(DirectConv1d::validate(spec));
+    // An FP32 output: four channels a packet.
+    EXPECT_EQ(DirectConv1d::packetElements(spec), 4U);
+
+    const DirectConv1d::RaggedForwardSource first = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_NE(first.source.find("void thor_direct_conv1d_ragged_fold(const __nv_bfloat16* x, const unsigned int* offsets, float* y, unsigned long "
+                                "long active_values, unsigned int num_rows, unsigned int values_per_lane, unsigned int first_tap) {"),
+              std::string::npos);
+    EXPECT_NE(first.source.find("const long long PRE = 254LL - static_cast<long long>(first_tap) * 2LL;"), std::string::npos);
+    EXPECT_EQ(first.source.find("constexpr long long PRE"), std::string::npos);
+    // The loads are constants off a place that starts PRE values back: tap k is 2 k values and k planes on.
+    EXPECT_NE(first.source.find("long long x_at = (t_begin - PRE) * PLANES;"), std::string::npos);
+    EXPECT_EQ(occurrences(first.source, "x_packet + (x_at + (0LL))"), 2U);
+    EXPECT_EQ(occurrences(first.source, "x_packet + (x_at + (" + std::to_string(2LL * 8192 + 1024) + "LL))"), 2U);
+    EXPECT_NE(first.source.find("const long long p0 = t - PRE;"), std::string::npos);
+    // It starts the sum with its first tap.
+    EXPECT_EQ(first.source.find("s_packet"), std::string::npos);
+    EXPECT_EQ(occurrences(first.source, "acc_0 = acc_0 + "), 7U);
+
+    // Continuing: the sum starts from s, one load of four floats, and every tap is added.
+    spec.running_sum = true;
+    const DirectConv1d::RaggedForwardSource continuing = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_NE(continuing.source.find("const unsigned int* offsets, const float* s, float* y,"), std::string::npos);
+    EXPECT_EQ(occurrences(continuing.source, "const float4 s0 = *reinterpret_cast<const float4*>(s_packet + (at + 0LL));"), 1U);
+    EXPECT_NE(continuing.source.find("float acc_0 = s0.x;"), std::string::npos);
+    EXPECT_NE(continuing.source.find("float acc_3 = s0.w;"), std::string::npos);
+    EXPECT_EQ(occurrences(continuing.source, "acc_0 = acc_0 + "), 8U);
+
+    // The last chunk: its epilogue and the output's dtype, eight channels a packet and two loads of the sum.
+    spec.output_dtype = DataType::BF16;
+    spec.epilogue = Epilogue::biasRelu(DataType::BF16);
+    spec.keep_preactivation = true;
+    const DirectConv1d::RaggedForwardSource last = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_EQ(last.packet_elements, 8U);
+    EXPECT_NE(last.source.find("const float* s, const __nv_bfloat16* e0, __nv_bfloat16* y, __nv_bfloat16* z,"), std::string::npos);
+    EXPECT_EQ(occurrences(last.source, "*reinterpret_cast<const float4*>(s_packet + (at + "), 2U);
+    EXPECT_NE(last.source.find("float acc_7 = s1.w;"), std::string::npos);
+
+    // Past 64 taps a chunk is the loop form, from the same place.
+    spec.kernel_width = 80;
+    const DirectConv1d::RaggedForwardSource wide = DirectConv1d::emitRaggedForward(spec);
+    EXPECT_NE(wide.source.find("long long tap_at = x_at - 0LL;"), std::string::npos);
+    EXPECT_NE(wide.source.find("acc_0 = s0.x;"), std::string::npos);
+    EXPECT_EQ(occurrences(wide.source, "acc_0 = acc_0 + "), 32U);
+
+    // Only a fold is a chunk, and only a chunk continues a sum.
+    RaggedForwardSpec bad = spec;
+    bad.tap_chunk = false;
+    bad.pre_padding = 0;
+    EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
+    bad = spec;
+    bad.fold = false;
+    bad.keep_preactivation = false;
+    bad.kernel_width = 8;
+    EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
+
+    // The unfold of a chunk: the same launch argument, and neither PRE nor EDGE a constant.
+    DirectConv1d::RaggedUnfoldSpec unfold_spec;
+    unfold_spec.fold = spec;
+    unfold_spec.fold.kernel_width = 8;
+    unfold_spec.derivative_from = DirectConv1d::DerivativeFrom::RESULT;
+    const DirectConv1d::RaggedUnfoldSource unfold = DirectConv1d::emitRaggedUnfold(unfold_spec);
+    EXPECT_NE(unfold.source.find("unsigned int values_per_lane, unsigned int first_tap) {"), std::string::npos);
+    EXPECT_NE(unfold.source.find("const long long PRE = 254LL - static_cast<long long>(first_tap) * 2LL;"), std::string::npos);
+    EXPECT_NE(unfold.source.find("const long long EDGE = PRE > 14LL - PRE ? PRE : 14LL - PRE;"), std::string::npos);
+    EXPECT_NE(unfold.source.find("long long q_at = (t_begin - PRE) * PLANES;"), std::string::npos);
+    EXPECT_EQ(occurrences(unfold.source, "dp_packet + (q_at + (" + std::to_string(2LL * 8192 + 1024) + "LL))) = q;"), 2U);
+    EXPECT_NE(unfold.source.find("if (t - PRE + (2LL) >= row_begin && t - PRE + (2LL) < row_end) "), std::string::npos);
+    EXPECT_NE(unfold.source.find("if (t + PRE - (2LL) < row_begin || t + PRE - (2LL) >= row_end) "), std::string::npos);
+    EXPECT_EQ(occurrences(unfold.source, ") = q;"), 16U);
+    EXPECT_EQ(occurrences(unfold.source, ") = zero;"), 8U);
+}
+
+// A fold and its unfold in chunks of taps are bitwise the whole fold and unfold.
+TEST(DirectConv1d, AFoldAndItsUnfoldInChunksOfTapsAreBitwiseTheWholeOnes) {
+    const DataType F32 = DataType::FP32, B16 = DataType::BF16, F16 = DataType::FP16;
+    const DataType U32 = DataType::UINT32, U64 = DataType::UINT64;
+    struct Chunked {
+        Case c;
+        uint32_t chunk_taps;
+    };
+    const std::vector<Chunked> cases = {
+        // name, planes, (filter), out, offsets, C, R, d, pre, epilogue, lengths, rows, max_row, valid_rows, min lane; chunk taps
+        {{"bf16 causal r7 bias relu", B16, B16, B16, U32, 64, 7, 1, causal(7, 1), 2, Lengths::UNIFORM, 9, 40, 9, 16}, 3},
+        {{"bf16 causal r7, a tap a chunk", B16, B16, B16, U32, 16, 7, 1, causal(7, 1), 2, Lengths::UNIFORM, 9, 40, 9, 4}, 1},
+        {{"fp32 same r9 dilation 2", F32, F32, F32, U64, 40, 9, 2, same(9, 2), 2, Lengths::UNIFORM, 6, 50, 6, 8}, 4},
+        {{"fp16 causal r8 bias, two chunks", F16, F16, F16, U32, 48, 8, 1, causal(8, 1), 1, Lengths::UNIFORM, 9, 40, 9, 16}, 4},
+        {{"bf16 no pre padding r5, no bias", B16, B16, B16, U32, 8, 5, 1, 0, 0, Lengths::UNIFORM, 7, 33, 7, 4}, 2},
+        {{"bf16 planes, fp32 output", B16, B16, F32, U32, 64, 6, 1, causal(6, 1), 2, Lengths::UNIFORM, 9, 40, 9, 16}, 4},
+        {{"rows shorter than the kernel", F32, F32, F32, U32, 16, 8, 1, causal(8, 1), 2, Lengths::SHORT, 60, 9, 60, 1}, 3},
+        {{"partial batch, one long lane", B16, B16, B16, U32, 32, 6, 1, same(6, 1), 2, Lengths::UNIFORM, 12, 30, 5, 100000}, 5},
+        {{"the whole filter as one chunk", B16, B16, B16, U32, 16, 5, 1, causal(5, 1), 2, Lengths::UNIFORM, 9, 40, 9, 16}, 5},
+        {{"bf16 causal r128 in chunks of 15", B16, B16, B16, U32, 16, 128, 1, causal(128, 1), 2, Lengths::UNIFORM, 4, 400, 4, 8}, 15},
+        {{"fp32 same r97 dilation 2 in chunks of 31", F32, F32, F32, U32, 12, 97, 2, same(97, 2), 2, Lengths::UNIFORM, 4, 500, 4, 16}, 31},
+        {{"bf16 causal r200 in chunks past 64 taps", B16, B16, B16, U32, 8, 200, 1, causal(200, 1), 2, Lengths::UNIFORM, 3, 600, 3, 8}, 80},
+        {{"bf16 C 256 r31 in chunks of 8, the launch's own lanes", B16, B16, B16, U32, 256, 31, 1, causal(31, 1), 2, Lengths::UNIFORM, 6, 256, 6, 0}, 8},
+    };
+    uint32_t seed = 1895;
+    for (const Chunked& chunked : cases) runChunkedCase(chunked.c, seed++, chunked.chunk_taps);
+}
+
 TEST(DirectConv1d, AFoldOfOnesCountsTheTapsInsideARowAndChecksItsArguments) {
     Stream stream(0);
     RaggedForwardSpec spec;
@@ -1262,6 +1856,30 @@ TEST(DirectConv1dUnfold, GradientsMatchReferenceAcrossDtypesAndGeometries) {
         {"bf16 C 1000 r3 (channels not a power of two)", B16, B16, B16, U32, 1000, 3, 1, same(3, 1), 2, Lengths::UNIFORM, 6, 40, 6, 0},
     };
     uint32_t seed = 1849;
+    for (const Case& c : cases) {
+        runUnfoldCase(c, seed++, DerivativeFrom::PREACTIVATION);
+        if (c.epilogue == 2) runUnfoldCase(c, seed++, DerivativeFrom::RESULT);
+    }
+}
+
+// Unfolds wider than kMaxKernelWidth taps, after their folds, on the GPU against the CPU.
+TEST(DirectConv1dUnfold, AWideUnfoldMatchesReference) {
+    using DirectConv1d::DerivativeFrom;
+    const DataType F32 = DataType::FP32, B16 = DataType::BF16, F16 = DataType::FP16;
+    const DataType U32 = DataType::UINT32, U64 = DataType::UINT64;
+    const std::vector<Case> cases = {
+        // name, planes, (filter), out, offsets, C, R, d, pre, epilogue, lengths, rows, max_row, valid_rows, min lane
+        {"bf16 causal r65 bias relu", B16, B16, B16, U32, 16, 65, 1, causal(65, 1), 2, Lengths::UNIFORM, 6, 200, 6, 4},
+        {"fp32 same r80 bias relu", F32, F32, F32, U32, 8, 80, 1, same(80, 1), 2, Lengths::UNIFORM, 5, 300, 5, 8},
+        {"bf16 causal r97 dilation 2", B16, B16, B16, U32, 12, 97, 2, causal(97, 2), 2, Lengths::UNIFORM, 4, 500, 4, 16},
+        {"fp16 same r128 full rows, bias", F16, F16, F16, U64, 24, 128, 1, same(128, 1), 1, Lengths::FULL, 3, 400, 3, 0},
+        {"fp32 no pre padding r66, no bias", F32, F32, F32, U32, 5, 66, 1, 0, 0, Lengths::UNIFORM, 5, 200, 5, 4},
+        {"rows shorter than the kernel", F32, F32, F32, U32, 16, 70, 1, causal(70, 1), 2, Lengths::SHORT, 40, 9, 40, 1},
+        {"partial batch, packets capped at 2", B16, B16, B16, U32, 32, 66, 1, causal(66, 1), 2, Lengths::UNIFORM, 8, 150, 3, 16, 1.0, 2},
+        {"bf16 planes, fp32 output, one long lane (no finish)", B16, B16, F32, U32, 8, 129, 1, causal(129, 1), 2, Lengths::UNIFORM, 4, 300, 4, 100000},
+        {"bf16 C 256 r72, the launch's own lanes", B16, B16, B16, U32, 256, 72, 1, same(72, 1), 2, Lengths::UNIFORM, 6, 256, 6, 0},
+    };
+    uint32_t seed = 1894;
     for (const Case& c : cases) {
         runUnfoldCase(c, seed++, DerivativeFrom::PREACTIVATION);
         if (c.epilogue == 2) runUnfoldCase(c, seed++, DerivativeFrom::RESULT);
@@ -1482,6 +2100,7 @@ RaggedForwardSpec forwardSpecOf(const Case& c, Taps taps) {
     spec.taps = taps;
     spec.max_packet_elements = c.max_packet_elements;
     spec.values_per_step = taps == Taps::WINDOW ? c.values_per_step : 1;
+    spec.filter_by_tap = c.filter_by_tap;
     return spec;
 }
 
@@ -2151,4 +2770,229 @@ TEST(DirectConv1d, EqualSourcesShareOneCompiledModule) {
     // The module went with its last kernel: the same source compiles again.
     RaggedDirectConv1dForward again(spec, 0);
     EXPECT_EQ(directConv1dModulesCompiled(), before + 3);
+}
+
+// Past kMaxKernelWidth taps the backward is a plan of kernels, not one: dZ by the forward with dY as a value operand,
+// dX by the forward on dZ with the filter reversed, and dW with dBias by a kernel whose blocks hold every lane.
+TEST(DirectConv1dRaggedBackwardSource, AWideBackwardIsAPlanOfKernels) {
+    RaggedBackwardSpec spec;
+    spec.forward.input_dtype = spec.forward.filter_dtype = spec.forward.output_dtype = DataType::BF16;
+    spec.forward.channels = 24;
+    spec.forward.kernel_width = 100;
+    spec.forward.dilation = 2;
+    spec.forward.pre_padding = 150;
+    spec.forward.epilogue = Epilogue::biasRelu(DataType::BF16);
+    spec.filter_gradient_dtype = spec.bias_gradient_dtype = DataType::FP32;
+    EXPECT_THROW((void)DirectConv1d::emitRaggedBackward(spec), std::invalid_argument);
+    EXPECT_EQ(DirectConv1d::preferredTaps(spec), Taps::GATHER);
+    EXPECT_EQ(DirectConv1d::preferredValuesPerStep(spec), 1U);
+    EXPECT_EQ(DirectConv1d::preferredMaxPacketElements(spec), spec.forward.max_packet_elements);
+
+    const DirectConv1d::RaggedWideBackwardPlan plan = DirectConv1d::planRaggedWideBackward(spec);
+    ASSERT_TRUE(plan.preactivation_gradient);
+    ASSERT_TRUE(plan.input_gradient);
+    ASSERT_TRUE(plan.filter_gradient);
+    EXPECT_EQ(plan.gradient_dtype, DataType::FP32);
+    // dZ: the forward's geometry, FP32 out, dY times the derivative.
+    EXPECT_EQ(plan.preactivation_gradient_spec.output_dtype, DataType::FP32);
+    EXPECT_EQ(plan.preactivation_gradient_spec.pre_padding, 150U);
+    EXPECT_FALSE(plan.preactivation_gradient_spec.reversed_filter);
+    EXPECT_EQ(plan.preactivation_gradient_spec.epilogue.value_operands, std::vector<DataType>{DataType::BF16});
+    const std::string dz = DirectConv1d::emitRaggedForward(plan.preactivation_gradient_spec).source;
+    EXPECT_NE(dz.find("const __nv_bfloat16* e0, const __nv_bfloat16* v0, float* y,"), std::string::npos);
+    EXPECT_NE(dz.find("const float r_0 = (v0_0 * ((acc_0 + e0_0) > 0.0f ? 1.0f : 0.0f));"), std::string::npos);
+    // dX: dZ in, x's dtype out, the filter reversed, the zeros the convolution leaves after a row before it.
+    EXPECT_EQ(plan.input_gradient_spec.input_dtype, DataType::FP32);
+    EXPECT_EQ(plan.input_gradient_spec.output_dtype, DataType::BF16);
+    EXPECT_TRUE(plan.input_gradient_spec.reversed_filter);
+    EXPECT_EQ(plan.input_gradient_spec.pre_padding, 2U * 99U - 150U);
+    EXPECT_TRUE(plan.input_gradient_spec.epilogue.channel_operands.empty());
+    // dW and dBias.
+    EXPECT_TRUE(plan.filter_gradient_spec.bias_gradient);
+    EXPECT_EQ(plan.filter_gradient_spec.gradient_dtype, DataType::FP32);
+    ASSERT_EQ(DirectConv1d::kWideGradientTapChunk, 16U);
+    const DirectConv1d::RaggedWideFilterGradientSource dw = DirectConv1d::emitRaggedWideFilterGradient(plan.filter_gradient_spec);
+    EXPECT_EQ(dw.kernel_name, "thor_direct_conv1d_ragged_wide_filter_gradient");
+    EXPECT_EQ(dw.chunks, 7U);  // 6 of 16 taps and one of 4
+    EXPECT_EQ(dw.slots, 24U * 7U);
+    EXPECT_NE(dw.source.find("const __nv_bfloat16* x, const float* dz, const unsigned int* offsets, float* dw, float* dbias,"), std::string::npos);
+    EXPECT_NE(dw.source.find("__shared__ float sums[17U * THREADS];"), std::string::npos);
+    EXPECT_NE(dw.source.find("const unsigned int slots_per_block = THREADS / lanes;"), std::string::npos);
+    EXPECT_NE(dw.source.find("const long long shift = static_cast<long long>(k0) * DILATION - PRE;"), std::string::npos);
+    // A whole chunk's walk and the last chunk's: 16 + 4 taps, each loaded unchecked and checked.
+    EXPECT_EQ(occurrences(dw.source, "] = x_c[tap_at + ("), 0U);
+    EXPECT_EQ(occurrences(dw.source, " = x_c[tap_at + ("), 2U * 20U);
+    EXPECT_EQ(occurrences(dw.source, " = fmaf(g, "), 20U);
+    EXPECT_EQ(occurrences(dw.source, "db += g;"), 2U);
+    EXPECT_EQ(occurrences(dw.source, "__syncthreads();"), 1U);
+    // Every thread reaches the barrier: nothing returns before it.
+    EXPECT_GT(dw.source.find("return;"), dw.source.find("__syncthreads();"));
+    EXPECT_NE(dw.source.find("for (unsigned int other = 1U; other < lanes; ++other) sum += sums[i * THREADS + threadIdx.x + other * slots_per_block];"),
+              std::string::npos);
+
+    // No derivative: no dZ kernel, and dX and dW read dY in its own dtype. No bias: no bias sum.
+    spec.forward.epilogue = Epilogue::none();
+    spec.input_gradient = false;
+    const DirectConv1d::RaggedWideBackwardPlan plain = DirectConv1d::planRaggedWideBackward(spec);
+    EXPECT_FALSE(plain.preactivation_gradient);
+    EXPECT_FALSE(plain.input_gradient);
+    EXPECT_EQ(plain.gradient_dtype, DataType::BF16);
+    const std::string plain_dw = DirectConv1d::emitRaggedWideFilterGradient(plain.filter_gradient_spec).source;
+    EXPECT_NE(plain_dw.find("const __nv_bfloat16* dz,"), std::string::npos);
+    EXPECT_NE(plain_dw.find("__shared__ float sums[16U * THREADS];"), std::string::npos);
+    EXPECT_EQ(plain_dw.find("db += g;"), std::string::npos);
+
+    // At dilation 1 the plan's kernels take eight values a pass: the filter gradient's chunk of 16 taps is 23 loads of x
+    // and 8 of dZ for 128 multiply-adds, each tap's sum taking its outputs in order.
+    spec.forward.dilation = 1;
+    spec.forward.pre_padding = 99;
+    spec.forward.epilogue = Epilogue::biasRelu(DataType::BF16);
+    spec.input_gradient = true;
+    const DirectConv1d::RaggedWideBackwardPlan stepped = DirectConv1d::planRaggedWideBackward(spec);
+    EXPECT_EQ(stepped.preactivation_gradient_spec.values_per_step, 8U);
+    EXPECT_EQ(stepped.input_gradient_spec.values_per_step, 8U);
+    EXPECT_EQ(stepped.filter_gradient_spec.values_per_step, 8U);
+    EXPECT_EQ(plan.filter_gradient_spec.values_per_step, 1U);  // dilation 2
+    const DirectConv1d::RaggedWideFilterGradientSource stepped_dw = DirectConv1d::emitRaggedWideFilterGradient(stepped.filter_gradient_spec);
+    EXPECT_EQ(stepped_dw.values_per_step, 8U);
+    EXPECT_EQ(occurrences(stepped_dw.source, "for (; t + 8LL <= run_end; t += 8LL, at += 192LL, tap_at += 192LL) {"), 2U);
+    // A row's or the lane's last outputs: one more pass that loads and adds the ones left alone.
+    EXPECT_EQ(occurrences(stepped_dw.source, "for (; t < run_end; ++t, at += CHANNELS, tap_at += CHANNELS) {"), 0U);
+    EXPECT_EQ(occurrences(stepped_dw.source, "if (t < run_end) {"), 2U);
+    EXPECT_EQ(occurrences(stepped_dw.source, "const float g7 = left > 7LL ? dz_c[at + (168LL)] : 0.0f;"), 2U);
+    EXPECT_EQ(occurrences(stepped_dw.source, "if (left > 7LL) {"), 2U);
+    EXPECT_NE(stepped_dw.source.find("if (p0 >= row_begin && p0 + 22LL < row_end) {"), std::string::npos);
+    EXPECT_NE(stepped_dw.source.find("s15 = fmaf(g7, d22, s15);"), std::string::npos);
+    EXPECT_GT(stepped_dw.source.find("s0 = fmaf(g1, d1, s0);"), stepped_dw.source.find("s0 = fmaf(g0, d0, s0);"));
+    EXPECT_EQ(occurrences(stepped_dw.source, "__syncthreads();"), 1U);
+    EXPECT_GT(stepped_dw.source.find("return;"), stepped_dw.source.find("__syncthreads();"));
+
+    // 64 taps is still the one kernel.
+    spec.forward.epilogue = Epilogue::none();
+    spec.input_gradient = false;
+    spec.forward.kernel_width = DirectConv1d::kMaxKernelWidth;
+    spec.forward.dilation = 1;
+    spec.forward.pre_padding = 0;
+    EXPECT_THROW((void)DirectConv1d::planRaggedWideBackward(spec), std::invalid_argument);
+    EXPECT_NO_THROW((void)DirectConv1d::emitRaggedBackward(spec));
+}
+
+// The gradients of depthwise filters wider than kMaxKernelWidth taps, on the GPU against the CPU, with and without a
+// derivative (the dZ kernel), each gradient alone, 16-bit gradients, one lane and the launch's own.
+TEST(DirectConv1dRaggedBackward, AWideFiltersGradientsMatchReferenceAndRepeatBitwise) {
+    const DataType F32 = DataType::FP32, B16 = DataType::BF16, F16 = DataType::FP16;
+    const DataType U32 = DataType::UINT32, U64 = DataType::UINT64;
+    const std::vector<Case> cases = {
+        // name, in, filter, out, offsets, C, R, d, pre, epilogue, lengths, rows, max_row, valid_rows, min lane
+        {"bf16 causal r65 relu", B16, B16, B16, U32, 16, 65, 1, causal(65, 1), 2, Lengths::UNIFORM, 6, 200, 6, 4},
+        {"fp32 same r80 bias", F32, F32, F32, U32, 8, 80, 1, same(80, 1), 1, Lengths::UNIFORM, 5, 300, 5, 8},
+        {"bf16 causal r97 dilation 2 relu", B16, B16, B16, U32, 12, 97, 2, causal(97, 2), 2, Lengths::UNIFORM, 4, 500, 4, 16},
+        {"fp16 same r128 full rows no epilogue", F16, F16, F16, U64, 24, 128, 1, same(128, 1), 0, Lengths::FULL, 3, 400, 3, 0},
+        {"fp32 no pre padding r66, odd channels, relu", F32, F32, F32, U32, 5, 66, 1, 0, 2, Lengths::UNIFORM, 5, 200, 5, 4},
+        {"rows shorter than the kernel", F32, F32, F32, U32, 16, 70, 1, causal(70, 1), 2, Lengths::SHORT, 40, 9, 40, 1},
+        {"partial batch, packets capped at 2", B16, B16, B16, U32, 32, 66, 1, causal(66, 1), 2, Lengths::UNIFORM, 8, 150, 3, 16, 1.0, 2},
+        {"bf16 values, fp16 filter, fp32 output, one lane", B16, F16, F32, U32, 8, 129, 1, causal(129, 1), 2, Lengths::UNIFORM, 4, 300, 4, 100000},
+        {"bf16 C 256 r72 relu, the launch's own lanes", B16, B16, B16, U32, 256, 72, 1, same(72, 1), 2, Lengths::UNIFORM, 6, 256, 6, 0},
+        {"mostly empty rows", F32, F32, F32, U64, 8, 67, 1, causal(67, 1), 2, Lengths::MOSTLY_EMPTY, 30, 90, 30, 4},
+        // The wide form's backward where the one kernel exists too (the layer's from kWideBackwardMinTaps taps).
+        {"bf16 by tap at 50 taps relu", B16, B16, B16, U32, 16, 50, 1, causal(50, 1), 2, Lengths::UNIFORM, 6, 200, 6, 16, 1.0, 8, 1, true},
+        {"fp32 by tap at 48 taps same relu", F32, F32, F32, U32, 12, 48, 1, same(48, 1), 2, Lengths::UNIFORM, 6, 160, 6, 0, 1.0, 8, 1, true},
+        {"fp32 by tap at 9 taps bias", F32, F32, F32, U32, 10, 9, 1, causal(9, 1), 1, Lengths::UNIFORM, 6, 60, 6, 4, 1.0, 8, 1, true},
+        {"fp16 by tap at 17 taps, dilation 3", F16, F16, F16, U64, 6, 17, 3, causal(17, 3), 2, Lengths::UNIFORM, 5, 120, 5, 8, 1.0, 8, 1, true},
+    };
+    uint32_t seed = 3914;
+    for (const Case& c : cases) {
+        const BackwardResult both = runBackwardCase(c, seed, Taps::GATHER, true, true);
+        const BackwardResult again = runBackwardCase(c, seed, Taps::GATHER, true, true);
+        EXPECT_FALSE(both.finished_in_a_second_launch) << c.name << ": a wide backward has no finish";
+        EXPECT_EQ(both.dx, again.dx) << c.name << ": dX is not bitwise reproducible";
+        EXPECT_EQ(both.dw, again.dw) << c.name << ": dW is not bitwise reproducible";
+        EXPECT_EQ(both.dbias, again.dbias) << c.name << ": dBias is not bitwise reproducible";
+        // One gradient alone is the same kernel as with the other: the same bits.
+        const BackwardResult input_only = runBackwardCase(c, seed, Taps::GATHER, true, false);
+        const BackwardResult filter_only = runBackwardCase(c, seed, Taps::GATHER, false, true);
+        EXPECT_EQ(both.dx, input_only.dx) << c.name << ": dX alone";
+        EXPECT_EQ(both.dw, filter_only.dw) << c.name << ": dW alone";
+        EXPECT_EQ(both.dbias, filter_only.dbias) << c.name << ": dBias alone";
+        ++seed;
+    }
+    // Gradients stored in 16 bits.
+    runBackwardCase(cases[0], 99, Taps::GATHER, true, true, DataType::BF16);
+    runBackwardCase(cases[7], 98, Taps::GATHER, true, true, DataType::FP16);
+}
+
+// A wide backward's scratch is its filter by tap and dZ, its launch has no finish, and its arguments are checked.
+TEST(DirectConv1dRaggedBackward, AWideBackwardSizesItsScratchByTheActiveValues) {
+    RaggedBackwardSpec spec;
+    spec.forward.input_dtype = spec.forward.filter_dtype = spec.forward.output_dtype = DataType::FP32;
+    spec.forward.channels = 6;
+    spec.forward.kernel_width = 70;
+    spec.forward.pre_padding = 69;
+    spec.forward.epilogue = Epilogue::biasRelu(DataType::FP32);
+    RaggedDirectConv1dBackward relu(spec, 0);
+    EXPECT_TRUE(relu.wide());
+    EXPECT_TRUE(relu.biasGradient());
+    EXPECT_FALSE(relu.needsFinish(1000));
+    EXPECT_EQ(relu.scratchElements(0), 0U);
+    // 6 x 70 taps by tap, then 6 values a value, each in whole 16-byte groups.
+    EXPECT_EQ(relu.scratchElements(10), 420U + 60U);
+    EXPECT_EQ(relu.scratchElements(11), 420U + 68U);
+    EXPECT_EQ(relu.maxScratchElements(11), 420U + 68U);
+    EXPECT_THROW((void)relu.maxScratchElements(), std::invalid_argument);
+    // The filter gradient's lanes: a power of two, at most a block's threads, lanes of at least the minimum length.
+    relu.setMinValuesPerLane(4);
+    EXPECT_EQ(relu.wideGradientLanes(0), 0U);
+    EXPECT_EQ(relu.wideGradientLanes(3), 1U);
+    EXPECT_EQ(relu.wideGradientLanes(40), 8U);
+    EXPECT_LE(relu.wideGradientLanes(1ULL << 30), 256U);
+    relu.setMinValuesPerLane(100000);
+    EXPECT_EQ(relu.wideGradientLanes(4000), 1U);
+
+    // Without a derivative there is no dZ; with the filter gradient alone, no filter by tap either.
+    spec.forward.epilogue = Epilogue::bias(DataType::FP32);
+    RaggedDirectConv1dBackward plain(spec, 0);
+    EXPECT_EQ(plain.scratchElements(10), 420U);
+    EXPECT_EQ(plain.maxScratchElements(), 420U);
+    spec.input_gradient = false;
+    RaggedDirectConv1dBackward filter_only(spec, 0);
+    EXPECT_EQ(filter_only.scratchElements(10), 0U);
+    EXPECT_EQ(filter_only.launchFor(4000).lanes, filter_only.wideGradientLanes(4000));
+
+    Stream stream(0);
+    const uint64_t capacity = 20, C = 6;
+    Tensor x = toGpu(DataType::FP32, {capacity, C}, std::vector<float>(capacity * C, 1.0F), stream);
+    Tensor dy = toGpu(DataType::FP32, {capacity, C}, std::vector<float>(capacity * C, 1.0F), stream);
+    Tensor offsets = offsetsToGpu(DataType::UINT32, {0, 4, 10}, 2, stream);
+    Tensor filter = toGpu(DataType::FP32, {C, 1, 70}, std::vector<float>(C * 70, 1.0F), stream);
+    Tensor bias = toGpu(DataType::FP32, {C}, std::vector<float>(C, 0.5F), stream);
+    Tensor dx = toGpu(DataType::FP32, {capacity, C}, std::vector<float>(capacity * C, kUntouched), stream);
+    Tensor dw = toGpu(DataType::FP32, {C, 1, 70}, std::vector<float>(C * 70, kUntouched), stream);
+    Tensor dbias = toGpu(DataType::FP32, {C}, std::vector<float>(C, kUntouched), stream);
+    Tensor scratch = toGpu(DataType::FP32, {relu.scratchElements(10)}, std::vector<float>(relu.scratchElements(10), 0.0F), stream);
+    Tensor small = toGpu(DataType::FP32, {relu.scratchElements(10) - 4}, std::vector<float>(relu.scratchElements(10) - 4, 0.0F), stream);
+    Tensor no_tensor;
+    EXPECT_THROW(relu.run(x, dy, offsets, filter, {bias}, dx, dw, dbias, small, 10, 2, stream), std::invalid_argument);
+    EXPECT_THROW(relu.run(x, dy, offsets, filter, {bias}, dx, dw, dbias, no_tensor, 10, 2, stream), std::invalid_argument);
+    EXPECT_THROW(relu.run(x, dy, offsets, filter, {}, dx, dw, dbias, scratch, 10, 2, stream), std::invalid_argument);
+    EXPECT_THROW(relu.run(x, dy, offsets, filter, {bias}, dx, dw, dbias, scratch, 21, 2, stream), std::invalid_argument);
+    EXPECT_THROW(relu.finish(scratch, dw, dbias, 10, stream), std::invalid_argument);
+    relu.run(x, dy, offsets, filter, {bias}, dx, dw, dbias, scratch, 10, 2, stream);
+    stream.synchronize();
+    // On ones (every pre-activation positive): causal, so tap 69 is the value itself and tap 69 - j the j-th before it.
+    // Rows of 4 and 6: dBias is the 10 outputs; dW of tap 69 - j counts the outputs with a value j before them in
+    // their row, (4 - j) + (6 - j) clipped at zero; dX of a value counts the outputs from it to its row's end.
+    const std::vector<float> got_dw = fromGpu(dw, stream), got_dbias = fromGpu(dbias, stream), got_dx = fromGpu(dx, stream);
+    for (uint64_t c = 0; c < C; ++c) {
+        EXPECT_EQ(got_dbias[c], 10.0F);
+        for (uint32_t k = 0; k < 70; ++k) {
+            const int j = 69 - static_cast<int>(k);
+            const float want = static_cast<float>(std::max(0, 4 - j) + std::max(0, 6 - j));
+            EXPECT_EQ(got_dw[c * 70 + k], want) << "channel " << c << " tap " << k;
+        }
+    }
+    const std::vector<uint64_t> row_ends = {4, 4, 4, 4, 10, 10, 10, 10, 10, 10};
+    for (uint64_t u = 0; u < 10; ++u) {
+        for (uint64_t c = 0; c < C; ++c) EXPECT_EQ(got_dx[u * C + c], static_cast<float>(row_ends[u] - u)) << "value " << u;
+    }
+    for (uint64_t i = 10 * C; i < capacity * C; ++i) EXPECT_EQ(got_dx[i], kUntouched);
 }

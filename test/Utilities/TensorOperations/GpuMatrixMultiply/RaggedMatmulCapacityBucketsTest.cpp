@@ -176,21 +176,6 @@ TEST(RaggedMatmulCapacityBuckets, RmsNormIncludes768AndQuarterOctaveBuckets) {
                                      2048}));
 }
 
-TEST(RaggedMatmulCapacityBuckets, AMinimumDropsTheSmallerBuckets) {
-    EXPECT_EQ(makeRaggedMatmulCapacityBuckets(66, 128), (std::vector<uint64_t>{66}));
-    EXPECT_EQ(makeRaggedMatmulCapacityBuckets(128, 128), (std::vector<uint64_t>{128}));
-    EXPECT_EQ(makeRaggedMatmulCapacityBuckets(1000, 128), (std::vector<uint64_t>{128, 256, 512, 768, 1000}));
-    EXPECT_EQ(makeRaggedMatmulCapacityBuckets(2048, 128),
-              (std::vector<uint64_t>{128, 256, 512, 768, 1024, 1280, 1536, 1792, 2048}));
-    // A minimum the schedule does not have is its smallest bucket.
-    EXPECT_EQ(makeRaggedMatmulCapacityBuckets(1000, 100), (std::vector<uint64_t>{100, 128, 256, 512, 768, 1000}));
-    // A minimum at or under the schedule's own changes nothing.
-    EXPECT_EQ(makeRaggedMatmulCapacityBuckets(1000, 8), makeRaggedMatmulCapacityBuckets(1000));
-    EXPECT_EQ(makeRaggedMatmulCapacityBuckets(1000, 1), makeRaggedMatmulCapacityBuckets(1000));
-    EXPECT_EQ(chooseRaggedMatmulCapacityBucket(5, makeRaggedMatmulCapacityBuckets(1000, 128)), 128u);
-    EXPECT_EQ(chooseRaggedMatmulCapacityBucket(129, makeRaggedMatmulCapacityBuckets(1000, 128)), 256u);
-}
-
 TEST(RaggedMatmulCapacityBuckets, RejectsZeroFullCapacity) {
     EXPECT_THROW((void)makeRaggedMatmulCapacityBuckets(0), std::invalid_argument);
     EXPECT_THROW((void)makeRaggedRmsNormCapacityBuckets(0), std::invalid_argument);
