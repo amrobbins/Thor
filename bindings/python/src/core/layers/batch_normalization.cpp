@@ -87,7 +87,9 @@ void bind_batch_normalization(nb::module_ &m) {
             network : thor.Network
                 Network the layer should be added to.
             feature_input : thor.Tensor
-                Input feature tensor for this layer.
+                Input feature tensor for this layer, channels-last: [C], [H, W, C] or
+                [D, H, W, C] per example. Each channel (the last axis) is normalized over
+                the batch and every spatial position.
             exponential_running_average_factor : float
                 Steady-state factor for updating the running mean and variance:
                 running = running * (1 - factor) + batch_statistic * factor. Training starts

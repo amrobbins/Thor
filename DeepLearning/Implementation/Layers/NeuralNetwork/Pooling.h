@@ -43,13 +43,13 @@ class Pooling : public Layer {
         THOR_THROW_IF_FALSE(featureInput.has_value());
         THOR_THROW_IF_FALSE(featureOutput.has_value());
 
-        // Dimensions are NCHW
+        // Channels-last: [N, H, W, C]
         std::vector<unsigned long> inputDimensions = featureInput.value().getDescriptor().getDimensions();
         THOR_THROW_IF_FALSE(inputDimensions.size() == 4);
         batchSize = inputDimensions[0];
-        numFeatures = inputDimensions[1];
-        inputHeight = inputDimensions[2];
-        inputWidth = inputDimensions[3];
+        inputHeight = inputDimensions[1];
+        inputWidth = inputDimensions[2];
+        numFeatures = inputDimensions[3];
         THOR_THROW_IF_FALSE(batchSize > 0);
         THOR_THROW_IF_FALSE(numFeatures > 0);
         THOR_THROW_IF_FALSE(inputHeight > 0);
@@ -70,9 +70,9 @@ class Pooling : public Layer {
         cudnnDataType_t cudnnDataType = toCudnnPoolingDataType(inputDataType);
         THOR_THROW_IF_FALSE(outputDimensions.size() == 4);
         THOR_THROW_IF_FALSE(outputDimensions[0] == (uint32_t)batchSize);
-        THOR_THROW_IF_FALSE(outputDimensions[1] == (uint32_t)numFeatures);
-        THOR_THROW_IF_FALSE(outputDimensions[2] == (uint32_t)outputHeight);
-        THOR_THROW_IF_FALSE(outputDimensions[3] == (uint32_t)outputWidth);
+        THOR_THROW_IF_FALSE(outputDimensions[1] == (uint32_t)outputHeight);
+        THOR_THROW_IF_FALSE(outputDimensions[2] == (uint32_t)outputWidth);
+        THOR_THROW_IF_FALSE(outputDimensions[3] == (uint32_t)numFeatures);
 
         ScopedGpu scopedGpu(featureInput.value().getPlacement().getDeviceNum());
 
@@ -95,14 +95,14 @@ class Pooling : public Layer {
         cudnnStatus = cudnnCreateTensorDescriptor(&featureInputDescriptor.value());
         THOR_THROW_IF_FALSE(cudnnStatus == CUDNN_STATUS_SUCCESS);
         cudnnStatus = cudnnSetTensor4dDescriptor(
-            featureInputDescriptor.value(), CUDNN_TENSOR_NCHW, cudnnDataType, batchSize, numFeatures, inputHeight, inputWidth);
+            featureInputDescriptor.value(), CUDNN_TENSOR_NHWC, cudnnDataType, batchSize, numFeatures, inputHeight, inputWidth);
         THOR_THROW_IF_FALSE(cudnnStatus == CUDNN_STATUS_SUCCESS);
 
         featureOutputDescriptor = cudnnTensorDescriptor_t();
         cudnnStatus = cudnnCreateTensorDescriptor(&featureOutputDescriptor.value());
         THOR_THROW_IF_FALSE(cudnnStatus == CUDNN_STATUS_SUCCESS);
         cudnnStatus = cudnnSetTensor4dDescriptor(
-            featureOutputDescriptor.value(), CUDNN_TENSOR_NCHW, cudnnDataType, batchSize, numFeatures, outputHeight, outputWidth);
+            featureOutputDescriptor.value(), CUDNN_TENSOR_NHWC, cudnnDataType, batchSize, numFeatures, outputHeight, outputWidth);
         THOR_THROW_IF_FALSE(cudnnStatus == CUDNN_STATUS_SUCCESS);
     }
 
@@ -112,9 +112,9 @@ class Pooling : public Layer {
         std::vector<unsigned long> inputDimensions = featureInput.value().getDescriptor().getDimensions();
         THOR_THROW_IF_FALSE(inputDimensions.size() == 4);
         batchSize = inputDimensions[0];
-        numFeatures = inputDimensions[1];
-        inputHeight = inputDimensions[2];
-        inputWidth = inputDimensions[3];
+        inputHeight = inputDimensions[1];
+        inputWidth = inputDimensions[2];
+        numFeatures = inputDimensions[3];
         THOR_THROW_IF_FALSE(batchSize > 0);
         THOR_THROW_IF_FALSE(numFeatures > 0);
         THOR_THROW_IF_FALSE(inputHeight > 0);
@@ -126,9 +126,9 @@ class Pooling : public Layer {
 
         std::vector<unsigned long> featureOutputDimensions;
         featureOutputDimensions.push_back(batchSize);
-        featureOutputDimensions.push_back(numFeatures);
         featureOutputDimensions.push_back(outputHeight);
         featureOutputDimensions.push_back(outputWidth);
+        featureOutputDimensions.push_back(numFeatures);
         TensorDescriptor featureOutputDescriptor(featureInput.value().getDescriptor().getDataType(), featureOutputDimensions);
         return Tensor(featureInput.value().getPlacement(), featureOutputDescriptor);
     }

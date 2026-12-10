@@ -65,9 +65,28 @@ struct ForwardValueRequirement {
     std::vector<uint8_t> conditional_branch_path;
 };
 
+// The gradient of an EMBEDDING_LOOKUP for its table, as the route to Thor's embedding backward
+// (Utilities/TensorOperations/Embedding/EmbeddingSparseGradient.h), which reduces the lookup's gradient rows by index
+// and applies the optimizer's update to the rows that were hit. The table's gradient is row-sparse: row t of the
+// lookup output's gradient belongs to table row indices[t]. AutoDiff never sums it into a dense
+// [vocabulary_size, embedding_dim] tensor, and a routed table has no `<wrt>_grad` output.
+struct EmbeddingTableGradientRoute {
+    std::string table_input_name;    // the requested wrt: the lookup's table, a forward input
+    std::string indices_input_name;  // the lookup's indices, a forward input
+    // The lookup output's gradient [indices..., embedding_dim]: the backward output of this name, stored in the lookup
+    // output's gradient dtype, or, when lookup_grad_is_backward_input, the backward input of this name (the lookup's
+    // output is a forward output and its gradient is the upstream gradient itself, so the backward has nothing to
+    // compute for the table).
+    std::string lookup_grad_name;
+    bool lookup_grad_is_backward_input = false;
+    std::optional<uint64_t> padding_index;  // the lookup's: that table row gets no gradient
+};
+
 struct BackwardBuildResult {
     PhysicalOutputs outputs;
     std::vector<ForwardValueRequirement> forward_value_requirements;
+    // Filled only by buildBackwardOutputsWithEmbeddingTableGradientRoutes(), in wrt order.
+    std::vector<EmbeddingTableGradientRoute> embedding_table_gradient_routes;
 };
 
 // PhysicalOutputs-only entry points are intentionally limited to VJPs whose
@@ -147,6 +166,20 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
     const GradientAccumulationTargets& accumulate_wrt_names,
     const SavedForwardValueInputNames& saved_forward_value_input_names = {});
+
+// As the selective-accumulation overload above, for a caller that trains embedding tables through Thor's embedding
+// backward. A requested wrt that is the table of an EMBEDDING_LOOKUP gets an EmbeddingTableGradientRoute in place of a
+// `<wrt>_grad` output. Every other entry point refuses such a wrt by name, as this one refuses, by name, what the route
+// does not cover yet: a table the expression computes or also uses outside the lookup, more than one lookup of a
+// table, indices the expression computes, a ragged lookup, accumulation into the table's gradient, and a lookup inside
+// a graph-level conditional.
+BackwardBuildResult buildBackwardOutputsWithEmbeddingTableGradientRoutes(
+    const PhysicalOutputs& forward_outputs,
+    const std::vector<std::string>& wrt_names,
+    const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
+    const std::unordered_map<std::string, DataType>& upstream_input_dtypes_by_output,
+    const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
+    const GradientAccumulationTargets& accumulate_wrt_names);
 
 PhysicalOutputs buildBackwardOutputs(
     const PhysicalOutputs& forward_outputs,

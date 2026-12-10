@@ -31,8 +31,9 @@ uint64_t tensorNumel(const Tensor& tensor) {
     return numel;
 }
 
+// BatchNormalization is channels-last: [N, H, W, C] ([N, D, H, W, C] indexes the same with H = D * H).
 uint64_t bnIndex(uint64_t n, uint64_t c, uint64_t h, uint64_t w, uint64_t numChannels, uint64_t height, uint64_t width) {
-    return ((n * numChannels + c) * height + h) * width + w;
+    return ((n * height + h) * width + w) * numChannels + c;
 }
 
 void writeCpuTensor(Tensor& tensor, const vector<float>& values) {
@@ -860,7 +861,7 @@ TEST(BatchNormalization, DirectForwardTrainingSpatialTwoPassesRunningStats) {
     const vector<float> runningMeanBefore = {0.2f, -0.4f};
     const vector<float> runningVarianceBefore = {1.0f, 1.7f};
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
 
     NetworkInput ni(gpuPlacement, dataType, featureInDescriptor.getDimensions());
@@ -951,7 +952,7 @@ TEST(BatchNormalization, DirectForwardInferenceSpatialNumerical) {
     const vector<float> runningMean = {0.5f, -0.25f, 1.2f};
     const vector<float> runningVariance = {1.5f, 0.75f, 2.25f};
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -1074,7 +1075,7 @@ TEST(BatchNormalization, DirectForwardTrainingSpatial5DNumerical) {
     const vector<float> runningMeanBefore = randomFloatVector(rng, numChannels, -0.3f, 0.3f);
     const vector<float> runningVarianceBefore = randomFloatVector(rng, numChannels, 0.8f, 2.0f);
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, depth, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, depth, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -1140,7 +1141,7 @@ TEST(BatchNormalization, DirectBackwardSpatial5DNumerical) {
     const vector<float> runningVarianceBefore = randomFloatVector(rng, numChannels, 0.5f, 2.0f);
     const vector<float> errorInputValues = randomFloatVector(rng, batchSize * numChannels * depth * height * width, -0.75f, 0.75f);
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, depth, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, depth, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -1261,7 +1262,7 @@ TEST(BatchNormalization, DirectBackwardSpatialNumerical) {
     const vector<float> runningVarianceBefore = randomFloatVector(rng, numChannels, 0.5f, 2.0f);
     const vector<float> errorInputValues = randomFloatVector(rng, batchSize * numChannels * height * width, -0.8f, 0.8f);
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -1396,7 +1397,7 @@ TEST(BatchNormalization, DirectForwardTrainingSpatialRunningAverageWarmupAndClam
     const vector<float> runningMeanBefore = {0.5f};
     const vector<float> runningVarianceBefore = {2.0f};
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
 
     NetworkInput ni(gpuPlacement, dataType, featureInDescriptor.getDimensions());
@@ -1512,7 +1513,7 @@ TEST(BatchNormalization, DirectForwardTrainingPreservesObservedCountAcrossCompil
     const vector<float> runningMeanBefore = {0.5f};
     const vector<float> runningVarianceBefore = {2.0f};
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -1662,7 +1663,7 @@ TEST(BatchNormalization, DirectBackwardSpatialNumericalWithSgd) {
     const vector<float> runningVarianceBefore = randomFloatVector(rng, numChannels, 0.5f, 2.0f);
     const vector<float> errorInputValues = randomFloatVector(rng, batchSize * numChannels * height * width, -0.75f, 0.75f);
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -1819,7 +1820,7 @@ void runBatchNormalizationDirectForwardTrainingSpatialNumericalForInputType(Data
     const vector<float> runningMeanBefore = {0.5f, -0.25f, 1.2f};
     const vector<float> runningVarianceBefore = {1.5f, 0.75f, 2.25f};
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -1893,7 +1894,7 @@ void runBatchNormalizationDirectForwardInferenceSpatialNumericalForInputType(Dat
     const vector<float> runningMean = {0.5f, -0.25f, 1.2f};
     const vector<float> runningVariance = {1.5f, 0.75f, 2.25f};
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -1965,7 +1966,7 @@ void runBatchNormalizationDirectBackwardSpatialNumericalWithSgdForInputType(Data
     const vector<float> runningVarianceBefore = randomFloatVector(rng, numChannels, 0.5f, 2.0f);
     const vector<float> errorInputValues = randomFloatVector(rng, batchSize * numChannels * height * width, -0.75f, 0.75f);
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numChannels, height, width});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, height, width, numChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 

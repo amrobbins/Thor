@@ -3,8 +3,8 @@
 // The segmented stage family: the segmented reduction (segment sum / mean / min / max over a ragged row partition) and
 // the segmented broadcast (each segment's value written to its rows), with their compiled payloads and stamped stages.
 // The kernels are reached through Utilities/TensorOperations/Reduction/SegmentedReducer.{h,cpp} and
-// SegmentedBroadcastKernel.{h,cu}; the stamped stages' definitions, the stamp functions and the payloads' answers are
-// SegmentedStage.cpp.
+// SegmentedBroadcastKernel.{h,cu}; compiling (EquationCompiler::compileSegmentedReduction, compileSegmentedBroadcast),
+// the stamped stages' definitions, the stamp functions and the payloads' answers are SegmentedStage.cpp.
 
 #include <cstdint>
 #include <memory>
@@ -53,6 +53,7 @@ struct CompiledSegmentedReduction : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 
@@ -90,6 +91,7 @@ struct CompiledSegmentedBroadcast : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 

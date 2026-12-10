@@ -1,3 +1,4 @@
+#include "Utilities/Expression/ConvolutionKernelValidation.h"
 #include "Utilities/Expression/ConvolutionSpatial.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -87,8 +88,10 @@ uint64_t outputExtent(uint64_t input,
     return static_cast<uint64_t>(numerator / stride + 1);
 }
 
-size_t nchwIndex(uint64_t n, uint64_t c, uint64_t h, uint64_t w, uint64_t channels, uint64_t height, uint64_t width) {
-    return static_cast<size_t>(((n * channels + c) * height + h) * width + w);
+// Conv2d is channels-last: data [N, H, W, C] and filters [K, R, S, C/groups], both indexed by (outer, channel, row,
+// column).
+size_t nhwcIndex(uint64_t n, uint64_t c, uint64_t h, uint64_t w, uint64_t channels, uint64_t height, uint64_t width) {
+    return static_cast<size_t>(((n * height + h) * width + w) * channels + c);
 }
 
 std::vector<float> conv2dForwardReference(const std::vector<float>& input,
@@ -129,13 +132,13 @@ std::vector<float> conv2dForwardReference(const std::vector<float>& input,
                                 if (ih < 0 || iw < 0 || ih >= static_cast<int64_t>(input_h) || iw >= static_cast<int64_t>(input_w)) {
                                     continue;
                                 }
-                                const size_t input_idx = nchwIndex(n, c, ih, iw, c_count, input_h, input_w);
-                                const size_t filter_idx = nchwIndex(k, local_c, r, s, c_per_group, filter_h, filter_w);
+                                const size_t input_idx = nhwcIndex(n, c, ih, iw, c_count, input_h, input_w);
+                                const size_t filter_idx = nhwcIndex(k, local_c, r, s, c_per_group, filter_h, filter_w);
                                 sum += input[input_idx] * filter[filter_idx];
                             }
                         }
                     }
-                    output[nchwIndex(n, k, oh, ow, k_count, output_h, output_w)] = sum;
+                    output[nhwcIndex(n, k, oh, ow, k_count, output_h, output_w)] = sum;
                 }
             }
         }
@@ -169,7 +172,7 @@ std::vector<float> conv2dDataGradReference(const std::vector<float>& grad_output
             const uint64_t group = k / k_per_group;
             for (uint64_t oh = 0; oh < output_h; ++oh) {
                 for (uint64_t ow = 0; ow < output_w; ++ow) {
-                    const float dy = grad_output[nchwIndex(n, k, oh, ow, k_count, output_h, output_w)];
+                    const float dy = grad_output[nhwcIndex(n, k, oh, ow, k_count, output_h, output_w)];
                     for (uint64_t local_c = 0; local_c < c_per_group; ++local_c) {
                         const uint64_t c = group * c_per_group + local_c;
                         for (uint64_t r = 0; r < filter_h; ++r) {
@@ -181,8 +184,8 @@ std::vector<float> conv2dDataGradReference(const std::vector<float>& grad_output
                                 if (ih < 0 || iw < 0 || ih >= static_cast<int64_t>(input_h) || iw >= static_cast<int64_t>(input_w)) {
                                     continue;
                                 }
-                                const size_t input_idx = nchwIndex(n, c, ih, iw, c_count, input_h, input_w);
-                                const size_t filter_idx = nchwIndex(k, local_c, r, s, c_per_group, filter_h, filter_w);
+                                const size_t input_idx = nhwcIndex(n, c, ih, iw, c_count, input_h, input_w);
+                                const size_t filter_idx = nhwcIndex(k, local_c, r, s, c_per_group, filter_h, filter_w);
                                 grad_input[input_idx] += dy * filter[filter_idx];
                             }
                         }
@@ -220,7 +223,7 @@ std::vector<float> conv2dFilterGradReference(const std::vector<float>& input,
             const uint64_t group = k / k_per_group;
             for (uint64_t oh = 0; oh < output_h; ++oh) {
                 for (uint64_t ow = 0; ow < output_w; ++ow) {
-                    const float dy = grad_output[nchwIndex(n, k, oh, ow, k_count, output_h, output_w)];
+                    const float dy = grad_output[nhwcIndex(n, k, oh, ow, k_count, output_h, output_w)];
                     for (uint64_t local_c = 0; local_c < c_per_group; ++local_c) {
                         const uint64_t c = group * c_per_group + local_c;
                         for (uint64_t r = 0; r < filter_h; ++r) {
@@ -232,8 +235,8 @@ std::vector<float> conv2dFilterGradReference(const std::vector<float>& input,
                                 if (ih < 0 || iw < 0 || ih >= static_cast<int64_t>(input_h) || iw >= static_cast<int64_t>(input_w)) {
                                     continue;
                                 }
-                                const size_t input_idx = nchwIndex(n, c, ih, iw, c_count, input_h, input_w);
-                                const size_t filter_idx = nchwIndex(k, local_c, r, s, c_per_group, filter_h, filter_w);
+                                const size_t input_idx = nhwcIndex(n, c, ih, iw, c_count, input_h, input_w);
+                                const size_t filter_idx = nhwcIndex(k, local_c, r, s, c_per_group, filter_h, filter_w);
                                 grad_filter[filter_idx] += dy * input[input_idx];
                             }
                         }
@@ -285,8 +288,8 @@ TEST(ExpressionConv2dAsymmetricPadding, ForwardMatchesIndependentCpuReference) {
         filter[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.2F;
     }
 
-    Tensor input_gpu = makeGpuTensor({n_count, c_count, input_h, input_w}, input, stream);
-    Tensor filter_gpu = makeGpuTensor({k_count, c_count, filter_h, filter_w}, filter, stream);
+    Tensor input_gpu = makeGpuTensor({n_count, input_h, input_w, c_count}, input, stream);
+    Tensor filter_gpu = makeGpuTensor({k_count, filter_h, filter_w, c_count}, filter, stream);
 
     FusedEquation equation = FusedEquation::compile(asymmetricConv2dOutputs(spatial).physicalOutputs(), 0);
     StampedExecutionPlan plan = equation.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
@@ -295,7 +298,7 @@ TEST(ExpressionConv2dAsymmetricPadding, ForwardMatchesIndependentCpuReference) {
 
     const uint64_t expected_h = outputExtent(input_h, filter_h, spatial.stride_h, spatial.dilation_h, 1, 2);
     const uint64_t expected_w = outputExtent(input_w, filter_w, spatial.stride_w, spatial.dilation_w, 3, 0);
-    EXPECT_EQ(plan.output("output").getDimensions(), (std::vector<uint64_t>{n_count, k_count, expected_h, expected_w}));
+    EXPECT_EQ(plan.output("output").getDimensions(), (std::vector<uint64_t>{n_count, expected_h, expected_w, k_count}));
     expectAllClose(copyToCpu(plan.output("output"), stream),
                    conv2dForwardReference(input,
                                           filter,
@@ -347,9 +350,9 @@ TEST(ExpressionConv2dAsymmetricPadding, DataAndFilterGradientsMatchIndependentCp
         grad_output[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.1F;
     }
 
-    Tensor input_gpu = makeGpuTensor({n_count, c_count, input_h, input_w}, input, stream);
-    Tensor filter_gpu = makeGpuTensor({k_count, c_count, filter_h, filter_w}, filter, stream);
-    Tensor grad_output_gpu = makeGpuTensor({n_count, k_count, output_h, output_w}, grad_output, stream);
+    Tensor input_gpu = makeGpuTensor({n_count, input_h, input_w, c_count}, input, stream);
+    Tensor filter_gpu = makeGpuTensor({k_count, filter_h, filter_w, c_count}, filter, stream);
+    Tensor grad_output_gpu = makeGpuTensor({n_count, output_h, output_w, k_count}, grad_output, stream);
 
     FusedEquation forward = FusedEquation::compile(asymmetricConv2dOutputs(spatial).physicalOutputs(), 0);
     FusedEquation backward = forward.compileBackward({"input", "filter"}, std::optional<std::string>{"doutput"});
@@ -430,9 +433,9 @@ TEST(ExpressionConv2dGrouped, ForwardDataGradAndFilterGradMatchIndependentCpuRef
     for (size_t i = 0; i < grad_output.size(); ++i)
         grad_output[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 0.06F;
 
-    Tensor input_gpu = makeGpuTensor({n_count, c_count, input_h, input_w}, input, stream);
-    Tensor filter_gpu = makeGpuTensor({k_count, c_per_group, filter_h, filter_w}, filter, stream);
-    Tensor grad_output_gpu = makeGpuTensor({n_count, k_count, output_h, output_w}, grad_output, stream);
+    Tensor input_gpu = makeGpuTensor({n_count, input_h, input_w, c_count}, input, stream);
+    Tensor filter_gpu = makeGpuTensor({k_count, filter_h, filter_w, c_per_group}, filter, stream);
+    Tensor grad_output_gpu = makeGpuTensor({n_count, output_h, output_w, k_count}, grad_output, stream);
 
     FusedEquation forward = FusedEquation::compile(asymmetricConv2dOutputs(spatial, groups).physicalOutputs(), 0);
     StampedExecutionPlan forward_plan = forward.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
@@ -480,4 +483,147 @@ TEST(ExpressionConv2dGrouped, ForwardDataGradAndFilterGradMatchIndependentCpuRef
                                              filter_w,
                                              spatial,
                                              groups));
+}
+
+namespace {
+
+// The independent oracle that gates every cuDNN plan, on channels-last tensors: the CPU references (indexed
+// channels-last) must pass, and an output with one element off by one must fail.
+void expectChannelsLastOracleMatchesCpuReference(uint64_t n_count,
+                                                 uint64_t c_count,
+                                                 uint64_t input_h,
+                                                 uint64_t input_w,
+                                                 uint64_t k_count,
+                                                 uint64_t filter_h,
+                                                 uint64_t filter_w,
+                                                 uint64_t groups,
+                                                 const ConvolutionSpatial2d& spatial) {
+    Stream stream(0);
+    const uint64_t c_per_group = c_count / groups;
+    const uint64_t output_h =
+        outputExtent(input_h, filter_h, spatial.stride_h, spatial.dilation_h, spatial.pre_padding_h, spatial.post_padding_h);
+    const uint64_t output_w =
+        outputExtent(input_w, filter_w, spatial.stride_w, spatial.dilation_w, spatial.pre_padding_w, spatial.post_padding_w);
+
+    Tensor input_gpu(gpuPlacement, TensorDescriptor(DataType::FP32, {n_count, input_h, input_w, c_count}));
+    Tensor filter_gpu(gpuPlacement, TensorDescriptor(DataType::FP32, {k_count, filter_h, filter_w, c_per_group}));
+    Tensor grad_gpu(gpuPlacement, TensorDescriptor(DataType::FP32, {n_count, output_h, output_w, k_count}));
+    fillConvolutionKernelValidationTensor(input_gpu, 17, stream);
+    fillConvolutionKernelValidationTensor(filter_gpu, 29, stream);
+    fillConvolutionKernelValidationTensor(grad_gpu, 43, stream);
+    stream.synchronize();
+    const std::vector<float> input = copyToCpu(input_gpu, stream);
+    const std::vector<float> filter = copyToCpu(filter_gpu, stream);
+    const std::vector<float> grad_output = copyToCpu(grad_gpu, stream);
+
+    ConvolutionKernelValidationSpec spec;
+    spec.is_3d = false;
+    spec.groups = groups;
+    spec.stride_h = spatial.stride_h;
+    spec.stride_w = spatial.stride_w;
+    spec.pre_padding_h = spatial.pre_padding_h;
+    spec.pre_padding_w = spatial.pre_padding_w;
+    spec.dilation_h = spatial.dilation_h;
+    spec.dilation_w = spatial.dilation_w;
+    spec.compute_dtype = DataType::FP32;
+
+    auto expectPassesAndCatchesCorruption = [&](ConvolutionKernelValidationKind kind,
+                                                const Tensor& lhs,
+                                                const Tensor& rhs,
+                                                const std::vector<uint64_t>& output_dims,
+                                                const std::vector<float>& expected,
+                                                const char* what) {
+        spec.kind = kind;
+        ConvolutionKernelValidationResult result =
+            validateConvolutionKernelOutput(lhs, rhs, makeGpuTensor(output_dims, expected, stream), spec, stream);
+        EXPECT_TRUE(result.passed) << what << ": " << describeConvolutionKernelValidationFailure(result);
+        EXPECT_EQ(result.checked_elements, expected.size()) << what;
+
+        std::vector<float> corrupt = expected;
+        corrupt.at(corrupt.size() / 2 + 1) += 1.0F;
+        result = validateConvolutionKernelOutput(lhs, rhs, makeGpuTensor(output_dims, corrupt, stream), spec, stream);
+        EXPECT_FALSE(result.passed) << what << ": one element off by one must fail";
+        EXPECT_EQ(result.bad_elements, 1u) << what;
+        EXPECT_EQ(result.first_bad_index, corrupt.size() / 2 + 1) << what;
+    };
+
+    expectPassesAndCatchesCorruption(
+        ConvolutionKernelValidationKind::Forward,
+        input_gpu,
+        filter_gpu,
+        {n_count, output_h, output_w, k_count},
+        conv2dForwardReference(input, filter, n_count, c_count, input_h, input_w, k_count, filter_h, filter_w, spatial, groups),
+        "forward");
+    expectPassesAndCatchesCorruption(ConvolutionKernelValidationKind::BackwardData,
+                                     filter_gpu,
+                                     grad_gpu,
+                                     {n_count, input_h, input_w, c_count},
+                                     conv2dDataGradReference(
+                                         grad_output, filter, n_count, c_count, input_h, input_w, k_count, filter_h, filter_w, spatial, groups),
+                                     "backward data");
+    expectPassesAndCatchesCorruption(ConvolutionKernelValidationKind::BackwardFilter,
+                                     input_gpu,
+                                     grad_gpu,
+                                     {k_count, filter_h, filter_w, c_per_group},
+                                     conv2dFilterGradReference(
+                                         input, grad_output, n_count, c_count, input_h, input_w, k_count, filter_h, filter_w, spatial, groups),
+                                     "backward filter");
+}
+
+}  // namespace
+
+// Short reductions: every kind runs the one-thread-per-output oracle kernels.
+TEST(ExpressionConv2dChannelsLast, SerialOracleMatchesTheCpuReferenceAndCatchesCorruption) {
+    REQUIRE_CUDA_DEVICE();
+    ConvolutionSpatial2d spatial;
+    spatial.stride_h = 2;
+    spatial.stride_w = 1;
+    spatial.dilation_h = 1;
+    spatial.dilation_w = 2;
+    spatial.pre_padding_h = 1;
+    spatial.post_padding_h = 0;
+    spatial.pre_padding_w = 2;
+    spatial.post_padding_w = 1;
+    expectChannelsLastOracleMatchesCpuReference(2, 6, 7, 5, 9, 3, 2, 3, spatial);
+}
+
+// 64 channels a group x 3x3 taps = 576 forward and data-gradient terms, and 3 x 14 x 14 = 588 filter-gradient terms:
+// all past the oracle's 512-term threshold, so every kind runs the block-cooperative kernels.
+TEST(ExpressionConv2dChannelsLast, CooperativeOracleMatchesTheCpuReferenceAndCatchesCorruption) {
+    REQUIRE_CUDA_DEVICE();
+    ConvolutionSpatial2d spatial;
+    spatial.pre_padding_h = 1;
+    spatial.post_padding_h = 1;
+    spatial.pre_padding_w = 1;
+    spatial.post_padding_w = 1;
+    expectChannelsLastOracleMatchesCpuReference(3, 128, 14, 14, 128, 3, 3, 2, spatial);
+}
+
+// The stage's tensors keep their channels-last shapes end to end: [N, H, W, C] in, [K, R, S, C/groups] filters,
+// [N, H_out, W_out, K] out, and the gradients in their operands' shapes.
+TEST(ExpressionConv2dChannelsLast, ShapesAreChannelsLastThroughForwardAndBackward) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    ConvolutionSpatial2d spatial;
+    spatial.stride_h = 2;
+    spatial.stride_w = 2;
+    spatial.pre_padding_h = 1;
+    spatial.post_padding_h = 1;
+    spatial.pre_padding_w = 1;
+    spatial.post_padding_w = 1;
+    // Every extent differs, so a dimension read from the wrong position cannot pass.
+    Tensor input_gpu = makeGpuTensor({2, 9, 7, 4}, std::vector<float>(2 * 9 * 7 * 4, 0.5F), stream);
+    Tensor filter_gpu = makeGpuTensor({6, 3, 5, 2}, std::vector<float>(6 * 3 * 5 * 2, 0.25F), stream);
+    const std::vector<uint64_t> output_dims = {2, 5, 3, 6};
+    Tensor grad_gpu = makeGpuTensor(output_dims, std::vector<float>(2 * 5 * 3 * 6, 1.0F), stream);
+
+    FusedEquation forward = FusedEquation::compile(asymmetricConv2dOutputs(spatial, 2).physicalOutputs(), 0);
+    StampedExecutionPlan forward_plan = forward.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
+    EXPECT_EQ(forward_plan.output("output").getDimensions(), output_dims);
+
+    FusedEquation backward = forward.compileBackward({"input", "filter"}, std::optional<std::string>{"doutput"});
+    StampedExecutionPlan backward_plan =
+        backward.stamp({{"input", input_gpu}, {"filter", filter_gpu}, {"doutput", grad_gpu}}, stream);
+    EXPECT_EQ(backward_plan.output("input_grad").getDimensions(), input_gpu.getDimensions());
+    EXPECT_EQ(backward_plan.output("filter_grad").getDimensions(), filter_gpu.getDimensions());
 }

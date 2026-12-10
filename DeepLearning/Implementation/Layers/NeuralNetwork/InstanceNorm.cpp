@@ -127,7 +127,7 @@ uint64_t InstanceNorm::checkedChannelCount(uint64_t channelCount) {
 void InstanceNorm::validateConfiguredInput(const Tensor& input) const {
     const vector<uint64_t> dims = input.getDimensions();
     if (dims.size() < 3) {
-        throw runtime_error("InstanceNorm input must have physical dimensions [N, C, spatial...] with at least one spatial dimension.");
+        throw runtime_error("InstanceNorm input must have physical dimensions [N, spatial..., C] with at least one spatial dimension.");
     }
     if (!isInstanceNormIoDataType(input.getDataType())) {
         throw runtime_error("InstanceNorm supports fp16, bf16, and fp32 inputs with cuDNN Frontend; got " + dtypeName(input.getDataType()) + ".");
@@ -135,7 +135,7 @@ void InstanceNorm::validateConfiguredInput(const Tensor& input) const {
     if (dims[0] == 0) {
         throw runtime_error("InstanceNorm batch dimension must be non-zero.");
     }
-    if (dims[1] != channelCount) {
+    if (dims.back() != channelCount) {
         throw runtime_error("InstanceNorm input channel dimension does not match configured channel count.");
     }
     validateCudnnFrontendContract(channelCount, input.getDataType());
@@ -145,10 +145,10 @@ void InstanceNorm::validateConfiguredInput(const Tensor& input) const {
 uint64_t InstanceNorm::computeSpatialElementCount(const Tensor& input) const {
     const vector<uint64_t> dims = input.getDimensions();
     if (dims.size() < 3) {
-        throw runtime_error("InstanceNorm input must have physical dimensions [N, C, spatial...] with at least one spatial dimension.");
+        throw runtime_error("InstanceNorm input must have physical dimensions [N, spatial..., C] with at least one spatial dimension.");
     }
     uint64_t spatial = 1;
-    for (size_t i = 2; i < dims.size(); ++i) {
+    for (size_t i = 1; i + 1 < dims.size(); ++i) {
         if (dims[i] == 0) {
             throw runtime_error("InstanceNorm spatial dimensions must be non-zero.");
         }

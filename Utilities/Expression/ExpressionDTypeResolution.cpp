@@ -40,41 +40,12 @@ static bool isPassthroughInputDType(DataType dtype) {
     }
 }
 
-static bool isAttentionBackwardOp(ExprOp op) {
-    return op == ExprOp::ATTENTION_BACKWARD_Q || op == ExprOp::ATTENTION_BACKWARD_K || op == ExprOp::ATTENTION_BACKWARD_V ||
-           op == ExprOp::ATTENTION_BACKWARD_BIAS;
-}
-
-static bool isRmsNormBackwardOp(ExprOp op) {
-    return op == ExprOp::RMSNORM_BACKWARD_X || op == ExprOp::RMSNORM_BACKWARD_SCALE;
-}
-
-static bool isLayerNormBackwardOp(ExprOp op) {
-    return op == ExprOp::LAYERNORM_BACKWARD_X || op == ExprOp::LAYERNORM_BACKWARD_SCALE ||
-           op == ExprOp::LAYERNORM_BACKWARD_BIAS;
-}
-
 static bool isReductionComputeOp(ExprOp op) {
     return isReductionOp(op) || op == ExprOp::RMSNORM || op == ExprOp::LAYERNORM ||
            isRmsNormBackwardOp(op) || isLayerNormBackwardOp(op) ||
            op == ExprOp::ATTENTION ||
            isAttentionBackwardOp(op) || op == ExprOp::ROPE;
 }
-static bool isMatmulOp(ExprOp op) { return op == ExprOp::MATMUL || op == ExprOp::GEMM; }
-static bool isConvolutionOp(ExprOp op) {
-    return op == ExprOp::CONV2D || op == ExprOp::CONV3D || op == ExprOp::CONV2D_BACKWARD_DATA ||
-           op == ExprOp::CONV2D_BACKWARD_FILTER || op == ExprOp::CONV3D_BACKWARD_DATA || op == ExprOp::CONV3D_BACKWARD_FILTER;
-}
-static bool isDirectConv1dOp(ExprOp op) {
-    return op == ExprOp::DIRECT_CONV1D || op == ExprOp::DIRECT_CONV1D_BACKWARD_X || op == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ||
-           op == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS;
-}
-static bool isComparisonOp(ExprOp op) {
-    return op == ExprOp::EQUAL || op == ExprOp::NOT_EQUAL || op == ExprOp::LESS || op == ExprOp::LESS_EQUAL ||
-           op == ExprOp::GREATER || op == ExprOp::GREATER_EQUAL;
-}
-
-static bool isLogicalOp(ExprOp op) { return op == ExprOp::LOGICAL_AND || op == ExprOp::LOGICAL_OR || op == ExprOp::LOGICAL_NOT; }
 
 static bool isWhereOp(ExprOp op) { return op == ExprOp::WHERE; }
 
@@ -84,17 +55,6 @@ static bool isExactUnsignedPointwiseDType(DataType dtype) {
 
 static bool isExactUnsignedSubtractOp(ExprOp op) { return op == ExprOp::SUB; }
 
-static bool isScanOp(ExprOp op) { return op == ExprOp::SCAN || op == ExprOp::SEGMENTED_SCAN; }
-static bool isSegmentedReduceOp(ExprOp op) {
-    return op == ExprOp::SEGMENTED_REDUCE_SUM || op == ExprOp::SEGMENTED_REDUCE_MIN ||
-           op == ExprOp::SEGMENTED_REDUCE_MAX || op == ExprOp::SEGMENTED_REDUCE_MEAN;
-}
-
-static bool isSegmentedBroadcastOp(ExprOp op) { return op == ExprOp::SEGMENTED_BROADCAST; }
-static bool isSegmentedReduceMinMaxBackwardOp(ExprOp op) {
-    return op == ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD || op == ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD;
-}
-
 static bool isCastOp(ExprOp op) { return op == ExprOp::CAST; }
 static bool isBroadcastToOp(ExprOp op) { return op == ExprOp::BROADCAST_TO; }
 
@@ -102,8 +62,6 @@ static bool isPassthroughViewOp(ExprOp op) {
     return op == ExprOp::STRIDED_VIEW || op == ExprOp::RESHAPE || op == ExprOp::TRANSPOSE || op == ExprOp::UNSQUEEZE ||
            op == ExprOp::SQUEEZE || op == ExprOp::RAGGED_VALUEWISE_EXTENT;
 }
-
-static bool isBooleanOutputOp(ExprOp op) { return isComparisonOp(op) || isLogicalOp(op); }
 
 DataType toSupportedComputeDType(ExprOp op, DataType requested_compute_dtype) {
     if (op == ExprOp::DROPOUT) {
@@ -603,7 +561,7 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         return node.output_dtype.value_or(y_dtype);
     }
 
-    if (isDirectConv1dOp(node.op)) {
+    if (isAnyDirectConv1dOp(node.op)) {
         // The bias is read per channel into the FP32 sum; it does not set the input dtype.
         if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size()) {
             throw std::runtime_error("direct Conv1D node has parent index out of range in resolveNodeLogicalInputDType.");
@@ -622,13 +580,15 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         return resolved_output_dtypes[node.lhs];
     }
 
-    if (node.op == ExprOp::TAKE_ALONG_AXIS) {
+    if (node.op == ExprOp::TAKE_ALONG_AXIS || node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD) {
+        // The backward's lhs is the incoming gradient, in the indices' dims; its rhs is the forward's indices.
+        const std::string name = node.op == ExprOp::TAKE_ALONG_AXIS ? "take_along_axis" : "take_along_axis_backward";
         if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size()) {
-            throw std::runtime_error("take_along_axis node has parent index out of range in resolveNodeLogicalInputDType.");
+            throw std::runtime_error(name + " node has parent index out of range in resolveNodeLogicalInputDType.");
         }
         const DataType indices_dtype = resolved_output_dtypes[node.rhs];
         if (indices_dtype != DataType::UINT32 && indices_dtype != DataType::UINT64) {
-            throw std::runtime_error("take_along_axis indices must have UINT32 or UINT64 dtype, received: " +
+            throw std::runtime_error(name + " indices must have UINT32 or UINT64 dtype, received: " +
                                      TensorDescriptor::getElementTypeName(indices_dtype));
         }
         return resolved_output_dtypes[node.lhs];
@@ -890,7 +850,7 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         return node.output_dtype.value_or(y_dtype);
     }
 
-    if (isDirectConv1dOp(node.op)) {
+    if (isAnyDirectConv1dOp(node.op)) {
         if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size()) {
             throw std::runtime_error("direct Conv1D node has parent index out of range in resolveNodeOutputDType.");
         }
@@ -913,13 +873,15 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         }
     }
 
-    if (node.op == ExprOp::TAKE_ALONG_AXIS) {
+    if (node.op == ExprOp::TAKE_ALONG_AXIS || node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD) {
+        // The backward's result has the incoming gradient's dtype unless the node sets one.
+        const std::string name = node.op == ExprOp::TAKE_ALONG_AXIS ? "take_along_axis" : "take_along_axis_backward";
         if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size()) {
-            throw std::runtime_error("take_along_axis node has parent index out of range in resolveNodeOutputDType.");
+            throw std::runtime_error(name + " node has parent index out of range in resolveNodeOutputDType.");
         }
         const DataType indices_dtype = resolved_output_dtypes[node.rhs];
         if (indices_dtype != DataType::UINT32 && indices_dtype != DataType::UINT64) {
-            throw std::runtime_error("take_along_axis indices must have UINT32 or UINT64 dtype, received: " +
+            throw std::runtime_error(name + " indices must have UINT32 or UINT64 dtype, received: " +
                                      TensorDescriptor::getElementTypeName(indices_dtype));
         }
         const DataType input_dtype = resolved_output_dtypes[node.lhs];
@@ -1255,7 +1217,7 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             // compute requirement flows only through Y and dY.
             propagate_to_parent(node.lhs);
             propagate_to_parent(node.rhs);
-        } else if (isDirectConv1dOp(node.op)) {
+        } else if (isAnyDirectConv1dOp(node.op)) {
             // x, the filter, the bias and dY are read into FP32 sums. None of them needs a wider producer.
         } else if (isSegmentedReduceOp(node.op)) {
             // Like ordinary CUB reductions, segmented reductions own their FP32

@@ -300,7 +300,7 @@ def _import_imagenet_dependencies():
     return load_dataset, Image
 
 
-def _center_crop_resize_to_chw_fp16(image, *, image_size: int, resize_shorter_side: int) -> np.ndarray:
+def _center_crop_resize_to_hwc_fp16(image, *, image_size: int, resize_shorter_side: int) -> np.ndarray:
     from PIL import Image  # type: ignore
 
     image = image.convert("RGB")
@@ -325,17 +325,16 @@ def _center_crop_resize_to_chw_fp16(image, *, image_size: int, resize_shorter_si
     arr = np.asarray(image, dtype=np.float32) / 255.0
     mean = np.asarray([0.485, 0.456, 0.406], dtype=np.float32)
     std = np.asarray([0.229, 0.224, 0.225], dtype=np.float32)
-    arr = (arr - mean) / std
-    arr = np.transpose(arr, (2, 0, 1))
+    arr = (arr - mean) / std  # channels-last [H, W, C], as Thor's convolutions take it
     return np.ascontiguousarray(arr, dtype=np.float16)
 
 
 def _manifest_path(cache_root: Path) -> Path:
-    return cache_root / f"imagenet100_{IMAGENET100_IMAGE_SIZE}_fp16_manifest.json"
+    return cache_root / f"imagenet100_{IMAGENET100_IMAGE_SIZE}_fp16_hwc_manifest.json"
 
 
 def _imagenet100_dataset_path(cache_root: Path) -> Path:
-    return cache_root / f"imagenet100_{IMAGENET100_IMAGE_SIZE}_indexed_v3_fp16_chw"
+    return cache_root / f"imagenet100_{IMAGENET100_IMAGE_SIZE}_indexed_v4_fp16_hwc"
 
 
 def _imagenet100_split_manifest_path(cache_root: Path) -> Path:
@@ -361,7 +360,7 @@ def _base_manifest(
         "train_examples": train_examples,
         "validate_examples": validate_examples,
         "test_examples": validate_examples,
-        "example_shape": [3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE],
+        "example_shape": [IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3],
         "label_shape": [num_classes],
         "dataset_path": str(dataset_path),
         "split_manifest_path": str(split_manifest_path),
@@ -383,7 +382,7 @@ def _read_manifest_if_valid(cache_root: Path):
         "image_size": IMAGENET100_IMAGE_SIZE,
         "resize_shorter_side": IMAGENET100_RESIZE_SHORTER_SIDE,
         "dtype": "fp16",
-        "example_shape": [3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE],
+        "example_shape": [IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3],
     }
     for key, value in expected.items():
         if manifest.get(key) != value:
@@ -404,7 +403,7 @@ def _imagenet100_dataset_chunks(ds, *, num_classes: int, chunk_size: int = 128):
         end = min(begin + chunk_size, len(ds))
         count = end - begin
         examples = np.empty(
-            (count, 3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE),
+            (count, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3),
             dtype=np.float16,
         )
         labels = np.zeros((count, num_classes), dtype=np.float16)
@@ -413,7 +412,7 @@ def _imagenet100_dataset_chunks(ds, *, num_classes: int, chunk_size: int = 128):
             label = int(example["label"])
             if label < 0 or label >= num_classes:
                 raise RuntimeError(f"source index {source_index}: label {label} is outside [0, {num_classes})")
-            examples[offset] = _center_crop_resize_to_chw_fp16(
+            examples[offset] = _center_crop_resize_to_hwc_fp16(
                 example["image"],
                 image_size=IMAGENET100_IMAGE_SIZE,
                 resize_shorter_side=IMAGENET100_RESIZE_SHORTER_SIDE,
@@ -456,7 +455,7 @@ def _ensure_imagenet100_dataset():
     dataset = write_dense_indexed_dataset(
         dataset_path=dataset_path,
         tensor_shapes={
-            "examples": [3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE],
+            "examples": [IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3],
             "labels": [num_classes],
         },
         data_type=thor.DataType.fp16,
@@ -512,13 +511,13 @@ def _imagenet100_data(*, batch_size: int):
         manifest,
         split_manifest_path=Path(manifest["split_manifest_path"]),
         batch_size=batch_size,
-        dataset_name="clane9_imagenet100_preprocessed_fp16_chw",
+        dataset_name="clane9_imagenet100_preprocessed_fp16_hwc",
     )
     return data, manifest
 
 
 def _imagenet100_cv5_manifest_path(cache_root: Path) -> Path:
-    return cache_root / f"imagenet100_{IMAGENET100_IMAGE_SIZE}_fp16_cv5_manifest.json"
+    return cache_root / f"imagenet100_{IMAGENET100_IMAGE_SIZE}_fp16_hwc_cv5_manifest.json"
 
 
 def _imagenet100_cv5_split_manifest_path(cache_root: Path, fold_index: int) -> Path:
@@ -550,7 +549,7 @@ def _imagenet100_cv5_base_manifest(
         "source_examples": source_examples,
         "cv_examples": cv_examples,
         "test_examples": test_examples,
-        "example_shape": [3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE],
+        "example_shape": [IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3],
         "label_shape": [num_classes],
         "label_names": list(label_names),
         "dataset_path": str(dataset_path),
@@ -578,7 +577,7 @@ def _read_imagenet100_cv5_manifest_if_valid(cache_root: Path):
         "num_folds": 5,
         "holdout_test_fraction": IMAGENET100_CV5_HOLDOUT_TEST_FRACTION,
         "max_examples_per_class": IMAGENET100_CV5_MAX_EXAMPLES_PER_CLASS,
-        "example_shape": [3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE],
+        "example_shape": [IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3],
     }
     for key, value in expected.items():
         if manifest.get(key) != value:
@@ -771,11 +770,11 @@ def _object_detection_example_elems(image_size: int) -> int:
 
 
 def _object_detection_manifest_path(cache_root: Path) -> Path:
-    return cache_root / f"voc2012_detection_{OBJECT_DETECTION_IMAGE_SIZE}_numpy_fp16_manifest.json"
+    return cache_root / f"voc2012_detection_{OBJECT_DETECTION_IMAGE_SIZE}_numpy_fp16_hwc_manifest.json"
 
 
 def _object_detection_arrays_root(cache_root: Path) -> Path:
-    return cache_root / f"voc2012_detection_arrays_{OBJECT_DETECTION_IMAGE_SIZE}_fp16"
+    return cache_root / f"voc2012_detection_arrays_{OBJECT_DETECTION_IMAGE_SIZE}_fp16_hwc"
 
 
 def _object_detection_array_paths(arrays_root: Path) -> dict[str, str]:
@@ -801,8 +800,8 @@ def _object_detection_base_manifest(*, array_paths: dict[str, str], train_exampl
         "train_examples": train_examples,
         "validate_examples": validate_examples,
         "test_examples": validate_examples,
-        "example_shape": [3, image_size, image_size],
-        "image_shape": [3, image_size, image_size],
+        "example_shape": [image_size, image_size, 3],
+        "image_shape": [image_size, image_size, 3],
         "box_shape": [OBJECT_DETECTION_BOX_DIMS],
         "label_shape": [OBJECT_DETECTION_BOX_DIMS],
         "array_paths": {name: str(Path(path)) for name, path in sorted(array_paths.items())},
@@ -829,7 +828,7 @@ def _read_object_detection_manifest_if_valid(cache_root: Path):
         "max_train_examples": OBJECT_DETECTION_TRAIN_EXAMPLES,
         "max_validate_examples": OBJECT_DETECTION_VALIDATE_EXAMPLES,
         "label_shape": [OBJECT_DETECTION_BOX_DIMS],
-        "example_shape": [3, OBJECT_DETECTION_IMAGE_SIZE, OBJECT_DETECTION_IMAGE_SIZE],
+        "example_shape": [OBJECT_DETECTION_IMAGE_SIZE, OBJECT_DETECTION_IMAGE_SIZE, 3],
     }
     for key, value in expected.items():
         if manifest.get(key) != value:
@@ -928,7 +927,7 @@ def _read_voc_primary_object(annotation_path: Path):
     return None
 
 
-def _resize_to_chw_fp16(image, *, image_size: int) -> np.ndarray:
+def _resize_to_hwc_fp16(image, *, image_size: int) -> np.ndarray:
     from PIL import Image  # type: ignore
 
     image = image.convert("RGB")
@@ -938,8 +937,7 @@ def _resize_to_chw_fp16(image, *, image_size: int) -> np.ndarray:
     arr = np.asarray(image, dtype=np.float32) / 255.0
     mean = np.asarray([0.485, 0.456, 0.406], dtype=np.float32)
     std = np.asarray([0.229, 0.224, 0.225], dtype=np.float32)
-    arr = (arr - mean) / std
-    arr = np.transpose(arr, (2, 0, 1))
+    arr = (arr - mean) / std  # channels-last [H, W, C], as Thor's convolutions take it
     return np.ascontiguousarray(arr, dtype=np.float16)
 
 
@@ -955,8 +953,8 @@ def _write_voc_detection_split(voc_root: Path, *, split_name: str, split_ids: li
             continue
         class_name, box = primary
         with Image.open(voc_root / "JPEGImages" / f"{image_id}.jpg") as image:
-            chw = _resize_to_chw_fp16(image, image_size=image_size)
-        packed = np.concatenate([chw.reshape(-1), box.reshape(-1)]).astype(np.float16, copy=False)
+            hwc = _resize_to_hwc_fp16(image, image_size=image_size)
+        packed = np.concatenate([hwc.reshape(-1), box.reshape(-1)]).astype(np.float16, copy=False)
         filename = raw_root / split_name / class_name / f"{split_name}_{image_id}.bin"
         filename.write_bytes(np.ascontiguousarray(packed).tobytes(order="C"))
         num_written += 1
@@ -993,7 +991,7 @@ def _load_voc_detection_numpy_split(voc_root: Path, *, split_name: str, split_id
             continue
         class_name, box = primary
         with Image.open(voc_root / "JPEGImages" / f"{image_id}.jpg") as image:
-            examples.append(_resize_to_chw_fp16(image, image_size=image_size))
+            examples.append(_resize_to_hwc_fp16(image, image_size=image_size))
         boxes.append(np.ascontiguousarray(box, dtype=np.float16))
         class_counts[class_name] = class_counts.get(class_name, 0) + 1
         if len(examples) >= max_examples:
@@ -1061,7 +1059,7 @@ def _voc_detection_loader(*, batch_size: int):
         np.ascontiguousarray(np.load(array_paths["validate_examples"]), dtype=np.float16),
         np.ascontiguousarray(np.load(array_paths["validate_labels"]), dtype=np.float16),
         batch_size=batch_size,
-        dataset_name="pascal_voc2012_detection_numpy_fp16_chw_xyxy",
+        dataset_name="pascal_voc2012_detection_numpy_fp16_hwc_xyxy",
     )
     return loader, manifest
 
@@ -1154,7 +1152,7 @@ def _resnet18_basic_block(
     bn2 = thor.layers.BatchNormalization(network, conv2.get_feature_output())
     main = bn2.get_feature_output()
 
-    in_channels = x.get_dimensions()[0]
+    in_channels = x.get_dimensions()[-1]  # channels-last
     if stride != 1 or in_channels != out_channels:
         shortcut_conv = thor.layers.Convolution2d(
             network,
@@ -1177,7 +1175,7 @@ def _resnet18_basic_block(
 
 def _build_alexnet_imagenet100(name: str, *, num_classes: int, dtype=thor.DataType.fp16):
     network = thor.Network(name)
-    examples = thor.layers.NetworkInput(network, "examples", [3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE], dtype)
+    examples = thor.layers.NetworkInput(network, "examples", [IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [num_classes], dtype)
 
     x = examples.get_feature_output()
@@ -1231,7 +1229,7 @@ def _build_alexnet_imagenet100(name: str, *, num_classes: int, dtype=thor.DataTy
 
 def _build_resnet18_imagenet100(name: str, *, num_classes: int, dtype=thor.DataType.fp16):
     network = thor.Network(name)
-    examples = thor.layers.NetworkInput(network, "examples", [3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE], dtype)
+    examples = thor.layers.NetworkInput(network, "examples", [IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [num_classes], dtype)
 
     x = _conv_bn_relu(network, examples.get_feature_output(), 64, 7, stride=2, padding=3, dtype=dtype)
@@ -1269,7 +1267,7 @@ def _build_tiny_voc2012_box_detector(
     dtype=thor.DataType.fp16,
 ):
     network = thor.Network(name)
-    examples = thor.layers.NetworkInput(network, "examples", [3, image_size, image_size], dtype)
+    examples = thor.layers.NetworkInput(network, "examples", [image_size, image_size, 3], dtype)
     target_box = thor.layers.NetworkInput(network, "labels", [OBJECT_DETECTION_BOX_DIMS], dtype)
     image = examples.get_feature_output()
 
@@ -1385,7 +1383,7 @@ def _run_imagenet100_cv5_training_runs(model_builder, *, model_name: str, capfd)
         cv_manifest = _ensure_imagenet100_cv5_manifests()
         assert cv_manifest["num_folds"] == 5
         assert len(cv_manifest["folds"]) == 5
-        assert cv_manifest["example_shape"] == [3, IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE]
+        assert cv_manifest["example_shape"] == [IMAGENET100_IMAGE_SIZE, IMAGENET100_IMAGE_SIZE, 3]
         assert cv_manifest["label_shape"] == [cv_manifest["num_classes"]]
         assert cv_manifest["test_examples"] == int(
             round(cv_manifest["source_examples"] * IMAGENET100_CV5_HOLDOUT_TEST_FRACTION))

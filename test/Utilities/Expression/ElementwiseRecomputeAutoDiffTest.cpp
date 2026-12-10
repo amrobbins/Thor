@@ -14,7 +14,8 @@
 using namespace ThorImplementation;
 
 // AutoDiff recomputes deterministic elementwise forward values inside backward from the one value they depend on,
-// instead of retaining each of them from the real forward (AutoDiff.cpp, BackwardGraphBuilder::isRecomputedInBackward).
+// instead of retaining each of them from the real forward (BackwardGraphBuilder::isRecomputedInBackward, in
+// BackwardGraphBuilder.h).
 
 namespace {
 

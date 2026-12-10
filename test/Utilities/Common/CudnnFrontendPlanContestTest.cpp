@@ -57,6 +57,26 @@ TEST(CudnnFrontendPlanContest, FastestSkipsFailedAndUntimedCandidates) {
     EXPECT_FALSE(fastestCudnnFrontendContestCandidate(pointers(none)).has_value());
 }
 
+TEST(CudnnFrontendPlanContest, HostTimeIsTheMedianOfTheSamples) {
+    EXPECT_EQ(medianCudnnFrontendContestHostMicroseconds({}), std::numeric_limits<double>::infinity());
+    EXPECT_DOUBLE_EQ(medianCudnnFrontendContestHostMicroseconds({40.0}), 40.0);
+    EXPECT_DOUBLE_EQ(medianCudnnFrontendContestHostMicroseconds({300.0, 30.0, 35.0}), 35.0);
+    EXPECT_DOUBLE_EQ(medianCudnnFrontendContestHostMicroseconds({40.0, 10.0, 30.0, 20.0}), 25.0);
+}
+
+TEST(CudnnFrontendPlanContest, ScreeningDropsCandidatesOverTwiceTheFastestPlus20Microseconds) {
+    // 1 ms fastest: the line is 2.02 ms.
+    EXPECT_TRUE(cudnnFrontendContestScreenedOut(2.03f, 1.0f));
+    EXPECT_FALSE(cudnnFrontendContestScreenedOut(2.01f, 1.0f));
+    EXPECT_FALSE(cudnnFrontendContestScreenedOut(1.0f, 1.0f));
+    // 4 us fastest: the slack dominates, the line is 28 us.
+    EXPECT_FALSE(cudnnFrontendContestScreenedOut(0.027f, 0.004f));
+    EXPECT_TRUE(cudnnFrontendContestScreenedOut(0.029f, 0.004f));
+    // Untimed values screen nothing.
+    EXPECT_FALSE(cudnnFrontendContestScreenedOut(kInf, 1.0f));
+    EXPECT_FALSE(cudnnFrontendContestScreenedOut(5.0f, kInf));
+}
+
 TEST(CudnnFrontendPlanContest, RotationSlotsCoverAbout512MiBAndAtMostTwelve) {
     const TensorPlacement cpu(TensorPlacement::MemDevices::CPU);
     EXPECT_EQ(cudnnFrontendContestRotationSlots(0, cpu, 0, 4), 1);

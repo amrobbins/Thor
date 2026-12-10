@@ -38,7 +38,7 @@ MRNET_IMAGE_SIZE = int(os.environ.get("THOR_MRNET_IMAGE_SIZE", "160"))
 MRNET_BATCH_SIZE = int(os.environ.get("THOR_MRNET_BATCH_SIZE", "2"))
 MRNET_MAX_TRAIN_EXAMPLES = int(os.environ.get("THOR_MRNET_MAX_TRAIN_EXAMPLES", "24"))
 MRNET_MAX_VALIDATE_EXAMPLES = int(os.environ.get("THOR_MRNET_MAX_VALIDATE_EXAMPLES", "8"))
-MRNET_ARRAY_VERSION = 1
+MRNET_ARRAY_VERSION = 2  # 2: channels-last [D, H, W, C] volumes
 
 MSD_BRAIN_CACHE_DIR = Path(os.environ.get("THOR_MSD_BRAIN_CACHE_DIR", "/tmp/thor_msd_braintumour_3d_training"))
 MSD_BRAIN_DATASET_URL = os.environ.get(
@@ -49,7 +49,7 @@ MSD_BRAIN_PATCH_SIZE = int(os.environ.get("THOR_MSD_BRAIN_PATCH_SIZE", "64"))
 MSD_BRAIN_BATCH_SIZE = int(os.environ.get("THOR_MSD_BRAIN_BATCH_SIZE", "1"))
 MSD_BRAIN_MAX_TRAIN_EXAMPLES = int(os.environ.get("THOR_MSD_BRAIN_MAX_TRAIN_EXAMPLES", "12"))
 MSD_BRAIN_MAX_VALIDATE_EXAMPLES = int(os.environ.get("THOR_MSD_BRAIN_MAX_VALIDATE_EXAMPLES", "4"))
-MSD_BRAIN_ARRAY_VERSION = 1
+MSD_BRAIN_ARRAY_VERSION = 2  # 2: channels-last [D, H, W, C] patches
 
 pytestmark = [
     pytest.mark.cuda,
@@ -297,7 +297,7 @@ def _uniform_indices(num_items: int, num_samples: int) -> np.ndarray:
     return np.rint(np.linspace(0, num_items - 1, num_samples)).astype(np.int64)
 
 
-def _load_mrnet_volume_cthw(path: Path, *, depth: int, image_size: int) -> np.ndarray:
+def _load_mrnet_volume_dhwc(path: Path, *, depth: int, image_size: int) -> np.ndarray:
     volume = np.load(path)
     if volume.ndim != 3:
         raise RuntimeError(f"expected MRNet .npy volume with shape [slices, H, W], got {volume.shape} from {path}")
@@ -309,7 +309,7 @@ def _load_mrnet_volume_cthw(path: Path, *, depth: int, image_size: int) -> np.nd
     if std < 1.0e-6:
         std = 1.0
     d_h_w = np.clip((d_h_w - mean) / std, -6.0, 6.0)
-    return np.ascontiguousarray(d_h_w[None, :, :, :], dtype=np.float16)
+    return np.ascontiguousarray(d_h_w[:, :, :, None], dtype=np.float16)  # channels-last [D, H, W, 1]
 
 
 def _read_mrnet_split_labels(root: Path, split_name: str) -> dict[int, np.ndarray]:
@@ -384,7 +384,7 @@ def _collect_mrnet_split(root: Path, split_name: str, *, max_examples: int):
             continue
         if case_id not in labels:
             continue
-        examples.append(_load_mrnet_volume_cthw(path, depth=MRNET_DEPTH, image_size=MRNET_IMAGE_SIZE))
+        examples.append(_load_mrnet_volume_dhwc(path, depth=MRNET_DEPTH, image_size=MRNET_IMAGE_SIZE))
         label_rows.append(labels[case_id])
     if not examples:
         raise RuntimeError(f"MRNet split {split_name} produced no usable {MRNET_PLANE} volumes")
@@ -410,7 +410,7 @@ def _ensure_mrnet_arrays():
         "max_validate_examples": MRNET_MAX_VALIDATE_EXAMPLES,
         "train_examples": int(train_examples.shape[0]),
         "validate_examples": int(validate_examples.shape[0]),
-        "example_shape": [1, MRNET_DEPTH, MRNET_IMAGE_SIZE, MRNET_IMAGE_SIZE],
+        "example_shape": [MRNET_DEPTH, MRNET_IMAGE_SIZE, MRNET_IMAGE_SIZE, 1],
         "label_shape": [len(_MRNET_LABEL_TASKS)],
         "label_names": list(_MRNET_LABEL_TASKS),
     }
@@ -542,12 +542,12 @@ def _load_msd_brain_patch(image_path: Path, label_path: Path, *, patch_size: int
 
     channels = []
     for channel_index in range(4):
-        # Convert [X, Y, Z] to Thor CDHW with D=Z, H=Y, W=X.
+        # Convert [X, Y, Z] to Thor's channels-last [D, H, W, C] with D=Z, H=Y, W=X.
         channel = _normalize_msd_channel(image_patch[:, :, :, channel_index]).transpose(2, 1, 0)
         channels.append(channel)
-    image_cthw = np.stack(channels, axis=0)
-    mask_cthw = label_patch.transpose(2, 1, 0)[None, :, :, :]
-    return np.ascontiguousarray(image_cthw, dtype=np.float16), np.ascontiguousarray(mask_cthw, dtype=np.float16)
+    image_dhwc = np.stack(channels, axis=-1)
+    mask_dhwc = label_patch.transpose(2, 1, 0)[:, :, :, None]
+    return np.ascontiguousarray(image_dhwc, dtype=np.float16), np.ascontiguousarray(mask_dhwc, dtype=np.float16)
 
 
 def _msd_brain_array_cache_path() -> Path:
@@ -627,8 +627,8 @@ def _ensure_msd_brain_arrays():
         "max_validate_examples": MSD_BRAIN_MAX_VALIDATE_EXAMPLES,
         "train_examples": int(train_examples.shape[0]),
         "validate_examples": int(validate_examples.shape[0]),
-        "example_shape": [4, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE],
-        "label_shape": [1, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE],
+        "example_shape": [MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, 4],
+        "label_shape": [MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, 1],
         "modalities": ["FLAIR", "T1w", "T1gd", "T2w"],
         "target": "binary_tumor_mask_from_msd_labels_gt_0",
     }
@@ -728,7 +728,7 @@ def _build_mrnet_axial_conv3d_classifier(
     dtype=thor.DataType.fp16,
 ):
     network = thor.Network(name)
-    examples = thor.layers.NetworkInput(network, "examples", [1, depth, image_size, image_size], dtype)
+    examples = thor.layers.NetworkInput(network, "examples", [depth, image_size, image_size, 1], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [len(_MRNET_LABEL_TASKS)], dtype)
 
     x = examples.get_feature_output()
@@ -832,8 +832,8 @@ def _build_msd_brain_3d_segmentation_network(
     dtype=thor.DataType.fp16,
 ):
     network = thor.Network(name)
-    examples = thor.layers.NetworkInput(network, "examples", [4, patch_size, patch_size, patch_size], dtype)
-    labels = thor.layers.NetworkInput(network, "labels", [1, patch_size, patch_size, patch_size], dtype)
+    examples = thor.layers.NetworkInput(network, "examples", [patch_size, patch_size, patch_size, 4], dtype)
+    labels = thor.layers.NetworkInput(network, "labels", [patch_size, patch_size, patch_size, 1], dtype)
 
     x = examples.get_feature_output()
     x = _conv3d_bn_relu(network, x, 16, 3, 3, 3, depth_padding=1, vertical_padding=1, horizontal_padding=1, dtype=dtype)
@@ -875,7 +875,7 @@ def _run_mrnet_training(capfd):
         assert manifest["validate_examples"] == session.get_num_validate_examples()
         assert session.get_num_train_batches() > 0, "MRNet train split unexpectedly has zero batches"
         assert session.get_num_validate_batches() > 0, "MRNet validation split unexpectedly has zero batches"
-        assert manifest["example_shape"] == [1, MRNET_DEPTH, MRNET_IMAGE_SIZE, MRNET_IMAGE_SIZE]
+        assert manifest["example_shape"] == [MRNET_DEPTH, MRNET_IMAGE_SIZE, MRNET_IMAGE_SIZE, 1]
         assert manifest["label_shape"] == [len(_MRNET_LABEL_TASKS)]
 
         network = _build_mrnet_axial_conv3d_classifier(
@@ -908,8 +908,8 @@ def _run_msd_brain_training(capfd):
         assert manifest["validate_examples"] == session.get_num_validate_examples()
         assert session.get_num_train_batches() > 0, "MSD BrainTumour train split unexpectedly has zero batches"
         assert session.get_num_validate_batches() > 0, "MSD BrainTumour validation split unexpectedly has zero batches"
-        assert manifest["example_shape"] == [4, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE]
-        assert manifest["label_shape"] == [1, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE]
+        assert manifest["example_shape"] == [MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, 4]
+        assert manifest["label_shape"] == [MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, MSD_BRAIN_PATCH_SIZE, 1]
 
         network = _build_msd_brain_3d_segmentation_network(
             "python_integration_msd_braintumour_3d_patch_segmenter",

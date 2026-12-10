@@ -80,6 +80,11 @@ struct DirectConv1dModule {
 
 namespace {
 
+// A kernel no block of which fits on an SM at the block size asked (its registers or shared memory are too many).
+struct NoResidentBlocks : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 std::atomic<uint64_t> modules_compiled{0};
 
 // Modules by source, GPU, kernel name, tensor inputs and block size. Weak: a module lives while a kernel uses it, so
@@ -131,7 +136,8 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
     cudaDeviceProp properties{};
     CUDA_CHECK(cudaGetDeviceProperties(&properties, device_num));
     if (blocks_per_sm <= 0 || properties.multiProcessorCount <= 0)
-        throw std::runtime_error("Direct conv1d: the occupancy query returned no resident blocks.");
+        throw NoResidentBlocks("Direct conv1d: the occupancy query returned no resident blocks (" + std::to_string(registers) +
+                               " registers a thread, blocks of " + std::to_string(threads_per_block) + ").");
     loaded->natural_blocks_per_sm = static_cast<uint32_t>(blocks_per_sm);
     loaded->sm_count = static_cast<uint32_t>(properties.multiProcessorCount);
     modules_compiled.fetch_add(1, std::memory_order_relaxed);
@@ -1232,12 +1238,24 @@ void DenseDirectConv1dForward::run(const Tensor& x,
 }
 
 DenseDirectConv1dBackward::DenseDirectConv1dBackward(const DirectConv1d::DenseBackwardSpec& spec, int device_num)
-    : spec_(spec),
-      source_(DirectConv1d::emitDenseBackward(spec)),
-      device_num_(device_num),
-      kernel_(compileKernel(source_.source, source_.kernel_name,
-                            static_cast<uint32_t>(3 + spec_.forward.epilogue.channel_operands.size()), device_num,
-                            source_.threads_per_block)) {
+    : spec_(spec), source_(DirectConv1d::emitDenseBackward(spec)), device_num_(device_num) {
+    const auto compileMain = [&]() {
+        return compileKernel(source_.source, source_.kernel_name, static_cast<uint32_t>(3 + spec_.forward.epilogue.channel_operands.size()),
+                             device_num, source_.threads_per_block);
+    };
+    try {
+        kernel_ = compileMain();
+    } catch (const NoResidentBlocks&) {
+        // A whole row of up to 512 strands is one block, which leaves a thread 128 registers; many taps in FP32 need
+        // more (63 taps at 2048 wide, found by benchmarks/ConvolutionProductionBenchmark.cpp). Split rows into blocks
+        // of 256 then, keeping the neighbours' form where it still exists.
+        if (source_.threads_per_block <= 256) throw;
+        spec_.max_block_threads = 256;
+        if (spec_.neighbors == DirectConv1d::Neighbors::SHARED && !DirectConv1d::sharedNeighborsApply(spec_))
+            spec_.neighbors = DirectConv1d::Neighbors::RECOMPUTE;
+        source_ = DirectConv1d::emitDenseBackward(spec_);
+        kernel_ = compileMain();
+    }
     if (!source_.finish_source.empty()) {
         try {
             finish_ = compileKernel(source_.finish_source, source_.finish_kernel_name, 1, device_num);

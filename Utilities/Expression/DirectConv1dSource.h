@@ -384,6 +384,10 @@ struct DenseBackwardSpec {
     DataType filter_gradient_dtype = DataType::FP32;
     DataType bias_gradient_dtype = DataType::FP32;
     Neighbors neighbors = Neighbors::RECOMPUTE;
+    // The most strands a depthwise block holds (at least 256): a row of up to this many packets is one block, longer
+    // rows are split into blocks of 256. 512 leaves a thread 128 registers; DenseDirectConv1dBackward drops to 256 when
+    // the compiled kernel needs more than that.
+    uint32_t max_block_threads = 512;
 };
 
 struct DenseBackwardSource {

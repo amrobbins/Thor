@@ -24,8 +24,8 @@ TEST(UtilityApiLayers, PoolingNoPaddingBuilds) {
         dimensions.push_back(10 + (rand() % 1000));
     DataType dataType = rand() % 2 ? DataType::FP32 : DataType::FP16;
 
-    uint32_t windowHeight = 1 + (rand() % dimensions[1]);
-    uint32_t windowWidth = 1 + (rand() % dimensions[2]);
+    uint32_t windowHeight = 1 + (rand() % dimensions[0]);
+    uint32_t windowWidth = 1 + (rand() % dimensions[1]);
     uint32_t verticalStride = 1 + (rand() % 10);
     uint32_t horizontalStride = 1 + (rand() % 10);
 
@@ -49,11 +49,12 @@ TEST(UtilityApiLayers, PoolingNoPaddingBuilds) {
     ASSERT_EQ(actualInput.value().getDimensions(), dimensions);
 
     vector<uint64_t> outputDimensions;
-    uint32_t outputHeight = Pooling::Builder::computeOutputDimension(dimensions[1], verticalStride, windowHeight, 0);
-    uint32_t outputWidth = Pooling::Builder::computeOutputDimension(dimensions[2], horizontalStride, windowWidth, 0);
-    outputDimensions.push_back(dimensions[0]);
+    uint32_t outputHeight = Pooling::Builder::computeOutputDimension(dimensions[0], verticalStride, windowHeight, 0);
+    uint32_t outputWidth = Pooling::Builder::computeOutputDimension(dimensions[1], horizontalStride, windowWidth, 0);
+    // Channels-last: [H, W, C].
     outputDimensions.push_back(outputHeight);
     outputDimensions.push_back(outputWidth);
+    outputDimensions.push_back(dimensions[2]);
 
     std::optional<Tensor> actualOutput = pooling.getFeatureOutput();
     ASSERT_TRUE(actualOutput.has_value());
@@ -110,8 +111,8 @@ TEST(UtilityApiLayers, PoolingDefaultPaddingBuilds) {
         dimensions.push_back(10 + (rand() % 1000));
     DataType dataType = rand() % 2 ? DataType::FP32 : DataType::FP16;
 
-    uint32_t windowHeight = 1 + (rand() % dimensions[1]);
-    uint32_t windowWidth = 1 + (rand() % dimensions[2]);
+    uint32_t windowHeight = 1 + (rand() % dimensions[0]);
+    uint32_t windowWidth = 1 + (rand() % dimensions[1]);
     uint32_t verticalStride = 1 + (rand() % 10);
     uint32_t horizontalStride = 1 + (rand() % 10);
 
@@ -134,11 +135,12 @@ TEST(UtilityApiLayers, PoolingDefaultPaddingBuilds) {
     ASSERT_EQ(actualInput.value().getDimensions(), dimensions);
 
     vector<uint64_t> outputDimensions;
-    uint32_t outputHeight = Pooling::Builder::computeOutputDimension(dimensions[1], verticalStride, windowHeight, 0);
-    uint32_t outputWidth = Pooling::Builder::computeOutputDimension(dimensions[2], horizontalStride, windowWidth, 0);
-    outputDimensions.push_back(dimensions[0]);
+    uint32_t outputHeight = Pooling::Builder::computeOutputDimension(dimensions[0], verticalStride, windowHeight, 0);
+    uint32_t outputWidth = Pooling::Builder::computeOutputDimension(dimensions[1], horizontalStride, windowWidth, 0);
+    // Channels-last: [H, W, C].
     outputDimensions.push_back(outputHeight);
     outputDimensions.push_back(outputWidth);
+    outputDimensions.push_back(dimensions[2]);
 
     std::optional<Tensor> actualOutput = pooling.getFeatureOutput();
     ASSERT_TRUE(actualOutput.has_value());
@@ -195,8 +197,8 @@ TEST(UtilityApiLayers, PoolingSpecifiedPaddingBuilds) {
         dimensions.push_back(10 + (rand() % 1000));
     DataType dataType = rand() % 2 ? DataType::FP32 : DataType::FP16;
 
-    uint32_t windowHeight = 1 + (rand() % dimensions[1]);
-    uint32_t windowWidth = 1 + (rand() % dimensions[2]);
+    uint32_t windowHeight = 1 + (rand() % dimensions[0]);
+    uint32_t windowWidth = 1 + (rand() % dimensions[1]);
     uint32_t verticalStride = 1 + (rand() % 10);
     uint32_t horizontalStride = 1 + (rand() % 10);
     uint32_t verticalPadding = rand() % windowHeight;
@@ -223,11 +225,12 @@ TEST(UtilityApiLayers, PoolingSpecifiedPaddingBuilds) {
     ASSERT_EQ(actualInput.value().getDimensions(), dimensions);
 
     vector<uint64_t> outputDimensions;
-    uint32_t outputHeight = Pooling::Builder::computeOutputDimension(dimensions[1], verticalStride, windowHeight, verticalPadding);
-    uint32_t outputWidth = Pooling::Builder::computeOutputDimension(dimensions[2], horizontalStride, windowWidth, horizontalPadding);
-    outputDimensions.push_back(dimensions[0]);
+    uint32_t outputHeight = Pooling::Builder::computeOutputDimension(dimensions[0], verticalStride, windowHeight, verticalPadding);
+    uint32_t outputWidth = Pooling::Builder::computeOutputDimension(dimensions[1], horizontalStride, windowWidth, horizontalPadding);
+    // Channels-last: [H, W, C].
     outputDimensions.push_back(outputHeight);
     outputDimensions.push_back(outputWidth);
+    outputDimensions.push_back(dimensions[2]);
 
     std::optional<Tensor> actualOutput = pooling.getFeatureOutput();
     ASSERT_TRUE(actualOutput.has_value());
@@ -287,8 +290,8 @@ TEST(UtilityApiLayers, PoolingSerializeDeserialize) {
     string dataTypeString = dataType == DataType::FP32 ? "fp32" : "fp16";
     Pooling::Type poolingType = rand() % 2 ? Pooling::Type::AVERAGE : Pooling::Type::MAX;
 
-    uint32_t windowHeight = 1 + (rand() % dimensions[1]);
-    uint32_t windowWidth = 1 + (rand() % dimensions[2]);
+    uint32_t windowHeight = 1 + (rand() % dimensions[0]);
+    uint32_t windowWidth = 1 + (rand() % dimensions[1]);
     uint32_t verticalStride = 1 + (rand() % 10);
     uint32_t horizontalStride = 1 + (rand() % 10);
     uint32_t verticalPadding = rand() % windowHeight;
@@ -348,11 +351,12 @@ TEST(UtilityApiLayers, PoolingSerializeDeserialize) {
     ASSERT_TRUE(input.at("id").is_number_integer());
 
     vector<uint64_t> outputDimensions;
-    uint32_t outputHeight = Pooling::Builder::computeOutputDimension(dimensions[1], verticalStride, windowHeight, verticalPadding);
-    uint32_t outputWidth = Pooling::Builder::computeOutputDimension(dimensions[2], horizontalStride, windowWidth, horizontalPadding);
-    outputDimensions.push_back(dimensions[0]);
+    uint32_t outputHeight = Pooling::Builder::computeOutputDimension(dimensions[0], verticalStride, windowHeight, verticalPadding);
+    uint32_t outputWidth = Pooling::Builder::computeOutputDimension(dimensions[1], horizontalStride, windowWidth, horizontalPadding);
+    // Channels-last: [H, W, C].
     outputDimensions.push_back(outputHeight);
     outputDimensions.push_back(outputWidth);
+    outputDimensions.push_back(dimensions[2]);
 
     const auto &output = poolingJ.at("feature_output");
     ASSERT_TRUE(output.is_object());
@@ -429,6 +433,6 @@ TEST(UtilityApiLayers, PoolingSerializeDeserialize) {
     ASSERT_EQ(stampedPooling->getHorizontalStride(), horizontalStride);
     ASSERT_EQ(stampedPooling->getVerticalPadding(), verticalPadding);
     ASSERT_EQ(stampedPooling->getHorizontalPadding(), horizontalPadding);
-    ASSERT_EQ(stampedPooling->getOutputHeight(), stampedOutputDimensions[2]);
-    ASSERT_EQ(stampedPooling->getOutputWidth(), stampedOutputDimensions[3]);
+    ASSERT_EQ(stampedPooling->getOutputHeight(), stampedOutputDimensions[1]);  // [N, H, W, C]
+    ASSERT_EQ(stampedPooling->getOutputWidth(), stampedOutputDimensions[2]);
 }

@@ -218,6 +218,7 @@ class Convolution3d::Builder {
             _biasesInitializer = Glorot::Builder().build();
         if (!_activation && !_activationExplicitlyRemoved)
             _activation = Gelu::Builder().build();
+        Activation::requireLearningLayerFusion(_activation, "Convolution3d");
 
         if (!_epilogueInputBindings.empty() && _featureInputs.size() != 1) {
             throw std::invalid_argument("Convolution3d epilogue auxiliary inputs currently require exactly one feature input.");
@@ -247,15 +248,15 @@ class Convolution3d::Builder {
             case Convolution3dPaddingMode::VALID:
                 break;
             case Convolution3dPaddingMode::SAME_UPPER: {
-                const auto [front, back] = computeSamePadding(convolution3d.featureInputs[0].getDimensions()[1],
+                const auto [front, back] = computeSamePadding(convolution3d.featureInputs[0].getDimensions()[0],
                                                               convolution3d.spatial.stride_d,
                                                               convolution3d.filterDepth,
                                                               convolution3d.spatial.dilation_d);
-                const auto [top, bottom] = computeSamePadding(convolution3d.featureInputs[0].getDimensions()[2],
+                const auto [top, bottom] = computeSamePadding(convolution3d.featureInputs[0].getDimensions()[1],
                                                               convolution3d.spatial.stride_h,
                                                               convolution3d.filterHeight,
                                                               convolution3d.spatial.dilation_h);
-                const auto [left, right] = computeSamePadding(convolution3d.featureInputs[0].getDimensions()[3],
+                const auto [left, right] = computeSamePadding(convolution3d.featureInputs[0].getDimensions()[2],
                                                               convolution3d.spatial.stride_w,
                                                               convolution3d.filterWidth,
                                                               convolution3d.spatial.dilation_w);
@@ -277,19 +278,19 @@ class Convolution3d::Builder {
                 break;
         }
 
-        uint32_t outputDepth = computeOutputDimension(convolution3d.featureInputs[0].getDimensions()[1],
+        uint32_t outputDepth = computeOutputDimension(convolution3d.featureInputs[0].getDimensions()[0],
                                                       convolution3d.spatial.stride_d,
                                                       convolution3d.filterDepth,
                                                       convolution3d.spatial.pre_padding_d,
                                                       convolution3d.spatial.post_padding_d,
                                                       convolution3d.spatial.dilation_d);
-        uint32_t outputHeight = computeOutputDimension(convolution3d.featureInputs[0].getDimensions()[2],
+        uint32_t outputHeight = computeOutputDimension(convolution3d.featureInputs[0].getDimensions()[1],
                                                        convolution3d.spatial.stride_h,
                                                        convolution3d.filterHeight,
                                                        convolution3d.spatial.pre_padding_h,
                                                        convolution3d.spatial.post_padding_h,
                                                        convolution3d.spatial.dilation_h);
-        uint32_t outputWidth = computeOutputDimension(convolution3d.featureInputs[0].getDimensions()[3],
+        uint32_t outputWidth = computeOutputDimension(convolution3d.featureInputs[0].getDimensions()[2],
                                                       convolution3d.spatial.stride_w,
                                                       convolution3d.filterWidth,
                                                       convolution3d.spatial.pre_padding_w,
@@ -309,17 +310,17 @@ class Convolution3d::Builder {
         if (convolution3d.computeDataType == DataType::TF32 && convolutionDataType != DataType::FP32)
             throw std::invalid_argument("Convolution3d TF32 compute requires FP32 input/weights/output storage.");
         const DataType weightsDataType = convolutionDataType;
-        const uint64_t inputChannels = convolution3d.featureInputs.front().getDimensions()[0];
+        const uint64_t inputChannels = convolution3d.featureInputs.front().getDimensions()[3];
         if (inputChannels % convolution3d.groups != 0 || convolution3d.numOutputChannels % convolution3d.groups != 0)
             throw std::invalid_argument("Convolution3d requires input and output channels divisible by groups.");
 
         ParameterSpecification::Builder weightsParameterBuilder;
         weightsParameterBuilder.name("weights")
             .shape({convolution3d.numOutputChannels,
-                    inputChannels / convolution3d.groups,
                     convolution3d.filterDepth,
                     convolution3d.filterHeight,
-                    convolution3d.filterWidth})
+                    convolution3d.filterWidth,
+                    inputChannels / convolution3d.groups})
             .dtype(weightsDataType)
             .initializer(convolution3d.weightsInitializer)
             .trainable(true);
@@ -346,7 +347,7 @@ class Convolution3d::Builder {
         } else {
             for (uint32_t i = 0; i < convolution3d.featureInputs.size(); ++i) {
                 convolution3d.featureOutputs.push_back(
-                    Tensor(convolutionDataType, {_numOutputChannels.value(), outputDepth, outputHeight, outputWidth}));
+                    Tensor(convolutionDataType, {outputDepth, outputHeight, outputWidth, _numOutputChannels.value()}));
                 convolution3d.outputTensorFromInputTensor[convolution3d.featureInputs[i]] = convolution3d.featureOutputs[i];
                 convolution3d.inputTensorFromOutputTensor[convolution3d.featureOutputs[i]] = convolution3d.featureInputs[i];
             }

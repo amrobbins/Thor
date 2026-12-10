@@ -22,6 +22,8 @@ namespace ThorImplementation {
 [[nodiscard]] uint64_t numelFromDims(const std::vector<uint64_t>& dims);
 [[nodiscard]] Tensor runtimeInputTensor(const RuntimeInputValue& value);
 [[nodiscard]] bool runtimeInputIsTensor(const RuntimeInputValue& value);
+[[nodiscard]] bool runtimeInputIsTensorScalarBinding(const RuntimeInputValue& value);
+[[nodiscard]] const TensorScalarBinding& runtimeInputTensorScalarBinding(const RuntimeInputValue& value);
 [[nodiscard]] StridedSpan runtimeInputStridedSpan(const RuntimeInputValue& value);
 [[nodiscard]] std::vector<uint64_t> runtimeInputDims(const RuntimeInputValue& value);
 [[nodiscard]] TensorPlacement pickStageOutputPlacement(const std::vector<RuntimeInputValue>& stage_inputs,
@@ -36,8 +38,6 @@ namespace ThorImplementation {
 [[nodiscard]] std::vector<uint64_t> resolveOutputDimsForStageOutput(const CompiledExecutionStage& stage,
                                                                     size_t output_idx,
                                                                     const std::vector<RuntimeInputValue>& stage_inputs);
-[[nodiscard]] std::vector<uint64_t> inferEmbeddingLookupOutputDims(const std::vector<uint64_t>& index_dims,
-                                                                   const std::vector<uint64_t>& weights_dims);
 void verifyRequestedOutputLayout(const std::vector<uint64_t>& outputDimensions, const std::vector<uint64_t>& expectedDimensions);
 // The attention shape and FLOP rules (FusedEquation.cpp). They stay there for now: FusedEquation.cpp has its own
 // AttentionTensorLogicalDims / logicalAttentionDims, which clash by name with StampedEquation's that moved into
@@ -70,6 +70,9 @@ void mergeParameterFanOverride(FusedEquation::ParameterFanOverrideMap& result, c
 [[nodiscard]] uint64_t reductionSemanticFlops(ExprOp op, uint64_t output_numel, uint64_t reduce_extent);
 [[nodiscard]] std::optional<ViewSplit> outputCopyReductionSplit(const CompiledReduction& reduction,
                                                                 const StridedSpan& span);
+// Whether the reducer runs a value-reduction stage on `span` in place, alone or as the first of two parts
+// (FusedEquation.cpp; CompiledReduction::stageInputTakesStridedSpan).
+[[nodiscard]] bool reductionReadsSpanInPlace(const CompiledExecutionStage& stage, const StridedSpan& span);
 // The RMSNorm / LayerNorm shape rules (FusedEquation.cpp): from the feature count, an expression node, or a payload.
 [[nodiscard]] std::vector<uint64_t> inferRmsNormBackwardOutputDims(const CompiledRmsNormBackward& compiled,
                                                                    const std::vector<std::vector<uint64_t>>& input_dims,
@@ -293,6 +296,11 @@ struct FusedEquation::StampContext {
                                       std::vector<uint32_t>& dependency_stage_indices,
                                       uint64_t stage_flops,
                                       uint64_t logical_stage_bytes);
+    void stampTakeAlongAxisBackwardStage(const CompiledExecutionStage& stage,
+                                         std::vector<RuntimeInputValue>& stageInputs,
+                                         std::vector<uint32_t>& dependency_stage_indices,
+                                         uint64_t stage_flops,
+                                         uint64_t logical_stage_bytes);
 
     // stampImpl's arguments.
     const FusedEquation& equation;
@@ -385,6 +393,20 @@ struct FusedEquation::StampContext {
                                        uint64_t ragged_batch_size,
                                        uint64_t packed_row_capacity,
                                        std::vector<uint32_t>& consumer_dependencies);
+};
+
+// One compiled stage's turn in StampContext::stamp()'s loop: the context and the loop's per-stage values. The stage's
+// payload stamps it (CompiledStagePayload::stampStage), passing the values its kind uses to its family's
+// StampContext::stamp…Stage; only the fused kernel uses the input dims and the logical FLOPs.
+struct StageStampRequest {
+    FusedEquation::StampContext& context;
+    const CompiledExecutionStage& stage;
+    std::vector<RuntimeInputValue>& stage_inputs;
+    std::vector<uint32_t>& dependency_stage_indices;
+    const std::vector<std::vector<uint64_t>>& stage_input_dims;
+    uint64_t stage_flops;
+    uint64_t logical_stage_flops;
+    uint64_t logical_stage_bytes;
 };
 
 }  // namespace ThorImplementation

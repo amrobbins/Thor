@@ -506,3 +506,22 @@ def test_conv1d_ragged_same_depthwise_places_for_training():
     placed = n.place(3, inference_only=False, forced_devices=[0], forced_num_stamps_per_gpu=1)
     assert isinstance(placed, thor.runtime.PlacedNetwork)
     assert placed.get_num_trainable_layers() == 1
+
+
+def test_conv1d_refuses_a_gated_linear_unit_activation_and_takes_it_as_a_layer_after():
+    # A gated linear unit halves the channels, so it cannot be the layer's own activation; it is refused at build, on
+    # dense and ragged inputs alike, and builds as its own layer after the convolution.
+    n_dense = _net("test_conv1d_glu_dense")
+    x_dense = _cw_input(n_dense, 8, 16)
+    with pytest.raises(ValueError, match="cannot take the Swiglu activation as its own"):
+        thor.layers.Convolution1d(n_dense, x_dense, num_output_channels=8, filter_width=3, activation=thor.activations.Swiglu())
+
+    n_ragged = _net("test_conv1d_glu_ragged")
+    x_ragged = _ragged_input(n_ragged, channels=8, max_values_per_row=12)
+    with pytest.raises(ValueError, match="as its own layer after it"):
+        thor.layers.Convolution1d(
+            n_ragged, x_ragged, num_output_channels=16, filter_width=3, padding="causal", activation=thor.activations.Swiglu())
+
+    conv = thor.layers.Convolution1d(n_ragged, x_ragged, num_output_channels=16, filter_width=3, padding="causal", activation=None)
+    gated = thor.activations.Swiglu().add_to_network(n_ragged, conv.get_feature_output())
+    assert gated.values.get_dimensions() == [12, 8]

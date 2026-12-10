@@ -1126,6 +1126,7 @@ bool isGrouped(const DenseForwardSpec& f) { return f.channels_per_group != 1 || 
 // Everything of validate(DenseBackwardSpec) but the form of the neighbours.
 void validateBackwardBase(const DenseBackwardSpec& spec) {
     validate(spec.forward);
+    if (spec.max_block_threads < 256) throw std::invalid_argument("Direct conv1d backward: max_block_threads must be at least 256.");
     if (!spec.input_gradient && !spec.filter_gradient)
         throw std::invalid_argument("Direct conv1d backward needs the input gradient or the filter gradient.");
     if (!isValueDType(spec.filter_gradient_dtype) || !isValueDType(spec.bias_gradient_dtype))
@@ -1260,6 +1261,7 @@ BackwardBlocks backwardBlocks(const DenseBackwardSpec& spec, bool exchange) {
     const DenseForwardSpec& f = spec.forward;
     const long long P = packetElements(f);
     const long long packets = static_cast<long long>(backwardPacketsPerRow(spec, P));
+    const long long whole_row_threads = std::min<long long>(kWholeRowThreads, spec.max_block_threads);
     // The packets around a strand's own that its dX reads dZ from.
     long long left = 0, right = 0;
     bool outside = false;
@@ -1300,9 +1302,9 @@ BackwardBlocks backwardBlocks(const DenseBackwardSpec& spec, bool exchange) {
         blocks.threads = blocks.rows_per_block * blocks.parts * blocks.span;
         return blocks;
     }
-    blocks.shared_exists = outside && (packets <= kWholeRowThreads || left + right <= kMaxHalo);
+    blocks.shared_exists = outside && (packets <= whole_row_threads || left + right <= kMaxHalo);
     if (exchange && !blocks.shared_exists) throw std::invalid_argument("Direct conv1d backward: no shared form for this spec.");
-    if (packets <= kWholeRowThreads) {
+    if (packets <= whole_row_threads) {
         // Whole rows: the row's edges are the padding, so nothing is needed from another block.
         blocks.span = blocks.own = packets;
         blocks.rows_per_block = std::min<long long>(std::max(1LL, kBlockThreads / packets), static_cast<long long>(f.channels));

@@ -3,6 +3,7 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/TakeAlongAxisBackwardKernel.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -56,6 +58,33 @@ struct InputSpec {
     std::optional<uint64_t> compulsory_elements;
     bool structural_metadata = false;
     std::optional<uint32_t> scalar_u32_value;
+    // An index input: filled with pseudo-random indices in [0, index_bound) (UINT32 or UINT64) rather than zeros, so
+    // a gather or its gradient touches the spread of positions real indices do.
+    std::optional<uint64_t> index_bound;
+    // Filled with random values in [-1, 1] (Tensor::fillRandom) rather than zeros, for a kernel whose work depends on
+    // its values: the take_along_axis backward's fiber walk skips an exact-zero gradient.
+    bool random_values = false;
+};
+
+// How a take_along_axis_backward case's indices are laid out along the gather axis.
+enum class CensusIndexPattern {
+    Random,                     // each entry independently: repeats within a fiber, and elements no index names
+    DistinctPerFiber,           // each fiber the first J of its own permutation of the K elements: no repeats
+    DistinctSharedAcrossInner,  // the same, drawn once per outer position and shared by every inner position: whole
+                                // rows gathered, as selecting tokens of [B, S, H] along S does
+    OneElement,                 // every entry names element 0: the most a fiber can repeat
+};
+
+// A take_along_axis_backward case: TAKE_ALONG_AXIS's gradient for its source, as the kernel sees it.
+struct TakeAlongAxisBackwardCensusShape {
+    std::vector<uint64_t> indices_dims;
+    uint64_t axis = 0;
+    uint64_t source_length = 0;
+    DataType grad_dtype = DataType::FP32;
+    DataType index_dtype = DataType::UINT32;
+    CensusIndexPattern index_pattern = CensusIndexPattern::Random;
+    // Set for a row that times one of the kernel's paths whatever it would choose (the production choice otherwise).
+    std::optional<TakeAlongAxisBackwardPath> forced_path;
 };
 
 struct CensusCase {
@@ -75,6 +104,34 @@ struct CensusCase {
     // cases.  Structural metadata inputs are excluded.
     std::vector<DataType> effective_input_dtypes;
     std::function<Expression()> build_output;
+    // Set for the take_along_axis_backward family. The census then times the gradient of build_output (a
+    // take_along_axis of "source") for "source", compiled as autodiff builds it (FusedEquation::compileBackward, the
+    // upstream gradient bound as "dy"): one TakeAlongAxisBackward stage, its own kernel rather than a fused one.
+    std::optional<TakeAlongAxisBackwardCensusShape> take_along_axis_backward;
+};
+
+// What a row reports about the kernel it timed.
+struct KernelRow {
+    std::string kernel_name;
+    std::string launch_kind;
+    std::string selected_path;
+    uint32_t elements_per_thread = 0;
+    uint32_t packet_scalars = 0;
+    std::string input_packet_bytes;
+    uint64_t output_packet_bytes = 0;
+    uint64_t max_packet_bytes = 0;
+    uint32_t grid_x = 1;
+    uint32_t grid_y = 1;
+    uint32_t grid_z = 1;
+    uint32_t block_x = 1;
+    uint32_t block_y = 1;
+    uint32_t block_z = 1;
+    int registers_per_thread = 0;
+    int local_bytes_per_thread = 0;
+    int static_shared_bytes = 0;
+    bool device_runtime_extent = false;
+    std::string runtime_extent_source = "none";
+    uint64_t runtime_extent_occupancy_grid_blocks = 0;
 };
 
 struct TimingSummary {
@@ -772,6 +829,39 @@ class L2Evictor {
     return c;
 }
 
+// TAKE_ALONG_AXIS's gradient for source [source_dims], gathered along axis by indices [indices_dims]. The census
+// compiles the gradient as autodiff does and times its one TakeAlongAxisBackward stage.
+[[nodiscard]] CensusCase makeTakeAlongAxisBackwardCase(
+    std::string name,
+    DataType dtype,
+    DataType index_dtype,
+    const std::vector<uint64_t>& source_dims,
+    const std::vector<uint64_t>& indices_dims,
+    uint64_t axis,
+    CensusIndexPattern index_pattern = CensusIndexPattern::Random,
+    std::optional<TakeAlongAxisBackwardPath> forced_path = std::nullopt) {
+    const uint64_t source_length = source_dims.at(axis);
+    CensusCase c;
+    c.family = "take_along_axis_backward";
+    c.name = std::move(name);
+    c.inputs = {
+        // The forward's input. The stamped backward binds every forward input, but this gradient reads nothing of it.
+        {"source", dtype, source_dims, 0, false, std::nullopt, std::nullopt, false},
+        {"indices", index_dtype, indices_dims, std::nullopt, false, std::nullopt, source_length, false},
+        {"dy", dtype, indices_dims, std::nullopt, false, std::nullopt, std::nullopt, true},
+    };
+    c.output_dimensions = source_dims;
+    c.output_dtype = dtype;
+    c.take_along_axis_backward =
+        TakeAlongAxisBackwardCensusShape{indices_dims, axis, source_length, dtype, index_dtype, index_pattern, forced_path};
+    c.build_output = [dtype, index_dtype, axis] {
+        const Expression source = Expression::input("source", dtype, dtype);
+        const Expression indices = Expression::input("indices", index_dtype, index_dtype);
+        return source.takeAlongAxis(indices, static_cast<int64_t>(axis));
+    };
+    return c;
+}
+
 [[nodiscard]] CensusCase makeTransposeCase(std::string name,
                                            DataType input_dtype,
                                            DataType output_dtype,
@@ -1428,6 +1518,152 @@ class L2Evictor {
     // Runtime-data-dependent gather control. This should remain scalar/indexed.
     cases.push_back(makeTakeAlongAxisCase("indexed_take_along_axis_bf16_t8192_w128", DataType::BF16, 8192, 128));
 
+    // TAKE_ALONG_AXIS's gradient: its own stage and kernel, not a fused one. The kernel has three paths
+    // (TakeAlongAxisBackwardKernel.h): Compare, where a fiber costs K x J, for short index axes; FiberWalk, where it
+    // costs K + J, for long ones; and BlockSums, the walk with a block's fibers summed in its shared memory. The
+    // first rows are shapes from models, on the path the kernel chooses; the forced rows time the paths on one
+    // shape, to set the bounds of that choice.
+    {
+        const DataType bf16 = DataType::BF16;
+        const DataType fp32 = DataType::FP32;
+        const DataType u32 = DataType::UINT32;
+        const DataType u64 = DataType::UINT64;
+        const CensusIndexPattern random = CensusIndexPattern::Random;
+        const CensusIndexPattern distinct = CensusIndexPattern::DistinctPerFiber;
+        const CensusIndexPattern shared = CensusIndexPattern::DistinctSharedAcrossInner;
+        // A loss picking each token's label logit: J = 1 over a vocabulary (the second an odd one).
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_label_pick_bf16_t4096_v32000", bf16, u32, {4096, 32000}, {4096, 1}, 1));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_label_pick_bf16_t4096_v50257", bf16, u32, {4096, 50257}, {4096, 1}, 1));
+        // A mixture-of-experts router gathering its top-k scores, at the product token count.
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_moe_top2_fp32_t104832_e64", fp32, u32, {PRODUCT_T, 64}, {PRODUCT_T, 2}, 1, distinct));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_moe_top8_fp32_t104832_e64", fp32, u32, {PRODUCT_T, 64}, {PRODUCT_T, 8}, 1, distinct));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_moe_top8_fp32_t104832_e64_u64", fp32, u64, {PRODUCT_T, 64}, {PRODUCT_T, 8}, 1, distinct));
+        // Along the sequence of [B, S, H] (inner = H): last-token pooling; keeping 64 whole tokens of 819; and the same
+        // shape with every element's index drawn independently (the walk's scattered stores, and some repeats).
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_last_token_bf16_b128_s819_h512", bf16, u32, {128, 819, 512}, {128, 1, 512}, 1));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_token_select_bf16_b128_s819_h512_k64", bf16, u32, {128, 819, 512}, {128, 64, 512}, 1, shared));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_token_select_random_bf16_b128_s819_h512_k64", bf16, u32, {128, 819, 512}, {128, 64, 512}, 1, random));
+        // Long index axes on the last axis, J = K: a gather by a whole permutation of each row (an argsort), and J
+        // independent draws (about a third of the entries repeat an element).
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_permutation_fp32_t8192_w256", fp32, u32, {8192, 256}, {8192, 256}, 1, distinct));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_permutation_fp32_t8192_w1024", fp32, u32, {8192, 1024}, {8192, 1024}, 1, distinct));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_permutation_bf16_t8192_w1024", bf16, u32, {8192, 1024}, {8192, 1024}, 1, distinct));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_random_fp32_t8192_w256", fp32, u32, {8192, 256}, {8192, 256}, 1, random));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_random_fp32_t8192_w1024", fp32, u32, {8192, 1024}, {8192, 1024}, 1, random));
+        cases.push_back(makeTakeAlongAxisBackwardCase(
+            "take_along_axis_bw_random_bf16_t8192_w1024", bf16, u32, {8192, 1024}, {8192, 1024}, 1, random));
+
+        // The paths on one shape. [T, K] gathered by J indices on the last axis, and [B, K, 512] along the middle
+        // axis: around the choice's bounds (J 4, K 64, K x J 512, 2^16 to 2^20 result elements) and well inside them,
+        // with distinct indices; [8192, 1024] by 64, 256 and 1024, whose differences are the cost of a step; fibers of
+        // 2048 and 4096 elements, where a BlockSums block owns 6 and 3, on results of 2^22 and 2^23 elements and one
+        // of 2^25; then a BF16 result's repeats, which the walk sums in its scratch: independent draws, every entry
+        // naming one element, and more indices than source elements.
+        // The middle-axis shapes: each fiber its own indices, and the same shape with every inner position of an
+        // outer position sharing them (whole tokens selected: the walk's best case); fibers of 256, a line of which
+        // fits a block whole, on a result of 2^20 elements, one inside the device's cache and one past it; fibers
+        // of 819, in 3 tiles for a BF16 result and 2 for an FP32 one; fibers of 2048 and 4096, in 6 and 11 tiles,
+        // by 64 indices and by 1024, where a launch in tiles walks every entry once a tile; fibers of 8192, in 22
+        // tiles, and of 12288, in 32, by 64 indices and by 256 and 1024; and an inner shorter than a line of BF16:
+        // 16, 8, 4 and 2 by fibers of 256, and 24 by 819, whose blocks split it 8 fibers a block.
+        // And on the last axis, fibers past 4096: 6144 (2 a block), 8192 and 12288 (1 a block), by 64 indices and by
+        // 1024, which the kernel does not choose BlockSums for at one fiber a block; [4096, 12288] has four times
+        // the fibers, which a launch of one-fiber blocks pays for and the walk does not. And [8160, 1024] by 1024:
+        // [8192, 1024] less 32 fibers, 680 blocks where that is 683 (see FusedKernelCensus.md).
+        struct Calibration {
+            const char* name;
+            DataType dtype;
+            std::vector<uint64_t> source_dims;
+            uint64_t index_count;
+            CensusIndexPattern pattern;
+        };
+        const std::vector<Calibration> calibrations = {
+            {"fp32_t104832_k64_j8", fp32, {PRODUCT_T, 64}, 8, distinct},
+            {"fp32_t65536_k64_j32", fp32, {65536, 64}, 32, distinct},
+            {"fp32_t32768_k128_j4", fp32, {32768, 128}, 4, distinct},
+            {"fp32_t32768_k128_j8", fp32, {32768, 128}, 8, distinct},
+            {"fp32_t32768_k128_j32", fp32, {32768, 128}, 32, distinct},
+            {"fp32_t8192_k512_j8", fp32, {8192, 512}, 8, distinct},
+            {"fp32_t8192_k512_j32", fp32, {8192, 512}, 32, distinct},
+            {"fp32_t1024_k4096_j8", fp32, {1024, 4096}, 8, distinct},
+            {"fp32_t256_k256_j64", fp32, {256, 256}, 64, distinct},
+            {"fp32_t1024_k256_j64", fp32, {1024, 256}, 64, distinct},
+            {"fp32_t4096_k256_j64", fp32, {4096, 256}, 64, distinct},
+            {"fp32_t16384_k64_j8", fp32, {16384, 64}, 8, distinct},
+            {"fp32_t4096_k64_j8", fp32, {4096, 64}, 8, distinct},
+            {"fp32_t1024_k64_j8", fp32, {1024, 64}, 8, distinct},
+            {"fp32_t512_k128_j4", fp32, {512, 128}, 4, distinct},
+            {"fp32_t8192_k1024_j64", fp32, {8192, 1024}, 64, distinct},
+            {"fp32_t8192_k1024_j256", fp32, {8192, 1024}, 256, distinct},
+            {"fp32_t8192_k1024_j1024", fp32, {8192, 1024}, 1024, distinct},
+            {"fp32_t16384_k2048_j256", fp32, {16384, 2048}, 256, distinct},
+            {"fp32_t4096_k2048_j512", fp32, {4096, 2048}, 512, distinct},
+            {"fp32_t2048_k4096_j512", fp32, {2048, 4096}, 512, distinct},
+            {"fp32_t2048_k6144_j64", fp32, {2048, 6144}, 64, distinct},
+            {"fp32_t2048_k6144_j1024", fp32, {2048, 6144}, 1024, distinct},
+            {"fp32_t1024_k8192_j64", fp32, {1024, 8192}, 64, distinct},
+            {"fp32_t1024_k12288_j64", fp32, {1024, 12288}, 64, distinct},
+            {"fp32_t1024_k8192_j1024", fp32, {1024, 8192}, 1024, distinct},
+            {"fp32_t1024_k12288_j1024", fp32, {1024, 12288}, 1024, distinct},
+            {"fp32_t4096_k12288_j1024", fp32, {4096, 12288}, 1024, distinct},
+            {"fp32_t8160_k1024_j1024", fp32, {8160, 1024}, 1024, distinct},
+            {"bf16_b64_k256_h512_j8", bf16, {64, 256, 512}, 8, distinct},
+            {"bf16_b64_k256_h512_j32", bf16, {64, 256, 512}, 32, distinct},
+            {"bf16_b64_k256_h512_j32_shared", bf16, {64, 256, 512}, 32, shared},
+            {"bf16_b8_k256_h512_j32", bf16, {8, 256, 512}, 32, distinct},
+            {"bf16_b512_k256_h512_j32", bf16, {512, 256, 512}, 32, distinct},
+            {"bf16_b128_k819_h512_j64", bf16, {128, 819, 512}, 64, distinct},
+            {"bf16_b128_k819_h512_j64_shared", bf16, {128, 819, 512}, 64, shared},
+            {"fp32_b64_k819_h512_j64", fp32, {64, 819, 512}, 64, distinct},
+            {"bf16_b32_k2048_h512_j64", bf16, {32, 2048, 512}, 64, distinct},
+            {"bf16_b32_k2048_h512_j64_shared", bf16, {32, 2048, 512}, 64, shared},
+            {"bf16_b16_k4096_h512_j64", bf16, {16, 4096, 512}, 64, distinct},
+            {"bf16_b32_k2048_h512_j1024", bf16, {32, 2048, 512}, 1024, distinct},
+            {"bf16_b32_k2048_h512_j1024_shared", bf16, {32, 2048, 512}, 1024, shared},
+            {"bf16_b16_k4096_h512_j1024", bf16, {16, 4096, 512}, 1024, distinct},
+            {"bf16_b16_k4096_h512_j1024_shared", bf16, {16, 4096, 512}, 1024, shared},
+            {"bf16_b8_k8192_h512_j64", bf16, {8, 8192, 512}, 64, distinct},
+            {"bf16_b4_k12288_h512_j64", bf16, {4, 12288, 512}, 64, distinct},
+            {"bf16_b8_k8192_h512_j256", bf16, {8, 8192, 512}, 256, distinct},
+            {"bf16_b8_k8192_h512_j1024", bf16, {8, 8192, 512}, 1024, distinct},
+            {"bf16_b8_k8192_h512_j1024_shared", bf16, {8, 8192, 512}, 1024, shared},
+            {"bf16_b4_k12288_h512_j1024_shared", bf16, {4, 12288, 512}, 1024, shared},
+            {"bf16_b2048_k256_h16_j32", bf16, {2048, 256, 16}, 32, distinct},
+            {"bf16_b4096_k256_h8_j32", bf16, {4096, 256, 8}, 32, distinct},
+            {"bf16_b1024_k819_h24_j64", bf16, {1024, 819, 24}, 64, distinct},
+            {"bf16_b8192_k256_h4_j32", bf16, {8192, 256, 4}, 32, distinct},
+            {"bf16_b16384_k256_h2_j32", bf16, {16384, 256, 2}, 32, distinct},
+            {"bf16_t8192_k1024_j1024_random", bf16, {8192, 1024}, 1024, random},
+            {"bf16_t8192_k1024_j1024_one_element", bf16, {8192, 1024}, 1024, CensusIndexPattern::OneElement},
+            {"bf16_t8192_k256_j256_one_element", bf16, {8192, 256}, 256, CensusIndexPattern::OneElement},
+            {"bf16_t8192_k256_j1024_random", bf16, {8192, 256}, 1024, random},
+        };
+        for (const Calibration& calibration : calibrations) {
+            std::vector<uint64_t> indices_dims = calibration.source_dims;
+            indices_dims[1] = calibration.index_count;
+            const std::string base = std::string("take_along_axis_bw_both_") + calibration.name;
+            cases.push_back(makeTakeAlongAxisBackwardCase(base + "_compare", calibration.dtype, u32, calibration.source_dims,
+                                                          indices_dims, 1, calibration.pattern, TakeAlongAxisBackwardPath::Compare));
+            cases.push_back(makeTakeAlongAxisBackwardCase(base + "_walk", calibration.dtype, u32, calibration.source_dims,
+                                                          indices_dims, 1, calibration.pattern, TakeAlongAxisBackwardPath::FiberWalk));
+            cases.push_back(makeTakeAlongAxisBackwardCase(base + "_block", calibration.dtype, u32, calibration.source_dims,
+                                                          indices_dims, 1, calibration.pattern, TakeAlongAxisBackwardPath::BlockSums));
+        }
+    }
+
     cases.push_back(makeTransposeCase("transpose_dense_bf16", DataType::BF16, DataType::BF16, dense_shape));
     cases.push_back(makeTransposeCase("transpose_dense_fp32", DataType::FP32, DataType::FP32, dense_shape));
     cases.push_back(makeTransposeCase("transpose_mixed_bf16_to_fp32", DataType::BF16, DataType::FP32, dense_shape));
@@ -1517,6 +1753,20 @@ class L2Evictor {
 
 [[nodiscard]] uint64_t effectiveBytesPerLaunch(const CensusCase& c) {
     const uint64_t output_elements = numElements(c.output_dimensions);
+    if (c.take_along_axis_backward.has_value()) {
+        // Each result element compares the J indices of its fiber, and each gradient element is added where its
+        // index points: J index reads per result element, the gradient once, the result write. effective_gb_s then
+        // tracks the K x J compare work, which compulsory_gb_s (each tensor once) does not show.
+        const TakeAlongAxisBackwardCensusShape& shape = c.take_along_axis_backward.value();
+        const uint64_t index_count = shape.indices_dims.at(shape.axis);
+        const uint64_t per_output = checkedAdd(
+            dataTypeBytes(c.output_dtype),
+            checkedMultiply(index_count, dataTypeBytes(shape.index_dtype), "take_along_axis_backward index reads"),
+            "take_along_axis_backward effective bytes per output");
+        return checkedAdd(checkedMultiply(output_elements, per_output, "take_along_axis_backward effective bytes"),
+                          checkedMultiply(numElements(shape.indices_dims), dataTypeBytes(shape.grad_dtype), "gradient bytes"),
+                          "take_along_axis_backward effective bytes per launch");
+    }
     uint64_t bytes_per_output = dataTypeBytes(c.output_dtype);
     for (DataType dtype : c.effective_input_dtypes) {
         bytes_per_output = checkedAdd(bytes_per_output, dataTypeBytes(dtype), "effective bytes per output");
@@ -1524,7 +1774,106 @@ class L2Evictor {
     return checkedMultiply(output_elements, bytes_per_output, "effective bytes per launch");
 }
 
-void initializeInput(const InputSpec& spec, Tensor& tensor, Stream& stream) {
+// Pseudo-random indices in [0, spec.index_bound), as spec.dtype's bytes. The same for every slot of a case.
+[[nodiscard]] std::vector<uint8_t> pseudoRandomIndexBytes(const InputSpec& spec) {
+    if (spec.dtype != DataType::UINT32 && spec.dtype != DataType::UINT64) {
+        throw std::runtime_error("index_bound requires a UINT32 or UINT64 input");
+    }
+    const uint64_t bound = spec.index_bound.value();
+    if (bound == 0 || (spec.dtype == DataType::UINT32 && bound - 1 > std::numeric_limits<uint32_t>::max())) {
+        throw std::runtime_error("index_bound must be non-zero and fit the index dtype");
+    }
+    const uint64_t count = numElements(spec.dimensions);
+    const uint64_t width = dataTypeBytes(spec.dtype);
+    std::vector<uint8_t> bytes(checkedMultiply(count, width, "index bytes"));
+    uint64_t state = 0x243F6A8885A308D3ULL;
+    for (uint64_t n = 0; n < count; ++n) {
+        // splitmix64
+        state += 0x9E3779B97F4A7C15ULL;
+        uint64_t z = state;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        z ^= z >> 31;
+        const uint64_t value = z % bound;
+        if (width == sizeof(uint32_t)) {
+            const uint32_t narrow = static_cast<uint32_t>(value);
+            std::memcpy(bytes.data() + n * width, &narrow, sizeof(narrow));
+        } else {
+            std::memcpy(bytes.data() + n * width, &value, sizeof(value));
+        }
+    }
+    return bytes;
+}
+
+// A take_along_axis_backward case's indices with no repeats within a fiber (CensusIndexPattern), as the index dtype's
+// bytes: each draw is the first J of a pseudo-random permutation of the K source elements. The same for every slot.
+[[nodiscard]] std::vector<uint8_t> distinctIndexBytes(const TakeAlongAxisBackwardCensusShape& shape) {
+    const TakeAlongAxisBackwardGeometry geometry =
+        takeAlongAxisBackwardGeometry(shape.indices_dims, shape.axis, shape.source_length);
+    const uint64_t source_length = geometry.source_length;
+    const uint64_t index_count = geometry.index_count;
+    if (index_count > source_length || source_length > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("distinct census indices need index_count <= source_length < 2^32");
+    }
+    if (shape.index_dtype != DataType::UINT32 && shape.index_dtype != DataType::UINT64) {
+        throw std::runtime_error("census indices must be UINT32 or UINT64");
+    }
+    const uint64_t width = dataTypeBytes(shape.index_dtype);
+    std::vector<uint8_t> bytes(checkedMultiply(numElements(shape.indices_dims), width, "index bytes"));
+    uint64_t state = 0x13198A2E03707344ULL;
+    std::vector<uint32_t> order(source_length);
+    const auto draw = [&] {
+        for (uint64_t k = 0; k < source_length; ++k) {
+            order[k] = static_cast<uint32_t>(k);
+        }
+        for (uint64_t j = 0; j < index_count; ++j) {
+            // splitmix64
+            state += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = state;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+            z ^= z >> 31;
+            std::swap(order[j], order[j + z % (source_length - j)]);
+        }
+    };
+    const auto put = [&](uint64_t o, uint64_t j, uint64_t i) {
+        const uint64_t entry = (o * index_count + j) * geometry.inner + i;
+        if (width == sizeof(uint32_t)) {
+            std::memcpy(bytes.data() + entry * width, &order[j], sizeof(uint32_t));
+        } else {
+            const uint64_t wide = order[j];
+            std::memcpy(bytes.data() + entry * width, &wide, sizeof(wide));
+        }
+    };
+    for (uint64_t o = 0; o < geometry.outer; ++o) {
+        if (shape.index_pattern == CensusIndexPattern::DistinctSharedAcrossInner) {
+            draw();
+        }
+        for (uint64_t i = 0; i < geometry.inner; ++i) {
+            if (shape.index_pattern == CensusIndexPattern::DistinctPerFiber) {
+                draw();
+            }
+            for (uint64_t j = 0; j < index_count; ++j) {
+                put(o, j, i);
+            }
+        }
+    }
+    return bytes;
+}
+
+// host_values: the bytes of each input that has them (index inputs), by name; zeros otherwise.
+void initializeInput(const InputSpec& spec,
+                     Tensor& tensor,
+                     Stream& stream,
+                     const std::unordered_map<std::string, std::vector<uint8_t>>& host_values) {
+    if (const auto it = host_values.find(spec.name); it != host_values.end()) {
+        if (it->second.size() != tensor.getArraySizeInBytes()) {
+            throw std::runtime_error("census host values do not match input '" + spec.name + "'");
+        }
+        checkCuda(cudaMemcpy(tensor.getMemPtr<void>(), it->second.data(), it->second.size(), cudaMemcpyHostToDevice),
+                  "cudaMemcpy(census index input)");
+        return;
+    }
     if (spec.scalar_u32_value.has_value()) {
         if (spec.dtype != DataType::UINT32 || numElements(spec.dimensions) != 1) {
             throw std::runtime_error("scalar_u32_value requires a one-element UINT32 tensor");
@@ -1536,18 +1885,24 @@ void initializeInput(const InputSpec& spec, Tensor& tensor, Stream& stream) {
                   "cudaMemcpy(census scalar u32)");
         return;
     }
+    if (spec.random_values) {
+        tensor.fillRandom(-1.0, 1.0, stream);
+        return;
+    }
     checkCuda(cudaMemsetAsync(tensor.getMemPtr<void>(), 0, tensor.getArraySizeInBytes(), stream.getStream()),
               "cudaMemsetAsync(census input)");
 }
 
-[[nodiscard]] std::unordered_map<std::string, Tensor> allocateInputs(const CensusCase& c,
-                                                                     const TensorPlacement& placement,
-                                                                     Stream& stream) {
+[[nodiscard]] std::unordered_map<std::string, Tensor> allocateInputs(
+    const CensusCase& c,
+    const TensorPlacement& placement,
+    Stream& stream,
+    const std::unordered_map<std::string, std::vector<uint8_t>>& host_values) {
     std::unordered_map<std::string, Tensor> inputs;
     inputs.reserve(c.inputs.size());
     for (const InputSpec& spec : c.inputs) {
         Tensor tensor(placement, TensorDescriptor(spec.dtype, spec.dimensions));
-        initializeInput(spec, tensor, stream);
+        initializeInput(spec, tensor, stream, host_values);
         inputs.emplace(spec.name, std::move(tensor));
     }
     return inputs;
@@ -1565,6 +1920,108 @@ void initializeInput(const InputSpec& spec, Tensor& tensor, Stream& stream) {
         throw std::runtime_error(c.name + " stamped plan did not expose exactly one compiled fused kernel");
     }
     return *fused.front();
+}
+
+// The row for a case's one production fused kernel.
+[[nodiscard]] KernelRow fusedKernelRow(const CensusCase& c, const StampedExecutionPlan& plan) {
+    // Runtime shape specialization (broadcast/indexed layouts in particular)
+    // can bind a different CompiledEquation into the stamped plan than the
+    // stage's cached flat fallback. Report the kernel that is actually timed.
+    const CompiledEquation& compiled = requireSingleStampedFusedKernel(plan, c);
+    KernelRow row;
+    row.kernel_name = compiled.kernel_name;
+    row.launch_kind = launchKindName(compiled.launch_kind);
+    row.selected_path = selectedPathName(c, compiled);
+    row.elements_per_thread = compiled.elements_per_thread;
+    row.packet_scalars = packetScalars(compiled);
+    row.input_packet_bytes = nominalInputPacketBytes(c, compiled);
+    row.output_packet_bytes = outputPacketBytes(c, compiled);
+    row.max_packet_bytes = maxNominalPacketBytes(c, compiled);
+    const LaunchGeometry geometry = launchGeometry(c, compiled);
+    row.grid_x = geometry.grid_x;
+    row.grid_y = geometry.grid_y;
+    row.grid_z = geometry.grid_z;
+    row.block_x = geometry.block_x;
+    row.block_y = geometry.block_y;
+    row.block_z = geometry.block_z;
+    row.registers_per_thread =
+        functionAttribute(compiled.kernel, CU_FUNC_ATTRIBUTE_NUM_REGS, "cuFuncGetAttribute(NUM_REGS)");
+    row.local_bytes_per_thread =
+        functionAttribute(compiled.kernel, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, "cuFuncGetAttribute(LOCAL_SIZE_BYTES)");
+    row.static_shared_bytes =
+        functionAttribute(compiled.kernel, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, "cuFuncGetAttribute(SHARED_SIZE_BYTES)");
+    row.device_runtime_extent = compiled.uses_device_runtime_extent;
+    if (compiled.uses_device_runtime_extent) {
+        row.runtime_extent_source = runtimeExtentSourceName(compiled.device_runtime_extent_source);
+        row.runtime_extent_occupancy_grid_blocks = compiled.device_runtime_extent_occupancy_grid_blocks;
+    }
+    return row;
+}
+
+// The row for a take_along_axis_backward case: its plan must be the one TakeAlongAxisBackward stage, whose launch the
+// kernel describes (describeTakeAlongAxisBackwardLaunch) for the stamped result.
+[[nodiscard]] KernelRow takeAlongAxisBackwardRow(const CensusCase& c, const StampedExecutionPlan& plan) {
+    const std::vector<std::string> stage_names = plan.stageKindNames();
+    if (stage_names.size() != 1 || stage_names.front() != "TakeAlongAxisBackward") {
+        throw std::runtime_error(c.name + " stamped plan is not exactly one TakeAlongAxisBackward stage");
+    }
+    const TakeAlongAxisBackwardCensusShape& shape = c.take_along_axis_backward.value();
+    const TakeAlongAxisBackwardGeometry geometry =
+        takeAlongAxisBackwardGeometry(shape.indices_dims, shape.axis, shape.source_length);
+    const Tensor result = plan.output("source_grad");
+    const TakeAlongAxisBackwardLaunchReport report = describeTakeAlongAxisBackwardLaunch(
+        shape.grad_dtype, shape.index_dtype, result.getMemPtr<void>(), c.output_dtype, geometry);
+
+    const bool walk = report.path == TakeAlongAxisBackwardPath::FiberWalk;
+    const bool block = report.path == TakeAlongAxisBackwardPath::BlockSums;
+    KernelRow row;
+    row.kernel_name = std::string(block  ? (geometry.inner == 1 ? "take_along_axis_backward_block_sums<"
+                                                                : "take_along_axis_backward_block_sums_rows<")
+                                  : walk ? "take_along_axis_backward_fiber_walk<"
+                                         : "take_along_axis_backward<") +
+                      dataTypeName(shape.grad_dtype) + "," + dataTypeName(c.output_dtype) + "," + dataTypeName(shape.index_dtype) + ">";
+    row.launch_kind = "take_along_axis_backward";
+    // Compare, inner == 1: a thread's elements are consecutive k sharing each index; otherwise consecutive i.
+    // FiberWalk: a zeroing launch (its stores are the ones described), then one thread a fiber; the grid is the walk's,
+    // and _entry_packets says its threads read four entries a load.
+    // BlockSums: one launch of blocks that each own _f<n> fibers (n x K x 4 bytes of dynamic shared memory, which the
+    // static_shared_bytes column does not count), _sm<m> of them on a multiprocessor at once by the occupancy
+    // calculation; no position width. Along an axis that is not the last (inner_runs) the n fibers are consecutive
+    // inner positions; _r<rows>_t<tiles> is a launch in tiles of that many of the K elements (grid_y is the tiles),
+    // whose blocks' shared memory is n x rows x 4 bytes.
+    row.selected_path = std::string(block ? "block_sums_" : walk ? "fiber_walk_" : "") +
+                        (geometry.inner == 1 ? "last_axis" : "inner_runs") +
+                        (block ? "_f" + std::to_string(report.block_fibers) +
+                                     (report.tiles > 1 ? "_r" + std::to_string(report.block_rows) + "_t" + std::to_string(report.tiles)
+                                                        : std::string()) +
+                                     "_sm" + std::to_string(report.blocks_per_multiprocessor)
+                               : std::string()) +
+                        (report.packet_entries ? "_entry_packets" : "") +
+                        (report.packet_stores ? "_packet_store" : "_element_store") +
+                        (block || report.narrow_positions ? "" : "_wide_positions");
+    row.elements_per_thread = report.elements_per_thread;
+    row.packet_scalars = report.elements_per_thread;
+    // Nominal, as for the fused rows: the source is never read; the indices and gradient are read once per j.
+    std::ostringstream input_packet_bytes;
+    bool first = true;
+    for (const InputSpec& input : c.inputs) {
+        if (!first) input_packet_bytes << '|';
+        first = false;
+        const bool unread = input.compulsory_elements.has_value() && input.compulsory_elements.value() == 0;
+        const uint64_t bytes = unread ? 0 : checkedMultiply(report.elements_per_thread, dataTypeBytes(input.dtype), "packet bytes");
+        input_packet_bytes << bytes;
+        row.max_packet_bytes = std::max(row.max_packet_bytes, bytes);
+    }
+    row.input_packet_bytes = input_packet_bytes.str();
+    row.output_packet_bytes = checkedMultiply(report.elements_per_thread, dataTypeBytes(c.output_dtype), "output packet bytes");
+    row.max_packet_bytes = std::max(row.max_packet_bytes, row.output_packet_bytes);
+    row.grid_x = report.grid_x;
+    row.grid_y = report.tiles;
+    row.block_x = report.block_x;
+    row.registers_per_thread = report.registers_per_thread;
+    row.local_bytes_per_thread = report.local_bytes_per_thread;
+    row.static_shared_bytes = report.static_shared_bytes;
+    return row;
 }
 
 [[nodiscard]] TimingSummary timePool(const std::vector<PoolSlot>& pool,
@@ -1634,7 +2091,7 @@ void initializeInput(const InputSpec& spec, Tensor& tensor, Stream& stream) {
                 << "Thor fused-kernel census\n\n"
                 << "Options:\n"
                 << "  --device=N                 CUDA device (default 0)\n"
-                << "  --family=NAME              run one family (dense, mixed, broadcast, mixed_broadcast, ragged, ragged_mixed, ragged_fp32_compute, ragged_broadcast, indexed, transpose, rope, fp8)\n"
+                << "  --family=NAME              run one family (dense, mixed, broadcast, mixed_broadcast, ragged, ragged_mixed, ragged_fp32_compute, ragged_broadcast, indexed, take_along_axis_backward, transpose, rope, fp8)\n"
                 << "  --case=SUBSTRING           run cases whose names contain SUBSTRING\n"
                 << "  --l2-multiple=N            rotating touched working set target / L2 (default 8)\n"
                 << "  --max-rotation-slots=N     cap stamped allocation rotation (default 64); smaller cases use untimed L2 eviction\n"
@@ -1726,27 +2183,45 @@ void runCase(const CensusCase& c,
         throw std::runtime_error(message.str());
     }
 
-    const Expression output = c.build_output();
-    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"out", output}}).physicalOutputs(), options.device);
+    const PhysicalOutputs forward_outputs = Expression::outputs({{"out", c.build_output()}}).physicalOutputs();
+    // A take_along_axis_backward case times the gradient autodiff builds for the forward's source.
+    const FusedEquation equation =
+        c.take_along_axis_backward.has_value()
+            ? FusedEquation::compile(forward_outputs, options.device).compileBackward({"source"}, "dy")
+            : FusedEquation::compile(forward_outputs, options.device);
 
+    std::unordered_map<std::string, std::vector<uint8_t>> host_values;
+    for (const InputSpec& spec : c.inputs) {
+        if (spec.index_bound.has_value()) {
+            const CensusIndexPattern pattern =
+                c.take_along_axis_backward.has_value() ? c.take_along_axis_backward->index_pattern : CensusIndexPattern::Random;
+            if (pattern == CensusIndexPattern::Random) {
+                host_values.emplace(spec.name, pseudoRandomIndexBytes(spec));
+            } else if (pattern != CensusIndexPattern::OneElement) {  // OneElement: the zeros an input starts as
+                host_values.emplace(spec.name, distinctIndexBytes(*c.take_along_axis_backward));
+            }
+        }
+    }
+    // A forced-path row: the kernel takes that path from here to the end of the row's timing.
+    std::optional<ThorImplementation::detail::ScopedTakeAlongAxisBackwardPath> forced_path;
+    if (c.take_along_axis_backward.has_value() && c.take_along_axis_backward->forced_path.has_value()) {
+        forced_path.emplace(c.take_along_axis_backward->forced_path.value());
+    }
     std::vector<PoolSlot> pool;
     pool.reserve(pool_slots);
     for (uint32_t slot_index = 0; slot_index < pool_slots; ++slot_index) {
-        std::unordered_map<std::string, Tensor> inputs = allocateInputs(c, placement, stream);
+        std::unordered_map<std::string, Tensor> inputs = allocateInputs(c, placement, stream, host_values);
         StampedExecutionPlan stamped = equation.stamp(inputs, stream);
         pool.push_back(PoolSlot{std::move(inputs), std::make_shared<StampedExecutionPlan>(std::move(stamped))});
     }
     stream.synchronize();
 
-    // Runtime shape specialization (broadcast/indexed layouts in particular)
-    // can bind a different CompiledEquation into the stamped plan than the
-    // stage's cached flat fallback. Report the kernel that is actually timed.
-    const CompiledEquation& compiled = requireSingleStampedFusedKernel(*pool.front().plan, c);
-    if (c.expected_elements_per_thread.has_value() &&
-        compiled.elements_per_thread != c.expected_elements_per_thread.value()) {
+    const KernelRow row = c.take_along_axis_backward.has_value() ? takeAlongAxisBackwardRow(c, *pool.front().plan)
+                                                                 : fusedKernelRow(c, *pool.front().plan);
+    if (c.expected_elements_per_thread.has_value() && row.elements_per_thread != c.expected_elements_per_thread.value()) {
         std::ostringstream message;
         message << c.name << " expected " << c.expected_elements_per_thread.value()
-                << " elements/thread but production dispatch selected " << compiled.elements_per_thread;
+                << " elements/thread but production dispatch selected " << row.elements_per_thread;
         throw std::runtime_error(message.str());
     }
 
@@ -1761,27 +2236,20 @@ void runCase(const CensusCase& c,
     const double compulsory_gb_s = static_cast<double>(compulsory_bytes) / (timing.median_ms * 1.0e6);
     const double pool_over_l2 = static_cast<double>(pool_touched_bytes) / static_cast<double>(l2_bytes);
     const double reuse_distance_over_l2 = static_cast<double>(reuse_distance_bytes) / static_cast<double>(l2_bytes);
-    const LaunchGeometry geometry = launchGeometry(c, compiled);
-    const int registers_per_thread =
-        functionAttribute(compiled.kernel, CU_FUNC_ATTRIBUTE_NUM_REGS, "cuFuncGetAttribute(NUM_REGS)");
-    const int local_bytes_per_thread =
-        functionAttribute(compiled.kernel, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, "cuFuncGetAttribute(LOCAL_SIZE_BYTES)");
-    const int static_shared_bytes =
-        functionAttribute(compiled.kernel, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, "cuFuncGetAttribute(SHARED_SIZE_BYTES)");
 
     std::cout << c.family << ',' << c.name << ',' << inputDTypesString(c) << ',' << dataTypeName(c.output_dtype) << ','
               << explicitComputeDTypeName(c) << ',' << expectedElementsPerThreadName(c) << ','
-              << inputShapesString(c) << ',' << dimensionsString(c.output_dimensions) << ',' << compiled.kernel_name << ','
-              << launchKindName(compiled.launch_kind) << ',' << selectedPathName(c, compiled) << ','
-              << compiled.elements_per_thread << ',' << packetScalars(compiled) << ','
-              << nominalInputPacketBytes(c, compiled) << ',' << outputPacketBytes(c, compiled) << ','
-              << maxNominalPacketBytes(c, compiled) << ','
-              << geometry.grid_x << ',' << geometry.grid_y << ',' << geometry.grid_z << ','
-              << geometry.block_x << ',' << geometry.block_y << ',' << geometry.block_z << ','
-              << registers_per_thread << ',' << local_bytes_per_thread << ',' << static_shared_bytes << ','
-              << (compiled.uses_device_runtime_extent ? 1 : 0) << ','
-              << (compiled.uses_device_runtime_extent ? runtimeExtentSourceName(compiled.device_runtime_extent_source) : "none") << ','
-              << (compiled.uses_device_runtime_extent ? compiled.device_runtime_extent_occupancy_grid_blocks : 0) << ','
+              << inputShapesString(c) << ',' << dimensionsString(c.output_dimensions) << ',' << row.kernel_name << ','
+              << row.launch_kind << ',' << row.selected_path << ','
+              << row.elements_per_thread << ',' << row.packet_scalars << ','
+              << row.input_packet_bytes << ',' << row.output_packet_bytes << ','
+              << row.max_packet_bytes << ','
+              << row.grid_x << ',' << row.grid_y << ',' << row.grid_z << ','
+              << row.block_x << ',' << row.block_y << ',' << row.block_z << ','
+              << row.registers_per_thread << ',' << row.local_bytes_per_thread << ',' << row.static_shared_bytes << ','
+              << (row.device_runtime_extent ? 1 : 0) << ','
+              << row.runtime_extent_source << ','
+              << row.runtime_extent_occupancy_grid_blocks << ','
               << pool_slots << ',' << pool_touched_bytes << ',' << std::fixed << std::setprecision(2) << pool_over_l2 << ','
               << reuse_distance_bytes << ',' << reuse_distance_over_l2 << ','
               << (needs_explicit_eviction ? "rotation_plus_eviction" : "rotation") << ',' << effective_bytes << ','
@@ -1844,7 +2312,9 @@ int main(int argc, char** argv) {
                   << "# max_packet_bytes is the largest nominal per-thread value packet among materialized inputs/output; the portable sm89/sm120 fused target is <=16 B.\n"
                   << "# cache_control=rotation means the intervening reuse distance itself is >= requested L2 multiple; rotation_plus_eviction adds an untimed device-read eviction pass before each timed sample.\n"
                   << "# runtime_extent_occupancy_grid_blocks is the device-wide resident-block ceiling stamped from the exact compiled kernel at 256 threads/block.\n"
-                  << "# each timing sample contains exactly one production fused-kernel launch; slot rotation/cache eviction occurs outside that event interval.\n";
+                  << "# each timing sample contains exactly one production fused-kernel launch (take_along_axis_backward: its own kernel, one launch on the Compare and BlockSums paths; on the FiberWalk path two, zero then walk, and a third that stores the sums of a result narrower than FP32); slot rotation/cache eviction occurs outside that event interval.\n"
+                  << "# take_along_axis_backward effective_bytes charges J index reads per result element plus the gradient and the result once: the Compare path's K x J work, kept for both paths so their rows compare; compulsory_gb_s is the rate against memory.\n"
+                  << "# take_along_axis_backward rows fill dy with random values; rows named _compare / _walk / _block force that path on a shape (a forced path that cannot run there falls back: kernel_name says what ran), the rest take the kernel's choice (kernel_name and selected_path say which).\n";
         std::cout << "family,case,input_dtypes,output_dtype,explicit_compute_dtype,expected_elements_per_thread,input_shapes,output_shape,kernel_name,launch_kind,selected_path,elements_per_thread,packet_scalars,input_packet_bytes,output_packet_bytes,max_packet_bytes,grid_x,grid_y,grid_z,block_x,block_y,block_z,registers_per_thread,local_bytes_per_thread,static_shared_bytes,device_runtime_extent,runtime_extent_source,runtime_extent_occupancy_grid_blocks,pool_slots,pool_touched_bytes,pool_over_l2,reuse_distance_bytes,reuse_distance_over_l2,cache_control,effective_bytes,compulsory_bytes,model_logical_bytes,median_ms,best_ms,worst_ms,effective_gb_s,compulsory_gb_s\n";
 
         size_t selected_count = 0;

@@ -2,8 +2,9 @@
 
 // The softmax stage family: dense softmax through classic cuDNN (stamp-local tensor descriptors in BuiltSoftmax) and
 // ragged softmax through CudnnRaggedSoftmax (Utilities/TensorOperations/DeepLearning). It holds the compiled payload,
-// the built descriptors and the stamped stage. Building (StampedEquation::buildSoftmax), the stamped stage's
-// definitions, the stamp functions and the payload's answers are SoftmaxStage.cpp.
+// the built descriptors and the stamped stage. Compiling (EquationCompiler::compileSoftmax), building
+// (StampedEquation::buildSoftmax), the stamped stage's definitions, the stamp functions and the payload's answers are
+// SoftmaxStage.cpp.
 
 #include <cstdint>
 #include <memory>
@@ -68,6 +69,7 @@ struct CompiledSoftmax : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 /**

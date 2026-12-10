@@ -5,10 +5,16 @@
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/ReduceMinMaxBackwardKernel.h"
 #include "Utilities/Expression/SegmentedBroadcastKernel.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+#include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
+
+// The compile functions came from EquationCompiler.cpp, which uses namespace std.
+using namespace std;
 
 namespace ThorImplementation {
 
@@ -489,6 +495,13 @@ void FusedEquation::StampContext::stampSegmentedReductionStage(const CompiledExe
     stampedStages.emplace_back(stampedSegmentedReduction, std::move(dependency_stage_indices), stage_flops);
 }
 
+void CompiledSegmentedReduction::stampStage(StageStampRequest& request) const {
+    request.context.stampSegmentedReductionStage(request.stage,
+                                                 request.stage_inputs,
+                                                 request.dependency_stage_indices,
+                                                 request.stage_flops);
+}
+
 void FusedEquation::StampContext::stampSegmentedBroadcastStage(const CompiledExecutionStage& stage,
                                                                std::vector<RuntimeInputValue>& stageInputs,
                                                                std::vector<uint32_t>& dependency_stage_indices,
@@ -530,6 +543,137 @@ void FusedEquation::StampContext::stampSegmentedBroadcastStage(const CompiledExe
     values[stageOutput.value_id] = outputTensor;
     producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
     stampedStages.emplace_back(stampedSegmentedBroadcast, std::move(dependency_stage_indices), stage_flops);
+}
+
+void CompiledSegmentedBroadcast::stampStage(StageStampRequest& request) const {
+    request.context.stampSegmentedBroadcastStage(request.stage,
+                                                 request.stage_inputs,
+                                                 request.dependency_stage_indices,
+                                                 request.stage_flops);
+}
+
+shared_ptr<CompiledSegmentedReduction> EquationCompiler::compileSegmentedReduction(const PhysicalExpression& expr) {
+    if (expr.numInputs() != 2) {
+        throw std::runtime_error("Segmented-reduction stage must have exactly two inputs: values and offsets.");
+    }
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Segmented-reduction stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isSegmentedReduceOp(node.op)) {
+        throw std::runtime_error("Segmented-reduction stage output node is not a supported segmented reduction op.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size()) {
+        throw std::runtime_error("Segmented-reduction node is missing values or offsets input.");
+    }
+
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    const ExprNode& offsets_node = expr.nodes[node.rhs];
+    if (input_node.op != ExprOp::INPUT || offsets_node.op != ExprOp::INPUT) {
+        throw std::runtime_error("Segmented-reduction stage inputs must be local INPUT nodes.");
+    }
+    if (!input_node.input_tensor_dtype.has_value() || !offsets_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("Segmented-reduction input nodes missing resolved input_tensor_dtype.");
+    }
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("Segmented-reduction node missing resolved output_dtype.");
+    }
+    if (!SegmentedReducer::isOffsetDataTypeSupported(offsets_node.input_tensor_dtype.value())) {
+        throw std::runtime_error("Expression segmented-reduction offsets dtype must be UINT32 or UINT64.");
+    }
+
+    const DataType input_dtype = input_node.input_tensor_dtype.value();
+    const DataType output_dtype = node.output_dtype.value();
+    if (!SegmentedReducer::isInputDataTypeSupported(input_dtype)) {
+        throw std::runtime_error("Expression segmented-reduction input dtype is not supported.");
+    }
+    // SegmentedReducer converts source storage to FP32 for accumulation and
+    // converts once to the configured output storage dtype.  Do not force an
+    // input materialization merely because a caller requests FP32 reduction
+    // statistics from FP8/FP16/BF16 ragged values.
+    try {
+        (void)SegmentedReducer(node.op == ExprOp::SEGMENTED_REDUCE_SUM ? ReductionOp::Sum :
+                                   node.op == ExprOp::SEGMENTED_REDUCE_MIN ? ReductionOp::Min :
+                                   node.op == ExprOp::SEGMENTED_REDUCE_MAX ? ReductionOp::Max : ReductionOp::Mean,
+                                   output_dtype)
+            .resolveOutputDataType(input_dtype);
+    } catch (const std::invalid_argument& e) {
+        throw std::runtime_error(std::string("Expression segmented-reduction output dtype is not supported: ") + e.what());
+    }
+    switch (node.op) {
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+            break;
+        default:
+            throw std::runtime_error("Unsupported segmented-reduction op.");
+    }
+
+    if (node.ragged_runtime_elements_per_value == 0) {
+        throw std::runtime_error("Expression segmented-reduction elements-per-value metadata must be non-zero.");
+    }
+
+    return make_shared<CompiledSegmentedReduction>(node.op,
+                                                   input_dtype,
+                                                   node.output_dtype.value(),
+                                                   offsets_node.input_tensor_dtype.value(),
+                                                   node.ragged_runtime_elements_per_value);
+}
+
+shared_ptr<CompiledSegmentedBroadcast> EquationCompiler::compileSegmentedBroadcast(const PhysicalExpression& expr) {
+    if (expr.numInputs() != 2) {
+        throw std::runtime_error("Segmented-broadcast stage must have exactly two inputs.");
+    }
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Segmented-broadcast stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isSegmentedBroadcastOp(node.op)) {
+        throw std::runtime_error("Segmented-broadcast stage output node is not SEGMENTED_BROADCAST.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size()) {
+        throw std::runtime_error("Segmented-broadcast node is missing per-segment values or offsets input.");
+    }
+    if (node.ragged_runtime_max_active_values == 0 || node.ragged_runtime_elements_per_value == 0) {
+        throw std::runtime_error("Segmented-broadcast node is missing packed output-capacity metadata.");
+    }
+
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    const ExprNode& offsets_node = expr.nodes[node.rhs];
+    if (input_node.op != ExprOp::INPUT || offsets_node.op != ExprOp::INPUT) {
+        throw std::runtime_error("Segmented-broadcast stage inputs must be local INPUT nodes.");
+    }
+    if (!input_node.input_tensor_dtype.has_value() || !offsets_node.input_tensor_dtype.has_value() || !node.output_dtype.has_value()) {
+        throw std::runtime_error("Segmented-broadcast stage is missing resolved dtypes.");
+    }
+    if (!isCanonicalRowPartitionOffsetDataType(offsets_node.input_tensor_dtype.value())) {
+        throw std::runtime_error("Segmented-broadcast offsets dtype must be UINT32 or UINT64.");
+    }
+    if (input_node.input_tensor_dtype.value() != node.output_dtype.value()) {
+        throw std::runtime_error("Segmented-broadcast input and output dtypes must match.");
+    }
+
+    switch (node.output_dtype.value()) {
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
+        case DataType::FP16:
+        case DataType::BF16:
+        case DataType::FP32:
+        case DataType::FP64:
+            break;
+        default:
+            throw std::runtime_error("Segmented-broadcast requires a floating expression dtype.");
+    }
+
+    return make_shared<CompiledSegmentedBroadcast>(input_node.input_tensor_dtype.value(),
+                                                   node.output_dtype.value(),
+                                                   offsets_node.input_tensor_dtype.value(),
+                                                   node.ragged_runtime_max_active_values,
+                                                   node.ragged_runtime_elements_per_value,
+                                                   node.segmented_broadcast_normalize_by_length);
 }
 
 }  // namespace ThorImplementation

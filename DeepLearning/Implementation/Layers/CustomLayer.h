@@ -19,6 +19,9 @@
 #include <vector>
 
 namespace ThorImplementation {
+
+// The embedding backward for one trainable table (Layers/NeuralNetwork/EmbeddingTableBackward.h).
+class EmbeddingTableBackward;
 class Loss;
 
 class CustomLayer : public TrainableLayer {
@@ -190,6 +193,21 @@ class CustomLayer : public TrainableLayer {
                                  uint32_t rowPartitionInputPort,
                                  std::optional<uint64_t> capacityRows = std::nullopt);
 
+    // The plans application 0 runs, for benchmarks that time the kernels production stamps
+    // (benchmarks/ConvolutionProductionBenchmark.cpp): the forward of the active training variant (evaluation: the
+    // variant validation and inference run), and the backward training executes (the generic shared backward that
+    // clears its gradients, else the native shared one, else the error backward) with the runtime scalars its fused
+    // optimizer update took on the last pass. Falls back to the only variant when the wanted one is not stamped; null
+    // plans where none is (before the layer compiles). Running a plan directly skips the layer's per-pass work (events,
+    // the pre-forward hook, row-partition host state, the optimizer's scalars for this step), so run the layer once on
+    // the same inputs first, and run each plan on its stamping stream.
+    struct StampedPlansForDiagnostics {
+        std::shared_ptr<StampedExecutionPlan> forward;
+        std::shared_ptr<StampedExecutionPlan> backward;
+        std::unordered_map<std::string, float> backward_runtime_scalars;
+    };
+    [[nodiscard]] StampedPlansForDiagnostics stampedPlansForDiagnostics(bool evaluation = false) const;
+
    protected:
 
     // Internal specializations may add structural expression inputs whose reserved
@@ -314,6 +332,29 @@ class CustomLayer : public TrainableLayer {
         std::string namePrefix;
     };
 
+    // A trainable parameter that is the table of an EMBEDDING_LOOKUP in the layer's expression. It trains as an
+    // Embedding layer's weights do: AutoDiff routes the lookup's gradient (AutoDiff.h, EmbeddingTableGradientRoute) to
+    // Thor's embedding backward, which reduces the gradient rows by index and applies the optimizer's update to the
+    // rows hit. No dense [vocabulary_size, embedding_dim] gradient is built, and the optimizer has no dense buffer.
+    struct EmbeddingTableTraining {
+        std::string parameterName;
+        std::shared_ptr<EmbeddingTableBackward> backward;
+        // The lookup's gradient is one of the application's error inputs itself (the lookup is a layer output), not
+        // an output of the backward plan. Where the backward tensor pool shares that error input, the application's
+        // compute stream waits for the embedding backward's read before its completion event (see backward()).
+        bool readsErrorInput = false;
+        uint64_t errorInputTensorId = 0;
+        // The lookup gradient when the backward plan writes it; kept with the route so the plan's output stays alive.
+        std::optional<Tensor> lookupGradient;
+        bool launchedThisPass = false;
+        Event lookupGradientReadyEvent;  // readsErrorInput: the error input is ready on the compute stream
+        Event doneEvent;                 // readsErrorInput, pooled: the embedding backward has read it
+        // The embedding backward's logical bytes for a whole batch (embeddingTableBackwardLogicalBytes), and the
+        // indices' leading extent, the batch they scale with.
+        uint64_t logicalByteCount = 0;
+        uint64_t logicalBatchExtent = 0;
+    };
+
     struct StampedExecutionVariant {
         std::shared_ptr<StampedExecutionPlan> forward;
         std::shared_ptr<StampedExecutionPlan> backwardError;
@@ -333,6 +374,9 @@ class CustomLayer : public TrainableLayer {
         std::optional<BackwardBuildResult> genericSharedBackwardClearBuild;
         std::optional<BackwardBuildResult> genericSharedBackwardAccumulateBuild;
         GradientAccumulationTargets genericSharedBackwardAccumulateWrtNames;
+
+        // The embedding tables this variant's backward trains (one per routed table parameter).
+        std::vector<EmbeddingTableTraining> embeddingTableTrainings;
 
         std::unordered_set<std::string> optimizerUpdateFusedParameterNames;
         // Logical model-work accounting excludes optimizer updates and parameter
@@ -436,6 +480,11 @@ class CustomLayer : public TrainableLayer {
     bool hasConnectedUpstreamErrorOutput() const;
     void recordEffectiveParameterBatchSizeForApplication(uint32_t applicationIndex, uint32_t batchSize);
     bool canFuseOptimizerUpdatesForApplication(uint32_t applicationIndex) const;
+    // Finds the trainable parameters that are an EMBEDDING_LOOKUP's table in the application's expression
+    // (embeddingTableParameterNames).
+    void findEmbeddingTableParameters(uint32_t applicationIndex);
+    // What the embedding-table route covers so far; anything else is refused by name.
+    void requireEmbeddingTableRouteSupport(uint32_t applicationIndex);
     bool applicationHasConditionalBackwardVariant(uint32_t applicationIndex) const;
     bool applicationHasFusedCustomLossGradient(uint32_t applicationIndex) const;
     StampedExecutionVariant& stampedVariant(uint32_t applicationIndex, DynamicExpressionVariantId variantId);
@@ -500,6 +549,14 @@ class CustomLayer : public TrainableLayer {
     DynamicExpressionVariantId activeTrainingVariantId = kPrimaryDynamicExpressionVariant;
 
     std::vector<PackedRowsInputPort> packedRowsInputPorts;
+
+    // The trainable parameters that are an EMBEDDING_LOOKUP's table (EmbeddingTableTraining). Their optimizers are not
+    // compiled the dense way.
+    std::unordered_set<std::string> embeddingTableParameterNames;
+
+    // The compiled plans no longer match the layer (an error input was replaced or a loss gradient registered after
+    // compile): the next forward compiles again first. compileImpl() clears it.
+    bool recompileBeforeNextForward = false;
 
     bool clearGradientFirstThisBackwardPass = false;
 

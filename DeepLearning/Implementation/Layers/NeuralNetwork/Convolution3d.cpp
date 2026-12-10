@@ -32,13 +32,13 @@ class Conv3dWeightsParameter : public PhysicalParameter {
 
         const auto& inputDims = inputTensor.getDimensions();
         if (inputDims.size() != 5) {
-            throw std::runtime_error("Convolution3d weights require 5D NCDHW feature input tensor.");
+            throw std::runtime_error("Convolution3d weights require a 5D [N, D, H, W, C] feature input tensor.");
         }
 
-        if (groups == 0 || inputDims[1] % groups != 0 || numOutputChannels % groups != 0)
+        if (groups == 0 || inputDims[4] % groups != 0 || numOutputChannels % groups != 0)
             throw std::runtime_error("Convolution3d parameter storage requires input/output channels divisible by groups.");
         TensorDescriptor descriptor(
-            resolvedDataType, {numOutputChannels, inputDims[1] / groups, filterDepth, filterHeight, filterWidth});
+            resolvedDataType, {numOutputChannels, filterDepth, filterHeight, filterWidth, inputDims[4] / groups});
         storage = Tensor(inputTensor.getPlacement(), descriptor);
     }
 
@@ -123,34 +123,34 @@ DynamicExpression Convolution3d::buildExpression(bool hasBias,
         THOR_THROW_IF_FALSE(wTensor.getPlacement() == placement);
 
         if (featureInputTensor.getDimensions().size() != 5) {
-            throw std::runtime_error("Convolution3d expects feature_input to be 5D NCDHW.");
+            throw std::runtime_error("Convolution3d expects feature_input to be 5D [N, D, H, W, C].");
         }
         if (wTensor.getDimensions().size() != 5) {
-            throw std::runtime_error("Convolution3d expects weights to be 5D KCDHW.");
+            throw std::runtime_error("Convolution3d expects weights to be 5D [K, T, R, S, C/groups].");
         }
-        if (groups == 0 || featureInputTensor.getDimensions()[1] != wTensor.getDimensions()[1] * groups ||
+        if (groups == 0 || featureInputTensor.getDimensions()[4] != wTensor.getDimensions()[4] * groups ||
             wTensor.getDimensions()[0] % groups != 0) {
             throw std::runtime_error("Convolution3d grouped channel geometry is invalid.");
         }
         THOR_THROW_IF_FALSE(featureInputTensor.getPlacement() == placement);
 
         const uint64_t expectedOutputDepth =
-            (featureInputTensor.getDimensions()[2] + 2 * padD - wTensor.getDimensions()[2]) / strideD + 1;
+            (featureInputTensor.getDimensions()[1] + 2 * padD - wTensor.getDimensions()[1]) / strideD + 1;
         const uint64_t expectedOutputRows =
-            (featureInputTensor.getDimensions()[3] + 2 * padH - wTensor.getDimensions()[3]) / strideH + 1;
+            (featureInputTensor.getDimensions()[2] + 2 * padH - wTensor.getDimensions()[2]) / strideH + 1;
         const uint64_t expectedOutputCols =
-            (featureInputTensor.getDimensions()[4] + 2 * padW - wTensor.getDimensions()[4]) / strideW + 1;
+            (featureInputTensor.getDimensions()[3] + 2 * padW - wTensor.getDimensions()[3]) / strideW + 1;
 
         if (outputs.contains("feature_output")) {
             const Tensor& featureOutputTensor = outputs.at("feature_output");
             if (featureOutputTensor.getDimensions().size() != 5) {
-                throw std::runtime_error("Convolution3d expects feature_output to be 5D NCDHW.");
+                throw std::runtime_error("Convolution3d expects feature_output to be 5D [N, D, H, W, K].");
             }
             if (featureOutputTensor.getDimensions()[0] != featureInputTensor.getDimensions()[0] ||
-                featureOutputTensor.getDimensions()[1] != wTensor.getDimensions()[0] ||
-                featureOutputTensor.getDimensions()[2] != expectedOutputDepth ||
-                featureOutputTensor.getDimensions()[3] != expectedOutputRows ||
-                featureOutputTensor.getDimensions()[4] != expectedOutputCols) {
+                featureOutputTensor.getDimensions()[1] != expectedOutputDepth ||
+                featureOutputTensor.getDimensions()[2] != expectedOutputRows ||
+                featureOutputTensor.getDimensions()[3] != expectedOutputCols ||
+                featureOutputTensor.getDimensions()[4] != wTensor.getDimensions()[0]) {
                 throw std::runtime_error("Convolution3d feature_output shape does not match the implied convolution output shape.");
             }
             THOR_THROW_IF_FALSE(featureOutputTensor.getPlacement() == placement);
@@ -174,7 +174,7 @@ DynamicExpression Convolution3d::buildExpression(bool hasBias,
             }
 
             const DataType biasDType = bTensor.getDescriptor().getDataType();
-            auto b = Expression::input("biases", biasDType, biasDType).unsqueeze({0, 2, 3, 4});
+            auto b = Expression::input("biases", biasDType, biasDType).unsqueeze({0, 1, 2, 3});
             fout = fout + b;
         }
 

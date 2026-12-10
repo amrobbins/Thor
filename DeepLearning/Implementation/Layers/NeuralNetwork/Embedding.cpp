@@ -215,13 +215,6 @@ void Embedding::compileImpl() {
                 if (!parameter->hasOptimizer()) {
                     throw std::invalid_argument("Embedding trainable weights require an optimizer.");
                 }
-                std::shared_ptr<Optimizer> optimizer = parameter->getOptimizer();
-                if (!optimizer->supportsSparseRowGradients()) {
-                    throw std::invalid_argument(
-                        "Embedding weights produce reduced sparse row gradients, but the attached optimizer does not support sparse row "
-                        "gradients. Dense-gradient fallback is intentionally forbidden.");
-                }
-
                 if (numBackwardConnections != 1) {
                     throw std::invalid_argument(
                         "Embedding sparse-gradient reduction currently supports exactly one backward connection. Multiple backward "
@@ -244,58 +237,18 @@ void Embedding::compileImpl() {
                     THOR_THROW_IF_FALSE(aFeatureInput.has_value());
                 }
 
-                const Tensor storage = parameter->getStorage().value();
-                const uint64_t maxSparseRows = std::min<uint64_t>(aFeatureInput.value().getTotalNumElements(), vocabularySize);
-                if (!optimizer->supportsSparseRowUpdateFusion()) {
-                    throw std::invalid_argument(
-                        "Embedding production training requires an optimizer with fused sparse-row update support. The legacy "
-                        "materialized SparseRowGradient update path has been removed from Embedding.");
-                }
-                if (!supportsEmbeddingSparseGradientFusedSparseRowUpdate(embeddingDim)) {
-                    throw std::invalid_argument(
-                        "Embedding production training requires fused sparse-row update support for embedding_dim=" +
-                        std::to_string(embeddingDim) + ". The legacy materialized SparseRowGradient update path has been removed from "
-                        "Embedding.");
-                }
-
-                weightsSparseGradient = optimizer->compileSparseRows(storage, maxSparseRows, gradientUpdateStream.value());
-                THOR_THROW_IF_FALSE(weightsSparseGradient.has_value());
-
-                SparseRowOptimizerExpression updateExpression =
-                    optimizer->toSparseRowUpdateExpression(storage, weightsSparseGradient.value());
-                if (isRagged()) {
-                    weightsSparseGradientProducer = prepareEmbeddingSparseGradientWithSparseRowUpdateRagged(
-                        aFeatureInput.value(),
-                        aErrorInput.value(),
-                        weightsSparseGradient.value(),
-                        updateExpression.outputs,
-                        updateExpression.inputs,
-                        updateExpression.indexedOutputs,
-                        paddingIndex,
-                        raggedRuntimeExtents[trainingApplication]);
-                } else {
-                    weightsSparseGradientProducer = prepareEmbeddingSparseGradientWithSparseRowUpdate(aFeatureInput.value(),
-                                                                                                      aErrorInput.value(),
-                                                                                                      weightsSparseGradient.value(),
-                                                                                                      updateExpression.outputs,
-                                                                                                      updateExpression.inputs,
-                                                                                                      updateExpression.indexedOutputs,
-                                                                                                      paddingIndex);
-                }
-
-                weightsSparseGradientCapturedGraph.emplace(placement.getDeviceNum());
-                CudaGraphCaptureBuilder builder(gradientUpdateStream.value());
-                capturePreparedEmbeddingSparseGradientWithSparseRowUpdateRuntimeScalarStorage(builder,
-                                                                                              *weightsSparseGradientProducer,
-                                                                                              aFeatureInput.value(),
-                                                                                              aErrorInput.value(),
-                                                                                              weightsSparseGradient.value(),
-                                                                                              weightsSparseGradientCapturedGraph.value());
-                weightsSparseGradientGraphExecutable.emplace(
-                    endCaptureAndInstantiatePreparedEmbeddingSparseGradientGraph(builder,
-                                                                                 weightsSparseGradientCapturedGraph.value(),
-                                                                                 gradientUpdateStream.value()));
-                weightsSparseGradientCapturedGraph->uploadTargetNodes(gradientUpdateStream.value());
+                // The table's backward: the gradient rows reduced by index, fused with the optimizer's update of the
+                // rows hit (EmbeddingTableBackward.h). It refuses an optimizer that can't do that.
+                weightsBackward = std::make_unique<EmbeddingTableBackward>(
+                    aFeatureInput.value(),
+                    aErrorInput.value(),
+                    parameter->getStorage().value(),
+                    parameter->getOptimizer(),
+                    vocabularySize,
+                    embeddingDim,
+                    paddingIndex,
+                    gradientUpdateStream.value(),
+                    isRagged() ? &raggedRuntimeExtents[trainingApplication] : nullptr);
             }
         }
     }
@@ -314,10 +267,7 @@ void Embedding::cleanup() {
     raggedCurrentValidExampleCounts.clear();
     raggedBatchCardinalitySet.clear();
     raggedOffsetsReadyEvents.clear();
-    weightsSparseGradientProducer.reset();
-    weightsSparseGradient.reset();
-    weightsSparseGradientCapturedGraph.reset();
-    weightsSparseGradientGraphExecutable.reset();
+    weightsBackward.reset();
     TrainableLayer::cleanup();
 }
 
@@ -623,28 +573,19 @@ uint64_t Embedding::logicalByteCountBackward(uint64_t validExampleCount) {
 
     uint64_t bytes = 0;
     const bool producesWeightGradient = !isInferenceOnly() && parameters[0]->isTrainingEnabled();
-    const uint64_t weightElementBytes =
-        static_cast<uint64_t>(TensorDescriptor::getElementSizeInBytes(weightsDataType));
     for (size_t i = 0; i < errorInputs.size(); ++i) {
         if (!errorInputs[i].has_value()) continue;
-        bytes = checkedLogicalByteAdd(bytes, errorInputs[i]->getArraySizeInBytes(), "Embedding backward");
-        if (i >= featureInputs.size() || !featureInputs[i].has_value()) continue;
-        const Tensor& indices = featureInputs[i].value();
-        bytes = checkedLogicalByteAdd(bytes, indices.getArraySizeInBytes(), "Embedding backward");
-        if (producesWeightGradient) {
-            const uint64_t lookupElements = indices.getTotalNumElements();
-            if (embeddingDim != 0 && lookupElements > std::numeric_limits<uint64_t>::max() / embeddingDim) {
-                throw std::runtime_error("Embedding backward selected-gradient element count overflow.");
-            }
-            const uint64_t selectedGradientElements = lookupElements * embeddingDim;
-            if (weightElementBytes != 0 && selectedGradientElements > std::numeric_limits<uint64_t>::max() / weightElementBytes) {
-                throw std::runtime_error("Embedding backward selected-gradient byte count overflow.");
-            }
-            // The sparse row ids are representation metadata. The logical
-            // parameter-gradient result is the selected gradient values keyed
-            // by the already-consumed index operand.
+        const bool hasIndices = i < featureInputs.size() && featureInputs[i].has_value();
+        if (hasIndices && producesWeightGradient) {
             bytes = checkedLogicalByteAdd(
-                bytes, selectedGradientElements * weightElementBytes, "Embedding backward");
+                bytes,
+                embeddingTableBackwardLogicalBytes(featureInputs[i].value(), errorInputs[i].value(), weightsDataType, embeddingDim),
+                "Embedding backward");
+            continue;
+        }
+        bytes = checkedLogicalByteAdd(bytes, errorInputs[i]->getArraySizeInBytes(), "Embedding backward");
+        if (hasIndices) {
+            bytes = checkedLogicalByteAdd(bytes, featureInputs[i]->getArraySizeInBytes(), "Embedding backward");
         }
     }
     return bytes;
@@ -702,16 +643,8 @@ void Embedding::backward(std::optional<Tensor> errorInput, uint32_t batchSize) {
         THOR_THROW_IF_FALSE(valuesSlot < errorInputReadyEvents.size());
         streams[valuesSlot].putEvent(errorInputReadyEvents[valuesSlot]);
         gradientUpdateStream.value().waitEvent(errorInputReadyEvents[valuesSlot]);
-        THOR_THROW_IF_FALSE(weightsSparseGradient.has_value());
-        THOR_THROW_IF_FALSE(weightsSparseGradientProducer != nullptr);
-        THOR_THROW_IF_FALSE(weightsSparseGradientGraphExecutable.has_value());
-        THOR_THROW_IF_FALSE(weightsSparseGradientCapturedGraph.has_value());
-        updateCapturedEmbeddingSparseGradientSparseRowUpdateRuntimeScalars(
-            *weightsSparseGradientProducer,
-            weightsSparseGradientCapturedGraph.value(),
-            weightsSparseGradientGraphExecutable.value(),
-            parameters[0]->getOptimizer()->sparseRowUpdateRuntimeScalars(batchSize * numBackwardConnections));
-        weightsSparseGradientGraphExecutable->launch(gradientUpdateStream.value());
+        THOR_THROW_IF_FALSE(weightsBackward != nullptr);
+        weightsBackward->launch(batchSize * numBackwardConnections, gradientUpdateStream.value());
     }
 
     numBackwardConnectionsMade += 1;

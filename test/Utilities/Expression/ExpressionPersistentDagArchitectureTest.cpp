@@ -3567,8 +3567,8 @@ TEST(ExpressionPersistentDagInvariant, Convolution2dGeluBuildsOneBackwardDataVjp
         {"input"},
         std::optional<std::string>{"dy"},
         std::unordered_map<std::string, std::vector<uint64_t>>{
-            {"input", {1, 2, 5, 5}},
-            {"filter", {3, 2, 3, 3}},
+            {"input", {1, 5, 5, 2}},
+            {"filter", {3, 3, 3, 2}},
         });
     const PhysicalOutputs& backward = backward_build.outputs;
     EXPECT_FALSE(backward_build.forward_value_requirements.empty());
@@ -3606,8 +3606,8 @@ TEST(ExpressionPersistentDagInvariant, Convolution3dGeluBuildsOneBackwardDataVjp
         {"input"},
         std::optional<std::string>{"dy"},
         std::unordered_map<std::string, std::vector<uint64_t>>{
-            {"input", {1, 2, 4, 5, 5}},
-            {"filter", {3, 2, 3, 3, 3}},
+            {"input", {1, 4, 5, 5, 2}},
+            {"filter", {3, 3, 3, 3, 2}},
         });
     const PhysicalOutputs& backward = backward_build.outputs;
     EXPECT_FALSE(backward_build.forward_value_requirements.empty());
@@ -3789,7 +3789,7 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution2dUsesOneProducerVj
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
-                                  .dimensions({channels, height, width})
+                                  .dimensions({height, width, channels})
                                   .dataType(DataType::FP32)
                                   .build();
     Api::GradientRivet input_rivet =
@@ -3821,7 +3821,7 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution2dUsesOneProducerVj
     ASSERT_NE(fixture.physical_layer, nullptr);
 
     Impl::Tensor feature_input_host(
-        persistentDagCpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batch_size, channels, height, width}));
+        persistentDagCpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batch_size, height, width, channels}));
     persistentDagFillFp32Tensor(feature_input_host, 0.125f);
     Impl::resetExpressionTestExecutionCounters();
     runPersistentDagForward(fixture, feature_input_host, batch_size);
@@ -3864,7 +3864,7 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution3dUsesOneProducerVj
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
-                                  .dimensions({channels, depth, height, width})
+                                  .dimensions({depth, height, width, channels})
                                   .dataType(DataType::FP32)
                                   .build();
     Api::GradientRivet input_rivet =
@@ -3898,7 +3898,7 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution3dUsesOneProducerVj
 
     Impl::Tensor feature_input_host(
         persistentDagCpuPlacement,
-        Impl::TensorDescriptor(DataType::FP32, {batch_size, channels, depth, height, width}));
+        Impl::TensorDescriptor(DataType::FP32, {batch_size, depth, height, width, channels}));
     persistentDagFillFp32Tensor(feature_input_host, 0.125f);
     Impl::resetExpressionTestExecutionCounters();
     runPersistentDagForward(fixture, feature_input_host, batch_size);

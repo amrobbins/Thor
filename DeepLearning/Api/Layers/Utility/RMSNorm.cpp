@@ -9,6 +9,7 @@
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/ExpressionInternal.h"
+#include "Utilities/Expression/ReshapeSinking.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.h"
 
 #include <cstddef>
@@ -319,6 +320,11 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
                 }
             }
 
+            // On a dense input the epilogue runs on the input's shape (LayerEpilogue's note); a ragged input's packed
+            // values have none, so there it runs on them and must be pointwise (refused when the layer is built).
+            const bool epilogueOnPublicShape = epilogue.has_value() && !rowPartitionTensor.has_value();
+            // Whether fout comes back in the input's shape rather than the [rows, hidden] view.
+            bool foutInInputShape = false;
             Expression fout = [&]() -> Expression {
                 if (useCudnnSwishFusion) {
                     Expression fused = Expression::rmsNorm(fin,
@@ -356,6 +362,17 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
                                                           packedRowCapacity);
                 if (!epilogue.has_value()) {
                     return rmsNorm;
+                }
+                if (epilogueOnPublicShape) {
+                    // Unfold, then run the epilogue as written, on its input-shape auxiliaries.
+                    // sinkReshapesBelowPointwiseOps moves a pointwise epilogue back onto [rows, hidden] before the
+                    // expression is compiled. The build checked the epilogue keeps the input's shape for a batch of 2;
+                    // this checks it for the real batch.
+                    LayerEpilogue::validateShapePreserving(
+                        RMSNorm::makeEpilogueDefinition(epilogue.value(), epilogueAuxInputNames), originalInputDims, "RMSNorm");
+                    foutInInputShape = true;
+                    return RMSNorm::applyEpilogue(needsFlattenedExpressionView ? rmsNorm.reshape(originalInputDims) : rmsNorm,
+                                                  epilogue.value());
                 }
 
                 if (rowPartitionTensor.has_value()) {
@@ -418,7 +435,7 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
                 }
                 return RMSNorm::applyEpilogue(rmsNorm, effectiveEpilogue);
             }();
-            if (needsFlattenedExpressionView) {
+            if (needsFlattenedExpressionView && !foutInInputShape) {
                 fout = fout.reshape(originalInputDims);
             }
             fout = fout.withOutputDType(inputDataType);
@@ -439,7 +456,9 @@ ThorImplementation::DynamicExpression buildRmsNormExpression(ThorImplementation:
             }
 
             return DynamicExpressionBuild{
-                .equation = std::make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
+                .equation = std::make_shared<FusedEquation>(FusedEquation::compile(
+                    ThorImplementation::sinkReshapesBelowPointwiseOps(expressionOutputs.physicalOutputs(), stampInputs),
+                    placement.getDeviceNum())),
                 .stamp_inputs = std::move(stampInputs),
                 .tensor_scalar_inputs = {},
                 .preallocated_outputs = outputs,
@@ -800,6 +819,14 @@ void RMSNorm::Builder::verifyConfig() const {
         if (_featureInputs[i].getDimensions() != inputDims) {
             throw invalid_argument("RMSNorm all feature inputs must have the same dimensions.");
         }
+    }
+    if (_epilogue.has_value()) {
+        // A ragged input's epilogue must be pointwise; a dense one must keep the input's shape
+        // (LayerEpilogue::validateForFoldingLayer).
+        LayerEpilogue::validateForFoldingLayer(RMSNorm::makeEpilogueDefinition(_epilogue.value(), epilogueAuxInputNames()),
+                                               !_raggedFeatureInputs.empty(),
+                                               LayerEpilogue::withBuildCheckBatch(inputDims),
+                                               "RMSNorm");
     }
     if (!_raggedFeatureInputs.empty()) {
         if (_raggedFeatureInputs.size() != _featureInputs.size()) {
@@ -1227,6 +1254,12 @@ void RMSNorm::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const
         }
     } else if (!layer.raggedEpilogueInputBindings.empty()) {
         throw runtime_error("RMSNorm dense serialized epilogue inputs cannot contain ragged metadata.");
+    }
+    if (epilogue.has_value() && !layer.featureInputs.empty()) {
+        LayerEpilogue::validateForFoldingLayer(makeEpilogueDefinition(epilogue.value(), auxInputNames),
+                                               useRagged,
+                                               LayerEpilogue::withBuildCheckBatch(layer.featureInputs.front().getDimensions()),
+                                               "RMSNorm");
     }
     for (uint32_t i = 0; i < layer.featureInputs.size(); ++i) {
         layer.outputTensorFromInputTensor[layer.featureInputs[i]] = layer.featureOutputs[i];

@@ -180,8 +180,8 @@ def test_flop_count_convolution_forward():
     eq = ex.compile(expr, device_num=0)
 
     inputs = {
-        "x": _gpu_tensor([2, 3, 5, 6], dtype=thor.DataType.fp16),  # N, C, H, W
-        "w": _gpu_tensor([4, 3, 3, 2], dtype=thor.DataType.fp16),  # K, C, R, S
+        "x": _gpu_tensor([2, 5, 6, 3], dtype=thor.DataType.fp16),  # N, H, W, C
+        "w": _gpu_tensor([4, 3, 2, 3], dtype=thor.DataType.fp16),  # K, R, S, C
     }
 
     # Output dims:

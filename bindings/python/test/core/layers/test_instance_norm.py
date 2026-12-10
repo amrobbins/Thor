@@ -32,7 +32,7 @@ def _cpu_tensor(values: np.ndarray, dtype: thor.DataType) -> thor.physical.Physi
 
 def _instance_norm_reference(x: np.ndarray, epsilon: float) -> np.ndarray:
     x32 = x.astype(np.float32)
-    axes = tuple(range(2, x32.ndim))
+    axes = tuple(range(1, x32.ndim - 1))  # channels-last [N, spatial..., C]: normalize over the spatial axes
     mean = np.mean(x32, axis=axes, keepdims=True)
     variance = np.mean((x32 - mean) * (x32 - mean), axis=axes, keepdims=True)
     return (x32 - mean) / np.sqrt(variance + np.float32(epsilon))
@@ -66,7 +66,7 @@ def _run_instance_norm_network(values: np.ndarray, feature_dims, dtype: thor.Dat
 
 def test_instance_norm_constructs_and_output_preserves_shape_dtype():
     n = _net()
-    x = _input_tensor(n, [8, 16, 16], thor.DataType.fp16)
+    x = _input_tensor(n, [16, 16, 8], thor.DataType.fp16)
 
     inn = thor.layers.InstanceNorm(n, x)
 
@@ -83,7 +83,7 @@ def test_instance_norm_constructs_and_output_preserves_shape_dtype():
 
 def test_instance_norm_accepts_1d_spatial_input_and_serializes():
     n = _net()
-    x = _input_tensor(n, [8, 32], thor.DataType.bf16)
+    x = _input_tensor(n, [32, 8], thor.DataType.bf16)
 
     inn = thor.layers.InstanceNorm(n, x, epsilon=1e-4)
     assert inn.get_channel_count() == 8
@@ -106,20 +106,20 @@ def test_instance_norm_rejects_bad_shape():
 
 def test_instance_norm_rejects_reduced_precision_channel_count_that_cudnn_primary_engines_do_not_support():
     n = _net()
-    fp16_bad_channels = _input_tensor(n, [4, 32], thor.DataType.fp16)
+    fp16_bad_channels = _input_tensor(n, [32, 4], thor.DataType.fp16)
 
     with pytest.raises((RuntimeError, ValueError), match="multiple of 8"):
         thor.layers.InstanceNorm(n, fp16_bad_channels)
 
     n2 = thor.Network("test_net_instance_norm_bf16_bad_channels")
-    bf16_bad_channels = _input_tensor(n2, [4, 32], thor.DataType.bf16)
+    bf16_bad_channels = _input_tensor(n2, [32, 4], thor.DataType.bf16)
     with pytest.raises((RuntimeError, ValueError), match="multiple of 8"):
         thor.layers.InstanceNorm(n2, bf16_bad_channels)
 
 
 def test_instance_norm_rejects_bad_epsilon():
     n = _net()
-    x = _input_tensor(n, [8, 16, 16], thor.DataType.fp16)
+    x = _input_tensor(n, [16, 16, 8], thor.DataType.fp16)
 
     with pytest.raises(ValueError, match="epsilon must be > 0"):
         thor.layers.InstanceNorm(n, x, epsilon=0.0)
@@ -130,20 +130,20 @@ def test_instance_norm_rejects_bad_epsilon():
 
 def test_instance_norm_rejects_unsupported_dtypes():
     n = _net()
-    x = _input_tensor(n, [8, 16, 16], thor.DataType.fp16)
+    x = _input_tensor(n, [16, 16, 8], thor.DataType.fp16)
 
     with pytest.raises((RuntimeError, ValueError), match="fp32"):
         thor.layers.InstanceNorm(n, x, parameter_data_type=thor.DataType.fp16)
 
     n2 = thor.Network("test_net_instance_norm_int")
-    int_x = _input_tensor(n2, [8, 16, 16], thor.DataType.int32)
+    int_x = _input_tensor(n2, [16, 16, 8], thor.DataType.int32)
     with pytest.raises((RuntimeError, ValueError), match="dtype"):
         thor.layers.InstanceNorm(n2, int_x)
 
 
 def test_instance_norm_rejects_wrong_types_and_arity():
     n = _net()
-    x = _input_tensor(n, [8, 16, 16], thor.DataType.fp16)
+    x = _input_tensor(n, [16, 16, 8], thor.DataType.fp16)
 
     with pytest.raises(TypeError):
         thor.layers.InstanceNorm()
@@ -172,10 +172,10 @@ def test_instance_norm_forward_matches_numpy_2d_spatial(dtype, atol, rtol):
     # eight channels so the fp16 path exercises the real cuDNN graph instead of
     # depending on unsupported tiny channel-count cases.
     values = (
-        np.arange(2 * 8 * 2 * 4, dtype=np.float32).reshape(2, 8, 2, 4) % 17 - 8.0
+        np.arange(2 * 2 * 4 * 8, dtype=np.float32).reshape(2, 2, 4, 8) % 17 - 8.0
     ) / 3.0
 
-    actual = _run_instance_norm_network(values, [8, 2, 4], dtype)
+    actual = _run_instance_norm_network(values, [2, 4, 8], dtype)
     expected = _instance_norm_reference_for_dtype(values, 1e-5, dtype)
 
     np.testing.assert_allclose(actual.astype(np.float32), expected.astype(np.float32), atol=atol, rtol=rtol)

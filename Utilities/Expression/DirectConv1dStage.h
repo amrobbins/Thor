@@ -94,6 +94,7 @@ struct CompiledDirectConv1d : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 
@@ -220,6 +221,7 @@ struct CompiledDirectConv1dBackward : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 

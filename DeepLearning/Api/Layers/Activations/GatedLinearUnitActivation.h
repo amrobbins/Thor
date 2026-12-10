@@ -23,6 +23,8 @@ class GatedLinearUnitActivation : public Activation {
     using Activation::addToNetwork;
 
     bool supportsRaggedStandalone() const override { return true; }
+    // A gated linear unit halves the last axis, so a learning layer cannot take it as its own activation.
+    bool supportsLearningLayerFusion() const override { return false; }
 
     ThorImplementation::Expression toExpression(const ThorImplementation::Expression& input) const override {
         const auto [value, gate] = splitInputExpression(input);

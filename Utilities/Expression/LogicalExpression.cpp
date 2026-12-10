@@ -24,6 +24,7 @@ struct ScalarDependencyDescriptor {
     const char* field_name;
 };
 
+// The same fields as forEachNodeReference (Expression.h); a field added to one must be added to the other.
 constexpr std::array<ScalarDependencyDescriptor, 24> kScalarDependencyDescriptors{{
     {LogicalDependencyKind::Lhs, &ExprNode::lhs, "lhs"},
     {LogicalDependencyKind::Rhs, &ExprNode::rhs, "rhs"},
@@ -558,16 +559,6 @@ std::vector<LogicalNamedOutput> LogicalExpressionImporter::importOutputs(const s
 
 namespace {
 
-bool isAttentionOp(ExprOp op) {
-    return op == ExprOp::ATTENTION || op == ExprOp::ATTENTION_BACKWARD_Q || op == ExprOp::ATTENTION_BACKWARD_K ||
-           op == ExprOp::ATTENTION_BACKWARD_V || op == ExprOp::ATTENTION_BACKWARD_BIAS;
-}
-
-bool isAttentionBackwardOp(ExprOp op) {
-    return op == ExprOp::ATTENTION_BACKWARD_Q || op == ExprOp::ATTENTION_BACKWARD_K ||
-           op == ExprOp::ATTENTION_BACKWARD_V || op == ExprOp::ATTENTION_BACKWARD_BIAS;
-}
-
 bool dependencyAllowedForOp(ExprOp op, LogicalDependencyKind kind) {
     switch (kind) {
         case LogicalDependencyKind::Lhs:
@@ -577,7 +568,7 @@ bool dependencyAllowedForOp(ExprOp op, LogicalDependencyKind kind) {
         case LogicalDependencyKind::Aux:
             return Expression::isTernaryOp(op);
         case LogicalDependencyKind::Alpha:
-            return op == ExprOp::GEMM || isAttentionOp(op);
+            return op == ExprOp::GEMM || isAnyAttentionOp(op);
         case LogicalDependencyKind::Beta:
             return op == ExprOp::GEMM || isAttentionBackwardOp(op);
         case LogicalDependencyKind::MatmulEpilogueAux:
@@ -593,7 +584,7 @@ bool dependencyAllowedForOp(ExprOp op, LogicalDependencyKind kind) {
         case LogicalDependencyKind::AttentionPageTableV:
         case LogicalDependencyKind::AttentionDropoutSeed:
         case LogicalDependencyKind::AttentionDropoutOffset:
-            return isAttentionOp(op);
+            return isAnyAttentionOp(op);
         case LogicalDependencyKind::AttentionDescaleQ:
         case LogicalDependencyKind::AttentionDescaleK:
         case LogicalDependencyKind::AttentionDescaleV:
@@ -641,7 +632,7 @@ void validateLogicalNodeContract(const LogicalExpressionNode& node) {
         }
     }
 
-    if (isAttentionOp(op)) {
+    if (isAnyAttentionOp(op)) {
         const ExprNode& semantics = node.semantics();
         requireDependencyFlag(node,
                               semantics.attention_use_padding_mask,

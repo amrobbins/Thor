@@ -4,9 +4,12 @@
 #include <string>
 
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+#include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
 // The reduction code came from StampedEquation.cpp and FusedEquation.cpp, which both use namespace std.
 using namespace std;
@@ -686,16 +689,40 @@ uint64_t CompiledReduction::stageFlops(const CompiledExecutionStage& stage,
     return computeReductionStageFlops(*this, stage_input_dims);
 }
 
+// The input of a value reduction that the reducer runs on the span, alone or as the first of two parts
+// (reductionReadsSpanInPlace, FusedEquation.cpp).
+bool CompiledReduction::stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                   size_t input_idx,
+                                                   const StridedSpan& span) const {
+    return input_idx == 0 && reductionReadsSpanInPlace(stage, span);
+}
+
 uint64_t CompiledArgMinMax::stageFlops(const CompiledExecutionStage& stage,
                                        const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     (void)stage;
     return computeArgMinMaxStageFlops(*this, stage_input_dims);
 }
 
+// An arg-reduction reads dense input, which may start partway into its storage.
+bool CompiledArgMinMax::stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                   size_t input_idx,
+                                                   const StridedSpan& span) const {
+    (void)stage;
+    return input_idx == 0 && span.isDenseContiguous();
+}
+
 uint64_t CompiledReduceMinMaxBackward::stageFlops(const CompiledExecutionStage& stage,
                                                   const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     (void)stage;
     return computeReduceMinMaxBackwardStageFlops(*this, stage_input_dims);
+}
+
+// A dense reduce-min/max backward reads dense input, which may start partway into its storage.
+bool CompiledReduceMinMaxBackward::stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                              size_t input_idx,
+                                                              const StridedSpan& span) const {
+    // [input, grad_output]; a third (offsets) input makes it segmented, which reads a dense tensor.
+    return input_idx == 0 && stage.input_value_ids.size() == 2 && span.isDenseContiguous();
 }
 
 std::vector<uint64_t> CompiledReduction::stageOutputDims(const CompiledExecutionStage& stage,
@@ -1081,6 +1108,14 @@ void FusedEquation::StampContext::stampReductionStage(const CompiledExecutionSta
     stampedStages.emplace_back(stampedReduction, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledReduction::stampStage(StageStampRequest& request) const {
+    request.context.stampReductionStage(request.stage,
+                                        request.stage_inputs,
+                                        request.dependency_stage_indices,
+                                        request.stage_flops,
+                                        request.logical_stage_bytes);
+}
+
 void FusedEquation::StampContext::stampArgMinMaxStage(const CompiledExecutionStage& stage,
                                                       std::vector<RuntimeInputValue>& stageInputs,
                                                       std::vector<uint32_t>& dependency_stage_indices,
@@ -1122,6 +1157,14 @@ void FusedEquation::StampContext::stampArgMinMaxStage(const CompiledExecutionSta
     stampedStages.emplace_back(stampedArgMinMax, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledArgMinMax::stampStage(StageStampRequest& request) const {
+    request.context.stampArgMinMaxStage(request.stage,
+                                        request.stage_inputs,
+                                        request.dependency_stage_indices,
+                                        request.stage_flops,
+                                        request.logical_stage_bytes);
+}
+
 void FusedEquation::StampContext::stampReduceMinMaxBackwardStage(const CompiledExecutionStage& stage,
                                                                  std::vector<RuntimeInputValue>& stageInputs,
                                                                  std::vector<uint32_t>& dependency_stage_indices,
@@ -1160,6 +1203,164 @@ void FusedEquation::StampContext::stampReduceMinMaxBackwardStage(const CompiledE
     values[stageOutput.value_id] = outputTensor;
     producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
     stampedStages.emplace_back(stampedReduceMinMaxBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledReduceMinMaxBackward::stampStage(StageStampRequest& request) const {
+    request.context.stampReduceMinMaxBackwardStage(request.stage,
+                                                   request.stage_inputs,
+                                                   request.dependency_stage_indices,
+                                                   request.stage_flops,
+                                                   request.logical_stage_bytes);
+}
+
+shared_ptr<CompiledReduction> EquationCompiler::compileReduction(const PhysicalExpression& expr) {
+    if (expr.numInputs() != 1) {
+        throw std::runtime_error("Reduction stage must have exactly one input.");
+    }
+
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Reduction stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isValueReductionOp(node.op)) {
+        throw std::runtime_error("Reduction stage output node is not a supported value reduction op.");
+    }
+
+    if (node.lhs == UINT32_MAX) {
+        throw std::runtime_error("Reduction node is missing its input.");
+    }
+
+    if (node.lhs >= expr.nodes.size()) {
+        throw std::runtime_error("Reduction node lhs is out of range.");
+    }
+
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    if (input_node.op != ExprOp::INPUT) {
+        throw std::runtime_error("Reduction stage input must be a local INPUT node.");
+    }
+
+    if (!input_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("Reduction input node missing resolved input_tensor_dtype.");
+    }
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("Reduction node missing resolved output_dtype.");
+    }
+    if (!isSupportedFusionFloatingType(node.output_dtype.value())) {
+        throw std::runtime_error("Floating-point reduction stage requested unsupported output dtype.");
+    }
+    if (!node.compute_dtype.has_value() || node.compute_dtype.value() != DataType::FP32) {
+        throw std::runtime_error("Floating-point reduction stages must compute in FP32.");
+    }
+
+    const DataType supported_input_dtype = toSupportedInputDType(node.op, input_node.input_tensor_dtype.value());
+
+    return make_shared<CompiledReduction>(
+        node.op, node.reduction_axes, node.squeeze_axes, supported_input_dtype, node.output_dtype.value(), node.compute_dtype);
+}
+
+shared_ptr<CompiledArgMinMax> EquationCompiler::compileArgMinMax(const PhysicalExpression& expr) {
+    if (expr.numInputs() != 1) {
+        throw std::runtime_error("ArgMinMax stage must have exactly one input.");
+    }
+
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("ArgMinMax stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isArgMinMaxOp(node.op)) {
+        throw std::runtime_error("ArgMinMax stage output node is not a supported arg min/max op.");
+    }
+
+    if (node.lhs == UINT32_MAX) {
+        throw std::runtime_error("ArgMinMax node is missing its input.");
+    }
+
+    if (node.lhs >= expr.nodes.size()) {
+        throw std::runtime_error("ArgMinMax node lhs is out of range.");
+    }
+
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    if (input_node.op != ExprOp::INPUT) {
+        throw std::runtime_error("ArgMinMax stage input must be a local INPUT node.");
+    }
+
+    if (!input_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("ArgMinMax input node missing resolved input_tensor_dtype.");
+    }
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("ArgMinMax node missing resolved output_dtype.");
+    }
+
+    const DataType supported_input_dtype = toSupportedInputDType(node.op, input_node.input_tensor_dtype.value());
+
+    return make_shared<CompiledArgMinMax>(
+        node.op, node.reduction_axes, node.squeeze_axes, supported_input_dtype, node.output_dtype.value(), node.compute_dtype);
+}
+
+shared_ptr<CompiledReduceMinMaxBackward> EquationCompiler::compileReduceMinMaxBackward(const PhysicalExpression& expr) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("ReduceMinMaxBackward stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isReduceMinMaxBackwardOp(node.op)) {
+        throw std::runtime_error("ReduceMinMaxBackward stage output node is not a supported min/max backward op.");
+    }
+
+    const bool segmented =
+        node.op == ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD || node.op == ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD;
+    const uint32_t expected_inputs = segmented ? 3 : 2;
+    if (expr.numInputs() != expected_inputs) {
+        throw std::runtime_error("ReduceMinMaxBackward stage has an unexpected number of inputs.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || (segmented && node.aux == UINT32_MAX)) {
+        throw std::runtime_error("ReduceMinMaxBackward node is missing input, grad, or offsets.");
+    }
+
+    auto validate_local_input = [&](uint32_t idx, const char* role) -> const ExprNode& {
+        if (idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("ReduceMinMaxBackward ") + role + " node is out of range.");
+        }
+        const ExprNode& input = expr.nodes[idx];
+        if (input.op != ExprOp::INPUT || !input.input_tensor_dtype.has_value()) {
+            throw std::runtime_error(std::string("ReduceMinMaxBackward ") + role + " must be a resolved local INPUT node.");
+        }
+        return input;
+    };
+
+    const ExprNode& input_node = validate_local_input(node.lhs, "input");
+    const ExprNode& grad_node = validate_local_input(node.rhs, "grad");
+    std::optional<DataType> offset_dtype = std::nullopt;
+    if (segmented) {
+        const ExprNode& offsets_node = validate_local_input(node.aux, "offsets");
+        offset_dtype = offsets_node.input_tensor_dtype.value();
+        if (!isCanonicalRowPartitionOffsetDataType(offset_dtype.value())) {
+            throw std::runtime_error("Segmented reduce-min/max backward offsets must have UINT32 or UINT64 dtype.");
+        }
+        if (!node.reduction_axes.empty() || !node.squeeze_axes.empty()) {
+            throw std::runtime_error("Segmented reduce-min/max backward must not carry dense reduction axes.");
+        }
+    }
+
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("ReduceMinMaxBackward node missing resolved output_dtype.");
+    }
+
+    const DataType input_dtype = toSupportedInputDType(node.op, input_node.input_tensor_dtype.value());
+    if (segmented && node.ragged_runtime_elements_per_value == 0) {
+        throw std::runtime_error("Segmented reduce-min/max backward is missing elements-per-value metadata.");
+    }
+
+    return make_shared<CompiledReduceMinMaxBackward>(node.op,
+                                                     node.reduction_axes,
+                                                     node.squeeze_axes,
+                                                     input_dtype,
+                                                     grad_node.input_tensor_dtype.value(),
+                                                     node.output_dtype.value(),
+                                                     node.compute_dtype,
+                                                     offset_dtype);
 }
 
 }  // namespace ThorImplementation

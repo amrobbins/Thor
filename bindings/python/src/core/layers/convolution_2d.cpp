@@ -206,14 +206,14 @@ void bind_convolution_2d(nb::module_ &m) {
            DataType computeDataType) {
             const auto &dims = featureInput.getDimensions();
             if (dims.size() != 3) {
-                string msg = "Convolution2d instance: feature_input must be a 3D CHW tensor (no batch) but tensor format is " +
+                string msg = "Convolution2d instance: feature_input must be a 3D HWC tensor (no batch) but tensor format is " +
                              featureInput.getDescriptorString();
                 throw nb::value_error(msg.c_str());
             }
 
-            const uint64_t C = dims[0];
-            const uint64_t H = dims[1];
-            const uint64_t W = dims[2];
+            const uint64_t H = dims[0];
+            const uint64_t W = dims[1];
+            const uint64_t C = dims[2];
 
             if (C == 0 || H == 0 || W == 0) {
                 string msg = "Convolution2d instance: feature_input dimensions must all be > 0 but tensor format is " +
@@ -381,10 +381,11 @@ void bind_convolution_2d(nb::module_ &m) {
             The network that the layer should be added to. The network
             owns the layer and manages its lifetime.
         feature_input : thor.Tensor
-            Input feature tensor for this layer.
-            Expected layout matches the underlying Thor tensor convention
-            of CHW on the API side. The physical implementation side adds
-            the batch layer and uses NCHW.
+            Input feature tensor for this layer, channels-last: [H, W, C]
+            per example (the batch dimension is added when the network is
+            placed, giving [N, H, W, C]). The output is [H_out, W_out,
+            num_output_channels] and the weights are
+            [num_output_channels, filter_height, filter_width, C / groups].
         num_output_channels : int
             Number of output channels produced by the layer.
         filter_height : int

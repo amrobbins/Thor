@@ -51,13 +51,11 @@ void writeFromFloat(Tensor& host, DataType dtype, uint64_t i, float value) {
     }
 }
 
-// dx = dy * scale[c] / sqrt(var[c] + eps), c = (i / spatial) % C, for [N, C] and [N, C, spatial...] inputs.
+// dx = dy * scale[c] / sqrt(var[c] + eps), c = i % C, for channels-last [N, C] and [N, spatial..., C] inputs.
 void checkShape(const std::vector<uint64_t>& dimensions, DataType dtype, Stream& stream) {
-    SCOPED_TRACE("dims[0..1]=" + std::to_string(dimensions[0]) + "," + std::to_string(dimensions[1]) + " rank=" +
+    SCOPED_TRACE("dims[0]=" + std::to_string(dimensions.front()) + " C=" + std::to_string(dimensions.back()) + " rank=" +
                  std::to_string(dimensions.size()) + " " + TensorDescriptor::getElementTypeName(dtype));
-    const uint64_t channels = dimensions[1];
-    uint64_t spatial = 1;
-    for (size_t axis = 2; axis < dimensions.size(); ++axis) spatial *= dimensions[axis];
+    const uint64_t channels = dimensions.back();
     const float epsilon = 1.0e-3f;
 
     Tensor hostInput(cpu(), TensorDescriptor(dtype, dimensions));
@@ -89,7 +87,7 @@ void checkShape(const std::vector<uint64_t>& dimensions, DataType dtype, Stream&
     const float tolerance = dtype == DataType::FP32 ? 1.0e-6f : (dtype == DataType::FP16 ? 1.0e-3f : 8.0e-3f);
     uint64_t wrong = 0;
     for (uint64_t i = 0; i < total; ++i) {
-        const uint64_t c = (i / spatial) % channels;
+        const uint64_t c = i % channels;
         const float x = readAsFloat(hostInput, dtype, i);
         const float expected =
             x * hostScale.getMemPtr<float>()[c] / std::sqrt(hostVariance.getMemPtr<float>()[c] + epsilon);
@@ -103,19 +101,22 @@ void checkShape(const std::vector<uint64_t>& dimensions, DataType dtype, Stream&
 
 }  // namespace
 
-// Every shape the layer passes ([N, C], NCHW, NCDHW), spatial extents that split 16-byte packets across channels
+// Every shape the layer passes ([N, C], [N, H, W, C], [N, D, H, W, C]), channel counts that split 16-byte packets
 // (1, odd, a multiple of the packet), element counts that leave a tail, and a tensor past the old 65535-block grid.
+// The kernel keeps one block's channel window in shared memory (W = min(C, 256 * packet) factors): 1031, 2048 and
+// 2500 channels reach and pass that window for every type (1024 FP32 / 2048 FP16 and BF16 elements per block), with
+// windows that start mid-tensor, wrap at C, and are or are not a multiple of the packet.
 TEST(BatchNormalizationInferenceBackward, MatchesTheReferenceForEveryShapeAndType) {
     if (!hasCudaDevice()) {
         GTEST_SKIP() << "CUDA device is required.";
     }
     Stream stream(0);
     const std::vector<std::vector<uint64_t>> shapes = {
-        {7, 5}, {1, 3}, {33, 129}, {3, 4, 5, 7}, {2, 3, 2, 3, 5}, {5, 64, 8, 8}, {2, 17, 1, 1}, {1, 1, 3, 3}};
+        {7, 5}, {1, 3}, {33, 129}, {3, 5, 7, 4}, {2, 2, 3, 5, 3}, {5, 8, 8, 64}, {2, 1, 1, 17}, {1, 3, 3, 1}, {5, 1031}, {3, 2048}, {4, 2500}, {2, 3, 1, 1031}};
     for (const DataType dtype : {DataType::FP32, DataType::FP16, DataType::BF16}) {
         for (const std::vector<uint64_t>& shape : shapes) {
             checkShape(shape, dtype, stream);
         }
     }
-    checkShape({2, 3, 1700, 1700}, DataType::FP16, stream);  // 17.3M elements, 2.2M threads
+    checkShape({2, 1700, 1700, 3}, DataType::FP16, stream);  // 17.3M elements, 2.2M threads
 }

@@ -6,9 +6,15 @@
 #include <string>
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/EquationCompilerInternal.h"
+#include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/MatmulScalarKernel.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+
+// The compile functions came from EquationCompiler.cpp, which uses namespace std.
+using namespace std;
 
 namespace ThorImplementation {
 
@@ -682,9 +688,9 @@ static void sanitizePackedMatmulOverreadRows(Tensor tensor,
 
 void StampedMatmul::run() { runOn(stream); }
 
-void StampedMatmul::runOn(Stream& run_stream) const { runOn(run_stream, {}); }
+void StampedMatmul::runOn(Stream& run_stream) const { runOnWithRuntimeScalars(run_stream, {}); }
 
-void StampedMatmul::runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
+void StampedMatmul::runOnWithRuntimeScalars(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
     // Read at each launch: the stream's shared scratch, or this stage's private buffer on another stream.
     std::optional<Tensor> workspace = this->workspace.tensorFor(run_stream, "MATMUL");
     if (compiled_matmul->op == ExprOp::MATMUL) {
@@ -1842,6 +1848,18 @@ uint64_t CompiledMatmul::stageFlops(const CompiledExecutionStage& stage,
     return computeMatmulStageFlops(*this, stage_input_dims);
 }
 
+// The operands of a plain, unpacked MATMUL read their spans in place (the layout planner and cuBLASLt).
+bool CompiledMatmul::stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                size_t input_idx,
+                                                const StridedSpan& span) const {
+    (void)span;
+    return input_idx < 2 && stage.matmul && stage.matmul->op == ExprOp::MATMUL &&
+           stage.matmul->epilogue == MatmulEpilogue::Default &&
+           stage.matmul->backward_epilogue == MatmulBackwardEpilogue::Default &&
+           !stage.matmul->bgrad_output_dtype.has_value() &&
+           stage.matmul->packed_row_binding == MatmulPackedRowBinding::None;
+}
+
 std::vector<uint64_t> CompiledMatmul::stageOutputDims(const CompiledExecutionStage& stage,
                                                       size_t output_idx,
                                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
@@ -2520,6 +2538,14 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
     stampedStages.emplace_back(stampedMatmul, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledMatmul::stampStage(StageStampRequest& request) const {
+    request.context.stampMatmulStage(request.stage,
+                                     request.stage_inputs,
+                                     request.dependency_stage_indices,
+                                     request.stage_flops,
+                                     request.logical_stage_bytes);
+}
+
 void CompiledMatmul::addStageParameterFans(StageParameterFanContext& context) const {
     const CompiledExecutionStage& stage = context.stage;
     const std::vector<std::vector<uint64_t>>& stage_input_dims = context.stage_input_dims;
@@ -2532,6 +2558,265 @@ void CompiledMatmul::addStageParameterFans(StageParameterFanContext& context) co
             .tap_columns = stage_input_dims[1][1],
         };
     }
+}
+
+shared_ptr<CompiledMatmul> EquationCompiler::compileMatmul(const PhysicalExpression& expr,
+                                                           const std::vector<CompiledStageOutput>& outputs) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Matmul stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isMatmulOp(node.op)) {
+        throw std::runtime_error("Matmul stage output node is not a supported matmul/gemm op.");
+    }
+
+    const uint32_t min_expected_inputs = node.op == ExprOp::MATMUL ? 2u : 3u;
+    if (expr.numInputs() < min_expected_inputs) {
+        throw std::runtime_error("Matmul stage must have at least " + std::to_string(min_expected_inputs) + " inputs.");
+    }
+
+    auto validate_local_input = [&](uint32_t local_idx, const char* label) -> const ExprNode& {
+        if (local_idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("Matmul stage ") + label + " input index is out of range.");
+        }
+        const ExprNode& input_node = expr.nodes[local_idx];
+        if (input_node.op != ExprOp::INPUT) {
+            throw std::runtime_error(std::string("Matmul stage ") + label + " input must be a local INPUT node.");
+        }
+        if (!input_node.input_tensor_dtype.has_value()) {
+            throw std::runtime_error(std::string("Matmul stage ") + label + " input missing resolved input_tensor_dtype.");
+        }
+        return input_node;
+    };
+
+    auto resolve_dynamic_scale_input_slot = [&](uint32_t local_idx, const char* label, double& scale_fp) -> uint32_t {
+        if (local_idx == UINT32_MAX) {
+            return UINT32_MAX;
+        }
+        if (local_idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("Matmul stage ") + label + " scale node index is out of range.");
+        }
+        const ExprNode& scale_node = expr.nodes[local_idx];
+        if (scale_node.op == ExprOp::SCALAR_FP) {
+            scale_fp *= scale_node.scalar_fp;
+            return UINT32_MAX;
+        }
+        if (scale_node.op != ExprOp::INPUT && scale_node.op != ExprOp::RUNTIME_SCALAR && scale_node.op != ExprOp::TENSOR_RUNTIME_SCALAR) {
+            throw std::runtime_error(std::string("Matmul stage ") + label +
+                                     " dynamic scale must be a local INPUT, RUNTIME_SCALAR, TENSOR_RUNTIME_SCALAR, or SCALAR_FP node.");
+        }
+        if (scale_node.input_slot >= expr.inputs.size()) {
+            throw std::runtime_error(std::string("Matmul stage ") + label + " dynamic scale input slot is out of range.");
+        }
+        return scale_node.input_slot;
+    };
+
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || (node.op == ExprOp::GEMM && node.aux == UINT32_MAX)) {
+        throw std::runtime_error("Matmul/gemm node is missing required input(s).");
+    }
+
+    const ExprNode& lhs_input = validate_local_input(node.lhs, "lhs");
+    const ExprNode& rhs_input = validate_local_input(node.rhs, "rhs");
+    const ExprNode* aux_input = nullptr;
+    if (node.op == ExprOp::GEMM) {
+        aux_input = &validate_local_input(node.aux, "aux");
+    }
+
+    uint32_t epilogue_aux_input_slot = UINT32_MAX;
+    std::optional<DataType> epilogue_aux_dtype = std::nullopt;
+    if (node.matmul_backward_epilogue != MatmulBackwardEpilogue::Default) {
+        if (node.matmul_epilogue_aux == UINT32_MAX) {
+            throw std::runtime_error("Matmul backward epilogue requires an aux input node.");
+        }
+        const ExprNode& epilogue_aux_input = validate_local_input(node.matmul_epilogue_aux, "backward epilogue aux");
+        epilogue_aux_input_slot = epilogue_aux_input.input_slot;
+        epilogue_aux_dtype = epilogue_aux_input.input_tensor_dtype.value();
+    }
+
+    std::optional<DataType> bgrad_output_dtype = std::nullopt;
+    for (const CompiledStageOutput& output : outputs) {
+        if (output.local_node_idx == UINT32_MAX || output.local_node_idx == expr.output_node) {
+            continue;
+        }
+        if (output.local_node_idx >= expr.nodes.size()) {
+            throw std::runtime_error("Matmul stage output local node index is out of range.");
+        }
+        const ExprNode& output_node = expr.nodes.at(output.local_node_idx);
+        if (output_node.op != ExprOp::REDUCE_SUM || output_node.lhs != expr.output_node || output_node.reduction_axes.size() != 1 ||
+            output_node.reduction_axes[0] != 0 || output_node.squeeze_axes.size() != 1 || output_node.squeeze_axes[0] != 0) {
+            throw std::runtime_error("Matmul stage secondary output must be a reduce_sum(axis=0) bias-gradient output.");
+        }
+        if (!output_node.output_dtype.has_value()) {
+            throw std::runtime_error("Matmul stage bias-gradient output missing resolved output_dtype.");
+        }
+        if (bgrad_output_dtype.has_value() && bgrad_output_dtype.value() != output_node.output_dtype.value()) {
+            throw std::runtime_error("Matmul stage has incompatible bias-gradient output dtypes.");
+        }
+        bgrad_output_dtype = output_node.output_dtype.value();
+    }
+
+    if (bgrad_output_dtype.has_value() && node.matmul_backward_epilogue == MatmulBackwardEpilogue::Default) {
+        throw std::runtime_error("Matmul stage bias-gradient output requires a backward epilogue matmul plan.");
+    }
+
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("Matmul/gemm node missing resolved output_dtype.");
+    }
+
+    std::vector<DataType> input_dtypes;
+    input_dtypes.push_back(lhs_input.input_tensor_dtype.value());
+    input_dtypes.push_back(rhs_input.input_tensor_dtype.value());
+    if (aux_input != nullptr) {
+        input_dtypes.push_back(aux_input->input_tensor_dtype.value());
+    }
+
+    const DataType logical_input_dtype = promoteTensorValueDTypes(input_dtypes);
+    const DataType supported_input_dtype = toSupportedInputDType(node.op, logical_input_dtype);
+    const DataType supported_lhs_dtype = toSupportedInputDType(node.op, lhs_input.input_tensor_dtype.value());
+    const DataType supported_rhs_dtype = toSupportedInputDType(node.op, rhs_input.input_tensor_dtype.value());
+    const DataType raw_supported_aux_dtype =
+        aux_input != nullptr ? toSupportedInputDType(node.op, aux_input->input_tensor_dtype.value()) : node.output_dtype.value();
+
+    auto is_fp8_dtype = [](DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; };
+    auto supports_fp8_matmul_plan = [&](DataType lhs_dtype, DataType rhs_dtype, DataType aux_dtype, DataType output_dtype) {
+        if (!is_fp8_dtype(lhs_dtype) || !is_fp8_dtype(rhs_dtype)) {
+            return false;
+        }
+        if (lhs_dtype == DataType::FP8_E5M2 && rhs_dtype == DataType::FP8_E5M2) {
+            return false;
+        }
+        if (aux_dtype == DataType::FP32) {
+            return output_dtype == DataType::FP32;
+        }
+        if (aux_dtype == DataType::BF16 || aux_dtype == DataType::FP16) {
+            if (output_dtype == aux_dtype || output_dtype == DataType::FP8_E4M3) {
+                return true;
+            }
+            if (output_dtype == DataType::FP8_E5M2) {
+                return lhs_dtype != DataType::FP8_E4M3 || rhs_dtype != DataType::FP8_E4M3;
+            }
+        }
+        return false;
+    };
+    auto supports_regular_matmul_plan = [](DataType lhs_dtype, DataType rhs_dtype, DataType output_dtype) {
+        if (lhs_dtype != rhs_dtype) {
+            return false;
+        }
+        if (lhs_dtype == DataType::FP32) {
+            return output_dtype == DataType::FP32;
+        }
+        if (lhs_dtype == DataType::FP16 || lhs_dtype == DataType::BF16) {
+            return output_dtype == lhs_dtype || output_dtype == DataType::FP32;
+        }
+        return false;
+    };
+
+    auto describe_stage_input = [&](const ExprNode& input_node, const char* role) {
+        std::ostringstream out;
+        out << role << "={";
+        if (input_node.input_slot < expr.inputs.size()) {
+            out << "name='" << expr.inputs[input_node.input_slot].name << "',slot=" << input_node.input_slot;
+        } else {
+            out << "name='<invalid>',slot=" << input_node.input_slot;
+        }
+        out << ",storage=" << TensorDescriptor::getElementTypeName(input_node.input_tensor_dtype.value());
+        if (input_node.output_dtype.has_value()) {
+            out << ",logical=" << TensorDescriptor::getElementTypeName(input_node.output_dtype.value());
+        }
+        if (input_node.compute_dtype.has_value()) {
+            out << ",compute=" << TensorDescriptor::getElementTypeName(input_node.compute_dtype.value());
+        }
+        out << "}";
+        return out.str();
+    };
+
+    auto output_names = [&]() {
+        std::ostringstream out;
+        out << "[";
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            if (i != 0) {
+                out << ",";
+            }
+            out << "'" << outputs[i].name << "'";
+        }
+        out << "]";
+        return out.str();
+    };
+
+    DataType compiled_lhs_dtype = supported_lhs_dtype;
+    DataType compiled_rhs_dtype = supported_rhs_dtype;
+    DataType compiled_aux_dtype = node.output_dtype.value();
+
+    if (supports_fp8_matmul_plan(supported_lhs_dtype, supported_rhs_dtype, raw_supported_aux_dtype, node.output_dtype.value())) {
+        compiled_aux_dtype = raw_supported_aux_dtype;
+    } else if (!supports_regular_matmul_plan(supported_lhs_dtype, supported_rhs_dtype, node.output_dtype.value())) {
+        throw std::runtime_error(
+            "Matmul requested an unsupported operand/output dtype combination and Thor will not implicitly convert matrix "
+            "operands. Add an explicit expression conversion or choose a directly supported plan. op=" + opName(node.op) +
+            ", stage_outputs=" + output_names() + ", " + describe_stage_input(lhs_input, "lhs") + ", " +
+            describe_stage_input(rhs_input, "rhs") + ", output=" +
+            TensorDescriptor::getElementTypeName(node.output_dtype.value()) + ", compute=" +
+            (node.compute_dtype.has_value() ? TensorDescriptor::getElementTypeName(node.compute_dtype.value()) : std::string("<unset>")) +
+            ", transpose_lhs=" + std::string(node.transpose_lhs ? "true" : "false") + ", transpose_rhs=" +
+            std::string(node.transpose_rhs ? "true" : "false") + ".");
+    }
+
+    double alpha_scale = node.alpha_fp;
+    double beta_scale = node.beta_fp;
+    const uint32_t alpha_input_slot = resolve_dynamic_scale_input_slot(node.alpha_node, "alpha", alpha_scale);
+    const uint32_t beta_input_slot = resolve_dynamic_scale_input_slot(node.beta_node, "beta", beta_scale);
+
+    if (node.matmul_packed_row_binding != MatmulPackedRowBinding::None) {
+        if (node.matmul_packed_row_capacity == 0 || node.ragged_runtime_offsets_input_slot == UINT32_MAX ||
+            node.ragged_runtime_batch_size == 0 || node.ragged_runtime_max_active_values != node.matmul_packed_row_capacity) {
+            throw std::runtime_error("Packed MATMUL stage is missing its explicit row-partition runtime binding.");
+        }
+        if (node.ragged_runtime_offsets_input_slot >= expr.inputs.size()) {
+            throw std::runtime_error("Packed MATMUL row-partition input slot is out of range.");
+        }
+        bool found_partition_carrier_input = false;
+        for (const ExprNode& candidate : expr.nodes) {
+            if (candidate.op == ExprOp::INPUT && candidate.input_slot == node.ragged_runtime_offsets_input_slot) {
+                if (!candidate.input_tensor_dtype.has_value()) {
+                    throw std::runtime_error("Packed MATMUL row-partition host carrier is missing its resolved dtype.");
+                }
+                found_partition_carrier_input = true;
+                break;
+            }
+        }
+        if (!found_partition_carrier_input) {
+            throw std::runtime_error("Packed MATMUL row-partition input slot does not reference a local INPUT node.");
+        }
+    } else if (node.ragged_runtime_offsets_input_slot != UINT32_MAX) {
+        throw std::runtime_error("Dense MATMUL stage unexpectedly carries a row-partition runtime binding.");
+    }
+
+    return make_shared<CompiledMatmul>(node.op,
+                                       node.transpose_lhs,
+                                       node.transpose_rhs,
+                                       node.transpose_aux,
+                                       alpha_scale,
+                                       beta_scale,
+                                       alpha_input_slot,
+                                       beta_input_slot,
+                                       supported_input_dtype,
+                                       compiled_lhs_dtype,
+                                       compiled_rhs_dtype,
+                                       compiled_aux_dtype,
+                                       node.output_dtype.value(),
+                                       node.compute_dtype,
+                                       node.matmul_epilogue,
+                                       node.matmul_backward_epilogue,
+                                       epilogue_aux_input_slot,
+                                       node.matmul_packed_row_binding,
+                                       node.matmul_packed_row_capacity,
+                                       node.ragged_runtime_offsets_input_slot,
+                                       node.ragged_runtime_batch_size,
+                                       epilogue_aux_dtype,
+                                       bgrad_output_dtype,
+                                       node.matmul_forward_epilogue_aux,
+                                       node.matmul_column_groups);
 }
 
 }  // namespace ThorImplementation

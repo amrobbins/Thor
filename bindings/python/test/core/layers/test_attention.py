@@ -714,7 +714,7 @@ def test_attention_python_binding_rejects_invalid_residual_epilogue_bindings():
         output_dtype=thor.DataType.bf16,
         compute_dtype=thor.DataType.fp32,
     ).reshape([1])
-    with pytest.raises((RuntimeError, ValueError), match="preserve the output projection shape"):
+    with pytest.raises((RuntimeError, ValueError), match="epilogue must keep the output's shape"):
         thor.layers.Attention(
             n,
             x,

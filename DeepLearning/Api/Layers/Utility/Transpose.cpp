@@ -40,7 +40,13 @@ Transpose::~Transpose() = default;
 Transpose Transpose::Builder::build() {
     THOR_THROW_IF_FALSE(_network.has_value());
     THOR_THROW_IF_FALSE(_featureInput.has_value());
-    if (_epilogue.has_value()) Transpose::validateEpilogueExpression(_epilogue.value());
+    if (_epilogue.has_value()) {
+        Transpose::validateEpilogueExpression(_epilogue.value());
+        // On a ragged input the epilogue runs on the packed values (RaggedExpression::mapValues).
+        if (_raggedFeatureInput.has_value()) {
+            LayerEpilogue::validatePointwise(Transpose::makeEpilogueDefinition(_epilogue.value()), "Transpose");
+        }
+    }
 
     Transpose transpose(_epilogue);
     transpose.outputDataType = _outputDataType.value_or(_featureInput->getDataType());
@@ -226,6 +232,10 @@ void Transpose::deserialize(const json &j, Network *network) {
 
     Transpose transpose(epilogue);
     const bool useRagged = j.value("use_ragged", false);
+    if (useRagged && epilogue.has_value()) {
+        // As in Builder::build: on a ragged input the epilogue runs on the packed values.
+        LayerEpilogue::validatePointwise(makeEpilogueDefinition(epilogue.value()), "Transpose");
+    }
     Tensor featureOutput;
     transpose.outputDataType = j.contains("output_data_type")
         ? j.at("output_data_type").get<DataType>()

@@ -609,10 +609,11 @@ class Convolution2d(TrainableLayer):
         The network that the layer should be added to. The network
         owns the layer and manages its lifetime.
     feature_input : thor.Tensor
-        Input feature tensor for this layer.
-        Expected layout matches the underlying Thor tensor convention
-        of CHW on the API side. The physical implementation side adds
-        the batch layer and uses NCHW.
+        Input feature tensor for this layer, channels-last: [H, W, C]
+        per example (the batch dimension is added when the network is
+        placed, giving [N, H, W, C]). The output is [H_out, W_out,
+        num_output_channels] and the weights are
+        [num_output_channels, filter_height, filter_width, C / groups].
     num_output_channels : int
         Number of output channels produced by the layer.
     filter_height : int
@@ -692,8 +693,10 @@ class Convolution3d(TrainableLayer):
     Builds a trainable 3D convolutional layer with optional activation.
     Omitted activation defaults to ``thor.activations.Gelu()``; pass
     ``None`` to keep the layer linear.
-    The API tensor layout is CDHW; the physical implementation adds the
-    batch dimension and uses NCDHW. ``padding`` accepts ``"valid"``,
+    The layout is channels-last: the feature input is [D, H, W, C] per
+    example ([N, D, H, W, C] once placed), the output [D_out, H_out, W_out,
+    num_output_channels], and the weights [num_output_channels,
+    filter_depth, filter_height, filter_width, C / groups]. ``padding`` accepts ``"valid"``,
     ``"same"``/``"same_upper"`` (SAME_UPPER), or explicit
     ``(front, back, top, bottom, left, right)`` padding. ``dilation`` accepts
     either one positive integer or ``(depth, height, width)``. ``groups`` partitions input and output
@@ -968,7 +971,8 @@ class InstanceNorm(TrainableLayer):
     network : thor.Network
         Network the layer should be added to.
     feature_input : thor.Tensor
-        Input feature tensor with API dimensions [C, spatial...]. The runtime batch dimension is added by stamping.
+        Input feature tensor with channels-last API dimensions [spatial..., C]. The runtime batch dimension is added
+        by stamping.
     epsilon : float, default 1e-5
         Positive numerical-stability epsilon.
     parameter_data_type : thor.DataType, default thor.DataType.fp32
@@ -1626,7 +1630,8 @@ class Pooling(Layer):
 
         Notes
         -----
-        The supported tensor layout is NCHW.
+        The tensor layout is channels-last: [H, W, C] per example ([N, H, W, C] once
+        placed), and the output is [H_out, W_out, C].
         """
 
     class Type(enum.Enum):

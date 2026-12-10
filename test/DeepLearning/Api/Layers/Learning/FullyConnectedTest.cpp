@@ -3767,3 +3767,152 @@ TEST(FullyConnectedApi, PrefixPreservingRank3ResidualEpilogueTrainingBuildsFolde
               (vector<uint64_t>{batchSize, sequenceLength, numOutputFeatures}));
 }
 
+
+namespace {
+
+// values [d0, d1, d2] minus their mean over axis 1, broadcast back.
+vector<float> centeredOverAxis1(const vector<float>& values, uint64_t d0, uint64_t d1, uint64_t d2) {
+    vector<float> centered(values.size());
+    for (uint64_t a = 0; a < d0; ++a) {
+        for (uint64_t c = 0; c < d2; ++c) {
+            float mean = 0.0f;
+            for (uint64_t b = 0; b < d1; ++b)
+                mean += values[(a * d1 + b) * d2 + c];
+            mean /= static_cast<float>(d1);
+            for (uint64_t b = 0; b < d1; ++b)
+                centered[(a * d1 + b) * d2 + c] = values[(a * d1 + b) * d2 + c] - mean;
+        }
+    }
+    return centered;
+}
+
+}  // namespace
+
+// An epilogue that is not pointwise runs on the public [B, P, O], not on the folded [B*P, O] the matmul writes. Its mean
+// over the prefix axis P would be a mean over the output features O on the fold. Training: the auxiliary input's
+// gradient is the upstream one, and the matmul's is the upstream one centered over P.
+TEST(FullyConnectedApi, PrefixPreservingEpilogueOverThePrefixAxisRunsOnThePublicShapeAndTrains) {
+    constexpr uint32_t batchSize = 2;
+    constexpr uint64_t prefix = 3;
+    constexpr uint64_t numInputFeatures = 4;
+    constexpr uint64_t numOutputFeatures = 2;
+    constexpr uint64_t rows = batchSize * prefix;
+    constexpr float learningRate = 0.1f;
+    const DataType dataType = DataType::FP16;
+
+    auto pattern = [](uint64_t count, int64_t a, int64_t b) {
+        vector<float> values(count);
+        for (uint64_t i = 0; i < count; ++i)
+            values[i] = 0.125f * static_cast<float>((static_cast<int64_t>(i) * a + b) % 11 - 5);
+        return values;
+    };
+    const vector<float> inputValues = pattern(rows * numInputFeatures, 7, 3);
+    const vector<float> residualValues = pattern(rows * numOutputFeatures, 5, 1);
+    const vector<float> upstreamErrors = pattern(rows * numOutputFeatures, 3, 4);
+    const vector<float> initialWeights = pattern(numInputFeatures * numOutputFeatures, 4, 2);
+
+    shared_ptr<Api::Sgd> weightsSgd = Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
+
+    Api::Network network("fullyConnectedEpilogueOverThePrefixAxis");
+    Api::NetworkInput input = Api::NetworkInput::Builder()
+                                  .network(network)
+                                  .name("input")
+                                  .dimensions({prefix, numInputFeatures})
+                                  .dataType(dataType)
+                                  .build();
+    Api::NetworkInput residual = Api::NetworkInput::Builder()
+                                     .network(network)
+                                     .name("residual")
+                                     .dimensions({prefix, numOutputFeatures})
+                                     .dataType(dataType)
+                                     .build();
+    Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(input.getFeatureOutput().value()).build();
+    Api::GradientRivet residualRivet = Api::GradientRivet::Builder().network(network).tensor(residual.getFeatureOutput().value()).build();
+
+    Impl::Expression fcOutput = Api::FullyConnected::epilogueInput(DataType::FP32, dataType);
+    Impl::Expression residualInput = Api::FullyConnected::epilogueAuxInput("residual", DataType::FP32, dataType);
+    Api::FullyConnected fc = Api::FullyConnected::Builder()
+                                 .network(network)
+                                 .featureInput(inputRivet.getFeatureOutput().value())
+                                 .numOutputFeatures(numOutputFeatures)
+                                 .preserveInputPrefixDimensions(true)
+                                 .hasBias(false)
+                                 .weightsDataType(dataType)
+                                 .computeDataType(DataType::FP32)
+                                 .outputDataType(dataType)
+                                 .weightsOptimizer(weightsSgd)
+                                 .noActivation()
+                                 .epilogueInput("residual", residualRivet.getFeatureOutput().value())
+                                 .epilogue(fcOutput - fcOutput.reduce_mean({1}) + residualInput)
+                                 .build();
+    Api::GradientRivet outputRivet = Api::GradientRivet::Builder().network(network).tensor(fc.getFeatureOutput().value()).build();
+    Api::NetworkOutput output = Api::NetworkOutput::Builder()
+                                    .network(network)
+                                    .name("output")
+                                    .inputTensor(outputRivet.getFeatureOutput().value())
+                                    .dataType(dataType)
+                                    .build();
+
+    vector<Event> initDoneEvents;
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
+    synchronizeEvents(initDoneEvents);
+    ASSERT_NE(placedNetwork, nullptr);
+    Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
+    auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
+    auto physicalResidual = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(residual.getId()));
+    auto physicalOutput = dynamic_pointer_cast<Impl::NetworkOutput>(stampedNetwork.getPhysicalLayerFromApiLayer(output.getId()));
+    auto physicalFc = dynamic_pointer_cast<Impl::CustomLayer>(stampedNetwork.getPhysicalLayerFromApiLayer(fc.getId()));
+    ASSERT_NE(physicalInput, nullptr);
+    ASSERT_NE(physicalResidual, nullptr);
+    ASSERT_NE(physicalOutput, nullptr);
+    ASSERT_NE(physicalFc, nullptr);
+    ASSERT_TRUE(physicalFc->getGradientUpdateStream().has_value());
+    ASSERT_TRUE(physicalOutput->getFeatureOutput().has_value());
+    EXPECT_EQ(physicalOutput->getFeatureOutput()->getDimensions(), (vector<uint64_t>{batchSize, prefix, numOutputFeatures}));
+
+    Stream stream = physicalFc->getStreams()[0];
+    Stream gradientStream = physicalFc->getGradientUpdateStream().value();
+    setParameterTensor(physicalFc->getParameter("weights"), initialWeights, stream);
+    stream.synchronize();
+
+    Impl::Tensor inputHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, prefix, numInputFeatures}));
+    Impl::Tensor residualHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, prefix, numOutputFeatures}));
+    writeCpuTensor(inputHost, inputValues);
+    writeCpuTensor(residualHost, residualValues);
+    physicalInput->forward(inputHost, false, batchSize);
+    physicalResidual->forward(residualHost, false, batchSize);
+    physicalOutput->getOutputReadyEvent().synchronize();
+
+    vector<float> expectedForward = centeredOverAxis1(
+        fullyConnectedReference(inputValues, initialWeights, {}, rows, numInputFeatures, numOutputFeatures, false),
+        batchSize, prefix, numOutputFeatures);
+    for (uint64_t i = 0; i < expectedForward.size(); ++i)
+        expectedForward[i] += residualValues[i];
+    expectAllClose(readCpuTensor(physicalOutput->getFeatureOutput().value()), expectedForward, 8e-2f, 8e-2f,
+                   "prefix-axis epilogue forward");
+
+    ASSERT_EQ(physicalFc->getErrorOutputs().size(), 2u);
+    ASSERT_TRUE(physicalFc->getErrorOutputs()[0].has_value());
+    ASSERT_TRUE(physicalFc->getErrorOutputs()[1].has_value());
+    Impl::Tensor errorInput = physicalFc->getErrorInputs()[0].value();
+    Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
+    writeCpuTensor(errorInputHost, upstreamErrors);
+    errorInput.copyFromAsync(errorInputHost, stream);
+    physicalFc->backward(errorInput, batchSize);
+
+    Impl::Tensor primaryErrorOutputHost = copyTensorToCpu(physicalFc->getErrorOutputs()[0].value(), stream);
+    Impl::Tensor residualErrorOutputHost = copyTensorToCpu(physicalFc->getErrorOutputs()[1].value(), stream);
+    Impl::Tensor weightsAfterHost = copyTensorToCpu(physicalFc->getParameter("weights")->getStorage().value(), gradientStream);
+    stream.synchronize();
+    gradientStream.synchronize();
+
+    const vector<float> matmulErrors = centeredOverAxis1(upstreamErrors, batchSize, prefix, numOutputFeatures);
+    const vector<float> expectedPrimaryError =
+        fullyConnectedBackwardErrorReference(matmulErrors, initialWeights, rows, numInputFeatures, numOutputFeatures);
+    const vector<float> expectedWeightsGrad =
+        fullyConnectedWeightGradReference(inputValues, matmulErrors, rows, numInputFeatures, numOutputFeatures);
+    const vector<float> expectedWeightsAfter = sgdUpdatedReference(initialWeights, expectedWeightsGrad, batchSize, learningRate);
+    expectAllClose(readCpuTensor(primaryErrorOutputHost), expectedPrimaryError, 8e-2f, 8e-2f, "prefix-axis epilogue primary error out");
+    expectAllClose(readCpuTensor(residualErrorOutputHost), upstreamErrors, 8e-2f, 8e-2f, "prefix-axis epilogue residual error out");
+    expectAllClose(readCpuTensor(weightsAfterHost), expectedWeightsAfter, 8e-2f, 8e-2f, "prefix-axis epilogue weights after");
+}

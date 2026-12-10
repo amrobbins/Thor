@@ -29,7 +29,7 @@ class BNParameter final : public PhysicalParameter {
     void createStorage(const StorageContext& context) override {
         const Tensor& inputTensor = context.getFeatureInput();
         THOR_THROW_IF_FALSE(inputTensor.getDimensions().size() == 2 || inputTensor.getDimensions().size() == 4 || inputTensor.getDimensions().size() == 5);
-        const uint64_t channels = inputTensor.getDimensions()[1];
+        const uint64_t channels = inputTensor.getDimensions().back();  // channels-last
         DataType resolvedDataType;
         if (storageDataType.has_value())
             resolvedDataType = storageDataType.value();
@@ -97,25 +97,23 @@ static int checkedCudnnDim(uint64_t value, const char* name) {
     return static_cast<int>(value);
 }
 
-static std::vector<int> packedNchwDimsMin4(const Tensor& tensor) {
+// BatchNormalization's tensors are channels-last: [N, C], [N, H, W, C] or [N, D, H, W, C]. cuDNN's batch-normalization
+// API lists a tensor's extents in (N, C, spatial...) order and takes its layout from the format, here NHWC (a rank-2
+// [N, C] is [N, C, 1, 1] in that view).
+static std::vector<int> cudnnBatchNormDims(const Tensor& tensor) {
     const auto dims = tensor.getDimensions();
-    if (dims.size() == 2) {
-        return {checkedCudnnDim(dims[0], "N"), checkedCudnnDim(dims[1], "C"), 1, 1};
+    if (dims.size() != 2 && dims.size() != 4 && dims.size() != 5) {
+        throw std::runtime_error(
+            "BatchNormalization requires rank-2 [N, C], rank-4 [N, H, W, C], or rank-5 [N, D, H, W, C] input tensors.");
     }
-    if (dims.size() == 4) {
-        return {checkedCudnnDim(dims[0], "N"),
-                checkedCudnnDim(dims[1], "C"),
-                checkedCudnnDim(dims[2], "H"),
-                checkedCudnnDim(dims[3], "W")};
+    std::vector<int> cudnnDims = {checkedCudnnDim(dims.front(), "N"), checkedCudnnDim(dims.back(), "C")};
+    for (size_t i = 1; i + 1 < dims.size(); ++i) {
+        cudnnDims.push_back(checkedCudnnDim(dims[i], "spatial"));
     }
-    if (dims.size() == 5) {
-        return {checkedCudnnDim(dims[0], "N"),
-                checkedCudnnDim(dims[1], "C"),
-                checkedCudnnDim(dims[2], "D"),
-                checkedCudnnDim(dims[3], "H"),
-                checkedCudnnDim(dims[4], "W")};
+    while (cudnnDims.size() < 4) {
+        cudnnDims.push_back(1);
     }
-    throw std::runtime_error("BatchNormalization requires rank-2 [N,C], rank-4 [N,C,H,W], or rank-5 [N,C,D,H,W] input tensors.");
+    return cudnnDims;
 }
 
 static std::vector<int> packedStridesForDims(const std::vector<int>& dims) {
@@ -127,17 +125,16 @@ static std::vector<int> packedStridesForDims(const std::vector<int>& dims) {
     return strides;
 }
 
-static ScopedCudnnTensorDescriptor makePackedNchwTensorDescriptor(const Tensor& tensor) {
+static ScopedCudnnTensorDescriptor makeChannelsLastTensorDescriptor(const Tensor& tensor) {
     if (!isCudnnBatchNormDataType(tensor.getDataType())) {
         throw std::runtime_error("BatchNormalization supports FP32, FP16, and BF16 inputs with the cuDNN batch-normalization API; got " +
                                  TensorDescriptor::getElementTypeName(tensor.getDataType()));
     }
 
-    const std::vector<int> dims = packedNchwDimsMin4(tensor);
-    const std::vector<int> strides = packedStridesForDims(dims);
+    const std::vector<int> dims = cudnnBatchNormDims(tensor);
     ScopedCudnnTensorDescriptor descriptor;
-    CUDNN_CHECK(cudnnSetTensorNdDescriptor(
-        descriptor.get(), toCudnnBatchNormDataType(tensor.getDataType()), static_cast<int>(dims.size()), dims.data(), strides.data()));
+    CUDNN_CHECK(cudnnSetTensorNdDescriptorEx(
+        descriptor.get(), CUDNN_TENSOR_NHWC, toCudnnBatchNormDataType(tensor.getDataType()), static_cast<int>(dims.size()), dims.data()));
     return descriptor;
 }
 
@@ -160,7 +157,7 @@ static void validateBatchNormIoTensors(const Tensor& input, const Tensor& output
     if (input.getDataType() != output.getDataType()) {
         throw std::runtime_error("BatchNormalization input and output dtypes must match.");
     }
-    (void)packedNchwDimsMin4(input);
+    (void)cudnnBatchNormDims(input);
     if (!isCudnnBatchNormDataType(input.getDataType())) {
         throw std::runtime_error("BatchNormalization supports FP32, FP16, and BF16 inputs with the cuDNN batch-normalization API; got " +
                                  TensorDescriptor::getElementTypeName(input.getDataType()));
@@ -350,24 +347,10 @@ void BatchNormalization::compileImpl() {
     THOR_THROW_IF_FALSE(weights.getDimensions() == resultRunningVariance.getDimensions());
 
     const vector<uint64_t> inputDimensions = input.getDescriptor().getDimensions();
-    const vector<int> cudnnInputDimensions = packedNchwDimsMin4(input);
-    THOR_THROW_IF_FALSE(inputDimensions.size() == 2 || inputDimensions.size() == 4 || inputDimensions.size() == 5);
-    batchSize = inputDimensions[0];
-    numChannels = inputDimensions[1];
+    const vector<int> cudnnInputDimensions = cudnnBatchNormDims(input);
+    batchSize = inputDimensions.front();
+    numChannels = inputDimensions.back();
     cudnnTensorRank = cudnnInputDimensions.size();
-    if (inputDimensions.size() == 2) {
-        depth = 1;
-        height = 1;
-        width = 1;
-    } else if (inputDimensions.size() == 4) {
-        depth = 1;
-        height = inputDimensions[2];
-        width = inputDimensions[3];
-    } else {
-        depth = inputDimensions[2];
-        height = inputDimensions[3];
-        width = inputDimensions[4];
-    }
 
     if (!isCudnnBatchNormDataType(input.getDataType())) {
         throw std::runtime_error("BatchNormalization supports FP32, FP16, and BF16 inputs with the cuDNN batch-normalization API; got " +
@@ -474,8 +457,8 @@ void BatchNormalization::computeFeatureOut(uint32_t connectionNumber) {
             exponentialRunningAverageFactor);
     }
 
-    const ScopedCudnnTensorDescriptor xDesc = makePackedNchwTensorDescriptor(inputTensor.value());
-    const ScopedCudnnTensorDescriptor yDesc = makePackedNchwTensorDescriptor(outputTensor.value());
+    const ScopedCudnnTensorDescriptor xDesc = makeChannelsLastTensorDescriptor(inputTensor.value());
+    const ScopedCudnnTensorDescriptor yDesc = makeChannelsLastTensorDescriptor(outputTensor.value());
     const ScopedCudnnTensorDescriptor bnDesc = makeBatchNormStatsDescriptor(numChannels, cudnnTensorRank);
 
     ScopedGpu scopedGpu(stream.getGpuNum());
@@ -590,9 +573,9 @@ std::optional<detail::ProducerCompletionEvent> BatchNormalization::computeErrorO
         executionStream = gradientUpdateStream.value();
     }
 
-    const ScopedCudnnTensorDescriptor xDesc = makePackedNchwTensorDescriptor(featureInputs[connectionNumber].value());
-    const ScopedCudnnTensorDescriptor dyDesc = makePackedNchwTensorDescriptor(errorInputs[connectionNumber].value());
-    const ScopedCudnnTensorDescriptor dxDesc = makePackedNchwTensorDescriptor(errorOut.value());
+    const ScopedCudnnTensorDescriptor xDesc = makeChannelsLastTensorDescriptor(featureInputs[connectionNumber].value());
+    const ScopedCudnnTensorDescriptor dyDesc = makeChannelsLastTensorDescriptor(errorInputs[connectionNumber].value());
+    const ScopedCudnnTensorDescriptor dxDesc = makeChannelsLastTensorDescriptor(errorOut.value());
     const ScopedCudnnTensorDescriptor bnDesc = makeBatchNormStatsDescriptor(numChannels, cudnnTensorRank);
 
     ScopedGpu scopedGpu(executionStream.getGpuNum());

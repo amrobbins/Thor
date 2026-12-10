@@ -40,7 +40,8 @@ enum class StampedStageKind {
     DenseCopy,
     BatchedDot,
     DirectConv1d,
-    DirectConv1dBackward
+    DirectConv1dBackward,
+    TakeAlongAxisBackward
 };
 
 [[nodiscard]] inline std::string stampedStageKindName(const StampedStageKind kind) {
@@ -101,6 +102,8 @@ enum class StampedStageKind {
             return "DirectConv1d";
         case StampedStageKind::DirectConv1dBackward:
             return "DirectConv1dBackward";
+        case StampedStageKind::TakeAlongAxisBackward:
+            return "TakeAlongAxisBackward";
     }
     return "<unknown>";
 }
@@ -117,8 +120,9 @@ class StampedStage {
     [[nodiscard]] virtual uint32_t gpuNum() const = 0;
 
     virtual void runOn(Stream& run_stream) const = 0;
-    // A stage that takes no runtime scalars ignores them.
-    virtual void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
+    // A stage that takes no runtime scalars ignores them. This has a name of its own, not a second runOn: a stage that
+    // overrides one of two virtual overloads hides the other from its own type (nvcc's warning #611).
+    virtual void runOnWithRuntimeScalars(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
         (void)runtime_scalars;
         runOn(run_stream);
     }

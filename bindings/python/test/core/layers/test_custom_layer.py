@@ -1416,3 +1416,45 @@ def test_python_custom_layer_tokenwise_linear_preserves_sequence_axis():
     reshape_nodes = _find_expression_nodes_with_field(custom_layer["expression"], "reshape_dims")
     assert any(node["reshape_dims"] == [thor.physical.INFER_DIM, 11] for node in reshape_nodes)
     assert any(node["reshape_dims"] == [thor.physical.INFER_DIM, 5, 7] for node in reshape_nodes)
+
+
+def test_python_custom_layer_matmul_reshaped_before_a_residual_and_activation_runs_numerically():
+    # build() reshapes a matmul's result back to [batch, sequence, features] before adding a residual, and activation=
+    # appends a tanh after that. Thor compiles the expression with the reshape moved below the add and the tanh (so the
+    # GEMM can take them); the result is the expression as written.
+    dtype = thor.DataType.fp32
+    batch_size, sequence, hidden = 2, 3, 4
+    weight = 0.25
+    network = thor.Network("custom-layer-matmul-reshape-residual-activation")
+    x = thor.layers.NetworkInput(network, "input", [sequence, hidden], dtype).get_feature_output()
+
+    weights = thor.parameters.ParameterSpecification(
+        name="weights",
+        shape=[hidden, hidden],
+        dtype=dtype,
+        initializer=thor.initializers.UniformRandom(weight, weight),
+        trainable=True,
+    )
+
+    def build(context: thor.layers.CustomLayerBuildContext) -> dict[str, thor.physical.Expression]:
+        batch_dim, sequence_dim, hidden_dim = context.input_tensor("feature_input").get_dimensions()
+        feature_input = context.input("feature_input")
+        projected = (feature_input.reshape([batch_dim * sequence_dim, hidden_dim]) @ context.param("weights")).reshape(
+            [batch_dim, sequence_dim, hidden_dim])
+        return {"feature_output": projected + feature_input}
+
+    layer = thor.layers.CustomLayer(
+        network=network,
+        inputs=x,
+        parameters=[weights],
+        build=build,
+        activation=thor.activations.Tanh(),
+    )
+    thor.layers.NetworkOutput(network, "output", layer["feature_output"], dtype)
+
+    values = (np.arange(batch_size * sequence * hidden, dtype=np.float32).reshape(batch_size, sequence, hidden) % 7 - 3) * 0.25
+    expected = np.tanh(values.sum(axis=2, keepdims=True) * np.float32(weight) + values)
+
+    placed = _place_for_custom_layer_test(network, batch_size=batch_size, inference_only=True)
+    outputs = placed.infer({"input": _cpu_tensor_from_numpy(values, dtype)})
+    np.testing.assert_allclose(np.array(outputs["output"].numpy(), copy=True), expected, rtol=0.0, atol=1.0e-5)

@@ -164,6 +164,33 @@ pair<uint64_t, uint64_t> convOutputSpatial(uint64_t inputH,
     return {static_cast<uint64_t>(requirement.getNumOutputRows()), static_cast<uint64_t>(requirement.getNumOutputColumns())};
 }
 
+// Convolution2d is channels-last (data [N, H, W, C], weights [K, R, S, C]); ConvolutionTestHelper's CPU convolutions
+// are channels-first, so the references below permute at their boundaries. A weight tensor permutes as data with
+// N = K. toChannelsLast: [n, c, h, w] -> [n, h, w, c]; otherwise the inverse.
+vector<float> permuteChannels(const vector<float>& values, uint64_t n, uint64_t c, uint64_t h, uint64_t w, bool toChannelsLast) {
+    vector<float> out(values.size());
+    for (uint64_t in = 0; in < n; ++in)
+        for (uint64_t ic = 0; ic < c; ++ic)
+            for (uint64_t ih = 0; ih < h; ++ih)
+                for (uint64_t iw = 0; iw < w; ++iw) {
+                    const uint64_t first = ((in * c + ic) * h + ih) * w + iw;
+                    const uint64_t last = ((in * h + ih) * w + iw) * c + ic;
+                    if (toChannelsLast)
+                        out[last] = values[first];
+                    else
+                        out[first] = values[last];
+                }
+    return out;
+}
+
+vector<float> toChannelsFirst(const vector<float>& values, uint64_t n, uint64_t c, uint64_t h, uint64_t w) {
+    return permuteChannels(values, n, c, h, w, false);
+}
+
+vector<float> toChannelsLast(const vector<float>& values, uint64_t n, uint64_t c, uint64_t h, uint64_t w) {
+    return permuteChannels(values, n, c, h, w, true);
+}
+
 Tensor makeCpuTensor(DataType dataType, const vector<uint64_t>& dims, const vector<float>& values) {
     Tensor tensor(cpuPlacement, TensorDescriptor(dataType, dims));
     writeCpuTensor(tensor, values);
@@ -188,8 +215,12 @@ vector<float> conv2dForwardReference(const vector<float>& inputValues,
     const auto requirement = makeConvolutionTestRequirement(
         batchSize, numInputChannels, inputH, inputW, numOutputChannels, filterH, filterW, strideH, strideW, padH, padW);
 
-    Tensor inputTensor = makeCpuTensor(DataType::FP16, {batchSize, numInputChannels, inputH, inputW}, inputValues);
-    Tensor weightsTensor = makeCpuTensor(DataType::FP16, {numOutputChannels, numInputChannels, filterH, filterW}, weightValues);
+    Tensor inputTensor = makeCpuTensor(DataType::FP16,
+                                       {batchSize, numInputChannels, inputH, inputW},
+                                       toChannelsFirst(inputValues, batchSize, numInputChannels, inputH, inputW));
+    Tensor weightsTensor = makeCpuTensor(DataType::FP16,
+                                         {numOutputChannels, numInputChannels, filterH, filterW},
+                                         toChannelsFirst(weightValues, numOutputChannels, numInputChannels, filterH, filterW));
     Tensor outputTensor(cpuPlacement,
                         TensorDescriptor(DataType::FP16,
                                          {batchSize,
@@ -203,7 +234,11 @@ vector<float> conv2dForwardReference(const vector<float>& inputValues,
     }
 
     ConvolutionTestHelper::cpuConvolutionForward(inputTensor, weightsTensor, biasTensor, outputTensor, requirement);
-    return readCpuTensor(outputTensor);
+    return toChannelsLast(readCpuTensor(outputTensor),
+                          batchSize,
+                          numOutputChannels,
+                          static_cast<uint64_t>(requirement.getNumOutputRows()),
+                          static_cast<uint64_t>(requirement.getNumOutputColumns()));
 }
 
 vector<float> conv2dBackwardErrorReference(const vector<float>& errorInputValues,
@@ -227,12 +262,18 @@ vector<float> conv2dBackwardErrorReference(const vector<float>& errorInputValues
                                              numOutputChannels,
                                              static_cast<uint64_t>(requirement.getNumOutputRows()),
                                              static_cast<uint64_t>(requirement.getNumOutputColumns())},
-                                            errorInputValues);
-    Tensor weightsTensor = makeCpuTensor(DataType::FP16, {numOutputChannels, numInputChannels, filterH, filterW}, weightValues);
+                                            toChannelsFirst(errorInputValues,
+                                                            batchSize,
+                                                            numOutputChannels,
+                                                            static_cast<uint64_t>(requirement.getNumOutputRows()),
+                                                            static_cast<uint64_t>(requirement.getNumOutputColumns())));
+    Tensor weightsTensor = makeCpuTensor(DataType::FP16,
+                                         {numOutputChannels, numInputChannels, filterH, filterW},
+                                         toChannelsFirst(weightValues, numOutputChannels, numInputChannels, filterH, filterW));
     Tensor errorOutputTensor(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, numInputChannels, inputH, inputW}));
 
     ConvolutionTestHelper::cpuConvolutionBackwardData(errorInputTensor, weightsTensor, errorOutputTensor, requirement);
-    return readCpuTensor(errorOutputTensor);
+    return toChannelsLast(readCpuTensor(errorOutputTensor), batchSize, numInputChannels, inputH, inputW);
 }
 
 vector<float> conv2dWeightGradReference(const vector<float>& inputValues,
@@ -251,22 +292,30 @@ vector<float> conv2dWeightGradReference(const vector<float>& inputValues,
     const auto requirement = makeConvolutionTestRequirement(
         batchSize, numInputChannels, inputH, inputW, numOutputChannels, filterH, filterW, strideH, strideW, padH, padW);
 
-    Tensor inputTensor = makeCpuTensor(DataType::FP16, {batchSize, numInputChannels, inputH, inputW}, inputValues);
+    Tensor inputTensor = makeCpuTensor(DataType::FP16,
+                                       {batchSize, numInputChannels, inputH, inputW},
+                                       toChannelsFirst(inputValues, batchSize, numInputChannels, inputH, inputW));
     Tensor errorInputTensor = makeCpuTensor(DataType::FP16,
                                             {batchSize,
                                              numOutputChannels,
                                              static_cast<uint64_t>(requirement.getNumOutputRows()),
                                              static_cast<uint64_t>(requirement.getNumOutputColumns())},
-                                            errorInputValues);
+                                            toChannelsFirst(errorInputValues,
+                                                            batchSize,
+                                                            numOutputChannels,
+                                                            static_cast<uint64_t>(requirement.getNumOutputRows()),
+                                                            static_cast<uint64_t>(requirement.getNumOutputColumns())));
     Tensor weightsGradTensor(cpuPlacement, TensorDescriptor(DataType::FP32, {numOutputChannels, numInputChannels, filterH, filterW}));
 
     ConvolutionTestHelper::cpuConvolutionBackwardFilter(inputTensor, errorInputTensor, weightsGradTensor, requirement, false);
-    return readCpuTensor(weightsGradTensor);
+    return toChannelsLast(readCpuTensor(weightsGradTensor), numOutputChannels, numInputChannels, filterH, filterW);
 }
 
 vector<float> conv2dBiasGradReference(
     const vector<float>& errorInputValues, uint64_t batchSize, uint32_t numOutputChannels, uint64_t outputH, uint64_t outputW) {
-    Tensor errorInputTensor = makeCpuTensor(DataType::FP16, {batchSize, numOutputChannels, outputH, outputW}, errorInputValues);
+    Tensor errorInputTensor = makeCpuTensor(DataType::FP16,
+                                            {batchSize, numOutputChannels, outputH, outputW},
+                                            toChannelsFirst(errorInputValues, batchSize, numOutputChannels, outputH, outputW));
     Tensor biasGradTensor(cpuPlacement, TensorDescriptor(DataType::FP32, {numOutputChannels}));
     ConvolutionTestHelper::cpuConvolutionBackwardBias(errorInputTensor, biasGradTensor, false);
     return readCpuTensor(biasGradTensor);
@@ -560,7 +609,7 @@ TEST(Convolution2d, ParameterNamesAndShapesWithBias) {
     const uint32_t filterW = 3;
     const DataType dataType = DataType::FP16;
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numInputChannels, inputH, inputW});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, inputH, inputW, numInputChannels});
     NetworkInput ni(gpuPlacement, dataType, featureInDescriptor.getDimensions());
     Convolution2d conv(filterW,
                        filterH,
@@ -583,7 +632,7 @@ TEST(Convolution2d, ParameterNamesAndShapesWithBias) {
 
     Tensor weights = conv.getParameter("weights")->getStorage().value();
     Tensor biases = conv.getParameter("biases")->getStorage().value();
-    EXPECT_EQ(weights.getDimensions(), (vector<uint64_t>{numOutputChannels, numInputChannels, filterH, filterW}));
+    EXPECT_EQ(weights.getDimensions(), (vector<uint64_t>{numOutputChannels, filterH, filterW, numInputChannels}));
     EXPECT_EQ(biases.getDimensions(), (vector<uint64_t>{numOutputChannels}));
     EXPECT_EQ(weights.getDataType(), dataType);
     EXPECT_EQ(biases.getDataType(), dataType);
@@ -608,7 +657,7 @@ TEST(Convolution2d, DirectForwardConnectionNumericalWithBias) {
     const vector<float> weightValues = randomFloatVector(rng, numOutputChannels * numInputChannels * filterH * filterW, -0.5f, 0.5f);
     const vector<float> biasValues = randomFloatVector(rng, numOutputChannels, -0.25f, 0.25f);
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numInputChannels, inputH, inputW});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, inputH, inputW, numInputChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -674,7 +723,7 @@ TEST(Convolution2d, DirectForwardConnectionNumericalWithoutBiasStrideAndPadding)
     const vector<float> inputValues = randomFloatVector(rng, batchSize * numInputChannels * inputH * inputW, -0.75f, 0.75f);
     const vector<float> weightValues = randomFloatVector(rng, numOutputChannels * numInputChannels * filterH * filterW, -0.5f, 0.5f);
 
-    TensorDescriptor featureInDescriptor(dataType, {batchSize, numInputChannels, inputH, inputW});
+    TensorDescriptor featureInDescriptor(dataType, {batchSize, inputH, inputW, numInputChannels});
     Tensor featureIn_h(cpuPlacement, featureInDescriptor);
     writeCpuTensor(featureIn_h, inputValues);
 
@@ -748,7 +797,7 @@ TEST(Convolution2d, DirectBackwardConnectionNumerical) {
         const vector<float> biasValues = hasBias ? randomFloatVector(rng, numOutputChannels, -0.25f, 0.25f) : vector<float>{};
         const vector<float> errorInputValues = randomFloatVector(rng, batchSize * numOutputChannels * outputH * outputW, -0.5f, 0.5f);
 
-        TensorDescriptor featureInDescriptor(dataType, {batchSize, numInputChannels, inputH, inputW});
+        TensorDescriptor featureInDescriptor(dataType, {batchSize, inputH, inputW, numInputChannels});
         Tensor featureIn_h(cpuPlacement, featureInDescriptor);
         writeCpuTensor(featureIn_h, inputValues);
 
@@ -943,7 +992,7 @@ TEST(Convolution2d, DirectBackwardConnectionNumericalThreePasses) {
                                                                 0.999f,
                                                                 1e-7f);
 
-        TensorDescriptor featureInDescriptor(dataType, {batchSize, numInputChannels, inputH, inputW});
+        TensorDescriptor featureInDescriptor(dataType, {batchSize, inputH, inputW, numInputChannels});
         Tensor featureIn_h(cpuPlacement, featureInDescriptor);
 
         NetworkInput ni(gpuPlacement, dataType, featureInDescriptor.getDimensions());

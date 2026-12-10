@@ -18,13 +18,14 @@ namespace ThorImplementation {
  * cuDNN Frontend InstanceNorm wrapper.
  *
  * Thor API tensors do not include the batch dimension.  Physical tensors do.  This wrapper treats any packed physical
- * tensor with dimensions [N, C, spatial...] as NVIDIA's canonical 4D instance-normalization view:
+ * channels-last tensor with dimensions [N, spatial..., C] as NVIDIA's canonical 4D instance-normalization view:
  *
- *   x/y:         [N, C, S, 1]
+ *   x/y:         [N, C, S, 1] with the strides of a packed [N, S, C] (channel stride 1)
  *   scale/bias:  [1, C, 1, 1]
  *   stats:       [N, C, 1, 1]
  *
- * where S is the product of all spatial dimensions.  This is a metadata-only view over Thor's contiguous tensor storage.
+ * where S is the product of all spatial dimensions.  cuDNN lists extents in (N, C, spatial) order and reads the layout
+ * from the strides, so this describes Thor's storage as it lies.
  */
 struct CudnnInstanceNormDescriptor {
     uint64_t batchSize = 0;

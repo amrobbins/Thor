@@ -3,8 +3,9 @@
 // The reduction stage family: dense reductions (sum, mean, min, max, ...), arg-min / arg-max, and the min / max
 // backward (dense and segmented), run through Thor's reducers (Utilities/TensorOperations/Reduction) and the
 // ReduceMinMaxBackward kernels. It holds the compiled payloads, the built reduction and its key, and the stamped
-// stages. Building (StampedEquation::buildReduction and its process-global built-reduction cache), the output-dims
-// rule, the stamped stages' definitions, the stamp functions and the payloads' answers are ReductionStage.cpp.
+// stages. Compiling (EquationCompiler::compileReduction, compileArgMinMax, compileReduceMinMaxBackward), building
+// (StampedEquation::buildReduction and its process-global built-reduction cache), the output-dims rule, the stamped
+// stages' definitions, the stamp functions and the payloads' answers are ReductionStage.cpp.
 
 #include <cstddef>
 #include <cstdint>
@@ -66,6 +67,10 @@ struct CompiledReduction : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    [[nodiscard]] bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                  size_t input_idx,
+                                                  const StridedSpan& span) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 struct CompiledArgMinMax : public CompiledStagePayload {
@@ -104,6 +109,10 @@ struct CompiledArgMinMax : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    [[nodiscard]] bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                  size_t input_idx,
+                                                  const StridedSpan& span) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 struct CompiledReduceMinMaxBackward : public CompiledStagePayload {
@@ -154,6 +163,10 @@ struct CompiledReduceMinMaxBackward : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    [[nodiscard]] bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                  size_t input_idx,
+                                                  const StridedSpan& span) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 enum class ReductionResultKind : uint8_t {

@@ -1223,6 +1223,41 @@ TEST(DirectConv1dDenseBackward, GradientsMatchReferenceOnLargeLaunchesAndRepeatB
     }
 }
 
+// A depthwise row of up to 512 packets is one block of as many threads, unless max_block_threads is 256: then the row
+// is split into blocks of 256. Below 256 the spec is refused.
+TEST(DirectConv1dDenseBackwardSource, MaxBlockThreadsSplitsLongRows) {
+    const DataType F32 = DataType::FP32;
+    const Case c{"fp32 C 8 W 2048 r3 causal", F32, F32, F32, 8, 2048, 3, 1, 1, 2, 0, 2, 2, 2, 0};
+    DenseBackwardSpec spec;
+    spec.forward = forwardSpecOf(c);
+    const DirectConv1d::DenseBackwardSource whole = DirectConv1d::emitDenseBackward(spec);
+    EXPECT_GT(whole.threads_per_block, 256U);
+    EXPECT_EQ(whole.segments_per_row, 1U);
+    spec.max_block_threads = 256;
+    const DirectConv1d::DenseBackwardSource split = DirectConv1d::emitDenseBackward(spec);
+    EXPECT_LE(split.threads_per_block, 256U);
+    EXPECT_GT(split.segments_per_row, 1U);
+    spec.max_block_threads = 128;
+    EXPECT_THROW((void)DirectConv1d::emitDenseBackward(spec), std::invalid_argument);
+}
+
+// 63 FP32 taps on rows 2048 wide: a whole row is 512 strands, one block of 512 threads, which leaves a thread 128
+// registers, too few for these taps (the production benchmark found the layer could not be stamped). The backward then
+// runs in blocks of 256, with gradients that still match the reference.
+TEST(DirectConv1dDenseBackward, ManyFp32TapsOnLongRowsMatchReference) {
+    const DataType F32 = DataType::FP32;
+    const Case c{"fp32 C 8 W 2048 r63 same relu", F32, F32, F32, 8, 2048, 63, 1, 1, 31, 31, 2, 2, 2, 0};
+    for (Neighbors neighbors : {Neighbors::RECOMPUTE, Neighbors::SHARED}) {
+        DenseBackwardSpec spec;
+        spec.forward = forwardSpecOf(c);
+        spec.neighbors = neighbors;
+        DenseDirectConv1dBackward conv(spec, 0);
+        EXPECT_LE(static_cast<uint64_t>(conv.threadsPerBlock()) * conv.registersPerThread(), 65536U);
+        EXPECT_GE(conv.naturalBlocksPerSm(), 1U);
+        (void)runBackwardCase(c, 2861, true, true, DataType::FP32, neighbors);
+    }
+}
+
 TEST(DirectConv1dDenseBackward, ALaunchOfOneLaneNeedsNoFinish) {
     DenseBackwardSpec spec;
     spec.forward.channels = 16;

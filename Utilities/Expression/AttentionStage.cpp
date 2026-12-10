@@ -6,9 +6,15 @@
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnTensorContract.h"
+#include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
+
+// The compile functions came from EquationCompiler.cpp, which uses namespace std.
+using namespace std;
 
 namespace ThorImplementation {
 
@@ -1606,6 +1612,14 @@ void FusedEquation::StampContext::stampAttentionStage(const CompiledExecutionSta
     stampedStages.emplace_back(stampedAttention, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledAttention::stampStage(StageStampRequest& request) const {
+    request.context.stampAttentionStage(request.stage,
+                                        request.stage_inputs,
+                                        request.dependency_stage_indices,
+                                        request.stage_flops,
+                                        request.logical_stage_bytes);
+}
+
 void FusedEquation::StampContext::stampAttentionBackwardStage(const CompiledExecutionStage& stage,
                                                               std::vector<RuntimeInputValue>& stageInputs,
                                                               std::vector<uint32_t>& dependency_stage_indices,
@@ -1747,6 +1761,384 @@ void FusedEquation::StampContext::stampAttentionBackwardStage(const CompiledExec
         producer_stage_by_value_id[stage.outputs[i].value_id] = static_cast<uint32_t>(stampedStages.size());
     }
     stampedStages.emplace_back(stampedAttentionBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledAttentionBackward::stampStage(StageStampRequest& request) const {
+    request.context.stampAttentionBackwardStage(request.stage,
+                                                request.stage_inputs,
+                                                request.dependency_stage_indices,
+                                                request.stage_flops,
+                                                request.logical_stage_bytes);
+}
+
+static bool isCudnnAttentionTensorDType(DataType dtype) {
+    return dtype == DataType::FP16 || dtype == DataType::BF16 || dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2;
+}
+
+static bool isFp8AttentionTensorDType(DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; }
+
+static bool isFp16OrBf16AttentionTensorDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::BF16; }
+
+shared_ptr<CompiledAttention> EquationCompiler::compileAttention(const PhysicalExpression& expr) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Attention stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isAttentionForwardOp(node.op)) {
+        throw std::runtime_error("Attention stage output node is not ATTENTION.");
+    }
+    const uint32_t expected_attention_inputs =
+        3u + (node.attention_use_bias ? 1u : 0u) + (node.attention_use_padding_mask ? 2u : 0u) +
+        (node.attention_use_ragged_offsets ? 2u : 0u) + (node.attention_use_paged_kv_cache ? 2u : 0u) +
+        (node.attention_dropout_probability > 0.0f ? 2u : 0u) + (node.attention_use_fp8_forward_scaling ? 8u : 0u);
+    if (expr.numInputs() != expected_attention_inputs) {
+        throw std::runtime_error(
+            "Attention stage input count mismatch for q/k/v plus optional bias, optional q/kv sequence lengths, optional ragged offsets, "
+            "optional paged-KV page tables, optional dropout seed/offset, and optional FP8 scale/descale/amax tensors.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.aux == UINT32_MAX) {
+        throw std::runtime_error("Attention node is missing q/k/v inputs.");
+    }
+
+    auto validate_local_input = [&](uint32_t local_idx, const char* label) -> const ExprNode& {
+        if (local_idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("Attention stage ") + label + " input index is out of range.");
+        }
+        const ExprNode& input_node = expr.nodes[local_idx];
+        if (input_node.op != ExprOp::INPUT) {
+            throw std::runtime_error(std::string("Attention stage ") + label + " input must be a local INPUT node.");
+        }
+        if (!input_node.input_tensor_dtype.has_value()) {
+            throw std::runtime_error(std::string("Attention stage ") + label + " input missing resolved input_tensor_dtype.");
+        }
+        return input_node;
+    };
+
+    auto validate_local_dropout_scalar = [&](uint32_t local_idx, const char* label) -> DataType {
+        if (local_idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("Attention stage ") + label + " input index is out of range.");
+        }
+        const ExprNode& input_node = expr.nodes[local_idx];
+        if (input_node.op != ExprOp::INPUT && input_node.op != ExprOp::TENSOR_RUNTIME_SCALAR) {
+            throw std::runtime_error(std::string("Attention stage ") + label +
+                                     " input must be a local INPUT or TENSOR_RUNTIME_SCALAR node.");
+        }
+        std::optional<DataType> dtype = input_node.op == ExprOp::INPUT ? input_node.input_tensor_dtype : input_node.output_dtype;
+        if (!dtype.has_value()) {
+            throw std::runtime_error(std::string("Attention stage ") + label + " input missing resolved dtype.");
+        }
+        return dtype.value();
+    };
+
+    const ExprNode& q_input = validate_local_input(node.lhs, "q");
+    const ExprNode& k_input = validate_local_input(node.rhs, "k");
+    const ExprNode& v_input = validate_local_input(node.aux, "v");
+    const bool has_fp8_tensor =
+        q_input.input_tensor_dtype.value() == DataType::FP8_E4M3 || q_input.input_tensor_dtype.value() == DataType::FP8_E5M2 ||
+        k_input.input_tensor_dtype.value() == DataType::FP8_E4M3 || k_input.input_tensor_dtype.value() == DataType::FP8_E5M2 ||
+        v_input.input_tensor_dtype.value() == DataType::FP8_E4M3 || v_input.input_tensor_dtype.value() == DataType::FP8_E5M2 ||
+        (node.output_dtype.has_value() &&
+         (node.output_dtype.value() == DataType::FP8_E4M3 || node.output_dtype.value() == DataType::FP8_E5M2));
+    if (has_fp8_tensor && !node.attention_use_fp8_forward_scaling) {
+        throw std::runtime_error(
+            "FP8 attention tensors require explicit FP8 forward scale/descale/amax inputs; use scaledDotProductAttentionFp8Forward().");
+    }
+    if (node.attention_use_bias) {
+        if (node.alpha_node == UINT32_MAX) {
+            throw std::runtime_error("Attention node marked as using bias but is missing the bias input.");
+        }
+        (void)validate_local_input(node.alpha_node, "bias");
+    }
+    if (node.attention_use_padding_mask) {
+        if (node.attention_seq_len_q_node == UINT32_MAX || node.attention_seq_len_kv_node == UINT32_MAX) {
+            throw std::runtime_error("Attention node marked as using padding mask but is missing q/kv sequence length inputs.");
+        }
+        const ExprNode& q_len = validate_local_input(node.attention_seq_len_q_node, "q_seq_len");
+        const ExprNode& kv_len = validate_local_input(node.attention_seq_len_kv_node, "kv_seq_len");
+        if (q_len.input_tensor_dtype.value() != DataType::INT32 || kv_len.input_tensor_dtype.value() != DataType::INT32) {
+            throw std::runtime_error("Attention padding-mask sequence length inputs must be INT32 tensors.");
+        }
+    }
+    if (node.attention_use_ragged_offsets) {
+        if (node.attention_ragged_offset_q_node == UINT32_MAX || node.attention_ragged_offset_kv_node == UINT32_MAX) {
+            throw std::runtime_error("Attention node marked as using ragged offsets but is missing q/kv ragged offset inputs.");
+        }
+        const ExprNode& q_offsets = validate_local_input(node.attention_ragged_offset_q_node, "q_ragged_offsets");
+        const ExprNode& kv_offsets = validate_local_input(node.attention_ragged_offset_kv_node, "kv_ragged_offsets");
+        if (!isCanonicalRowPartitionOffsetDataType(q_offsets.input_tensor_dtype.value()) ||
+            !isCanonicalRowPartitionOffsetDataType(kv_offsets.input_tensor_dtype.value())) {
+            throw std::runtime_error("Attention ragged row-partition inputs must be UINT32 or UINT64 tensors.");
+        }
+    }
+    if (node.attention_use_paged_kv_cache) {
+        if (node.attention_page_table_k_node == UINT32_MAX || node.attention_page_table_v_node == UINT32_MAX) {
+            throw std::runtime_error("Attention node marked as using paged KV cache but is missing page-table inputs.");
+        }
+        const ExprNode& page_k = validate_local_input(node.attention_page_table_k_node, "page_table_k");
+        const ExprNode& page_v = validate_local_input(node.attention_page_table_v_node, "page_table_v");
+        if (page_k.input_tensor_dtype.value() != DataType::INT32 || page_v.input_tensor_dtype.value() != DataType::INT32) {
+            throw std::runtime_error("Attention paged KV page-table inputs must be INT32 tensors.");
+        }
+    }
+    if (node.attention_dropout_probability > 0.0f) {
+        if (node.attention_dropout_seed_node == UINT32_MAX || node.attention_dropout_offset_node == UINT32_MAX) {
+            throw std::runtime_error("Attention node marked as using dropout but is missing seed/offset inputs.");
+        }
+        const DataType seed_dtype = validate_local_dropout_scalar(node.attention_dropout_seed_node, "dropout_seed");
+        const DataType offset_dtype = validate_local_dropout_scalar(node.attention_dropout_offset_node, "dropout_offset");
+        if (seed_dtype != DataType::INT64 || offset_dtype != DataType::INT64) {
+            throw std::runtime_error("Attention dropout seed/offset inputs must be INT64 tensors.");
+        }
+    }
+    if (node.attention_use_fp8_forward_scaling) {
+        auto validate_fp8_scalar = [&](uint32_t local_idx, const char* label) {
+            if (local_idx == UINT32_MAX) {
+                throw std::runtime_error(std::string("Attention FP8 forward is missing required '") + label + "' scale/descale/amax input.");
+            }
+            const ExprNode& input_node = validate_local_input(local_idx, label);
+            if (input_node.input_tensor_dtype.value() != DataType::FP32) {
+                throw std::runtime_error(std::string("Attention FP8 scalar input '") + label + "' must be an FP32 tensor.");
+            }
+        };
+        validate_fp8_scalar(node.attention_descale_q_node, "descale_q");
+        validate_fp8_scalar(node.attention_descale_k_node, "descale_k");
+        validate_fp8_scalar(node.attention_descale_v_node, "descale_v");
+        validate_fp8_scalar(node.attention_descale_s_node, "descale_s");
+        validate_fp8_scalar(node.attention_scale_s_node, "scale_s");
+        validate_fp8_scalar(node.attention_scale_o_node, "scale_o");
+        validate_fp8_scalar(node.attention_amax_s_node, "amax_s");
+        validate_fp8_scalar(node.attention_amax_o_node, "amax_o");
+    }
+
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("Attention node missing resolved output_dtype.");
+    }
+    if (!node.compute_dtype.has_value()) {
+        throw std::runtime_error("Attention node missing resolved compute_dtype.");
+    }
+
+    const DataType q_dtype = q_input.input_tensor_dtype.value();
+    const DataType k_dtype = k_input.input_tensor_dtype.value();
+    const DataType v_dtype = v_input.input_tensor_dtype.value();
+    const DataType output_dtype = node.output_dtype.value();
+    if (node.compute_dtype.value() != DataType::FP32) {
+        throw std::runtime_error("cuDNN attention expression stages require FP32 compute dtype.");
+    }
+    if (node.attention_use_fp8_forward_scaling) {
+        if (!isFp8AttentionTensorDType(q_dtype) || q_dtype != k_dtype || q_dtype != v_dtype || output_dtype != q_dtype) {
+            throw std::runtime_error(
+                "FP8 attention forward requires q/k/v/output to use the same FP8 dtype in Thor's experimental cuDNN path.");
+        }
+    } else {
+        if (!isFp16OrBf16AttentionTensorDType(q_dtype) || q_dtype != k_dtype || q_dtype != v_dtype || output_dtype != q_dtype) {
+            throw std::runtime_error(
+                "non-FP8 attention requires q/k/v/output to use the same FP16 or BF16 dtype; insert explicit cast() nodes before attention "
+                "instead of relying on hidden attention-stage conversion.");
+        }
+    }
+    if (node.compute_dtype.value() != DataType::FP32) {
+        throw std::runtime_error("cuDNN attention expression stages require FP32 compute dtype.");
+    }
+    if (!isCudnnAttentionTensorDType(node.output_dtype.value())) {
+        throw std::runtime_error(
+            "cuDNN attention expression stages require FP16, BF16, FP8_E4M3, or FP8_E5M2 output dtype. "
+            "Specify AttentionOptions::output_dtype when q/k/v promotion would otherwise resolve to FP32.");
+    }
+
+    auto compiled = make_shared<CompiledAttention>();
+    compiled->q_layout = node.attention_q_layout;
+    compiled->k_layout = node.attention_k_layout;
+    compiled->v_layout = node.attention_v_layout;
+    compiled->o_layout = node.attention_o_layout;
+    compiled->mask_kind = node.attention_mask_kind;
+    compiled->diagonal_left_bound = node.attention_diagonal_left_bound;
+    compiled->diagonal_right_bound = node.attention_diagonal_right_bound;
+    compiled->attention_scale = node.attention_has_scale ? std::optional<float>(node.attention_scale) : std::nullopt;
+    compiled->use_alibi_mask = node.attention_use_alibi_mask;
+    compiled->use_bias = node.attention_use_bias;
+    compiled->use_padding_mask = node.attention_use_padding_mask;
+    compiled->use_ragged_offsets = node.attention_use_ragged_offsets;
+    compiled->ragged_query_max_sequence_length = node.attention_ragged_query_max_sequence_length;
+    compiled->ragged_kv_max_sequence_length = node.attention_ragged_kv_max_sequence_length;
+    compiled->use_paged_kv_cache = node.attention_use_paged_kv_cache;
+    compiled->paged_kv_max_sequence_length = node.attention_paged_kv_max_sequence_length;
+    compiled->dropout_probability = node.attention_dropout_probability;
+    compiled->use_fp8_forward_scaling = node.attention_use_fp8_forward_scaling;
+    compiled->compute_dtype = node.compute_dtype.value();
+    compiled->output_dtype = node.output_dtype.value();
+    return compiled;
+}
+
+shared_ptr<CompiledAttentionBackward> EquationCompiler::compileAttentionBackward(const PhysicalExpression& expr) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Attention-backward stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isAttentionBackwardOp(node.op)) {
+        throw std::runtime_error("Attention-backward stage output node is not an attention backward op.");
+    }
+    const uint32_t expected_attention_backward_inputs =
+        4u + (node.attention_use_bias ? 1u : 0u) + (node.attention_use_padding_mask ? 2u : 0u) +
+        (node.attention_use_ragged_offsets ? 2u : 0u) + (node.attention_use_paged_kv_cache ? 2u : 0u) +
+        (node.attention_dropout_probability > 0.0f ? 2u : 0u);
+    if (expr.numInputs() != expected_attention_backward_inputs) {
+        throw std::runtime_error(
+            "Attention-backward stage input count mismatch for q/k/v/dO plus optional bias, optional q/kv sequence lengths, optional "
+            "ragged offsets, optional paged-KV page tables, and optional dropout seed/offset.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.aux == UINT32_MAX || node.alpha_node == UINT32_MAX) {
+        throw std::runtime_error("Attention-backward node is missing q/k/v/dO input(s).");
+    }
+    if (node.op == ExprOp::ATTENTION_BACKWARD_BIAS && !node.attention_use_bias) {
+        throw std::runtime_error("Attention-backward dBias output requested for an unbiased attention node.");
+    }
+    if (node.attention_use_ragged_offsets && node.attention_use_bias && !experimentalCudnnRaggedBiasBackwardProbeEnabled()) {
+        throw std::runtime_error(
+            "cuDNN primary SDPA backward does not support ragged offsets with additive bias; ragged additive bias is forward-only "
+            "until a supported dBias/backward path is implemented. Set THOR_EXPERIMENTAL_CUDNN_RAGGED_BIAS_BACKWARD=1 "
+            "to bypass this guard for cuDNN support-surface probing only.");
+    }
+
+    auto validate_local_input = [&](uint32_t local_idx, const char* label) -> const ExprNode& {
+        if (local_idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("Attention-backward stage ") + label + " input index is out of range.");
+        }
+        const ExprNode& input_node = expr.nodes[local_idx];
+        if (input_node.op != ExprOp::INPUT) {
+            throw std::runtime_error(std::string("Attention-backward stage ") + label + " input must be a local INPUT node.");
+        }
+        if (!input_node.input_tensor_dtype.has_value()) {
+            throw std::runtime_error(std::string("Attention-backward stage ") + label + " input missing resolved input_tensor_dtype.");
+        }
+        return input_node;
+    };
+
+    auto validate_local_dropout_scalar = [&](uint32_t local_idx, const char* label) -> DataType {
+        if (local_idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("Attention-backward stage ") + label + " input index is out of range.");
+        }
+        const ExprNode& input_node = expr.nodes[local_idx];
+        if (input_node.op != ExprOp::INPUT && input_node.op != ExprOp::TENSOR_RUNTIME_SCALAR) {
+            throw std::runtime_error(std::string("Attention-backward stage ") + label +
+                                     " input must be a local INPUT or TENSOR_RUNTIME_SCALAR node.");
+        }
+        std::optional<DataType> dtype = input_node.op == ExprOp::INPUT ? input_node.input_tensor_dtype : input_node.output_dtype;
+        if (!dtype.has_value()) {
+            throw std::runtime_error(std::string("Attention-backward stage ") + label + " input missing resolved dtype.");
+        }
+        return dtype.value();
+    };
+
+    const ExprNode& q = validate_local_input(node.lhs, "q");
+    const ExprNode& k = validate_local_input(node.rhs, "k");
+    const ExprNode& v = validate_local_input(node.aux, "v");
+    const ExprNode& dO = validate_local_input(node.alpha_node, "dO");
+    if (node.attention_use_bias) {
+        if (node.beta_node == UINT32_MAX) {
+            throw std::runtime_error("Attention-backward node marked as using bias but is missing the bias input.");
+        }
+        (void)validate_local_input(node.beta_node, "bias");
+    }
+    if (node.attention_use_padding_mask) {
+        if (node.attention_seq_len_q_node == UINT32_MAX || node.attention_seq_len_kv_node == UINT32_MAX) {
+            throw std::runtime_error("Attention-backward node marked as using padding mask but is missing q/kv sequence length inputs.");
+        }
+        const ExprNode& q_len = validate_local_input(node.attention_seq_len_q_node, "q_seq_len");
+        const ExprNode& kv_len = validate_local_input(node.attention_seq_len_kv_node, "kv_seq_len");
+        if (q_len.input_tensor_dtype.value() != DataType::INT32 || kv_len.input_tensor_dtype.value() != DataType::INT32) {
+            throw std::runtime_error("Attention-backward padding-mask sequence length inputs must be INT32 tensors.");
+        }
+    }
+    if (node.attention_use_ragged_offsets) {
+        if (node.attention_ragged_offset_q_node == UINT32_MAX || node.attention_ragged_offset_kv_node == UINT32_MAX) {
+            throw std::runtime_error("Attention-backward node marked as using ragged offsets but is missing q/kv ragged offset inputs.");
+        }
+        const ExprNode& q_offsets = validate_local_input(node.attention_ragged_offset_q_node, "q_ragged_offsets");
+        const ExprNode& kv_offsets = validate_local_input(node.attention_ragged_offset_kv_node, "kv_ragged_offsets");
+        if (!isCanonicalRowPartitionOffsetDataType(q_offsets.input_tensor_dtype.value()) ||
+            !isCanonicalRowPartitionOffsetDataType(kv_offsets.input_tensor_dtype.value())) {
+            throw std::runtime_error("Attention-backward ragged row-partition inputs must be UINT32 or UINT64 tensors.");
+        }
+    }
+    if (node.attention_use_paged_kv_cache && !experimentalCudnnAttentionSupportSurfaceProbeEnabled()) {
+        throw std::runtime_error(
+            "Attention-backward with paged KV cache is not enabled; the paged KV path is inference-only until training semantics are "
+            "defined.");
+    }
+    if (node.attention_dropout_probability > 0.0f) {
+        if (node.attention_dropout_seed_node == UINT32_MAX || node.attention_dropout_offset_node == UINT32_MAX) {
+            throw std::runtime_error("Attention-backward node marked as using dropout but is missing seed/offset inputs.");
+        }
+        const DataType seed_dtype = validate_local_dropout_scalar(node.attention_dropout_seed_node, "dropout_seed");
+        const DataType offset_dtype = validate_local_dropout_scalar(node.attention_dropout_offset_node, "dropout_offset");
+        if (seed_dtype != DataType::INT64 || offset_dtype != DataType::INT64) {
+            throw std::runtime_error("Attention-backward dropout seed/offset inputs must be INT64 tensors.");
+        }
+    }
+
+    if (!node.compute_dtype.has_value()) {
+        throw std::runtime_error("Attention-backward node missing resolved compute_dtype.");
+    }
+    if (node.compute_dtype.value() != DataType::FP32) {
+        throw std::runtime_error("cuDNN attention-backward expression stages require FP32 compute dtype.");
+    }
+    const DataType q_dtype = q.input_tensor_dtype.value();
+    const DataType k_dtype = k.input_tensor_dtype.value();
+    const DataType v_dtype = v.input_tensor_dtype.value();
+    const DataType dO_dtype = dO.input_tensor_dtype.value();
+    if (!isFp16OrBf16AttentionTensorDType(q_dtype) || q_dtype != k_dtype || q_dtype != v_dtype || q_dtype != dO_dtype) {
+        throw std::runtime_error(
+            "attention backward requires q/k/v/dO to use the same FP16 or BF16 dtype; insert explicit cast() nodes outside "
+            "attention instead of relying on hidden attention-stage conversion.");
+    }
+
+    auto compiled = make_shared<CompiledAttentionBackward>();
+    compiled->q_layout = node.attention_q_layout;
+    compiled->k_layout = node.attention_k_layout;
+    compiled->v_layout = node.attention_v_layout;
+    compiled->o_layout = node.attention_o_layout;
+    compiled->mask_kind = node.attention_mask_kind;
+    compiled->diagonal_left_bound = node.attention_diagonal_left_bound;
+    compiled->diagonal_right_bound = node.attention_diagonal_right_bound;
+    compiled->attention_scale = node.attention_has_scale ? std::optional<float>(node.attention_scale) : std::nullopt;
+    compiled->use_alibi_mask = node.attention_use_alibi_mask;
+    compiled->use_bias = node.attention_use_bias;
+    compiled->use_padding_mask = node.attention_use_padding_mask;
+    compiled->use_ragged_offsets = node.attention_use_ragged_offsets;
+    compiled->ragged_query_max_sequence_length = node.attention_ragged_query_max_sequence_length;
+    compiled->ragged_kv_max_sequence_length = node.attention_ragged_kv_max_sequence_length;
+    compiled->use_paged_kv_cache = node.attention_use_paged_kv_cache;
+    compiled->paged_kv_max_sequence_length = node.attention_paged_kv_max_sequence_length;
+    compiled->dropout_probability = node.attention_dropout_probability;
+    compiled->compute_dtype = node.compute_dtype.value();
+    compiled->dQ_dtype = q_dtype;
+    compiled->dK_dtype = k_dtype;
+    compiled->dV_dtype = v_dtype;
+    for (const ExprNode& route_node : expr.nodes) {
+        switch (route_node.op) {
+            case ExprOp::ATTENTION_BACKWARD_Q:
+                compiled->logical_produces_dq = true;
+                break;
+            case ExprOp::ATTENTION_BACKWARD_K:
+                compiled->logical_produces_dk = true;
+                break;
+            case ExprOp::ATTENTION_BACKWARD_V:
+                compiled->logical_produces_dv = true;
+                break;
+            case ExprOp::ATTENTION_BACKWARD_BIAS:
+                compiled->logical_produces_dbias = true;
+                break;
+            default:
+                break;
+        }
+    }
+    if (!compiled->logical_produces_dq && !compiled->logical_produces_dk && !compiled->logical_produces_dv &&
+        !compiled->logical_produces_dbias) {
+        throw std::runtime_error("Attention-backward stage has no authored logical gradient output routes.");
+    }
+    return compiled;
 }
 
 }  // namespace ThorImplementation

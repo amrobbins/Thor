@@ -52,12 +52,12 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
         THOR_THROW_IF_FALSE(wTensor.getPlacement() == placement);
 
         if (featureInputTensor.getDimensions().size() != 5) {
-            throw std::runtime_error("Convolution3d expects feature_input to be 5D NCDHW.");
+            throw std::runtime_error("Convolution3d expects feature_input to be 5D [N, D, H, W, C].");
         }
         if (wTensor.getDimensions().size() != 5) {
-            throw std::runtime_error("Convolution3d expects weights to be 5D KCDHW.");
+            throw std::runtime_error("Convolution3d expects weights to be 5D [K, T, R, S, C/groups].");
         }
-        if (groups == 0 || featureInputTensor.getDimensions()[1] != wTensor.getDimensions()[1] * groups ||
+        if (groups == 0 || featureInputTensor.getDimensions()[4] != wTensor.getDimensions()[4] * groups ||
             wTensor.getDimensions()[0] % groups != 0) {
             throw std::runtime_error("Convolution3d grouped channel geometry is invalid.");
         }
@@ -84,22 +84,22 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
             return 1ULL + (paddedInput - effectiveFilter) / static_cast<uint64_t>(stride);
         };
 
-        const uint64_t expectedOutputDepth = outputDimension(featureInputTensor.getDimensions()[2],
-                                                             wTensor.getDimensions()[2],
+        const uint64_t expectedOutputDepth = outputDimension(featureInputTensor.getDimensions()[1],
+                                                             wTensor.getDimensions()[1],
                                                              spatial.stride_d,
                                                              spatial.dilation_d,
                                                              spatial.pre_padding_d,
                                                              spatial.post_padding_d,
                                                              "depth");
-        const uint64_t expectedOutputRows = outputDimension(featureInputTensor.getDimensions()[3],
-                                                            wTensor.getDimensions()[3],
+        const uint64_t expectedOutputRows = outputDimension(featureInputTensor.getDimensions()[2],
+                                                            wTensor.getDimensions()[2],
                                                             spatial.stride_h,
                                                             spatial.dilation_h,
                                                             spatial.pre_padding_h,
                                                             spatial.post_padding_h,
                                                             "height");
-        const uint64_t expectedOutputCols = outputDimension(featureInputTensor.getDimensions()[4],
-                                                            wTensor.getDimensions()[4],
+        const uint64_t expectedOutputCols = outputDimension(featureInputTensor.getDimensions()[3],
+                                                            wTensor.getDimensions()[3],
                                                             spatial.stride_w,
                                                             spatial.dilation_w,
                                                             spatial.pre_padding_w,
@@ -110,13 +110,13 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
         if (outputs.contains("feature_output")) {
             const Tensor& featureOutputTensor = outputs.at("feature_output");
             if (featureOutputTensor.getDimensions().size() != 5) {
-                throw std::runtime_error("Convolution3d expects feature_output to be 5D NCDHW.");
+                throw std::runtime_error("Convolution3d expects feature_output to be 5D [N, D, H, W, K].");
             }
             if (featureOutputTensor.getDimensions()[0] != featureInputTensor.getDimensions()[0] ||
-                featureOutputTensor.getDimensions()[1] != wTensor.getDimensions()[0] ||
-                featureOutputTensor.getDimensions()[2] != expectedOutputDepth ||
-                featureOutputTensor.getDimensions()[3] != expectedOutputRows ||
-                featureOutputTensor.getDimensions()[4] != expectedOutputCols) {
+                featureOutputTensor.getDimensions()[1] != expectedOutputDepth ||
+                featureOutputTensor.getDimensions()[2] != expectedOutputRows ||
+                featureOutputTensor.getDimensions()[3] != expectedOutputCols ||
+                featureOutputTensor.getDimensions()[4] != wTensor.getDimensions()[0]) {
                 throw std::runtime_error("Convolution3d feature_output shape does not match the implied convolution output shape.");
             }
             THOR_THROW_IF_FALSE(featureOutputTensor.getPlacement() == placement);
@@ -140,7 +140,7 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
             }
 
             const ImplDataType biasDType = bTensor.getDescriptor().getDataType();
-            auto b = Expression::input("biases", biasDType, biasDType).unsqueeze({0, 2, 3, 4});
+            auto b = Expression::input("biases", biasDType, biasDType).unsqueeze({0, 1, 2, 3});
             fout = fout + b;
         }
 
@@ -150,7 +150,7 @@ ThorImplementation::DynamicExpression buildConvolution3dExpression(bool hasBias,
         for (const std::string& auxInputName : epilogueAuxInputNames) {
             const Tensor& auxTensor = inputs.at(auxInputName);
             const std::vector<uint64_t> expectedAuxShape = {
-                featureInputTensor.getDimensions()[0], wTensor.getDimensions()[0], expectedOutputDepth, expectedOutputRows, expectedOutputCols};
+                featureInputTensor.getDimensions()[0], expectedOutputDepth, expectedOutputRows, expectedOutputCols, wTensor.getDimensions()[0]};
             if (auxTensor.getDimensions() != expectedAuxShape) {
                 throw std::runtime_error("Convolution3d epilogue auxiliary input '" + auxInputName +
                                          "' shape must match the convolution feature output shape.");
@@ -447,7 +447,6 @@ json Convolution3d::architectureJson() const {
     j["layer_type"] = "convolution_3d";
     string layerName = string("layer") + to_string(getId());
     j["layer_name"] = layerName;
-    j["data_layout"] = "NCDHW";
     j["filter_width"] = filterWidth;
     j["filter_height"] = filterHeight;
     j["filter_depth"] = filterDepth;
@@ -518,8 +517,6 @@ void Convolution3d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
         throw runtime_error("Unsupported version in Convolution3d::deserialize: " + j["version"].get<std::string>());
     if (j.at("layer_type").get<std::string>() != "convolution_3d")
         throw runtime_error("Layer type mismatch in Convolution3d::deserialize: " + j.at("layer_type").get<std::string>());
-    if (j.at("data_layout").get<string>() != "NCDHW")
-        throw runtime_error("Convolution3d only supports serialized NCDHW data_layout, got " + j.at("data_layout").get<string>());
 
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
     if (j.contains("epilogue_inputs")) {
@@ -593,6 +590,7 @@ void Convolution3d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
 
     if (j.contains("activation") && !j.at("activation").is_null()) {
         convolution3d.activation = Activation::deserializeTemplate(j.at("activation"));
+        Activation::requireLearningLayerFusion(convolution3d.activation, "Convolution3d");
     }
 
     for (const json& inputJson : j.at("inputs")) {
@@ -606,29 +604,29 @@ void Convolution3d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
     const vector<uint64_t>& referenceInputDimensions = convolution3d.featureInputs.front().getDimensions();
     if (referenceInputDimensions.size() != 4 || referenceInputDimensions[0] == 0 || referenceInputDimensions[1] == 0 ||
         referenceInputDimensions[2] == 0 || referenceInputDimensions[3] == 0) {
-        throw runtime_error("Convolution3d serialized feature input must be a non-empty CDHW tensor.");
+        throw runtime_error("Convolution3d serialized feature input must be a non-empty [D, H, W, C] tensor.");
     }
     for (const Tensor& input : convolution3d.featureInputs) {
         if (input.getDimensions() != referenceInputDimensions) {
-            throw runtime_error("Convolution3d serialized feature inputs must have identical CDHW dimensions.");
+            throw runtime_error("Convolution3d serialized feature inputs must have identical [D, H, W, C] dimensions.");
         }
-        if (input.getDimensions()[0] % convolution3d.groups != 0 || convolution3d.numOutputChannels % convolution3d.groups != 0) {
+        if (input.getDimensions()[3] % convolution3d.groups != 0 || convolution3d.numOutputChannels % convolution3d.groups != 0) {
             throw runtime_error("Convolution3d serialized groups must divide input and output channels.");
         }
     }
     if (convolution3d.paddingMode == Convolution3dPaddingMode::SAME_UPPER) {
         const auto [expectedFront, expectedBack] = Convolution3d::Builder::computeSamePadding(
-            static_cast<uint32_t>(referenceInputDimensions[1]),
+            static_cast<uint32_t>(referenceInputDimensions[0]),
             convolution3d.spatial.stride_d,
             convolution3d.filterDepth,
             convolution3d.spatial.dilation_d);
         const auto [expectedTop, expectedBottom] = Convolution3d::Builder::computeSamePadding(
-            static_cast<uint32_t>(referenceInputDimensions[2]),
+            static_cast<uint32_t>(referenceInputDimensions[1]),
             convolution3d.spatial.stride_h,
             convolution3d.filterHeight,
             convolution3d.spatial.dilation_h);
         const auto [expectedLeft, expectedRight] = Convolution3d::Builder::computeSamePadding(
-            static_cast<uint32_t>(referenceInputDimensions[3]),
+            static_cast<uint32_t>(referenceInputDimensions[2]),
             convolution3d.spatial.stride_w,
             convolution3d.filterWidth,
             convolution3d.spatial.dilation_w);
@@ -643,25 +641,25 @@ void Convolution3d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
         }
     }
     const vector<uint64_t> expectedOutputDimensions = {
-        convolution3d.numOutputChannels,
-        Convolution3d::Builder::computeOutputDimension(static_cast<uint32_t>(referenceInputDimensions[1]),
+        Convolution3d::Builder::computeOutputDimension(static_cast<uint32_t>(referenceInputDimensions[0]),
                                                        convolution3d.spatial.stride_d,
                                                        convolution3d.filterDepth,
                                                        convolution3d.spatial.pre_padding_d,
                                                        convolution3d.spatial.post_padding_d,
                                                        convolution3d.spatial.dilation_d),
-        Convolution3d::Builder::computeOutputDimension(static_cast<uint32_t>(referenceInputDimensions[2]),
+        Convolution3d::Builder::computeOutputDimension(static_cast<uint32_t>(referenceInputDimensions[1]),
                                                        convolution3d.spatial.stride_h,
                                                        convolution3d.filterHeight,
                                                        convolution3d.spatial.pre_padding_h,
                                                        convolution3d.spatial.post_padding_h,
                                                        convolution3d.spatial.dilation_h),
-        Convolution3d::Builder::computeOutputDimension(static_cast<uint32_t>(referenceInputDimensions[3]),
+        Convolution3d::Builder::computeOutputDimension(static_cast<uint32_t>(referenceInputDimensions[2]),
                                                        convolution3d.spatial.stride_w,
                                                        convolution3d.filterWidth,
                                                        convolution3d.spatial.pre_padding_w,
                                                        convolution3d.spatial.post_padding_w,
-                                                       convolution3d.spatial.dilation_w)};
+                                                       convolution3d.spatial.dilation_w),
+        convolution3d.numOutputChannels};
     for (const json& outputJson : j.at("outputs")) {
         Tensor output = Tensor::deserialize(outputJson, archiveReader.get());
         convolution3d.featureOutputs.push_back(output);

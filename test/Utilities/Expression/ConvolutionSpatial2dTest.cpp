@@ -166,8 +166,8 @@ TEST(ConvolutionSpatial2d, AutoDiffCopiesDescriptorToDataAndFilterGradients) {
         {"input", "filter"},
         std::unordered_map<std::string, std::string>{{"output", "doutput"}},
         std::unordered_map<std::string, std::vector<uint64_t>>{
-            {"input", {2, 4, 9, 11}},
-            {"filter", {6, 4, 3, 5}},
+            {"input", {2, 9, 11, 4}},
+            {"filter", {6, 3, 5, 4}},
         });
 
     EXPECT_EQ(onlyNodeWithOp(backward, ExprOp::CONV2D_BACKWARD_DATA).conv_spatial_2d, expected);
@@ -184,8 +184,8 @@ TEST(ConvolutionSpatial2d, AutoDiffPreservesGroupedConvolutionGeometry) {
         {"input", "filter"},
         std::unordered_map<std::string, std::string>{{"output", "doutput"}},
         std::unordered_map<std::string, std::vector<uint64_t>>{
-            {"input", {2, 4, 7, 7}},
-            {"filter", {6, 2, 3, 3}},
+            {"input", {2, 7, 7, 4}},
+            {"filter", {6, 3, 3, 2}},
         });
 
     EXPECT_EQ(onlyNodeWithOp(backward, ExprOp::CONV2D_BACKWARD_DATA).conv_groups, groups);

@@ -326,7 +326,11 @@ void Activation::initializeStandaloneActivation(RaggedTensor inputTensor,
             throw std::invalid_argument("Activation ragged epilogue inputs must match packed values dtype and capacity shape.");
         auxInputNames.push_back(name);
     }
-    if (epilogueExpression.has_value()) validateEpilogueExpression(epilogueExpression.value(), auxInputNames);
+    if (epilogueExpression.has_value()) {
+        validateEpilogueExpression(epilogueExpression.value(), auxInputNames);
+        // On a ragged input the epilogue runs on the packed values (RaggedExpression::mapValues).
+        LayerEpilogue::validatePointwise(makeEpilogueDefinition(epilogueExpression.value(), auxInputNames), getLayerType());
+    }
     raggedFeatureInput = inputTensor;
     featureInput = values;
     featureOutput = standaloneOutputTensorForInput(values);

@@ -40,18 +40,18 @@ void bind_pooling(nb::module_ &layers) {
                 const auto &dims = feature_input.getDimensions();
                 const size_t rank = dims.size();
 
-                // Expect NCHW without batch => [C, H, W]
+                // Channels-last without batch => [H, W, C]
                 if (rank != 3) {
                     string msg =
-                        "Pooling instance: feature_input must be a 3D NCHW tensor without batch "
-                        "(expected dimensions [C, H, W]) but tensor format is " +
+                        "Pooling instance: feature_input must be a 3D channels-last tensor without batch "
+                        "(expected dimensions [H, W, C]) but tensor format is " +
                         feature_input.getDescriptorString();
                     throw nb::value_error(msg.c_str());
                 }
 
-                const uint64_t C = dims[0];
-                const uint64_t H = dims[1];
-                const uint64_t W = dims[2];
+                const uint64_t H = dims[0];
+                const uint64_t W = dims[1];
+                const uint64_t C = dims[2];
 
                 if (C == 0 || H == 0 || W == 0) {
                     string msg = "Pooling instance: feature_input dimensions must all be > 0 but tensor format is " +
@@ -163,7 +163,8 @@ horizontal_padding : int, optional
 
 Notes
 -----
-The supported tensor layout is NCHW.
+The tensor layout is channels-last: [H, W, C] per example ([N, H, W, C] once
+placed), and the output is [H_out, W_out, C].
 )nbdoc")
         .def(
             "get_feature_output",

@@ -60,4 +60,16 @@ struct FusedStageFlopCountsForTests {
     const PhysicalOutputs& outputs,
     const std::unordered_map<std::string, Tensor>& named_inputs);
 
+// The node dims the GEMM-lowering pass works from (inferExpressionNodeDimsForOptimization), for one unconditional
+// expression, its inputs bound by name.
+[[nodiscard]] std::vector<std::vector<uint64_t>> gemmOptimizationNodeDimsForTests(
+    const PhysicalOutputs& outputs,
+    const std::unordered_map<std::string, Tensor>& named_inputs);
+
+// The node dims AutoDiff's forward dims pass (inferForwardNodeDims) gives one unconditional forward expression, from
+// its tensor inputs' dims by name.
+[[nodiscard]] std::vector<std::vector<uint64_t>> autodiffForwardNodeDimsForTests(
+    const PhysicalOutputs& forward,
+    const std::unordered_map<std::string, std::vector<uint64_t>>& forward_input_dims);
+
 }  // namespace ThorImplementation::detail

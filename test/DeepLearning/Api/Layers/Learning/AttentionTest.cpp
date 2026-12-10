@@ -1363,7 +1363,8 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
                                                                  bool useAdamW = false,
                                                                  bool hasBias = false,
                                                                  bool useRope = false,
-                                                                 bool freezeAttentionTraining = false) {
+                                                                 bool freezeAttentionTraining = false,
+                                                                 bool centerOverQuery = false) {
     auto require = [](bool condition, const string& message) {
         if (!condition) {
             throw runtime_error(message);
@@ -1382,6 +1383,15 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
     constexpr uint32_t valueDim = 8;
     constexpr float learningRate = 0.01f;
     const DataType dataType = DataType::BF16;
+    // The epilogue, or (unfused) the same expression in a layer after Attention: attention + residual, or with the
+    // attention output's mean over the query axis taken off first, which is not pointwise, so Attention runs that
+    // epilogue on [B, Q, O] rather than on its projection's [B*Q, O]. A mean is FP32 unless told otherwise, and an
+    // epilogue must give the layer's output dtype itself, so the centered result is stored as the output dtype.
+    auto combine = [centerOverQuery](const Impl::Expression& attentionValue, const Impl::Expression& residualValue) {
+        return centerOverQuery
+                   ? (attentionValue - attentionValue.reduce_mean({1}) + residualValue).withOutputDType(dataType)
+                   : attentionValue + residualValue;
+    };
 
     const vector<float> queryValues = deterministicValues(
         static_cast<uint64_t>(batchSize) * querySequenceLength * queryFeatures, 0.25f, 0.03f);
@@ -1467,7 +1477,7 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
     if (fused) {
         Impl::Expression attentionOutput = Api::Attention::epilogueInput(DataType::FP32, dataType);
         Impl::Expression residualInput = Api::Attention::epilogueAuxInput("residual", DataType::FP32, dataType);
-        builder.epilogueInput("residual", residualRivet.getFeatureOutput().value()).epilogue(attentionOutput + residualInput);
+        builder.epilogueInput("residual", residualRivet.getFeatureOutput().value()).epilogue(combine(attentionOutput, residualInput));
     }
     Api::Attention attention = builder.build();
     if (freezeAttentionTraining) {
@@ -1480,7 +1490,7 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
         Impl::Expression attentionInput = Impl::Expression::input("attention", DataType::FP32, dataType);
         Impl::Expression residualInput = Impl::Expression::input("residual", DataType::FP32, dataType);
         Impl::ExpressionDefinition definition =
-            Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{"output", attentionInput + residualInput}}));
+            Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{"output", combine(attentionInput, residualInput)}}));
         residualAdd.emplace(Api::CustomLayer::Builder()
                                 .network(network)
                                 .expression(Impl::DynamicExpression::fromExpressionDefinition(definition))
@@ -1647,12 +1657,14 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
     return result;
 }
 
-void expectResidualAttentionTrainingMatchesUnfused(bool crossAttention) {
-    const string kind = crossAttention ? "cross" : "self";
-    ResidualAttentionTrainingResult unfused =
-        runResidualAttentionTrainingCase("attention_api_unfused_" + kind + "_training_reference", false, crossAttention);
-    ResidualAttentionTrainingResult fused =
-        runResidualAttentionTrainingCase("attention_api_fused_" + kind + "_training_reference", true, crossAttention);
+void expectResidualAttentionTrainingMatchesUnfused(bool crossAttention, bool centerOverQuery = false) {
+    const string kind = string(crossAttention ? "cross" : "self") + (centerOverQuery ? "_centered" : "");
+    ResidualAttentionTrainingResult unfused = runResidualAttentionTrainingCase(
+        "attention_api_unfused_" + kind + "_training_reference", false, crossAttention, 0.0f, true, false, false, false, false,
+        centerOverQuery);
+    ResidualAttentionTrainingResult fused = runResidualAttentionTrainingCase(
+        "attention_api_fused_" + kind + "_training_reference", true, crossAttention, 0.0f, true, false, false, false, false,
+        centerOverQuery);
 
     ASSERT_EQ(fused.output.size(), unfused.output.size());
     expectAllClose(fused.output, unfused.output, 1.8e-1f, 1.8e-1f);
@@ -2499,7 +2511,8 @@ TEST(AttentionApi, RejectsInvalidResidualEpilogueBindings) {
                      .numHeads(2)
                      .headDim(4)
                      .outputDataType(DataType::BF16)
-                     .epilogue(attentionOutput.reshape({1})),
+                     .epilogue(attentionOutput.reshape({1}))
+                     .build(),
                  std::invalid_argument);
 }
 
@@ -3254,6 +3267,17 @@ TEST(AttentionApi, ResidualEpilogueForwardBackwardMatchesUnfusedSelfAttention) {
 
 TEST(AttentionApi, ResidualEpilogueForwardBackwardMatchesUnfusedCrossAttention) {
     expectResidualAttentionTrainingMatchesUnfused(true);
+}
+
+// An epilogue that is not pointwise (the mean over the query axis, taken off) runs on Attention's public [B, Q, O]: it
+// trains exactly as the same expression in a layer after Attention. On the projection's [B*Q, O] the mean would be over
+// the output features.
+TEST(AttentionApi, EpilogueOverTheQueryAxisForwardBackwardMatchesTheSameExpressionAfterSelfAttention) {
+    expectResidualAttentionTrainingMatchesUnfused(false, /*centerOverQuery=*/true);
+}
+
+TEST(AttentionApi, EpilogueOverTheQueryAxisForwardBackwardMatchesTheSameExpressionAfterCrossAttention) {
+    expectResidualAttentionTrainingMatchesUnfused(true, /*centerOverQuery=*/true);
 }
 
 TEST(AttentionApi, TrainingDropoutFusedAdamWUpdateBindsTensorRuntimeScalars) {

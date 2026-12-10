@@ -7,6 +7,7 @@
 #include "DeepLearning/Api/Optimizers/Sgd.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
 #include "DeepLearning/Api/Layers/Activations/Softmax.h"
+#include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
@@ -1499,6 +1500,92 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
     }
 }
 
+// benchmarks/ConvolutionProductionBenchmark.cpp times the plans a placed layer stamped, replayed on their stamping
+// streams (CustomLayer::stampedPlansForDiagnostics). Those must be the plans the layer runs: replayed, they reproduce
+// the layer's own forward output and input gradient bit for bit.
+TEST(Convolution1dApi, TheStampedPlansAreTheOnesTheLayerRuns) {
+    int deviceCount = 0;
+    if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0)
+        GTEST_SKIP() << "CUDA device required.";
+
+    constexpr uint32_t batchSize = 3;
+    constexpr uint64_t channels = 8, width = 37, kernelWidth = 4;
+    Api::Network network("conv1d_stamped_plans_for_diagnostics");
+    Api::NetworkInput networkInput =
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({channels, width}).dataType(DataType::FP32).build();
+    Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(networkInput.getFeatureOutput().value()).build();
+    Api::Convolution1d conv = Api::Convolution1d::Builder()
+                                  .network(network)
+                                  .featureInput(inputRivet.getFeatureOutput().value())
+                                  .numOutputChannels(channels)
+                                  .filterWidth(kernelWidth)
+                                  .groups(channels)
+                                  .causalPadding()
+                                  .hasBias(true)
+                                  .build();
+    ASSERT_TRUE(conv.usesDirectKernel());
+    Api::GradientRivet outputRivet = Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
+    Api::NetworkOutput output = Api::NetworkOutput::Builder()
+                                    .network(network)
+                                    .name("output")
+                                    .inputTensor(outputRivet.getFeatureOutput().value())
+                                    .dataType(DataType::FP32)
+                                    .build();
+    // A learning rate that leaves the weights as they are, so the backward can be replayed after the layer's.
+    (void)Api::Sgd::Builder().network(network).initialLearningRate(1e-20f).decay(0.0f).momentum(0.0f).build();
+
+    vector<Event> initDoneEvents;
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
+    synchronizeEvents(initDoneEvents);
+    ASSERT_NE(placed, nullptr);
+    Impl::StampedNetwork &stamped = placed->getStampedNetwork(0);
+    auto physicalInput = stamped.getNamedInput("input");
+    auto physicalConv = std::dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(conv.getId()));
+    auto physicalOutput = std::dynamic_pointer_cast<Impl::NetworkOutput>(stamped.getPhysicalLayerFromApiLayer(output.getId()));
+    ASSERT_NE(physicalInput, nullptr);
+    ASSERT_NE(physicalConv, nullptr);
+    ASSERT_NE(physicalOutput, nullptr);
+
+    Stream stream = physicalConv->getStreams()[0];
+    Impl::Tensor xHost(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchSize, channels, width}));
+    writeCpuFp32(xHost, rampValues(batchSize * channels * width, 0.09f, 13, 3));
+    physicalInput->forward(xHost, false, batchSize);
+    physicalOutput->getOutputReadyEvent().synchronize();
+    const vector<float> y = readCpuFp32(copyToCpu(physicalConv->getFeatureOutputs()[0].value(), stream));
+
+    Impl::Tensor errorInput = physicalConv->getErrorInputs()[0].value();
+    Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
+    writeCpuFp32(errorInputHost, rampValues(batchSize * channels * width, 0.06f, 11, 4));
+    errorInput.copyFromAsync(errorInputHost, stream);
+    physicalConv->backward(errorInput, batchSize);
+    if (physicalConv->getGradientUpdateStream().has_value())
+        physicalConv->getGradientUpdateStream().value().synchronize();
+    stream.synchronize();
+    const vector<float> dx = readCpuFp32(copyToCpu(physicalConv->getErrorOutputs()[0].value(), stream));
+
+    const Impl::CustomLayer::StampedPlansForDiagnostics plans = physicalConv->stampedPlansForDiagnostics();
+    ASSERT_NE(plans.forward, nullptr);
+    ASSERT_NE(plans.backward, nullptr);
+    EXPECT_FALSE(plans.forward->stageKindNames().empty());
+    EXPECT_FALSE(plans.backward->stageKindNames().empty());
+
+    // Overwrite both results, replay, and get them back.
+    Stream forwardStream = plans.forward->stampingStream();
+    physicalConv->getFeatureOutputs()[0].value().memsetAsync(forwardStream, 0);
+    plans.forward->runOn(forwardStream);
+    forwardStream.synchronize();
+    EXPECT_EQ(readCpuFp32(copyToCpu(physicalConv->getFeatureOutputs()[0].value(), stream)), y);
+
+    Stream backwardStream = plans.backward->stampingStream();
+    physicalConv->getErrorOutputs()[0].value().memsetAsync(backwardStream, 0);
+    if (plans.backward_runtime_scalars.empty())
+        plans.backward->runOn(backwardStream);
+    else
+        plans.backward->runOn(backwardStream, plans.backward_runtime_scalars);
+    backwardStream.synchronize();
+    EXPECT_EQ(readCpuFp32(copyToCpu(physicalConv->getErrorOutputs()[0].value(), stream)), dx);
+}
+
 TEST(Convolution1dApi, RaggedDepthwiseCausalAndSameTrainOnTheDirectKernel) {
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0)
@@ -2188,7 +2275,7 @@ TEST(Convolution1dApi, EveryEngineInitializesItsFilterWithAConvolutionsFans) {
         bool direct, mixing;
     };
     const vector<Case> cases = {
-        {"dense, cuDNN", false, 32, 48, 1, 4, false, false},
+        // (A dense convolution that is not the direct kernel's runs on cuDNN, refused until Conv1d is channels-last.)
         {"dense depthwise, direct kernel", false, 64, 64, 64, 3, true, false},
         {"dense small groups, direct kernel", false, 32, 32, 8, 3, true, false},
         {"ragged depthwise, direct kernel", true, 64, 64, 64, 3, true, false},

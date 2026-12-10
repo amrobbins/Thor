@@ -11,7 +11,9 @@
 
 #include "Utilities/Cache/LruCache.h"
 #include "Utilities/Expression/AttentionStage.h"
+#include "Utilities/Expression/ConditionalStage.h"
 #include "Utilities/Expression/ConvolutionStage.h"
+#include "Utilities/Expression/CudaKernelStage.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
 #include "Utilities/Expression/EmbeddingLookupStage.h"
 #include "Utilities/Expression/EquationRunner.h"
@@ -21,11 +23,13 @@
 #include "Utilities/Expression/MatmulStage.h"
 #include "Utilities/Expression/ReductionStage.h"
 #include "Utilities/Expression/NormStage.h"
+#include "Utilities/Expression/PreparationStage.h"
 #include "Utilities/Expression/ScanStage.h"
 #include "Utilities/Expression/SegmentedStage.h"
 #include "Utilities/Expression/SoftmaxStage.h"
 #include "Utilities/Expression/SqueezeAxes.h"
 #include "Utilities/Expression/StampedEquation.h"
+#include "Utilities/Expression/TakeAlongAxisBackwardStage.h"
 
 namespace ThorImplementation {
 
@@ -82,6 +86,7 @@ struct CompiledExecutionStage {
     const std::shared_ptr<CompiledScanMinMaxBackward> scan_minmax_backward = nullptr;
     const std::shared_ptr<CompiledDirectConv1d> direct_conv1d = nullptr;
     const std::shared_ptr<CompiledDirectConv1dBackward> direct_conv1d_backward = nullptr;
+    const std::shared_ptr<CompiledTakeAlongAxisBackward> take_along_axis_backward = nullptr;
     // The one of the pointers above that this stage's kind uses, as its payload: what answers for the kind. Null only
     // where that pointer is (a fused stage built before its kernel is compiled, as the emitter tests build them).
     const std::shared_ptr<const CompiledStagePayload> payload = nullptr;
@@ -388,6 +393,17 @@ struct CompiledExecutionStage {
         : kind(Kind::ScanMinMaxBackward),
           scan_minmax_backward(scan_minmax_backward),
           payload(scan_minmax_backward),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
+    CompiledExecutionStage(const std::shared_ptr<CompiledTakeAlongAxisBackward>& take_along_axis_backward,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(Kind::TakeAlongAxisBackward),
+          take_along_axis_backward(take_along_axis_backward),
+          payload(take_along_axis_backward),
           input_value_ids(std::move(input_value_ids)),
           outputs(std::move(outputs)),
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
@@ -714,6 +730,8 @@ class FusedEquation {
     // The state one stampImpl call shares between its stages, and the helpers that read and extend it
     // (FusedEquation.cpp).
     struct StampContext;
+    // A stage's payload stamps the stage through the context (CompiledStagePayload::stampStage).
+    friend struct StageStampRequest;
 
     [[nodiscard]] StampedExecutionPlan stampImpl(
         const std::unordered_map<std::string, Tensor>& inputs,
@@ -974,6 +992,10 @@ struct SpecializedBroadcastGroup {
     std::vector<std::vector<uint64_t>> used_input_visible_strides;
     std::vector<SpecializedInputLoadKind> used_input_load_kinds;
     std::vector<SpecializedBroadcastAxis> active_axes;
+    // A reshape in this group merges or splits an axis along which an operand below it broadcasts ([B, S, H] minus a
+    // [B, 1, H] mean, reshaped to [B*S, H]). Output-domain broadcast strides cannot express that operand, so the stage
+    // is emitted index-mapped: each node evaluated in its own dims (node_dims), one element per thread.
+    bool index_mapped_reshape = false;
 };
 
 }  // namespace ThorImplementation

@@ -133,6 +133,10 @@ struct CompiledEquation : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    [[nodiscard]] bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                  size_t input_idx,
+                                                  const StridedSpan& span) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 

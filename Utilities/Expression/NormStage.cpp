@@ -5,8 +5,14 @@
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/EquationCompilerInternal.h"
+#include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+
+// The compile functions came from EquationCompiler.cpp, which uses namespace std.
+using namespace std;
 
 namespace ThorImplementation {
 
@@ -1532,6 +1538,14 @@ void FusedEquation::StampContext::stampRmsNormStage(const CompiledExecutionStage
     stampedStages.emplace_back(stampedRmsNorm, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledRmsNorm::stampStage(StageStampRequest& request) const {
+    request.context.stampRmsNormStage(request.stage,
+                                      request.stage_inputs,
+                                      request.dependency_stage_indices,
+                                      request.stage_flops,
+                                      request.logical_stage_bytes);
+}
+
 void FusedEquation::StampContext::stampRmsNormBackwardStage(const CompiledExecutionStage& stage,
                                                             std::vector<RuntimeInputValue>& stageInputs,
                                                             std::vector<uint32_t>& dependency_stage_indices,
@@ -1612,6 +1626,14 @@ void FusedEquation::StampContext::stampRmsNormBackwardStage(const CompiledExecut
     stampedStages.emplace_back(stampedRmsNormBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledRmsNormBackward::stampStage(StageStampRequest& request) const {
+    request.context.stampRmsNormBackwardStage(request.stage,
+                                              request.stage_inputs,
+                                              request.dependency_stage_indices,
+                                              request.stage_flops,
+                                              request.logical_stage_bytes);
+}
+
 void FusedEquation::StampContext::stampLayerNormStage(const CompiledExecutionStage& stage,
                                                       std::vector<RuntimeInputValue>& stageInputs,
                                                       std::vector<uint32_t>& dependency_stage_indices,
@@ -1646,6 +1668,14 @@ void FusedEquation::StampContext::stampLayerNormStage(const CompiledExecutionSta
     values[stageOutput.value_id] = outputTensor;
     producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
     stampedStages.emplace_back(stampedLayerNorm, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledLayerNorm::stampStage(StageStampRequest& request) const {
+    request.context.stampLayerNormStage(request.stage,
+                                        request.stage_inputs,
+                                        request.dependency_stage_indices,
+                                        request.stage_flops,
+                                        request.logical_stage_bytes);
 }
 
 void FusedEquation::StampContext::stampLayerNormBackwardStage(const CompiledExecutionStage& stage,
@@ -1693,6 +1723,14 @@ void FusedEquation::StampContext::stampLayerNormBackwardStage(const CompiledExec
         producer_stage_by_value_id[output.value_id] = producer;
     }
     stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledLayerNormBackward::stampStage(StageStampRequest& request) const {
+    request.context.stampLayerNormBackwardStage(request.stage,
+                                                request.stage_inputs,
+                                                request.dependency_stage_indices,
+                                                request.stage_flops,
+                                                request.logical_stage_bytes);
 }
 
 std::shared_ptr<StampedRmsNorm> FusedEquation::stampRmsNorm(const std::shared_ptr<CompiledRmsNorm>& compiledStage,
@@ -1880,6 +1918,401 @@ std::shared_ptr<StampedLayerNormBackward> FusedEquation::stampLayerNormBackward(
     }
     return std::make_shared<StampedLayerNormBackward>(compiledStage, input, scale, dY,
         gradients[0], gradients[1], gradients[2], stream, rowPartitionOffsets);
+}
+
+shared_ptr<CompiledRmsNorm> EquationCompiler::compileRmsNorm(const PhysicalExpression& expr) {
+    if (expr.numInputs() != 2 && expr.numInputs() != 3) {
+        throw std::runtime_error("RMSNorm stage must have feature input and scale, plus optional structural row-partition offsets.");
+    }
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("RMSNorm stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isRmsNormOp(node.op)) {
+        throw std::runtime_error("RMSNorm stage output node is not RMSNORM.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size()) {
+        throw std::runtime_error("RMSNorm node is missing input or scale.");
+    }
+
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    const ExprNode& scale_node = expr.nodes[node.rhs];
+    if (input_node.op != ExprOp::INPUT || scale_node.op != ExprOp::INPUT) {
+        throw std::runtime_error("RMSNorm stage inputs must be local INPUT nodes.");
+    }
+    if (!input_node.input_tensor_dtype.has_value() || !scale_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("RMSNorm stage input nodes are missing resolved input_tensor_dtype.");
+    }
+    if (!node.output_dtype.has_value() || !node.compute_dtype.has_value()) {
+        throw std::runtime_error("RMSNorm node is missing resolved dtype metadata.");
+    }
+    if (node.rms_norm_normalized_feature_count == 0) {
+        throw std::runtime_error("RMSNorm node has zero normalized feature count.");
+    }
+    if (!(node.rms_norm_epsilon > 0.0)) {
+        throw std::runtime_error("RMSNorm node epsilon must be > 0.");
+    }
+
+    if (node.rms_norm_packed_row_capacity != 0) {
+        if (node.ragged_runtime_offsets_input_slot == UINT32_MAX || node.ragged_runtime_batch_size == 0 ||
+            node.ragged_runtime_max_active_values != node.rms_norm_packed_row_capacity) {
+            throw std::runtime_error("Packed RMSNorm stage is missing its explicit row-partition runtime binding.");
+        }
+        if (node.ragged_runtime_offsets_input_slot >= expr.inputs.size()) {
+            throw std::runtime_error("Packed RMSNorm row-partition input slot is out of range.");
+        }
+        bool found_partition_carrier_input = false;
+        for (const ExprNode& candidate : expr.nodes) {
+            if (candidate.op == ExprOp::INPUT && candidate.input_slot == node.ragged_runtime_offsets_input_slot) {
+                if (!candidate.input_tensor_dtype.has_value()) {
+                    throw std::runtime_error("Packed RMSNorm row-partition host carrier is missing its resolved dtype.");
+                }
+                found_partition_carrier_input = true;
+                break;
+            }
+        }
+        if (!found_partition_carrier_input) {
+            throw std::runtime_error("Packed RMSNorm row-partition input slot does not reference a local INPUT node.");
+        }
+    } else if (node.ragged_runtime_offsets_input_slot != UINT32_MAX) {
+        throw std::runtime_error("Dense RMSNorm stage unexpectedly carries a row-partition runtime binding.");
+    }
+
+    const DataType input_dtype = input_node.input_tensor_dtype.value();
+    const DataType scale_dtype = scale_node.input_tensor_dtype.value();
+    const DataType output_dtype = node.output_dtype.value();
+    const DataType compute_dtype = toSupportedComputeDType(node.op, node.compute_dtype.value());
+
+    auto compiled = make_shared<CompiledRmsNorm>();
+    compiled->normalized_feature_count = node.rms_norm_normalized_feature_count;
+    compiled->packed_row_capacity = node.rms_norm_packed_row_capacity;
+    compiled->ragged_offsets_input_slot = node.ragged_runtime_offsets_input_slot;
+    compiled->ragged_batch_size = node.ragged_runtime_batch_size;
+    compiled->epsilon = node.rms_norm_epsilon;
+    compiled->input_dtype = input_dtype;
+    compiled->scale_dtype = scale_dtype;
+    compiled->output_dtype = output_dtype;
+    compiled->compute_dtype = compute_dtype;
+    compiled->fused_activation = node.rms_norm_fused_activation;
+    compiled->debug_name =
+        node.rms_norm_fused_activation == CudnnRmsNormFusedActivation::SWISH ? "thor_expr_rms_norm_swish" : "thor_expr_rms_norm";
+
+    CudnnRmsNormDescriptor descriptor;
+    descriptor.outerSize = 1;
+    descriptor.normalizedFeatureCount = compiled->normalized_feature_count;
+    descriptor.inputDataType = input_dtype;
+    descriptor.parameterDataType = scale_dtype;
+    descriptor.outputDataType = output_dtype;
+    descriptor.computeDataType = compute_dtype;
+    descriptor.epsilon = static_cast<float>(compiled->epsilon);
+    descriptor.training = false;
+    descriptor.fusedActivation = compiled->fused_activation;
+    descriptor.debugName = compiled->debug_name;
+    descriptor.validateForward();
+    return compiled;
+}
+
+shared_ptr<CompiledLayerNorm> EquationCompiler::compileLayerNorm(const PhysicalExpression& expr) {
+    if (expr.numInputs() != 3 && expr.numInputs() != 4) {
+        throw std::runtime_error(
+            "LayerNorm stage must have feature input, scale, and bias, plus optional structural row-partition offsets.");
+    }
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("LayerNorm stage output_node is out of range.");
+    }
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isLayerNormOp(node.op) || node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.aux == UINT32_MAX ||
+        node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size() || node.aux >= expr.nodes.size()) {
+        throw std::runtime_error("LayerNorm stage output is missing input, scale, or bias.");
+    }
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    const ExprNode& scale_node = expr.nodes[node.rhs];
+    const ExprNode& bias_node = expr.nodes[node.aux];
+    if (input_node.op != ExprOp::INPUT || scale_node.op != ExprOp::INPUT || bias_node.op != ExprOp::INPUT ||
+        !input_node.input_tensor_dtype.has_value() || !scale_node.input_tensor_dtype.has_value() ||
+        !bias_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("LayerNorm stage numeric operands must be resolved local INPUT nodes.");
+    }
+    if (!node.output_dtype.has_value() || !node.compute_dtype.has_value() ||
+        node.layer_norm_normalized_feature_count == 0 || !(node.layer_norm_epsilon > 0.0)) {
+        throw std::runtime_error("LayerNorm stage is missing valid dtype/normalized-feature/epsilon metadata.");
+    }
+    if (node.layer_norm_packed_row_capacity != 0) {
+        if (node.ragged_runtime_offsets_input_slot == UINT32_MAX || node.ragged_runtime_batch_size == 0 ||
+            node.ragged_runtime_max_active_values != node.layer_norm_packed_row_capacity ||
+            node.ragged_runtime_offsets_input_slot >= expr.inputs.size()) {
+            throw std::runtime_error("Packed LayerNorm stage is missing its explicit row-partition runtime binding.");
+        }
+        bool found_partition_carrier_input = false;
+        for (const ExprNode& candidate : expr.nodes) {
+            if (candidate.op == ExprOp::INPUT && candidate.input_slot == node.ragged_runtime_offsets_input_slot) {
+                if (!candidate.input_tensor_dtype.has_value()) {
+                    throw std::runtime_error("Packed LayerNorm row-partition host carrier is missing its resolved dtype.");
+                }
+                found_partition_carrier_input = true;
+                break;
+            }
+        }
+        if (!found_partition_carrier_input) {
+            throw std::runtime_error("Packed LayerNorm row-partition slot does not reference a local INPUT node.");
+        }
+    } else if (node.ragged_runtime_offsets_input_slot != UINT32_MAX) {
+        throw std::runtime_error("Dense LayerNorm stage unexpectedly carries a row-partition runtime binding.");
+    }
+
+    auto compiled = make_shared<CompiledLayerNorm>();
+    compiled->normalized_feature_count = node.layer_norm_normalized_feature_count;
+    compiled->packed_row_capacity = node.layer_norm_packed_row_capacity;
+    compiled->ragged_offsets_input_slot = node.ragged_runtime_offsets_input_slot;
+    compiled->ragged_batch_size = node.ragged_runtime_batch_size;
+    compiled->epsilon = node.layer_norm_epsilon;
+    compiled->input_dtype = input_node.input_tensor_dtype.value();
+    compiled->scale_dtype = scale_node.input_tensor_dtype.value();
+    compiled->bias_dtype = bias_node.input_tensor_dtype.value();
+    compiled->output_dtype = node.output_dtype.value();
+    compiled->compute_dtype = toSupportedComputeDType(node.op, node.compute_dtype.value());
+
+    CudnnLayerNormDescriptor descriptor;
+    descriptor.outerSize = 1;
+    descriptor.normalizedFeatureCount = compiled->normalized_feature_count;
+    descriptor.inputDataType = compiled->input_dtype;
+    descriptor.outputDataType = compiled->output_dtype;
+    if (compiled->scale_dtype != compiled->bias_dtype) {
+        throw std::runtime_error("LayerNorm scale and bias must use the same parameter dtype.");
+    }
+    descriptor.parameterDataType = compiled->scale_dtype;
+    descriptor.computeDataType = compiled->compute_dtype;
+    descriptor.epsilon = static_cast<float>(compiled->epsilon);
+    descriptor.training = false;
+    descriptor.debugName = compiled->debug_name;
+    descriptor.validateForward();
+    return compiled;
+}
+
+// Compile the three differentiable routes as *one* cuDNN backward descriptor.
+// Its physical execution and link to a real training forward are installed in
+// the next stamped-executor patch. Do not lower these routes to a fused kernel.
+shared_ptr<CompiledLayerNormBackward> EquationCompiler::compileLayerNormBackward(const PhysicalExpression& expr) {
+    if (expr.numInputs() != 3 && expr.numInputs() != 4) {
+        throw std::runtime_error("LayerNorm backward stage expects x, scale and dY, plus optional extent carrier.");
+    }
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("LayerNorm backward stage output node is out of range.");
+    }
+    const auto is_backward = [](ExprOp op) {
+        return op == ExprOp::LAYERNORM_BACKWARD_X || op == ExprOp::LAYERNORM_BACKWARD_SCALE ||
+               op == ExprOp::LAYERNORM_BACKWARD_BIAS;
+    };
+    const ExprNode& root = expr.nodes.at(expr.output_node);
+    if (!is_backward(root.op) || root.lhs >= expr.nodes.size() || root.rhs >= expr.nodes.size() ||
+        root.aux >= expr.nodes.size()) {
+        throw std::runtime_error("LayerNorm backward output requires local x/scale/dY inputs.");
+    }
+    const ExprNode& x = expr.nodes.at(root.lhs);
+    const ExprNode& scale = expr.nodes.at(root.rhs);
+    const ExprNode& dy = expr.nodes.at(root.aux);
+    if (x.op != ExprOp::INPUT || scale.op != ExprOp::INPUT || dy.op != ExprOp::INPUT ||
+        !x.input_tensor_dtype || !scale.input_tensor_dtype || !dy.input_tensor_dtype) {
+        throw std::runtime_error("LayerNorm backward inputs must be local INPUT nodes with resolved storage dtypes.");
+    }
+    if (root.layer_norm_normalized_feature_count == 0 || !(root.layer_norm_epsilon > 0.0) ||
+        !root.compute_dtype.has_value()) {
+        throw std::runtime_error("LayerNorm backward requires valid hidden size, epsilon and compute dtype.");
+    }
+    if (root.layer_norm_packed_row_capacity != 0) {
+        if (root.ragged_runtime_offsets_input_slot == UINT32_MAX || root.ragged_runtime_batch_size == 0 ||
+            root.ragged_runtime_max_active_values != root.layer_norm_packed_row_capacity ||
+            root.ragged_runtime_offsets_input_slot >= expr.inputs.size()) {
+            throw std::runtime_error("Packed LayerNorm backward requires its original connector-owned extent.");
+        }
+        bool found_extent = false;
+        for (const ExprNode& candidate : expr.nodes) {
+            if (candidate.op == ExprOp::INPUT && candidate.input_slot == root.ragged_runtime_offsets_input_slot &&
+                candidate.input_tensor_dtype.has_value()) {
+                found_extent = true;
+            }
+        }
+        if (!found_extent) {
+            throw std::runtime_error("Packed LayerNorm backward extent slot must reference a resolved INPUT.");
+        }
+    } else if (root.ragged_runtime_offsets_input_slot != UINT32_MAX) {
+        throw std::runtime_error("Dense LayerNorm backward cannot require row extent.");
+    }
+
+    auto compiled = make_shared<CompiledLayerNormBackward>();
+    compiled->normalized_feature_count = root.layer_norm_normalized_feature_count;
+    compiled->packed_row_capacity = root.layer_norm_packed_row_capacity;
+    compiled->ragged_offsets_input_slot = root.ragged_runtime_offsets_input_slot;
+    compiled->ragged_batch_size = root.ragged_runtime_batch_size;
+    compiled->epsilon = root.layer_norm_epsilon;
+    compiled->input_dtype = x.input_tensor_dtype.value();
+    compiled->scale_dtype = scale.input_tensor_dtype.value();
+    compiled->dy_dtype = dy.input_tensor_dtype.value();
+    compiled->dx_dtype = compiled->input_dtype;
+    compiled->dscale_dtype = compiled->scale_dtype;
+    compiled->dbias_dtype = compiled->scale_dtype;
+    compiled->compute_dtype = toSupportedComputeDType(root.op, root.compute_dtype.value());
+    // The current cuDNN wrapper's backward graph types dY using the input
+    // dtype. Reject mixed output/input dtypes until that physical graph is
+    // explicitly taught to accept and validate a differently typed dY.
+    if (compiled->dy_dtype != compiled->input_dtype) {
+        throw std::runtime_error("LayerNorm backward currently requires dY and x to have the same storage dtype.");
+    }
+
+    for (const ExprNode& route : expr.nodes) {
+        if (!is_backward(route.op)) continue;
+        if (route.lhs != root.lhs || route.rhs != root.rhs || route.aux != root.aux ||
+            route.layer_norm_normalized_feature_count != root.layer_norm_normalized_feature_count ||
+            route.layer_norm_epsilon != root.layer_norm_epsilon ||
+            route.layer_norm_packed_row_capacity != root.layer_norm_packed_row_capacity ||
+            route.ragged_runtime_offsets_input_slot != root.ragged_runtime_offsets_input_slot ||
+            route.ragged_runtime_batch_size != root.ragged_runtime_batch_size ||
+            route.ragged_runtime_max_active_values != root.ragged_runtime_max_active_values ||
+            route.compute_dtype != root.compute_dtype) {
+            throw std::runtime_error("Merged LayerNorm backward routes must describe one operation.");
+        }
+        if (!route.output_dtype || route.output_dtype.value() != compiled->outputDTypeFor(route.op)) {
+            throw std::runtime_error("LayerNorm backward route must use cuDNN storage dtype; cast after the stage.");
+        }
+        compiled->produces_dx |= route.op == ExprOp::LAYERNORM_BACKWARD_X;
+        compiled->produces_dscale |= route.op == ExprOp::LAYERNORM_BACKWARD_SCALE;
+        compiled->produces_dbias |= route.op == ExprOp::LAYERNORM_BACKWARD_BIAS;
+    }
+    if (!compiled->produces_dx && !compiled->produces_dscale && !compiled->produces_dbias) {
+        throw std::runtime_error("LayerNorm backward stage contains no gradient routes.");
+    }
+    CudnnLayerNormDescriptor descriptor;
+    descriptor.outerSize = 1;
+    descriptor.normalizedFeatureCount = compiled->normalized_feature_count;
+    descriptor.inputDataType = compiled->input_dtype;
+    descriptor.outputDataType = compiled->dy_dtype;
+    descriptor.parameterDataType = compiled->scale_dtype;
+    descriptor.computeDataType = compiled->compute_dtype;
+    descriptor.epsilon = static_cast<float>(compiled->epsilon);
+    descriptor.training = true;
+    descriptor.debugName = compiled->debug_name;
+    descriptor.validateBackward();
+    return compiled;
+}
+
+shared_ptr<CompiledRmsNormBackward> EquationCompiler::compileRmsNormBackward(const PhysicalExpression& expr) {
+    if (expr.numInputs() != 3 && expr.numInputs() != 4) {
+        throw std::runtime_error(
+            "RMSNorm backward stage must have x, scale, and dY inputs, plus optional structural row-partition offsets.");
+    }
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("RMSNorm backward stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isRmsNormBackwardOp(node.op)) {
+        throw std::runtime_error("RMSNorm backward stage output node is not an RMSNorm backward route.");
+    }
+    if (node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size() || node.aux >= expr.nodes.size()) {
+        throw std::runtime_error("RMSNorm backward node is missing x, scale, or dY.");
+    }
+    const ExprNode& x_node = expr.nodes[node.lhs];
+    const ExprNode& scale_node = expr.nodes[node.rhs];
+    const ExprNode& dy_node = expr.nodes[node.aux];
+    if (x_node.op != ExprOp::INPUT || scale_node.op != ExprOp::INPUT || dy_node.op != ExprOp::INPUT) {
+        throw std::runtime_error("RMSNorm backward stage operands must be local INPUT nodes.");
+    }
+    if (!x_node.input_tensor_dtype.has_value() || !scale_node.input_tensor_dtype.has_value() ||
+        !dy_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("RMSNorm backward inputs are missing resolved input dtypes.");
+    }
+    if (node.rms_norm_packed_row_capacity != 0) {
+        if (node.ragged_runtime_offsets_input_slot == UINT32_MAX || node.ragged_runtime_batch_size == 0 ||
+            node.ragged_runtime_max_active_values != node.rms_norm_packed_row_capacity ||
+            node.ragged_runtime_offsets_input_slot >= expr.inputs.size()) {
+            throw std::runtime_error("Packed RMSNorm backward stage is missing its explicit row-partition runtime binding.");
+        }
+        bool found_partition_carrier_input = false;
+        for (const ExprNode& candidate : expr.nodes) {
+            if (candidate.op == ExprOp::INPUT && candidate.input_slot == node.ragged_runtime_offsets_input_slot) {
+                if (!candidate.input_tensor_dtype.has_value()) {
+                    throw std::runtime_error("Packed RMSNorm backward row-partition host carrier is missing its resolved dtype.");
+                }
+                found_partition_carrier_input = true;
+                break;
+            }
+        }
+        if (!found_partition_carrier_input) {
+            throw std::runtime_error("Packed RMSNorm backward row-partition slot does not reference a local INPUT node.");
+        }
+    } else if (node.ragged_runtime_offsets_input_slot != UINT32_MAX) {
+        throw std::runtime_error("Dense RMSNorm backward stage unexpectedly carries a row-partition runtime binding.");
+    }
+    if (node.rms_norm_fused_activation != CudnnRmsNormFusedActivation::NONE) {
+        throw std::runtime_error("RMSNorm fused activation backward is not supported.");
+    }
+    if (node.rms_norm_normalized_feature_count == 0 || !(node.rms_norm_epsilon > 0.0)) {
+        throw std::runtime_error("RMSNorm backward node has invalid hidden size or epsilon.");
+    }
+    if (!node.compute_dtype.has_value()) {
+        throw std::runtime_error("RMSNorm backward node is missing compute dtype.");
+    }
+
+    auto compiled = make_shared<CompiledRmsNormBackward>();
+    compiled->normalized_feature_count = node.rms_norm_normalized_feature_count;
+    compiled->packed_row_capacity = node.rms_norm_packed_row_capacity;
+    compiled->ragged_offsets_input_slot = node.ragged_runtime_offsets_input_slot;
+    compiled->ragged_batch_size = node.ragged_runtime_batch_size;
+    compiled->epsilon = node.rms_norm_epsilon;
+    compiled->input_dtype = x_node.input_tensor_dtype.value();
+    compiled->scale_dtype = scale_node.input_tensor_dtype.value();
+    compiled->dy_dtype = dy_node.input_tensor_dtype.value();
+    compiled->dx_dtype = compiled->input_dtype;
+    compiled->dscale_dtype = compiled->scale_dtype;
+    compiled->compute_dtype = toSupportedComputeDType(node.op, node.compute_dtype.value());
+    compiled->debug_name = "thor_expr_rms_norm_backward";
+
+    bool saw_dx_route = false;
+    bool saw_dscale_route = false;
+    for (const ExprNode& route : expr.nodes) {
+        if (!isRmsNormBackwardOp(route.op)) {
+            continue;
+        }
+        if (route.lhs != node.lhs || route.rhs != node.rhs || route.aux != node.aux ||
+            route.rms_norm_normalized_feature_count != node.rms_norm_normalized_feature_count ||
+            route.rms_norm_epsilon != node.rms_norm_epsilon ||
+            route.rms_norm_packed_row_capacity != node.rms_norm_packed_row_capacity ||
+            route.ragged_runtime_offsets_input_slot != node.ragged_runtime_offsets_input_slot ||
+            route.ragged_runtime_batch_size != node.ragged_runtime_batch_size ||
+            route.ragged_runtime_max_active_values != node.ragged_runtime_max_active_values ||
+            route.rms_norm_fused_activation != CudnnRmsNormFusedActivation::NONE || route.compute_dtype != node.compute_dtype) {
+            throw std::runtime_error("Merged RMSNorm-backward routes do not describe the same cuDNN backward operation.");
+        }
+        const DataType expected_output_dtype =
+            route.op == ExprOp::RMSNORM_BACKWARD_X ? compiled->dx_dtype : compiled->dscale_dtype;
+        if (!route.output_dtype.has_value() || route.output_dtype.value() != expected_output_dtype) {
+            throw std::runtime_error(
+                "RMSNorm-backward route output dtype must match the storage dtype required by cuDNN; cast the gradient after the stage.");
+        }
+        saw_dx_route = saw_dx_route || route.op == ExprOp::RMSNORM_BACKWARD_X;
+        saw_dscale_route = saw_dscale_route || route.op == ExprOp::RMSNORM_BACKWARD_SCALE;
+    }
+    if (!saw_dx_route && !saw_dscale_route) {
+        throw std::runtime_error("RMSNorm-backward stage contains no backward output route.");
+    }
+    compiled->produces_dx = saw_dx_route;
+    compiled->produces_dscale = saw_dscale_route;
+
+    // Validate the dtype/configuration contract independent of the eventual outer dimension.
+    CudnnRmsNormDescriptor descriptor;
+    descriptor.outerSize = 1;
+    descriptor.normalizedFeatureCount = compiled->normalized_feature_count;
+    descriptor.inputDataType = compiled->input_dtype;
+    descriptor.parameterDataType = compiled->scale_dtype;
+    descriptor.outputDataType = compiled->dy_dtype;
+    descriptor.computeDataType = compiled->compute_dtype;
+    descriptor.epsilon = static_cast<float>(compiled->epsilon);
+    descriptor.training = true;
+    descriptor.fusedActivation = CudnnRmsNormFusedActivation::NONE;
+    descriptor.debugName = compiled->debug_name;
+    descriptor.validateBackward();
+    return compiled;
 }
 
 }  // namespace ThorImplementation

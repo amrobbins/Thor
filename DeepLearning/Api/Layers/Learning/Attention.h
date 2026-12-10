@@ -207,23 +207,17 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
     [[nodiscard]] static ThorImplementation::ExpressionDefinition makeEpilogueDefinition(
         const ThorImplementation::Expression& expression,
         const std::vector<std::string>& auxiliaryInputNames = {}) {
-        ThorImplementation::ExpressionDefinition definition =
-            LayerEpilogue::makeDefinition(expression, epilogueInputName(), auxiliaryInputNames, epilogueOutputName(), "Attention");
-        validateEpilogueShapePreserving(definition);
-        return definition;
+        return LayerEpilogue::makeDefinition(expression, epilogueInputName(), auxiliaryInputNames, epilogueOutputName(), "Attention");
     }
 
     static void validateEpilogueExpression(const ThorImplementation::Expression& expression,
                                            const std::vector<std::string>& auxiliaryInputNames = {}) {
-        ThorImplementation::ExpressionDefinition definition =
-            LayerEpilogue::makeDefinition(expression, epilogueInputName(), auxiliaryInputNames, epilogueOutputName(), "Attention");
-        validateEpilogueShapePreserving(definition);
+        LayerEpilogue::validateExpression(expression, epilogueInputName(), auxiliaryInputNames, epilogueOutputName(), "Attention");
     }
 
     static void validateEpilogueDefinition(const ThorImplementation::ExpressionDefinition& definition,
                                            const std::vector<std::string>& auxiliaryInputNames = {}) {
         LayerEpilogue::validateDefinition(definition, epilogueInputName(), auxiliaryInputNames, epilogueOutputName(), "Attention");
-        validateEpilogueShapePreserving(definition);
     }
 
     [[nodiscard]] static ThorImplementation::Expression epilogueExpressionFromDefinition(
@@ -240,7 +234,6 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
     }
 
     static void validateEpilogueAuxInputName(const std::string& inputName);
-    static void validateEpilogueShapePreserving(const ThorImplementation::ExpressionDefinition& definition);
 
     uint32_t getNumHeads() const { return numHeads; }
     uint32_t getNumKeyValueHeads() const { return numKeyValueHeads; }

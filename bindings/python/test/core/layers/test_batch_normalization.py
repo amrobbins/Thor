@@ -7,13 +7,13 @@ def _net():
 
 
 def _input_tensor(n: thor.Network):
-    ni = thor.layers.NetworkInput(n, "input", [8, 32, 32], thor.DataType.fp16)
+    ni = thor.layers.NetworkInput(n, "input", [32, 32, 8], thor.DataType.fp16)
     return ni.get_feature_output()
 
 
 def test_batch_norm_constructs_and_getters_round_trip():
     n = _net()
-    ni = thor.layers.NetworkInput(n, "input", [8, 32, 32], thor.DataType.fp16)
+    ni = thor.layers.NetworkInput(n, "input", [32, 32, 8], thor.DataType.fp16)
     x = ni.get_feature_output()
 
     bn = thor.layers.BatchNormalization(
@@ -36,7 +36,7 @@ def test_batch_norm_constructs_and_getters_round_trip():
 
 def test_batch_norm_rejects_bad_exponential_running_average_factor():
     n = _net()
-    ni = thor.layers.NetworkInput(n, "input", [8, 32, 32], thor.DataType.fp16)
+    ni = thor.layers.NetworkInput(n, "input", [32, 32, 8], thor.DataType.fp16)
     x = ni.get_feature_output()
 
     with pytest.raises(ValueError, match=r"exponential_running_average_factor.*0 < factor <= 1"):
@@ -51,7 +51,7 @@ def test_batch_norm_rejects_bad_exponential_running_average_factor():
 
 def test_batch_norm_rejects_bad_epsilon():
     n = _net()
-    ni = thor.layers.NetworkInput(n, "input", [8, 32, 32], thor.DataType.fp16)
+    ni = thor.layers.NetworkInput(n, "input", [32, 32, 8], thor.DataType.fp16)
     x = ni.get_feature_output()
 
     with pytest.raises(ValueError, match=r"epsilon must be > 0"):
@@ -63,7 +63,7 @@ def test_batch_norm_rejects_bad_epsilon():
 
 def test_batch_norm_rejects_wrong_types_and_arity():
     n = _net()
-    ni = thor.layers.NetworkInput(n, "input", [8, 32, 32], thor.DataType.fp16)
+    ni = thor.layers.NetworkInput(n, "input", [32, 32, 8], thor.DataType.fp16)
     x = ni.get_feature_output()
 
     with pytest.raises(TypeError):

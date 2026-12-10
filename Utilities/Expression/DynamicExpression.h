@@ -15,6 +15,7 @@
 
 #include "Utilities/Expression/CompiledEquation.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/ReshapeSinking.h"
 #include "Utilities/Expression/StampedEquation.h"
 
 namespace ThorImplementation {
@@ -492,6 +493,8 @@ class DynamicExpression {
     [[nodiscard]] const std::vector<std::string>& getExpectedOutputNames() const { return expected_output_names_; }
     [[nodiscard]] std::shared_ptr<const ExpressionDefinition> getSerializedDefinition() const { return serialized_definition_; }
 
+    // Compiled with each stamp's inputs through sinkReshapesInUserExpression, so a pointwise op written after a reshape
+    // of a matmul's result can fold into the GEMM. The definition kept for serialization stays as written.
     [[nodiscard]] static DynamicExpression fromExpressionDefinition(const ExpressionDefinition& definition) {
         definition.validate();
 
@@ -526,8 +529,8 @@ class DynamicExpression {
             expected_output_names,
             [serialized_definition](const TensorMap& inputs, const TensorMap& outputs, Stream& stream) {
                 return DynamicExpressionBuild{
-                    .equation = std::make_shared<FusedEquation>(
-                        FusedEquation::compile(serialized_definition->outputs, stream.getGpuNum())),
+                    .equation = std::make_shared<FusedEquation>(FusedEquation::compile(
+                        sinkReshapesInUserExpression(serialized_definition->outputs, inputs), stream.getGpuNum())),
                     .stamp_inputs = inputs,
                     .tensor_scalar_inputs = {},
                     .preallocated_outputs = outputs,

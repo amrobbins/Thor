@@ -3,7 +3,8 @@
 // The normalization stage family: RMSNorm and LayerNorm, forward and backward, with their compiled payloads, the
 // runtime forward state a training forward keeps for its backward, and the stamped stages. The kernels are cuDNN's,
 // through Utilities/TensorOperations/DeepLearning/{CudnnRmsNorm,CudnnLayerNorm}.{h,cpp}, and Thor's packed LayerNorm
-// backward (PackedLayerNormBackwardKernel.{h,cu}); the stamped stages' definitions, the stamp functions and the
+// backward (PackedLayerNormBackwardKernel.{h,cu}); compiling (EquationCompiler::compileRmsNorm, compileLayerNorm,
+// compileRmsNormBackward, compileLayerNormBackward), the stamped stages' definitions, the stamp functions and the
 // payloads' answers are NormStage.cpp.
 
 #include <cstdint>
@@ -61,6 +62,7 @@ struct CompiledRmsNorm : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 
@@ -105,6 +107,7 @@ struct CompiledRmsNormBackward : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 
@@ -143,6 +146,7 @@ struct CompiledLayerNorm : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 
@@ -187,6 +191,7 @@ struct CompiledLayerNormBackward : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 

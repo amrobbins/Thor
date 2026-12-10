@@ -9,8 +9,9 @@ def _net(name: str = "test_net_conv2d"):
     return thor.Network(name)
 
 
-def _chw_input(n: thor.Network, c: int, h: int, w: int, dtype=thor.DataType.fp16, name: str = "input"):
-    ni = thor.layers.NetworkInput(n, name, [c, h, w], dtype)
+def _image_input(n: thor.Network, c: int, h: int, w: int, dtype=thor.DataType.fp16, name: str = "input"):
+    """A channels-last [h, w, c] network input (Convolution2d's layout)."""
+    ni = thor.layers.NetworkInput(n, name, [h, w, c], dtype)
     return ni.get_feature_output()
 
 
@@ -36,7 +37,7 @@ def _conv2d_output_shape(
     effective_w = dw * (fw - 1) + 1
     oh = (h + top + bottom - effective_h) // sh + 1
     ow = (w + left + right - effective_w) // sw + 1
-    return [k, oh, ow]
+    return [oh, ow, k]
 
 
 def _floating_convolution_dtypes():
@@ -53,21 +54,21 @@ def _assert_parameter_shape(arch, name: str, shape):
 
 def test_conv2d_constructs_defaults_architecture_parameters_and_output_shape_dtype():
     n = _net()
-    x = _chw_input(n, 3, 32, 32, thor.DataType.fp16)
+    x = _image_input(n, 3, 32, 32, thor.DataType.fp16)
 
     conv = thor.layers.Convolution2d(n, x, num_output_channels=16, filter_height=3, filter_width=3)
 
     assert isinstance(conv, thor.layers.Convolution2d)
     y = conv.get_feature_output()
     assert isinstance(y, thor.Tensor)
-    assert y.get_dimensions() == [16, 30, 30]
+    assert y.get_dimensions() == [30, 30, 16]
     assert y.get_data_type() == thor.DataType.fp16
 
     arch = _only_layer_architecture(n, "convolution_2d")
     assert arch["factory"] == "learning"
-    assert arch["version"] == "4.0.0"
+    assert arch["version"] == "1.0.0"
     assert arch["layer_type"] == "convolution_2d"
-    assert arch["data_layout"] == "NCHW"
+    assert "data_layout" not in arch
     assert arch["filter_height"] == 3
     assert arch["filter_width"] == 3
     assert arch["vertical_stride"] == 1
@@ -96,14 +97,14 @@ def test_conv2d_constructs_defaults_architecture_parameters_and_output_shape_dty
 
 def test_conv2d_explicit_tf32_compute_requires_fp32_storage():
     n = _net("test_conv2d_tf32")
-    x = _chw_input(n, 4, 8, 8, thor.DataType.fp32)
+    x = _image_input(n, 4, 8, 8, thor.DataType.fp32)
     conv = thor.layers.Convolution2d(
         n, x, 8, 3, 3, activation=None, compute_data_type=thor.DataType.tf32)
     assert conv.get_compute_data_type() == thor.DataType.tf32
     assert _only_layer_architecture(n, "convolution_2d")["compute_data_type"] == "tf32"
 
     n_bad = _net("test_conv2d_tf32_bad_storage")
-    x_bad = _chw_input(n_bad, 4, 8, 8, thor.DataType.fp16)
+    x_bad = _image_input(n_bad, 4, 8, 8, thor.DataType.fp16)
     with pytest.raises(ValueError, match="TF32 compute requires FP32"):
         thor.layers.Convolution2d(
             n_bad, x_bad, 8, 3, 3, activation=None, compute_data_type=thor.DataType.tf32)
@@ -120,7 +121,7 @@ def test_conv2d_explicit_tf32_compute_requires_fp32_storage():
 )
 def test_conv2d_output_shape_matches_convolution_formula(input_shape, num_output_channels, filter_shape, stride, padding):
     n = _net("test_net_conv2d_shape")
-    x = _chw_input(n, *input_shape, dtype=thor.DataType.fp16)
+    x = _image_input(n, *input_shape, dtype=thor.DataType.fp16)
     fh, fw = filter_shape
     sh, sw = stride
     top, bottom, left, right = padding
@@ -154,7 +155,7 @@ def test_conv2d_output_shape_matches_convolution_formula(input_shape, num_output
 @pytest.mark.parametrize("dilation", [2, (2, 3), [3, 2]])
 def test_conv2d_dilation_updates_output_shape_and_architecture(dilation):
     n = _net("test_net_conv2d_dilation")
-    x = _chw_input(n, 3, 11, 13, thor.DataType.fp16)
+    x = _image_input(n, 3, 11, 13, thor.DataType.fp16)
     dh, dw = (dilation, dilation) if isinstance(dilation, int) else dilation
 
     conv = thor.layers.Convolution2d(
@@ -180,7 +181,7 @@ def test_conv2d_dilation_updates_output_shape_and_architecture(dilation):
 @pytest.mark.parametrize("dilation", [0, (0, 1), (1, 0), (1,), (1, 2, 3), "2"])
 def test_conv2d_rejects_invalid_dilation(dilation):
     n = _net("test_net_conv2d_bad_dilation")
-    x = _chw_input(n, 3, 8, 8, thor.DataType.fp16)
+    x = _image_input(n, 3, 8, 8, thor.DataType.fp16)
     with pytest.raises((TypeError, ValueError)):
         thor.layers.Convolution2d(n, x, 4, 3, 3, dilation=dilation)
 
@@ -188,7 +189,7 @@ def test_conv2d_rejects_invalid_dilation(dilation):
 @pytest.mark.parametrize("padding", [0, (1, 1), (1, 1, 1), (1, 1, 1, 1, 1), (-1, 0, 0, 0), "bogus", "explicit"])
 def test_conv2d_rejects_invalid_padding(padding):
     n = _net("test_net_conv2d_bad_padding")
-    x = _chw_input(n, 3, 8, 8, thor.DataType.fp16)
+    x = _image_input(n, 3, 8, 8, thor.DataType.fp16)
     with pytest.raises((TypeError, ValueError)):
         thor.layers.Convolution2d(n, x, 4, 3, 3, padding=padding)
 
@@ -196,16 +197,16 @@ def test_conv2d_rejects_invalid_padding(padding):
 @pytest.mark.parametrize(
     ("input_shape", "filter_shape", "stride", "dilation", "expected_padding", "expected_shape"),
     [
-        ((2, 7, 9), (4, 4), (1, 1), (1, 1), (1, 2, 1, 2), [3, 7, 9]),
-        ((2, 8, 9), (3, 3), (2, 2), (1, 1), (0, 1, 1, 1), [3, 4, 5]),
-        ((2, 9, 10), (3, 2), (1, 1), (2, 3), (2, 2, 1, 2), [3, 9, 10]),
-        ((2, 10, 11), (4, 3), (2, 3), (2, 2), (2, 3, 1, 2), [3, 5, 4]),
+        ((2, 7, 9), (4, 4), (1, 1), (1, 1), (1, 2, 1, 2), [7, 9, 3]),
+        ((2, 8, 9), (3, 3), (2, 2), (1, 1), (0, 1, 1, 1), [4, 5, 3]),
+        ((2, 9, 10), (3, 2), (1, 1), (2, 3), (2, 2, 1, 2), [9, 10, 3]),
+        ((2, 10, 11), (4, 3), (2, 3), (2, 2), (2, 3, 1, 2), [5, 4, 3]),
     ],
 )
 def test_conv2d_same_upper_is_stride_dilation_and_odd_padding_aware(
         input_shape, filter_shape, stride, dilation, expected_padding, expected_shape):
     n = _net("test_net_conv2d_same_upper")
-    x = _chw_input(n, *input_shape, dtype=thor.DataType.fp16)
+    x = _image_input(n, *input_shape, dtype=thor.DataType.fp16)
     fh, fw = filter_shape
     sh, sw = stride
     dh, dw = dilation
@@ -237,7 +238,7 @@ def test_conv2d_valid_string_matches_default_and_explicit_zero_padding():
     configs = []
     for name, padding in (("default", None), ("valid", "valid"), ("explicit", (0, 0, 0, 0))):
         n = _net(f"test_net_conv2d_valid_{name}")
-        x = _chw_input(n, 2, 8, 9, thor.DataType.fp16)
+        x = _image_input(n, 2, 8, 9, thor.DataType.fp16)
         kwargs = {} if padding is None else {"padding": padding}
         conv = thor.layers.Convolution2d(
             n, x, 3, 3, 2, vertical_stride=2, horizontal_stride=1, activation=None, **kwargs)
@@ -252,7 +253,7 @@ def test_conv2d_valid_string_matches_default_and_explicit_zero_padding():
 
 def test_conv2d_legacy_symmetric_padding_keywords_are_not_supported():
     n = _net("test_net_conv2d_no_legacy_padding")
-    x = _chw_input(n, 3, 8, 8, thor.DataType.fp16)
+    x = _image_input(n, 3, 8, 8, thor.DataType.fp16)
     with pytest.raises(TypeError):
         thor.layers.Convolution2d(n, x, 4, 3, 3, vertical_padding=1)
     with pytest.raises(TypeError):
@@ -262,7 +263,7 @@ def test_conv2d_legacy_symmetric_padding_keywords_are_not_supported():
 @pytest.mark.parametrize(("dtype_name", "dtype"), _floating_convolution_dtypes())
 def test_conv2d_accepts_cudnn_frontend_floating_dtype_footprint_at_api_boundary(dtype_name: str, dtype: thor.DataType):
     n = _net(f"test_net_conv2d_dtype_{dtype_name}")
-    x = _chw_input(n, 3, 8, 8, dtype)
+    x = _image_input(n, 3, 8, 8, dtype)
 
     conv = thor.layers.Convolution2d(
         n,
@@ -275,18 +276,18 @@ def test_conv2d_accepts_cudnn_frontend_floating_dtype_footprint_at_api_boundary(
     )
 
     y = conv.get_feature_output()
-    assert y.get_dimensions() == [4, 8, 8]
+    assert y.get_dimensions() == [8, 8, 4]
     assert y.get_data_type() == dtype
 
 
 @pytest.mark.parametrize("has_bias", [True, False])
 def test_conv2d_has_bias_controls_architecture_and_parameter_set(has_bias: bool):
     n = _net(f"test_net_conv2d_bias_{has_bias}")
-    x = _chw_input(n, 3, 8, 8)
+    x = _image_input(n, 3, 8, 8)
 
     conv = thor.layers.Convolution2d(n, x, 4, 3, 3, padding=(1, 1, 1, 1), has_bias=has_bias, activation=None)
 
-    assert conv.get_feature_output().get_dimensions() == [4, 8, 8]
+    assert conv.get_feature_output().get_dimensions() == [8, 8, 4]
     arch = _only_layer_architecture(n, "convolution_2d")
     assert arch["has_bias"] is has_bias
     _assert_parameter_shape(arch, "weights", [4, 3, 3, 3])
@@ -297,20 +298,20 @@ def test_conv2d_has_bias_controls_architecture_and_parameter_set(has_bias: bool)
 
 def test_conv2d_omitted_activation_defaults_to_gelu_and_none_disables_activation():
     default_net = _net("test_net_conv2d_default_activation")
-    default_x = _chw_input(default_net, 3, 8, 8, thor.DataType.fp16)
+    default_x = _image_input(default_net, 3, 8, 8, thor.DataType.fp16)
     thor.layers.Convolution2d(default_net, default_x, 4, 3, 3)
     default_arch = _only_layer_architecture(default_net, "convolution_2d")
     assert default_arch["activation"]["layer_type"] == "gelu"
 
     linear_net = thor.Network("test_net_conv2d_linear")
-    linear_x = _chw_input(linear_net, 3, 8, 8, thor.DataType.fp16)
+    linear_x = _image_input(linear_net, 3, 8, 8, thor.DataType.fp16)
     thor.layers.Convolution2d(linear_net, linear_x, 4, 3, 3, activation=None)
     linear_arch = _only_layer_architecture(linear_net, "convolution_2d")
     assert linear_arch["activation"] is None
 
 def test_conv2d_accepts_stitched_activation_without_extra_api_layer():
     n = _net("test_net_conv2d_tanh")
-    x = _chw_input(n, 3, 8, 8, thor.DataType.fp16)
+    x = _image_input(n, 3, 8, 8, thor.DataType.fp16)
 
     conv = thor.layers.Convolution2d(
         n,
@@ -326,7 +327,7 @@ def test_conv2d_accepts_stitched_activation_without_extra_api_layer():
     )
 
     y = conv.get_feature_output()
-    assert y.get_dimensions() == [4, 8, 8]
+    assert y.get_dimensions() == [8, 8, 4]
     assert y.get_data_type() == thor.DataType.fp16
     arch = _only_layer_architecture(n, "convolution_2d")
     assert arch["activation"]["layer_type"] == "tanh"
@@ -334,7 +335,7 @@ def test_conv2d_accepts_stitched_activation_without_extra_api_layer():
 
 def test_conv2d_accepts_custom_initializers_and_serializes_parameter_initializers():
     n = _net("test_net_conv2d_initializers")
-    x = _chw_input(n, 3, 8, 8)
+    x = _image_input(n, 3, 8, 8)
     weights_initializer = thor.initializers.Glorot(thor.initializers.Glorot.Mode.UNIFORM)
     biases_initializer = thor.initializers.Glorot(thor.initializers.Glorot.Mode.NORMAL)
 
@@ -356,7 +357,7 @@ def test_conv2d_accepts_custom_initializers_and_serializes_parameter_initializer
 
 def test_conv2d_accepts_epilogue_expression_and_serializes_it():
     n = thor.Network("test_net_conv2d_epilogue")
-    x = _chw_input(n, 3, 8, 8, thor.DataType.fp16)
+    x = _image_input(n, 3, 8, 8, thor.DataType.fp16)
 
     epilogue_input = thor.layers.Convolution2d.epilogue_input(
         output_dtype=thor.DataType.fp32,
@@ -375,7 +376,7 @@ def test_conv2d_accepts_epilogue_expression_and_serializes_it():
         epilogue=epilogue,
     )
 
-    assert conv.get_feature_output().get_dimensions() == [4, 8, 8]
+    assert conv.get_feature_output().get_dimensions() == [8, 8, 4]
     arch = _only_layer_architecture(n, "convolution_2d")
     assert arch["activation"] is None
     assert arch["epilogue"] is not None
@@ -396,8 +397,8 @@ def test_conv2d_epilogue_input_accepts_default_and_explicit_dtypes(output_dtype,
 
 def test_conv2d_accepts_multi_input_epilogue_and_serializes_auxiliary_bindings():
     n = thor.Network("test_net_conv2d_multi_input_epilogue")
-    x = _chw_input(n, 3, 8, 8, thor.DataType.fp16, name="x")
-    residual = _chw_input(n, 4, 8, 8, thor.DataType.fp16, name="residual")
+    x = _image_input(n, 3, 8, 8, thor.DataType.fp16, name="x")
+    residual = _image_input(n, 4, 8, 8, thor.DataType.fp16, name="residual")
 
     conv_out = thor.layers.Convolution2d.epilogue_input(
         output_dtype=thor.DataType.fp16,
@@ -423,7 +424,7 @@ def test_conv2d_accepts_multi_input_epilogue_and_serializes_auxiliary_bindings()
         epilogue_inputs={"residual": residual},
     )
 
-    assert conv.get_feature_output().get_dimensions() == [4, 8, 8]
+    assert conv.get_feature_output().get_dimensions() == [8, 8, 4]
     arch = _only_layer_architecture(n, "convolution_2d")
     assert arch["activation"] is None
     assert arch["epilogue"] is not None
@@ -443,12 +444,12 @@ def test_conv2d_rejects_feature_input_wrong_rank():
     n = _net("test_net_conv2d_bad_rank")
     x = thor.Tensor([32, 32], thor.DataType.fp16)
 
-    with pytest.raises(ValueError, match=r"feature_input must be a 3D CHW tensor"):
+    with pytest.raises(ValueError, match=r"feature_input must be a 3D HWC tensor"):
         thor.layers.Convolution2d(n, x, 16, 3, 3)
 
 def test_conv2d_rejects_zero_or_invalid_params():
     n = _net("test_net_conv2d_bad_params")
-    x = _chw_input(n, 3, 8, 8)
+    x = _image_input(n, 3, 8, 8)
 
     with pytest.raises(ValueError, match=r"num_output_channels must be > 0"):
         thor.layers.Convolution2d(n, x, 0, 3, 3)
@@ -467,7 +468,7 @@ def test_conv2d_rejects_zero_or_invalid_params():
 
 def test_conv2d_rejects_filter_larger_than_padded_input_by_axis_and_accepts_when_padding_makes_it_fit():
     n = _net("test_net_conv2d_filter_fit")
-    x = _chw_input(n, 3, 4, 4)
+    x = _image_input(n, 3, 4, 4)
 
     with pytest.raises(ValueError, match=r"filter_height .* larger than padded input height"):
         thor.layers.Convolution2d(n, x, 8, 5, 3)
@@ -487,11 +488,11 @@ def test_conv2d_rejects_filter_larger_than_padded_input_by_axis_and_accepts_when
         activation=None,
     )
     assert isinstance(conv, thor.layers.Convolution2d)
-    assert conv.get_feature_output().get_dimensions() == [8, 2, 2]
+    assert conv.get_feature_output().get_dimensions() == [2, 2, 8]
 
 def test_conv2d_rejects_wrong_types_and_arity():
     n = _net("test_net_conv2d_wrong_types")
-    x = _chw_input(n, 3, 8, 8)
+    x = _image_input(n, 3, 8, 8)
 
     with pytest.raises(TypeError):
         thor.layers.Convolution2d()
@@ -516,7 +517,7 @@ def test_conv2d_rejects_wrong_types_and_arity():
 
 def test_conv2d_rejects_wrong_epilogue_type():
     n = _net("test_net_conv2d_bad_epilogue")
-    x = _chw_input(n, 3, 8, 8)
+    x = _image_input(n, 3, 8, 8)
 
     with pytest.raises(TypeError, match=r"argument 'epilogue'.*thor\.physical\.Expression or None"):
         thor.layers.Convolution2d(n, x, 4, 3, 3, epilogue=123)
@@ -524,21 +525,21 @@ def test_conv2d_rejects_wrong_epilogue_type():
 
 def test_conv2d_grouped_and_depthwise_parameter_shapes():
     n = _net("test_conv2d_grouped")
-    x = _chw_input(n, 8, 12, 12, thor.DataType.fp16)
+    x = _image_input(n, 8, 12, 12, thor.DataType.fp16)
     thor.layers.Convolution2d(n, x, 12, 3, 3, groups=4, activation=None)
     arch = _only_layer_architecture(n, "convolution_2d")
     assert arch["groups"] == 4
-    assert arch["parameters"]["weights"]["shape"] == [12, 2, 3, 3]
+    assert arch["parameters"]["weights"]["shape"] == [12, 3, 3, 2]
 
     n2 = _net("test_conv2d_depthwise")
-    x2 = _chw_input(n2, 8, 12, 12, thor.DataType.fp16)
+    x2 = _image_input(n2, 8, 12, 12, thor.DataType.fp16)
     thor.layers.Convolution2d(n2, x2, 8, 3, 3, groups=8, padding="same", activation=None)
-    assert _only_layer_architecture(n2, "convolution_2d")["parameters"]["weights"]["shape"] == [8, 1, 3, 3]
+    assert _only_layer_architecture(n2, "convolution_2d")["parameters"]["weights"]["shape"] == [8, 3, 3, 1]
 
 
 @pytest.mark.parametrize("groups", [0, 3, 5])
 def test_conv2d_rejects_invalid_groups(groups):
     n = _net(f"test_conv2d_bad_groups_{groups}")
-    x = _chw_input(n, 8, 12, 12, thor.DataType.fp16)
+    x = _image_input(n, 8, 12, 12, thor.DataType.fp16)
     with pytest.raises(ValueError, match="groups"):
         thor.layers.Convolution2d(n, x, 12, 3, 3, groups=groups)

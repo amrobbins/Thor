@@ -243,6 +243,7 @@ __global__ void validateConvolutionValidationInputKernel(const void* input,
     recordValidationResult(stats, index, actual, expected, 0.0f);
 }
 
+// Channels-last: data [N, D, H, W, C] and filters [K, T, R, S, C / groups] (D = T = 1 for a 2D convolution).
 __device__ __forceinline__ uint32_t index5(uint32_t n,
                                            uint32_t c,
                                            uint32_t d,
@@ -252,7 +253,7 @@ __device__ __forceinline__ uint32_t index5(uint32_t n,
                                            uint32_t depth,
                                            uint32_t height,
                                            uint32_t width) {
-    return ((((n * channels + c) * depth + d) * height + h) * width + w);
+    return ((((n * depth + d) * height + h) * width + w) * channels + c);
 }
 
 __device__ __forceinline__ uint32_t filterIndex5(uint32_t co,
@@ -264,7 +265,7 @@ __device__ __forceinline__ uint32_t filterIndex5(uint32_t co,
                                                  uint32_t kernel_d,
                                                  uint32_t kernel_h,
                                                  uint32_t kernel_w) {
-    return ((((co * cin_per_group + ci_local) * kernel_d + kd) * kernel_h + kh) * kernel_w + kw);
+    return ((((co * kernel_d + kd) * kernel_h + kh) * kernel_w + kw) * cin_per_group + ci_local);
 }
 
 __device__ __forceinline__ int32_t validationValueAsScaledInteger(float value) {
@@ -323,14 +324,14 @@ __global__ void validateConvolutionForwardSerialKernel(const void* x,
     }
 
     uint32_t remaining = index;
+    const uint32_t co = remaining % p.cout;
+    remaining /= p.cout;
     const uint32_t ow = remaining % p.out_w;
     remaining /= p.out_w;
     const uint32_t oh = remaining % p.out_h;
     remaining /= p.out_h;
     const uint32_t od = remaining % p.out_d;
-    remaining /= p.out_d;
-    const uint32_t co = remaining % p.cout;
-    const uint32_t n = remaining / p.cout;
+    const uint32_t n = remaining / p.out_d;
 
     const uint32_t cin_per_group = p.cin / p.groups;
     const uint32_t cout_per_group = p.cout / p.groups;
@@ -377,14 +378,14 @@ __global__ void validateConvolutionForwardCooperativeKernel(const void* x,
                                                             DeviceConvolutionValidationStats* stats) {
     const uint32_t index = blockIdx.x;
     uint32_t remaining = index;
+    const uint32_t co = remaining % p.cout;
+    remaining /= p.cout;
     const uint32_t ow = remaining % p.out_w;
     remaining /= p.out_w;
     const uint32_t oh = remaining % p.out_h;
     remaining /= p.out_h;
     const uint32_t od = remaining % p.out_d;
-    remaining /= p.out_d;
-    const uint32_t co = remaining % p.cout;
-    const uint32_t n = remaining / p.cout;
+    const uint32_t n = remaining / p.out_d;
 
     const uint32_t cin_per_group = p.cin / p.groups;
     const uint32_t cout_per_group = p.cout / p.groups;
@@ -438,14 +439,14 @@ __global__ void validateConvolutionBackwardDataSerialKernel(const void* w,
     }
 
     uint32_t remaining = index;
+    const uint32_t ci = remaining % p.cin;
+    remaining /= p.cin;
     const uint32_t iw = remaining % p.in_w;
     remaining /= p.in_w;
     const uint32_t ih = remaining % p.in_h;
     remaining /= p.in_h;
     const uint32_t id = remaining % p.in_d;
-    remaining /= p.in_d;
-    const uint32_t ci = remaining % p.cin;
-    const uint32_t n = remaining / p.cin;
+    const uint32_t n = remaining / p.in_d;
 
     const uint32_t cin_per_group = p.cin / p.groups;
     const uint32_t cout_per_group = p.cout / p.groups;
@@ -506,14 +507,14 @@ __global__ void validateConvolutionBackwardDataCooperativeKernel(const void* w,
                                                                  DeviceConvolutionValidationStats* stats) {
     const uint32_t index = blockIdx.x;
     uint32_t remaining = index;
+    const uint32_t ci = remaining % p.cin;
+    remaining /= p.cin;
     const uint32_t iw = remaining % p.in_w;
     remaining /= p.in_w;
     const uint32_t ih = remaining % p.in_h;
     remaining /= p.in_h;
     const uint32_t id = remaining % p.in_d;
-    remaining /= p.in_d;
-    const uint32_t ci = remaining % p.cin;
-    const uint32_t n = remaining / p.cin;
+    const uint32_t n = remaining / p.in_d;
 
     const uint32_t cin_per_group = p.cin / p.groups;
     const uint32_t cout_per_group = p.cout / p.groups;
@@ -573,16 +574,16 @@ __global__ void validateConvolutionBackwardFilterSerialKernel(const void* x,
         return;
     }
 
+    const uint32_t cin_per_group = p.cin / p.groups;
     uint32_t remaining = weight_index;
+    const uint32_t ci_local = remaining % cin_per_group;
+    remaining /= cin_per_group;
     const uint32_t kw = remaining % p.kernel_w;
     remaining /= p.kernel_w;
     const uint32_t kh = remaining % p.kernel_h;
     remaining /= p.kernel_h;
     const uint32_t kd = remaining % p.kernel_d;
-    remaining /= p.kernel_d;
-    const uint32_t cin_per_group = p.cin / p.groups;
-    const uint32_t ci_local = remaining % cin_per_group;
-    const uint32_t co = remaining / cin_per_group;
+    const uint32_t co = remaining / p.kernel_d;
 
     const uint32_t cout_per_group = p.cout / p.groups;
     const uint32_t group = co / cout_per_group;
@@ -623,16 +624,16 @@ __global__ void validateConvolutionBackwardFilterCooperativeKernel(const void* x
                                                         DeviceConvolutionValidationProblem p,
                                                         DeviceConvolutionValidationStats* stats) {
     const uint32_t weight_index = blockIdx.x;
+    const uint32_t cin_per_group = p.cin / p.groups;
     uint32_t remaining = weight_index;
+    const uint32_t ci_local = remaining % cin_per_group;
+    remaining /= cin_per_group;
     const uint32_t kw = remaining % p.kernel_w;
     remaining /= p.kernel_w;
     const uint32_t kh = remaining % p.kernel_h;
     remaining /= p.kernel_h;
     const uint32_t kd = remaining % p.kernel_d;
-    remaining /= p.kernel_d;
-    const uint32_t cin_per_group = p.cin / p.groups;
-    const uint32_t ci_local = remaining % cin_per_group;
-    const uint32_t co = remaining / cin_per_group;
+    const uint32_t co = remaining / p.kernel_d;
 
     const uint32_t cout_per_group = p.cout / p.groups;
     const uint32_t group = co / cout_per_group;
@@ -818,29 +819,30 @@ DeviceConvolutionValidationProblem makeDeviceProblem(const Tensor& lhs,
     p.output_dtype = static_cast<int32_t>(output.getDataType());
     p.compute_dtype = static_cast<int32_t>(spec.compute_dtype);
 
+    // Channels-last: data [N, (D,) H, W, C], filters [K, (T,) R, S, C / groups].
     auto dimD = [&](const std::vector<uint64_t>& dims) -> uint32_t {
-        return spec.is_3d ? checkedUint32Value(dims[2], "depth") : 1U;
+        return spec.is_3d ? checkedUint32Value(dims[1], "depth") : 1U;
     };
     auto dimH = [&](const std::vector<uint64_t>& dims) -> uint32_t {
-        return checkedUint32Value(spec.is_3d ? dims[3] : dims[2], "height");
+        return checkedUint32Value(spec.is_3d ? dims[2] : dims[1], "height");
     };
     auto dimW = [&](const std::vector<uint64_t>& dims) -> uint32_t {
-        return checkedUint32Value(spec.is_3d ? dims[4] : dims[3], "width");
+        return checkedUint32Value(spec.is_3d ? dims[3] : dims[2], "width");
     };
     auto filterD = [&](const std::vector<uint64_t>& dims) -> uint32_t {
-        return spec.is_3d ? checkedUint32Value(dims[2], "filter depth") : 1U;
+        return spec.is_3d ? checkedUint32Value(dims[1], "filter depth") : 1U;
     };
     auto filterH = [&](const std::vector<uint64_t>& dims) -> uint32_t {
-        return checkedUint32Value(spec.is_3d ? dims[3] : dims[2], "filter height");
+        return checkedUint32Value(spec.is_3d ? dims[2] : dims[1], "filter height");
     };
     auto filterW = [&](const std::vector<uint64_t>& dims) -> uint32_t {
-        return checkedUint32Value(spec.is_3d ? dims[4] : dims[3], "filter width");
+        return checkedUint32Value(spec.is_3d ? dims[3] : dims[2], "filter width");
     };
 
     switch (spec.kind) {
         case ConvolutionKernelValidationKind::Forward:
             p.n = checkedUint32Value(lhs_dims[0], "batch");
-            p.cin = checkedUint32Value(lhs_dims[1], "input channels");
+            p.cin = checkedUint32Value(lhs_dims.back(), "input channels");
             p.cout = checkedUint32Value(rhs_dims[0], "output channels");
             p.in_d = dimD(lhs_dims);
             p.in_h = dimH(lhs_dims);
@@ -851,7 +853,7 @@ DeviceConvolutionValidationProblem makeDeviceProblem(const Tensor& lhs,
             p.kernel_d = filterD(rhs_dims);
             p.kernel_h = filterH(rhs_dims);
             p.kernel_w = filterW(rhs_dims);
-            if (out_dims[0] != p.n || out_dims[1] != p.cout || p.cin != rhs_dims[1] * spec.groups || p.cout % p.groups != 0) {
+            if (out_dims[0] != p.n || out_dims.back() != p.cout || p.cin != rhs_dims.back() * spec.groups || p.cout % p.groups != 0) {
                 throw std::runtime_error("Convolution forward validation tensors have inconsistent grouped channel geometry.");
             }
             p.max_reduction_terms = checkedReductionProduct(
@@ -860,7 +862,7 @@ DeviceConvolutionValidationProblem makeDeviceProblem(const Tensor& lhs,
         case ConvolutionKernelValidationKind::BackwardData:
             p.n = checkedUint32Value(rhs_dims[0], "batch");
             p.cout = checkedUint32Value(lhs_dims[0], "output channels");
-            p.cin = checkedUint32Value(out_dims[1], "input channels");
+            p.cin = checkedUint32Value(out_dims.back(), "input channels");
             p.in_d = dimD(out_dims);
             p.in_h = dimH(out_dims);
             p.in_w = dimW(out_dims);
@@ -870,7 +872,7 @@ DeviceConvolutionValidationProblem makeDeviceProblem(const Tensor& lhs,
             p.kernel_d = filterD(lhs_dims);
             p.kernel_h = filterH(lhs_dims);
             p.kernel_w = filterW(lhs_dims);
-            if (out_dims[0] != p.n || rhs_dims[1] != p.cout || p.cin != lhs_dims[1] * spec.groups || p.cout % p.groups != 0) {
+            if (out_dims[0] != p.n || rhs_dims.back() != p.cout || p.cin != lhs_dims.back() * spec.groups || p.cout % p.groups != 0) {
                 throw std::runtime_error("Convolution backward-data validation tensors have inconsistent grouped channel geometry.");
             }
             p.max_reduction_terms = checkedReductionProduct(
@@ -878,8 +880,8 @@ DeviceConvolutionValidationProblem makeDeviceProblem(const Tensor& lhs,
             break;
         case ConvolutionKernelValidationKind::BackwardFilter:
             p.n = checkedUint32Value(lhs_dims[0], "batch");
-            p.cin = checkedUint32Value(lhs_dims[1], "input channels");
-            p.cout = checkedUint32Value(rhs_dims[1], "output channels");
+            p.cin = checkedUint32Value(lhs_dims.back(), "input channels");
+            p.cout = checkedUint32Value(rhs_dims.back(), "output channels");
             p.in_d = dimD(lhs_dims);
             p.in_h = dimH(lhs_dims);
             p.in_w = dimW(lhs_dims);
@@ -889,7 +891,7 @@ DeviceConvolutionValidationProblem makeDeviceProblem(const Tensor& lhs,
             p.kernel_d = filterD(out_dims);
             p.kernel_h = filterH(out_dims);
             p.kernel_w = filterW(out_dims);
-            if (rhs_dims[0] != p.n || out_dims[0] != p.cout || p.cin != out_dims[1] * spec.groups || p.cout % p.groups != 0) {
+            if (rhs_dims[0] != p.n || out_dims[0] != p.cout || p.cin != out_dims.back() * spec.groups || p.cout % p.groups != 0) {
                 throw std::runtime_error("Convolution backward-filter validation tensors have inconsistent grouped channel geometry.");
             }
             p.max_reduction_terms = checkedReductionProduct(

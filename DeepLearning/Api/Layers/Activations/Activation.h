@@ -9,6 +9,7 @@
 #include "Utilities/Expression/RaggedExpression.h"
 
 #include <atomic>
+#include <memory>
 #include <utility>
 #include <optional>
 #include <set>
@@ -62,7 +63,24 @@ class Activation : public Layer {
     // fixed-function execution boundary and therefore cannot be fused into a
     // Ragged Convolution1d expression even though they are valid standalone
     // RaggedTensor activations.
-    virtual bool supportsRaggedLearningLayerFusion() const { return supportsRaggedStandalone(); }
+    virtual bool supportsRaggedLearningLayerFusion() const { return supportsLearningLayerFusion() && supportsRaggedStandalone(); }
+
+    // Whether a learning layer (FullyConnected, Convolution1d/2d/3d) can take this activation as its own, applied in the
+    // layer's equation to the layer's output. Those layers size their output before the activation, so an activation
+    // that changes its input's shape (the gated linear units halve the last axis) cannot be one: it is added as its own
+    // layer after the learning layer.
+    virtual bool supportsLearningLayerFusion() const { return true; }
+
+    // Throws std::invalid_argument when `layerType` cannot take `activation` as its own (supportsLearningLayerFusion);
+    // a null activation passes. The learning layers call it when they are built and when they are deserialized.
+    static void requireLearningLayerFusion(const std::shared_ptr<Activation>& activation, const std::string& layerType) {
+        if (activation == nullptr || activation->supportsLearningLayerFusion())
+            return;
+        throw std::invalid_argument(layerType + " cannot take the " + activation->getLayerType() +
+                                    " activation as its own: it changes the shape of the layer's output (a gated linear "
+                                    "unit halves the last axis). Build the layer without an activation and add the " +
+                                    activation->getLayerType() + " as its own layer after it.");
+    }
 
     std::string getLayerType() const override = 0;
 

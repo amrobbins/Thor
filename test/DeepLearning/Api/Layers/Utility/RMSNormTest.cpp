@@ -1117,3 +1117,142 @@ TEST(UtilityApiLayers, RaggedRMSNormForwardBackwardUsesCapacityBucketsAndIgnores
                           "ragged rmsnorm dscale through fused SGD update");
     }
 }
+
+namespace {
+
+// values [d0, d1, d2] minus their mean over axis 1, broadcast back.
+vector<float> rmsCenteredOverAxis1(const vector<float>& values, uint64_t d0, uint64_t d1, uint64_t d2) {
+    vector<float> centered(values.size());
+    for (uint64_t a = 0; a < d0; ++a) {
+        for (uint64_t c = 0; c < d2; ++c) {
+            float mean = 0.0f;
+            for (uint64_t b = 0; b < d1; ++b)
+                mean += values[(a * d1 + b) * d2 + c];
+            mean /= static_cast<float>(d1);
+            for (uint64_t b = 0; b < d1; ++b)
+                centered[(a * d1 + b) * d2 + c] = values[(a * d1 + b) * d2 + c] - mean;
+        }
+    }
+    return centered;
+}
+
+}  // namespace
+
+// An epilogue that is not pointwise runs on the input's [B, S, H], not on the [B*S, H] RMSNorm normalizes. Its mean over
+// the sequence axis S would be a mean over H on that view. Training: the auxiliary input's gradient is the upstream one,
+// and the norm's is the upstream one centered over S.
+TEST(UtilityApiLayers, RMSNormEpilogueOverTheSequenceAxisRunsOnTheInputShapeAndTrains) {
+    constexpr uint32_t batchSize = 2;
+    constexpr uint64_t sequence = 3;
+    constexpr uint64_t hidden = 4;
+    constexpr uint64_t rows = batchSize * sequence;
+    constexpr float epsilon = 1.0e-5f;
+    constexpr float learningRate = 0.1f;
+    const DataType dataType = DataType::FP32;
+
+    auto pattern = [](uint64_t count, int64_t a, int64_t b) {
+        vector<float> values(count);
+        for (uint64_t i = 0; i < count; ++i)
+            values[i] = 0.25f * static_cast<float>((static_cast<int64_t>(i) * a + b) % 11 - 5);
+        return values;
+    };
+    vector<float> inputValues = pattern(rows * hidden, 7, 3);
+    for (uint64_t r = 0; r < rows; ++r)
+        inputValues[r * hidden] += 2.0f;  // no all-zero row
+    const vector<float> residualValues = pattern(rows * hidden, 5, 1);
+    const vector<float> upstreamErrors = pattern(rows * hidden, 3, 4);
+    const vector<float> initialWeights = {1.0f, 0.5f, -0.25f, 0.75f};
+
+    shared_ptr<Api::Sgd> weightsSgd = Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
+
+    Api::Network network("rmsNormEpilogueOverTheSequenceAxis");
+    Api::NetworkInput input =
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({sequence, hidden}).dataType(dataType).build();
+    Api::NetworkInput residual =
+        Api::NetworkInput::Builder().network(network).name("residual").dimensions({sequence, hidden}).dataType(dataType).build();
+    Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(input.getFeatureOutput().value()).build();
+    Api::GradientRivet residualRivet = Api::GradientRivet::Builder().network(network).tensor(residual.getFeatureOutput().value()).build();
+
+    Impl::Expression rmsOutput = Api::RMSNorm::epilogueInput(Impl::DataType::FP32, Impl::DataType::FP32);
+    Impl::Expression residualInput = Api::RMSNorm::epilogueAuxInput("residual", Impl::DataType::FP32, Impl::DataType::FP32);
+    Api::RMSNorm rmsNorm = Api::RMSNorm::Builder()
+                               .network(network)
+                               .featureInput(inputRivet.getFeatureOutput().value())
+                               .normalizedShape({hidden})
+                               .epsilon(epsilon)
+                               .parameterDataType(dataType)
+                               .weightsOptimizer(weightsSgd)
+                               .epilogueInput("residual", residualRivet.getFeatureOutput().value())
+                               .epilogue(rmsOutput - rmsOutput.reduce_mean({1}) + residualInput)
+                               .build();
+    Api::GradientRivet outputRivet = Api::GradientRivet::Builder().network(network).tensor(rmsNorm.getFeatureOutput().value()).build();
+    Api::NetworkOutput output = Api::NetworkOutput::Builder()
+                                    .network(network)
+                                    .name("output")
+                                    .inputTensor(outputRivet.getFeatureOutput().value())
+                                    .dataType(dataType)
+                                    .build();
+
+    vector<Event> initDoneEvents;
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
+    rmsSynchronizeEvents(initDoneEvents);
+    ASSERT_NE(placedNetwork, nullptr);
+    Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
+    auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
+    auto physicalResidual = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(residual.getId()));
+    auto physicalOutput = dynamic_pointer_cast<Impl::NetworkOutput>(stampedNetwork.getPhysicalLayerFromApiLayer(output.getId()));
+    auto physicalRmsNorm = dynamic_pointer_cast<Impl::CustomLayer>(stampedNetwork.getPhysicalLayerFromApiLayer(rmsNorm.getId()));
+    ASSERT_NE(physicalInput, nullptr);
+    ASSERT_NE(physicalResidual, nullptr);
+    ASSERT_NE(physicalOutput, nullptr);
+    ASSERT_NE(physicalRmsNorm, nullptr);
+    ASSERT_TRUE(physicalRmsNorm->getGradientUpdateStream().has_value());
+
+    Stream stream = physicalRmsNorm->getStreams()[0];
+    Stream gradientStream = physicalRmsNorm->getGradientUpdateStream().value();
+    rmsSetParameterTensor(physicalRmsNorm->getParameter("weights"), initialWeights, stream);
+    stream.synchronize();
+
+    Impl::Tensor inputHost(rmsCpuPlacement, Impl::TensorDescriptor(Impl::DataType::FP32, {batchSize, sequence, hidden}));
+    Impl::Tensor residualHost(rmsCpuPlacement, Impl::TensorDescriptor(Impl::DataType::FP32, {batchSize, sequence, hidden}));
+    rmsWriteCpuTensor(inputHost, inputValues);
+    rmsWriteCpuTensor(residualHost, residualValues);
+    physicalInput->forward(inputHost, false, batchSize);
+    physicalResidual->forward(residualHost, false, batchSize);
+    physicalOutput->getOutputReadyEvent().synchronize();
+
+    const vector<float> zeros(rows * hidden, 0.0f);
+    vector<float> expectedForward = rmsCenteredOverAxis1(
+        rmsNormForwardReference(inputValues, initialWeights, zeros, rows, hidden, epsilon), batchSize, sequence, hidden);
+    for (uint64_t i = 0; i < expectedForward.size(); ++i)
+        expectedForward[i] += residualValues[i];
+    rmsExpectAllClose(rmsReadCpuTensor(physicalOutput->getFeatureOutput().value()), expectedForward, 3e-4f, 3e-4f,
+                      "rmsnorm sequence-axis epilogue forward");
+
+    ASSERT_EQ(physicalRmsNorm->getErrorOutputs().size(), 2u);
+    ASSERT_TRUE(physicalRmsNorm->getErrorOutputs()[0].has_value());
+    ASSERT_TRUE(physicalRmsNorm->getErrorOutputs()[1].has_value());
+    Impl::Tensor errorInput = physicalRmsNorm->getErrorInputs()[0].value();
+    Impl::Tensor errorInputHost = errorInput.clone(rmsCpuPlacement);
+    rmsWriteCpuTensor(errorInputHost, upstreamErrors);
+    errorInput.copyFromAsync(errorInputHost, stream);
+    physicalRmsNorm->backward(errorInput, batchSize);
+
+    Impl::Tensor primaryErrorOutputHost = rmsCopyTensorToCpu(physicalRmsNorm->getErrorOutputs()[0].value(), stream);
+    Impl::Tensor residualErrorOutputHost = rmsCopyTensorToCpu(physicalRmsNorm->getErrorOutputs()[1].value(), stream);
+    Impl::Tensor weightsAfterHost = rmsCopyTensorToCpu(physicalRmsNorm->getParameter("weights")->getStorage().value(), gradientStream);
+    stream.synchronize();
+    gradientStream.synchronize();
+
+    const vector<float> normErrors = rmsCenteredOverAxis1(upstreamErrors, batchSize, sequence, hidden);
+    const vector<float> expectedPrimaryError =
+        rmsNormInputGradientReference(inputValues, initialWeights, normErrors, rows, hidden, epsilon);
+    const vector<float> expectedWeightsGrad = rmsNormWeightGradientReference(inputValues, normErrors, rows, hidden, epsilon);
+    const vector<float> expectedWeightsAfter = rmsSgdUpdatedReference(initialWeights, expectedWeightsGrad, batchSize, learningRate);
+    rmsExpectAllClose(rmsReadCpuTensor(primaryErrorOutputHost), expectedPrimaryError, 3e-4f, 3e-4f,
+                      "rmsnorm sequence-axis epilogue primary error out");
+    rmsExpectAllClose(rmsReadCpuTensor(residualErrorOutputHost), upstreamErrors, 3e-4f, 3e-4f,
+                      "rmsnorm sequence-axis epilogue residual error out");
+    rmsExpectAllClose(rmsReadCpuTensor(weightsAfterHost), expectedWeightsAfter, 3e-4f, 3e-4f,
+                      "rmsnorm sequence-axis epilogue weights after");
+}

@@ -1,8 +1,9 @@
 #pragma once
 
 // The scan stage family: the scan and the min/max scan's backward, with their compiled payloads and stamped stages.
-// The kernels are Utilities/TensorOperations/Scan/{SegmentedScan,ScanMinMaxBackward}.{h,cu}; the stamped stages'
-// definitions, the stamp functions and the payloads' answers are ScanStage.cpp.
+// The kernels are Utilities/TensorOperations/Scan/{SegmentedScan,ScanMinMaxBackward}.{h,cu}; compiling
+// (EquationCompiler::compileScan, compileScanMinMaxBackward), the stamped stages' definitions, the stamp functions and
+// the payloads' answers are ScanStage.cpp.
 
 #include <cstdint>
 #include <memory>
@@ -60,6 +61,7 @@ struct CompiledScan : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 struct CompiledScanMinMaxBackward : public CompiledStagePayload {
@@ -104,6 +106,7 @@ struct CompiledScanMinMaxBackward : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 // The scan kernel's op for an Expression scan op.

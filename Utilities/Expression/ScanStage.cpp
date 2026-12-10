@@ -3,8 +3,13 @@
 #include <stdexcept>
 #include <string>
 
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+
+// The compile functions came from EquationCompiler.cpp, which uses namespace std.
+using namespace std;
 
 namespace ThorImplementation {
 
@@ -412,6 +417,14 @@ void FusedEquation::StampContext::stampScanStage(const CompiledExecutionStage& s
     stampedStages.emplace_back(stampedScan, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledScan::stampStage(StageStampRequest& request) const {
+    request.context.stampScanStage(request.stage,
+                                   request.stage_inputs,
+                                   request.dependency_stage_indices,
+                                   request.stage_flops,
+                                   request.logical_stage_bytes);
+}
+
 void FusedEquation::StampContext::stampScanMinMaxBackwardStage(const CompiledExecutionStage& stage,
                                                                std::vector<RuntimeInputValue>& stageInputs,
                                                                std::vector<uint32_t>& dependency_stage_indices,
@@ -448,6 +461,14 @@ void FusedEquation::StampContext::stampScanMinMaxBackwardStage(const CompiledExe
     values[stageOutput.value_id] = outputTensor;
     producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
     stampedStages.emplace_back(stampedScanMinMaxBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledScanMinMaxBackward::stampStage(StageStampRequest& request) const {
+    request.context.stampScanMinMaxBackwardStage(request.stage,
+                                                 request.stage_inputs,
+                                                 request.dependency_stage_indices,
+                                                 request.stage_flops,
+                                                 request.logical_stage_bytes);
 }
 
 std::shared_ptr<StampedScanMinMaxBackward> FusedEquation::stampScanMinMaxBackward(
@@ -488,6 +509,138 @@ std::shared_ptr<StampedScanMinMaxBackward> FusedEquation::stampScanMinMaxBackwar
     }
 
     return std::make_shared<StampedScanMinMaxBackward>(compiledStage, input, grad_output, output, stream, offsets);
+}
+
+shared_ptr<CompiledScan> EquationCompiler::compileScan(const PhysicalExpression& expr) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Scan stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isScanOp(node.op)) {
+        throw std::runtime_error("Scan stage output node is not SCAN or SEGMENTED_SCAN.");
+    }
+    const bool segmented_by_offsets = node.op == ExprOp::SEGMENTED_SCAN;
+    const uint64_t expected_inputs = segmented_by_offsets ? 2 : 1;
+    if (expr.numInputs() != expected_inputs) {
+        throw std::runtime_error("Scan stage has an unexpected number of inputs.");
+    }
+    if (node.lhs == UINT32_MAX || node.lhs >= expr.nodes.size()) {
+        throw std::runtime_error("Scan node is missing its input.");
+    }
+    if (segmented_by_offsets && (node.rhs == UINT32_MAX || node.rhs >= expr.nodes.size())) {
+        throw std::runtime_error("segmented_scan node is missing its offsets input.");
+    }
+
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    if (input_node.op != ExprOp::INPUT) {
+        throw std::runtime_error("Scan stage input must be a local INPUT node.");
+    }
+
+    if (!input_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("Scan input node missing resolved input_tensor_dtype.");
+    }
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("Scan node missing resolved output_dtype.");
+    }
+    const DataType input_dtype = input_node.input_tensor_dtype.value();
+    const DataType output_dtype = node.output_dtype.value();
+    if (!SegmentedScan::isSupported(segmentedScanOpFor(node.scan_op), input_dtype, output_dtype)) {
+        throw std::runtime_error("Expression scan from " + TensorDescriptor::getElementTypeName(input_dtype) + " to " +
+                                 TensorDescriptor::getElementTypeName(output_dtype) +
+                                 " is not supported: a scan writes its input's dtype, a float sum or product may "
+                                 "write any float dtype, and an arg scan writes UINT32 indices.");
+    }
+
+    std::optional<DataType> offset_dtype = std::nullopt;
+    if (segmented_by_offsets) {
+        const ExprNode& offsets_node = expr.nodes[node.rhs];
+        if (offsets_node.op != ExprOp::INPUT) {
+            throw std::runtime_error("segmented_scan offsets must be a local INPUT node in the scan stage.");
+        }
+        if (!offsets_node.input_tensor_dtype.has_value()) {
+            throw std::runtime_error("segmented_scan offsets node missing resolved input_tensor_dtype.");
+        }
+        if (!SegmentedScan::isOffsetDataTypeSupported(offsets_node.input_tensor_dtype.value())) {
+            throw std::runtime_error("Expression segmented_scan offsets must be UINT32 or UINT64.");
+        }
+        offset_dtype = offsets_node.input_tensor_dtype.value();
+    }
+
+    return make_shared<CompiledScan>(node.scan_op,
+                                     node.scan_mode,
+                                     node.scan_axis,
+                                     node.scan_reverse,
+                                     segmented_by_offsets,
+                                     input_dtype,
+                                     output_dtype,
+                                     offset_dtype);
+}
+
+shared_ptr<CompiledScanMinMaxBackward> EquationCompiler::compileScanMinMaxBackward(const PhysicalExpression& expr) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("ScanMinMaxBackward stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isScanMinMaxBackwardOp(node.op)) {
+        throw std::runtime_error("ScanMinMaxBackward stage output node is not a supported scan min/max backward op.");
+    }
+
+    const bool segmented = node.op == ExprOp::SEGMENTED_SCAN_MIN_BACKWARD || node.op == ExprOp::SEGMENTED_SCAN_MAX_BACKWARD;
+    const uint32_t expected_inputs = segmented ? 3 : 2;
+    if (expr.numInputs() != expected_inputs) {
+        throw std::runtime_error("ScanMinMaxBackward stage has an unexpected number of inputs.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size()) {
+        throw std::runtime_error("ScanMinMaxBackward node is missing input or grad input.");
+    }
+    if (segmented && (node.aux == UINT32_MAX || node.aux >= expr.nodes.size())) {
+        throw std::runtime_error("Segmented ScanMinMaxBackward node is missing offsets input.");
+    }
+
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    const ExprNode& grad_node = expr.nodes[node.rhs];
+    if (input_node.op != ExprOp::INPUT || grad_node.op != ExprOp::INPUT) {
+        throw std::runtime_error("ScanMinMaxBackward stage input and grad nodes must be local INPUT nodes.");
+    }
+    if (!input_node.input_tensor_dtype.has_value() || !grad_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("ScanMinMaxBackward local input nodes missing resolved dtypes.");
+    }
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("ScanMinMaxBackward node missing resolved output_dtype.");
+    }
+
+    const ScanOp value_op = (node.op == ExprOp::SCAN_MIN_BACKWARD || node.op == ExprOp::SEGMENTED_SCAN_MIN_BACKWARD) ? ScanOp::Min : ScanOp::Max;
+    if (!ScanMinMaxBackward::isSupported(input_node.input_tensor_dtype.value(), grad_node.input_tensor_dtype.value(),
+                                         node.output_dtype.value())) {
+        throw std::runtime_error("ScanMinMaxBackward takes float x, dy and dx (FP32, FP16, BF16, FP8 E4M3 or E5M2), not " +
+                                 TensorDescriptor::getElementTypeName(input_node.input_tensor_dtype.value()) + ", " +
+                                 TensorDescriptor::getElementTypeName(grad_node.input_tensor_dtype.value()) + " and " +
+                                 TensorDescriptor::getElementTypeName(node.output_dtype.value()) + ".");
+    }
+
+    std::optional<DataType> offset_dtype = std::nullopt;
+    if (segmented) {
+        const ExprNode& offsets_node = expr.nodes[node.aux];
+        if (offsets_node.op != ExprOp::INPUT || !offsets_node.input_tensor_dtype.has_value()) {
+            throw std::runtime_error("Segmented ScanMinMaxBackward offsets must be a local INPUT node with a resolved dtype.");
+        }
+        if (!SegmentedScan::isOffsetDataTypeSupported(offsets_node.input_tensor_dtype.value())) {
+            throw std::runtime_error("Segmented ScanMinMaxBackward offsets must be UINT32 or UINT64.");
+        }
+        offset_dtype = offsets_node.input_tensor_dtype.value();
+    }
+
+    return make_shared<CompiledScanMinMaxBackward>(value_op,
+                                                   node.scan_mode,
+                                                   node.scan_axis,
+                                                   node.scan_reverse,
+                                                   segmented,
+                                                   input_node.input_tensor_dtype.value(),
+                                                   grad_node.input_tensor_dtype.value(),
+                                                   node.output_dtype.value(),
+                                                   offset_dtype);
 }
 
 }  // namespace ThorImplementation

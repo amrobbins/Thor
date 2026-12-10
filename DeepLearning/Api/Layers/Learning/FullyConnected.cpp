@@ -12,6 +12,7 @@
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 #include "Utilities/Expression/DropOutPostOp.h"
 #include "Utilities/Expression/ExpressionInternal.h"
+#include "Utilities/Expression/ReshapeSinking.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -568,19 +569,38 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
             }
 
             const Expression preOutputPostOp = fout;
+            // On a dense input the epilogue runs on the public shape (LayerEpilogue's note); a ragged input's packed
+            // values have none, so there it runs on them and must be pointwise (refused when the layer is built).
+            const bool epilogueOnPublicShape = epilogue.has_value() && !rowPartitionTensor.has_value();
             auto buildOutputBranch = [&](bool enableOutputDropout) -> Expression {
                 Expression branch = preOutputPostOp;
+                // Whether branch is still in the folded geometry, short of the public shape.
+                bool branchFolded = runtimeFeatureOutputDimensions != matmulOutputDimensions;
 
                 // Canonical composed order: affine -> activation -> custom epilogue
                 // -> output dropout -> residual. An epilogue transforms the projected
                 // branch, never the skip connection. This preserves the established
                 // epilogue-only and dropout/residual-only paths while allowing both.
-                if (epilogue.has_value()) {
-                    // Keep the entire epilogue in the folded matmul geometry. In training, applying a rank-3
-                    // residual epilogue after first reshaping the primary result to [B, ...prefix, O] causes the
-                    // same upstream gradient tensor to participate in both the public rank-3 domain and the
-                    // folded [B*prefix, O] domain in one backward fused equation. Flatten each public-shape
-                    // auxiliary epilogue input instead and restore the public shape only once after the epilogue.
+                if (epilogueOnPublicShape) {
+                    // Unfold, then run the epilogue as written, on its public-shape inputs. Dropout and the residual
+                    // follow on the public shape. sinkReshapesBelowPointwiseOps moves a pointwise epilogue back onto
+                    // [B*prefix, O] before the expression is compiled, where an added tensor lowers into the GEMM. The
+                    // build checked the epilogue keeps the shape for a batch of 2; this checks it for the real batch.
+                    LayerEpilogue::validateShapePreserving(FullyConnected::makeEpilogueDefinition(epilogue.value(), epilogueAuxInputNames),
+                                                           runtimeFeatureOutputDimensions,
+                                                           "FullyConnected");
+                    if (branchFolded) {
+                        branch = branch.reshape(runtimeFeatureOutputDimensions);
+                        branchFolded = false;
+                    }
+                    branch = FullyConnected::applyEpilogue(branch, epilogue.value());
+                } else if (epilogue.has_value()) {
+                    // A ragged input: the epilogue runs on the packed rows, in the folded matmul geometry, with each
+                    // auxiliary input viewed the same way; the public shape is restored once after it. (Dense inputs
+                    // once did this too: a rank-3 epilogue on the public shape put one upstream gradient in both the
+                    // public and the folded domain of one backward fused stage, which a fused stage could not index
+                    // until patch 2007. Dense epilogues now run on the public shape, and sinkReshapesBelowPointwiseOps
+                    // folds a pointwise one back before the backward is built.)
                     Expression effectiveEpilogue = epilogue.value();
                     for (const std::string& auxInputName : epilogueAuxInputNames) {
                         const ExpressionInputDataTypes inputDataTypes = expressionInputDataTypes(effectiveEpilogue, auxInputName);
@@ -631,7 +651,7 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
                 std::optional<Expression> flattenedResidual;
                 if (useResidual) {
                     flattenedResidual = Expression::input(FC_RESIDUAL_INPUT_NAME, outputDataType, outputDataType);
-                    if (runtimeFeatureOutputDimensions != matmulOutputDimensions) {
+                    if (branchFolded) {
                         flattenedResidual = flattenedResidual->reshape(matmulOutputDimensions);
                     }
                 }
@@ -656,7 +676,7 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
                 }
 
 
-                if (runtimeFeatureOutputDimensions != matmulOutputDimensions) {
+                if (branchFolded) {
                     branch = branch.reshape(runtimeFeatureOutputDimensions);
                 }
 
@@ -694,8 +714,9 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
             std::shared_ptr<FusedEquation> evaluationEquation;
             if (outputDropoutProbability > 0.0f) {
                 auto evaluationOutputs = Expression::outputs({{"feature_output", buildOutputBranch(false)}});
-                evaluationEquation = std::make_shared<FusedEquation>(
-                    FusedEquation::compile(evaluationOutputs.physicalOutputs(), placement.getDeviceNum()));
+                evaluationEquation = std::make_shared<FusedEquation>(FusedEquation::compile(
+                    ThorImplementation::sinkReshapesBelowPointwiseOps(evaluationOutputs.physicalOutputs(), inputs),
+                    placement.getDeviceNum()));
             }
 
             DynamicExpression::TensorMap stampInputs = inputs;
@@ -759,9 +780,10 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
                 };
             }
 
+            const ThorImplementation::PhysicalOutputs forwardOutputs =
+                ThorImplementation::sinkReshapesBelowPointwiseOps(expressionOutputs.physicalOutputs(), stampInputs);
             DynamicExpressionBuild build{
-                .equation = std::make_shared<FusedEquation>(
-                    FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
+                .equation = std::make_shared<FusedEquation>(FusedEquation::compile(forwardOutputs, placement.getDeviceNum())),
                 .stamp_inputs = std::move(stampInputs),
                 .tensor_scalar_inputs = std::move(tensorScalarInputs),
                 .preallocated_outputs = outputs,
@@ -786,6 +808,23 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
             }
             return build;
         });
+}
+
+// When the layer is built or deserialized: a ragged input's epilogue must be pointwise; a dense one must keep each
+// application's output shape (LayerEpilogue::validateForFoldingLayer), checked here with a batch of 2.
+void validateFullyConnectedEpilogue(const ThorImplementation::Expression& epilogue,
+                                    const std::vector<std::string>& auxiliaryInputNames,
+                                    bool raggedInput,
+                                    const std::vector<Tensor>& featureOutputs) {
+    const ThorImplementation::ExpressionDefinition definition =
+        FullyConnected::makeEpilogueDefinition(epilogue, auxiliaryInputNames);
+    for (const Tensor& output : featureOutputs) {
+        LayerEpilogue::validateForFoldingLayer(
+            definition, raggedInput, LayerEpilogue::withBuildCheckBatch(output.getDimensions()), "FullyConnected");
+        if (raggedInput) {
+            return;
+        }
+    }
 }
 
 }  // namespace
@@ -1104,6 +1143,7 @@ FullyConnected FullyConnected::Builder::build() {
             throw std::runtime_error("FullyConnected activation clone did not produce an Activation.");
         }
     }
+    Activation::requireLearningLayerFusion(_activation, "FullyConnected");
     if (!_weightsDataType.has_value())
         _weightsDataType = _featureInputs[0].getDataType();
     if (!_outputDataType.has_value())
@@ -1183,6 +1223,10 @@ FullyConnected FullyConnected::Builder::build() {
         if (!fullyConnected.raggedFeatureInputs.empty()) {
             fullyConnected.raggedFeatureOutputs.push_back(fullyConnected.raggedFeatureInputs[i].withValues(out));
         }
+    }
+    if (_epilogue.has_value()) {
+        validateFullyConnectedEpilogue(
+            _epilogue.value(), epilogueAuxInputNames(), !fullyConnected.raggedFeatureInputs.empty(), fullyConnected.featureOutputs);
     }
     if (fullyConnected.residualInput.has_value()) {
         for (uint32_t i = 0; i < fullyConnected.featureOutputs.size(); ++i) {
@@ -1878,6 +1922,7 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
 
     if (j.contains("activation") && !j.at("activation").is_null()) {
         fullyConnected.activation = Activation::deserializeTemplate(j.at("activation"));
+        Activation::requireLearningLayerFusion(fullyConnected.activation, "FullyConnected");
     }
 
     for (const json& inputJson : j.at("inputs")) {
@@ -1899,6 +1944,9 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
         throw runtime_error("FullyConnected deserialize expected equal numbers of inputs and outputs.");
     }
     const bool useRagged = j.value("use_ragged", false);
+    if (epilogue.has_value()) {
+        validateFullyConnectedEpilogue(epilogue.value(), auxInputNames, useRagged, fullyConnected.featureOutputs);
+    }
     if (useRagged && epilogue.has_value() && serializedVersion != "1.2.0" && !hasV17EpilogueSchema) {
         throw runtime_error("FullyConnected serialized ragged custom epilogue requires historical 1.2.0 or epilogue schema 1.7.0.");
     }

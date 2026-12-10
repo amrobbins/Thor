@@ -208,7 +208,7 @@ int main(int argc, char** argv) {
     cudaGetDeviceProperties(&properties, gpu);
     const uint64_t l2_bytes = static_cast<uint64_t>(properties.l2CacheSize);
 
-    // NCHW: small (L2-resident), ResNet-like 3x3 and 1x1 layers, a strided stem-like layer, and a large layer.
+    // Small (L2-resident), ResNet-like 3x3 and 1x1 layers, a strided stem-like layer, and a large layer.
     const std::vector<Case> cases = {
         {"c64_32x32_3x3", 8, 64, 32, 32, 64, 3, 3, 1, 1},
         {"c256_14x14_1x1", 32, 256, 14, 14, 256, 1, 1, 1, 0},
@@ -226,9 +226,10 @@ int main(int argc, char** argv) {
         if (!only_case.empty() && c.name != only_case) continue;
         const uint64_t p = outputExtent(c.h, c.r, c.stride, c.pad);
         const uint64_t q = outputExtent(c.w, c.s, c.stride, c.pad);
-        const std::vector<uint64_t> input_dims = {c.n, c.c, c.h, c.w};
-        const std::vector<uint64_t> filter_dims = {c.k, c.c, c.r, c.s};
-        const std::vector<uint64_t> output_dims = {c.n, c.k, p, q};
+        // Conv2d is channels-last.
+        const std::vector<uint64_t> input_dims = {c.n, c.h, c.w, c.c};
+        const std::vector<uint64_t> filter_dims = {c.k, c.r, c.s, c.c};
+        const std::vector<uint64_t> output_dims = {c.n, p, q, c.k};
         for (DataType dtype : dtypes) {
             const uint64_t element_bytes = dtype == DataType::FP32 ? 4 : 2;
             const FusedEquation forward = compileForward(c, dtype, gpu);

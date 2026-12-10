@@ -624,13 +624,13 @@ def test_conv3d_forward_numerical_cudnn_frontend_float_dtypes(dtype: thor.DataTy
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
     }
 
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
 
     assert got.shape == _conv3d_output_shape(x_shape, w_shape, 1, 1, 1, 1, 1, 1)
     np.testing.assert_allclose(got, expected, rtol=rtol, atol=atol)
@@ -670,16 +670,16 @@ def test_conv3d_backward_numerical_cudnn_frontend(dtype: thor.DataType, rtol: fl
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
-        upstream_name: _host_to_gpu(grad_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
+        upstream_name: _host_to_gpu_channels_last(grad_np, dtype, stream),
     }
 
     stamped = bwd_eq.stamp(inputs_gpu, stream)
     stamped.run()
 
-    got_x = _copy_to_host_fp32(stamped.output("x_grad"), stream)
-    got_w = _copy_to_host_fp32(stamped.output("w_grad"), stream)
+    got_x = _copy_to_host_fp32_channels_first(stamped.output("x_grad"), stream)
+    got_w = _copy_to_host_fp32_channels_first(stamped.output("w_grad"), stream)
 
     np.testing.assert_allclose(got_x, expected_x, rtol=rtol, atol=atol)
     np.testing.assert_allclose(got_w, expected_w, rtol=rtol, atol=atol)
@@ -708,21 +708,21 @@ def test_conv3d_grouped_forward_and_backward_match_independent_reference():
     expected_x, expected_w = _conv3d_grads_ref(x_np, w_np, grad_np, pad_d=1, pad_h=1, pad_w=1, groups=groups)
 
     stream = Stream(gpu_num=0)
-    fwd = fwd_eq.stamp({"x": _host_to_gpu(x_np, thor.DataType.fp32, stream), "w": _host_to_gpu(w_np, thor.DataType.fp32, stream)}, stream)
+    fwd = fwd_eq.stamp({"x": _host_to_gpu_channels_last(x_np, thor.DataType.fp32, stream), "w": _host_to_gpu_channels_last(w_np, thor.DataType.fp32, stream)}, stream)
     fwd.run()
-    np.testing.assert_allclose(_copy_to_host_fp32(fwd.output(), stream), expected_y, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(fwd.output(), stream), expected_y, rtol=1e-4, atol=1e-4)
 
     bwd = bwd_eq.stamp(
         {
-            "x": _host_to_gpu(x_np, thor.DataType.fp32, stream),
-            "w": _host_to_gpu(w_np, thor.DataType.fp32, stream),
-            upstream_name: _host_to_gpu(grad_np, thor.DataType.fp32, stream),
+            "x": _host_to_gpu_channels_last(x_np, thor.DataType.fp32, stream),
+            "w": _host_to_gpu_channels_last(w_np, thor.DataType.fp32, stream),
+            upstream_name: _host_to_gpu_channels_last(grad_np, thor.DataType.fp32, stream),
         },
         stream,
     )
     bwd.run()
-    np.testing.assert_allclose(_copy_to_host_fp32(bwd.output("x_grad"), stream), expected_x, rtol=2e-4, atol=2e-4)
-    np.testing.assert_allclose(_copy_to_host_fp32(bwd.output("w_grad"), stream), expected_w, rtol=2e-4, atol=2e-4)
+    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(bwd.output("x_grad"), stream), expected_x, rtol=2e-4, atol=2e-4)
+    np.testing.assert_allclose(_copy_to_host_fp32_channels_first(bwd.output("w_grad"), stream), expected_w, rtol=2e-4, atol=2e-4)
 
 
 def test_conv3d_rejects_zero_groups():
@@ -730,6 +730,39 @@ def test_conv3d_rejects_zero_groups():
     w = ex.input("w")
     with pytest.raises(RuntimeError, match="groups must be positive"):
         ex.conv3d(x, w, groups=0)
+
+
+def _host_to_gpu_channels_last(arr: np.ndarray, dtype: thor.DataType, stream: Stream, gpu_num: int = 0) -> PhysicalTensor:
+    """Thor's conv2d/conv3d are channels-last ([N, spatial..., C] data, [K, taps..., C/groups] filters); the
+    convolution tests keep their arrays and references channels-first, so rank-4 and rank-5 arrays (a [1, K, 1, 1]
+    bias included) move their channel axis last on the way in."""
+    if arr.ndim >= 4:
+        arr = np.ascontiguousarray(np.moveaxis(arr, 1, -1))
+    return _host_to_gpu_channels_last(arr, dtype, stream, gpu_num)
+
+
+def _copy_to_host_fp32_channels_first(device_tensor: PhysicalTensor, stream: Stream) -> np.ndarray:
+    """The inverse of _host_to_gpu_channels_last for a result: the channel axis moves back to position 1."""
+    host = _copy_to_host_fp32_channels_first(device_tensor, stream)
+    return np.ascontiguousarray(np.moveaxis(host, -1, 1)) if host.ndim >= 4 else host
+
+
+@pytest.mark.cuda
+def test_conv2d_is_channels_last():
+    """x [N, H, W, C] and w [K, R, S, C] give [N, H_out, W_out, K]; every extent differs so a misread axis fails."""
+    dtype = thor.DataType.fp32
+    eq = ex.compile(ex.conv2d(ex.input("x"), ex.input("w"), output_dtype=dtype), device_num=0)
+    x_nchw = np.linspace(-0.3, 0.4, num=2 * 3 * 5 * 4, dtype=np.float32).reshape(2, 3, 5, 4)
+    w_kcrs = np.linspace(-0.2, 0.25, num=6 * 3 * 3 * 2, dtype=np.float32).reshape(6, 3, 3, 2)
+    stream = Stream(gpu_num=0)
+    stamped = eq.stamp({
+        "x": _host_to_gpu(np.ascontiguousarray(x_nchw.transpose(0, 2, 3, 1)), dtype, stream),
+        "w": _host_to_gpu(np.ascontiguousarray(w_kcrs.transpose(0, 2, 3, 1)), dtype, stream),
+    }, stream)
+    stamped.run()
+    got = _copy_to_host_fp32(stamped.output(), stream)
+    assert got.shape == (2, 3, 3, 6)
+    np.testing.assert_allclose(got, _conv2d_nchw_ref(x_nchw, w_kcrs).transpose(0, 2, 3, 1), rtol=5e-4, atol=5e-4)
 
 
 @pytest.mark.parametrize(
@@ -777,11 +810,11 @@ def test_conv2d_asymmetric_padding_python_surface_matches_reference():
 
     stream = Stream(gpu_num=0)
     stamped = eq.stamp({
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream)
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream)
     }, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
 
     np.testing.assert_allclose(got, expected, rtol=5e-4, atol=5e-4)
 
@@ -834,12 +867,12 @@ def test_conv2d_dilation_forward_numerical_fp32(
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
     }
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
 
     assert got.shape == _conv2d_output_shape(x_shape, w_shape, stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w)
     np.testing.assert_allclose(got, expected, rtol=5e-4, atol=5e-4)
@@ -886,15 +919,15 @@ def test_conv2d_dilation_backward_data_and_filter_numerical_fp32():
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
-        upstream_name: _host_to_gpu(grad_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
+        upstream_name: _host_to_gpu_channels_last(grad_np, dtype, stream),
     }
     stamped = bwd_eq.stamp(inputs_gpu, stream)
     stamped.run()
 
-    got_x = _copy_to_host_fp32(stamped.output("x_grad"), stream)
-    got_w = _copy_to_host_fp32(stamped.output("w_grad"), stream)
+    got_x = _copy_to_host_fp32_channels_first(stamped.output("x_grad"), stream)
+    got_w = _copy_to_host_fp32_channels_first(stamped.output("w_grad"), stream)
     np.testing.assert_allclose(got_x, expected_x, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(got_w, expected_w, rtol=1e-3, atol=1e-3)
 
@@ -935,12 +968,12 @@ def test_conv2d_dilation_forward_numerical_float_dtypes(dtype: thor.DataType, rt
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
     }
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
 
     assert got.shape == _conv2d_output_shape(x_shape, w_shape, 1, 1, pad_h, pad_w, dilation_h, dilation_w)
     np.testing.assert_allclose(got, expected, rtol=rtol, atol=atol)
@@ -966,13 +999,13 @@ def test_conv2d_dilation_with_pointwise_epilogue_numerical_fp16():
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
-        "b": _host_to_gpu(b_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
+        "b": _host_to_gpu_channels_last(b_np, dtype, stream),
     }
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
     np.testing.assert_allclose(got, expected, rtol=FP16_RTOL, atol=FP16_ATOL)
 
 
@@ -1001,13 +1034,13 @@ def test_conv2d_forward_numerical_cudnn_frontend_float_dtypes(dtype: thor.DataTy
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
     }
 
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
 
     assert got.shape == _conv2d_output_shape(x_shape, w_shape, 1, 1, 1, 1)
     np.testing.assert_allclose(got, expected, rtol=rtol, atol=atol)
@@ -1047,16 +1080,16 @@ def test_conv2d_backward_numerical_cudnn_frontend_float_dtypes(dtype: thor.DataT
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
-        upstream_name: _host_to_gpu(grad_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
+        upstream_name: _host_to_gpu_channels_last(grad_np, dtype, stream),
     }
 
     stamped = bwd_eq.stamp(inputs_gpu, stream)
     stamped.run()
 
-    got_x = _copy_to_host_fp32(stamped.output("x_grad"), stream)
-    got_w = _copy_to_host_fp32(stamped.output("w_grad"), stream)
+    got_x = _copy_to_host_fp32_channels_first(stamped.output("x_grad"), stream)
+    got_w = _copy_to_host_fp32_channels_first(stamped.output("w_grad"), stream)
 
     np.testing.assert_allclose(got_x, expected_x, rtol=rtol, atol=atol)
     np.testing.assert_allclose(got_w, expected_w, rtol=rtol, atol=atol)
@@ -1091,13 +1124,13 @@ def test_conv2d_forward_numerical_fp16(case: dict):
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
     }
 
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
 
     assert got.shape == _conv2d_output_shape(
         case["x_shape"], case["w_shape"], case["stride_h"], case["stride_w"], case["pad_h"], case["pad_w"])
@@ -1123,14 +1156,14 @@ def test_conv2d_followed_by_finite_pointwise_broadcast_numerical_fp16():
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
-        "b": _host_to_gpu(b_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
+        "b": _host_to_gpu_channels_last(b_np, dtype, stream),
     }
 
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
 
     np.testing.assert_allclose(got, expected, rtol=FP16_RTOL, atol=FP16_ATOL)
 
@@ -1154,14 +1187,14 @@ def test_conv2d_followed_by_exp_matches_fp16_overflow_semantics():
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
-        "b": _host_to_gpu(b_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
+        "b": _host_to_gpu_channels_last(b_np, dtype, stream),
     }
 
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
-    got = _copy_to_host_fp32(stamped.output(), stream)
+    got = _copy_to_host_fp32_channels_first(stamped.output(), stream)
 
     np.testing.assert_allclose(got, expected, rtol=7e-2, atol=7e-2)
 
@@ -1179,8 +1212,8 @@ def test_conv2d_parameter_fan_override_filter(case: dict):
     x_np = np.zeros(x_shape, dtype=np.float16)
     w_np = np.zeros(case["w_shape"], dtype=np.float16)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, thor.DataType.fp16, stream),
-        "w": _host_to_gpu(w_np, thor.DataType.fp16, stream),
+        "x": _host_to_gpu_channels_last(x_np, thor.DataType.fp16, stream),
+        "w": _host_to_gpu_channels_last(w_np, thor.DataType.fp16, stream),
     }
 
     fan = eq.get_parameter_fan_overrides(inputs_gpu, ["w"])
@@ -1227,16 +1260,16 @@ def test_conv2d_backward_numerical_fp16(case: dict):
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
-        upstream_name: _host_to_gpu(grad_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
+        upstream_name: _host_to_gpu_channels_last(grad_np, dtype, stream),
     }
 
     stamped = bwd_eq.stamp(inputs_gpu, stream)
     stamped.run()
 
-    got_x = _copy_to_host_fp32(stamped.output("x_grad"), stream)
-    got_w = _copy_to_host_fp32(stamped.output("w_grad"), stream)
+    got_x = _copy_to_host_fp32_channels_first(stamped.output("x_grad"), stream)
+    got_w = _copy_to_host_fp32_channels_first(stamped.output("w_grad"), stream)
 
     np.testing.assert_allclose(got_x, expected_x, rtol=FP16_BWD_RTOL, atol=FP16_BWD_ATOL)
     np.testing.assert_allclose(got_w, expected_w, rtol=FP16_BWD_RTOL, atol=FP16_BWD_ATOL)
@@ -1276,19 +1309,19 @@ def test_conv2d_backward_through_pointwise_chain_numerical_fp16():
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
-        "x": _host_to_gpu(x_np, dtype, stream),
-        "w": _host_to_gpu(w_np, dtype, stream),
-        "b": _host_to_gpu(b_np, dtype, stream),
-        upstream_name: _host_to_gpu(grad_np, dtype, stream),
+        "x": _host_to_gpu_channels_last(x_np, dtype, stream),
+        "w": _host_to_gpu_channels_last(w_np, dtype, stream),
+        "b": _host_to_gpu_channels_last(b_np, dtype, stream),
+        upstream_name: _host_to_gpu_channels_last(grad_np, dtype, stream),
     }
 
     forward_stamped, stamped = bwd_eq.stamp_forward_backward_pair(inputs_gpu, stream)
     forward_stamped.run()
     stamped.run()
 
-    got_x = _copy_to_host_fp32(stamped.output("x_grad"), stream)
-    got_w = _copy_to_host_fp32(stamped.output("w_grad"), stream)
-    got_b = _copy_to_host_fp32(stamped.output("b_grad"), stream)
+    got_x = _copy_to_host_fp32_channels_first(stamped.output("x_grad"), stream)
+    got_w = _copy_to_host_fp32_channels_first(stamped.output("w_grad"), stream)
+    got_b = _copy_to_host_fp32_channels_first(stamped.output("b_grad"), stream)
 
     np.testing.assert_allclose(got_x, expected_x, rtol=FP16_BWD_RTOL, atol=FP16_BWD_ATOL)
     np.testing.assert_allclose(got_w, expected_w, rtol=FP16_BWD_RTOL, atol=FP16_BWD_ATOL)

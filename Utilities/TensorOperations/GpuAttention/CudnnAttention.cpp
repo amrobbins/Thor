@@ -31,6 +31,16 @@
 using namespace ThorImplementation;
 using namespace std;
 
+bool ThorImplementation::experimentalCudnnAttentionSupportSurfaceProbeEnabled() {
+    const char* value = std::getenv("THOR_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE");
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+bool ThorImplementation::experimentalCudnnRaggedBiasBackwardProbeEnabled() {
+    const char* value = std::getenv("THOR_EXPERIMENTAL_CUDNN_RAGGED_BIAS_BACKWARD");
+    return (value != nullptr && std::string_view(value) == "1") || experimentalCudnnAttentionSupportSurfaceProbeEnabled();
+}
+
 namespace {
 
 #if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
@@ -127,22 +137,6 @@ AttentionTestExecutionCounters& attentionTestExecutionCounters() {
 #endif
 
 void throwInvalidAttention(const string& message) { throw invalid_argument("Invalid cuDNN attention descriptor: " + message); }
-
-bool envFlagEnabled(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr && std::string_view(value) == "1";
-}
-
-bool experimentalCudnnAttentionSupportSurfaceProbeEnabled() {
-    return envFlagEnabled("THOR_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE") ||
-           envFlagEnabled("THOR_RUN_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE") ||
-           envFlagEnabled("THOR_RUN_EXPERIMENTAL_CUDNN_FP8_ATTENTION_SUPPORT_SURFACE");
-}
-
-bool experimentalCudnnRaggedBiasBackwardProbeEnabled() {
-    const char* value = std::getenv("THOR_EXPERIMENTAL_CUDNN_RAGGED_BIAS_BACKWARD");
-    return (value != nullptr && std::string_view(value) == "1") || experimentalCudnnAttentionSupportSurfaceProbeEnabled();
-}
 
 vector<int64_t> asInt64(const vector<uint64_t>& values) {
     vector<int64_t> converted;

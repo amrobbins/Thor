@@ -178,7 +178,8 @@ vector<int64_t> ioDims(const CudnnInstanceNormDescriptor& descriptor) {
 vector<int64_t> ioStrides(const CudnnInstanceNormDescriptor& descriptor) {
     const int64_t channels = checkedI64(descriptor.channelCount, "channelCount");
     const int64_t spatial = checkedI64(descriptor.spatialElementCount, "spatialElementCount");
-    return {channels * spatial, spatial, 1, 1};
+    // Channels-last [N, S, C]: the channel stride is 1 and the spatial stride C.
+    return {channels * spatial, 1, channels, channels};
 }
 
 vector<int64_t> parameterDims(const CudnnInstanceNormDescriptor& descriptor) {

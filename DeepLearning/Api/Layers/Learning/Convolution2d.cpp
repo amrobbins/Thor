@@ -74,27 +74,27 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
         THOR_THROW_IF_FALSE(wTensor.getPlacement() == placement);
 
         if (featureInputTensor.getDimensions().size() != 4) {
-            throw std::runtime_error("Convolution2d expects feature_input to be 4D NCHW.");
+            throw std::runtime_error("Convolution2d expects feature_input to be 4D [N, H, W, C].");
         }
         if (wTensor.getDimensions().size() != 4) {
-            throw std::runtime_error("Convolution2d expects weights to be 4D KCRS.");
+            throw std::runtime_error("Convolution2d expects weights to be 4D [K, R, S, C/groups].");
         }
-        if (groups == 0 || featureInputTensor.getDimensions()[1] != wTensor.getDimensions()[1] * groups ||
+        if (groups == 0 || featureInputTensor.getDimensions()[3] != wTensor.getDimensions()[3] * groups ||
             wTensor.getDimensions()[0] % groups != 0) {
             throw std::runtime_error("Convolution2d grouped channel geometry is invalid.");
         }
         THOR_THROW_IF_FALSE(featureInputTensor.getPlacement() == placement);
 
         const uint64_t effectiveFilterRows =
-            static_cast<uint64_t>(spatial.dilation_h) * (wTensor.getDimensions()[2] - 1ULL) + 1ULL;
+            static_cast<uint64_t>(spatial.dilation_h) * (wTensor.getDimensions()[1] - 1ULL) + 1ULL;
         const uint64_t effectiveFilterCols =
-            static_cast<uint64_t>(spatial.dilation_w) * (wTensor.getDimensions()[3] - 1ULL) + 1ULL;
+            static_cast<uint64_t>(spatial.dilation_w) * (wTensor.getDimensions()[2] - 1ULL) + 1ULL;
         const uint64_t expectedOutputRows =
-            (featureInputTensor.getDimensions()[2] + spatial.pre_padding_h + spatial.post_padding_h - effectiveFilterRows) /
+            (featureInputTensor.getDimensions()[1] + spatial.pre_padding_h + spatial.post_padding_h - effectiveFilterRows) /
                 spatial.stride_h +
             1;
         const uint64_t expectedOutputCols =
-            (featureInputTensor.getDimensions()[3] + spatial.pre_padding_w + spatial.post_padding_w - effectiveFilterCols) /
+            (featureInputTensor.getDimensions()[2] + spatial.pre_padding_w + spatial.post_padding_w - effectiveFilterCols) /
                 spatial.stride_w +
             1;
         std::optional<ImplDataType> featureOutputDType = std::nullopt;
@@ -102,12 +102,12 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
         if (outputs.contains("feature_output")) {
             const Tensor& featureOutputTensor = outputs.at("feature_output");
             if (featureOutputTensor.getDimensions().size() != 4) {
-                throw std::runtime_error("Convolution2d expects feature_output to be 4D NCHW.");
+                throw std::runtime_error("Convolution2d expects feature_output to be 4D [N, H, W, K].");
             }
             if (featureOutputTensor.getDimensions()[0] != featureInputTensor.getDimensions()[0] ||
-                featureOutputTensor.getDimensions()[1] != wTensor.getDimensions()[0] ||
-                featureOutputTensor.getDimensions()[2] != expectedOutputRows ||
-                featureOutputTensor.getDimensions()[3] != expectedOutputCols) {
+                featureOutputTensor.getDimensions()[1] != expectedOutputRows ||
+                featureOutputTensor.getDimensions()[2] != expectedOutputCols ||
+                featureOutputTensor.getDimensions()[3] != wTensor.getDimensions()[0]) {
                 throw std::runtime_error("Convolution2d feature_output shape does not match the implied convolution output shape.");
             }
             THOR_THROW_IF_FALSE(featureOutputTensor.getPlacement() == placement);
@@ -131,7 +131,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
             }
 
             const ImplDataType biasDType = bTensor.getDescriptor().getDataType();
-            auto b = Expression::input("biases", biasDType, biasDType).unsqueeze({0, 2, 3});
+            auto b = Expression::input("biases", biasDType, biasDType).unsqueeze({0, 1, 2});
             fout = fout + b;
         }
 
@@ -141,7 +141,7 @@ ThorImplementation::DynamicExpression buildConvolution2dExpression(bool hasBias,
         for (const std::string& auxInputName : epilogueAuxInputNames) {
             const Tensor& auxTensor = inputs.at(auxInputName);
             const std::vector<uint64_t> expectedAuxShape = {
-                featureInputTensor.getDimensions()[0], wTensor.getDimensions()[0], expectedOutputRows, expectedOutputCols};
+                featureInputTensor.getDimensions()[0], expectedOutputRows, expectedOutputCols, wTensor.getDimensions()[0]};
             if (auxTensor.getDimensions() != expectedAuxShape) {
                 throw std::runtime_error("Convolution2d epilogue auxiliary input '" + auxInputName +
                                          "' shape must match the convolution feature output shape.");
@@ -422,7 +422,6 @@ json Convolution2d::architectureJson() const {
     j["layer_type"] = "convolution_2d";
     string layerName = string("layer") + to_string(getId());
     j["layer_name"] = layerName;
-    j["data_layout"] = "NCHW";
     j["filter_width"] = filterWidth;
     j["filter_height"] = filterHeight;
     j["horizontal_stride"] = static_cast<uint32_t>(spatial.stride_w);
@@ -486,12 +485,10 @@ json Convolution2d::serialize(thor_file::TarWriter& archiveWriter,
 }
 
 void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    if (j.at("version").get<std::string>() != "4.0.0")
+    if (j.at("version").get<std::string>() != "1.0.0")
         throw runtime_error("Unsupported version in Convolution2d::deserialize: " + j["version"].get<std::string>());
     if (j.at("layer_type").get<std::string>() != "convolution_2d")
         throw runtime_error("Layer type mismatch in Convolution2d::deserialize: " + j.at("layer_type").get<std::string>());
-    if (j.at("data_layout").get<string>() != "NCHW")
-        throw runtime_error("Convolution2d only supports serialized NCHW data_layout, got " + j.at("data_layout").get<string>());
 
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
     if (j.contains("epilogue_inputs")) {
@@ -550,14 +547,13 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
     if (convolution2d.groups == 0)
         throw runtime_error("Convolution2d serialized groups must be positive.");
     convolution2d.hasBias = j.at("has_bias").get<bool>();
-    // Archives written before compute_data_type existed used FLOAT cuDNN compute without
-    // filtering tensor-core plans, which is the permissive policy now named TF32.
-    convolution2d.computeDataType = j.value("compute_data_type", DataType::TF32);
+    convolution2d.computeDataType = j.at("compute_data_type").get<DataType>();
     if (convolution2d.computeDataType != DataType::FP32 && convolution2d.computeDataType != DataType::TF32)
         throw runtime_error("Convolution2d serialized compute_data_type must be fp32 or tf32.");
 
     if (j.contains("activation") && !j.at("activation").is_null()) {
         convolution2d.activation = Activation::deserializeTemplate(j.at("activation"));
+        Activation::requireLearningLayerFusion(convolution2d.activation, "Convolution2d");
     }
 
     for (const json& inputJson : j.at("inputs")) {
@@ -566,7 +562,7 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
         convolution2d.standaloneLayerFeatureInputs.push_back(convolution2d.featureInputs.back());
     }
     if (convolution2d.featureInputs.empty() ||
-        convolution2d.featureInputs.front().getDimensions()[0] % convolution2d.groups != 0 ||
+        convolution2d.featureInputs.front().getDimensions()[2] % convolution2d.groups != 0 ||
         convolution2d.numOutputChannels % convolution2d.groups != 0)
         throw runtime_error("Convolution2d serialized grouped channel geometry is invalid.");
     if (convolution2d.computeDataType == DataType::TF32 && convolution2d.featureInputs.front().getDataType() != DataType::FP32)
@@ -576,12 +572,12 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
             throw runtime_error("Convolution2d serialized SAME_UPPER padding requires at least one feature input.");
         }
         const auto [expectedTop, expectedBottom] = Convolution2d::Builder::computeSamePadding(
-            static_cast<uint32_t>(convolution2d.featureInputs.front().getDimensions()[1]),
+            static_cast<uint32_t>(convolution2d.featureInputs.front().getDimensions()[0]),
             static_cast<uint32_t>(convolution2d.spatial.stride_h),
             convolution2d.filterHeight,
             static_cast<uint32_t>(convolution2d.spatial.dilation_h));
         const auto [expectedLeft, expectedRight] = Convolution2d::Builder::computeSamePadding(
-            static_cast<uint32_t>(convolution2d.featureInputs.front().getDimensions()[2]),
+            static_cast<uint32_t>(convolution2d.featureInputs.front().getDimensions()[1]),
             static_cast<uint32_t>(convolution2d.spatial.stride_w),
             convolution2d.filterWidth,
             static_cast<uint32_t>(convolution2d.spatial.dilation_w));

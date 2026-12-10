@@ -1,16 +1,28 @@
 #include "Utilities/Expression/ConvolutionStage.h"
+#include "Utilities/Expression/CudnnFusedConv1dProbe.h"
 
 #include <cudnn_frontend.h>
 
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 #include "Utilities/Common/CudnnFrontendPlanContest.h"
+#include "Utilities/CudaDriver/CudaGraph.h"
 #include "Utilities/Expression/ConvolutionKernelValidation.h"
 #include "Utilities/Expression/ConvolutionWorkspacePolicy.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/EquationCompilerInternal.h"
+#include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnTensorContract.h"
+
+// The compile functions came from EquationCompiler.cpp, which uses namespace std.
+using namespace std;
 
 namespace ThorImplementation {
 
@@ -52,15 +64,66 @@ static bool thorConvolutionDiagnosticsVerbose() {
 
 }  // namespace
 
+// CudnnConvolutionLaunch (ConvolutionStage.h).
+struct CudnnConvolutionLaunch {
+    // cuDNN Frontend's variant pack takes a non-const map; the mutex guards it with the graph state.
+    std::mutex mutex;
+    std::unordered_map<int64_t, void*> tensor_pack;
+    CudnnConvolutionGraphMode graph_mode = CudnnConvolutionGraphMode::AUTO;
+    std::optional<CudaGraphExecutable> graph;
+    void* graph_workspace = nullptr;
+    uint64_t captures = 0;
+    bool capture_failed = false;
+    // Direct runs so far: the first does a fresh executable's one-time setup; AUTO times the second.
+    uint32_t direct_runs = 0;
+    // AUTO: the second run's queueing time, and whether it is worth a graph (decided after that run).
+    double direct_host_us = -1.0;
+    bool graph_decided = false;
+    bool graph_worthwhile = false;
+};
+
+// THOR_CONVOLUTION_CUDA_GRAPH at stamp: 0 off, 1 always, unset or anything else automatic.
+static CudnnConvolutionGraphMode thorConvolutionCudaGraphMode() {
+    const char* value = std::getenv("THOR_CONVOLUTION_CUDA_GRAPH");
+    if (value != nullptr && std::string(value) == "0") {
+        return CudnnConvolutionGraphMode::OFF;
+    }
+    if (value != nullptr && std::string(value) == "1") {
+        return CudnnConvolutionGraphMode::ALWAYS;
+    }
+    return CudnnConvolutionGraphMode::AUTO;
+}
+
+// True while `stream` is capturing into a CUDA graph (or its status can't be read: then don't start a capture on it).
+static bool streamCapturing(const Stream& stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaError_t query = cudaStreamIsCapturing(stream.getStream(), &status);
+    if (query != cudaSuccess) {
+        (void)cudaGetLastError();
+        return true;
+    }
+    return status != cudaStreamCaptureStatusNone;
+}
+
+bool cudnnConvolutionGraphWorthwhile(double direct_host_us) { return direct_host_us >= kCudnnConvolutionGraphMinHostMicroseconds; }
+
+static std::shared_ptr<CudnnConvolutionLaunch> makeConvolutionLaunch(std::unordered_map<int64_t, void*> tensor_pack) {
+    auto launch = std::make_shared<CudnnConvolutionLaunch>();
+    launch->tensor_pack = std::move(tensor_pack);
+    launch->graph_mode = thorConvolutionCudaGraphMode();
+    return launch;
+}
+
 static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
                                             const Stream& run_stream,
-                                            std::unordered_map<int64_t, void*>& tensor_pack,
+                                            CudnnConvolutionLaunch& launch,
                                             const StageScratch& workspace,
                                             const char* op_name);
 
 static CudnnFrontendConvolutionOwnershipDiagnostic convolutionOwnershipDiagnostic(
     const std::shared_ptr<BuiltConvolution>& built,
-    const StageScratch& workspace) {
+    const StageScratch& workspace,
+    const std::shared_ptr<CudnnConvolutionLaunch>& launch) {
     if (!built || !built->frontend_plan.has_value()) {
         throw std::runtime_error("Convolution ownership diagnostic requires a prepared local cuDNN Frontend executable.");
     }
@@ -70,6 +133,15 @@ static CudnnFrontendConvolutionOwnershipDiagnostic convolutionOwnershipDiagnosti
     diagnostic.workspace_bytes = built->workspace_bytes;
     diagnostic.workspace_id = workspace.identity();
     diagnostic.workspace_scratch_stream_id = workspace.leaseStreamId();
+    if (launch) {
+        std::lock_guard<std::mutex> lock(launch->mutex);
+        diagnostic.cuda_graph_mode = launch->graph_mode;
+        diagnostic.cuda_graph_direct_host_us = launch->direct_host_us;
+        diagnostic.cuda_graph_worthwhile = launch->graph_worthwhile;
+        diagnostic.cuda_graph_captures = launch->captures;
+        diagnostic.cuda_graph_workspace_id = launch->graph.has_value() ? reinterpret_cast<uintptr_t>(launch->graph_workspace) : 0;
+        diagnostic.cuda_graph_capture_failed = launch->capture_failed;
+    }
     return diagnostic;
 }
 
@@ -89,7 +161,10 @@ StampedConvolution::StampedConvolution(std::shared_ptr<CompiledConvolution> comp
       filter(filter),
       output(output),
       stream(stream),
-      workspace(std::move(workspace)) {
+      workspace(std::move(workspace)),
+      launch(makeConvolutionLaunch({{CUDNN_FRONTEND_CONV_X_UID, cudnnPackPointer(input)},
+                                    {CUDNN_FRONTEND_CONV_W_UID, cudnnPackPointer(filter)},
+                                    {CUDNN_FRONTEND_CONV_Y_UID, cudnnPackPointer(output)}})) {
     const char* operation = compiled_convolution && compiled_convolution->is_3d ? "CONV3D forward" : "CONV2D forward";
     requireCudnnContractTensor(input, operation, "input");
     requireCudnnContractTensor(filter, operation, "filter");
@@ -97,7 +172,7 @@ StampedConvolution::StampedConvolution(std::shared_ptr<CompiledConvolution> comp
 }
 
 CudnnFrontendConvolutionOwnershipDiagnostic StampedConvolution::ownershipDiagnostic() const {
-    return convolutionOwnershipDiagnostic(built_convolution, workspace);
+    return convolutionOwnershipDiagnostic(built_convolution, workspace, launch);
 }
 
 void StampedConvolution::run() { runOn(stream); }
@@ -112,12 +187,30 @@ void StampedConvolution::runOn(Stream& run_stream) const {
             "operation-local cuDNN Frontend plan to that stamping execution domain.");
     }
 
-    std::unordered_map<int64_t, void*> tensor_pack;
-    tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = cudnnPackPointer(input);
-    tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = cudnnPackPointer(filter);
-    tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = cudnnPackPointer(output);
     executeFrontendConvolutionGraph(
-        *built_convolution, run_stream, tensor_pack, workspace, compiled_convolution->is_3d ? "CONV3D forward" : "CONV2D forward");
+        *built_convolution, run_stream, *launch, workspace, compiled_convolution->is_3d ? "CONV3D forward" : "CONV2D forward");
+}
+
+// The backward's variant pack: data gradient W = input, dY = grad_output, dX = output; filter gradient X = input,
+// dY = grad_output, dW = output.
+static std::unordered_map<int64_t, void*> backwardTensorPack(const std::shared_ptr<CompiledConvolutionBackward>& compiled,
+                                                             const Tensor& input,
+                                                             const Tensor& grad_output,
+                                                             const Tensor& output) {
+    if (!compiled) {
+        throw std::runtime_error("StampedConvolutionBackward missing compiled convolution payload.");
+    }
+    if (compiled->op == ExprOp::CONV2D_BACKWARD_DATA || compiled->op == ExprOp::CONV3D_BACKWARD_DATA) {
+        return {{CUDNN_FRONTEND_CONV_W_UID, cudnnPackPointer(input)},
+                {CUDNN_FRONTEND_CONV_Y_UID, cudnnPackPointer(grad_output)},
+                {CUDNN_FRONTEND_CONV_X_UID, cudnnPackPointer(output)}};
+    }
+    if (compiled->op == ExprOp::CONV2D_BACKWARD_FILTER || compiled->op == ExprOp::CONV3D_BACKWARD_FILTER) {
+        return {{CUDNN_FRONTEND_CONV_X_UID, cudnnPackPointer(input)},
+                {CUDNN_FRONTEND_CONV_Y_UID, cudnnPackPointer(grad_output)},
+                {CUDNN_FRONTEND_CONV_W_UID, cudnnPackPointer(output)}};
+    }
+    throw std::runtime_error("StampedConvolutionBackward received unsupported cuDNN Frontend convolution backward op.");
 }
 
 StampedConvolutionBackward::StampedConvolutionBackward(std::shared_ptr<CompiledConvolutionBackward> compiled,
@@ -133,14 +226,15 @@ StampedConvolutionBackward::StampedConvolutionBackward(std::shared_ptr<CompiledC
       grad_output(grad_output),
       output(output),
       stream(stream),
-      workspace(std::move(workspace)) {
+      workspace(std::move(workspace)),
+      launch(makeConvolutionLaunch(backwardTensorPack(compiled_convolution_backward, input, grad_output, output))) {
     requireCudnnContractTensor(input, "Convolution backward", "input");
     requireCudnnContractTensor(grad_output, "Convolution backward", "grad_output");
     requireCudnnContractTensor(output, "Convolution backward", "output");
 }
 
 CudnnFrontendConvolutionOwnershipDiagnostic StampedConvolutionBackward::ownershipDiagnostic() const {
-    return convolutionOwnershipDiagnostic(built_convolution, workspace);
+    return convolutionOwnershipDiagnostic(built_convolution, workspace, launch);
 }
 
 void StampedConvolutionBackward::run() { runOn(stream); }
@@ -158,34 +252,12 @@ void StampedConvolutionBackward::runOn(Stream& run_stream) const {
         throw std::runtime_error("StampedConvolutionBackward missing compiled convolution payload.");
     }
 
-    std::unordered_map<int64_t, void*> tensor_pack;
-    if (compiled_convolution_backward->op == ExprOp::CONV2D_BACKWARD_DATA ||
-        compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_DATA) {
-        tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = cudnnPackPointer(input);
-        tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = cudnnPackPointer(grad_output);
-        tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = cudnnPackPointer(output);
-        executeFrontendConvolutionGraph(
-            *built_convolution,
-            run_stream,
-            tensor_pack,
-            workspace,
-            compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_DATA ? "CONV3D backward-data" : "CONV2D backward-data");
-        return;
-    }
-    if (compiled_convolution_backward->op == ExprOp::CONV2D_BACKWARD_FILTER ||
-        compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_FILTER) {
-        tensor_pack[CUDNN_FRONTEND_CONV_X_UID] = cudnnPackPointer(input);
-        tensor_pack[CUDNN_FRONTEND_CONV_Y_UID] = cudnnPackPointer(grad_output);
-        tensor_pack[CUDNN_FRONTEND_CONV_W_UID] = cudnnPackPointer(output);
-        executeFrontendConvolutionGraph(
-            *built_convolution,
-            run_stream,
-            tensor_pack,
-            workspace,
-            compiled_convolution_backward->op == ExprOp::CONV3D_BACKWARD_FILTER ? "CONV3D backward-filter" : "CONV2D backward-filter");
-        return;
-    }
-    throw std::runtime_error("StampedConvolutionBackward received unsupported cuDNN Frontend convolution backward op.");
+    const ExprOp op = compiled_convolution_backward->op;
+    const char* op_name = op == ExprOp::CONV2D_BACKWARD_DATA     ? "CONV2D backward-data"
+                          : op == ExprOp::CONV3D_BACKWARD_DATA   ? "CONV3D backward-data"
+                          : op == ExprOp::CONV2D_BACKWARD_FILTER ? "CONV2D backward-filter"
+                                                                 : "CONV3D backward-filter";
+    executeFrontendConvolutionGraph(*built_convolution, run_stream, *launch, workspace, op_name);
 }
 
 static fe::DataType_t toFrontendDataType(DataType dtype) {
@@ -233,17 +305,38 @@ static std::vector<int64_t> packedFrontendStrides(const std::vector<int64_t>& di
     return strides;
 }
 
+// Thor's convolution tensors are packed channels-last: data [N, spatial..., C], filters [K, taps..., C / groups].
+// cuDNN's graph API has no layout field: it always lists a convolution operand's extents as (N, C, spatial...) and
+// reads the memory layout from the strides alone. So a channels-last tensor is described by its extents in that order
+// and the strides of its own packing (the channel stride 1); cuDNN then runs its channels-last kernels on the tensor
+// as it lies in memory.
+struct FrontendConvolutionDescriptor {
+    std::vector<int64_t> dims;
+    std::vector<int64_t> strides;
+};
+
+static FrontendConvolutionDescriptor frontendConvolutionDescriptor(const std::vector<uint64_t>& dims, const std::string& name) {
+    const std::vector<int64_t> extents = toFrontendInt64Vector(dims, name.c_str());
+    const std::vector<int64_t> strides = packedFrontendStrides(extents);
+    FrontendConvolutionDescriptor descriptor;
+    descriptor.dims = {extents.front(), extents.back()};
+    descriptor.strides = {strides.front(), strides.back()};
+    descriptor.dims.insert(descriptor.dims.end(), extents.begin() + 1, extents.end() - 1);
+    descriptor.strides.insert(descriptor.strides.end(), strides.begin() + 1, strides.end() - 1);
+    return descriptor;
+}
+
 static std::shared_ptr<fe::graph::Tensor_attributes> createFrontendConvolutionTensor(const std::shared_ptr<fe::graph::Graph>& graph,
                                                                                      const std::string& name,
                                                                                      int64_t uid,
                                                                                      const std::vector<uint64_t>& dims,
                                                                                      DataType dtype) {
-    const std::vector<int64_t> frontend_dims = toFrontendInt64Vector(dims, name.c_str());
+    const FrontendConvolutionDescriptor descriptor = frontendConvolutionDescriptor(dims, name);
     return graph->tensor(fe::graph::Tensor_attributes()
                              .set_name(name)
                              .set_uid(uid)
-                             .set_dim(frontend_dims)
-                             .set_stride(packedFrontendStrides(frontend_dims))
+                             .set_dim(descriptor.dims)
+                             .set_stride(descriptor.strides)
                              .set_data_type(toFrontendDataType(dtype)));
 }
 
@@ -252,12 +345,12 @@ static void setFrontendConvolutionOutputTensor(std::shared_ptr<fe::graph::Tensor
                                                int64_t uid,
                                                const std::vector<uint64_t>& dims,
                                                DataType dtype) {
-    const std::vector<int64_t> frontend_dims = toFrontendInt64Vector(dims, name.c_str());
+    const FrontendConvolutionDescriptor descriptor = frontendConvolutionDescriptor(dims, name);
     tensor->set_output(true)
         .set_name(name)
         .set_uid(uid)
-        .set_dim(frontend_dims)
-        .set_stride(packedFrontendStrides(frontend_dims))
+        .set_dim(descriptor.dims)
+        .set_stride(descriptor.strides)
         .set_data_type(toFrontendDataType(dtype));
 }
 
@@ -735,6 +828,14 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         throw std::runtime_error(std::string("cuDNN Frontend ") + op_name + " autotune requires a graph factory.");
     }
 
+    // Wall time of each phase, for the diagnostics: the graph and cuDNN's heuristics, building the candidates, the
+    // timing pool, the contest, the correctness validation.
+    const auto phase_clock = []() { return std::chrono::steady_clock::now(); };
+    const auto phase_ms = [](std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
+        return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    const auto autotune_start = phase_clock();
+
     std::shared_ptr<fe::graph::Graph> autotune_graph = graph_factory();
     if (!autotune_graph || autotune_graph.use_count() != 1) {
         throw std::runtime_error(std::string("cuDNN Frontend ") + op_name +
@@ -742,6 +843,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
     }
     buildFrontendConvolutionCandidatePlans(
         *autotune_graph, stream, op_name, compute_dtype, lhs_dtype, rhs_dtype);
+    const auto graph_done = phase_clock();
 
     const int64_t plan_count = autotune_graph->get_execution_plan_count();
     if (plan_count <= 0) {
@@ -834,6 +936,8 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
                                  " autotune could not build any eligible heuristic-ranked execution plan.");
     }
 
+    const auto builds_done = phase_clock();
+
     auto mark_candidate_failed = [&](FrontendConvolutionAutotuneCandidate& candidate, std::string reason) {
         candidate.correctness_validated = false;
         markCudnnFrontendContestCandidateFailed(candidate, stream, std::move(reason));
@@ -858,6 +962,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         std::fflush(stderr);
     }
 
+    auto pool_done = builds_done;
     // First rank the runnable candidates strictly by measured performance.  Correctness
     // validation is intentionally *not* paid for every candidate: Thor validates the
     // fastest remaining candidate, rejects it permanently for this placement if it is
@@ -868,6 +973,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         FrontendConvolutionAutotuneTensorPool timing_pool =
             createFrontendConvolutionAutotuneTensorPool(autotune_bindings, workspace_placement, max_workspace_bytes, candidates.size());
         touchFrontendConvolutionAutotuneTensorPool(timing_pool, stream);
+        pool_done = phase_clock();
 
         // The contest (CudnnFrontendPlanContest.h): warm-up, calibration and timed rounds on rotating operands.
         std::vector<CudnnFrontendContestCandidate*> contestants;
@@ -884,6 +990,8 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
             },
             op_name);
     }
+
+    const auto contest_done = phase_clock();
 
     // The timing pool can be hundreds of MiB.  It is intentionally out of scope before
     // correctness validation allocates exact-geometry non-zero tensors.
@@ -912,10 +1020,13 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         for (const FrontendConvolutionAutotuneCandidate& candidate : candidates) {
             if (!candidate.failed && std::isfinite(candidate.score_ms)) {
                 std::fprintf(stderr,
-                             "[thor convolution] %s timed candidate %s score_ms=%.9g\n",
+                             "[thor convolution] %s timed candidate %s score_ms=%.9g host_us=%.1f%s%s\n",
                              op_name,
                              frontendConvolutionCandidateIdentityString(candidate).c_str(),
-                             static_cast<double>(candidate.score_ms));
+                             static_cast<double>(candidate.score_ms),
+                             candidate.host_us,
+                             candidate.screened_out ? " " : "",
+                             candidate.screened_out ? candidate.rejection_reason.c_str() : "");
             }
         }
         std::fflush(stderr);
@@ -1008,6 +1119,8 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         }
     }
 
+    const auto validation_done = phase_clock();
+
     if (best_candidate == nullptr) {
         std::ostringstream message;
         message << "cuDNN Frontend " << op_name
@@ -1040,15 +1153,35 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
             }
         }
         std::fprintf(stderr,
-                     "[thor convolution] %s selected %s score_ms=%.9g fastest_ms=%.9g workspace_limit=%llu "
+                     "[thor convolution] %s selected %s score_ms=%.9g fastest_ms=%.9g host_us=%.1f workspace_limit=%llu "
                      "validation_plan=%lld validated=1 stream=%llu\n",
                      op_name,
                      frontendConvolutionCandidateIdentityString(*best_candidate).c_str(),
                      static_cast<double>(best_score_ms),
                      static_cast<double>(fastest_score_ms),
+                     best_candidate->host_us,
                      static_cast<unsigned long long>(workspace_limit_bytes),
                      static_cast<long long>(selected_plan->planIndex()),
                      static_cast<unsigned long long>(stream.getId()));
+        size_t screened = 0;
+        size_t failed = 0;
+        for (const FrontendConvolutionAutotuneCandidate& candidate : candidates) {
+            screened += candidate.screened_out ? 1 : 0;
+            failed += candidate.failed ? 1 : 0;
+        }
+        std::fprintf(stderr,
+                     "[thor convolution] %s autotune ms: graph=%.1f builds=%.1f pool=%.1f contest=%.1f validation=%.1f "
+                     "total=%.1f candidates=%zu screened=%zu failed=%zu\n",
+                     op_name,
+                     phase_ms(autotune_start, graph_done),
+                     phase_ms(graph_done, builds_done),
+                     phase_ms(builds_done, pool_done),
+                     phase_ms(pool_done, contest_done),
+                     phase_ms(contest_done, validation_done),
+                     phase_ms(autotune_start, phase_clock()),
+                     candidates.size(),
+                     screened,
+                     failed);
         std::fflush(stderr);
     }
 
@@ -1085,6 +1218,8 @@ static void prepareFrontendConvolutionExecutable(
     // only after exact replay plus Thor's independent full-output oracle has
     // accepted the candidate, so a cache hit carries the same correctness
     // qualification as the miss that originally populated it.
+    const auto selection_start = std::chrono::steady_clock::now();
+    const uint64_t misses_before = frontendConvolutionSelectionCache().missCount();
     const CudnnFrontendPlanSelection selection = frontendConvolutionSelectionCache().getOrSelect(selection_cache_key, [&]() {
         return autotuneFrontendConvolutionSelection(stream,
                                                     autotune_bindings,
@@ -1101,8 +1236,19 @@ static void prepareFrontendConvolutionExecutable(
     // Cache values are recipes, never executables.  Every stamp replays its own
     // fresh graph/plan even on a cache hit so descriptors, handles and workspace
     // ownership cannot cross execution domains.
+    const auto replay_start = std::chrono::steady_clock::now();
     CudnnFrontendExecutablePlan executable =
         replayCudnnFrontendExecutablePlan(graph_factory, selection, stream.getCudnnHandle(), op_name);
+    if (thorConvolutionDiagnosticsEnabled()) {
+        const auto replay_done = std::chrono::steady_clock::now();
+        std::fprintf(stderr,
+                     "[thor convolution] %s stamp ms: selection=%.1f (%s) replay=%.1f\n",
+                     op_name,
+                     std::chrono::duration<double, std::milli>(replay_start - selection_start).count(),
+                     frontendConvolutionSelectionCache().missCount() != misses_before ? "contest" : "cached",
+                     std::chrono::duration<double, std::milli>(replay_done - replay_start).count());
+        std::fflush(stderr);
+    }
     if (executable.selection() != selection || executable.workspaceBytes() != selection.expected_workspace_bytes) {
         throw std::runtime_error(std::string("cuDNN Frontend ") + op_name +
                                  " local replay diverged from its correctness-validated cached selection recipe.");
@@ -1118,7 +1264,7 @@ static void prepareFrontendConvolutionExecutable(
 
 static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
                                             const Stream& run_stream,
-                                            std::unordered_map<int64_t, void*>& tensor_pack,
+                                            CudnnConvolutionLaunch& launch,
                                             const StageScratch& workspace,
                                             const char* op_name) {
     if (!built.frontend_plan.has_value()) {
@@ -1172,7 +1318,7 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
             knobs << '}';
             std::fprintf(stderr,
                          "[thor convolution] execute %s stream=%llu cuda_stream=%p cudnn_handle=%p engine=%lld knobs=%s "
-                         "plan=%lld executable=%llu workspace=%zu scratch=%s\n",
+                         "plan=%lld executable=%llu workspace=%zu scratch=%s graph=%s\n",
                          op_name,
                          static_cast<unsigned long long>(run_stream.getId()),
                          static_cast<void*>(run_stream.getStream()),
@@ -1182,16 +1328,101 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
                          static_cast<long long>(built.frontend_plan->planIndex()),
                          static_cast<unsigned long long>(built.frontend_plan->executableId()),
                          built.workspace_bytes,
-                         workspace.empty() ? "none" : (workspace.isLeased() ? "stream" : "private"));
+                         workspace.empty() ? "none" : (workspace.isLeased() ? "stream" : "private"),
+                         launch.graph_mode == CudnnConvolutionGraphMode::OFF    ? "off"
+                         : launch.graph_mode == CudnnConvolutionGraphMode::AUTO ? "auto"
+                                                                                : "always");
             std::fflush(stderr);
         }
     }
 
-    try {
-        built.frontend_plan->execute(handle, tensor_pack, workspace_ptr);
-    } catch (const std::exception& e) {
-        throw std::runtime_error(std::string("Failed to execute autotuned cuDNN Frontend ") + op_name + " graph: " + e.what());
+    const auto execute = [&]() {
+        try {
+            built.frontend_plan->execute(handle, launch.tensor_pack, workspace_ptr);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(std::string("Failed to execute autotuned cuDNN Frontend ") + op_name + " graph: " + e.what());
+        }
+    };
+
+    std::lock_guard<std::mutex> lock(launch.mutex);
+    if (launch.graph_mode == CudnnConvolutionGraphMode::OFF || launch.capture_failed || streamCapturing(run_stream)) {
+        // Graphs off; a plan that could not be captured; or a run inside another capture, which takes the plan's work.
+        execute();
+        return;
     }
+    if (launch.direct_runs == 0) {
+        // A fresh executable's one-time setup stays out of the graph.
+        ++launch.direct_runs;
+        execute();
+        return;
+    }
+    if (launch.graph_mode == CudnnConvolutionGraphMode::AUTO && !launch.graph_decided) {
+        // The second run, timed: a plan that queues one or two launches gains nothing from a graph, whose launch costs
+        // the GPU 2-4 us more than a kernel launch (Convolution1d Close log 8).
+        ++launch.direct_runs;
+        const auto queue_start = std::chrono::steady_clock::now();
+        execute();
+        launch.direct_host_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
+        launch.graph_decided = true;
+        launch.graph_worthwhile = cudnnConvolutionGraphWorthwhile(launch.direct_host_us);
+        if (thorConvolutionDiagnosticsEnabled()) {
+            std::fprintf(stderr,
+                         "[thor convolution] %s plan=%lld engine=%lld queues in %.1f us: %s\n",
+                         op_name,
+                         static_cast<long long>(built.frontend_plan->planIndex()),
+                         static_cast<long long>(built.frontend_plan->selection().engine_id),
+                         launch.direct_host_us,
+                         launch.graph_worthwhile ? "replays as a CUDA graph" : "executes directly");
+            std::fflush(stderr);
+        }
+        return;
+    }
+    if (launch.graph_mode == CudnnConvolutionGraphMode::AUTO && !launch.graph_worthwhile) {
+        execute();
+        return;
+    }
+    if (!launch.graph.has_value() || launch.graph_workspace != workspace_ptr) {
+        // The first graph run, or the leased workspace moved: capture the plan's execution with this workspace. A
+        // replaced graph still in flight is freed by CUDA when it completes.
+        launch.graph.reset();
+        try {
+            CudaGraphCaptureBuilder capture(run_stream, cudaStreamCaptureModeThreadLocal);
+            execute();
+            launch.graph.emplace(capture.endCaptureAndInstantiate(run_stream, /*upload=*/true));
+            launch.graph_workspace = workspace_ptr;
+            ++launch.captures;
+        } catch (const std::exception& e) {
+            // The capture builder ended the capture; clear its error so the direct execution below starts clean.
+            (void)cudaGetLastError();
+            launch.graph.reset();
+            launch.capture_failed = true;
+            if (thorConvolutionDiagnosticsEnabled()) {
+                std::fprintf(stderr,
+                             "[thor convolution] %s plan=%lld engine=%lld cannot be captured as a CUDA graph; it executes "
+                             "directly: %s\n",
+                             op_name,
+                             static_cast<long long>(built.frontend_plan->planIndex()),
+                             static_cast<long long>(built.frontend_plan->selection().engine_id),
+                             e.what());
+                std::fflush(stderr);
+            }
+            execute();
+            return;
+        }
+        if (thorConvolutionDiagnosticsEnabled()) {
+            std::fprintf(stderr,
+                         "[thor convolution] %s plan=%lld engine=%lld captured as a CUDA graph (capture %llu, workspace=%p) "
+                         "stream=%llu\n",
+                         op_name,
+                         static_cast<long long>(built.frontend_plan->planIndex()),
+                         static_cast<long long>(built.frontend_plan->selection().engine_id),
+                         static_cast<unsigned long long>(launch.captures),
+                         workspace_ptr,
+                         static_cast<unsigned long long>(run_stream.getId()));
+            std::fflush(stderr);
+        }
+    }
+    launch.graph->launch(run_stream);
 }
 
 std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolution(const std::shared_ptr<CompiledConvolution>& compiled_convolution,
@@ -1212,8 +1443,8 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolution(const std::s
                                        : "buildConvolution expected rank-4 tensors for CONV2D.");
     }
     const uint64_t groups = compiled_convolution->groups;
-    if (groups == 0 || input.getDimensions()[1] != filter.getDimensions()[1] * groups ||
-        output.getDimensions()[1] != filter.getDimensions()[0] || output.getDimensions()[1] % groups != 0) {
+    if (groups == 0 || input.getDimensions().back() != filter.getDimensions().back() * groups ||
+        output.getDimensions().back() != filter.getDimensions().front() || output.getDimensions().back() % groups != 0) {
         throw std::runtime_error("buildConvolution received invalid grouped convolution channel geometry.");
     }
 
@@ -1337,16 +1568,16 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolutionBackward(
                                        : "buildConvolutionBackward expected rank-4 tensors for CONV2D backward.");
     }
     const uint64_t groups = compiled_convolution_backward->groups;
-    if (groups == 0 || grad_output.getDimensions()[1] % groups != 0) {
+    if (groups == 0 || grad_output.getDimensions().back() % groups != 0) {
         throw std::runtime_error("buildConvolutionBackward received invalid grouped convolution channel geometry.");
     }
     if (is_backward_data) {
-        if (output.getDimensions()[1] != input.getDimensions()[1] * groups ||
-            grad_output.getDimensions()[1] != input.getDimensions()[0]) {
+        if (output.getDimensions().back() != input.getDimensions().back() * groups ||
+            grad_output.getDimensions().back() != input.getDimensions().front()) {
             throw std::runtime_error("buildConvolutionBackward received invalid grouped dgrad channel geometry.");
         }
-    } else if (input.getDimensions()[1] != output.getDimensions()[1] * groups ||
-               grad_output.getDimensions()[1] != output.getDimensions()[0]) {
+    } else if (input.getDimensions().back() != output.getDimensions().back() * groups ||
+               grad_output.getDimensions().back() != output.getDimensions().front()) {
         throw std::runtime_error("buildConvolutionBackward received invalid grouped wgrad channel geometry.");
     }
 
@@ -1591,16 +1822,16 @@ static void addConvolutionParameterFanOverrides(const CompiledExecutionStage& st
     const std::vector<uint64_t>& filter_dims = stage_input_dims[1];
     if (input_dims.size() != filter_dims.size() || (input_dims.size() != 4 && input_dims.size() != 5)) {
         throw std::runtime_error(
-            "Convolution parameter fan override inference currently only supports rank-4 NCHW/KCRS and rank-5 NCDHW/KCDHW "
-            "input/filter tensors.");
+            "Convolution parameter fan override inference supports rank-4 and rank-5 channels-last input/filter tensors.");
     }
 
-    const uint64_t input_channels = input_dims[1];
-    const uint64_t filter_out_channels = filter_dims[0];
-    const uint64_t filter_in_channels = filter_dims[1];
+    // Channels-last: input [N, spatial..., C], filter [K, taps..., C / groups].
+    const uint64_t input_channels = input_dims.back();
+    const uint64_t filter_out_channels = filter_dims.front();
+    const uint64_t filter_in_channels = filter_dims.back();
 
     uint64_t receptive_field = 1;
-    for (size_t dim = 2; dim < filter_dims.size(); ++dim) {
+    for (size_t dim = 1; dim + 1 < filter_dims.size(); ++dim) {
         receptive_field *= filter_dims[dim];
     }
 
@@ -1632,7 +1863,7 @@ static void addConvolutionParameterFanOverrides(const CompiledExecutionStage& st
 
     receptive_field = std::max<uint64_t>(1, receptive_field);
 
-    // For filter[K, C, spatial...], convolution initializer semantics match standard conv kernels:
+    // For filter[K, spatial..., C], convolution initializer semantics match standard conv kernels:
     //  - filter parameter: fan_in = C * product(spatial dims)
     //  - filter parameter: fan_out = K * product(spatial dims)
     // If someone intentionally makes the activation tensor itself a parameterized stage input,
@@ -1648,48 +1879,29 @@ static uint64_t multiplyDimsForFlops(uint64_t value, const std::vector<uint64_t>
     return value;
 }
 
+// Multiply-adds a convolution pass performs: one per element of its [N, spatial..., K]-shaped tensor (the output
+// forward, the output gradient backward) per filter element feeding it, the filter's [taps..., C / groups].
+static uint64_t convolutionPassFlops(const std::vector<uint64_t>& output_like_dims, const std::vector<uint64_t>& filter_dims) {
+    const char* where = "convolutionPassFlops";
+    uint64_t macs = multiplyDimsForFlops(1, output_like_dims, 0, where);
+    macs = multiplyDimsForFlops(macs, filter_dims, 1, where);
+    return checkedMulU64(macs, 2, where);
+}
+
 static uint64_t computeConvolutionStageFlops(const CompiledConvolution& convolution,
                                              const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    const std::vector<uint64_t> out_dims = resolveConvolutionOutputDimsFromInputs(convolution, stage_input_dims);
-    const auto& filter_dims = stage_input_dims.at(1);
-
-    uint64_t macs = 1;
-    macs = multiplyDimsForFlops(macs, out_dims, 0, "computeConvolutionStageFlops");
-    macs = checkedMulU64(macs, filter_dims.at(1), "computeConvolutionStageFlops");
-    macs = multiplyDimsForFlops(macs, filter_dims, 2, "computeConvolutionStageFlops");
-
-    return checkedMulU64(macs, 2, "computeConvolutionStageFlops");
+    return convolutionPassFlops(resolveConvolutionOutputDimsFromInputs(convolution, stage_input_dims), stage_input_dims.at(1));
 }
 
 static uint64_t computeConvolutionBackwardStageFlops(const CompiledConvolutionBackward& convolution_backward,
                                                      const std::vector<std::vector<uint64_t>>& stage_input_dims) {
     if (convolution_backward.op == ExprOp::CONV2D_BACKWARD_DATA || convolution_backward.op == ExprOp::CONV3D_BACKWARD_DATA) {
-        const auto& filter_dims = stage_input_dims.at(0);
-        const auto& grad_dims = stage_input_dims.at(1);
-
-        uint64_t macs = 1;
-        macs = multiplyDimsForFlops(macs, grad_dims, 0, "computeConvolutionBackwardStageFlops");
-        macs = checkedMulU64(macs, filter_dims.at(1), "computeConvolutionBackwardStageFlops");
-        macs = multiplyDimsForFlops(macs, filter_dims, 2, "computeConvolutionBackwardStageFlops");
-
-        return checkedMulU64(macs, 2, "computeConvolutionBackwardStageFlops");
+        return convolutionPassFlops(stage_input_dims.at(1), stage_input_dims.at(0));
     }
-
     if (convolution_backward.op == ExprOp::CONV2D_BACKWARD_FILTER || convolution_backward.op == ExprOp::CONV3D_BACKWARD_FILTER) {
-        const auto& input_dims = stage_input_dims.at(0);
-        const auto& grad_dims = stage_input_dims.at(1);
-        const std::vector<uint64_t> filter_dims = resolveConvolutionBackwardOutputDimsFromInputs(convolution_backward, stage_input_dims);
-
-        uint64_t macs = 1;
-        macs = checkedMulU64(macs, input_dims.at(0), "computeConvolutionBackwardStageFlops");
-        macs = checkedMulU64(macs, grad_dims.at(1), "computeConvolutionBackwardStageFlops");
-        macs = multiplyDimsForFlops(macs, grad_dims, 2, "computeConvolutionBackwardStageFlops");
-        macs = checkedMulU64(macs, input_dims.at(1), "computeConvolutionBackwardStageFlops");
-        macs = multiplyDimsForFlops(macs, filter_dims, 2, "computeConvolutionBackwardStageFlops");
-
-        return checkedMulU64(macs, 2, "computeConvolutionBackwardStageFlops");
+        return convolutionPassFlops(stage_input_dims.at(1),
+                                    resolveConvolutionBackwardOutputDimsFromInputs(convolution_backward, stage_input_dims));
     }
-
     throw std::runtime_error("Unsupported convolution backward op while computing FLOPs.");
 }
 
@@ -1880,6 +2092,14 @@ void FusedEquation::StampContext::stampConvolutionStage(const CompiledExecutionS
     stampedStages.emplace_back(stampedConvolution, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledConvolution::stampStage(StageStampRequest& request) const {
+    request.context.stampConvolutionStage(request.stage,
+                                          request.stage_inputs,
+                                          request.dependency_stage_indices,
+                                          request.stage_flops,
+                                          request.logical_stage_bytes);
+}
+
 void FusedEquation::StampContext::stampConvolutionBackwardStage(const CompiledExecutionStage& stage,
                                                                 std::vector<RuntimeInputValue>& stageInputs,
                                                                 std::vector<uint32_t>& dependency_stage_indices,
@@ -1915,12 +2135,568 @@ void FusedEquation::StampContext::stampConvolutionBackwardStage(const CompiledEx
     stampedStages.emplace_back(stampedConvolutionBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
 
+void CompiledConvolutionBackward::stampStage(StageStampRequest& request) const {
+    request.context.stampConvolutionBackwardStage(request.stage,
+                                                  request.stage_inputs,
+                                                  request.dependency_stage_indices,
+                                                  request.stage_flops,
+                                                  request.logical_stage_bytes);
+}
+
 void CompiledConvolution::addStageParameterFans(StageParameterFanContext& context) const {
     addConvolutionParameterFanOverrides(context.stage,
                                         context.stage_input_dims,
                                         context.root_input_name_through_reshapes,
                                         context.parameter_names,
                                         context.result);
+}
+
+static bool isThorCudnnConvolutionFloatingDType(DataType dtype) {
+    switch (dtype) {
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
+        case DataType::FP16:
+        case DataType::BF16:
+        case DataType::FP32:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static const char* thorCudnnConvolutionFloatingDTypesMessage() {
+    return "supported Thor/cuDNN convolution floating dtypes are FP8_E4M3, FP8_E5M2, FP16, BF16, and FP32";
+}
+
+static bool convolutionComputeDTypeIsCompatibleWithTensorDTypes(const std::vector<DataType>& tensor_dtypes, DataType compute_dtype) {
+    if (compute_dtype == DataType::TF32) {
+        // TF32 is a compute-only opt-in for FP32 convolution tensors. It is not a
+        // storage dtype and must not be used as a generic replacement for FP32
+        // accumulation on FP16/BF16/FP8 inputs.
+        return std::all_of(tensor_dtypes.begin(), tensor_dtypes.end(), [](DataType dtype) { return dtype == DataType::FP32; });
+    }
+
+    bool requires_fp32_compute = false;
+    for (DataType dtype : tensor_dtypes) {
+        if (dtype == DataType::FP32 || dtype == DataType::BF16 || dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2) {
+            requires_fp32_compute = true;
+            break;
+        }
+    }
+
+    if (requires_fp32_compute) {
+        return compute_dtype == DataType::FP32;
+    }
+    return compute_dtype == DataType::FP16 || compute_dtype == DataType::FP32;
+}
+
+shared_ptr<CompiledConvolution> EquationCompiler::compileConvolution(const PhysicalExpression& expr) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Convolution stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isConvolutionForwardOp(node.op)) {
+        throw std::runtime_error("Convolution stage output node is not a supported convolution forward op.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX) {
+        throw std::runtime_error("Convolution forward node is missing required inputs.");
+    }
+    if (expr.numInputs() < 2) {
+        throw std::runtime_error("Convolution stage must have at least two inputs.");
+    }
+
+    auto validate_local_input = [&](uint32_t local_idx, const char* label) -> const ExprNode& {
+        if (local_idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("Convolution stage ") + label + " input index is out of range.");
+        }
+        const ExprNode& input_node = expr.nodes[local_idx];
+        if (input_node.op != ExprOp::INPUT) {
+            throw std::runtime_error(std::string("Convolution stage ") + label + " input must be a local INPUT node.");
+        }
+        if (!input_node.input_tensor_dtype.has_value()) {
+            throw std::runtime_error(std::string("Convolution stage ") + label + " input missing resolved input_tensor_dtype.");
+        }
+        return input_node;
+    };
+
+    const ExprNode& input_node = validate_local_input(node.lhs, "lhs");
+    const ExprNode& filter_node = validate_local_input(node.rhs, "rhs");
+
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("Convolution forward node missing resolved output_dtype.");
+    }
+
+    if (!node.compute_dtype.has_value()) {
+        throw std::runtime_error("Convolution forward node missing resolved compute_dtype.");
+    }
+    if ((node.op == ExprOp::CONV2D || node.op == ExprOp::CONV3D) && node.conv_groups == 0) {
+        throw std::runtime_error("Convolution forward node groups must be positive.");
+    }
+
+    const DataType supported_input_dtype = toSupportedInputDType(node.op, input_node.input_tensor_dtype.value());
+    const DataType supported_filter_dtype = toSupportedInputDType(node.op, filter_node.input_tensor_dtype.value());
+    const DataType output_dtype = node.output_dtype.value();
+    const DataType compute_dtype = node.compute_dtype.value();
+
+    if (!isThorCudnnConvolutionFloatingDType(supported_input_dtype) || !isThorCudnnConvolutionFloatingDType(supported_filter_dtype) ||
+        !isThorCudnnConvolutionFloatingDType(output_dtype)) {
+        throw std::runtime_error(std::string(fusedOpTag(node.op)) + " staged path uses cuDNN Frontend; " +
+                                 thorCudnnConvolutionFloatingDTypesMessage() + ".");
+    }
+    if (!convolutionComputeDTypeIsCompatibleWithTensorDTypes({supported_input_dtype, supported_filter_dtype, output_dtype},
+                                                             compute_dtype)) {
+        throw std::runtime_error(std::string(fusedOpTag(node.op)) +
+                                 " staged path received an unsupported cuDNN compute dtype for the tensor dtypes. "
+                                 "FP8 and BF16 tensors require FP32 compute; FP32 tensors support strict FP32 or explicit TF32 compute; "
+                                 "FP16 tensors support FP16 or FP32 compute.");
+    }
+
+    if (node.op == ExprOp::CONV2D) {
+        return make_shared<CompiledConvolution>(
+            node.conv_spatial_2d, supported_input_dtype, supported_filter_dtype, output_dtype, compute_dtype, node.conv_groups);
+    }
+    return make_shared<CompiledConvolution>(
+        node.conv_spatial_3d, supported_input_dtype, supported_filter_dtype, output_dtype, compute_dtype, node.conv_groups);
+}
+
+shared_ptr<CompiledConvolutionBackward> EquationCompiler::compileConvolutionBackward(const PhysicalExpression& expr) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Convolution-backward stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isConvolutionBackwardOp(node.op)) {
+        throw std::runtime_error("Convolution-backward stage output node is not a supported convolution backward op.");
+    }
+    if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX) {
+        throw std::runtime_error("Convolution backward node is missing required inputs.");
+    }
+    if (expr.numInputs() != 2) {
+        throw std::runtime_error("Convolution backward stage must have exactly two inputs.");
+    }
+
+    auto validate_local_input = [&](uint32_t local_idx, const char* label) -> const ExprNode& {
+        if (local_idx >= expr.nodes.size()) {
+            throw std::runtime_error(std::string("Convolution backward stage ") + label + " input index is out of range.");
+        }
+        const ExprNode& input_node = expr.nodes[local_idx];
+        if (input_node.op != ExprOp::INPUT) {
+            throw std::runtime_error(std::string("Convolution backward stage ") + label + " input must be a local INPUT node.");
+        }
+        if (!input_node.input_tensor_dtype.has_value()) {
+            throw std::runtime_error(std::string("Convolution backward stage ") + label + " input missing resolved input_tensor_dtype.");
+        }
+        return input_node;
+    };
+
+    const ExprNode& input_node = validate_local_input(node.lhs, "lhs");
+    const ExprNode& grad_node = validate_local_input(node.rhs, "rhs");
+
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("Convolution backward node missing resolved output_dtype.");
+    }
+
+    if (!node.compute_dtype.has_value()) {
+        throw std::runtime_error("Convolution backward node missing resolved compute_dtype.");
+    }
+    if (isConvolutionBackwardOp(node.op) && node.conv_groups == 0) {
+        throw std::runtime_error("Convolution backward node groups must be positive.");
+    }
+
+    const DataType supported_input_dtype = toSupportedInputDType(node.op, input_node.input_tensor_dtype.value());
+    const DataType supported_grad_output_dtype = toSupportedInputDType(node.op, grad_node.input_tensor_dtype.value());
+    const DataType output_dtype = node.output_dtype.value();
+    const DataType compute_dtype = node.compute_dtype.value();
+
+    if (!isThorCudnnConvolutionFloatingDType(supported_input_dtype) || !isThorCudnnConvolutionFloatingDType(supported_grad_output_dtype) ||
+        !isThorCudnnConvolutionFloatingDType(output_dtype)) {
+        throw std::runtime_error(std::string(fusedOpTag(node.op)) + " staged path uses cuDNN Frontend; " +
+                                 thorCudnnConvolutionFloatingDTypesMessage() + ".");
+    }
+    if (!convolutionComputeDTypeIsCompatibleWithTensorDTypes({supported_input_dtype, supported_grad_output_dtype, output_dtype},
+                                                             compute_dtype)) {
+        throw std::runtime_error(std::string(fusedOpTag(node.op)) +
+                                 " staged path received an unsupported cuDNN compute dtype for the tensor dtypes. "
+                                 "FP8 and BF16 tensors require FP32 compute; FP32 tensors support strict FP32 or explicit TF32 compute; "
+                                 "FP16 tensors support FP16 or FP32 compute.");
+    }
+
+    if (node.op == ExprOp::CONV2D_BACKWARD_DATA || node.op == ExprOp::CONV2D_BACKWARD_FILTER) {
+        return make_shared<CompiledConvolutionBackward>(node.op,
+                                                        node.conv_spatial_2d,
+                                                        supported_input_dtype,
+                                                        supported_grad_output_dtype,
+                                                        output_dtype,
+                                                        compute_dtype,
+                                                        node.fill_dims,
+                                                        node.conv_groups);
+    }
+    return make_shared<CompiledConvolutionBackward>(node.op,
+                                                    node.conv_spatial_3d,
+                                                    supported_input_dtype,
+                                                    supported_grad_output_dtype,
+                                                    output_dtype,
+                                                    compute_dtype,
+                                                    node.fill_dims,
+                                                    node.conv_groups);
+}
+
+
+// CudnnFusedConv1dProbe.h.
+namespace {
+
+constexpr int64_t CUDNN_FRONTEND_PROBE_BIAS_UID = 7'100'004;
+constexpr int64_t CUDNN_FRONTEND_PROBE_Z_UID = 7'100'005;
+constexpr int64_t CUDNN_FRONTEND_PROBE_DZ_UID = 7'100'006;
+
+// Strides of [N, C, H, W]: packed NCHW, or NHWC.
+std::vector<int64_t> fusedConv1dProbeStrides(const std::vector<int64_t>& dims, bool channels_last) {
+    if (!channels_last) {
+        return packedFrontendStrides(dims);
+    }
+    const int64_t c = dims[1];
+    const int64_t h = dims[2];
+    const int64_t w = dims[3];
+    return {c * h * w, 1, w * c, c};
+}
+
+void requireFusedConv1dProbeTensor(const Tensor& tensor, const std::vector<uint64_t>& dims, DataType dtype, const char* what) {
+    if (tensor.getDimensions() != dims || tensor.getDataType() != dtype ||
+        tensor.getPlacement().getMemDevice() != TensorPlacement::MemDevices::GPU) {
+        throw std::invalid_argument(std::string("cuDNN Conv1d probe: ") + what + " does not match the spec (dims, dtype, GPU).");
+    }
+}
+
+// The geometry every probe shares: the four-dim descriptors of x, w and y, and the probe tensors' dims (NCW, or NWC for
+// channels_last: the filter's taps then precede its channels).
+struct FusedConv1dProbeGeometry {
+    uint64_t w_out = 0;
+    std::vector<int64_t> x_dims, w_dims, y_dims, b_dims;
+    std::vector<uint64_t> x_tensor, w_tensor, y_tensor;
+};
+
+FusedConv1dProbeGeometry fusedConv1dProbeGeometry(const CudnnFusedConv1dProbeSpec& spec) {
+    if (spec.groups == 0 || spec.c_in % spec.groups != 0 || spec.c_out % spec.groups != 0 || spec.kernel_width == 0) {
+        throw std::invalid_argument("cuDNN Conv1d probe: invalid channel or filter geometry.");
+    }
+    FusedConv1dProbeGeometry g;
+    g.w_out = spec.spatial.outputWidth(spec.width, spec.kernel_width);
+    const auto i64 = [](uint64_t v) { return static_cast<int64_t>(v); };
+    const uint64_t cg = spec.c_in / spec.groups;
+    g.x_dims = {i64(spec.n), i64(spec.c_in), 1, i64(spec.width)};
+    g.w_dims = {i64(spec.c_out), i64(cg), 1, i64(spec.kernel_width)};
+    g.y_dims = {i64(spec.n), i64(spec.c_out), 1, i64(g.w_out)};
+    g.b_dims = {1, i64(spec.c_out), 1, 1};
+    const auto ncw = [&](uint64_t n, uint64_t c, uint64_t width) {
+        return spec.channels_last ? std::vector<uint64_t>{n, width, c} : std::vector<uint64_t>{n, c, width};
+    };
+    g.x_tensor = ncw(spec.n, spec.c_in, spec.width);
+    g.w_tensor = ncw(spec.c_out, cg, spec.kernel_width);
+    g.y_tensor = ncw(spec.n, spec.c_out, g.w_out);
+    return g;
+}
+
+std::shared_ptr<fe::graph::Graph> fusedConv1dProbeGraph(const CudnnFusedConv1dProbeSpec& spec) {
+    auto graph = std::make_shared<fe::graph::Graph>();
+    graph->set_io_data_type(toFrontendDataType(spec.dtype))
+        .set_intermediate_data_type(fe::DataType_t::FLOAT)
+        .set_compute_data_type(toFrontendDataType(spec.compute_dtype));
+    return graph;
+}
+
+std::shared_ptr<fe::graph::Tensor_attributes> fusedConv1dProbeInput(fe::graph::Graph& graph,
+                                                                    const CudnnFusedConv1dProbeSpec& spec,
+                                                                    const char* name,
+                                                                    int64_t uid,
+                                                                    const std::vector<int64_t>& dims) {
+    return graph.tensor(fe::graph::Tensor_attributes()
+                            .set_name(name)
+                            .set_uid(uid)
+                            .set_dim(dims)
+                            .set_stride(fusedConv1dProbeStrides(dims, spec.channels_last))
+                            .set_data_type(toFrontendDataType(spec.dtype)));
+}
+
+void setFusedConv1dProbeOutput(const std::shared_ptr<fe::graph::Tensor_attributes>& tensor,
+                               const CudnnFusedConv1dProbeSpec& spec,
+                               const char* name,
+                               int64_t uid,
+                               const std::vector<int64_t>& dims) {
+    tensor->set_output(true)
+        .set_name(name)
+        .set_uid(uid)
+        .set_dim(dims)
+        .set_stride(fusedConv1dProbeStrides(dims, spec.channels_last))
+        .set_data_type(toFrontendDataType(spec.dtype));
+}
+
+// The convolution's attributes (forward, data gradient or filter gradient alike).
+template <typename Attributes>
+Attributes fusedConv1dProbeConvolution(const CudnnFusedConv1dProbeSpec& spec, const char* name) {
+    Attributes attributes;
+    attributes.set_name(name)
+        .set_stride({1, spec.spatial.stride})
+        .set_dilation({1, spec.spatial.dilation})
+        .set_compute_data_type(toFrontendDataType(spec.compute_dtype))
+        .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
+    attributes.set_pre_padding({0, spec.spatial.pre_padding});
+    attributes.set_post_padding({0, spec.spatial.post_padding});
+    return attributes;
+}
+
+fe::PointwiseMode_t fusedConv1dProbeActivationMode(CudnnFusedConv1dActivation activation, bool backward) {
+    if (activation == CudnnFusedConv1dActivation::RELU) {
+        return backward ? fe::PointwiseMode_t::RELU_BWD : fe::PointwiseMode_t::RELU_FWD;
+    }
+    return backward ? fe::PointwiseMode_t::GELU_BWD : fe::PointwiseMode_t::GELU_FWD;
+}
+
+// Lists the graph's plans, builds the distinct ones within the contest's cap and the workspace limit, runs Thor's plan
+// contest on rotating copies of the bindings' operands (the stage's pool: cold, as a stamped convolution's contest
+// times them), then runs the winner once on the bindings' own tensors so the outputs hold its result.
+CudnnFusedConv1dProbeResult runFusedConv1dProbeGraph(fe::graph::Graph& graph,
+                                                     const std::vector<FrontendConvolutionAutotuneBinding>& bindings,
+                                                     const CudnnFusedConv1dProbeSpec& spec,
+                                                     const Stream& stream,
+                                                     const char* op_name) {
+    CudnnFusedConv1dProbeResult result;
+    ScopedGpu scoped_gpu(stream.getGpuNum());
+    try {
+        buildFrontendConvolutionCandidatePlans(graph, stream, op_name, spec.compute_dtype, spec.dtype, spec.dtype);
+    } catch (const std::exception& e) {
+        result.message = e.what();
+        return result;
+    }
+    result.plans = graph.get_execution_plan_count();
+
+    const uint64_t workspace_limit_bytes =
+        convolutionWorkspaceLimitBytes(static_cast<uint64_t>(MachineEvaluator::instance().getFreeMemBytes(stream.getGpuNum())));
+    std::vector<FrontendConvolutionAutotuneCandidate> candidates;
+    std::vector<CudnnFrontendPlanConfigIdentity> seen_configs;
+    std::string last_build_failure;
+    for (int64_t plan_index = 0;
+         plan_index < result.plans && static_cast<int64_t>(candidates.size()) < convolutionAutotuneMaxCandidatePlans();
+         ++plan_index) {
+        if (const std::optional<CudnnFrontendPlanConfigIdentity> config = cudnnFrontendPlanConfigIdentityAtIndex(graph, plan_index);
+            config.has_value()) {
+            if (std::find(seen_configs.begin(), seen_configs.end(), config.value()) != seen_configs.end()) {
+                continue;
+            }
+            seen_configs.push_back(config.value());
+        }
+        auto status = graph.build_plan_at_index(stream.getCudnnHandle(), plan_index);
+        if (!status.is_good()) {
+            last_build_failure = status.get_message();
+            continue;
+        }
+        FrontendConvolutionAutotuneCandidate candidate;
+        candidate.plan_index = plan_index;
+        try {
+            candidate.selection = cudnnFrontendPlanSelectionAtIndex(graph, plan_index, op_name);
+        } catch (const std::exception&) {
+            continue;
+        }
+        if (candidate.selection.expected_workspace_bytes > workspace_limit_bytes) {
+            continue;
+        }
+        candidates.push_back(std::move(candidate));
+    }
+    result.candidates = candidates.size();
+    if (candidates.empty()) {
+        result.message = "no plan could be built" + (last_build_failure.empty() ? std::string() : ": " + last_build_failure);
+        return result;
+    }
+
+    uint64_t workspace_bytes = 0;
+    for (const FrontendConvolutionAutotuneCandidate& candidate : candidates) {
+        workspace_bytes = std::max(workspace_bytes, candidate.selection.expected_workspace_bytes);
+    }
+    FrontendConvolutionAutotuneTensorPool pool = createFrontendConvolutionAutotuneTensorPool(
+        bindings, TensorPlacement(TensorPlacement::MemDevices::GPU, stream.getGpuNum()), workspace_bytes, candidates.size());
+    touchFrontendConvolutionAutotuneTensorPool(pool, stream);
+    const auto execute = [&](fe::graph::Graph& selected, int iteration) {
+        executeFrontendConvolutionPlanOnce(selected, stream, pool, iteration, op_name);
+    };
+
+    std::vector<CudnnFrontendContestCandidate*> contestants;
+    contestants.reserve(candidates.size());
+    for (FrontendConvolutionAutotuneCandidate& candidate : candidates) {
+        contestants.push_back(&candidate);
+    }
+    runCudnnFrontendPlanContest(graph, stream, contestants, execute, op_name);
+    const std::optional<size_t> chosen = fastestCudnnFrontendContestCandidate(contestants);
+    if (!chosen.has_value()) {
+        result.message = "no plan ran";
+        for (const FrontendConvolutionAutotuneCandidate& candidate : candidates) {
+            if (!candidate.rejection_reason.empty()) {
+                result.message += ": " + candidate.rejection_reason;
+                break;
+            }
+        }
+        return result;
+    }
+    const FrontendConvolutionAutotuneCandidate& winner = candidates[chosen.value()];
+
+    // Leave the winner's result in the caller's outputs.
+    checkFrontendStatus(graph.build_plan_at_index(stream.getCudnnHandle(), winner.plan_index),
+                        std::string("Failed to select the ") + op_name + " winner");
+    std::unordered_map<int64_t, void*> tensor_pack;
+    for (const FrontendConvolutionAutotuneBinding& binding : bindings) {
+        tensor_pack[binding.uid] = cudnnPackPointer(binding.reference);
+    }
+    auto status = graph.execute(stream.getCudnnHandle(), tensor_pack, frontendConvolutionAutotuneWorkspacePointer(pool));
+    if (!status.is_good()) {
+        throw std::runtime_error(std::string("Failed to execute cuDNN Frontend ") + op_name + " winner: " + status.get_message());
+    }
+    Stream done_stream = stream;
+    done_stream.synchronize();
+
+    result.supported = true;
+    result.us = 1000.0 * static_cast<double>(winner.score_ms);
+    result.host_us = std::isfinite(winner.host_us) ? winner.host_us : 0.0;
+    result.winner = frontendConvolutionCandidateIdentityString(winner);
+    return result;
+}
+
+}  // namespace
+
+CudnnFusedConv1dProbeResult probeCudnnFusedConv1d(const CudnnFusedConv1dProbeSpec& spec,
+                                                  const Tensor& x,
+                                                  const Tensor& w,
+                                                  const Tensor* bias,
+                                                  Tensor& y,
+                                                  Tensor* z,
+                                                  const Stream& stream) {
+    const FusedConv1dProbeGeometry g = fusedConv1dProbeGeometry(spec);
+    if (spec.bias != (bias != nullptr) || spec.keep_preactivation != (z != nullptr)) {
+        throw std::invalid_argument("probeCudnnFusedConv1d: pass bias and z exactly when the spec has them.");
+    }
+    if (spec.keep_preactivation && spec.activation == CudnnFusedConv1dActivation::NONE) {
+        throw std::invalid_argument("probeCudnnFusedConv1d: keep_preactivation needs an activation.");
+    }
+    requireFusedConv1dProbeTensor(x, g.x_tensor, spec.dtype, "x");
+    requireFusedConv1dProbeTensor(w, g.w_tensor, spec.dtype, "w");
+    requireFusedConv1dProbeTensor(y, g.y_tensor, spec.dtype, "y");
+    if (bias != nullptr) {
+        requireFusedConv1dProbeTensor(*bias, {spec.c_out}, spec.dtype, "bias");
+    }
+    if (z != nullptr) {
+        requireFusedConv1dProbeTensor(*z, g.y_tensor, spec.dtype, "z");
+    }
+
+    auto graph = fusedConv1dProbeGraph(spec);
+    auto x_tensor = fusedConv1dProbeInput(*graph, spec, "probe_x", CUDNN_FRONTEND_CONV_X_UID, g.x_dims);
+    auto w_tensor = fusedConv1dProbeInput(*graph, spec, "probe_w", CUDNN_FRONTEND_CONV_W_UID, g.w_dims);
+    std::shared_ptr<fe::graph::Tensor_attributes> out =
+        graph->conv_fprop(x_tensor, w_tensor, fusedConv1dProbeConvolution<fe::graph::Conv_fprop_attributes>(spec, "probe_fprop"));
+    if (spec.bias) {
+        auto b_tensor = fusedConv1dProbeInput(*graph, spec, "probe_bias", CUDNN_FRONTEND_PROBE_BIAS_UID, g.b_dims);
+        out = graph->pointwise(out,
+                               b_tensor,
+                               fe::graph::Pointwise_attributes()
+                                   .set_name("probe_add_bias")
+                                   .set_mode(fe::PointwiseMode_t::ADD)
+                                   .set_compute_data_type(fe::DataType_t::FLOAT));
+    }
+    std::shared_ptr<fe::graph::Tensor_attributes> preactivation = out;
+    if (spec.activation != CudnnFusedConv1dActivation::NONE) {
+        out = graph->pointwise(out,
+                               fe::graph::Pointwise_attributes()
+                                   .set_name("probe_activation")
+                                   .set_mode(fusedConv1dProbeActivationMode(spec.activation, /*backward=*/false))
+                                   .set_compute_data_type(fe::DataType_t::FLOAT));
+    }
+    if (spec.keep_preactivation) {
+        setFusedConv1dProbeOutput(preactivation, spec, "probe_z", CUDNN_FRONTEND_PROBE_Z_UID, g.y_dims);
+    }
+    setFusedConv1dProbeOutput(out, spec, "probe_y", CUDNN_FRONTEND_CONV_Y_UID, g.y_dims);
+
+    std::vector<FrontendConvolutionAutotuneBinding> bindings = {
+        {CUDNN_FRONTEND_CONV_X_UID, x, true}, {CUDNN_FRONTEND_CONV_W_UID, w, true}, {CUDNN_FRONTEND_CONV_Y_UID, y, true}};
+    if (bias != nullptr) {
+        bindings.push_back({CUDNN_FRONTEND_PROBE_BIAS_UID, *bias, true});
+    }
+    if (z != nullptr) {
+        bindings.push_back({CUDNN_FRONTEND_PROBE_Z_UID, *z, true});
+    }
+    return runFusedConv1dProbeGraph(*graph, bindings, spec, stream, "fused conv1d probe");
+}
+
+CudnnFusedConv1dProbeResult probeCudnnConv1dBackwardData(const CudnnFusedConv1dProbeSpec& spec,
+                                                         const Tensor& dy,
+                                                         const Tensor* z,
+                                                         const Tensor& w,
+                                                         Tensor& dx,
+                                                         Tensor* dz,
+                                                         const Stream& stream) {
+    const FusedConv1dProbeGeometry g = fusedConv1dProbeGeometry(spec);
+    const bool activation = spec.activation != CudnnFusedConv1dActivation::NONE;
+    if (activation != (z != nullptr) || (dz != nullptr && !activation)) {
+        throw std::invalid_argument("probeCudnnConv1dBackwardData: pass z exactly with an activation, and dz only with one.");
+    }
+    requireFusedConv1dProbeTensor(dy, g.y_tensor, spec.dtype, "dy");
+    requireFusedConv1dProbeTensor(w, g.w_tensor, spec.dtype, "w");
+    requireFusedConv1dProbeTensor(dx, g.x_tensor, spec.dtype, "dx");
+    if (z != nullptr) {
+        requireFusedConv1dProbeTensor(*z, g.y_tensor, spec.dtype, "z");
+    }
+    if (dz != nullptr) {
+        requireFusedConv1dProbeTensor(*dz, g.y_tensor, spec.dtype, "dz");
+    }
+
+    auto graph = fusedConv1dProbeGraph(spec);
+    auto dy_tensor = fusedConv1dProbeInput(*graph, spec, "probe_dy", CUDNN_FRONTEND_CONV_Y_UID, g.y_dims);
+    auto w_tensor = fusedConv1dProbeInput(*graph, spec, "probe_w", CUDNN_FRONTEND_CONV_W_UID, g.w_dims);
+    std::shared_ptr<fe::graph::Tensor_attributes> gradient = dy_tensor;
+    if (activation) {
+        // dZ = dY * act'(z): the backward pointwise takes the incoming gradient first, the forward input second.
+        auto z_tensor = fusedConv1dProbeInput(*graph, spec, "probe_z", CUDNN_FRONTEND_PROBE_Z_UID, g.y_dims);
+        gradient = graph->pointwise(dy_tensor,
+                                    z_tensor,
+                                    fe::graph::Pointwise_attributes()
+                                        .set_name("probe_activation_backward")
+                                        .set_mode(fusedConv1dProbeActivationMode(spec.activation, /*backward=*/true))
+                                        .set_compute_data_type(fe::DataType_t::FLOAT));
+        if (dz != nullptr) {
+            setFusedConv1dProbeOutput(gradient, spec, "probe_dz", CUDNN_FRONTEND_PROBE_DZ_UID, g.y_dims);
+        }
+    }
+    auto dx_tensor =
+        graph->conv_dgrad(gradient, w_tensor, fusedConv1dProbeConvolution<fe::graph::Conv_dgrad_attributes>(spec, "probe_dgrad"));
+    setFusedConv1dProbeOutput(dx_tensor, spec, "probe_dx", CUDNN_FRONTEND_CONV_X_UID, g.x_dims);
+
+    std::vector<FrontendConvolutionAutotuneBinding> bindings = {
+        {CUDNN_FRONTEND_CONV_Y_UID, dy, true}, {CUDNN_FRONTEND_CONV_W_UID, w, true}, {CUDNN_FRONTEND_CONV_X_UID, dx, true}};
+    if (z != nullptr) {
+        bindings.push_back({CUDNN_FRONTEND_PROBE_Z_UID, *z, true});
+    }
+    if (dz != nullptr) {
+        bindings.push_back({CUDNN_FRONTEND_PROBE_DZ_UID, *dz, true});
+    }
+    return runFusedConv1dProbeGraph(*graph, bindings, spec, stream, "conv1d backward-data probe");
+}
+
+CudnnFusedConv1dProbeResult probeCudnnConv1dBackwardFilter(const CudnnFusedConv1dProbeSpec& spec,
+                                                           const Tensor& x,
+                                                           const Tensor& dy,
+                                                           Tensor& dw,
+                                                           const Stream& stream) {
+    const FusedConv1dProbeGeometry g = fusedConv1dProbeGeometry(spec);
+    requireFusedConv1dProbeTensor(x, g.x_tensor, spec.dtype, "x");
+    requireFusedConv1dProbeTensor(dy, g.y_tensor, spec.dtype, "dy");
+    requireFusedConv1dProbeTensor(dw, g.w_tensor, spec.dtype, "dw");
+
+    auto graph = fusedConv1dProbeGraph(spec);
+    auto x_tensor = fusedConv1dProbeInput(*graph, spec, "probe_x", CUDNN_FRONTEND_CONV_X_UID, g.x_dims);
+    auto dy_tensor = fusedConv1dProbeInput(*graph, spec, "probe_dy", CUDNN_FRONTEND_CONV_Y_UID, g.y_dims);
+    auto dw_tensor =
+        graph->conv_wgrad(dy_tensor, x_tensor, fusedConv1dProbeConvolution<fe::graph::Conv_wgrad_attributes>(spec, "probe_wgrad"));
+    setFusedConv1dProbeOutput(dw_tensor, spec, "probe_dw", CUDNN_FRONTEND_CONV_W_UID, g.w_dims);
+
+    const std::vector<FrontendConvolutionAutotuneBinding> bindings = {
+        {CUDNN_FRONTEND_CONV_X_UID, x, true}, {CUDNN_FRONTEND_CONV_Y_UID, dy, true}, {CUDNN_FRONTEND_CONV_W_UID, dw, true}};
+    return runFusedConv1dProbeGraph(*graph, bindings, spec, stream, "conv1d backward-filter probe");
 }
 
 }  // namespace ThorImplementation

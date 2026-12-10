@@ -28,14 +28,16 @@
 #include "Utilities/Expression/DirectConv1dStage.h"
 #include "Utilities/Expression/StampedStage.h"
 #include "Utilities/Expression/AttentionStage.h"
+#include "Utilities/Expression/ConditionalStage.h"
+#include "Utilities/Expression/CudaKernelStage.h"
 #include "Utilities/Expression/MatmulStage.h"
 #include "Utilities/Expression/ReductionStage.h"
 #include "Utilities/Expression/SoftmaxStage.h"
 #include "Utilities/Expression/ConvolutionStage.h"
 #include "Utilities/Expression/NormStage.h"
+#include "Utilities/Expression/PreparationStage.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/TensorOperations/Copy/StridedCopy.h"
-#include "Utilities/TensorOperations/GpuMatrixMultiply/BatchedDot.h"
 #include "Utilities/TensorOperations/Reduction/Reducer.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/BucketedCublasGemm.h"
@@ -46,72 +48,7 @@ class StampedExecutionPlan;
 
 namespace detail {
 struct ConditionalGraphCaptureAccess;
-
-struct ConditionalRuntimeScalarKernelArgument {
-    uint32_t kernel_argument_index = 0;
-    std::string name;
-    float multiplier = 1.0f;
-};
-
-struct ConditionalRuntimeScalarKernelBinding {
-    cudaGraphNode_t source_node = nullptr;
-    bool use_driver_api = false;
-    cudaKernelNodeParams runtime_template_params{};
-    CUDA_KERNEL_NODE_PARAMS driver_template_params{};
-    std::vector<void*> template_kernel_params;
-    std::vector<void*> launch_kernel_params;
-    std::vector<float> runtime_values;
-    std::vector<ConditionalRuntimeScalarKernelArgument> runtime_arguments;
-};
 }
-
-struct CompiledCudaKernel : public CompiledStagePayload {
-    std::string cache_key;
-    std::string kernel_name;
-    CUmodule module = nullptr;
-    CUfunction kernel = nullptr;
-    int device_num = 0;
-
-    CompiledCudaKernel() = default;
-    CompiledCudaKernel(const CompiledCudaKernel&) = delete;
-    CompiledCudaKernel& operator=(const CompiledCudaKernel&) = delete;
-    CompiledCudaKernel(CompiledCudaKernel&&) = default;
-    CompiledCudaKernel& operator=(CompiledCudaKernel&&) = default;
-
-    ~CompiledCudaKernel() {
-        if (module != nullptr) {
-            try {
-                CU_CHECK(cuModuleUnload(module));
-            } catch (...) {
-            }
-        }
-    }
-
-    [[nodiscard]] DataType stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const override;
-    void checkStageArity(const CompiledExecutionStage& stage) const override;
-    [[nodiscard]] std::vector<uint64_t> stageOutputDims(const CompiledExecutionStage& stage,
-                                                        size_t output_idx,
-                                                        const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
-    [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
-                                      const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
-};
-
-struct CudaKernelLaunchConfig {
-    dim3 grid{1, 1, 1};
-    dim3 block{1, 1, 1};
-    uint32_t dynamic_shared_bytes = 0;
-};
-
-using CudaKernelScalarValue = std::variant<int32_t, uint32_t, int64_t, uint64_t, float, double>;
-
-struct StampedCudaKernelParam {
-    enum class Kind : uint8_t { TensorInput, TensorRuntimeScalar, HostRuntimeScalar, TensorOutput, Scalar };
-
-    Kind kind = Kind::TensorInput;
-    std::string name;
-    size_t tensor_index = 0;
-    CudaKernelScalarValue scalar_value = int32_t{0};
-};
 
 class StampedEquation final : public StampedStage {
    public:
@@ -147,7 +84,7 @@ class StampedEquation final : public StampedStage {
     // Whether runtime_scalars names exactly the runtime scalars this equation takes: none missing, none extra.
     [[nodiscard]] bool takesExactlyRuntimeScalars(const std::unordered_map<std::string, float>& runtime_scalars) const;
     void runOn(Stream& run_stream) const override;
-    void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const override;
+    void runOnWithRuntimeScalars(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const override;
 
     uint32_t gpuNum() const override {
         if (!outputs.empty()) {
@@ -242,181 +179,6 @@ class StampedEquation final : public StampedStage {
     std::vector<RuntimeInputValue> inputs;
     std::vector<Tensor> outputs;
     Stream stream;
-};
-
-class StampedCudaKernel final : public StampedStage {
-   public:
-    static constexpr StampedStageKind kStageKind = StampedStageKind::CudaKernel;
-    [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
-
-    StampedCudaKernel(std::shared_ptr<CompiledCudaKernel> compiled,
-                      std::vector<Tensor> inputs,
-                      std::vector<TensorScalarBinding> tensor_runtime_scalars,
-                      std::vector<Tensor> outputs,
-                      std::vector<StampedCudaKernelParam> params,
-                      CudaKernelLaunchConfig launch_config,
-                      const Stream& stream);
-
-    void run();
-    void runOn(Stream& run_stream) const override;
-    void run(const std::unordered_map<std::string, float>& runtime_scalars);
-    void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const override;
-
-    [[nodiscard]] bool requiresRuntimeScalars() const;
-    [[nodiscard]] std::unordered_set<std::string> runtimeScalarNames() const override;
-    [[nodiscard]] uint32_t gpuNum() const override;
-    [[nodiscard]] const std::vector<Tensor>& getOutputTensors() const { return outputs; }
-    [[nodiscard]] Tensor getOutputTensor() const;
-
-   private:
-    friend struct detail::ConditionalGraphCaptureAccess;
-
-    std::shared_ptr<CompiledCudaKernel> compiled;
-    std::vector<Tensor> inputs;
-    std::vector<TensorScalarBinding> tensor_runtime_scalars;
-    std::vector<Tensor> outputs;
-    std::vector<StampedCudaKernelParam> params;
-    CudaKernelLaunchConfig launch_config;
-    Stream stream;
-};
-
-
-// Physical preparation stage for packed-row consumers that execute a larger
-// capacity bucket than the current logical active-row count. This stage mutates
-// only the inactive bucket slack of an existing packed tensor; it does not
-// produce a new logical value. Expression inserts and shares one such stage per
-// physical packed value so read-only consumers never hide in-place writes in
-// their own run methods.
-class StampedSanitizePackedTail final : public StampedStage {
-   public:
-    static constexpr StampedStageKind kStageKind = StampedStageKind::SanitizePackedTail;
-    [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
-
-    StampedSanitizePackedTail(const Tensor& tensor,
-                              const Tensor& row_partition_offsets,
-                              uint64_t ragged_batch_size,
-                              uint64_t packed_row_capacity,
-                              const Stream& stream);
-
-    void run() { runOn(stream); }
-    void runOn(Stream& run_stream) const override;
-
-    uint32_t gpuNum() const override { return tensor.getPlacement().getDeviceNum(); }
-    [[nodiscard]] static constexpr RaggedPartitionRequirement raggedPartitionRequirement() noexcept {
-        return RaggedPartitionRequirement::HOST_EXTENT;
-    }
-
-   private:
-    const Tensor tensor;
-    const Tensor row_partition_offsets;
-    const uint64_t ragged_batch_size;
-    const uint64_t packed_row_capacity;
-    const uint64_t elements_per_packed_row;
-    const std::vector<uint64_t> capacity_buckets;
-    Stream stream;
-};
-
-// Copies a strided span into a dense tensor of its own, for a consumer that reads dense storage (every stage but fused
-// kernels, plain MATMUL operands and reductions). Expression inserts one per span value that such a consumer reads, and
-// shares it among them.
-class StampedDenseCopy final : public StampedStage {
-   public:
-    static constexpr StampedStageKind kStageKind = StampedStageKind::DenseCopy;
-    [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
-
-    StampedDenseCopy(const StridedSpan& source, const Tensor& destination, const Stream& stream);
-
-    void run() { runOn(stream); }
-    void runOn(Stream& run_stream) const override;
-
-    uint32_t gpuNum() const override { return destination.getPlacement().getDeviceNum(); }
-    Tensor getOutputTensor() const { return destination; }
-
-   private:
-    const StridedSpan source;
-    Tensor destination;
-    Stream stream;
-    DenseCopyPlan plan;  // 1388: stamped once (StridedCopy.h)
-};
-
-// A plain MATMUL whose matrices are a row by a column (M = N = 1), stamped as Thor's batched dot product
-// (BatchedDot.h) instead of cuBLASLt. The operands are the matmul's own spans; the output is its dense tensor.
-class StampedBatchedDot final : public StampedStage {
-   public:
-    static constexpr StampedStageKind kStageKind = StampedStageKind::BatchedDot;
-    [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
-
-    StampedBatchedDot(const BatchedDotPlan& plan,
-                      const StridedSpan& lhs,
-                      const StridedSpan& rhs,
-                      const Tensor& output,
-                      const Stream& stream)
-        : plan(plan), lhs(lhs), rhs(rhs), output(output), stream(stream) {}
-
-    void run() { runOn(stream); }
-    void runOn(Stream& run_stream) const override { launchBatchedDot(plan, lhs, rhs, output, run_stream); }
-
-    uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
-    Tensor getOutputTensor() const { return output; }
-    [[nodiscard]] const BatchedDotPlan& getPlan() const { return plan; }
-
-   private:
-    const BatchedDotPlan plan;
-    const StridedSpan lhs;
-    const StridedSpan rhs;
-    Tensor output;
-    Stream stream;
-};
-
-
-
-
-class StampedConditional final : public StampedStage {
-   public:
-    static constexpr StampedStageKind kStageKind = StampedStageKind::Conditional;
-    [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
-
-    StampedConditional(std::shared_ptr<StampedExecutionPlan> predicate_plan,
-                       std::shared_ptr<StampedExecutionPlan> then_plan,
-                       std::shared_ptr<StampedExecutionPlan> else_plan,
-                       std::vector<std::string> output_names,
-                       const Stream& stream,
-                       bool defer_graph_build = false);
-
-    void run();
-    void run(const std::unordered_map<std::string, float>& runtime_scalars);
-    void runOn(Stream& run_stream) const override;
-    void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const override;
-    [[nodiscard]] bool requiresRuntimeScalars() const;
-    [[nodiscard]] std::unordered_set<std::string> runtimeScalarNames() const override;
-    uint32_t gpuNum() const override;
-
-    // Graph-level conditional retained-forward state is owned by the exact
-    // stamped child plan that produces it. These accessors let the enclosing
-    // execution plan resolve a branch-qualified retained value recursively.
-    [[nodiscard]] StampedExecutionPlan& predicatePlan() { return *predicate_plan; }
-    [[nodiscard]] const StampedExecutionPlan& predicatePlan() const { return *predicate_plan; }
-    [[nodiscard]] StampedExecutionPlan& thenPlan() { return *then_plan; }
-    [[nodiscard]] const StampedExecutionPlan& thenPlan() const { return *then_plan; }
-    [[nodiscard]] StampedExecutionPlan& elsePlan() { return *else_plan; }
-    [[nodiscard]] const StampedExecutionPlan& elsePlan() const { return *else_plan; }
-
-    // Re-capture the conditional CUDA graph after stamp-time mutation of child
-    // execution state (for example, linking RMSNorm/Attention backward to its
-    // matching real-forward provider). This is a stamping operation; runOn()
-    // never prepares or rebuilds graphs.
-    void rebuildGraph();
-
-   private:
-    friend struct detail::ConditionalGraphCaptureAccess;
-
-    std::shared_ptr<StampedExecutionPlan> predicate_plan;
-    std::shared_ptr<StampedExecutionPlan> then_plan;
-    std::shared_ptr<StampedExecutionPlan> else_plan;
-    std::vector<std::string> output_names;
-    Stream stream;
-    mutable CudaGraphExecutable conditional_graph;
-    mutable std::vector<detail::ConditionalRuntimeScalarKernelBinding> runtime_scalar_kernel_bindings;
 };
 
 struct RuntimeRaggedFusedFlopAccounting {
@@ -615,7 +377,7 @@ struct StampedExecutionStage {
         if (runtime_scalars.empty())
             stage->runOn(run_stream);
         else
-            stage->runOn(run_stream, runtime_scalars);
+            stage->runOnWithRuntimeScalars(run_stream, runtime_scalars);
     }
 
    private:
@@ -801,6 +563,26 @@ class StampedExecutionPlan {
         }
         return out;
     }
+
+    // The stream the plan was stamped on: a plan with cuDNN convolution or stream plan temporaries runs only there.
+    [[nodiscard]] const Stream& stampingStream() const { return stream; }
+    // Whether runOn takes only the stamping stream (a cuDNN convolution stage, or temporaries in that stream's arena).
+    [[nodiscard]] bool runsOnlyOnStampingStream() const {
+        if (uses_stream_plan_temporaries) return true;
+        for (const StampedExecutionStage& stage : steps) {
+            if (stage.requiresStampedStream()) return true;
+        }
+        return false;
+    }
+
+    // Diagnostics (benchmarks): the plan's stage count, and one stage run by itself on run_stream, given the runtime
+    // scalars it takes from `runtime_scalars` (which may hold others; a missing one throws). The stage reads whatever
+    // its inputs hold, so run the whole plan once first. Stages the plan runs on helper lanes run on run_stream here,
+    // so per-stage times add up to at least the plan's time.
+    [[nodiscard]] size_t stageCountForDiagnostics() const { return steps.size(); }
+    void runStageForDiagnostics(size_t stage_index,
+                                Stream& run_stream,
+                                const std::unordered_map<std::string, float>& runtime_scalars) const;
 
     [[nodiscard]] std::vector<std::string> stageKindNames() const {
         std::vector<std::string> out;

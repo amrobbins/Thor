@@ -90,7 +90,9 @@ uint64_t outputExtent(uint64_t input,
     return static_cast<uint64_t>(numerator / stride + 1);
 }
 
-size_t ncdhwIndex(uint64_t n,
+// Conv3d is channels-last: data [N, D, H, W, C] and filters [K, T, R, S, C/groups], both indexed here by
+// (outer, channel, depth, row, column).
+size_t ndhwcIndex(uint64_t n,
                   uint64_t c,
                   uint64_t d,
                   uint64_t h,
@@ -99,7 +101,7 @@ size_t ncdhwIndex(uint64_t n,
                   uint64_t depth,
                   uint64_t height,
                   uint64_t width) {
-    return static_cast<size_t>(((((n * channels + c) * depth + d) * height + h) * width) + w);
+    return static_cast<size_t>(((((n * depth + d) * height + h) * width + w) * channels) + c);
 }
 
 std::vector<float> conv3dForwardReference(const std::vector<float>& input,
@@ -162,16 +164,16 @@ std::vector<float> conv3dForwardReference(const std::vector<float>& input,
                                             ih >= static_cast<int64_t>(input_h) || iw >= static_cast<int64_t>(input_w)) {
                                             continue;
                                         }
-                                        const size_t input_idx = ncdhwIndex(
+                                        const size_t input_idx = ndhwcIndex(
                                             n, c, id, ih, iw, c_count, input_d, input_h, input_w);
-                                        const size_t filter_idx = ncdhwIndex(
+                                        const size_t filter_idx = ndhwcIndex(
                                             k, local_c, t, r, s, c_per_group, filter_d, filter_h, filter_w);
                                         sum += input[input_idx] * filter[filter_idx];
                                     }
                                 }
                             }
                         }
-                        output[ncdhwIndex(n, k, od, oh, ow, k_count, output_d, output_h, output_w)] = sum;
+                        output[ndhwcIndex(n, k, od, oh, ow, k_count, output_d, output_h, output_w)] = sum;
                     }
                 }
             }
@@ -224,7 +226,7 @@ std::vector<float> conv3dDataGradReference(const std::vector<float>& grad_output
             for (uint64_t od = 0; od < output_d; ++od) {
                 for (uint64_t oh = 0; oh < output_h; ++oh) {
                     for (uint64_t ow = 0; ow < output_w; ++ow) {
-                        const float dy = grad_output[ncdhwIndex(n, k, od, oh, ow, k_count, output_d, output_h, output_w)];
+                        const float dy = grad_output[ndhwcIndex(n, k, od, oh, ow, k_count, output_d, output_h, output_w)];
                         for (uint64_t local_c = 0; local_c < c_per_group; ++local_c) {
                             const uint64_t c = group * c_per_group + local_c;
                             for (uint64_t t = 0; t < filter_d; ++t) {
@@ -240,9 +242,9 @@ std::vector<float> conv3dDataGradReference(const std::vector<float>& grad_output
                                             ih >= static_cast<int64_t>(input_h) || iw >= static_cast<int64_t>(input_w)) {
                                             continue;
                                         }
-                                        const size_t input_idx = ncdhwIndex(
+                                        const size_t input_idx = ndhwcIndex(
                                             n, c, id, ih, iw, c_count, input_d, input_h, input_w);
-                                        const size_t filter_idx = ncdhwIndex(
+                                        const size_t filter_idx = ndhwcIndex(
                                             k, local_c, t, r, s, c_per_group, filter_d, filter_h, filter_w);
                                         grad_input[input_idx] += dy * filter[filter_idx];
                                     }
@@ -301,7 +303,7 @@ std::vector<float> conv3dFilterGradReference(const std::vector<float>& input,
             for (uint64_t od = 0; od < output_d; ++od) {
                 for (uint64_t oh = 0; oh < output_h; ++oh) {
                     for (uint64_t ow = 0; ow < output_w; ++ow) {
-                        const float dy = grad_output[ncdhwIndex(n, k, od, oh, ow, k_count, output_d, output_h, output_w)];
+                        const float dy = grad_output[ndhwcIndex(n, k, od, oh, ow, k_count, output_d, output_h, output_w)];
                         for (uint64_t local_c = 0; local_c < c_per_group; ++local_c) {
                             const uint64_t c = group * c_per_group + local_c;
                             for (uint64_t t = 0; t < filter_d; ++t) {
@@ -317,9 +319,9 @@ std::vector<float> conv3dFilterGradReference(const std::vector<float>& input,
                                             ih >= static_cast<int64_t>(input_h) || iw >= static_cast<int64_t>(input_w)) {
                                             continue;
                                         }
-                                        const size_t input_idx = ncdhwIndex(
+                                        const size_t input_idx = ndhwcIndex(
                                             n, c, id, ih, iw, c_count, input_d, input_h, input_w);
-                                        const size_t filter_idx = ncdhwIndex(
+                                        const size_t filter_idx = ndhwcIndex(
                                             k, local_c, t, r, s, c_per_group, filter_d, filter_h, filter_w);
                                         grad_filter[filter_idx] += dy * input[input_idx];
                                     }
@@ -439,11 +441,11 @@ void runConv3dExecutionCase(const Conv3dExecutionCase& test_case) {
     }
 
     Tensor input_gpu = makeGpuTensor(
-        {test_case.n_count, test_case.c_count, test_case.input_d, test_case.input_h, test_case.input_w}, input, stream);
+        {test_case.n_count, test_case.input_d, test_case.input_h, test_case.input_w, test_case.c_count}, input, stream);
     Tensor filter_gpu = makeGpuTensor(
-        {test_case.k_count, c_per_group, test_case.filter_d, test_case.filter_h, test_case.filter_w}, filter, stream);
+        {test_case.k_count, test_case.filter_d, test_case.filter_h, test_case.filter_w, c_per_group}, filter, stream);
     Tensor grad_output_gpu =
-        makeGpuTensor({test_case.n_count, test_case.k_count, output_d, output_h, output_w}, grad_output, stream);
+        makeGpuTensor({test_case.n_count, output_d, output_h, output_w, test_case.k_count}, grad_output, stream);
 
     FusedEquation forward = FusedEquation::compile(conv3dOutputs(test_case.spatial, test_case.groups).physicalOutputs(), 0);
     StampedExecutionPlan forward_plan = forward.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
@@ -451,7 +453,7 @@ void runConv3dExecutionCase(const Conv3dExecutionCase& test_case) {
     stream.synchronize();
 
     EXPECT_EQ(forward_plan.output("output").getDimensions(),
-              (std::vector<uint64_t>{test_case.n_count, test_case.k_count, output_d, output_h, output_w}));
+              (std::vector<uint64_t>{test_case.n_count, output_d, output_h, output_w, test_case.k_count}));
     expectAllClose(copyToCpu(forward_plan.output("output"), stream),
                    conv3dForwardReference(input,
                                           filter,

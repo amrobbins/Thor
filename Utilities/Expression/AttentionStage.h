@@ -3,8 +3,8 @@
 // The attention stage family: scaled dot-product attention, forward and backward, run through cuDNN Frontend
 // (Utilities/TensorOperations/GpuAttention/CudnnAttention.{h,cpp}). It holds the compiled payloads, the runtime
 // forward state a training forward keeps for its backward, the retained forward values, and the stamped stages.
-// The stamped stages' definitions, their runtime logical-work accounting, the stamp functions and the payloads'
-// answers are AttentionStage.cpp. The attention shape and FLOP rules, and FusedEquation::stampAttention /
+// Compiling (EquationCompiler::compileAttention, compileAttentionBackward), the stamped stages' definitions, their
+// runtime logical-work accounting, the stamp functions and the payloads' answers are AttentionStage.cpp. The attention shape and FLOP rules, and FusedEquation::stampAttention /
 // stampAttentionBackward, are still in FusedEquation.cpp (see FusedEquationInternal.h).
 
 #include <cstdint>
@@ -60,6 +60,7 @@ struct CompiledAttention : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 
@@ -108,6 +109,7 @@ struct CompiledAttentionBackward : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 

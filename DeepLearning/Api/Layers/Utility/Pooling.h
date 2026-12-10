@@ -103,14 +103,14 @@ class Pooling::Builder {
         if (_computeVerticalSamePadding.value()) {
             THOR_THROW_IF_FALSE(pooling.verticalStride == 1);
             pooling.verticalPadding =
-                computeSamePadding(pooling.featureInput.value().getDimensions()[1], pooling.verticalStride, pooling.windowHeight);
+                computeSamePadding(pooling.featureInput.value().getDimensions()[0], pooling.verticalStride, pooling.windowHeight);
         } else {
             pooling.verticalPadding = _verticalPadding.value();
         }
         if (_computeHorizontalSamePadding.value()) {
             THOR_THROW_IF_FALSE(pooling.horizontalStride == 1);
             pooling.horizontalPadding =
-                computeSamePadding(pooling.featureInput.value().getDimensions()[2], pooling.horizontalStride, pooling.windowWidth);
+                computeSamePadding(pooling.featureInput.value().getDimensions()[1], pooling.horizontalStride, pooling.windowWidth);
         } else {
             pooling.horizontalPadding = _horizontalPadding.value();
         }
@@ -118,12 +118,13 @@ class Pooling::Builder {
         THOR_THROW_IF_FALSE(pooling.verticalPadding < pooling.windowHeight);
         THOR_THROW_IF_FALSE(pooling.horizontalPadding < pooling.windowWidth);
 
+        // Channels-last: [H, W, C].
         uint32_t outputHeight = computeOutputDimension(
-            pooling.featureInput.value().getDimensions()[1], pooling.verticalStride, pooling.windowHeight, pooling.verticalPadding);
+            pooling.featureInput.value().getDimensions()[0], pooling.verticalStride, pooling.windowHeight, pooling.verticalPadding);
         uint32_t outputWidth = computeOutputDimension(
-            pooling.featureInput.value().getDimensions()[2], pooling.horizontalStride, pooling.windowWidth, pooling.horizontalPadding);
+            pooling.featureInput.value().getDimensions()[1], pooling.horizontalStride, pooling.windowWidth, pooling.horizontalPadding);
         pooling.featureOutput =
-            Tensor(pooling.featureInput.value().getDataType(), {pooling.featureInput.value().getDimensions()[0], outputHeight, outputWidth});
+            Tensor(pooling.featureInput.value().getDataType(), {outputHeight, outputWidth, pooling.featureInput.value().getDimensions()[2]});
 
         pooling.initialized = true;
         pooling.addToNetwork(_network.value());

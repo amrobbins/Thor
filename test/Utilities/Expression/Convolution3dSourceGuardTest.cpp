@@ -41,6 +41,15 @@ TEST(ConvolutionSpatial3d, SourceUsesCanonicalDescriptorInsteadOfLegacyGeometryF
     expectSourceDoesNotContain(source_root / "Utilities/Expression/EquationCompiler.cpp",
                                {"int32_t conv_stride_d", "int32_t conv_stride_h", "int32_t conv_stride_w",
                                 "int32_t conv_pad_d", "int32_t conv_pad_h", "int32_t conv_pad_w"});
+    expectSourceDoesNotContain(source_root / "Utilities/Expression/EquationCompilerNvrtc.cpp",
+                               {"int32_t conv_stride_d", "int32_t conv_stride_h", "int32_t conv_stride_w",
+                                "int32_t conv_pad_d", "int32_t conv_pad_h", "int32_t conv_pad_w"});
+    expectSourceDoesNotContain(source_root / "Utilities/Expression/ExecutionPlanner.cpp",
+                               {"int32_t conv_stride_d", "int32_t conv_stride_h", "int32_t conv_stride_w",
+                                "int32_t conv_pad_d", "int32_t conv_pad_h", "int32_t conv_pad_w"});
+    expectSourceDoesNotContain(source_root / "Utilities/Expression/StageBuilders.cpp",
+                               {"int32_t conv_stride_d", "int32_t conv_stride_h", "int32_t conv_stride_w",
+                                "int32_t conv_pad_d", "int32_t conv_pad_h", "int32_t conv_pad_w"});
     expectSourceDoesNotContain(source_root / "Utilities/Expression/CompiledEquation.h",
                                {"int32_t conv_stride_d", "int32_t conv_stride_h", "int32_t conv_stride_w",
                                 "int32_t conv_pad_d", "int32_t conv_pad_h", "int32_t conv_pad_w"});

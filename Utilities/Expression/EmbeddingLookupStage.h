@@ -1,8 +1,9 @@
 #pragma once
 
 // The embedding lookup stage family: its compiled payload and its stamped stage. The kernels are
-// Utilities/TensorOperations/Embedding/EmbeddingKernels.{h,cu}; the stamped stage's definitions, the stamp function and
-// the payload's answers are EmbeddingLookupStage.cpp.
+// Utilities/TensorOperations/Embedding/EmbeddingKernels.{h,cu}; compiling (EquationCompiler::compileEmbeddingLookup,
+// with its fused epilogue), the stamped stage's definitions, the stamp function and the payload's answers are
+// EmbeddingLookupStage.cpp.
 
 #include <cstdint>
 #include <memory>
@@ -32,6 +33,7 @@ struct CompiledEmbeddingLookup : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 

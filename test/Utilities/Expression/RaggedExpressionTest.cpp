@@ -444,56 +444,6 @@ Tensor runExpressionOutput(const Expression& expression,
     return plan.output(output_name);
 }
 
-std::vector<float> denseRowByRowCausalConv1d(const std::vector<float>& packed_values,
-                                             const std::vector<uint64_t>& offsets,
-                                             const Tensor& gpu_filter,
-                                             uint64_t max_total_values,
-                                             uint64_t input_channels,
-                                             uint64_t output_channels,
-                                             uint64_t kernel_width,
-                                             uint64_t dilation,
-                                             float inactive_sentinel,
-                                             Stream& stream,
-                                             uint64_t groups = 1) {
-    std::vector<float> packed_output(max_total_values * output_channels, inactive_sentinel);
-    const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::causal(kernel_width, 1, static_cast<int32_t>(dilation));
-    const Expression dense_input_expr = Expression::input("dense_input", DataType::FP32, DataType::FP32);
-    const Expression dense_filter_expr = Expression::input("dense_filter", DataType::FP32, DataType::FP32);
-    const Expression dense_output_expr =
-        Expression::conv1d(dense_input_expr, dense_filter_expr, spatial, DataType::FP32, DataType::FP32, groups);
-
-    for (size_t row = 0; row + 1 < offsets.size(); ++row) {
-        const uint64_t begin = offsets[row];
-        const uint64_t end = offsets[row + 1];
-        const uint64_t width = end - begin;
-        if (width == 0) {
-            continue;
-        }
-        std::vector<float> ncw(input_channels * width, 0.0F);
-        for (uint64_t c = 0; c < input_channels; ++c) {
-            for (uint64_t t = 0; t < width; ++t) {
-                ncw[c * width + t] = packed_values[(begin + t) * input_channels + c];
-            }
-        }
-        Tensor gpu_row = makeGpuTensor<float>({1, input_channels, width}, ncw, stream);
-        Tensor gpu_row_output = runExpressionOutput(dense_output_expr,
-                                                    {{"dense_input", gpu_row}, {"dense_filter", gpu_filter}},
-                                                    "dense_output",
-                                                    stream);
-        const std::vector<float> row_output = copyToCpuValues(gpu_row_output, stream);
-        if (row_output.size() != output_channels * width) {
-            throw std::runtime_error("denseRowByRowCausalConv1d output size mismatch.");
-        }
-        for (uint64_t t = 0; t < width; ++t) {
-            for (uint64_t k = 0; k < output_channels; ++k) {
-                packed_output[(begin + t) * output_channels + k] = row_output[k * width + t];
-            }
-        }
-    }
-    return packed_output;
-}
-
-
 Tensor runBackwardOutput(const Expression& forward_expression,
                          const std::unordered_map<std::string, Tensor>& inputs,
                          const std::string& wrt_name,
@@ -1308,6 +1258,57 @@ TEST(RaggedExpression, OrdinarySoftmaxCompilerConsumesExtentAndAutodiffUsesDedic
             }
             EXPECT_EQ(backward_softmax_stages, 1u);
         }
+    }
+}
+
+// A requested output that is a ragged Softmax backward must have its dY produced before it, as a dependency would.
+// Scaling the forward makes dY a computed value (3 * dy) rather than an input. Until patch 1949 the requested-output
+// path of the planner did not emit that operand (only the dependency path did), so the stage referenced a value no
+// earlier stage produced.
+TEST(RaggedExpression, RequestedSoftmaxBackwardOutputEmitsComputedGradientFirst) {
+    for (bool logarithmic : {false, true}) {
+        SCOPED_TRACE(logarithmic ? "log_softmax" : "softmax");
+        const RaggedExpression ragged = RaggedExpression::input("x", makeDescriptor(DataType::FP32, {2, 3}, 3, 9));
+        const RaggedExpression transformed = logarithmic ? ragged.log_softmax() : ragged.softmax();
+        const Expression scaled = transformed.getValues() * Expression::constantScalar(3.0);
+
+        PhysicalOutputs forward = Expression::outputs({{"y", scaled}}).physicalOutputs();
+        resolveRaggedBackwardTestDTypes(forward, DataType::UINT32);
+        PhysicalOutputs backward = buildBackwardOutputsWithForwardValueRequirements(
+                                       forward,
+                                       {"x.values"},
+                                       std::unordered_map<std::string, std::string>{{"y", "dy"}},
+                                       std::unordered_map<std::string, DataType>{{"y", DataType::FP32}},
+                                       std::unordered_map<std::string, std::vector<uint64_t>>{
+                                           {"x.values", {9, 2, 3}},
+                                           {"x.offsets", {4}},
+                                       })
+                                       .outputs;
+        resolveRaggedBackwardTestDTypes(backward, DataType::UINT32);
+
+        std::vector<PhysicalExecutionStage> stages;
+        ASSERT_NO_THROW(stages = EquationCompiler::splitAtReductionBoundaries(backward));
+
+        std::set<uint32_t> produced;
+        for (uint32_t slot = 0; slot < backward.expr->numInputs(); ++slot) {
+            produced.insert(slot);
+        }
+        size_t backward_softmax_stages = 0;
+        for (size_t i = 0; i < stages.size(); ++i) {
+            const PhysicalExecutionStage& stage = stages[i];
+            for (uint32_t value_id : stage.input_value_ids) {
+                EXPECT_TRUE(produced.contains(value_id))
+                    << "stage " << i << " (" << executionStageKindName(stage.kind) << ") reads value " << value_id
+                    << " before any stage produces it";
+            }
+            for (const CompiledStageOutput& output : stage.outputs) {
+                produced.insert(output.value_id);
+            }
+            if (stage.kind == PhysicalExecutionStage::Kind::Softmax && stage.input_value_ids.size() == 3u) {
+                ++backward_softmax_stages;
+            }
+        }
+        EXPECT_EQ(backward_softmax_stages, 1u);
     }
 }
 

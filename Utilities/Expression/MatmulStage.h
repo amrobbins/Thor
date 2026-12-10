@@ -3,8 +3,10 @@
 // The matmul stage family: GEMM and its fused epilogues, forward and backward, run through cuBLASLt
 // (Utilities/TensorOperations/GpuMatrixMultiply: CublasKernel, CublasMatrixMultiply's epilogue plans, and the bucketed
 // GEMM for packed ragged rows). It holds the compiled payload, the built (stamp-local) kernel state and its key, and
-// the stamped stage. Building (StampedEquation::buildMatmul), the stamped stage's definitions, its runtime scales and
-// logical-work accounting, the stamp functions and the payload's answers are MatmulStage.cpp.
+// the stamped stage. Compiling (EquationCompiler::compileMatmul), building (StampedEquation::buildMatmul), the stamped
+// stage's definitions, its runtime scales and logical-work accounting, the stamp functions and the payload's answers
+// are MatmulStage.cpp. A row-by-column plain MATMUL is stamped as StampedBatchedDot (BatchedDot.h), defined inline
+// here.
 
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/StampedStage.h"
+#include "Utilities/TensorOperations/GpuMatrixMultiply/BatchedDot.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/BucketedCublasGemm.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 
@@ -127,6 +130,10 @@ struct CompiledMatmul : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    [[nodiscard]] bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                  size_t input_idx,
+                                                  const StridedSpan& span) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 struct MatmulCacheKey {
@@ -235,7 +242,7 @@ class StampedMatmul final : public StampedStage {
     // The plan binds a stage it runs on its own stream to that stream's scratch (StageScratch).
     void bindScratchToStream(const Stream& scratch_stream) const override { workspace.bindToStream(scratch_stream); }
     void privatizeScratchForGraphCapture() const override { workspace.privatize("matmul_graph_capture"); }
-    void runOn(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const override;
+    void runOnWithRuntimeScalars(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const override;
 
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 
@@ -320,6 +327,35 @@ class StampedMatmul final : public StampedStage {
     const std::optional<Tensor> beta_device_scratch;
     const std::optional<Tensor> alpha_host_scratch;
     const std::optional<Tensor> beta_host_scratch;
+};
+
+// A plain MATMUL whose matrices are a row by a column (M = N = 1), stamped as Thor's batched dot product
+// (BatchedDot.h) instead of cuBLASLt. The operands are the matmul's own spans; the output is its dense tensor.
+class StampedBatchedDot final : public StampedStage {
+   public:
+    static constexpr StampedStageKind kStageKind = StampedStageKind::BatchedDot;
+    [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
+
+    StampedBatchedDot(const BatchedDotPlan& plan,
+                      const StridedSpan& lhs,
+                      const StridedSpan& rhs,
+                      const Tensor& output,
+                      const Stream& stream)
+        : plan(plan), lhs(lhs), rhs(rhs), output(output), stream(stream) {}
+
+    void run() { runOn(stream); }
+    void runOn(Stream& run_stream) const override { launchBatchedDot(plan, lhs, rhs, output, run_stream); }
+
+    uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
+    Tensor getOutputTensor() const { return output; }
+    [[nodiscard]] const BatchedDotPlan& getPlan() const { return plan; }
+
+   private:
+    const BatchedDotPlan plan;
+    const StridedSpan lhs;
+    const StridedSpan rhs;
+    Tensor output;
+    Stream stream;
 };
 
 }  // namespace ThorImplementation

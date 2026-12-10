@@ -77,7 +77,8 @@ void bind_instance_norm(nb::module_& m) {
         network : thor.Network
             Network the layer should be added to.
         feature_input : thor.Tensor
-            Input feature tensor with API dimensions [C, spatial...]. The runtime batch dimension is added by stamping.
+            Input feature tensor with channels-last API dimensions [spatial..., C]. The runtime batch dimension is added
+            by stamping.
         epsilon : float, default 1e-5
             Positive numerical-stability epsilon.
         parameter_data_type : thor.DataType, default thor.DataType.fp32

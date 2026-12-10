@@ -1,7 +1,8 @@
 #pragma once
 
 // The in-place RoPE stage family: its compiled payload and its stamped stage. The kernel is InPlaceRopeKernel.{h,cu};
-// the stamp function and the payload's answers are InPlaceRopeStage.cpp.
+// compiling (EquationCompiler::compileInPlaceRope), the stamp function and the payload's answers are
+// InPlaceRopeStage.cpp.
 
 #include <cstdint>
 #include <memory>
@@ -41,6 +42,7 @@ struct CompiledInPlaceRope : public CompiledStagePayload {
                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
     [[nodiscard]] uint64_t stageFlops(const CompiledExecutionStage& stage,
                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const override;
+    void stampStage(StageStampRequest& request) const override;
 };
 
 class StampedInPlaceRope final : public StampedStage {

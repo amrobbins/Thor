@@ -17,7 +17,8 @@ namespace ThorImplementation {
  * This layer will serialize processing of each input by synchronizing all streams with stream[0] when multiple connections are present, for
  * compatibility with cuDNN.
  *
- * Batch Normalization supports rank-2 [N,C], rank-4 [N,C,H,W], or rank-5 [N,C,D,H,W] input tensors.
+ * Batch Normalization supports rank-2 [N, C], rank-4 [N, H, W, C], or rank-5 [N, D, H, W, C] input tensors: channels-last,
+ * each channel normalized over every other axis.
  *
  * Full-capacity training batches use live batch statistics and update scale, bias, and running statistics. Validation, inference-only
  * execution, and partial-capacity training batches use the fixed running statistics. A partial-capacity training batch still propagates dx,
@@ -91,9 +92,6 @@ class BatchNormalization : public TrainableLayer {
 
     unsigned int batchSize = 0;
     unsigned int numChannels = 0;
-    unsigned int depth = 0;
-    unsigned int height = 0;
-    unsigned int width = 0;
     size_t cudnnTensorRank = 4;
 
     double exponentialRunningAverageFactor;

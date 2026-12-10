@@ -26,6 +26,7 @@ Useful focused runs:
 ./build-release/thor_fused_kernel_census --family=broadcast
 ./build-release/thor_fused_kernel_census --family=mixed
 ./build-release/thor_fused_kernel_census --family=indexed
+./build-release/thor_fused_kernel_census --family=take_along_axis_backward
 ./build-release/thor_fused_kernel_census --case=product_bf16
 ./build-release/thor_fused_kernel_census --list-cases
 ```
@@ -146,9 +147,152 @@ The default suite covers:
 - strided-alias controls for aligned and misaligned view offsets, awkward row widths, non-unit inner stride, and unusual outer row stride;
 - a genuine `TAKE_ALONG_AXIS` gather control that remains index-aware;
 - a `TAKE_ALONG_AXIS` runtime gather control that must remain on the scalar/index-mapped path;
+- `TAKE_ALONG_AXIS`'s gradient (the `take_along_axis_backward` family, see below) at shapes from real models;
 - representative fused tiled-transpose cases as a regression control for the previous performance suite.
 
-The timed plans are required to contain exactly one production `FusedKernel` stage. If a case starts lowering through another operation family or multiple stages, the census fails rather than silently timing a different workload.
+The timed plans are required to contain exactly one production `FusedKernel` stage (for `take_along_axis_backward`,
+exactly one `TakeAlongAxisBackward` stage). If a case starts lowering through another operation family or multiple stages, the census fails rather than silently timing a different workload.
+
+## TAKE_ALONG_AXIS's gradient (`take_along_axis_backward`)
+
+The gradient of `source.takeAlongAxis(indices, axis)` for `source` is its own stage and kernel
+(`TakeAlongAxisBackwardKernel.cu`), not a fused one. Each case compiles the forward, then the backward the way autodiff
+builds it (`FusedEquation::compileBackward({"source"}, "dy")`), stamps it with `source`, `indices` and `dy`, and times
+its one `TakeAlongAxisBackward` stage. `source` is bound because the backward binds every forward input; it is never
+read, so its compulsory bytes are 0.
+
+The kernel has three paths that give the same bits (`TakeAlongAxisBackwardPath`). K is the source's length on the
+gather axis, J the indices' length on it, and a fiber is one line of the tensor along that axis.
+
+- **Compare** (one launch): every result element compares the J indices of its fiber, so a fiber costs K x J. For short
+  index axes.
+- **FiberWalk** (zero the result, then one thread a fiber walks its J entries in order): a fiber costs K + J, however
+  its indices repeat. For long index axes.
+  - An FP32 result is summed in place: two launches.
+  - A narrower result keeps its FP32 sums in scratch, four bytes an entry of the indices (the stage's `StageScratch`),
+    and a third launch stores each sum converted once. J must fit an element: 65535 for FP16 / BF16, 255 for FP8.
+- **BlockSums** (one launch): the fiber walk with the sums in shared memory. A block of 128 threads owns as many
+  consecutive fibers as fit 48 KB of FP32 sums (12288 / K, at most 128), walks each in one thread, and stores them
+  all converted once. No zeroing launch, no scratch, any J for any result type. Needs K <= 12288.
+  - On the last axis a block's elements are consecutive: outside the block, memory is only read and written in
+    order, four entries a load and 16 bytes a store.
+  - Along another axis (the `block_sums_rows` kernel) a block's fibers are consecutive inner positions of one outer
+    position, so its part of the result is K rows of that many elements, and each entry is a load of its own (a
+    warp's are consecutive). With an inner of at least a 64-byte line of the result, a block's rows are whole
+    lines: the fibers that fit rounded down to lines, or, where fewer than a line fit (K over 768 for FP32, 384 for
+    FP16 / BF16, 192 for FP8), a line of fibers and only as many of the K rows as fit, the launch in tiles along
+    the gather axis and each tile's blocks reading all the entries. In the twelfth census (log 106) that was 1.13x
+    (BF16, 3 tiles) and 1.07x (FP32, 2 tiles) ahead of blocks owning the few whole fibers that fit, whose rows are
+    parts of lines; those are no longer built.
+
+`chooseTakeAlongAxisBackwardPath` leaves Compare when J >= 4, K >= 64, K x J >= 512 and the result has at least 2^20
+elements (or 2^16 with K x J >= 2^14). It then picks BlockSums for a last-axis gather with K <= 12288 (a block holds a
+fiber or more); for a gather along another axis whose inner is at least a 64-byte line of the result in at most
+32 tiles (any K up to 12288 for FP32 and FP16 / BF16, 6144 for FP8); and for one with a shorter inner where a block
+owns at least 2 fibers and 512 elements, in rows that are whole 16-byte stores or the whole inner. Else FiberWalk
+if the result is FP32 or J fits its elements, else Compare. The bounds come from the `_compare` / `_walk` /
+`_block` rows below, run on an RTX 5090 on 2026-12-08 to 2026-12-10 (logs 93, 95, 100, 101 and 106 to 113). On
+the last axis past K = 4096 BlockSums was ahead by 1.2x to 2.3x in the eighteenth and nineteenth censuses: `k6144`
+(2 fibers a block) by 64 and by 1024; `k8192` and `k12288` (one a block) by 64 and by 1024, and `t4096_k12288`,
+whose result is past the device's cache. Along a
+middle axis BlockSums was ahead of the FiberWalk on every shape of the twelfth to seventeenth censuses, by 1.15x to
+9.9x: up to 32 tiles, by 64 indices and by 1024, with each fiber's own indices and with shared ones, and on an
+inner of 2, 4, 8, 16 and 24. By 64 indices its time is the same for either pattern and at the memory rate. By 1024
+in tiles it is 360 to 490 GB/s: a launch in tiles walks every entry once a tile, and that is its time; the walk's
+is 1.6x to 3.1x longer.
+
+A launch in tiles runs tile by tile: the tile is the grid's second axis, `grid_y`. The fifteenth census ran with the
+tiles of a block of fibers next to one another in a one-axis grid instead; its rows in tiles were 4% to 39% slower
+than the fourteenth's, and none faster, so the grid went back (log 109).
+
+A BlockSums walker loads 32 entries together (16 with 64-bit indices), in 16-byte loads of indices and gradients:
+each group of loads costs it about one trip to memory, however early it is issued, so the groups are as few as the
+registers allow. It walks the entries four at a time: the four elements
+read together, repeats among the four resolved in order, the four results stored together. A last-axis FiberWalk into
+an FP32 result adds its packets the same way.
+
+The BlockSums launch asks the driver for as much shared memory a multiprocessor as the device has
+(`cudaSharedmemCarveoutMaxShared`), so that as many blocks as can be are on one at once.
+
+The walk's threads go out a warp a block under 65,536 fibers and 256 a block from there, and on a last-axis gather
+each reads four entries a load.
+
+- **Indices** (`CensusIndexPattern`), the same for every slot:
+  - `Random`: each entry drawn independently, so fibers repeat elements and leave others unnamed;
+  - `DistinctPerFiber`: each fiber the first J of its own permutation of the K elements (what top-k and argsort give);
+  - `DistinctSharedAcrossInner`: one such draw per outer position, shared by every inner position (whole tokens of
+    `[B, S, H]` selected along S), so neighbouring fibers store to neighbouring elements;
+  - `OneElement`: every entry names element 0, the most a fiber can repeat.
+- **`dy`** is random in [-1, 1]: the walk skips an exact-zero gradient, so zeros would flatter it. Other inputs stay
+  zero.
+- **Row metadata:** from `describeTakeAlongAxisBackwardLaunch`, the kernel's own description of the launch it makes.
+  `kernel_name` is `take_along_axis_backward<...>`, `take_along_axis_backward_fiber_walk<...>`,
+  `take_along_axis_backward_block_sums<...>` or, along an axis that is not the last,
+  `take_along_axis_backward_block_sums_rows<...>`. A BlockSums row's `selected_path` is
+  `block_sums_last_axis_f<n>_sm<m>` for n fibers a block (n x K x 4 bytes of dynamic shared memory, which
+  `static_shared_bytes` does not count) and m such blocks on a multiprocessor at once by the occupancy calculation
+  (the device's limit, not what ran), then `_entry_packets` and the store as below; its grid is blocks of 128
+  threads. Along another axis it is `block_sums_inner_runs_f<n>_sm<m>`, or `..._f<n>_r<rows>_t<tiles>_sm<m>` for a
+  launch in tiles (`grid_y`) of that many of the K rows, whose blocks hold n x rows x 4 bytes. Otherwise
+  `selected_path` is
+  `last_axis` (inner == 1) or `inner_runs`, then `_packet_store` or `_element_store`, and `_wide_positions` when a
+  thread's placement needs 64 bits, with `fiber_walk_` in front on that path and `_entry_packets` after the axis when
+  the walk reads four entries a load. On the FiberWalk path the grid, block, registers, local and shared bytes are the
+  walk's (one thread a fiber; `block_x` is 32 under 65,536 fibers, so they spread over the device, else 256), and the
+  store columns describe the zeroing launch.
+- **Bytes:** `compulsory_bytes` counts the indices, the gradient and the result once; `compulsory_gb_s` is the rate
+  against memory, and the J = 1 rows show what the device reaches. `effective_bytes` charges J index reads per result
+  element plus the gradient and the result once. That is the Compare path's work; it is kept for both paths so their
+  rows compare, and on a FiberWalk row it reads as the compare work the walk replaced.
+
+Rows on the path the kernel chooses:
+
+| case | shape | what it stands for |
+|---|---|---|
+| `label_pick_bf16_t4096_v32000`, `_v50257` | `[4096, V]`, J = 1, last axis | a loss picking each token's label logit |
+| `moe_top2_fp32_t104832_e64`, `moe_top8_...` (UINT32 and UINT64) | `[104832, 64]`, J = 2 / 8, distinct | a router gathering its top-k scores |
+| `last_token_bf16_b128_s819_h512` | `[128, 819, 512]`, J = 1, axis 1 | last-token pooling (inner = 512) |
+| `token_select_bf16_b128_s819_h512_k64` | `[128, 819, 512]`, J = 64, axis 1, shared across H | keeping 64 whole tokens of 819 |
+| `token_select_random_bf16_b128_s819_h512_k64` | the same, every entry independent | scattered elements (what the walk stored one at a time), and some repeats |
+| `permutation_fp32_t8192_w256`, `_w1024`, `permutation_bf16_t8192_w1024` | `[8192, W]`, J = K = W, distinct | a gather by a whole permutation (argsort) |
+| `random_fp32_t8192_w256`, `_w1024`, `random_bf16_t8192_w1024` | `[8192, W]`, J = K = W, independent | about a third of the entries repeat an element |
+
+The `random_fp32_t8192_w256` / `_w1024` and `token_select_random_...` rows hold the indices the rows named
+`permutation_fp32_...` and `token_select_bf16_...` held before 2026-12-09 (log 92), when every row's indices were
+independent draws.
+
+Rows named `take_along_axis_bw_both_<shape>_compare`, `..._walk` and `..._block` force one path each on the same shape:
+`[T, K]` gathered by J on the last axis, and `[B, K, 512]` along the middle axis. The middle-axis shapes come with
+each fiber's own indices and, named `_shared`, with one draw for all the inner positions of an outer position (the
+walk's best case). `b8_k256`, `b64_k256` and `b512_k256` are results of 2^20 elements, one inside the device's
+cache and one past it, a line of whose fibers fits a block whole; the `k819` shapes are in 3 tiles (BF16) and 2
+(FP32). `b32_k2048` and `b16_k4096` are in 6 and 11 tiles, by 64 indices and by 1024; `b8_k8192` is in 22 and
+`b4_k12288` in 32, by 64 indices and by 256 and 1024. `b2048_k256_h16`, `b4096_k256_h8`, `b8192_k256_h4`, `b16384_k256_h2` and `b1024_k819_h24`
+have an inner shorter than a line, with 16, 8, 4, 2 and 8 fibers a block.
+The last-axis `t..._k2048` and `t..._k4096` shapes are past K = 1024, where a BlockSums block owns
+6 and 3 fibers: two on results of 2^22 and 2^23 elements, and `fp32_t16384_k2048_j256` on one of 2^25, with four times
+the fibers (there the FiberWalk's element accesses no longer stay in the device's cache, and it is 3x behind). `fp32_t8192_k1024_j64`, `_j256` and `_j1024` are one shape at three index counts: the differences between
+their rows are the cost of the steps alone.
+
+A BlockSums launch runs in waves: a multiprocessor holds two 48 KB blocks (three of 32 KB), so 340 (or 510) blocks
+run at once on an RTX 5090, each for the same time, and the launch takes as many waves as its blocks need, the last
+one however few blocks it has. `[8192, 1024]` is 683 blocks: two waves and 3 blocks. `fp32_t8160_k1024_j1024` is the
+same gather with 680: 76.7 us against 99.0 in the nineteenth census (log 113), 23% of the time for 0.4% of the
+fibers. Two full waves are at the memory rate (1,307 GB/s); the third, of 3 blocks, costs its walk.
+
+Smaller blocks do not make a wave larger. The twentieth census (log 114) forced BlockSums into blocks of 40 KB of
+sums where the launch's own are 48 KB: three of those would fit the 128 KB of shared memory NVIDIA's tuning guide
+gives a multiprocessor of this architecture, and two fit the 100 KB the occupancy calculation answers with. Two ran:
+`bf16_b16_k4096_h512_j1024`, whose time is its waves, took 265.7 us in 13 tiles against 242.8 in 11 (188 expected of
+three at once, 268 of two). `[8192, 1024]` by 1024 went from 99.8 to 94.9 us and `[16384, 2048]` by 256 from 123.7
+to 117.4, which is its last wave filling; by 64 it did not move. The rows and the scope's option that made them are
+gone again (patch 2049).
+
+- With distinct indices they sit around the choice's bounds (J 4 / 8 / 32, K 64 / 128 / 512 / 4096, K x J 512, and
+  2^16, 2^18 and 2^20 result elements, the small ones with long fibers and with short) and well inside them. A bound is
+  right where the two rows of a pair cross.
+- The `..._random` and `..._one_element` pairs are a BF16 result's repeats: independent draws, every entry naming one
+  element, and more indices than source elements. The walk's time should not depend on them.
 
 ## FUSED-GATE regression invariant
 

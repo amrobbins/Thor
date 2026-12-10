@@ -46,12 +46,17 @@ constexpr uint32_t totalElementCount = batchSize * featureCount;
 constexpr float layerAndInstanceNormEpsilon = 1.0e-5f;
 constexpr float batchNormEpsilon = 1.0e-4f;
 
+// InstanceNorm and BatchNormalization are channels-last: element (batch, spatial position, channel).
+uint32_t channelsLastIndex(uint64_t batch, uint64_t channel, uint64_t spatial) {
+    return static_cast<uint32_t>((batch * spatialElementCount + spatial) * channelCount + channel);
+}
+
 vector<float> makeInputValues() {
     vector<float> values(totalElementCount);
     for (uint32_t batch = 0; batch < batchSize; ++batch) {
         for (uint32_t channel = 0; channel < channelCount; ++channel) {
             for (uint32_t spatial = 0; spatial < spatialElementCount; ++spatial) {
-                const uint32_t index = (batch * channelCount + channel) * spatialElementCount + spatial;
+                const uint32_t index = channelsLastIndex(batch, channel, spatial);
                 values[index] = 1.0f + 0.75f * static_cast<float>(batch) + 1.25f * static_cast<float>(channel) +
                                 0.5f * static_cast<float>(spatial) +
                                 0.125f * static_cast<float>(channel * spatial);
@@ -92,9 +97,9 @@ vector<uint64_t> inputDimensions(NormalizationKind kind) {
         case NormalizationKind::LAYER_NORM:
             return {featureCount};
         case NormalizationKind::INSTANCE_NORM:
-            return {channelCount, spatialElementCount};
+            return {spatialElementCount, channelCount};
         case NormalizationKind::BATCH_NORMALIZATION:
-            return {channelCount, spatialElementCount, 1};
+            return {spatialElementCount, 1, channelCount};
     }
     return {};
 }
@@ -259,8 +264,7 @@ BackwardReference computeBackwardReference(NormalizationKind kind) {
                 vector<uint64_t> elementIndices(spatialElementCount);
                 vector<uint64_t> parameterIndices(spatialElementCount, channel);
                 for (uint64_t spatial = 0; spatial < spatialElementCount; ++spatial) {
-                    elementIndices[spatial] =
-                        (batch * channelCount + channel) * spatialElementCount + spatial;
+                    elementIndices[spatial] = channelsLastIndex(batch, channel, spatial);
                 }
                 accumulateNormalizedGroup(inputValues,
                                           incomingErrorValues,
@@ -280,7 +284,7 @@ BackwardReference computeBackwardReference(NormalizationKind kind) {
             parameterIndices.reserve(batchSize * spatialElementCount);
             for (uint64_t batch = 0; batch < batchSize; ++batch) {
                 for (uint64_t spatial = 0; spatial < spatialElementCount; ++spatial) {
-                    elementIndices.push_back((batch * channelCount + channel) * spatialElementCount + spatial);
+                    elementIndices.push_back(channelsLastIndex(batch, channel, spatial));
                     parameterIndices.push_back(channel);
                 }
             }

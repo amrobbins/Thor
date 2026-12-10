@@ -28,6 +28,7 @@
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/ReshapeSinking.h"
 #include "bindings/python/src/core/cast.h"
 
 namespace nb = nanobind;
@@ -615,8 +616,11 @@ DynamicExpressionBuild callBuildCallableForContext(nb::callable callable,
 
     PhysicalTensorMap usedInputs = selectNamedTensors(inputs, actualInputNames, "expression input");
 
+    // Compiled through sinkReshapesInUserExpression, so a pointwise op after a reshape of a matmul's result (the
+    // activation appended above included) can fold into the GEMM; serializedDefinition stays as the user wrote it.
     return DynamicExpressionBuild{
-        .equation = std::make_shared<FusedEquation>(FusedEquation::compile(serializedDefinition->outputs, stream.getGpuNum())),
+        .equation = std::make_shared<FusedEquation>(FusedEquation::compile(
+            ThorImplementation::sinkReshapesInUserExpression(serializedDefinition->outputs, usedInputs), stream.getGpuNum())),
         .stamp_inputs = usedInputs,
         .tensor_scalar_inputs = {},
         .preallocated_outputs = outputs,

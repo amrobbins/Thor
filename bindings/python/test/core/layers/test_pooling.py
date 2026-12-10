@@ -8,8 +8,8 @@ def _net():
 
 
 def _chw(c, h, w, dtype=thor.DataType.fp16):
-    # API tensor: NCHW without batch => [C, H, W]
-    return thor.Tensor([c, h, w], dtype)
+    # API tensor: channels-last without batch => [H, W, C]
+    return thor.Tensor([h, w, c], dtype)
 
 
 def test_pooling_constructs_valid_max():
@@ -59,7 +59,7 @@ def test_pooling_rejects_rank_not_3():
     n = _net()
     x = thor.Tensor([32, 32], thor.DataType.fp16)  # rank 2
 
-    with pytest.raises(ValueError, match=r"must be a 3D NCHW tensor"):
+    with pytest.raises(ValueError, match=r"must be a 3D channels-last tensor"):
         thor.layers.Pooling(n, x, thor.layers.Pooling.Type.max, 2, 2)
 
 
@@ -165,7 +165,7 @@ def test_pooling_getters_round_trip_max_no_padding():
 
     # For effH=32, windowH=2, stride=2 => (32-2)//2 + 1 = 16
     # For effW=32, windowW=3, stride=4 => (32-3)//4 + 1 = 8
-    assert out_dims == [8, 16, 8]
+    assert out_dims == [16, 8, 8]
 
 
 def test_pooling_getters_round_trip_average_with_padding():
@@ -198,4 +198,4 @@ def test_pooling_getters_round_trip_average_with_padding():
 
     # effH = 5 + 2*1 = 7 => (7-3)//1 + 1 = 5
     # effW = 5 + 2*2 = 9 => (9-3)//1 + 1 = 7
-    assert out_dims == [3, 5, 7]
+    assert out_dims == [5, 7, 3]

@@ -31,11 +31,13 @@ __device__ float toFloat(T value) {
     }
 }
 
-// errorOutput = errorInput * scale[c] * rsqrt(runningVariance[c] + epsilon) over an [N, C, spatial] tensor (spatial
-// is 1 for [N, C]). Each thread converts 16 bytes: one division pair places its first element at (spatial position,
-// channel), and the rest are carries. The channel's scale and inverse standard deviation load (and the rsqrt runs) once
-// per channel the thread touches, which for 4D / 5D inputs is once per thread. The arithmetic order is the one of the
-// per-element kernel this replaces, so the results are the same bits.
+// errorOutput = errorInput * factor[c], factor[c] = scale[c] * rsqrt(runningVariance[c] + epsilon), over a channels-last
+// tensor, [rows, C] in memory ([N, C], [N, H, W, C] or [N, D, H, W, C]). Each thread converts one 16-byte packet of E
+// elements, so a block covers S = 256 * E consecutive elements, which touch W = min(C, S) consecutive channels (wrapping
+// at C). The block first puts those W factors in shared memory, with coalesced loads and one rsqrt per channel per
+// block rather than one per element; element o of the block (o < S) then reads window entry o % W, the window starting
+// at the channel of the block's first element. When W is a multiple of E (C a multiple of the packet, or C >= S) a
+// packet's factors are one aligned run of the window, read with 16-byte shared-memory loads.
 template <typename T, typename IndexT, bool VECTOR>
 __global__ void __launch_bounds__(256) batchNormalizationInferenceBackwardKernel(const T* __restrict__ errorInput,
                                                                                  T* __restrict__ errorOutput,
@@ -43,20 +45,28 @@ __global__ void __launch_bounds__(256) batchNormalizationInferenceBackwardKernel
                                                                                  const float* __restrict__ runningVariance,
                                                                                  float epsilon,
                                                                                  IndexT numChannels,
-                                                                                 IndexT spatialElements,
                                                                                  IndexT totalElements) {
     constexpr int E = 16 / static_cast<int>(sizeof(T));
-    const IndexT first = (static_cast<IndexT>(blockIdx.x) * 256 + threadIdx.x) * E;
+    constexpr int S = 256 * E;
+    __shared__ __align__(16) float factor[S];
+
+    const IndexT blockFirst = static_cast<IndexT>(blockIdx.x) * S;
+    const int window = numChannels < static_cast<IndexT>(S) ? static_cast<int>(numChannels) : S;
+    const IndexT windowChannel = blockFirst % numChannels;
+    const IndexT channelsBeforeWrap = numChannels - windowChannel;
+    for (int i = threadIdx.x; i < window; i += 256) {
+        const IndexT index = static_cast<IndexT>(i);
+        const IndexT channel = index < channelsBeforeWrap ? windowChannel + index : index - channelsBeforeWrap;
+        factor[i] = scale[channel] * rsqrtf(runningVariance[channel] + epsilon);
+    }
+    __syncthreads();
+
+    const int offset = static_cast<int>(threadIdx.x) * E;
+    const IndexT first = blockFirst + offset;
     if (first >= totalElements) {
         return;
     }
     const int count = totalElements - first < static_cast<IndexT>(E) ? static_cast<int>(totalElements - first) : E;
-
-    const IndexT row = first / spatialElements;
-    IndexT position = first - row * spatialElements;
-    IndexT channel = row % numChannels;
-    float channelScale = scale[channel];
-    float inverseStandardDeviation = rsqrtf(runningVariance[channel] + epsilon);
 
     alignas(16) T values[E];
     if (VECTOR && count == E) {
@@ -70,19 +80,28 @@ __global__ void __launch_bounds__(256) batchNormalizationInferenceBackwardKernel
         }
     }
 
+    // Every read stays inside the window, so the tail packet may read all E factors.
+    alignas(16) float packetFactor[E];
+    int entry = offset % window;
+    if (window % E == 0) {
+#pragma unroll
+        for (int e = 0; e < E; e += 4) {
+            *reinterpret_cast<float4*>(packetFactor + e) = *reinterpret_cast<const float4*>(factor + entry + e);
+        }
+    } else {
+#pragma unroll
+        for (int e = 0; e < E; ++e) {
+            packetFactor[e] = factor[entry];
+            if (++entry == window) {
+                entry = 0;
+            }
+        }
+    }
+
 #pragma unroll
     for (int e = 0; e < E; ++e) {
         if (e < count) {
-            if (e > 0 && ++position == spatialElements) {
-                position = 0;
-                if (++channel == numChannels) {
-                    channel = 0;
-                }
-                channelScale = scale[channel];
-                inverseStandardDeviation = rsqrtf(runningVariance[channel] + epsilon);
-            }
-            const float gradient = toFloat(values[e]) * channelScale * inverseStandardDeviation;
-            values[e] = ThorLowPrecision::castToStorage<T>(gradient);
+            values[e] = ThorLowPrecision::castToStorage<T>(toFloat(values[e]) * packetFactor[e]);
         }
     }
 
@@ -129,7 +148,7 @@ void validate(const Tensor& errorInput,
     const std::vector<uint64_t> dimensions = errorInput.getDimensions();
     THOR_THROW_IF_FALSE(dimensions.size() == 2 || dimensions.size() == 4 ||
                         dimensions.size() == 5);
-    THOR_THROW_IF_FALSE(dimensions.at(1) == numChannels);
+    THOR_THROW_IF_FALSE(dimensions.back() == numChannels);  // channels-last
     THOR_THROW_IF_FALSE(errorInput.getTotalNumElements() >= 1);
 }
 
@@ -140,7 +159,6 @@ void launchIndexed(const Tensor& errorInput,
                    const Tensor& runningVariance,
                    float epsilon,
                    uint32_t numChannels,
-                   uint64_t spatialElements,
                    uint64_t blocks,
                    Stream stream) {
     batchNormalizationInferenceBackwardKernel<T, IndexT, VECTOR><<<static_cast<uint32_t>(blocks), 256, 0, stream.getStream()>>>(
@@ -150,7 +168,6 @@ void launchIndexed(const Tensor& errorInput,
         runningVariance.getMemPtr<float>(),
         epsilon,
         static_cast<IndexT>(numChannels),
-        static_cast<IndexT>(spatialElements),
         static_cast<IndexT>(errorInput.getTotalNumElements()));
 }
 
@@ -161,7 +178,6 @@ void launchTyped(const Tensor& errorInput,
                  const Tensor& runningVariance,
                  float epsilon,
                  uint32_t numChannels,
-                 uint64_t spatialElements,
                  Stream stream) {
     constexpr uint64_t elementsPerThread = 16 / sizeof(T);
     const uint64_t totalElements = errorInput.getTotalNumElements();
@@ -174,17 +190,17 @@ void launchTyped(const Tensor& errorInput,
     if (narrow) {
         if (vector) {
             launchIndexed<T, uint32_t, true>(errorInput, errorOutput, scale, runningVariance, epsilon, numChannels,
-                                             spatialElements, blocks, stream);
+                                             blocks, stream);
         } else {
             launchIndexed<T, uint32_t, false>(errorInput, errorOutput, scale, runningVariance, epsilon, numChannels,
-                                              spatialElements, blocks, stream);
+                                              blocks, stream);
         }
     } else if (vector) {
         launchIndexed<T, uint64_t, true>(errorInput, errorOutput, scale, runningVariance, epsilon, numChannels,
-                                         spatialElements, blocks, stream);
+                                         blocks, stream);
     } else {
         launchIndexed<T, uint64_t, false>(errorInput, errorOutput, scale, runningVariance, epsilon, numChannels,
-                                          spatialElements, blocks, stream);
+                                          blocks, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -205,12 +221,6 @@ void launchBatchNormalizationInferenceBackward(const Tensor& errorInput,
              epsilon,
              numChannels,
              stream);
-    const std::vector<uint64_t> dimensions = errorInput.getDimensions();
-    uint64_t spatialElements = 1;
-    for (uint64_t dimensionIndex = 2; dimensionIndex < dimensions.size();
-         ++dimensionIndex) {
-        spatialElements *= dimensions.at(dimensionIndex);
-    }
 
     ScopedGpu scopedGpu(errorInput.getPlacement().getDeviceNum());
     switch (errorInput.getDataType()) {
@@ -221,7 +231,6 @@ void launchBatchNormalizationInferenceBackward(const Tensor& errorInput,
                                runningVariance,
                                static_cast<float>(epsilon),
                                numChannels,
-                               spatialElements,
                                stream);
             return;
         case DataType::FP16:
@@ -231,7 +240,6 @@ void launchBatchNormalizationInferenceBackward(const Tensor& errorInput,
                                 runningVariance,
                                 static_cast<float>(epsilon),
                                 numChannels,
-                                spatialElements,
                                 stream);
             return;
         case DataType::BF16:
@@ -241,7 +249,6 @@ void launchBatchNormalizationInferenceBackward(const Tensor& errorInput,
                                        runningVariance,
                                        static_cast<float>(epsilon),
                                        numChannels,
-                                       spatialElements,
                                        stream);
             return;
         default:

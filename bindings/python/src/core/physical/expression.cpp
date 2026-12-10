@@ -1027,7 +1027,11 @@ Shorthand for ``self.transpose()``.
         "output_dtype"_a.none() = nb::none(),
         "compute_dtype"_a.none() = nb::none(),
         "dilation_h"_a = 1,
-        "dilation_w"_a = 1);
+        "dilation_w"_a = 1,
+        R"nbdoc(
+2D convolution (cross-correlation) of channels-last tensors: ``x`` is [N, H, W, C], ``w`` is [K, R, S, C] and the
+result is [N, H_out, W_out, K]. ``padding`` is (top, bottom, left, right).
+)nbdoc");
 
     expr.def_static(
         "conv3d",
@@ -1056,7 +1060,11 @@ Shorthand for ``self.transpose()``.
         "pad_w"_a = 0,
         "output_dtype"_a.none() = nb::none(),
         "compute_dtype"_a.none() = nb::none(),
-        "groups"_a = 1);
+        "groups"_a = 1,
+        R"nbdoc(
+3D convolution (cross-correlation) of channels-last tensors: ``x`` is [N, D, H, W, C], ``w`` is [K, T, R, S, C / groups]
+and the result is [N, D_out, H_out, W_out, K].
+)nbdoc");
 
     expr.def_static(
         "matmul",

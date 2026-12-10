@@ -17,7 +17,7 @@ def test_smoke():
     print(f'thor git version: {thor.__git_version__}')
 
     n = Network("smoke_network")
-    ni = NetworkInput(n, "smoke_input", [3, 100, 100], data_type=DataType.fp16)
+    ni = NetworkInput(n, "smoke_input", [100, 100, 3], data_type=DataType.fp16)
     conv = Convolution2d(
         n,
         ni.get_feature_output(),

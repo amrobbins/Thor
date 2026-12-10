@@ -434,7 +434,7 @@ def _uniform_frame_indices(num_frames: int, num_samples: int) -> np.ndarray:
     return np.rint(np.linspace(0, num_frames - 1, num_samples)).astype(np.int64)
 
 
-def _video_to_cthw_fp16(video_path: Path, *, clip_frames: int, image_size: int) -> np.ndarray:
+def _video_to_thwc_fp16(video_path: Path, *, clip_frames: int, image_size: int) -> np.ndarray:
     from PIL import Image  # type: ignore
 
     frames = _decode_video_rgb_frames(video_path)
@@ -455,19 +455,18 @@ def _video_to_cthw_fp16(video_path: Path, *, clip_frames: int, image_size: int) 
         arr = (arr - mean) / std
         processed_frames.append(arr)
 
-    # Thor Convolution3d expects per-example tensor dimensions [C, D, H, W]
-    # without batch; D is the temporal clip dimension.
+    # Thor Convolution3d expects channels-last per-example tensor dimensions
+    # [D, H, W, C] without batch; D is the temporal clip dimension.
     t_h_w_c = np.stack(processed_frames, axis=0)
-    c_t_h_w = np.transpose(t_h_w_c, (3, 0, 1, 2))
-    return np.ascontiguousarray(c_t_h_w, dtype=np.float16)
+    return np.ascontiguousarray(t_h_w_c, dtype=np.float16)
 
 
 def _ucf101_manifest_path(cache_root: Path) -> Path:
-    return cache_root / f"ucf101_subset_{UCF101_3D_CLIP_FRAMES}x{UCF101_3D_IMAGE_SIZE}_cthw_fp16_manifest.json"
+    return cache_root / f"ucf101_subset_{UCF101_3D_CLIP_FRAMES}x{UCF101_3D_IMAGE_SIZE}_thwc_fp16_manifest.json"
 
 
 def _ucf101_dataset_path(cache_root: Path) -> Path:
-    return cache_root / f"ucf101_subset_indexed_v3_{UCF101_3D_CLIP_FRAMES}x{UCF101_3D_IMAGE_SIZE}_cthw_fp16"
+    return cache_root / f"ucf101_subset_indexed_v4_{UCF101_3D_CLIP_FRAMES}x{UCF101_3D_IMAGE_SIZE}_thwc_fp16"
 
 
 def _ucf101_split_manifest_path(cache_root: Path) -> Path:
@@ -486,7 +485,7 @@ def _ucf101_base_manifest(*, dataset_path: Path, split_manifest_path: Path, clas
         "train_examples": train_examples,
         "validate_examples": validate_examples,
         "test_examples": test_examples,
-        "example_shape": [3, UCF101_3D_CLIP_FRAMES, UCF101_3D_IMAGE_SIZE, UCF101_3D_IMAGE_SIZE],
+        "example_shape": [UCF101_3D_CLIP_FRAMES, UCF101_3D_IMAGE_SIZE, UCF101_3D_IMAGE_SIZE, 3],
         "label_shape": [len(class_names)],
         "dataset_path": str(dataset_path),
         "split_manifest_path": str(split_manifest_path),
@@ -509,7 +508,7 @@ def _read_ucf101_manifest_if_valid(cache_root: Path):
         "image_size": UCF101_3D_IMAGE_SIZE,
         "dtype": "fp16",
         "max_videos_per_class": UCF101_3D_MAX_VIDEOS_PER_CLASS,
-        "example_shape": [3, UCF101_3D_CLIP_FRAMES, UCF101_3D_IMAGE_SIZE, UCF101_3D_IMAGE_SIZE],
+        "example_shape": [UCF101_3D_CLIP_FRAMES, UCF101_3D_IMAGE_SIZE, UCF101_3D_IMAGE_SIZE, 3],
     }
     if any(manifest.get(key) != value for key, value in expected.items()):
         return None
@@ -540,7 +539,7 @@ def _ucf101_dataset_chunks(split_items, *, num_classes: int, chunk_size: int = 8
         chunk = split_items[start:start + chunk_size]
         examples = np.stack(
             [
-                _video_to_cthw_fp16(
+                _video_to_thwc_fp16(
                     video_path,
                     clip_frames=UCF101_3D_CLIP_FRAMES,
                     image_size=UCF101_3D_IMAGE_SIZE,
@@ -586,7 +585,7 @@ def _ensure_ucf101_3d_dataset():
     dataset = write_dense_indexed_dataset(
         dataset_path=dataset_path,
         tensor_shapes={
-            "examples": [3, UCF101_3D_CLIP_FRAMES, UCF101_3D_IMAGE_SIZE, UCF101_3D_IMAGE_SIZE],
+            "examples": [UCF101_3D_CLIP_FRAMES, UCF101_3D_IMAGE_SIZE, UCF101_3D_IMAGE_SIZE, 3],
             "labels": [len(class_names)],
         },
         data_type=thor.DataType.fp16,
@@ -625,7 +624,7 @@ def _ucf101_3d_data(*, batch_size: int):
         dataset_path=Path(manifest["dataset_path"]),
         split_manifest_path=Path(manifest["split_manifest_path"]),
         batch_size=batch_size,
-        dataset_name="ucf101_subset_cthw_fp16_video",
+        dataset_name="ucf101_subset_thwc_fp16_video",
         randomize_train=True,
         device_storage="off",
     )
@@ -674,7 +673,7 @@ def _build_c3d_ucf101(name: str, *, num_classes: int, clip_frames: int, image_si
     assert clip_frames >= 16, "C3D integration test expects temporal depth >= 16"
     assert image_size >= 112, "C3D integration test expects spatial size >= 112"
     network = thor.Network(name)
-    examples = thor.layers.NetworkInput(network, "examples", [3, clip_frames, image_size, image_size], dtype)
+    examples = thor.layers.NetworkInput(network, "examples", [clip_frames, image_size, image_size, 3], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [num_classes], dtype)
 
     x = examples.get_feature_output()
@@ -774,7 +773,7 @@ def _build_r2plus1d_ucf101(name: str, *, num_classes: int, clip_frames: int, ima
     assert clip_frames >= 16, "R(2+1)D integration test expects temporal depth >= 16"
     assert image_size >= 112, "R(2+1)D integration test expects spatial size >= 112"
     network = thor.Network(name)
-    examples = thor.layers.NetworkInput(network, "examples", [3, clip_frames, image_size, image_size], dtype)
+    examples = thor.layers.NetworkInput(network, "examples", [clip_frames, image_size, image_size, 3], dtype)
     labels = thor.layers.NetworkInput(network, "labels", [num_classes], dtype)
 
     x = examples.get_feature_output()
@@ -837,7 +836,7 @@ def _run_full_ucf101_3d_model_training(model_builder, *, model_name: str, capfd)
         assert len(data.splits.train) >= UCF101_3D_BATCH_SIZE, "UCF101 3D train split unexpectedly has no full batch"
         assert len(data.splits.validate) >= UCF101_3D_BATCH_SIZE, "UCF101 3D validation split unexpectedly has no full batch"
         assert manifest["num_classes"] == manifest["label_shape"][0]
-        assert manifest["example_shape"][1] == UCF101_3D_CLIP_FRAMES
+        assert manifest["example_shape"][0] == UCF101_3D_CLIP_FRAMES
 
         network = model_builder(
             f"python_integration_{model_name}_ucf101_3d_full",

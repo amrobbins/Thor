@@ -7,9 +7,9 @@ using namespace Thor;
 using namespace std;
 using json = nlohmann::json;
 
-TEST(UtilityApiLayers, InstanceNormDerivesChannelCountFromFirstFeatureDimension) {
+TEST(UtilityApiLayers, InstanceNormDerivesChannelCountFromLastFeatureDimension) {
     Network network("instance_norm_default_config");
-    Tensor input(DataType::FP16, {8, 16, 16});
+    Tensor input(DataType::FP16, {16, 16, 8});
 
     InstanceNorm layer = InstanceNorm::Builder().network(network).featureInput(input).build();
 
@@ -26,7 +26,7 @@ TEST(UtilityApiLayers, InstanceNormDerivesChannelCountFromFirstFeatureDimension)
 
 TEST(UtilityApiLayers, InstanceNormAcceptsOneDimensionalSpatialInput) {
     Network network("instance_norm_1d_spatial");
-    Tensor input(DataType::BF16, {8, 32});
+    Tensor input(DataType::BF16, {32, 8});
 
     InstanceNorm layer = InstanceNorm::Builder().network(network).featureInput(input).epsilon(1.0e-4).build();
 
@@ -44,26 +44,26 @@ TEST(UtilityApiLayers, InstanceNormRejectsBadInputShape) {
 
 TEST(UtilityApiLayers, InstanceNormRejectsReducedPrecisionChannelCountsUnsupportedByCudnnPrimaryEngines) {
     Network network("instance_norm_bad_cudnn_contract");
-    Tensor fp16BadChannels(DataType::FP16, {4, 32});
+    Tensor fp16BadChannels(DataType::FP16, {32, 4});
     EXPECT_THROW(InstanceNorm::Builder().network(network).featureInput(fp16BadChannels).build(), std::invalid_argument);
 
-    Tensor bf16BadChannels(DataType::BF16, {4, 32});
+    Tensor bf16BadChannels(DataType::BF16, {32, 4});
     EXPECT_THROW(InstanceNorm::Builder().network(network).featureInput(bf16BadChannels).build(), std::invalid_argument);
 }
 
 TEST(UtilityApiLayers, InstanceNormRejectsUnsupportedDtypes) {
     Network network("instance_norm_bad_dtype");
-    Tensor intInput(DataType::INT32, {8, 16, 16});
+    Tensor intInput(DataType::INT32, {16, 16, 8});
     EXPECT_THROW(InstanceNorm::Builder().network(network).featureInput(intInput).build(), std::invalid_argument);
 
-    Tensor fpInput(DataType::FP16, {8, 16, 16});
+    Tensor fpInput(DataType::FP16, {16, 16, 8});
     EXPECT_THROW(InstanceNorm::Builder().network(network).featureInput(fpInput).parameterDataType(DataType::FP16).build(),
                  std::invalid_argument);
 }
 
 TEST(UtilityApiLayers, InstanceNormArchitectureJsonContainsParameters) {
     Network network("instance_norm_architecture");
-    Tensor input(DataType::FP32, {8, 32, 32});
+    Tensor input(DataType::FP32, {32, 32, 8});
 
     InstanceNorm layer = InstanceNorm::Builder().network(network).featureInput(input).build();
     json arch = layer.architectureJson();

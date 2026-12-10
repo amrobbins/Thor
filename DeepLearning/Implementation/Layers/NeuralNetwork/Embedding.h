@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/EmbeddingTableBackward.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/SparseRowGradient.h"
 #include "DeepLearning/Implementation/Layers/TrainableLayer.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
@@ -80,10 +81,8 @@ class Embedding final : public TrainableLayer {
     std::vector<uint32_t> raggedCurrentValidExampleCounts;
     std::vector<bool> raggedBatchCardinalitySet;
     std::vector<Event> raggedOffsetsReadyEvents;
-    std::optional<SparseRowGradient> weightsSparseGradient;
-    std::shared_ptr<PreparedEmbeddingSparseGradient> weightsSparseGradientProducer;
-    std::optional<CapturedEmbeddingSparseGradient> weightsSparseGradientCapturedGraph;
-    std::optional<CudaGraphExecutable> weightsSparseGradientGraphExecutable;
+    // The trainable weights' backward; null when the layer doesn't train.
+    std::unique_ptr<EmbeddingTableBackward> weightsBackward;
 };
 
 }  // namespace ThorImplementation

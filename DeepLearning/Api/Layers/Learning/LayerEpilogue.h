@@ -2,11 +2,14 @@
 
 #include <optional>
 #include "DeepLearning/Implementation/Tensor/TensorDescriptor.h"
+#include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/Expression.h"
 
+#include <exception>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Thor {
@@ -121,6 +124,89 @@ class LayerEpilogue {
         }
     }
 
+    // FullyConnected, Attention and RMSNorm compute their output folded to [rows, features] (the matmul's, or RMSNorm's
+    // [rows, hidden]). On a dense input they reshape it to the public shape and run the epilogue there, as written; the
+    // epilogue must keep that shape. Compiling the layer's expression through sinkReshapesBelowPointwiseOps then moves
+    // a pointwise epilogue back onto the fold, where an added tensor lowers into the GEMM, and leaves any other on the
+    // public shape. A ragged input's packed values have no dense public shape: these layers run its epilogue on them and
+    // accept only a pointwise one, as Transpose and Activation do.
+
+    // The epilogue's first node whose op is not pointwise (isPointwiseOp), or nullptr when every op is.
+    [[nodiscard]] static const ThorImplementation::ExprNode* firstNonPointwiseNode(
+        const ThorImplementation::ExpressionDefinition& definition) {
+        if (definition.outputs.expr == nullptr) {
+            throw std::invalid_argument("Layer epilogue expression must have a backing expression graph.");
+        }
+        for (const ThorImplementation::ExprNode& node : definition.outputs.expr->nodes) {
+            if (!ThorImplementation::isPointwiseOp(node.op)) {
+                return &node;
+            }
+        }
+        return nullptr;
+    }
+
+    // For an epilogue on a ragged input, which the layer runs on the packed values.
+    static void validatePointwise(const ThorImplementation::ExpressionDefinition& definition, const std::string& layerType) {
+        const ThorImplementation::ExprNode* node = firstNonPointwiseNode(definition);
+        if (node != nullptr) {
+            const ThorImplementation::ExprOpInfo* info = ThorImplementation::findExprOpInfo(node->op);
+            throw std::invalid_argument(layerType +
+                                        " epilogue must be pointwise on a ragged input: the layer runs it on the packed values, "
+                                        "where an op that uses axes or shape would act on the wrong axes. It contains " +
+                                        std::string(info != nullptr ? info->external_name : "an unknown op") + ".");
+        }
+    }
+
+    // The epilogue must give back the shape it is given, since the layer's output keeps it. Every input (the primary and
+    // each auxiliary) has the output's shape, outputDims, batch included.
+    static void validateShapePreserving(const ThorImplementation::ExpressionDefinition& definition,
+                                        const std::vector<uint64_t>& outputDims,
+                                        const std::string& layerType) {
+        if (definition.outputs.expr == nullptr || definition.outputs.outputs.size() != 1) {
+            throw std::invalid_argument(layerType + " epilogue expression must have exactly one output and a backing graph.");
+        }
+        std::unordered_map<std::string, std::vector<uint64_t>> inputDims;
+        for (const ThorImplementation::NamedInput& input : definition.outputs.expr->inputs) {
+            inputDims.emplace(input.name, outputDims);
+        }
+        std::vector<uint64_t> resultDims;
+        try {
+            resultDims = ThorImplementation::inferOutputDims(definition.outputs, inputDims).front();
+        } catch (const std::exception& e) {
+            throw std::invalid_argument(layerType + " epilogue must keep the output's shape " + dimsString(outputDims) + ": " +
+                                        e.what());
+        }
+        if (resultDims != outputDims) {
+            throw std::invalid_argument(layerType + " epilogue must keep the output's shape: it maps " + dimsString(outputDims) +
+                                        " to " + dimsString(resultDims) + ".");
+        }
+    }
+
+    // The batch a layer checks its epilogue with when it is built, before the batch is known: 2, not 1, so an epilogue
+    // that drops or squeezes the batch axis does not pass as keeping the shape. Placement checks again with the real one.
+    static constexpr uint64_t kBuildCheckBatchSize = 2;
+
+    // The check a folding layer (FullyConnected, Attention, RMSNorm) makes when it is built or deserialized, and again
+    // when it is placed: pointwise on a ragged input; otherwise keeping outputDims, the public shape with the batch.
+    static void validateForFoldingLayer(const ThorImplementation::ExpressionDefinition& definition,
+                                        bool raggedInput,
+                                        const std::vector<uint64_t>& outputDims,
+                                        const std::string& layerType) {
+        if (raggedInput) {
+            validatePointwise(definition, layerType);
+        } else {
+            validateShapePreserving(definition, outputDims, layerType);
+        }
+    }
+
+    [[nodiscard]] static std::vector<uint64_t> withBuildCheckBatch(const std::vector<uint64_t>& dimsWithoutBatch) {
+        std::vector<uint64_t> dims;
+        dims.reserve(dimsWithoutBatch.size() + 1);
+        dims.push_back(kBuildCheckBatchSize);
+        dims.insert(dims.end(), dimsWithoutBatch.begin(), dimsWithoutBatch.end());
+        return dims;
+    }
+
     [[nodiscard]] static ThorImplementation::Expression expressionFromDefinition(const ThorImplementation::ExpressionDefinition& definition,
                                                                                  const std::string& inputName,
                                                                                  const std::string& outputName,
@@ -166,6 +252,16 @@ class LayerEpilogue {
         ThorImplementation::ExpressionDefinition rhsDefinition =
             makeDefinition(rhs, primaryInputName, auxiliaryInputNames, outputName, layerType);
         return ThorImplementation::canonicalize(lhsDefinition.outputs) == ThorImplementation::canonicalize(rhsDefinition.outputs);
+    }
+
+   private:
+    [[nodiscard]] static std::string dimsString(const std::vector<uint64_t>& dims) {
+        std::string text = "[";
+        for (size_t i = 0; i < dims.size(); ++i) {
+            if (i != 0) text += ", ";
+            text += std::to_string(dims[i]);
+        }
+        return text + "]";
     }
 };
 

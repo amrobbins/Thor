@@ -408,14 +408,14 @@ TEST(UtilityApiLayers, ProcessingFinishedSkipsSamePlacementOutputReadyWaitButKee
         ThorImplementation::Tensor inputGpu(
             gpuPlacement,
             ThorImplementation::TensorDescriptor(DataType::FP32, {batchSize, 3}));
-        map<string, ThorImplementation::Tensor> batchInputs{{"input", inputGpu}};
+        const Batch batchInputs(map<string, ThorImplementation::Tensor>{{"input", inputGpu}});
         map<string, ThorImplementation::Tensor> batchOutputs;
         map<string, Event> outputReadyEvents;
 
         ThorImplementation::resetSynchronizationOperationCountsForTests();
         Event processingFinished = placedNetwork->submitBatch(
             0,
-            std::move(batchInputs),
+            batchInputs,
             batchOutputs,
             outputReadyEvents,
             /*isInferenceOnly=*/true,

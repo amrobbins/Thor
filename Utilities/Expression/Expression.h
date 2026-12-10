@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <iomanip>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -19,6 +20,7 @@
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Expression/ConvolutionSpatial.h"
+#include "Utilities/Expression/ExprOp.h"
 #include "Utilities/Expression/LogicalExpressionFwd.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.h"
@@ -31,161 +33,6 @@ class Expression;
 class ExpressionInternalAccess;
 class Outputs;
 class RaggedExpression;
-
-enum class ExprOp : uint16_t {
-    INPUT = 3,
-    RUNTIME_SCALAR,
-    TENSOR_RUNTIME_SCALAR,
-    SCALAR_FP,
-    ADD,
-    SUB,
-    MUL,
-    DIV,
-    POW,
-    EQUAL,
-    NOT_EQUAL,
-    LESS,
-    LESS_EQUAL,
-    GREATER,
-    GREATER_EQUAL,
-    LOGICAL_AND,
-    LOGICAL_OR,
-    LOGICAL_NOT,
-    CAST,
-    WHERE,
-    NEG,
-    ABS,
-    CEIL,
-    FLOOR,
-    ROUND,
-    TRUNC,
-    SIN,
-    COS,
-    TAN,
-    ASIN,
-    ACOS,
-    ATAN,
-    SINH,
-    COSH,
-    ASINH,
-    ACOSH,
-    ATANH,
-    ERF,
-    ERFC,
-    ERFCX,
-    ERFINV,
-    ERFCINV,
-    TGAMMA,
-    LGAMMA,
-    DIGAMMA,
-    EXP,
-    EXPM1,
-    EXP2,
-    EXP10,
-    LN,
-    LOG1P,
-    LOG2,
-    LOG10,
-    SQRT,
-    TANH,
-    NORMCDF,
-    ROPE,
-    SOFTMAX,
-    FILL,
-    RESHAPE,
-    STRIDED_VIEW,
-    STRIDED_VIEW_BACKWARD,
-    UNSQUEEZE,
-    SQUEEZE,
-    TRANSPOSE,
-    TAKE_ALONG_AXIS,
-    MIN,
-    MAX,
-    MIN_GRAD_LEFT,
-    MIN_GRAD_RIGHT,
-    MAX_GRAD_LEFT,
-    MAX_GRAD_RIGHT,
-    MATMUL,
-    GEMM,
-    CONV2D,
-    CONV2D_BACKWARD_DATA,
-    CONV2D_BACKWARD_FILTER,
-    CONV3D,
-    CONV3D_BACKWARD_DATA,
-    CONV3D_BACKWARD_FILTER,
-    REDUCE_SUM,
-    REDUCE_PROD,
-    REDUCE_MIN,
-    REDUCE_MAX,
-    REDUCE_ARGMIN,
-    REDUCE_ARGMAX,
-    REDUCE_MIN_BACKWARD,
-    REDUCE_MAX_BACKWARD,
-    SCAN_MIN_BACKWARD,
-    SCAN_MAX_BACKWARD,
-    SEGMENTED_SCAN_MIN_BACKWARD,
-    SEGMENTED_SCAN_MAX_BACKWARD,
-    REDUCE_AVG,
-    REDUCE_NORM1,
-    REDUCE_NORM2,
-    SCAN,
-    RMSNORM,
-    LAYERNORM,
-    RMSNORM_BACKWARD_X,
-    RMSNORM_BACKWARD_SCALE,
-    ATTENTION,
-    ATTENTION_BACKWARD_Q,
-    ATTENTION_BACKWARD_K,
-    ATTENTION_BACKWARD_V,
-    ATTENTION_BACKWARD_BIAS,
-    EMBEDDING_LOOKUP,
-    CUDA_KERNEL_OUTPUT,
-    SEGMENTED_SCAN,
-    SEGMENTED_REDUCE_SUM,
-    SEGMENTED_REDUCE_MIN,
-    SEGMENTED_REDUCE_MAX,
-    RAGGED_VALUEWISE_EXTENT,
-    SEGMENTED_REDUCE_MEAN,
-    SEGMENTED_BROADCAST,
-    SEGMENTED_REDUCE_MIN_BACKWARD,
-    SEGMENTED_REDUCE_MAX_BACKWARD,
-    BROADCAST_TO,
-    REDUCE_SUM_SQUARES,
-    // Internal R11A.2 exact-prefix backward boundary. Keep new internal ops at
-    // the end so existing ExprOp numeric values remain archive-compatible.
-    RAGGED_SOFTMAX_BACKWARD,
-    // LayerNorm VJP routes; appended to keep numeric values of serialized ops stable.
-    LAYERNORM_BACKWARD_X,
-    LAYERNORM_BACKWARD_SCALE,
-    LAYERNORM_BACKWARD_BIAS,
-    // Elementwise (value, seed): the FP32 value rounded as an accumulating store into the target dtype is, given back
-    // as the FP32 value of the result (exact in the target): stochastically (up or down in magnitude with the
-    // probability of the bits dropped, the random bits a hash of the value's bits and the seed's) where Thor's
-    // stochastic-rounding setting says so for the target, to nearest otherwise. See StochasticRound.h. Appended
-    // (serialized op values stay stable).
-    STOCHASTIC_ROUND_BF16,
-    STOCHASTIC_ROUND_FP16,
-    STOCHASTIC_ROUND_FP8_E4M3,
-    STOCHASTIC_ROUND_FP8_E5M2,
-    // Thor's direct convolution for few input channels per group (DirectConv1d.h): one launch, the bias and the epilogue
-    // fused. lhs: dense x [N, C_in, W], or packed ragged values [A, C_in] through a direct RAGGED_VALUEWISE_EXTENT over
-    // device offsets (stride 1; the output keeps the rows). rhs: the filter [C_out, C_in / groups, R]. aux: the bias
-    // [C_out], or SCALAR_FP 0 for none. Geometry in ragged_conv_spatial_1d and ragged_conv1d_*, ragged capacities in
-    // ragged_runtime_* (0 for dense), the epilogue in direct_conv1d_epilogue. Appended (serialized op values stay stable).
-    DIRECT_CONV1D,
-    // Its gradients, one route each, run together by one stage (the one-launch backward kernels): dX, dW and dBias.
-    // lhs, rhs: the forward's x and filter; aux: dY (the forward output's dtype); alpha_node: the forward's bias (or its
-    // SCALAR_FP). The forward's metadata and epilogue are copied; the pre-activation is recomputed from x.
-    DIRECT_CONV1D_BACKWARD_X,
-    DIRECT_CONV1D_BACKWARD_FILTER,
-    DIRECT_CONV1D_BACKWARD_BIAS,
-    // Elementwise (value, seed, sequence), drop probability p in scalar_fp: the value times 1 / (1 - p), or 0 where
-    // the element is dropped (DropOutMask.h). The mask is a function of the element's flat row-major index in this
-    // node's own dimensions, the seed and the sequence (each an INT64 scalar, normally a tensor runtime scalar), so an
-    // evaluation anywhere (fused into any pointwise stage, forward or backward) drops the same elements. Its gradient
-    // is the same op applied to the incoming gradient. Computed in FP32. Appended (serialized op values stay stable).
-    DROPOUT,
-};
 
 // Debug/profiling provenance for physical work produced by Expression
 // autodiff. This is deliberately orthogonal to ExprOp and is not part of the
@@ -277,84 +124,6 @@ struct RotaryPositionEmbeddingOptions {
     // Defaults to false because out-of-place RoPE has benchmarked faster; set true only when memory pressure matters.
     bool allow_in_place_materialization = false;
 };
-
-inline bool isValueReductionOp(ExprOp op) {
-    return op == ExprOp::REDUCE_SUM || op == ExprOp::REDUCE_PROD || op == ExprOp::REDUCE_MIN || op == ExprOp::REDUCE_MAX ||
-           op == ExprOp::REDUCE_AVG || op == ExprOp::REDUCE_NORM1 || op == ExprOp::REDUCE_NORM2 ||
-           op == ExprOp::REDUCE_SUM_SQUARES;
-}
-
-inline bool isReductionOp(ExprOp op) {
-    return isValueReductionOp(op) || op == ExprOp::REDUCE_ARGMIN || op == ExprOp::REDUCE_ARGMAX;
-}
-
-inline bool isSoftmaxOp(ExprOp op) { return op == ExprOp::SOFTMAX || op == ExprOp::RAGGED_SOFTMAX_BACKWARD; }
-
-// Operations that terminate an ordinary fused elementwise Expression region and
-// execute as their own physical compiler stage. Keep this definition shared with
-// EquationCompiler so higher-level ownership decisions (for example CustomLayer
-// optimizer fusion) use exactly the same boundary semantics as code generation.
-inline bool isExpressionCompilerStageBoundaryOp(ExprOp op) {
-    switch (op) {
-        case ExprOp::REDUCE_SUM:
-        case ExprOp::REDUCE_PROD:
-        case ExprOp::REDUCE_MIN:
-        case ExprOp::REDUCE_MAX:
-        case ExprOp::REDUCE_ARGMIN:
-        case ExprOp::REDUCE_ARGMAX:
-        case ExprOp::REDUCE_AVG:
-        case ExprOp::REDUCE_NORM1:
-        case ExprOp::REDUCE_NORM2:
-        case ExprOp::REDUCE_SUM_SQUARES:
-        case ExprOp::SOFTMAX:
-        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
-        case ExprOp::SCAN:
-        case ExprOp::SEGMENTED_SCAN:
-        case ExprOp::SEGMENTED_REDUCE_SUM:
-        case ExprOp::SEGMENTED_REDUCE_MIN:
-        case ExprOp::SEGMENTED_REDUCE_MAX:
-        case ExprOp::SEGMENTED_REDUCE_MEAN:
-        case ExprOp::SEGMENTED_BROADCAST:
-        case ExprOp::DIRECT_CONV1D:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
-        case ExprOp::RMSNORM:
-        case ExprOp::LAYERNORM:
-        case ExprOp::RMSNORM_BACKWARD_X:
-        case ExprOp::RMSNORM_BACKWARD_SCALE:
-        case ExprOp::LAYERNORM_BACKWARD_X:
-        case ExprOp::LAYERNORM_BACKWARD_SCALE:
-        case ExprOp::LAYERNORM_BACKWARD_BIAS:
-        case ExprOp::MATMUL:
-        case ExprOp::GEMM:
-        case ExprOp::ATTENTION:
-        case ExprOp::ATTENTION_BACKWARD_Q:
-        case ExprOp::ATTENTION_BACKWARD_K:
-        case ExprOp::ATTENTION_BACKWARD_V:
-        case ExprOp::ATTENTION_BACKWARD_BIAS:
-        case ExprOp::CONV2D:
-        case ExprOp::CONV2D_BACKWARD_DATA:
-        case ExprOp::CONV2D_BACKWARD_FILTER:
-        case ExprOp::CONV3D:
-        case ExprOp::CONV3D_BACKWARD_DATA:
-        case ExprOp::CONV3D_BACKWARD_FILTER:
-        case ExprOp::REDUCE_MIN_BACKWARD:
-        case ExprOp::REDUCE_MAX_BACKWARD:
-        case ExprOp::SCAN_MIN_BACKWARD:
-        case ExprOp::SCAN_MAX_BACKWARD:
-        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
-        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
-        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
-        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
-        case ExprOp::EMBEDDING_LOOKUP:
-        case ExprOp::STRIDED_VIEW:
-        case ExprOp::CUDA_KERNEL_OUTPUT:
-            return true;
-        default:
-            return false;
-    }
-}
 
 // Validate ordinary dense broadcasting and return the target dimensions.
 // BROADCAST_TO never carries dtype conversion semantics; it only expands the
@@ -559,6 +328,8 @@ struct ExprNode {
     std::vector<uint64_t> view_dims;
     std::vector<uint64_t> view_strides;
     uint64_t view_element_offset = 0;
+    // TAKE_ALONG_AXIS_BACKWARD: the forward input's length on the gather axis; 0 on every other op.
+    uint64_t take_along_axis_source_length = 0;
     std::vector<uint64_t> squeeze_axes;
     std::vector<uint64_t> unsqueeze_axes;
     std::vector<uint64_t> fill_dims;
@@ -574,6 +345,43 @@ struct ExprNode {
     uint32_t cuda_kernel_output_index = UINT32_MAX;
     std::vector<uint32_t> cuda_kernel_input_nodes;
 };
+
+// Calls fn(uint32_t&) on every field of node that names another node of the same expression (unset ones included, as
+// UINT32_MAX), for a pass that renumbers nodes. The scalar fields are LogicalExpression's dependency kinds
+// (kScalarDependencyDescriptors); a field added there or here must be added to both. Not
+// direct_conv1d_fold_preactivation_node: it names a node of the forward expression a retained value belongs to.
+template <typename Fn>
+void forEachNodeReference(ExprNode& node, Fn&& fn) {
+    for (uint32_t* field : {&node.lhs,
+                            &node.rhs,
+                            &node.aux,
+                            &node.alpha_node,
+                            &node.beta_node,
+                            &node.matmul_epilogue_aux,
+                            &node.rope_effective_sequence_length_node,
+                            &node.rope_position_ids_node,
+                            &node.attention_seq_len_q_node,
+                            &node.attention_seq_len_kv_node,
+                            &node.attention_ragged_offset_q_node,
+                            &node.attention_ragged_offset_kv_node,
+                            &node.attention_page_table_k_node,
+                            &node.attention_page_table_v_node,
+                            &node.attention_dropout_seed_node,
+                            &node.attention_dropout_offset_node,
+                            &node.attention_descale_q_node,
+                            &node.attention_descale_k_node,
+                            &node.attention_descale_v_node,
+                            &node.attention_descale_s_node,
+                            &node.attention_scale_s_node,
+                            &node.attention_scale_o_node,
+                            &node.attention_amax_s_node,
+                            &node.attention_amax_o_node}) {
+        fn(*field);
+    }
+    for (uint32_t& input_node : node.cuda_kernel_input_nodes) {
+        fn(input_node);
+    }
+}
 
 struct NamedInput {
     enum class Kind : uint8_t {
@@ -1281,6 +1089,7 @@ class Expression {
         return scaledDotProductAttention(q, k, v, bias, q_seq_len, kv_seq_len, std::move(options));
     }
 
+    // Refused (throws): Thor's cuDNN convolutions are channels-last only and Conv1d has not moved to channels-last yet.
     [[nodiscard]] static Expression conv1d(const Expression& input,
                                            const Expression& filter,
                                            ConvolutionSpatial1d spatial = {},
@@ -1298,6 +1107,8 @@ class Expression {
                                                  uint64_t groups = 1,
                                                  const std::optional<Expression>& epilogue = std::nullopt,
                                                  std::optional<DataType> output_dtype = std::nullopt);
+    // cuDNN convolutions (cross-correlation), channels-last: input [N, spatial..., C], filter [K, taps..., C / groups],
+    // output [N, spatial_out..., K]; conv2d's spatial is (H, W), conv3d's (D, H, W).
     [[nodiscard]] static Expression conv2d(const Expression& input,
                                            const Expression& filter,
                                            ConvolutionSpatial2d spatial,
@@ -1502,7 +1313,6 @@ inline Expression Expression::gelu() const {
 }
 
 std::string formatFloatCanonical(double x);
-bool isCommutative(ExprOp op);
 std::string opName(ExprOp op);
 std::string canonicalizeNode(const PhysicalExpression& expr, uint32_t nodeIndex, std::unordered_map<uint32_t, std::string>& memo);
 std::string canonicalize(const PhysicalExpression& expr);

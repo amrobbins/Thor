@@ -144,19 +144,20 @@ uint32_t convOutputDim(uint32_t input, uint32_t stride, uint32_t filter, uint32_
     return 1 + (((input + 2 * padding) - filter) / stride);
 }
 
-uint64_t ncdhwIndex(uint64_t n, uint64_t c, uint64_t d, uint64_t h, uint64_t w, uint64_t C, uint64_t D, uint64_t H, uint64_t W) {
-    return (((n * C + c) * D + d) * H + h) * W + w;
+// Conv3d is channels-last: data [N, D, H, W, C] and filters [K, T, R, S, C/groups].
+uint64_t ndhwcIndex(uint64_t n, uint64_t c, uint64_t d, uint64_t h, uint64_t w, uint64_t C, uint64_t D, uint64_t H, uint64_t W) {
+    return (((n * D + d) * H + h) * W + w) * C + c;
 }
 
-uint64_t kcdhwIndex(uint64_t k, uint64_t c, uint64_t z, uint64_t r, uint64_t s, uint64_t C, uint64_t Z, uint64_t R, uint64_t S) {
-    return (((k * C + c) * Z + z) * R + r) * S + s;
+uint64_t ktrscIndex(uint64_t k, uint64_t c, uint64_t z, uint64_t r, uint64_t s, uint64_t C, uint64_t Z, uint64_t R, uint64_t S) {
+    return (((k * Z + z) * R + r) * S + s) * C + c;
 }
 
 uint64_t convolutionFilterIndex(
     uint64_t k, uint64_t c, uint64_t z, uint64_t r, uint64_t s, uint64_t C, uint64_t Z, uint64_t R, uint64_t S) {
     // Match cuDNN's deep-learning convention: convolution layers use cross-correlation,
-    // so the filter is addressed in natural KCDHW order.
-    return kcdhwIndex(k, c, z, r, s, C, Z, R, S);
+    // so the filter is addressed in natural (unflipped) tap order.
+    return ktrscIndex(k, c, z, r, s, C, Z, R, S);
 }
 
 vector<float> conv3dForwardReference(const vector<float>& input,
@@ -208,13 +209,13 @@ vector<float> conv3dForwardReference(const vector<float>& input,
                                         const int64_t iw = static_cast<int64_t>(ow * strideW + s) - static_cast<int64_t>(padW);
                                         if (iw < 0 || iw >= static_cast<int64_t>(W))
                                             continue;
-                                        acc += input[ncdhwIndex(n, c, id, ih, iw, C, D, H, W)] *
+                                        acc += input[ndhwcIndex(n, c, id, ih, iw, C, D, H, W)] *
                                                weights[convolutionFilterIndex(k, cLocal, z, r, s, channelsPerGroup, Z, R, S)];
                                     }
                                 }
                             }
                         }
-                        output[ncdhwIndex(n, k, od, oh, ow, K, OD, OH, OW)] = acc;
+                        output[ndhwcIndex(n, k, od, oh, ow, K, OD, OH, OW)] = acc;
                     }
                 }
             }
@@ -251,7 +252,7 @@ vector<float> conv3dErrorReference(const vector<float>& errorInput,
             for (uint64_t od = 0; od < OD; ++od) {
                 for (uint64_t oh = 0; oh < OH; ++oh) {
                     for (uint64_t ow = 0; ow < OW; ++ow) {
-                        const float dy = errorInput[ncdhwIndex(n, k, od, oh, ow, K, OD, OH, OW)];
+                        const float dy = errorInput[ndhwcIndex(n, k, od, oh, ow, K, OD, OH, OW)];
                         const uint64_t channelsPerGroup = C / groups;
                         const uint64_t outputsPerGroup = K / groups;
                         const uint64_t group = k / outputsPerGroup;
@@ -270,7 +271,7 @@ vector<float> conv3dErrorReference(const vector<float>& errorInput,
                                         const int64_t iw = static_cast<int64_t>(ow * strideW + s) - static_cast<int64_t>(padW);
                                         if (iw < 0 || iw >= static_cast<int64_t>(W))
                                             continue;
-                                        errorOutput[ncdhwIndex(n, c, id, ih, iw, C, D, H, W)] +=
+                                        errorOutput[ndhwcIndex(n, c, id, ih, iw, C, D, H, W)] +=
                                             dy * weights[convolutionFilterIndex(k, cLocal, z, r, s, channelsPerGroup, Z, R, S)];
                                     }
                                 }
@@ -331,13 +332,13 @@ vector<float> conv3dWeightGradReference(const vector<float>& input,
                                         const int64_t iw = static_cast<int64_t>(ow * strideW + s) - static_cast<int64_t>(padW);
                                         if (iw < 0 || iw >= static_cast<int64_t>(W))
                                             continue;
-                                        acc += input[ncdhwIndex(n, c, id, ih, iw, C, D, H, W)] *
-                                               errorInput[ncdhwIndex(n, k, od, oh, ow, K, OD, OH, OW)];
+                                        acc += input[ndhwcIndex(n, c, id, ih, iw, C, D, H, W)] *
+                                               errorInput[ndhwcIndex(n, k, od, oh, ow, K, OD, OH, OW)];
                                     }
                                 }
                             }
                         }
-                        grad[kcdhwIndex(k, cLocal, z, r, s, channelsPerGroup, Z, R, S)] = acc;
+                        grad[ktrscIndex(k, cLocal, z, r, s, channelsPerGroup, Z, R, S)] = acc;
                     }
                 }
             }
@@ -353,7 +354,7 @@ vector<float> conv3dBiasGradReference(const vector<float>& errorInput, uint64_t 
             for (uint64_t od = 0; od < OD; ++od)
                 for (uint64_t oh = 0; oh < OH; ++oh)
                     for (uint64_t ow = 0; ow < OW; ++ow)
-                        grad[k] += errorInput[ncdhwIndex(n, k, od, oh, ow, K, OD, OH, OW)];
+                        grad[k] += errorInput[ndhwcIndex(n, k, od, oh, ow, K, OD, OH, OW)];
     return grad;
 }
 
@@ -469,7 +470,7 @@ TEST(Convolution3dApi, PlacedSaveLoadRoundTripRestoresBf16FilterBytesAndExecutio
         Api::NetworkInput input = Api::NetworkInput::Builder()
                                       .network(network)
                                       .name("input")
-                                      .dimensions({1, 2, 2, 2})
+                                      .dimensions({2, 2, 2, 1})
                                       .dataType(DataType::BF16)
                                       .build();
         Api::Convolution3d conv = Api::Convolution3d::Builder()
@@ -502,7 +503,7 @@ TEST(Convolution3dApi, PlacedSaveLoadRoundTripRestoresBf16FilterBytesAndExecutio
         const vector<uint8_t> sourceWeightBytes = readTensorBytes(sourceWeights->getStorage().value(), sourceStream);
         const vector<uint8_t> sourceBiasBytes = readTensorBytes(sourceBiases->getStorage().value(), sourceStream);
 
-        Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(DataType::BF16, {batchSize, 1, 2, 2, 2}));
+        Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(DataType::BF16, {batchSize, 2, 2, 2, 1}));
         writeCpuTensor(featureInHost, inputValues);
         const vector<float> sourceOutput = runForward(*source.physicalInput, *source.physicalOutput, featureInHost, batchSize);
         source.placedNetwork->save(archiveDir.string(), true, false);
@@ -542,7 +543,7 @@ TEST(Convolution3dApi, PlacedSaveLoadRoundTripRestoresBf16FilterBytesAndExecutio
 TEST(Convolution3dApi, DefaultsToGeluAndExplicitNoActivationShape) {
     Api::Network defaultNetwork("conv3dDefaults");
     Api::NetworkInput defaultInput =
-        Api::NetworkInput::Builder().network(defaultNetwork).name("input").dimensions({2, 5, 6, 7}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(defaultNetwork).name("input").dimensions({5, 6, 7, 2}).dataType(DataType::FP16).build();
     Api::Convolution3d defaultConv = Api::Convolution3d::Builder()
                                          .network(defaultNetwork)
                                          .featureInput(defaultInput.getFeatureOutput().value())
@@ -554,7 +555,7 @@ TEST(Convolution3dApi, DefaultsToGeluAndExplicitNoActivationShape) {
                                          .build();
 
     ASSERT_TRUE(defaultConv.isInitialized());
-    EXPECT_EQ(defaultConv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{3, 5, 6, 7}));
+    EXPECT_EQ(defaultConv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{5, 6, 7, 3}));
     const json defaultJson = defaultConv.architectureJson();
     ASSERT_TRUE(defaultJson.contains("activation"));
     ASSERT_FALSE(defaultJson.at("activation").is_null());
@@ -564,7 +565,7 @@ TEST(Convolution3dApi, DefaultsToGeluAndExplicitNoActivationShape) {
 
     Api::Network explicitNetwork("conv3dExplicit");
     Api::NetworkInput explicitInput =
-        Api::NetworkInput::Builder().network(explicitNetwork).name("input").dimensions({2, 5, 6, 7}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(explicitNetwork).name("input").dimensions({5, 6, 7, 2}).dataType(DataType::FP16).build();
     Api::Convolution3d explicitConv = Api::Convolution3d::Builder()
                                           .network(explicitNetwork)
                                           .featureInput(explicitInput.getFeatureOutput().value())
@@ -580,7 +581,7 @@ TEST(Convolution3dApi, DefaultsToGeluAndExplicitNoActivationShape) {
                                           .noActivation()
                                           .build();
 
-    EXPECT_EQ(explicitConv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{4, 2, 3, 2}));
+    EXPECT_EQ(explicitConv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{2, 3, 2, 4}));
     const json explicitJson = explicitConv.architectureJson();
     ASSERT_TRUE(explicitJson.contains("activation"));
     EXPECT_TRUE(explicitJson.at("activation").is_null());
@@ -592,7 +593,7 @@ TEST(Convolution3dApi, ExplicitAsymmetricPaddingStrideAndDilationResolveGeometry
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
-                                  .dimensions({4, 7, 8, 9})
+                                  .dimensions({7, 8, 9, 4})
                                   .dataType(DataType::FP16)
                                   .build();
 
@@ -626,7 +627,7 @@ TEST(Convolution3dApi, ExplicitAsymmetricPaddingStrideAndDilationResolveGeometry
     EXPECT_EQ(conv.getPaddingBottom(), 0u);
     EXPECT_EQ(conv.getPaddingLeft(), 0u);
     EXPECT_EQ(conv.getPaddingRight(), 2u);
-    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{6, 4, 7, 4}));
+    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{4, 7, 4, 6}));
 
     const json j = conv.architectureJson();
     EXPECT_EQ(j.at("version").get<string>(), "1.0.0");
@@ -650,7 +651,7 @@ TEST(Convolution3dApi, SameUpperUsesCeilOutputAndPlacesOddPaddingOnPostSide) {
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
-                                  .dimensions({2, 6, 7, 8})
+                                  .dimensions({6, 7, 8, 2})
                                   .dataType(DataType::FP16)
                                   .build();
 
@@ -672,7 +673,7 @@ TEST(Convolution3dApi, SameUpperUsesCeilOutputAndPlacesOddPaddingOnPostSide) {
                                   .build();
 
     EXPECT_EQ(conv.getPaddingMode(), Api::Convolution3dPaddingMode::SAME_UPPER);
-    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{3, 3, 3, 4}));
+    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{3, 3, 4, 3}));
     EXPECT_EQ(conv.getPaddingFront(), 1u);
     EXPECT_EQ(conv.getPaddingBack(), 2u);
     EXPECT_EQ(conv.getPaddingTop(), 1u);
@@ -712,7 +713,7 @@ TEST(Convolution3dApi, ExplicitPaddingMayBeLargerThanKernel) {
     EXPECT_EQ(conv.getDepthDilation(), 2u);
     EXPECT_EQ(conv.getVerticalDilation(), 2u);
     EXPECT_EQ(conv.getHorizontalDilation(), 2u);
-    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{2, 12, 8, 10}));
+    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{12, 8, 10, 2}));
 }
 
 TEST(Convolution3dApi, RejectsInvalidEffectiveFilterAndConflictingPaddingModes) {
@@ -720,7 +721,7 @@ TEST(Convolution3dApi, RejectsInvalidEffectiveFilterAndConflictingPaddingModes) 
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
-                                  .dimensions({2, 3, 3, 3})
+                                  .dimensions({3, 3, 3, 2})
                                   .dataType(DataType::FP16)
                                   .build();
 
@@ -749,7 +750,7 @@ TEST(Convolution3dApi, RejectsInvalidEffectiveFilterAndConflictingPaddingModes) 
 TEST(Convolution3dApi, ExplicitTf32ComputeIsUserSelectableAndRequiresFp32Storage) {
     Api::Network network("conv3dTf32");
     Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({4, 6, 6, 6}).dataType(DataType::FP32).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({6, 6, 6, 4}).dataType(DataType::FP32).build();
     Api::Convolution3d conv = Api::Convolution3d::Builder()
                                   .network(network)
                                   .featureInput(input.getFeatureOutput().value())
@@ -765,7 +766,7 @@ TEST(Convolution3dApi, ExplicitTf32ComputeIsUserSelectableAndRequiresFp32Storage
 
     Api::Network fp16Network("conv3dTf32RejectFp16");
     Api::NetworkInput fp16Input =
-        Api::NetworkInput::Builder().network(fp16Network).name("input").dimensions({4, 6, 6, 6}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(fp16Network).name("input").dimensions({6, 6, 6, 4}).dataType(DataType::FP16).build();
     EXPECT_THROW((void)Api::Convolution3d::Builder()
                      .network(fp16Network)
                      .featureInput(fp16Input.getFeatureOutput().value())
@@ -784,7 +785,7 @@ TEST(Convolution3dApi, StampsAsPhysicalCustomLayerAllocatesParametersAndSerializ
     Api::Network network("conv3dStamp");
 
     Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({8, 5, 5, 5}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({5, 5, 5, 8}).dataType(DataType::FP16).build();
     shared_ptr<Api::Sgd> weightsSgd = Api::Sgd::Builder().initialLearningRate(0.01f).decay(0.0f).momentum(0.0f).build();
     shared_ptr<Api::Sgd> biasesSgd = Api::Sgd::Builder().initialLearningRate(0.02f).decay(0.0f).momentum(0.0f).build();
     Api::Convolution3d conv = Api::Convolution3d::Builder()
@@ -822,7 +823,7 @@ TEST(Convolution3dApi, StampsAsPhysicalCustomLayerAllocatesParametersAndSerializ
 
     Impl::Tensor weights = fixture.physicalConvolution->getParameter("weights")->getStorage().value();
     Impl::Tensor biases = fixture.physicalConvolution->getParameter("biases")->getStorage().value();
-    EXPECT_EQ(weights.getDimensions(), (vector<uint64_t>{8, 8, 2, 3, 2}));
+    EXPECT_EQ(weights.getDimensions(), (vector<uint64_t>{8, 2, 3, 2, 8}));
     EXPECT_EQ(biases.getDimensions(), (vector<uint64_t>{8}));
     EXPECT_EQ(weights.getDataType(), DataType::FP16);
     EXPECT_EQ(biases.getDataType(), DataType::FP16);
@@ -865,7 +866,7 @@ TEST(Convolution3dApi, ThreePassForwardBackwardWithSgdUpdatesWeightsAndBiases) {
 
     Api::Network network("conv3dThreePasses");
     Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({C, D, H, W}).dataType(dataType).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({D, H, W, C}).dataType(dataType).build();
     Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(input.getFeatureOutput().value()).build();
     Api::Convolution3d conv = Api::Convolution3d::Builder()
                                   .network(network)
@@ -894,7 +895,7 @@ TEST(Convolution3dApi, ThreePassForwardBackwardWithSgdUpdatesWeightsAndBiases) {
 
     PlacedConvolution3dFixture fixture = placeSingleConvolution3dNetwork(network, input, output, conv, batchSize, false);
     EXPECT_EQ(fixture.physicalConvolution->getParameter("weights")->getStorage().value().getDimensions(),
-              (vector<uint64_t>{K, C / groups, Z, R, S}));
+              (vector<uint64_t>{K, Z, R, S, C / groups}));
     ASSERT_TRUE(fixture.physicalConvolution->getGradientUpdateStream().has_value());
     Stream stream = fixture.physicalConvolution->getStreams()[0];
     Stream gradientStream = fixture.physicalConvolution->getGradientUpdateStream().value();
@@ -903,7 +904,7 @@ TEST(Convolution3dApi, ThreePassForwardBackwardWithSgdUpdatesWeightsAndBiases) {
     setParameterTensor(fixture.physicalConvolution->getParameter("biases"), currentBiases, stream);
     stream.synchronize();
 
-    Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, C, D, H, W}));
+    Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, D, H, W, C}));
 
     for (uint32_t pass = 0; pass < inputsByPass.size(); ++pass) {
         writeCpuTensor(featureInHost, inputsByPass[pass]);
@@ -990,7 +991,7 @@ TEST(Convolution3dApi, ArchitectureSaveLoadRoundTripPreservesConfigurationAndDes
     try {
         Api::Network network(networkName);
         Api::NetworkInput input =
-            Api::NetworkInput::Builder().network(network).name("input").dimensions({C, D, H, W}).dataType(dataType).build();
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({D, H, W, C}).dataType(dataType).build();
         Api::Convolution3d conv = Api::Convolution3d::Builder()
                                       .network(network)
                                       .featureInput(input.getFeatureOutput().value())
@@ -1044,7 +1045,7 @@ TEST(Convolution3dApi, ArchitectureSaveLoadRoundTripPreservesConfigurationAndDes
         EXPECT_EQ(j.at("num_output_channels").get<uint32_t>(), K);
         EXPECT_EQ(j.at("groups").get<uint32_t>(), groups);
         EXPECT_EQ(j.at("parameters").at("weights").at("shape").get<vector<uint64_t>>(),
-                  (vector<uint64_t>{K, C / groups, Z, R, S}));
+                  (vector<uint64_t>{K, Z, R, S, C / groups}));
         EXPECT_EQ(loadedConv->getGroups(), groups);
         EXPECT_TRUE(j.at("has_bias").get<bool>());
         EXPECT_TRUE(j.at("activation").is_null());
@@ -1056,7 +1057,7 @@ TEST(Convolution3dApi, ArchitectureSaveLoadRoundTripPreservesConfigurationAndDes
         setParameterTensor(fixture.physicalConvolution->getParameter("biases"), biasValues, stream);
         stream.synchronize();
 
-        Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, C, D, H, W}));
+        Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, D, H, W, C}));
         writeCpuTensor(featureInHost, inputValues);
 
         const vector<float> actual = runForward(*fixture.physicalInput, *fixture.physicalOutput, featureInHost, batchSize);
@@ -1079,7 +1080,7 @@ TEST(Convolution3dApi, ArchitectureSaveLoadRoundTripPreservesGeneralExplicitSpat
         Api::NetworkInput input = Api::NetworkInput::Builder()
                                       .network(network)
                                       .name("input")
-                                      .dimensions({4, 7, 8, 9})
+                                      .dimensions({7, 8, 9, 4})
                                       .dataType(DataType::FP16)
                                       .build();
         Api::Convolution3d conv = Api::Convolution3d::Builder()
@@ -1155,7 +1156,7 @@ TEST(Convolution3dApi, ArchitectureSaveLoadRoundTripPreservesSameUpperModeAndRes
         Api::NetworkInput input = Api::NetworkInput::Builder()
                                       .network(network)
                                       .name("input")
-                                      .dimensions({2, 6, 7, 8})
+                                      .dimensions({6, 7, 8, 2})
                                       .dataType(DataType::FP16)
                                       .build();
         Api::Convolution3d conv = Api::Convolution3d::Builder()
@@ -1213,7 +1214,7 @@ TEST(Convolution3dApi, DeserializeRejectsPaddingModeGeometryMismatch) {
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
-                                  .dimensions({2, 6, 7, 8})
+                                  .dimensions({6, 7, 8, 2})
                                   .dataType(DataType::FP16)
                                   .build();
 
@@ -1296,9 +1297,9 @@ TEST(Convolution3dApi, MultiInputEpilogueRunsForwardBackwardResidualAddAndUpdate
 
     Api::Network network("conv3dMultiInputEpilogueForwardBackward");
     Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({C, D, H, W}).dataType(dataType).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({D, H, W, C}).dataType(dataType).build();
     Api::NetworkInput residual =
-        Api::NetworkInput::Builder().network(network).name("residual").dimensions({K, D, H, W}).dataType(dataType).build();
+        Api::NetworkInput::Builder().network(network).name("residual").dimensions({D, H, W, K}).dataType(dataType).build();
     Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(input.getFeatureOutput().value()).build();
     Api::GradientRivet residualRivet = Api::GradientRivet::Builder().network(network).tensor(residual.getFeatureOutput().value()).build();
 
@@ -1349,8 +1350,8 @@ TEST(Convolution3dApi, MultiInputEpilogueRunsForwardBackwardResidualAddAndUpdate
     setParameterTensor(physicalConvolution->getParameter("weights"), initialWeights, stream);
     stream.synchronize();
 
-    Impl::Tensor inputHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, C, D, H, W}));
-    Impl::Tensor residualHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, K, D, H, W}));
+    Impl::Tensor inputHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, D, H, W, C}));
+    Impl::Tensor residualHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, D, H, W, K}));
     writeCpuTensor(inputHost, inputValues);
     writeCpuTensor(residualHost, residualValues);
 

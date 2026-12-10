@@ -100,16 +100,56 @@
 //   Modes: fwd; bwd (the data and the filter gradient). Its columns: active is N x W_out; width is W_out; tflops is
 //   useful multiply-adds x 2 / us; stamp_ms is the first stamp with an empty convolution-selection cache; stages is
 //   the plan's stage kinds.
+// --cudnn-graph=auto[,off,always] stamps the dense rows with cuDNN's CUDA graph replay as the library chooses it (rows
+// dense: a graph for plans that queue 20 us or more), off (rows dense_nograph) or for every plan (rows dense_graph):
+// THOR_CONVOLUTION_CUDA_GRAPH unset, 0 or 1 at stamp (ConvolutionStage.h). The _n1 and _n2 grouped cases are the
+// grouped mixing cases at batch 1 and 2, where cuDNN's per-group host time is the floor.
+// --paths=dense_fused measures cuDNN's fused convolution + bias + activation (CudnnFusedConv1dProbe.h) on the dense
+// cases: rows dense_fused, one per case, dtype, epilogue (not none), layout (nchw, Thor's; nhwc, channels-last, for
+// what that layout would get) and variant (infer: y only; train: z = conv + bias kept too). conv_us is the convolution
+// alone and fused_us the fused graph, both the winner of Thor's plan contest on rotating (cold) operands, as a stamped
+// convolution's contest times them; host_us is the fused winner's host time to queue one run. thor_us is the forward the
+// Convolution1d layer runs today, timed as the dense rows are (cold operands): the direct kernels where the layer's rule
+// takes the case (thor_engine direct: depthwise, small groups), else cuDNN's convolution then Thor's bias + activation
+// kernel (thor_engine cudnn). The nhwc rows run on NWC copies of the operands (Expression::transpose); xt_us and yt_us are those
+// transposes' times (x in, y out), what transposing around a channels-last convolution would add. max_abs_err compares
+// the fused result with Thor's, transposed back for nhwc; max_abs_y is Thor's largest |y|. plans and candidates are what
+// cuDNN listed and what built; a graph no engine takes is a row with supported 0 and the reason.
+// --paths=dense_fused_bwd measures cuDNN's gradients on the same cases and layouts (CudnnFusedConv1dProbe.h): rows
+// dense_fused_bwd, op dgrad (dx from dy) and wgrad (dw from x and dy), whose thor_us is Thor's backward without an
+// epilogue (both gradients, on the engine the layer's rule picks: thor_engine), and op dgrad_relu / dgrad_gelu (the activation's
+// backward fused into the data gradient, dz = dy * act'(z) written too for the filter and bias gradients), whose thor_us
+// is Thor's whole backward with that epilogue (dZ kernel, both gradients, the bias reduction). max_abs_err compares each
+// gradient with Thor's (transposed back for nhwc); max_abs_ref is Thor's largest |value|; host_us as for dense_fused.
+// --paths=dense_layout puts one training step of each dense case in three forms side by side (one row per case, dtype
+// and epilogue), all on cold operands:
+//   ncw    what the layer runs today on [N, C, W]: the direct kernels or cuDNN (ncw_engine, the layer's rule) and Thor's
+//          epilogue kernels. fwd (inference), train_fwd (the forward paired with a backward, with what it keeps), bwd
+//          (dX, dW, dBias).
+//   nhwc   cuDNN on [N, W, C]: the fused conv + bias + activation where an engine takes it (nhwc_fused_infer / _train),
+//          else the convolution then Thor's epilogue on [N * W, C] (nwc_epilogue_fwd_us); the backward is Thor's
+//          epilogue backward on [N * W, C] (dZ and dBias, nwc_epilogue_bwd_us; cuDNN fuses no activation backward,
+//          log 14), cuDNN's dgrad of dZ and its wgrad. A ReLU forward for training keeps only y (the derivative reads
+//          it); a GELU one keeps z. nhwc_host_us adds the three cuDNN winners' host times per step (a convolution that
+//          queues 20 us or more replays as a CUDA graph, so it is not the step's floor).
+//   nwc    Thor's own kernels on [N * W, C] with every row full: the ragged layer's path (nwc_engine: direct for
+//          depthwise, gemm_fold otherwise), what a dense [N, W, C] layer would run. Stride 1 with causal or same
+//          padding only (the ragged kernels keep each row's length); other cases leave these columns empty.
+//   step = train_fwd + bwd in each form; fwd_tbps_* = (x + w + y bytes) / fwd; best_fwd and best_step name the fastest.
+// --paths=dense_gemm times the GEMMs of a dense mixing convolution done as the ragged one is (W x X[n] into tap planes,
+// a fold to finish), the dense cases the layer does not send to the direct kernels, beside the dense rows; described
+// where it is timed. Rows dense_gemm_<compute>; the summary line adds the fold at 1.4 TB/s.
 // The padded cuDNN path of ragged convolutions (--paths=ragged: rows packed into a padded [B, C, 1, W] batch) is gone;
 // its last timings are in plans/Thor_Convolution1d_Redo_Log89 (128-tap depthwise) and Log75 (mixing). The ragged rows'
 // width and padded_us columns are 0.
 //
-// Usage: thor_conv1d_benchmark [--paths=direct,direct_dense[,layer,dense,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix]] [--dtypes=bf16,fp32] [--epilogues=bias_relu[,none,bias_gelu]]
+// Usage: thor_conv1d_benchmark [--paths=direct,direct_dense[,layer,dense,dense_gemm,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix,dense_fused,dense_fused_bwd,dense_layout]] [--dtypes=bf16,fp32] [--epilogues=bias_relu[,none,bias_gelu]]
 //            [--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window]]
 //            [--neighbors=rule[,recompute,shared]]
 //            [--max-packet=rule[,N...]] [--steps=rule[,N...]] [--min-lane=0[,N...]] [--grid-multiple=1[,X...]]
 //            [--blocks-per-sm=0[,N...|,tune]] [--plane-cap-mib=rule[,whole,N...]] [--chunk-taps=N[,N...]]
-//            [--gemm-compute=storage[,fp32]] [--contests=N] [--gemm-contest=reuse[,cold]] [--modes=fwd,bwd] [--csv=FILE]
+//            [--gemm-compute=storage[,fp32]] [--contests=N] [--gemm-contest=reuse[,cold]] [--modes=fwd,bwd] [--cudnn-graph=auto[,off,always]]
+//            [--csv=FILE]
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
@@ -119,6 +159,7 @@
 #include "Utilities/Common/PlanTemporaryArena.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/ConvolutionSpatial.h"
+#include "Utilities/Expression/CudnnFusedConv1dProbe.h"
 #include "Utilities/Expression/DirectConv1d.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
@@ -137,6 +178,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -429,6 +471,15 @@ FusedEquation compileDense(DataType dtype,
     return FusedEquation::compile(Expression::outputs({{"output", output}}).physicalOutputs(), gpu);
 }
 
+// Whether the Convolution1d layer runs a dense case on Thor's direct kernels (rule T, DirectConv1d::directKernelsPreferred):
+// depthwise to kMaxKernelWidth taps, and groups of few channels and taps. Otherwise cuDNN.
+bool layerTakesDirect(const DenseCase& c) {
+    const uint64_t cg = c.c_in / c.groups, m = c.c_out / c.groups;
+    if (cg == 1 && m == 1) return c.r <= DirectConv1d::kMaxKernelWidth;
+    return cg <= DirectConv1d::kPreferredGroupChannels && m <= DirectConv1d::kPreferredGroupChannels &&
+           std::max(cg, m) * c.r <= DirectConv1d::kPreferredGroupFilterTaps;
+}
+
 // Ragged causal conv1d: values [B*M, C_in], offsets [B+1], filter [C_out, C_in / groups, R], bias [C_out]. direct:
 // RaggedExpression::directConv1d, as the layer builds a depthwise convolution (the only form there is).
 FusedEquation compileRagged(DataType dtype, const RaggedCase& c, const std::string& epilogue, bool direct, int gpu) {
@@ -542,6 +593,7 @@ int main(int argc, char** argv) {
     constexpr uint32_t kTuneCap = std::numeric_limits<uint32_t>::max();
     std::vector<uint32_t> sm_caps = {0};
     std::string csv_path;
+    std::vector<std::string> cudnn_graphs = {"auto"};
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg.rfind("--paths=", 0) == 0) {
@@ -609,17 +661,25 @@ int main(int argc, char** argv) {
             sm_caps.clear();
             for (const std::string& item : splitList(arg.substr(16)))
                 sm_caps.push_back(item == "tune" ? kTuneCap : static_cast<uint32_t>(std::stoul(item)));
+        } else if (arg.rfind("--cudnn-graph=", 0) == 0) {
+            cudnn_graphs = splitList(arg.substr(14));
+            for (const std::string& setting : cudnn_graphs) {
+                if (setting != "auto" && setting != "off" && setting != "always") {
+                    std::fprintf(stderr, "--cudnn-graph takes auto, off and always.\n");
+                    return 2;
+                }
+            }
         } else if (arg.rfind("--csv=", 0) == 0) {
             csv_path = arg.substr(6);
         } else {
             std::fprintf(stderr,
-                         "usage: %s [--paths=direct,direct_dense[,layer,dense,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix]] [--dtypes=bf16,fp16,fp32] [--epilogues=bias_relu[,none,bias_gelu]] "
+                         "usage: %s [--paths=direct,direct_dense[,layer,dense,dense_gemm,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix,dense_fused,dense_fused_bwd,dense_layout]] [--dtypes=bf16,fp16,fp32] [--epilogues=bias_relu[,none,bias_gelu]] "
                          "[--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window]] "
                          "[--neighbors=rule[,recompute,shared]] "
                          "[--max-packet=rule[,N...]] [--steps=rule[,N...]] [--min-lane=0[,N...]] [--grid-multiple=1[,X...]] "
                          "[--blocks-per-sm=0[,N...|,tune]] [--plane-cap-mib=rule[,whole,N...]] [--chunk-taps=N[,N...]] "
                          "[--gemm-compute=storage[,fp32]] [--contests=N] [--gemm-contest=reuse[,cold]] [--modes=fwd,bwd] "
-                         "[--csv=FILE]\n",
+                         "[--cudnn-graph=auto[,off,always]] [--csv=FILE]\n",
                          argv[0]);
             return 2;
         }
@@ -691,6 +751,13 @@ int main(int argc, char** argv) {
         {"grp_c1024_g128_r3_same", 16, 1024, 2048, 1024, 3, 1, 1, 128, Padding::SAME},
         {"grp_c1024_g64_r3_same", 16, 1024, 2048, 1024, 3, 1, 1, 64, Padding::SAME},
         {"grp_c1024_g32_r3_same", 16, 1024, 2048, 1024, 3, 1, 1, 32, Padding::SAME},
+        // The grouped cases cuDNN keeps at batch 1 and 2: GPU time shrinks with N, cuDNN's per-group host time does not.
+        {"grp_c512_g8_r3_causal_n1", 1, 512, 1024, 512, 3, 1, 1, 8, Padding::CAUSAL},
+        {"grp_c512_g8_r3_causal_n2", 2, 512, 1024, 512, 3, 1, 1, 8, Padding::CAUSAL},
+        {"grp_c1024_g64_r3_same_n1", 1, 1024, 2048, 1024, 3, 1, 1, 64, Padding::SAME},
+        {"grp_c1024_g64_r3_same_n2", 2, 1024, 2048, 1024, 3, 1, 1, 64, Padding::SAME},
+        {"grp_c1024_g32_r3_same_n1", 1, 1024, 2048, 1024, 3, 1, 1, 32, Padding::SAME},
+        {"grp_c1024_g32_r3_same_n2", 2, 1024, 2048, 1024, 3, 1, 1, 32, Padding::SAME},
     };
     // Ragged: B rows of up to M values. The same convolutions as the dense causal cases.
     const std::vector<RaggedCase> ragged_cases = {
@@ -1253,7 +1320,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (contains(paths, "dense") || contains(paths, "layer") || contains(paths, "ragged_gemm") ||
+    if (contains(paths, "dense") || contains(paths, "dense_gemm") || contains(paths, "layer") || contains(paths, "ragged_gemm") ||
         contains(paths, "ragged_group_gemm") || contains(paths, "ragged_group_blocks") || contains(paths, "ragged_fold") || contains(paths, "ragged_unfold") || contains(paths, "ragged_filter") ||
         contains(paths, "ragged_mix") || contains(paths, "ragged_mix_chunked")) {
         out.row("path,case,dtype,mode,epilogue,lengths,n,c_in,c_out,r,dilation,groups,active,width,us,tbps,tflops,padded_us,"
@@ -1264,14 +1331,12 @@ int main(int argc, char** argv) {
     for (const std::string& path : {std::string("dense"), std::string("layer")}) {
         const bool layer = path == "layer";
         if (!contains(paths, path)) continue;
-        const char* row_path = layer ? "layer_dense" : "dense";
+        // The layer's rows are the direct kernels': no cuDNN, so no graph setting.
+        const std::vector<std::string> graph_settings = layer ? std::vector<std::string>{"auto"} : cudnn_graphs;
         for (const DenseCase& c : dense_cases) {
             if (!only_cases.empty() && !contains(only_cases, c.name)) continue;
             // The layer's rule (DirectConv1d::directKernelsPreferred): depthwise, and small groups of few taps.
-            const uint64_t cg = c.c_in / c.groups, m = c.c_out / c.groups;
-            const bool direct = (cg == 1 && m == 1) || (cg <= DirectConv1d::kPreferredGroupChannels && m <= DirectConv1d::kPreferredGroupChannels &&
-                                                        std::max(cg, m) * c.r <= DirectConv1d::kPreferredGroupFilterTaps);
-            if (layer && !direct) continue;
+            if (layer && !layerTakesDirect(c)) continue;
             const ConvolutionSpatial1d spatial = spatialFor(c.padding, c.w, c.r, c.stride, c.dilation);
             const uint64_t w_out = spatial.outputWidth(c.w, c.r);
             const std::vector<uint64_t> input_dims = {c.n, c.c_in, c.w};
@@ -1286,36 +1351,652 @@ int main(int argc, char** argv) {
                 for (const std::string& epilogue : epilogues) {
                     const FusedEquation forward = compileDense(dtype, spatial, c.groups, c.r, epilogue, layer, gpu);
                     for (const std::string& mode : modes) {
-                        const bool backward = mode == "bwd";
+                        for (const std::string& graph_setting : graph_settings) {
+                            const char* row_path = layer                       ? "layer_dense"
+                                                   : graph_setting == "auto"   ? "dense"
+                                                   : graph_setting == "off"    ? "dense_nograph"
+                                                                               : "dense_graph";
+                            // Read when the convolutions are stamped (timeInstances).
+                            if (graph_setting == "auto") {
+                                unsetenv("THOR_CONVOLUTION_CUDA_GRAPH");
+                            } else {
+                                setenv("THOR_CONVOLUTION_CUDA_GRAPH", graph_setting == "off" ? "0" : "1", 1);
+                            }
+                            const bool backward = mode == "bwd";
+                            std::vector<std::string> wrt = {"input", "filter"};
+                            if (epilogue != "none") wrt.push_back("bias");
+                            const std::optional<FusedEquation> backward_equation =
+                                backward ? std::optional<FusedEquation>(forward.compileBackward(wrt, std::string("doutput")))
+                                         : std::nullopt;
+                            const FusedEquation& equation = backward ? *backward_equation : forward;
+                            const uint64_t bytes = backward ? 2 * x_bytes + 2 * w_bytes + y_bytes : x_bytes + w_bytes + y_bytes;
+                            std::vector<std::unordered_map<std::string, Tensor>> input_sets;
+                            for (size_t i = 0; i < instancesFor(bytes, l2_bytes); ++i) {
+                                std::unordered_map<std::string, Tensor> set = {{"input", randomTensor(dtype, input_dims, stream)},
+                                                                               {"filter", randomTensor(dtype, filter_dims, stream)}};
+                                if (epilogue != "none") set.emplace("bias", randomTensor(dtype, {c.c_out}, stream));
+                                if (backward) set.emplace("doutput", randomTensor(dtype, output_dims, stream));
+                                input_sets.push_back(std::move(set));
+                            }
+                            stream.synchronize();
+                            const Timed timed = timeInstances(equation, backward, input_sets, stream, true);
+                            const double passes = backward ? 2.0 : 1.0;
+                            const double tbps = static_cast<double>(bytes) / (timed.us * 1e6);
+                            const double tflops = 2.0 * passes * static_cast<double>(fmas) / (timed.us * 1e6);
+                            out.row(format("%s,%s,%s,%s,%s,-,%lu,%lu,%lu,%lu,%d,%lu,%lu,%lu,%.2f,%.3f,%.2f,,%.1f,%.1f,%zu,%s",
+                                           row_path, c.name.c_str(), dtypeName(dtype), mode.c_str(), epilogue.c_str(),
+                                           c.n, c.c_in, c.c_out, c.r, c.dilation, c.groups, c.n * w_out, w_out,
+                                           timed.us, tbps, tflops, timed.host_us, timed.stamp_ms, timed.instances,
+                                           timed.stages.c_str()));
+                            summary.push_back(format("%-13s %-24s %s %s %-9s: %9.2f us, %6.3f TB/s, %7.2f TFLOP/s, host %.1f us, stamp %.0f ms",
+                                                     row_path, c.name.c_str(), dtypeName(dtype), mode.c_str(), epilogue.c_str(),
+                                                     timed.us, tbps, tflops, timed.host_us, timed.stamp_ms));
+                        }
+                        unsetenv("THOR_CONVOLUTION_CUDA_GRAPH");
+                    }
+                }
+            }
+        }
+    }
+
+    // dense_fused: cuDNN's conv + bias + activation graph against the convolution alone and Thor's two stages.
+    if (contains(paths, "dense_fused")) {
+        out.row("path,case,dtype,epilogue,layout,variant,supported,plans,candidates,conv_us,fused_us,fused_over_conv,thor_us,"
+                "xt_us,yt_us,max_abs_err,max_abs_y,thor_engine,host_us,winner");
+        for (const DenseCase& c : dense_cases) {
+            if (!only_cases.empty() && !contains(only_cases, c.name)) continue;
+            const ConvolutionSpatial1d spatial = spatialFor(c.padding, c.w, c.r, c.stride, c.dilation);
+            const uint64_t w_out = spatial.outputWidth(c.w, c.r);
+            const uint64_t cg = c.c_in / c.groups;
+            for (DataType dtype : dtypes) {
+                try {
+                    // Thor's NCW operands, and their NWC copies for the channels-last rows (Expression::transpose swaps the
+                    // last two dims: [N, C, W] to [N, W, C], the filter's [C_out, C_g, R] to [C_out, R, C_g]).
+                    const FusedEquation transpose =
+                        FusedEquation::compile(Expression::outputs({{"out", Expression::input("in", dtype, dtype).transpose()}}).physicalOutputs(), gpu);
+                    std::vector<StampedExecutionPlan> transpose_plans;
+                    const auto transposed = [&](const Tensor& t) {
+                        transpose_plans.push_back(transpose.stamp({{"in", t}}, stream));
+                        transpose_plans.back().run();
+                        stream.synchronize();
+                        return transpose_plans.back().output("out");
+                    };
+                    const Tensor x = randomTensor(dtype, {c.n, c.c_in, c.w}, stream);
+                    const Tensor w = randomTensor(dtype, {c.c_out, cg, c.r}, stream);
+                    const Tensor b = randomTensor(dtype, {c.c_out}, stream);
+                    Tensor y = randomTensor(dtype, {c.n, c.c_out, w_out}, stream);
+                    Tensor z = randomTensor(dtype, {c.n, c.c_out, w_out}, stream);
+                    const Tensor x_nwc = transposed(x);
+                    const Tensor w_nwc = transposed(w);
+                    Tensor y_nwc = randomTensor(dtype, {c.n, w_out, c.c_out}, stream);
+                    Tensor z_nwc = randomTensor(dtype, {c.n, w_out, c.c_out}, stream);
+                    // What transposing around a channels-last convolution would cost: x in, y out.
+                    const size_t x_plan = transpose_plans.size() - 2;
+                    const double xt_us = medianMicroseconds([&]() { transpose_plans[x_plan].runOn(stream); }, stream);
+                    StampedExecutionPlan y_back = transpose.stamp({{"in", y_nwc}}, stream);
+                    const double yt_us = medianMicroseconds([&]() { y_back.runOn(stream); }, stream);
+
+                    CudnnFusedConv1dProbeSpec spec;
+                    spec.n = c.n;
+                    spec.c_in = c.c_in;
+                    spec.width = c.w;
+                    spec.c_out = c.c_out;
+                    spec.kernel_width = c.r;
+                    spec.groups = c.groups;
+                    spec.spatial = spatial;
+                    spec.dtype = dtype;
+                    // The convolution alone in each layout, timed the way the fused graph is.
+                    CudnnFusedConv1dProbeResult conv_alone[2];
+                    for (const bool channels_last : {false, true}) {
+                        spec.channels_last = channels_last;
+                        spec.bias = false;
+                        spec.activation = CudnnFusedConv1dActivation::NONE;
+                        spec.keep_preactivation = false;
+                        conv_alone[channels_last ? 1 : 0] = channels_last
+                                                                ? probeCudnnFusedConv1d(spec, x_nwc, w_nwc, nullptr, y_nwc, nullptr, stream)
+                                                                : probeCudnnFusedConv1d(spec, x, w, nullptr, y, nullptr, stream);
+                    }
+                    for (const std::string& epilogue : epilogues) {
+                        if (epilogue == "none") continue;
+                        // Thor's forward today: its time as the dense rows take it, and its result on these operands.
+                        const FusedEquation thor = compileDense(dtype, spatial, c.groups, c.r, epilogue, layerTakesDirect(c), gpu);
+                        const uint64_t eb = elementBytes(dtype);
+                        const uint64_t bytes = (c.n * c.c_in * c.w + c.c_out * cg * c.r + c.n * c.c_out * w_out) * eb;
+                        std::vector<std::unordered_map<std::string, Tensor>> input_sets;
+                        for (size_t i = 0; i < instancesFor(bytes, l2_bytes); ++i) {
+                            input_sets.push_back({{"input", randomTensor(dtype, {c.n, c.c_in, c.w}, stream)},
+                                                  {"filter", randomTensor(dtype, {c.c_out, cg, c.r}, stream)},
+                                                  {"bias", randomTensor(dtype, {c.c_out}, stream)}});
+                        }
+                        stream.synchronize();
+                        const double thor_us = timeInstances(thor, false, input_sets, stream, false).us;
+                        StampedExecutionPlan thor_plan = thor.stamp({{"input", x}, {"filter", w}, {"bias", b}}, stream);
+                        thor_plan.run();
+                        const std::vector<float> thor_y = hostValues(thor_plan.output("output"), stream);
+                        double max_abs_y = 0.0;
+                        for (float v : thor_y) max_abs_y = std::max(max_abs_y, static_cast<double>(std::fabs(v)));
+
+                        for (const bool channels_last : {false, true}) {
+                            const char* layout = channels_last ? "nhwc" : "nchw";
+                            spec.channels_last = channels_last;
+                            const CudnnFusedConv1dProbeResult& conv = conv_alone[channels_last ? 1 : 0];
+                            for (const bool train : {false, true}) {
+                                spec.bias = true;
+                                spec.activation =
+                                    epilogue == "bias_gelu" ? CudnnFusedConv1dActivation::GELU : CudnnFusedConv1dActivation::RELU;
+                                spec.keep_preactivation = train;
+                                const CudnnFusedConv1dProbeResult fused =
+                                    channels_last ? probeCudnnFusedConv1d(spec, x_nwc, w_nwc, &b, y_nwc, train ? &z_nwc : nullptr, stream)
+                                                  : probeCudnnFusedConv1d(spec, x, w, &b, y, train ? &z : nullptr, stream);
+                                double max_abs_err = -1.0;
+                                if (fused.supported) {
+                                    // The fused result against Thor's, both NCW.
+                                    std::vector<float> fused_y;
+                                    if (channels_last) {
+                                        y_back.run();
+                                        fused_y = hostValues(y_back.output("out"), stream);
+                                    } else {
+                                        fused_y = hostValues(y, stream);
+                                    }
+                                    max_abs_err = 0.0;
+                                    for (size_t i = 0; i < fused_y.size(); ++i) {
+                                        max_abs_err = std::max(max_abs_err, static_cast<double>(std::fabs(fused_y[i] - thor_y[i])));
+                                    }
+                                }
+                                std::string reason = fused.supported ? fused.winner : fused.message;
+                                for (char& ch : reason) {
+                                    if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
+                                }
+                                const double ratio = conv.supported && fused.supported ? fused.us / conv.us : 0.0;
+                                out.row(format("dense_fused,%s,%s,%s,%s,%s,%d,%lld,%zu,%.2f,%.2f,%.3f,%.2f,%.2f,%.2f,%.4g,%.4g,%s,%.1f,%s",
+                                               c.name.c_str(), dtypeName(dtype), epilogue.c_str(), layout, train ? "train" : "infer",
+                                               fused.supported ? 1 : 0, static_cast<long long>(fused.plans), fused.candidates,
+                                               conv.supported ? conv.us : 0.0, fused.supported ? fused.us : 0.0, ratio, thor_us,
+                                               channels_last ? xt_us : 0.0, channels_last ? yt_us : 0.0, max_abs_err, max_abs_y,
+                                               layerTakesDirect(c) ? "direct" : "cudnn", fused.supported ? fused.host_us : 0.0,
+                                               reason.c_str()));
+                                summary.push_back(format("%-12s %-26s %s %-9s %s %-5s: conv %9.2f us, fused %9.2f us (%5.3f), Thor %9.2f us, "
+                                                         "err %.3g%s",
+                                                         "dense_fused", c.name.c_str(), dtypeName(dtype), epilogue.c_str(), layout,
+                                                         train ? "train" : "infer", conv.supported ? conv.us : 0.0,
+                                                         fused.supported ? fused.us : 0.0, ratio, thor_us, max_abs_err,
+                                                         fused.supported ? "" : (" (" + fused.message + ")").c_str()));
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    std::printf("# dense_fused %s %s: %s\n", c.name.c_str(), dtypeName(dtype), e.what());
+                }
+            }
+        }
+    }
+
+    // dense_fused_bwd: cuDNN's data and filter gradients in both layouts, and the activation's backward fused into the
+    // data gradient, against Thor's backward.
+    if (contains(paths, "dense_fused_bwd")) {
+        out.row("path,case,dtype,epilogue,layout,op,supported,plans,candidates,us,thor_us,max_abs_err,max_abs_ref,thor_engine,host_us,winner");
+        for (const DenseCase& c : dense_cases) {
+            if (!only_cases.empty() && !contains(only_cases, c.name)) continue;
+            const ConvolutionSpatial1d spatial = spatialFor(c.padding, c.w, c.r, c.stride, c.dilation);
+            const uint64_t w_out = spatial.outputWidth(c.w, c.r);
+            const uint64_t cg = c.c_in / c.groups;
+            const std::vector<uint64_t> x_dims = {c.n, c.c_in, c.w};
+            const std::vector<uint64_t> w_dims = {c.c_out, cg, c.r};
+            const std::vector<uint64_t> y_dims = {c.n, c.c_out, w_out};
+            for (DataType dtype : dtypes) {
+                try {
+                    const FusedEquation transpose =
+                        FusedEquation::compile(Expression::outputs({{"out", Expression::input("in", dtype, dtype).transpose()}}).physicalOutputs(), gpu);
+                    std::vector<StampedExecutionPlan> transpose_plans;
+                    // A transposed copy of t (the last two dims swapped), run now.
+                    const auto transposed = [&](const Tensor& t) {
+                        transpose_plans.push_back(transpose.stamp({{"in", t}}, stream));
+                        transpose_plans.back().run();
+                        stream.synchronize();
+                        return transpose_plans.back().output("out");
+                    };
+                    const auto swapLast = [](std::vector<uint64_t> dims) {
+                        std::swap(dims[1], dims[2]);
+                        return dims;
+                    };
+                    const Tensor x = randomTensor(dtype, x_dims, stream);
+                    const Tensor w = randomTensor(dtype, w_dims, stream);
+                    const Tensor b = randomTensor(dtype, {c.c_out}, stream);
+                    const Tensor dy = randomTensor(dtype, y_dims, stream);
+                    const Tensor x_nwc = transposed(x);
+                    const Tensor w_nwc = transposed(w);
+                    const Tensor dy_nwc = transposed(dy);
+
+                    // Thor's references: the backward without an epilogue (both gradients), and its time.
+                    const auto thorBackward = [&](const std::string& epilogue) {
+                        const FusedEquation forward = compileDense(dtype, spatial, c.groups, c.r, epilogue, layerTakesDirect(c), gpu);
                         std::vector<std::string> wrt = {"input", "filter"};
                         if (epilogue != "none") wrt.push_back("bias");
+                        return forward.compileBackward(wrt, std::string("doutput"));
+                    };
+                    const auto thorInputs = [&](const std::string& epilogue, const Tensor& xi, const Tensor& wi, const Tensor& dyi) {
+                        std::unordered_map<std::string, Tensor> inputs = {{"input", xi}, {"filter", wi}, {"doutput", dyi}};
+                        if (epilogue != "none") inputs.emplace("bias", b);
+                        return inputs;
+                    };
+                    const auto thorTime = [&](const FusedEquation& backward, const std::string& epilogue) {
+                        const uint64_t eb = elementBytes(dtype);
+                        const uint64_t bytes = (2 * c.n * c.c_in * c.w + 2 * c.c_out * cg * c.r + c.n * c.c_out * w_out) * eb;
+                        std::vector<std::unordered_map<std::string, Tensor>> input_sets;
+                        for (size_t i = 0; i < instancesFor(bytes, l2_bytes); ++i) {
+                            input_sets.push_back(thorInputs(epilogue, randomTensor(dtype, x_dims, stream), randomTensor(dtype, w_dims, stream),
+                                                            randomTensor(dtype, y_dims, stream)));
+                        }
+                        stream.synchronize();
+                        return timeInstances(backward, true, input_sets, stream, false).us;
+                    };
+                    const auto maxAbs = [](const std::vector<float>& values) {
+                        double m = 0.0;
+                        for (float v : values) m = std::max(m, static_cast<double>(std::fabs(v)));
+                        return m;
+                    };
+                    const auto maxAbsDiff = [](const std::vector<float>& a, const std::vector<float>& b2) {
+                        double m = 0.0;
+                        for (size_t i = 0; i < a.size() && i < b2.size(); ++i) m = std::max(m, static_cast<double>(std::fabs(a[i] - b2[i])));
+                        return m;
+                    };
+                    const auto row = [&](const std::string& epilogue, bool channels_last, const char* op, const CudnnFusedConv1dProbeResult& r,
+                                         double thor_us, double err, double ref) {
+                        std::string reason = r.supported ? r.winner : r.message;
+                        for (char& ch : reason) {
+                            if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
+                        }
+                        out.row(format("dense_fused_bwd,%s,%s,%s,%s,%s,%d,%lld,%zu,%.2f,%.2f,%.4g,%.4g,%s,%.1f,%s", c.name.c_str(),
+                                       dtypeName(dtype), epilogue.c_str(), channels_last ? "nhwc" : "nchw", op, r.supported ? 1 : 0,
+                                       static_cast<long long>(r.plans), r.candidates, r.supported ? r.us : 0.0, thor_us, err, ref,
+                                       layerTakesDirect(c) ? "direct" : "cudnn", r.supported ? r.host_us : 0.0, reason.c_str()));
+                        summary.push_back(format("%-16s %-26s %s %-9s %s %-10s: %9.2f us, Thor %9.2f us, err %.3g%s", "dense_fused_bwd",
+                                                 c.name.c_str(), dtypeName(dtype), epilogue.c_str(), channels_last ? "nhwc" : "nchw", op,
+                                                 r.supported ? r.us : 0.0, thor_us, err, r.supported ? "" : (" (" + r.message + ")").c_str()));
+                    };
+
+                    const FusedEquation thor_plain = thorBackward("none");
+                    const double thor_plain_us = thorTime(thor_plain, "none");
+                    Instance thor_plain_run = stampInstance(thor_plain, true, thorInputs("none", x, w, dy), stream);
+                    thor_plain_run.plan.run();
+                    const std::vector<float> thor_dx = hostValues(thor_plain_run.plan.output("input_grad"), stream);
+                    const std::vector<float> thor_dw = hostValues(thor_plain_run.plan.output("filter_grad"), stream);
+
+                    CudnnFusedConv1dProbeSpec spec;
+                    spec.n = c.n;
+                    spec.c_in = c.c_in;
+                    spec.width = c.w;
+                    spec.c_out = c.c_out;
+                    spec.kernel_width = c.r;
+                    spec.groups = c.groups;
+                    spec.spatial = spatial;
+                    spec.dtype = dtype;
+                    for (const bool channels_last : {false, true}) {
+                        spec.channels_last = channels_last;
+                        spec.bias = false;
+                        spec.keep_preactivation = false;
+                        spec.activation = CudnnFusedConv1dActivation::NONE;
+                        const Tensor& xl = channels_last ? x_nwc : x;
+                        const Tensor& wl = channels_last ? w_nwc : w;
+                        const Tensor& dyl = channels_last ? dy_nwc : dy;
+                        Tensor dx = randomTensor(dtype, channels_last ? swapLast(x_dims) : x_dims, stream);
+                        Tensor dw = randomTensor(dtype, channels_last ? swapLast(w_dims) : w_dims, stream);
+                        Tensor z = randomTensor(dtype, channels_last ? swapLast(y_dims) : y_dims, stream);
+                        Tensor dz = randomTensor(dtype, channels_last ? swapLast(y_dims) : y_dims, stream);
+                        // Back to NCW for the comparisons.
+                        const auto ncwValues = [&](const Tensor& t) { return hostValues(channels_last ? transposed(t) : t, stream); };
+
+                        const CudnnFusedConv1dProbeResult dgrad = probeCudnnConv1dBackwardData(spec, dyl, nullptr, wl, dx, nullptr, stream);
+                        row("none", channels_last, "dgrad", dgrad, thor_plain_us, dgrad.supported ? maxAbsDiff(ncwValues(dx), thor_dx) : -1.0,
+                            maxAbs(thor_dx));
+                        const CudnnFusedConv1dProbeResult wgrad = probeCudnnConv1dBackwardFilter(spec, xl, dyl, dw, stream);
+                        row("none", channels_last, "wgrad", wgrad, thor_plain_us, wgrad.supported ? maxAbsDiff(ncwValues(dw), thor_dw) : -1.0,
+                            maxAbs(thor_dw));
+
+                        // z = conv + bias for the activations' backward (the forward probe, no activation).
+                        spec.bias = true;
+                        const CudnnFusedConv1dProbeResult z_run = probeCudnnFusedConv1d(spec, xl, wl, &b, z, nullptr, stream);
+                        spec.bias = false;
+                        for (const std::string& epilogue : epilogues) {
+                            if (epilogue == "none") continue;
+                            const FusedEquation thor = thorBackward(epilogue);
+                            const double thor_us = thorTime(thor, epilogue);
+                            Instance thor_run = stampInstance(thor, true, thorInputs(epilogue, x, w, dy), stream);
+                            thor_run.plan.run();
+                            const std::vector<float> thor_act_dx = hostValues(thor_run.plan.output("input_grad"), stream);
+                            spec.activation = epilogue == "bias_gelu" ? CudnnFusedConv1dActivation::GELU : CudnnFusedConv1dActivation::RELU;
+                            CudnnFusedConv1dProbeResult fused;
+                            if (z_run.supported) {
+                                fused = probeCudnnConv1dBackwardData(spec, dyl, &z, wl, dx, &dz, stream);
+                            } else {
+                                fused.message = "no z: " + z_run.message;
+                            }
+                            row(epilogue, channels_last, epilogue == "bias_gelu" ? "dgrad_gelu" : "dgrad_relu", fused, thor_us,
+                                fused.supported ? maxAbsDiff(ncwValues(dx), thor_act_dx) : -1.0, maxAbs(thor_act_dx));
+                            spec.activation = CudnnFusedConv1dActivation::NONE;
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    std::printf("# dense_fused_bwd %s %s: %s\n", c.name.c_str(), dtypeName(dtype), e.what());
+                }
+            }
+        }
+    }
+
+    // dense_layout: one training step of each dense case in three forms (described at the top): what the layer runs on
+    // NCW today, cuDNN on NHWC, and Thor's own kernels on NWC (the ragged layer's path on full rows).
+    if (contains(paths, "dense_layout")) {
+        out.row("path,case,dtype,epilogue,ncw_engine,ncw_fwd_us,ncw_train_fwd_us,ncw_bwd_us,ncw_step_us,nhwc_fused_infer,"
+                "nhwc_fused_train,nhwc_conv_us,nhwc_fwd_us,nhwc_train_fwd_us,nhwc_dgrad_us,nhwc_wgrad_us,nwc_epilogue_fwd_us,"
+                "nwc_epilogue_bwd_us,nhwc_bwd_us,nhwc_step_us,nhwc_host_us,nwc_engine,nwc_fwd_us,nwc_train_fwd_us,nwc_bwd_us,"
+                "nwc_step_us,fwd_tbps_ncw,fwd_tbps_nhwc,fwd_tbps_nwc,best_fwd,best_step");
+        struct StepTimes {
+            double fwd = 0.0;
+            double train_fwd = 0.0;
+            double bwd = 0.0;
+            double step() const { return train_fwd + bwd; }
+        };
+        // Times a forward (inference), the forward a backward is paired with (or the inference one where the backward
+        // needs none) and the backward, each on its own instances in rotation (cold). inputs() makes one instance's
+        // forward inputs; the backward's also take a random doutput of dy_dims.
+        const auto timeStep = [&](const FusedEquation& forward,
+                                  const std::vector<std::string>& wrt,
+                                  const std::function<std::unordered_map<std::string, Tensor>()>& inputs,
+                                  const std::vector<uint64_t>& dy_dims,
+                                  DataType dtype,
+                                  uint64_t instance_bytes) {
+            StepTimes times;
+            std::vector<std::unordered_map<std::string, Tensor>> forward_sets, backward_sets;
+            for (size_t i = 0; i < instancesFor(instance_bytes, l2_bytes); ++i) {
+                forward_sets.push_back(inputs());
+                std::unordered_map<std::string, Tensor> backward_set = forward_sets.back();
+                backward_set.emplace("doutput", randomTensor(dtype, dy_dims, stream));
+                backward_sets.push_back(std::move(backward_set));
+            }
+            stream.synchronize();
+            times.fwd = timeInstances(forward, false, forward_sets, stream, false).us;
+            const FusedEquation backward = forward.compileBackward(wrt, std::string("doutput"));
+            times.bwd = timeInstances(backward, true, backward_sets, stream, false).us;
+            times.train_fwd = backward.requiresForwardExecutionForBackward()
+                                  ? timeInstances(backward, true, backward_sets, stream, false, /*time_paired_forward=*/true).us
+                                  : times.fwd;
+            return times;
+        };
+        const auto fastest = [](const std::vector<std::pair<const char*, double>>& options) {
+            const char* name = "-";
+            double best = std::numeric_limits<double>::infinity();
+            for (const auto& [option, us] : options) {
+                if (us > 0.0 && us < best) {
+                    best = us;
+                    name = option;
+                }
+            }
+            return name;
+        };
+        for (const DenseCase& c : dense_cases) {
+            if (!only_cases.empty() && !contains(only_cases, c.name)) continue;
+            const ConvolutionSpatial1d spatial = spatialFor(c.padding, c.w, c.r, c.stride, c.dilation);
+            const uint64_t w_out = spatial.outputWidth(c.w, c.r);
+            const uint64_t cg = c.c_in / c.groups, m = c.c_out / c.groups;
+            const bool ncw_direct = layerTakesDirect(c);
+            const bool depthwise = cg == 1 && m == 1;
+            // The ragged kernels keep each row's length: stride 1, causal or same padding.
+            const bool nwc_available = c.stride == 1 && c.padding != Padding::VALID && w_out == c.w;
+            const uint64_t rows = c.n * w_out;  // NWC positions of y, as rows of [N * W, C]
+            for (DataType dtype : dtypes) {
+                const uint64_t eb = elementBytes(dtype);
+                const uint64_t x_bytes = c.n * c.c_in * c.w * eb, w_bytes = c.c_out * cg * c.r * eb, y_bytes = c.n * c.c_out * w_out * eb;
+                const uint64_t fwd_bytes = x_bytes + w_bytes + y_bytes;
+                const uint64_t step_bytes = 2 * x_bytes + 2 * w_bytes + 2 * y_bytes;
+                try {
+                    // cuDNN on NHWC, the parts every epilogue shares: the convolution alone and both gradients.
+                    const Tensor x_nwc = randomTensor(dtype, {c.n, c.w, c.c_in}, stream);
+                    const Tensor w_nwc = randomTensor(dtype, {c.c_out, c.r, cg}, stream);
+                    const Tensor b = randomTensor(dtype, {c.c_out}, stream);
+                    const Tensor dy_nwc = randomTensor(dtype, {c.n, w_out, c.c_out}, stream);
+                    Tensor y_nwc = randomTensor(dtype, {c.n, w_out, c.c_out}, stream);
+                    Tensor z_nwc = randomTensor(dtype, {c.n, w_out, c.c_out}, stream);
+                    Tensor dx_nwc = randomTensor(dtype, {c.n, c.w, c.c_in}, stream);
+                    Tensor dw_nwc = randomTensor(dtype, {c.c_out, c.r, cg}, stream);
+                    CudnnFusedConv1dProbeSpec spec;
+                    spec.n = c.n;
+                    spec.c_in = c.c_in;
+                    spec.width = c.w;
+                    spec.c_out = c.c_out;
+                    spec.kernel_width = c.r;
+                    spec.groups = c.groups;
+                    spec.spatial = spatial;
+                    spec.dtype = dtype;
+                    spec.channels_last = true;
+                    spec.bias = false;
+                    spec.activation = CudnnFusedConv1dActivation::NONE;
+                    spec.keep_preactivation = false;
+                    const CudnnFusedConv1dProbeResult conv = probeCudnnFusedConv1d(spec, x_nwc, w_nwc, nullptr, y_nwc, nullptr, stream);
+                    const CudnnFusedConv1dProbeResult dgrad = probeCudnnConv1dBackwardData(spec, dy_nwc, nullptr, w_nwc, dx_nwc, nullptr, stream);
+                    const CudnnFusedConv1dProbeResult wgrad = probeCudnnConv1dBackwardFilter(spec, x_nwc, dy_nwc, dw_nwc, stream);
+                    const bool nhwc_runs = conv.supported && dgrad.supported && wgrad.supported;
+
+                    for (const std::string& epilogue : epilogues) {
+                        try {
+                            const bool has_epilogue = epilogue != "none";
+                            // NCW, what the layer runs today.
+                            const FusedEquation ncw_forward = compileDense(dtype, spatial, c.groups, c.r, epilogue, ncw_direct, gpu);
+                            std::vector<std::string> ncw_wrt = {"input", "filter"};
+                            if (has_epilogue) ncw_wrt.push_back("bias");
+                            const StepTimes ncw = timeStep(
+                                ncw_forward, ncw_wrt,
+                                [&]() {
+                                    std::unordered_map<std::string, Tensor> set = {{"input", randomTensor(dtype, {c.n, c.c_in, c.w}, stream)},
+                                                                                   {"filter", randomTensor(dtype, {c.c_out, cg, c.r}, stream)}};
+                                    if (has_epilogue) set.emplace("bias", randomTensor(dtype, {c.c_out}, stream));
+                                    return set;
+                                },
+                                {c.n, c.c_out, w_out}, dtype, step_bytes);
+
+                            // NHWC: the fused graphs, and Thor's epilogue on [N * W, C] for what cuDNN does not fuse.
+                            StepTimes epilogue_nwc;
+                            bool fused_infer = false, fused_train = false;
+                            double nhwc_fwd = 0.0, nhwc_train_fwd = 0.0, nhwc_bwd = 0.0, nhwc_host = 0.0;
+                            if (nhwc_runs) {
+                                double train_host = conv.host_us;
+                                nhwc_fwd = nhwc_train_fwd = conv.us;
+                                if (has_epilogue) {
+                                    const Expression z_in = Expression::input("z", dtype, dtype);
+                                    const Expression bias_in = Expression::input("bias", dtype, dtype);
+                                    const Expression activated_nwc = activated(z_in + bias_in.unsqueeze({0}), epilogue).withOutputDType(dtype);
+                                    const FusedEquation epilogue_forward =
+                                        FusedEquation::compile(Expression::outputs({{"output", activated_nwc}}).physicalOutputs(), gpu);
+                                    epilogue_nwc = timeStep(
+                                        epilogue_forward, {"z", "bias"},
+                                        [&]() {
+                                            return std::unordered_map<std::string, Tensor>{{"z", randomTensor(dtype, {rows, c.c_out}, stream)},
+                                                                                           {"bias", randomTensor(dtype, {c.c_out}, stream)}};
+                                        },
+                                        {rows, c.c_out}, dtype, 3 * y_bytes);
+                                    const bool gelu = epilogue == "bias_gelu";
+                                    spec.bias = true;
+                                    spec.activation = gelu ? CudnnFusedConv1dActivation::GELU : CudnnFusedConv1dActivation::RELU;
+                                    spec.keep_preactivation = false;
+                                    const CudnnFusedConv1dProbeResult infer = probeCudnnFusedConv1d(spec, x_nwc, w_nwc, &b, y_nwc, nullptr, stream);
+                                    fused_infer = infer.supported;
+                                    nhwc_fwd = infer.supported ? infer.us : conv.us + epilogue_nwc.fwd;
+                                    if (gelu) {
+                                        // GELU's derivative reads z: the training forward keeps it.
+                                        spec.keep_preactivation = true;
+                                        const CudnnFusedConv1dProbeResult train =
+                                            probeCudnnFusedConv1d(spec, x_nwc, w_nwc, &b, y_nwc, &z_nwc, stream);
+                                        fused_train = train.supported;
+                                        nhwc_train_fwd = train.supported ? train.us : conv.us + epilogue_nwc.fwd;
+                                        train_host = train.supported ? train.host_us : conv.host_us;
+                                    } else {
+                                        // ReLU's derivative reads y: the inference forward is the training one.
+                                        fused_train = fused_infer;
+                                        nhwc_train_fwd = nhwc_fwd;
+                                        train_host = infer.supported ? infer.host_us : conv.host_us;
+                                    }
+                                    spec.bias = false;
+                                    spec.activation = CudnnFusedConv1dActivation::NONE;
+                                    spec.keep_preactivation = false;
+                                }
+                                nhwc_bwd = epilogue_nwc.bwd + dgrad.us + wgrad.us;
+                                nhwc_host = train_host + dgrad.host_us + wgrad.host_us;
+                            }
+
+                            // NWC on Thor's kernels: the ragged layer's path with every row full.
+                            const char* nwc_engine = "-";
+                            StepTimes nwc;
+                            if (nwc_available) {
+                                const bool nwc_direct = depthwise && c.r <= DirectConv1d::kMaxFoldKernelWidth;
+                                nwc_engine = nwc_direct ? "direct" : "gemm_fold";
+                                const RaggedTensorDescriptor descriptor(dtype, {c.c_in}, c.n, rows, c.w, DataType::UINT32);
+                                const RaggedExpression tokens = RaggedExpression::input("tokens", descriptor);
+                                std::optional<Expression> bias;
+                                if (has_epilogue) bias = Expression::input("bias", dtype, dtype);
+                                const Expression filter = Expression::input("filter", dtype, dtype);
+                                const uint32_t dilation = static_cast<uint32_t>(c.dilation);
+                                const uint32_t pre_padding = static_cast<uint32_t>(spatial.pre_padding);
+                                // As the layer builds it (buildRaggedConvolution1dExpression): FP32 values on TF32.
+                                const std::optional<DataType> gemm_compute =
+                                    dtype == DataType::FP32 ? std::optional<DataType>(DataType::TF32) : std::nullopt;
+                                const RaggedExpression output =
+                                    nwc_direct ? tokens.directConv1d(filter, bias, c.c_out, c.r, dilation, pre_padding, c.groups,
+                                                                     directEpilogue(epilogue), dtype)
+                                               : tokens.mixConv1d(filter, bias, c.c_out, c.r, dilation, pre_padding, directEpilogue(epilogue),
+                                                                  gemm_compute, dtype, c.groups);
+                                const FusedEquation nwc_forward =
+                                    FusedEquation::compile(Expression::outputs({{"output", output.getValues()}}).physicalOutputs(), gpu);
+                                const std::vector<uint64_t> filter_dims =
+                                    nwc_direct ? std::vector<uint64_t>{c.c_out, 1, c.r} : std::vector<uint64_t>{c.c_in, c.r * m};
+                                std::vector<uint64_t> host_offsets(c.n + 1, 0);
+                                for (uint64_t item = 0; item < c.n; ++item) host_offsets[item + 1] = host_offsets[item] + c.w;
+                                std::vector<std::string> nwc_wrt = {"tokens.values", "filter"};
+                                if (has_epilogue) nwc_wrt.push_back("bias");
+                                nwc = timeStep(
+                                    nwc_forward, nwc_wrt,
+                                    [&]() {
+                                        std::unordered_map<std::string, Tensor> set = {
+                                            {"tokens.values", randomTensor(dtype, {rows, c.c_in}, stream)},
+                                            {"tokens.offsets", raggedOffsets(host_offsets, c.w, stream)},
+                                            {"filter", randomTensor(dtype, filter_dims, stream)}};
+                                        if (has_epilogue) set.emplace("bias", randomTensor(dtype, {c.c_out}, stream));
+                                        return set;
+                                    },
+                                    {rows, c.c_out}, dtype, step_bytes);
+                            }
+
+                            const double nhwc_step = nhwc_runs ? nhwc_train_fwd + nhwc_bwd : 0.0;
+                            const auto tbps = [&](double us) { return us > 0.0 ? static_cast<double>(fwd_bytes) / (us * 1e6) : 0.0; };
+                            const char* best_fwd = fastest({{"ncw", ncw.fwd}, {"nhwc", nhwc_fwd}, {"nwc", nwc.fwd}});
+                            const char* best_step = fastest({{"ncw", ncw.step()}, {"nhwc", nhwc_step}, {"nwc", nwc.step()}});
+                            out.row(format("dense_layout,%s,%s,%s,%s,%.2f,%.2f,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%s,"
+                                           "%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%s,%s",
+                                           c.name.c_str(), dtypeName(dtype), epilogue.c_str(), ncw_direct ? "direct" : "cudnn", ncw.fwd,
+                                           ncw.train_fwd, ncw.bwd, ncw.step(), fused_infer ? 1 : 0, fused_train ? 1 : 0,
+                                           nhwc_runs ? conv.us : 0.0, nhwc_fwd, nhwc_train_fwd, nhwc_runs ? dgrad.us : 0.0,
+                                           nhwc_runs ? wgrad.us : 0.0, epilogue_nwc.fwd, epilogue_nwc.bwd, nhwc_bwd, nhwc_step, nhwc_host,
+                                           nwc_engine, nwc.fwd, nwc.train_fwd, nwc.bwd, nwc.step(), tbps(ncw.fwd), tbps(nhwc_fwd),
+                                           tbps(nwc.fwd), best_fwd, best_step));
+                            summary.push_back(format("dense_layout %-26s %s %-9s: step ncw (%s) %9.2f, nhwc %9.2f, nwc (%s) %9.2f us; "
+                                                     "fwd %6.3f / %6.3f / %6.3f TB/s; best fwd %s, step %s",
+                                                     c.name.c_str(), dtypeName(dtype), epilogue.c_str(), ncw_direct ? "direct" : "cudnn",
+                                                     ncw.step(), nhwc_step, nwc_engine, nwc.step(), tbps(ncw.fwd), tbps(nhwc_fwd),
+                                                     tbps(nwc.fwd), best_fwd, best_step));
+                        } catch (const std::exception& e) {
+                            std::printf("# dense_layout %s %s %s: %s\n", c.name.c_str(), dtypeName(dtype), epilogue.c_str(), e.what());
+                        }
+                    }
+                    if (!nhwc_runs) {
+                        std::printf("# dense_layout %s %s: cuDNN NHWC did not run (conv: %s; dgrad: %s; wgrad: %s)\n", c.name.c_str(),
+                                    dtypeName(dtype), conv.message.c_str(), dgrad.message.c_str(), wgrad.message.c_str());
+                    }
+                } catch (const std::exception& e) {
+                    std::printf("# dense_layout %s %s: %s\n", c.name.c_str(), dtypeName(dtype), e.what());
+                }
+            }
+        }
+    }
+
+    // dense_gemm: the library part of a dense channel-mixing convolution done as the ragged one is, a GEMM into tap planes
+    // and a fold (the closing plan's step 1: is it as fast as cuDNN on dense [N, C, W]?). In NCW the planes of batch item
+    // n are P[n] = W [R * C_out, C_in] x X[n] [C_in, W]: every tap's products at every input position, tap k in rows
+    // k * C_out ...; a fold along W then gives Y[n, c, t] = act(bias + sum over k of P[n, k * C_out + c, t * s - pre +
+    // k * d]), and the backward's unfold gives dP, then dX[n] = W^T x dP[n] and dW = sum over n of dP[n] x X[n]^T. Here
+    // that is Expression::matmul with W broadcast over the batch (grouped: X viewed as [N, G, cg, W], W as
+    // [G, R * m, cg]), forward, and backward through AutoDiff, which is what Thor's plan would run for it (the filter
+    // gradient a batched matmul into one partial per item, then a reduction over N). The fold and the unfold are not
+    // built for dense yet: each moves (R + 1) * |Y| bytes, estimated at the ragged fold's 1.4 TB/s and added in the summary
+    // line ("with a fold"). Cases: those the layer's rule does not send to the direct kernels. The compute dtype is the
+    // convolution's (--gemm-compute; FP32 values on TF32). tflops counts the convolution's useful multiply-adds (as the
+    // dense rows do); at stride s the planes hold s times the products the outputs use.
+    if (contains(paths, "dense_gemm")) {
+        for (const DenseCase& c : dense_cases) {
+            if (!only_cases.empty() && !contains(only_cases, c.name)) continue;
+            const uint64_t cg = c.c_in / c.groups, m = c.c_out / c.groups;
+            if (layerTakesDirect(c)) continue;
+            const ConvolutionSpatial1d spatial = spatialFor(c.padding, c.w, c.r, c.stride, c.dilation);
+            const uint64_t w_out = spatial.outputWidth(c.w, c.r);
+            const uint64_t plane_rows = c.r * m;  // a group's plane rows
+            const std::vector<uint64_t> input_dims = {c.n, c.c_in, c.w};
+            const std::vector<uint64_t> weight_dims =
+                c.groups == 1 ? std::vector<uint64_t>{plane_rows, c.c_in} : std::vector<uint64_t>{c.groups, plane_rows, cg};
+            const std::vector<uint64_t> plane_dims =
+                c.groups == 1 ? std::vector<uint64_t>{c.n, plane_rows, c.w} : std::vector<uint64_t>{c.n, c.groups, plane_rows, c.w};
+            for (const DTypeCompute& dtype_compute : dtypeComputes(dtypes, gemm_computes)) {
+                const DataType dtype = dtype_compute.dtype;
+                const std::string path = "dense_gemm_" + dtype_compute.name;
+                const uint64_t eb = elementBytes(dtype);
+                const uint64_t x_bytes = c.n * c.c_in * c.w * eb;
+                const uint64_t w_bytes = c.c_out * cg * c.r * eb;
+                const uint64_t p_bytes = c.n * c.r * c.c_out * c.w * eb;
+                const uint64_t y_bytes = c.n * c.c_out * w_out * eb;
+                const uint64_t fmas = c.n * w_out * c.c_out * cg * c.r;
+                try {
+                    Expression x = Expression::input("input", dtype, dtype);
+                    if (c.groups != 1) x = x.reshape({c.n, c.groups, cg, c.w});
+                    const Expression weights = Expression::input("weights", dtype, dtype);
+                    const Expression planes = Expression::matmul(weights, x, false, false, dtype_compute.expression_compute, dtype);
+                    const FusedEquation forward =
+                        FusedEquation::compile(Expression::outputs({{"planes", planes}}).physicalOutputs(), gpu);
+                    for (const std::string& mode : modes) {
+                        if (mode != "fwd" && mode != "bwd") continue;
+                        const bool backward = mode == "bwd";
                         const std::optional<FusedEquation> backward_equation =
-                            backward ? std::optional<FusedEquation>(forward.compileBackward(wrt, std::string("doutput")))
+                            backward ? std::optional<FusedEquation>(forward.compileBackward({"input", "weights"}, std::string("dplanes")))
                                      : std::nullopt;
                         const FusedEquation& equation = backward ? *backward_equation : forward;
-                        const uint64_t bytes = backward ? 2 * x_bytes + 2 * w_bytes + y_bytes : x_bytes + w_bytes + y_bytes;
+                        // GEMM traffic: x, W and the planes forward; dP, x, W, dX and dW backward.
+                        const uint64_t bytes = backward ? p_bytes + 2 * x_bytes + 2 * w_bytes : x_bytes + w_bytes + p_bytes;
                         std::vector<std::unordered_map<std::string, Tensor>> input_sets;
                         for (size_t i = 0; i < instancesFor(bytes, l2_bytes); ++i) {
                             std::unordered_map<std::string, Tensor> set = {{"input", randomTensor(dtype, input_dims, stream)},
-                                                                           {"filter", randomTensor(dtype, filter_dims, stream)}};
-                            if (epilogue != "none") set.emplace("bias", randomTensor(dtype, {c.c_out}, stream));
-                            if (backward) set.emplace("doutput", randomTensor(dtype, output_dims, stream));
+                                                                           {"weights", randomTensor(dtype, weight_dims, stream)}};
+                            if (backward) set.emplace("dplanes", randomTensor(dtype, plane_dims, stream));
                             input_sets.push_back(std::move(set));
                         }
                         stream.synchronize();
-                        const Timed timed = timeInstances(equation, backward, input_sets, stream, true);
+                        const Timed timed = timeInstances(equation, backward, input_sets, stream, false);
                         const double passes = backward ? 2.0 : 1.0;
                         const double tbps = static_cast<double>(bytes) / (timed.us * 1e6);
                         const double tflops = 2.0 * passes * static_cast<double>(fmas) / (timed.us * 1e6);
-                        out.row(format("%s,%s,%s,%s,%s,-,%lu,%lu,%lu,%lu,%d,%lu,%lu,%lu,%.2f,%.3f,%.2f,,%.1f,%.1f,%zu,%s",
-                                       row_path, c.name.c_str(), dtypeName(dtype), mode.c_str(), epilogue.c_str(),
-                                       c.n, c.c_in, c.c_out, c.r, c.dilation, c.groups, c.n * w_out, w_out,
-                                       timed.us, tbps, tflops, timed.host_us, timed.stamp_ms, timed.instances,
-                                       timed.stages.c_str()));
-                        summary.push_back(format("%-12s %-24s %s %s %-9s: %9.2f us, %6.3f TB/s, %7.2f TFLOP/s, stamp %.0f ms",
-                                                 row_path, c.name.c_str(), dtypeName(dtype), mode.c_str(), epilogue.c_str(),
-                                                 timed.us, tbps, tflops, timed.stamp_ms));
+                        // The fold (forward) or the unfold (backward) this form still needs, at the ragged fold's 1.4 TB/s.
+                        const double fold_us = static_cast<double>((c.r + 1) * y_bytes) / 1.4e6;
+                        out.row(format("%s,%s,%s,%s,none,-,%lu,%lu,%lu,%lu,%d,%lu,%lu,%lu,%.2f,%.3f,%.2f,,%.1f,%.1f,%zu,%s",
+                                       path.c_str(), c.name.c_str(), dtypeName(dtype), mode.c_str(), c.n, c.c_in, c.c_out, c.r,
+                                       c.dilation, c.groups, c.n * w_out, w_out, timed.us, tbps, tflops, timed.host_us,
+                                       timed.stamp_ms, timed.instances, timed.stages.c_str()));
+                        summary.push_back(format("%-16s %-24s %s %s: %9.2f us, %7.2f TFLOP/s, host %.1f us, stamp %.0f ms, %s; "
+                                                 "with a fold at 1.4 TB/s %9.2f us",
+                                                 path.c_str(), c.name.c_str(), dtypeName(dtype), mode.c_str(), timed.us, tflops,
+                                                 timed.host_us, timed.stamp_ms, timed.stages.c_str(), timed.us + fold_us));
                     }
+                } catch (const std::exception& e) {
+                    std::printf("# %s %s %s: %s\n", path.c_str(), c.name.c_str(), dtypeName(dtype), e.what());
+                    std::string reason = e.what();
+                    for (char& ch : reason) {
+                        if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
+                    }
+                    out.row(format("%s,%s,%s,error,none,-,%lu,%lu,%lu,%lu,%d,%lu,0,0,,,,,,,,%s", path.c_str(), c.name.c_str(),
+                                   dtypeName(dtype), c.n, c.c_in, c.c_out, c.r, c.dilation, c.groups, reason.c_str()));
                 }
             }
         }

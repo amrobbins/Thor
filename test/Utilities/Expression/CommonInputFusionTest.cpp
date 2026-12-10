@@ -2072,3 +2072,29 @@ TEST(EquationCompiler, RaggedTerminalPointwiseWrappersWithSameRowWidthStillShare
     ASSERT_EQ(stages[0].outputs.size(), 2U);
     EXPECT_NO_THROW((void)CudaSourceEmitter::emitFlat(stages[0], "ragged_terminal_same_width_pointwise_wrappers"));
 }
+
+// An embedding lookup another stage reads is its own EmbeddingLookup stage, as a requested one is. Until patch 1949 the
+// planner's dependency path had no embedding branch and sent the node to buildReductionStage, which threw.
+TEST(EquationCompiler, EmbeddingLookupReadByAnotherStageGetsItsOwnStage) {
+    auto indices = Expression::input("indices");
+    auto weights = Expression::input("weights", DataType::FP32, DataType::FP32);
+    auto y = Expression::embeddingLookup(indices, weights).reduce_sum({1});
+
+    auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
+    std::vector<DataType> input_dtypes(physical.expr->numInputs(), DataType::FP32);
+    for (const NamedInput& input : physical.expr->inputs) {
+        if (input.name == "indices") {
+            input_dtypes.at(input.slot) = DataType::UINT32;
+        }
+    }
+    resolveOutputsDTypesInPlace(physical, input_dtypes);
+
+    std::vector<PhysicalExecutionStage> stages;
+    ASSERT_NO_THROW(stages = EquationCompiler::splitAtReductionBoundaries(physical));
+    ASSERT_EQ(stages.size(), 2U);
+    EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::EmbeddingLookup);
+    EXPECT_EQ(stages[1].kind, PhysicalExecutionStage::Kind::Reduction);
+    ASSERT_EQ(stages[0].outputs.size(), 1U);
+    ASSERT_EQ(stages[1].input_value_ids.size(), 1U);
+    EXPECT_EQ(stages[1].input_value_ids[0], stages[0].outputs[0].value_id);
+}

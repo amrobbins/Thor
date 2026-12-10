@@ -212,8 +212,8 @@ TEST(ConvolutionSpatial3d, AutoDiffCopiesDescriptorToDataAndFilterGradients) {
         {"input", "filter"},
         std::unordered_map<std::string, std::string>{{"output", "doutput"}},
         std::unordered_map<std::string, std::vector<uint64_t>>{
-            {"input", {2, 4, 9, 11, 13}},
-            {"filter", {6, 2, 3, 3, 3}},
+            {"input", {2, 9, 11, 13, 4}},
+            {"filter", {6, 3, 3, 3, 2}},
         });
 
     EXPECT_EQ(onlyNodeWithOp(backward, ExprOp::CONV3D_BACKWARD_DATA).conv_spatial_3d, expected);

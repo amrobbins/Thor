@@ -12,6 +12,7 @@
 #include "Utilities/Expression/CudaKernelExpression.h"
 #include "Utilities/Expression/DropOutPostOp.h"
 #include "Utilities/Expression/ExpressionInternal.h"
+#include "Utilities/Expression/ReshapeSinking.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1204,6 +1205,10 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
 
             const std::vector<uint64_t> foldedOutputDimensions =
                 {queryRagged ? querySequenceLength : batch * querySequenceLength, outputFeatures};
+            const std::vector<uint64_t> publicOutputDimensions = {batch, querySequenceLength, outputFeatures};
+            // On dense queries the epilogue runs on the public [B, Q, O] (LayerEpilogue's note); ragged queries have
+            // none, so there it runs on the packed rows and must be pointwise (refused when the layer is built).
+            const bool epilogueOnPublicShape = epilogue.has_value() && !queryRagged;
             auto buildProjectedOutput = [&](Expression attn, bool enableOutputDropout) -> Expression {
                 const uint64_t mergedWidth = checkedMul(numHeads, valueDim, "merged head width");
                 Expression merged = attn.reshape(
@@ -1252,12 +1257,19 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                     out = out + flattenedResidual.value();
                 }
 
-                if (epilogue.has_value()) {
-                    // Attention exposes [B, Q, O], while the output projection is physically [B*Q, O].
-                    // Apply pointwise epilogues in the projection geometry so matmul + residual can lower
-                    // to the existing GEMM beta-add path with no materialized projection result or separate
-                    // elementwise launch. Restore the public rank only after the epilogue, exactly as the
-                    // prefix-preserving FullyConnected path does. Shape-changing epilogues are rejected.
+                if (epilogueOnPublicShape) {
+                    // Unfold, then run the epilogue as written, on its public-shape inputs. sinkReshapesBelowPointwiseOps
+                    // moves a pointwise epilogue back onto the projection's [B*Q, O] before the expression is compiled,
+                    // where an added tensor lowers into the GEMM beta path. The build checked the epilogue keeps
+                    // [B, Q, O] for a batch of 2; this checks it for the real batch.
+                    Thor::LayerEpilogue::validateShapePreserving(
+                        Thor::Attention::makeEpilogueDefinition(epilogue.value(), epilogueAuxInputNames),
+                        publicOutputDimensions,
+                        "Attention");
+                    out = Thor::Attention::applyEpilogue(out.reshape(publicOutputDimensions), epilogue.value());
+                } else if (epilogue.has_value()) {
+                    // Ragged queries: the epilogue runs on the projection's packed rows, with each auxiliary input
+                    // viewed the same way.
                     Expression effectiveEpilogue = epilogue.value();
                     for (const std::string& auxInputName : epilogueAuxInputNames) {
                         const AttentionEpilogueInputDataTypes inputDataTypes =
@@ -1269,9 +1281,9 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                     }
                     out = Thor::Attention::applyEpilogue(out, effectiveEpilogue);
                 }
-                if (!queryRagged) {
-                    out = out.reshape({batch, querySequenceLength, outputFeatures});
-                } else if (outputDropoutActive) {
+                if (!queryRagged && !epilogueOnPublicShape) {
+                    out = out.reshape(publicOutputDimensions);
+                } else if (queryRagged && outputDropoutActive) {
                     Expression offsets = Expression::input(
                         kAttentionQueryRowPartitionInputName, queryRowPartitionDType, queryRowPartitionDType);
                     out = out.withRaggedRuntimeExtent(offsets, batch, querySequenceLength, outputFeatures);
@@ -1287,13 +1299,6 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
 
             auto expressionOutputs = Expression::outputs(
                 {{"feature_output", buildProjectedOutput(buildSdpa(sdpaDropoutProbability > 0.0f), outputDropoutProbability > 0.0f)}});
-            std::shared_ptr<FusedEquation> evaluationEquation;
-            if (sdpaDropoutProbability > 0.0f || outputDropoutProbability > 0.0f) {
-                auto validationExpressionOutputs =
-                    Expression::outputs({{"feature_output", buildProjectedOutput(buildSdpa(false), false)}});
-                evaluationEquation = std::make_shared<FusedEquation>(
-                    FusedEquation::compile(validationExpressionOutputs.physicalOutputs(), stream.getGpuNum()));
-            }
 
             DynamicExpression::TensorMap stampInputs = inputs;
             // Per-row RoPE origins are consumed by the pre-forward hook that materializes the
@@ -1407,7 +1412,17 @@ ThorImplementation::DynamicExpression makeAttentionExpression(uint64_t modelQuer
                     [outputDropoutState](Stream& runStream) { outputDropoutState->uploadForForward(runStream); });
             }
 
-            auto equation = std::make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), stream.getGpuNum()));
+            // Compiled with the stamp inputs' shapes, so sinkReshapesBelowPointwiseOps can fold a pointwise epilogue.
+            auto equation = std::make_shared<FusedEquation>(FusedEquation::compile(
+                ThorImplementation::sinkReshapesBelowPointwiseOps(expressionOutputs.physicalOutputs(), stampInputs), stream.getGpuNum()));
+            std::shared_ptr<FusedEquation> evaluationEquation;
+            if (sdpaDropoutProbability > 0.0f || outputDropoutProbability > 0.0f) {
+                auto validationExpressionOutputs =
+                    Expression::outputs({{"feature_output", buildProjectedOutput(buildSdpa(false), false)}});
+                evaluationEquation = std::make_shared<FusedEquation>(FusedEquation::compile(
+                    ThorImplementation::sinkReshapesBelowPointwiseOps(validationExpressionOutputs.physicalOutputs(), stampInputs),
+                    stream.getGpuNum()));
+            }
             const auto inferredOutputShapes = equation->getOutputShapes(stampInputs, tensorScalarInputs);
             const auto inferredOutputDataTypes = equation->getOutputDataTypes(stampInputs, tensorScalarInputs);
             if (inferredOutputShapes.at("feature_output") != runtimeFeatureOutputDimensions) {
@@ -1547,68 +1562,6 @@ std::shared_ptr<ThorImplementation::TrainableLayer> Attention::createPhysicalLay
                                                                      fixedBatchCapacity);
     if (raggedResidualPort.has_value()) physical->declarePackedRowsInputs({raggedResidualPort.value()});
     return physical;
-}
-
-void Attention::validateEpilogueShapePreserving(const ThorImplementation::ExpressionDefinition& definition) {
-    using ThorImplementation::ExprOp;
-    if (definition.outputs.expr == nullptr) {
-        throw std::invalid_argument("Attention epilogue expression must have a backing expression graph.");
-    }
-
-    for (const ThorImplementation::ExprNode& node : definition.outputs.expr->nodes) {
-        switch (node.op) {
-            case ExprOp::FILL:
-            case ExprOp::RESHAPE:
-            case ExprOp::STRIDED_VIEW:
-            case ExprOp::STRIDED_VIEW_BACKWARD:
-            case ExprOp::UNSQUEEZE:
-            case ExprOp::SQUEEZE:
-            case ExprOp::TRANSPOSE:
-            case ExprOp::TAKE_ALONG_AXIS:
-            case ExprOp::MATMUL:
-            case ExprOp::GEMM:
-            case ExprOp::CONV2D:
-            case ExprOp::CONV2D_BACKWARD_DATA:
-            case ExprOp::CONV2D_BACKWARD_FILTER:
-            case ExprOp::CONV3D:
-            case ExprOp::CONV3D_BACKWARD_DATA:
-            case ExprOp::CONV3D_BACKWARD_FILTER:
-            case ExprOp::REDUCE_SUM:
-            case ExprOp::REDUCE_PROD:
-            case ExprOp::REDUCE_MIN:
-            case ExprOp::REDUCE_MAX:
-            case ExprOp::REDUCE_ARGMIN:
-            case ExprOp::REDUCE_ARGMAX:
-            case ExprOp::REDUCE_MIN_BACKWARD:
-            case ExprOp::REDUCE_MAX_BACKWARD:
-            case ExprOp::SCAN_MIN_BACKWARD:
-            case ExprOp::SCAN_MAX_BACKWARD:
-            case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
-            case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
-            case ExprOp::REDUCE_AVG:
-            case ExprOp::REDUCE_NORM1:
-            case ExprOp::REDUCE_NORM2:
-            case ExprOp::REDUCE_SUM_SQUARES:
-            case ExprOp::SCAN:
-            case ExprOp::ATTENTION:
-            case ExprOp::ATTENTION_BACKWARD_Q:
-            case ExprOp::ATTENTION_BACKWARD_K:
-            case ExprOp::ATTENTION_BACKWARD_V:
-            case ExprOp::ATTENTION_BACKWARD_BIAS:
-            case ExprOp::EMBEDDING_LOOKUP:
-            case ExprOp::CUDA_KERNEL_OUTPUT:
-            case ExprOp::SEGMENTED_SCAN:
-            case ExprOp::SEGMENTED_REDUCE_SUM:
-            case ExprOp::SEGMENTED_REDUCE_MIN:
-            case ExprOp::SEGMENTED_REDUCE_MAX:
-            case ExprOp::RAGGED_VALUEWISE_EXTENT:
-            case ExprOp::SEGMENTED_REDUCE_MEAN:
-                throw std::invalid_argument(
-                    "Attention epilogue must preserve the output projection shape; shape-changing operations are not supported.");
-            default:
-                break;
-        }
-    }
 }
 
 void Attention::validateEpilogueAuxInputName(const std::string& inputName) {
@@ -1996,6 +1949,13 @@ Attention Attention::Builder::build() {
             makeParameter("output_bias", {_outputFeatures.value()}, _weightsDataType.value(), _biasInitializer, _optimizer));
     }
 
+    if (_epilogue.has_value()) {
+        // Ragged queries: pointwise; otherwise it keeps [B, Q, O] (LayerEpilogue::validateForFoldingLayer).
+        LayerEpilogue::validateForFoldingLayer(Attention::makeEpilogueDefinition(_epilogue.value(), epilogueAuxNames),
+                                               queryRagged,
+                                               LayerEpilogue::withBuildCheckBatch({querySequenceLength, _outputFeatures.value()}),
+                                               "Attention");
+    }
     Tensor output(_outputDataType.value(), {querySequenceLength, _outputFeatures.value()});
     auto sdpaDropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
     auto outputDropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
@@ -2539,6 +2499,12 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         if (tensor.getDimensions() != featureOutput.getDimensions() || tensor.getDataType() != outputDataType) {
             throw std::runtime_error("Attention serialized epilogue input '" + name + "' must match feature_output.");
         }
+    }
+    if (epilogue.has_value()) {
+        LayerEpilogue::validateForFoldingLayer(makeEpilogueDefinition(epilogue.value(), epilogueAuxInputNames),
+                                               queryRagged,
+                                               LayerEpilogue::withBuildCheckBatch(featureOutput.getDimensions()),
+                                               "Attention");
     }
 
     const bool useAnyRagged = queryRagged || keyValueRagged;

@@ -37,18 +37,18 @@ uint64_t InstanceNorm::checkedChannelCount(uint64_t channelCount) {
 
 uint64_t InstanceNorm::channelCountFromInputDims(const vector<uint64_t>& inputDims) {
     validateInputShape(inputDims);
-    return checkedChannelCount(inputDims[0]);
+    return checkedChannelCount(inputDims.back());
 }
 
 void InstanceNorm::validateInputShape(const vector<uint64_t>& inputDims) {
     if (inputDims.size() < 2) {
-        throw invalid_argument("InstanceNorm feature input dimensions must be [C, spatial...] with at least one spatial dimension.");
+        throw invalid_argument("InstanceNorm feature input dimensions must be [spatial..., C] with at least one spatial dimension.");
     }
-    if (inputDims[0] == 0) {
+    if (inputDims.back() == 0) {
         throw invalid_argument("InstanceNorm channel dimension must be non-zero.");
     }
     uint64_t spatial = 1;
-    for (size_t i = 1; i < inputDims.size(); ++i) {
+    for (size_t i = 0; i + 1 < inputDims.size(); ++i) {
         if (inputDims[i] == 0) {
             throw invalid_argument("InstanceNorm spatial dimensions must be non-zero.");
         }
@@ -132,7 +132,7 @@ void InstanceNorm::Builder::verifyConfig() const {
     }
     const vector<uint64_t> inputDims = _featureInputs.front().getDimensions();
     InstanceNorm::validateInputShape(inputDims);
-    InstanceNorm::validateCudnnFrontendContract(inputDims.front(), inputDataType);
+    InstanceNorm::validateCudnnFrontendContract(inputDims.back(), inputDataType);
     for (uint32_t i = 0; i < _featureInputs.size(); ++i) {
         if (!_featureInputs[i].isInitialized()) {
             throw invalid_argument("InstanceNorm feature input is not initialized.");

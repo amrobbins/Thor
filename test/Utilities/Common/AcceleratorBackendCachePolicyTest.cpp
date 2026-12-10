@@ -473,7 +473,7 @@ TEST(AcceleratorBackendCachePolicy, C9ExpressionAndEpilogueMatmulStateIsOperatio
 
     // Expensive epilogue contests are selection-time only. A stamped runtime stage
     // may execute its retained plan, but must not select/build one.
-    const size_t runBegin = stampedSource.find("void StampedMatmul::runOn(Stream& run_stream,");
+    const size_t runBegin = stampedSource.find("void StampedMatmul::runOnWithRuntimeScalars(Stream& run_stream,");
     const size_t runEnd = stampedSource.find("void StampedMatmul::runOnConditionalGraphCapture", runBegin);
     ASSERT_NE(runBegin, string::npos);
     ASSERT_NE(runEnd, string::npos);

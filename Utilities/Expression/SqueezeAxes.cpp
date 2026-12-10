@@ -39,6 +39,15 @@ std::vector<uint64_t> normalizeSqueezeAxesForInputDims(const std::vector<uint64_
     return normalized;
 }
 
+std::vector<uint64_t> normalizedSqueezeUnsqueezeAxes(const std::vector<uint64_t>& input_dims,
+                                                     const std::vector<uint64_t>& squeeze_axes) {
+    std::vector<uint64_t> unsqueeze_axes = normalizeSqueezeAxesForInputDims(input_dims, squeeze_axes);
+    if (!input_dims.empty() && unsqueeze_axes.size() == input_dims.size()) {
+        unsqueeze_axes.pop_back();
+    }
+    return unsqueeze_axes;
+}
+
 std::vector<uint64_t> normalizedReductionUnsqueezeAxes(const std::vector<uint64_t>& input_dims,
                                                        const std::vector<uint64_t>& reduction_axes,
                                                        const std::vector<uint64_t>& squeeze_axes) {
@@ -51,7 +60,6 @@ std::vector<uint64_t> normalizedReductionUnsqueezeAxes(const std::vector<uint64_
     }
 
     const std::vector<uint64_t> unsqueezed_output_dims = StampedEquation::computeReductionOutputDims(input_dims, resolved_axes, {});
-    std::vector<uint64_t> unsqueeze_axes = normalizeSqueezeAxesForInputDims(unsqueezed_output_dims, squeeze_axes);
 
     // Thor represents a fully squeezed scalar tensor as shape [1] rather than
     // rank zero.  That synthetic singleton dimension is already present in the
@@ -59,11 +67,7 @@ std::vector<uint64_t> normalizedReductionUnsqueezeAxes(const std::vector<uint64_
     // every axis of the unsqueezed reduction result was squeezed.  Without this
     // adjustment a rank-1 full reduction, for example, turns grad shape [1]
     // into [1,1] and can no longer broadcast back to the rank-1 input.
-    if (!unsqueezed_output_dims.empty() && unsqueeze_axes.size() == unsqueezed_output_dims.size()) {
-        unsqueeze_axes.pop_back();
-    }
-
-    return unsqueeze_axes;
+    return normalizedSqueezeUnsqueezeAxes(unsqueezed_output_dims, squeeze_axes);
 }
 
 std::vector<uint64_t> normalizeUnsqueezeAxesForInputDims(const std::vector<uint64_t>& input_dims,

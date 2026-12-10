@@ -1059,6 +1059,14 @@ list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
 list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
         "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/GpuMatrixMultiply/BatchedDot.cu"
 )
+# TAKE_ALONG_AXIS's gradient has no cross-translation-unit device dependencies either (its device code is its own
+# and three headers': LowPrecisionFloat.h, Rounding.h, ElementConverter.h). It is compiled self-contained from patch
+# 2020, while its paths are being set from census rows: its code then depends on its own file only, and its object
+# holds its SASS (under device LTO the object holds NVVM IR, and the code is made at each link of the library). Not
+# measured both ways: the censuses up to the fifth (log 96) ran it under device LTO.
+list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
+        "${CMAKE_SOURCE_DIR}/Utilities/Expression/TakeAlongAxisBackwardKernel.cu"
+)
 if (NOT THOR_SELF_CONTAINED_CUDA_SOURCES)
     message(FATAL_ERROR "Thor self-contained CUDA source set is empty")
 endif ()
@@ -2577,6 +2585,24 @@ target_link_libraries(thor_conv1d_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRAR
 target_link_libraries(thor_conv1d_benchmark PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(thor_conv1d_benchmark PRIVATE PkgConfig::LIBURING)
 target_compile_options(thor_conv1d_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# The Convolution1d/2d/3d layers as production stamps them: placed networks per row, their own plans timed cold.
+add_executable(thor_conv_production_benchmark EXCLUDE_FROM_ALL
+        benchmarks/ConvolutionProductionBenchmark.cpp
+        # The rivets that make the layer compute dX are test-only API layers.
+        test/DeepLearning/Api/Helpers/GradientRivet.cpp
+)
+thor_apply_linker_settings(thor_conv_production_benchmark)
+target_link_libraries(thor_conv_production_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_conv_production_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_conv_production_benchmark PRIVATE PkgConfig::LIBURING)
+# The ragged rows feed their row offsets through StampedNetwork's test accessor, as thor_tests does.
+target_compile_definitions(thor_conv_production_benchmark PRIVATE THOR_GTEST)
+target_compile_options(thor_conv_production_benchmark PRIVATE
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0 -ggdb>

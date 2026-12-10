@@ -27,7 +27,7 @@ Tensor buildAlexnetConvolutionalPath(Network &alexNet, NetworkInput imagesInput)
                              .build()
                              .getFeatureOutput().value();
 
-    expectedDimensions = {48, 55, 55};
+    expectedDimensions = {55, 55, 48};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Convolution2d::Builder()
@@ -46,7 +46,7 @@ Tensor buildAlexnetConvolutionalPath(Network &alexNet, NetworkInput imagesInput)
                              .build()
                              .getFeatureOutput().value();
 
-    expectedDimensions = {128, 55, 55};
+    expectedDimensions = {55, 55, 128};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Pooling::Builder()
@@ -60,7 +60,7 @@ Tensor buildAlexnetConvolutionalPath(Network &alexNet, NetworkInput imagesInput)
                              .build()
                              .getFeatureOutput().value();
 
-    expectedDimensions = {128, 27, 27};
+    expectedDimensions = {27, 27, 128};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Convolution2d::Builder()
@@ -79,7 +79,7 @@ Tensor buildAlexnetConvolutionalPath(Network &alexNet, NetworkInput imagesInput)
                              .build()
                              .getFeatureOutput().value();
 
-    expectedDimensions = {192, 27, 27};
+    expectedDimensions = {27, 27, 192};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Pooling::Builder()
@@ -93,7 +93,7 @@ Tensor buildAlexnetConvolutionalPath(Network &alexNet, NetworkInput imagesInput)
                              .build()
                              .getFeatureOutput().value();
 
-    expectedDimensions = {192, 13, 13};
+    expectedDimensions = {13, 13, 192};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Convolution2d::Builder()
@@ -112,7 +112,7 @@ Tensor buildAlexnetConvolutionalPath(Network &alexNet, NetworkInput imagesInput)
                              .build()
                              .getFeatureOutput().value();
 
-    expectedDimensions = {192, 13, 13};
+    expectedDimensions = {13, 13, 192};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Convolution2d::Builder()
@@ -131,7 +131,7 @@ Tensor buildAlexnetConvolutionalPath(Network &alexNet, NetworkInput imagesInput)
                              .build()
                              .getFeatureOutput().value();
 
-    expectedDimensions = {128, 13, 13};
+    expectedDimensions = {13, 13, 128};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Pooling::Builder()
@@ -145,7 +145,7 @@ Tensor buildAlexnetConvolutionalPath(Network &alexNet, NetworkInput imagesInput)
                              .build()
                              .getFeatureOutput().value();
 
-    expectedDimensions = {128, 6, 6};
+    expectedDimensions = {6, 6, 128};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     return latestOutputTensor;
@@ -161,7 +161,7 @@ Network buildAlexNet() {
     // All tensors are converted to FP16 at the output of a network input
     // For the ImageNet dataset, the average pixel values are subtracted from each color channel during dataset
     NetworkInput imagesInput =
-        NetworkInput::Builder().network(alexNet).name("examples").dimensions({3, 224, 224}).dataType(DataType::FP16).build();
+        NetworkInput::Builder().network(alexNet).name("examples").dimensions({224, 224, 3}).dataType(DataType::FP16).build();
 
     // FIXME: put back once divide is implemented
     // imagesInput = Divide::Builder.network(alexNet).numerator(imagesInput).denominator({255});
@@ -173,11 +173,11 @@ Network buildAlexNet() {
                                     .network(alexNet)
                                     .featureInput(topPathTensor)
                                     .featureInput(bottomPathTensor)
-                                    .concatenationAxis(0)
+                                    .concatenationAxis(2)  // channels-last [H, W, C]: the channel axis
                                     .build()
                                     .getFeatureOutput().value();
 
-    expectedDimensions = {256, 6, 6};
+    expectedDimensions = {6, 6, 256};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     // Input tensor is automatically flattened when sent to a fully connected layer.

@@ -1,5 +1,6 @@
 #include <optional>
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
+#include "DeepLearning/Implementation/Layers/NeuralNetwork/EmbeddingTableBackward.h"
 #include "DeepLearning/Implementation/Layers/DistinctProducerStreamJoin.h"
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
 
@@ -831,6 +832,32 @@ CustomLayer::StampedExecutionVariant& CustomLayer::stampedVariant(uint32_t appli
     return it->second;
 }
 
+CustomLayer::StampedPlansForDiagnostics CustomLayer::stampedPlansForDiagnostics(bool evaluation) const {
+    StampedPlansForDiagnostics plans;
+    if (applications.empty()) {
+        return plans;
+    }
+    const ApplicationState& app = applications.front();
+    DynamicExpressionVariantId wanted = activeTrainingVariantId;
+    if (evaluation && app.evaluationVariantId.has_value()) {
+        wanted = app.evaluationVariantId.value();
+    }
+    auto it = app.stampedVariants.find(wanted);
+    if (it == app.stampedVariants.end()) {
+        if (app.stampedVariants.size() != 1) {
+            return plans;
+        }
+        it = app.stampedVariants.begin();
+    }
+    const StampedExecutionVariant& variant = it->second;
+    plans.forward = variant.forward;
+    plans.backward = variant.genericSharedBackwardClear != nullptr ? variant.genericSharedBackwardClear
+                     : variant.nativeSharedBackward != nullptr     ? variant.nativeSharedBackward
+                                                                   : variant.backwardError;
+    plans.backward_runtime_scalars = variant.fusedOptimizerRuntimeScalars;
+    return plans;
+}
+
 const CustomLayer::StampedExecutionVariant& CustomLayer::stampedVariant(uint32_t applicationIndex,
                                                                         DynamicExpressionVariantId variantId) const {
     if (applicationIndex >= applications.size()) {
@@ -947,6 +974,98 @@ bool CustomLayer::applicationHasConditionalBackwardVariant(uint32_t applicationI
         }
     }
     return false;
+}
+
+void CustomLayer::findEmbeddingTableParameters(uint32_t applicationIndex) {
+    if (isInferenceOnly() || applicationIndex >= applications.size()) {
+        return;
+    }
+    const ApplicationState& app = applications[applicationIndex];
+    if (app.forwardPrepared == nullptr) {
+        return;
+    }
+
+    std::unordered_set<std::string> trainingParameterNames;
+    for (const auto& parameter : parameters) {
+        if (parameter != nullptr && parameter->isTrainingEnabled()) {
+            trainingParameterNames.insert(parameter->getName());
+        }
+    }
+    if (trainingParameterNames.empty()) {
+        return;
+    }
+
+    // Every EMBEDDING_LOOKUP whose table is an input named for a training parameter, in each backward-capable variant
+    // (a conditional's predicate and branches included).
+    std::function<void(const PhysicalOutputs&)> scan = [&](const PhysicalOutputs& outputs) {
+        if (outputs.conditional) {
+            scan(outputs.conditional->predicate);
+            scan(outputs.conditional->then_branch);
+            scan(outputs.conditional->else_branch);
+        }
+        if (!outputs.expr) {
+            return;
+        }
+        const PhysicalExpression& expr = *outputs.expr;
+        for (const ExprNode& node : expr.nodes) {
+            if (node.op != ExprOp::EMBEDDING_LOOKUP || node.rhs >= expr.nodes.size() ||
+                expr.nodes[node.rhs].op != ExprOp::INPUT) {
+                continue;
+            }
+            for (const NamedInput& input : expr.inputs) {
+                if (input.slot == expr.nodes[node.rhs].input_slot && trainingParameterNames.contains(input.name)) {
+                    embeddingTableParameterNames.insert(input.name);
+                }
+            }
+        }
+    };
+    for (DynamicExpressionVariantId variantId : app.forwardPrepared->executionVariantIds()) {
+        if (app.forwardPrepared->executionVariantSupportsBackward(variantId)) {
+            scan(app.forwardPrepared->equationForVariant(variantId).physicalOutputs());
+        }
+    }
+}
+
+void CustomLayer::requireEmbeddingTableRouteSupport(uint32_t applicationIndex) {
+    std::string tableNames;
+    for (const auto& parameter : parameters) {
+        if (parameter != nullptr && embeddingTableParameterNames.contains(parameter->getName())) {
+            tableNames += (tableNames.empty() ? "'" : ", '") + parameter->getName() + "'";
+        }
+    }
+    auto refuse = [&](const std::string& what) {
+        throw runtime_error(getLayerType() + " trains the table of an EMBEDDING_LOOKUP (" + tableNames +
+                            ") through Thor's embedding backward, which does not support " + what +
+                            " yet. Use an Embedding layer for the table.");
+    };
+
+    if (applications.size() != 1) {
+        refuse("a layer that is applied more than once");
+    }
+    if (wantsNativeSharedBackwardPlan() || executesNativeSharedBackwardPlan()) {
+        refuse("a native shared backward plan");
+    }
+    if (applicationHasConditionalBackwardVariant(applicationIndex)) {
+        refuse("a conditional expression");
+    }
+    uint32_t backwardVariants = 0;
+    for (DynamicExpressionVariantId variantId : applications[applicationIndex].forwardPrepared->executionVariantIds()) {
+        backwardVariants += applications[applicationIndex].forwardPrepared->executionVariantSupportsBackward(variantId) ? 1 : 0;
+    }
+    if (backwardVariants != 1) {
+        refuse("more than one execution variant with a backward");
+    }
+    if (!packedRowsInputPorts.empty()) {
+        refuse("ragged (packed-rows) inputs");
+    }
+    for (const auto& parameter : parameters) {
+        if (parameter != nullptr && embeddingTableParameterNames.contains(parameter->getName()) && parameter->hasConstraints()) {
+            refuse("a constraint on the table");
+        }
+    }
+    if (!gradientUpdateStream.has_value()) {
+        throw runtime_error(getLayerType() + " embedding table (" + tableNames + ") requires a gradient-update stream.");
+    }
 }
 
 bool CustomLayer::canFuseOptimizerUpdatesForApplication(uint32_t applicationIndex) const {
@@ -1084,6 +1203,10 @@ bool CustomLayer::registerFusedCustomLossGradient(const Tensor& predictions,
                                   customLossFusedBatchValidityMaskInputName(matchedFlatIndex.value()),
                                   ownerLoss};
     fusedCustomLossGradientByOutputFlatIndex.emplace(matchedFlatIndex.value(), std::move(fused));
+    if (isCompiled()) {
+        // The compiled backward reads this output's error input; it must be rebuilt to take the loss's gradient inline.
+        recompileBeforeNextForward = true;
+    }
     return true;
 }
 
@@ -1171,6 +1294,15 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplication(
     applyCustomLayerInputGradientStorageContractInPlace(forwardOutputs);
 
     if (app.fusedCustomLossGradientsByOutput.empty()) {
+        if (!embeddingTableParameterNames.empty()) {
+            // A table's gradient comes back as the route to the embedding backward, not as a dense `<table>_grad`.
+            return buildBackwardOutputsWithEmbeddingTableGradientRoutes(forwardOutputs,
+                                                                        wrtNames,
+                                                                        app.upstreamInputNamesByOutput,
+                                                                        upstreamInputDTypesByOutput,
+                                                                        forwardInputDims,
+                                                                        accumulateWrtNames);
+        }
         return buildBackwardOutputsWithForwardValueRequirements(forwardOutputs,
                                                                 wrtNames,
                                                                 app.upstreamInputNamesByOutput,
@@ -2235,6 +2367,7 @@ void CustomLayer::compileImpl() {
     bool compiledParameterInitializers = false;
     bool compiledOptimizers = false;
     numBackwardApplications = 0;
+    embeddingTableParameterNames.clear();
 
     for (uint32_t applicationIndex = 0; applicationIndex < applications.size(); ++applicationIndex) {
         ApplicationState& app = applications[applicationIndex];
@@ -2268,6 +2401,9 @@ void CustomLayer::compileImpl() {
         app.forwardPrepared = std::make_shared<PreparedDynamicExpression>(
             layerDefinitionExpression.prepare(app.forwardInputsByName, app.forwardOutputsByName, computeStream(applicationIndex)));
         validatePreparedExpressionInputs(*app.forwardPrepared);
+
+        // Before any optimizer is compiled: an embedding table's optimizer gets no dense gradient buffer.
+        findEmbeddingTableParameters(applicationIndex);
 
         // Expression-local optimizer-fusion policy for this application. A name
         // appears here only when every backward-capable execution variant that can
@@ -2316,7 +2452,7 @@ void CustomLayer::compileImpl() {
             canFuseOptimizerUpdatesForApplication(applicationIndex);
         if (!compiledOptimizers && !deferOptimizerCompilationForExpressionFusion) {
             for (const auto& parameter : parameters) {
-                if (!parameter->isTrainable()) {
+                if (!parameter->isTrainable() || embeddingTableParameterNames.contains(parameter->getName())) {
                     continue;
                 }
                 parameter->compileOptimizer(gradientUpdateStream, isInferenceOnly(), true);
@@ -2449,8 +2585,11 @@ void CustomLayer::compileImpl() {
         // The native shared backward consumes the ordinary materialized downstream
         // gradient tensor.  Do not inline a CustomLoss gradient into a second backward
         // construction path; the loss will stamp its normal gradient producer instead.
+        // An embedding table's route may name an error input as the lookup's gradient, so a layer that trains one
+        // keeps its real error inputs.
         const bool allowFusedCustomLossGradient =
-            !executesNativeSharedBackwardPlan() && !applicationHasConditionalBackwardVariant(applicationIndex);
+            !executesNativeSharedBackwardPlan() && !applicationHasConditionalBackwardVariant(applicationIndex) &&
+            embeddingTableParameterNames.empty();
         auto fusedCustomLossGradientCanInline = [&](const FusedCustomLossGradient& fused) {
             PreparedDynamicExpression::TensorMap gradientInputs;
             gradientInputs.emplace(fused.predictionsName, fused.predictionsTensor);
@@ -2508,6 +2647,10 @@ void CustomLayer::compileImpl() {
         }
         app.backwardInputGradOutputsByName = buildBackwardInputGradOutputs(applicationIndex);
 
+        if (!embeddingTableParameterNames.empty()) {
+            requireEmbeddingTableRouteSupport(applicationIndex);
+        }
+
         std::vector<std::string> allTrainableParameterTargets;
         for (auto& parameter : parameters) {
             if (parameter->isTrainingEnabled()) {
@@ -2552,10 +2695,33 @@ void CustomLayer::compileImpl() {
                 buildVariant.activeParameterTargetNames =
                     std::unordered_set<std::string>(activeParameterTargets.begin(), activeParameterTargets.end());
 
+                // An embedding table is a target only where it is active: it has no dense gradient to clear to zero.
+                std::vector<std::string> clearParameterTargets;
+                clearParameterTargets.reserve(allTrainableParameterTargets.size());
+                for (const std::string& parameterName : allTrainableParameterTargets) {
+                    if (!embeddingTableParameterNames.contains(parameterName) ||
+                        buildVariant.activeParameterTargetNames.contains(parameterName)) {
+                        clearParameterTargets.push_back(parameterName);
+                    }
+                }
                 const std::vector<std::string> clearTargets =
-                    combinedBackwardTargets(inputTargets, allTrainableParameterTargets);
+                    combinedBackwardTargets(inputTargets, clearParameterTargets);
                 buildVariant.genericSharedBackwardClearBuild = buildBackwardOutputsForApplication(
                     applicationIndex, buildVariantId, clearTargets, GradientAccumulationTargets{});
+                for (const std::string& tableName : embeddingTableParameterNames) {
+                    if (!buildVariant.activeParameterTargetNames.contains(tableName)) {
+                        continue;
+                    }
+                    bool routed = false;
+                    for (const EmbeddingTableGradientRoute& route :
+                         buildVariant.genericSharedBackwardClearBuild->embedding_table_gradient_routes) {
+                        routed = routed || route.table_input_name == tableName;
+                    }
+                    if (!routed) {
+                        throw runtime_error("CustomLayer embedding table parameter '" + tableName +
+                                            "' gets no gradient from the outputs this application trains.");
+                    }
+                }
                 onGenericSharedBackwardBuildCreated(
                     applicationIndex,
                     buildVariantId,
@@ -2576,7 +2742,8 @@ void CustomLayer::compileImpl() {
                 for (const auto& parameter : parameters) {
                     if (parameter->isTrainingEnabled() && parameter->hasOptimizer() &&
                         parameter->getOptimizer() != nullptr &&
-                        parameter->getOptimizer()->supportsDenseUpdateFusion()) {
+                        parameter->getOptimizer()->supportsDenseUpdateFusion() &&
+                        !embeddingTableParameterNames.contains(parameter->getName())) {
                         expressionFusedOptimizerParameterNames.insert(parameter->getName());
                     }
                 }
@@ -2634,7 +2801,7 @@ void CustomLayer::compileImpl() {
             }
 
             for (const auto& parameter : parameters) {
-                if (!parameter->isTrainable()) {
+                if (!parameter->isTrainable() || embeddingTableParameterNames.contains(parameter->getName())) {
                     continue;
                 }
                 const bool materializeDenseGradient =
@@ -2927,6 +3094,10 @@ void CustomLayer::compileImpl() {
                 if (variant.optimizerUpdateFusedParameterNames.contains(parameter->getName())) {
                     continue;
                 }
+                if (embeddingTableParameterNames.contains(parameter->getName())) {
+                    // Trained by the embedding backward: it has no dense gradient buffer.
+                    continue;
+                }
 
                 const std::optional<Tensor> gradientTensor = parameterOptimizer->getWeightsGradient();
                 if (!gradientTensor.has_value()) {
@@ -3054,36 +3225,116 @@ void CustomLayer::compileImpl() {
                 clearCandidates.insert(allMaterializedParameterPreallocatedOutputs.begin(),
                                        allMaterializedParameterPreallocatedOutputs.end());
 
-                if (!fusedParameterTargets.empty()) {
-                    variant.genericSharedBackwardClear = buildGenericSharedBackwardWithFusedOptimizerPlan(
-                        applicationIndex,
-                        variantId,
-                        variant.genericSharedBackwardClearBuild.value(),
-                        fusedParameterTargets,
-                        clearCandidates,
-                        parameterStorageByName,
-                        computeStream(applicationIndex));
-                } else {
-                    PreparedDynamicExpression::TensorMap clearPreallocatedOutputs =
-                        exactPreallocatedOutputsForBuild(
-                            variant.genericSharedBackwardClearBuild.value(), clearCandidates, "clear");
-                    variant.genericSharedBackwardClear = stampBackwardForApplication(
-                        applicationIndex,
-                        variantId,
-                        variant.genericSharedBackwardClearBuild.value(),
-                        false,
-                        clearPreallocatedOutputs,
-                        computeStream(applicationIndex));
+                // The embedding tables this backward trains (AutoDiff's routes). A table's lookup gradient is either
+                // one of this application's error inputs, or one more output of the backward plan, written to a
+                // tensor allocated here: the lookup's output dims, [indices..., embedding_dim], in the dtype the route
+                // output is stored in.
+                const std::vector<EmbeddingTableGradientRoute>& tableRoutes =
+                    variant.genericSharedBackwardClearBuild->embedding_table_gradient_routes;
+                variant.embeddingTableTrainings.clear();
+                for (const EmbeddingTableGradientRoute& route : tableRoutes) {
+                    EmbeddingTableTraining training;
+                    training.parameterName = route.table_input_name;
+                    training.readsErrorInput = route.lookup_grad_is_backward_input;
+                    if (!route.lookup_grad_is_backward_input) {
+                        const auto tableIt = parameterStorageByName.find(route.table_input_name);
+                        const auto indicesIt = app.forwardPrepared->stampInputs().find(route.indices_input_name);
+                        std::optional<DataType> lookupGradientDType;
+                        for (const NamedOutput& output : variant.genericSharedBackwardClearBuild->outputs.outputs) {
+                            if (output.name == route.lookup_grad_name) {
+                                lookupGradientDType = output.materialization.storage_dtype;
+                            }
+                        }
+                        if (tableIt == parameterStorageByName.end() || tableIt->second.getDimensions().size() != 2 ||
+                            indicesIt == app.forwardPrepared->stampInputs().end() || !lookupGradientDType.has_value()) {
+                            throw runtime_error("CustomLayer embedding table route for parameter '" + route.table_input_name +
+                                                "' does not resolve to a table, an indices input and a lookup-gradient dtype.");
+                        }
+                        std::vector<uint64_t> lookupGradientDims = indicesIt->second.getDimensions();
+                        lookupGradientDims.push_back(tableIt->second.getDimensions()[1]);
+                        ScopedGpuAllocationContext lookupGradientLabel("backward_plan: " + getLayerType());
+                        training.lookupGradient =
+                            Tensor(placement, TensorDescriptor(lookupGradientDType.value(), lookupGradientDims));
+                        clearCandidates[route.lookup_grad_name] = training.lookupGradient.value();
+                    }
+                    variant.embeddingTableTrainings.push_back(std::move(training));
                 }
 
-                if (variant.genericSharedBackwardClear == nullptr) {
-                    throw runtime_error("CustomLayer failed to stamp the generic shared clear backward plan.");
+                // With no outputs there is nothing to compute: every target is an embedding table whose lookup gradient
+                // is an error input, and the embedding backward is this variant's whole backward.
+                const bool embeddingTablesAreTheWholeBackward =
+                    !tableRoutes.empty() && variant.genericSharedBackwardClearBuild->outputs.outputs.empty();
+                if (!embeddingTablesAreTheWholeBackward) {
+                    if (!fusedParameterTargets.empty()) {
+                        variant.genericSharedBackwardClear = buildGenericSharedBackwardWithFusedOptimizerPlan(
+                            applicationIndex,
+                            variantId,
+                            variant.genericSharedBackwardClearBuild.value(),
+                            fusedParameterTargets,
+                            clearCandidates,
+                            parameterStorageByName,
+                            computeStream(applicationIndex));
+                    } else {
+                        PreparedDynamicExpression::TensorMap clearPreallocatedOutputs =
+                            exactPreallocatedOutputsForBuild(
+                                variant.genericSharedBackwardClearBuild.value(), clearCandidates, "clear");
+                        variant.genericSharedBackwardClear = stampBackwardForApplication(
+                            applicationIndex,
+                            variantId,
+                            variant.genericSharedBackwardClearBuild.value(),
+                            false,
+                            clearPreallocatedOutputs,
+                            computeStream(applicationIndex));
+                    }
+
+                    if (variant.genericSharedBackwardClear == nullptr) {
+                        throw runtime_error("CustomLayer failed to stamp the generic shared clear backward plan.");
+                    }
+                    onGenericSharedBackwardExecutionVariantStamped(
+                        applicationIndex,
+                        variantId,
+                        variant.genericSharedBackwardClear,
+                        GradientAccumulationTargets{});
                 }
-                onGenericSharedBackwardExecutionVariantStamped(
-                    applicationIndex,
-                    variantId,
-                    variant.genericSharedBackwardClear,
-                    GradientAccumulationTargets{});
+
+                // Compile each table's embedding backward against the tensors it reads.
+                for (size_t routeIndex = 0; routeIndex < tableRoutes.size(); ++routeIndex) {
+                    const EmbeddingTableGradientRoute& route = tableRoutes[routeIndex];
+                    EmbeddingTableTraining& training = variant.embeddingTableTrainings[routeIndex];
+                    shared_ptr<PhysicalParameter> tableParameter;
+                    for (const auto& parameter : parameters) {
+                        if (parameter->getName() == route.table_input_name) {
+                            tableParameter = parameter;
+                        }
+                    }
+                    const auto tableIt = parameterStorageByName.find(route.table_input_name);
+                    const auto indicesIt = app.forwardPrepared->stampInputs().find(route.indices_input_name);
+                    std::optional<Tensor> lookupGradient = training.lookupGradient;
+                    if (route.lookup_grad_is_backward_input) {
+                        const auto errorInputIt = app.backwardAdditionalInputsByName.find(route.lookup_grad_name);
+                        if (errorInputIt != app.backwardAdditionalInputsByName.end()) {
+                            lookupGradient = errorInputIt->second;
+                            training.errorInputTensorId = errorInputIt->second.getTensorId();
+                        }
+                    }
+                    if (tableParameter == nullptr || tableIt == parameterStorageByName.end() ||
+                        tableIt->second.getDimensions().size() != 2 ||
+                        indicesIt == app.forwardPrepared->stampInputs().end() || !lookupGradient.has_value()) {
+                        throw runtime_error("CustomLayer embedding table route for parameter '" + route.table_input_name +
+                                            "' does not resolve to a table, an indices input and a lookup gradient.");
+                    }
+                    training.backward = std::make_shared<EmbeddingTableBackward>(indicesIt->second,
+                                                                                 lookupGradient.value(),
+                                                                                 tableIt->second,
+                                                                                 tableParameter->getOptimizer(),
+                                                                                 tableIt->second.getDimensions()[0],
+                                                                                 tableIt->second.getDimensions()[1],
+                                                                                 route.padding_index,
+                                                                                 gradientUpdateStream.value());
+                    training.logicalByteCount = embeddingTableBackwardLogicalBytes(
+                        indicesIt->second, lookupGradient.value(), tableIt->second.getDataType(), tableIt->second.getDimensions()[1]);
+                    training.logicalBatchExtent = logicalBatchCapacityFromTensor(indicesIt->second);
+                }
             }
 
             if (variant.genericSharedBackwardAccumulateBuild.has_value()) {
@@ -3164,6 +3415,14 @@ void CustomLayer::compileImpl() {
     // Now that every application has a compiled backward-gradient pattern, reset
     // the arrival bookkeeping from those fixed per-application expectations.
     clearBackwardArrivalBookkeeping();
+
+    // This compile is against every parameter's current training state and the layer's current error inputs, so
+    // nothing is waiting for a recompile. (The constructor's informExpressionBased() marks each parameter as needing
+    // one; left set, it made the first forward compile the whole layer a second time.)
+    for (const auto& parameter : parameters) {
+        parameter->informExpressionRecompiled();
+    }
+    recompileBeforeNextForward = false;
 }
 
 std::optional<Tensor> CustomLayer::createFeatureOutputTensor() {
@@ -3270,6 +3529,15 @@ void CustomLayer::replaceErrorInput(std::optional<Tensor> oldErrorInput, std::op
         replacementHappened = true;
     }
     THOR_THROW_IF_FALSE(replacementHappened);
+
+    if (isCompiled()) {
+        // The compiled backward was built for the old error inputs: the gradients it waits for, the error tensors its
+        // plans read, what it sends upstream and how many applications have a backward. An error input replaced or
+        // pruned after compile (a loss that is inactive for training prunes its path when the batch is submitted)
+        // needs that rebuilt, whether or not the layer has parameters: left as it was, an application that lost one
+        // of several gradients waits for it forever and never runs its backward.
+        recompileBeforeNextForward = true;
+    }
 
     for (uint32_t applicationIndex : affectedApplications) {
         if (applicationHasAnyDownstreamBackprop(applicationIndex)) {
@@ -3393,8 +3661,9 @@ void CustomLayer::forward(std::optional<Tensor> featureInput, bool validationPas
     THOR_THROW_IF_FALSE(featureInput.has_value());
 
     // If training was enabled or disabled, expression will need to be recompiled
-    // because the set of gradients changed.
-    bool needsRecompile = false;
+    // because the set of gradients changed. So will it if an error input was replaced after the last compile
+    // (replaceErrorInput()).
+    bool needsRecompile = recompileBeforeNextForward;
     for (const auto& param : parameters) {
         if (param->needsExpressionRecompile()) {
             needsRecompile = true;
@@ -3741,6 +4010,32 @@ void CustomLayer::backward(std::optional<Tensor> errorInput, uint32_t batchSize)
 
         app.backwardRanThisPass = true;
 
+        // An embedding table whose lookup gradient is one of this application's error inputs: its backward reads that
+        // error input on the gradient-update stream, as soon as it is ready on the compute stream.
+        //
+        // CustomLayer promises the backward tensor pool that it reads its error inputs only before its completion
+        // event (readsErrorInputOnlyBeforeUpstreamBackward). So where the pool shares that error input with another
+        // edge (errorInputIsPooled), the compute stream waits for the read before it goes on to the completion event,
+        // as TrainableLayer's backward does for its parameter-gradient work. An error input the pool left private needs
+        // no wait: nothing else writes it before the next forward, which waits for the table's update.
+        bool embeddingTableReadPooledErrorInput = false;
+        for (EmbeddingTableTraining& table : variant.embeddingTableTrainings) {
+            if (!table.readsErrorInput) {
+                continue;
+            }
+            THOR_THROW_IF_FALSE(gradientUpdateStream.has_value() && table.backward != nullptr);
+            Stream& tableComputeStream = computeStream(applicationIndex);
+            tableComputeStream.putEvent(table.lookupGradientReadyEvent);
+            gradientUpdateStream.value().waitEvent(table.lookupGradientReadyEvent);
+            table.backward->launch(batchSize, gradientUpdateStream.value());
+            table.launchedThisPass = true;
+            if (pooledErrorInputIds.contains(table.errorInputTensorId) || backwardPoolPoisonEnabled()) {
+                gradientUpdateStream.value().putEvent(table.doneEvent);
+                tableComputeStream.waitEvent(table.doneEvent);
+                embeddingTableReadPooledErrorInput = true;
+            }
+        }
+
         std::optional<detail::ProducerCompletionEvent> errorOutHasBeenComputedEvent = std::nullopt;
         bool genericSharedWroteParameterGradient = false;
         if (useNativeSharedBackward) {
@@ -3828,6 +4123,15 @@ void CustomLayer::backward(std::optional<Tensor> errorInput, uint32_t batchSize)
             if (emitLayerDiagnostics) {
                 errorComputeMicros = layerSubmitDiagnosticElapsedMicros(errorComputeStart, layerSubmitDiagnosticNow());
             }
+        }
+
+        if (embeddingTableReadPooledErrorInput && !errorOutHasBeenComputedEvent.has_value()) {
+            // No backward plan ran (the embedding backward was this application's whole backward). The completion
+            // event still marks the end of this application's reads of a pooled error input.
+            Stream& tableComputeStream = computeStream(applicationIndex);
+            tableComputeStream.putEvent(app.backwardErrorReadyEvent);
+            errorOutHasBeenComputedEvent =
+                detail::ProducerCompletionEvent{tableComputeStream.getId(), app.backwardErrorReadyEvent};
         }
 
         if (errorOutHasBeenComputedEvent.has_value()) {
@@ -3988,6 +4292,43 @@ void CustomLayer::backward(std::optional<Tensor> errorInput, uint32_t batchSize)
                                      parameter->getName().c_str());
                     }
                     skippedParameters += 1;
+                    continue;
+                }
+
+                if (embeddingTableParameterNames.contains(parameter->getName())) {
+                    // An embedding table has no dense gradient to apply: its embedding backward reduces the lookup's
+                    // gradient rows and updates the rows hit. One whose lookup gradient is a backward-plan output
+                    // launches here, now that this stream has joined the plans; one that reads an error input launched
+                    // before its application's plan (above).
+                    const auto tableBatchSizeIt = effectiveBatchSizeByParameterName.find(parameter->getName());
+                    bool tableUpdated = false;
+                    for (ApplicationState& tableApp : applications) {
+                        if (!tableApp.backwardRanThisPass || !tableApp.forwardVariantThisPass.has_value()) {
+                            continue;
+                        }
+                        StampedExecutionVariant& tableVariant = tableApp.stampedVariants.at(tableApp.forwardVariantThisPass.value());
+                        for (EmbeddingTableTraining& table : tableVariant.embeddingTableTrainings) {
+                            if (table.parameterName != parameter->getName()) {
+                                continue;
+                            }
+                            if (!table.readsErrorInput) {
+                                THOR_THROW_IF_FALSE(table.backward != nullptr);
+                                THOR_THROW_IF_FALSE(tableBatchSizeIt != effectiveBatchSizeByParameterName.end() &&
+                                                    tableBatchSizeIt->second != 0 &&
+                                                    tableBatchSizeIt->second <= std::numeric_limits<uint32_t>::max());
+                                table.backward->launch(static_cast<uint32_t>(tableBatchSizeIt->second), gradientUpdateStream.value());
+                                table.launchedThisPass = true;
+                            }
+                            tableUpdated = tableUpdated || table.launchedThisPass;
+                            table.launchedThisPass = false;
+                        }
+                    }
+                    anyWeightsUpdated |= tableUpdated;
+                    if (tableUpdated) {
+                        appliedParameters += 1;
+                    } else {
+                        skippedParameters += 1;
+                    }
                     continue;
                 }
 
@@ -4200,6 +4541,13 @@ void CustomLayer::cleanup() {
             event = Event();
         }
         app.backwardErrorReadyEvent = Event();
+        for (auto& [variantId, variant] : app.stampedVariants) {
+            (void)variantId;
+            for (EmbeddingTableTraining& table : variant.embeddingTableTrainings) {
+                table.lookupGradientReadyEvent = Event();
+                table.doneEvent = Event();
+            }
+        }
     }
     fusedLossConsumersDoneEvent = Event();
     lastParameterGradientContributionApplicationThisPass.reset();
@@ -4340,6 +4688,19 @@ uint64_t CustomLayer::logicalByteCountBackward(uint64_t validExampleCount) {
         bytes += contribution;
     };
 
+    // A table's embedding backward, counted as the Embedding layer counts its own, for the valid examples' share of the
+    // batch. Every term goes with the indices' leading extent, so the whole batch's count divides by it exactly.
+    auto embeddingTableBytes = [validExampleCount](const EmbeddingTableTraining& training) -> uint64_t {
+        const uint64_t batch = training.logicalBatchExtent;
+        if (validExampleCount == 0 || batch == 0 || validExampleCount == batch) {
+            return training.logicalByteCount;
+        }
+        if (validExampleCount > batch) {
+            throw runtime_error("Logical byte accounting valid-example count exceeds stamped batch capacity.");
+        }
+        return training.logicalByteCount / batch * validExampleCount;
+    };
+
     auto modelLogicalBytesForGenericClear = [validExampleCount](const StampedExecutionVariant& variant) -> uint64_t {
         THOR_THROW_IF_FALSE(variant.genericSharedBackwardClear != nullptr);
         const uint64_t combinedLogicalBytes = variant.genericSharedBackwardClear->logicalByteCount(validExampleCount);
@@ -4363,6 +4724,11 @@ uint64_t CustomLayer::logicalByteCountBackward(uint64_t validExampleCount) {
             continue;
         }
         const StampedExecutionVariant& variant = it->second;
+        // The tables this variant trains run their embedding backward beside its plans (and alone when a table is the
+        // whole backward, where no plan is stamped).
+        for (const EmbeddingTableTraining& training : variant.embeddingTableTrainings) {
+            addBytes(embeddingTableBytes(training));
+        }
         if (variant.nativeSharedBackward != nullptr) {
             addBytes(variant.nativeSharedBackward->logicalByteCount(validExampleCount));
             continue;

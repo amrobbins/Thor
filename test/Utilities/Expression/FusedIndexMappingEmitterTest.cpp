@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <iomanip>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -287,6 +288,72 @@ TEST(FusedIndexMappingEmitter, StridedViewBroadcastByParentCollapsesBeforeDecodi
     EXPECT_NE(source.find("((idx >> 2) % 3U)"), std::string::npos) << source;
 }
 
+namespace {
+
+// reshape(x - m, [6, 2]) with x [2, 3, 2]; m is [2, 3, 2] or, broadcast along axis 1, [2, 1, 2].
+CompiledExecutionStage reshapeOfDifferenceStage() {
+    StageBuilder b;
+    const uint32_t x = b.input("x", DataType::FP32);
+    const uint32_t m = b.input("m", DataType::FP32);
+    const uint32_t difference = b.binary(ExprOp::SUB, x, m, DataType::FP32, DataType::FP32);
+    ExprNode reshape{};
+    reshape.op = ExprOp::RESHAPE;
+    reshape.lhs = difference;
+    reshape.compute_dtype = DataType::FP32;
+    reshape.output_dtype = DataType::FP32;
+    reshape.reshape_dims = {6, 2};
+    return b.compiled(b.push(reshape));
+}
+
+}  // namespace
+
+TEST(FusedIndexMappingEmitter, ReshapeOverAPartialBroadcastEvaluatesTheOperandInTheReshapeSourceDims) {
+    // m [2, 1, 2] broadcasts along an axis the reshape merges: in [6, 2] coordinates no broadcast strides reach it
+    // (FusedEquation flags the group index_mapped_reshape). Its element for output idx is m[idx / 6, 0, idx % 2].
+    const CompiledExecutionStage stage = reshapeOfDifferenceStage();
+    SpecializedBroadcastGroup group = makeGroup({6, 2},
+                                                {{0, {2, 1}, {2, 3, 2}, {6, 2, 1}}, {1, {2, 1}, {2, 1, 2}, {2, 2, 1}}},
+                                                {{2, 3, 2}, {2, 1, 2}, {2, 3, 2}, {6, 2}});
+    group.index_mapped_reshape = true;
+
+    EXPECT_EQ(CudaSourceEmitter::specializedBroadcastElementsPerThread(stage, {group}), 1u);
+    const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "reshape_kernel");
+    EXPECT_NE(source.find("logical_offset"), std::string::npos) << source;
+    EXPECT_NE(source.find("((idx / 6U) & 1U)"), std::string::npos) << source;
+    EXPECT_NE(source.find("(idx & 1U)"), std::string::npos) << source;
+}
+
+TEST(FusedIndexMappingEmitter, ReshapeWithoutAHiddenBroadcastKeepsTheBroadcastPath) {
+    // The same stage with m [2, 3, 2]: nothing broadcasts, so the reshape is a plain alias.
+    const CompiledExecutionStage stage = reshapeOfDifferenceStage();
+    const SpecializedBroadcastGroup group = makeGroup({6, 2},
+                                                      {{0, {2, 1}, {2, 3, 2}, {6, 2, 1}}, {1, {2, 1}, {2, 3, 2}, {6, 2, 1}}},
+                                                      {{2, 3, 2}, {2, 3, 2}, {2, 3, 2}, {6, 2}});
+    const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "reshape_kernel");
+    EXPECT_EQ(source.find("logical_offset"), std::string::npos) << source;
+}
+
+TEST(FusedIndexMappingEmitter, IndexMappedStagesLaunchOneElementPerThread) {
+    // view(x) + y, all BF16 with BF16 compute: the vector2 storage check accepts it, but the index-mapped emitter
+    // writes one element per thread, so the launch must not count two.
+    StageBuilder b;
+    const uint32_t x = b.input("x", DataType::BF16);
+    const uint32_t y = b.input("y", DataType::BF16);
+    ExprNode view{};
+    view.op = ExprOp::STRIDED_VIEW;
+    view.lhs = x;
+    view.compute_dtype = DataType::BF16;
+    view.output_dtype = DataType::BF16;
+    view.view_dims = {3, 4};
+    view.view_strides = {4, 1};
+    const uint32_t sv = b.push(view);
+    const uint32_t sum = b.binary(ExprOp::ADD, sv, y, DataType::BF16, DataType::BF16);
+    const CompiledExecutionStage stage = b.compiled(sum);
+    const SpecializedBroadcastGroup group =
+        makeGroup({3, 4}, {{0, {4, 1}, {3, 4}, {4, 1}}, {1, {4, 1}, {3, 4}, {4, 1}}}, {{3, 4}, {3, 4}, {3, 4}, {3, 4}});
+    EXPECT_EQ(CudaSourceEmitter::specializedBroadcastElementsPerThread(stage, {group}), 1u);
+}
+
 TEST(FusedIndexMappingEmitter, LogicalTransposeConsumerCollapsesUnsqueezedOperand) {
     // x[4,6]^T + b[6].unsqueeze(1): b is [6,1], broadcast across the 4 output columns.
     StageBuilder b;
@@ -503,5 +570,167 @@ TEST(FusedIndexMappingEmitter, LogicalTransposeConsumerMixedAndComputedFrontiers
             {67, 35}, {{0, {0, 0}, {35, 67}, {67, 1}}, {1, {0, 0}, {67}, {1}}}, {{35, 67}, {67}, {35, 67}, {67, 35}, {67, 35}});
         ASSERT_TRUE(CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, {group}));
         EXPECT_EQ(CudaSourceEmitter::tiledLogicalTransposeConsumerVectorizedOutputCount(stage, {group}), compute == DataType::FP16 ? 1u : 0u);
+    }
+}
+
+namespace {
+// Where `name`'s first occurrence (its declaration) starts in the source; npos if absent.
+size_t declarationOf(const std::string& source, const std::string& name) { return source.find(" " + name); }
+
+// Where the first name for node `node`'s value whose suffix ends in `tail` starts (its declaration); npos if absent.
+// The suffix may carry a lane's part before `tail`.
+size_t suffixedDeclarationOf(const std::string& source, uint32_t node, const std::string& tail) {
+    std::smatch match;
+    const std::regex name("\\bt" + std::to_string(node) + "(_\\w*)?" + tail + "\\b");
+    return std::regex_search(source, match, name) ? static_cast<size_t>(match.position(0)) : std::string::npos;
+}
+}  // namespace
+
+TEST(FusedIndexMappingEmitter, OperandsAreEmittedLastOperandFirst) {
+    // Emitting an operand writes its declarations into the kernel. C++ leaves the order of two calls in one argument list
+    // to the compiler: GCC ran the last operand first and clang the first, so the two builds wrote different kernel text.
+    // The order is now stated as the last operand first, which GCC builds have always emitted.
+
+    {
+        // Tiled logical-transpose consumer, scalar lanes (FP32): out = neg(x^T) + abs(y^T), x and y [4,6].
+        StageBuilder b;
+        const uint32_t x = b.input("x", DataType::FP32);
+        const uint32_t y = b.input("y", DataType::FP32);
+        const uint32_t xt = b.unary(ExprOp::TRANSPOSE, x, DataType::FP32, DataType::FP32);
+        const uint32_t yt = b.unary(ExprOp::TRANSPOSE, y, DataType::FP32, DataType::FP32);
+        const uint32_t neg = b.unary(ExprOp::NEG, xt, DataType::FP32, DataType::FP32);
+        const uint32_t abs = b.unary(ExprOp::ABS, yt, DataType::FP32, DataType::FP32);
+        const uint32_t sum = b.binary(ExprOp::ADD, neg, abs, DataType::FP32, DataType::FP32);
+        const CompiledExecutionStage stage = b.compiled(sum);
+        const SpecializedBroadcastGroup group = makeGroup({6, 4},
+                                                          {{0, {0, 0}, {4, 6}, {6, 1}}, {1, {0, 0}, {4, 6}, {6, 1}}},
+                                                          {{4, 6}, {4, 6}, {6, 4}, {6, 4}, {6, 4}, {6, 4}, {6, 4}});
+        ASSERT_TRUE(CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, {group}));
+        ASSERT_EQ(CudaSourceEmitter::tiledLogicalTransposeConsumerVectorizedOutputCount(stage, {group}), 0u);
+        const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "order_kernel");
+        const size_t lhs = declarationOf(source, "t" + std::to_string(neg) + "_im" + std::to_string(neg) + "_");
+        const size_t rhs = declarationOf(source, "t" + std::to_string(abs) + "_im" + std::to_string(abs) + "_");
+        ASSERT_NE(lhs, std::string::npos) << source;
+        ASSERT_NE(rhs, std::string::npos) << source;
+        EXPECT_LT(rhs, lhs) << source;
+    }
+
+    {
+        // The same consumer's WHERE: where(x^T < y^T, neg(x^T), abs(y^T)). Its operands come false value, true value,
+        // condition.
+        StageBuilder b;
+        const uint32_t x = b.input("x", DataType::FP32);
+        const uint32_t y = b.input("y", DataType::FP32);
+        const uint32_t xt = b.unary(ExprOp::TRANSPOSE, x, DataType::FP32, DataType::FP32);
+        const uint32_t yt = b.unary(ExprOp::TRANSPOSE, y, DataType::FP32, DataType::FP32);
+        const uint32_t less = b.binary(ExprOp::LESS, xt, yt, DataType::FP32, DataType::BOOLEAN);
+        const uint32_t neg = b.unary(ExprOp::NEG, xt, DataType::FP32, DataType::FP32);
+        const uint32_t abs = b.unary(ExprOp::ABS, yt, DataType::FP32, DataType::FP32);
+        ExprNode where{};
+        where.op = ExprOp::WHERE;
+        where.lhs = less;
+        where.rhs = neg;
+        where.aux = abs;
+        where.compute_dtype = DataType::FP32;
+        where.output_dtype = DataType::FP32;
+        const uint32_t selected = b.push(where);
+        const CompiledExecutionStage stage = b.compiled(selected);
+        const SpecializedBroadcastGroup group = makeGroup({6, 4},
+                                                          {{0, {0, 0}, {4, 6}, {6, 1}}, {1, {0, 0}, {4, 6}, {6, 1}}},
+                                                          {{4, 6}, {4, 6}, {6, 4}, {6, 4}, {6, 4}, {6, 4}, {6, 4}, {6, 4}});
+        ASSERT_TRUE(CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, {group}));
+        const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "order_kernel");
+        const size_t condition = declarationOf(source, "t" + std::to_string(less) + "_im" + std::to_string(less) + "_");
+        const size_t true_value = declarationOf(source, "t" + std::to_string(neg) + "_im" + std::to_string(neg) + "_");
+        const size_t false_value = declarationOf(source, "t" + std::to_string(abs) + "_im" + std::to_string(abs) + "_");
+        ASSERT_NE(condition, std::string::npos) << source;
+        ASSERT_NE(true_value, std::string::npos) << source;
+        ASSERT_NE(false_value, std::string::npos) << source;
+        EXPECT_LT(false_value, true_value) << source;
+        EXPECT_LT(true_value, condition) << source;
+    }
+
+    {
+        // The consumer's half2 lanes (FP16 storage and compute), same expression as the first case.
+        StageBuilder b;
+        const uint32_t x = b.input("x", DataType::FP16);
+        const uint32_t y = b.input("y", DataType::FP16);
+        const uint32_t xt = b.unary(ExprOp::TRANSPOSE, x, DataType::FP16, DataType::FP16);
+        const uint32_t yt = b.unary(ExprOp::TRANSPOSE, y, DataType::FP16, DataType::FP16);
+        const uint32_t neg = b.unary(ExprOp::NEG, xt, DataType::FP16, DataType::FP16);
+        const uint32_t abs = b.unary(ExprOp::ABS, yt, DataType::FP16, DataType::FP16);
+        const uint32_t sum = b.binary(ExprOp::ADD, neg, abs, DataType::FP16, DataType::FP16);
+        const CompiledExecutionStage stage = b.compiled(sum);
+        const SpecializedBroadcastGroup group = makeGroup({67, 35},
+                                                          {{0, {0, 0}, {35, 67}, {67, 1}}, {1, {0, 0}, {35, 67}, {67, 1}}},
+                                                          {{35, 67}, {35, 67}, {67, 35}, {67, 35}, {67, 35}, {67, 35}, {67, 35}});
+        ASSERT_TRUE(CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, {group}));
+        ASSERT_EQ(CudaSourceEmitter::tiledLogicalTransposeConsumerVectorizedOutputCount(stage, {group}), 1u);
+        const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "order_kernel");
+        const size_t lhs = declarationOf(source, "tv" + std::to_string(neg) + "_im" + std::to_string(neg) + "_");
+        const size_t rhs = declarationOf(source, "tv" + std::to_string(abs) + "_im" + std::to_string(abs) + "_");
+        ASSERT_NE(lhs, std::string::npos) << source;
+        ASSERT_NE(rhs, std::string::npos) << source;
+        EXPECT_LT(rhs, lhs) << source;
+    }
+
+    {
+        // Index-mapped values: take_along_axis(neg(x) + abs(y), idx, axis=1), x and y [6,10], idx [6,4].
+        StageBuilder b;
+        const uint32_t x = b.input("x", DataType::FP32);
+        const uint32_t y = b.input("y", DataType::FP32);
+        const uint32_t idx = b.input("idx", DataType::UINT32);
+        const uint32_t neg = b.unary(ExprOp::NEG, x, DataType::FP32, DataType::FP32);
+        const uint32_t abs = b.unary(ExprOp::ABS, y, DataType::FP32, DataType::FP32);
+        const uint32_t sum = b.binary(ExprOp::ADD, neg, abs, DataType::FP32, DataType::FP32);
+        ExprNode take{};
+        take.op = ExprOp::TAKE_ALONG_AXIS;
+        take.lhs = sum;
+        take.rhs = idx;
+        take.compute_dtype = DataType::FP32;
+        take.output_dtype = DataType::FP32;
+        take.reduction_axes = {1};
+        const CompiledExecutionStage stage = b.compiled(b.push(take));
+        SpecializedBroadcastGroup group =
+            makeGroup({6, 4},
+                      {{0, {0, 0}, {6, 10}, {10, 1}}, {1, {0, 0}, {6, 10}, {10, 1}}, {2, {0, 0}, {6, 4}, {4, 1}}},
+                      {{6, 10}, {6, 10}, {6, 4}, {6, 10}, {6, 10}, {6, 10}, {6, 4}});
+        group.used_input_broadcast_offset_required = {false, false, false};
+        const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "order_kernel");
+        const size_t lhs = declarationOf(source, "t" + std::to_string(neg) + "_g0_o0_im" + std::to_string(neg) + "_");
+        const size_t rhs = declarationOf(source, "t" + std::to_string(abs) + "_g0_o0_im" + std::to_string(abs) + "_");
+        ASSERT_NE(lhs, std::string::npos) << source;
+        ASSERT_NE(rhs, std::string::npos) << source;
+        EXPECT_LT(rhs, lhs) << source;
+    }
+
+    {
+        // The flat path's index-aware values (emitScalarValueAtIndex): view(neg(x) + abs(y), dims [4,3], strides
+        // [1,4]), x and y [3,4]. The view reads its source at its own index, so the source and its operands are
+        // emitted under the view's suffix. abs is declared before neg.
+        StageBuilder b;
+        const uint32_t x = b.input("x", DataType::FP32);
+        const uint32_t y = b.input("y", DataType::FP32);
+        const uint32_t neg = b.unary(ExprOp::NEG, x, DataType::FP32, DataType::FP32);
+        const uint32_t abs = b.unary(ExprOp::ABS, y, DataType::FP32, DataType::FP32);
+        const uint32_t sum = b.binary(ExprOp::ADD, neg, abs, DataType::FP32, DataType::FP32);
+        ExprNode view{};
+        view.op = ExprOp::STRIDED_VIEW;
+        view.lhs = sum;
+        view.compute_dtype = DataType::FP32;
+        view.output_dtype = DataType::FP32;
+        view.view_dims = {4, 3};
+        view.view_strides = {1, 4};
+        const uint32_t sv = b.push(view);
+        PhysicalExpression expr = b.expr;
+        expr.output_node = sv;
+        const std::string source = CudaSourceEmitter::emitFlat(expr, "order_kernel");
+        ASSERT_NE(source.find("sv_residual_" + std::to_string(sv)), std::string::npos) << source;
+        const std::string tail = "_svnode" + std::to_string(sv) + "_sv" + std::to_string(sv);
+        const size_t lhs = suffixedDeclarationOf(source, neg, tail);
+        const size_t rhs = suffixedDeclarationOf(source, abs, tail);
+        ASSERT_NE(lhs, std::string::npos) << source;
+        ASSERT_NE(rhs, std::string::npos) << source;
+        EXPECT_LT(rhs, lhs) << source;
     }
 }

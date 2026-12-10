@@ -2,7 +2,11 @@
 
 #include <stdexcept>
 
+#include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+
+// The compile functions came from EquationCompiler.cpp, which uses namespace std.
+using namespace std;
 
 namespace ThorImplementation {
 
@@ -66,6 +70,74 @@ void FusedEquation::StampContext::stampInPlaceRopeStage(const CompiledExecutionS
         producer_stage_by_value_id[stage.outputs[i].value_id] = rope_stage_idx;
     }
     stampedStages.emplace_back(stampedRope, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledInPlaceRope::stampStage(StageStampRequest& request) const {
+    request.context.stampInPlaceRopeStage(request.stage,
+                                          request.stage_inputs,
+                                          request.dependency_stage_indices,
+                                          request.stage_flops,
+                                          request.logical_stage_bytes);
+}
+
+std::shared_ptr<CompiledInPlaceRope> EquationCompiler::compileInPlaceRope(const PhysicalExpression& expr,
+                                                                          const std::vector<CompiledStageOutput>& outputs) {
+    if (outputs.empty()) {
+        throw std::runtime_error("In-place RoPE stage requires at least one output.");
+    }
+    auto compiled = std::make_shared<CompiledInPlaceRope>();
+    compiled->tensors.reserve(outputs.size());
+
+    for (const CompiledStageOutput& output : outputs) {
+        if (output.local_node_idx >= expr.nodes.size()) {
+            throw std::runtime_error("In-place RoPE output node index out of range.");
+        }
+        const ExprNode& rope = expr.nodes.at(output.local_node_idx);
+        if (rope.op != ExprOp::ROPE || rope.lhs == UINT32_MAX || rope.lhs >= expr.nodes.size()) {
+            throw std::runtime_error("In-place RoPE stage output must be a ROPE node.");
+        }
+        const ExprNode& reshape = expr.nodes.at(rope.lhs);
+        if (reshape.op != ExprOp::RESHAPE || reshape.lhs == UINT32_MAX || reshape.lhs >= expr.nodes.size()) {
+            throw std::runtime_error("In-place RoPE stage expects ROPE(RESHAPE(INPUT)).");
+        }
+        const ExprNode& input = expr.nodes.at(reshape.lhs);
+        if (input.op != ExprOp::INPUT || input.input_slot == UINT32_MAX) {
+            throw std::runtime_error("In-place RoPE stage reshape source must be an INPUT node.");
+        }
+        if (!input.input_tensor_dtype.has_value() || !rope.output_dtype.has_value()) {
+            throw std::runtime_error("In-place RoPE stage nodes must have resolved dtypes.");
+        }
+        if (input.input_tensor_dtype.value() != rope.output_dtype.value()) {
+            throw std::runtime_error("In-place RoPE requires input and output dtype to match.");
+        }
+        RotaryPositionEmbeddingOptions options;
+        options.sequence_axis = rope.rope_sequence_axis;
+        options.head_dim_axis = rope.rope_head_dim_axis;
+        options.rotary_dim = rope.rope_rotary_dim;
+        options.base = rope.rope_base;
+        options.position_offset = rope.rope_position_offset;
+        options.interleaved = rope.rope_interleaved;
+        options.inverse = rope.rope_inverse;
+        options.scaling_kind = rope.rope_scaling_kind;
+        options.scaling_factor = rope.rope_scaling_factor;
+        options.original_max_position_embeddings = rope.rope_original_max_position_embeddings;
+        options.attention_factor = rope.rope_attention_factor;
+        options.yarn_beta_fast = rope.rope_yarn_beta_fast;
+        options.yarn_beta_slow = rope.rope_yarn_beta_slow;
+        options.llama3_low_freq_factor = rope.rope_llama3_low_freq_factor;
+        options.llama3_high_freq_factor = rope.rope_llama3_high_freq_factor;
+        options.long_rope_short_factors = rope.rope_long_rope_short_factors;
+        options.long_rope_long_factors = rope.rope_long_rope_long_factors;
+        options.output_dtype = rope.output_dtype;
+        options.compute_dtype = rope.compute_dtype;
+        compiled->tensors.push_back(CompiledInPlaceRopeTensor{
+            .input_slot = input.input_slot,
+            .logical_dims = reshape.reshape_dims,
+            .options = options,
+            .dtype = rope.output_dtype.value(),
+        });
+    }
+    return compiled;
 }
 
 }  // namespace ThorImplementation

@@ -355,6 +355,8 @@ Convolution1d Convolution1d::Builder::build() {
 }
 
 void Convolution1d::validate() const {
+    // First: the engine rules below build the activation's expression, which a shape-changing activation cannot give.
+    Activation::requireLearningLayerFusion(activation, "Convolution1d");
     if (featureInputs.size() != 1)
         throw invalid_argument("Convolution1d requires exactly one feature input.");
     if (numOutputChannels == 0 || filterWidth == 0 || groups == 0)
@@ -411,6 +413,8 @@ optional<ThorImplementation::Expression> Convolution1d::directKernelEpilogue() c
     namespace Direct = ThorImplementation::DirectConv1d;
     if (featureInputs.size() != 1 || !epilogueInputBindings.empty())
         return nullopt;
+    if (activation != nullptr && !activation->supportsLearningLayerFusion())
+        return nullopt;  // validate() refuses it
     const Tensor &input = featureInputs.front();
     const vector<uint64_t> dimensions = input.getDimensions();
     if (dimensions.size() != 2)

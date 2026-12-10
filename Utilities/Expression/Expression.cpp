@@ -159,425 +159,45 @@ ScanMode scanModeFromString(const std::string& mode) {
 }
 
 std::string exprOpExternalName(ExprOp op) {
-    switch (op) {
-        case ExprOp::INPUT:
-            return "input";
-        case ExprOp::RUNTIME_SCALAR:
-            return "runtime_scalar";
-        case ExprOp::TENSOR_RUNTIME_SCALAR:
-            return "tensor_runtime_scalar";
-        case ExprOp::SCALAR_FP:
-            return "scalar_fp";
-        case ExprOp::ADD:
-            return "add";
-        case ExprOp::SUB:
-            return "sub";
-        case ExprOp::MUL:
-            return "mul";
-        case ExprOp::DIV:
-            return "div";
-        case ExprOp::POW:
-            return "pow";
-        case ExprOp::EQUAL:
-            return "equal";
-        case ExprOp::NOT_EQUAL:
-            return "not_equal";
-        case ExprOp::LESS:
-            return "less";
-        case ExprOp::LESS_EQUAL:
-            return "less_equal";
-        case ExprOp::GREATER:
-            return "greater";
-        case ExprOp::GREATER_EQUAL:
-            return "greater_equal";
-        case ExprOp::LOGICAL_AND:
-            return "logical_and";
-        case ExprOp::LOGICAL_OR:
-            return "logical_or";
-        case ExprOp::LOGICAL_NOT:
-            return "logical_not";
-        case ExprOp::CAST:
-            return "cast";
-        case ExprOp::WHERE:
-            return "where";
-        case ExprOp::DROPOUT:
-            return "dropout";
-        case ExprOp::NEG:
-            return "neg";
-        case ExprOp::ABS:
-            return "abs";
-        case ExprOp::CEIL:
-            return "ceil";
-        case ExprOp::FLOOR:
-            return "floor";
-        case ExprOp::ROUND:
-            return "round";
-        case ExprOp::TRUNC:
-            return "trunc";
-        case ExprOp::SIN:
-            return "sin";
-        case ExprOp::COS:
-            return "cos";
-        case ExprOp::TAN:
-            return "tan";
-        case ExprOp::ASIN:
-            return "asin";
-        case ExprOp::ACOS:
-            return "acos";
-        case ExprOp::ATAN:
-            return "atan";
-        case ExprOp::SINH:
-            return "sinh";
-        case ExprOp::COSH:
-            return "cosh";
-        case ExprOp::ASINH:
-            return "asinh";
-        case ExprOp::ACOSH:
-            return "acosh";
-        case ExprOp::ATANH:
-            return "atanh";
-        case ExprOp::ERF:
-            return "erf";
-        case ExprOp::ERFC:
-            return "erfc";
-        case ExprOp::ERFCX:
-            return "erfcx";
-        case ExprOp::ERFINV:
-            return "erfinv";
-        case ExprOp::ERFCINV:
-            return "erfcinv";
-        case ExprOp::TGAMMA:
-            return "tgamma";
-        case ExprOp::LGAMMA:
-            return "lgamma";
-        case ExprOp::DIGAMMA:
-            return "digamma";
-        case ExprOp::EXP:
-            return "exp";
-        case ExprOp::EXPM1:
-            return "expm1";
-        case ExprOp::EXP2:
-            return "exp2";
-        case ExprOp::EXP10:
-            return "exp10";
-        case ExprOp::LN:
-            return "ln";
-        case ExprOp::LOG1P:
-            return "log1p";
-        case ExprOp::LOG2:
-            return "log2";
-        case ExprOp::LOG10:
-            return "log10";
-        case ExprOp::SQRT:
-            return "sqrt";
-        case ExprOp::TANH:
-            return "tanh";
-        case ExprOp::NORMCDF:
-            return "normcdf";
-        case ExprOp::ROPE:
-            return "rope";
-        case ExprOp::SOFTMAX:
-            return "softmax";
-        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
-            return "ragged_softmax_backward";
-        case ExprOp::FILL:
-            return "fill";
-        case ExprOp::RESHAPE:
-            return "reshape";
-        case ExprOp::STRIDED_VIEW:
-            return "strided_view";
-        case ExprOp::STRIDED_VIEW_BACKWARD:
-            return "strided_view_backward";
-        case ExprOp::UNSQUEEZE:
-            return "unsqueeze";
-        case ExprOp::SQUEEZE:
-            return "squeeze";
-        case ExprOp::TRANSPOSE:
-            return "transpose";
-        case ExprOp::TAKE_ALONG_AXIS:
-            return "take_along_axis";
-        case ExprOp::MIN:
-            return "min";
-        case ExprOp::MAX:
-            return "max";
-        case ExprOp::MIN_GRAD_LEFT:
-            return "min_grad_left";
-        case ExprOp::MIN_GRAD_RIGHT:
-            return "min_grad_right";
-        case ExprOp::MAX_GRAD_LEFT:
-            return "max_grad_left";
-        case ExprOp::MAX_GRAD_RIGHT:
-            return "max_grad_right";
-        case ExprOp::STOCHASTIC_ROUND_BF16:
-            return "stochastic_round_bf16";
-        case ExprOp::STOCHASTIC_ROUND_FP16:
-            return "stochastic_round_fp16";
-        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-            return "stochastic_round_fp8_e4m3";
-        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
-            return "stochastic_round_fp8_e5m2";
-        case ExprOp::MATMUL:
-            return "matmul";
-        case ExprOp::GEMM:
-            return "gemm";
-        case ExprOp::CONV2D:
-            return "conv2d";
-        case ExprOp::CONV2D_BACKWARD_DATA:
-            return "conv2d_backward_data";
-        case ExprOp::CONV2D_BACKWARD_FILTER:
-            return "conv2d_backward_filter";
-        case ExprOp::CONV3D:
-            return "conv3d";
-        case ExprOp::CONV3D_BACKWARD_DATA:
-            return "conv3d_backward_data";
-        case ExprOp::CONV3D_BACKWARD_FILTER:
-            return "conv3d_backward_filter";
-        case ExprOp::REDUCE_SUM:
-            return "reduce_sum";
-        case ExprOp::REDUCE_PROD:
-            return "reduce_prod";
-        case ExprOp::REDUCE_MIN:
-            return "reduce_min";
-        case ExprOp::REDUCE_MAX:
-            return "reduce_max";
-        case ExprOp::REDUCE_ARGMIN:
-            return "reduce_argmin";
-        case ExprOp::REDUCE_ARGMAX:
-            return "reduce_argmax";
-        case ExprOp::REDUCE_MIN_BACKWARD:
-            return "reduce_min_backward";
-        case ExprOp::REDUCE_MAX_BACKWARD:
-            return "reduce_max_backward";
-        case ExprOp::SCAN_MIN_BACKWARD:
-            return "scan_min_backward";
-        case ExprOp::SCAN_MAX_BACKWARD:
-            return "scan_max_backward";
-        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
-            return "segmented_scan_min_backward";
-        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
-            return "segmented_scan_max_backward";
-        case ExprOp::REDUCE_AVG:
-            return "reduce_avg";
-        case ExprOp::REDUCE_NORM1:
-            return "reduce_norm1";
-        case ExprOp::REDUCE_NORM2:
-            return "reduce_norm2";
-        case ExprOp::REDUCE_SUM_SQUARES:
-            return "reduce_sum_squares";
-        case ExprOp::SCAN:
-            return "scan";
-        case ExprOp::RMSNORM:
-            return "rmsnorm";
-        case ExprOp::LAYERNORM:
-            return "layernorm";
-        case ExprOp::RMSNORM_BACKWARD_X:
-            return "rmsnorm_backward_x";
-        case ExprOp::RMSNORM_BACKWARD_SCALE:
-            return "rmsnorm_backward_scale";
-        case ExprOp::LAYERNORM_BACKWARD_X:
-            return "layernorm_backward_x";
-        case ExprOp::LAYERNORM_BACKWARD_SCALE:
-            return "layernorm_backward_scale";
-        case ExprOp::LAYERNORM_BACKWARD_BIAS:
-            return "layernorm_backward_bias";
-        case ExprOp::ATTENTION:
-            return "attention";
-        case ExprOp::ATTENTION_BACKWARD_Q:
-            return "attention_backward_q";
-        case ExprOp::ATTENTION_BACKWARD_K:
-            return "attention_backward_k";
-        case ExprOp::ATTENTION_BACKWARD_V:
-            return "attention_backward_v";
-        case ExprOp::ATTENTION_BACKWARD_BIAS:
-            return "attention_backward_bias";
-        case ExprOp::EMBEDDING_LOOKUP:
-            return "embedding_lookup";
-        case ExprOp::CUDA_KERNEL_OUTPUT:
-            return "cuda_kernel_output";
-        case ExprOp::SEGMENTED_SCAN:
-            return "segmented_scan";
-        case ExprOp::SEGMENTED_REDUCE_SUM:
-            return "segmented_reduce_sum";
-        case ExprOp::SEGMENTED_REDUCE_MIN:
-            return "segmented_reduce_min";
-        case ExprOp::SEGMENTED_REDUCE_MAX:
-            return "segmented_reduce_max";
-        case ExprOp::SEGMENTED_REDUCE_MEAN:
-            return "segmented_reduce_mean";
-        case ExprOp::SEGMENTED_BROADCAST:
-            return "segmented_broadcast";
-        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
-            return "segmented_reduce_min_backward";
-        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
-            return "segmented_reduce_max_backward";
-        case ExprOp::RAGGED_VALUEWISE_EXTENT:
-            return "ragged_valuewise_extent";
-        case ExprOp::DIRECT_CONV1D:
-            return "direct_conv1d";
-        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
-            return "direct_conv1d_backward_x";
-        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
-            return "direct_conv1d_backward_filter";
-        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
-            return "direct_conv1d_backward_bias";
-        case ExprOp::BROADCAST_TO:
-            return "broadcast_to";
-        default:
-            throw std::runtime_error("Unknown ExprOp.");
+    const ExprOpInfo* info = findExprOpInfo(op);
+    if (info == nullptr) {
+        throw std::runtime_error("Unknown ExprOp.");
     }
+    return info->external_name;
 }
 
+// Names the JSON form accepts besides each op's external name.
+static constexpr std::pair<const char*, ExprOp> kExprOpExternalNameAliases[] = {
+    {"eq", ExprOp::EQUAL},
+    {"ne", ExprOp::NOT_EQUAL},
+    {"less_than", ExprOp::LESS},
+    {"lt", ExprOp::LESS},
+    {"less_than_or_equal", ExprOp::LESS_EQUAL},
+    {"le", ExprOp::LESS_EQUAL},
+    {"greater_than", ExprOp::GREATER},
+    {"gt", ExprOp::GREATER},
+    {"greater_than_or_equal", ExprOp::GREATER_EQUAL},
+    {"ge", ExprOp::GREATER_EQUAL},
+    {"and", ExprOp::LOGICAL_AND},
+    {"or", ExprOp::LOGICAL_OR},
+    {"not", ExprOp::LOGICAL_NOT},
+    {"select", ExprOp::WHERE},
+    {"rotary_position_embedding", ExprOp::ROPE},
+    {"alias_view", ExprOp::STRIDED_VIEW},
+    {"alias_view_backward", ExprOp::STRIDED_VIEW_BACKWARD},
+};
+
 ExprOp exprOpFromExternalName(const std::string& op) {
-    static const std::unordered_map<std::string, ExprOp> lookup = {
-        {"input", ExprOp::INPUT},
-        {"runtime_scalar", ExprOp::RUNTIME_SCALAR},
-        {"tensor_runtime_scalar", ExprOp::TENSOR_RUNTIME_SCALAR},
-        {"scalar_fp", ExprOp::SCALAR_FP},
-        {"add", ExprOp::ADD},
-        {"sub", ExprOp::SUB},
-        {"mul", ExprOp::MUL},
-        {"div", ExprOp::DIV},
-        {"pow", ExprOp::POW},
-        {"equal", ExprOp::EQUAL},
-        {"eq", ExprOp::EQUAL},
-        {"not_equal", ExprOp::NOT_EQUAL},
-        {"ne", ExprOp::NOT_EQUAL},
-        {"less", ExprOp::LESS},
-        {"less_than", ExprOp::LESS},
-        {"lt", ExprOp::LESS},
-        {"less_equal", ExprOp::LESS_EQUAL},
-        {"less_than_or_equal", ExprOp::LESS_EQUAL},
-        {"le", ExprOp::LESS_EQUAL},
-        {"greater", ExprOp::GREATER},
-        {"greater_than", ExprOp::GREATER},
-        {"gt", ExprOp::GREATER},
-        {"greater_equal", ExprOp::GREATER_EQUAL},
-        {"greater_than_or_equal", ExprOp::GREATER_EQUAL},
-        {"ge", ExprOp::GREATER_EQUAL},
-        {"logical_and", ExprOp::LOGICAL_AND},
-        {"and", ExprOp::LOGICAL_AND},
-        {"logical_or", ExprOp::LOGICAL_OR},
-        {"or", ExprOp::LOGICAL_OR},
-        {"logical_not", ExprOp::LOGICAL_NOT},
-        {"not", ExprOp::LOGICAL_NOT},
-        {"cast", ExprOp::CAST},
-        {"where", ExprOp::WHERE},
-        {"select", ExprOp::WHERE},
-        {"dropout", ExprOp::DROPOUT},
-        {"neg", ExprOp::NEG},
-        {"abs", ExprOp::ABS},
-        {"ceil", ExprOp::CEIL},
-        {"floor", ExprOp::FLOOR},
-        {"round", ExprOp::ROUND},
-        {"trunc", ExprOp::TRUNC},
-        {"sin", ExprOp::SIN},
-        {"cos", ExprOp::COS},
-        {"tan", ExprOp::TAN},
-        {"asin", ExprOp::ASIN},
-        {"acos", ExprOp::ACOS},
-        {"atan", ExprOp::ATAN},
-        {"sinh", ExprOp::SINH},
-        {"cosh", ExprOp::COSH},
-        {"asinh", ExprOp::ASINH},
-        {"acosh", ExprOp::ACOSH},
-        {"atanh", ExprOp::ATANH},
-        {"erf", ExprOp::ERF},
-        {"erfc", ExprOp::ERFC},
-        {"erfcx", ExprOp::ERFCX},
-        {"erfinv", ExprOp::ERFINV},
-        {"erfcinv", ExprOp::ERFCINV},
-        {"tgamma", ExprOp::TGAMMA},
-        {"lgamma", ExprOp::LGAMMA},
-        {"digamma", ExprOp::DIGAMMA},
-        {"exp", ExprOp::EXP},
-        {"expm1", ExprOp::EXPM1},
-        {"exp2", ExprOp::EXP2},
-        {"exp10", ExprOp::EXP10},
-        {"ln", ExprOp::LN},
-        {"log1p", ExprOp::LOG1P},
-        {"log2", ExprOp::LOG2},
-        {"log10", ExprOp::LOG10},
-        {"sqrt", ExprOp::SQRT},
-        {"tanh", ExprOp::TANH},
-        {"normcdf", ExprOp::NORMCDF},
-        {"rope", ExprOp::ROPE},
-        {"rotary_position_embedding", ExprOp::ROPE},
-        {"softmax", ExprOp::SOFTMAX},
-        {"ragged_softmax_backward", ExprOp::RAGGED_SOFTMAX_BACKWARD},
-        {"fill", ExprOp::FILL},
-        {"reshape", ExprOp::RESHAPE},
-        {"strided_view", ExprOp::STRIDED_VIEW},
-        {"alias_view", ExprOp::STRIDED_VIEW},
-        {"strided_view_backward", ExprOp::STRIDED_VIEW_BACKWARD},
-        {"alias_view_backward", ExprOp::STRIDED_VIEW_BACKWARD},
-        {"unsqueeze", ExprOp::UNSQUEEZE},
-        {"squeeze", ExprOp::SQUEEZE},
-        {"transpose", ExprOp::TRANSPOSE},
-        {"take_along_axis", ExprOp::TAKE_ALONG_AXIS},
-        {"min", ExprOp::MIN},
-        {"max", ExprOp::MAX},
-        {"min_grad_left", ExprOp::MIN_GRAD_LEFT},
-        {"min_grad_right", ExprOp::MIN_GRAD_RIGHT},
-        {"max_grad_left", ExprOp::MAX_GRAD_LEFT},
-        {"max_grad_right", ExprOp::MAX_GRAD_RIGHT},
-        {"stochastic_round_bf16", ExprOp::STOCHASTIC_ROUND_BF16},
-        {"stochastic_round_fp16", ExprOp::STOCHASTIC_ROUND_FP16},
-        {"stochastic_round_fp8_e4m3", ExprOp::STOCHASTIC_ROUND_FP8_E4M3},
-        {"stochastic_round_fp8_e5m2", ExprOp::STOCHASTIC_ROUND_FP8_E5M2},
-        {"matmul", ExprOp::MATMUL},
-        {"gemm", ExprOp::GEMM},
-        {"conv2d", ExprOp::CONV2D},
-        {"conv2d_backward_data", ExprOp::CONV2D_BACKWARD_DATA},
-        {"conv2d_backward_filter", ExprOp::CONV2D_BACKWARD_FILTER},
-        {"conv3d", ExprOp::CONV3D},
-        {"conv3d_backward_data", ExprOp::CONV3D_BACKWARD_DATA},
-        {"conv3d_backward_filter", ExprOp::CONV3D_BACKWARD_FILTER},
-        {"reduce_sum", ExprOp::REDUCE_SUM},
-        {"reduce_prod", ExprOp::REDUCE_PROD},
-        {"reduce_min", ExprOp::REDUCE_MIN},
-        {"reduce_max", ExprOp::REDUCE_MAX},
-        {"reduce_argmin", ExprOp::REDUCE_ARGMIN},
-        {"reduce_argmax", ExprOp::REDUCE_ARGMAX},
-        {"reduce_min_backward", ExprOp::REDUCE_MIN_BACKWARD},
-        {"reduce_max_backward", ExprOp::REDUCE_MAX_BACKWARD},
-        {"scan_min_backward", ExprOp::SCAN_MIN_BACKWARD},
-        {"scan_max_backward", ExprOp::SCAN_MAX_BACKWARD},
-        {"segmented_scan_min_backward", ExprOp::SEGMENTED_SCAN_MIN_BACKWARD},
-        {"segmented_scan_max_backward", ExprOp::SEGMENTED_SCAN_MAX_BACKWARD},
-        {"reduce_avg", ExprOp::REDUCE_AVG},
-        {"reduce_norm1", ExprOp::REDUCE_NORM1},
-        {"reduce_norm2", ExprOp::REDUCE_NORM2},
-        {"reduce_sum_squares", ExprOp::REDUCE_SUM_SQUARES},
-        {"scan", ExprOp::SCAN},
-        {"rmsnorm", ExprOp::RMSNORM},
-        {"layernorm", ExprOp::LAYERNORM},
-        {"rmsnorm_backward_x", ExprOp::RMSNORM_BACKWARD_X},
-        {"rmsnorm_backward_scale", ExprOp::RMSNORM_BACKWARD_SCALE},
-        {"layernorm_backward_x", ExprOp::LAYERNORM_BACKWARD_X},
-        {"layernorm_backward_scale", ExprOp::LAYERNORM_BACKWARD_SCALE},
-        {"layernorm_backward_bias", ExprOp::LAYERNORM_BACKWARD_BIAS},
-        {"attention", ExprOp::ATTENTION},
-        {"attention_backward_q", ExprOp::ATTENTION_BACKWARD_Q},
-        {"attention_backward_k", ExprOp::ATTENTION_BACKWARD_K},
-        {"attention_backward_v", ExprOp::ATTENTION_BACKWARD_V},
-        {"attention_backward_bias", ExprOp::ATTENTION_BACKWARD_BIAS},
-        {"embedding_lookup", ExprOp::EMBEDDING_LOOKUP},
-        {"cuda_kernel_output", ExprOp::CUDA_KERNEL_OUTPUT},
-        {"segmented_scan", ExprOp::SEGMENTED_SCAN},
-        {"segmented_reduce_sum", ExprOp::SEGMENTED_REDUCE_SUM},
-        {"segmented_reduce_min", ExprOp::SEGMENTED_REDUCE_MIN},
-        {"segmented_reduce_max", ExprOp::SEGMENTED_REDUCE_MAX},
-        {"segmented_reduce_mean", ExprOp::SEGMENTED_REDUCE_MEAN},
-        {"segmented_broadcast", ExprOp::SEGMENTED_BROADCAST},
-        {"segmented_reduce_min_backward", ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD},
-        {"segmented_reduce_max_backward", ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD},
-        {"ragged_valuewise_extent", ExprOp::RAGGED_VALUEWISE_EXTENT},
-        {"direct_conv1d", ExprOp::DIRECT_CONV1D},
-        {"direct_conv1d_backward_x", ExprOp::DIRECT_CONV1D_BACKWARD_X},
-        {"direct_conv1d_backward_filter", ExprOp::DIRECT_CONV1D_BACKWARD_FILTER},
-        {"direct_conv1d_backward_bias", ExprOp::DIRECT_CONV1D_BACKWARD_BIAS},
-        {"broadcast_to", ExprOp::BROADCAST_TO},
-    };
+    static const std::unordered_map<std::string, ExprOp> lookup = [] {
+        std::unordered_map<std::string, ExprOp> names;
+        for (const ExprOpInfo& info : kExprOpInfo) {
+            names.emplace(info.external_name, info.op);
+        }
+        for (const auto& [alias, alias_op] : kExprOpExternalNameAliases) {
+            names.emplace(alias, alias_op);
+        }
+        return names;
+    }();
 
     auto it = lookup.find(op);
     if (it == lookup.end()) {
@@ -664,14 +284,6 @@ uint64_t fnv1a64(const std::string& text) {
         hash *= kPrime;
     }
     return hash;
-}
-
-bool isConv2dExpressionOp(ExprOp op) {
-    return op == ExprOp::CONV2D || op == ExprOp::CONV2D_BACKWARD_DATA || op == ExprOp::CONV2D_BACKWARD_FILTER;
-}
-
-bool isConv3dExpressionOp(ExprOp op) {
-    return op == ExprOp::CONV3D || op == ExprOp::CONV3D_BACKWARD_DATA || op == ExprOp::CONV3D_BACKWARD_FILTER;
 }
 
 bool hasLegacyConv3dSpatialSemantics(const ConvolutionSpatial3d& spatial) {
@@ -835,6 +447,9 @@ json exprNodeToJson(const ExprNode& node) {
     j["fill_dims"] = node.fill_dims;
     if (!node.broadcast_dims.empty()) {
         j["broadcast_dims"] = node.broadcast_dims;
+    }
+    if (node.take_along_axis_source_length != 0) {
+        j["take_along_axis_source_length"] = node.take_along_axis_source_length;
     }
     if (!node.direct_conv1d_epilogue.empty()) {
         j["direct_conv1d_epilogue"] = node.direct_conv1d_epilogue;
@@ -1116,6 +731,13 @@ ExprNode exprNodeFromJson(const json& j) {
     node.unsqueeze_axes = j.value("unsqueeze_axes", std::vector<uint64_t>{});
     node.fill_dims = j.value("fill_dims", std::vector<uint64_t>{});
     node.broadcast_dims = j.value("broadcast_dims", std::vector<uint64_t>{});
+    node.take_along_axis_source_length = j.value("take_along_axis_source_length", uint64_t{0});
+    if (node.take_along_axis_source_length != 0 && node.op != ExprOp::TAKE_ALONG_AXIS_BACKWARD) {
+        throw std::runtime_error("Serialized take_along_axis_source_length is valid only on take_along_axis_backward nodes.");
+    }
+    if (node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD && node.take_along_axis_source_length == 0) {
+        throw std::runtime_error("Serialized take_along_axis_backward requires a non-zero take_along_axis_source_length.");
+    }
     node.cuda_kernel_spec_index = j.value("cuda_kernel_spec_index", UINT32_MAX);
     node.cuda_kernel_output_index = j.value("cuda_kernel_output_index", UINT32_MAX);
     node.cuda_kernel_input_nodes = j.value("cuda_kernel_input_nodes", std::vector<uint32_t>{});
@@ -1195,278 +817,12 @@ std::string formatFloatCanonical(double x) {
     return ss.str();
 }
 
-bool isCommutative(ExprOp op) {
-    return op == ExprOp::ADD || op == ExprOp::MUL || op == ExprOp::MIN || op == ExprOp::MAX || op == ExprOp::EQUAL ||
-           op == ExprOp::NOT_EQUAL || op == ExprOp::LOGICAL_AND || op == ExprOp::LOGICAL_OR;
-}
-
 std::string opName(ExprOp op) {
-    switch (op) {
-        case ExprOp::INPUT:
-            return "IN";
-        case ExprOp::RUNTIME_SCALAR:
-            return "RIN";
-        case ExprOp::TENSOR_RUNTIME_SCALAR:
-            return "TRIN";
-        case ExprOp::SCALAR_FP:
-            return "F32";
-        case ExprOp::ADD:
-            return "ADD";
-        case ExprOp::SUB:
-            return "SUB";
-        case ExprOp::MUL:
-            return "MUL";
-        case ExprOp::DIV:
-            return "DIV";
-        case ExprOp::POW:
-            return "POW";
-        case ExprOp::EQUAL:
-            return "EQ";
-        case ExprOp::NOT_EQUAL:
-            return "NE";
-        case ExprOp::LESS:
-            return "LT";
-        case ExprOp::LESS_EQUAL:
-            return "LE";
-        case ExprOp::GREATER:
-            return "GT";
-        case ExprOp::GREATER_EQUAL:
-            return "GE";
-        case ExprOp::LOGICAL_AND:
-            return "LAND";
-        case ExprOp::LOGICAL_OR:
-            return "LOR";
-        case ExprOp::LOGICAL_NOT:
-            return "LNOT";
-        case ExprOp::CAST:
-            return "CAST";
-        case ExprOp::WHERE:
-            return "WHERE";
-        case ExprOp::DROPOUT:
-            return "DROPOUT";
-        case ExprOp::NEG:
-            return "NEG";
-        case ExprOp::ABS:
-            return "ABS";
-        case ExprOp::CEIL:
-            return "CEIL";
-        case ExprOp::FLOOR:
-            return "FLOOR";
-        case ExprOp::ROUND:
-            return "ROUND";
-        case ExprOp::TRUNC:
-            return "TRUNC";
-        case ExprOp::SIN:
-            return "SIN";
-        case ExprOp::COS:
-            return "COS";
-        case ExprOp::TAN:
-            return "TAN";
-        case ExprOp::ASIN:
-            return "ASIN";
-        case ExprOp::ACOS:
-            return "ACOS";
-        case ExprOp::ATAN:
-            return "ATAN";
-        case ExprOp::SINH:
-            return "SINH";
-        case ExprOp::COSH:
-            return "COSH";
-        case ExprOp::ASINH:
-            return "ASINH";
-        case ExprOp::ACOSH:
-            return "ACOSH";
-        case ExprOp::ATANH:
-            return "ATANH";
-        case ExprOp::ERF:
-            return "ERF";
-        case ExprOp::ERFC:
-            return "ERFC";
-        case ExprOp::ERFCX:
-            return "ERFCX";
-        case ExprOp::ERFINV:
-            return "ERFINV";
-        case ExprOp::ERFCINV:
-            return "ERFCINV";
-        case ExprOp::TGAMMA:
-            return "TGAMMA";
-        case ExprOp::LGAMMA:
-            return "LGAMMA";
-        case ExprOp::DIGAMMA:
-            return "DIGAMMA";
-        case ExprOp::EXP:
-            return "EXP";
-        case ExprOp::EXPM1:
-            return "EXPM1";
-        case ExprOp::LN:
-            return "LOG";
-        case ExprOp::LOG1P:
-            return "LOG1P";
-        case ExprOp::SQRT:
-            return "SQRT";
-        case ExprOp::TANH:
-            return "TANH";
-        case ExprOp::NORMCDF:
-            return "NORMCDF";
-        case ExprOp::ROPE:
-            return "ROPE";
-        case ExprOp::SOFTMAX:
-            return "SOFTMAX";
-        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
-            return "RAGGED_SOFTMAX_BWD";
-        case ExprOp::FILL:
-            return "FILL";
-        case ExprOp::RESHAPE:
-            return "RESHAPE";
-        case ExprOp::STRIDED_VIEW:
-            return "VIEW";
-        case ExprOp::STRIDED_VIEW_BACKWARD:
-            return "VIEW_BWD";
-        case ExprOp::UNSQUEEZE:
-            return "UNSQ";
-        case ExprOp::SQUEEZE:
-            return "SQZ";
-        case ExprOp::TRANSPOSE:
-            return "TRANSPOSE";
-        case ExprOp::TAKE_ALONG_AXIS:
-            return "TAKE_ALONG_AXIS";
-        case ExprOp::EXP2:
-            return "EXP2";
-        case ExprOp::EXP10:
-            return "EXP10";
-        case ExprOp::LOG2:
-            return "LOG2";
-        case ExprOp::LOG10:
-            return "LOG10";
-        case ExprOp::MIN:
-            return "MIN";
-        case ExprOp::MAX:
-            return "MAX";
-        case ExprOp::MIN_GRAD_LEFT:
-            return "MIN_GL";
-        case ExprOp::MIN_GRAD_RIGHT:
-            return "MIN_GR";
-        case ExprOp::MAX_GRAD_LEFT:
-            return "MAX_GL";
-        case ExprOp::MAX_GRAD_RIGHT:
-            return "MAX_GR";
-        case ExprOp::STOCHASTIC_ROUND_BF16:
-            return "SRND_BF16";
-        case ExprOp::STOCHASTIC_ROUND_FP16:
-            return "SRND_FP16";
-        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-            return "SRND_E4M3";
-        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
-            return "SRND_E5M2";
-        case ExprOp::MATMUL:
-            return "MATMUL";
-        case ExprOp::GEMM:
-            return "GEMM";
-        case ExprOp::CONV2D:
-            return "CONV2D";
-        case ExprOp::CONV2D_BACKWARD_DATA:
-            return "CONV2D_BWD_DATA";
-        case ExprOp::CONV2D_BACKWARD_FILTER:
-            return "CONV2D_BWD_FILTER";
-        case ExprOp::CONV3D:
-            return "CONV3D";
-        case ExprOp::CONV3D_BACKWARD_DATA:
-            return "CONV3D_BWD_DATA";
-        case ExprOp::CONV3D_BACKWARD_FILTER:
-            return "CONV3D_BWD_FILTER";
-        case ExprOp::REDUCE_SUM:
-            return "RSUM";
-        case ExprOp::REDUCE_PROD:
-            return "RPROD";
-        case ExprOp::REDUCE_MIN:
-            return "RMIN";
-        case ExprOp::REDUCE_MAX:
-            return "RMAX";
-        case ExprOp::REDUCE_ARGMIN:
-            return "RARGMIN";
-        case ExprOp::REDUCE_ARGMAX:
-            return "RARGMAX";
-        case ExprOp::REDUCE_MIN_BACKWARD:
-            return "RMIN_BW";
-        case ExprOp::REDUCE_MAX_BACKWARD:
-            return "RMAX_BW";
-        case ExprOp::SCAN_MIN_BACKWARD:
-            return "SCAN_MIN_BW";
-        case ExprOp::SCAN_MAX_BACKWARD:
-            return "SCAN_MAX_BW";
-        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
-            return "SEG_SCAN_MIN_BW";
-        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
-            return "SEG_SCAN_MAX_BW";
-        case ExprOp::REDUCE_AVG:
-            return "RAVG";
-        case ExprOp::REDUCE_NORM1:
-            return "RNORM1";
-        case ExprOp::REDUCE_NORM2:
-            return "RNORM2";
-        case ExprOp::REDUCE_SUM_SQUARES:
-            return "RSUMSQ";
-        case ExprOp::SCAN:
-            return "SCAN";
-        case ExprOp::SEGMENTED_SCAN:
-            return "SEGMENTED_SCAN";
-        case ExprOp::SEGMENTED_REDUCE_SUM:
-            return "SEGMENTED_REDUCE_SUM";
-        case ExprOp::SEGMENTED_REDUCE_MIN:
-            return "SEGMENTED_REDUCE_MIN";
-        case ExprOp::SEGMENTED_REDUCE_MAX:
-            return "SEGMENTED_REDUCE_MAX";
-        case ExprOp::SEGMENTED_REDUCE_MEAN:
-            return "SEGMENTED_REDUCE_MEAN";
-        case ExprOp::SEGMENTED_BROADCAST:
-            return "SEGMENTED_BROADCAST";
-        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
-            return "SEG_REDUCE_MIN_BW";
-        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
-            return "SEG_REDUCE_MAX_BW";
-        case ExprOp::RAGGED_VALUEWISE_EXTENT:
-            return "RAGGED_VALUEWISE_EXTENT";
-        case ExprOp::DIRECT_CONV1D:
-            return "DIRECT_CONV1D";
-        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
-            return "DIRECT_CONV1D_BW_X";
-        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
-            return "DIRECT_CONV1D_BW_FILTER";
-        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
-            return "DIRECT_CONV1D_BW_BIAS";
-        case ExprOp::BROADCAST_TO:
-            return "BROADCAST_TO";
-        case ExprOp::RMSNORM:
-            return "RMSNORM";
-        case ExprOp::LAYERNORM:
-            return "LAYERNORM";
-        case ExprOp::RMSNORM_BACKWARD_X:
-            return "RMSNORM_BW_X";
-        case ExprOp::RMSNORM_BACKWARD_SCALE:
-            return "RMSNORM_BW_SCALE";
-        case ExprOp::LAYERNORM_BACKWARD_X:
-            return "LAYERNORM_BW_X";
-        case ExprOp::LAYERNORM_BACKWARD_SCALE:
-            return "LAYERNORM_BW_SCALE";
-        case ExprOp::LAYERNORM_BACKWARD_BIAS:
-            return "LAYERNORM_BW_BIAS";
-        case ExprOp::ATTENTION:
-            return "ATTENTION";
-        case ExprOp::ATTENTION_BACKWARD_Q:
-            return "ATTN_BW_Q";
-        case ExprOp::ATTENTION_BACKWARD_K:
-            return "ATTN_BW_K";
-        case ExprOp::ATTENTION_BACKWARD_V:
-            return "ATTN_BW_V";
-        case ExprOp::ATTENTION_BACKWARD_BIAS:
-            return "ATTN_BW_BIAS";
-        case ExprOp::EMBEDDING_LOOKUP:
-            return "EMBEDDING_LOOKUP";
-        case ExprOp::CUDA_KERNEL_OUTPUT:
-            return "CUDA_KERNEL";
-        default:
-            throw std::runtime_error("Unknown ExprOp");
+    const ExprOpInfo* info = findExprOpInfo(op);
+    if (info == nullptr) {
+        throw std::runtime_error("Unknown ExprOp");
     }
+    return info->name;
 }
 
 static std::string formatUIntVectorCanonical(const std::vector<uint64_t>& values) {
@@ -1604,6 +960,12 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
             out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + "," +
                   canonicalizeNode(expr, n.rhs, memo, memoReady) + ";axis=" +
                   (n.reduction_axes.empty() ? std::string("-1") : std::to_string(n.reduction_axes.front())) + ")";
+            break;
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + "," +
+                  canonicalizeNode(expr, n.rhs, memo, memoReady) + ";axis=" +
+                  (n.reduction_axes.empty() ? std::string("-1") : std::to_string(n.reduction_axes.front())) +
+                  ";sourceLength=" + std::to_string(n.take_along_axis_source_length) + ")";
             break;
         case ExprOp::ROPE:
             out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + ";seqAxis=" + std::to_string(n.rope_sequence_axis) +
@@ -1819,7 +1181,7 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
             std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
             std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
 
-            if (isCommutative(n.op) && a > b)
+            if (isCommutativeOp(n.op) && a > b)
                 std::swap(a, b);
 
             out = opName(n.op) + "(" + a + "," + b;
@@ -3053,165 +2415,23 @@ ExpressionDefinition ExpressionDefinition::deserialize(const json& j,
 }
 
 bool Expression::isLeafOp(const ExprOp op) {
-    switch (op) {
-        case ExprOp::INPUT:
-        case ExprOp::RUNTIME_SCALAR:
-        case ExprOp::TENSOR_RUNTIME_SCALAR:
-        case ExprOp::SCALAR_FP:
-        case ExprOp::FILL:
-            return true;
-        default:
-            return false;
-    }
+    const ExprOpInfo* info = findExprOpInfo(op);
+    return info != nullptr && info->operands == ExprOpOperands::Leaf;
 }
 
 bool Expression::isUnaryOp(const ExprOp op) {
-    switch (op) {
-        case ExprOp::NEG:
-        case ExprOp::ABS:
-        case ExprOp::CEIL:
-        case ExprOp::FLOOR:
-        case ExprOp::ROUND:
-        case ExprOp::TRUNC:
-        case ExprOp::SIN:
-        case ExprOp::COS:
-        case ExprOp::TAN:
-        case ExprOp::ASIN:
-        case ExprOp::ACOS:
-        case ExprOp::ATAN:
-        case ExprOp::SINH:
-        case ExprOp::COSH:
-        case ExprOp::ASINH:
-        case ExprOp::ACOSH:
-        case ExprOp::ATANH:
-        case ExprOp::ERF:
-        case ExprOp::ERFC:
-        case ExprOp::ERFCX:
-        case ExprOp::ERFINV:
-        case ExprOp::ERFCINV:
-        case ExprOp::TGAMMA:
-        case ExprOp::LGAMMA:
-        case ExprOp::DIGAMMA:
-        case ExprOp::EXP:
-        case ExprOp::EXPM1:
-        case ExprOp::EXP2:
-        case ExprOp::EXP10:
-        case ExprOp::LN:
-        case ExprOp::LOG1P:
-        case ExprOp::LOG2:
-        case ExprOp::LOG10:
-        case ExprOp::SQRT:
-        case ExprOp::TANH:
-        case ExprOp::NORMCDF:
-        case ExprOp::LOGICAL_NOT:
-        case ExprOp::CAST:
-        case ExprOp::ROPE:
-        case ExprOp::SOFTMAX:
-        case ExprOp::TRANSPOSE:
-        case ExprOp::RESHAPE:
-        case ExprOp::STRIDED_VIEW:
-        case ExprOp::STRIDED_VIEW_BACKWARD:
-        case ExprOp::UNSQUEEZE:
-        case ExprOp::SQUEEZE:
-        case ExprOp::BROADCAST_TO:
-        case ExprOp::REDUCE_SUM:
-        case ExprOp::REDUCE_PROD:
-        case ExprOp::REDUCE_MIN:
-        case ExprOp::REDUCE_MAX:
-        case ExprOp::REDUCE_ARGMIN:
-        case ExprOp::REDUCE_ARGMAX:
-        case ExprOp::REDUCE_AVG:
-        case ExprOp::REDUCE_NORM1:
-        case ExprOp::REDUCE_NORM2:
-        case ExprOp::REDUCE_SUM_SQUARES:
-        case ExprOp::SCAN:
-            return true;
-        default:
-            return false;
-    }
+    const ExprOpInfo* info = findExprOpInfo(op);
+    return info != nullptr && info->operands == ExprOpOperands::Unary;
 }
 
 bool Expression::isBinaryOp(const ExprOp op) {
-    switch (op) {
-        case ExprOp::ADD:
-        case ExprOp::SUB:
-        case ExprOp::MUL:
-        case ExprOp::DIV:
-        case ExprOp::POW:
-        case ExprOp::EQUAL:
-        case ExprOp::NOT_EQUAL:
-        case ExprOp::LESS:
-        case ExprOp::LESS_EQUAL:
-        case ExprOp::GREATER:
-        case ExprOp::GREATER_EQUAL:
-        case ExprOp::LOGICAL_AND:
-        case ExprOp::LOGICAL_OR:
-        case ExprOp::MIN:
-        case ExprOp::MAX:
-        case ExprOp::MIN_GRAD_LEFT:
-        case ExprOp::MIN_GRAD_RIGHT:
-        case ExprOp::MAX_GRAD_LEFT:
-        case ExprOp::MAX_GRAD_RIGHT:
-        case ExprOp::STOCHASTIC_ROUND_BF16:
-        case ExprOp::STOCHASTIC_ROUND_FP16:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
-        case ExprOp::MATMUL:
-        case ExprOp::RMSNORM:
-        case ExprOp::EMBEDDING_LOOKUP:
-        case ExprOp::TAKE_ALONG_AXIS:
-        case ExprOp::SEGMENTED_SCAN:
-        case ExprOp::SEGMENTED_REDUCE_SUM:
-        case ExprOp::SEGMENTED_REDUCE_MIN:
-        case ExprOp::SEGMENTED_REDUCE_MAX:
-        case ExprOp::SEGMENTED_REDUCE_MEAN:
-        case ExprOp::RAGGED_VALUEWISE_EXTENT:
-        case ExprOp::SEGMENTED_BROADCAST:
-        case ExprOp::CONV2D:
-        case ExprOp::CONV2D_BACKWARD_DATA:
-        case ExprOp::CONV2D_BACKWARD_FILTER:
-        case ExprOp::CONV3D:
-        case ExprOp::CONV3D_BACKWARD_DATA:
-        case ExprOp::CONV3D_BACKWARD_FILTER:
-        case ExprOp::REDUCE_MIN_BACKWARD:
-        case ExprOp::REDUCE_MAX_BACKWARD:
-        case ExprOp::SCAN_MIN_BACKWARD:
-        case ExprOp::SCAN_MAX_BACKWARD:
-            return true;
-        default:
-            return false;
-    }
+    const ExprOpInfo* info = findExprOpInfo(op);
+    return info != nullptr && info->operands == ExprOpOperands::Binary;
 }
 
 bool Expression::isTernaryOp(const ExprOp op) {
-    switch (op) {
-        case ExprOp::GEMM:
-        case ExprOp::DIRECT_CONV1D:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
-        case ExprOp::LAYERNORM:
-        case ExprOp::RMSNORM_BACKWARD_X:
-        case ExprOp::RMSNORM_BACKWARD_SCALE:
-        case ExprOp::LAYERNORM_BACKWARD_X:
-        case ExprOp::LAYERNORM_BACKWARD_SCALE:
-        case ExprOp::LAYERNORM_BACKWARD_BIAS:
-        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
-        case ExprOp::ATTENTION:
-        case ExprOp::ATTENTION_BACKWARD_Q:
-        case ExprOp::ATTENTION_BACKWARD_K:
-        case ExprOp::ATTENTION_BACKWARD_V:
-        case ExprOp::ATTENTION_BACKWARD_BIAS:
-        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
-        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
-        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
-        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
-        case ExprOp::WHERE:
-        case ExprOp::DROPOUT:
-            return true;
-        default:
-            return false;
-    }
+    const ExprOpInfo* info = findExprOpInfo(op);
+    return info != nullptr && info->operands == ExprOpOperands::Ternary;
 }
 
 namespace {
@@ -4544,17 +3764,6 @@ Expression Expression::rotaryPositionEmbeddingWithPositionIdsAndEffectiveSequenc
 }
 
 namespace {
-bool envFlagEnabled(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr && std::string_view(value) == "1";
-}
-
-bool experimentalCudnnAttentionSupportSurfaceProbeEnabled() {
-    return envFlagEnabled("THOR_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE") ||
-           envFlagEnabled("THOR_RUN_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE") ||
-           envFlagEnabled("THOR_RUN_EXPERIMENTAL_CUDNN_FP8_ATTENTION_SUPPORT_SURFACE");
-}
-
 void applyAttentionOptions(ExprNode& node, const AttentionOptions& options, bool use_bias) {
     node.attention_q_layout = options.q_layout;
     node.attention_k_layout = options.k_layout;
@@ -5037,36 +4246,17 @@ Expression Expression::conv1d(const Expression& input,
                               std::optional<DataType> compute_dtype,
                               std::optional<DataType> output_dtype,
                               uint64_t groups) {
-    if (spatial.stride <= 0)
-        throw std::runtime_error("conv1d stride must be positive.");
-    if (spatial.dilation <= 0)
-        throw std::runtime_error("conv1d dilation must be positive.");
-    if (spatial.pre_padding < 0 || spatial.post_padding < 0)
-        throw std::runtime_error("conv1d padding must be non-negative.");
-    if (groups == 0)
-        throw std::runtime_error("conv1d groups must be positive.");
-
-    ConvolutionSpatial2d spatial2d;
-    spatial2d.stride_h = 1;
-    spatial2d.stride_w = spatial.stride;
-    spatial2d.dilation_h = 1;
-    spatial2d.dilation_w = spatial.dilation;
-    spatial2d.pre_padding_h = 0;
-    spatial2d.post_padding_h = 0;
-    spatial2d.pre_padding_w = spatial.pre_padding;
-    spatial2d.post_padding_w = spatial.post_padding;
-
-    // [N,C,W] -> [N,C,1,W] and [K,C,R] -> [K,C,1,R]. Use RESHAPE rather
-    // than UNSQUEEZE/SQUEEZE because dense RESHAPE is a compiler-recognized
-    // storage alias. 0 copies the corresponding source extent and max() is the
-    // single inferred extent, so no runtime dimensions need to be known while
-    // the expression graph is authored.
-    constexpr uint64_t copy_dim = 0;
-    constexpr uint64_t infer_dim = std::numeric_limits<uint64_t>::max();
-    const Expression input2d = input.reshape({copy_dim, copy_dim, 1, infer_dim});
-    const Expression filter2d = filter.reshape({copy_dim, copy_dim, 1, infer_dim});
-    const Expression output2d = Expression::conv2d(input2d, filter2d, spatial2d, compute_dtype, output_dtype, groups);
-    return output2d.reshape({copy_dim, copy_dim, infer_dim});
+    (void)input;
+    (void)filter;
+    (void)spatial;
+    (void)compute_dtype;
+    (void)output_dtype;
+    (void)groups;
+    // Thor's cuDNN convolutions are channels-last only; conv1d's [N, C, W] cuDNN lowering is refused until Conv1d itself
+    // moves to channels-last.
+    throw std::runtime_error(
+        "Expression::conv1d is unavailable: Thor's cuDNN convolutions are channels-last only, and Conv1d has not moved "
+        "to channels-last yet.");
 }
 
 Expression Expression::directConv1d(const Expression& input,
@@ -5193,8 +4383,6 @@ DataType validate_reduction_compute_type(std::optional<DataType> compute_dtype) 
     return toSupportedComputeDType(ExprOp::REDUCE_SUM, requested_compute_dtype);
 }
 
-static bool isArgReductionOp(ExprOp op) { return op == ExprOp::REDUCE_ARGMIN || op == ExprOp::REDUCE_ARGMAX; }
-
 Expression Expression::reduction(ExprOp op,
                                  const std::vector<uint64_t>& reduction_axes,
                                  const std::vector<uint64_t>& squeeze_axes,
@@ -5210,7 +4398,7 @@ Expression Expression::reduction(ExprOp op,
     semantics.reduction_axes = reduction_axes;
     semantics.squeeze_axes = squeeze_axes;
     semantics.compute_dtype = validate_reduction_compute_type(compute_dtype);
-    if (isArgReductionOp(op)) {
+    if (isArgMinMaxOp(op)) {
         semantics.output_dtype = DataType::UINT32;
         semantics.backward_output_dtype = DataType::UINT32;
         semantics.backward_compute_dtype = DataType::FP32;

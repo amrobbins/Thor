@@ -217,6 +217,66 @@ std::string probeCaseLabel(const Fp8AttentionProbeCase& probeCase) {
 
 }  // namespace
 
+namespace {
+
+// Sets or clears an environment variable for one scope and puts back what was there.
+class ScopedEnvironmentVariable {
+   public:
+    ScopedEnvironmentVariable(const char* name, const char* value) : name(name) {
+        const char* previous = std::getenv(name);
+        if (previous != nullptr) {
+            saved = std::string(previous);
+        }
+        set(value);
+    }
+    ~ScopedEnvironmentVariable() { set(saved.has_value() ? saved->c_str() : nullptr); }
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
+    ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) = delete;
+
+    void set(const char* value) {
+        if (value == nullptr) {
+            unsetenv(name);
+        } else {
+            setenv(name, value, 1);
+        }
+    }
+
+   private:
+    const char* name;
+    std::optional<std::string> saved;
+};
+
+}  // namespace
+
+// One switch lifts the experimental guards, in the descriptor, the expression front end, the equation compiler and
+// AutoDiff alike (they share these two functions). The THOR_RUN_EXPERIMENTAL_... variables only gate the probe tests,
+// which set the switch themselves: on their own they lift nothing. Before, the descriptor and the front end also took
+// them, and the compiler and AutoDiff did not.
+TEST(CudnnAttentionDescriptor, OneSwitchLiftsTheExperimentalGuards) {
+    ScopedEnvironmentVariable surface("THOR_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE", nullptr);
+    ScopedEnvironmentVariable raggedBias("THOR_EXPERIMENTAL_CUDNN_RAGGED_BIAS_BACKWARD", nullptr);
+    ScopedEnvironmentVariable runSurface("THOR_RUN_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE", nullptr);
+    ScopedEnvironmentVariable runFp8("THOR_RUN_EXPERIMENTAL_CUDNN_FP8_ATTENTION_SUPPORT_SURFACE", nullptr);
+    EXPECT_FALSE(experimentalCudnnAttentionSupportSurfaceProbeEnabled());
+    EXPECT_FALSE(experimentalCudnnRaggedBiasBackwardProbeEnabled());
+
+    runSurface.set("1");
+    runFp8.set("1");
+    EXPECT_FALSE(experimentalCudnnAttentionSupportSurfaceProbeEnabled());
+    EXPECT_FALSE(experimentalCudnnRaggedBiasBackwardProbeEnabled());
+
+    raggedBias.set("1");
+    EXPECT_FALSE(experimentalCudnnAttentionSupportSurfaceProbeEnabled());
+    EXPECT_TRUE(experimentalCudnnRaggedBiasBackwardProbeEnabled());
+
+    raggedBias.set(nullptr);
+    surface.set("0");
+    EXPECT_FALSE(experimentalCudnnAttentionSupportSurfaceProbeEnabled());
+    surface.set("1");
+    EXPECT_TRUE(experimentalCudnnAttentionSupportSurfaceProbeEnabled());
+    EXPECT_TRUE(experimentalCudnnRaggedBiasBackwardProbeEnabled());
+}
+
 TEST(CudnnAttentionDescriptor, PackedRaggedCompiledDescriptorKeepsSmaxSeparateFromPackedT) {
     constexpr uint64_t batch = 32;
     constexpr uint64_t sequence = 819;

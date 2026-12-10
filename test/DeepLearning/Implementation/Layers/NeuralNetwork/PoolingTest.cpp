@@ -33,16 +33,16 @@ static Tensor maxPoolingForward(Tensor featureIn,
                                 uint32_t horizontalPadding) {
     vector<unsigned long> featureInDimensions = featureIn.getDescriptor().getDimensions();
     assert(featureInDimensions[0] == batchSize);
-    assert(featureInDimensions[1] == numFeatures);
-    assert(featureInDimensions[2] == inputHeight);
-    assert(featureInDimensions[3] == inputWidth);
+    assert(featureInDimensions[1] == inputHeight);
+    assert(featureInDimensions[2] == inputWidth);
+    assert(featureInDimensions[3] == numFeatures);
 
     uint32_t outputHeight = ConvolutionTestHelper::computeOutputDimensionSize(inputHeight, verticalPadding, windowHeight, verticalStride);
     uint32_t outputWidth = ConvolutionTestHelper::computeOutputDimensionSize(inputWidth, horizontalPadding, windowWidth, horizontalStride);
 
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     Tensor featureOut(cpuPlacement,
-                      TensorDescriptor(DataType::FP16, {batchSize, numFeatures, outputHeight, outputWidth}));
+                      TensorDescriptor(DataType::FP16, {batchSize, outputHeight, outputWidth, numFeatures}));
 
     uint32_t paddedInputHeight = inputHeight + 2 * verticalPadding;
     uint32_t paddedInputWidth = inputWidth + 2 * horizontalPadding;
@@ -64,7 +64,7 @@ static Tensor maxPoolingForward(Tensor featureIn,
                             bool inVerticalPadding = imageRow < verticalPadding || imageRow >= verticalPadding + inputHeight;
                             if (!inHorizontalPadding && !inVerticalPadding) {
                                 half value =
-                                    featureIn.getElement<half>({batch, feature, imageRow - verticalPadding, imageCol - horizontalPadding});
+                                    featureIn.getElement<half>({batch, imageRow - verticalPadding, imageCol - horizontalPadding, feature});
                                 if ((float)value > maxValue)
                                     maxValue = value;
                             }
@@ -72,7 +72,7 @@ static Tensor maxPoolingForward(Tensor featureIn,
                     }
                     uint32_t outputRow = row / verticalStride;
                     uint32_t outputCol = col / horizontalStride;
-                    featureOut.setElement<half>({batch, feature, outputRow, outputCol}, maxValue);
+                    featureOut.setElement<half>({batch, outputRow, outputCol, feature}, maxValue);
                 }
             }
         }
@@ -95,7 +95,7 @@ static Tensor maxPoolingBackward(Tensor featureIn,
                                  uint32_t verticalPadding,
                                  uint32_t horizontalPadding) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
-    Tensor errorOut(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, numFeatures, inputHeight, inputWidth}));
+    Tensor errorOut(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, inputHeight, inputWidth, numFeatures}));
     half *errorOutMem = (half *)errorOut.getMemPtr();
     for (uint32_t i = 0; i < errorOut.getDescriptor().getTotalNumElements(); ++i)
         errorOutMem[i] = 0.0f;
@@ -119,18 +119,18 @@ static Tensor maxPoolingBackward(Tensor featureIn,
                             if (inputRow < 0 || inputCol < 0 || inputRow >= inputHeight || inputCol >= inputWidth)
                                 continue;
 
-                            half featureInValue = featureIn.getElement<half>({batch, feature, inputRow, inputCol});
+                            half featureInValue = featureIn.getElement<half>({batch, inputRow, inputCol, feature});
 
                             uint32_t outputRow = verticalWindow;
                             uint32_t outputCol = horizontalWindow;
 
-                            half featureOutValue = featureOut.getElement<half>({batch, feature, outputRow, outputCol});
+                            half featureOutValue = featureOut.getElement<half>({batch, outputRow, outputCol, feature});
 
                             // If the input is the max in the window
                             if (featureOutValue == featureInValue) {
-                                half errorValue = errorIn.getElement<half>({batch, feature, outputRow, outputCol});
-                                errorOut.setElement<half>({batch, feature, inputRow, inputCol},
-                                                          errorOut.getElement<half>({batch, feature, inputRow, inputCol}) + errorValue);
+                                half errorValue = errorIn.getElement<half>({batch, outputRow, outputCol, feature});
+                                errorOut.setElement<half>({batch, inputRow, inputCol, feature},
+                                                          errorOut.getElement<half>({batch, inputRow, inputCol, feature}) + errorValue);
 
                                 // Looks like cudnn considers just the first max element in the window as the winner.
                                 windowRow = windowHeight;
@@ -160,16 +160,16 @@ static Tensor averagePoolingForward(Tensor featureIn,
                                     uint32_t horizontalPadding) {
     vector<unsigned long> featureInDimensions = featureIn.getDescriptor().getDimensions();
     assert(featureInDimensions[0] == batchSize);
-    assert(featureInDimensions[1] == numFeatures);
-    assert(featureInDimensions[2] == inputHeight);
-    assert(featureInDimensions[3] == inputWidth);
+    assert(featureInDimensions[1] == inputHeight);
+    assert(featureInDimensions[2] == inputWidth);
+    assert(featureInDimensions[3] == numFeatures);
 
     uint32_t outputHeight = ConvolutionTestHelper::computeOutputDimensionSize(inputHeight, verticalPadding, windowHeight, verticalStride);
     uint32_t outputWidth = ConvolutionTestHelper::computeOutputDimensionSize(inputWidth, horizontalPadding, windowWidth, horizontalStride);
 
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     Tensor featureOut(cpuPlacement,
-                      TensorDescriptor(DataType::FP16, {batchSize, numFeatures, outputHeight, outputWidth}));
+                      TensorDescriptor(DataType::FP16, {batchSize, outputHeight, outputWidth, numFeatures}));
 
     uint32_t paddedInputHeight = inputHeight + 2 * verticalPadding;
     uint32_t paddedInputWidth = inputWidth + 2 * horizontalPadding;
@@ -192,7 +192,7 @@ static Tensor averagePoolingForward(Tensor featureIn,
                             bool inVerticalPadding = imageRow < verticalPadding || imageRow >= verticalPadding + inputHeight;
                             if (!inHorizontalPadding && !inVerticalPadding) {
                                 half value =
-                                    featureIn.getElement<half>({batch, feature, imageRow - verticalPadding, imageCol - horizontalPadding});
+                                    featureIn.getElement<half>({batch, imageRow - verticalPadding, imageCol - horizontalPadding, feature});
                                 numValues += 1;
                                 averageValue += (float)value;
                             }
@@ -202,7 +202,7 @@ static Tensor averagePoolingForward(Tensor featureIn,
                         averageValue /= numValues;
                     uint32_t outputRow = row / verticalStride;
                     uint32_t outputCol = col / horizontalStride;
-                    featureOut.setElement<half>({batch, feature, outputRow, outputCol}, averageValue);
+                    featureOut.setElement<half>({batch, outputRow, outputCol, feature}, averageValue);
                 }
             }
         }
@@ -223,7 +223,7 @@ static Tensor averagePoolingBackward(Tensor errorIn,
                                      uint32_t verticalPadding,
                                      uint32_t horizontalPadding) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
-    Tensor errorOut(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, numFeatures, inputHeight, inputWidth}));
+    Tensor errorOut(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, inputHeight, inputWidth, numFeatures}));
     half *errorOutMem = (half *)errorOut.getMemPtr();
     for (uint32_t i = 0; i < errorOut.getDescriptor().getTotalNumElements(); ++i)
         errorOutMem[i] = 0.0f;
@@ -272,9 +272,9 @@ static Tensor averagePoolingBackward(Tensor errorIn,
                             uint32_t outputRow = verticalWindow;
                             uint32_t outputCol = horizontalWindow;
 
-                            half errorValue = errorIn.getElement<half>({batch, feature, outputRow, outputCol});
-                            errorOut.setElement<half>({batch, feature, inputRow, inputCol},
-                                                      errorOut.getElement<half>({batch, feature, inputRow, inputCol}) +
+                            half errorValue = errorIn.getElement<half>({batch, outputRow, outputCol, feature});
+                            errorOut.setElement<half>({batch, inputRow, inputCol, feature},
+                                                      errorOut.getElement<half>({batch, inputRow, inputCol, feature}) +
                                                           (half)((float)errorValue / numElements[verticalWindow][horizontalWindow]));
                         }
                     }
@@ -311,7 +311,7 @@ TEST(Pooling, MaxPoolingWorks) {
         bool inferenceOnly = (rand() % 4) == 0;
 
         Tensor featureIn =
-            Tensor(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, numFeatures, inputHeight, inputWidth}));
+            Tensor(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, inputHeight, inputWidth, numFeatures}));
         Tensor featureOut;
         Tensor featureOutGpu_h;
 
@@ -366,9 +366,9 @@ TEST(Pooling, MaxPoolingWorks) {
                                        horizontalPadding);
         vector<unsigned long> featureOutDimensions = featureOut.getDescriptor().getDimensions();
         assert(featureOutDimensions[0] == batchSize);
-        assert(featureOutDimensions[1] == numFeatures);
-        assert(featureOutDimensions[2] == outputHeight);
-        assert(featureOutDimensions[3] == outputWidth);
+        assert(featureOutDimensions[1] == outputHeight);
+        assert(featureOutDimensions[2] == outputWidth);
+        assert(featureOutDimensions[3] == numFeatures);
         const int featureOutSize = featureOut.getDescriptor().getTotalNumElements();
 
         stream.synchronize();
@@ -459,7 +459,7 @@ TEST(Pooling, AveragePoolingWorks) {
         bool inferenceOnly = (rand() % 4) == 0;
 
         Tensor featureIn =
-            Tensor(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, numFeatures, inputHeight, inputWidth}));
+            Tensor(cpuPlacement, TensorDescriptor(DataType::FP16, {batchSize, inputHeight, inputWidth, numFeatures}));
         Tensor featureOut;
         Tensor featureOutGpu_h;
 
@@ -512,9 +512,9 @@ TEST(Pooling, AveragePoolingWorks) {
                                            horizontalPadding);
         vector<unsigned long> featureOutDimensions = featureOut.getDescriptor().getDimensions();
         assert(featureOutDimensions[0] == batchSize);
-        assert(featureOutDimensions[1] == numFeatures);
-        assert(featureOutDimensions[2] == outputHeight);
-        assert(featureOutDimensions[3] == outputWidth);
+        assert(featureOutDimensions[1] == outputHeight);
+        assert(featureOutDimensions[2] == outputWidth);
+        assert(featureOutDimensions[3] == numFeatures);
         const int featureOutSize = featureOut.getDescriptor().getTotalNumElements();
 
         stream.synchronize();
@@ -582,7 +582,7 @@ TEST(Pooling, MaxPoolingUsesFp32TensorDescriptorsForwardAndBackward) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
 
-    Tensor featureIn(cpuPlacement, TensorDescriptor(DataType::FP32, {1, 1, 2, 2}));
+    Tensor featureIn(cpuPlacement, TensorDescriptor(DataType::FP32, {1, 2, 2, 1}));
     float *featureInMem = reinterpret_cast<float *>(featureIn.getMemPtr());
     featureInMem[0] = 1.0f;
     featureInMem[1] = 2.0f;
@@ -637,7 +637,7 @@ TEST(Pooling, AveragePoolingUsesFp32TensorDescriptorsForwardAndBackward) {
     TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
     TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
 
-    Tensor featureIn(cpuPlacement, TensorDescriptor(DataType::FP32, {1, 1, 2, 2}));
+    Tensor featureIn(cpuPlacement, TensorDescriptor(DataType::FP32, {1, 2, 2, 1}));
     float *featureInMem = reinterpret_cast<float *>(featureIn.getMemPtr());
     featureInMem[0] = 1.0f;
     featureInMem[1] = 2.0f;

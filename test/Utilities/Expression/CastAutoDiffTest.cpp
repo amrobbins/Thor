@@ -135,3 +135,30 @@ TEST(ExpressionCastAutoDiff, RequiresResolvedSourceValueDtype) {
             std::unordered_map<std::string, std::vector<uint64_t>>{{"x", {2, 3}}}),
         std::runtime_error);
 }
+
+// A stochastic round is a conversion, so its gradient is straight through, as CAST's: the incoming BF16 gradient comes
+// back to x as one cast to FP32, and the seed gets none. AutoDiff had no rule for it ("encountered unknown ExprOp").
+TEST(ExpressionCastAutoDiff, StochasticRoundToBf16IsStraightThrough) {
+    const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+    const Expression seed = Expression::runtimeScalar("seed", DataType::FP32, DataType::FP32);
+    PhysicalOutputs forward = Expression::outputs({{"y", x.stochasticRound(DataType::BF16, seed)}}).physicalOutputs();
+    resolveOutputsDTypesInPlace(forward, inputDTypes(forward, {{"x", DataType::FP32}, {"seed", DataType::FP32}}));
+
+    PhysicalOutputs backward = buildBackwardOutputs(forward,
+                                                    {"x"},
+                                                    std::unordered_map<std::string, std::string>{{"y", "dy"}},
+                                                    std::unordered_map<std::string, DataType>{{"y", DataType::BF16}},
+                                                    std::unordered_map<std::string, std::vector<uint64_t>>{{"x", {2, 3}}});
+    // The backward keeps the forward's root inputs, the seed included, though it reads only dy.
+    resolveOutputsDTypesInPlace(
+        backward, inputDTypes(backward, {{"x", DataType::FP32}, {"seed", DataType::FP32}, {"dy", DataType::BF16}}));
+
+    EXPECT_EQ(castNodesWithOutputDType(backward, DataType::FP32).size(), 1u);
+    for (const ExprNode& node : backward.expr->nodes) {
+        EXPECT_FALSE(Expression::isStochasticRoundOp(node.op));
+    }
+
+    const NamedOutput& xGrad = namedOutput(backward, "x_grad");
+    ASSERT_TRUE(xGrad.materialization.storage_dtype.has_value());
+    EXPECT_EQ(xGrad.materialization.storage_dtype.value(), DataType::FP32);
+}

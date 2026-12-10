@@ -56,7 +56,7 @@ class Convolution2d : public TrainableLayer {
     DataType getComputeDataType() const { return computeDataType; }
 
     std::string getLayerType() const override { return "Convolution2d"; }
-    std::string getLayerVersion() const override { return "4.0.0"; }
+    std::string getLayerVersion() const override { return "1.0.0"; }
 
     nlohmann::json serialize(thor_file::TarWriter &archiveWriter,
                              Stream stream,
@@ -244,6 +244,7 @@ class Convolution2d::Builder {
             _biasesInitializer = Glorot::Builder().build();
         if (!_activation && !_activationExplicitlyRemoved)
             _activation = Gelu::Builder().build();
+        Activation::requireLearningLayerFusion(_activation, "Convolution2d");
         if (!_dropProportion.has_value())
             _dropProportion = 0.0f;
         if (!_useBatchNormalization.has_value()) {
@@ -281,12 +282,12 @@ class Convolution2d::Builder {
                 break;
             case ConvolutionPaddingMode::SAME_UPPER: {
                 const auto [paddingTop, paddingBottom] =
-                    computeSamePadding(convolution2d.featureInputs[0].getDimensions()[1],
+                    computeSamePadding(convolution2d.featureInputs[0].getDimensions()[0],
                                        static_cast<uint32_t>(convolution2d.spatial.stride_h),
                                        convolution2d.filterHeight,
                                        static_cast<uint32_t>(convolution2d.spatial.dilation_h));
                 const auto [paddingLeft, paddingRight] =
-                    computeSamePadding(convolution2d.featureInputs[0].getDimensions()[2],
+                    computeSamePadding(convolution2d.featureInputs[0].getDimensions()[1],
                                        static_cast<uint32_t>(convolution2d.spatial.stride_w),
                                        convolution2d.filterWidth,
                                        static_cast<uint32_t>(convolution2d.spatial.dilation_w));
@@ -304,13 +305,13 @@ class Convolution2d::Builder {
                 break;
         }
 
-        uint32_t outputHeight = computeOutputDimension(convolution2d.featureInputs[0].getDimensions()[1],
+        uint32_t outputHeight = computeOutputDimension(convolution2d.featureInputs[0].getDimensions()[0],
                                                        static_cast<uint32_t>(convolution2d.spatial.stride_h),
                                                        convolution2d.filterHeight,
                                                        static_cast<uint32_t>(convolution2d.spatial.pre_padding_h),
                                                        static_cast<uint32_t>(convolution2d.spatial.post_padding_h),
                                                        static_cast<uint32_t>(convolution2d.spatial.dilation_h));
-        uint32_t outputWidth = computeOutputDimension(convolution2d.featureInputs[0].getDimensions()[2],
+        uint32_t outputWidth = computeOutputDimension(convolution2d.featureInputs[0].getDimensions()[1],
                                                       static_cast<uint32_t>(convolution2d.spatial.stride_w),
                                                       convolution2d.filterWidth,
                                                       static_cast<uint32_t>(convolution2d.spatial.pre_padding_w),
@@ -336,16 +337,16 @@ class Convolution2d::Builder {
         if (convolution2d.computeDataType == DataType::TF32 && convolutionDataType != DataType::FP32)
             throw std::invalid_argument("Convolution2d TF32 compute requires FP32 input/weights/output storage.");
         const DataType weightsDataType = convolutionDataType;
-        const uint64_t inputChannels = convolution2d.featureInputs.front().getDimensions()[0];
+        const uint64_t inputChannels = convolution2d.featureInputs.front().getDimensions()[2];
         if (inputChannels % convolution2d.groups != 0 || convolution2d.numOutputChannels % convolution2d.groups != 0)
             throw std::invalid_argument("Convolution2d requires input and output channels divisible by groups.");
 
         ParameterSpecification::Builder weightsParameterBuilder;
         weightsParameterBuilder.name("weights")
             .shape({convolution2d.numOutputChannels,
-                    inputChannels / convolution2d.groups,
                     convolution2d.filterHeight,
-                    convolution2d.filterWidth})
+                    convolution2d.filterWidth,
+                    inputChannels / convolution2d.groups})
             .dtype(weightsDataType)
             .initializer(convolution2d.weightsInitializer)
             .trainable(true);
@@ -371,7 +372,7 @@ class Convolution2d::Builder {
             convolution2d.buildSupportLayersAndAddToNetwork(_network.value());
         } else {
             for (uint32_t i = 0; i < convolution2d.featureInputs.size(); ++i) {
-                convolution2d.featureOutputs.push_back(Tensor(convolutionDataType, {_numOutputChannels.value(), outputHeight, outputWidth}));
+                convolution2d.featureOutputs.push_back(Tensor(convolutionDataType, {outputHeight, outputWidth, _numOutputChannels.value()}));
                 convolution2d.outputTensorFromInputTensor[convolution2d.featureInputs[i]] = convolution2d.featureOutputs[i];
                 convolution2d.inputTensorFromOutputTensor[convolution2d.featureOutputs[i]] = convolution2d.featureInputs[i];
             }

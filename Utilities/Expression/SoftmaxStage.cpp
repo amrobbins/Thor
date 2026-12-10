@@ -4,8 +4,14 @@
 #include <string>
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+#include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
+
+// The compile functions came from EquationCompiler.cpp, which uses namespace std.
+using namespace std;
 
 namespace ThorImplementation {
 
@@ -387,6 +393,104 @@ void FusedEquation::StampContext::stampSoftmaxStage(const CompiledExecutionStage
     values[stageOutput.value_id] = outputTensor;
     producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
     stampedStages.emplace_back(stampedSoftmax, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledSoftmax::stampStage(StageStampRequest& request) const {
+    request.context.stampSoftmaxStage(request.stage,
+                                      request.stage_inputs,
+                                      request.dependency_stage_indices,
+                                      request.stage_flops,
+                                      request.logical_stage_bytes);
+}
+
+shared_ptr<CompiledSoftmax> EquationCompiler::compileSoftmax(const PhysicalExpression& expr) {
+    if (expr.output_node >= expr.nodes.size()) {
+        throw std::runtime_error("Softmax stage output_node is out of range.");
+    }
+
+    const ExprNode& node = expr.nodes[expr.output_node];
+    if (!isSoftmaxOp(node.op)) {
+        throw std::runtime_error("Softmax stage output node is not a softmax operation.");
+    }
+    const bool backward = node.op == ExprOp::RAGGED_SOFTMAX_BACKWARD;
+    const bool ragged = node.ragged_runtime_offsets_input_slot != UINT32_MAX;
+    const size_t expected_inputs = backward ? 3u : (ragged ? 2u : 1u);
+    if (expr.numInputs() != expected_inputs) {
+        throw std::runtime_error("Softmax stage input count does not match its dense/ragged forward/backward contract.");
+    }
+    if (backward && !ragged) {
+        throw std::runtime_error("RAGGED_SOFTMAX_BACKWARD requires structural row-partition metadata.");
+    }
+    if (node.softmax_mode != CUDNN_SOFTMAX_MODE_CHANNEL) {
+        if (ragged || backward) {
+            throw std::runtime_error("Ragged Softmax supports only CHANNEL mode over the final trailing dimension.");
+        }
+    }
+    if (ragged && node.softmax_algorithm != CUDNN_SOFTMAX_ACCURATE && node.softmax_algorithm != CUDNN_SOFTMAX_LOG) {
+        throw std::runtime_error("Ragged Softmax supports only ACCURATE Softmax or LOG Softmax algorithms.");
+    }
+    if (node.lhs == UINT32_MAX || node.lhs >= expr.nodes.size()) {
+        throw std::runtime_error("Softmax node is missing its primary input.");
+    }
+    const ExprNode& input_node = expr.nodes[node.lhs];
+    if (input_node.op != ExprOp::INPUT || !input_node.input_tensor_dtype.has_value()) {
+        throw std::runtime_error("Softmax primary input must be a local INPUT with resolved dtype.");
+    }
+    if (!node.output_dtype.has_value()) {
+        throw std::runtime_error("Softmax node missing resolved output_dtype.");
+    }
+
+    const DataType supported_input_dtype = toSupportedInputDType(node.op, input_node.input_tensor_dtype.value());
+    if (ragged && node.output_dtype.value() != supported_input_dtype) {
+        throw std::runtime_error("Ragged Softmax forward/backward requires output storage dtype to match the cuDNN input dtype.");
+    }
+    if (backward) {
+        if (node.rhs == UINT32_MAX || node.rhs >= expr.nodes.size() || node.aux == UINT32_MAX || node.aux >= expr.nodes.size()) {
+            throw std::runtime_error("Ragged Softmax backward is missing dY or offsets.");
+        }
+        const ExprNode& dy = expr.nodes[node.rhs];
+        const ExprNode& offsets = expr.nodes[node.aux];
+        if (dy.op != ExprOp::INPUT || !dy.input_tensor_dtype.has_value() ||
+            toSupportedInputDType(node.op, dy.input_tensor_dtype.value()) != supported_input_dtype) {
+            throw std::runtime_error("Ragged Softmax backward requires Y and dY with the same supported dtype.");
+        }
+        if (offsets.op != ExprOp::INPUT || !offsets.input_tensor_dtype.has_value() ||
+            !isCanonicalRowPartitionOffsetDataType(offsets.input_tensor_dtype.value())) {
+            throw std::runtime_error("Ragged Softmax backward offsets must be canonical UINT32/UINT64 input.");
+        }
+    } else if (ragged) {
+        if (node.ragged_runtime_offsets_input_slot >= expr.inputs.size()) {
+            throw std::runtime_error("Ragged Softmax offsets input slot is out of range.");
+        }
+        bool found_offsets_input = false;
+        for (const ExprNode& candidate : expr.nodes) {
+            if (candidate.op == ExprOp::INPUT && candidate.input_slot == node.ragged_runtime_offsets_input_slot) {
+                if (!candidate.input_tensor_dtype.has_value() ||
+                    !isCanonicalRowPartitionOffsetDataType(candidate.input_tensor_dtype.value())) {
+                    throw std::runtime_error("Ragged Softmax offsets must be canonical UINT32/UINT64 input.");
+                }
+                found_offsets_input = true;
+                break;
+            }
+        }
+        if (!found_offsets_input) {
+            throw std::runtime_error("Ragged Softmax offsets slot does not reference a local INPUT node.");
+        }
+    }
+    if (ragged && (node.ragged_runtime_batch_size == 0 || node.ragged_runtime_max_active_values == 0 ||
+                   node.ragged_runtime_elements_per_value == 0)) {
+        throw std::runtime_error("Ragged Softmax stage is missing runtime partition metadata.");
+    }
+
+    return make_shared<CompiledSoftmax>(node.softmax_algorithm,
+                                        node.softmax_mode,
+                                        supported_input_dtype,
+                                        node.output_dtype.value(),
+                                        backward,
+                                        node.ragged_runtime_offsets_input_slot,
+                                        node.ragged_runtime_batch_size,
+                                        node.ragged_runtime_max_active_values,
+                                        node.ragged_runtime_elements_per_value);
 }
 
 }  // namespace ThorImplementation

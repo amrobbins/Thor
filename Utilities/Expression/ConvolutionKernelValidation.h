@@ -17,6 +17,8 @@ enum class ConvolutionKernelValidationKind {
 // Geometry needed by Thor's independent convolution correctness oracle.  The
 // tensors themselves carry N/C/spatial/filter dimensions and storage dtypes;
 // this structure carries only the convolution mapping between those tensors.
+// The tensors are channels-last, as all of Thor's convolutions are: data
+// [N, (D,) H, W, C] and filters [K, (T,) R, S, C / groups].
 struct ConvolutionKernelValidationSpec {
     ConvolutionKernelValidationKind kind = ConvolutionKernelValidationKind::Forward;
     bool is_3d = false;

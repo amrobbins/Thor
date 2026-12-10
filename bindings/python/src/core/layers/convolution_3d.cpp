@@ -210,15 +210,15 @@ void bind_convolution_3d(nb::module_ &m) {
            nb::object dilation) {
             const auto &dims = featureInput.getDimensions();
             if (dims.size() != 4) {
-                string msg = "Convolution3d instance: feature_input must be a 4D CDHW tensor (no batch) but tensor format is " +
+                string msg = "Convolution3d instance: feature_input must be a 4D DHWC tensor (no batch) but tensor format is " +
                              featureInput.getDescriptorString();
                 throw nb::value_error(msg.c_str());
             }
 
-            const uint64_t C = dims[0];
-            const uint64_t D = dims[1];
-            const uint64_t H = dims[2];
-            const uint64_t W = dims[3];
+            const uint64_t D = dims[0];
+            const uint64_t H = dims[1];
+            const uint64_t W = dims[2];
+            const uint64_t C = dims[3];
 
             if (C == 0 || D == 0 || H == 0 || W == 0) {
                 string msg = "Convolution3d instance: feature_input dimensions must all be > 0 but tensor format is " +
@@ -374,8 +374,10 @@ void bind_convolution_3d(nb::module_ &m) {
         Builds a trainable 3D convolutional layer with optional activation.
         Omitted activation defaults to ``thor.activations.Gelu()``; pass
         ``None`` to keep the layer linear.
-        The API tensor layout is CDHW; the physical implementation adds the
-        batch dimension and uses NCDHW. ``padding`` accepts ``"valid"``,
+        The layout is channels-last: the feature input is [D, H, W, C] per
+        example ([N, D, H, W, C] once placed), the output [D_out, H_out, W_out,
+        num_output_channels], and the weights [num_output_channels,
+        filter_depth, filter_height, filter_width, C / groups]. ``padding`` accepts ``"valid"``,
         ``"same"``/``"same_upper"`` (SAME_UPPER), or explicit
         ``(front, back, top, bottom, left, right)`` padding. ``dilation`` accepts
         either one positive integer or ``(depth, height, width)``. ``groups`` partitions input and output

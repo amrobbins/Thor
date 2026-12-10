@@ -16,12 +16,12 @@ Network buildSingleLayerConvolution2d() {
     latestOutputTensor = NetworkInput::Builder()
                              .network(singleLayerConvolution2d)
                              .name("examples")
-                             .dimensions({1, 28, 28})
+                             .dimensions({28, 28, 1})
                              .dataType(DataType::FP32)
                              .build()
                              .getFeatureOutput()
                              .value();
-    expectedDimensions = {1, 28, 28};
+    expectedDimensions = {28, 28, 1};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Convolution2d::Builder()
@@ -40,7 +40,7 @@ Network buildSingleLayerConvolution2d() {
                              .build()
                              .getFeatureOutput()
                              .value();
-    expectedDimensions = {128, 4, 4};
+    expectedDimensions = {4, 4, 128};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = Pooling::Builder()
@@ -53,7 +53,7 @@ Network buildSingleLayerConvolution2d() {
                              .build()
                              .getFeatureOutput()
                              .value();
-    expectedDimensions = {128, 1, 1};
+    expectedDimensions = {1, 1, 128};
     THOR_THROW_IF_FALSE(latestOutputTensor.getDimensions() == expectedDimensions);
 
     latestOutputTensor = FullyConnected::Builder()

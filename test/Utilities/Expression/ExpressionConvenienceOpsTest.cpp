@@ -4252,6 +4252,31 @@ TEST(ExpressionConvenienceOps, PreallocatedOutputAliasingInputWaitsForSiblingRea
     expectNear(copyToCpuValues(input, stream), {2.0f, 3.0f, 4.0f});
 }
 
+// Benchmarks time a plan's stages one at a time (StampedExecutionPlan::runStageForDiagnostics): each stage alone writes
+// what it writes in the whole plan, and a stage index past the plan throws.
+TEST(ExpressionConvenienceOps, EachStageRunsAloneForDiagnostics) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    Tensor input = makeGpuTensor({3}, {1.0f, 2.0f, 3.0f}, stream);
+    auto x = Expression::input("x");
+    auto expression_outputs = Expression::outputs({
+        {"norm", x.reduce_norm2(/*reduction_axes=*/{}, /*squeeze_axes=*/{UINT64_MAX}, DataType::FP32)},
+        {"doubled", x * Expression::constantScalar(2.0)},
+    });
+    FusedEquation equation = FusedEquation::compile(expression_outputs.physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"x", input}}, stream);
+    ASSERT_EQ(plan.stageCountForDiagnostics(), plan.stageKindNames().size());
+    ASSERT_GE(plan.stageCountForDiagnostics(), 2u);
+
+    for (size_t stage = 0; stage < plan.stageCountForDiagnostics(); ++stage) {
+        plan.runStageForDiagnostics(stage, stream, {});
+    }
+    expectNear(copyToCpuValues(plan.output("norm"), stream), {std::sqrt(14.0f)});
+    expectNear(copyToCpuValues(plan.output("doubled"), stream), {2.0f, 4.0f, 6.0f});
+    EXPECT_THROW(plan.runStageForDiagnostics(plan.stageCountForDiagnostics(), stream, {}), std::runtime_error);
+}
+
 TEST(ExpressionConvenienceOps, MaskedLowPrecisionValueReductionDoesNotMaterializeFp32CompatibilityTensor) {
     for (DataType sourceDType : {DataType::FP8_E4M3, DataType::FP8_E5M2, DataType::FP16, DataType::BF16}) {
         Expression values = Expression::input("values", DataType::FP32, sourceDType);

@@ -15,6 +15,7 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #define THOR_EXPRESSION_TEST_HOOKS_IMPLEMENTATION
 #include "Utilities/Expression/ExpressionTestHooks.h"
+#include "Utilities/Expression/ExprShapeRules.h"
 #undef THOR_EXPRESSION_TEST_HOOKS_IMPLEMENTATION
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
@@ -324,10 +325,9 @@ static void appendRetainedForwardOutputs(PhysicalOutputs& outputs, const std::ve
 bool runtimeInputIsTensor(const RuntimeInputValue& value) {
     return std::holds_alternative<Tensor>(value) || std::holds_alternative<StridedSpan>(value);
 }
-static bool runtimeInputIsRuntimeScalar(const RuntimeInputValue& value) { return std::holds_alternative<float>(value); }
-static bool runtimeInputIsTensorScalarBinding(const RuntimeInputValue& value) { return std::holds_alternative<TensorScalarBinding>(value); }
+bool runtimeInputIsTensorScalarBinding(const RuntimeInputValue& value) { return std::holds_alternative<TensorScalarBinding>(value); }
 
-static const TensorScalarBinding& runtimeInputTensorScalarBinding(const RuntimeInputValue& value) {
+const TensorScalarBinding& runtimeInputTensorScalarBinding(const RuntimeInputValue& value) {
     if (!std::holds_alternative<TensorScalarBinding>(value)) {
         throw std::runtime_error("Expected tensor scalar runtime input.");
     }
@@ -463,7 +463,7 @@ std::optional<ViewSplit> outputCopyReductionSplit(const CompiledReduction& reduc
     return split;
 }
 
-static bool reductionReadsSpanInPlace(const CompiledExecutionStage& stage, const StridedSpan& span) {
+bool reductionReadsSpanInPlace(const CompiledExecutionStage& stage, const StridedSpan& span) {
     if (!stage.reduction || span.isDenseContiguous()) {
         return true;
     }
@@ -475,31 +475,15 @@ static bool reductionReadsSpanInPlace(const CompiledExecutionStage& stage, const
     return outputCopyReductionSplit(*stage.reduction, span).has_value();
 }
 
-// Whether an input reads `span` in place: every fused-kernel input (its index math reads the span's strides), the
-// operands of a plain, unpacked MATMUL (the layout planner and cuBLASLt), the input of a value reduction that the
-// reducer runs on it, alone or as the first of two parts (reductionReadsSpanInPlace), and the input of an
-// arg-reduction or a dense reduce-min/max backward when the span is dense (those read dense input, which may start
-// partway into its storage). Every other input reads dense storage and receives the span's dense copy.
+// Whether an input reads `span` in place (CompiledStagePayload::stageInputTakesStridedSpan): every fused-kernel input,
+// the operands of a plain, unpacked MATMUL, the input of a value reduction that the reducer runs on it, and the input of
+// an arg-reduction or a dense reduce-min/max backward when the span is dense. Every other input reads dense storage and
+// receives the span's dense copy.
 static bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage, size_t input_idx, const StridedSpan& span) {
-    switch (stage.kind) {
-        case CompiledExecutionStage::Kind::FusedKernel:
-            return true;
-        case CompiledExecutionStage::Kind::Reduction:
-            return input_idx == 0 && reductionReadsSpanInPlace(stage, span);
-        case CompiledExecutionStage::Kind::ArgMinMax:
-            return input_idx == 0 && span.isDenseContiguous();
-        case CompiledExecutionStage::Kind::ReduceMinMaxBackward:
-            // [input, grad_output]; a third (offsets) input makes it segmented, which reads a dense tensor.
-            return input_idx == 0 && stage.input_value_ids.size() == 2 && span.isDenseContiguous();
-        case CompiledExecutionStage::Kind::Matmul:
-            return input_idx < 2 && stage.matmul && stage.matmul->op == ExprOp::MATMUL &&
-                   stage.matmul->epilogue == MatmulEpilogue::Default &&
-                   stage.matmul->backward_epilogue == MatmulBackwardEpilogue::Default &&
-                   !stage.matmul->bgrad_output_dtype.has_value() &&
-                   stage.matmul->packed_row_binding == MatmulPackedRowBinding::None;
-        default:
-            return false;
+    if (stage.payload == nullptr) {
+        throw std::runtime_error("FusedEquation::stamp missing payload for stage kind " + executionStageKindName(stage.kind) + ".");
     }
+    return stage.payload->stageInputTakesStridedSpan(stage, input_idx, span);
 }
 
 // A fused stage that only copies its one input in logical order: shape-only aliases (reshape, unsqueeze, squeeze),
@@ -586,79 +570,6 @@ static std::optional<StridedSpan> denseCopySourceForFusedStage(const CompiledExe
     } catch (const std::invalid_argument&) {
         return std::nullopt;  // outside the tensor: the fused path reports it
     }
-}
-
-static constexpr uint64_t EXPRESSION_COPY_DIM = 0;
-static constexpr uint64_t EXPRESSION_INFER_DIM = std::numeric_limits<uint64_t>::max();
-
-static uint64_t dimsNumelForRuntimeAlias(const std::vector<uint64_t>& dims, const std::string& what) {
-    uint64_t result = 1;
-    for (uint64_t dim : dims) {
-        if (dim == EXPRESSION_COPY_DIM || dim == EXPRESSION_INFER_DIM) {
-            throw std::runtime_error(what + " contains unresolved dynamic dimensions.");
-        }
-        if (result > std::numeric_limits<uint64_t>::max() / dim) {
-            throw std::runtime_error(what + " dimensions overflow uint64_t.");
-        }
-        result *= dim;
-    }
-    return result;
-}
-
-static std::vector<uint64_t> resolveDynamicAliasDims(const std::vector<uint64_t>& source_dims,
-                                                    const std::vector<uint64_t>& requested_dims,
-                                                    bool must_preserve_numel,
-                                                    const std::string& what) {
-    if (requested_dims.empty()) {
-        throw std::runtime_error(what + " requires non-empty dimensions.");
-    }
-
-    std::vector<uint64_t> resolved = requested_dims;
-    std::optional<size_t> infer_index;
-    uint64_t known_product = 1;
-    for (size_t i = 0; i < resolved.size(); ++i) {
-        uint64_t dim = resolved[i];
-        if (dim == EXPRESSION_COPY_DIM) {
-            if (i >= source_dims.size()) {
-                throw std::runtime_error(what + " copy-dimension marker is out of range for source rank.");
-            }
-            dim = source_dims[i];
-            if (dim == 0) {
-                throw std::runtime_error(what + " resolved copy dimension must be non-zero.");
-            }
-            resolved[i] = dim;
-        } else if (dim == EXPRESSION_INFER_DIM) {
-            if (!must_preserve_numel) {
-                throw std::runtime_error(what + " does not support infer-dimension markers.");
-            }
-            if (infer_index.has_value()) {
-                throw std::runtime_error(what + " supports at most one infer-dimension marker.");
-            }
-            infer_index = i;
-            continue;
-        } else if (dim == 0) {
-            throw std::runtime_error(what + " dimensions must be non-zero after dynamic resolution.");
-        }
-
-        if (known_product > std::numeric_limits<uint64_t>::max() / dim) {
-            throw std::runtime_error(what + " resolved dimensions overflow uint64_t.");
-        }
-        known_product *= dim;
-    }
-
-    if (must_preserve_numel) {
-        const uint64_t source_numel = dimsNumelForRuntimeAlias(source_dims, what + " source");
-        if (infer_index.has_value()) {
-            if (known_product == 0 || source_numel % known_product != 0) {
-                throw std::runtime_error(what + " cannot infer a dimension that preserves the number of elements.");
-            }
-            resolved[infer_index.value()] = source_numel / known_product;
-        } else if (source_numel != known_product) {
-            throw std::runtime_error(what + " must preserve the number of elements.");
-        }
-    }
-
-    return resolved;
 }
 
 static std::vector<uint64_t> resolveRuntimeStorageAliasDims(const std::vector<uint64_t>& source_dims, const CompiledValueAlias& alias) {
@@ -801,107 +712,6 @@ static DataType runtimeInputDType(const RuntimeInputValue& value) {
     return DataType::FP32;
 }
 
-static bool resolveLayoutFromDims(const std::vector<std::vector<uint64_t>>& inputs, std::vector<uint64_t>& outputDimensions) {
-    if (inputs.empty()) {
-        throw std::runtime_error("resolveLayoutFromDims requires at least one input shape.");
-    }
-
-    uint64_t maxRank = 0;
-    for (const auto& dims : inputs) {
-        maxRank = std::max<uint64_t>(maxRank, dims.size());
-    }
-
-    outputDimensions.assign(maxRank, 1);
-
-    for (uint64_t axis = 0; axis < maxRank; ++axis) {
-        uint64_t resolvedDim = 1;
-
-        for (const auto& dims : inputs) {
-            const uint64_t pad = maxRank - dims.size();
-            const uint64_t dim = (axis < pad) ? 1ULL : dims[axis - pad];
-
-            if (dim == 1) {
-                continue;
-            }
-
-            if (resolvedDim == 1) {
-                resolvedDim = dim;
-            } else if (resolvedDim != dim) {
-                throw std::runtime_error("resolveLayoutFromDims found non-broadcast-compatible dimensions.");
-            }
-        }
-
-        outputDimensions[axis] = resolvedDim;
-    }
-
-    bool requiresBroadcast = false;
-    for (const auto& dims : inputs) {
-        std::vector<uint64_t> padded(maxRank - dims.size(), 1ULL);
-        padded.insert(padded.end(), dims.begin(), dims.end());
-        if (padded != outputDimensions) {
-            requiresBroadcast = true;
-            break;
-        }
-    }
-
-    return requiresBroadcast;
-}
-
-static std::vector<uint64_t> applyNormalizedSqueezeDims(const std::vector<uint64_t>& input_dims,
-                                                        const std::vector<uint64_t>& squeeze_axes) {
-    // Scalar literals are already rank-0. Any squeeze is shape-preserving for stage inference.
-    if (input_dims.empty()) {
-        return {};
-    }
-
-    const std::vector<uint64_t> actual_axes = normalizeSqueezeAxesForInputDims(input_dims, squeeze_axes);
-
-    if (actual_axes.empty()) {
-        return input_dims;
-    }
-
-    std::vector<uint64_t> output_dims;
-    output_dims.reserve(input_dims.size() - actual_axes.size());
-
-    size_t next_remove = 0;
-    for (uint64_t axis = 0; axis < input_dims.size(); ++axis) {
-        if (next_remove < actual_axes.size() && actual_axes[next_remove] == axis) {
-            ++next_remove;
-            continue;
-        }
-        output_dims.push_back(input_dims[axis]);
-    }
-
-    return output_dims;
-}
-
-static std::vector<uint64_t> applyNormalizedUnsqueezeDims(const std::vector<uint64_t>& input_dims,
-                                                          const std::vector<uint64_t>& unsqueeze_axes) {
-    // Scalar literals are rank-0 broadcastable leaves in the IR.
-    // Unsqueezing a scalar produces an all-ones shape of the requested rank.
-    if (input_dims.empty()) {
-        std::vector<uint64_t> normalized = unsqueeze_axes;
-        std::sort(normalized.begin(), normalized.end());
-        normalized.erase(std::unique(normalized.begin(), normalized.end()), normalized.end());
-
-        for (uint64_t i = 0; i < normalized.size(); ++i) {
-            if (normalized[i] != i) {
-                throw std::runtime_error("unsqueeze axes are invalid for scalar input.");
-            }
-        }
-
-        return std::vector<uint64_t>(normalized.size(), 1ULL);
-    }
-
-    const std::vector<uint64_t> actual_axes = normalizeUnsqueezeAxesForInputDims(input_dims, unsqueeze_axes);
-
-    std::vector<uint64_t> output_dims = input_dims;
-    for (uint64_t axis : actual_axes) {
-        output_dims.insert(output_dims.begin() + static_cast<std::ptrdiff_t>(axis), 1ULL);
-    }
-    return output_dims;
-}
-
 static const std::optional<TensorPlacement> runtimeInputPlacementOrNull(const RuntimeInputValue& value) {
     if (std::holds_alternative<Tensor>(value)) {
         return std::get<Tensor>(value).getPlacement();
@@ -958,250 +768,142 @@ static bool expressionHasPotentialGemmLoweringPattern(const PhysicalExpression& 
     return saw_matmul && saw_gemm_or_add_sub;
 }
 
-static std::vector<uint64_t> inferExpressionMatmulOutputDims(const ExprNode& node,
-                                                             const std::vector<uint64_t>& lhs_dims,
-                                                             const std::vector<uint64_t>& rhs_dims,
-                                                             const std::vector<uint64_t>* aux_dims = nullptr) {
-    if (node.op == ExprOp::MATMUL) {
-        if (aux_dims != nullptr) {
-            throw std::runtime_error("MATMUL shape inference does not accept an auxiliary addend tensor.");
-        }
-        if (node.matmul_column_groups != 1) {
-            return columnGroupMatmulOutputDims(node.matmul_column_groups,
-                                               node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB,
-                                               lhs_dims,
-                                               rhs_dims,
-                                               node.transpose_lhs,
-                                               node.transpose_rhs);
-        }
-        return planBatchedMatmulShape(lhs_dims, rhs_dims, node.transpose_lhs, node.transpose_rhs).output_dimensions;
+// Convolution operands are channels-last: input/output [N, spatial..., C], filter [K, taps..., C / groups]. The
+// spatial axes are 1..rank-2 and the channels are the last axis, in every tensor.
+namespace {
+
+struct ConvolutionAxes {
+    size_t rank;
+    std::vector<int32_t> strides;
+    std::vector<int32_t> pre_pads;
+    std::vector<int32_t> post_pads;
+    std::vector<int32_t> dilations;
+};
+
+ConvolutionAxes convolutionAxes(const ExprNode& node) {
+    if (isConv3dExpressionOp(node.op)) {
+        const ConvolutionSpatial3d& s = node.conv_spatial_3d;
+        return {5,
+                {s.stride_d, s.stride_h, s.stride_w},
+                {s.pre_padding_d, s.pre_padding_h, s.pre_padding_w},
+                {s.post_padding_d, s.post_padding_h, s.post_padding_w},
+                {s.dilation_d, s.dilation_h, s.dilation_w}};
     }
-
-    if (lhs_dims.size() != 2 || rhs_dims.size() != 2) {
-        throw std::runtime_error("GEMM shape inference currently only supports rank-2 matrix operands.");
-    }
-
-    const uint64_t a_rows = node.transpose_lhs ? lhs_dims[1] : lhs_dims[0];
-    const uint64_t a_cols = node.transpose_lhs ? lhs_dims[0] : lhs_dims[1];
-    const uint64_t b_rows = node.transpose_rhs ? rhs_dims[1] : rhs_dims[0];
-    const uint64_t b_cols = node.transpose_rhs ? rhs_dims[0] : rhs_dims[1];
-
-    if (a_cols != b_rows) {
-        throw std::runtime_error("GEMM shape inference found incompatible matrix dimensions.");
-    }
-
-    std::vector<uint64_t> out_dims{a_rows, b_cols};
-    if (aux_dims) {
-        if (aux_dims->size() == 1) {
-            if (node.transpose_aux || aux_dims->at(0) != out_dims[1]) {
-                throw std::runtime_error("GEMM bias epilogue addend must have shape [output_columns].");
-            }
-        } else if (aux_dims->size() == 2) {
-            const std::vector<uint64_t> expected_aux = node.transpose_aux ? std::vector<uint64_t>{out_dims[1], out_dims[0]} : out_dims;
-            if (*aux_dims != expected_aux) {
-                throw std::runtime_error("GEMM addend shape inference found incompatible addend dimensions.");
-            }
-        } else {
-            throw std::runtime_error("GEMM addend shape inference currently supports rank-2 addends or rank-1 bias epilogue vectors.");
-        }
-    }
-
-    return out_dims;
+    const ConvolutionSpatial2d& s = node.conv_spatial_2d;
+    return {4,
+            {s.stride_h, s.stride_w},
+            {s.pre_padding_h, s.pre_padding_w},
+            {s.post_padding_h, s.post_padding_w},
+            {s.dilation_h, s.dilation_w}};
 }
 
-static bool isConv3DOp(ExprOp op) {
-    return op == ExprOp::CONV3D || op == ExprOp::CONV3D_BACKWARD_DATA || op == ExprOp::CONV3D_BACKWARD_FILTER;
+void requireConvolutionRank(const ExprNode& node, const ConvolutionAxes& axes, const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) {
+    if (a.size() != axes.rank || b.size() != axes.rank) {
+        throw std::runtime_error(opName(node.op) + " shape inference requires rank-" + std::to_string(axes.rank) +
+                                 " channels-last tensors.");
+    }
 }
+
+}  // namespace
 
 std::vector<uint64_t> inferExpressionConvolutionOutputDims(const ExprNode& node,
-                                                                  const std::vector<uint64_t>& input_dims,
-                                                                  const std::vector<uint64_t>& filter_dims) {
-    const bool is_3d = isConv3DOp(node.op);
-    const size_t rank = is_3d ? 5 : 4;
-    if (input_dims.size() != rank || filter_dims.size() != rank) {
-        throw std::runtime_error(is_3d ? "CONV3D shape inference requires rank-5 NCDHW input/filter tensors."
-                                       : "CONV2D shape inference requires rank-4 NCHW input/filter tensors.");
-    }
-
+                                                           const std::vector<uint64_t>& input_dims,
+                                                           const std::vector<uint64_t>& filter_dims) {
+    const ConvolutionAxes axes = convolutionAxes(node);
+    requireConvolutionRank(node, axes, input_dims, filter_dims);
     const uint64_t groups = node.conv_groups;
-    if (groups == 0 || input_dims[1] != filter_dims[1] * groups || filter_dims[0] % groups != 0) {
+    if (groups == 0 || input_dims.back() != filter_dims.back() * groups || filter_dims.front() % groups != 0) {
         throw std::runtime_error("Convolution shape inference found invalid grouped input/filter channels.");
     }
 
-    std::vector<uint64_t> out_dims{input_dims[0], filter_dims[0]};
-    const std::vector<int32_t> strides =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.stride_d, node.conv_spatial_3d.stride_h, node.conv_spatial_3d.stride_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.stride_h, node.conv_spatial_2d.stride_w};
-    const std::vector<int32_t> pre_pads =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.pre_padding_d, node.conv_spatial_3d.pre_padding_h, node.conv_spatial_3d.pre_padding_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.pre_padding_h, node.conv_spatial_2d.pre_padding_w};
-    const std::vector<int32_t> post_pads =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.post_padding_d,
-                                     node.conv_spatial_3d.post_padding_h,
-                                     node.conv_spatial_3d.post_padding_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.post_padding_h, node.conv_spatial_2d.post_padding_w};
-    const std::vector<int32_t> dilations =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.dilation_d,
-                                     node.conv_spatial_3d.dilation_h,
-                                     node.conv_spatial_3d.dilation_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.dilation_h, node.conv_spatial_2d.dilation_w};
-
-    for (size_t i = 0; i < strides.size(); ++i) {
-        const size_t dim_idx = 2 + i;
-        const int64_t effective_filter =
-            static_cast<int64_t>(dilations[i]) * (static_cast<int64_t>(filter_dims[dim_idx]) - 1) + 1;
-        const int64_t numer = static_cast<int64_t>(input_dims[dim_idx]) + pre_pads[i] + post_pads[i] - effective_filter;
+    std::vector<uint64_t> out_dims{input_dims.front()};
+    for (size_t i = 0; i < axes.strides.size(); ++i) {
+        const int64_t effective_filter = static_cast<int64_t>(axes.dilations[i]) * (static_cast<int64_t>(filter_dims[1 + i]) - 1) + 1;
+        const int64_t numer = static_cast<int64_t>(input_dims[1 + i]) + axes.pre_pads[i] + axes.post_pads[i] - effective_filter;
         if (numer < 0) {
             throw std::runtime_error("Convolution shape inference produced negative output extent.");
         }
-        out_dims.push_back(static_cast<uint64_t>(numer / strides[i] + 1));
+        out_dims.push_back(static_cast<uint64_t>(numer / axes.strides[i] + 1));
     }
-
+    out_dims.push_back(filter_dims.front());
     return out_dims;
 }
 
 std::vector<uint64_t> inferExpressionConvolutionBackwardDataOutputDims(const ExprNode& node,
-                                                                              const std::vector<uint64_t>& filter_dims,
-                                                                              const std::vector<uint64_t>& grad_output_dims) {
-    const bool is_3d = isConv3DOp(node.op);
-    const size_t rank = is_3d ? 5 : 4;
-    if (filter_dims.size() != rank || grad_output_dims.size() != rank) {
-        throw std::runtime_error(is_3d ? "CONV3D_BACKWARD_DATA shape inference requires rank-5 tensors."
-                                       : "CONV2D_BACKWARD_DATA shape inference requires rank-4 tensors.");
-    }
-
-    const uint64_t k = filter_dims[0];
+                                                                       const std::vector<uint64_t>& filter_dims,
+                                                                       const std::vector<uint64_t>& grad_output_dims) {
+    const ConvolutionAxes axes = convolutionAxes(node);
+    requireConvolutionRank(node, axes, filter_dims, grad_output_dims);
+    const uint64_t k = filter_dims.front();
     const uint64_t groups = node.conv_groups;
     if (groups == 0 || k % groups != 0)
         throw std::runtime_error("Convolution backward-data shape inference found invalid groups.");
-    const uint64_t c = filter_dims[1] * groups;
-    const uint64_t n = grad_output_dims[0];
-    const uint64_t grad_k = grad_output_dims[1];
-
-    if (k != grad_k) {
+    const uint64_t c = filter_dims.back() * groups;
+    const uint64_t n = grad_output_dims.front();
+    if (k != grad_output_dims.back()) {
         throw std::runtime_error("Convolution backward-data shape inference found mismatched filter/output channels.");
     }
     if (!node.fill_dims.empty()) {
-        if (node.fill_dims.size() != rank) {
+        if (node.fill_dims.size() != axes.rank) {
             throw std::runtime_error("Convolution backward-data explicit output shape rank mismatch.");
         }
-        if (node.fill_dims[0] != n || node.fill_dims[1] != c) {
+        if (node.fill_dims.front() != n || node.fill_dims.back() != c) {
             throw std::runtime_error("Convolution backward-data explicit output shape is incompatible with batch/channels.");
         }
         return node.fill_dims;
     }
 
-    std::vector<uint64_t> out_dims{n, c};
-    const std::vector<int32_t> strides =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.stride_d, node.conv_spatial_3d.stride_h, node.conv_spatial_3d.stride_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.stride_h, node.conv_spatial_2d.stride_w};
-    const std::vector<int32_t> pre_pads =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.pre_padding_d, node.conv_spatial_3d.pre_padding_h, node.conv_spatial_3d.pre_padding_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.pre_padding_h, node.conv_spatial_2d.pre_padding_w};
-    const std::vector<int32_t> post_pads =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.post_padding_d,
-                                     node.conv_spatial_3d.post_padding_h,
-                                     node.conv_spatial_3d.post_padding_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.post_padding_h, node.conv_spatial_2d.post_padding_w};
-    const std::vector<int32_t> dilations =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.dilation_d,
-                                     node.conv_spatial_3d.dilation_h,
-                                     node.conv_spatial_3d.dilation_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.dilation_h, node.conv_spatial_2d.dilation_w};
-    for (size_t i = 0; i < strides.size(); ++i) {
-        const size_t dim_idx = 2 + i;
-        const int64_t effective_filter =
-            static_cast<int64_t>(dilations[i]) * (static_cast<int64_t>(filter_dims[dim_idx]) - 1) + 1;
-        const int64_t extent =
-            static_cast<int64_t>(grad_output_dims[dim_idx] - 1) * strides[i] - pre_pads[i] - post_pads[i] + effective_filter;
+    std::vector<uint64_t> out_dims{n};
+    for (size_t i = 0; i < axes.strides.size(); ++i) {
+        const int64_t effective_filter = static_cast<int64_t>(axes.dilations[i]) * (static_cast<int64_t>(filter_dims[1 + i]) - 1) + 1;
+        const int64_t extent = static_cast<int64_t>(grad_output_dims[1 + i] - 1) * axes.strides[i] - axes.pre_pads[i] -
+                               axes.post_pads[i] + effective_filter;
         if (extent <= 0) {
             throw std::runtime_error("Convolution backward-data shape inference produced non-positive output extent.");
         }
         out_dims.push_back(static_cast<uint64_t>(extent));
     }
-
+    out_dims.push_back(c);
     return out_dims;
 }
 
 std::vector<uint64_t> inferExpressionConvolutionBackwardFilterOutputDims(const ExprNode& node,
-                                                                                const std::vector<uint64_t>& input_dims,
-                                                                                const std::vector<uint64_t>& grad_output_dims) {
-    const bool is_3d = isConv3DOp(node.op);
-    const size_t rank = is_3d ? 5 : 4;
-    if (input_dims.size() != rank || grad_output_dims.size() != rank) {
-        throw std::runtime_error(is_3d ? "CONV3D_BACKWARD_FILTER shape inference requires rank-5 tensors."
-                                       : "CONV2D_BACKWARD_FILTER shape inference requires rank-4 tensors.");
-    }
-
-    if (input_dims[0] != grad_output_dims[0]) {
+                                                                         const std::vector<uint64_t>& input_dims,
+                                                                         const std::vector<uint64_t>& grad_output_dims) {
+    const ConvolutionAxes axes = convolutionAxes(node);
+    requireConvolutionRank(node, axes, input_dims, grad_output_dims);
+    if (input_dims.front() != grad_output_dims.front()) {
         throw std::runtime_error("Convolution backward-filter shape inference found mismatched batch sizes.");
     }
     const uint64_t groups = node.conv_groups;
-    const uint64_t c = input_dims[1];
-    const uint64_t k = grad_output_dims[1];
+    const uint64_t c = input_dims.back();
+    const uint64_t k = grad_output_dims.back();
     if (groups == 0 || c % groups != 0 || k % groups != 0)
         throw std::runtime_error("Convolution backward-filter shape inference found invalid groups/channels.");
     const uint64_t filter_c = c / groups;
     if (!node.fill_dims.empty()) {
-        if (node.fill_dims.size() != rank) {
+        if (node.fill_dims.size() != axes.rank) {
             throw std::runtime_error("Convolution backward-filter explicit output shape rank mismatch.");
         }
-        if (node.fill_dims[0] != k || node.fill_dims[1] != filter_c) {
+        if (node.fill_dims.front() != k || node.fill_dims.back() != filter_c) {
             throw std::runtime_error("Convolution backward-filter explicit output shape is incompatible with channels.");
         }
         return node.fill_dims;
     }
 
-    std::vector<uint64_t> out_dims{k, filter_c};
-    const std::vector<int32_t> strides =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.stride_d, node.conv_spatial_3d.stride_h, node.conv_spatial_3d.stride_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.stride_h, node.conv_spatial_2d.stride_w};
-    const std::vector<int32_t> pre_pads =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.pre_padding_d, node.conv_spatial_3d.pre_padding_h, node.conv_spatial_3d.pre_padding_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.pre_padding_h, node.conv_spatial_2d.pre_padding_w};
-    const std::vector<int32_t> post_pads =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.post_padding_d,
-                                     node.conv_spatial_3d.post_padding_h,
-                                     node.conv_spatial_3d.post_padding_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.post_padding_h, node.conv_spatial_2d.post_padding_w};
-    const std::vector<int32_t> dilations =
-        is_3d ? std::vector<int32_t>{node.conv_spatial_3d.dilation_d,
-                                     node.conv_spatial_3d.dilation_h,
-                                     node.conv_spatial_3d.dilation_w}
-              : std::vector<int32_t>{node.conv_spatial_2d.dilation_h, node.conv_spatial_2d.dilation_w};
-    for (size_t i = 0; i < strides.size(); ++i) {
-        const size_t dim_idx = 2 + i;
-        const int64_t effective_extent = static_cast<int64_t>(input_dims[dim_idx]) + pre_pads[i] + post_pads[i] -
-                                         static_cast<int64_t>(grad_output_dims[dim_idx] - 1) * strides[i];
+    std::vector<uint64_t> out_dims{k};
+    for (size_t i = 0; i < axes.strides.size(); ++i) {
+        const int64_t effective_extent = static_cast<int64_t>(input_dims[1 + i]) + axes.pre_pads[i] + axes.post_pads[i] -
+                                         static_cast<int64_t>(grad_output_dims[1 + i] - 1) * axes.strides[i];
         if (effective_extent <= 0) {
             throw std::runtime_error("Convolution backward-filter shape inference produced non-positive filter extent.");
         }
-        if ((effective_extent - 1) % dilations[i] != 0) {
+        if ((effective_extent - 1) % axes.dilations[i] != 0) {
             throw std::runtime_error("Convolution backward-filter shape inference found geometry incompatible with dilation.");
         }
-        const int64_t extent = (effective_extent - 1) / dilations[i] + 1;
-        out_dims.push_back(static_cast<uint64_t>(extent));
+        out_dims.push_back(static_cast<uint64_t>((effective_extent - 1) / axes.dilations[i] + 1));
     }
-
-    return out_dims;
-}
-
-std::vector<uint64_t> inferEmbeddingLookupOutputDims(const std::vector<uint64_t>& index_dims,
-                                                             const std::vector<uint64_t>& weights_dims) {
-    if (weights_dims.size() != 2 || weights_dims[0] == 0 || weights_dims[1] == 0) {
-        throw std::runtime_error("EmbeddingLookup shape inference requires weights shape [vocabulary_size, embedding_dim].");
-    }
-    std::vector<uint64_t> out = index_dims;
-    out.push_back(weights_dims[1]);
-    return out;
-}
-
-static std::vector<uint64_t> inferTransposeOutputDims(const std::vector<uint64_t>& input_dims) {
-    if (input_dims.size() < 2) {
-        throw std::runtime_error("Transpose shape inference requires rank >= 2 tensors.");
-    }
-    std::vector<uint64_t> out_dims = input_dims;
-    std::swap(out_dims[out_dims.size() - 2], out_dims[out_dims.size() - 1]);
+    out_dims.push_back(filter_c);
     return out_dims;
 }
 
@@ -1215,68 +917,6 @@ std::vector<uint64_t> resolveReductionAxesForInputRank(const std::vector<uint64_
         axes[i] = static_cast<uint64_t>(i);
     }
     return axes;
-}
-
-static uint64_t normalizedTakeAlongAxis(const ExprNode& node, uint64_t rank) {
-    if (rank == 0) {
-        throw std::runtime_error("take_along_axis requires rank >= 1.");
-    }
-    if (node.reduction_axes.empty()) {
-        return rank - 1;
-    }
-    const uint64_t encoded_axis = node.reduction_axes.front();
-    if (encoded_axis == UINT64_MAX) {
-        return rank - 1;
-    }
-    if (encoded_axis >= rank) {
-        throw std::runtime_error("take_along_axis axis is out of range for the input rank.");
-    }
-    return encoded_axis;
-}
-
-static std::vector<uint64_t> inferTakeAlongAxisOutputDims(const ExprNode& node,
-                                                          const std::vector<uint64_t>& input_dims,
-                                                          const std::vector<uint64_t>& indices_dims) {
-    if (input_dims.empty() || indices_dims.empty()) {
-        throw std::runtime_error("take_along_axis requires non-scalar input and indices tensors.");
-    }
-    if (input_dims.size() != indices_dims.size()) {
-        throw std::runtime_error("take_along_axis input and indices must have the same rank.");
-    }
-    const uint64_t axis = normalizedTakeAlongAxis(node, static_cast<uint64_t>(input_dims.size()));
-    for (uint64_t dim = 0; dim < input_dims.size(); ++dim) {
-        if (dim == axis) {
-            continue;
-        }
-        if (input_dims[dim] != indices_dims[dim]) {
-            throw std::runtime_error("take_along_axis input and indices dimensions must match except on the selected axis.");
-        }
-    }
-    return indices_dims;
-}
-
-struct AttentionTensorLogicalDims {
-    uint64_t batch = 0;
-    uint64_t heads = 0;
-    uint64_t sequence_length = 0;
-    uint64_t head_dim = 0;
-};
-
-static AttentionTensorLogicalDims logicalAttentionDims(const std::vector<uint64_t>& dims,
-                                                       AttentionTensorLayout layout,
-                                                       const char* tensor_name) {
-    if (dims.size() != 4) {
-        throw std::runtime_error(std::string("Attention stage requires rank-4 tensor '") + tensor_name + "'.");
-    }
-
-    switch (layout) {
-        case AttentionTensorLayout::BHSD:
-            return {dims.at(0), dims.at(1), dims.at(2), dims.at(3)};
-        case AttentionTensorLayout::BSHD:
-            return {dims.at(0), dims.at(2), dims.at(1), dims.at(3)};
-        default:
-            throw std::runtime_error(std::string("Unsupported attention layout for tensor '") + tensor_name + "'.");
-    }
 }
 
 static AttentionTensorLogicalDims packedRaggedAttentionDims(const std::vector<uint64_t>& dims,
@@ -1318,53 +958,7 @@ static std::string attentionBiasShapeDescription(uint64_t batch, uint64_t heads,
            "," + std::to_string(query_len) + "," + std::to_string(kv_len) + "]";
 }
 
-static std::vector<uint64_t> thorAttentionDims(AttentionTensorLayout layout,
-                                               uint64_t batch,
-                                               uint64_t heads,
-                                               uint64_t sequence_length,
-                                               uint64_t head_dim) {
-    switch (layout) {
-        case AttentionTensorLayout::BHSD:
-            return {batch, heads, sequence_length, head_dim};
-        case AttentionTensorLayout::BSHD:
-            return {batch, sequence_length, heads, head_dim};
-        default:
-            throw std::runtime_error("Unsupported attention output layout.");
-    }
-}
-
 uint64_t numelFromDims(const std::vector<uint64_t>& dims);
-
-static void validateRopeEffectiveSequenceLengthDims(const ExprNode& node,
-                                                    const std::vector<std::vector<uint64_t>>& node_dims) {
-    if (node.rope_effective_sequence_length_node == UINT32_MAX) {
-        return;
-    }
-    if (node.rope_effective_sequence_length_node >= node_dims.size()) {
-        throw std::runtime_error("RoPE effective sequence length node index is out of range.");
-    }
-    if (numelFromDims(node_dims[node.rope_effective_sequence_length_node]) != 1) {
-        throw std::runtime_error("RoPE effective sequence length metadata must contain exactly one value.");
-    }
-}
-
-static void validateRopePositionIdsDims(const ExprNode& node,
-                                        const std::vector<std::vector<uint64_t>>& node_dims) {
-    if (node.rope_position_ids_node == UINT32_MAX) {
-        return;
-    }
-    if (node.lhs >= node_dims.size() || node.rope_position_ids_node >= node_dims.size()) {
-        throw std::runtime_error("RoPE position ids node index is out of range.");
-    }
-    const std::vector<uint64_t>& input_dims = node_dims[node.lhs];
-    if (node.rope_sequence_axis >= input_dims.size()) {
-        throw std::runtime_error("RoPE sequence axis is out of range while validating position ids.");
-    }
-    const std::vector<uint64_t>& position_dims = node_dims[node.rope_position_ids_node];
-    if (position_dims != std::vector<uint64_t>{input_dims[node.rope_sequence_axis]}) {
-        throw std::runtime_error("RoPE explicit position ids must have shape [sequence_axis_extent].");
-    }
-}
 
 static void validateRaggedValuewiseExtentCarrierDims(const ExprNode& node,
                                                       const std::vector<uint64_t>& partition_carrier_dims) {
@@ -1396,31 +990,6 @@ static void validateRaggedValuewiseExtentCarrierDims(const ExprNode& node,
             return;
     }
     throw std::runtime_error("ragged valuewise extent encountered an unknown physical source.");
-}
-
-static std::vector<uint64_t> inferRaggedValuewiseExtentDims(const ExprNode& node,
-                                                               const std::vector<uint64_t>& values_dims,
-                                                               const std::vector<uint64_t>& partition_carrier_dims) {
-    if (node.ragged_runtime_max_active_values == 0 || node.ragged_runtime_elements_per_value == 0) {
-        throw std::runtime_error("ragged valuewise extent metadata must be non-zero.");
-    }
-    (void)partition_carrier_dims;
-
-    // RAGGED_VALUEWISE_EXTENT does not change the logical value shape. Shape
-    // inference is also used while CustomLayer graph connections are being
-    // constructed, before compile() owns the physical execution contract.
-    // Validate DEVICE_OFFSETS / DEVICE_ACTIVE_COUNT carrier shapes at plan
-    // stamp time instead, so malformed physical metadata is rejected by
-    // compile() rather than by connectToNextLayer().
-    uint64_t expected_numel = node.ragged_runtime_max_active_values;
-    if (node.ragged_runtime_elements_per_value > std::numeric_limits<uint64_t>::max() / expected_numel) {
-        throw std::runtime_error("ragged valuewise extent maximum element count overflows uint64_t.");
-    }
-    expected_numel *= node.ragged_runtime_elements_per_value;
-    if (numelFromDims(values_dims) != expected_numel) {
-        throw std::runtime_error("ragged valuewise extent metadata does not match values capacity.");
-    }
-    return values_dims;
 }
 
 static void validateRaggedValuewiseExtentCarriersForStamp(
@@ -1477,399 +1046,9 @@ static std::vector<std::vector<uint64_t>> inferExpressionNodeDimsForOptimization
             case ExprOp::SCALAR_FP:
                 node_dims[i] = {1};
                 break;
-            case ExprOp::FILL:
-                node_dims[i] = node.fill_dims;
-                break;
-            case ExprOp::RAGGED_VALUEWISE_EXTENT:
-                node_dims[i] = inferRaggedValuewiseExtentDims(node, node_dims.at(node.lhs), node_dims.at(node.rhs));
-                break;
-            case ExprOp::SEGMENTED_REDUCE_SUM:
-            case ExprOp::SEGMENTED_REDUCE_MIN:
-            case ExprOp::SEGMENTED_REDUCE_MAX:
-            case ExprOp::SEGMENTED_REDUCE_MEAN: {
-                const std::vector<uint64_t>& value_dims = node_dims.at(node.lhs);
-                const std::vector<uint64_t>& offsets_dims = node_dims.at(node.rhs);
-                if (value_dims.empty() || offsets_dims.size() != 1 || offsets_dims[0] == 0) {
-                    throw std::runtime_error(
-                        "Segmented reduction shape inference for GEMM optimization requires values [N,D...] and non-empty rank-1 offsets.");
-                }
-                if (node.ragged_runtime_elements_per_value == 0) {
-                    throw std::runtime_error(
-                        "Segmented reduction shape inference for GEMM optimization requires non-zero elements-per-value metadata.");
-                }
-                node_dims[i] = value_dims;
-                node_dims[i][0] = offsets_dims[0] - 1;
-                const uint64_t value_numel = numelFromDims(value_dims);
-                if (value_dims[0] == 0 || value_numel % value_dims[0] != 0 ||
-                    value_numel / value_dims[0] != node.ragged_runtime_elements_per_value) {
-                    throw std::runtime_error(
-                        "Segmented reduction shape inference for GEMM optimization found inconsistent elements-per-value metadata.");
-                }
-                break;
-            }
-            case ExprOp::ADD:
-            case ExprOp::SUB:
-            case ExprOp::MUL:
-            case ExprOp::DIV:
-            case ExprOp::POW:
-            case ExprOp::EQUAL:
-            case ExprOp::NOT_EQUAL:
-            case ExprOp::LESS:
-            case ExprOp::LESS_EQUAL:
-            case ExprOp::GREATER:
-            case ExprOp::GREATER_EQUAL:
-            case ExprOp::LOGICAL_AND:
-            case ExprOp::LOGICAL_OR:
-            case ExprOp::MIN:
-            case ExprOp::MAX:
-            case ExprOp::MIN_GRAD_LEFT:
-            case ExprOp::MIN_GRAD_RIGHT:
-            case ExprOp::MAX_GRAD_LEFT:
-            case ExprOp::STOCHASTIC_ROUND_BF16:
-            case ExprOp::STOCHASTIC_ROUND_FP16:
-            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
-            case ExprOp::MAX_GRAD_RIGHT: {
-                std::vector<std::vector<uint64_t>> non_scalar_inputs;
-                if (!node_dims[node.lhs].empty()) {
-                    non_scalar_inputs.push_back(node_dims[node.lhs]);
-                }
-                if (!node_dims[node.rhs].empty()) {
-                    non_scalar_inputs.push_back(node_dims[node.rhs]);
-                }
-                if (non_scalar_inputs.empty()) {
-                    node_dims[i] = {};
-                } else if (non_scalar_inputs.size() == 1) {
-                    node_dims[i] = non_scalar_inputs[0];
-                } else {
-                    std::vector<uint64_t> out_dims;
-                    resolveLayoutFromDims(non_scalar_inputs, out_dims);
-                    node_dims[i] = std::move(out_dims);
-                }
-                break;
-            }
-            case ExprOp::DROPOUT:
-                // The seed and the sequence are scalars: the value's dimensions.
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::WHERE: {
-                std::vector<std::vector<uint64_t>> non_scalar_inputs;
-                if (!node_dims[node.lhs].empty()) {
-                    non_scalar_inputs.push_back(node_dims[node.lhs]);
-                }
-                if (!node_dims[node.rhs].empty()) {
-                    non_scalar_inputs.push_back(node_dims[node.rhs]);
-                }
-                if (!node_dims[node.aux].empty()) {
-                    non_scalar_inputs.push_back(node_dims[node.aux]);
-                }
-                if (non_scalar_inputs.empty()) {
-                    node_dims[i] = {};
-                } else if (non_scalar_inputs.size() == 1) {
-                    node_dims[i] = non_scalar_inputs[0];
-                } else {
-                    std::vector<uint64_t> out_dims;
-                    resolveLayoutFromDims(non_scalar_inputs, out_dims);
-                    node_dims[i] = std::move(out_dims);
-                }
-                break;
-            }
-            case ExprOp::NEG:
-            case ExprOp::ABS:
-            case ExprOp::CEIL:
-            case ExprOp::FLOOR:
-            case ExprOp::ROUND:
-            case ExprOp::TRUNC:
-            case ExprOp::SIN:
-            case ExprOp::COS:
-            case ExprOp::TAN:
-            case ExprOp::ASIN:
-            case ExprOp::ACOS:
-            case ExprOp::ATAN:
-            case ExprOp::SINH:
-            case ExprOp::COSH:
-            case ExprOp::ASINH:
-            case ExprOp::ACOSH:
-            case ExprOp::ATANH:
-            case ExprOp::ERF:
-            case ExprOp::ERFC:
-            case ExprOp::ERFCX:
-            case ExprOp::ERFINV:
-            case ExprOp::ERFCINV:
-            case ExprOp::TGAMMA:
-            case ExprOp::LGAMMA:
-            case ExprOp::DIGAMMA:
-            case ExprOp::EXP:
-            case ExprOp::EXPM1:
-            case ExprOp::EXP2:
-            case ExprOp::EXP10:
-            case ExprOp::LN:
-            case ExprOp::LOG1P:
-            case ExprOp::LOG2:
-            case ExprOp::LOG10:
-            case ExprOp::SQRT:
-            case ExprOp::TANH:
-            case ExprOp::NORMCDF:
-            case ExprOp::LOGICAL_NOT:
-            case ExprOp::CAST:
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::BROADCAST_TO:
-                node_dims[i] = inferBroadcastToOutputDims(node_dims[node.lhs], node.broadcast_dims);
-                break;
-            case ExprOp::ROPE: {
-                node_dims[i] = node_dims[node.lhs];
-                validateRopeEffectiveSequenceLengthDims(node, node_dims);
-                validateRopePositionIdsDims(node, node_dims);
-                const std::vector<uint64_t>& dims = node_dims[i];
-                if (dims.empty()) {
-                    throw std::runtime_error("RoPE requires a tensor input.");
-                }
-                if (node.rope_sequence_axis >= dims.size() || node.rope_head_dim_axis >= dims.size()) {
-                    throw std::runtime_error("RoPE sequence_axis/head_dim_axis are out of range for the input rank.");
-                }
-                if (node.rope_head_dim_axis + 1 != dims.size()) {
-                    throw std::runtime_error(
-                        "RoPE currently requires head_dim_axis to be the innermost dimension for coalesced pair rotation.");
-                }
-                const uint64_t head_dim = dims[node.rope_head_dim_axis];
-                const uint64_t rotary_dim = node.rope_rotary_dim == 0 ? head_dim : node.rope_rotary_dim;
-                if (rotary_dim == 0 || (rotary_dim & 1ULL) != 0ULL || rotary_dim > head_dim) {
-                    throw std::runtime_error("RoPE rotary_dim must be even, non-zero, and <= the head dimension.");
-                }
-                if (node.rope_scaling_kind == RotaryScalingKind::LongRope) {
-                    const uint64_t expected = rotary_dim / 2;
-                    if (node.rope_long_rope_short_factors.size() != expected ||
-                        node.rope_long_rope_long_factors.size() != expected) {
-                        throw std::runtime_error("LongRoPE short/long factor lists must have length rotary_dim / 2.");
-                    }
-                }
-                break;
-            }
-            case ExprOp::SOFTMAX:
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::RAGGED_SOFTMAX_BACKWARD:
-                if (node.rhs == UINT32_MAX || node.rhs >= node_dims.size() || node_dims[node.rhs] != node_dims[node.lhs]) {
-                    throw std::runtime_error("Ragged Softmax backward requires Y and dY with identical shapes.");
-                }
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::RMSNORM:
-                node_dims[i] = inferRmsNormOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::LAYERNORM:
-                node_dims[i] = inferLayerNormOutputDims(node, node_dims[node.lhs], node_dims[node.rhs], node_dims[node.aux]);
-                break;
-            case ExprOp::LAYERNORM_BACKWARD_X:
-            case ExprOp::LAYERNORM_BACKWARD_SCALE:
-            case ExprOp::LAYERNORM_BACKWARD_BIAS:
-                node_dims[i] = inferLayerNormBackwardOutputDims(
-                    node, node_dims[node.lhs], node_dims[node.rhs], node_dims[node.aux]);
-                break;
-            case ExprOp::RMSNORM_BACKWARD_X:
-            case ExprOp::RMSNORM_BACKWARD_SCALE: {
-                const std::vector<uint64_t> forward_dims = inferRmsNormOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                if (node.aux == UINT32_MAX || node.aux >= node_dims.size() || node_dims[node.aux] != forward_dims) {
-                    throw std::runtime_error("RMSNorm backward dY dimensions must match RMSNorm output dimensions.");
-                }
-                node_dims[i] = node.op == ExprOp::RMSNORM_BACKWARD_X ? node_dims[node.lhs] : node_dims[node.rhs];
-                break;
-            }
-            case ExprOp::EMBEDDING_LOOKUP:
-                node_dims[i] = inferEmbeddingLookupOutputDims(node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::TAKE_ALONG_AXIS:
-                node_dims[i] = inferTakeAlongAxisOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::TRANSPOSE:
-                node_dims[i] = inferTransposeOutputDims(node_dims[node.lhs]);
-                break;
-            case ExprOp::RESHAPE:
-                node_dims[i] = resolveDynamicAliasDims(node_dims[node.lhs], node.reshape_dims, true, "Expression reshape");
-                break;
-            case ExprOp::STRIDED_VIEW:
-                if (node.view_dims.empty() || node.view_strides.size() != node.view_dims.size()) {
-                    throw std::runtime_error("Expression strided_view requires dimensions and strides with the same non-zero rank.");
-                }
-                node_dims[i] = resolveDynamicAliasDims(node_dims[node.lhs], node.view_dims, false, "Expression strided_view");
-                break;
-            case ExprOp::STRIDED_VIEW_BACKWARD:
-                if (node.fill_dims.empty() || node.view_dims.empty() || node.view_strides.size() != node.view_dims.size()) {
-                    throw std::runtime_error(
-                        "Expression strided_view_backward requires source dimensions and matching view dimensions/strides.");
-                }
-                node_dims[i] = node.fill_dims;
-                break;
-            case ExprOp::UNSQUEEZE:
-                node_dims[i] = applyNormalizedUnsqueezeDims(node_dims[node.lhs], node.unsqueeze_axes);
-                break;
-            case ExprOp::SQUEEZE:
-                node_dims[i] = applyNormalizedSqueezeDims(node_dims[node.lhs], node.squeeze_axes);
-                break;
-            case ExprOp::REDUCE_SUM:
-            case ExprOp::REDUCE_PROD:
-            case ExprOp::REDUCE_MIN:
-            case ExprOp::REDUCE_MAX:
-            case ExprOp::REDUCE_ARGMIN:
-            case ExprOp::REDUCE_ARGMAX:
-            case ExprOp::REDUCE_AVG:
-            case ExprOp::REDUCE_NORM1:
-            case ExprOp::REDUCE_NORM2:
-            case ExprOp::REDUCE_SUM_SQUARES: {
-                const std::vector<uint64_t>& lhs_dims = node_dims[node.lhs];
-                const std::vector<uint64_t> reduction_axes = resolveReductionAxesForInputRank(node.reduction_axes, lhs_dims.size());
-                node_dims[i] = StampedEquation::computeReductionOutputDims(lhs_dims, reduction_axes, node.squeeze_axes);
-                break;
-            }
-            case ExprOp::MATMUL:
-                node_dims[i] = inferExpressionMatmulOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::GEMM:
-                node_dims[i] = inferExpressionMatmulOutputDims(node, node_dims[node.lhs], node_dims[node.rhs], &node_dims[node.aux]);
-                break;
-            case ExprOp::CONV2D:
-            case ExprOp::CONV3D:
-                node_dims[i] = inferExpressionConvolutionOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::CONV2D_BACKWARD_DATA:
-            case ExprOp::CONV3D_BACKWARD_DATA:
-                node_dims[i] = inferExpressionConvolutionBackwardDataOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::CONV2D_BACKWARD_FILTER:
-            case ExprOp::CONV3D_BACKWARD_FILTER:
-                node_dims[i] = inferExpressionConvolutionBackwardFilterOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::REDUCE_MIN_BACKWARD:
-            case ExprOp::REDUCE_MAX_BACKWARD:
-            case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
-            case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
-            case ExprOp::SCAN_MIN_BACKWARD:
-            case ExprOp::SCAN_MAX_BACKWARD:
-            case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
-            case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::ATTENTION: {
-                if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.aux == UINT32_MAX) {
-                    throw std::runtime_error("Attention shape inference for GEMM optimization found a malformed ATTENTION node.");
-                }
-                const auto& q_raw_dims = node_dims[node.lhs];
-                const auto& k_raw_dims = node_dims[node.rhs];
-                const auto& v_raw_dims = node_dims[node.aux];
-                if (node.attention_use_ragged_offsets) {
-                    if (node.attention_q_layout != AttentionTensorLayout::BSHD ||
-                        node.attention_k_layout != AttentionTensorLayout::BSHD ||
-                        node.attention_v_layout != AttentionTensorLayout::BSHD ||
-                        node.attention_o_layout != AttentionTensorLayout::BSHD) {
-                        throw std::runtime_error("Ragged or mixed attention shape inference requires BSHD layouts.");
-                    }
-                    const bool queryRagged = q_raw_dims.size() == 3;
-                    const bool keyValueRagged = k_raw_dims.size() == 3;
-                    if ((q_raw_dims.size() != 3 && q_raw_dims.size() != 4) ||
-                        (k_raw_dims.size() != 3 && k_raw_dims.size() != 4) ||
-                        (v_raw_dims.size() == 3) != keyValueRagged ||
-                        (v_raw_dims.size() != 3 && v_raw_dims.size() != 4)) {
-                        throw std::runtime_error("Ragged or mixed attention shape inference found inconsistent q/k/v domains.");
-                    }
-                    const uint64_t queryHeads = queryRagged ? q_raw_dims.at(1)
-                                                            : logicalAttentionDims(q_raw_dims, node.attention_q_layout, "q").heads;
-                    const uint64_t qkDim = queryRagged ? q_raw_dims.at(2)
-                                                       : logicalAttentionDims(q_raw_dims, node.attention_q_layout, "q").head_dim;
-                    const uint64_t kvHeads = keyValueRagged ? k_raw_dims.at(1)
-                                                            : logicalAttentionDims(k_raw_dims, node.attention_k_layout, "k").heads;
-                    const uint64_t kDim = keyValueRagged ? k_raw_dims.at(2)
-                                                         : logicalAttentionDims(k_raw_dims, node.attention_k_layout, "k").head_dim;
-                    const uint64_t valueDim = keyValueRagged ? v_raw_dims.at(2)
-                                                              : logicalAttentionDims(v_raw_dims, node.attention_v_layout, "v").head_dim;
-                    if (queryHeads == 0 || kvHeads == 0 || queryHeads % kvHeads != 0 || qkDim != kDim) {
-                        throw std::runtime_error("Ragged or mixed attention shape inference found incompatible q/k/v heads.");
-                    }
-                    if (queryRagged) {
-                        node_dims[i] = {q_raw_dims.at(0), queryHeads, valueDim};
-                    } else {
-                        const AttentionTensorLogicalDims qLogical = logicalAttentionDims(q_raw_dims, node.attention_q_layout, "q");
-                        node_dims[i] = thorAttentionDims(
-                            node.attention_o_layout, qLogical.batch, queryHeads, qLogical.sequence_length, valueDim);
-                    }
-                    break;
-                }
-
-                const AttentionTensorLogicalDims q_dims = logicalAttentionDims(q_raw_dims, node.attention_q_layout, "q");
-                const AttentionTensorLogicalDims k_dims = logicalAttentionDims(k_raw_dims, node.attention_k_layout, "k");
-                const AttentionTensorLogicalDims v_dims = logicalAttentionDims(v_raw_dims, node.attention_v_layout, "v");
-                if (q_dims.batch != k_dims.batch || q_dims.batch != v_dims.batch) {
-                    throw std::runtime_error("Attention shape inference for GEMM optimization requires matching q/k/v batch dimensions.");
-                }
-                if (k_dims.heads != v_dims.heads || q_dims.heads % k_dims.heads != 0) {
-                    throw std::runtime_error("Attention shape inference for GEMM optimization found incompatible q/k/v head counts.");
-                }
-                if (k_dims.sequence_length != v_dims.sequence_length || q_dims.head_dim != k_dims.head_dim) {
-                    throw std::runtime_error("Attention shape inference for GEMM optimization found incompatible q/k/v sequence/head dimensions.");
-                }
-                node_dims[i] = thorAttentionDims(node.attention_o_layout, q_dims.batch, q_dims.heads, q_dims.sequence_length, v_dims.head_dim);
-                break;
-            }
-            case ExprOp::DIRECT_CONV1D:
-                node_dims[i] = inferDirectConv1dOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
-                node_dims[i] = directConv1dInputGradientDims(node, node_dims[node.lhs]);
-                break;
-            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
-                node_dims[i] = node_dims[node.rhs];
-                break;
-            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
-                node_dims[i] = node_dims[node.alpha_node];
-                break;
-            case ExprOp::ATTENTION_BACKWARD_Q:
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::ATTENTION_BACKWARD_K:
-                node_dims[i] = node_dims[node.rhs];
-                break;
-            case ExprOp::ATTENTION_BACKWARD_V:
-                node_dims[i] = node_dims[node.aux];
-                break;
-            case ExprOp::ATTENTION_BACKWARD_BIAS:
-                if (!node.attention_use_bias || node.alpha_node == UINT32_MAX) {
-                    throw std::runtime_error("Attention dBias shape inference for GEMM optimization requires a bias input.");
-                }
-                node_dims[i] = node_dims[node.alpha_node];
-                break;
-            case ExprOp::CUDA_KERNEL_OUTPUT: {
-                if (node.cuda_kernel_spec_index >= expr.cuda_kernel_expressions.size()) {
-                    throw std::runtime_error("CUDA kernel shape inference for GEMM optimization found an invalid kernel spec index.");
-                }
-                const auto& kernel = expr.cuda_kernel_expressions[node.cuda_kernel_spec_index];
-                if (!kernel) {
-                    throw std::runtime_error("CUDA kernel shape inference for GEMM optimization found a null kernel definition.");
-                }
-                const auto& input_specs = kernel->inputs();
-                if (input_specs.size() != node.cuda_kernel_input_nodes.size()) {
-                    throw std::runtime_error("CUDA kernel shape inference for GEMM optimization found an input binding count mismatch.");
-                }
-
-                std::unordered_map<std::string, std::vector<uint64_t>> input_shapes;
-                input_shapes.reserve(input_specs.size());
-                for (size_t input_idx = 0; input_idx < input_specs.size(); ++input_idx) {
-                    const uint32_t input_node_idx = node.cuda_kernel_input_nodes[input_idx];
-                    if (input_node_idx >= node_dims.size() || input_node_idx >= i) {
-                        throw std::runtime_error(
-                            "CUDA kernel shape inference for GEMM optimization found an invalid or forward input node reference.");
-                    }
-                    input_shapes.emplace(input_specs[input_idx].name, node_dims[input_node_idx]);
-                }
-
-                const auto output_shapes = kernel->inferOutputShapesFromInputShapes(input_shapes);
-                if (node.cuda_kernel_output_index >= output_shapes.size()) {
-                    throw std::runtime_error("CUDA kernel shape inference for GEMM optimization found an invalid output index.");
-                }
-                node_dims[i] = output_shapes[node.cuda_kernel_output_index];
-                break;
-            }
             default:
-                throw std::runtime_error("inferExpressionNodeDimsForOptimization encountered unsupported ExprOp " + opName(node.op) + ".");
+                node_dims[i] = inferNodeOutputDims(expr, static_cast<uint32_t>(i), node_dims);
+                break;
         }
     }
 
@@ -1910,10 +1089,6 @@ struct GemmLoweringPattern {
     std::optional<DataType> inherited_compute_dtype = std::nullopt;
     std::optional<DataType> inherited_backward_compute_dtype = std::nullopt;
 };
-
-static bool isMatmulOp(ExprOp op) {
-    return op == ExprOp::MATMUL || op == ExprOp::GEMM;
-}
 
 static bool tryMatchScaledMatmulPattern(const PhysicalExpression& expr, uint32_t node_idx, ScaledMatmulPattern& out) {
     if (node_idx >= expr.nodes.size()) {
@@ -3643,6 +2818,20 @@ PhysicalOutputs detail::optimizeGemmPatternsForTests(
     return optimized;
 }
 
+std::vector<std::vector<uint64_t>> detail::gemmOptimizationNodeDimsForTests(
+    const PhysicalOutputs& outputs,
+    const std::unordered_map<std::string, Tensor>& named_inputs) {
+    if (!outputs.expr || outputs.isConditional()) {
+        throw std::runtime_error("gemmOptimizationNodeDimsForTests requires one unconditional expression.");
+    }
+    std::unordered_map<std::string, RuntimeInputValue> values_by_name;
+    values_by_name.reserve(named_inputs.size());
+    for (const auto& [name, tensor] : named_inputs) {
+        values_by_name.emplace(name, tensor);
+    }
+    return inferExpressionNodeDimsForOptimization(*outputs.expr, runtimeInputValuesForOutputs(outputs, values_by_name));
+}
+
 static void optimizePhysicalOutputsTreeForTrainingBackwardInPlace(
     PhysicalOutputs& outputs,
     const PhysicalOutputs& dtype_resolved_outputs,
@@ -3706,248 +2895,6 @@ static void optimizePhysicalOutputsTreeForTrainingBackwardInPlace(
 //
 //     return out_dims;
 // }
-
-static std::vector<std::vector<uint64_t>> inferFusedStageNodeDims(const PhysicalExpression& expr,
-                                                                  const std::vector<std::vector<uint64_t>>& stage_input_dims) {
-    std::vector<std::vector<uint64_t>> node_dims(expr.nodes.size());
-
-    for (size_t i = 0; i < expr.nodes.size(); ++i) {
-        const ExprNode& node = expr.nodes[i];
-
-        // std::cerr << "[FUSION] visiting node"
-        //           << " local_node=" << i << " op=" << static_cast<int>(node.op) << " lhs=" << node.lhs << " rhs=" << node.rhs
-        //           << " input_slot=" << node.input_slot << std::endl;
-
-        switch (node.op) {
-            case ExprOp::INPUT: {
-                if (node.input_slot >= stage_input_dims.size()) {
-                    throw std::runtime_error("Stage input slot out of range during fused-stage shape inference.");
-                }
-                node_dims[i] = stage_input_dims[node.input_slot];
-                break;
-            }
-            case ExprOp::RUNTIME_SCALAR:
-            case ExprOp::TENSOR_RUNTIME_SCALAR:
-            case ExprOp::SCALAR_FP:
-                node_dims[i] = {1};
-                break;
-            case ExprOp::FILL:
-                node_dims[i] = node.fill_dims;
-                break;
-            case ExprOp::RAGGED_VALUEWISE_EXTENT:
-                node_dims[i] = inferRaggedValuewiseExtentDims(node, node_dims.at(node.lhs), node_dims.at(node.rhs));
-                break;
-            case ExprOp::ADD:
-            case ExprOp::SUB:
-            case ExprOp::MUL:
-            case ExprOp::DIV:
-            case ExprOp::POW:
-            case ExprOp::EQUAL:
-            case ExprOp::NOT_EQUAL:
-            case ExprOp::LESS:
-            case ExprOp::LESS_EQUAL:
-            case ExprOp::GREATER:
-            case ExprOp::GREATER_EQUAL:
-            case ExprOp::LOGICAL_AND:
-            case ExprOp::LOGICAL_OR:
-            case ExprOp::MIN:
-            case ExprOp::MAX:
-            case ExprOp::MIN_GRAD_LEFT:
-            case ExprOp::MIN_GRAD_RIGHT:
-            case ExprOp::MAX_GRAD_LEFT:
-            case ExprOp::STOCHASTIC_ROUND_BF16:
-            case ExprOp::STOCHASTIC_ROUND_FP16:
-            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
-            case ExprOp::MAX_GRAD_RIGHT: {
-                std::vector<std::vector<uint64_t>> non_scalar_inputs;
-                if (!node_dims[node.lhs].empty())
-                    non_scalar_inputs.push_back(node_dims[node.lhs]);
-                if (!node_dims[node.rhs].empty())
-                    non_scalar_inputs.push_back(node_dims[node.rhs]);
-                if (non_scalar_inputs.empty()) {
-                    node_dims[i] = {};
-                } else if (non_scalar_inputs.size() == 1) {
-                    node_dims[i] = non_scalar_inputs[0];
-                } else {
-                    std::vector<uint64_t> out_dims;
-                    resolveLayoutFromDims(non_scalar_inputs, out_dims);
-                    node_dims[i] = std::move(out_dims);
-                }
-                break;
-            }
-            case ExprOp::DROPOUT:
-                // The seed and the sequence are scalars: the value's dimensions.
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::WHERE: {
-                std::vector<std::vector<uint64_t>> non_scalar_inputs;
-                if (!node_dims[node.lhs].empty())
-                    non_scalar_inputs.push_back(node_dims[node.lhs]);
-                if (!node_dims[node.rhs].empty())
-                    non_scalar_inputs.push_back(node_dims[node.rhs]);
-                if (!node_dims[node.aux].empty())
-                    non_scalar_inputs.push_back(node_dims[node.aux]);
-                if (non_scalar_inputs.empty()) {
-                    node_dims[i] = {};
-                } else if (non_scalar_inputs.size() == 1) {
-                    node_dims[i] = non_scalar_inputs[0];
-                } else {
-                    std::vector<uint64_t> out_dims;
-                    resolveLayoutFromDims(non_scalar_inputs, out_dims);
-                    node_dims[i] = std::move(out_dims);
-                }
-                break;
-            }
-            case ExprOp::NEG:
-            case ExprOp::ABS:
-            case ExprOp::CEIL:
-            case ExprOp::FLOOR:
-            case ExprOp::ROUND:
-            case ExprOp::TRUNC:
-            case ExprOp::SIN:
-            case ExprOp::COS:
-            case ExprOp::TAN:
-            case ExprOp::ASIN:
-            case ExprOp::ACOS:
-            case ExprOp::ATAN:
-            case ExprOp::SINH:
-            case ExprOp::COSH:
-            case ExprOp::ASINH:
-            case ExprOp::ACOSH:
-            case ExprOp::ATANH:
-            case ExprOp::ERF:
-            case ExprOp::ERFC:
-            case ExprOp::ERFCX:
-            case ExprOp::ERFINV:
-            case ExprOp::ERFCINV:
-            case ExprOp::TGAMMA:
-            case ExprOp::LGAMMA:
-            case ExprOp::DIGAMMA:
-            case ExprOp::EXP:
-            case ExprOp::EXPM1:
-            case ExprOp::EXP2:
-            case ExprOp::EXP10:
-            case ExprOp::LN:
-            case ExprOp::LOG1P:
-            case ExprOp::LOG2:
-            case ExprOp::LOG10:
-            case ExprOp::SQRT:
-            case ExprOp::TANH:
-            case ExprOp::NORMCDF:
-            case ExprOp::LOGICAL_NOT:
-            case ExprOp::CAST:
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::BROADCAST_TO:
-                node_dims[i] = inferBroadcastToOutputDims(node_dims[node.lhs], node.broadcast_dims);
-                break;
-            case ExprOp::ROPE: {
-                node_dims[i] = node_dims[node.lhs];
-                validateRopeEffectiveSequenceLengthDims(node, node_dims);
-                validateRopePositionIdsDims(node, node_dims);
-                const std::vector<uint64_t>& dims = node_dims[i];
-                if (dims.empty()) {
-                    throw std::runtime_error("RoPE requires a tensor input.");
-                }
-                if (node.rope_sequence_axis >= dims.size() || node.rope_head_dim_axis >= dims.size()) {
-                    throw std::runtime_error("RoPE sequence_axis/head_dim_axis are out of range for the input rank.");
-                }
-                if (node.rope_head_dim_axis + 1 != dims.size()) {
-                    throw std::runtime_error(
-                        "RoPE currently requires head_dim_axis to be the innermost dimension for coalesced pair rotation.");
-                }
-                const uint64_t head_dim = dims[node.rope_head_dim_axis];
-                const uint64_t rotary_dim = node.rope_rotary_dim == 0 ? head_dim : node.rope_rotary_dim;
-                if (rotary_dim == 0 || (rotary_dim & 1ULL) != 0ULL || rotary_dim > head_dim) {
-                    throw std::runtime_error("RoPE rotary_dim must be even, non-zero, and <= the head dimension.");
-                }
-                break;
-            }
-            case ExprOp::TAKE_ALONG_AXIS:
-                node_dims[i] = inferTakeAlongAxisOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::TRANSPOSE:
-                node_dims[i] = inferTransposeOutputDims(node_dims[node.lhs]);
-                break;
-            case ExprOp::RESHAPE:
-                node_dims[i] = resolveDynamicAliasDims(node_dims[node.lhs], node.reshape_dims, true, "inferFusedStageNodeDims RESHAPE");
-                break;
-            case ExprOp::STRIDED_VIEW:
-                if (node.view_dims.empty() || node.view_strides.size() != node.view_dims.size()) {
-                    throw std::runtime_error("Expression strided_view requires dimensions and strides with the same non-zero rank.");
-                }
-                node_dims[i] = resolveDynamicAliasDims(node_dims[node.lhs], node.view_dims, false, "Expression strided_view");
-                break;
-            case ExprOp::STRIDED_VIEW_BACKWARD:
-                if (node.fill_dims.empty() || node.view_dims.empty() || node.view_strides.size() != node.view_dims.size()) {
-                    throw std::runtime_error(
-                        "Expression strided_view_backward requires source dimensions and matching view dimensions/strides.");
-                }
-                node_dims[i] = node.fill_dims;
-                break;
-            case ExprOp::UNSQUEEZE: {
-                const std::vector<uint64_t>& lhs_dims = node_dims[node.lhs];
-
-                // std::cerr << "[FUSION] infer node UNSQUEEZE begin"
-                //           << " local_node=" << i << " lhs=" << node.lhs << " lhs_dims=" << dimsToString(lhs_dims)
-                //           << " unsqueeze_axes=" << dimsToString(node.unsqueeze_axes) << std::endl;
-
-                try {
-                    node_dims[i] = applyNormalizedUnsqueezeDims(lhs_dims, node.unsqueeze_axes);
-                } catch (const std::exception& e) {
-                    std::ostringstream oss;
-                    oss << "inferFusedStageNodeDims UNSQUEEZE failed"
-                        << " local_node=" << i << " lhs=" << node.lhs << " lhs_dims=" << dimsToString(lhs_dims)
-                        << " unsqueeze_axes=" << dimsToString(node.unsqueeze_axes) << " error=" << e.what();
-                    throw std::runtime_error(oss.str());
-                }
-
-                // std::cerr << "[FUSION] infer node UNSQUEEZE end"
-                //           << " local_node=" << i << " out_dims=" << dimsToString(node_dims[i]) << std::endl;
-                break;
-            }
-
-            case ExprOp::SQUEEZE: {
-                const std::vector<uint64_t>& lhs_dims = node_dims[node.lhs];
-
-                // std::cerr << "[FUSION] infer node SQUEEZE begin"
-                //           << " local_node=" << i << " lhs=" << node.lhs << " lhs_dims=" << dimsToString(lhs_dims)
-                //           << " squeeze_axes=" << dimsToString(node.squeeze_axes) << std::endl;
-
-                try {
-                    node_dims[i] = applyNormalizedSqueezeDims(lhs_dims, node.squeeze_axes);
-                } catch (const std::exception& e) {
-                    std::ostringstream oss;
-                    oss << "inferFusedStageNodeDims SQUEEZE failed"
-                        << " local_node=" << i << " lhs=" << node.lhs << " lhs_dims=" << dimsToString(lhs_dims)
-                        << " squeeze_axes=" << dimsToString(node.squeeze_axes) << " error=" << e.what();
-                    throw std::runtime_error(oss.str());
-                }
-
-                // std::cerr << "[FUSION] infer node SQUEEZE end"
-                //           << " local_node=" << i << " out_dims=" << dimsToString(node_dims[i]) << std::endl;
-                break;
-            }
-            case ExprOp::REDUCE_SUM:
-            case ExprOp::REDUCE_PROD:
-            case ExprOp::REDUCE_MIN:
-            case ExprOp::REDUCE_MAX:
-            case ExprOp::REDUCE_ARGMIN:
-            case ExprOp::REDUCE_ARGMAX:
-            case ExprOp::REDUCE_AVG:
-            case ExprOp::REDUCE_NORM1:
-            case ExprOp::REDUCE_NORM2:
-            case ExprOp::REDUCE_SUM_SQUARES:
-                node_dims[i] = StampedEquation::computeReductionOutputDims(node_dims[node.lhs], node.reduction_axes, node.squeeze_axes);
-                break;
-            default:
-                throw std::runtime_error("inferFusedStageNodeDims encountered unknown ExprOp.");
-        }
-    }
-
-    return node_dims;
-}
 
 uint64_t checkedAddU64(uint64_t a, uint64_t b, const char* what) {
     unsigned __int128 s = static_cast<unsigned __int128>(a) + static_cast<unsigned __int128>(b);
@@ -4140,12 +3087,6 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDimsForReachable(co
             case ExprOp::SCALAR_FP:
                 node_dims[i] = {1};
                 break;
-            case ExprOp::FILL:
-                node_dims[i] = node.fill_dims;
-                break;
-            case ExprOp::RAGGED_VALUEWISE_EXTENT:
-                node_dims[i] = inferRaggedValuewiseExtentDims(node, node_dims.at(node.lhs), node_dims.at(node.rhs));
-                break;
             case ExprOp::ADD:
             case ExprOp::SUB:
             case ExprOp::MUL:
@@ -4169,210 +3110,34 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDimsForReachable(co
             case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
             case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
             case ExprOp::MAX_GRAD_RIGHT: {
-                std::vector<std::vector<uint64_t>> non_scalar_inputs;
-                if (!node_dims[node.lhs].empty())
-                    non_scalar_inputs.push_back(node_dims[node.lhs]);
-                if (!node_dims[node.rhs].empty())
-                    non_scalar_inputs.push_back(node_dims[node.rhs]);
-
-                if (non_scalar_inputs.empty()) {
-                    node_dims[i] = {};
-                } else if (non_scalar_inputs.size() == 1) {
-                    node_dims[i] = non_scalar_inputs[0];
-                } else {
-                    std::vector<uint64_t> out_dims;
-                    try {
-                        resolveLayoutFromDims(non_scalar_inputs, out_dims);
-                    } catch (const std::exception& e) {
-                        std::ostringstream oss;
-                        oss << "inferFusedStageNodeDimsForReachable binary-op broadcast failure"
-                            << " local_node=" << i << " op=" << static_cast<int>(node.op) << " lhs=" << node.lhs << " rhs=" << node.rhs
-                            << " lhs_dims=" << dimsToString(node_dims[node.lhs]) << " rhs_dims=" << dimsToString(node_dims[node.rhs])
-                            << " reachable=" << (reachable_nodes.contains(static_cast<uint32_t>(i)) ? "true" : "false")
-                            << " error=" << e.what();
-                        throw std::runtime_error(oss.str());
-                    }
-                    node_dims[i] = std::move(out_dims);
+                try {
+                    node_dims[i] = inferNodeOutputDims(expr, static_cast<uint32_t>(i), node_dims);
+                } catch (const std::exception& e) {
+                    std::ostringstream oss;
+                    oss << "inferFusedStageNodeDimsForReachable binary-op broadcast failure"
+                        << " local_node=" << i << " op=" << static_cast<int>(node.op) << " lhs=" << node.lhs << " rhs=" << node.rhs
+                        << " lhs_dims=" << dimsToString(node_dims[node.lhs]) << " rhs_dims=" << dimsToString(node_dims[node.rhs])
+                        << " reachable=" << (reachable_nodes.contains(static_cast<uint32_t>(i)) ? "true" : "false")
+                        << " error=" << e.what();
+                    throw std::runtime_error(oss.str());
                 }
                 break;
             }
-            case ExprOp::DROPOUT:
-                // The seed and the sequence are scalars: the value's dimensions.
-                node_dims[i] = node_dims[node.lhs];
-                break;
             case ExprOp::WHERE: {
-                std::vector<std::vector<uint64_t>> non_scalar_inputs;
-                if (!node_dims[node.lhs].empty())
-                    non_scalar_inputs.push_back(node_dims[node.lhs]);
-                if (!node_dims[node.rhs].empty())
-                    non_scalar_inputs.push_back(node_dims[node.rhs]);
-                if (!node_dims[node.aux].empty())
-                    non_scalar_inputs.push_back(node_dims[node.aux]);
-
-                if (non_scalar_inputs.empty()) {
-                    node_dims[i] = {};
-                } else if (non_scalar_inputs.size() == 1) {
-                    node_dims[i] = non_scalar_inputs[0];
-                } else {
-                    std::vector<uint64_t> out_dims;
-                    try {
-                        resolveLayoutFromDims(non_scalar_inputs, out_dims);
-                    } catch (const std::exception& e) {
-                        std::ostringstream oss;
-                        oss << "inferFusedStageNodeDimsForReachable where broadcast failure"
-                            << " local_node=" << i << " cond=" << node.lhs << " true=" << node.rhs << " false=" << node.aux
-                            << " cond_dims=" << dimsToString(node_dims[node.lhs]) << " true_dims=" << dimsToString(node_dims[node.rhs])
-                            << " false_dims=" << dimsToString(node_dims[node.aux])
-                            << " reachable=" << (reachable_nodes.contains(static_cast<uint32_t>(i)) ? "true" : "false")
-                            << " error=" << e.what();
-                        throw std::runtime_error(oss.str());
-                    }
-                    node_dims[i] = std::move(out_dims);
+                try {
+                    node_dims[i] = inferNodeOutputDims(expr, static_cast<uint32_t>(i), node_dims);
+                } catch (const std::exception& e) {
+                    std::ostringstream oss;
+                    oss << "inferFusedStageNodeDimsForReachable where broadcast failure"
+                        << " local_node=" << i << " cond=" << node.lhs << " true=" << node.rhs << " false=" << node.aux
+                        << " cond_dims=" << dimsToString(node_dims[node.lhs]) << " true_dims=" << dimsToString(node_dims[node.rhs])
+                        << " false_dims=" << dimsToString(node_dims[node.aux])
+                        << " reachable=" << (reachable_nodes.contains(static_cast<uint32_t>(i)) ? "true" : "false")
+                        << " error=" << e.what();
+                    throw std::runtime_error(oss.str());
                 }
                 break;
             }
-            case ExprOp::NEG:
-            case ExprOp::ABS:
-            case ExprOp::CEIL:
-            case ExprOp::FLOOR:
-            case ExprOp::ROUND:
-            case ExprOp::TRUNC:
-            case ExprOp::SIN:
-            case ExprOp::COS:
-            case ExprOp::TAN:
-            case ExprOp::ASIN:
-            case ExprOp::ACOS:
-            case ExprOp::ATAN:
-            case ExprOp::SINH:
-            case ExprOp::COSH:
-            case ExprOp::ASINH:
-            case ExprOp::ACOSH:
-            case ExprOp::ATANH:
-            case ExprOp::ERF:
-            case ExprOp::ERFC:
-            case ExprOp::ERFCX:
-            case ExprOp::ERFINV:
-            case ExprOp::ERFCINV:
-            case ExprOp::TGAMMA:
-            case ExprOp::LGAMMA:
-            case ExprOp::DIGAMMA:
-            case ExprOp::EXP:
-            case ExprOp::EXPM1:
-            case ExprOp::EXP2:
-            case ExprOp::EXP10:
-            case ExprOp::LN:
-            case ExprOp::LOG1P:
-            case ExprOp::LOG2:
-            case ExprOp::LOG10:
-            case ExprOp::SQRT:
-            case ExprOp::TANH:
-            case ExprOp::NORMCDF:
-            case ExprOp::LOGICAL_NOT:
-            case ExprOp::CAST:
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::BROADCAST_TO:
-                node_dims[i] = inferBroadcastToOutputDims(node_dims[node.lhs], node.broadcast_dims);
-                break;
-            case ExprOp::ROPE: {
-                node_dims[i] = node_dims[node.lhs];
-                validateRopeEffectiveSequenceLengthDims(node, node_dims);
-                validateRopePositionIdsDims(node, node_dims);
-                const std::vector<uint64_t>& dims = node_dims[i];
-                if (dims.empty()) {
-                    throw std::runtime_error("RoPE requires a tensor input.");
-                }
-                if (node.rope_sequence_axis >= dims.size() || node.rope_head_dim_axis >= dims.size()) {
-                    throw std::runtime_error("RoPE sequence_axis/head_dim_axis are out of range for the input rank.");
-                }
-                if (node.rope_head_dim_axis + 1 != dims.size()) {
-                    throw std::runtime_error(
-                        "RoPE currently requires head_dim_axis to be the innermost dimension for coalesced pair rotation.");
-                }
-                const uint64_t head_dim = dims[node.rope_head_dim_axis];
-                const uint64_t rotary_dim = node.rope_rotary_dim == 0 ? head_dim : node.rope_rotary_dim;
-                if (rotary_dim == 0 || (rotary_dim & 1ULL) != 0ULL || rotary_dim > head_dim) {
-                    throw std::runtime_error("RoPE rotary_dim must be even, non-zero, and <= the head dimension.");
-                }
-                break;
-            }
-            case ExprOp::SOFTMAX:
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::RAGGED_SOFTMAX_BACKWARD:
-                if (node.rhs == UINT32_MAX || node.rhs >= node_dims.size() || node_dims[node.rhs] != node_dims[node.lhs]) {
-                    throw std::runtime_error("Ragged Softmax backward requires Y and dY with identical shapes.");
-                }
-                node_dims[i] = node_dims[node.lhs];
-                break;
-            case ExprOp::RMSNORM:
-                node_dims[i] = inferRmsNormOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::LAYERNORM:
-                node_dims[i] = inferLayerNormOutputDims(node, node_dims[node.lhs], node_dims[node.rhs], node_dims[node.aux]);
-                break;
-            case ExprOp::LAYERNORM_BACKWARD_X:
-            case ExprOp::LAYERNORM_BACKWARD_SCALE:
-            case ExprOp::LAYERNORM_BACKWARD_BIAS:
-                node_dims[i] = inferLayerNormBackwardOutputDims(
-                    node, node_dims[node.lhs], node_dims[node.rhs], node_dims[node.aux]);
-                break;
-            case ExprOp::RMSNORM_BACKWARD_X:
-            case ExprOp::RMSNORM_BACKWARD_SCALE: {
-                const std::vector<uint64_t> forward_dims = inferRmsNormOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                if (node.aux == UINT32_MAX || node.aux >= node_dims.size() || node_dims[node.aux] != forward_dims) {
-                    throw std::runtime_error("RMSNorm backward dY dimensions must match RMSNorm output dimensions.");
-                }
-                node_dims[i] = node.op == ExprOp::RMSNORM_BACKWARD_X ? node_dims[node.lhs] : node_dims[node.rhs];
-                break;
-            }
-            case ExprOp::RESHAPE:
-                node_dims[i] = resolveDynamicAliasDims(node_dims[node.lhs], node.reshape_dims, true, "Fused-stage reshape");
-                break;
-            case ExprOp::STRIDED_VIEW:
-                if (node.view_dims.empty() || node.view_strides.size() != node.view_dims.size()) {
-                    throw std::runtime_error("Expression strided_view requires dimensions and strides with the same non-zero rank.");
-                }
-                node_dims[i] = resolveDynamicAliasDims(node_dims[node.lhs], node.view_dims, false, "Expression strided_view");
-                break;
-            case ExprOp::STRIDED_VIEW_BACKWARD:
-                if (node.fill_dims.empty() || node.view_dims.empty() || node.view_strides.size() != node.view_dims.size()) {
-                    throw std::runtime_error(
-                        "Expression strided_view_backward requires source dimensions and matching view dimensions/strides.");
-                }
-                node_dims[i] = node.fill_dims;
-                break;
-            case ExprOp::UNSQUEEZE: {
-                const std::vector<uint64_t>& lhs_dims = node_dims[node.lhs];
-                node_dims[i] = applyNormalizedUnsqueezeDims(lhs_dims, node.unsqueeze_axes);
-                break;
-            }
-            case ExprOp::SQUEEZE: {
-                const std::vector<uint64_t>& lhs_dims = node_dims[node.lhs];
-                node_dims[i] = applyNormalizedSqueezeDims(lhs_dims, node.squeeze_axes);
-                break;
-            }
-            case ExprOp::REDUCE_SUM:
-            case ExprOp::REDUCE_PROD:
-            case ExprOp::REDUCE_MIN:
-            case ExprOp::REDUCE_MAX:
-            case ExprOp::REDUCE_ARGMIN:
-            case ExprOp::REDUCE_ARGMAX:
-            case ExprOp::REDUCE_AVG:
-            case ExprOp::REDUCE_NORM1:
-            case ExprOp::REDUCE_NORM2:
-            case ExprOp::REDUCE_SUM_SQUARES: {
-                const std::vector<uint64_t>& lhs_dims = node_dims[node.lhs];
-                const std::vector<uint64_t> reduction_axes = resolveReductionAxesForInputRank(node.reduction_axes, lhs_dims.size());
-                node_dims[i] = StampedEquation::computeReductionOutputDims(lhs_dims, reduction_axes, node.squeeze_axes);
-                break;
-            }
-            case ExprOp::TAKE_ALONG_AXIS:
-                node_dims[i] = inferTakeAlongAxisOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
-                break;
-            case ExprOp::TRANSPOSE:
-                node_dims[i] = inferTransposeOutputDims(node_dims[node.lhs]);
-                break;
             case ExprOp::MATMUL:
             case ExprOp::GEMM:
                 throw std::runtime_error("inferFusedStageNodeDimsForReachable encountered unexpected matmul/gemm op in fused stage.");
@@ -4383,8 +3148,37 @@ static std::vector<std::vector<uint64_t>> inferFusedStageNodeDimsForReachable(co
             case ExprOp::CONV3D_BACKWARD_DATA:
             case ExprOp::CONV3D_BACKWARD_FILTER:
                 throw std::runtime_error("inferFusedStageNodeDimsForReachable encountered unexpected convolution op in fused stage.");
-            default:
+            case ExprOp::REDUCE_MIN_BACKWARD:
+            case ExprOp::REDUCE_MAX_BACKWARD:
+            case ExprOp::SCAN_MIN_BACKWARD:
+            case ExprOp::SCAN_MAX_BACKWARD:
+            case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+            case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+            case ExprOp::SCAN:
+            case ExprOp::ATTENTION:
+            case ExprOp::ATTENTION_BACKWARD_Q:
+            case ExprOp::ATTENTION_BACKWARD_K:
+            case ExprOp::ATTENTION_BACKWARD_V:
+            case ExprOp::ATTENTION_BACKWARD_BIAS:
+            case ExprOp::EMBEDDING_LOOKUP:
+            case ExprOp::CUDA_KERNEL_OUTPUT:
+            case ExprOp::SEGMENTED_SCAN:
+            case ExprOp::SEGMENTED_REDUCE_SUM:
+            case ExprOp::SEGMENTED_REDUCE_MIN:
+            case ExprOp::SEGMENTED_REDUCE_MAX:
+            case ExprOp::SEGMENTED_REDUCE_MEAN:
+            case ExprOp::SEGMENTED_BROADCAST:
+            case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+            case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+            case ExprOp::DIRECT_CONV1D:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+            case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
                 throw std::runtime_error("inferFusedStageNodeDimsForReachable encountered unknown ExprOp.");
+            default:
+                node_dims[i] = inferNodeOutputDims(expr, static_cast<uint32_t>(i), node_dims);
+                break;
         }
     }
 
@@ -4541,6 +3335,7 @@ static uint64_t computeFusedStageNodeFlops(const PhysicalExpression& expr,
         case ExprOp::SCAN_MAX_BACKWARD:
         case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
         case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
             throw std::runtime_error("Unexpected staged op inside fused kernel while computing FLOPs.");
     }
     throw std::runtime_error("Unknown fused expression op while computing FLOPs.");
@@ -5341,10 +4136,6 @@ DataType CompiledEquation::stageOutputDType(const CompiledExecutionStage& stage,
     return output_dtypes.at(output_idx);
 }
 
-DataType CompiledCudaKernel::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
-    return stage.cuda_kernel_output_dtypes.at(output_idx);
-}
-
 DataType CompiledDirectConv1d::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
     (void)stage;
     (void)output_idx;
@@ -5365,11 +4156,14 @@ uint64_t CompiledEquation::stageFlops(const CompiledExecutionStage& stage,
     return computeFusedStageFlops(stage.expr, stage_input_dims, stage.outputs);
 }
 
-uint64_t CompiledCudaKernel::stageFlops(const CompiledExecutionStage& stage,
-                                        const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+// Every fused-kernel input reads its span in place: the kernel's index math reads the span's strides.
+bool CompiledEquation::stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                  size_t input_idx,
+                                                  const StridedSpan& span) const {
     (void)stage;
-    (void)stage_input_dims;
-    return 0;
+    (void)input_idx;
+    (void)span;
+    return true;
 }
 
 uint64_t CompiledDirectConv1d::stageFlops(const CompiledExecutionStage& stage,
@@ -5696,32 +4490,6 @@ std::vector<uint64_t> CompiledDirectConv1dBackward::stageOutputDims(const Compil
     return outputDimsFor(stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op, stage_input_dims);
 }
 
-std::vector<uint64_t> CompiledCudaKernel::stageOutputDims(const CompiledExecutionStage& stage,
-                                                          size_t output_idx,
-                                                          const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
-    if (!stage.cuda_kernel_expression) {
-        throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel stage missing expression spec.");
-    }
-    std::unordered_map<std::string, std::vector<uint64_t>> input_shapes;
-    const auto& input_specs = stage.cuda_kernel_expression->inputs();
-    if (input_specs.size() != stage_input_dims.size()) {
-        throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel input shape count mismatch.");
-    }
-    for (size_t i = 0; i < input_specs.size(); ++i) {
-        input_shapes.emplace(input_specs[i].name, stage_input_dims[i]);
-    }
-    const std::vector<std::vector<uint64_t>> output_shapes =
-        stage.cuda_kernel_expression->inferOutputShapesFromInputShapes(input_shapes);
-    if (stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
-        throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel output node index out of range.");
-    }
-    const ExprNode& output_node = stage.expr.nodes[stage.outputs[output_idx].local_node_idx];
-    if (output_node.cuda_kernel_output_index >= output_shapes.size()) {
-        throw std::runtime_error("resolveOutputDimsForStageOutput CUDA kernel output spec index out of range.");
-    }
-    return output_shapes[output_node.cuda_kernel_output_index];
-}
-
 std::vector<uint64_t> resolveOutputDimsForStageOutput(const CompiledExecutionStage& stage,
                                                              size_t output_idx,
                                                              const std::vector<std::vector<uint64_t>>& stage_input_dims) {
@@ -5845,9 +4613,13 @@ static std::unordered_map<std::string, std::vector<uint64_t>> defaultBackwardReq
     return effective;
 }
 
-static std::vector<uint64_t> mapEffectiveDimsThroughDenseReshapeAlias(const std::vector<uint64_t>& source_dims,
-                                                                             const std::vector<uint64_t>& target_dims,
-                                                                             const std::vector<uint64_t>& effective_source_dims) {
+// An operand's broadcast dims below a reshape, carried to the reshape's output domain. Nullopt where the reshape merges
+// or splits an axis along which the operand broadcasts (effective [2, 1, 4] under [2, 3, 4] -> [6, 4]): broadcast
+// strides in the output domain cannot express that, and the stage is emitted index-mapped instead, evaluating each node
+// in its own dims (SpecializedBroadcastGroup::index_mapped_reshape).
+static std::optional<std::vector<uint64_t>> mapEffectiveDimsThroughDenseReshapeAlias(const std::vector<uint64_t>& source_dims,
+                                                                                    const std::vector<uint64_t>& target_dims,
+                                                                                    const std::vector<uint64_t>& effective_source_dims) {
     if (effective_source_dims == source_dims) {
         return target_dims;
     }
@@ -5958,16 +4730,10 @@ static std::vector<uint64_t> mapEffectiveDimsThroughDenseReshapeAlias(const std:
                 mapped.insert(mapped.end(), padded_effective_source_dims.begin() + static_cast<std::ptrdiff_t>(src_begin),
                               padded_effective_source_dims.begin() + static_cast<std::ptrdiff_t>(src_end));
             } else {
-                std::ostringstream oss;
-                oss << "Cannot represent partial broadcast through dense reshape alias. source_dims=" << dimsToString(source_dims)
-                    << ", effective_dims=" << dimsToString(effective_source_dims) << ", target_dims=" << dimsToString(target_dims);
-                throw std::runtime_error(oss.str());
+                return std::nullopt;  // a partial broadcast inside axes the reshape regroups
             }
         } else {
-            std::ostringstream oss;
-            oss << "Cannot represent partial broadcast through dense reshape alias. source_dims=" << dimsToString(source_dims)
-                << ", effective_dims=" << dimsToString(effective_source_dims) << ", target_dims=" << dimsToString(target_dims);
-            throw std::runtime_error(oss.str());
+            return std::nullopt;  // a partial broadcast inside axes the reshape merges or splits
         }
 
         src_begin = src_end;
@@ -6032,8 +4798,20 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
             auto result = collectEffectiveInputDimsForNode(expr, node_dims, node.lhs);
             for (auto& [slot, dims_set] : result) {
                 std::set<std::vector<uint64_t>> mapped_dims;
+                bool unmappable = false;
                 for (const auto& dims : dims_set) {
-                    mapped_dims.insert(mapEffectiveDimsThroughDenseReshapeAlias(node_dims[node.lhs], node_dims[node_idx], dims));
+                    std::optional<std::vector<uint64_t>> mapped =
+                        mapEffectiveDimsThroughDenseReshapeAlias(node_dims[node.lhs], node_dims[node_idx], dims);
+                    if (!mapped.has_value()) {
+                        unmappable = true;
+                        break;
+                    }
+                    mapped_dims.insert(std::move(mapped.value()));
+                }
+                if (unmappable) {
+                    // Consumed in the reshape's output domain, as under a strided view: the index-mapped emitter
+                    // carries each index back through the reshape and broadcasts the operand in its own dims.
+                    mapped_dims = {node_dims[node_idx]};
                 }
                 dims_set = std::move(mapped_dims);
             }
@@ -6171,6 +4949,28 @@ static std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> collectEffe
         default:
             throw std::runtime_error("collectEffectiveInputDimsForNode encountered unknown ExprOp.");
     }
+}
+
+// Whether a reshape among reachable_nodes merges or splits an axis along which an operand below it broadcasts
+// (mapEffectiveDimsThroughDenseReshapeAlias gives nullopt): such a group is emitted index-mapped.
+static bool reachableReshapeHidesPartialBroadcast(const PhysicalExpression& expr,
+                                                  const std::vector<std::vector<uint64_t>>& node_dims,
+                                                  const std::unordered_set<uint32_t>& reachable_nodes) {
+    for (uint32_t node_idx : reachable_nodes) {
+        if (node_idx >= expr.nodes.size() || expr.nodes[node_idx].op != ExprOp::RESHAPE) {
+            continue;
+        }
+        const ExprNode& node = expr.nodes[node_idx];
+        for (const auto& [slot, dims_set] : collectEffectiveInputDimsForNode(expr, node_dims, node.lhs)) {
+            (void)slot;
+            for (const auto& dims : dims_set) {
+                if (!mapEffectiveDimsThroughDenseReshapeAlias(node_dims[node.lhs], node_dims[node_idx], dims).has_value()) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 static bool fusedStageRequiresBroadcastLaunch(const CompiledExecutionStage& stage,
@@ -6576,6 +5376,7 @@ static std::vector<ResolvedBroadcastGroup> buildResolvedBroadcastGroups(const Co
             std::unordered_map<uint32_t, std::set<std::vector<uint64_t>>> effective_dims_by_slot;
             std::unordered_set<uint32_t> used_slots_set;
             std::unordered_set<uint32_t> broadcast_offset_slots_set;
+            bool index_mapped_reshape = false;
         };
 
         std::vector<OutputInfo> infos;
@@ -6593,6 +5394,7 @@ static std::vector<ResolvedBroadcastGroup> buildResolvedBroadcastGroups(const Co
             collectReferencedLocalInputSlots(stage.expr, stage.outputs[out_idx].local_node_idx, info.used_slots_set);
             collectBroadcastOffsetLocalInputSlots(stage.expr, stage.outputs[out_idx].local_node_idx, info.broadcast_offset_slots_set);
             info.effective_dims_by_slot = collectEffectiveInputDimsForNode(stage.expr, node_dims, stage.outputs[out_idx].local_node_idx);
+            info.index_mapped_reshape = reachableReshapeHidesPartialBroadcast(stage.expr, node_dims, reachable_nodes);
 
             infos.push_back(std::move(info));
         }
@@ -6641,6 +5443,7 @@ static std::vector<ResolvedBroadcastGroup> buildResolvedBroadcastGroups(const Co
                 if (std::find(subgroup_output_indices.begin(), subgroup_output_indices.end(), info.out_idx) == subgroup_output_indices.end()) {
                     continue;
                 }
+                specialized.index_mapped_reshape = specialized.index_mapped_reshape || info.index_mapped_reshape;
                 for (size_t node_i = 0; node_i < info.node_dims.size(); ++node_i) {
                     if (info.node_dims[node_i].empty()) {
                         continue;
@@ -6923,12 +5726,6 @@ std::vector<uint64_t> FusedEquation::getOutputShape(const std::unordered_map<std
 }
 
 // CompiledStagePayload::checkStageArity: the input and output counts each kind's compiled stage must have.
-
-void CompiledCudaKernel::checkStageArity(const CompiledExecutionStage& stage) const {
-    if (!stage.cuda_kernel_expression) {
-        throw std::runtime_error("Missing compiled CUDA kernel expression stage.");
-    }
-}
 
 void CompiledDirectConv1d::checkStageArity(const CompiledExecutionStage& stage) const {
     if (stage.input_value_ids.size() < 2 || stage.outputs.size() != 1) {
@@ -9912,128 +8709,19 @@ StampedExecutionPlan FusedEquation::StampContext::stamp() {
         const uint64_t stage_flops = bestEffortComputeStageFlops(stage, stage_input_dims);
         const uint64_t logical_stage_flops = bestEffortComputeLogicalStageFlops(stage, stage_input_dims);
         const uint64_t logical_stage_bytes = bestEffortComputeLogicalStageBytes(stage, stage_input_dims, stage_input_dtypes);
-        std::optional<RaggedFusedStageFlopModelSpec> ragged_fused_flop_model;
-        std::optional<RaggedFusedStageFlopModelSpec> logical_ragged_fused_flop_model;
-        std::optional<RaggedFusedStageByteModelSpec> logical_ragged_fused_byte_model;
-        if (stage.kind == CompiledExecutionStage::Kind::FusedKernel) {
-            ragged_fused_flop_model = bestEffortComputeRaggedFusedStageFlopModel(stage.expr, stage_input_dims, stage.outputs);
-            logical_ragged_fused_flop_model = bestEffortComputeRaggedFusedStageFlopModel(
-                stage.expr, stage_input_dims, stage.outputs, stage.logical_node_multiplicities);
-            logical_ragged_fused_byte_model = bestEffortComputeRaggedFusedStageLogicalByteModel(
-                stage.expr, stage_input_dims, stage.outputs, stage.logical_node_multiplicities);
+        if (stage.payload == nullptr) {
+            throw std::runtime_error("FusedEquation::stamp missing payload for stage kind " + executionStageKindName(stage.kind) +
+                                     ".");
         }
-
-        switch (stage.kind) {
-            case CompiledExecutionStage::Kind::FusedKernel:
-                stampFusedKernelStage(stage,
-                                      stageInputs,
-                                      dependency_stage_indices,
-                                      stage_flops,
-                                      logical_stage_flops,
-                                      logical_stage_bytes,
-                                      ragged_fused_flop_model,
-                                      logical_ragged_fused_flop_model,
-                                      logical_ragged_fused_byte_model);
-                break;
-            case CompiledExecutionStage::Kind::CudaKernel:
-                stampCudaKernelStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::Reduction:
-                stampReductionStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::ArgMinMax:
-                stampArgMinMaxStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::SegmentedReduction:
-                stampSegmentedReductionStage(stage, stageInputs, dependency_stage_indices, stage_flops);
-                break;
-            case CompiledExecutionStage::Kind::SegmentedBroadcast:
-                stampSegmentedBroadcastStage(stage, stageInputs, dependency_stage_indices, stage_flops);
-                break;
-            case CompiledExecutionStage::Kind::Scan:
-                stampScanStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::Softmax:
-                stampSoftmaxStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::RmsNorm:
-                stampRmsNormStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::DirectConv1d:
-                stampDirectConv1dStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::DirectConv1dBackward:
-                stampDirectConv1dBackwardStage(stage,
-                                               stageInputs,
-                                               dependency_stage_indices,
-                                               stage_flops,
-                                               logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::LayerNorm:
-                stampLayerNormStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::LayerNormBackward:
-                stampLayerNormBackwardStage(stage,
-                                            stageInputs,
-                                            dependency_stage_indices,
-                                            stage_flops,
-                                            logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::RmsNormBackward:
-                stampRmsNormBackwardStage(stage,
-                                          stageInputs,
-                                          dependency_stage_indices,
-                                          stage_flops,
-                                          logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::EmbeddingLookup:
-                stampEmbeddingLookupStage(stage,
-                                          stageInputs,
-                                          dependency_stage_indices,
-                                          stage_flops,
-                                          logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::Matmul:
-                stampMatmulStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::InPlaceRope:
-                stampInPlaceRopeStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::Attention:
-                stampAttentionStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::AttentionBackward:
-                stampAttentionBackwardStage(stage,
-                                            stageInputs,
-                                            dependency_stage_indices,
-                                            stage_flops,
-                                            logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::Convolution:
-                stampConvolutionStage(stage, stageInputs, dependency_stage_indices, stage_flops, logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::ConvolutionBackward:
-                stampConvolutionBackwardStage(stage,
-                                              stageInputs,
-                                              dependency_stage_indices,
-                                              stage_flops,
-                                              logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::ReduceMinMaxBackward:
-                stampReduceMinMaxBackwardStage(stage,
-                                               stageInputs,
-                                               dependency_stage_indices,
-                                               stage_flops,
-                                               logical_stage_bytes);
-                break;
-            case CompiledExecutionStage::Kind::ScanMinMaxBackward:
-                stampScanMinMaxBackwardStage(stage,
-                                             stageInputs,
-                                             dependency_stage_indices,
-                                             stage_flops,
-                                             logical_stage_bytes);
-                break;
-        }
+        StageStampRequest stamp_request{.context = *this,
+                                        .stage = stage,
+                                        .stage_inputs = stageInputs,
+                                        .dependency_stage_indices = dependency_stage_indices,
+                                        .stage_input_dims = stage_input_dims,
+                                        .stage_flops = stage_flops,
+                                        .logical_stage_flops = logical_stage_flops,
+                                        .logical_stage_bytes = logical_stage_bytes};
+        stage.payload->stampStage(stamp_request);
 
         const uint32_t stamped_stage_end = static_cast<uint32_t>(stampedStages.size());
 #ifdef THOR_DEBUG
@@ -10627,87 +9315,23 @@ void FusedEquation::StampContext::stampFusedKernelStage(const CompiledExecutionS
                                std::move(logical_runtime_byte_accounting));
 }
 
-void FusedEquation::StampContext::stampCudaKernelStage(const CompiledExecutionStage& stage,
-                                                       std::vector<RuntimeInputValue>& stageInputs,
-                                                       std::vector<uint32_t>& dependency_stage_indices,
-                                                       uint64_t stage_flops,
-                                                       uint64_t logical_stage_bytes) {
-    if (!stage.cuda_kernel_expression || !stage.cuda_kernel) {
-        throw std::runtime_error("CudaKernel compiled stage missing expression or compiled kernel.");
-    }
-    const auto& input_specs = stage.cuda_kernel_expression->inputs();
-    if (input_specs.size() != stageInputs.size()) {
-        throw std::runtime_error("CudaKernel stage input count mismatch while stamping.");
-    }
-
-    std::unordered_map<std::string, Tensor> bound_inputs;
-    std::unordered_map<std::string, TensorScalarBinding> bound_tensor_scalar_inputs;
-    bound_inputs.reserve(input_specs.size());
-    bound_tensor_scalar_inputs.reserve(input_specs.size());
-    for (size_t i = 0; i < input_specs.size(); ++i) {
-        if (input_specs[i].kind == CudaKernelExpression::TensorParamSpec::Kind::TensorRuntimeScalar) {
-            if (!runtimeInputIsTensorScalarBinding(stageInputs[i])) {
-                throw std::runtime_error("CudaKernel stage expected tensor runtime scalar input: " + input_specs[i].name);
-            }
-            bound_tensor_scalar_inputs.emplace(input_specs[i].name, runtimeInputTensorScalarBinding(stageInputs[i]));
-        } else if (input_specs[i].kind == CudaKernelExpression::TensorParamSpec::Kind::HostRuntimeScalar) {
-            if (!runtimeInputIsRuntimeScalar(stageInputs[i])) {
-                throw std::runtime_error("CudaKernel stage expected host runtime scalar input: " + input_specs[i].name);
-            }
-        } else {
-            if (!runtimeInputIsTensor(stageInputs[i])) {
-                throw std::runtime_error("CudaKernel stage expected tensor input: " + input_specs[i].name);
-            }
-            bound_inputs.emplace(input_specs[i].name, runtimeInputTensor(stageInputs[i]));
-        }
-    }
-
-    std::unordered_map<std::string, Tensor> preallocated_outputs;
-    std::unordered_map<std::string, std::vector<uint64_t>> requested_output_shapes;
-    for (const CompiledStageOutput& stage_output : stage.outputs) {
-        if (stage_output.local_node_idx >= stage.expr.nodes.size()) {
-            throw std::runtime_error("CudaKernel stage output local node index out of range.");
-        }
-        const ExprNode& output_node = stage.expr.nodes[stage_output.local_node_idx];
-        if (output_node.cuda_kernel_output_index >= stage.cuda_kernel_expression->outputs().size()) {
-            throw std::runtime_error("CudaKernel stage output spec index out of range.");
-        }
-        const std::string& output_name = stage.cuda_kernel_expression->outputs()[output_node.cuda_kernel_output_index].name;
-        if (!stage_output.name.empty()) {
-            auto preallocated_it = preallocated_final_outputs_by_name.find(stage_output.name);
-            if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                preallocated_outputs.emplace(output_name, preallocated_it->second);
-            }
-            auto requested_it = effectiveRequestedOutputShapes.find(stage_output.name);
-            if (requested_it != effectiveRequestedOutputShapes.end()) {
-                requested_output_shapes.emplace(output_name, requested_it->second);
-            }
-        }
-    }
-
-    std::unordered_map<std::string, Tensor> resolved_outputs;
-    std::shared_ptr<StampedCudaKernel> stampedCudaKernel = stage.cuda_kernel_expression->stampCompiled(
-        stage.cuda_kernel,
-        bound_inputs,
-        preallocated_outputs,
-        requested_output_shapes,
-        stream,
-        resolved_outputs,
-        bound_tensor_scalar_inputs);
-
-    const uint32_t cuda_kernel_stage_idx = static_cast<uint32_t>(stampedStages.size());
-    for (const CompiledStageOutput& stage_output : stage.outputs) {
-        const ExprNode& output_node = stage.expr.nodes.at(stage_output.local_node_idx);
-        const std::string& output_name = stage.cuda_kernel_expression->outputs()[output_node.cuda_kernel_output_index].name;
-        auto output_it = resolved_outputs.find(output_name);
-        if (output_it == resolved_outputs.end()) {
-            throw std::runtime_error("CudaKernel stage did not resolve requested output '" + output_name + "'.");
-        }
-        values[stage_output.value_id] = output_it->second;
-        producer_stage_by_value_id[stage_output.value_id] = cuda_kernel_stage_idx;
-    }
-
-    stampedStages.emplace_back(stampedCudaKernel, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+void CompiledEquation::stampStage(StageStampRequest& request) const {
+    const CompiledExecutionStage& stage = request.stage;
+    std::optional<RaggedFusedStageFlopModelSpec> ragged_fused_flop_model =
+        bestEffortComputeRaggedFusedStageFlopModel(stage.expr, request.stage_input_dims, stage.outputs);
+    std::optional<RaggedFusedStageFlopModelSpec> logical_ragged_fused_flop_model = bestEffortComputeRaggedFusedStageFlopModel(
+        stage.expr, request.stage_input_dims, stage.outputs, stage.logical_node_multiplicities);
+    std::optional<RaggedFusedStageByteModelSpec> logical_ragged_fused_byte_model = bestEffortComputeRaggedFusedStageLogicalByteModel(
+        stage.expr, request.stage_input_dims, stage.outputs, stage.logical_node_multiplicities);
+    request.context.stampFusedKernelStage(stage,
+                                          request.stage_inputs,
+                                          request.dependency_stage_indices,
+                                          request.stage_flops,
+                                          request.logical_stage_flops,
+                                          request.logical_stage_bytes,
+                                          ragged_fused_flop_model,
+                                          logical_ragged_fused_flop_model,
+                                          logical_ragged_fused_byte_model);
 }
 
 void FusedEquation::StampContext::stampDirectConv1dStage(const CompiledExecutionStage& stage,
@@ -10768,6 +9392,14 @@ void FusedEquation::StampContext::stampDirectConv1dStage(const CompiledExecution
     values[stageOutput.value_id] = outputTensor;
     producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
     stampedStages.emplace_back(stampedConv, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledDirectConv1d::stampStage(StageStampRequest& request) const {
+    request.context.stampDirectConv1dStage(request.stage,
+                                           request.stage_inputs,
+                                           request.dependency_stage_indices,
+                                           request.stage_flops,
+                                           request.logical_stage_bytes);
 }
 
 void FusedEquation::StampContext::stampDirectConv1dBackwardStage(const CompiledExecutionStage& stage,
@@ -10850,6 +9482,14 @@ void FusedEquation::StampContext::stampDirectConv1dBackwardStage(const CompiledE
         producer_stage_by_value_id[output.value_id] = static_cast<uint32_t>(stampedStages.size());
     }
     stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledDirectConv1dBackward::stampStage(StageStampRequest& request) const {
+    request.context.stampDirectConv1dBackwardStage(request.stage,
+                                                   request.stage_inputs,
+                                                   request.dependency_stage_indices,
+                                                   request.stage_flops,
+                                                   request.logical_stage_bytes);
 }
 
 void FusedEquation::run(const Tensor& input, Tensor& output, Stream& stream) const {

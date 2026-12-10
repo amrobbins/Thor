@@ -272,7 +272,7 @@ std::shared_ptr<Api::Network> buildBf16Convolution2dPhaseNetwork(const std::stri
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(*network)
                                   .name("features")
-                                  .dimensions({1, 2, 2})
+                                  .dimensions({2, 2, 1})
                                   .dataType(Impl::DataType::BF16)
                                   .build();
     Api::Convolution2d convolution = Api::Convolution2d::Builder()
@@ -343,7 +343,7 @@ PlacedConvolution2dGraph placeComposedConvolution2dGraph(const std::string& comp
 }
 
 std::vector<float> runForward(PlacedConvolution2dGraph& graph, const std::vector<float>& inputValues) {
-    Impl::Tensor input(cpuPlacement, Impl::TensorDescriptor(Impl::DataType::BF16, {kBatchSize, 1, 2, 2}));
+    Impl::Tensor input(cpuPlacement, Impl::TensorDescriptor(Impl::DataType::BF16, {kBatchSize, 2, 2, 1}));
     writeCpuTensor(input, inputValues);
     graph.physicalInput->forward(input, false, kBatchSize);
     Event ready = graph.physicalOutput->getOutputReadyEvent();

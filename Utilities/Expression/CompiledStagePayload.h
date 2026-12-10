@@ -9,7 +9,9 @@
 
 namespace ThorImplementation {
 
+class StridedSpan;
 struct CompiledExecutionStage;
+struct StageStampRequest;
 struct StageLogicalByteTally;
 struct StageParameterFanContext;
 
@@ -45,6 +47,21 @@ struct CompiledStagePayload {
     // the stage, its input dims and dtypes. By default the stage's tensor operands are reads and its outputs are
     // writes; a stage that reads less, or whose count needs the runtime extent (then 0 here), says so.
     [[nodiscard]] virtual uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const;
+
+    // Stamps the stage: request (FusedEquationInternal.h) holds the stamp context and stamp()'s per-stage values, and
+    // the payload passes the ones its kind uses to its family's FusedEquation::StampContext::stamp…Stage.
+    virtual void stampStage(StageStampRequest& request) const = 0;
+
+    // Whether stage input input_idx reads `span` in place, rather than the span's dense copy (FusedEquation::stamp
+    // binds each strided-span input by this). By default an input reads dense storage and receives the dense copy.
+    [[nodiscard]] virtual bool stageInputTakesStridedSpan(const CompiledExecutionStage& stage,
+                                                          size_t input_idx,
+                                                          const StridedSpan& span) const {
+        (void)stage;
+        (void)input_idx;
+        (void)span;
+        return false;
+    }
 
     // The row-partition information the stage reads when it runs on ragged input.
     [[nodiscard]] virtual RaggedPartitionRequirement raggedPartitionRequirement() const noexcept {

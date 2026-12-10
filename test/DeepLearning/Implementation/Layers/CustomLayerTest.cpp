@@ -6456,4 +6456,465 @@ TEST(CustomLayer, MultiInterfaceEffectiveBatchSizeIsTrackedPerParameterForSparse
                    &outY1Sink});
 }
 
+// ---- A trainable embedding table in a CustomLayer (log 67). The table of an EMBEDDING_LOOKUP trains as an Embedding
+// layer's weights do: AutoDiff routes the lookup's gradient to Thor's embedding backward, which reduces the gradient
+// rows by index and applies the optimizer's update to the rows hit. The optimizer gets no dense gradient buffer.
+
+// A [rows, columns] FP32 table with fixed initial values, placed with the layer's "indices" input.
+class FixedEmbeddingTableParameter : public PhysicalParameter {
+   public:
+    FixedEmbeddingTableParameter(std::string name, uint64_t rows, uint64_t columns, std::vector<float> initialValues)
+        : PhysicalParameter(std::move(name), true), rows(rows), columns(columns), initialValues(std::move(initialValues)) {}
+
+    void createStorage(const StorageContext& context) override {
+        const TensorPlacement tablePlacement = context.getInput("indices").getPlacement();
+        storage = Tensor(tablePlacement, TensorDescriptor(DataType::FP32, {rows, columns}));
+        Tensor init_h(cpuPlacement, TensorDescriptor(DataType::FP32, {rows, columns}));
+        writeCpuTensor(init_h, initialValues);
+
+        Stream initStream = gradientUpdateStream.has_value() ? gradientUpdateStream.value() : Stream(tablePlacement);
+        storage.value().copyFromAsync(init_h, initStream);
+        Event ready = initStream.putEvent();
+        ready.synchronize();
+    }
+
+   private:
+    uint64_t rows;
+    uint64_t columns;
+    std::vector<float> initialValues;
+};
+
+// out = lookup(indices, table), times x when timesX.
+DynamicExpression buildEmbeddingLookupExpression(const TensorPlacement& placement, std::optional<uint64_t> paddingIndex, bool timesX) {
+    return DynamicExpression([placement, paddingIndex, timesX](const DynamicExpression::TensorMap& inputs,
+                                                               const DynamicExpression::TensorMap& outputs,
+                                                               Stream& stream) -> DynamicExpressionBuild {
+        (void)stream;
+        const Expression indices = Expression::input("indices");
+        const Expression table = Expression::input("table", DataType::FP32, DataType::FP32);
+        Expression out = Expression::embeddingLookup(indices, table, paddingIndex);
+        if (timesX) {
+            out = out * Expression::input("x", DataType::FP32, DataType::FP32);
+        }
+        const Outputs expressionOutputs = Expression::outputs({{"out", out}});
+        return DynamicExpressionBuild{
+            std::make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
+            inputs,
+            {},
+            outputs,
+            {}};
+    });
+}
+
+Tensor makeCpuUint32IndexTensor(const std::vector<uint64_t>& dims, const std::vector<uint32_t>& values) {
+    Tensor tensor(cpuPlacement, TensorDescriptor(DataType::UINT32, dims));
+    EXPECT_EQ(tensorNumel(tensor), values.size());
+    auto* ptr = static_cast<uint32_t*>(tensor.getMemPtr());
+    for (uint64_t i = 0; i < values.size(); ++i)
+        ptr[i] = values[i];
+    return tensor;
+}
+
+// One plain SGD pass of an embedding table: rowGradients' row t goes to table row indices[t]; the padding row and
+// rows no index names don't move.
+std::vector<float> embeddingTableSgdReference(std::vector<float> table,
+                                              const std::vector<uint32_t>& indices,
+                                              const std::vector<float>& rowGradients,
+                                              uint64_t embeddingDim,
+                                              std::optional<uint64_t> paddingIndex,
+                                              float learningRate,
+                                              uint64_t batchSize) {
+    std::vector<float> tableGradient(table.size(), 0.0f);
+    for (uint64_t token = 0; token < indices.size(); ++token) {
+        if (paddingIndex.has_value() && indices[token] == paddingIndex.value())
+            continue;
+        for (uint64_t d = 0; d < embeddingDim; ++d)
+            tableGradient[indices[token] * embeddingDim + d] += rowGradients[token * embeddingDim + d];
+    }
+    subtractScaledInPlace(table, tableGradient, sgdReferenceStep(learningRate, batchSize));
+    return table;
+}
+
+// The Embedding layer's own case: the lookup is the layer's output, so its gradient is the layer's error input and the
+// backward expression has nothing to compute. Same table, indices and gradient as EmbeddingSparseBackwardTest's
+// EndToEndPlainSgdUpdatesDuplicateRowsAndSkipsPaddingRow.
+TEST(CustomLayer, EmbeddingTableTrainsThroughTheEmbeddingBackwardWhenTheLookupIsTheOutput) {
+    constexpr uint64_t vocabularySize = 5;
+    constexpr uint64_t embeddingDim = 3;
+    constexpr uint64_t batchSize = 2;
+    constexpr float learningRate = 0.2f;
+    const std::optional<uint64_t> paddingIndex = 0;
+
+    const std::vector<float> initialTable{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f};
+    const std::vector<uint32_t> indices{2, 0, 2, 4, 1, 2, 0, 1};
+    const std::vector<float> outputGradient{
+        1.0f,  -2.0f, 3.0f,  100.0f, 100.0f, 100.0f, 4.0f,   5.0f,   -6.0f,  7.0f, -8.0f, 9.0f,
+        -1.0f, 2.0f,  -3.0f, 10.0f,  -11.0f, 12.0f,  200.0f, 200.0f, 200.0f, 5.0f, -4.0f, 3.0f,
+    };
+
+    auto table = std::make_shared<FixedEmbeddingTableParameter>("table", vocabularySize, embeddingDim, initialTable);
+    table->setOptimizer(std::static_pointer_cast<Optimizer>(std::make_shared<Sgd>(9930, learningRate, 0.0f, 0.0f, false)));
+
+    NetworkInput indicesIn(gpuPlacement, DataType::UINT32, std::vector<uint64_t>{batchSize, 4});
+    CustomLayer custom(buildEmbeddingLookupExpression(gpuPlacement, paddingIndex, false), {"indices"}, {"out"}, gpuPlacement, {table}, false);
+    CountingPassthrough sink;
+
+    indicesIn.connectToNextLayer(&custom);
+    custom.connectToNextLayer(&sink);
+    compileAndInitialize({&indicesIn, &custom, &sink});
+
+    EXPECT_FALSE(table->getOptimizer()->getWeightsGradient().has_value())
+        << "An embedding table's optimizer must not allocate a dense [vocabulary, dim] gradient.";
+
+    // The layer's backward is the table's embedding backward alone, counted as an Embedding layer counts its own: the
+    // lookup's gradient [2, 4, 3] FP32 (96 bytes) and the indices [2, 4] UINT32 (32) read, and the 8 indices' selected
+    // rows of 3 FP32 gradients (96) written. Half the batch is half of each.
+    EXPECT_EQ(custom.logicalByteCountBackward(), 224U);
+    EXPECT_EQ(custom.logicalByteCountBackward(1), 112U);
+
+    Tensor indices_h = makeCpuUint32IndexTensor({batchSize, 4}, indices);
+    indicesIn.forward(indices_h, false, batchSize);
+
+    // The forward: each index's table row, zeros for the padding index.
+    ASSERT_TRUE(sink.getFeatureInput().has_value());
+    Tensor out_h = copyTensorToCpu(sink.getFeatureInput().value(), custom.getStreams()[0]);
+    std::vector<float> expectedOut;
+    for (uint32_t index : indices)
+        for (uint64_t d = 0; d < embeddingDim; ++d)
+            expectedOut.push_back(index == paddingIndex.value() ? 0.0f : initialTable[index * embeddingDim + d]);
+    expectAllClose(readCpuTensor(out_h), expectedOut);
+
+    ASSERT_TRUE(sink.getErrorOutput().has_value());
+    Tensor gradOut_h(cpuPlacement, TensorDescriptor(DataType::FP32, {batchSize, 4, embeddingDim}));
+    writeCpuTensor(gradOut_h, outputGradient);
+    sink.getErrorOutput().value().copyFromAsync(gradOut_h, custom.getStreams()[0]);
+    custom.getStreams()[0].synchronize();
+
+    sink.backward(sink.getErrorOutput(), batchSize);
+
+    ASSERT_TRUE(custom.getGradientUpdateStream().has_value());
+    Stream updateStream = custom.getGradientUpdateStream().value();
+    Tensor table_h = copyTensorToCpu(table->getStorage().value(), updateStream);
+    const std::vector<float> tableAfterOnePass =
+        embeddingTableSgdReference(initialTable, indices, outputGradient, embeddingDim, paddingIndex, learningRate, batchSize);
+    expectAllClose(readCpuTensor(table_h), tableAfterOnePass, 2e-5f, 2e-5f);
+    EXPECT_FALSE(table->getOptimizer()->getWeightsGradient().has_value());
+
+    // A second pass relaunches the same captured backward on the updated table.
+    indicesIn.forward(indices_h, false, batchSize);
+    sink.getErrorOutput().value().copyFromAsync(gradOut_h, custom.getStreams()[0]);
+    custom.getStreams()[0].synchronize();
+    sink.backward(sink.getErrorOutput(), batchSize);
+    Tensor tableAfterTwoPasses_h = copyTensorToCpu(table->getStorage().value(), updateStream);
+    expectAllClose(readCpuTensor(tableAfterTwoPasses_h),
+                   embeddingTableSgdReference(tableAfterOnePass, indices, outputGradient, embeddingDim, paddingIndex, learningRate, batchSize),
+                   2e-5f,
+                   2e-5f);
+
+    cleanupLayers({&indicesIn, &custom, &sink});
+}
+
+// out = lookup(indices, table) * x: the lookup's gradient, dOut * x, is computed by the backward expression, beside
+// x's own gradient, dOut * lookup. The embedding backward reads it from the backward plan's output.
+TEST(CustomLayer, EmbeddingTableTrainsThroughTheEmbeddingBackwardWhenTheLookupGradientIsComputed) {
+    constexpr uint64_t vocabularySize = 5;
+    constexpr uint64_t embeddingDim = 3;
+    constexpr uint64_t batchSize = 2;
+    constexpr float learningRate = 0.2f;
+    const std::optional<uint64_t> paddingIndex = 0;
+
+    const std::vector<float> initialTable{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f};
+    const std::vector<uint32_t> indices{2, 0, 2, 4, 1, 2, 0, 1};
+    std::vector<float> x(indices.size() * embeddingDim);
+    std::vector<float> outputGradient(x.size());
+    for (uint64_t i = 0; i < x.size(); ++i) {
+        x[i] = 0.5f * static_cast<float>(i % 5) - 1.0f;                // -1, -0.5, 0, 0.5, 1
+        outputGradient[i] = 0.25f * static_cast<float>(i % 7) - 0.5f;  // -0.5 ... 1
+    }
+
+    auto table = std::make_shared<FixedEmbeddingTableParameter>("table", vocabularySize, embeddingDim, initialTable);
+    table->setOptimizer(std::static_pointer_cast<Optimizer>(std::make_shared<Sgd>(9931, learningRate, 0.0f, 0.0f, false)));
+
+    const std::vector<uint64_t> xDims{batchSize, 4, embeddingDim};
+    NetworkInput indicesIn(gpuPlacement, DataType::UINT32, std::vector<uint64_t>{batchSize, 4});
+    NetworkInput xIn(gpuPlacement, DataType::FP32, xDims);
+    GradientRivet gradientRivet;
+    CountingPassthrough xBridge;
+    CustomLayer custom(
+        buildEmbeddingLookupExpression(gpuPlacement, paddingIndex, true), {"indices", "x"}, {"out"}, gpuPlacement, {table}, false);
+    CountingPassthrough sink;
+
+    indicesIn.connectToNextLayer(&custom, 0, 0);
+    xIn.connectToNextLayer(&gradientRivet);
+    gradientRivet.connectToNextLayer(&xBridge);
+    xBridge.connectToNextLayer(&custom, 0, 1);
+    custom.connectToNextLayer(&sink);
+    compileAndInitialize({&indicesIn, &xIn, &gradientRivet, &xBridge, &custom, &sink});
+
+    EXPECT_FALSE(table->getOptimizer()->getWeightsGradient().has_value())
+        << "An embedding table's optimizer must not allocate a dense [vocabulary, dim] gradient.";
+
+    Tensor indices_h = makeCpuUint32IndexTensor({batchSize, 4}, indices);
+    Tensor x_h(cpuPlacement, TensorDescriptor(DataType::FP32, xDims));
+    writeCpuTensor(x_h, x);
+    indicesIn.forward(indices_h, false, batchSize);
+    xIn.forward(x_h, false, batchSize);
+
+    ASSERT_TRUE(sink.getErrorOutput().has_value());
+    Tensor gradOut_h(cpuPlacement, TensorDescriptor(DataType::FP32, xDims));
+    writeCpuTensor(gradOut_h, outputGradient);
+    sink.getErrorOutput().value().copyFromAsync(gradOut_h, custom.getStreams()[0]);
+    custom.getStreams()[0].synchronize();
+
+    sink.backward(sink.getErrorOutput(), batchSize);
+
+    // The lookup's gradient rows are dOut * x; x's gradient is dOut * the looked-up row (zeros for the padding index).
+    std::vector<float> lookupGradient(x.size());
+    std::vector<float> expectedXGradient(x.size());
+    for (uint64_t token = 0; token < indices.size(); ++token) {
+        for (uint64_t d = 0; d < embeddingDim; ++d) {
+            const uint64_t i = token * embeddingDim + d;
+            lookupGradient[i] = outputGradient[i] * x[i];
+            expectedXGradient[i] =
+                indices[token] == paddingIndex.value() ? 0.0f : outputGradient[i] * initialTable[indices[token] * embeddingDim + d];
+        }
+    }
+
+    ASSERT_TRUE(custom.getGradientUpdateStream().has_value());
+    Stream updateStream = custom.getGradientUpdateStream().value();
+    Tensor table_h = copyTensorToCpu(table->getStorage().value(), updateStream);
+    expectAllClose(readCpuTensor(table_h),
+                   embeddingTableSgdReference(initialTable, indices, lookupGradient, embeddingDim, paddingIndex, learningRate, batchSize),
+                   2e-5f,
+                   2e-5f);
+    EXPECT_FALSE(table->getOptimizer()->getWeightsGradient().has_value());
+
+    ASSERT_EQ(custom.getErrorOutputs().size(), 2u);
+    ASSERT_TRUE(custom.getErrorOutputs()[1].has_value());
+    Tensor xGradient_h = copyTensorToCpu(custom.getErrorOutputs()[1].value(), custom.getStreams()[1]);
+    expectAllClose(readCpuTensor(xGradient_h), expectedXGradient);
+
+    cleanupLayers({&indicesIn, &xIn, &gradientRivet, &xBridge, &custom, &sink});
+}
+
+
+// ---- A CustomLayer compiles once (log 69). Its constructor marks every parameter as needing an expression recompile,
+// and only forward() cleared that, by compiling the whole layer again: every layer with a parameter compiled at
+// compile() and again on its first forward. compileImpl() now clears it. What that second compile did pick up, an error
+// input replaced after compile, asks for a recompile itself.
+
+TEST(CustomLayer, ALayerWithParametersDoesNotCompileAgainOnItsFirstForward) {
+    const uint64_t batchSize = 2;
+    const uint64_t features = 2;
+    constexpr float learningRate = 0.25f;
+
+    TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
+    Tensor featureIn_h(cpuPlacement, descriptor);
+    const std::vector<float> featureIn{1.0f, 2.0f, 3.0f, 4.0f};
+    writeCpuTensor(featureIn_h, featureIn);
+
+    const std::vector<float> initialScale{2.0f, 3.0f};
+    auto scale = std::make_shared<FixedVectorParameter>("scale", initialScale, true);
+    scale->setOptimizer(std::static_pointer_cast<Optimizer>(std::make_shared<Sgd>(9940, learningRate, 0.0f, 0.0f, false)));
+
+    NetworkInput input(gpuPlacement, DataType::FP32, descriptor.getDimensions());
+    GradientRivet gradientRivet;
+    CountingPassthrough bridge;
+    SharedBackwardInspectableCustomLayer custom(buildSingleInputScaleExpression(gpuPlacement), {"x"}, {"out"}, gpuPlacement, {scale}, false);
+    CountingPassthrough sink;
+
+    input.connectToNextLayer(&gradientRivet);
+    gradientRivet.connectToNextLayer(&bridge);
+    bridge.connectToNextLayer(&custom);
+    custom.connectToNextLayer(&sink);
+    compileAndInitialize({&input, &gradientRivet, &bridge, &custom, &sink});
+
+    ASSERT_EQ(custom.sharedBackwardBuilds().size(), 1u);
+    ASSERT_EQ(custom.stampedSharedBackwardPlans().size(), 1u);
+
+    input.forward(featureIn_h, false, batchSize);
+
+    // One build and one stamped plan still: the first forward used to make a second of each.
+    EXPECT_EQ(custom.sharedBackwardBuilds().size(), 1u);
+    EXPECT_EQ(custom.stampedSharedBackwardPlans().size(), 1u);
+
+    // And the plans compile() made are the ones that train: out = x * scale.
+    Tensor gradOut_h(cpuPlacement, descriptor);
+    writeCpuTensor(gradOut_h, {1.0f, 1.0f, 1.0f, 1.0f});
+    sink.getErrorOutput().value().copyFromAsync(gradOut_h, custom.getStreams()[0]);
+    custom.getStreams()[0].synchronize();
+    sink.backward(sink.getErrorOutput(), batchSize);
+
+    ASSERT_TRUE(custom.getGradientUpdateStream().has_value());
+    Stream stream = custom.getGradientUpdateStream().value();
+    Tensor scaleWeights_h = copyTensorToCpu(scale->getStorage().value(), stream);
+    expectAllClose(readCpuTensor(scaleWeights_h), applySgdReferenceUpdate(initialScale, {4.0f, 6.0f}, learningRate, batchSize));
+    Tensor inputGradient_h = copyTensorToCpu(custom.getErrorOutputs()[0].value(), custom.getStreams()[0]);
+    expectAllClose(readCpuTensor(inputGradient_h), {2.0f, 3.0f, 2.0f, 3.0f});
+
+    cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
+}
+
+// An error input pruned after compile (an inactive loss prunes its path when a batch is submitted) changes what the
+// backward waits for and reads, so the next forward compiles again. Two outputs, out_a = x * scale_a and
+// out_b = x * scale_b; out_b's gradient is pruned after compile, and the layer trains on out_a's alone.
+TEST(CustomLayer, AnErrorInputPrunedAfterCompileRecompilesTheLayerOnTheNextForward) {
+    const uint64_t batchSize = 2;
+    const uint64_t features = 2;
+    constexpr float learningRate = 0.25f;
+
+    TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
+    Tensor featureIn_h(cpuPlacement, descriptor);
+    const std::vector<float> featureIn{1.0f, 2.0f, 3.0f, 4.0f};
+    writeCpuTensor(featureIn_h, featureIn);
+
+    const std::vector<float> initialScaleA{2.0f, 3.0f};
+    const std::vector<float> initialScaleB{5.0f, 7.0f};
+    auto scaleA = std::make_shared<FixedVectorParameter>("scale_a", initialScaleA, true);
+    auto scaleB = std::make_shared<FixedVectorParameter>("scale_b", initialScaleB, true);
+    scaleA->setOptimizer(std::static_pointer_cast<Optimizer>(std::make_shared<Sgd>(9941, learningRate, 0.0f, 0.0f, false)));
+    scaleB->setOptimizer(std::static_pointer_cast<Optimizer>(std::make_shared<Sgd>(9942, learningRate, 0.0f, 0.0f, false)));
+
+    NetworkInput input(gpuPlacement, DataType::FP32, descriptor.getDimensions());
+    GradientRivet gradientRivet;
+    CountingPassthrough bridge;
+    SharedBackwardInspectableCustomLayer custom(buildTwoOutputIndependentScaleSharedBackwardExpression(gpuPlacement),
+                                                {"x"},
+                                                {"out_a", "out_b"},
+                                                gpuPlacement,
+                                                {scaleA, scaleB},
+                                                false);
+    CountingPassthrough sinkA;
+    CountingPassthrough sinkB;
+
+    input.connectToNextLayer(&gradientRivet);
+    gradientRivet.connectToNextLayer(&bridge);
+    bridge.connectToNextLayer(&custom);
+    custom.connectToNextLayer(&sinkA, 0, 0);
+    custom.connectToNextLayer(&sinkB, 1, 0);
+    compileAndInitialize({&input, &gradientRivet, &bridge, &custom, &sinkA, &sinkB});
+
+    const size_t buildsAfterCompile = custom.sharedBackwardBuilds().size();
+    ASSERT_GE(buildsAfterCompile, 1u);
+
+    // Prune out_b's gradient, as an inactive loss does.
+    ASSERT_TRUE(sinkB.getErrorOutput().has_value());
+    custom.replaceErrorInput(sinkB.getErrorOutput(), std::nullopt);
+
+    input.forward(featureIn_h, false, batchSize);
+    EXPECT_EQ(custom.sharedBackwardBuilds().size(), 2 * buildsAfterCompile) << "the forward after the pruning compiles again";
+
+    Tensor gradOutA_h(cpuPlacement, descriptor);
+    writeCpuTensor(gradOutA_h, {1.0f, 1.0f, 1.0f, 1.0f});
+    sinkA.getErrorOutput().value().copyFromAsync(gradOutA_h, custom.getStreams()[0]);
+    custom.getStreams()[0].synchronize();
+    sinkA.backward(sinkA.getErrorOutput(), batchSize);
+
+    // out_a alone trains: scale_a moves by its gradient, x gets dOutA * scale_a, and scale_b stays.
+    ASSERT_TRUE(custom.getGradientUpdateStream().has_value());
+    Stream stream = custom.getGradientUpdateStream().value();
+    Tensor scaleA_h = copyTensorToCpu(scaleA->getStorage().value(), stream);
+    expectAllClose(readCpuTensor(scaleA_h), applySgdReferenceUpdate(initialScaleA, {4.0f, 6.0f}, learningRate, batchSize));
+    Tensor scaleB_h = copyTensorToCpu(scaleB->getStorage().value(), stream);
+    expectAllClose(readCpuTensor(scaleB_h), initialScaleB);
+    Tensor inputGradient_h = copyTensorToCpu(custom.getErrorOutputs()[0].value(), custom.getStreams()[0]);
+    expectAllClose(readCpuTensor(inputGradient_h), {2.0f, 3.0f, 2.0f, 3.0f});
+
+    cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sinkA, &sinkB});
+}
+
+// A layer without parameters needs that recompile too (log 70). It never recompiled, so after one of its two outputs'
+// gradients was pruned it kept waiting for both and never ran its backward: nothing went upstream.
+DynamicExpression buildTwoOutputScaledExpression(const TensorPlacement& placement) {
+    return DynamicExpression([placement](const DynamicExpression::TensorMap& inputs,
+                                         const DynamicExpression::TensorMap& outputs,
+                                         Stream& stream) -> DynamicExpressionBuild {
+        (void)stream;
+        const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+        const Outputs expressionOutputs = Expression::outputs(
+            {{"out_a", x * Expression::constantScalar(2.0)}, {"out_b", x * Expression::constantScalar(3.0)}});
+        return DynamicExpressionBuild{
+            std::make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
+            inputs,
+            {},
+            outputs,
+            {}};
+    });
+}
+
+TEST(CustomLayer, AParameterlessLayerRunsItsBackwardAfterOneOfItsErrorInputsIsPrunedAfterCompile) {
+    const uint64_t batchSize = 2;
+    const uint64_t features = 2;
+
+    TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
+    Tensor featureIn_h(cpuPlacement, descriptor);
+    writeCpuTensor(featureIn_h, {1.0f, 2.0f, 3.0f, 4.0f});
+
+    NetworkInput input(gpuPlacement, DataType::FP32, descriptor.getDimensions());
+    GradientRivet gradientRivet;
+    CountingPassthrough bridge;
+    CustomLayer custom(buildTwoOutputScaledExpression(gpuPlacement), {"x"}, {"out_a", "out_b"}, gpuPlacement, {}, false);
+    CountingPassthrough sinkA;
+    CountingPassthrough sinkB;
+
+    input.connectToNextLayer(&gradientRivet);
+    gradientRivet.connectToNextLayer(&bridge);
+    bridge.connectToNextLayer(&custom);
+    custom.connectToNextLayer(&sinkA, 0, 0);
+    custom.connectToNextLayer(&sinkB, 1, 0);
+    compileAndInitialize({&input, &gradientRivet, &bridge, &custom, &sinkA, &sinkB});
+
+    // Prune out_b's gradient, as an inactive loss does.
+    ASSERT_TRUE(sinkA.getErrorOutput().has_value());
+    ASSERT_TRUE(sinkB.getErrorOutput().has_value());
+    custom.replaceErrorInput(sinkB.getErrorOutput(), std::nullopt);
+
+    input.forward(featureIn_h, false, batchSize);
+    Tensor outA_h = copyTensorToCpu(sinkA.getFeatureInput().value(), custom.getStreams()[0]);
+    expectAllClose(readCpuTensor(outA_h), {2.0f, 4.0f, 6.0f, 8.0f});
+
+    Tensor gradOutA_h(cpuPlacement, descriptor);
+    writeCpuTensor(gradOutA_h, {1.0f, -1.0f, 0.5f, 2.0f});
+    sinkA.getErrorOutput().value().copyFromAsync(gradOutA_h, custom.getStreams()[0]);
+    custom.getStreams()[0].synchronize();
+    sinkA.backward(sinkA.getErrorOutput(), batchSize);
+
+    // out_a's gradient is all the layer waits for now: its backward runs and x gets 2 * dOutA.
+    ASSERT_EQ(bridge.backwardCalls, 1) << "the layer still waited for the pruned gradient";
+    ASSERT_TRUE(custom.getErrorOutputs()[0].has_value());
+    Tensor inputGradient_h = copyTensorToCpu(custom.getErrorOutputs()[0].value(), custom.getStreams()[0]);
+    expectAllClose(readCpuTensor(inputGradient_h), {2.0f, -2.0f, 1.0f, 4.0f});
+
+    // And its next forward runs: it is no longer waiting on a backward that can't come.
+    Tensor secondFeatureIn_h(cpuPlacement, descriptor);
+    writeCpuTensor(secondFeatureIn_h, {-1.0f, 0.0f, 5.0f, 0.5f});
+    input.forward(secondFeatureIn_h, false, batchSize);
+    Tensor secondOutA_h = copyTensorToCpu(sinkA.getFeatureInput().value(), custom.getStreams()[0]);
+    expectAllClose(readCpuTensor(secondOutA_h), {-2.0f, 0.0f, 10.0f, 1.0f});
+
+    cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sinkA, &sinkB});
+}
+
+// TrainableLayer had a `compiled` member of its own that hid Layer's and was never set, so the "before compile only"
+// checks of its subclasses (CustomLayer's connections, replaceErrorOutput and declarePackedRowsInputs; Embedding's
+// ragged connections) never fired (log 70). With the member gone they read Layer's flag.
+TEST(CustomLayer, PackedRowsInputsCanOnlyBeDeclaredBeforeCompile) {
+    const uint64_t batchSize = 2;
+    const uint64_t features = 3;
+    TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
+
+    NetworkInput input(gpuPlacement, DataType::FP32, descriptor.getDimensions());
+    CustomLayer custom(buildSingleInputSingleOutputExpression(gpuPlacement), gpuPlacement, {}, true);
+    CountingPassthrough sink;
+
+    input.connectToNextLayer(&custom);
+    custom.connectToNextLayer(&sink);
+
+    EXPECT_NO_THROW(custom.declarePackedRowsInputs(std::vector<PackedRowsInputPort>{}));
+    compileAndInitialize({&input, &custom, &sink});
+    EXPECT_ANY_THROW(custom.declarePackedRowsInputs(std::vector<PackedRowsInputPort>{}));
+
+    cleanupLayers({&input, &custom, &sink});
+}
+
 }  // namespace

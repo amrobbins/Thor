@@ -93,7 +93,7 @@ class BatchNormalization::Builder {
         // parameters so initialization and save/load use the same ParameterSpecification machinery as other trainable layers.
         const std::vector<uint64_t>& inputDims = batchNormalization.featureInputs.front().getDimensions();
         THOR_THROW_IF_FALSE(!inputDims.empty());
-        const uint64_t channelCount = inputDims.front();
+        const uint64_t channelCount = inputDims.back();  // channels-last: [C], [H, W, C] or [D, H, W, C]
 
         std::shared_ptr<Initializer> weightsInitializer = UniformRandom::Builder().minValue(1.0f).maxValue(1.0f).build();
         ParameterSpecification::Builder weightsBuilder;

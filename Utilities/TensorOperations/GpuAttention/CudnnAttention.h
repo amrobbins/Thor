@@ -15,6 +15,15 @@
 
 namespace ThorImplementation {
 
+// THOR_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE=1 lifts Thor's guards on cuDNN attention configurations Thor
+// does not support yet, so a probe can ask cuDNN what it accepts. The descriptor here, the expression front end, the
+// equation compiler and AutoDiff all read this one switch. Tests and benchmarks that probe set it themselves; their
+// THOR_RUN_EXPERIMENTAL_... variables say only whether such a test runs.
+[[nodiscard]] bool experimentalCudnnAttentionSupportSurfaceProbeEnabled();
+// THOR_EXPERIMENTAL_CUDNN_RAGGED_BIAS_BACKWARD=1, or the switch above: lifts the guard on a ragged attention's score
+// bias in backward.
+[[nodiscard]] bool experimentalCudnnRaggedBiasBackwardProbeEnabled();
+
 // Ragged SDPA converts canonical per-row boundaries to the sequence-length and
 // element-offset metadata consumed by cuDNN.
 inline constexpr RaggedPartitionRequirement kCudnnRaggedAttentionPartitionRequirement =

@@ -121,7 +121,7 @@ TEST(BatchNormalizationApi, BuilderRegistersAndInitializesAllPersistentState) {
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
-                                  .dimensions({channels, 2, 2})
+                                  .dimensions({2, 2, channels})
                                   .dataType(DataType::FP16)
                                   .build();
     Api::BatchNormalization batchNorm = Api::BatchNormalization::Builder()
@@ -175,7 +175,7 @@ TEST(BatchNormalizationApi, PlacedSaveLoadRoundTripRestoresParametersAndRunningS
         Api::NetworkInput input = Api::NetworkInput::Builder()
                                       .network(network)
                                       .name("input")
-                                      .dimensions({channels, 2, 2})
+                                      .dimensions({2, 2, channels})
                                       .dataType(DataType::FP32)
                                       .build();
         Api::BatchNormalization batchNorm = Api::BatchNormalization::Builder()
