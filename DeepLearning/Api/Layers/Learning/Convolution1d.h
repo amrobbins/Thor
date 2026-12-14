@@ -56,15 +56,22 @@ class Convolution1d : public TrainableLayer {
     bool getUseRagged() const { return raggedFeatureInput.has_value(); }
     std::optional<RaggedTensor> getRaggedFeatureInput() const { return raggedFeatureInput; }
     std::optional<RaggedTensor> getRaggedFeatureOutput() const { return raggedFeatureOutput; }
+    // The layer is channels last: a dense feature input is [W, C] per example and its output [W_out, K]; a ragged one's
+    // values are [M, C]. Dense weights are [K, R, C / groups].
+    //
     // Whether the layer runs on Thor's direct kernels (one launch per direction, bias and activation in the same launch)
     // rather than the library. Rule T: in FP16, BF16 or FP32, within the kernels' limits, with an activation and
-    // epilogue that are pointwise in the convolution's value (no epilogue inputs):
-    //   - depthwise convolutions (groups == input channels == output channels), dense or ragged: a dense one to 64 taps
-    //     (wider is the library's), a ragged one to 4,096 (past 64 on kernels that read the filter by tap instead of
-    //     holding it, DirectConv1d::isWide);
-    //   - dense convolutions with up to 8 channels a group in and out and at most 28 taps (the larger channel count
-    //     times the kernel width: 7 taps at 4 channels, 3 at 8), where they run at 2 to 6 times cuDNN's rate
-    //     (DirectConv1d::directKernelsPreferred).
+    // epilogue that are pointwise in the convolution's value (no epilogue inputs), depthwise convolutions
+    // (groups == input channels == output channels) of up to 4,096 taps (past 64 on kernels that read the filter by tap
+    // instead of holding it, DirectConv1d::isWide):
+    //   - ragged, causal or same;
+    //   - dense at stride 1 with a padding that keeps the width (causal or same): N uniform rows to the same kernels,
+    //     or the dense channels-last kernels;
+    //   - dense at another stride or padding (valid, explicit, same or causal under a stride): the dense channels-last
+    //     kernels, up to 32 taps and where the stride and the dilation share no factor
+    //     (DirectConv1d::denseDepthwiseCovers).
+    // Every other dense convolution (channel mixing, groups, a stride and a dilation with a common factor, more than 32
+    // taps at a stride or a width that changes) is cuDNN's.
     bool usesDirectKernel() const { return directKernelEpilogue().has_value(); }
     // Whether the layer is a ragged channel-mixing convolution that runs as one GEMM on the packed values and a fold
     // (RaggedExpression::mixConv1d): every group count but depthwise on a ragged input in FP16, BF16 or FP32, within
@@ -82,7 +89,6 @@ class Convolution1d : public TrainableLayer {
     std::vector<uint64_t> getWeightsShape() const;
 
     std::string getLayerType() const override { return "Convolution1d"; }
-    std::string getLayerVersion() const override { return "1.0.0"; }
 
     nlohmann::json serialize(thor_file::TarWriter &archiveWriter,
                              Stream stream,
@@ -145,7 +151,7 @@ class Convolution1d : public TrainableLayer {
     int getConnectionType(Tensor connectingTensor) const override;
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getOffsets())
+        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::HOST_EXTENT |
                    ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);

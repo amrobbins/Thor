@@ -130,7 +130,7 @@ class RMSNorm : public TrainableLayer {
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
         for (const RaggedTensor& ragged : raggedFeatureInputs) {
-            if (inputTensor == ragged.getOffsets()) {
+            if (inputTensor == ragged.getRowPartitionToken()) {
                 return epilogue.has_value()
                     ? ThorImplementation::RaggedPartitionRequirement::HOST_EXTENT |
                           ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT

@@ -1,5 +1,6 @@
 #include "Utilities/TensorOperations/Embedding/EmbeddingKernels.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
+#include "Utilities/CudaDriver/LoadedCudaModule.h"
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/ScopedGpu.h"
@@ -37,22 +38,13 @@ namespace ThorImplementation {
 
 struct GeneratedEmbeddingKernel {
     std::string cache_key;
-    CUmodule module = nullptr;
+    LoadedCudaModule module;
     CUfunction kernel = nullptr;
     int device_num = 0;
 
     GeneratedEmbeddingKernel() = default;
     GeneratedEmbeddingKernel(const GeneratedEmbeddingKernel&) = delete;
     GeneratedEmbeddingKernel& operator=(const GeneratedEmbeddingKernel&) = delete;
-
-    ~GeneratedEmbeddingKernel() {
-        if (module != nullptr) {
-            try {
-                CU_CHECK(cuModuleUnload(module));
-            } catch (...) {
-            }
-        }
-    }
 };
 
 struct PreparedEmbeddingForward {
@@ -991,8 +983,8 @@ std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingExactKernel(D
     {
         // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
         ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
-        CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
-        CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, "embedding_lookup"));
+        compiled->module = LoadedCudaModule::load(cubin, deviceNum);
+        compiled->kernel = compiled->module.function("embedding_lookup");
     }
 
     insertGeneratedEmbeddingKernel(cacheKey, compiled);
@@ -1049,8 +1041,8 @@ std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingTinyKernel(Da
     {
         // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
         ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
-        CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
-        CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, "embedding_lookup"));
+        compiled->module = LoadedCudaModule::load(cubin, deviceNum);
+        compiled->kernel = compiled->module.function("embedding_lookup");
     }
 
     insertGeneratedEmbeddingKernel(cacheKey, compiled);

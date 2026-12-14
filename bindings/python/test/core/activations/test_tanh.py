@@ -17,8 +17,5 @@ def test_tanh_rejects_unexpected_args():
         thor.activations.Tanh(alpha=1.0)
 
 
-def test_tanh_is_activation_subclass_if_exposed():
-    Activation = getattr(thor.activations, "Activation", None)
-    if Activation is None:
-        pytest.skip("thor.activations.Activation not exposed in Python")
-    assert isinstance(thor.activations.Tanh(), Activation)
+def test_tanh_is_activation_subclass():
+    assert isinstance(thor.activations.Tanh(), thor.activations.Activation)

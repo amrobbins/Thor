@@ -187,10 +187,7 @@ TopologyRun trainTopology(const std::string& name, const Topology& topology, boo
     run.fcIds = builder.fcIds;
     run.normIds = builder.normIds;
 
-    std::vector<Event> initDone;
-    run.placed = network.place(kBatch, initDone, false, std::vector<int32_t>{0}, 1);
-    for (Event& event : initDone)
-        event.synchronize();
+    run.placed = network.place(kBatch, false, std::vector<int32_t>{0}, 1);
     Stream stream(0);
     uint64_t salt = 0;
     for (uint64_t id : parameterLayerIds(run)) {
@@ -378,10 +375,7 @@ TEST(BackwardTensorPool, ChainOfFullyConnectedLayersAlternatesBetweenTwoBuffers)
     Thor::NetworkOutput::Builder().network(network).name("loss").inputTensor(loss.getLoss()).dataType(fp32).build();
     (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-3f).decay(0.0f).momentum(0.9f).build();
 
-    std::vector<Event> initDone;
-    std::shared_ptr<Thor::PlacedNetwork> placed = network.place(8, initDone, false, std::vector<int32_t>{0}, 1);
-    for (Event& event : initDone)
-        event.synchronize();
+    std::shared_ptr<Thor::PlacedNetwork> placed = network.place(8, false, std::vector<int32_t>{0}, 1);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
 
     // dX of hidden layers 1..5 (layer 0's upstream is the network input, which takes no gradient).

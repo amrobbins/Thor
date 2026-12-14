@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "cuda.h"
 #include "cuda_runtime.h"
@@ -53,6 +54,15 @@ class Event {
     [[nodiscard]] bool usesBlockingSync() const;
 
     void synchronize();
+
+    // Waits for every one of `events`, carrying on past one whose wait fails, so that whatever the events guard is not
+    // released while work they mark may still run. For release and teardown paths that cannot throw. Returns whether
+    // every wait succeeded.
+    static bool synchronizeEachNoThrow(std::vector<Event> &events) noexcept;
+
+    // True when the work this event marks has completed, false when it has not yet. Any other status is a device error
+    // (often from earlier asynchronous work) and is thrown, as synchronize() throws it; it is not cleared.
+    [[nodiscard]] bool query();
 
     float synchronizeAndReportElapsedTimeInMilliseconds(Event startEvent);
 

@@ -244,6 +244,9 @@ class IndexedBatchAssembler {
                       IndexedReadyBatch &readyBatch);
     void returnBuffers(const std::map<std::string, ThorImplementation::Tensor> &tensors,
                        const std::map<std::string, ThorImplementation::RaggedTensor> &raggedTensors);
+    // Fails the assembler from outside, as a worker failure does: the first failure is kept, and acquireBatch (including
+    // one already waiting) and returnBuffers throw it. For an owner that lost buffers, which would never come back.
+    void fail(std::exception_ptr failure);
 
    private:
     std::shared_ptr<IndexedDatasetReader> reader;

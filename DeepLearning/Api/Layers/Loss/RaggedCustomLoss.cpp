@@ -42,30 +42,6 @@ uint64_t placementBytes(const RaggedTensor& tensor, uint32_t batchSize) {
     return logicalBytes * batchSize;
 }
 
-// The common reader already validates historical IDs, dtypes and trailing
-// geometry against their canonical graph owners. Current-format references
-// additionally assert the exact logical dimensions and field set.
-void validateCanonicalReference(const json& serialized, const RaggedTensor& reconstructed) {
-    if (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(serialized, "RaggedCustomLoss") !=
-        SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL) return;
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(serialized) ||
-        serialized.at("ragged_rank").get<uint32_t>() != 1 ||
-        serialized.at("max_values_per_row").get<uint64_t>() != reconstructed.getMaxValuesPerRow()) {
-        throw runtime_error("RaggedCustomLoss canonical input reference has invalid semantic geometry.");
-    }
-    const auto checkTensor = [](const json& j, const Tensor& actual) {
-        if (!j.is_object() || j.size() != 4 ||
-            j.at("version").get<string>() != "1.0.0" ||
-            j.at("id").get<uint64_t>() != actual.getOriginalId() ||
-            j.at("dimensions").get<vector<uint64_t>>() != actual.getDimensions() ||
-            j.at("data_type").get<DataType>() != actual.getDataType()) {
-            throw runtime_error("RaggedCustomLoss canonical input disagrees with its graph tensor.");
-        }
-    };
-    checkTensor(serialized.at("values"), reconstructed.getValues());
-    checkTensor(serialized.at("offsets"), reconstructed.getRowPartitionToken());
-}
-
 void requireSamePartitionAndShape(const RaggedTensor& predictions, const RaggedTensor& labels) {
     if (!predictions.isInitialized() || !labels.isInitialized())
         throw invalid_argument("RaggedCustomLoss predictions and labels must be initialized RaggedTensor objects.");
@@ -114,14 +90,12 @@ void requireExampleWeightsCompatible(const RaggedTensor& predictions,
 }  // namespace
 
 RaggedCustomLoss::RaggedCustomLoss(ThorImplementation::DynamicExpression lossExpression,
-                                   ThorImplementation::DynamicExpression gradientExpression)
+                                   optional<ThorImplementation::DynamicExpression> gradientExpression)
     : lossExpression(std::move(lossExpression)), gradientExpression(std::move(gradientExpression)) {}
 
 RaggedCustomLoss RaggedCustomLoss::Builder::build() {
-    if (!_network.has_value() || !_lossExpression.has_value() || !_gradientExpression.has_value() || !_predictions.has_value() ||
-        !_labels.has_value()) {
-        throw runtime_error("RaggedCustomLoss requires network, expressions, predictions, and labels.");
-    }
+    if (!_network.has_value() || !_lossExpression.has_value() || !_predictions.has_value() || !_labels.has_value())
+        throw runtime_error("RaggedCustomLoss requires network, loss expression, predictions, and labels.");
 
     requireSamePartitionAndShape(_predictions.value(), _labels.value());
     ThorImplementation::RegressionLossDType::validatePredictionsDType(
@@ -132,10 +106,10 @@ RaggedCustomLoss RaggedCustomLoss::Builder::build() {
         ThorImplementation::RegressionLossDType::defaultLossDType(_predictions->getValuesDataType()));
     ThorImplementation::RegressionLossDType::validateLossDType("RaggedCustomLoss", lossDataType);
 
-    RaggedCustomLoss layer(_lossExpression.value(), _gradientExpression.value());
+    RaggedCustomLoss layer(_lossExpression.value(), _gradientExpression);
     layer.raggedPredictions = _predictions.value();
     layer.raggedLabels = _labels.value();
-    if (_secondaryInputs.size() != _secondaryInputNames.size() || _secondaryInputs.size() != _secondaryGradientNames.size())
+    if (_secondaryInputs.size() != _secondaryInputNames.size())
         throw runtime_error("RaggedCustomLoss secondary input metadata is inconsistent.");
     for (size_t i = 0; i < _secondaryInputs.size(); ++i) {
         requireSecondaryCompatible(layer.raggedPredictions, layer.raggedLabels, _secondaryInputs[i]);
@@ -144,7 +118,6 @@ RaggedCustomLoss RaggedCustomLoss::Builder::build() {
                 throw invalid_argument("RaggedCustomLoss secondary differentiable inputs must use distinct values tensors.");
         layer.raggedSecondaryInputs.push_back(_secondaryInputs[i]);
         layer.secondaryInputNames.push_back(_secondaryInputNames[i]);
-        layer.secondaryGradientNames.push_back(_secondaryGradientNames[i]);
     }
     if (_exampleWeights.has_value()) {
         requireExampleWeightsCompatible(layer.raggedPredictions, layer.raggedLabels, layer.raggedSecondaryInputs, _exampleWeights.value());
@@ -160,7 +133,6 @@ RaggedCustomLoss RaggedCustomLoss::Builder::build() {
     layer.predictionsName = _predictionsName;
     layer.labelsName = _labelsName;
     layer.lossName = _lossName;
-    layer.gradientName = _gradientName;
 
     Tensor rawLossValues(lossDataType, layer.raggedPredictions.getValuesDimensions());
     layer.raggedRawLoss = layer.raggedPredictions.withValues(rawLossValues);
@@ -177,7 +149,7 @@ int RaggedCustomLoss::getConnectionType(Tensor connectingTensor) const {
         return static_cast<int>(ThorImplementation::RaggedCustomLoss::InputConnection::PREDICTIONS);
     if (connectingTensor == raggedLabels.getValues())
         return static_cast<int>(ThorImplementation::RaggedCustomLoss::InputConnection::LABELS);
-    if (connectingTensor == raggedPredictions.getOffsets())
+    if (connectingTensor == raggedPredictions.getRowPartitionToken())
         return static_cast<int>(ThorImplementation::RaggedCustomLoss::InputConnection::OFFSETS);
     if (raggedExampleWeights.has_value() && connectingTensor == raggedExampleWeights->getValues())
         return static_cast<int>(ThorImplementation::RaggedCustomLoss::InputConnection::EXAMPLE_WEIGHTS);
@@ -193,7 +165,7 @@ int RaggedCustomLoss::getConnectionType(Tensor connectingTensor) const {
 optional<string> RaggedCustomLoss::getInputPortName(const Tensor& inputTensor) const {
     if (inputTensor == raggedPredictions.getValues()) return predictionsName;
     if (inputTensor == raggedLabels.getValues()) return labelsName;
-    if (inputTensor == raggedPredictions.getOffsets()) return "offsets";
+    if (inputTensor == raggedPredictions.getRowPartitionToken()) return "offsets";
     if (raggedExampleWeights.has_value() && inputTensor == raggedExampleWeights->getValues()) return exampleWeightsName;
     for (size_t i = 0; i < raggedSecondaryInputs.size(); ++i)
         if (inputTensor == raggedSecondaryInputs[i].getValues()) return secondaryInputNames[i];
@@ -255,7 +227,7 @@ shared_ptr<ThorImplementation::Layer> RaggedCustomLoss::stamp(ThorImplementation
     const ThorImplementation::RaggedTensorDescriptor physicalDescriptor =
         SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(
             *connected, drivingLayer, "RaggedCustomLoss",
-            connectingApiTensor == raggedPredictions.getOffsets());
+            connectingApiTensor == raggedPredictions.getRowPartitionToken());
     const uint64_t runtimeBatch = physicalDescriptor.getBatchSize();
     const uint64_t runtimeCapacity = physicalDescriptor.getMaxTotalValues();
     if (runtimeBatch == 0 || runtimeBatch > numeric_limits<uint32_t>::max() ||
@@ -270,12 +242,10 @@ shared_ptr<ThorImplementation::Layer> RaggedCustomLoss::stamp(ThorImplementation
                                                                        predictionsName,
                                                                        labelsName,
                                                                        lossName,
-                                                                       gradientName,
                                                                        lossDataType,
                                                                        lossWeight,
                                                                        raggedExampleWeights.has_value() ? optional<string>(exampleWeightsName) : nullopt,
-                                                                       secondaryInputNames,
-                                                                       secondaryGradientNames);
+                                                                       secondaryInputNames);
     physical->setConstructForInferenceOnly(inferenceOnly);
     physical->setName(getLayerType());
     return physical;
@@ -284,25 +254,26 @@ shared_ptr<ThorImplementation::Layer> RaggedCustomLoss::stamp(ThorImplementation
 json RaggedCustomLoss::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
     auto serializedLossDefinition = lossExpression.getSerializedDefinition();
-    auto serializedGradientDefinition = gradientExpression.getSerializedDefinition();
-    if (serializedLossDefinition == nullptr || serializedGradientDefinition == nullptr) {
+    auto serializedGradientDefinition =
+        gradientExpression.has_value() ? gradientExpression.value().getSerializedDefinition() : nullptr;
+    if (serializedLossDefinition == nullptr || (gradientExpression.has_value() && serializedGradientDefinition == nullptr))
         throw runtime_error("RaggedCustomLoss expressions must be serialization-backed ExpressionDefinitions.");
-    }
 
     json j{{"factory", Layer::Factory::Loss.value()},
-           {"version", "1.1.0"},
+           {"version", "1.0.0"},
            {"layer_type", "ragged_custom_loss"},
            {"loss_shape", LossShape::RAW},
            {"loss_data_type", lossDataType},
            {"predictions_name", predictionsName},
            {"labels_name", labelsName},
            {"loss_name", lossName},
-           {"gradient_name", gradientName},
            {"ragged_predictions", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedPredictions)},
            {"ragged_labels", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedLabels)},
            {"ragged_raw_loss", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedRawLoss)},
-           {"loss_expression", serializedLossDefinition->architectureJson()},
-           {"gradient_expression", serializedGradientDefinition->architectureJson()}};
+           {"loss_expression", serializedLossDefinition->architectureJson()}};
+    // Present exactly when the gradients are supplied rather than derived by autodiff.
+    if (gradientExpression.has_value())
+        j["gradient_expression"] = serializedGradientDefinition->architectureJson();
     if (raggedExampleWeights.has_value()) {
         j["example_weights_name"] = exampleWeightsName;
         j["ragged_example_weights"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedExampleWeights.value());
@@ -312,16 +283,8 @@ json RaggedCustomLoss::architectureJson() const {
         for (size_t i = 0; i < raggedSecondaryInputs.size(); ++i) {
             j["ragged_secondary_inputs"].push_back({
                 {"input_name", secondaryInputNames[i]},
-                {"gradient_name", secondaryGradientNames[i]},
                 {"tensor", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedSecondaryInputs[i])},
             });
-        }
-        // Preserve the original one-secondary fields for old readers when there is exactly one.
-        if (raggedSecondaryInputs.size() == 1) {
-            j["secondary_input_name"] = secondaryInputNames.front();
-            j["secondary_gradient_name"] = secondaryGradientNames.front();
-            j["ragged_secondary_input"] =
-                SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedSecondaryInputs.front());
         }
     }
     ThorImplementation::addLossWeightToJson(j, lossWeight);
@@ -330,7 +293,7 @@ json RaggedCustomLoss::architectureJson() const {
 
 void RaggedCustomLoss::deserialize(const json& j, Network* network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in RaggedCustomLoss::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "ragged_custom_loss")
         throw runtime_error("Layer type mismatch in RaggedCustomLoss::deserialize: " + j.at("layer_type").get<string>());
@@ -338,44 +301,27 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
         throw runtime_error("Serialized RaggedCustomLoss must report raw loss.");
 
     RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "RaggedCustomLoss");
-    validateCanonicalReference(j.at("ragged_predictions"), predictions);
     RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "RaggedCustomLoss");
-    validateCanonicalReference(j.at("ragged_labels"), labels);
     requireSamePartitionAndShape(predictions, labels);
     vector<RaggedTensor> secondaryInputs;
     vector<string> secondaryInputNames;
-    vector<string> secondaryGradientNames;
     if (j.contains("ragged_secondary_inputs")) {
-        if (j.at("ragged_secondary_inputs").size() == 1 &&
-            j.contains("ragged_secondary_input") &&
-            j.at("ragged_secondary_input") != j.at("ragged_secondary_inputs").at(0).at("tensor")) {
-            throw runtime_error("RaggedCustomLoss secondary aliases must preserve the same tensor reference.");
-        }
+        if (!j.at("ragged_secondary_inputs").is_array() || j.at("ragged_secondary_inputs").empty())
+            throw runtime_error("Serialized RaggedCustomLoss ragged_secondary_inputs must be a non-empty array.");
         for (const json& serializedSecondary : j.at("ragged_secondary_inputs")) {
             RaggedTensor secondary =
                 SegmentedPrimitiveDetail::reconstructInput(serializedSecondary.at("tensor"), network, "RaggedCustomLoss");
-            validateCanonicalReference(serializedSecondary.at("tensor"), secondary);
             requireSecondaryCompatible(predictions, labels, secondary);
             for (const RaggedTensor& existing : secondaryInputs)
                 if (existing.getValues() == secondary.getValues())
                     throw runtime_error("Serialized RaggedCustomLoss secondary inputs must use distinct values tensors.");
             secondaryInputs.push_back(secondary);
             secondaryInputNames.push_back(serializedSecondary.at("input_name").get<string>());
-            secondaryGradientNames.push_back(serializedSecondary.at("gradient_name").get<string>());
         }
-    } else if (j.contains("ragged_secondary_input")) {
-        RaggedTensor secondary =
-            SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_secondary_input"), network, "RaggedCustomLoss");
-        validateCanonicalReference(j.at("ragged_secondary_input"), secondary);
-        requireSecondaryCompatible(predictions, labels, secondary);
-        secondaryInputs.push_back(secondary);
-        secondaryInputNames.push_back(j.value("secondary_input_name", string("secondary_input")));
-        secondaryGradientNames.push_back(j.value("secondary_gradient_name", secondaryInputNames.front() + "_grad"));
     }
     optional<RaggedTensor> exampleWeights;
     if (j.contains("ragged_example_weights")) {
         exampleWeights = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_example_weights"), network, "RaggedCustomLoss");
-        validateCanonicalReference(j.at("ragged_example_weights"), exampleWeights.value());
         requireExampleWeightsCompatible(predictions, labels, secondaryInputs, exampleWeights.value());
     }
     ThorImplementation::RegressionLossDType::validatePredictionsDType(
@@ -385,11 +331,9 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
     const DataType serializedLossDType = j.at("loss_data_type").get<DataType>();
     ThorImplementation::RegressionLossDType::validateLossDType("RaggedCustomLoss", serializedLossDType);
 
-    const json& rawJson = j.at("ragged_raw_loss");
-    SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-        rawJson, j.at("ragged_predictions"), predictions, "RaggedCustomLoss");
+    // The raw loss keeps the predictions' row partition and owns its values.
     Tensor rawValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(
-        rawJson, predictions, "RaggedCustomLoss");
+        j.at("ragged_raw_loss"), predictions, "RaggedCustomLoss");
     const uint64_t rawId = rawValues.getOriginalId();
     if (rawId == predictions.getValues().getOriginalId() ||
         rawId == labels.getValues().getOriginalId() ||
@@ -400,14 +344,6 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
         if (rawId == secondary.getValues().getOriginalId())
             throw runtime_error("RaggedCustomLoss raw output aliases a differentiable input tensor.");
     }
-    if (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(rawJson, "RaggedCustomLoss") ==
-        SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL &&
-        (rawJson.at("offsets").at("version").get<string>() != "1.0.0" ||
-         rawJson.at("offsets").at("dimensions").get<vector<uint64_t>>() != predictions.getOffsetsDimensions() ||
-         rawJson.at("offsets").at("data_type").get<DataType>() != predictions.getOffsetsDataType())) {
-        throw runtime_error("RaggedCustomLoss raw output must retain the canonical partition token.");
-    }
-
     if (rawValues.getDimensions() != predictions.getValuesDimensions() ||
         rawValues.getDataType() != serializedLossDType) {
         throw runtime_error("RaggedCustomLoss serialized raw loss values do not match prediction geometry/loss dtype.");
@@ -418,23 +354,26 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
         network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
         network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : string{},
         network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : string{});
-    ThorImplementation::ExpressionDefinition gradientDefinition = ThorImplementation::ExpressionDefinition::deserialize(
-        j.at("gradient_expression"),
-        network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
-        network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : string{},
-        network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : string{});
+    optional<ThorImplementation::DynamicExpression> gradientExpression;
+    if (j.contains("gradient_expression")) {
+        gradientExpression = ThorImplementation::DynamicExpression::fromExpressionDefinition(
+            ThorImplementation::ExpressionDefinition::deserialize(
+                j.at("gradient_expression"),
+                network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
+                network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : string{},
+                network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : string{}));
+    }
 
     RaggedCustomLoss layer(ThorImplementation::DynamicExpression::fromExpressionDefinition(lossDefinition),
-                           ThorImplementation::DynamicExpression::fromExpressionDefinition(gradientDefinition));
+                           std::move(gradientExpression));
     layer.raggedPredictions = predictions;
     layer.raggedLabels = labels;
     layer.raggedSecondaryInputs = secondaryInputs;
     layer.secondaryInputNames = secondaryInputNames;
-    layer.secondaryGradientNames = secondaryGradientNames;
     layer.raggedExampleWeights = exampleWeights;
     if (exampleWeights.has_value()) {
         layer.exampleWeightsTensor = exampleWeights->getValues();
-        layer.exampleWeightsName = j.value("example_weights_name", string("example_weights"));
+        layer.exampleWeightsName = j.at("example_weights_name").get<string>();
     }
     layer.raggedRawLoss = predictions.withValues(rawValues);
     layer.predictionsTensor = predictions.getValues();
@@ -444,10 +383,9 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
     layer.lossShape = LossShape::RAW;
     layer.lossDataType = serializedLossDType;
     layer.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    layer.predictionsName = j.value("predictions_name", string("predictions"));
-    layer.labelsName = j.value("labels_name", string("labels"));
-    layer.lossName = j.value("loss_name", string("loss"));
-    layer.gradientName = j.value("gradient_name", layer.predictionsName + "_grad");
+    layer.predictionsName = j.at("predictions_name").get<string>();
+    layer.labelsName = j.at("labels_name").get<string>();
+    layer.lossName = j.at("loss_name").get<string>();
     layer.network = network;
     layer.initialized = true;
     layer.addToNetwork(network);

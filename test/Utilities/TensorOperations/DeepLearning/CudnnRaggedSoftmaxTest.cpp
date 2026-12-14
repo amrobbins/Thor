@@ -119,7 +119,7 @@ CudnnRaggedSoftmaxDescriptor descriptor(CudnnRaggedSoftmaxKind kind,
     d.trailingDimensions = std::move(trailing);
     d.dataType = dtype;
     d.kind = kind;
-    d.debugName = "r11a1_fixed_function";
+    d.debugName = "fixed_function";
     return d;
 }
 
@@ -147,7 +147,7 @@ TEST(CudnnRaggedSoftmaxDescriptor, RejectsMissingTrailingAxisUnsupportedDtypeAnd
     EXPECT_THROW(tooLarge.validate(), invalid_argument);
 }
 
-TEST(CudnnRaggedSoftmaxR11A1, ExactPrefixSoftmaxForwardBackwardLeavesInactiveCapacityUntouched) {
+TEST(CudnnRaggedSoftmaxExecution, ExactPrefixSoftmaxForwardBackwardLeavesInactiveCapacityUntouched) {
     if (cudaDeviceCount() < 1) GTEST_SKIP() << "CUDA device is required.";
 
     Stream stream(0);
@@ -189,7 +189,7 @@ TEST(CudnnRaggedSoftmaxR11A1, ExactPrefixSoftmaxForwardBackwardLeavesInactiveCap
     expectNearPrefixAndSentinel(actualDx, expectedDx, 12, dxSentinel, 5.0e-5f);
 }
 
-TEST(CudnnRaggedSoftmaxR11A1, LogSoftmaxHigherTrailingRankUsesFinalAxisOnly) {
+TEST(CudnnRaggedSoftmaxExecution, LogSoftmaxHigherTrailingRankUsesFinalAxisOnly) {
     if (cudaDeviceCount() < 1) GTEST_SKIP() << "CUDA device is required.";
 
     Stream stream(0);
@@ -226,7 +226,7 @@ TEST(CudnnRaggedSoftmaxR11A1, LogSoftmaxHigherTrailingRankUsesFinalAxisOnly) {
     expectNearPrefixAndSentinel(actualDx, expectedDx, 24, -61.0f, 7.5e-5f);
 }
 
-TEST(CudnnRaggedSoftmaxR11A1, SamePreparedStateSupportsShortLongShortWithoutRuntimePlanConstruction) {
+TEST(CudnnRaggedSoftmaxExecution, SamePreparedStateSupportsShortLongShortWithoutRuntimePlanConstruction) {
     if (cudaDeviceCount() < 1) GTEST_SKIP() << "CUDA device is required.";
 
     Stream stream(0);
@@ -255,7 +255,7 @@ TEST(CudnnRaggedSoftmaxR11A1, SamePreparedStateSupportsShortLongShortWithoutRunt
     }
 }
 
-TEST(CudnnRaggedSoftmaxR11A1, AllEmptyIsTrueNoOpAndOversizedActiveCountIsRejected) {
+TEST(CudnnRaggedSoftmaxExecution, AllEmptyIsTrueNoOpAndOversizedActiveCountIsRejected) {
     if (cudaDeviceCount() < 1) GTEST_SKIP() << "CUDA device is required.";
 
     Stream stream(0);
@@ -287,7 +287,7 @@ TEST(CudnnRaggedSoftmaxR11A1, AllEmptyIsTrueNoOpAndOversizedActiveCountIsRejecte
                  invalid_argument);
 }
 
-TEST(CudnnRaggedSoftmaxR11A1, Fp16Bf16AndFp32ForwardBackwardAreQualified) {
+TEST(CudnnRaggedSoftmaxExecution, Fp16Bf16AndFp32ForwardBackwardAreQualified) {
     if (cudaDeviceCount() < 1) GTEST_SKIP() << "CUDA device is required.";
 
     Stream stream(0);

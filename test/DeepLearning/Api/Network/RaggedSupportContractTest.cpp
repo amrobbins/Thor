@@ -37,44 +37,20 @@ constexpr uint32_t kBatchSize = 2;
 constexpr uint64_t kMaxTotalValues = 6;
 constexpr uint64_t kWidth = 2;
 
-// Old model grammars must be tested as archived input, not by constructing a
-// fictitious fixed-batch API tensor in the current graph. Build a valid graph,
-// then write a test-only archive with the historical packed source dimensions
-// and 1.1 boundary field names. This is not a production JSON rewrite path.
-Api::RaggedTensor makeHistoricalPhysicalBoundary(Api::Network& network,
-                                                 const std::string& name,
-                                                 DataType offsetsType,
-                                                 std::optional<uint64_t> semanticM) {
-    (void)semanticM;  // Missing-M is represented in the archived grammar below.
+Api::RaggedTensor makeBoundary(Api::Network& network, const std::string& name, DataType offsetsType) {
     return Api::RaggedNetworkInput::Builder()
         .network(network).name(name)
         .valuesDataType(DataType::FP32).offsetsDataType(offsetsType)
         .trailingDimensions({kWidth}).maxValuesPerRow(3).build();
 }
 
-void saveHistoricalBoundaryFixture(Api::Network& network,
-                                   const std::filesystem::path& archiveDir,
-                                   bool omitSemanticM = false) {
+// Writes the network's architecture JSON as an archive Network::load reads, optionally without the owners'
+// max_values_per_row.
+void saveBoundaryFixture(Api::Network& network,
+                         const std::filesystem::path& archiveDir,
+                         bool omitSemanticM = false) {
     nlohmann::json archive = network.architectureJson();
-    for (auto& layer : archive.at("layers")) {
-        if (layer.at("layer_type") != "network_input") continue;
-        const std::string name = layer.at("name").get<std::string>();
-        std::vector<uint64_t> physical;
-        if (name == "__thor_row_partition.tokens") physical = {kBatchSize + 1};
-        else if (name == "tokens.values" || name == "labels.values") physical = {kMaxTotalValues, kWidth};
-        else continue;
-        layer["dimensions"] = physical;
-        layer.at("feature_input")["dimensions"] = physical;
-        layer.at("feature_output")["dimensions"] = physical;
-    }
     for (auto& entry : archive.at("ragged_network_inputs")) {
-        entry["version"] = "1.1.0";  // Historical offsets_tensor_id grammar.
-        entry["batch_size"] = kBatchSize;
-        entry["max_total_values"] = kMaxTotalValues;
-        if (entry.contains("row_partition_token_tensor_id")) {
-            entry["offsets_tensor_id"] = entry.at("row_partition_token_tensor_id");
-            entry.erase("row_partition_token_tensor_id");
-        }
         if (omitSemanticM && !entry.contains("partition_input_name"))
             entry.erase("max_values_per_row");
     }
@@ -95,9 +71,7 @@ bool cudaAvailable() {
 }
 
 std::shared_ptr<Api::PlacedNetwork> placeIdentityRaggedNetwork(Api::Network& network) {
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(kBatchSize, initDoneEvents, /*inferenceOnly=*/true);
-    for (Event& event : initDoneEvents) event.synchronize();
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(kBatchSize, /*inferenceOnly=*/true);
     return placed;
 }
 
@@ -199,7 +173,7 @@ std::filesystem::path uniqueArchiveDir(const std::string& stem) {
 
 // The repository-level CMake qualification target deliberately runs this
 // disabled preflight with --gtest_also_run_disabled_tests. Individual
-// CUDA-backed tests may skip during ordinary development; the aggregate R11D
+// CUDA-backed tests may skip during ordinary development; the aggregate ragged
 // contract gate must not pass vacuously without a CUDA device.
 TEST(RaggedSupportContract, DISABLED_RequiresCudaDevice) {
     if (std::getenv("THOR_RAGGED_SUPPORT_GATE") == nullptr) {
@@ -303,23 +277,19 @@ TEST(RaggedSupportContract, SaveLoadDoesNotPersistRuntimeExtentAndLoadedModelAcc
 }
 
 
-// A test archive carrying the old fixed-boundary grammar, with an independently
-// serialized semantic M. Loading must ignore old B/total, recover [M,width] and
-// [1], and place independently at B=2 and B=7. No production JSON
-// rewriting or layer-specific compatibility mode is involved.
-TEST(RaggedSupportContract, RecoverableLegacyBoundaryImportsLogicalSourcesBeforeLayerLoad) {
-    if (!cudaAvailable()) GTEST_SKIP() << "CUDA device required for the cross-placement legacy boundary gate.";
+// A loaded boundary is logical [M,width] and [1], and places independently at B=2 and B=7.
+TEST(RaggedSupportContract, LoadedBoundaryIsLogicalAndPlacesAtTwoBatchSizes) {
+    if (!cudaAvailable()) GTEST_SKIP() << "CUDA device required for the cross-placement boundary gate.";
 
-    const std::string networkName = "ragged_legacy_logical_boundary_u1";
+    const std::string networkName = "ragged_logical_boundary_u1";
     const auto archiveDir = uniqueArchiveDir(networkName);
     std::filesystem::remove_all(archiveDir);
     try {
-        Api::Network historical(networkName);
-        const auto legacyInput = makeHistoricalPhysicalBoundary(
-            historical, "tokens", DataType::UINT64, /*semanticM=*/3);
+        Api::Network source(networkName);
+        const auto sourceInput = makeBoundary(source, "tokens", DataType::UINT64);
         (void)Api::RaggedNetworkOutput::Builder()
-            .network(historical).name("tokens_out").inputTensor(legacyInput).build();
-        saveHistoricalBoundaryFixture(historical, archiveDir);
+            .network(source).name("tokens_out").inputTensor(sourceInput).build();
+        saveBoundaryFixture(source, archiveDir);
 
         for (const uint32_t B : {2u, 7u}) {
             Api::Network restored(networkName);
@@ -336,10 +306,8 @@ TEST(RaggedSupportContract, RecoverableLegacyBoundaryImportsLogicalSourcesBefore
             ASSERT_EQ(outputs.size(), 1u);
             EXPECT_TRUE(boundary.front().raggedTensor.sharesPartitionWith(outputs.front().raggedTensor));
 
-            std::vector<Event> initDoneEvents;
-            auto placed = restored.place(B, initDoneEvents, /*inferenceOnly=*/true);
+            auto placed = restored.place(B, /*inferenceOnly=*/true);
             ASSERT_NE(placed, nullptr);
-            for (Event& event : initDoneEvents) event.synchronize();
             if (B == 2) runIdentityCase(*placed, DataType::UINT64, {0, 3, 6}, 100.0f);
             else runIdentityCase(*placed, DataType::UINT64,
                                  {0, 1, 1, 3, 3, 4, 5, 7}, 120.0f, B, B * 3u);
@@ -351,22 +319,21 @@ TEST(RaggedSupportContract, RecoverableLegacyBoundaryImportsLogicalSourcesBefore
     std::filesystem::remove_all(archiveDir);
 }
 
-TEST(RaggedSupportContract, HistoricalBoundaryWithoutIndependentSemanticMFailsExplicitly) {
-    const std::string networkName = "ragged_legacy_missing_m_u1";
+TEST(RaggedSupportContract, BoundaryWithoutSemanticMFailsExplicitly) {
+    const std::string networkName = "ragged_missing_m_u1";
     const auto archiveDir = uniqueArchiveDir(networkName);
     std::filesystem::remove_all(archiveDir);
     try {
-        Api::Network historical(networkName);
-        (void)makeHistoricalPhysicalBoundary(
-            historical, "tokens", DataType::UINT32, std::nullopt);
-        saveHistoricalBoundaryFixture(historical, archiveDir, /*omitSemanticM=*/true);
+        Api::Network source(networkName);
+        (void)makeBoundary(source, "tokens", DataType::UINT32);
+        saveBoundaryFixture(source, archiveDir, /*omitSemanticM=*/true);
 
         Api::Network restored(networkName);
         try {
             restored.load(archiveDir.string());
-            FAIL() << "Historical physical total must not be divided by old B to guess M";
+            FAIL() << "A ragged input boundary must carry its max_values_per_row";
         } catch (const std::runtime_error& error) {
-            EXPECT_NE(std::string(error.what()).find("Unrecoverable historical ragged boundary"),
+            EXPECT_NE(std::string(error.what()).find("has no max_values_per_row"),
                       std::string::npos) << error.what();
         }
     } catch (...) {
@@ -376,19 +343,18 @@ TEST(RaggedSupportContract, HistoricalBoundaryWithoutIndependentSemanticMFailsEx
     std::filesystem::remove_all(archiveDir);
 }
 
-TEST(RaggedSupportContract, LegacySharedBoundaryUsesOneLogicalPartitionAfterLoad) {
-    const std::string networkName = "ragged_legacy_shared_boundary_u1";
+TEST(RaggedSupportContract, SharedBoundaryUsesOneLogicalPartitionAfterLoad) {
+    const std::string networkName = "ragged_shared_boundary_u1";
     const auto archiveDir = uniqueArchiveDir(networkName);
     std::filesystem::remove_all(archiveDir);
     try {
-        Api::Network historical(networkName);
-        const auto source = makeHistoricalPhysicalBoundary(
-            historical, "tokens", DataType::UINT32, /*semanticM=*/3);
+        Api::Network network(networkName);
+        const auto source = makeBoundary(network, "tokens", DataType::UINT32);
         (void)Api::RaggedNetworkInput::Builder()
-            .network(historical).name("labels")
+            .network(network).name("labels")
             .valuesDataType(DataType::FP32)
             .trailingDimensions({kWidth}).partition(source).build();
-        saveHistoricalBoundaryFixture(historical, archiveDir);
+        saveBoundaryFixture(network, archiveDir);
 
         Api::Network restored(networkName);
         restored.load(archiveDir.string());

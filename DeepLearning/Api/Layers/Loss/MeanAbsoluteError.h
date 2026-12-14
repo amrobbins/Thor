@@ -7,7 +7,6 @@
 #include "DeepLearning/Api/Layers/Loss/LossShaper.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 #include "DeepLearning/Api/Network/Network.h"
-#include "DeepLearning/Implementation/Layers/Loss/MeanAbsoluteError.h"
 #include <optional>
 
 namespace Thor {
@@ -61,14 +60,12 @@ class MAE : public Loss {
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,
                                                      Thor::Tensor connectingApiTensor,
                                                      const bool inferenceOnly) const override {
-        // FIXME: How to prune backward then.
-        THOR_THROW_IF_FALSE(initialized);
-        THOR_THROW_IF_FALSE(connectingApiTensor == predictionsTensor || connectingApiTensor == labelsTensor);
-
-        std::shared_ptr<ThorImplementation::MeanAbsoluteError> meanAbsoluteError =
-            std::make_shared<ThorImplementation::MeanAbsoluteError>(lossDataType);
-
-        return meanAbsoluteError;
+        (void)placement;
+        (void)drivingLayer;
+        (void)drivingApiLayer;
+        (void)connectingApiTensor;
+        (void)inferenceOnly;
+        throw std::runtime_error("MAE is a compound API loss and should not be stamped directly.");
     }
 
     uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override {

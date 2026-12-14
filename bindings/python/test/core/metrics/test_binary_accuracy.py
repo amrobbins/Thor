@@ -46,7 +46,7 @@ def test_binary_accuracy_rejects_wrong_types():
         thor.metrics.BinaryAccuracy(net, preds, "not a tensor")
 
 
-def _r10o_cpu_tensor(values, dtype):
+def _cpu_tensor(values, dtype):
     import numpy as np
 
     values = np.asarray(values, dtype=thor.physical.numpy_dtypes.from_thor(dtype), order="C")
@@ -58,7 +58,7 @@ def _r10o_cpu_tensor(values, dtype):
 
 
 @pytest.mark.parametrize("offsets_dtype", [thor.DataType.uint32, thor.DataType.uint64])
-def test_r10o_binary_accuracy_constructs_from_same_partition_ragged_tokens(offsets_dtype):
+def test_binary_accuracy_constructs_from_same_partition_ragged_tokens(offsets_dtype):
     net = thor.Network(f"r10o_binary_api_{offsets_dtype}")
     predictions = thor.layers.RaggedNetworkInput(
         net,
@@ -84,8 +84,8 @@ def test_r10o_binary_accuracy_constructs_from_same_partition_ragged_tokens(offse
     assert metric.get_metric().get_data_type() == thor.DataType.fp32
 
 
-def test_r10o_binary_accuracy_rejects_different_ragged_partitions():
-    net = thor.Network("r10o_binary_partition_reject")
+def test_binary_accuracy_rejects_different_ragged_partitions():
+    net = thor.Network("ragged_binary_partition_reject")
     predictions = thor.layers.RaggedNetworkInput(
         net, "predictions", thor.DataType.fp32, [1],
         max_values_per_row=4,
@@ -104,7 +104,7 @@ def test_r10o_binary_accuracy_rejects_different_ragged_partitions():
     (thor.DataType.uint32, "uint32"),
     (thor.DataType.uint64, "uint64"),
 ])
-def test_r10o_binary_accuracy_uses_active_tokens_only(offsets_dtype, np_offsets_dtype):
+def test_binary_accuracy_uses_active_tokens_only(offsets_dtype, np_offsets_dtype):
     import numpy as np
 
     batch_size = 4
@@ -131,24 +131,24 @@ def test_r10o_binary_accuracy_uses_active_tokens_only(offsets_dtype, np_offsets_
     packed_labels[: len(active_labels)] = active_labels
     offsets_np = np.asarray([0, 2, 2, 5, 5], dtype=np.dtype(np_offsets_dtype))
     physical_predictions = thor.physical.PhysicalRaggedTensor(
-        _r10o_cpu_tensor(packed_predictions, thor.DataType.fp32),
-        _r10o_cpu_tensor(offsets_np, offsets_dtype),
+        _cpu_tensor(packed_predictions, thor.DataType.fp32),
+        _cpu_tensor(offsets_np, offsets_dtype),
         max_values_per_row=4,
     )
 
     outputs = placed.infer({
         "predictions": physical_predictions,
-        "labels": _r10o_cpu_tensor(packed_labels, thor.DataType.uint8),
+        "labels": _cpu_tensor(packed_labels, thor.DataType.uint8),
     })
     # Correct tokens: 0, 2, 3 => 3 / 5.
     assert float(outputs["accuracy"].numpy().reshape(-1)[0]) == pytest.approx(3.0 / 5.0, rel=1e-6, abs=1e-6)
 
 
 @pytest.mark.cuda
-def test_r10o_binary_accuracy_all_empty_reports_zero():
+def test_binary_accuracy_all_empty_reports_zero():
     import numpy as np
 
-    net = thor.Network("r10o_binary_all_empty")
+    net = thor.Network("ragged_binary_all_empty")
     predictions = thor.layers.RaggedNetworkInput(
         net, "predictions", thor.DataType.fp32, [1],
         max_values_per_row=4,
@@ -159,12 +159,12 @@ def test_r10o_binary_accuracy_all_empty_reports_zero():
     placed = net.place(3, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
 
     physical_predictions = thor.physical.PhysicalRaggedTensor(
-        _r10o_cpu_tensor(np.full((3 * 4, 1), np.nan, dtype=np.float32), thor.DataType.fp32),
-        _r10o_cpu_tensor(np.zeros(4, dtype=np.uint32), thor.DataType.uint32),
+        _cpu_tensor(np.full((3 * 4, 1), np.nan, dtype=np.float32), thor.DataType.fp32),
+        _cpu_tensor(np.zeros(4, dtype=np.uint32), thor.DataType.uint32),
         max_values_per_row=4,
     )
     outputs = placed.infer({
         "predictions": physical_predictions,
-        "labels": _r10o_cpu_tensor(np.full((3 * 4, 1), 255, dtype=np.uint8), thor.DataType.uint8),
+        "labels": _cpu_tensor(np.full((3 * 4, 1), 255, dtype=np.uint8), thor.DataType.uint8),
     })
     assert float(outputs["accuracy"].numpy().reshape(-1)[0]) == pytest.approx(0.0)

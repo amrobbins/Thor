@@ -3,7 +3,7 @@
 // The backward of a min or max scan in one kernel (ScanMinMaxBackward.h). It reads the scan's input x and the
 // gradient dy of the scan's output and writes dx, the gradient of x: each element's dy goes to the winner of its
 // prefix (the element its output was taken from), so dx[w] is the sum of dy over the run of elements whose winner is
-// w, and 0 for an element that never wins. Design and host model: plans/Thor_Scan_MinMax_Backward_Plan_2026-11-20.md.
+// w, and 0 for an element that never wins.
 //
 // It is the scan kernel's arg scan (SegmentedScanKernel.cuh) with a different last step, so its steps 1 to 4 are that
 // kernel's, on the same tiles, slots and published runs, and it is bitwise reproducible for the same reason:

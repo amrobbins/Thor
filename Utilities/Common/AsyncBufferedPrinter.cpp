@@ -1,5 +1,7 @@
 #include "Utilities/Common/AsyncBufferedPrinter.h"
 
+#include "Utilities/Common/NotifiedWait.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -52,12 +54,7 @@ void AsyncBufferedPrinter::write(std::string_view text, AsyncBufferedPrinterDest
         return;
     }
 
-    while (!closeRequested && queuedBytes > 0 && queuedBytes + bytesToQueue > options.maxQueuedBytes) {
-        requestSaturationWarningLocked();
-        workAvailable.notify_one();
-        spaceOrFlushAvailable.wait(lock, [&]() { return closeRequested || queuedBytes == 0 || queuedBytes + bytesToQueue <= options.maxQueuedBytes; });
-    }
-
+    waitForSpaceLocked(lock, bytesToQueue);
     if (closeRequested) {
         return;
     }
@@ -80,12 +77,7 @@ void AsyncBufferedPrinter::writeLine(std::string_view text, AsyncBufferedPrinter
         return;
     }
 
-    while (!closeRequested && queuedBytes > 0 && queuedBytes + bytesToQueue > options.maxQueuedBytes) {
-        requestSaturationWarningLocked();
-        workAvailable.notify_one();
-        spaceOrFlushAvailable.wait(lock, [&]() { return closeRequested || queuedBytes == 0 || queuedBytes + bytesToQueue <= options.maxQueuedBytes; });
-    }
-
+    waitForSpaceLocked(lock, bytesToQueue);
     if (closeRequested) {
         return;
     }
@@ -113,7 +105,22 @@ void AsyncBufferedPrinter::flush() {
     }
     flushRequested = true;
     workAvailable.notify_one();
-    spaceOrFlushAvailable.wait(lock, [&]() { return queuedBytes == 0 && !workerWriting; });
+    ThorImplementation::waitForNotification(spaceOrFlushAvailable, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
+        return queuedBytes == 0 && !workerWriting;
+    });
+}
+
+// Until bytesToQueue fit, or the queue is empty (a write larger than the queue goes in alone), or the printer closes.
+void AsyncBufferedPrinter::waitForSpaceLocked(std::unique_lock<std::mutex> &lock, std::size_t bytesToQueue) {
+    const auto hasSpace = [&]() {
+        return closeRequested || queuedBytes == 0 || queuedBytes + bytesToQueue <= options.maxQueuedBytes;
+    };
+    if (hasSpace()) {
+        return;
+    }
+    requestSaturationWarningLocked();
+    workAvailable.notify_one();
+    ThorImplementation::waitForNotification(spaceOrFlushAvailable, lock, ThorImplementation::kNotificationSafetyRecheckInterval, hasSpace);
 }
 
 void AsyncBufferedPrinter::close() {
@@ -127,6 +134,8 @@ void AsyncBufferedPrinter::close() {
         flushRequested = true;
     }
     workAvailable.notify_one();
+    // A writer waiting for space ends on closeRequested too.
+    spaceOrFlushAvailable.notify_all();
     if (worker.joinable()) {
         workerToJoin = std::move(worker);
     }
@@ -146,7 +155,9 @@ void AsyncBufferedPrinter::workerLoop() noexcept {
         {
             std::unique_lock<std::mutex> lock(mutex);
             if (!closeRequested && queuedBytes == 0 && !flushRequested && !saturationWarningRequested) {
-                workAvailable.wait(lock, [&]() { return closeRequested || queuedBytes > 0 || flushRequested || saturationWarningRequested; });
+                ThorImplementation::waitForNotification(workAvailable, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
+                    return closeRequested || queuedBytes > 0 || flushRequested || saturationWarningRequested;
+                });
             } else if (!closeRequested && queuedBytes > 0 && !flushRequested && !saturationWarningRequested && queuedBytes < options.flushBytes) {
                 workAvailable.wait_for(lock, options.flushInterval, [&]() {
                     return closeRequested || flushRequested || saturationWarningRequested || queuedBytes >= options.flushBytes;

@@ -42,12 +42,6 @@ uint64_t tensorNumel(const Impl::Tensor& tensor) {
 
 
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 void writeCpuTensor(Impl::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensorNumel(tensor), values.size());
@@ -398,10 +392,8 @@ PlacedConvolution3dFixture placeSingleConvolution3dNetwork(Api::Network& network
                                                            const Api::Convolution3d& apiConvolution,
                                                            uint32_t batchSize,
                                                            bool inferenceOnly) {
-    vector<Event> initDoneEvents;
     PlacedConvolution3dFixture fixture;
-    fixture.placedNetwork = network.place(batchSize, initDoneEvents, inferenceOnly);
-    synchronizeEvents(initDoneEvents);
+    fixture.placedNetwork = network.place(batchSize, inferenceOnly);
     EXPECT_NE(fixture.placedNetwork, nullptr);
     fixture.stampedNetwork = &fixture.placedNetwork->getStampedNetwork(0);
 
@@ -944,9 +936,9 @@ TEST(Convolution3dApi, ThreePassForwardBackwardWithSgdUpdatesWeightsAndBiases) {
 
         Impl::Tensor errorOutputHost = copyTensorToCpu(fixture.physicalConvolution->getErrorOutputs()[0].value(), stream);
         EXPECT_TRUE(fixture.physicalConvolution->getParameter("weights")->getOptimizer()->getWeightsGradient().has_value())
-            << "BR6.3A Convolution3d shared-backward preparation must materialize the weights gradient.";
+            << "Convolution3d shared-backward preparation must materialize the weights gradient.";
         EXPECT_TRUE(fixture.physicalConvolution->getParameter("biases")->getOptimizer()->getWeightsGradient().has_value())
-            << "BR6.3A Convolution3d shared-backward preparation must materialize the biases gradient.";
+            << "Convolution3d shared-backward preparation must materialize the biases gradient.";
         Impl::Tensor weightsAfterHost =
             copyTensorToCpu(fixture.physicalConvolution->getParameter("weights")->getStorage().value(), gradientStream);
         Impl::Tensor biasesAfterHost =
@@ -1330,9 +1322,7 @@ TEST(Convolution3dApi, MultiInputEpilogueRunsForwardBackwardResidualAddAndUpdate
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));

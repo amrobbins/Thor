@@ -137,7 +137,9 @@ vector<string> activeNestedTemporaryDependencySites(const filesystem::path& root
     return matches;
 }
 
-vector<string> e5RecurringPathsUsingValueReturningPutEvent(const filesystem::path& root) {
+// Hot paths that synchronize every batch: they use leased or owner-scoped reusable events, never a value-returning
+// putEvent (a new CUDA event each time).
+vector<string> recurringHotPathsUsingValueReturningPutEvent(const filesystem::path& root) {
     const regex noArgumentPutEvent(R"(putEvent\s*\(\s*\))");
     const regex booleanOnlyPutEvent(R"(putEvent\s*\(\s*(true|false)\s*(,\s*(true|false)\s*)?\))");
     const vector<filesystem::path> auditedFiles = {
@@ -175,11 +177,10 @@ TEST(ReusableEventFinalAudit, NoActiveNestedTemporaryDependencyEventsRemain) {
            })();
 }
 
-TEST(ReusableEventFinalAudit, E5DynamicAndNormalizationHotPathsDoNotCreateTemporaryEvents) {
-    const filesystem::path root = findThorSourceRoot();
-    const vector<string> matches = e5RecurringPathsUsingValueReturningPutEvent(root);
+TEST(ReusableEventFinalAudit, FusedEquationAndNormalizationHotPathsDoNotCreateTemporaryEvents) {
+    const vector<string> matches = recurringHotPathsUsingValueReturningPutEvent(findThorSourceRoot());
     EXPECT_TRUE(matches.empty())
-        << "E5 recurring synchronization must use leased or owner-scoped reusable Events; found value-returning putEvent in: "
+        << "Recurring synchronization must use leased or owner-scoped reusable Events; found value-returning putEvent in: "
         << ([&] {
                ostringstream out;
                for (size_t i = 0; i < matches.size(); ++i) {
@@ -189,19 +190,4 @@ TEST(ReusableEventFinalAudit, E5DynamicAndNormalizationHotPathsDoNotCreateTempor
                }
                return out.str();
            })();
-
-    const string fusedEquation = readTextFile(root / "Utilities" / "Expression" / "FusedEquation.cpp");
-    EXPECT_NE(fusedEquation.find("ReusableEventLeases synchronizationEvents"), string::npos);
-    EXPECT_NE(fusedEquation.find("stream.putEvent(callerStreamReady.value())"), string::npos);
-    EXPECT_NE(fusedEquation.find("helper_stream.waitEvent(callerStreamReady.value())"), string::npos);
-    EXPECT_NE(fusedEquation.find("helper_stream.putEvent(helperDoneEvent)"), string::npos);
-
-    for (const string layer : {"LayerNorm", "RMSNorm", "InstanceNorm", "BatchNormalization"}) {
-        const string header = readTextFile(
-            root / "DeepLearning" / "Implementation" / "Layers" / "NeuralNetwork" / (layer + ".h"));
-        const string source = readTextFile(
-            root / "DeepLearning" / "Implementation" / "Layers" / "NeuralNetwork" / (layer + ".cpp"));
-        EXPECT_NE(header.find("backwardCompletionEvents"), string::npos) << layer;
-        EXPECT_NE(source.find("TrainableLayer::cleanup()"), string::npos) << layer;
-    }
 }

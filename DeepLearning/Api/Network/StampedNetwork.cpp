@@ -956,7 +956,7 @@ std::vector<uint64_t> StampedNetwork::getActiveTrainingRawLossOriginalIdsForDebu
 }
 
 std::vector<Event> StampedNetwork::getSynchronizeEvents() const {
-    std::vector<Event> events = initializationDoneEvents;
+    std::vector<Event> events;
     std::set<const Layer*> visitedLayers;
 
     auto appendLayerEvents = [&](const auto& layers) {
@@ -1024,64 +1024,6 @@ void StampedNetwork::initialize(bool initializeWeights, bool copyWeightsFromOthe
         THOR_THROW_IF_FALSE(outputNamed.count(it->first) == 1);
         THOR_THROW_IF_FALSE(outputNamed[it->first] == it->second.get());
     }
-
-    // // FIXME: This overlaps + fights with newer deserialization/initialization logic
-    // // Now that checks have been run, initialize the stamp
-    // THOR_THROW_IF_FALSE(!(initializeWeights && copyWeightsFromOtherStamp));
-    // if (initializeWeights) {
-    //     // Weights are shared by all stamps so weights are only initialized once
-    //     for (uint32_t i = 0; i < initializers.size(); ++i)
-    //         initializers[i]->initialize();
-    // } else if (copyWeightsFromOtherStamp) {
-    //     // Every GPU needs its a copy of the weights, if they have already been initialized in a weights memory, then copy that memory
-    //     // to the target GPU.
-    //     THOR_THROW_IF_FALSE(otherStamp != nullptr);
-    //     // FIXME use trainable layer stamped ids to copy weights and when present biases from other stamp to this stamp
-    //     std::unordered_map<uint64_t, ThorImplementation::TrainableLayer *> trainableLayerMap;
-    //     for (uint32_t i = 0; i < trainableLayers.size(); ++i) {
-    //         trainableLayerMap[trainableLayers[i]->getStampedId()] = trainableLayers[i];
-    //     }
-    //     std::vector<Stream> streams;
-    //     Stream stream;
-    //     for (uint32_t i = 0; i < otherStamp->trainableLayers.size(); ++i) {
-    //         uint32_t stampedId = otherStamp->trainableLayers[i]->getStampedId();
-    //         if (i == 0) {
-    //             streams.push_back(trainableLayerMap[stampedId]->getStreams()[0]);
-    //         }
-    //         Tensor uninitializedWeights = trainableLayerMap[stampedId]->getWeights();
-    //         std::optional<Tensor> uninitializedBiases = trainableLayerMap[stampedId]->getBiases();
-    //         ThorImplementation::TrainableLayer *initializedLayer = otherStamp->trainableLayers[i];
-    //         Tensor initializedWeights = initializedLayer->getWeights();
-    //         std::optional<Tensor> initializedBiases = initializedLayer->getBiases();
-    //         uninitializedWeights.copyFromAsync(initializedWeights, streams.back());
-    //         if (initializedBiases.has_value()) {
-    //             THOR_THROW_IF_FALSE(uninitializedBiases.has_value());
-    //             uninitializedBiases.value().copyFromAsync(initializedBiases.value(), stream);
-    //         }
-    //     }
-    //     for (uint32_t i = 0; i < streams.size(); ++i) {
-    //         streams[i].synchronize();
-    //     }
-    // }
-
-    // // FIXME: get rid of implementation layer initialize, that is owned by API layer. Implementation layer has compile.
-    // // so implementationLayer.compile then apiLayer.initialize()
-    // for (uint32_t i = 0; i < inputs.size(); ++i) {
-    //     inputs[i]->parentInitialize();
-    //     inputs[i]->initialize();
-    // }
-    // for (uint32_t i = 0; i < outputs.size(); ++i) {
-    //     outputs[i]->parentInitialize();
-    //     outputs[i]->initialize();
-    // }
-    // for (uint32_t i = 0; i < trainableLayers.size(); ++i) {
-    //     trainableLayers[i]->parentInitialize();
-    //     trainableLayers[i]->initialize();
-    // }
-    // for (uint32_t i = 0; i < otherLayers.size(); ++i) {
-    //     otherLayers[i]->parentInitialize();
-    //     otherLayers[i]->initialize();
-    // }
 }
 
 // Note that all processing is finished at the end of any input stream of the stamp.
@@ -1218,7 +1160,7 @@ Event StampedNetwork::sendBatch(const Batch& batchInputs,
             if (binding.ownsPartition()) {
                 // The physical offsets input is hidden from the user-visible input
                 // map. Thor populates it from the authoritative host partition
-                // using the same managed NetworkInput ring as RP6A.
+                // using the same managed NetworkInput ring as the other managed partition inputs.
                 auto physicalizationIt = externalRowPartitions.find(binding.rowPartitionId);
                 THOR_THROW_IF_FALSE(physicalizationIt != externalRowPartitions.end());
                 if (physicalizationIt->second.activeCountInput != nullptr) {
@@ -1760,7 +1702,6 @@ void StampedNetwork::clearImpl(bool propagateCleanupFailure) {
     trainableLayersShared.clear();
     gradientUpdateStreamPool.reset();
     otherLayersShared.clear();
-    initializationDoneEvents.clear();
     apiTensorToPhysicalDrivingLayerShared.clear();
     apiLayerToPhysicalLayerShared.clear();
     physicalLayerToApiLayerShared.clear();

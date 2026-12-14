@@ -1,4 +1,4 @@
-// The API's cross-entropy losses on the fused kernels (1701): dense labels run one loss on the logits for the batch,
+// The API's cross-entropy losses on the fused kernels: dense labels run one loss on the logits for the batch,
 // per-example and no-report shapes (labels converted to the logits' type unless they are in it or FP32); the predictions
 // of both losses are the loss's probabilities output, written by its launch when consumed; a loaded training artifact
 // placed for inference keeps those predictions from a Softmax of the logits; sparse labels take label smoothing.
@@ -206,10 +206,8 @@ TEST(CategoricalCrossEntropyFused, PerClassLossTrainsAndReportsOnTheExpressionPa
         shared_ptr<Loss> customLoss = findLossOfType(network, "CustomLoss");
         ASSERT_NE(customLoss, nullptr);
 
-        vector<Event> initDone;
-        shared_ptr<PlacedNetwork> placed = network.place(kRows, initDone, /*inferenceOnly=*/false);
+        shared_ptr<PlacedNetwork> placed = network.place(kRows, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDone) event.synchronize();
 
         const vector<float> logits = testLogits();
         const vector<float> labels = testDenseLabels();
@@ -298,7 +296,7 @@ TEST(CategoricalCrossEntropyFused, SparseLabelsPredictionsAreTheProbabilitiesAnd
         SparseCategoricalCrossEntropy::Builder builder;
         EXPECT_THROW(builder.labelSmoothing(bad), invalid_argument) << bad;
     }
-    // Without smoothing the json has no label_smoothing (archives as before).
+    // Without smoothing the json still holds label_smoothing, as 0.
     Network plain("sparse_ce_no_smoothing");
     Tensor plainLogits = NetworkInput::Builder().network(plain).name("logits").dimensions({kClasses}).dataType(DataType::FP32).build()
                              .getFeatureOutput().value();
@@ -308,7 +306,7 @@ TEST(CategoricalCrossEntropyFused, SparseLabelsPredictionsAreTheProbabilitiesAnd
         .reportsNoLoss().build();
     shared_ptr<Loss> plainInternal = findLossOfType(plain, "SparseCategoricalCrossEntropy");
     ASSERT_NE(plainInternal, nullptr);
-    EXPECT_FALSE(plainInternal->architectureJson().contains("label_smoothing"));
+    EXPECT_FLOAT_EQ(plainInternal->architectureJson().at("label_smoothing").get<float>(), 0.0f);
 }
 
 TEST(CategoricalCrossEntropyFused, InferenceOfALoadedArtifactReSourcesTheConsumedProbabilitiesFromASoftmax) {
@@ -367,10 +365,8 @@ TEST(CategoricalCrossEntropyFused, DenseTrainingPassReportsTheLossThePredictions
         shared_ptr<Loss> fused = findLossOfType(network, "CategoricalCrossEntropy");
         ASSERT_NE(fused, nullptr);
 
-        vector<Event> initDone;
-        shared_ptr<PlacedNetwork> placed = network.place(kRows, initDone, /*inferenceOnly=*/false);
+        shared_ptr<PlacedNetwork> placed = network.place(kRows, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDone) event.synchronize();
         auto physical = dynamic_pointer_cast<Impl::CategoricalCrossEntropyWithLogits>(
             placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(fused->getId()));
         ASSERT_NE(physical, nullptr);
@@ -432,10 +428,8 @@ TEST(CategoricalCrossEntropyFused, SparseLabelSmoothingReachesTheKernelAndThePre
     shared_ptr<Loss> internal = findLossOfType(network, "SparseCategoricalCrossEntropy");
     ASSERT_NE(internal, nullptr);
 
-    vector<Event> initDone;
-    shared_ptr<PlacedNetwork> placed = network.place(kRows, initDone, /*inferenceOnly=*/false);
+    shared_ptr<PlacedNetwork> placed = network.place(kRows, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDone) event.synchronize();
     auto physical = dynamic_pointer_cast<Impl::SparseCategoricalCrossEntropyWithLogits>(
         placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(internal->getId()));
     ASSERT_NE(physical, nullptr);
@@ -527,10 +521,8 @@ TEST(CategoricalCrossEntropyFused, LoadedArtifactPlacedForInferenceKeepsThePredi
 
         // Inference: the loss and the labels are pruned; the predictions come from a Softmax of the logits.
         {
-            vector<Event> initDone;
-            shared_ptr<PlacedNetwork> placed = loaded.place(kRows, initDone, /*inferenceOnly=*/true);
+            shared_ptr<PlacedNetwork> placed = loaded.place(kRows, /*inferenceOnly=*/true);
             ASSERT_NE(placed, nullptr);
-            for (Event& event : initDone) event.synchronize();
             Batch batch;
             batch.insert("logits", logitsCpu);
             map<string, Impl::Tensor> outputs;
@@ -549,18 +541,15 @@ TEST(CategoricalCrossEntropyFused, LoadedArtifactPlacedForInferenceKeepsThePredi
 
         // The graph is fixed at the first placement: this network, pruned for inference, refuses a training placement.
         {
-            vector<Event> initDone;
-            EXPECT_THROW((void)loaded.place(kRows, initDone, /*inferenceOnly=*/false), logic_error);
+            EXPECT_THROW((void)loaded.place(kRows, /*inferenceOnly=*/false), logic_error);
         }
 
         // Training placement of the archive loaded again: the predictions come from the loss.
         Network loadedForTraining(sparse ? "sparse_ce_fused_saved" : "cce_fused_saved");
         ASSERT_NO_THROW(loadedForTraining.load(archive.string()));
         {
-            vector<Event> initDone;
-            shared_ptr<PlacedNetwork> placed = loadedForTraining.place(kRows, initDone, /*inferenceOnly=*/false);
+            shared_ptr<PlacedNetwork> placed = loadedForTraining.place(kRows, /*inferenceOnly=*/false);
             ASSERT_NE(placed, nullptr);
-            for (Event& event : initDone) event.synchronize();
             Batch batch;
             batch.insert("logits", logitsCpu);
             Impl::Tensor labelsCpu = sparse ? hostTensor(DataType::UINT8, {kRows, 1}) : hostTensor(DataType::UINT8, {kRows, kClasses});

@@ -128,17 +128,17 @@ def test_binary_cross_entropy_rejects_wrong_arity():
         thor.losses.BinaryCrossEntropy(n, preds, labels, thor.DataType.fp32, thor.losses.LossShape.batch, 123, 456)  # extra arg
 
 
-def _r10h_ragged_bce_pair(network, prediction_dtype=thor.DataType.fp32, label_dtype=thor.DataType.uint8):
+def _ragged_bce_pair(network, prediction_dtype=thor.DataType.fp32, label_dtype=thor.DataType.uint8):
     predictions = thor.layers.RaggedNetworkInput(
         network,
-        "r10h_bce_predictions",
+        "ragged_bce_predictions",
         prediction_dtype,
         [2],
         max_values_per_row=4,
     )
     labels = thor.layers.RaggedNetworkInput(
         network,
-        "r10h_bce_labels",
+        "ragged_bce_labels",
         label_dtype,
         [2],
         partition=predictions,
@@ -146,9 +146,9 @@ def _r10h_ragged_bce_pair(network, prediction_dtype=thor.DataType.fp32, label_dt
     return predictions, labels
 
 
-def test_binary_cross_entropy_r10h_constructs_ragged_raw_and_preserves_partition():
+def test_binary_cross_entropy_constructs_ragged_raw_and_preserves_partition():
     n = _net()
-    predictions, labels = _r10h_ragged_bce_pair(n)
+    predictions, labels = _ragged_bce_pair(n)
     loss = thor.losses.BinaryCrossEntropy(
         n,
         predictions,
@@ -159,19 +159,19 @@ def test_binary_cross_entropy_r10h_constructs_ragged_raw_and_preserves_partition
     assert loss.get_predictions() == predictions
     assert loss.get_labels() == labels
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
     assert loss.get_raw_loss().values.get_data_type() == thor.DataType.fp32
 
 
-def test_binary_cross_entropy_r10h_rejects_per_output_and_different_partition():
+def test_binary_cross_entropy_rejects_per_output_and_different_partition():
     n = _net()
-    predictions, labels = _r10h_ragged_bce_pair(n)
+    predictions, labels = _ragged_bce_pair(n)
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.BinaryCrossEntropy(n, predictions, labels, reported_loss_shape=thor.losses.LossShape.per_output)
 
     different_labels = thor.layers.RaggedNetworkInput(
         n,
-        "r10h_bce_different_labels",
+        "ragged_bce_different_labels",
         thor.DataType.uint8,
         [2],
         max_values_per_row=4,

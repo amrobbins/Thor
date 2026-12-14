@@ -145,9 +145,23 @@ class DatasetWriter {
         const std::map<std::string, AffineWindowedTensorReferenceView> &windowedTensorReferences,
         const std::map<std::string, RaggedTensorBatchView> &raggedTensors);
     void writeWindowSource(std::string_view sourceName, const WindowedTensorSourceView &source);
+    /**
+     * Commits the dataset: finalizes the shards and then writes the manifest, atomically (a temporary file renamed into
+     * place). Until close() succeeds the directory holds no manifest and is not a dataset. A failed close() leaves the
+     * writer open, so it can be fixed (e.g. the missing examples written) and closed again, or discarded.
+     */
     void close();
+    /**
+     * Abandons an unclosed dataset: removes every file this writer created, and the dataset directory if the writer
+     * created it. The destructor does this for a writer that was never closed, so a write that fails part way never
+     * leaves a dataset that looks complete. No-op once closed or discarded. Every removal is attempted; throws if any
+     * failed (the writer is discarded either way).
+     */
+    void discard();
 
+    /** True once the writer is closed or discarded: it accepts no more writes. */
     [[nodiscard]] bool isClosed() const;
+    [[nodiscard]] bool isDiscarded() const;
     [[nodiscard]] const std::filesystem::path &path() const;
     [[nodiscard]] std::filesystem::path manifestPath() const;
     [[nodiscard]] uint64_t numExamples() const;
@@ -173,7 +187,9 @@ class DatasetWriter {
     uint64_t examplesPerShard;
     std::optional<uint64_t> expectedNumExamples;
     bool preallocate;
+    bool createdDirectory;
     bool closed;
+    bool discarded;
 
     class Runtime;
     std::unique_ptr<Runtime> runtime;

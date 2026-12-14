@@ -61,7 +61,6 @@ class Optimizer : public Parameterizable {
         (void)gradientUpdateStream;
         throw std::runtime_error("Optimizer does not support sparse row gradients.");
     }
-    virtual void compile() { THOR_UNREACHABLE(); /*FIXME DELETE*/ }
     bool isCompiled() const { return compiled; }
 
     [[nodiscard]] virtual bool supportsSparseRowGradients() const { return false; }
@@ -191,9 +190,15 @@ class Optimizer : public Parameterizable {
         return listAsString;
     }
 
+    // The optimizer that holds this one's state (its moments, velocities, accumulators) as parameters: itself, or, for
+    // an optimizer that hands its updates to one it selects per weights (Muon, Adafactor), the selected one's.
+    virtual Optimizer &stateOptimizer() { return *this; }
+
     std::vector<std::string> getOptimizerParameterNames() {
         if (!compiled)
             throw std::runtime_error("getOptimizerParameterNames() called on an uncompiled optimizer. It must be compiled first.");
+        if (Optimizer &owner = stateOptimizer(); &owner != this)
+            return owner.getOptimizerParameterNames();
         if (updateEquationStamped != nullptr)
             return updateEquationStamped->outputNames();
         if (sparseUpdatePlan != nullptr)
@@ -204,6 +209,8 @@ class Optimizer : public Parameterizable {
     Tensor getOptimizerParameterTensor(const std::string &parameterName) {
         if (!compiled)
             throw std::runtime_error("getOptimizerParameterTensor() called on an uncompiled optimizer. It must be compiled first.");
+        if (Optimizer &owner = stateOptimizer(); &owner != this)
+            return owner.getOptimizerParameterTensor(parameterName);
         if (updateEquationStamped == nullptr && sparseUpdatePlan == nullptr) {
             if (!hasParameter(parameterName))
                 throw std::runtime_error("Request to get optimizer parameter " + parameterName +

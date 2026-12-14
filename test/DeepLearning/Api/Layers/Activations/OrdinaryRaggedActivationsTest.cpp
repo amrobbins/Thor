@@ -74,12 +74,6 @@ class TestableOrdinaryActivation : public ActivationType {
     }
 };
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 float raggedInputValue(uint64_t elementIndex) {
     return 0.5F * static_cast<float>(static_cast<int>(elementIndex % 9) - 4);
 }
@@ -147,7 +141,7 @@ void expectNeutralSemanticJson(const string& label) {
     EXPECT_EQ(testable.memoryBytes(7), 7U * logicalValuesBytes * 2U + sizeof(uint32_t));
 
     const json architecture = activation->architectureJson();
-    EXPECT_EQ(architecture.at("version").get<string>(), "1.1.0");
+    EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     const json& inputJson = architecture.at("ragged_feature_input");
     const json& outputJson = architecture.at("ragged_feature_output");
@@ -202,7 +196,7 @@ void expectNeutralSaveLoadAndExecute(const string& label, const function<float(f
         savedPartitionOriginalId = input.getRowPartitionToken().getOriginalId();
         savedOutputOriginalId = activation->getFeatureOutput()->getOriginalId();
         const json layerJson = activation->architectureJson();
-        EXPECT_EQ(layerJson.at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(layerJson.at("version").get<string>(), "1.0.0");
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("max_total_values"));
         network.save(archive.string(), true);
@@ -225,10 +219,8 @@ void expectNeutralSaveLoadAndExecute(const string& label, const function<float(f
         EXPECT_EQ(loadedActivation->getRaggedFeatureOutput()->getRowPartitionToken(), loadedInput.getRowPartitionToken());
 
         const json architectureBeforePlacement = loaded.architectureJson();
-        vector<Event> initDoneEvents;
-        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        synchronizeEvents(initDoneEvents);
 
         auto& stamped = placed->getStampedNetwork(0);
         const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(loadedInput.getRowPartitionId());
@@ -317,7 +309,7 @@ void expectFixedRaggedCompatibility(const string& label) {
             .inputTensor(activation->getRaggedFeatureOutput().value())
             .build();
         const json architecture = activation->architectureJson();
-        EXPECT_EQ(architecture.at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
         EXPECT_EQ(architecture.at("ragged_feature_input").at("max_values_per_row").get<uint64_t>(), 4U);
         EXPECT_FALSE(architecture.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(architecture.at("ragged_feature_input").contains("max_total_values"));
@@ -331,7 +323,7 @@ void expectFixedRaggedCompatibility(const string& label) {
         auto activation = findOnlyActivation<ActivationType>(loaded);
         ASSERT_NE(activation, nullptr);
         ASSERT_TRUE(activation->getRaggedFeatureInput().has_value());
-        EXPECT_EQ(activation->architectureJson().at("version").template get<string>(), "1.1.0");
+        EXPECT_EQ(activation->architectureJson().at("version").template get<string>(), "1.0.0");
     } catch (...) {
         filesystem::remove_all(archive);
         throw;

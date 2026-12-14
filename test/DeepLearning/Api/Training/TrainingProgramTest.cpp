@@ -197,7 +197,7 @@ TEST(TrainingPhaseApi, PhasePreservesExternalFalseOutputsForLocalWiring) {
     EXPECT_EQ(phase.getOutputs().at("hidden"), fixture.outputTensor);
 
     nlohmann::json phaseJson = phase.architectureJson();
-    EXPECT_EQ(phaseJson.at("version").get<std::string>(), "1.1.0");
+    EXPECT_EQ(phaseJson.at("version").get<std::string>(), "1.0.0");
     EXPECT_EQ(phaseJson.at("network").at("name").get<std::string>(), "daily_phase_network");
 
     TrainingPhase restored = TrainingPhase::deserialize(phaseJson);
@@ -252,7 +252,7 @@ TEST(TrainingPhaseApi, SerializesAndDeserializes) {
     TrainingPhase phase("daily_prediction", fixture.network, false);
 
     nlohmann::json j = phase.architectureJson();
-    EXPECT_EQ(j.at("version").get<std::string>(), "1.1.0");
+    EXPECT_EQ(j.at("version").get<std::string>(), "1.0.0");
     EXPECT_EQ(j.at("name").get<std::string>(), "daily_prediction");
     EXPECT_FALSE(j.at("enabled").get<bool>());
     ASSERT_TRUE(j.contains("network"));
@@ -308,9 +308,9 @@ TEST(TrainingPhaseApi, RaggedBoundaryReferencesRoundTripByCanonicalTensorId) {
     EXPECT_EQ(restoredInputs[0].name, "tokens");
     EXPECT_EQ(restoredOutputs[0].name, "tokens_out");
     EXPECT_EQ(restoredInputs[0].raggedTensor.getValues().getDimensions(), (std::vector<uint64_t>{4, 2}));
-    EXPECT_EQ(restoredInputs[0].raggedTensor.getOffsets().getDimensions(), (std::vector<uint64_t>{1}));
+    EXPECT_EQ(restoredInputs[0].raggedTensor.getRowPartitionToken().getDimensions(), (std::vector<uint64_t>{1}));
     EXPECT_EQ(restoredOutputs[0].raggedTensor.getValues().getDimensions(), (std::vector<uint64_t>{4, 2}));
-    EXPECT_EQ(restoredOutputs[0].raggedTensor.getOffsets().getDimensions(), (std::vector<uint64_t>{1}));
+    EXPECT_EQ(restoredOutputs[0].raggedTensor.getRowPartitionToken().getDimensions(), (std::vector<uint64_t>{1}));
 
     const nlohmann::json restoredJson = restored.architectureJson();
     const nlohmann::json& restoredNetworkJson = restoredJson.at("network");
@@ -320,7 +320,7 @@ TEST(TrainingPhaseApi, RaggedBoundaryReferencesRoundTripByCanonicalTensorId) {
               restoredOutputs[0].raggedTensor.getValues().getId());
 }
 
-TEST(TrainingPhaseApi, U7LogicalRaggedBoundaryReferencesRecoverAtIndependentBatchSizes) {
+TEST(TrainingPhaseApi, ogicalRaggedBoundaryReferencesRecoverAtIndependentBatchSizes) {
     auto network = std::make_shared<Network>("phase_logical_ragged_boundaries");
     RaggedTensor tokens = RaggedNetworkInput::Builder()
                               .network(*network)
@@ -381,7 +381,7 @@ TEST(TrainingPhaseApi, SerializesAndDeserializesEnabledAndDisabledStateAndReject
 
     nlohmann::json missingEnabledJson = enabledJson;
     missingEnabledJson.erase("enabled");
-    EXPECT_TRUE(TrainingPhase::deserialize(missingEnabledJson).isEnabled());
+    EXPECT_THROW((void)TrainingPhase::deserialize(missingEnabledJson), std::exception);
 
     nlohmann::json badVersion = enabledJson;
     badVersion["version"] = "2.0.0";
@@ -631,7 +631,7 @@ TEST(TrainingProgramApi, TrainingStepSerializesPhaseAwareExecutionView) {
                       false);
 
     nlohmann::json j = step.architectureJson();
-    EXPECT_EQ(j.at("version").get<std::string>(), "1.2.0");
+    EXPECT_EQ(j.at("version").get<std::string>(), "1.0.0");
     EXPECT_EQ(j.at("name").get<std::string>(), "demand_forecast");
     EXPECT_FALSE(j.at("enabled").get<bool>());
     ASSERT_EQ(j.at("phases").size(), 2u);
@@ -744,7 +744,7 @@ TEST(TrainingProgramApi, TrainingStepSerializesLogicalExecutionView) {
     EXPECT_FALSE(step.updatesParameter(ParameterReference(999, "weights")));
 
     nlohmann::json j = step.architectureJson();
-    EXPECT_EQ(j.at("version").get<std::string>(), "1.2.0");
+    EXPECT_EQ(j.at("version").get<std::string>(), "1.0.0");
     EXPECT_EQ(j.at("name").get<std::string>(), "discriminator");
     EXPECT_EQ(j.at("repeat_count").get<uint32_t>(), 2u);
     ASSERT_EQ(j.at("phases").size(), 1u);
@@ -999,11 +999,7 @@ TEST(TrainingProgramApi, NetworkResolvesApiSideShapedObjectiveRootsToCanonicalRa
         std::vector<ParameterReference>{});
     TrainingProgram program(std::vector<std::shared_ptr<TrainingStep>>{step});
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(/*batchSize=*/2, initDoneEvents, /*inferenceOnly=*/false);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
+    std::shared_ptr<PlacedNetwork> placed = network.place(/*batchSize=*/2, /*inferenceOnly=*/false);
 
     std::vector<StepExecutable> executables = program.compile(*placed);
     ASSERT_EQ(executables.size(), 1u);
@@ -1129,11 +1125,7 @@ TEST(TrainingProgramApi, PlacedNetworkResolvesParameterReferencesAndStepExecutab
     auto generatorPhase = makeNonOwningPhase("generator_phase", network);
     const Tensor lossRoot = generatorPhase->getNetwork()->getLossRootTensors()[0];
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
 
     EXPECT_TRUE(placed->hasNetworkInput("input"));
     EXPECT_FALSE(placed->hasNetworkInput("missing_input"));

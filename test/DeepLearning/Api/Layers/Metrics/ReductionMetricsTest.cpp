@@ -47,7 +47,7 @@ void expectUnaryMetricSupportsDType(DataType dtype, const string& metricName) {
     ASSERT_EQ(metric.getMetric().getDataType(), DataType::FP32);
 }
 
-void writeR10LOffsets(ThorImplementation::Tensor& offsetsTensor, DataType dtype, const vector<uint64_t>& offsets) {
+void writeOffsets(ThorImplementation::Tensor& offsetsTensor, DataType dtype, const vector<uint64_t>& offsets) {
     if (dtype == DataType::UINT32) {
         uint32_t* values = offsetsTensor.getMemPtr<uint32_t>();
         for (size_t i = 0; i < offsets.size(); ++i) values[i] = static_cast<uint32_t>(offsets[i]);
@@ -58,7 +58,7 @@ void writeR10LOffsets(ThorImplementation::Tensor& offsetsTensor, DataType dtype,
     copy(offsets.begin(), offsets.end(), values);
 }
 
-vector<float> copyR10LFp32ToHost(const ThorImplementation::Tensor& tensor) {
+vector<float> copyFp32ToHost(const ThorImplementation::Tensor& tensor) {
     THOR_THROW_IF_FALSE(tensor.getDataType() == DataType::FP32);
     ThorImplementation::TensorPlacement cpuPlacement(ThorImplementation::TensorPlacement::MemDevices::CPU);
     ThorImplementation::Tensor host = tensor.clone(cpuPlacement);
@@ -112,9 +112,9 @@ TEST(ReductionMetricApi, MinBuildsAndSerializes) { expectUnaryMetricBuildsAndSer
 TEST(ReductionMetricApi, MaxBuildsAndSerializes) { expectUnaryMetricBuildsAndSerializes<Max>("max", MetricAggregation::MAX); }
 
 
-TEST(ReductionMetricApi, R10LRaggedSumAndMeanBuildWithDistinctAggregationContracts) {
+TEST(ReductionMetricApi, RaggedSumAndMeanBuildWithDistinctAggregationContracts) {
     for (DataType offsetsDType : {DataType::UINT32, DataType::UINT64}) {
-        Network network("r10l_ragged_reductions_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
+        Network network("sum_mean_ragged_reductions_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
         RaggedTensor values = RaggedNetworkInput::Builder()
                                   .network(network)
                                   .name("values")
@@ -133,9 +133,9 @@ TEST(ReductionMetricApi, R10LRaggedSumAndMeanBuildWithDistinctAggregationContrac
         EXPECT_FALSE(mean.requiresLabels());
         ASSERT_EQ(sum.getAllInputTensors().size(), 2U);
         ASSERT_EQ(mean.getAllInputTensors().size(), 2U);
-        EXPECT_EQ(sum.getConnectionType(values.getOffsets()),
+        EXPECT_EQ(sum.getConnectionType(values.getRowPartitionToken()),
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL));
-        EXPECT_EQ(mean.getConnectionType(values.getOffsets()),
+        EXPECT_EQ(mean.getConnectionType(values.getRowPartitionToken()),
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL));
         ASSERT_TRUE(sum.getRaggedValues().has_value());
         ASSERT_TRUE(mean.getRaggedValues().has_value());
@@ -157,9 +157,9 @@ TEST(ReductionMetricApi, R10LRaggedSumAndMeanBuildWithDistinctAggregationContrac
     }
 }
 
-TEST(ReductionMetricApi, R10MRaggedMinAndMaxBuildWithExtremaAggregationContracts) {
+TEST(ReductionMetricApi, RaggedMinAndMaxBuildWithExtremaAggregationContracts) {
     for (DataType offsetsDType : {DataType::UINT32, DataType::UINT64}) {
-        Network network("r10m_ragged_extrema_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
+        Network network("extrema_ragged_extrema_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
         RaggedTensor values = RaggedNetworkInput::Builder()
                                   .network(network)
                                   .name("values")
@@ -175,9 +175,9 @@ TEST(ReductionMetricApi, R10MRaggedMinAndMaxBuildWithExtremaAggregationContracts
         ASSERT_TRUE(maximum.getUseRagged());
         EXPECT_EQ(minimum.getAggregation(), MetricAggregation::MIN);
         EXPECT_EQ(maximum.getAggregation(), MetricAggregation::MAX);
-        EXPECT_EQ(minimum.getConnectionType(values.getOffsets()),
+        EXPECT_EQ(minimum.getConnectionType(values.getRowPartitionToken()),
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL));
-        EXPECT_EQ(maximum.getConnectionType(values.getOffsets()),
+        EXPECT_EQ(maximum.getConnectionType(values.getRowPartitionToken()),
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL));
         EXPECT_EQ(minimum.getMetric().getDataType(), DataType::FP32);
         EXPECT_EQ(maximum.getMetric().getDataType(), DataType::FP32);
@@ -191,15 +191,15 @@ TEST(ReductionMetricApi, R10MRaggedMinAndMaxBuildWithExtremaAggregationContracts
     }
 }
 
-TEST(ReductionMetricApi, R10LPlacedRaggedSumAndMeanExposeActiveScalarStatisticsForBothOffsetWidths) {
+TEST(ReductionMetricApi, PlacedRaggedSumAndMeanExposeActiveScalarStatisticsForBothOffsetWidths) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
-        GTEST_SKIP() << "R10L ragged metric execution requires a GPU";
+        GTEST_SKIP() << "Ragged Sum / Mean execution requires a GPU";
 
     constexpr uint32_t batchSize = 4;
     constexpr uint64_t maxTotalValues = batchSize * 4;
     constexpr uint64_t trailingWidth = 2;
     for (DataType offsetsDType : {DataType::UINT32, DataType::UINT64}) {
-        Network network("r10l_metric_runtime_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
+        Network network("sum_mean_metric_runtime_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
         RaggedTensor values = RaggedNetworkInput::Builder()
                                   .network(network)
                                   .name("values")
@@ -213,11 +213,9 @@ TEST(ReductionMetricApi, R10LPlacedRaggedSumAndMeanExposeActiveScalarStatisticsF
         NetworkOutput::Builder().network(network).name("sum").inputTensor(sum.getMetric()).dataType(DataType::FP32).build();
         NetworkOutput::Builder().network(network).name("mean").inputTensor(mean.getMetric()).dataType(DataType::FP32).build();
 
-        vector<Event> initializationDone;
         shared_ptr<PlacedNetwork> placed = network.place(
-            batchSize, initializationDone, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
+            batchSize, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initializationDone) event.synchronize();
         placed->preallocateInputSlots(1);
         placed->preallocateOutputSlots(1);
         placed->synchronize();
@@ -231,7 +229,7 @@ TEST(ReductionMetricApi, R10LPlacedRaggedSumAndMeanExposeActiveScalarStatisticsF
         copy(active.begin(), active.end(), packed);
         ThorImplementation::Tensor offsets(
             cpuPlacement, ThorImplementation::TensorDescriptor(offsetsDType, {batchSize + 1}));
-        writeR10LOffsets(offsets, offsetsDType, {0, 2, 2, 5, 5});
+        writeOffsets(offsets, offsetsDType, {0, 2, 2, 5, 5});
 
         Batch batch;
         batch.insert("values", ThorImplementation::RaggedTensor(packedValues, offsets, /*maxValuesPerRow=*/4));
@@ -242,8 +240,8 @@ TEST(ReductionMetricApi, R10LPlacedRaggedSumAndMeanExposeActiveScalarStatisticsF
         done.synchronize();
         outputReadyEvents.at("sum").synchronize();
         outputReadyEvents.at("mean").synchronize();
-        const vector<float> sumValue = copyR10LFp32ToHost(outputs.at("sum"));
-        const vector<float> meanValue = copyR10LFp32ToHost(outputs.at("mean"));
+        const vector<float> sumValue = copyFp32ToHost(outputs.at("sum"));
+        const vector<float> meanValue = copyFp32ToHost(outputs.at("mean"));
         ASSERT_EQ(sumValue.size(), 1U);
         ASSERT_EQ(meanValue.size(), 1U);
         const float expectedSum = accumulate(active.begin(), active.end(), 0.0f);
@@ -281,8 +279,8 @@ TEST(ReductionMetricApi, R10LPlacedRaggedSumAndMeanExposeActiveScalarStatisticsF
         outputReadyEvents.at("sum").synchronize();
         outputReadyEvents.at("mean").synchronize();
         const float partialExpectedSum = active[0] + active[1] + active[2] + active[3];
-        EXPECT_NEAR(copyR10LFp32ToHost(outputs.at("sum")).front(), partialExpectedSum, 1.0e-5f);
-        EXPECT_NEAR(copyR10LFp32ToHost(outputs.at("mean")).front(), partialExpectedSum / 4.0f, 1.0e-5f);
+        EXPECT_NEAR(copyFp32ToHost(outputs.at("sum")).front(), partialExpectedSum, 1.0e-5f);
+        EXPECT_NEAR(copyFp32ToHost(outputs.at("mean")).front(), partialExpectedSum / 4.0f, 1.0e-5f);
         statistics = placed->getMetricBatchStatisticTensorsForSlot(0, 0);
         auto& partialMeanStatistics = statistics.at("mean");
         ASSERT_TRUE(partialMeanStatistics.numerator.has_value());
@@ -297,7 +295,7 @@ TEST(ReductionMetricApi, R10LPlacedRaggedSumAndMeanExposeActiveScalarStatisticsF
         // that there is no active contribution.
         ThorImplementation::Tensor emptyOffsets(
             cpuPlacement, ThorImplementation::TensorDescriptor(offsetsDType, {batchSize + 1}));
-        writeR10LOffsets(emptyOffsets, offsetsDType, {0, 0, 0, 0, 0});
+        writeOffsets(emptyOffsets, offsetsDType, {0, 0, 0, 0, 0});
         Batch emptyBatch;
         emptyBatch.insert(
             "values", ThorImplementation::RaggedTensor(packedValues, emptyOffsets, /*maxValuesPerRow=*/4));
@@ -307,8 +305,8 @@ TEST(ReductionMetricApi, R10LPlacedRaggedSumAndMeanExposeActiveScalarStatisticsF
         done.synchronize();
         outputReadyEvents.at("sum").synchronize();
         outputReadyEvents.at("mean").synchronize();
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("sum")).front(), 0.0f);
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("mean")).front(), 0.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("sum")).front(), 0.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("mean")).front(), 0.0f);
 
         statistics = placed->getMetricBatchStatisticTensorsForSlot(0, 0);
         ASSERT_TRUE(statistics.count("mean"));
@@ -323,15 +321,15 @@ TEST(ReductionMetricApi, R10LPlacedRaggedSumAndMeanExposeActiveScalarStatisticsF
 }
 
 
-TEST(ReductionMetricApi, R10MRaggedExtremaIgnoreEmptyRowsAndPublishNoContributionForAllEmptyBatch) {
+TEST(ReductionMetricApi, RaggedExtremaIgnoreEmptyRowsAndPublishNoContributionForAllEmptyBatch) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
-        GTEST_SKIP() << "R10M ragged extrema execution requires a GPU";
+        GTEST_SKIP() << "Ragged extrema execution requires a GPU";
 
     constexpr uint32_t batchSize = 4;
     constexpr uint64_t maxTotalValues = batchSize * 4;
     constexpr uint64_t trailingWidth = 2;
     for (DataType offsetsDType : {DataType::UINT32, DataType::UINT64}) {
-        Network network("r10m_extrema_runtime_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
+        Network network("extrema_runtime_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
         RaggedTensor values = RaggedNetworkInput::Builder()
                                   .network(network)
                                   .name("values")
@@ -345,11 +343,9 @@ TEST(ReductionMetricApi, R10MRaggedExtremaIgnoreEmptyRowsAndPublishNoContributio
         NetworkOutput::Builder().network(network).name("minimum").inputTensor(minimum.getMetric()).dataType(DataType::FP32).build();
         NetworkOutput::Builder().network(network).name("maximum").inputTensor(maximum.getMetric()).dataType(DataType::FP32).build();
 
-        vector<Event> initializationDone;
         shared_ptr<PlacedNetwork> placed = network.place(
-            batchSize, initializationDone, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
+            batchSize, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initializationDone) event.synchronize();
         placed->preallocateInputSlots(1);
         placed->preallocateOutputSlots(1);
         placed->synchronize();
@@ -364,7 +360,7 @@ TEST(ReductionMetricApi, R10MRaggedExtremaIgnoreEmptyRowsAndPublishNoContributio
         ThorImplementation::Tensor offsets(
             cpuPlacement, ThorImplementation::TensorDescriptor(offsetsDType, {batchSize + 1}));
         // Row 1 and row 3 are empty; inactive capacity remains NaN-poisoned.
-        writeR10LOffsets(offsets, offsetsDType, {0, 2, 2, 5, 5});
+        writeOffsets(offsets, offsetsDType, {0, 2, 2, 5, 5});
 
         Batch batch;
         batch.insert("values", ThorImplementation::RaggedTensor(packedValues, offsets, /*maxValuesPerRow=*/4));
@@ -374,8 +370,8 @@ TEST(ReductionMetricApi, R10MRaggedExtremaIgnoreEmptyRowsAndPublishNoContributio
         done.synchronize();
         outputReadyEvents.at("minimum").synchronize();
         outputReadyEvents.at("maximum").synchronize();
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("minimum")).front(), -8.0f);
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("maximum")).front(), 12.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("minimum")).front(), -8.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("maximum")).front(), 12.0f);
 
         map<string, ThorImplementation::MetricBatchStatisticTensors> statistics =
             placed->getMetricBatchStatisticTensorsForSlot(0, 0);
@@ -402,8 +398,8 @@ TEST(ReductionMetricApi, R10MRaggedExtremaIgnoreEmptyRowsAndPublishNoContributio
         done.synchronize();
         outputReadyEvents.at("minimum").synchronize();
         outputReadyEvents.at("maximum").synchronize();
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("minimum")).front(), -8.0f);
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("maximum")).front(), 6.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("minimum")).front(), -8.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("maximum")).front(), 6.0f);
         statistics = placed->getMetricBatchStatisticTensorsForSlot(0, 0);
         for (const string& name : {string("minimum"), string("maximum")}) {
             auto& stat = statistics.at(name);
@@ -415,7 +411,7 @@ TEST(ReductionMetricApi, R10MRaggedExtremaIgnoreEmptyRowsAndPublishNoContributio
 
         ThorImplementation::Tensor emptyOffsets(
             cpuPlacement, ThorImplementation::TensorDescriptor(offsetsDType, {batchSize + 1}));
-        writeR10LOffsets(emptyOffsets, offsetsDType, {0, 0, 0, 0, 0});
+        writeOffsets(emptyOffsets, offsetsDType, {0, 0, 0, 0, 0});
         Batch emptyBatch;
         emptyBatch.insert("values", ThorImplementation::RaggedTensor(packedValues, emptyOffsets, /*maxValuesPerRow=*/4));
         outputs.clear();
@@ -426,8 +422,8 @@ TEST(ReductionMetricApi, R10MRaggedExtremaIgnoreEmptyRowsAndPublishNoContributio
         outputReadyEvents.at("maximum").synchronize();
         // The physical graph output stays concrete, but the statistic below is
         // authoritative for aggregation and marks this batch non-contributing.
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("minimum")).front(), 0.0f);
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("maximum")).front(), 0.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("minimum")).front(), 0.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("maximum")).front(), 0.0f);
         statistics = placed->getMetricBatchStatisticTensorsForSlot(0, 0);
         for (const string& name : {string("minimum"), string("maximum")}) {
             auto& stat = statistics.at(name);
@@ -556,16 +552,12 @@ TEST(ReductionMetricApi, PlacedNetworkExposesSlotLocalWeightedMeanStatistics) {
         .dataType(DataType::FP16)
         .build();
 
-    vector<Event> initializationDone;
     shared_ptr<PlacedNetwork> placed = network.place(
         batchCapacity,
-        initializationDone,
         /*inferenceOnly=*/false,
         vector<int32_t>{0},
         /*forcedNumStampsPerGpu=*/1);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initializationDone)
-        event.synchronize();
     placed->preallocateInputSlots(2);
     placed->preallocateOutputSlots(2);
     placed->synchronize();
@@ -647,9 +639,9 @@ TEST(ReductionMetricApi, PlacedNetworkExposesSlotLocalWeightedMeanStatistics) {
     placed->synchronize();
 }
 
-TEST(ReductionMetricApi, R10NWeightedMeanBuildsFromSamePartitionRaggedValuesAndWeights) {
+TEST(ReductionMetricApi, WeightedMeanBuildsFromSamePartitionRaggedValuesAndWeights) {
     for (DataType offsetsDType : {DataType::UINT32, DataType::UINT64}) {
-        Network network("r10n_weighted_mean_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
+        Network network("weighted_mean_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
         RaggedTensor values = RaggedNetworkInput::Builder()
                                   .network(network)
                                   .name("values")
@@ -678,7 +670,7 @@ TEST(ReductionMetricApi, R10NWeightedMeanBuildsFromSamePartitionRaggedValuesAndW
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::FORWARD));
         EXPECT_EQ(metric.getConnectionType(weights.getValues()),
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::LABELS));
-        EXPECT_EQ(metric.getConnectionType(values.getOffsets()),
+        EXPECT_EQ(metric.getConnectionType(values.getRowPartitionToken()),
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL));
 
         const json serialized = metric.architectureJson();
@@ -693,19 +685,19 @@ TEST(ReductionMetricApi, R10NWeightedMeanBuildsFromSamePartitionRaggedValuesAndW
         ASSERT_NE(clone, nullptr);
         ASSERT_TRUE(clone->getRaggedValues().has_value());
         ASSERT_TRUE(clone->getRaggedWeights().has_value());
-        EXPECT_EQ(clone->getRaggedValues()->getOffsets(), clone->getRaggedWeights()->getOffsets());
+        EXPECT_EQ(clone->getRaggedValues()->getRowPartitionToken(), clone->getRaggedWeights()->getRowPartitionToken());
     }
 }
 
-TEST(ReductionMetricApi, R10NRaggedWeightedMeanUsesActivePrefixAndClampsPartialTail) {
+TEST(ReductionMetricApi, RaggedWeightedMeanUsesActivePrefixAndClampsPartialTail) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
-        GTEST_SKIP() << "R10N ragged WeightedMean execution requires a GPU";
+        GTEST_SKIP() << "Ragged WeightedMean execution requires a GPU";
 
     constexpr uint32_t batchSize = 4;
     constexpr uint64_t maxTotalValues = batchSize * 4;
     constexpr uint64_t trailingWidth = 2;
     for (DataType offsetsDType : {DataType::UINT32, DataType::UINT64}) {
-        Network network("r10n_weighted_runtime_" +
+        Network network("weighted_runtime_" +
                         ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
         RaggedTensor values = RaggedNetworkInput::Builder()
                                   .network(network)
@@ -730,11 +722,9 @@ TEST(ReductionMetricApi, R10NRaggedWeightedMeanUsesActivePrefixAndClampsPartialT
             .dataType(DataType::FP32)
             .build();
 
-        vector<Event> initializationDone;
         shared_ptr<PlacedNetwork> placed = network.place(
-            batchSize, initializationDone, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
+            batchSize, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initializationDone) event.synchronize();
         placed->preallocateInputSlots(1);
         placed->preallocateOutputSlots(1);
         placed->synchronize();
@@ -770,7 +760,7 @@ TEST(ReductionMetricApi, R10NRaggedWeightedMeanUsesActivePrefixAndClampsPartialT
 
         ThorImplementation::Tensor offsets(
             cpuPlacement, ThorImplementation::TensorDescriptor(offsetsDType, {batchSize + 1}));
-        writeR10LOffsets(offsets, offsetsDType, {0, 2, 2, 5, 7});
+        writeOffsets(offsets, offsetsDType, {0, 2, 2, 5, 7});
 
         Batch partialBatch;
         partialBatch.insert("values", ThorImplementation::RaggedTensor(packedValues, offsets, /*maxValuesPerRow=*/4));
@@ -786,7 +776,7 @@ TEST(ReductionMetricApi, R10NRaggedWeightedMeanUsesActivePrefixAndClampsPartialT
         const float expectedNumerator =
             1.0f * 1.0f + 10.0f * 2.0f + 2.0f * 3.0f + 20.0f * 4.0f;
         const float expectedDenominator = 1.0f + 2.0f + 3.0f + 4.0f;
-        EXPECT_NEAR(copyR10LFp32ToHost(outputs.at("weighted_mean")).front(),
+        EXPECT_NEAR(copyFp32ToHost(outputs.at("weighted_mean")).front(),
                     expectedNumerator / expectedDenominator,
                     1.0e-5f);
 
@@ -818,7 +808,7 @@ TEST(ReductionMetricApi, R10NRaggedWeightedMeanUsesActivePrefixAndClampsPartialT
         done = placed->submitBatch(0, zeroWeightBatch, outputs, outputReadyEvents, /*isInferenceOnly=*/true);
         done.synchronize();
         outputReadyEvents.at("weighted_mean").synchronize();
-        EXPECT_FLOAT_EQ(copyR10LFp32ToHost(outputs.at("weighted_mean")).front(), 0.0f);
+        EXPECT_FLOAT_EQ(copyFp32ToHost(outputs.at("weighted_mean")).front(), 0.0f);
         statistics = placed->getMetricBatchStatisticTensorsForSlot(0, 0);
         auto& zeroStatistics = statistics.at("weighted_mean");
         ASSERT_TRUE(zeroStatistics.denominator.has_value());
@@ -829,8 +819,8 @@ TEST(ReductionMetricApi, R10NRaggedWeightedMeanUsesActivePrefixAndClampsPartialT
     }
 }
 
-TEST(ReductionMetricApi, R10NWeightedMeanRejectsDifferentRaggedPartitions) {
-    Network network("r10n_partition_reject");
+TEST(ReductionMetricApi, WeightedMeanRejectsDifferentRaggedPartitions) {
+    Network network("partition_reject");
     RaggedTensor values = RaggedNetworkInput::Builder()
                               .network(network)
                               .name("values")

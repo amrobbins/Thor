@@ -523,7 +523,7 @@ RaggedEmbeddingNetworkFixture makeRaggedEmbeddingNetwork(uint64_t vocabularySize
                                                                     .offsetsDataType = offsetsDataType});
     f.sink = std::make_shared<EmbeddingErrorSink>();
 
-    // RP6B represents this direct physical ragged application as values port 0
+    // The runtime represents this direct physical ragged application as values port 0
     // plus the managed active-count scalar on port 1. Only values backpropagate.
     f.valuesInput->connectToNextLayer(f.embedding.get(), /*driverConnectionType=*/0, /*loaderConnectionType=*/0);
     f.activeCountInput->connectToNextLayer(f.embedding.get(), /*driverConnectionType=*/0, /*loaderConnectionType=*/1);
@@ -783,7 +783,7 @@ TEST(EmbeddingRaggedRuntimeTest, SparseGradientMapsInactiveCapacityToSentinelWit
     }
 }
 
-TEST(EmbeddingRaggedRuntimeTest, Lwa4e3LogicalBytesUseActivePrefixAndSelectedRowsOnly) {
+TEST(EmbeddingRaggedRuntimeTest, LogicalBytesUseActivePrefixAndSelectedRowsOnly) {
     constexpr uint64_t vocabularySize = 6;
     constexpr uint64_t embeddingDim = 2;
     constexpr uint32_t batchSize = 3;
@@ -1317,7 +1317,7 @@ TEST(EmbeddingSparseBackwardTest, SparseGradientProducerBucketizesLowHighAndUltr
     expectAllClose(values, expected, 1e-5f, 1e-5f, "bucketized sparse gradient values");
 }
 
-// 1627: the high-run reducer sums a row with eight lanes a vector, four tokens a lane at a time, a few rows a block.
+// The high-run reducer sums a row with eight lanes a vector, four tokens a lane at a time, a few rows a block.
 // Rows of every length class of the high bucket (just past the low bucket, around the lanes' and the batches'
 // multiples, the longest), an odd number of them so the last block is part full, at dimensions with several rows a
 // block (D7), two (D64) and one row over two vector tiles (D260). Small integer values: every order of the sum is
@@ -2115,7 +2115,7 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateSupportsOddLargeVectorized
 }
 
 TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateWritesTwoByteWeightsExactlyAtEveryRowAlignment) {
-    // 1624: FP16 and BF16 weight rows are read and written 8, 4 or 2 bytes at a time, chosen from the address. D = 16
+    // FP16 and BF16 weight rows are read and written 8, 4 or 2 bytes at a time, chosen from the address. D = 16
     // keeps every row 8-byte aligned. D = 7 and D = 258 start rows at every 2-byte offset within an 8-byte word, so each
     // path runs, as does the masked tail. All the FP32 math is exact, so the weights must match the host's rounding of
     // the reference bit for bit.
@@ -2203,7 +2203,7 @@ TEST(EmbeddingSparseBackwardTest, FusedSparseRowUpdateWritesTwoByteWeightsExactl
     }
 }
 
-// 1684: SGD's sparse-row update of BF16 weights, through CustomOptimizer: the new weight is an FP32 value, so it is
+// SGD's sparse-row update of BF16 weights, through CustomOptimizer: the new weight is an FP32 value, so it is
 // stored rounded stochastically with the weights' seed. The data of the test above, at every row alignment, with a
 // step of 1/64 (1697: with the test above's 1/4, almost every new weight was a BF16 value, and none rounded away from
 // the nearest): weights up to 70 less multiples of 1/64, up to 13 significant bits, exact in FP32, and most must round.

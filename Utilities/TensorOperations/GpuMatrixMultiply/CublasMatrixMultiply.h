@@ -37,17 +37,11 @@ namespace ThorImplementation {
  * Once the optimal algorithm/configuration is measured, only that immutable selection recipe is cached process-wide.
  * Descriptor-bearing CublasKernel execution state is materialized privately by the operation that retains it.
  *
- * It is not required to first evaluate the optimal kernel, when the optimal kernel is not known then a pretty-good-fit kernel can be used.
+ * The singleton object is accessed as CublasMatrixMultiply::instance().
  *
- * The recommendation is that if you plan to do a matrix multiply of a certain size many times, first measure the optimal selection
- * and retain a local CublasKernel materialized from it.
- *
- * The singleton object is accessed as CublasMatrixMultiply::instance().multiply(...)
- *
- * Non-hot-path warning: multiply(...), gemm(...), and the *UsingHeuristicKernelChoice(...) helpers perform
- * runtime cache/heuristic lookup and/or descriptor construction. Stamped/layer runtime code should not call
- * those APIs directly; it should store a preselected CublasKernel or LtMatmulPlan during build/stamp and launch
- * that prebuilt artifact.
+ * Selection and planning run at build/stamp time: chooseOptimal*Kernel(...) then materializeSelectedGemmKernel(...)
+ * for a plain or strided-batched GEMM, or buildGemmWith[Backward]EpiloguePlan(...) for a fused epilogue. The
+ * operation retains the CublasKernel or LtMatmulPlan and launches it; nothing here runs a GEMM at call time.
  *
  * Note: By having the member functions be non-static, they cannot be called unless the constructor has already been called.
  *       Member variables should be non-static so that they are only initialized upon creation of the singleton instance.
@@ -159,267 +153,6 @@ class CublasMatrixMultiply {
                                          std::optional<Tensor> workspace) const;
     };
 
-    // Strided-batched GEMM:
-    //   D[b] = alpha * (op(A[b]) * op(B[b])) + beta * C[b]
-    //
-    // Batch strides are expressed in elements, matching cuBLASLt. A/B/C may use stride 0 to
-    // broadcast one matrix across the batch; D must use distinct storage for each batch item.
-    // The caller must first populate the matching optimal-kernel cache entry with
-    // chooseOptimalStridedBatchedGemmKernel(...).
-    // A, B, C and D are each the storage their strided batches reach (a whole Tensor converts).
-    void stridedBatchedGemm(const TensorSpan &A,
-                            const TensorSpan &B,
-                            const TensorSpan &C,
-                            const TensorSpan &D,
-                            std::optional<Tensor> workspace,
-                            const int32_t A_rows,
-                            const int32_t A_cols,
-                            const int32_t B_rows,
-                            const int32_t B_cols,
-                            const int32_t ld_A,
-                            const int32_t ld_B,
-                            const int32_t ld_C,
-                            const int32_t ld_D,
-                            bool transposeA,
-                            bool transposeB,
-                            bool transposeC,
-                            const float *alpha,
-                            const float *beta,
-                            const MatmulDataTypes dataTypes,
-                            const CublasStridedBatchConfig batchConfig,
-                            Stream stream,
-                            CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host);
-
-    // fills C as C = A * B, where A, B and C are all matrices whose memory is allocated on the GPU that will be performing the computation.
-    //
-    // accumulate=true computes C += A * B. accumulate=false computes C = A * B.
-    // with negate=true:
-    //   accumulate=true computes C -= A * B. accumulate=false computes C = -A * B.
-    //
-    // Prerequisites to using this version of multiply:
-    //  1. You have previously called chooseOptimalMatrixMultiplyKernel for a matrix multiply with the same dimensions (i.e. A rows, A cols,
-    //  B cols).
-    //  2. You provide the workspace, which is memory allocated on the target gpu of size getWorkspaceSizeInBytes(same parameters).
-    //     When the workspace is 0 bytes, set it to nullptr.
-    //
-    //  Note: don't allocate a workspace before each call to multiply, you would be better off using the version of multiply that doesn't
-    //  use a workspace in terms of performance. Use workspaces only when you can allocate it once and use it a number of times, i.e. when
-    //  you have to do a matrix multiplication of the same size over and over.
-    //
-    // Note that the number of columns in an input matrix does not have to be the same size as its leading dimension i.e. A.getDimensions[0]
-    // in this case the ldA/ldB etc facitilies of GEMM are used. The matrix size is instead specified by the number of columns.
-    // Non-hot-path legacy/debug API: performs runtime global kernel-cache lookup. Stamped/layer code must use
-    // a prebuilt CublasKernel stored in the built expression artifact instead.
-    void multiply(Tensor A,
-                  Tensor B,
-                  Tensor C,
-                  std::optional<Tensor> workspace,
-                  const int32_t A_rows,
-                  const int32_t A_cols,
-                  const int32_t B_rows,
-                  const int32_t B_cols,
-                  bool transposeA,
-                  bool transposeB,
-                  const bool accumulate,
-                  const bool negate,
-                  const DataType ABCDataType,
-                  Stream stream);
-    void multiply(Tensor A,
-                  Tensor B,
-                  Tensor C,
-                  std::optional<Tensor> workspace,
-                  const int32_t A_rows,
-                  const int32_t A_cols,
-                  const int32_t B_rows,
-                  const int32_t B_cols,
-                  bool transposeA,
-                  bool transposeB,
-                  const bool accumulate,
-                  const bool negate,
-                  const MatmulDataTypes dataTypes,
-                  Stream stream);
-
-    // This exposes the full GEMM functionality using an optimal kernel
-    // D = alpha*(A*B) + beta*(C)
-    // C and D may be the same tensor.
-    // When beta = 0, then no tensor will be loaded for the addition stage, so you can fill the C parameter with D,
-    // since you need to pass some compatible tensor and D is compatible.
-    // When C and D are the same tensor transposeC must be false:
-    // https://docs.nvidia.com/cuda/archive/10.2/cublas/index.html#cublasLtMatmulDescAttributes_t
-    // Non-hot-path legacy/debug API: performs runtime global kernel-cache lookup. Stamped/layer code must use
-    // a prebuilt CublasKernel stored in the built expression artifact instead.
-    void gemm(Tensor A,
-              Tensor B,
-              Tensor C,
-              Tensor D,
-              std::optional<Tensor> workspace,
-              const int32_t A_rows,
-              const int32_t A_cols,
-              const int32_t B_rows,
-              const int32_t B_cols,
-              // Leading dimension of A, i.e. number of elements (not bytes) that separate the beginning of two adjacent rows in
-              // memory. Some slots at the end of a row may be unused.
-              bool transposeA,
-              bool transposeB,
-              bool transposeC,
-              const float *alpha,
-              const float *beta,
-              const DataType ABCDDataType,
-              Stream stream,
-              CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host);
-    void gemm(Tensor A,
-              Tensor B,
-              Tensor C,
-              Tensor D,
-              std::optional<Tensor> workspace,
-              const int32_t A_rows,
-              const int32_t A_cols,
-              const int32_t B_rows,
-              const int32_t B_cols,
-              // Leading dimension of A, i.e. number of elements (not bytes) that separate the beginning of two adjacent rows in
-              // memory. Some slots at the end of a row may be unused.
-              bool transposeA,
-              bool transposeB,
-              bool transposeC,
-              const float *alpha,
-              const float *beta,
-              const MatmulDataTypes dataTypes,
-              Stream stream,
-              CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host);
-    void gemm(Tensor A,
-              Tensor B,
-              Tensor C,
-              Tensor D,
-              std::optional<Tensor> workspace,
-              const int32_t A_rows,
-              const int32_t A_cols,
-              const int32_t B_rows,
-              const int32_t B_cols,
-              bool transposeA,
-              bool transposeB,
-              bool transposeC,
-              const float *alpha,
-              const float *beta,
-              const MatmulDataTypes dataTypes,
-              const Fp8MatmulScales fp8Scales,
-              Stream stream,
-              CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host);
-
-    // fills C as C = A * B, where A, B and C are all matrices whose memory is allocated on the GPU that will be performing the computation.
-    //
-    // This variant performs a multiplication and does not use a workspace. If the optimal kernel is not already known,
-    // then a guess is made at what is a good kernel and the multiplication is performed using it.
-    //
-    // This version of multiply should be used when you can't predict in advance the dimensions of the matrix multiplications that you will
-    // need to do.
-    //
-    // Performance is not as good as the other variant, but you are getting a GPU tensor core matrix multiply kernel that fits your
-    // computation size and hardware pretty well, so it is very fast, i.e. sub millisecond for large matrices.
-    void multiplyUsingHeuristicKernelChoice(Tensor A,
-                                            Tensor B,
-                                            Tensor C,
-                                            const int32_t A_rows,
-                                            const int32_t A_cols,
-                                            const int32_t B_rows,
-                                            const int32_t B_cols,
-                                            bool transposeA,
-                                            bool transposeB,
-                                            const bool accumulate,
-                                            const bool negate,
-                                            const DataType ABCDataType,
-                                            Stream stream);
-    void multiplyUsingHeuristicKernelChoice(Tensor A,
-                                            Tensor B,
-                                            Tensor C,
-                                            const int32_t A_rows,
-                                            const int32_t A_cols,
-                                            const int32_t B_rows,
-                                            const int32_t B_cols,
-                                            bool transposeA,
-                                            bool transposeB,
-                                            const bool accumulate,
-                                            const bool negate,
-                                            const MatmulDataTypes dataTypes,
-                                            Stream stream);
-    void multiplyUsingHeuristicKernelChoice(Tensor A,
-                                            Tensor B,
-                                            Tensor C,
-                                            const int32_t A_rows,
-                                            const int32_t A_cols,
-                                            const int32_t B_rows,
-                                            const int32_t B_cols,
-                                            bool transposeA,
-                                            bool transposeB,
-                                            const bool accumulate,
-                                            const bool negate,
-                                            const MatmulDataTypes dataTypes,
-                                            const Fp8MatmulScales fp8Scales,
-                                            Stream stream);
-
-    // This exposes the full GEMM functionality using an optimal kernel
-    // D = alpha*(A*B) + beta*(C)
-    // C and D may be the same tensor.
-    // When beta = 0, then no tensor will be loaded for the addition stage, so you can fill the C parameter with D,
-    // since you need to pass some compatible tensor and D is compatible.
-    // When C and D are the same tensor transposeC must be false:
-    // https://docs.nvidia.com/cuda/archive/10.2/cublas/index.html#cublasLtMatmulDescAttributes_t
-    //
-    // The uses a kernel that will fit the hardware well, though perhaps not the optimal kernel. For that we need to test a bunch
-    // of them and measure the speed. Still this is way faster than any non-cublas based GEMM, as an understatement.
-    void gemmUsingHeuristicKernelChoice(Tensor A,
-                                        Tensor B,
-                                        Tensor C,
-                                        Tensor D,
-                                        const int32_t A_rows,
-                                        const int32_t A_cols,
-                                        const int32_t B_rows,
-                                        const int32_t B_cols,
-                                        // Leading dimension of A, i.e. number of elements (not bytes) that separate the beginning of two
-                                        // adjacent rows in memory. Some slots at the end of a row may be unused.
-                                        bool transposeA,
-                                        bool transposeB,
-                                        bool transposeC,
-                                        const float *alpha,
-                                        const float *beta,
-                                        const DataType ABCDDataType,
-                                        Stream stream,
-                                        CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host);
-    void gemmUsingHeuristicKernelChoice(Tensor A,
-                                        Tensor B,
-                                        Tensor C,
-                                        Tensor D,
-                                        const int32_t A_rows,
-                                        const int32_t A_cols,
-                                        const int32_t B_rows,
-                                        const int32_t B_cols,
-                                        // Leading dimension of A, i.e. number of elements (not bytes) that separate the beginning of two
-                                        // adjacent rows in memory. Some slots at the end of a row may be unused.
-                                        bool transposeA,
-                                        bool transposeB,
-                                        bool transposeC,
-                                        const float *alpha,
-                                        const float *beta,
-                                        const MatmulDataTypes dataTypes,
-                                        Stream stream,
-                                        CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host);
-    void gemmUsingHeuristicKernelChoice(Tensor A,
-                                        Tensor B,
-                                        Tensor C,
-                                        Tensor D,
-                                        const int32_t A_rows,
-                                        const int32_t A_cols,
-                                        const int32_t B_rows,
-                                        const int32_t B_cols,
-                                        bool transposeA,
-                                        bool transposeB,
-                                        bool transposeC,
-                                        const float *alpha,
-                                        const float *beta,
-                                        const MatmulDataTypes dataTypes,
-                                        const Fp8MatmulScales fp8Scales,
-                                        Stream stream,
-                                        CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host);
-
     std::optional<LtMatmulAlgorithmSelection> selectGemmWithEpilogueAlgorithm(
         int gpuNum,
         const int32_t A_rows,
@@ -520,68 +253,6 @@ class CublasMatrixMultiply {
                                                              int64_t epilogueAuxLd,
                                                              bool &kernelWillRunOnGpu,
                                                              CublasOperandAlignment alignment = {});
-
-    // D = dActivation(alpha*(A*B) + optional addend, epilogueAux).
-    // epilogueAux is the cuBLASLt auxiliary input: a ReLU bit-mask for DRelu or
-    // the GELU input matrix for DGelu. If biasGradient is present, cuBLASLt also
-    // writes the bias-gradient vector through CUBLASLT_MATMUL_DESC_BIAS_POINTER.
-    void gemmWithBackwardEpilogueUsingHeuristicKernelChoice(Tensor A,
-                                                            Tensor B,
-                                                            std::optional<Tensor> addend,
-                                                            Tensor epilogueAux,
-                                                            Tensor D,
-                                                            std::optional<Tensor> biasGradient,
-                                                            const int32_t A_rows,
-                                                            const int32_t A_cols,
-                                                            const int32_t B_rows,
-                                                            const int32_t B_cols,
-                                                            bool transposeA,
-                                                            bool transposeB,
-                                                            const float *alpha,
-                                                            const float *beta,
-                                                            const MatmulDataTypes dataTypes,
-                                                            BackwardEpilogueFusion epilogue,
-                                                            Stream stream,
-                                                            CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
-                                                            std::optional<Tensor> workspace = std::nullopt,
-                                                            std::optional<LtMatmulAlgorithmSelection> selectedAlgorithm = std::nullopt);
-
-    void gemmWithDGeluUsingHeuristicKernelChoice(Tensor A,
-                                                 Tensor B,
-                                                 std::optional<Tensor> addend,
-                                                 Tensor geluAux,
-                                                 Tensor D,
-                                                 const int32_t A_rows,
-                                                 const int32_t A_cols,
-                                                 const int32_t B_rows,
-                                                 const int32_t B_cols,
-                                                 bool transposeA,
-                                                 bool transposeB,
-                                                 const float *alpha,
-                                                 const float *beta,
-                                                 const MatmulDataTypes dataTypes,
-                                                 Stream stream,
-                                                 CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
-                                                 std::optional<Tensor> workspace = std::nullopt);
-
-    void gemmWithDGeluBgradUsingHeuristicKernelChoice(Tensor A,
-                                                      Tensor B,
-                                                      std::optional<Tensor> addend,
-                                                      Tensor geluAux,
-                                                      Tensor D,
-                                                      Tensor biasGradient,
-                                                      const int32_t A_rows,
-                                                      const int32_t A_cols,
-                                                      const int32_t B_rows,
-                                                      const int32_t B_cols,
-                                                      bool transposeA,
-                                                      bool transposeB,
-                                                      const float *alpha,
-                                                      const float *beta,
-                                                      const MatmulDataTypes dataTypes,
-                                                      Stream stream,
-                                                      CublasScalarPointerMode pointerMode = CublasScalarPointerMode::Host,
-                                                      std::optional<Tensor> workspace = std::nullopt);
 
     // Find any gpu of the specififed type and measure the optimal kernel for the matrix multiply operation
     inline void chooseOptimalMatrixMultiplyKernel(std::string gpuType,
@@ -836,6 +507,7 @@ class CublasMatrixMultiply {
 
     // Materialize fresh descriptor-bearing execution state from an already-selected
     // immutable GEMM recipe. This never returns a globally cached CublasKernel.
+    // FP8 scale pointers are passed when the kernel is launched; FP8 into FP32 needs the A and B scales there.
     CublasKernel materializeSelectedGemmKernel(int gpuNum,
                                      int rowsA,
                                      int colsA,
@@ -963,7 +635,7 @@ class CublasMatrixMultiply {
                                 MatmulDataTypes dataTypes,
                                 bool workspaceAllowed);
 
-    // Test/diagnostic surface for the C9 selection-only epilogue cache. Clearing
+    // Test/diagnostic surface for the selection-only epilogue cache. Clearing
     // this repository must not invalidate any already materialized LtMatmulPlan.
     void clearLtMatmulAlgorithmSelectionCacheForTests();
     [[nodiscard]] size_t cachedLtMatmulAlgorithmSelectionCountForTests() const;
@@ -972,7 +644,7 @@ class CublasMatrixMultiply {
     [[nodiscard]] uint64_t ltMatmulAlgorithmSelectionTuneCountForTests() const;
     [[nodiscard]] uint64_t ltMatmulPlanBuildCountForTests() const;
 
-    // C13 diagnostic surface for the ordinary measured GEMM selection cache.
+    // Diagnostic surface for the ordinary measured GEMM selection cache.
     // Clearing it must not invalidate already stamped/local CublasKernel state.
     void clearOptimalKernelSelectionCacheForTests();
 
@@ -991,17 +663,11 @@ class CublasMatrixMultiply {
     [[nodiscard]] size_t cachedOptimalKernelSelectionCountForTests() const;
 
    private:
-    static const float ALPHA_NO_SCALE;
-    static const float ALPHA_NEGATE;
-    static const float BETA_ACCUMULATE;
-    static const float BETA_CLEAR;
-
     LruCacheThreadSafe<CublasKernelRequirement, CublasKernelSelection> optimalKernelSelections;
-    LruCacheThreadSafe<CublasKernelRequirement, cublasLtMatmulAlgo_t> knownHeuristicAlgorithms;
     std::mutex mtx;
 
     static constexpr std::size_t MAX_KERNEL_CACHE_OCCUPANCY = 25000;
-    CublasMatrixMultiply() : optimalKernelSelections(MAX_KERNEL_CACHE_OCCUPANCY), knownHeuristicAlgorithms(MAX_KERNEL_CACHE_OCCUPANCY) {}
+    CublasMatrixMultiply() : optimalKernelSelections(MAX_KERNEL_CACHE_OCCUPANCY) {}
 
     cudaDataType_t mapToCublasDataType(DataType dataType);
     std::optional<cublasComputeType_t> mapToCublasComputeType(DataType dataType);

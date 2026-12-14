@@ -14,8 +14,6 @@ namespace {
 constexpr const char* kRealScoresName = "real_scores";
 constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kLossName = "loss";
-constexpr const char* kRealScoresGradientName = "real_scores_grad";
-constexpr const char* kFakeScoresGradientName = "fake_scores_grad";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -39,31 +37,15 @@ ThorImplementation::DynamicExpression makeHingeGANDiscriminatorLossExpression(Da
     ThorImplementation::Expression zero(0.0);
     ThorImplementation::Expression one(1.0);
 
-    ThorImplementation::Expression realHinge = (one - realScores).max(zero);
-    ThorImplementation::Expression fakeHinge = (one + fakeScores).max(zero);
+    // max(x, 0), written so the gradient at x = 0 is 0.
+    ThorImplementation::Expression realMargin = one - realScores;
+    ThorImplementation::Expression fakeMargin = one + fakeScores;
+    ThorImplementation::Expression realHinge = ThorImplementation::Expression::where(realMargin > zero, realMargin, zero);
+    ThorImplementation::Expression fakeHinge = ThorImplementation::Expression::where(fakeMargin > zero, fakeMargin, zero);
     ThorImplementation::Expression loss = (realHinge + fakeHinge).withOutputDType(lossDataType);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeHingeGANDiscriminatorGradientExpression(DataType scoresDataType) {
-    validateScoreDType("scores", scoresDataType);
-
-    ThorImplementation::Expression realScores = ThorImplementation::Expression::input(kRealScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression one(1.0);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-
-    ThorImplementation::Expression realActive = ThorImplementation::Expression::where(one - realScores > zero, one, zero);
-    ThorImplementation::Expression fakeActive = ThorImplementation::Expression::where(one + fakeScores > zero, one, zero);
-    ThorImplementation::Expression realGradient = (-(realActive * scale)).withOutputDType(scoresDataType);
-    ThorImplementation::Expression fakeGradient = (fakeActive * scale).withOutputDType(scoresDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kRealScoresGradientName, realGradient}, {kFakeScoresGradientName, fakeGradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -77,10 +59,8 @@ void HingeGANDiscriminatorLoss::buildSupportLayersAndAddToNetwork() {
     MultiInputCustomLoss rawHingeGANDiscriminatorLoss = MultiInputCustomLoss::Builder()
                                                             .network(*network)
                                                             .lossExpression(makeHingeGANDiscriminatorLossExpression(lossDataType))
-                                                            .gradientExpression(
-                                                                makeHingeGANDiscriminatorGradientExpression(realScoresTensor.getDataType()))
-                                                            .input(kRealScoresName, realScoresTensor, kRealScoresGradientName)
-                                                            .input(kFakeScoresName, fakeScoresTensor, kFakeScoresGradientName)
+                                                            .input(kRealScoresName, realScoresTensor)
+                                                            .input(kFakeScoresName, fakeScoresTensor)
                                                             .lossName(kLossName)
                                                             .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))

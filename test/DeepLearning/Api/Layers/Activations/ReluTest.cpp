@@ -46,12 +46,6 @@ uint64_t tensorNumel(const ThorImplementation::Tensor& tensor) {
     return numel;
 }
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 void writeCpuTensor(ThorImplementation::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensorNumel(tensor), values.size());
@@ -286,13 +280,8 @@ TEST(Activations, ReluSerializeDeserialize) {
     // Now stamp the network and test serialization
     Stream stream(0);
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> initialPlacedNetwork = initialNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> initialPlacedNetwork = initialNetwork.place(batchSize);
     ASSERT_TRUE(initialPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     // Fetch the layer from the network
     ASSERT_EQ(initialPlacedNetwork->getNumStamps(), 1UL);
@@ -344,16 +333,12 @@ TEST(Activations, ReluSerializeDeserialize) {
     Network newNetwork("newNetwork");
 
     NetworkInput::deserialize(networkInputJ, &newNetwork);
-    Relu::deserialize(reluJ, &newNetwork);
+    Activation::deserialize(reluJ, &newNetwork);
     NetworkOutput::deserialize(networkOutputJ, &newNetwork);
 
     batchSize = 1 + (rand() % 16);
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork &newStamp = newPlacedNetwork->getStampedNetwork(0);
@@ -415,9 +400,7 @@ TEST(Activations, ReluEpilogueRunsForwardBackwardResidualAdd) {
                                .dataType(dataType)
                                .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
 
     ThorImplementation::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
@@ -542,14 +525,9 @@ TEST(Activations, ReluRegistered) {
     Activation::deserialize(reluJ, &newNetwork);
     NetworkOutput::deserialize(networkOutputJ, &newNetwork);
 
-    vector<Event> initDoneEvents;
     uint32_t batchSize = 1 + (rand() % 16);
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork &stampedNetwork = newPlacedNetwork->getStampedNetwork(0);
@@ -588,7 +566,7 @@ TEST(Activations, LogicalReluSerializesSemanticGeometryAndRejectsMismatches) {
     EXPECT_EQ(testable.memoryBytes(7), 7U * logicalValuesBytes * 2U + sizeof(uint32_t));
 
     const json architecture = relu->architectureJson();
-    EXPECT_EQ(architecture.at("version").get<string>(), "1.1.0");
+    EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     const json& inputJson = architecture.at("ragged_feature_input");
     const json& outputJson = architecture.at("ragged_feature_output");
@@ -657,7 +635,7 @@ TEST(Activations, LogicalReluSaveLoadReplacesPlacementGeometryPerBatchAndExecute
         savedPartitionOriginalId = input.getRowPartitionToken().getOriginalId();
         savedOutputOriginalId = relu->getFeatureOutput()->getOriginalId();
         const json layerJson = relu->architectureJson();
-        EXPECT_EQ(layerJson.at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(layerJson.at("version").get<string>(), "1.0.0");
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("max_total_values"));
         network.save(archive.string(), true);
@@ -682,10 +660,8 @@ TEST(Activations, LogicalReluSaveLoadReplacesPlacementGeometryPerBatchAndExecute
                   (vector<uint64_t>{maxValuesPerRow, 2}));
 
         const json architectureBeforePlacement = loaded.architectureJson();
-        vector<Event> initDoneEvents;
-        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        synchronizeEvents(initDoneEvents);
 
         auto& stamped = placed->getStampedNetwork(0);
         const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(loadedInput.getRowPartitionId());
@@ -775,7 +751,7 @@ TEST(Activations, FixedRaggedReluRemainsVersionOneAndLoads) {
             .inputTensor(relu->getRaggedFeatureOutput().value())
             .build();
         const json architecture = relu->architectureJson();
-        EXPECT_EQ(architecture.at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
         EXPECT_EQ(architecture.at("ragged_feature_input").at("max_values_per_row").get<uint64_t>(), 4U);
         EXPECT_FALSE(architecture.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(architecture.at("ragged_feature_input").contains("max_total_values"));
@@ -789,7 +765,7 @@ TEST(Activations, FixedRaggedReluRemainsVersionOneAndLoads) {
         shared_ptr<Relu> relu = findOnlyRelu(loaded);
         ASSERT_NE(relu, nullptr);
         ASSERT_TRUE(relu->getRaggedFeatureInput().has_value());
-        EXPECT_EQ(relu->architectureJson().at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(relu->architectureJson().at("version").get<string>(), "1.0.0");
     } catch (...) {
         filesystem::remove_all(archive);
         throw;

@@ -54,14 +54,14 @@ def test_ragged_embedding_preserves_partition_and_architecture_metadata():
     output = embedding.get_feature_output()
     assert isinstance(output, thor.RaggedTensor)
     assert embedding.use_ragged is True
-    assert output.offsets == tokens.offsets
+    assert output.row_partition_token == tokens.row_partition_token
     assert output.values.get_dimensions() == [MAX_VALUES_PER_ROW, 4]
-    assert output.offsets.get_dimensions() == [1]
+    assert output.row_partition_token.get_dimensions() == [1]
     assert output.max_values_per_row == MAX_VALUES_PER_ROW
 
     architecture = json.loads(network.get_architecture_json())
     embedding_arch = next(layer for layer in architecture["layers"] if layer["layer_type"] == "embedding")
-    assert embedding_arch["version"] == "1.1.0"
+    assert embedding_arch["version"] == "1.0.0"
     assert embedding_arch["use_ragged"] is True
     assert embedding_arch["ragged_inputs"][0]["offsets"]["id"] == embedding_arch["ragged_outputs"][0]["offsets"]["id"]
 

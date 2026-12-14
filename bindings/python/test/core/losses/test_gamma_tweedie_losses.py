@@ -565,7 +565,7 @@ def test_gamma_nll_loss_learned_log_dispersion_matches_reference():
     np.testing.assert_allclose(np.array(outputs["loss"].numpy(), copy=True), expected, rtol=2e-5, atol=2e-5)
 
 
-def _r10i_ragged_pair(network, prefix="r10i", dtype=thor.DataType.fp32):
+def _ragged_pair(network, prefix="ragged", dtype=thor.DataType.fp32):
     predictions = thor.layers.RaggedNetworkInput(
         network,
         f"{prefix}_predictions",
@@ -583,9 +583,9 @@ def _r10i_ragged_pair(network, prefix="r10i", dtype=thor.DataType.fp32):
     return predictions, labels
 
 
-def test_tweedie_loss_r10i_constructs_ragged_raw_and_preserves_partition():
-    n = _net("r10i_tweedie")
-    predictions, labels = _r10i_ragged_pair(n, "tweedie")
+def test_tweedie_loss_constructs_ragged_raw_and_preserves_partition():
+    n = _net("ragged_tweedie")
+    predictions, labels = _ragged_pair(n, "tweedie")
     loss = thor.losses.distribution.TweedieLoss(
         n,
         predictions,
@@ -597,12 +597,12 @@ def test_tweedie_loss_r10i_constructs_ragged_raw_and_preserves_partition():
     assert loss.get_predictions() == predictions
     assert loss.get_labels() == labels
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
 
 
-def test_gamma_nll_loss_r10i_constructs_ragged_dispersion_and_preserves_partition():
-    n = _net("r10i_gamma")
-    mean, labels = _r10i_ragged_pair(n, "gamma")
+def test_gamma_nll_loss_constructs_ragged_dispersion_and_preserves_partition():
+    n = _net("ragged_gamma")
+    mean, labels = _ragged_pair(n, "gamma")
     dispersion = thor.layers.RaggedNetworkInput(
         n,
         "gamma_dispersion",
@@ -622,13 +622,13 @@ def test_gamma_nll_loss_r10i_constructs_ragged_dispersion_and_preserves_partitio
     assert loss.is_ragged
     assert loss.dispersion == dispersion
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == mean.offsets
+    assert loss.get_loss().row_partition_token == mean.row_partition_token
     assert loss.example_weights == weights
 
 
-def test_gamma_tweedie_r10i_reject_per_output_and_mismatched_partition():
-    n = _net("r10i_distribution_reject")
-    predictions, labels = _r10i_ragged_pair(n, "base")
+def test_gamma_tweedie_reject_per_output_and_mismatched_partition():
+    n = _net("ragged_distribution_reject")
+    predictions, labels = _ragged_pair(n, "base")
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.distribution.TweedieLoss(
             n, predictions, labels, reported_loss_shape=thor.losses.LossShape.per_output

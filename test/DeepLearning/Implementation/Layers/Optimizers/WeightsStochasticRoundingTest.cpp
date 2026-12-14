@@ -2,9 +2,11 @@
 // (every built-in optimizer's update is a fused pointwise expression computing in FP32), they are stored as Thor's
 // stochastic-rounding setting says for their dtype (stochastically for BF16 and both FP8 by default, to nearest for
 // FP16). SGD without momentum has no state, so these tests also cover the rounding step advancing for the weights
-// alone. Every FP32 value here is exact, so the kernel must equal the host's rounding bit for bit.
+// alone. A custom update whose final op asks for 16-bit compute has that op moved to FP32 for the store (the last
+// tests). Every FP32 value here is exact, so the kernel must equal the host's rounding bit for bit.
 
 #include "DeepLearning/Implementation/Layers/Loss.h"
+#include "DeepLearning/Implementation/Layers/Optimizers/CustomOptimizer.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/Sgd.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
@@ -20,6 +22,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using namespace ThorImplementation;
@@ -39,6 +42,10 @@ void writeGpuNarrow(Tensor gpuTensor, const std::vector<float>& values, Stream& 
     for (uint64_t i = 0; i < values.size(); ++i) {
         float stored = 0.0f;
         switch (gpuTensor.getDataType()) {
+            case DataType::FP32:
+                host.getMemPtr<float>()[i] = values[i];
+                stored = values[i];
+                break;
             case DataType::FP16:
                 host.getMemPtr<half>()[i] = __float2half(values[i]);
                 stored = __half2float(host.getMemPtr<half>()[i]);
@@ -329,4 +336,97 @@ TEST(WeightsStochasticRounding, Bf16WeightsWithAZeroUpdateStayExact) {
         EXPECT_EQ(actual[i], initial[i]) << "weights at " << i;
     }
     EXPECT_EQ(f.sgd.getStateRoundStep(), 4U);
+}
+
+namespace {
+
+float bf16ComputeRoundToNearest(float x) { return __bfloat162float(thor::rounding::toBf16(x)); }
+
+// A custom plain SGD on narrow weights whose ops ask for BF16 compute: w' = w - step * g, with step * g a BF16 product
+// and the subtraction asking for BF16 too. The store moves the subtraction to FP32; step * g stays BF16.
+struct Bf16ComputeSgdOnNarrowWeights {
+    Stream stream{gpuPlacement};
+    Tensor weights;
+    CustomOptimizer optimizer;
+    Tensor gradient;
+
+    Bf16ComputeSgdOnNarrowWeights(uint64_t id, DataType weightsDataType, float step, const std::vector<float>& initialWeights)
+        : weights(gpuPlacement, TensorDescriptor(weightsDataType, {kRows, kCols})),
+          optimizer(id,
+                    {},
+                    [](const CustomOptimizerUpdateContext& ctx) {
+                        auto stepScalar = ctx.runtimeScalar("step", DataType::FP32, DataType::FP32);
+                        auto w = ctx.weights(DataType::FP32, DataType::FP32);
+                        auto delta = (stepScalar * ctx.gradient()).withComputeDType(DataType::BF16);
+                        return CustomOptimizerUpdateExpression{{{"weights", (w - delta).withComputeDType(DataType::BF16)}}};
+                    },
+                    [step](uint32_t, const std::string& prefix) { return std::unordered_map<std::string, float>{{prefix + "step", step}}; }) {
+        writeGpuNarrow(weights, initialWeights, stream);
+        optimizer.compile(weights, stream);
+        stream.synchronize();
+        std::optional<Tensor> g = optimizer.getWeightsGradient();
+        EXPECT_TRUE(g.has_value());
+        gradient = g.value();
+    }
+
+    void step(const std::vector<float>& rawGradient) {
+        writeGpuNarrow(gradient, rawGradient, stream);
+        optimizer.updateWeights(/*batchSize=*/1);
+        stream.synchronize();
+    }
+};
+
+// w multiples of 1/4, gradients multiples of 1/2 (both representable in `dtype`), step 2^-8: step * g is exact in
+// BF16, and w - step * g, exact in FP32, has up to 11 significant bits, so BF16 would round it. Each update's weights
+// equal the host's stochastic rounding of the exact FP32 value with that update's weights seed. Rounding the BF16 value
+// (the subtraction left in BF16) instead differs for some elements, which the data must show.
+void expectBf16ComputeWeightsAreRoundedFromTheFp32Update(uint64_t id, DataType dtype, int32_t weightLevels, int32_t gradientLevels) {
+    SCOPED_TRACE(TensorDescriptor::getElementTypeName(dtype));
+    constexpr uint32_t steps = 5;
+    const float step = std::ldexp(1.0f, -8);
+
+    std::vector<float> expected = gridValues(kCount, 3, 0.25f, weightLevels);
+    Bf16ComputeSgdOnNarrowWeights f(id, dtype, step, expected);
+
+    uint64_t awayFromNearest = 0;
+    uint64_t awayFromTheBf16Value = 0;
+    for (uint32_t s = 0; s < steps; ++s) {
+        ASSERT_EQ(f.optimizer.getStateRoundStep(), s);
+        const float seed = CustomOptimizer::weightsStochasticRoundSeed(s);
+        const std::vector<float> rawGradient = gridValues(kCount, 40 + s, 0.5f, gradientLevels);
+        for (uint64_t i = 0; i < kCount; ++i) {
+            const float delta = step * rawGradient[i];
+            ASSERT_EQ(bf16ComputeRoundToNearest(delta), delta) << "step * g must be exact in BF16";
+            const float exact = expected[i] - delta;
+            const float fromBf16 = stochasticRound(dtype, bf16ComputeRoundToNearest(exact), seed);
+            expected[i] = stochasticRound(dtype, exact, seed);
+            awayFromNearest += expected[i] != roundToNearest(dtype, exact) ? 1U : 0U;
+            awayFromTheBf16Value += expected[i] != fromBf16 ? 1U : 0U;
+        }
+        f.step(rawGradient);
+
+        const std::vector<float> actual = readGpuNarrow(f.weights, f.stream);
+        ASSERT_EQ(actual.size(), kCount);
+        for (uint64_t i = 0; i < kCount; ++i) {
+            ASSERT_EQ(actual[i], expected[i]) << "step " << s << " weights at " << i;
+        }
+    }
+    EXPECT_EQ(f.optimizer.getStateRoundStep(), steps);
+    EXPECT_GT(awayFromNearest, 0U) << "the data must tell stochastic rounding from rounding to nearest";
+    EXPECT_GT(awayFromTheBf16Value, 0U) << "the data must tell the FP32 update's rounding from the BF16 update's";
+}
+
+}  // namespace
+
+// FP8 weights whose update asks for BF16 compute round stochastically from the FP32 value of the final subtraction.
+// E4M3: w under 4 (4 significant bits), gradients under 8. E5M2: w under 2 (3 bits), gradients under 4.
+TEST(WeightsStochasticRounding, Fp8WeightsWithABf16ComputeUpdateRoundFromTheFp32Update) {
+    expectBf16ComputeWeightsAreRoundedFromTheFp32Update(6100, DataType::FP8_E4M3, 16, 16);
+    expectBf16ComputeWeightsAreRoundedFromTheFp32Update(6200, DataType::FP8_E5M2, 8, 8);
+}
+
+// BF16 weights too: left in BF16 the subtraction would round to nearest (the BF16 value rounds to itself), losing
+// every update under half a BF16 step.
+TEST(WeightsStochasticRounding, Bf16WeightsWithABf16ComputeUpdateRoundFromTheFp32Update) {
+    expectBf16ComputeWeightsAreRoundedFromTheFp32Update(6300, DataType::BF16, 16, 16);
 }

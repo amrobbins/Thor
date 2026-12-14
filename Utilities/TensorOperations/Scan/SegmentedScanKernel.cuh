@@ -1,6 +1,6 @@
 #pragma once
 
-// Thor's single-pass segmented scan (plans/Thor_Scan_Kernel_Plan_2026-11-17.md): inclusive or exclusive, forward or
+// Thor's single-pass segmented scan: inclusive or exclusive, forward or
 // reverse sum, product, min, max, argmax and argmin over dense rows (equal lengths) or ragged rows (offsets), every
 // float accumulating in FP32, bitwise reproducible run to run. The host side is SegmentedScan.h; what both see is
 // SegmentedScanLaunch.h.
@@ -286,7 +286,7 @@ __host__ __device__ inline unsigned long long packRun(uint32_t value_bits, uint3
 }
 
 // A run's words as loaded from the workspace: the one word of a 32-bit run, or the two of an arg scan's. A one-word run
-// is a plain word, so the value scans compile as they did before arg scans (1482).
+// is a plain word, so the value scans compile as they would without arg scans.
 struct WordPair {
     unsigned long long low;
     unsigned long long high;
@@ -311,7 +311,7 @@ __host__ __device__ inline Run<A> unpackRun(Words<A> words) {
 // epoch, written by one 64-bit store, which is single-copy atomic), and nothing else is read through it, so no ordering
 // against other memory is needed: coherence is enough, and a relaxed load at device scope reads L2, so a poll sees the
 // store once it lands. (Release stores and acquire loads cost a MEMBAR.ALL.GPU before every publish and an L1
-// invalidation after every poll: plans/Thor_Scan_Kernel_Log7_2026-11-18.md, 1468.) The two words of an arg scan's run
+// invalidation after every poll.) The two words of an arg scan's run
 // need no ordering between them either: each is written once per launch, by the run's one writer, so once both hold
 // this launch's epoch both are that writer's halves.
 __device__ inline void publish(unsigned long long* slot, unsigned long long word) {
@@ -797,11 +797,11 @@ __global__ void __launch_bounds__(THREADS)
 
         // Every word the tile may need, at all three levels, is loaded at once, so words already published cost one
         // trip to L2 together; only words not yet published are polled after (one trip each level was 1.5 to 2 us
-        // under load: plans/Thor_Scan_Kernel_Log8_2026-11-18.md, 1470).
+        // under load).
         const bool want_tiles = need_prefix || group_duty;
         const bool want_groups = need_prefix || super_duty;
         const bool want_previous = super > 0 && (need_prefix || super_duty);
-        // Written so that with one word per run the addresses are the value scans' (1482).
+        // Written so that with one word per run the addresses are the value scans'.
         unsigned long long* const tile_slot = ws.tile_runs + W * (group * GROUP) + W * lane;
         unsigned long long* const group_slot = ws.group_runs + W * (super * SUPER) + W * lane;
         unsigned long long* const previous_slot = ws.super_runs + W * (super > 0 ? super - 1 : 0);

@@ -43,16 +43,16 @@ TEST(UtilityApiLayers, RaggedSequenceSliceBuildsNewCanonicalPartitionDescriptor)
     EXPECT_EQ(output.getOffsetsDimensions(), (vector<uint64_t>{1}));
     ASSERT_TRUE(output.hasMaxValuesPerRow());
     EXPECT_EQ(output.getMaxValuesPerRow(), 2u);
-    EXPECT_NE(output.getOffsets(), input.getOffsets());
+    EXPECT_NE(output.getRowPartitionToken(), input.getRowPartitionToken());
 
     const vector<Tensor> graphInputs = slice.getFeatureInputs();
     ASSERT_EQ(graphInputs.size(), 2u);
     EXPECT_EQ(graphInputs[0], input.getValues());
-    EXPECT_EQ(graphInputs[1], input.getOffsets());
+    EXPECT_EQ(graphInputs[1], input.getRowPartitionToken());
     const vector<Tensor> graphOutputs = slice.getFeatureOutputs();
     ASSERT_EQ(graphOutputs.size(), 2u);
     EXPECT_EQ(graphOutputs[0], output.getValues());
-    EXPECT_EQ(graphOutputs[1], output.getOffsets());
+    EXPECT_EQ(graphOutputs[1], output.getRowPartitionToken());
 
     const json architecture = slice.architectureJson();
     EXPECT_EQ(architecture.at("layer_type").get<string>(), "ragged_sequence_slice");
@@ -65,7 +65,7 @@ TEST(UtilityApiLayers, RaggedSequenceSliceBuildsNewCanonicalPartitionDescriptor)
     auto* clone = dynamic_cast<RaggedSequenceSlice*>(cloneBase.get());
     ASSERT_NE(clone, nullptr);
     EXPECT_EQ(clone->getId(), slice.getId());
-    EXPECT_EQ(clone->getRaggedFeatureOutput().getOffsets(), output.getOffsets());
+    EXPECT_EQ(clone->getRaggedFeatureOutput().getRowPartitionToken(), output.getRowPartitionToken());
 }
 
 TEST(UtilityApiLayers, RaggedSequenceSliceUsesConservativePositiveBoundsForStaticallyEmptyWindow) {

@@ -46,7 +46,7 @@ class Slice : public Layer {
 
     std::vector<Tensor> getAllInputTensors() const override {
         if (!raggedFeatureInput.has_value()) return Layer::getAllInputTensors();
-        return {raggedFeatureInput->getValues(), raggedFeatureInput->getOffsets()};
+        return {raggedFeatureInput->getValues(), raggedFeatureInput->getRowPartitionToken()};
     }
     std::vector<Tensor> getOutputsFromInput(Tensor inputTensor) override;
     bool mustConnectAllInputsToDriveOutput() const override { return raggedFeatureInput.has_value(); }
@@ -55,7 +55,7 @@ class Slice : public Layer {
     int getConnectionType(Tensor connectingTensor) const override;
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getOffsets())
+        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

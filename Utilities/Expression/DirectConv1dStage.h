@@ -20,8 +20,9 @@
 
 namespace ThorImplementation {
 
-// The output dimensions of a DIRECT_CONV1D node for its input and filter dimensions: dense [N, C_in, W] ->
-// [N, C_out, W_out]; ragged [A, C_in] -> [A, C_out]. Throws std::runtime_error when they do not fit its metadata.
+// The output dimensions of a DIRECT_CONV1D node for its input and filter dimensions: ragged [A, C_in] -> [A, C_out];
+// dense (channels last, depthwise, where DirectConv1d::denseDepthwiseCovers) [N, W, C] -> [N, W_out, C], with the
+// filter [C, kernel_width, 1]. Throws std::runtime_error when they do not fit its metadata.
 [[nodiscard]] std::vector<uint64_t> inferDirectConv1dOutputDims(const ExprNode& node,
                                                                  const std::vector<uint64_t>& input_dims,
                                                                  const std::vector<uint64_t>& filter_dims);
@@ -34,6 +35,59 @@ namespace ThorImplementation {
 // the measured one). Read when a backward stage is stamped.
 [[nodiscard]] uint32_t raggedWideBackwardMinTaps();
 void setRaggedWideBackwardMinTapsForTests(std::optional<uint32_t> taps);
+
+// Which kernels a dense stage is stamped with: the dense channels-last ones (ChannelsLastDirectConv1dForward and
+// ChannelsLastDirectConv1dBackward, up to DirectConv1d::kMaxKernelWidth taps, any stride and padding; the backward at a
+// stride and a dilation with no common factor) or the ragged kernels on uniform rows (any width, stride 1 with the
+// width kept). Where the ragged kernels cannot run a stage (DirectConv1d::denseDepthwiseCovers' second case) it is
+// the dense kernels'.
+//   MEASURED  the faster where both can, as measured on an RTX 5090.
+//             Forward: the dense kernel up to DirectConv1d::kChannelsLastSharedShapeMaxTaps taps (the numbers are
+//             beside it), and at every width it has under a dilation.
+//             Backward: the dense kernels at every width they have (the numbers are beside
+//             DirectConv1d::channelsLastBackwardCovers).
+//   DENSE     the dense kernels wherever they can
+//   RAGGED    the ragged kernels wherever they can
+// For measuring one against the other: THOR_DIRECT_CONV1D_DENSE_FORWARD and THOR_DIRECT_CONV1D_DENSE_BACKWARD, =dense
+// or =ragged, in the environment, or what a test set (std::nullopt restores the environment's). Read when a stage is
+// stamped.
+enum class DenseKernels { MEASURED, DENSE, RAGGED };
+[[nodiscard]] DenseKernels denseForwardKernels();
+void setDenseForwardKernelsForTests(std::optional<DenseKernels> kernels);
+[[nodiscard]] DenseKernels denseBackwardKernels();
+void setDenseBackwardKernelsForTests(std::optional<DenseKernels> kernels);
+// Whether a dense forward of kernel_width taps is stamped with the dense kernel. ragged_kernels_can: stride 1 and the
+// output as wide as the input.
+[[nodiscard]] bool denseForwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t dilation, bool ragged_kernels_can);
+// The same for a dense backward, which the dense kernels have only where the stride and the dilation share no factor.
+[[nodiscard]] bool denseBackwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t stride, uint64_t dilation, bool ragged_kernels_can);
+
+// The share of the blocks the device holds at once that a dense kernel's launch fills
+// (ChannelsLastDirectConv1dForward::setResidentGridMultiple and the backward's): std::nullopt leaves the kernel's own
+// launch, which for the forward is every block and for the backward the blocks an SM of
+// DirectConv1d::channelsLastBackwardBlocksPerSm. A smaller share is fewer and longer lanes: a backward lane starts
+// with steps it only takes dZ of and ends with a set of sums in scratch, so fewer lanes read and write less, on fewer
+// threads. For measuring that trade (the backward's rule came from it):
+// THOR_DIRECT_CONV1D_DENSE_FORWARD_GRID and THOR_DIRECT_CONV1D_DENSE_BACKWARD_GRID in the environment, a number in
+// (0, 1024]; anything else there throws std::invalid_argument. Set, the backward fills that share and its own rule
+// is off (1: every block, the launch through zip 2069). Read when a stage is stamped.
+[[nodiscard]] std::optional<double> parseDenseGridMultiple(const char* text);
+[[nodiscard]] std::optional<double> denseForwardGridMultiple();
+[[nodiscard]] std::optional<double> denseBackwardGridMultiple();
+
+// The steps a pass of the dense backward takes (DirectConv1d::ChannelsLastBackwardSpec::values_per_pass): std::nullopt
+// leaves the kernel's rule (DirectConv1d::preferredValuesPerPass). For measuring another:
+// THOR_DIRECT_CONV1D_DENSE_BACKWARD_PASS in the environment, one of 1, 2, 4, 8 and 16; anything else there throws
+// std::invalid_argument. Set, every dense backward stamped takes that pass. Read when a stage is stamped.
+[[nodiscard]] std::optional<uint32_t> parseDensePassSteps(const char* text);
+[[nodiscard]] std::optional<uint32_t> denseBackwardPassSteps();
+
+// THOR_DIRECT_CONV1D_DENSE_LAUNCH_LOG in the environment (anything but empty): a stage stamped on the dense kernels
+// prints to stdout, once a process for each distinct line, what its kernel is and the launch it makes of the batch it
+// was stamped for: "# conv1d_dense_forward" or "# conv1d_dense_backward", then the shape, the kernel's packet, pass,
+// lane slots and registers a thread, the blocks an SM and the SMs the device holds of it, and the launch's lane,
+// lanes, blocks and (backward) sets of sums. For reading a measured time against the launch that made it.
+[[nodiscard]] bool denseLaunchLog();
 
 struct CompiledDirectConv1d : public CompiledStagePayload {
     DataType input_dtype = DataType::FP32;
@@ -155,8 +209,14 @@ class StampedDirectConv1d final : public StampedStage {
     Tensor output;
     std::optional<Tensor> preactivation;
     Stream stream;
+    // A dense stage's kernel where denseForwardTakesTheDenseKernel().
+    std::shared_ptr<ChannelsLastDirectConv1dForward> dense_forward;
+    // A ragged depthwise stage's kernel, or a fold's. A dense stage's where dense_forward is not: its [N, W, C] is N
+    // uniform rows of W values, with the offsets below.
     std::shared_ptr<RaggedDirectConv1dForward> ragged_forward;
-    std::shared_ptr<DenseDirectConv1dForward> dense_forward;
+    std::optional<Tensor> uniform_offsets;  // dense on the ragged kernels: 0, W ... N W
+    uint64_t uniform_rows = 0;              // dense: N
+    uint64_t uniform_values = 0;            // dense: N * W
     std::shared_ptr<RaggedMixConv1dForward> mix_forward;  // a mixing stage's
     mutable StageScratch workspace;
 };
@@ -226,7 +286,7 @@ struct CompiledDirectConv1dBackward : public CompiledStagePayload {
 };
 
 // From a DirectConv1dBackward stage's expression (EquationCompiler::buildDirectConv1dBackwardStage's layout, every
-// route of the forward merged in). Throws for what the backward kernels do not cover (ragged: depthwise only; dense grouped with dX: where its shared form exists).
+// route of the forward merged in). Throws for what the backward kernels do not cover (depthwise only, ragged or dense).
 [[nodiscard]] std::shared_ptr<CompiledDirectConv1dBackward> compileDirectConv1dBackwardStage(const PhysicalExpression& expr);
 
 // A DirectConv1dBackward stage bound to its tensors: one launch of the backward kernel (plus its finish when the sums
@@ -287,8 +347,13 @@ class StampedDirectConv1dBackward final : public StampedStage {
     // A fold's plane gradient when only dBias is asked for: the unfold kernel writes both.
     std::optional<Tensor> input_grad_unused;
     Stream stream;
+    // A dense stage's kernels where denseBackwardTakesTheDenseKernel().
+    std::shared_ptr<ChannelsLastDirectConv1dBackward> dense_backward;
+    // A depthwise stage's kernels, ragged or dense (N uniform rows, as StampedDirectConv1d) where dense_backward is not.
     std::shared_ptr<RaggedDirectConv1dBackward> ragged_backward;
-    std::shared_ptr<DenseDirectConv1dBackward> dense_backward;
+    std::optional<Tensor> uniform_offsets;
+    uint64_t uniform_rows = 0;
+    uint64_t uniform_values = 0;
     std::shared_ptr<RaggedDirectConv1dUnfold> ragged_unfold;  // a fold's
     std::optional<Tensor> derivative_at;                      // a mixing stage's
     std::shared_ptr<RaggedMixConv1dBackward> mix_backward;    // a mixing stage's

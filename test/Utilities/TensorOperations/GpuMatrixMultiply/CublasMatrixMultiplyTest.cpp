@@ -33,6 +33,166 @@ static inline void checkCudaErrors(cudaError_t cudaStatus) {
     assert(cudaStatus == cudaSuccess);
 }
 
+namespace {
+
+// What a stamped matmul runs: the kernel chooseOptimal*Kernel selected for these operands, materialized and launched.
+// Each leading dimension is its tensor's width; the kernel is the one selected to use a workspace when one is passed.
+void runSelectedGemm(Tensor A,
+                     Tensor B,
+                     Tensor C,
+                     Tensor D,
+                     std::optional<Tensor> workspace,
+                     int rowsA,
+                     int colsA,
+                     int rowsB,
+                     int colsB,
+                     bool transposeA,
+                     bool transposeB,
+                     bool transposeC,
+                     const float *alpha,
+                     const float *beta,
+                     CublasMatrixMultiply::MatmulDataTypes dataTypes,
+                     CublasMatrixMultiply::Fp8MatmulScales fp8Scales,
+                     Stream stream) {
+    const int ldA = static_cast<int>(A.getDimensions()[1]);
+    const int ldB = static_cast<int>(B.getDimensions()[1]);
+    const int ldC = static_cast<int>(C.getDimensions()[1]);
+    const int ldD = static_cast<int>(D.getDimensions()[1]);
+    CublasKernel kernel = CublasMatrixMultiply::instance().materializeSelectedGemmKernel(stream.getGpuNum(),
+                                                                                         rowsA,
+                                                                                         colsA,
+                                                                                         rowsB,
+                                                                                         colsB,
+                                                                                         ldA,
+                                                                                         ldB,
+                                                                                         ldC,
+                                                                                         ldD,
+                                                                                         transposeA,
+                                                                                         transposeB,
+                                                                                         transposeC,
+                                                                                         dataTypes,
+                                                                                         workspace.has_value());
+    kernel.executeKernel(A, B, C, D, ldA, ldB, ldC, ldD, workspace, alpha, beta, stream, CublasScalarPointerMode::Host, fp8Scales);
+}
+
+void runSelectedGemm(Tensor A,
+                     Tensor B,
+                     Tensor C,
+                     Tensor D,
+                     std::optional<Tensor> workspace,
+                     int rowsA,
+                     int colsA,
+                     int rowsB,
+                     int colsB,
+                     bool transposeA,
+                     bool transposeB,
+                     bool transposeC,
+                     const float *alpha,
+                     const float *beta,
+                     CublasMatrixMultiply::MatmulDataTypes dataTypes,
+                     Stream stream) {
+    runSelectedGemm(A,
+                    B,
+                    C,
+                    D,
+                    workspace,
+                    rowsA,
+                    colsA,
+                    rowsB,
+                    colsB,
+                    transposeA,
+                    transposeB,
+                    transposeC,
+                    alpha,
+                    beta,
+                    dataTypes,
+                    CublasMatrixMultiply::Fp8MatmulScales::none(),
+                    stream);
+}
+
+// C = op(A) * op(B), plus C when accumulating and negated when negating: a GEMM into C in place.
+void runSelectedMatrixMultiply(Tensor A,
+                               Tensor B,
+                               Tensor C,
+                               std::optional<Tensor> workspace,
+                               int rowsA,
+                               int colsA,
+                               int rowsB,
+                               int colsB,
+                               bool transposeA,
+                               bool transposeB,
+                               bool accumulate,
+                               bool negate,
+                               DataType dataType,
+                               Stream stream) {
+    const float alpha = negate ? -1.0f : 1.0f;
+    const float beta = accumulate ? 1.0f : 0.0f;
+    runSelectedGemm(A,
+                    B,
+                    C,
+                    C,
+                    workspace,
+                    rowsA,
+                    colsA,
+                    rowsB,
+                    colsB,
+                    transposeA,
+                    transposeB,
+                    false,
+                    &alpha,
+                    &beta,
+                    CublasMatrixMultiply::MatmulDataTypes::same(dataType),
+                    stream);
+}
+
+// What a stamped backward matmul runs: dActivation(A * B, epilogueAux) into D, and the bias gradient when one is passed,
+// through a backward-epilogue plan built for these operands within the workspace passed.
+void runGemmWithBackwardEpiloguePlan(Tensor A,
+                                     Tensor B,
+                                     Tensor epilogueAux,
+                                     Tensor D,
+                                     std::optional<Tensor> biasGradient,
+                                     int rowsA,
+                                     int colsA,
+                                     int rowsB,
+                                     int colsB,
+                                     CublasMatrixMultiply::MatmulDataTypes dataTypes,
+                                     CublasMatrixMultiply::BackwardEpilogueFusion epilogue,
+                                     std::optional<Tensor> workspace,
+                                     Stream stream) {
+    const int ldA = static_cast<int>(A.getDimensions()[1]);
+    const int ldB = static_cast<int>(B.getDimensions()[1]);
+    const int ldD = static_cast<int>(D.getDimensions()[1]);
+    const uint64_t workspaceLimitBytes = workspace.has_value() ? workspace.value().getArraySizeInBytes() : 0;
+    std::unique_ptr<CublasMatrixMultiply::LtMatmulPlan> plan =
+        CublasMatrixMultiply::instance().buildGemmWithBackwardEpiloguePlan(stream.getGpuNum(),
+                                                                          rowsA,
+                                                                          colsA,
+                                                                          rowsB,
+                                                                          colsB,
+                                                                          ldA,
+                                                                          ldB,
+                                                                          ldD,
+                                                                          ldD,
+                                                                          false,
+                                                                          false,
+                                                                          dataTypes,
+                                                                          epilogue,
+                                                                          false,
+                                                                          epilogueAux,
+                                                                          biasGradient,
+                                                                          std::nullopt,
+                                                                          workspaceLimitBytes,
+                                                                          CublasKernel::operandAlignmentOf(A, B, D, D));
+    ASSERT_TRUE(plan) << "no cuBLASLt algorithm for the backward epilogue";
+    plan->requireOperandAlignment(A, B, D, D);
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    plan->runGemmWithBackwardEpilogue(A, B, std::nullopt, D, &alpha, &beta, stream, CublasScalarPointerMode::Host, workspace);
+}
+
+}  // namespace
+
 TEST(CublasMatrixMultiply, ChooseOptimalMatrixMultiplyKernelWorksFP32) {
     srand(time(nullptr));
 
@@ -106,13 +266,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalMatrixMultiplyKernelWorksFP32) {
             }
         }
 
-        // printf("\n\nA:\n");
-        // printMatrix(AMem, rowsA, colsA, ldA);
-        // printf("\n\nB:\n");
-        // printMatrix(BMem, colsA, colsB, ldB);
-        // printf("\n\nC before:\n");
-        // printMatrix(CMem, colsA, colsB, ldC);
-
         // CublasLt currently takes D = Alpha*(AB) + Beta*(AB+C), I believe this is a bug, will try to get it fixed. Until then no
         // accumulate.
         bool accumulate = rand() % 2 ? true : false;
@@ -181,20 +334,20 @@ TEST(CublasMatrixMultiply, ChooseOptimalMatrixMultiplyKernelWorksFP32) {
                               accumulate,
                               negate);
 
-        CublasMatrixMultiply::instance().multiply(A_d,
-                                                  B_d,
-                                                  C_d,
-                                                  workspace_d,
-                                                  rowsA,
-                                                  colsA,
-                                                  rowsB,
-                                                  colsB,
-                                                  transposeA,
-                                                  transposeB,
-                                                  accumulate,
-                                                  negate,
-                                                  DataType::FP32,
-                                                  stream);
+        runSelectedMatrixMultiply(A_d,
+                                  B_d,
+                                  C_d,
+                                  workspace_d,
+                                  rowsA,
+                                  colsA,
+                                  rowsB,
+                                  colsB,
+                                  transposeA,
+                                  transposeB,
+                                  accumulate,
+                                  negate,
+                                  DataType::FP32,
+                                  stream);
 
         C_gpu_h.copyFromAsync(C_d, stream);
         stream.synchronize();
@@ -204,11 +357,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalMatrixMultiplyKernelWorksFP32) {
         float maxDiff = transposeA == false ? colsA * 0.0001 : rowsA * 0.0001;
 
         float *CMemGpu = (float *)C_gpu_h.getMemPtr();
-
-        // printf("\n\nCPU C:\n");
-        // printMatrix(CMem, rowsA, colsB, ldC);
-        // printf("\n\nGPU C:\n");
-        // printMatrix(CMemGpu, rowsA, colsB, ldC);
 
         for (uint64_t i = 0; i < rowsC; ++i) {
             for (uint64_t j = 0; j < colsC; ++j) {
@@ -304,13 +452,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalMatrixMultiplyKernelWorksFP16) {
             }
         }
 
-        // printf("\n\nA:\n");
-        // printMatrix(AMem, rowsA, colsA, ldA);
-        // printf("\n\nB:\n");
-        // printMatrix(BMem, colsA, colsB, ldB);
-        // printf("\n\nC before:\n");
-        // printMatrix(CMem, colsA, colsB, ldC);
-
         // CublasLt currently takes D = Alpha*(AB) + Beta*(AB+C), I believe this is a bug, will try to get it fixed. Until then no
         // accumulate.
         bool accumulate = rand() % 2 ? true : false;
@@ -379,20 +520,20 @@ TEST(CublasMatrixMultiply, ChooseOptimalMatrixMultiplyKernelWorksFP16) {
                               accumulate,
                               negate);
 
-        CublasMatrixMultiply::instance().multiply(A_d,
-                                                  B_d,
-                                                  C_d,
-                                                  workspace_d,
-                                                  rowsA,
-                                                  colsA,
-                                                  rowsB,
-                                                  colsB,
-                                                  transposeA,
-                                                  transposeB,
-                                                  accumulate,
-                                                  negate,
-                                                  DataType::FP16,
-                                                  stream);
+        runSelectedMatrixMultiply(A_d,
+                                  B_d,
+                                  C_d,
+                                  workspace_d,
+                                  rowsA,
+                                  colsA,
+                                  rowsB,
+                                  colsB,
+                                  transposeA,
+                                  transposeB,
+                                  accumulate,
+                                  negate,
+                                  DataType::FP16,
+                                  stream);
 
         C_gpu_h.copyFromAsync(C_d, stream);
         stream.synchronize();
@@ -402,330 +543,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalMatrixMultiplyKernelWorksFP16) {
         float maxDiff = transposeA == false ? colsA * 0.005 : rowsA * 0.005;
 
         half *CMemGpu = (half *)C_gpu_h.getMemPtr();
-
-        // printf("\n\nCPU C:\n");
-        // printMatrix(CMem, rowsA, colsB, ldC);
-        // printf("\n\nGPU C:\n");
-        // printMatrix(CMemGpu, rowsA, colsB, ldC);
-
-        for (uint64_t i = 0; i < rowsC; ++i) {
-            for (uint64_t j = 0; j < colsC; ++j) {
-                float diff = abs((float)CMem[i * ldC + j] - (float)CMemGpu[i * ldC + j]);
-
-                if (diff >= maxDiff) {
-                    printf("arows %ld acols %ld brows %ld bcols %ld transposeA %i transposeB %i\n",
-                           rowsA,
-                           colsA,
-                           rowsB,
-                           colsB,
-                           transposeA,
-                           transposeB);
-                    printf("row %ld col %ld : CPU %f vs %f GPU\n", i, j, (float)CMem[i * ldC + j], (float)CMemGpu[i * ldC + j]);
-                    fflush(stdout);
-                }
-                ASSERT_LT(diff, maxDiff);
-            }
-        }
-    }
-}
-
-TEST(CublasMatrixMultiply, HeuristicMatrixMultiplyKernelWorksFP32) {
-    srand(time(nullptr));
-
-    ScopedGpu scopedGpu(0);
-    Stream stream(0);
-
-    for (uint64_t i = 0; i < 1; ++i) {
-        bool transposeA = rand() % 2;
-        bool transposeB = rand() % 2;
-
-        uint64_t rowsA = 128 + (rand() % 1500);
-        uint64_t colsA = 128 + (rand() % 1500);
-        uint64_t rowsB = 128 + (rand() % 1500);
-        uint64_t colsB = 128 + (rand() % 1500);
-
-        // Now make the operation legal
-        if (!transposeA && !transposeB)
-            rowsB = colsA;
-        if (!transposeA && transposeB)
-            colsB = colsA;
-        if (transposeA && !transposeB)
-            rowsB = rowsA;
-        if (transposeA && transposeB)
-            colsB = rowsA;
-
-        uint64_t ldA = colsA;
-        uint64_t ldB = colsB;
-        uint64_t ldC = transposeB == false ? colsB : rowsB;
-        if (rand() % 2) {
-            ldA += rand() % 10;
-            ldB += rand() % 10;
-            ldC += rand() % 10;
-        }
-
-        uint64_t rowsC = transposeA == false ? rowsA : colsA;
-        uint64_t colsC = transposeB == false ? colsB : rowsB;
-
-        TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
-        TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
-
-        TensorDescriptor ADescriptor(DataType::FP32, {rowsA, ldA});
-        TensorDescriptor BDescriptor(DataType::FP32, {rowsB, ldB});
-        TensorDescriptor CDescriptor(DataType::FP32, {rowsC, ldC});
-
-        Tensor A(cpuPlacement, ADescriptor);
-        Tensor B(cpuPlacement, BDescriptor);
-        Tensor C(cpuPlacement, CDescriptor);
-        Tensor A_d(gpuPlacement, ADescriptor);
-        Tensor B_d(gpuPlacement, BDescriptor);
-        Tensor C_d(gpuPlacement, CDescriptor);
-        Tensor C_gpu_h(cpuPlacement, CDescriptor);
-
-        float *AMem = (float *)A.getMemPtr();
-        for (uint64_t row = 0; row < rowsA; ++row) {
-            for (uint64_t col = 0; col < colsA; ++col) {
-                AMem[row * ldA + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        float *BMem = (float *)B.getMemPtr();
-        for (uint64_t row = 0; row < rowsB; ++row) {
-            for (uint64_t col = 0; col < colsB; ++col) {
-                BMem[row * ldB + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        float *CMem = (float *)C.getMemPtr();
-        for (uint64_t row = 0; row < rowsC; ++row) {
-            for (uint64_t col = 0; col < colsC; ++col) {
-                CMem[row * ldC + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-
-        // printf("\n\nA:\n");
-        // printMatrix(AMem, rowsA, colsA, ldA);
-        // printf("\n\nB:\n");
-        // printMatrix(BMem, colsA, colsB, ldB);
-        // printf("\n\nC before:\n");
-        // printMatrix(CMem, colsA, colsB, ldC);
-
-        // CublasLt currently takes D = Alpha*(AB) + Beta*(AB+C), I believe this is a bug, will try to get it fixed. Until then no
-        // accumulate.
-        bool accumulate = rand() % 2 ? true : false;
-        bool negate = rand() % 2 ? true : false;
-
-        verifyOperationIsLegal(rowsA, colsA, rowsB, colsB, ldA, ldB, ldC, transposeA, transposeB);
-
-        A_d.copyFromAsync(A, stream);
-        B_d.copyFromAsync(B, stream);
-        C_d.copyFromAsync(C, stream);
-        stream.synchronize();
-
-        std::jthread cpuWorker(matrixMultiplyCpu,
-                              (float *)A.getMemPtr(),
-                              (float *)B.getMemPtr(),
-                              (float *)C.getMemPtr(),
-                              rowsA,
-                              colsA,
-                              rowsB,
-                              colsB,
-                              ldA,
-                              ldB,
-                              ldC,
-                              transposeA,
-                              transposeB,
-                              accumulate,
-                              negate);
-
-        CublasMatrixMultiply::instance().multiplyUsingHeuristicKernelChoice(A_d,
-                                                                            B_d,
-                                                                            C_d,
-                                                                            rowsA,
-                                                                            colsA,
-                                                                            rowsB,
-                                                                            colsB,
-                                                                            transposeA,
-                                                                            transposeB,
-                                                                            accumulate,
-                                                                            negate,
-                                                                            DataType::FP32,
-                                                                            stream);
-
-        C_gpu_h.copyFromAsync(C_d, stream);
-        stream.synchronize();
-
-        cpuWorker.join();
-
-        float maxDiff = transposeA == false ? colsA * 0.0001 : rowsA * 0.0001;
-
-        float *CMemGpu = (float *)C_gpu_h.getMemPtr();
-
-        // printf("\n\nCPU C:\n");
-        // printMatrix(CMem, rowsA, colsB, ldC);
-        // printf("\n\nGPU C:\n");
-        // printMatrix(CMemGpu, rowsA, colsB, ldC);
-
-        for (uint64_t i = 0; i < rowsC; ++i) {
-            for (uint64_t j = 0; j < colsC; ++j) {
-                float diff = abs(CMem[i * ldC + j] - CMemGpu[i * ldC + j]);
-
-                if (diff >= maxDiff) {
-                    printf("arows %ld acols %ld brows %ld bcols %ld transposeA %i transposeB %i\n",
-                           rowsA,
-                           colsA,
-                           rowsB,
-                           colsB,
-                           transposeA,
-                           transposeB);
-                    printf("row %ld col %ld : CPU %f vs %f GPU\n", i, j, CMem[i * ldC + j], CMemGpu[i * ldC + j]);
-                    fflush(stdout);
-                }
-                ASSERT_LT(diff, maxDiff);
-            }
-        }
-    }
-}
-
-TEST(CublasMatrixMultiply, HeuristicMatrixMultiplyKernelWorksFP16) {
-    srand(time(nullptr));
-
-    ScopedGpu scopedGpu(0);
-    Stream stream(0);
-
-    for (uint64_t i = 0; i < 1; ++i) {
-        bool transposeA = rand() % 2;
-        bool transposeB = rand() % 2;
-
-        uint64_t rowsA = 128 + (rand() % 1500);
-        uint64_t colsA = 128 + (rand() % 1500);
-        uint64_t rowsB = 128 + (rand() % 1500);
-        uint64_t colsB = 128 + (rand() % 1500);
-
-        // Now make the operation legal
-        if (!transposeA && !transposeB)
-            rowsB = colsA;
-        if (!transposeA && transposeB)
-            colsB = colsA;
-        if (transposeA && !transposeB)
-            rowsB = rowsA;
-        if (transposeA && transposeB)
-            colsB = rowsA;
-
-        uint64_t ldA = colsA;
-        uint64_t ldB = colsB;
-        uint64_t ldC = transposeB == false ? colsB : rowsB;
-        bool useLdVersion = false;
-        if (rand() % 2) {
-            useLdVersion = true;
-            ldA += rand() % 10;
-            ldB += rand() % 10;
-            ldC += rand() % 10;
-        }
-
-        uint64_t rowsC = transposeA == false ? rowsA : colsA;
-        uint64_t colsC = transposeB == false ? colsB : rowsB;
-
-        TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
-        TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
-
-        TensorDescriptor ADescriptor(DataType::FP16, {rowsA, ldA});
-        TensorDescriptor BDescriptor(DataType::FP16, {rowsB, ldB});
-        TensorDescriptor CDescriptor(DataType::FP16, {rowsC, ldC});
-
-        Tensor A(cpuPlacement, ADescriptor);
-        Tensor B(cpuPlacement, BDescriptor);
-        Tensor C(cpuPlacement, CDescriptor);
-        Tensor A_d(gpuPlacement, ADescriptor);
-        Tensor B_d(gpuPlacement, BDescriptor);
-        Tensor C_d(gpuPlacement, CDescriptor);
-        Tensor C_gpu_h(cpuPlacement, CDescriptor);
-
-        half *AMem = (half *)A.getMemPtr();
-        for (uint64_t row = 0; row < rowsA; ++row) {
-            for (uint64_t col = 0; col < colsA; ++col) {
-                AMem[row * ldA + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        half *BMem = (half *)B.getMemPtr();
-        for (uint64_t row = 0; row < rowsB; ++row) {
-            for (uint64_t col = 0; col < colsB; ++col) {
-                BMem[row * ldB + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        half *CMem = (half *)C.getMemPtr();
-        for (uint64_t row = 0; row < rowsC; ++row) {
-            for (uint64_t col = 0; col < colsC; ++col) {
-                CMem[row * ldC + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-
-        // printf("\n\nA:\n");
-        // printMatrix(AMem, rowsA, colsA, ldA);
-        // printf("\n\nB:\n");
-        // printMatrix(BMem, colsA, colsB, ldB);
-        // printf("\n\nC before:\n");
-        // printMatrix(CMem, colsA, colsB, ldC);
-
-        // CublasLt currently takes D = Alpha*(AB) + Beta*(AB+C), I believe this is a bug, will try to get it fixed. Until then no
-        // accumulate.
-        bool accumulate = rand() % 2 ? true : false;
-        bool negate = rand() % 2 ? true : false;
-
-        verifyOperationIsLegal(rowsA, colsA, rowsB, colsB, ldA, ldB, ldC, transposeA, transposeB);
-
-        if (useLdVersion)
-            CublasMatrixMultiply::instance().chooseOptimalMatrixMultiplyKernel(
-                0, rowsA, colsA, rowsB, colsB, ldA, ldB, ldC, transposeA, transposeB, DataType::FP16, false);
-        else
-            CublasMatrixMultiply::instance().chooseOptimalMatrixMultiplyKernel(
-                0, rowsA, colsA, rowsB, colsB, transposeA, transposeB, DataType::FP16, false);
-
-        A_d.copyFromAsync(A, stream);
-        B_d.copyFromAsync(B, stream);
-        C_d.copyFromAsync(C, stream);
-        stream.synchronize();
-
-        std::jthread cpuWorker(matrixMultiplyCpuHalf,
-                              (half *)A.getMemPtr(),
-                              (half *)B.getMemPtr(),
-                              (half *)C.getMemPtr(),
-                              rowsA,
-                              colsA,
-                              rowsB,
-                              colsB,
-                              ldA,
-                              ldB,
-                              ldC,
-                              transposeA,
-                              transposeB,
-                              accumulate,
-                              negate);
-
-        CublasMatrixMultiply::instance().multiplyUsingHeuristicKernelChoice(A_d,
-                                                                            B_d,
-                                                                            C_d,
-                                                                            rowsA,
-                                                                            colsA,
-                                                                            rowsB,
-                                                                            colsB,
-                                                                            transposeA,
-                                                                            transposeB,
-                                                                            accumulate,
-                                                                            negate,
-                                                                            DataType::FP16,
-                                                                            stream);
-
-        C_gpu_h.copyFromAsync(C_d, stream);
-        stream.synchronize();
-
-        cpuWorker.join();
-
-        float maxDiff = transposeA == false ? colsA * 0.005 : rowsA * 0.005;
-
-        half *CMemGpu = (half *)C_gpu_h.getMemPtr();
-
-        // printf("\n\nCPU C:\n");
-        // printMatrix(CMem, rowsA, colsB, ldC);
-        // printf("\n\nGPU C:\n");
-        // printMatrix(CMemGpu, rowsA, colsB, ldC);
 
         for (uint64_t i = 0; i < rowsC; ++i) {
             for (uint64_t j = 0; j < colsC; ++j) {
@@ -757,12 +574,9 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP32) {
     for (uint64_t i = 0; i < 1; ++i) {
         bool transposeA = rand() % 2;
         bool transposeB = rand() % 2;
-        bool transposeC = rand() % 2;
-        // FIXME: TEMP
-        transposeC = false;
+        // cuBLASLt has no transposed C: C is read in D's layout.
+        constexpr bool transposeC = false;
         bool CDInPlace = rand() % 2;
-        if (CDInPlace)
-            transposeC = false;
 
         uint64_t rowsA = 128 + (rand() % 1500);
         uint64_t colsA = 128 + (rand() % 1500);
@@ -780,13 +594,8 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP32) {
             rowsB = rowsA;
         if (transposeA && transposeB)
             colsB = rowsA;
-        if (transposeC) {
-            rowsC = transposeB ? rowsB : colsB;
-            colsC = transposeA ? colsA : rowsA;
-        } else {
-            rowsC = transposeA ? colsA : rowsA;
-            colsC = transposeB ? rowsB : colsB;
-        }
+        rowsC = transposeA ? colsA : rowsA;
+        colsC = transposeB ? rowsB : colsB;
         uint64_t rowsD = transposeA ? colsA : rowsA;
         uint64_t colsD = transposeB ? rowsB : colsB;
 
@@ -798,7 +607,10 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP32) {
             ldA += rand() % 10;
             ldB += rand() % 10;
             ldC += rand() % 10;
-            ldD = ldC;
+            if (CDInPlace)
+                ldD = ldC;
+            else
+                ldD += rand() % 10;
         }
 
         TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
@@ -856,13 +668,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP32) {
                 }
             }
         }
-
-        // printf("\n\nA:\n");
-        // printMatrix(AMem, rowsA, colsA, ldA);
-        // printf("\n\nB:\n");
-        // printMatrix(BMem, colsA, colsB, ldB);
-        // printf("\n\nC before:\n");
-        // printMatrix(CMem, colsA, colsB, ldC);
 
         // CublasLt currently takes D = Alpha*(AB) + Beta*(AB+C), I believe this is a bug, will try to get it fixed. Until then no
         // accumulate.
@@ -945,22 +750,22 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP32) {
                               alpha,
                               beta);
 
-        CublasMatrixMultiply::instance().gemm(A_d,
-                                              B_d,
-                                              C_d,
-                                              D_d,
-                                              workspace_d,
-                                              rowsA,
-                                              colsA,
-                                              rowsB,
-                                              colsB,
-                                              transposeA,
-                                              transposeB,
-                                              transposeC,
-                                              &alpha,
-                                              &beta,
-                                              DataType::FP32,
-                                              stream);
+        runSelectedGemm(A_d,
+                        B_d,
+                        C_d,
+                        D_d,
+                        workspace_d,
+                        rowsA,
+                        colsA,
+                        rowsB,
+                        colsB,
+                        transposeA,
+                        transposeB,
+                        transposeC,
+                        &alpha,
+                        &beta,
+                        CublasMatrixMultiply::MatmulDataTypes::same(DataType::FP32),
+                        stream);
 
         D_gpu_h.copyFromAsync(D_d, stream);
         stream.synchronize();
@@ -970,11 +775,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP32) {
         float maxDiff = transposeA == false ? colsA * 0.0005 : rowsA * 0.0005;
 
         float *DMemGpu = (float *)D_gpu_h.getMemPtr();
-
-        // printf("\n\nCPU C:\n");
-        // printMatrix(CMem, rowsA, colsB, ldC);
-        // printf("\n\nGPU C:\n");
-        // printMatrix(CMemGpu, rowsA, colsB, ldC);
 
         for (uint64_t i = 0; i < rowsC; ++i) {
             for (uint64_t j = 0; j < colsC; ++j) {
@@ -1006,12 +806,9 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP16) {
     for (uint64_t i = 0; i < 1; ++i) {
         bool transposeA = rand() % 2;
         bool transposeB = rand() % 2;
-        bool transposeC = rand() % 2;
-        // FIXME: TEMP
-        transposeC = false;
+        // cuBLASLt has no transposed C: C is read in D's layout.
+        constexpr bool transposeC = false;
         bool CDInPlace = rand() % 2;
-        if (CDInPlace)
-            transposeC = false;
 
         uint64_t rowsA = 128 + (rand() % 1500);
         uint64_t colsA = 128 + (rand() % 1500);
@@ -1029,13 +826,8 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP16) {
             rowsB = rowsA;
         if (transposeA && transposeB)
             colsB = rowsA;
-        if (transposeC) {
-            rowsC = transposeB ? rowsB : colsB;
-            colsC = transposeA ? colsA : rowsA;
-        } else {
-            rowsC = transposeA ? colsA : rowsA;
-            colsC = transposeB ? rowsB : colsB;
-        }
+        rowsC = transposeA ? colsA : rowsA;
+        colsC = transposeB ? rowsB : colsB;
         uint64_t rowsD = transposeA ? colsA : rowsA;
         uint64_t colsD = transposeB ? rowsB : colsB;
 
@@ -1047,11 +839,8 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP16) {
             ldA += rand() % 10;
             ldB += rand() % 10;
             ldC += rand() % 10;
-            // It seems that cublas does not support this for FP16, but does for FP32:
-            // if (CDInPlace)
-            //    ldD = ldC;
-            // else
-            //    ldD += rand() % 10;
+            // Keep C and D on the same padded row stride for FP16: cuBLASLt can accept an algorithm and later fault
+            // asynchronously for some FP16 C/D leading-dimension pairs. Different C/D leading dimensions are covered by FP32.
             ldD = ldC;
         }
 
@@ -1110,13 +899,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP16) {
                 }
             }
         }
-
-        // printf("\n\nA:\n");
-        // printMatrix(AMem, rowsA, colsA, ldA);
-        // printf("\n\nB:\n");
-        // printMatrix(BMem, colsA, colsB, ldB);
-        // printf("\n\nC before:\n");
-        // printMatrix(CMem, colsA, colsB, ldC);
 
         // CublasLt currently takes D = Alpha*(AB) + Beta*(AB+C), I believe this is a bug, will try to get it fixed. Until then no
         // accumulate.
@@ -1199,22 +981,22 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP16) {
                               alpha,
                               beta);
 
-        CublasMatrixMultiply::instance().gemm(A_d,
-                                              B_d,
-                                              C_d,
-                                              D_d,
-                                              workspace_d,
-                                              rowsA,
-                                              colsA,
-                                              rowsB,
-                                              colsB,
-                                              transposeA,
-                                              transposeB,
-                                              transposeC,
-                                              &alpha,
-                                              &beta,
-                                              DataType::FP16,
-                                              stream);
+        runSelectedGemm(A_d,
+                        B_d,
+                        C_d,
+                        D_d,
+                        workspace_d,
+                        rowsA,
+                        colsA,
+                        rowsB,
+                        colsB,
+                        transposeA,
+                        transposeB,
+                        transposeC,
+                        &alpha,
+                        &beta,
+                        CublasMatrixMultiply::MatmulDataTypes::same(DataType::FP16),
+                        stream);
 
         D_gpu_h.copyFromAsync(D_d, stream);
         stream.synchronize();
@@ -1224,11 +1006,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP16) {
         float maxDiff = transposeA == false ? colsA * 0.05f : rowsA * 0.05f;
 
         half *DMemGpu = (half *)D_gpu_h.getMemPtr();
-
-        // printf("\n\nCPU C:\n");
-        // printMatrix(CMem, rowsA, colsB, ldC);
-        // printf("\n\nGPU C:\n");
-        // printMatrix(CMemGpu, rowsA, colsB, ldC);
 
         for (uint64_t i = 0; i < rowsC; ++i) {
             for (uint64_t j = 0; j < colsC; ++j) {
@@ -1243,226 +1020,6 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmKernelWorksFP16) {
                            transposeA,
                            transposeB);
                     printf("row %ld col %ld : CPU %f vs %f GPU\n", i, j, (float)DMem[i * ldD + j], (float)DMemGpu[i * ldD + j]);
-                    fflush(stdout);
-                }
-                ASSERT_LT(diff, maxDiff);
-            }
-        }
-    }
-}
-
-TEST(CublasMatrixMultiply, HeuristicGemmKernelWorksFP32) {
-    srand(time(nullptr));
-
-    ScopedGpu scopedGpu(0);
-    Stream stream(0);
-
-    for (uint64_t i = 0; i < 1; ++i) {
-        bool transposeA = rand() % 2;
-        bool transposeB = rand() % 2;
-        bool transposeC = rand() % 2;
-        // FIXME: TEMP
-        transposeC = false;
-        bool CDInPlace = rand() % 2;
-        if (CDInPlace)
-            transposeC = false;
-
-        uint64_t rowsA = 128 + (rand() % 1500);
-        uint64_t colsA = 128 + (rand() % 1500);
-        uint64_t rowsB = 128 + (rand() % 1500);
-        uint64_t colsB = 128 + (rand() % 1500);
-        uint64_t rowsC;
-        uint64_t colsC;
-
-        // Now make the operation legal
-        if (!transposeA && !transposeB)
-            rowsB = colsA;
-        if (!transposeA && transposeB)
-            colsB = colsA;
-        if (transposeA && !transposeB)
-            rowsB = rowsA;
-        if (transposeA && transposeB)
-            colsB = rowsA;
-        if (transposeC) {
-            rowsC = transposeB ? rowsB : colsB;
-            colsC = transposeA ? colsA : rowsA;
-        } else {
-            rowsC = transposeA ? colsA : rowsA;
-            colsC = transposeB ? rowsB : colsB;
-        }
-        uint64_t rowsD = transposeA ? colsA : rowsA;
-        uint64_t colsD = transposeB ? rowsB : colsB;
-
-        uint64_t ldA = colsA;
-        uint64_t ldB = colsB;
-        uint64_t ldC = colsC;
-        uint64_t ldD = colsD;
-        if (rand() % 2) {
-            ldA += rand() % 10;
-            ldB += rand() % 10;
-            ldC += rand() % 10;
-            if (CDInPlace)
-                ldD = ldC;
-            else
-                ldD += rand() % 10;
-        }
-
-        TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
-        TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
-
-        TensorDescriptor ADescriptor(DataType::FP32, {rowsA, ldA});
-        TensorDescriptor BDescriptor(DataType::FP32, {rowsB, ldB});
-        TensorDescriptor CDescriptor(DataType::FP32, {rowsC, ldC});
-        TensorDescriptor DDescriptor(DataType::FP32, {rowsD, ldD});
-
-        Tensor A(cpuPlacement, ADescriptor);
-        Tensor B(cpuPlacement, BDescriptor);
-        Tensor C(cpuPlacement, CDescriptor);
-        Tensor D;
-        if (CDInPlace)
-            D = C;
-        else
-            D = Tensor(cpuPlacement, DDescriptor);
-        Tensor A_d(gpuPlacement, ADescriptor);
-        Tensor B_d(gpuPlacement, BDescriptor);
-        Tensor C_d(gpuPlacement, CDescriptor);
-        Tensor D_d;
-        if (CDInPlace)
-            D_d = C_d;
-        else
-            D_d = Tensor(gpuPlacement, DDescriptor);
-        Tensor D_gpu_h(cpuPlacement, DDescriptor);
-
-        float *AMem = (float *)A.getMemPtr();
-        for (uint64_t row = 0; row < rowsA; ++row) {
-            for (uint64_t col = 0; col < colsA; ++col) {
-                AMem[row * ldA + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        float *BMem = (float *)B.getMemPtr();
-        for (uint64_t row = 0; row < rowsB; ++row) {
-            for (uint64_t col = 0; col < colsB; ++col) {
-                BMem[row * ldB + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        float *CMem = (float *)C.getMemPtr();
-        for (uint64_t row = 0; row < rowsC; ++row) {
-            for (uint64_t col = 0; col < colsC; ++col) {
-                CMem[row * ldC + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        float *DMem;
-        if (CDInPlace) {
-            DMem = CMem;
-        } else {
-            DMem = (float *)D.getMemPtr();
-            for (uint64_t row = 0; row < rowsD; ++row) {
-                for (uint64_t col = 0; col < colsD; ++col) {
-                    DMem[row * ldD + col] = ((rand() % 100) - 50) / 10.0f;
-                }
-            }
-        }
-
-        // printf("\n\nA:\n");
-        // printMatrix(AMem, rowsA, colsA, ldA);
-        // printf("\n\nB:\n");
-        // printMatrix(BMem, colsA, colsB, ldB);
-        // printf("\n\nC before:\n");
-        // printMatrix(CMem, colsA, colsB, ldC);
-
-        // CublasLt currently takes D = Alpha*(AB) + Beta*(AB+C), I believe this is a bug, will try to get it fixed. Until then no
-        // accumulate.
-        float alpha = (rand() % 1000) / 10.0f;
-        float beta = (rand() % 1000) / 10.0f;
-
-        verifyOperationIsLegal(rowsA,
-                               colsA,
-                               rowsB,
-                               colsB,
-                               rowsC,
-                               colsC,
-                               ldA,
-                               ldB,
-                               ldC,
-                               ldD,
-                               transposeA,
-                               transposeB,
-                               transposeC,
-                               CDInPlace,
-                               C.getMemPtr(),
-                               D.getMemPtr(),
-                               C_d.getMemPtr(),
-                               D_d.getMemPtr());
-
-        A_d.copyFromAsync(A, stream);
-        B_d.copyFromAsync(B, stream);
-        C_d.copyFromAsync(C, stream);
-        if (!CDInPlace)
-            D_d.copyFromAsync(D, stream);
-        stream.synchronize();
-
-        std::jthread cpuWorker(gemmCpuFp32,
-                              (float *)A.getMemPtr(),
-                              (float *)B.getMemPtr(),
-                              (float *)C.getMemPtr(),
-                              (float *)D.getMemPtr(),
-                              rowsA,
-                              colsA,
-                              rowsB,
-                              colsB,
-                              ldA,
-                              ldB,
-                              ldC,
-                              ldD,
-                              transposeA,
-                              transposeB,
-                              transposeC,
-                              alpha,
-                              beta);
-
-        CublasMatrixMultiply::instance().gemmUsingHeuristicKernelChoice(A_d,
-                                                                        B_d,
-                                                                        C_d,
-                                                                        D_d,
-                                                                        rowsA,
-                                                                        colsA,
-                                                                        rowsB,
-                                                                        colsB,
-                                                                        transposeA,
-                                                                        transposeB,
-                                                                        transposeC,
-                                                                        &alpha,
-                                                                        &beta,
-                                                                        DataType::FP32,
-                                                                        stream);
-
-        D_gpu_h.copyFromAsync(D_d, stream);
-        stream.synchronize();
-
-        cpuWorker.join();
-
-        float maxDiff = transposeA == false ? colsA * 0.0005 : rowsA * 0.0005;
-
-        float *DMemGpu = (float *)D_gpu_h.getMemPtr();
-
-        // printf("\n\nCPU C:\n");
-        // printMatrix(CMem, rowsA, colsB, ldC);
-        // printf("\n\nGPU C:\n");
-        // printMatrix(CMemGpu, rowsA, colsB, ldC);
-
-        for (uint64_t i = 0; i < rowsC; ++i) {
-            for (uint64_t j = 0; j < colsC; ++j) {
-                float diff = abs(DMem[i * ldD + j] - DMemGpu[i * ldD + j]);
-
-                if (diff >= maxDiff) {
-                    printf("arows %ld acols %ld brows %ld bcols %ld transposeA %i transposeB %i\n",
-                           rowsA,
-                           colsA,
-                           rowsB,
-                           colsB,
-                           transposeA,
-                           transposeB);
-                    printf("row %ld col %ld : CPU %f vs %f GPU\n", i, j, DMem[i * ldD + j], DMemGpu[i * ldD + j]);
                     fflush(stdout);
                 }
                 ASSERT_LT(diff, maxDiff);
@@ -1506,250 +1063,6 @@ TEST(CublasMatrixMultiply, HeuristicGemmCandidatesSupportOutOfPlaceResultsFP16) 
                   CUBLAS_STATUS_SUCCESS);
         EXPECT_EQ(sizeWritten, sizeof(supportsOutOfPlace));
         EXPECT_NE(supportsOutOfPlace, 0);
-    }
-}
-
-TEST(CublasMatrixMultiply, HeuristicGemmKernelWorksFP16) {
-    srand(time(nullptr));
-
-    ScopedGpu scopedGpu(0);
-    Stream stream(0);
-
-    for (uint64_t i = 0; i < 1; ++i) {
-        bool transposeA = rand() % 2;
-        bool transposeB = rand() % 2;
-        bool transposeC = rand() % 2;
-        // FIXME: TEMP
-        transposeC = false;
-        bool CDInPlace = rand() % 2;
-        if (CDInPlace)
-            transposeC = false;
-
-        uint64_t rowsA = 128 + (rand() % 1500);
-        uint64_t colsA = 128 + (rand() % 1500);
-        uint64_t rowsB = 128 + (rand() % 1500);
-        uint64_t colsB = 128 + (rand() % 1500);
-        uint64_t rowsC;
-        uint64_t colsC;
-
-        // Now make the operation legal
-        if (!transposeA && !transposeB)
-            rowsB = colsA;
-        if (!transposeA && transposeB)
-            colsB = colsA;
-        if (transposeA && !transposeB)
-            rowsB = rowsA;
-        if (transposeA && transposeB)
-            colsB = rowsA;
-        if (transposeC) {
-            rowsC = transposeB ? rowsB : colsB;
-            colsC = transposeA ? colsA : rowsA;
-        } else {
-            rowsC = transposeA ? colsA : rowsA;
-            colsC = transposeB ? rowsB : colsB;
-        }
-        uint64_t rowsD = transposeA ? colsA : rowsA;
-        uint64_t colsD = transposeB ? rowsB : colsB;
-
-        uint64_t ldA = colsA;
-        uint64_t ldB = colsB;
-        uint64_t ldC = colsC;
-        uint64_t ldD = colsD;
-        if (rand() % 2) {
-            ldA += rand() % 10;
-            ldB += rand() % 10;
-            ldC += rand() % 10;
-            // Keep C and D on the same padded row stride for FP16.  The
-            // chooseOptimal FP16 coverage above already enforces this because
-            // cuBLASLt can otherwise accept a heuristic/algorithm and later
-            // fault asynchronously for some C/D leading-dimension pairs.
-            // Different C/D leading dimensions remain covered by FP32.
-            ldD = ldC;
-        }
-
-        TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
-        TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
-
-        TensorDescriptor ADescriptor(DataType::FP16, {rowsA, ldA});
-        TensorDescriptor BDescriptor(DataType::FP16, {rowsB, ldB});
-        TensorDescriptor CDescriptor(DataType::FP16, {rowsC, ldC});
-        TensorDescriptor DDescriptor(DataType::FP16, {rowsD, ldD});
-
-        Tensor A(cpuPlacement, ADescriptor);
-        Tensor B(cpuPlacement, BDescriptor);
-        Tensor C(cpuPlacement, CDescriptor);
-        Tensor D;
-        if (CDInPlace)
-            D = C;
-        else
-            D = Tensor(cpuPlacement, DDescriptor);
-        Tensor A_d(gpuPlacement, ADescriptor);
-        Tensor B_d(gpuPlacement, BDescriptor);
-        Tensor C_d(gpuPlacement, CDescriptor);
-        Tensor D_d;
-        if (CDInPlace)
-            D_d = C_d;
-        else
-            D_d = Tensor(gpuPlacement, DDescriptor);
-        Tensor D_gpu_h(cpuPlacement, DDescriptor);
-
-        half *AMem = (half *)A.getMemPtr();
-        for (uint64_t row = 0; row < rowsA; ++row) {
-            for (uint64_t col = 0; col < colsA; ++col) {
-                AMem[row * ldA + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        half *BMem = (half *)B.getMemPtr();
-        for (uint64_t row = 0; row < rowsB; ++row) {
-            for (uint64_t col = 0; col < colsB; ++col) {
-                BMem[row * ldB + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        half *CMem = (half *)C.getMemPtr();
-        for (uint64_t row = 0; row < rowsC; ++row) {
-            for (uint64_t col = 0; col < colsC; ++col) {
-                CMem[row * ldC + col] = ((rand() % 100) - 50) / 10.0f;
-            }
-        }
-        half *DMem;
-        if (CDInPlace) {
-            DMem = CMem;
-        } else {
-            DMem = (half *)D.getMemPtr();
-            for (uint64_t row = 0; row < rowsD; ++row) {
-                for (uint64_t col = 0; col < colsD; ++col) {
-                    DMem[row * ldD + col] = ((rand() % 100) - 50) / 10.0f;
-                }
-            }
-        }
-
-        // printf("\n\nA:\n");
-        // printMatrix(AMem, rowsA, colsA, ldA);
-        // printf("\n\nB:\n");
-        // printMatrix(BMem, colsA, colsB, ldB);
-        // printf("\n\nC before:\n");
-        // printMatrix(CMem, colsA, colsB, ldC);
-
-        // CublasLt currently takes D = Alpha*(AB) + Beta*(AB+C), I believe this is a bug, will try to get it fixed. Until then no
-        // accumulate.
-        float alpha = (rand() % 100) / 10.0f;
-        float beta = (rand() % 100) / 10.0f;
-
-        verifyOperationIsLegal(rowsA,
-                               colsA,
-                               rowsB,
-                               colsB,
-                               rowsC,
-                               colsC,
-                               ldA,
-                               ldB,
-                               ldC,
-                               ldD,
-                               transposeA,
-                               transposeB,
-                               transposeC,
-                               CDInPlace,
-                               C.getMemPtr(),
-                               D.getMemPtr(),
-                               C_d.getMemPtr(),
-                               D_d.getMemPtr());
-
-        A_d.copyFromAsync(A, stream);
-        B_d.copyFromAsync(B, stream);
-        C_d.copyFromAsync(C, stream);
-        if (!CDInPlace)
-            D_d.copyFromAsync(D, stream);
-        stream.synchronize();
-
-        std::jthread cpuWorker(gemmCpuFp16,
-                              (half *)A.getMemPtr(),
-                              (half *)B.getMemPtr(),
-                              (half *)C.getMemPtr(),
-                              (half *)D.getMemPtr(),
-                              rowsA,
-                              colsA,
-                              rowsB,
-                              colsB,
-                              ldA,
-                              ldB,
-                              ldC,
-                              ldD,
-                              transposeA,
-                              transposeB,
-                              transposeC,
-                              alpha,
-                              beta);
-
-        SCOPED_TRACE(::testing::Message() << "rowsA=" << rowsA << " colsA=" << colsA << " rowsB=" << rowsB
-                                          << " colsB=" << colsB << " ldA=" << ldA << " ldB=" << ldB << " ldC=" << ldC
-                                          << " ldD=" << ldD << " transposeA=" << transposeA << " transposeB=" << transposeB
-                                          << " CDInPlace=" << CDInPlace);
-        if (std::getenv("THOR_TEST_LOG_CUBLAS_CASES") != nullptr) {
-            fprintf(stderr,
-                    "HeuristicGemmKernelWorksFP16 rowsA=%lu colsA=%lu rowsB=%lu colsB=%lu ldA=%lu ldB=%lu ldC=%lu "
-                    "ldD=%lu transposeA=%d transposeB=%d CDInPlace=%d\n",
-                    rowsA,
-                    colsA,
-                    rowsB,
-                    colsB,
-                    ldA,
-                    ldB,
-                    ldC,
-                    ldD,
-                    static_cast<int>(transposeA),
-                    static_cast<int>(transposeB),
-                    static_cast<int>(CDInPlace));
-            fflush(stderr);
-        }
-
-        CublasMatrixMultiply::instance().gemmUsingHeuristicKernelChoice(A_d,
-                                                                        B_d,
-                                                                        C_d,
-                                                                        D_d,
-                                                                        rowsA,
-                                                                        colsA,
-                                                                        rowsB,
-                                                                        colsB,
-                                                                        transposeA,
-                                                                        transposeB,
-                                                                        transposeC,
-                                                                        &alpha,
-                                                                        &beta,
-                                                                        DataType::FP16,
-                                                                        stream);
-
-        D_gpu_h.copyFromAsync(D_d, stream);
-        stream.synchronize();
-
-        cpuWorker.join();
-
-        float maxDiff = transposeA == false ? colsA * 0.05f : rowsA * 0.05f;
-
-        half *DMemGpu = (half *)D_gpu_h.getMemPtr();
-
-        // printf("\n\nCPU C:\n");
-        // printMatrix(CMem, rowsA, colsB, ldC);
-        // printf("\n\nGPU C:\n");
-        // printMatrix(CMemGpu, rowsA, colsB, ldC);
-
-        for (uint64_t i = 0; i < rowsC; ++i) {
-            for (uint64_t j = 0; j < colsC; ++j) {
-                float diff = abs((float)(DMem[i * ldD + j] - DMemGpu[i * ldD + j]));
-
-                if (!(diff < maxDiff)) {
-                    printf("arows %ld acols %ld brows %ld bcols %ld transposeA %i transposeB %i\n",
-                           rowsA,
-                           colsA,
-                           rowsB,
-                           colsB,
-                           transposeA,
-                           transposeB);
-                    printf("row %ld col %ld : CPU %f vs %f GPU\n", i, j, (float)DMem[i * ldD + j], (float)DMemGpu[i * ldD + j]);
-                    fflush(stdout);
-                }
-                ASSERT_LT(diff, maxDiff);
-            }
-        }
     }
 }
 
@@ -1993,7 +1306,7 @@ TEST(CublasMatrixMultiply, OperationTypeTableIncludesExpandedFloatAndFp8Combinat
     EXPECT_FALSE(isSupportedCublasLtOperationType(CUBLAS_COMPUTE_32F, CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, CUDA_R_16F));
 }
 
-TEST(CublasMatrixMultiply, HeuristicGemmSupportsBf16InputsAndFp32Output) {
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsBf16InputsAndFp32Output) {
     constexpr int gpuNum = 0;
     if (!gpuSupportsBf16TensorCores(gpuNum)) {
         GTEST_SKIP() << "BF16 GEMM kernels require an Ampere-or-newer GPU.";
@@ -2051,22 +1364,11 @@ TEST(CublasMatrixMultiply, HeuristicGemmSupportsBf16InputsAndFp32Output) {
     D_d.copyFromAsync(D, stream);
     stream.synchronize();
 
-    CublasMatrixMultiply::instance().gemmUsingHeuristicKernelChoice(
-        A_d,
-        B_d,
-        C_d,
-        D_d,
-        rowsA,
-        colsA,
-        rowsB,
-        colsB,
-        transposeA,
-        transposeB,
-        transposeC,
-        &alpha,
-        &beta,
-        CublasMatmulDTypes{DataType::BF16, DataType::BF16, DataType::FP32, DataType::FP32},
-        stream);
+    const CublasMatmulDTypes dataTypes{DataType::BF16, DataType::BF16, DataType::FP32, DataType::FP32};
+    CublasMatrixMultiply::instance().chooseOptimalGemmKernel(
+        gpuNum, rowsA, colsA, rowsB, colsB, ldA, ldB, ldC, ldD, transposeA, transposeB, transposeC, dataTypes, false);
+    runSelectedGemm(
+        A_d, B_d, C_d, D_d, std::nullopt, rowsA, colsA, rowsB, colsB, transposeA, transposeB, transposeC, &alpha, &beta, dataTypes, stream);
 
     D_h.copyFromAsync(D_d, stream);
     stream.synchronize();
@@ -2074,18 +1376,18 @@ TEST(CublasMatrixMultiply, HeuristicGemmSupportsBf16InputsAndFp32Output) {
     assertFp32MatrixClose(D_h, expected, m, n, ldD, 0.20f);
 }
 
-TEST(CublasMatrixMultiply, HeuristicGemmRejectsFp8InputsAndFp32OutputInTNLayoutWithoutExplicitScales) {
+TEST(CublasMatrixMultiply, Fp8GemmIntoFp32RequiresExplicitInputScalesToSelectAndToRun) {
     constexpr int gpuNum = 0;
     if (!gpuSupportsFp8TensorCores(gpuNum)) {
-        GTEST_SKIP() << "FP8 tensors require an FP8-capable GPU for this runtime validation test.";
+        GTEST_SKIP() << "FP8 tensors require an FP8-capable GPU for this validation test.";
     }
 
     ScopedGpu scopedGpu(gpuNum);
     Stream stream(gpuNum);
 
-    constexpr int m = 16;
-    constexpr int n = 16;
-    constexpr int k = 16;
+    constexpr int m = 64;
+    constexpr int n = 64;
+    constexpr int k = 64;
     constexpr int rowsA = k;
     constexpr int colsA = m;
     constexpr int rowsB = k;
@@ -2097,60 +1399,59 @@ TEST(CublasMatrixMultiply, HeuristicGemmRejectsFp8InputsAndFp32OutputInTNLayoutW
     constexpr bool transposeA = true;
     constexpr bool transposeB = false;
     constexpr bool transposeC = false;
-
-    TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
-    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, gpuNum);
-
-    TensorDescriptor ADescriptor(DataType::FP8_E4M3, {static_cast<uint64_t>(rowsA), static_cast<uint64_t>(ldA)});
-    TensorDescriptor BDescriptor(DataType::FP8_E5M2, {static_cast<uint64_t>(rowsB), static_cast<uint64_t>(ldB)});
-    TensorDescriptor CDescriptor(DataType::FP32, {static_cast<uint64_t>(m), static_cast<uint64_t>(ldC)});
-    TensorDescriptor DDescriptor(DataType::FP32, {static_cast<uint64_t>(m), static_cast<uint64_t>(ldD)});
-
-    Tensor A(cpuPlacement, ADescriptor);
-    Tensor B(cpuPlacement, BDescriptor);
-    Tensor C(cpuPlacement, CDescriptor);
-    Tensor D(cpuPlacement, DDescriptor);
-    Tensor A_d(gpuPlacement, ADescriptor);
-    Tensor B_d(gpuPlacement, BDescriptor);
-    Tensor C_d(gpuPlacement, CDescriptor);
-    Tensor D_d(gpuPlacement, DDescriptor);
-
-    fillPaddedMatrix<__nv_fp8_e4m3>(A, rowsA, colsA, ldA, 0.125f, -0.125f, 0.0f);
-    fillPaddedMatrix<__nv_fp8_e5m2>(B, rowsB, colsB, ldB, -0.125f, 0.0625f, 0.25f);
-    fillPaddedMatrix<float>(C, m, n, ldC, 0.015625f, -0.03125f, 0.25f);
-    fillPaddedMatrix<float>(D, m, n, ldD, 0.0f, 0.0f, -999.0f);
-
-    A_d.copyFromAsync(A, stream);
-    B_d.copyFromAsync(B, stream);
-    C_d.copyFromAsync(C, stream);
-    D_d.copyFromAsync(D, stream);
-    stream.synchronize();
-
-    constexpr float alpha = 1.0f;
-    constexpr float beta = 0.5f;
+    const CublasMatmulDTypes dataTypes{DataType::FP8_E4M3, DataType::FP8_E5M2, DataType::FP32, DataType::FP32};
 
     try {
-        CublasMatrixMultiply::instance().gemmUsingHeuristicKernelChoice(
-            A_d,
-            B_d,
-            C_d,
-            D_d,
-            rowsA,
-            colsA,
-            rowsB,
-            colsB,
-            transposeA,
-            transposeB,
-            transposeC,
-            &alpha,
-            &beta,
-            CublasMatmulDTypes{DataType::FP8_E4M3, DataType::FP8_E5M2, DataType::FP32, DataType::FP32},
-            stream);
-        FAIL() << "Expected FP8-input / FP32-output GEMM to require explicit FP8 scale pointers.";
+        CublasMatrixMultiply::instance().chooseOptimalGemmKernel(
+            gpuNum, rowsA, colsA, rowsB, colsB, ldA, ldB, ldC, ldD, transposeA, transposeB, transposeC, dataTypes, false);
+        FAIL() << "Expected FP8-input / FP32-output GEMM selection to require explicit FP8 scale pointers.";
     } catch (const std::invalid_argument &e) {
         const std::string message(e.what());
         EXPECT_NE(message.find("FP8 GEMM scale configuration is incomplete"), std::string::npos) << message;
         EXPECT_NE(message.find("{A=FP8_E4M3, B=FP8_E5M2, C=FP32, D=FP32, compute=FP32}"), std::string::npos) << message;
+        EXPECT_NE(message.find("A_SCALE_POINTER"), std::string::npos) << message;
+        EXPECT_NE(message.find("B_SCALE_POINTER"), std::string::npos) << message;
+    }
+
+    ScopedDeviceFp8MatmulScales scales(stream, 1.0f, 1.0f);
+    try {
+        CublasMatrixMultiply::instance().chooseOptimalGemmKernel(gpuNum,
+                                                                 rowsA,
+                                                                 colsA,
+                                                                 rowsB,
+                                                                 colsB,
+                                                                 ldA,
+                                                                 ldB,
+                                                                 ldC,
+                                                                 ldD,
+                                                                 transposeA,
+                                                                 transposeB,
+                                                                 transposeC,
+                                                                 dataTypes,
+                                                                 scales.inputScales(),
+                                                                 false);
+    } catch (const std::runtime_error &e) {
+        if (isCublasLtHeuristicAvailabilityError(e) ||
+            std::string(e.what()).find("could not find any cuBLASLt kernel candidates") != std::string::npos) {
+            GTEST_SKIP() << "cuBLASLt did not expose a usable FP8 into FP32 kernel for this descriptor: " << e.what();
+        }
+        throw;
+    }
+
+    TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, gpuNum);
+    Tensor A_d(gpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {static_cast<uint64_t>(rowsA), static_cast<uint64_t>(ldA)}));
+    Tensor B_d(gpuPlacement, TensorDescriptor(DataType::FP8_E5M2, {static_cast<uint64_t>(rowsB), static_cast<uint64_t>(ldB)}));
+    Tensor D_d(gpuPlacement, TensorDescriptor(DataType::FP32, {static_cast<uint64_t>(m), static_cast<uint64_t>(ldD)}));
+    CublasKernel kernel = CublasMatrixMultiply::instance().materializeSelectedGemmKernel(
+        gpuNum, rowsA, colsA, rowsB, colsB, ldA, ldB, ldC, ldD, transposeA, transposeB, transposeC, dataTypes, false);
+
+    constexpr float alpha = 1.0f;
+    constexpr float beta = 0.0f;
+    try {
+        kernel.executeKernel(A_d, B_d, D_d, D_d, ldA, ldB, ldC, ldD, std::nullopt, &alpha, &beta, stream);
+        FAIL() << "Expected an FP8-input / FP32-output GEMM launch to require explicit FP8 scale pointers.";
+    } catch (const std::invalid_argument &e) {
+        const std::string message(e.what());
         EXPECT_NE(message.find("A_SCALE_POINTER"), std::string::npos) << message;
         EXPECT_NE(message.find("B_SCALE_POINTER"), std::string::npos) << message;
     }
@@ -2268,23 +1569,23 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInTNLa
         workspace_d = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {workspaceSizeInBytes}));
     }
 
-    CublasMatrixMultiply::instance().gemm(A_d,
-                                          B_d,
-                                          C_d,
-                                          D_d,
-                                          workspace_d,
-                                          rowsA,
-                                          colsA,
-                                          rowsB,
-                                          colsB,
-                                          transposeA,
-                                          transposeB,
-                                          transposeC,
-                                          &alpha,
-                                          &beta,
-                                          dataTypes,
-                                          scales.inputAndCScales(),
-                                          stream);
+    runSelectedGemm(A_d,
+                    B_d,
+                    C_d,
+                    D_d,
+                    workspace_d,
+                    rowsA,
+                    colsA,
+                    rowsB,
+                    colsB,
+                    transposeA,
+                    transposeB,
+                    transposeC,
+                    &alpha,
+                    &beta,
+                    dataTypes,
+                    scales.inputAndCScales(),
+                    stream);
 
     D_h.copyFromAsync(D_d, stream);
     stream.synchronize();
@@ -2440,11 +1741,12 @@ bool isCublasLtSurfaceAvailabilityError(const std::exception &e) {
     const std::string message(e.what());
     return message.find("CUBLAS_STATUS_NOT_SUPPORTED") != std::string::npos ||
            message.find("CUBLAS_STATUS_ARCH_MISMATCH") != std::string::npos ||
-           message.find("CUBLAS_STATUS_NOT_INITIALIZED") != std::string::npos;
+           message.find("CUBLAS_STATUS_NOT_INITIALIZED") != std::string::npos ||
+           message.find("could not find any cuBLASLt kernel candidates") != std::string::npos;
 }
 
 template <typename TA, typename TB, typename TD>
-void runHeuristicMatmulSurfaceCase(
+void runSelectedMatmulSurfaceCase(
     int gpuNum, int rowsA, int colsA, int rowsB, int colsB, bool transposeA, bool transposeB, float tolerance) {
     ScopedGpu scopedGpu(gpuNum);
     Stream stream(gpuNum);
@@ -2482,21 +1784,14 @@ void runHeuristicMatmulSurfaceCase(
     D_d.copyFromAsync(D, stream);
     stream.synchronize();
 
-    CublasMatrixMultiply::instance().multiplyUsingHeuristicKernelChoice(
-        A_d,
-        B_d,
-        D_d,
-        rowsA,
-        colsA,
-        rowsB,
-        colsB,
-        transposeA,
-        transposeB,
-        false,
-        false,
-        CublasMatrixMultiply::MatmulDataTypes{
-            surfaceThorDataType<TA>(), surfaceThorDataType<TB>(), surfaceThorDataType<TD>(), surfaceThorDataType<TD>()},
-        stream);
+    const CublasMatrixMultiply::MatmulDataTypes dataTypes{
+        surfaceThorDataType<TA>(), surfaceThorDataType<TB>(), surfaceThorDataType<TD>(), surfaceThorDataType<TD>()};
+    CublasMatrixMultiply::instance().chooseOptimalMatrixMultiplyKernel(
+        gpuNum, rowsA, colsA, rowsB, colsB, ldA, ldB, ldD, transposeA, transposeB, dataTypes, false);
+    constexpr float alpha = 1.0f;
+    constexpr float beta = 0.0f;
+    runSelectedGemm(
+        A_d, B_d, D_d, D_d, std::nullopt, rowsA, colsA, rowsB, colsB, transposeA, transposeB, false, &alpha, &beta, dataTypes, stream);
 
     D_h.copyFromAsync(D_d, stream);
     stream.synchronize();
@@ -2505,7 +1800,7 @@ void runHeuristicMatmulSurfaceCase(
 }
 
 template <typename TA, typename TB, typename TC, typename TD>
-void runHeuristicGemmSurfaceCase(
+void runSelectedGemmSurfaceCase(
     int gpuNum, int rowsA, int colsA, int rowsB, int colsB, bool transposeA, bool transposeB, float alpha, float beta, float tolerance) {
     ScopedGpu scopedGpu(gpuNum);
     Stream stream(gpuNum);
@@ -2551,23 +1846,12 @@ void runHeuristicGemmSurfaceCase(
     D_d.copyFromAsync(D, stream);
     stream.synchronize();
 
-    CublasMatrixMultiply::instance().gemmUsingHeuristicKernelChoice(
-        A_d,
-        B_d,
-        C_d,
-        D_d,
-        rowsA,
-        colsA,
-        rowsB,
-        colsB,
-        transposeA,
-        transposeB,
-        transposeC,
-        &alpha,
-        &beta,
-        CublasMatrixMultiply::MatmulDataTypes{
-            surfaceThorDataType<TA>(), surfaceThorDataType<TB>(), surfaceThorDataType<TC>(), surfaceThorDataType<TD>()},
-        stream);
+    const CublasMatrixMultiply::MatmulDataTypes dataTypes{
+        surfaceThorDataType<TA>(), surfaceThorDataType<TB>(), surfaceThorDataType<TC>(), surfaceThorDataType<TD>()};
+    CublasMatrixMultiply::instance().chooseOptimalGemmKernel(
+        gpuNum, rowsA, colsA, rowsB, colsB, ldA, ldB, ldC, ldD, transposeA, transposeB, transposeC, dataTypes, false);
+    runSelectedGemm(
+        A_d, B_d, C_d, D_d, std::nullopt, rowsA, colsA, rowsB, colsB, transposeA, transposeB, transposeC, &alpha, &beta, dataTypes, stream);
 
     D_h.copyFromAsync(D_d, stream);
     stream.synchronize();
@@ -2577,34 +1861,34 @@ void runHeuristicGemmSurfaceCase(
 
 }  // namespace
 
-TEST(CublasMatrixMultiply, HeuristicMatmulSupportsFp16InputsAndFp32Output) {
-    runHeuristicMatmulSurfaceCase<half, half, float>(0, 24, 32, 32, 20, false, false, 0.08f);
+TEST(CublasMatrixMultiply, ChooseOptimalMatmulSupportsFp16InputsAndFp32Output) {
+    runSelectedMatmulSurfaceCase<half, half, float>(0, 24, 32, 32, 20, false, false, 0.08f);
 }
 
-TEST(CublasMatrixMultiply, HeuristicMatmulSupportsBf16InputsAndFp32Output) {
+TEST(CublasMatrixMultiply, ChooseOptimalMatmulSupportsBf16InputsAndFp32Output) {
     constexpr int gpuNum = 0;
     if (!gpuSupportsBf16TensorCores(gpuNum)) {
         GTEST_SKIP() << "BF16 GEMM kernels require an Ampere-or-newer GPU.";
     }
 
-    runHeuristicMatmulSurfaceCase<__nv_bfloat16, __nv_bfloat16, float>(gpuNum, 24, 32, 32, 20, false, false, 0.25f);
+    runSelectedMatmulSurfaceCase<__nv_bfloat16, __nv_bfloat16, float>(gpuNum, 24, 32, 32, 20, false, false, 0.25f);
 }
 
-TEST(CublasMatrixMultiply, HeuristicGemmSupportsFp16InputsAndFp32Output) {
-    runHeuristicGemmSurfaceCase<half, half, float, float>(0, 24, 32, 32, 20, false, false, 0.75f, -1.25f, 0.10f);
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp16InputsAndFp32Output) {
+    runSelectedGemmSurfaceCase<half, half, float, float>(0, 24, 32, 32, 20, false, false, 0.75f, -1.25f, 0.10f);
 }
 
-TEST(CublasMatrixMultiply, HeuristicGemmSupportsBf16SameTypeCAndD) {
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsBf16SameTypeCAndD) {
     constexpr int gpuNum = 0;
     if (!gpuSupportsBf16TensorCores(gpuNum)) {
         GTEST_SKIP() << "BF16 GEMM kernels require an Ampere-or-newer GPU.";
     }
 
-    runHeuristicGemmSurfaceCase<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16>(
+    runSelectedGemmSurfaceCase<__nv_bfloat16, __nv_bfloat16, __nv_bfloat16, __nv_bfloat16>(
         gpuNum, 24, 32, 32, 20, false, false, 0.75f, -0.5f, 0.75f);
 }
 
-TEST(CublasMatrixMultiply, HeuristicGemmSupportsInt8InputsAndFp32OutputInTNLayout) {
+TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsInt8InputsAndFp32OutputInTNLayout) {
     constexpr int gpuNum = 0;
     if (!gpuComputeCapabilityAtLeast(gpuNum, 7, 5)) {
         GTEST_SKIP() << "INT8 tensor core GEMM kernels require a Turing-or-newer GPU.";
@@ -2614,7 +1898,7 @@ TEST(CublasMatrixMultiply, HeuristicGemmSupportsInt8InputsAndFp32OutputInTNLayou
     // pointers aligned, leading dimensions multiples of 4, m/k multiples of 4, and TN layout.
     // Use square-ish multiples to avoid accidentally testing an unsupported descriptor shape.
     try {
-        runHeuristicGemmSurfaceCase<int8_t, int8_t, float, float>(gpuNum,
+        runSelectedGemmSurfaceCase<int8_t, int8_t, float, float>(gpuNum,
                                                                   64,  // rowsA = k because transposeA=true
                                                                   32,  // colsA = m
                                                                   64,  // rowsB = k
@@ -2626,20 +1910,20 @@ TEST(CublasMatrixMultiply, HeuristicGemmSupportsInt8InputsAndFp32OutputInTNLayou
                                                                   1.0e-3f);
     } catch (const std::runtime_error &e) {
         if (isCublasLtSurfaceAvailabilityError(e)) {
-            GTEST_SKIP() << "cuBLASLt did not expose a usable INT8->FP32 heuristic for this descriptor: " << e.what();
+            GTEST_SKIP() << "cuBLASLt did not expose a usable INT8->FP32 kernel for this descriptor: " << e.what();
         }
         throw;
     }
 }
 
-TEST(CublasMatrixMultiply, HeuristicMatmulSupportsInt8InputsAndFp32OutputInTNLayout) {
+TEST(CublasMatrixMultiply, ChooseOptimalMatmulSupportsInt8InputsAndFp32OutputInTNLayout) {
     constexpr int gpuNum = 0;
     if (!gpuComputeCapabilityAtLeast(gpuNum, 7, 5)) {
         GTEST_SKIP() << "INT8 tensor core GEMM kernels require a Turing-or-newer GPU.";
     }
 
     try {
-        runHeuristicMatmulSurfaceCase<int8_t, int8_t, float>(gpuNum,
+        runSelectedMatmulSurfaceCase<int8_t, int8_t, float>(gpuNum,
                                                              64,  // rowsA = k because transposeA=true
                                                              32,  // colsA = m
                                                              64,  // rowsB = k
@@ -2649,7 +1933,7 @@ TEST(CublasMatrixMultiply, HeuristicMatmulSupportsInt8InputsAndFp32OutputInTNLay
                                                              1.0e-3f);
     } catch (const std::runtime_error &e) {
         if (isCublasLtSurfaceAvailabilityError(e)) {
-            GTEST_SKIP() << "cuBLASLt did not expose a usable INT8->FP32 heuristic for this descriptor: " << e.what();
+            GTEST_SKIP() << "cuBLASLt did not expose a usable INT8->FP32 kernel for this descriptor: " << e.what();
         }
         throw;
     }
@@ -2904,23 +2188,23 @@ void runSupportedFp8OptimalMatmulCase(int gpuNum, float tolerance) {
             workspace_d = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {workspaceSizeInBytes}));
         }
 
-        CublasMatrixMultiply::instance().gemm(A_d,
-                                              B_d,
-                                              D_d,
-                                              D_d,
-                                              workspace_d,
-                                              rowsA,
-                                              colsA,
-                                              rowsB,
-                                              colsB,
-                                              transposeA,
-                                              transposeB,
-                                              false,
-                                              &alpha,
-                                              &beta,
-                                              dataTypes,
-                                              scales.inputScales(),
-                                              stream);
+        runSelectedGemm(A_d,
+                        B_d,
+                        D_d,
+                        D_d,
+                        workspace_d,
+                        rowsA,
+                        colsA,
+                        rowsB,
+                        colsB,
+                        transposeA,
+                        transposeB,
+                        false,
+                        &alpha,
+                        &beta,
+                        dataTypes,
+                        scales.inputScales(),
+                        stream);
     } catch (const std::runtime_error &e) {
         if (isSupportedFp8CublasLtAvailabilityError(e) ||
             std::string(e.what()).find("could not find any cuBLASLt kernel candidates") != std::string::npos) {
@@ -3029,23 +2313,23 @@ void runSupportedFp8OptimalGemmCase(int gpuNum, float alpha, float beta, float t
             workspace_d = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {workspaceSizeInBytes}));
         }
 
-        CublasMatrixMultiply::instance().gemm(A_d,
-                                              B_d,
-                                              C_d,
-                                              D_d,
-                                              workspace_d,
-                                              rowsA,
-                                              colsA,
-                                              rowsB,
-                                              colsB,
-                                              transposeA,
-                                              transposeB,
-                                              transposeC,
-                                              &alpha,
-                                              &beta,
-                                              dataTypes,
-                                              fp8Scales,
-                                              stream);
+        runSelectedGemm(A_d,
+                        B_d,
+                        C_d,
+                        D_d,
+                        workspace_d,
+                        rowsA,
+                        colsA,
+                        rowsB,
+                        colsB,
+                        transposeA,
+                        transposeB,
+                        transposeC,
+                        &alpha,
+                        &beta,
+                        dataTypes,
+                        fp8Scales,
+                        stream);
     } catch (const std::runtime_error &e) {
         if (isSupportedFp8CublasLtAvailabilityError(e) ||
             std::string(e.what()).find("could not find any cuBLASLt kernel candidates") != std::string::npos) {
@@ -3180,9 +2464,9 @@ void expectFp8GemmSetupRejectsShape(const PackedFp8GemmShape &shape, const std::
         expectedText);
 }
 
-// FP8 inputs into FP32 C and D, in the shape's layout and leading dimensions, through chooseOptimalGemmKernel + gemm or
-// through gemmUsingHeuristicKernelChoice; checked against the CPU.
-void runFp8ToFp32GemmCase(int gpuNum, const PackedFp8GemmShape &shape, bool heuristic) {
+// FP8 inputs into FP32 C and D, in the shape's layout and leading dimensions, through the kernel chooseOptimalGemmKernel
+// selects; checked against the CPU.
+void runFp8ToFp32GemmCase(int gpuNum, const PackedFp8GemmShape &shape) {
     if (!gpuSupportsFp8TensorCores(gpuNum)) {
         GTEST_SKIP() << "FP8 GEMM kernels require an FP8-capable GPU.";
     }
@@ -3256,29 +2540,6 @@ void runFp8ToFp32GemmCase(int gpuNum, const PackedFp8GemmShape &shape, bool heur
     };
 
     try {
-        if (heuristic) {
-            CublasMatrixMultiply::instance().gemmUsingHeuristicKernelChoice(A_d,
-                                                                            B_d,
-                                                                            C_d,
-                                                                            D_d,
-                                                                            shape.rowsA,
-                                                                            shape.colsA,
-                                                                            shape.rowsB,
-                                                                            shape.colsB,
-                                                                            shape.transposeA,
-                                                                            shape.transposeB,
-                                                                            shape.transposeC,
-                                                                            &alpha,
-                                                                            &beta,
-                                                                            dataTypes,
-                                                                            scales.inputAndCScales(),
-                                                                            stream);
-            D_h.copyFromAsync(D_d, stream);
-            stream.synchronize();
-            assertFp32MatrixClose(D_h, expected, shape.m, shape.n, shape.ldD, tolerance);
-            return;
-        }
-
         CublasMatrixMultiply::instance().chooseOptimalGemmKernel(gpuNum,
                                                                  shape.rowsA,
                                                                  shape.colsA,
@@ -3318,23 +2579,23 @@ void runFp8ToFp32GemmCase(int gpuNum, const PackedFp8GemmShape &shape, bool heur
             workspace_d = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {workspaceSizeInBytes}));
         }
 
-        CublasMatrixMultiply::instance().gemm(A_d,
-                                              B_d,
-                                              C_d,
-                                              D_d,
-                                              workspace_d,
-                                              shape.rowsA,
-                                              shape.colsA,
-                                              shape.rowsB,
-                                              shape.colsB,
-                                              shape.transposeA,
-                                              shape.transposeB,
-                                              shape.transposeC,
-                                              &alpha,
-                                              &beta,
-                                              dataTypes,
-                                              scales.inputAndCScales(),
-                                              stream);
+        runSelectedGemm(A_d,
+                        B_d,
+                        C_d,
+                        D_d,
+                        workspace_d,
+                        shape.rowsA,
+                        shape.colsA,
+                        shape.rowsB,
+                        shape.colsB,
+                        shape.transposeA,
+                        shape.transposeB,
+                        shape.transposeC,
+                        &alpha,
+                        &beta,
+                        dataTypes,
+                        scales.inputAndCScales(),
+                        stream);
     } catch (const std::runtime_error &e) {
         if (isSupportedFp8CublasLtAvailabilityError(e) ||
             std::string(e.what()).find("could not find any cuBLASLt kernel candidates") != std::string::npos) {
@@ -3370,26 +2631,26 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp8E5m2OutputWhe
 
 // FP8 runs in every layout as stored: cuBLASLt reads B then A column-major, with no transpose into a temporary.
 TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInNNLayout) {
-    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, false, false), false);
+    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, false, false));
 }
 
 TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInNTLayout) {
-    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, false, true), false);
+    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, false, true));
 }
 
 TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInTNLayout) {
-    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, true, false), false);
+    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, true, false));
 }
 
 TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8InputsAndFp32OutputInTTLayout) {
-    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, true, true), false);
+    runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 64, 64, true, true));
 }
 
 TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8NonSquareShapesInEveryLayout) {
     for (const bool transposeA : {false, true}) {
         for (const bool transposeB : {false, true}) {
             SCOPED_TRACE(fp8LayoutName(transposeA, transposeB));
-            runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(96, 32, 160, transposeA, transposeB), false);
+            runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(96, 32, 160, transposeA, transposeB));
             if (HasFatalFailure() || IsSkipped()) {
                 return;
             }
@@ -3414,23 +2675,7 @@ TEST(CublasMatrixMultiply, ChooseOptimalGemmSupportsFp8PaddedLeadingDimensionsIn
     for (const bool transposeA : {false, true}) {
         for (const bool transposeB : {false, true}) {
             SCOPED_TRACE(fp8LayoutName(transposeA, transposeB));
-            runFp8ToFp32GemmCase(0, padLeadingDimensions(makePackedFp8GemmShape(64, 64, 64, transposeA, transposeB), 16), false);
-            if (HasFatalFailure() || IsSkipped()) {
-                return;
-            }
-        }
-    }
-}
-
-TEST(CublasMatrixMultiply, HeuristicGemmSupportsFp8InEveryLayout) {
-    for (const bool transposeA : {false, true}) {
-        for (const bool transposeB : {false, true}) {
-            SCOPED_TRACE(fp8LayoutName(transposeA, transposeB));
-            runFp8ToFp32GemmCase(0, makePackedFp8GemmShape(64, 32, 96, transposeA, transposeB), true);
-            if (HasFatalFailure() || IsSkipped()) {
-                return;
-            }
-            runFp8ToFp32GemmCase(0, padLeadingDimensions(makePackedFp8GemmShape(64, 32, 96, transposeA, transposeB), 16), true);
+            runFp8ToFp32GemmCase(0, padLeadingDimensions(makePackedFp8GemmShape(64, 64, 64, transposeA, transposeB), 16));
             if (HasFatalFailure() || IsSkipped()) {
                 return;
             }
@@ -3543,26 +2788,19 @@ TEST(CublasMatrixMultiply, GemmWithDGeluBackwardEpilogueMatchesCpuFP32) {
         workspace_d = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {workspaceSizeInBytes}));
     }
 
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    CublasMatrixMultiply::instance().gemmWithDGeluUsingHeuristicKernelChoice(
-        A_d,
-        B_d,
-        std::nullopt,
-        Aux_d,
-        D_d,
-        m,
-        k,
-        k,
-        n,
-        false,
-        false,
-        &alpha,
-        &beta,
-        CublasMatrixMultiply::MatmulDataTypes::same(DataType::FP32),
-        stream,
-        CublasScalarPointerMode::Host,
-        workspace_d);
+    ASSERT_NO_FATAL_FAILURE(runGemmWithBackwardEpiloguePlan(A_d,
+                                                            B_d,
+                                                            Aux_d,
+                                                            D_d,
+                                                            std::nullopt,
+                                                            m,
+                                                            k,
+                                                            k,
+                                                            n,
+                                                            CublasMatrixMultiply::MatmulDataTypes::same(DataType::FP32),
+                                                            CublasMatrixMultiply::BackwardEpilogueFusion::DGelu,
+                                                            workspace_d,
+                                                            stream));
 
     D.copyFromAsync(D_d, stream);
     stream.synchronize();
@@ -3644,27 +2882,19 @@ TEST(CublasMatrixMultiply, GemmWithDGeluBgradBackwardEpilogueMatchesCpuFP32) {
         workspace_d = Tensor(gpuPlacement, TensorDescriptor(DataType::UINT8, {workspaceSizeInBytes}));
     }
 
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    CublasMatrixMultiply::instance().gemmWithDGeluBgradUsingHeuristicKernelChoice(
-        A_d,
-        B_d,
-        std::nullopt,
-        Aux_d,
-        D_d,
-        BiasGrad_d,
-        m,
-        k,
-        k,
-        n,
-        false,
-        false,
-        &alpha,
-        &beta,
-        CublasMatrixMultiply::MatmulDataTypes::same(DataType::FP32),
-        stream,
-        CublasScalarPointerMode::Host,
-        workspace_d);
+    ASSERT_NO_FATAL_FAILURE(runGemmWithBackwardEpiloguePlan(A_d,
+                                                            B_d,
+                                                            Aux_d,
+                                                            D_d,
+                                                            BiasGrad_d,
+                                                            m,
+                                                            k,
+                                                            k,
+                                                            n,
+                                                            CublasMatrixMultiply::MatmulDataTypes::same(DataType::FP32),
+                                                            CublasMatrixMultiply::BackwardEpilogueFusion::DGelu,
+                                                            workspace_d,
+                                                            stream));
 
     D.copyFromAsync(D_d, stream);
     BiasGrad.copyFromAsync(BiasGrad_d, stream);
@@ -3869,27 +3099,8 @@ TEST(CublasMatrixMultiply, StridedBatchedGemmSupportsTransposeAndZeroStrideBroad
               CUBLAS_STATUS_SUCCESS);
     ASSERT_EQ(descriptorStrideB, 0);
 
-    CublasMatrixMultiply::instance().stridedBatchedGemm(A_d,
-                                                         B_d,
-                                                         C_d,
-                                                         D_d,
-                                                         workspace,
-                                                         rowsA,
-                                                         colsA,
-                                                         rowsB,
-                                                         colsB,
-                                                         ldA,
-                                                         ldB,
-                                                         ldC,
-                                                         ldD,
-                                                         true,
-                                                         false,
-                                                         false,
-                                                         &alpha,
-                                                         &beta,
-                                                         dataTypes,
-                                                         batchConfig,
-                                                         stream);
+    materializedKernel.requireOperandAlignment(A_d, B_d, C_d, D_d);
+    ASSERT_EQ(materializedKernel.launchUncheckedPrevalidated(A_d, B_d, C_d, D_d, workspace, &alpha, &beta, stream), CUBLAS_STATUS_SUCCESS);
 
     Actual.copyFromAsync(D_d, stream);
     stream.synchronize();
@@ -4110,26 +3321,19 @@ TEST(CublasMatrixMultiply, Fp8GemmDGeluBgradBackwardEpilogueIntoBf16MatchesCpu) 
         workspace = Tensor(gpu, TensorDescriptor(DataType::UINT8, {workspaceBytes}));
     }
 
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    CublasMatrixMultiply::instance().gemmWithDGeluBgradUsingHeuristicKernelChoice(A_d,
-                                                                                   B_d,
-                                                                                   std::nullopt,
-                                                                                   geluInput_d,
-                                                                                   D_d,
-                                                                                   biasGradient_d,
-                                                                                   m,
-                                                                                   k,
-                                                                                   k,
-                                                                                   n,
-                                                                                   false,
-                                                                                   false,
-                                                                                   &alpha,
-                                                                                   &beta,
-                                                                                   fp8IntoBf16,
-                                                                                   stream,
-                                                                                   CublasScalarPointerMode::Host,
-                                                                                   workspace);
+    ASSERT_NO_FATAL_FAILURE(runGemmWithBackwardEpiloguePlan(A_d,
+                                                            B_d,
+                                                            geluInput_d,
+                                                            D_d,
+                                                            biasGradient_d,
+                                                            m,
+                                                            k,
+                                                            k,
+                                                            n,
+                                                            fp8IntoBf16,
+                                                            CublasMatrixMultiply::BackwardEpilogueFusion::DGelu,
+                                                            workspace,
+                                                            stream));
     D.copyFromAsync(D_d, stream);
     biasGradient.copyFromAsync(biasGradient_d, stream);
     stream.synchronize();

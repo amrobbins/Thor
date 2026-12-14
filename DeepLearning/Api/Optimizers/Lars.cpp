@@ -82,37 +82,7 @@ json Lars::architectureJson() const {
     return j;
 }
 
-json Lars::serialize(thor_file::TarWriter& archiveWriter,
-                     Stream stream,
-                     shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                     std::string filenamePrefix,
-                     bool saveOptimizerState) const {
-    (void)stream;
-    json j = architectureJson();
-
-    if (saveOptimizerState) {
-        THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
-        THOR_THROW_IF_FALSE(!filenamePrefix.empty());
-
-        string optimizerName = filenamePrefix + "_lars";
-        string velocityFile = optimizerName + "_velocity.tensor";
-        j["velocity_tensor"] = velocityFile;
-
-        shared_ptr<ThorImplementation::Lars> physicalLars = dynamic_pointer_cast<ThorImplementation::Lars>(physicalOptimizer);
-        THOR_THROW_IF_FALSE(physicalLars != nullptr);
-
-        optional<ThorImplementation::Tensor> velocity = physicalLars->getParameter("velocity")->getStorage();
-        if (velocity.has_value())
-            archiveWriter.addArchiveFile(velocityFile, velocity.value());
-    }
-
-    if (saveOptimizerState)
-        writeSavedStateStorageJson(j, *physicalOptimizer);
-    return j;
-}
-
-shared_ptr<Optimizer> Lars::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    (void)network;
+shared_ptr<Optimizer> Lars::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j) {
     if (j.at("optimizer_type").get<string>() != "lars")
         throw runtime_error("Optimizer type mismatch in Lars::deserialize: " + j.at("optimizer_type").get<string>());
     if (j.at("version").get<string>() != "1.0.0")
@@ -126,52 +96,16 @@ shared_ptr<Optimizer> Lars::deserialize(shared_ptr<thor_file::TarReader>& archiv
     float epsilon = j.at("epsilon").get<float>();
     bool useNesterovMomentum = j.at("use_nesterov").get<bool>();
 
-    optional<string> velocityFile;
-    if (j.contains("velocity_tensor"))
-        velocityFile = j.at("velocity_tensor").get<string>();
-
     Lars lars(originalId);
-    lars.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
+    lars.readStateStorageOptionsJson(j);
     lars.alpha = alpha;
     lars.momentum = momentum;
     lars.weightDecay = weightDecay;
     lars.trustCoefficient = trustCoefficient;
     lars.epsilon = epsilon;
     lars.useNesterovMomentum = useNesterovMomentum;
-    lars.archiveReader = archiveReader;
-    lars.velocityFile = velocityFile;
+    lars.readSavedStateFiles(j, archiveReader);
     return lars.clone();
-}
-
-vector<Event> Lars::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                               bool isFirstStamp,
-                               shared_ptr<ThorImplementation::Optimizer> sisterPhysicalOptimizer,
-                               optional<Event> sisterOptimizerLoadedEvent) {
-    shared_ptr<ThorImplementation::Lars> physicalLars = dynamic_pointer_cast<ThorImplementation::Lars>(physicalOptimizer);
-    THOR_THROW_IF_FALSE(physicalLars != nullptr);
-
-    ThorImplementation::Tensor velocity = physicalLars->getParameter("velocity")->getStorage().value();
-    Stream stream = physicalLars->getGradientUpdateStream();
-
-    if (!isFirstStamp) {
-        THOR_THROW_IF_FALSE(sisterPhysicalOptimizer != nullptr);
-        if (sisterOptimizerLoadedEvent.has_value())
-            stream.waitEvent(sisterOptimizerLoadedEvent.value());
-        shared_ptr<ThorImplementation::Lars> sisterPhysicalLars = dynamic_pointer_cast<ThorImplementation::Lars>(sisterPhysicalOptimizer);
-        THOR_THROW_IF_FALSE(sisterPhysicalLars != nullptr);
-        THOR_THROW_IF_FALSE(sisterPhysicalLars->getParameter("velocity")->getStorage().has_value());
-        velocity.copyFromAsync(sisterPhysicalLars->getParameter("velocity")->getStorage().value(), stream);
-    } else if (velocityFile.has_value() && !shouldInitializeStateAsNew()) {
-        THOR_THROW_IF_FALSE(archiveReader != nullptr);
-        archiveReader->registerReadRequest(velocityFile.value(), velocity);
-
-        archiveReader = nullptr;
-        velocityFile.reset();
-    } else {
-        velocity.memsetAsync(stream, 0);
-    }
-
-    return {stream.putEvent(false, true)};
 }
 
 }  // namespace Thor

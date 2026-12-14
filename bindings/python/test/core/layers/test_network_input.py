@@ -87,7 +87,7 @@ def test_ragged_network_input_returns_one_logical_ragged_tensor():
 
     assert isinstance(labels, thor.RaggedTensor)
     assert labels.values.get_dimensions() == [12]
-    assert labels.offsets.get_dimensions() == [1]
+    assert labels.row_partition_token.get_dimensions() == [1]
     assert labels.values_data_type == thor.DataType.int32
     assert labels.offsets_data_type == thor.DataType.uint64
     assert labels.max_values_per_row == 12
@@ -129,7 +129,7 @@ def test_ragged_network_input_can_share_existing_partition_without_repeating_str
     )
 
     assert mask.values.get_dimensions() == [6]
-    assert mask.offsets == feature.offsets
+    assert mask.row_partition_token == feature.row_partition_token
     assert mask.values.get_dimensions() == feature.values.get_dimensions()[:1]
     assert mask.max_values_per_row == feature.max_values_per_row
     assert mask.offsets_data_type == feature.offsets_data_type

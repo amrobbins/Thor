@@ -1,7 +1,7 @@
 // Einsum's copies around a GEMM: a same-dtype permutation copy is Thor's dense copy (a DenseCopy stage, not a fused
 // kernel), an operand is written in the GEMM's untransposed [batch..., rows..., columns...] order, and an output
 // permutation follows the GEMM orientation that ends in the requested innermost axis. An operand whose labels are only
-// in another order is not copied: cuBLASLt reads it in place (1764). These tests check the results against the
+// in another order is not copied: cuBLASLt reads it in place. These tests check the results against the
 // whole-equation generic reference, in FP32 and BF16, the stages, and that the output case runs the GEMM swapped.
 
 #include "Utilities/TensorOperations/Einsum/Einsum.h"
@@ -121,7 +121,7 @@ TEST(EinsumLayoutCopy, CopiedOperandsMatchGeneric) {
     }
 }
 
-// An operand whose labels are in another physical order is read in place when its matrix groups flatten (1764):
+// An operand whose labels are in another physical order is read in place when its matrix groups flatten:
 // cuBLASLt reads it row-major or transposed at its own strides, with a batch stride that may be under a matrix's span.
 TEST(EinsumLayoutCopy, ReorderedOperandsAreReadInPlace) {
     REQUIRE_CUDA_DEVICE();

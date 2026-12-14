@@ -105,10 +105,8 @@ class Layer {
     }
 
     // Placement-facing contract for a logical row-partition input. Network only
-    // calls this for tensors known to be row-partition routing tokens. RP7 removes
-    // the old "unknown means full offsets" fallback: an ordinary Layer has no
-    // structural requirement unless it declares one explicitly. This makes a new
-    // ragged consumer fail closed instead of silently materializing [B+1].
+    // calls this for tensors known to be row-partition routing tokens. An ordinary Layer has no structural requirement
+    // unless it declares one explicitly, so a new ragged consumer fails closed instead of silently materializing [B+1].
     [[nodiscard]] virtual ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const {
         (void)inputTensor;
@@ -118,7 +116,7 @@ class Layer {
     // Placement may need a stronger representation in training than inference
     // when a backward-only physical consumer requires additional partition
     // information.  Most layers have identical forward/backward requirements,
-    // so the default delegates to the ordinary RP5 declaration.
+    // so the default delegates to getRaggedPartitionRequirementForInput.
     [[nodiscard]] virtual ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForPlacement(const Tensor& inputTensor, bool inferenceOnly) const {
         (void)inferenceOnly;

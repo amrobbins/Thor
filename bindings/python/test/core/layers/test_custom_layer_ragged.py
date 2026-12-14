@@ -66,7 +66,7 @@ def test_python_custom_layer_ragged_single_input_preserves_partition_and_logical
     assert layer["feature_output"].trailing_dimensions == [FEATURES]
     assert layer["feature_output"].values.get_dimensions() == [MAX_VALUES_PER_ROW, FEATURES]
     assert layer["feature_output"].shares_partition_with(history)
-    assert layer["feature_output"].offsets == history.offsets
+    assert layer["feature_output"].row_partition_token == history.row_partition_token
     assert isinstance(layer.outputs["feature_output"], thor.RaggedTensor)
     assert layer.get_input_interface()["feature_input"] == history
     assert layer.get_output_interface({"feature_input": history})["feature_output"] == layer["feature_output"]
@@ -131,8 +131,8 @@ def test_python_custom_layer_ragged_multi_input_multi_output_and_parameter_place
     narrow = layer["narrow"]
     assert isinstance(wide, thor.RaggedTensor)
     assert isinstance(narrow, thor.RaggedTensor)
-    assert wide.offsets == history.offsets
-    assert narrow.offsets == history.offsets
+    assert wide.row_partition_token == history.row_partition_token
+    assert narrow.row_partition_token == history.row_partition_token
     assert wide.shares_partition_with(history)
     assert narrow.shares_partition_with(history)
     assert wide.values.get_dimensions() == [MAX_VALUES_PER_ROW, FEATURES]

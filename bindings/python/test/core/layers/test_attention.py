@@ -96,7 +96,7 @@ def test_attention_accepts_and_returns_canonical_ragged_tensor():
 
     assert isinstance(attention.get_feature_output(), thor.RaggedTensor)
     assert attention.get_feature_output().values.get_dimensions() == [5, 24]
-    assert attention.get_feature_output().offsets == tokens.offsets
+    assert attention.get_feature_output().row_partition_token == tokens.row_partition_token
     assert attention.get_key_input() == attention.get_query_input()
     assert attention.get_value_input() == attention.get_query_input()
 
@@ -138,7 +138,7 @@ def test_attention_ragged_cross_attention_rope_allows_independent_partitions():
         rope_rotary_dim=8,
     )
 
-    assert attention.get_feature_output().offsets == query.offsets
+    assert attention.get_feature_output().row_partition_token == query.row_partition_token
     assert attention.get_key_input() == context
     assert attention.get_value_input() == context
 
@@ -286,7 +286,7 @@ def test_attention_accepts_independent_query_key_value_sources_and_projection_wi
     assert attention.get_feature_output().get_dimensions() == [5, 40]
 
     arch = _only_layer_architecture(n, "attention")
-    assert arch["version"] == "2.0.0"
+    assert arch["version"] == "1.0.0"
     assert arch["query_input"]["dimensions"] == [5, 32]
     assert arch["key_input"]["dimensions"] == [7, 48]
     assert arch["value_input"]["dimensions"] == [7, 24]
@@ -735,7 +735,7 @@ def test_attention_python_binding_without_epilogue_is_unchanged():
     assert not attention.get_has_epilogue()
     assert attention.get_epilogue_input_names() == []
     arch = _only_layer_architecture(n, "attention")
-    assert arch["version"] == "2.0.0"
+    assert arch["version"] == "1.0.0"
     assert arch["epilogue"] is None
     assert arch["epilogue_inputs"] == []
 
@@ -763,7 +763,7 @@ def test_attention_first_class_residual_and_output_dropout_surface():
     assert attention.get_use_residual() is True
     assert attention.get_residual_input() == residual
     arch = _only_layer_architecture(n, "attention")
-    assert arch["version"] == "2.0.0"
+    assert arch["version"] == "1.0.0"
     assert arch["output_dropout_probability"] == pytest.approx(0.10)
     assert arch["output_dropout_seed"] == 17
     assert arch["use_residual"] is True
@@ -884,7 +884,7 @@ def test_attention_ragged_query_dense_kv_infers_mixed_mode():
 
     output = attention.get_feature_output()
     assert isinstance(output, thor.RaggedTensor)
-    assert output.offsets == query.offsets
+    assert output.row_partition_token == query.row_partition_token
     assert output.values.get_dimensions() == [5, 32]
 
     arch = _only_layer_architecture(n, "attention")

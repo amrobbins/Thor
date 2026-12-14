@@ -32,12 +32,6 @@ using json = nlohmann::json;
 namespace {
 ThorImplementation::TensorPlacement softmaxCpuPlacement(ThorImplementation::TensorPlacement::MemDevices::CPU);
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 Batch makeNeutralSoftmaxBatch(const string& inputName, const RaggedTensor& logicalInput, uint32_t batchSize) {
     const ThorImplementation::RaggedTensorDescriptor descriptor = logicalInput.getDescriptorForPlacement(batchSize);
     const uint64_t capacity = descriptor.getMaxTotalValues();
@@ -126,7 +120,7 @@ TEST(Activations, LogicalSoftmaxSerializesSemanticGeometryAndRejectsMismatches) 
     EXPECT_EQ(testable.memoryBytes(7), 7U * logicalValuesBytes * 2U + sizeof(uint32_t));
 
     const json architecture = softmax->architectureJson();
-    EXPECT_EQ(architecture.at("version").get<string>(), "1.1.0");
+    EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     const json& inputJson = architecture.at("ragged_feature_input");
     const json& outputJson = architecture.at("ragged_feature_output");
@@ -147,27 +141,22 @@ TEST(Activations, LogicalSoftmaxSerializesSemanticGeometryAndRejectsMismatches) 
     json wrongVersion = architecture;
     wrongVersion["version"] = "0.0.0";
     EXPECT_THROW(Activation::deserialize(wrongVersion, &network), runtime_error);
-    EXPECT_THROW(Softmax::deserialize(wrongVersion, &network), runtime_error);
 
     json wrongGeometry = architecture;
     wrongGeometry["ragged_feature_input"]["geometry_mode"] = "fixed";
     EXPECT_THROW(Activation::deserialize(wrongGeometry, &network), runtime_error);
-    EXPECT_THROW(Softmax::deserialize(wrongGeometry, &network), runtime_error);
 
     json wrongPartition = architecture;
     wrongPartition["ragged_feature_output"]["offsets"]["id"] = input.getValues().getId();
     EXPECT_THROW(Activation::deserialize(wrongPartition, &network), runtime_error);
-    EXPECT_THROW(Softmax::deserialize(wrongPartition, &network), runtime_error);
 
     json wrongOutputValues = architecture;
     wrongOutputValues["ragged_feature_output"]["values"]["id"] = input.getValues().getId();
     EXPECT_THROW(Activation::deserialize(wrongOutputValues, &network), runtime_error);
-    EXPECT_THROW(Softmax::deserialize(wrongOutputValues, &network), runtime_error);
 
     json wrongInputValues = architecture;
     wrongInputValues["feature_input"]["id"] = architecture.at("feature_output").at("id");
     EXPECT_THROW(Activation::deserialize(wrongInputValues, &network), runtime_error);
-    EXPECT_THROW(Softmax::deserialize(wrongInputValues, &network), runtime_error);
 }
 
 TEST(Activations, LogicalSoftmaxSaveLoadReplacesPlacementGeometryPerBatchAndExecutesEmptyRows) {
@@ -204,7 +193,7 @@ TEST(Activations, LogicalSoftmaxSaveLoadReplacesPlacementGeometryPerBatchAndExec
         savedPartitionOriginalId = input.getRowPartitionToken().getOriginalId();
         savedOutputOriginalId = softmax->getFeatureOutput()->getOriginalId();
         const json layerJson = softmax->architectureJson();
-        EXPECT_EQ(layerJson.at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(layerJson.at("version").get<string>(), "1.0.0");
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("max_total_values"));
         network.save(archive.string(), true);
@@ -229,10 +218,8 @@ TEST(Activations, LogicalSoftmaxSaveLoadReplacesPlacementGeometryPerBatchAndExec
                   (vector<uint64_t>{maxValuesPerRow, 2}));
 
         const json architectureBeforePlacement = loaded.architectureJson();
-        vector<Event> initDoneEvents;
-        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        synchronizeEvents(initDoneEvents);
 
         auto& stamped = placed->getStampedNetwork(0);
         const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(loadedInput.getRowPartitionId());
@@ -328,7 +315,7 @@ TEST(Activations, FixedRaggedSoftmaxRemainsVersionOneAndLoads) {
             .inputTensor(softmax->getRaggedFeatureOutput().value())
             .build();
         const json architecture = softmax->architectureJson();
-        EXPECT_EQ(architecture.at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
         EXPECT_EQ(architecture.at("ragged_feature_input").at("max_values_per_row").get<uint64_t>(), 4U);
         EXPECT_FALSE(architecture.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(architecture.at("ragged_feature_input").contains("max_total_values"));
@@ -342,7 +329,7 @@ TEST(Activations, FixedRaggedSoftmaxRemainsVersionOneAndLoads) {
         shared_ptr<Softmax> softmax = findOnlySoftmax(loaded);
         ASSERT_NE(softmax, nullptr);
         ASSERT_TRUE(softmax->getRaggedFeatureInput().has_value());
-        EXPECT_EQ(softmax->architectureJson().at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(softmax->architectureJson().at("version").get<string>(), "1.0.0");
     } catch (...) {
         filesystem::remove_all(archive);
         throw;
@@ -508,10 +495,8 @@ TEST(Activations, RaggedSoftmaxStandaloneMaterializesManagedActiveCountWithoutFu
         .inputTensor(softmax->getRaggedFeatureOutput().value())
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
@@ -566,13 +551,8 @@ TEST(Activations, SoftmaxSerializeDeserialize) {
     // Now stamp the network and test serialization
     Stream stream(0);
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> initialPlacedNetwork = initialNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> initialPlacedNetwork = initialNetwork.place(batchSize);
     ASSERT_TRUE(initialPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     // Fetch the layer from the network
     ASSERT_EQ(initialPlacedNetwork->getNumStamps(), 1UL);
@@ -624,16 +604,12 @@ TEST(Activations, SoftmaxSerializeDeserialize) {
     Network newNetwork("newNetwork");
 
     NetworkInput::deserialize(networkInputJ, &newNetwork);
-    Softmax::deserialize(softmaxJ, &newNetwork);
+    Activation::deserialize(softmaxJ, &newNetwork);
     NetworkOutput::deserialize(networkOutputJ, &newNetwork);
 
     batchSize = 1 + (rand() % 16);
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork &newStamp = newPlacedNetwork->getStampedNetwork(0);
@@ -700,14 +676,9 @@ TEST(Activations, SoftmaxRegistered) {
     Activation::deserialize(softmaxJ, &newNetwork);
     NetworkOutput::deserialize(networkOutputJ, &newNetwork);
 
-    vector<Event> initDoneEvents;
     uint32_t batchSize = 1 + (rand() % 16);
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork &stampedNetwork = newPlacedNetwork->getStampedNetwork(0);

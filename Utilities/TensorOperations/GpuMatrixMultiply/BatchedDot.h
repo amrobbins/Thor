@@ -14,7 +14,7 @@ namespace ThorImplementation {
 // A plain matmul of a row by a column (M = N = 1): one dot product of length K for each batch entry, as an einsum
 // such as bd,bd->b or bhd,bhd->bh lowers to. cuBLASLt runs these at a fixed rate of dot products rather than at the
 // read rate: 262144 dots of 256 took 350 / 368 us in BF16 / FP16 where the copy rate moves their bytes in 174 us, and
-// 262144 dots of 128 took 196 us in FP32 against 174 (thor_einsum_benchmark, 1757). This kernel reads the two operands
+// 262144 dots of 128 took 196 us in FP32 against 174 (thor_einsum_benchmark). This kernel reads the two operands
 // once, at the read rate, and writes one value per dot.
 //
 // The product is accumulated in FP32 in a fixed order (each thread over its stride of K, then a tree over the threads of

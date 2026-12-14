@@ -14,7 +14,9 @@ def test_explicit_logical_m_and_shared_partition_token():
     assert first.values == values
     assert first.values.get_dimensions() == [4, 3]
     assert first.row_partition_token == token
-    assert first.offsets == token  # old name is a structural-token alias, not device offsets
+    # The token is not device offsets, so the logical tensor exposes no offsets accessor.
+    assert not hasattr(first, "offsets")
+    assert not hasattr(first, "get_offsets")
     assert first.get_row_partition_token() == token
     assert first.max_values_per_row == 4
     assert first.shares_partition_with(second)

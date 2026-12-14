@@ -14,7 +14,6 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateLabelsDType(DataType dtype) {
     switch (dtype) {
@@ -63,28 +62,6 @@ ThorImplementation::DynamicExpression makeContrastiveLossExpression(DataType los
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeContrastiveGradientExpression(DataType predictionsDataType, float margin) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression distances = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression two(2.0);
-    ThorImplementation::Expression marginExpr(margin);
-    ThorImplementation::Expression hinge = (marginExpr - distances).max(zero);
-
-    ThorImplementation::Expression positiveGradient = two * distances;
-    ThorImplementation::Expression negativeGradient = ThorImplementation::Expression::where(hinge > zero, -two * hinge, zero);
-    ThorImplementation::Expression gradient =
-        (ThorImplementation::Expression::where(positivePairMask(labels), positiveGradient, negativeGradient) *
-         ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void ContrastiveLoss::buildSupportLayersAndAddToNetwork() {
@@ -95,13 +72,11 @@ void ContrastiveLoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawContrastiveLoss = CustomLoss::Builder()
                                         .network(*network)
                                         .lossExpression(makeContrastiveLossExpression(lossDataType, margin))
-                                        .gradientExpression(makeContrastiveGradientExpression(predictionsTensor.getDataType(), margin))
                                         .predictions(predictionsTensor)
                                         .labels(labelsTensor)
                                         .predictionsName(kPredictionsName)
                                         .labelsName(kLabelsName)
                                         .lossName(kLossName)
-                                        .gradientName(kGradientName)
                                         .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                         .reportsRawLoss()
@@ -135,7 +110,7 @@ void ContrastiveLoss::deserialize(const json& j, Network* network) {
     contrastiveLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     contrastiveLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    contrastiveLoss.margin = j.value("margin", 1.0f);
+    contrastiveLoss.margin = j.at("margin").get<float>();
     contrastiveLoss.predictionsTensor = predictions;
     contrastiveLoss.labelsTensor = labels;
     contrastiveLoss.network = network;

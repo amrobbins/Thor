@@ -36,12 +36,6 @@ uint64_t tensorNumel(const Impl::Tensor& tensor) {
     return numel;
 }
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 void writeCpuTensor(Impl::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensor.getDataType(), DataType::FP32);
@@ -103,9 +97,7 @@ vector<float> runSingleInputNetwork(Api::Network& network,
                                     uint32_t batchSize,
                                     const vector<uint64_t>& logicalInputDimensions,
                                     const vector<float>& values) {
-    vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
     EXPECT_NE(placed, nullptr);
 
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
@@ -269,9 +261,7 @@ TEST(SliceApi, OutputDataTypeConvertsTheWindowAndSurvivesSaveLoad) {
     vector<float> values(batchSize * 6 * 2);
     for (uint64_t i = 0; i < values.size(); ++i) values[i] = static_cast<float>(i % 8);
     {
-        vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
         ASSERT_NE(placed, nullptr);
         auto physicalSlice =
             std::dynamic_pointer_cast<Impl::Slice>(placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(slice.getId()));
@@ -333,9 +323,7 @@ TEST(SliceApi, BackwardScattersGradientIntoTheSelectedLogicalWindow) {
                                     .dataType(DataType::FP32)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalInput = std::dynamic_pointer_cast<Impl::NetworkInput>(stamped.getPhysicalLayerFromApiLayer(input.getId()));
@@ -462,9 +450,7 @@ TEST(SliceApi, DenseSliceOutputFeedsConcatenate) {
                                     .build();
     EXPECT_EQ(concatenate.getFeatureOutput()->getDimensions(), (vector<uint64_t>{3, 3}));
 
-    vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalSequence = std::dynamic_pointer_cast<Impl::NetworkInput>(stamped.getPhysicalLayerFromApiLayer(sequence.getId()));
@@ -534,9 +520,7 @@ TEST(SliceApi, DenseSliceOutputFeedsFullyConnectedWithPreservedPrefixDimensions)
                                     .build();
     EXPECT_EQ(fullyConnected.getFeatureOutput()->getDimensions(), (vector<uint64_t>{3, 4}));
 
-    vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
     ASSERT_NE(placed, nullptr);
     auto physicalOutput = std::dynamic_pointer_cast<Impl::NetworkOutput>(
         placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(output.getId()));

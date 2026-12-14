@@ -58,10 +58,10 @@ def test_ragged_sequence_concatenate_builds_new_partition_with_summed_capacity()
 
     assert isinstance(output, thor.RaggedTensor)
     assert output.values.get_dimensions() == [7, 2]
-    assert output.offsets.get_dimensions() == [1]
-    assert output.offsets.get_data_type() == thor.DataType.uint64
-    assert output.offsets != left.offsets
-    assert output.offsets != right.offsets
+    assert output.row_partition_token.get_dimensions() == [1]
+    assert output.row_partition_token.get_data_type() == thor.DataType.uint64
+    assert output.row_partition_token != left.row_partition_token
+    assert output.row_partition_token != right.row_partition_token
 
     architecture = json.loads(network.get_architecture_json())
     layer = next(layer for layer in architecture["layers"] if layer["layer_type"] == "ragged_sequence_concatenate")

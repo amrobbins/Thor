@@ -24,7 +24,7 @@ TEST(UtilityApiLayers, RaggedStopGradientPreservesCanonicalPartition) {
     EXPECT_TRUE(stop.getUseRagged());
     ASSERT_TRUE(stop.getRaggedFeatureOutput().has_value());
     const RaggedTensor output = stop.getRaggedFeatureOutput().value();
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getValues().getDimensions(), input.getValues().getDimensions());
     EXPECT_EQ(output.getValuesDataType(), input.getValuesDataType());
     ASSERT_TRUE(output.hasMaxValuesPerRow());
@@ -53,7 +53,7 @@ TEST(UtilityApiLayers, RaggedScaleGradientPreservesCanonicalPartitionAndScale) {
     EXPECT_FLOAT_EQ(scale.getScale(), -0.25f);
     ASSERT_TRUE(scale.getRaggedFeatureOutput().has_value());
     const RaggedTensor output = scale.getRaggedFeatureOutput().value();
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getValues().getDimensions(), input.getValues().getDimensions());
     EXPECT_EQ(output.getValuesDataType(), input.getValuesDataType());
     ASSERT_TRUE(output.hasMaxValuesPerRow());

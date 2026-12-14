@@ -22,20 +22,20 @@ class UnaryReductionMetric : public Metric {
     Tensor getValues() const { return getFeatureInput().value(); }
     std::vector<Tensor> getAllInputTensors() const override {
         if (raggedValues.has_value())
-            return {raggedValues->getValues(), raggedValues->getOffsets()};
+            return {raggedValues->getValues(), raggedValues->getRowPartitionToken()};
         return {getValues()};
     }
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedValues.has_value() && inputTensor == raggedValues->getOffsets())
+        if (raggedValues.has_value() && inputTensor == raggedValues->getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
     int getConnectionType(Tensor connectingTensor) const override {
         if (connectingTensor == getValues())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::FORWARD);
-        if (raggedValues.has_value() && connectingTensor == raggedValues->getOffsets())
+        if (raggedValues.has_value() && connectingTensor == raggedValues->getRowPartitionToken())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL);
         if (connectingTensor == getMetric())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::METRIC);
@@ -44,7 +44,7 @@ class UnaryReductionMetric : public Metric {
     [[nodiscard]] std::optional<std::string> getInputPortName(const Tensor& inputTensor) const override {
         if (inputTensor == getValues())
             return "values";
-        if (raggedValues.has_value() && inputTensor == raggedValues->getOffsets())
+        if (raggedValues.has_value() && inputTensor == raggedValues->getRowPartitionToken())
             return "offsets";
         return std::nullopt;
     }
@@ -52,19 +52,7 @@ class UnaryReductionMetric : public Metric {
     bool getUseRagged() const { return raggedValues.has_value(); }
     MetricAggregation getAggregation() const override { return aggregation; }
 
-    nlohmann::json architectureJson() const override {
-        nlohmann::json j;
-        j["factory"] = Layer::Factory::Metric.value();
-        j["version"] = getLayerVersion();
-        j["layer_type"] = to_snake_case(getLayerType());
-        j["aggregation"] = getAggregation();
-        if (raggedValues.has_value())
-            j["ragged_values"] = raggedValues->architectureJson();
-        else
-            j["values"] = getValues().architectureJson();
-        j["metric"] = metricTensor.architectureJson();
-        return j;
-    }
+    nlohmann::json architectureJson() const override;
 
    protected:
     uint64_t getFirstInstanceMemRequirementInBytes(
@@ -117,7 +105,7 @@ class UnaryReductionMetric : public Metric {
         // Keep the structural offsets tensor available for stamping, but do not
         // expose it as a semantic labels input. getAllInputTensors() and
         // getConnectionType() publish it as a dedicated structural port.
-        labelsTensor = values.getOffsets();
+        labelsTensor = values.getRowPartitionToken();
         aggregation = raggedAggregation;
         metricTensor = Tensor(DataType::FP32, {1});
         initialized = true;
@@ -138,11 +126,11 @@ class UnaryReductionMetric : public Metric {
         Thor::Tensor connectingApiTensor) const {
         THOR_THROW_IF_FALSE(initialized);
         THOR_THROW_IF_FALSE(raggedValues.has_value());
-        if (connectingApiTensor != raggedValues->getValues() && connectingApiTensor != raggedValues->getOffsets())
+        if (connectingApiTensor != raggedValues->getValues() && connectingApiTensor != raggedValues->getRowPartitionToken())
             throw std::invalid_argument(getLayerType() + " ragged stamp received an unrelated tensor.");
         const auto physical = SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(
             raggedValues.value(), drivingLayer, getLayerType().c_str(),
-            connectingApiTensor == raggedValues->getOffsets());
+            connectingApiTensor == raggedValues->getRowPartitionToken());
         return std::make_shared<ThorImplementation::RaggedReductionMetric>(
             kind, physical.getBatchSize(), physical.getMaxTotalValues());
     }
@@ -267,7 +255,7 @@ class WeightedMean : public Metric {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedValues.has_value() && inputTensor == raggedValues->getOffsets())
+        if (raggedValues.has_value() && inputTensor == raggedValues->getRowPartitionToken())
             return ThorImplementation::kRaggedWeightedReductionPartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
@@ -281,7 +269,7 @@ class WeightedMean : public Metric {
     std::vector<Tensor> getAllInputTensors() const override {
         if (getUseRagged()) {
             THOR_THROW_IF_FALSE(raggedWeights.has_value());
-            return {raggedValues->getValues(), raggedWeights->getValues(), raggedValues->getOffsets()};
+            return {raggedValues->getValues(), raggedWeights->getValues(), raggedValues->getRowPartitionToken()};
         }
         return Metric::getAllInputTensors();
     }
@@ -293,7 +281,7 @@ class WeightedMean : public Metric {
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::FORWARD);
         if (connectingTensor == raggedWeights->getValues())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::LABELS);
-        if (connectingTensor == raggedValues->getOffsets())
+        if (connectingTensor == raggedValues->getRowPartitionToken())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL);
         if (connectingTensor == getMetric())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::METRIC);
@@ -307,7 +295,7 @@ class WeightedMean : public Metric {
             return "values";
         if (inputTensor == raggedWeights->getValues())
             return "weights";
-        if (inputTensor == raggedValues->getOffsets())
+        if (inputTensor == raggedValues->getRowPartitionToken())
             return "offsets";
         return std::nullopt;
     }
@@ -343,13 +331,13 @@ class WeightedMean : public Metric {
         THOR_THROW_IF_FALSE(raggedWeights.has_value());
         if (connectingApiTensor != raggedValues->getValues() &&
             connectingApiTensor != raggedWeights->getValues() &&
-            connectingApiTensor != raggedValues->getOffsets()) {
+            connectingApiTensor != raggedValues->getRowPartitionToken()) {
             throw std::invalid_argument("WeightedMean ragged stamp received an unrelated tensor.");
         }
         const RaggedTensor& connected = connectingApiTensor == raggedWeights->getValues()
             ? raggedWeights.value() : raggedValues.value();
         const auto physical = SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(
-            connected, drivingLayer, "WeightedMean", connectingApiTensor == raggedValues->getOffsets());
+            connected, drivingLayer, "WeightedMean", connectingApiTensor == raggedValues->getRowPartitionToken());
         const uint64_t batchSize = physical.getBatchSize();
         if (physical.getMaxTotalValues() !=
                 raggedValues->getDescriptorForPlacement(batchSize).getMaxTotalValues())

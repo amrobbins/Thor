@@ -409,7 +409,7 @@ TEST(RaggedLossShaper, InputsMustAgreeOnLogicalBatchCardinality) {
 }
 
 
-TEST(RaggedLossShaper, Lwa4e3LogicalBytesUseActivePartitionAndIgnoreUnusedPackedCapacity) {
+TEST(RaggedLossShaper, LogicalBytesUseActivePartitionAndIgnoreUnusedPackedCapacity) {
     REQUIRE_CUDA_DEVICE();
     constexpr uint64_t batchSize = 3;
 

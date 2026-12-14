@@ -1,6 +1,7 @@
 #include "DeepLearning/Implementation/Layers/Loss/MultiInputCustomLoss.h"
 #include "DeepLearning/Implementation/Layers/DistinctProducerStreamJoin.h"
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossGradientExpression.h"
 #include "DeepLearning/Implementation/Layers/Loss/WeightedLossExpression.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/ThorError.h"
@@ -17,10 +18,23 @@ using namespace std;
 
 namespace ThorImplementation {
 
+namespace {
+
+vector<optional<string>> gradientNamesOf(const vector<string>& inputNames, const vector<bool>& differentiable) {
+    THOR_THROW_IF_FALSE(inputNames.size() == differentiable.size());
+    vector<optional<string>> names;
+    names.reserve(inputNames.size());
+    for (size_t i = 0; i < inputNames.size(); ++i)
+        names.push_back(differentiable[i] ? optional<string>(lossGradientName(inputNames[i])) : nullopt);
+    return names;
+}
+
+}  // namespace
+
 MultiInputCustomLoss::MultiInputCustomLoss(DynamicExpression lossExpression,
-                                           DynamicExpression gradientExpression,
+                                           optional<DynamicExpression> gradientExpression,
                                            vector<string> inputNames,
-                                           vector<optional<string>> gradientNames,
+                                           vector<bool> differentiable,
                                            string lossName,
                                            DataType lossDataType,
                                            std::optional<float> lossWeight,
@@ -30,7 +44,7 @@ MultiInputCustomLoss::MultiInputCustomLoss(DynamicExpression lossExpression,
       lossExpression(std::move(lossExpression)),
       gradientExpression(std::move(gradientExpression)),
       inputNames(std::move(inputNames)),
-      gradientNames(std::move(gradientNames)),
+      gradientNames(gradientNamesOf(this->inputNames, differentiable)),
       lossName(std::move(lossName)),
       lossWeight(normalizeLossWeight(lossWeight)),
       batchValidityMaskEnabled(usesBatchValidity),
@@ -179,7 +193,7 @@ DynamicExpression MultiInputCustomLoss::weightedLossExpression() const {
     return applyLossWeightToDynamicExpression(lossExpression, {{lossName, lossDataType}}, lossWeight, "MultiInputCustomLoss loss");
 }
 
-DynamicExpression MultiInputCustomLoss::weightedGradientExpression() const {
+std::unordered_map<std::string, DataType> MultiInputCustomLoss::gradientDataTypes() const {
     std::unordered_map<std::string, DataType> outputDTypes;
     for (size_t i = 0; i < gradientNames.size(); ++i) {
         if (!gradientNames[i].has_value())
@@ -188,7 +202,41 @@ DynamicExpression MultiInputCustomLoss::weightedGradientExpression() const {
         THOR_THROW_IF_FALSE(featureInputs[i].has_value());
         outputDTypes.emplace(gradientNames[i].value(), featureInputs[i].value().getDescriptor().getDataType());
     }
-    return applyLossWeightToDynamicExpression(gradientExpression, std::move(outputDTypes), lossWeight, "MultiInputCustomLoss gradient");
+    return outputDTypes;
+}
+
+DynamicExpression MultiInputCustomLoss::weightedGradientExpression() const {
+    std::unordered_map<std::string, DataType> outputDTypes = gradientDataTypes();
+    if (!gradientExpression.has_value()) {
+        vector<string> differentiableInputs;
+        for (size_t i = 0; i < inputNames.size(); ++i) {
+            if (gradientNames[i].has_value())
+                differentiableInputs.push_back(inputNames[i]);
+        }
+        return autodiffLossGradientExpression(
+            weightedLossExpression(), std::move(differentiableInputs), std::move(outputDTypes), "MultiInputCustomLoss");
+    }
+    DynamicExpression scaled =
+        scaledSuppliedLossGradientExpression(gradientExpression.value(), outputDTypes, "MultiInputCustomLoss gradient");
+    return applyLossWeightToDynamicExpression(scaled, std::move(outputDTypes), lossWeight, "MultiInputCustomLoss gradient");
+}
+
+optional<DynamicExpressionBuild> MultiInputCustomLoss::buildWeightedLossAndGradient(const TensorMap& inputs,
+                                                                                  const TensorMap& outputs) {
+    if (!gradientExpression.has_value()) {
+        vector<string> differentiableInputs;
+        for (size_t i = 0; i < inputNames.size(); ++i) {
+            if (gradientNames[i].has_value())
+                differentiableInputs.push_back(inputNames[i]);
+        }
+        return autodiffLossAndGradientExpression(
+                   weightedLossExpression(), std::move(differentiableInputs), gradientDataTypes(), "MultiInputCustomLoss")
+            .build(inputs, outputs, computeStream());
+    }
+    return combineLossAndGradientBuilds(weightedLossExpression().build(inputs, {}, computeStream()),
+                                        weightedGradientExpression().build(inputs, {}, computeStream()),
+                                        outputs,
+                                        computeStream().getGpuNum());
 }
 
 optional<Tensor> MultiInputCustomLoss::createFeatureOutputTensor() {
@@ -300,17 +348,20 @@ void MultiInputCustomLoss::compileImpl() {
                                 "}, got {" + joinNames(actual) + "}.");
         }
     }
-    const vector<string>& gradientExpectedInputs = gradientExpression.getExpectedInputNames();
-    if (!gradientExpectedInputs.empty()) {
-        set<string> actual(gradientExpectedInputs.begin(), gradientExpectedInputs.end());
-        if (actual != inputNameSet) {
-            throw runtime_error("MultiInputCustomLoss gradient expression input name mismatch. Expected {" + joinNames(inputNameSet) +
-                                "}, got {" + joinNames(actual) + "}.");
+    if (gradientExpression.has_value()) {
+        const vector<string>& gradientExpectedInputs = gradientExpression.value().getExpectedInputNames();
+        if (!gradientExpectedInputs.empty()) {
+            set<string> actual(gradientExpectedInputs.begin(), gradientExpectedInputs.end());
+            if (actual != inputNameSet) {
+                throw runtime_error("MultiInputCustomLoss gradient expression input name mismatch. Expected {" +
+                                    joinNames(inputNameSet) + "}, got {" + joinNames(actual) + "}.");
+            }
         }
     }
 
     validateExpressionOutputNames(lossExpression, {lossName}, "loss");
-    validateExpressionOutputNames(gradientExpression, gradientNameSet, "gradient");
+    if (gradientExpression.has_value())
+        validateExpressionOutputNames(gradientExpression.value(), gradientNameSet, "gradient");
 
     for (size_t i = 0; i < featureInputs.size(); ++i) {
         THOR_THROW_IF_FALSE(featureInputs[i].has_value());
@@ -348,15 +399,27 @@ void MultiInputCustomLoss::compileImpl() {
     lossPreRunHook = lossPrepared->preForwardHook();
     lossStamped = make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
 
+    lossAndGradientPrepared.reset();
+    lossAndGradientStamped.reset();
+    lossAndGradientPreRunHook = nullptr;
+    gradientPrepared.reset();
+    gradientStamped.reset();
+    gradientPreRunHook = nullptr;
     if (!isInferenceOnly()) {
         TensorMap gradientOutputs = buildGradientOutputs();
-        gradientPrepared = make_shared<PreparedDynamicExpression>(weightedGradientExpression().prepare(inputs, gradientOutputs, computeStream()));
-        gradientPreRunHook = gradientPrepared->preForwardHook();
-        gradientStamped = make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
-    } else {
-        gradientPrepared.reset();
-        gradientStamped.reset();
-        gradientPreRunHook = nullptr;
+        TensorMap trainingOutputs = lossOutputs;
+        trainingOutputs.insert(gradientOutputs.begin(), gradientOutputs.end());
+        optional<DynamicExpressionBuild> combined = buildWeightedLossAndGradient(inputs, trainingOutputs);
+        if (combined.has_value()) {
+            lossAndGradientPrepared = make_shared<PreparedDynamicExpression>(std::move(combined.value()), computeStream());
+            lossAndGradientPreRunHook = lossAndGradientPrepared->preForwardHook();
+            lossAndGradientStamped = make_shared<StampedExecutionPlan>(lossAndGradientPrepared->stamp(trainingOutputs));
+        } else {
+            gradientPrepared = make_shared<PreparedDynamicExpression>(
+                weightedGradientExpression().prepare(inputs, gradientOutputs, computeStream()));
+            gradientPreRunHook = gradientPrepared->preForwardHook();
+            gradientStamped = make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
+        }
     }
 }
 
@@ -364,6 +427,9 @@ void MultiInputCustomLoss::cleanup() {
     lossStamped.reset();
     lossPrepared.reset();
     lossPreRunHook = nullptr;
+    lossAndGradientStamped.reset();
+    lossAndGradientPrepared.reset();
+    lossAndGradientPreRunHook = nullptr;
     gradientStamped.reset();
     gradientPrepared.reset();
     gradientPreRunHook = nullptr;
@@ -481,15 +547,20 @@ void MultiInputCustomLoss::forward(optional<Tensor> featureInput, bool validatio
     if (batchValidityMaskEnabled)
         writeBatchValidityMaskIfChanged(batchValidityMask, getValidExampleCount(), computeStream(), batchValidityMaskWritten);
     THOR_THROW_IF_FALSE(lossStamped != nullptr);
-    if (lossPreRunHook)
-        lossPreRunHook(computeStream());
-    lossStamped->run();
-
     const bool trainingPass = !isInferenceOnly() && !validationPass && trainingActive;
-    if (trainingPass && gradientStamped != nullptr) {
-        if (gradientPreRunHook)
-            gradientPreRunHook(computeStream());
-        gradientStamped->run();
+    if (trainingPass && lossAndGradientStamped != nullptr) {
+        if (lossAndGradientPreRunHook)
+            lossAndGradientPreRunHook(computeStream());
+        lossAndGradientStamped->run();
+    } else {
+        if (lossPreRunHook)
+            lossPreRunHook(computeStream());
+        lossStamped->run();
+        if (trainingPass && gradientStamped != nullptr) {
+            if (gradientPreRunHook)
+                gradientPreRunHook(computeStream());
+            gradientStamped->run();
+        }
     }
 
     THOR_THROW_IF_FALSE(featureOutput.has_value());
@@ -522,7 +593,7 @@ void MultiInputCustomLoss::backward(optional<Tensor> errorInput, uint32_t validE
         validExampleCount == 0 ? getValidExampleCount() : validExampleCount;
     THOR_THROW_IF_FALSE(effectiveValidExampleCount == getValidExampleCount());
 
-    THOR_THROW_IF_FALSE(gradientStamped != nullptr);
+    THOR_THROW_IF_FALSE(hasGradientPlan());
     for (size_t i = 0; i < previousLayers.size(); ++i) {
         if (!previousLayers[i].has_value() || !errorOutputs[i].has_value())
             continue;

@@ -1,4 +1,5 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
+#include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include <optional>
 #include <set>
 #include "DeepLearning/Implementation/ThorError.h"
@@ -489,15 +490,19 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
         throw runtime_error("Unsupported version in Convolution2d::deserialize: " + j["version"].get<std::string>());
     if (j.at("layer_type").get<std::string>() != "convolution_2d")
         throw runtime_error("Layer type mismatch in Convolution2d::deserialize: " + j.at("layer_type").get<std::string>());
+    if (!j.is_object() || j.size() != 25 || j.at("factory") != Layer::Factory::Learning.value())
+        throw runtime_error("Convolution2d record has unexpected or missing fields.");
 
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
-    if (j.contains("epilogue_inputs")) {
-        for (const json& epilogueInputJson : j.at("epilogue_inputs")) {
-            std::string inputName = epilogueInputJson.at("name").get<std::string>();
-            validateEpilogueAuxInputName(inputName);
-            uint64_t originalTensorId = epilogueInputJson.at("tensor").at("id").get<uint64_t>();
-            epilogueInputBindings.emplace_back(inputName, network->getApiTensorByOriginalId(originalTensorId));
-        }
+    for (const json& epilogueInputJson : j.at("epilogue_inputs")) {
+        if (!epilogueInputJson.is_object() || epilogueInputJson.size() != 2)
+            throw runtime_error("Convolution2d epilogue auxiliary binding schema is invalid.");
+        std::string inputName = epilogueInputJson.at("name").get<std::string>();
+        validateEpilogueAuxInputName(inputName);
+        const json& tensorJson = epilogueInputJson.at("tensor");
+        Tensor tensor = network->getApiTensorByOriginalId(tensorJson.at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(tensorJson, tensor, "Convolution2d");
+        epilogueInputBindings.emplace_back(inputName, tensor);
     }
     std::vector<std::string> auxInputNames;
     auxInputNames.reserve(epilogueInputBindings.size());
@@ -507,7 +512,7 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
     }
 
     std::optional<ThorImplementation::Expression> epilogue = std::nullopt;
-    if (j.contains("epilogue") && !j.at("epilogue").is_null()) {
+    if (!j.at("epilogue").is_null()) {
         ThorImplementation::ExpressionDefinition epilogueDefinition =
             ThorImplementation::ExpressionDefinition::deserialize(j.at("epilogue"));
         epilogue = epilogueExpressionFromDefinition(epilogueDefinition, auxInputNames);
@@ -551,14 +556,15 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
     if (convolution2d.computeDataType != DataType::FP32 && convolution2d.computeDataType != DataType::TF32)
         throw runtime_error("Convolution2d serialized compute_data_type must be fp32 or tf32.");
 
-    if (j.contains("activation") && !j.at("activation").is_null()) {
+    if (!j.at("activation").is_null()) {
         convolution2d.activation = Activation::deserializeTemplate(j.at("activation"));
         Activation::requireLearningLayerFusion(convolution2d.activation, "Convolution2d");
     }
 
     for (const json& inputJson : j.at("inputs")) {
-        uint64_t originalTensorId = inputJson.at("id").get<uint64_t>();
-        convolution2d.featureInputs.push_back(network->getApiTensorByOriginalId(originalTensorId));
+        Tensor input = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(inputJson, input, "Convolution2d");
+        convolution2d.featureInputs.push_back(input);
         convolution2d.standaloneLayerFeatureInputs.push_back(convolution2d.featureInputs.back());
     }
     if (convolution2d.featureInputs.empty() ||
@@ -616,15 +622,13 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
         }
     }
 
-    if (j.contains("parameters")) {
-        const json& parametersJson = j.at("parameters");
-        if (!parametersJson.is_object()) {
-            throw runtime_error("Convolution2d parameters must be an object keyed by parameter name.");
-        }
-        for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
-            ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
-            convolution2d.addParameter(std::make_shared<ParameterSpecification>(std::move(parameter)));
-        }
+    const json& parametersJson = j.at("parameters");
+    if (!parametersJson.is_object()) {
+        throw runtime_error("Convolution2d parameters must be an object keyed by parameter name.");
+    }
+    for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
+        ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
+        convolution2d.addParameter(std::make_shared<ParameterSpecification>(std::move(parameter)));
     }
 
     if (!convolution2d.hasParameter("weights")) {
@@ -636,102 +640,6 @@ void Convolution2d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
 
     convolution2d.initialized = true;
     convolution2d.addToNetwork(network);
-}
-
-vector<Event> Convolution2d::initialize(shared_ptr<ThorImplementation::TrainableLayer> physicalLayer,
-                                        bool isFirstStamp,
-                                        shared_ptr<ThorImplementation::TrainableLayer> sisterPhysicalLayer,
-                                        std::optional<Event> sisterPhysicalLayerLoadedEvent) {
-    vector<Event> initDoneEvents =
-        TrainableLayer::initialize(physicalLayer, isFirstStamp, sisterPhysicalLayer, sisterPhysicalLayerLoadedEvent);
-
-    // // Weights are set right now, based on 1 of 3 methods:
-    // // 1. Copy from another layer whose weights have already been set - when stamping more than one stamp
-    // //      * So this is once per GPU since multiple stamps on the same GPU share the weights
-    // // 2. Copy from a file - when loading a saved network
-    // // 3. Run an initializer to set the weights - on an untrained network
-    // if (!isFirstStamp) {
-    //     // 1. Copy from another layer whose weights have already been set - when stamping more than one stamp
-    //     THOR_THROW_IF_FALSE(sisterPhysicalLayer != nullptr);
-    //     ThorImplementation::Tensor weights = physicalLayer->getParameter("weights")->getStorage().value();
-    //     Stream stream = Stream::getNextDownloadStream(weights.getPlacement().getDeviceNum());
-    //     if (sisterPhysicalLayerLoadedEvent.has_value())
-    //         stream.waitEvent(sisterPhysicalLayerLoadedEvent);
-    //     weights.copyFromAsync(sisterPhysicalLayer->getParameter("weights")->getStorage(), stream);
-    //     if (hasBias) {
-    //         ThorImplementation::Tensor biases = physicalLayer->getParameter("biases")->getStorage().value();
-    //         std::optional<ThorImplementation::Tensor> sisterLayerBiases = sisterPhysicalLayer->getParameter("biases")->getStorage();
-    //         THOR_THROW_IF_FALSE(sisterLayerBiases.has_value());
-    //         biases.copyFromAsync(sisterLayerBiases.value(), stream);
-    //     }
-    //
-    //     initDoneEvents.push_back(stream.putEvent(false, true));
-    // } else if (weightsFile.has_value()) {
-    //     // 2. Copy from a file - when loading a saved network
-    //     THOR_THROW_IF_FALSE(archiveReader != nullptr);
-    //     THOR_THROW_IF_FALSE(physicalLayer->getParameter("weights")->getStorage().value().getPlacement().getMemDevice() ==
-    //            ThorImplementation::TensorPlacement::MemDevices::GPU);
-    //     Stream stream =
-    //         Stream::getNextUploadStream(physicalLayer->getParameter("weights")->getStorage().value().getPlacement().getDeviceNum());
-    //
-    //     ThorImplementation::Tensor weights = physicalLayer->getParameter("weights")->getStorage().value();
-    //     archiveReader->registerReadRequest(weightsFile.get(), weights);
-    //     if (hasBias) {
-    //         THOR_THROW_IF_FALSE(biasesFile.has_value());
-    //         ThorImplementation::Tensor biases = physicalLayer->getParameter("biases")->getStorage().value();
-    //         archiveReader->registerReadRequest(biasesFile.get(), biases);
-    //     }
-    //
-    //     // Can't use the file later, it may not still be there
-    //     archiveReader = nullptr;
-    //     weightsFile = std::nullopt;
-    //     biasesFile = std::nullopt;
-    // } else {
-    //     // FIXME: This needs to be updated to use Parameter's. It should be moved to API Thor::TrainableLayer
-    //     //     // 3. Run an initializer to set the weights - on an untrained network
-    //     //     THOR_THROW_IF_FALSE(weightsInitializer != nullptr);
-    //     //     if (hasBias)
-    //     //         THOR_THROW_IF_FALSE(biasInitializer != nullptr);
-    //     //
-    //     //     std::optional<Event> initDoneEvent;
-    //     //
-    //     //     initDoneEvent = weightsInitializer->initialize(physicalLayer->getParameter("weights")->getStorage(), physicalLayer.get());
-    //     //     if (initDoneEvent.has_value())
-    //     //         initDoneEvents.push_back(initDoneEvent);
-    //     //
-    //     //     if (physicalLayer->getParameter("biases")->getStorage().has_value()) {
-    //     //         initDoneEvent = biasInitializer->initialize(physicalLayer->getParameter("biases")->getStorage().value(),
-    //     //         physicalLayer.get()); if (initDoneEvent.has_value())
-    //     //             initDoneEvents.push_back(initDoneEvent);
-    //     //     }
-    // }
-    //
-    // // if (physicalLayer->hasOptimizer()) {
-    // //     // Initialize the optimizer - it will follow the same process as above.
-    // //     shared_ptr<ThorImplementation::Optimizer> physicalOptimizer = physicalLayer->getOptimizer();
-    // //     shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer =
-    // //         sisterPhysicalLayer ? sisterPhysicalLayer->getOptimizer() : nullptr;
-    // //     THOR_THROW_IF_FALSE(optimizer != nullptr);
-    // //
-    // //     vector<Event> optimizerInitDoneEvents =
-    // //         optimizer->initialize(physicalOptimizer, isFirstStamp, physicalSisterOptimizer, sisterPhysicalLayerLoadedEvent);
-    // //     for (uint32_t i = 0; i < optimizerInitDoneEvents.size(); ++i)
-    // //         initDoneEvents.push_back(optimizerInitDoneEvents[i]);
-    // // }
-    // //
-    // // if (hasOptimizer()) {
-    // //     // Initialize the optimizer - it will follow the same process as above.
-    // //     shared_ptr<ThorImplementation::Optimizer> physicalOptimizer = physicalLayer->getOptimizer();
-    // //     shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer =
-    // //         sisterPhysicalLayer ? sisterPhysicalLayer->getOptimizer() : nullptr;
-    // //
-    // //     vector<Event> optimizerInitDoneEvents =
-    // //         optimizer->initialize(physicalOptimizer, isFirstStamp, physicalSisterOptimizer, sisterPhysicalLayerLoadedEvent);
-    // //     for (uint32_t i = 0; i < optimizerInitDoneEvents.size(); ++i)
-    // //         initDoneEvents.push_back(optimizerInitDoneEvents[i]);
-    // // }
-
-    return initDoneEvents;
 }
 
 }  // namespace Thor

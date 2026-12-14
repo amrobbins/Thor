@@ -39,12 +39,9 @@ class TwoHeadNetwork {
     TwoHeadNetwork() : network("training_loss_root_cache") {
         headA = buildHead("a");
         headB = buildHead("b");
-        vector<Event> initializationDone;
-        placed = network.place(kBatch, initializationDone, /*inferenceOnly=*/false);
+        placed = network.place(kBatch, /*inferenceOnly=*/false);
         if (placed == nullptr)
             throw runtime_error("TrainingLossRootCacheTest failed to place the network.");
-        for (Event& event : initializationDone)
-            event.synchronize();
         setWeight(headA, 1.0f);
         setWeight(headB, 1.0f);
     }

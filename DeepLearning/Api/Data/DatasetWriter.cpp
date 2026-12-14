@@ -12,11 +12,15 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 using json = nlohmann::json;
 
 namespace {
+
+constexpr const char *kRaggedValuesDirectory = "ragged_values";
+constexpr const char *kManifestTemporarySuffix = ".tmp";
 
 std::string makeShardFilename(uint64_t shardIndex) {
     std::ostringstream out;
@@ -26,11 +30,12 @@ std::string makeShardFilename(uint64_t shardIndex) {
 
 std::string makeRaggedValuesFilename(uint64_t ordinal) {
     std::ostringstream out;
-    out << "ragged_values/ragged_values_" << std::setw(6) << std::setfill('0') << ordinal << ".bin";
+    out << kRaggedValuesDirectory << "/ragged_values_" << std::setw(6) << std::setfill('0') << ordinal << ".bin";
     return out.str();
 }
 
-void ensureEmptyOrCreateDirectory(const std::filesystem::path &path) {
+// Returns whether the directory was created (rather than found empty).
+bool ensureEmptyOrCreateDirectory(const std::filesystem::path &path) {
     if (std::filesystem::exists(path)) {
         if (!std::filesystem::is_directory(path)) {
             throw std::runtime_error("DatasetWriter path exists but is not a directory: " + path.string());
@@ -38,10 +43,12 @@ void ensureEmptyOrCreateDirectory(const std::filesystem::path &path) {
         if (!std::filesystem::is_empty(path)) {
             throw std::runtime_error("DatasetWriter dataset directory must be empty: " + path.string());
         }
-    } else {
-        std::filesystem::create_directories(path);
+        return false;
     }
+    std::filesystem::create_directories(path);
+    return true;
 }
+
 
 std::string shapeToString(const std::vector<uint64_t> &shape) {
     std::ostringstream out;
@@ -234,7 +241,9 @@ DatasetWriter::DatasetWriter(std::filesystem::path datasetPath,
       examplesPerShard(examplesPerShard),
       expectedNumExamples(expectedNumExamples),
       preallocate(preallocate),
+      createdDirectory(false),
       closed(false),
+      discarded(false),
       runtime(std::make_unique<Runtime>()),
       nextShardIndex(0),
       totalExamples(0) {
@@ -245,7 +254,7 @@ DatasetWriter::DatasetWriter(std::filesystem::path datasetPath,
     if (this->preallocate && !this->expectedNumExamples.has_value()) {
         throw std::runtime_error("DatasetWriter preallocate=true requires expected_num_examples.");
     }
-    ensureEmptyOrCreateDirectory(this->datasetPath);
+    createdDirectory = ensureEmptyOrCreateDirectory(this->datasetPath);
     uint64_t ordinal = 0;
     for (const DatasetLayout::WindowedTensorSourceSpec &spec : this->layout.windowedTensorSources()) {
         WindowedTensorSourceManifestEntry entry;
@@ -264,11 +273,11 @@ DatasetWriter::DatasetWriter(std::filesystem::path datasetPath,
 }
 
 DatasetWriter::~DatasetWriter() {
-    if (!closed) {
-        try {
-            close();
-        } catch (...) {
-        }
+    // Never commit here: a writer destroyed unclosed is usually one whose writing failed (or was abandoned), and its
+    // examples are not the dataset the caller meant. A removal that fails leaves files but no manifest: not a dataset.
+    try {
+        discard();
+    } catch (const std::exception &) {
     }
 }
 
@@ -648,6 +657,9 @@ void DatasetWriter::close() {
     if (closed) {
         return;
     }
+    if (discarded) {
+        throw std::runtime_error("DatasetWriter was discarded; there is nothing to close.");
+    }
     if (expectedNumExamples.has_value() && numExamples() != expectedNumExamples.value()) {
         throw std::runtime_error("DatasetWriter wrote " + std::to_string(numExamples()) +
                                  " examples but expected_num_examples was " + std::to_string(expectedNumExamples.value()) + ".");
@@ -657,7 +669,47 @@ void DatasetWriter::close() {
     closed = true;
 }
 
-bool DatasetWriter::isClosed() const { return closed; }
+void DatasetWriter::discard() {
+    if (closed || discarded) {
+        return;
+    }
+    discarded = true;
+    runtime->currentShard.reset();
+
+    std::optional<std::string> firstFailure;
+    auto removeIfPresent = [&](const std::filesystem::path &path) {
+        std::error_code error;
+        std::filesystem::remove(path, error);  // false, no error, when absent
+        if (error && !firstFailure.has_value()) {
+            firstFailure = path.string() + ": " + error.message();
+        }
+    };
+    // Every shard name handed out, including one whose creation failed part way.
+    for (uint64_t shardIndex = 0; shardIndex < nextShardIndex; ++shardIndex) {
+        removeIfPresent(datasetPath / makeShardFilename(shardIndex));
+    }
+    for (const auto &[name, entry] : raggedValues) {
+        (void)name;
+        removeIfPresent(datasetPath / entry.filename);
+    }
+    for (const auto &[name, entry] : windowSources) {
+        (void)name;
+        removeIfPresent(datasetPath / entry.filename);
+    }
+    removeIfPresent(manifestPath().string() + kManifestTemporarySuffix);
+    removeIfPresent(datasetPath / kRaggedValuesDirectory);
+    removeIfPresent(windowSourceDirectory(datasetPath));
+    if (createdDirectory) {
+        removeIfPresent(datasetPath);
+    }
+    if (firstFailure.has_value()) {
+        throw std::runtime_error("DatasetWriter discard could not remove " + firstFailure.value());
+    }
+}
+
+bool DatasetWriter::isClosed() const { return closed || discarded; }
+
+bool DatasetWriter::isDiscarded() const { return discarded; }
 
 const std::filesystem::path &DatasetWriter::path() const { return datasetPath; }
 
@@ -674,6 +726,9 @@ bool DatasetWriter::getPreallocate() const { return preallocate; }
 void DatasetWriter::validateWritable() const {
     if (closed) {
         throw std::runtime_error("DatasetWriter is closed.");
+    }
+    if (discarded) {
+        throw std::runtime_error("DatasetWriter was discarded.");
     }
 }
 
@@ -1492,12 +1547,24 @@ void DatasetWriter::writeManifest() const {
         root["shards"].push_back(std::move(shard));
     }
 
-    std::ofstream out(manifestPath(), std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        throw std::runtime_error("DatasetWriter failed to open manifest for writing: " + manifestPath().string());
+    // The manifest is the commit point: write it whole under a temporary name, then rename it into place, so a crash or
+    // a failed write never leaves a partial manifest.
+    const std::filesystem::path temporaryPath = manifestPath().string() + kManifestTemporarySuffix;
+    {
+        std::ofstream out(temporaryPath, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) {
+            throw std::runtime_error("DatasetWriter failed to open manifest for writing: " + temporaryPath.string());
+        }
+        out << root.dump(2) << '\n';
+        out.flush();
+        if (!out.good()) {
+            throw std::runtime_error("DatasetWriter failed while writing manifest: " + temporaryPath.string());
+        }
     }
-    out << root.dump(2) << '\n';
-    if (!out.good()) {
-        throw std::runtime_error("DatasetWriter failed while writing manifest: " + manifestPath().string());
+    std::error_code error;
+    std::filesystem::rename(temporaryPath, manifestPath(), error);
+    if (error) {
+        throw std::runtime_error("DatasetWriter failed to commit manifest " + manifestPath().string() + ": " +
+                                 error.message());
     }
 }

@@ -252,33 +252,22 @@ class Slice : public MultiConnectionLayer {
     // The valid examples (dense) or the active packed values (ragged) only: the slice read and written forward, its
     // gradient read and the input's gradient written backward.
     uint64_t logicalByteCountForward(uint64_t validExampleCount) override {
-        try {
-            const std::optional<uint64_t> outer = logicalOuterSlices(validExampleCount);
-            if (!outer.has_value() || !featureInputs[kValuesInput].has_value()) return 0;
-            const uint64_t sliceElements = checkedMultiply(*outer, length * innerElementsOf(), "Slice logical bytes");
-            return checkedLogicalByteAdd(checkedMultiply(sliceElements, elementBytes(inputDataTypeOf()), "Slice logical bytes"),
-                                         checkedMultiply(sliceElements, elementBytes(outputDataType), "Slice logical bytes"),
-                                         "Slice forward");
-        } catch (...) {
-            // Logical-work telemetry is best-effort and must not fail submitted model work.
-            return 0;
-        }
+        const std::optional<uint64_t> outer = logicalOuterSlices(validExampleCount);
+        if (!outer.has_value()) return 0;
+        const std::optional<uint64_t> sliceElements = logicalProduct({outer, length, logicalInnerElements()});
+        return logicalSum({logicalProduct({sliceElements, elementBytes(inputDataTypeOf())}),
+                           logicalProduct({sliceElements, elementBytes(outputDataType)})})
+            .value_or(0);
     }
 
     uint64_t logicalByteCountBackward(uint64_t validExampleCount) override {
-        try {
-            const std::optional<uint64_t> outer = logicalOuterSlices(validExampleCount);
-            if (!outer.has_value() || !errorOutputs[kValuesInput].has_value() || !errorInputs[0].has_value()) return 0;
-            const uint64_t inner = innerElementsOf();
-            const uint64_t written = checkedMultiply(checkedMultiply(*outer, extentOf() * inner, "Slice logical bytes"),
-                                                     elementBytes(inputDataTypeOf()), "Slice logical bytes");
-            const uint64_t read =
-                checkedMultiply(checkedMultiply(*outer, length * inner, "Slice logical bytes"),
-                                elementBytes(errorInputs[0]->getDescriptor().getDataType()), "Slice logical bytes");
-            return checkedLogicalByteAdd(written, read, "Slice backward");
-        } catch (...) {
-            return 0;
-        }
+        const std::optional<uint64_t> outer = logicalOuterSlices(validExampleCount);
+        if (!outer.has_value() || !errorOutputs[kValuesInput].has_value() || !errorInputs[0].has_value()) return 0;
+        const std::optional<uint64_t> inner = logicalInnerElements();
+        // The input's whole gradient written, the slice's gradient read.
+        return logicalSum({logicalProduct({outer, extentOf(), inner, elementBytes(inputDataTypeOf())}),
+                           logicalProduct({outer, length, inner, elementBytes(errorInputs[0]->getDescriptor().getDataType())})})
+            .value_or(0);
     }
 
    private:
@@ -317,38 +306,29 @@ class Slice : public MultiConnectionLayer {
         return checkedMultiply(rows, outerSlicesPerRow, "Slice active outer-slice count overflow.");
     }
 
-    [[nodiscard]] std::optional<uint64_t> logicalOuterSlices(uint64_t validExampleCount) const noexcept {
-        try {
-            if (!featureInputs[kValuesInput].has_value()) return std::nullopt;
-            const std::vector<uint64_t> dimensions = featureInputs[kValuesInput]->getDescriptor().getDimensions();
-            if (dimensions.size() <= axis || dimensions[0] == 0) return std::nullopt;
-            uint64_t perRow = 1;
-            for (size_t d = 1; d < axis; ++d) perRow = checkedMultiply(perRow, dimensions[d], "Slice logical bytes");
-            std::optional<uint64_t> rows;
-            if (inputs == 1) {
-                rows = validExampleCount == 0 ? dimensions[0] : validExampleCount;
-            } else {
-                if (!featureInputs[kPartitionInput].has_value()) return std::nullopt;
-                const Tensor &carrier = featureInputs[kPartitionInput].value();
-                if (validExampleCount == 0) {
-                    rows = RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(carrier);
-                } else {
-                    if (validExampleCount > raggedBatchSize) return std::nullopt;
-                    rows = RowPartitionRuntime::getPublishedHostOffsetIfAvailable(carrier, validExampleCount);
-                }
-            }
-            if (!rows.has_value() || *rows > dimensions[0]) return std::nullopt;
-            return checkedMultiply(*rows, perRow, "Slice logical bytes");
-        } catch (...) {
-            return std::nullopt;
+    [[nodiscard]] std::optional<uint64_t> logicalOuterSlices(uint64_t validExampleCount) const {
+        if (!featureInputs[kValuesInput].has_value()) return std::nullopt;
+        const std::vector<uint64_t> dimensions = featureInputs[kValuesInput]->getDescriptor().getDimensions();
+        if (dimensions.size() <= axis || dimensions[0] == 0) return std::nullopt;
+        std::optional<uint64_t> perRow = 1;
+        for (size_t d = 1; d < axis; ++d) perRow = logicalProduct({perRow, dimensions[d]});
+        std::optional<uint64_t> rows;
+        if (inputs == 1) {
+            rows = validExampleCount == 0 ? dimensions[0] : validExampleCount;
+            if (*rows > dimensions[0]) return std::nullopt;
+        } else {
+            if (!featureInputs[kPartitionInput].has_value()) return std::nullopt;
+            rows = logicalPublishedActiveValues(
+                featureInputs[kPartitionInput].value(), dimensions[0], validExampleCount);
         }
+        return logicalProduct({rows, perRow});
     }
 
     // Geometry read from the input, for the byte counts before compile.
-    uint64_t innerElementsOf() const {
+    [[nodiscard]] std::optional<uint64_t> logicalInnerElements() const {
         const std::vector<uint64_t> dimensions = featureInputs[kValuesInput]->getDescriptor().getDimensions();
-        uint64_t inner = 1;
-        for (size_t d = axis + 1; d < dimensions.size(); ++d) inner = checkedMultiply(inner, dimensions[d], "Slice logical bytes");
+        std::optional<uint64_t> inner = 1;
+        for (size_t d = axis + 1; d < dimensions.size(); ++d) inner = logicalProduct({inner, dimensions[d]});
         return inner;
     }
     uint64_t extentOf() const { return featureInputs[kValuesInput]->getDescriptor().getDimensions().at(axis); }

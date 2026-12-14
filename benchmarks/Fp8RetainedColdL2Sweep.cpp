@@ -102,8 +102,8 @@ bool knownOperation(std::string_view name) {
 }
 struct Settings {
     std::string family;
-    // Also time every OneWindow unit directly (family one_window_rk), not only the selector's OneWindow variants. Since
-    // P5-J2 family one_window runs the same bucketed kernels through the selector.
+    // Also time every OneWindow unit directly (family one_window_rk), not only the selector's OneWindow variants. Family
+    // one_window runs the same bucketed kernels through the selector.
     bool onewindow_runtime_k = false;
     // Optional cell filters (empty: everything). --focus=onewindow sets all of them.
     std::vector<std::string> operations;
@@ -227,7 +227,7 @@ Settings parse(int argc, char** argv) {
         }
         else if (a == "--focus=onewindow") {
             // OneWindow work: the OneWindow-relevant shapes, one FP8 format (both formats measured identically in
-            // every P5 comparison), one kernel per physical operation plus the runtime-transform path, the two
+            // every comparison), one kernel per physical operation plus the runtime-transform path, the two
             // larger working-set sizes (24 MiB cells are ~15 us and noise-bound), all families (the K-coverage
             // comparison needs the best production candidate), and the bucketed OneWindow configurations.
             s.onewindow_shapes = true;

@@ -3147,7 +3147,7 @@ PhysicalExecutionStage buildRmsNormBackwardStage(
     };
 }
 
-// LN-C2B1: isolate an expression backward route at a physical boundary. The
+// Isolate a LayerNorm backward route at a physical boundary. The
 // three gradient results share x, gamma, dY and the original HOST_EXTENT
 // carrier; their distinct runtime value ids remain independent after merging.
 PhysicalExecutionStage buildLayerNormBackwardStage(

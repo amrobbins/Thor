@@ -16,7 +16,6 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 constexpr double kFocalEpsilon = 1.0e-7;
 
 void validateLabelsDType(DataType dtype) {
@@ -41,40 +40,13 @@ ThorImplementation::DynamicExpression makeCategoricalFocalLossExpression(DataTyp
     ThorImplementation::Expression logProbabilities = logits.logSoftmax();
     ThorImplementation::Expression focalWeight = one;
     if (gamma != 0.0f)
-        focalWeight = (one - probabilities).pow(ThorImplementation::Expression(gamma));
+        // Clamped so the weight's derivative, gamma (1 - p)^(gamma - 1), stays finite where p rounds to 1.
+        focalWeight =
+            (one - probabilities).max(ThorImplementation::Expression(kFocalEpsilon)).pow(ThorImplementation::Expression(gamma));
     ThorImplementation::Expression loss =
         (-(ThorImplementation::Expression(alpha) * labels * focalWeight * logProbabilities)).withOutputDType(lossDataType);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeCategoricalFocalGradientExpression(DataType predictionsDataType, float gamma, float alpha) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression one(1.0);
-    ThorImplementation::Expression probabilities = logits.softmax();
-    ThorImplementation::Expression logProbabilities = logits.logSoftmax();
-    ThorImplementation::Expression probabilitySafe = probabilities.max(ThorImplementation::Expression(kFocalEpsilon));
-    ThorImplementation::Expression oneMinusProbability = (one - probabilities).max(ThorImplementation::Expression(kFocalEpsilon));
-
-    ThorImplementation::Expression dLossDProbability = -(ThorImplementation::Expression(alpha) * labels / probabilitySafe);
-    if (gamma != 0.0f) {
-        ThorImplementation::Expression focalWeight = oneMinusProbability.pow(ThorImplementation::Expression(gamma));
-        ThorImplementation::Expression focalDerivative =
-            ThorImplementation::Expression(gamma) * oneMinusProbability.pow(ThorImplementation::Expression(gamma - 1.0f)) * logProbabilities;
-        dLossDProbability = ThorImplementation::Expression(alpha) * labels * (focalDerivative - (focalWeight / probabilitySafe));
-    }
-
-    ThorImplementation::Expression weighted = probabilities * dLossDProbability;
-    ThorImplementation::Expression weightedSum = weighted.reduce_sum({1}, {});
-    ThorImplementation::Expression gradient =
-        ((weighted - (probabilities * weightedSum)) * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -91,13 +63,11 @@ void CategoricalFocalLoss::buildSupportLayersAndAddToNetwork() {
             RaggedCustomLoss::Builder()
                 .network(*network)
                 .lossExpression(makeCategoricalFocalLossExpression(lossDataType, gamma, alpha))
-                .gradientExpression(makeCategoricalFocalGradientExpression(predictionsTensor.getDataType(), gamma, alpha))
                 .predictions(raggedPredictionsTensor.value())
                 .labels(raggedLabelsTensor.value())
                 .predictionsName(kPredictionsName)
                 .labelsName(kLabelsName)
                 .lossName(kLossName)
-                .gradientName(kGradientName)
                 .lossDataType(lossDataType)
                 .lossWeight(lossWeight.value_or(1.0f))
                 .build();
@@ -131,13 +101,11 @@ void CategoricalFocalLoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawCategoricalFocalLoss = CustomLoss::Builder()
                                              .network(*network)
                                              .lossExpression(makeCategoricalFocalLossExpression(lossDataType, gamma, alpha))
-                                             .gradientExpression(makeCategoricalFocalGradientExpression(predictionsTensor.getDataType(), gamma, alpha))
                                              .predictions(predictionsTensor)
                                              .labels(labelsTensor)
                                              .predictionsName(kPredictionsName)
                                              .labelsName(kLabelsName)
                                              .lossName(kLossName)
-                                             .gradientName(kGradientName)
                                              .lossDataType(lossDataType)
                                              .lossWeight(lossWeight.value_or(1.0f))
                                              .reportsRawLoss()
@@ -151,9 +119,9 @@ void CategoricalFocalLoss::buildSupportLayersAndAddToNetwork() {
 json CategoricalFocalLoss::architectureJson() const {
     json j = Loss::architectureJson();
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     j["loss_shape"] = lossShape;
     j["gamma"] = gamma;
@@ -174,8 +142,8 @@ void CategoricalFocalLoss::deserialize(const json& j, Network* network) {
         builder.network(*network)
             .predictions(predictions)
             .labels(labels)
-            .focusingParameter(j.value("gamma", 2.0f))
-            .alpha(j.value("alpha", 1.0f))
+            .focusingParameter(j.at("gamma").get<float>())
+            .alpha(j.at("alpha").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
@@ -200,8 +168,8 @@ void CategoricalFocalLoss::deserialize(const json& j, Network* network) {
     categoricalFocalLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     categoricalFocalLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    categoricalFocalLoss.gamma = j.value("gamma", 2.0f);
-    categoricalFocalLoss.alpha = j.value("alpha", 1.0f);
+    categoricalFocalLoss.gamma = j.at("gamma").get<float>();
+    categoricalFocalLoss.alpha = j.at("alpha").get<float>();
     categoricalFocalLoss.predictionsTensor = predictions;
     categoricalFocalLoss.labelsTensor = labels;
     categoricalFocalLoss.network = network;

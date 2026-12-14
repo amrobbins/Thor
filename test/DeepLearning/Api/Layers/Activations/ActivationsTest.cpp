@@ -121,21 +121,21 @@ TEST(Activations, ShapePreservingBuildersInferRaggedFromInputAndPreserveOffsets)
     ASSERT_TRUE(swish->getUseRagged());
     ASSERT_TRUE(swish->getRaggedFeatureInput().has_value());
     ASSERT_TRUE(swish->getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(swish->getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(swish->getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(swish->getRaggedFeatureOutput()->getValuesDimensions(), input.getValuesDimensions());
     EXPECT_EQ(swish->getFeatureInputs().size(), 2U);
     EXPECT_EQ(swish->getFeatureInputs()[0], input.getValues());
-    EXPECT_EQ(swish->getFeatureInputs()[1], input.getOffsets());
+    EXPECT_EQ(swish->getFeatureInputs()[1], input.getRowPartitionToken());
 
     const json j = swish->architectureJson();
     EXPECT_TRUE(j.at("use_ragged").get<bool>());
-    EXPECT_EQ(j.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(), input.getOffsets().getId());
-    EXPECT_EQ(j.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getOffsets().getId());
+    EXPECT_EQ(j.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
+    EXPECT_EQ(j.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 
     auto gelu = std::dynamic_pointer_cast<Gelu>(Gelu::Builder().network(network).featureInput(input).build());
     ASSERT_NE(gelu, nullptr);
     ASSERT_TRUE(gelu->getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(gelu->getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(gelu->getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
 
     EXPECT_TRUE(Softmax().supportsRaggedStandalone());
     EXPECT_TRUE(Swiglu().supportsRaggedStandalone());
@@ -164,10 +164,8 @@ TEST(Activations, RaggedStandalonePointwiseMaterializesManagedActiveCountWithout
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);

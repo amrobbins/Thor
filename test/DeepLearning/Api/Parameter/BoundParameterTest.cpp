@@ -83,10 +83,7 @@ TEST(BoundParameterApi, EnablingPlacedExpressionParameterWithoutCompiledBackward
         .dataType(Api::DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    for (Event& event : initDoneEvents)
-        event.synchronize();
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
 
     Api::BoundParameter weights = placed->resolveParameterReference(fullyConnected.getParameterReference("weights"));
@@ -119,10 +116,7 @@ TEST(BoundParameterApi, ReenablingExpressionParameterIsAllowedWhenBackwardEdgeWa
         .dataType(Api::DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    for (Event& event : initDoneEvents)
-        event.synchronize();
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
 
     Api::BoundParameter weights = placed->resolveParameterReference(fullyConnected.getParameterReference("weights"));
@@ -162,10 +156,7 @@ TEST(BoundParameterApi, StatefulSavePersistsCurrentRequestedTrainingState) {
             .dataType(Api::DataType::FP32)
             .build();
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-        for (Event& event : initDoneEvents)
-            event.synchronize();
+        shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
 
         Api::BoundParameter weights = placed->resolveParameterReference(fullyConnected.getParameterReference("weights"));

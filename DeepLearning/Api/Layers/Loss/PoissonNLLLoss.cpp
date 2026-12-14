@@ -22,7 +22,6 @@ constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 
 void validateLabelsDType(DataType dtype) {
@@ -115,43 +114,6 @@ ThorImplementation::DynamicExpression makeWeightedPoissonNLLLossExpression(
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makePoissonNLLGradientExpression(DataType predictionsDataType, bool logInput, float eps) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression gradient = logInput ? (predictions.exp() - labels)
-                                                       : (ThorImplementation::Expression(1.0) -
-                                                          labels / (predictions + ThorImplementation::Expression(eps)));
-    gradient = (gradient * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-                   .withOutputDType(predictionsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeWeightedPoissonNLLGradientExpression(
-    DataType predictionsDataType, bool logInput, float eps, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression exampleWeights =
-        ThorImplementation::Expression::input(kExampleWeightsName, DataType::FP32, DataType::FP32);
-    if (raggedPredictionValueDimensions.has_value())
-        exampleWeights = exampleWeights.reshape(raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
-    ThorImplementation::Expression gradient = logInput ? (predictions.exp() - labels)
-                                                       : (ThorImplementation::Expression(1.0) -
-                                                          labels / (predictions + ThorImplementation::Expression(eps)));
-    gradient = (gradient * exampleWeights * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-                   .withOutputDType(predictionsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
@@ -170,7 +132,6 @@ void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (exampleWeightsTensor.has_value()) {
@@ -180,12 +141,11 @@ void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
             SegmentedBroadcast weightBroadcast = SegmentedBroadcast::Builder().network(*network).featureInput(weightConverter.getFeatureOutput().value()).partitionInput(raggedPredictionsTensor.value()).build();
             const vector<uint64_t> dims = raggedPredictionsTensor->getValuesDimensions();
             rawBuilder.lossExpression(makeWeightedPoissonNLLLossExpression(lossDataType, logInput, full, eps, dims))
-                .gradientExpression(makeWeightedPoissonNLLGradientExpression(predictionsTensor.getDataType(), logInput, eps, dims))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
             rawBuilder.lossExpression(makePoissonNLLLossExpression(lossDataType, logInput, full, eps))
-                .gradientExpression(makePoissonNLLGradientExpression(predictionsTensor.getDataType(), logInput, eps));
+                ;
         }
         RaggedCustomLoss rawLoss = rawBuilder.build();
         raggedRawLossTensor = rawLoss.getRaggedRawLoss();
@@ -210,9 +170,7 @@ void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
                                                        .network(*network)
                                                        .lossExpression(
                                                            makeWeightedPoissonNLLLossExpression(lossDataType, logInput, full, eps))
-                                                       .gradientExpression(makeWeightedPoissonNLLGradientExpression(
-                                                           predictionsTensor.getDataType(), logInput, eps))
-                                                       .input(kPredictionsName, predictionsTensor, std::string(kGradientName))
+                                                       .input(kPredictionsName, predictionsTensor)
                                                        .auxiliaryInput(kLabelsName, labelsTensor)
                                                        .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
                                                        .lossName(kLossName)
@@ -225,13 +183,11 @@ void PoissonNLLLoss::buildSupportLayersAndAddToNetwork() {
         CustomLoss rawPoissonNLLLoss = CustomLoss::Builder()
                                            .network(*network)
                                            .lossExpression(makePoissonNLLLossExpression(lossDataType, logInput, full, eps))
-                                           .gradientExpression(makePoissonNLLGradientExpression(predictionsTensor.getDataType(), logInput, eps))
                                            .predictions(predictionsTensor)
                                            .labels(labelsTensor)
                                            .predictionsName(kPredictionsName)
                                            .labelsName(kLabelsName)
                                            .lossName(kLossName)
-                                           .gradientName(kGradientName)
                                            .lossDataType(lossDataType)
                                            .lossWeight(lossWeight.value_or(1.0f))
                                            .reportsRawLoss()
@@ -250,9 +206,9 @@ json PoissonNLLLoss::architectureJson() const {
     j["full"] = full;
     j["eps"] = eps;
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }
@@ -268,7 +224,7 @@ void PoissonNLLLoss::deserialize(const json& j, Network* network) {
         RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "PoissonNLLLoss");
         Builder builder;
         builder.network(*network).predictions(predictions).labels(labels)
-            .logInput(j.value("log_input", true)).full(j.value("full", false)).eps(j.value("eps", 1.0e-8f))
+            .logInput(j.at("log_input").get<bool>()).full(j.at("full").get<bool>()).eps(j.at("eps").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>()).lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor")) builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
         switch (j.at("loss_shape").get<LossShape>()) {
@@ -292,9 +248,9 @@ void PoissonNLLLoss::deserialize(const json& j, Network* network) {
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.logInput = j.value("log_input", true);
-    loss.full = j.value("full", false);
-    loss.eps = j.value("eps", 1.0e-8f);
+    loss.logInput = j.at("log_input").get<bool>();
+    loss.full = j.at("full").get<bool>();
+    loss.eps = j.at("eps").get<float>();
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;
     if (j.contains("example_weights_tensor")) {

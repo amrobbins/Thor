@@ -14,7 +14,7 @@
 //   - best_tree_us (three and four operands): every binary contraction tree, each pair run as an einsum of its own; the
 //     fastest tree and its time. Every tree is checked against production;
 //   - fused_us / copy_us (unary permutations): the permutation as Expression's fused gather (the strided view times
-//     one, so not a pure copy; through 1759 einsum's copies were this gather, from 1760 they are DenseCopy stages), and
+//     one, so not a pure copy; einsum's copies around a GEMM are DenseCopy stages), and
 //     as a direct DenseCopy (planCopyToDense / launchCopyToDense);
 //   - transpose_us / transpose_stages (a permutation of the last two axes only): Expression's transpose op, whose
 //     output takes the emitter's tiled shared-memory transpose, and its stages.
@@ -794,7 +794,7 @@ Row runCase(const Case& c, const std::string& dtype_name, const Peaks& peaks, St
     }
 
     // A unary permutation as Expression's fused gather and as a direct DenseCopy. The gather is the view times one: a
-    // same-dtype cast alone is a pure copy, which Expression runs as a DenseCopy stage since 1760 (FusedEquation.cpp's
+    // same-dtype cast alone is a pure copy, which Expression runs as a DenseCopy stage (FusedEquation.cpp's
     // denseCopySourceForFusedStage). Times one is exact in every dtype here.
     if (const std::optional<PermutationView> view = permutationView(eq, c.dims[0]); view.has_value()) {
         const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, stream.getGpuNum());

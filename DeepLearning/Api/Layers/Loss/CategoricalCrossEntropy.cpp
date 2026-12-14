@@ -18,10 +18,9 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 float labelSmoothingFromJson(const json& j) {
-    const float epsilon = j.value("label_smoothing", 0.0f);
+    const float epsilon = j.at("label_smoothing").get<float>();
     if (!(epsilon >= 0.0f && epsilon <= 1.0f))
         throw runtime_error("Serialized SparseCategoricalCrossEntropy label_smoothing must be 0 .. 1.");
     return epsilon;
@@ -40,18 +39,6 @@ ThorImplementation::DynamicExpression makeRaggedCategoricalCrossEntropyLossExpre
     ThorImplementation::Expression loss = (-(labels * logits.logSoftmax())).withOutputDType(lossDataType);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeRaggedCategoricalCrossEntropyGradientExpression(DataType predictionsDataType) {
-    validateDenseTargetRaggedDType("predictions", predictionsDataType);
-    ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression gradient =
-        ((logits.softmax() - labels) * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -161,13 +148,11 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
             RaggedCustomLoss::Builder()
                 .network(*network)
                 .lossExpression(makeRaggedCategoricalCrossEntropyLossExpression(lossDataType))
-                .gradientExpression(makeRaggedCategoricalCrossEntropyGradientExpression(predictionsTensor.getDataType()))
                 .predictions(raggedPredictionsTensor.value())
                 .labels(raggedLabelsTensor.value())
                 .predictionsName(kPredictionsName)
                 .labelsName(kLabelsName)
                 .lossName(kLossName)
-                .gradientName(kGradientName)
                 .lossDataType(lossDataType)
                 .lossWeight(lossWeight.value_or(1.0f))
                 .build();
@@ -281,13 +266,11 @@ void CategoricalCrossEntropy::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawCrossEntropy = CustomLoss::Builder()
                                      .network(*network)
                                      .lossExpression(makeRaggedCategoricalCrossEntropyLossExpression(lossDataType))
-                                     .gradientExpression(makeRaggedCategoricalCrossEntropyGradientExpression(logitsDataType))
                                      .predictions(predictionsTensor)
                                      .labels(expressionLabels)
                                      .predictionsName(kPredictionsName)
                                      .labelsName(kLabelsName)
                                      .lossName(kLossName)
-                                     .gradientName(kGradientName)
                                      .reportsRawLoss()
                                      .lossDataType(lossDataType)
                                      .lossWeight(lossWeight.value_or(1.0f))
@@ -305,15 +288,15 @@ json CategoricalCrossEntropy::architectureJson() const {
         json j = Loss::architectureJson();
         j["layer_type"] = labelType == LabelType::SPARSE ? "sparse_categorical_cross_entropy" : "categorical_cross_entropy";
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedMaskTensor.has_value()) j["ragged_mask"] = raggedMaskTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
-        if (raggedProbabilitiesTensor.has_value()) j["ragged_probabilities"] = raggedProbabilitiesTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedMaskTensor.has_value()) j["ragged_mask"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedMaskTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
+        if (raggedProbabilitiesTensor.has_value()) j["ragged_probabilities"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedProbabilitiesTensor);
         j["num_classes"] = numClasses;
         j["logits_native"] = logitsNativeLossAddedToNetwork;
         if (ignoreIndex.has_value()) j["ignore_index"] = ignoreIndex.value();
-        if (labelSmoothing != 0.0f) j["label_smoothing"] = labelSmoothing;
+        j["label_smoothing"] = labelSmoothing;
         return j;
     }
 
@@ -335,8 +318,7 @@ json CategoricalCrossEntropy::architectureJson() const {
         j["mask_tensor"] = maskTensor.value().architectureJson();
     if (probabilitiesTensor.has_value())
         j["probabilities_tensor"] = probabilitiesTensor.value().architectureJson();
-    if (labelSmoothing != 0.0f)
-        j["label_smoothing"] = labelSmoothing;
+    j["label_smoothing"] = labelSmoothing;
     j["softmax_output_tensor"] = softmaxOutput.architectureJson();
     j["loss_shaper_input_tensor"] = lossShaperInput.architectureJson();
     j["loss_tensor"] = lossTensor.architectureJson();
@@ -371,7 +353,6 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
             if (serializedLossDType != DataType::FP16 && serializedLossDType != DataType::FP32)
                 throw runtime_error(string("Serialized ragged ") + layerName + " loss dtype must be FP16 or FP32.");
             const json& rawJson = j.at("ragged_raw_loss");
-            SegmentedPrimitiveDetail::validateSerializedPreservedPartition(rawJson, j.at("ragged_predictions"), predictions, layerName);
             Tensor rawValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(rawJson, predictions, layerName);
             if (rawValues.getDimensions() != vector<uint64_t>{predictions.getMaxValuesPerRow()} ||
                 rawValues.getDataType() != serializedLossDType) {
@@ -415,8 +396,6 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
             categoricalCrossEntropy.raggedRawLossTensor = predictions.withValues(rawValues);
             if (j.contains("ragged_probabilities")) {
                 const json& probabilitiesJson = j.at("ragged_probabilities");
-                SegmentedPrimitiveDetail::validateSerializedPreservedPartition(probabilitiesJson, j.at("ragged_predictions"), predictions,
-                                                                               layerName);
                 Tensor probabilities = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(probabilitiesJson, predictions, layerName);
                 if (probabilities.getDimensions() != predictions.getValues().getDimensions() ||
                     probabilities.getDataType() != predictions.getValuesDataType())
@@ -453,7 +432,7 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
                 throw runtime_error(
                     "Serialized ragged SparseCategoricalCrossEntropy num_classes must match the prediction class dimension.");
 
-            if (j.value("logits_native", false)) {
+            if (j.at("logits_native").get<bool>()) {
                 restoreRaggedLogitsNative(LabelType::SPARSE, "SparseCategoricalCrossEntropy");
                 return;
             }
@@ -483,7 +462,7 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
             return;
         }
 
-        if (j.value("logits_native", false)) {
+        if (j.at("logits_native").get<bool>()) {
             // The fused loss on ragged logits with dense labels (one loss a token).
             const vector<uint64_t> predictionTrailing = predictions.getTrailingDimensions();
             if (predictionTrailing.size() != 1 || predictionTrailing.back() <= 1 || labels.getTrailingDimensions() != predictionTrailing)
@@ -524,8 +503,8 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
     categoricalCrossEntropy.labelType = labelType;
     categoricalCrossEntropy.lossShape = j.at("loss_shape").get<Loss::LossShape>();
     categoricalCrossEntropy.lossDataType = j.at("loss_data_type").get<DataType>();
-    categoricalCrossEntropy.numClasses = j.value("num_classes", 0u);
-    categoricalCrossEntropy.logitsNativeLossAddedToNetwork = j.value("logits_native", false);
+    categoricalCrossEntropy.numClasses = j.at("num_classes").get<uint32_t>();
+    categoricalCrossEntropy.logitsNativeLossAddedToNetwork = j.at("logits_native").get<bool>();
     if (labelType == LabelType::SPARSE && !categoricalCrossEntropy.logitsNativeLossAddedToNetwork)
         throw runtime_error("Serialized SparseCategoricalCrossEntropy must be logits-native: sparse labels have no loss on probabilities.");
     if (j.contains("ignore_index"))

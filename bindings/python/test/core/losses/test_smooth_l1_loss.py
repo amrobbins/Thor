@@ -198,7 +198,7 @@ def test_smooth_l1_loss_constructs_ragged_and_rejects_per_output():
     assert loss.get_predictions() == predictions
     assert loss.get_labels() == labels
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
 
     n2 = _net()
     predictions2, labels2 = _ragged_pair_smooth_l1(n2)

@@ -589,17 +589,11 @@ Lessons that cost a patch each:
   `ReducerFp32*`, `ReducerF16*`, `ReducerElementWidthTest`), the routing and no-fallback tests, the view tests, the
   ragged suites (`RaggedKR*`, `RaggedSelector`, `RaggedRouting`, `SegmentedReducer*`, `SegmentedArgReducer*`,
   `RaggedExpression`), `ReductionTuningDepthTest`, `NetworkReductionTuningDepthTest`.
-- Guards (`ExpressionReductionArchitecture.*`, `test/Utilities/Expression/ReductionSourceGuardTest.cpp`):
+- Guards (`ExpressionReductionArchitecture.*`, `test/Utilities/Expression/ReductionSourceGuardTest.cpp`), rules over
+  `Utilities`, `DeepLearning` and `bindings`:
   - `ActiveSourcesDoNotUseCudnnReductionApis`: no cuDNN reduction descriptors, workspace queries or calls.
-  - `GeneralReductionsUseThorsReducer`: no direct general-purpose CUB value or ARG reduction in
-    `Utilities`, `DeepLearning` or `bindings`.
   - `NoReductionCallsACubDeviceReduction`: no `cub::DeviceReduce::` or `cub::DeviceSegmentedReduce::` call and no
     device-reduce header anywhere, this directory included, with no exemption.
-  - `CubWrapperDirectoryStaysDeleted`: `Utilities/TensorOperations/Cub/` holds no file.
-  - `ArgReductionDoesNotRetainSupersededKernelFamilies`, `SegmentedReductionDoesNotRetainLegacyOffsetSegmentedKernels`,
-    `ValueReductionDoesNotRetainTiledViewFamily`, `ValueReductionDoesNotRetainAdaptiveCooperativeTiledKernel`,
-    `ValueReductionDoesNotRetainLegacyLogicalIndexFallback`: the deleted kernels and the logical-index backend stay
-    deleted.
 
 ## 11. Open items
 

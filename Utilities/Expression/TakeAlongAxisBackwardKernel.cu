@@ -982,8 +982,7 @@ uint32_t blocksFor(uint64_t threads, uint64_t block_threads = 256) {
 }
 
 // The walk's threads a block. A walk of few fibers in blocks of 256 threads reaches only as many multiprocessors as it
-// has blocks, so under 65,536 fibers it goes out a warp a block. Measured on an RTX 5090 (the censuses of 2026-12-08,
-// logs 94 and 95): 8,192 fibers of 1,024 entries took 0.705 ms in 32 blocks of 256 and 0.271 ms in 256 blocks of 32;
+// has blocks, so under 65,536 fibers it goes out a warp a block. Measured on an RTX 5090: 8,192 fibers of 1,024 entries took 0.705 ms in 32 blocks of 256 and 0.271 ms in 256 blocks of 32;
 // at 32,768 fibers the small blocks are level or ahead; at 65,536 and more, blocks of 256 are.
 uint32_t fiberWalkBlockThreads(uint64_t fibers) {
     constexpr uint64_t kFiberWalkSmallBlockFibers = 65536;
@@ -1386,8 +1385,7 @@ void launchTakeAlongAxisBackward(const void* grad,
         {grad, grad_dtype, indices, index_dtype, grad_source, grad_source_dtype, scratch, false, stream, nullptr}, geometry);
 }
 
-// The bounds are the RTX 5090 censuses' of 2026-12-08 to 2026-12-10 (logs 93, 95, 100, 101 and 106 to 113): see the
-// header.
+// The bounds are from censuses on an RTX 5090: see the header.
 TakeAlongAxisBackwardPath chooseTakeAlongAxisBackwardPath(const TakeAlongAxisBackwardGeometry& geometry,
                                                           DataType grad_source_dtype) {
     constexpr uint64_t kMinIndexCount = 4;

@@ -54,8 +54,8 @@ def test_ragged_slice_preserves_partition_and_segmented_reduction_returns_dense_
     assert channel0_layer.get_use_ragged()
     assert isinstance(channel0, thor.RaggedTensor)
     assert channel0.values.get_dimensions() == [4, 1]
-    assert history.offsets.get_dimensions() == [1]
-    assert channel0.offsets == history.offsets
+    assert history.row_partition_token.get_dimensions() == [1]
+    assert channel0.row_partition_token == history.row_partition_token
     for layer in reductions.values():
         output = layer.get_feature_output()
         assert isinstance(output, thor.Tensor)

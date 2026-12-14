@@ -11,6 +11,20 @@ using json = nlohmann::json;
 
 namespace Thor {
 
+json UnaryReductionMetric::architectureJson() const {
+    json j;
+    j["factory"] = Layer::Factory::Metric.value();
+    j["version"] = getLayerVersion();
+    j["layer_type"] = to_snake_case(getLayerType());
+    j["aggregation"] = getAggregation();
+    if (raggedValues.has_value())
+        j["ragged_values"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedValues);
+    else
+        j["values"] = getValues().architectureJson();
+    j["metric"] = metricTensor.architectureJson();
+    return j;
+}
+
 #define THOR_DEFINE_UNARY_REDUCTION_DESERIALIZE(ApiName, snake_name, DenseAggregation, RaggedSupported, RaggedAggregation) \
 void ApiName::deserialize(const json& j, Network* network) {                                                          \
     if (j.at("version").get<std::string>() != "1.0.0")                                                             \
@@ -27,7 +41,7 @@ void ApiName::deserialize(const json& j, Network* network) {                    
             #ApiName, "values", values.getValuesDataType());                                                        \
         metric.raggedValues = values;                                                                                 \
         metric.featureInput = values.getValues();                                                                     \
-        metric.labelsTensor = values.getOffsets();                                                                    \
+        metric.labelsTensor = values.getRowPartitionToken();                                                          \
         metric.aggregation = RaggedAggregation;                                                                       \
     } else {                                                                                                          \
         nlohmann::json valuesJson = j.at("values").get<nlohmann::json>();                                           \
@@ -80,8 +94,8 @@ json WeightedMean::architectureJson() const {
     j["aggregation"] = getAggregation();
     if (getUseRagged()) {
         THOR_THROW_IF_FALSE(raggedValues.has_value() && raggedWeights.has_value());
-        j["ragged_values"] = raggedValues->architectureJson();
-        j["ragged_weights"] = raggedWeights->architectureJson();
+        j["ragged_values"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedValues);
+        j["ragged_weights"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedWeights);
     } else {
         j["values"] = getValues().architectureJson();
         j["weights"] = getWeights().architectureJson();

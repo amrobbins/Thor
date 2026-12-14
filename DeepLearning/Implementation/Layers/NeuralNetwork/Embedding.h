@@ -60,6 +60,7 @@ class Embedding final : public TrainableLayer {
     uint64_t logicalByteCountBackward(uint64_t validExampleCount) override;
 
    private:
+    [[nodiscard]] std::optional<uint64_t> selectedWeightLogicalBytes(const Tensor& partitionCarrier, uint64_t validExampleCount) const;
     Tensor weights() const;
     bool isRagged() const { return raggedConfig.has_value(); }
     uint32_t raggedValuesSlot(uint32_t applicationIndex) const { return applicationIndex * 2; }

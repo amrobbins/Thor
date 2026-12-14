@@ -98,11 +98,8 @@ def test_muon_rejects_wrong_types_and_kwargs():
         thor.optimizers.Muon(bogus=123)
 
 
-def test_muon_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
-    assert isinstance(thor.optimizers.Muon(), Optimizer)
+def test_muon_is_optimizer_subclass():
+    assert isinstance(thor.optimizers.Muon(), thor.optimizers.Optimizer)
 
 
 def test_muon_multiple_optimizers_on_same_network_throws():

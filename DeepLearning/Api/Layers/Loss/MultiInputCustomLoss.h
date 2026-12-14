@@ -19,18 +19,22 @@ namespace Thor {
 
 class MultiInputCustomLoss : public Loss {
    public:
+    // A differentiable input gets the gradient `<name>_grad`; an auxiliary one (labels, masks, weights) gets none.
     struct InputSpec {
         std::string name;
         Tensor tensor;
-        std::optional<std::string> gradientName;
+        bool differentiable;
 
-        bool isDifferentiable() const { return gradientName.has_value(); }
+        bool isDifferentiable() const { return differentiable; }
     };
 
     class Builder;
 
+    // The gradients are derived by autodiff from the loss expression unless gradientExpression supplies them: d loss /
+    // d input for each differentiable input, outputs `<input>_grad`. Either way Thor scales them by the loss weight and
+    // loss scaling.
     MultiInputCustomLoss(ThorImplementation::DynamicExpression lossExpression,
-                         ThorImplementation::DynamicExpression gradientExpression,
+                         std::optional<ThorImplementation::DynamicExpression> gradientExpression,
                          std::vector<InputSpec> inputs,
                          std::string lossName = "loss",
                          std::optional<Tensor> lossTensor = std::nullopt,
@@ -47,12 +51,15 @@ class MultiInputCustomLoss : public Loss {
     const std::vector<InputSpec>& getInputs() const { return inputs; }
     const std::string& getLossName() const { return lossName; }
     const ThorImplementation::DynamicExpression& getLossExpression() const { return lossExpression; }
-    const ThorImplementation::DynamicExpression& getGradientExpression() const { return gradientExpression; }
+    // The supplied gradient expression; nullopt when the gradients are derived by autodiff.
+    const std::optional<ThorImplementation::DynamicExpression>& getGradientExpression() const { return gradientExpression; }
     bool usesBatchValidity() const { return batchValidityMaskEnabled; }
     bool requiresFullBatch() const { return fullBatchRequired; }
 
     std::vector<Tensor> getLossInputTensors() const override;
     Tensor getPredictions() const override;
+    // Its inputs are named, not predictions and labels: see getInputs().
+    bool hasLabels() const override { return false; }
     Tensor getLabels() const override;
     std::optional<Tensor> getFeatureInput() const override;
     int getConnectionType(Tensor connectingTensor) const override;
@@ -116,7 +123,7 @@ class MultiInputCustomLoss : public Loss {
     void validateGradientTensors() const;
 
     ThorImplementation::DynamicExpression lossExpression;
-    ThorImplementation::DynamicExpression gradientExpression;
+    std::optional<ThorImplementation::DynamicExpression> gradientExpression;
     std::vector<InputSpec> inputs;
     std::string lossName = "loss";
     bool batchValidityMaskEnabled = false;
@@ -130,12 +137,11 @@ class MultiInputCustomLoss::Builder {
     virtual MultiInputCustomLoss build() {
         THOR_THROW_IF_FALSE(_network.has_value());
         THOR_THROW_IF_FALSE(_lossExpression != nullptr);
-        THOR_THROW_IF_FALSE(_gradientExpression != nullptr);
         THOR_THROW_IF_FALSE(!_inputs.empty());
 
         LossShape lossShape = _lossShape.value_or(LossShape::BATCH);
         MultiInputCustomLoss customLoss(*_lossExpression,
-                                        *_gradientExpression,
+                                        _gradientExpression,
                                         _inputs,
                                         _lossName.value_or("loss"),
                                         _lossTensor,
@@ -170,22 +176,24 @@ class MultiInputCustomLoss::Builder {
         return *this;
     }
 
+    // Optional: replaces the gradients autodiff derives from the loss expression. It computes d loss / d input for each
+    // differentiable input as the output `<input>_grad`, without the loss weight or loss scaling, which Thor applies.
     virtual MultiInputCustomLoss::Builder& gradientExpression(ThorImplementation::DynamicExpression expression) {
-        THOR_THROW_IF_FALSE(this->_gradientExpression == nullptr);
-        this->_gradientExpression = std::make_shared<ThorImplementation::DynamicExpression>(std::move(expression));
+        THOR_THROW_IF_FALSE(!this->_gradientExpression.has_value());
+        this->_gradientExpression = std::move(expression);
         return *this;
     }
 
-    virtual MultiInputCustomLoss::Builder& input(std::string name, Tensor tensor, std::optional<std::string> gradientName = std::nullopt) {
+    // A differentiable input: the loss back-propagates its gradient `<name>_grad`.
+    virtual MultiInputCustomLoss::Builder& input(std::string name, Tensor tensor) {
         THOR_THROW_IF_FALSE(tensor.isInitialized());
-        std::string effectiveGradientName = gradientName.value_or(name + "_grad");
-        _inputs.push_back(InputSpec{std::move(name), std::move(tensor), std::move(effectiveGradientName)});
+        _inputs.push_back(InputSpec{std::move(name), std::move(tensor), true});
         return *this;
     }
 
     virtual MultiInputCustomLoss::Builder& auxiliaryInput(std::string name, Tensor tensor) {
         THOR_THROW_IF_FALSE(tensor.isInitialized());
-        _inputs.push_back(InputSpec{std::move(name), std::move(tensor), std::nullopt});
+        _inputs.push_back(InputSpec{std::move(name), std::move(tensor), false});
         return *this;
     }
 
@@ -217,8 +225,8 @@ class MultiInputCustomLoss::Builder {
     }
 
     /**
-     * Declares that both expressions consume runtime batch-validity information through the current reserved FP32
-     * Thor::BATCH_VALIDITY_MASK_NAME expression input.
+     * Declares that the loss expression (and a supplied gradient expression) consume runtime batch-validity information
+     * through the current reserved FP32 Thor::BATCH_VALIDITY_MASK_NAME expression input.
      */
     virtual MultiInputCustomLoss::Builder& usesBatchValidity() {
         THOR_THROW_IF_FALSE(!_usesBatchValidity);
@@ -267,7 +275,7 @@ class MultiInputCustomLoss::Builder {
    private:
     std::optional<Network*> _network;
     std::shared_ptr<ThorImplementation::DynamicExpression> _lossExpression;
-    std::shared_ptr<ThorImplementation::DynamicExpression> _gradientExpression;
+    std::optional<ThorImplementation::DynamicExpression> _gradientExpression;
     std::vector<InputSpec> _inputs;
     std::optional<std::string> _lossName;
     std::optional<Tensor> _lossTensor;

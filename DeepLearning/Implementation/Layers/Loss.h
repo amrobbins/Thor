@@ -444,7 +444,8 @@ class Loss : public Layer {
             probabilitiesNextLayer.value()->forward(probabilitiesOutput, validationPass, currentValidExampleCount);
     }
 
-    // FIXME: only const for now for convenience
+    // A static loss scale: dynamic loss scaling is not implemented. The losses and the optimizers all read this one
+    // value (getLossScalingFactor()), so the gradient scale and its removal always agree.
     static constexpr float lossScalingFactor = 1.0f;
     Stream labelsStream;
     Event labelsReadyEvent;

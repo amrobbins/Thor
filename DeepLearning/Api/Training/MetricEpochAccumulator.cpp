@@ -40,7 +40,7 @@ void MetricEpochAccumulator::add(const MetricBatchStat& statistic) {
         THOR_THROW_IF_FALSE(!statistic.zeroDenominatorMeansNoContribution);
     }
     if (!statistic.hasContribution) {
-        // R10M extrema and explicitly opted-in R10N zero-weight ragged
+        // Ragged extrema of an all-empty batch and explicitly opted-in zero-weight ragged
         // WeightedMean batches are genuine absences of metric data, not fake
         // zero values. Keep logical population row accounting, but do not
         // update the aggregate state.

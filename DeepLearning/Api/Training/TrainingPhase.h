@@ -37,7 +37,7 @@ class TrainingPhase {
     [[nodiscard]] std::string architectureJsonString() const;
     static TrainingPhase deserialize(const nlohmann::json& j, std::shared_ptr<thor_file::TarReader> archiveReader = nullptr);
 
-    [[nodiscard]] std::string getVersion() const { return "1.1.0"; }
+    [[nodiscard]] std::string getVersion() const { return "1.0.0"; }
 
    private:
     void validate() const;

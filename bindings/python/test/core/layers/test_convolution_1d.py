@@ -9,8 +9,9 @@ def _net(name: str = "test_net_conv1d"):
     return thor.Network(name)
 
 
-def _cw_input(n: thor.Network, c: int, w: int, dtype=thor.DataType.fp16, name: str = "input"):
-    ni = thor.layers.NetworkInput(n, name, [c, w], dtype)
+def _wc_input(n: thor.Network, c: int, w: int, dtype=thor.DataType.fp16, name: str = "input"):
+    """A dense Convolution1d input of c channels and width w: [W, C], channels last."""
+    ni = thor.layers.NetworkInput(n, name, [w, c], dtype)
     return ni.get_feature_output()
 
 
@@ -27,13 +28,13 @@ def _output_width(input_width, filter_width, stride, dilation, left, right):
 
 def test_conv1d_defaults_shape_parameters_and_architecture():
     n = _net()
-    x = _cw_input(n, 3, 16)
+    x = _wc_input(n, 3, 16)
     conv = thor.layers.Convolution1d(n, x, num_output_channels=5, filter_width=3)
 
-    assert conv.get_feature_output().get_dimensions() == [5, 14]
+    assert conv.get_feature_output().get_dimensions() == [14, 5]
     arch = _only_arch(n)
     assert arch["version"] == "1.0.0"
-    assert arch["data_layout"] == "NCW"
+    assert "data_layout" not in arch  # channels last is the only layout
     assert arch["filter_width"] == 3
     assert arch["stride"] == 1
     assert arch["dilation"] == 1
@@ -46,20 +47,20 @@ def test_conv1d_defaults_shape_parameters_and_architecture():
     assert conv.get_compute_data_type() == thor.DataType.fp32
     assert arch["compute_data_type"] == "fp32"
     assert arch["activation"]["layer_type"] == "gelu"
-    assert arch["parameters"]["weights"]["shape"] == [5, 3, 3]
+    assert arch["parameters"]["weights"]["shape"] == [5, 3, 3]  # [K, R, C / groups]
     assert arch["parameters"]["biases"]["shape"] == [5]
 
 
 def test_conv1d_explicit_tf32_compute_requires_fp32_storage():
     n = _net("test_conv1d_tf32")
-    x = _cw_input(n, 4, 16, thor.DataType.fp32)
+    x = _wc_input(n, 4, 16, thor.DataType.fp32)
     conv = thor.layers.Convolution1d(
         n, x, 8, 3, activation=None, compute_data_type=thor.DataType.tf32)
     assert conv.get_compute_data_type() == thor.DataType.tf32
     assert _only_arch(n)["compute_data_type"] == "tf32"
 
     n_bad = _net("test_conv1d_tf32_bad_storage")
-    x_bad = _cw_input(n_bad, 4, 16, thor.DataType.fp16)
+    x_bad = _wc_input(n_bad, 4, 16, thor.DataType.fp16)
     with pytest.raises(ValueError, match="TF32 compute requires FP32"):
         thor.layers.Convolution1d(
             n_bad, x_bad, 8, 3, activation=None, compute_data_type=thor.DataType.tf32)
@@ -77,7 +78,7 @@ def test_conv1d_explicit_tf32_compute_requires_fp32_storage():
 def test_conv1d_padding_modes_resolve_geometry(
         padding, input_width, filter_width, stride, dilation, expected_mode, expected_padding):
     n = _net(f"test_conv1d_{expected_mode}")
-    x = _cw_input(n, 2, input_width)
+    x = _wc_input(n, 2, input_width)
     conv = thor.layers.Convolution1d(
         n,
         x,
@@ -92,14 +93,14 @@ def test_conv1d_padding_modes_resolve_geometry(
     assert arch["padding_mode"] == expected_mode
     assert (arch["padding_left"], arch["padding_right"]) == expected_padding
     expected_width = _output_width(input_width, filter_width, stride, dilation, *expected_padding)
-    assert conv.get_feature_output().get_dimensions() == [4, expected_width]
+    assert conv.get_feature_output().get_dimensions() == [expected_width, 4]
 
 def test_conv1d_causal_stride_one_preserves_logical_width():
     n = _net("test_conv1d_causal_width")
-    x = _cw_input(n, 7, 23)
+    x = _wc_input(n, 7, 23)
     conv = thor.layers.Convolution1d(
         n, x, num_output_channels=9, filter_width=5, stride=1, dilation=3, padding="causal", activation=None)
-    assert conv.get_feature_output().get_dimensions() == [9, 23]
+    assert conv.get_feature_output().get_dimensions() == [23, 9]
     arch = _only_arch(n)
     assert (arch["padding_left"], arch["padding_right"]) == (12, 0)
 
@@ -107,7 +108,7 @@ def test_conv1d_causal_stride_one_preserves_logical_width():
 @pytest.mark.parametrize("padding", ["bogus", "explicit", (1,), (1, 2, 3), -1, (0, -1)])
 def test_conv1d_rejects_invalid_padding(padding):
     n = _net("test_conv1d_bad_padding")
-    x = _cw_input(n, 2, 8)
+    x = _wc_input(n, 2, 8)
     with pytest.raises((TypeError, ValueError)):
         thor.layers.Convolution1d(n, x, 3, 3, padding=padding)
 
@@ -115,16 +116,16 @@ def test_conv1d_rejects_invalid_padding(padding):
 @pytest.mark.parametrize("kwargs", [{"filter_width": 0}, {"stride": 0}, {"dilation": 0}, {"num_output_channels": 0}])
 def test_conv1d_rejects_non_positive_geometry(kwargs):
     n = _net("test_conv1d_bad_geometry")
-    x = _cw_input(n, 2, 8)
+    x = _wc_input(n, 2, 8)
     args = dict(num_output_channels=3, filter_width=3)
     args.update(kwargs)
     with pytest.raises(ValueError):
         thor.layers.Convolution1d(n, x, **args)
 
-def test_conv1d_rejects_non_cw_input():
+def test_conv1d_rejects_non_wc_input():
     n = _net("test_conv1d_bad_rank")
     x = thor.layers.NetworkInput(n, "input", [2, 3, 8], thor.DataType.fp16).get_feature_output()
-    with pytest.raises(ValueError, match="2D CW"):
+    with pytest.raises(ValueError, match=r"2D \[W, C\]"):
         thor.layers.Convolution1d(n, x, 4, 3)
 
 
@@ -132,7 +133,7 @@ def test_conv1d_rejects_non_cw_input():
 def test_conv1d_save_load_preserves_causal_semantics(tmp_path):
     name = "test_conv1d_save_load"
     n = thor.Network(name)
-    x = _cw_input(n, 4, 17)
+    x = _wc_input(n, 4, 17)
     conv = thor.layers.Convolution1d(
         n,
         x,
@@ -162,28 +163,28 @@ def test_conv1d_save_load_preserves_causal_semantics(tmp_path):
     assert arch["stride"] == 2
     assert arch["dilation"] == 3
     assert arch["groups"] == 2
-    assert arch["parameters"]["weights"]["shape"] == [6, 2, 4]
+    assert arch["parameters"]["weights"]["shape"] == [6, 4, 2]
     assert "biases" not in arch["parameters"]
 
 
 def test_conv1d_grouped_and_depthwise_parameter_shapes():
     n = _net("test_conv1d_grouped")
-    x = _cw_input(n, 8, 16)
+    x = _wc_input(n, 8, 16)
     thor.layers.Convolution1d(n, x, num_output_channels=12, filter_width=3, groups=4, activation=None)
     arch = _only_arch(n)
     assert arch["groups"] == 4
-    assert arch["parameters"]["weights"]["shape"] == [12, 2, 3]
+    assert arch["parameters"]["weights"]["shape"] == [12, 3, 2]
 
     n2 = _net("test_conv1d_depthwise")
-    x2 = _cw_input(n2, 8, 16)
+    x2 = _wc_input(n2, 8, 16)
     thor.layers.Convolution1d(n2, x2, num_output_channels=8, filter_width=5, groups=8, padding="causal", activation=None)
-    assert _only_arch(n2)["parameters"]["weights"]["shape"] == [8, 1, 5]
+    assert _only_arch(n2)["parameters"]["weights"]["shape"] == [8, 5, 1]
 
 
 @pytest.mark.parametrize("groups", [0, 3, 5])
 def test_conv1d_rejects_invalid_groups(groups):
     n = _net(f"test_conv1d_bad_groups_{groups}")
-    x = _cw_input(n, 8, 16)
+    x = _wc_input(n, 8, 16)
     with pytest.raises(ValueError, match="groups"):
         thor.layers.Convolution1d(n, x, num_output_channels=12, filter_width=3, groups=groups)
 
@@ -224,8 +225,8 @@ def test_conv1d_accepts_ragged_input_and_preserves_logical_geometry():
     assert conv.get_use_ragged() is True
     assert isinstance(y, thor.RaggedTensor)
     assert y.values.get_dimensions() == [48, 12]
-    assert y.offsets == x.offsets
-    assert y.offsets.get_dimensions() == [1]
+    assert y.row_partition_token == x.row_partition_token
+    assert y.row_partition_token.get_dimensions() == [1]
     assert y.max_values_per_row == x.max_values_per_row == 48
 
     arch = _only_arch(n)
@@ -233,7 +234,7 @@ def test_conv1d_accepts_ragged_input_and_preserves_logical_geometry():
     assert arch["dilation"] == 7
     assert arch["groups"] == 4
     assert arch["padding_mode"] == "causal"
-    assert arch["row_partition"]["id"] == x.offsets.get_id()
+    assert arch["row_partition"]["id"] == x.row_partition_token.get_id()
     assert arch["inputs"][0]["dimensions"] == [48, 8]
     assert arch["outputs"][0]["dimensions"] == [48, 12]
     # Grouped, not depthwise: a GEMM by group, weights [input channels, filter width * outputs a group].
@@ -295,9 +296,9 @@ def test_conv1d_ragged_channel_mixing_runs_as_a_gemm_and_a_fold(channels, num_ou
 
 def test_conv1d_dense_does_not_use_the_mixing_gemm():
     n = _net("test_conv1d_dense_no_mixing_gemm")
-    conv = thor.layers.Convolution1d(n, _cw_input(n, 8, 16), num_output_channels=12, filter_width=3, padding="causal")
+    conv = thor.layers.Convolution1d(n, _wc_input(n, 8, 16), num_output_channels=12, filter_width=3, padding="causal")
     assert conv.get_uses_mixing_gemm() is False
-    assert _only_arch(n)["parameters"]["weights"]["shape"] == [12, 8, 3]
+    assert _only_arch(n)["parameters"]["weights"]["shape"] == [12, 3, 8]
 
 
 def test_conv1d_ragged_same_padding_for_channel_mixing():
@@ -394,14 +395,14 @@ def test_conv1d_ragged_places_for_training_with_network_default_optimizer():
 
 
 def test_conv1d_ragged_f2_style_public_layer_chain_preserves_partition_end_to_end():
-    n = _net("test_conv1d_ragged_f2_public_chain")
+    n = _net("test_conv1d_ragged_public_chain")
     x = _ragged_input(
         n,
         channels=6,
         max_values_per_row=8,
         name="history",
     )
-    root_offsets = x.offsets
+    root_token = x.row_partition_token
 
     stages = []
     x = thor.layers.FullyConnected(n, x, 10, True, activation=None).get_feature_output()
@@ -442,8 +443,8 @@ def test_conv1d_ragged_f2_style_public_layer_chain_preserves_partition_end_to_en
     for stage, channels in stages:
         assert isinstance(stage, thor.RaggedTensor)
         assert stage.values.get_dimensions() == [8, channels]
-        assert stage.offsets == root_offsets
-        assert stage.offsets.get_dimensions() == [1]
+        assert stage.row_partition_token == root_token
+        assert stage.row_partition_token.get_dimensions() == [1]
         assert stage.max_values_per_row == 8
 
     arch = json.loads(n.get_architecture_json())
@@ -451,7 +452,7 @@ def test_conv1d_ragged_f2_style_public_layer_chain_preserves_partition_end_to_en
     assert [layer["dilation"] for layer in convs] == [1, 7, 28]
     assert all(layer["use_ragged"] for layer in convs)
     assert all(layer["padding_mode"] == "causal" and layer["stride"] == 1 for layer in convs)
-    assert all(layer["row_partition"]["id"] == root_offsets.get_id() for layer in convs)
+    assert all(layer["row_partition"]["id"] == root_token.get_id() for layer in convs)
     assert all(layer["inputs"][0]["dimensions"] == [8, 8] for layer in convs)
     assert all(layer["outputs"][0]["dimensions"] == [8, 8] for layer in convs)
 
@@ -459,17 +460,17 @@ def test_conv1d_ragged_f2_style_public_layer_chain_preserves_partition_end_to_en
 @pytest.mark.parametrize(
     ("channels", "num_output_channels", "groups", "activation", "direct"),
     [
-        (8, 8, 8, "__default__", True),
+        (8, 8, 8, "__default__", True),  # depthwise, stride 1, the width kept
         (8, 8, 8, None, True),
-        (8, 8, 4, "__default__", True),  # 2 in, 2 out a group, 8 filter taps an output channel
-        (8, 16, 8, "__default__", True),  # a depth multiplier
-        (8, 8, 2, "__default__", True),  # 4 in, 4 out a group, 4 taps wide: 16 of the 28 the rule takes
-        (8, 8, 1, "__default__", False),  # 8 in, 8 out, 4 taps wide: 32, past the 28 the rule takes
+        (8, 8, 4, "__default__", False),  # 2 in, 2 out a group: cuDNN's
+        (8, 16, 8, "__default__", False),  # a depth multiplier
+        (8, 8, 2, "__default__", False),
+        (8, 8, 1, "__default__", False),  # channel mixing
     ],
 )
-def test_conv1d_rule_t_sends_depthwise_and_small_groups_to_the_direct_kernel(channels, num_output_channels, groups, activation, direct):
+def test_conv1d_rule_t_sends_dense_depthwise_to_the_direct_kernel(channels, num_output_channels, groups, activation, direct):
     n = _net(f"test_conv1d_rule_t_{num_output_channels}_{groups}")
-    x = _cw_input(n, channels, 16)
+    x = _wc_input(n, channels, 16)
     kwargs = {} if activation == "__default__" else {"activation": activation}
     conv = thor.layers.Convolution1d(
         n, x, num_output_channels=num_output_channels, filter_width=4, groups=groups, padding="causal", **kwargs
@@ -486,7 +487,7 @@ def test_conv1d_ragged_same_padding_for_depthwise():
     assert conv.get_uses_direct_kernel() is True
     y = conv.get_feature_output()
     assert isinstance(y, thor.RaggedTensor)
-    assert y.offsets == x.offsets
+    assert y.row_partition_token == x.row_partition_token
     assert y.values.get_dimensions() == [48, 8]
 
     arch = _only_arch(n)
@@ -512,7 +513,7 @@ def test_conv1d_refuses_a_gated_linear_unit_activation_and_takes_it_as_a_layer_a
     # A gated linear unit halves the channels, so it cannot be the layer's own activation; it is refused at build, on
     # dense and ragged inputs alike, and builds as its own layer after the convolution.
     n_dense = _net("test_conv1d_glu_dense")
-    x_dense = _cw_input(n_dense, 8, 16)
+    x_dense = _wc_input(n_dense, 8, 16)
     with pytest.raises(ValueError, match="cannot take the Swiglu activation as its own"):
         thor.layers.Convolution1d(n_dense, x_dense, num_output_channels=8, filter_width=3, activation=thor.activations.Swiglu())
 

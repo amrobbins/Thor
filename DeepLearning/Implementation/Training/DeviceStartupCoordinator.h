@@ -7,6 +7,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <utility>
 
@@ -176,14 +177,14 @@ class DeviceStartupGuard {
     [[nodiscard]] uint64_t getRetryableLoadedModelCount(const Thor::PlacedNetwork* retainedPlacement = nullptr) const;
 
     /**
-     * Wait until one loaded model on this device is actually released.
+     * Wait until one loaded model on this device is actually released, or until cancellation is stopped (a
+     * cancellation wakes the wait, even while an unrelated retained model is long-lived). Returns whether a model was
+     * released.
      *
      * The guard keeps its FIFO startup turn while the underlying mutex is
-     * released for the wait. interruptionCheck is invoked periodically so
-     * cancellation can interrupt a wait even if an unrelated retained model is
-     * long-lived.
+     * released for the wait.
      */
-    void waitForModelRelease(const std::function<void()>& interruptionCheck = {}, const Thor::PlacedNetwork* retainedPlacement = nullptr);
+    bool waitForModelRelease(std::stop_token cancellation = {}, const Thor::PlacedNetwork* retainedPlacement = nullptr);
 
    private:
     friend class DeviceStartupReservation;

@@ -3,11 +3,15 @@
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Data/Residency/DeviceResidentNamedGatherKernel.h"
+#include "Utilities/Common/SynchronizationDiagnostics.h"
+#include "Utilities/Common/NotifiedWait.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <exception>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -268,15 +272,9 @@ DeviceResidentNamedBatchSession::~DeviceResidentNamedBatchSession() {
         if (entry.second == nullptr) {
             continue;
         }
-        try {
-            std::lock_guard<std::mutex> guard(entry.second->mutex);
-            for (SplitRuntime::PendingBatch &pending : entry.second->pendingBatches) {
-                for (Event &event : pending.consumedEvents) {
-                    event.synchronize();
-                }
-            }
-        } catch (...) {
-            // Destructors must not throw while a CUDA context is already failing.
+        std::lock_guard<std::mutex> guard(entry.second->mutex);
+        for (SplitRuntime::PendingBatch &pending : entry.second->pendingBatches) {
+            Event::synchronizeEachNoThrow(pending.consumedEvents);
         }
     }
 }
@@ -285,8 +283,11 @@ void DeviceResidentNamedBatchSession::cancel() {
     if (cancelled.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    // cancelled is not set under a split's mutex: taking the mutex before notifying ensures an acquire that found it unset
+    // is already waiting, so the notification cannot fall between its check and its wait.
     for (auto &entry : splitRuntimes) {
         if (entry.second != nullptr) {
+            { std::lock_guard<std::mutex> guard(entry.second->mutex); }
             entry.second->notEmpty.notify_all();
         }
     }
@@ -416,13 +417,17 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
         throw std::runtime_error(
             "DeviceResidentNamedBatchSession cannot get a batch from an empty split.");
     }
-    runtime.notEmpty.wait(lock, [&] {
+    ThorImplementation::waitForNotification(runtime.notEmpty, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&] {
         return cancelled.load(std::memory_order_acquire) ||
+               runtime.releaseFailure != nullptr ||
                !runtime.availableBatches.empty() ||
                !runtime.pendingBatches.empty();
     });
     if (cancelled.load(std::memory_order_acquire)) {
         throw std::runtime_error("DeviceResidentNamedBatchSession has been cancelled.");
+    }
+    if (runtime.releaseFailure != nullptr) {
+        std::rethrow_exception(runtime.releaseFailure);
     }
 
     SplitRuntime::BatchStorage storage;
@@ -434,8 +439,19 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
         SplitRuntime::PendingBatch pending = std::move(runtime.pendingBatches.front());
         runtime.pendingBatches.pop_front();
         lock.unlock();
-        for (Event &event : pending.consumedEvents) {
-            event.synchronize();
+        try {
+            for (Event &event : pending.consumedEvents) {
+                event.synchronize();
+            }
+        } catch (...) {
+            // A device error: the storage may still be read, so it is kept but never reused, and every later acquire of
+            // this split throws too rather than wait for a batch that will not come back.
+            lock.lock();
+            if (runtime.releaseFailure == nullptr)
+                runtime.releaseFailure = std::current_exception();
+            runtime.unreusableBatches.push_back(std::move(pending.storage));
+            runtime.notEmpty.notify_all();
+            throw;
         }
         lock.lock();
         storage = std::move(pending.storage);
@@ -546,12 +562,7 @@ Batch DeviceResidentNamedBatchSession::acquireBatch(
                     std::move(consumedEvents));
                 return;
             }
-            try {
-                for (Event &event : consumedEvents) {
-                    event.synchronize();
-                }
-            } catch (...) {
-            }
+            Event::synchronizeEachNoThrow(consumedEvents);
         },
         gathered);
     addBatchSourceResource(batch, std::move(fieldNames), std::move(sourceOwner));
@@ -623,41 +634,51 @@ void DeviceResidentNamedBatchSession::releaseBatchTensorSet(
     }
     auto found = splitRuntimes.find(exampleType);
     if (found == splitRuntimes.end() || found->second == nullptr) {
-        try {
-            for (Event &event : consumedEvents) {
-                event.synchronize();
-            }
-        } catch (...) {
-        }
+        Event::synchronizeEachNoThrow(consumedEvents);
         return;
     }
 
     SplitRuntime &runtime = *found->second;
     if (cancelled.load(std::memory_order_acquire)) {
-        try {
-            for (Event &event : consumedEvents) {
-                event.synchronize();
-            }
-        } catch (...) {
-        }
+        Event::synchronizeEachNoThrow(consumedEvents);
         return;
     }
 
     // Every batch carries its gather's producer-ready event, so the events are never empty. Events already
     // complete (the usual case by the time a batch's sources are released) need no wait at the next lease: the storage
-    // is available at once.
+    // is available at once. A device error is not a pending batch: it is recorded for the next lease to throw, since
+    // this callback cannot.
     bool allComplete = true;
-    for (Event &event : consumedEvents) {
-        const cudaError_t status = cudaEventQuery(event.getEvent());
-        if (status != cudaSuccess) {
-            if (status != cudaErrorNotReady) (void)cudaGetLastError();
-            allComplete = false;
-            break;
+    std::exception_ptr queryFailure;
+    try {
+        for (Event &event : consumedEvents) {
+            if (!event.query()) {
+                allComplete = false;
+                break;
+            }
         }
+    } catch (const std::exception &e) {
+        queryFailure = std::make_exception_ptr(std::runtime_error(
+            "DeviceResidentNamedBatchSession: a returned batch's source-consumed event reported a device error, so its "
+            "storage is not reused: " + std::string(e.what())));
+    } catch (...) {
+        queryFailure = std::current_exception();
     }
 
+    std::exception_ptr requeueFailure;
     try {
         std::lock_guard<std::mutex> guard(runtime.mutex);
+#ifdef THOR_DEBUG
+        if (ThorImplementation::detail::takeInjectedBatchRequeueFailureForTests()) throw std::bad_alloc();
+#endif
+        if (queryFailure != nullptr) {
+            if (runtime.releaseFailure == nullptr)
+                runtime.releaseFailure = queryFailure;
+            runtime.unreusableBatches.push_back(*storage);
+            runtime.batchesReturned += 1;
+            runtime.notEmpty.notify_all();
+            return;
+        }
         if (consumedEvents.empty() || allComplete) {
             runtime.availableBatches.push_back(*storage);
         } else {
@@ -670,16 +691,17 @@ void DeviceResidentNamedBatchSession::releaseBatchTensorSet(
         runtime.notEmpty.notify_one();
         return;
     } catch (...) {
+        requeueFailure = std::current_exception();
     }
 
-    // Queue allocation failed. Keep the source tensor handles alive until all
-    // asynchronous D2D reads complete before allowing this callback to return.
-    try {
-        for (Event &event : consumedEvents) {
-            event.synchronize();
-        }
-    } catch (...) {
-    }
+    // Requeuing the storage failed (the queues allocate). Keep it alive until its asynchronous D2D reads complete, then
+    // fail the split: without that the pool stays a batch short for good, and an acquire could wait forever for it.
+    Event::synchronizeEachNoThrow(consumedEvents);
+    std::lock_guard<std::mutex> guard(runtime.mutex);
+    if (runtime.releaseFailure == nullptr)
+        runtime.releaseFailure = requeueFailure;
+    runtime.batchesReturned += 1;
+    runtime.notEmpty.notify_all();
 }
 
 void DeviceResidentNamedBatchSession::setBatchTailModeForRuntimeImpl(

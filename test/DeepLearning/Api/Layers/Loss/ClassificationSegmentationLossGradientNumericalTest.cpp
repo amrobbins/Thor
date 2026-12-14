@@ -128,14 +128,10 @@ RawCustomLossRunResult runRawCustomLossNetwork(const string& networkName,
                                         .dataType(Api::DataType::FP32)
                                         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(kBatchSize, initDoneEvents, false, {0}, 1);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(kBatchSize, false, {0}, 1);
     THOR_THROW_IF_FALSE(placedNetwork != nullptr);
     Stream stream(0);
-    for (Event& event : initDoneEvents)
-        stream.waitEvent(event);
     stream.synchronize();
-    initDoneEvents.clear();
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     shared_ptr<Impl::NetworkInput> physicalPredictionsInput =

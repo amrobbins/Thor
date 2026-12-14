@@ -17,9 +17,6 @@ constexpr const char* kRealScoresName = "real_scores";
 constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kSampleGradientsName = "sample_gradients";
 constexpr const char* kLossName = "loss";
-constexpr const char* kRealScoresGradientName = "real_scores_grad";
-constexpr const char* kFakeScoresGradientName = "fake_scores_grad";
-constexpr const char* kSampleGradientsGradientName = "sample_gradients_grad";
 
 void validateFloatingDType(const char* lossName, const char* tensorName, DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -63,7 +60,9 @@ ThorImplementation::Expression gradientPenaltyTerm(const ThorImplementation::Exp
                                                    const vector<uint64_t>& squeezeAxes) {
     ThorImplementation::Expression squaredNorm =
         sampleGradients.reduce_sum_squares(reductionAxes, squeezeAxes, DataType::FP32);
-    ThorImplementation::Expression safeSquaredNorm = squaredNorm.max(ThorImplementation::Expression(eps));
+    // max(squaredNorm, eps), written so the penalty has no gradient at squaredNorm = eps.
+    ThorImplementation::Expression epsExpr(eps);
+    ThorImplementation::Expression safeSquaredNorm = ThorImplementation::Expression::where(squaredNorm > epsExpr, squaredNorm, epsExpr);
     ThorImplementation::Expression norm = safeSquaredNorm.sqrt();
     ThorImplementation::Expression normDiff = norm - ThorImplementation::Expression(targetGradientNorm);
     return ThorImplementation::Expression(gradientPenaltyWeight) * normDiff * normDiff;
@@ -92,42 +91,6 @@ ThorImplementation::DynamicExpression makeWassersteinGANCriticGradientPenaltyLos
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeWassersteinGANCriticGradientPenaltyGradientExpression(DataType scoresDataType,
-                                                                                                DataType sampleGradientsDataType,
-                                                                                                float gradientPenaltyWeight,
-                                                                                                float targetGradientNorm,
-                                                                                                float eps,
-                                                                                                const vector<uint64_t>& reductionAxes) {
-    validateFloatingDType("WassersteinGANCriticGradientPenaltyLoss", "scores", scoresDataType);
-    validateFloatingDType("WassersteinGANCriticGradientPenaltyLoss", "sample_gradients", sampleGradientsDataType);
-
-    ThorImplementation::Expression realScores = ThorImplementation::Expression::input(kRealScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression sampleGradients =
-        ThorImplementation::Expression::input(kSampleGradientsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression epsExpr(eps);
-
-    ThorImplementation::Expression realGradient = ((realScores * zero) - scale).withOutputDType(scoresDataType);
-    ThorImplementation::Expression fakeGradient = ((fakeScores * zero) + scale).withOutputDType(scoresDataType);
-
-    ThorImplementation::Expression squaredNorm = sampleGradients.reduce_sum_squares(reductionAxes, {}, DataType::FP32);
-    ThorImplementation::Expression active = ThorImplementation::Expression::where(squaredNorm > epsExpr,
-                                                                                   ThorImplementation::Expression(1.0),
-                                                                                   ThorImplementation::Expression(0.0));
-    ThorImplementation::Expression norm = squaredNorm.max(epsExpr).sqrt();
-    ThorImplementation::Expression penaltyScale = ThorImplementation::Expression(2.0f * gradientPenaltyWeight) *
-                                                  (norm - ThorImplementation::Expression(targetGradientNorm)) / norm;
-    ThorImplementation::Expression sampleGradient = (active * penaltyScale * sampleGradients * scale).withOutputDType(sampleGradientsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kRealScoresGradientName, realGradient},
-                                                 {kFakeScoresGradientName, fakeGradient},
-                                                 {kSampleGradientsGradientName, sampleGradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void WassersteinGANCriticGradientPenaltyLoss::buildSupportLayersAndAddToNetwork() {
@@ -147,12 +110,9 @@ void WassersteinGANCriticGradientPenaltyLoss::buildSupportLayersAndAddToNetwork(
                                        .network(*network)
                                        .lossExpression(makeWassersteinGANCriticGradientPenaltyLossExpression(
                                            lossDataType, gradientPenaltyWeight, targetGradientNorm, eps, reductionAxes, lossSqueezeAxes))
-                                       .gradientExpression(makeWassersteinGANCriticGradientPenaltyGradientExpression(
-                                           realScoresTensor.getDataType(), sampleGradientsTensor.getDataType(), gradientPenaltyWeight,
-                                           targetGradientNorm, eps, reductionAxes))
-                                       .input(kRealScoresName, realScoresTensor, kRealScoresGradientName)
-                                       .input(kFakeScoresName, fakeScoresTensor, kFakeScoresGradientName)
-                                       .input(kSampleGradientsName, sampleGradientsTensor, kSampleGradientsGradientName)
+                                       .input(kRealScoresName, realScoresTensor)
+                                       .input(kFakeScoresName, fakeScoresTensor)
+                                       .input(kSampleGradientsName, sampleGradientsTensor)
                                        .lossName(kLossName)
                                        .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
@@ -207,9 +167,9 @@ void WassersteinGANCriticGradientPenaltyLoss::deserialize(const json& j, Network
     loss.realScoresTensor = realScores;
     loss.fakeScoresTensor = fakeScores;
     loss.sampleGradientsTensor = sampleGradients;
-    loss.gradientPenaltyWeight = j.value("gradient_penalty_weight", 10.0f);
-    loss.targetGradientNorm = j.value("target_gradient_norm", 1.0f);
-    loss.eps = j.value("eps", 1.0e-12f);
+    loss.gradientPenaltyWeight = j.at("gradient_penalty_weight").get<float>();
+    loss.targetGradientNorm = j.at("target_gradient_norm").get<float>();
+    loss.eps = j.at("eps").get<float>();
     loss.network = network;
     loss.initialized = true;
     loss.buildSupportLayersAndAddToNetwork();

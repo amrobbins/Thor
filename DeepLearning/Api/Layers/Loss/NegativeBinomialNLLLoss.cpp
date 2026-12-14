@@ -163,9 +163,8 @@ ThorImplementation::DynamicExpression makeNegativeBinomialNLLGradientExpression(
         dispersionGradient = dispersionGradient * exampleWeights;
     }
 
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-    meanGradient = (meanGradient * scale).withOutputDType(meanDType);
-    dispersionGradient = (dispersionGradient * scale).withOutputDType(dispersionDType);
+    meanGradient = meanGradient.withOutputDType(meanDType);
+    dispersionGradient = dispersionGradient.withOutputDType(dispersionDType);
 
     ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
         ThorImplementation::Expression::outputs({{kMeanGradientName, meanGradient}, {kDispersionGradientName, dispersionGradient}}));
@@ -211,7 +210,7 @@ void NegativeBinomialNLLLoss::buildSupportLayersAndAddToNetwork() {
         builder.network(*network)
             .predictions(raggedPredictionsTensor.value())
             .labels(raggedLabelsTensor.value())
-            .secondaryInput(raggedDispersionTensor.value(), kDispersionName, kDispersionGradientName)
+            .secondaryInput(raggedDispersionTensor.value(), kDispersionName)
             .lossExpression(makeNegativeBinomialNLLLossExpression(
                 lossDataType, logMean, logDispersion, eps, broadcastWeights.has_value(),
                 broadcastWeights.has_value() ? optional<vector<uint64_t>>(dims) : nullopt))
@@ -221,7 +220,6 @@ void NegativeBinomialNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kMeanName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kMeanGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (broadcastWeights.has_value())
@@ -264,8 +262,8 @@ void NegativeBinomialNLLLoss::buildSupportLayersAndAddToNetwork() {
                                                                       logDispersion,
                                                                       eps,
                                                                       exampleWeightsTensor.has_value()))
-        .input(kMeanName, predictionsTensor, std::string(kMeanGradientName))
-        .input(kDispersionName, dispersionTensor, std::string(kDispersionGradientName))
+        .input(kMeanName, predictionsTensor)
+        .input(kDispersionName, dispersionTensor)
         .auxiliaryInput(kLabelsName, labelsTensor)
         .lossName(kLossName)
         .lossDataType(lossDataType)
@@ -288,10 +286,10 @@ json NegativeBinomialNLLLoss::architectureJson() const {
     j["log_dispersion"] = logDispersion;
     j["eps"] = eps;
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        j["ragged_dispersion"] = raggedDispersionTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        j["ragged_dispersion"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedDispersionTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }
@@ -311,9 +309,9 @@ void NegativeBinomialNLLLoss::deserialize(const json& j, Network* network) {
             .mean(mean)
             .dispersion(dispersion)
             .labels(labels)
-            .logMean(j.value("log_mean", true))
-            .logDispersion(j.value("log_dispersion", true))
-            .eps(j.value("eps", 1.0e-8f))
+            .logMean(j.at("log_mean").get<bool>())
+            .logDispersion(j.at("log_dispersion").get<bool>())
+            .eps(j.at("eps").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor"))
@@ -340,9 +338,9 @@ void NegativeBinomialNLLLoss::deserialize(const json& j, Network* network) {
     loss.lossShape = j.at("loss_shape").get<LossShape>();
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.logMean = j.value("log_mean", true);
-    loss.logDispersion = j.value("log_dispersion", true);
-    loss.eps = j.value("eps", 1.0e-8f);
+    loss.logMean = j.at("log_mean").get<bool>();
+    loss.logDispersion = j.at("log_dispersion").get<bool>();
+    loss.eps = j.at("eps").get<float>();
     loss.predictionsTensor = mean;
     loss.dispersionTensor = dispersion;
     loss.labelsTensor = labels;

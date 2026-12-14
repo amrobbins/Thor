@@ -26,9 +26,8 @@
 // Run with THOR_CONVOLUTION_DIAGNOSTICS=1 to see each contest's chosen plan and score on stderr
 // ("[thor convolution] ... selected <plan> score_ms=...") before the repeat's row.
 //
-// 1773 times the contest's samples like the cuBLASLt contest's (batches of back-to-back executions behind a hold
-// kernel); before, each sample was one execution between its own new events and a synchronize, and measured the host
-// for small convolutions.
+// The contest's samples are timed like the cuBLASLt contest's (batches of back-to-back executions behind a hold
+// kernel); one execution between its own new events and a synchronize measured the host for small convolutions.
 //
 // Usage: thor_convolution_selection_benchmark [--repeats=N] [--case=NAME] [--dtypes=bf16,fp16,fp32]
 //            [--modes=fwd,bwd,dgrad,wgrad] [--no-gemm]

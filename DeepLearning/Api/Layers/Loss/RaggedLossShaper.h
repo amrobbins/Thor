@@ -24,7 +24,7 @@ class RaggedLossShaper : public MultiConnectionLayer {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedLossInput.isInitialized() && inputTensor == raggedLossInput.getOffsets())
+        if (raggedLossInput.isInitialized() && inputTensor == raggedLossInput.getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

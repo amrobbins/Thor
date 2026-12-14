@@ -142,7 +142,7 @@ class Activation : public Layer {
     int getConnectionType(Tensor connectingTensor) const override;
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getOffsets())
+        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
@@ -150,11 +150,10 @@ class Activation : public Layer {
     nlohmann::json architectureJson() const override;
     nlohmann::json serialize(thor_file::TarWriter& archiveWriter, Stream stream) const override { return architectureJson(); }
 
+    // A standalone activation layer: the concrete activation from deserializeTemplate(), then its graph tensors.
     static void deserialize(const nlohmann::json& j, Network* network);
+    // The concrete activation and its parameters, without graph tensors (also the form other layers embed).
     static std::shared_ptr<Activation> deserializeTemplate(const nlohmann::json& j);
-    using Deserializer = std::function<void(const nlohmann::json&, Network*)>;
-    static std::unordered_map<std::string, Deserializer>& get_registry();
-    static void register_layer(std::string name, Deserializer fn);
 
    protected:
     std::shared_ptr<ThorImplementation::Layer> stampExpressionBackedActivation(
@@ -163,9 +162,8 @@ class Activation : public Layer {
         bool inferenceOnly,
         std::shared_ptr<ThorImplementation::Layer> drivingLayer = nullptr) const;
 
-    // The version for a standalone ragged activation is defined by its concrete
-    // serialization grammar; different versions may encode different fields.
-    virtual std::optional<std::string> standaloneRaggedSchemaVersion() const { return std::nullopt; }
+    // The input dtype check a concrete activation's builder makes, repeated when a standalone layer is loaded.
+    virtual void validateStandaloneInputDataType(DataType dataType) const { (void)dataType; }
 
     uint64_t getExpressionBackedActivationMemRequirementInBytes(uint32_t batchSize) const;
     virtual Tensor standaloneOutputTensorForInput(const Tensor& inputTensor) const;

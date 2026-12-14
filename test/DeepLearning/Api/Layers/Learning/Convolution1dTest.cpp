@@ -49,12 +49,6 @@ uint64_t tensorNumel(const Impl::Tensor &tensor) {
     return n;
 }
 
-void synchronizeEvents(vector<Event> &events) {
-    for (Event &event : events)
-        event.synchronize();
-    events.clear();
-}
-
 void writeCpuFp32(Impl::Tensor &tensor, const vector<float> &values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensor.getDataType(), DataType::FP32);
@@ -280,7 +274,7 @@ void expectNearPrefix(const vector<float> &actual, const vector<float> &expected
 TEST(Convolution1dApi, DefaultsToValidPaddingAndOwnsRankThreeWeights) {
     Api::Network network("conv1dDefaults");
     Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({3, 16}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({16, 3}).dataType(DataType::FP16).build();
 
     Api::Convolution1d conv = Api::Convolution1d::Builder()
                                   .network(network)
@@ -290,7 +284,7 @@ TEST(Convolution1dApi, DefaultsToValidPaddingAndOwnsRankThreeWeights) {
                                   .build();
 
     ASSERT_TRUE(conv.isInitialized());
-    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{5, 14}));
+    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{14, 5}));  // channels last: [W_out, K]
     EXPECT_EQ(conv.getPaddingMode(), Api::Convolution1dPaddingMode::VALID);
     EXPECT_EQ(conv.getPaddingLeft(), 0u);
     EXPECT_EQ(conv.getPaddingRight(), 0u);
@@ -299,17 +293,17 @@ TEST(Convolution1dApi, DefaultsToValidPaddingAndOwnsRankThreeWeights) {
     const json arch = conv.architectureJson();
     EXPECT_EQ(arch.at("layer_type").get<string>(), "convolution_1d");
     EXPECT_EQ(arch.at("version").get<string>(), "1.0.0");
-    EXPECT_EQ(arch.at("data_layout").get<string>(), "NCW");
+    EXPECT_FALSE(arch.contains("data_layout"));  // channels last is the only layout
     EXPECT_EQ(arch.at("padding_mode").get<string>(), "valid");
     EXPECT_EQ(arch.at("groups").get<uint32_t>(), 1u);
     EXPECT_EQ(arch.at("compute_data_type").get<DataType>(), DataType::FP32);
-    EXPECT_EQ(arch.at("parameters").at("weights").at("shape"), json::array({5, 3, 3}));
+    EXPECT_EQ(arch.at("parameters").at("weights").at("shape"), json::array({5, 3, 3}));  // [K, R, C / groups]
 }
 
 TEST(Convolution1dApi, ExplicitTf32ComputeIsUserSelectableAndRequiresFp32Storage) {
     Api::Network network("conv1dTf32");
     Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({4, 16}).dataType(DataType::FP32).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({16, 4}).dataType(DataType::FP32).build();
 
     Api::Convolution1d conv = Api::Convolution1d::Builder()
                                   .network(network)
@@ -324,7 +318,7 @@ TEST(Convolution1dApi, ExplicitTf32ComputeIsUserSelectableAndRequiresFp32Storage
 
     Api::Network fp16Network("conv1dTf32RejectFp16");
     Api::NetworkInput fp16Input =
-        Api::NetworkInput::Builder().network(fp16Network).name("input").dimensions({4, 16}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(fp16Network).name("input").dimensions({16, 4}).dataType(DataType::FP16).build();
     EXPECT_THROW((void)Api::Convolution1d::Builder()
                      .network(fp16Network)
                      .featureInput(fp16Input.getFeatureOutput().value())
@@ -339,7 +333,7 @@ TEST(Convolution1dApi, ExplicitTf32ComputeIsUserSelectableAndRequiresFp32Storage
 TEST(Convolution1dApi, SameUpperAndCausalResolveStrideAndDilationAwarePadding) {
     Api::Network sameNetwork("conv1dSame");
     Api::NetworkInput sameInput =
-        Api::NetworkInput::Builder().network(sameNetwork).name("input").dimensions({2, 8}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(sameNetwork).name("input").dimensions({8, 2}).dataType(DataType::FP16).build();
     Api::Convolution1d same = Api::Convolution1d::Builder()
                                   .network(sameNetwork)
                                   .featureInput(sameInput.getFeatureOutput().value())
@@ -357,7 +351,7 @@ TEST(Convolution1dApi, SameUpperAndCausalResolveStrideAndDilationAwarePadding) {
 
     Api::Network causalNetwork("conv1dCausal");
     Api::NetworkInput causalInput =
-        Api::NetworkInput::Builder().network(causalNetwork).name("input").dimensions({2, 8}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(causalNetwork).name("input").dimensions({8, 2}).dataType(DataType::FP16).build();
     Api::Convolution1d causal = Api::Convolution1d::Builder()
                                     .network(causalNetwork)
                                     .featureInput(causalInput.getFeatureOutput().value())
@@ -377,7 +371,7 @@ TEST(Convolution1dApi, SameUpperAndCausalResolveStrideAndDilationAwarePadding) {
 TEST(Convolution1dApi, ExplicitPaddingUsesIndependentLeftAndRight) {
     Api::Network network("conv1dExplicit");
     Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({2, 11}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({11, 2}).dataType(DataType::FP16).build();
     Api::Convolution1d conv = Api::Convolution1d::Builder()
                                   .network(network)
                                   .featureInput(input.getFeatureOutput().value())
@@ -391,7 +385,7 @@ TEST(Convolution1dApi, ExplicitPaddingUsesIndependentLeftAndRight) {
     EXPECT_EQ(conv.getPaddingMode(), Api::Convolution1dPaddingMode::EXPLICIT);
     EXPECT_EQ(conv.getPaddingLeft(), 2u);
     EXPECT_EQ(conv.getPaddingRight(), 1u);
-    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{3, 5}));
+    EXPECT_EQ(conv.getFeatureOutput().value().getDimensions(), (vector<uint64_t>{5, 3}));  // [W_out, K]
     const json arch = conv.architectureJson();
     EXPECT_EQ(arch.at("padding_mode").get<string>(), "explicit");
     EXPECT_EQ(arch.at("padding_left").get<uint32_t>(), 2u);
@@ -404,7 +398,7 @@ TEST(Convolution1dApi, GroupedAndDepthwiseWeightsUsePerGroupInputChannels) {
     Api::NetworkInput groupedInput = Api::NetworkInput::Builder()
                                          .network(groupedNetwork)
                                          .name("input")
-                                         .dimensions({8, 16})
+                                         .dimensions({16, 8})
                                          .dataType(DataType::FP16)
                                          .build();
     Api::Convolution1d grouped = Api::Convolution1d::Builder()
@@ -418,13 +412,13 @@ TEST(Convolution1dApi, GroupedAndDepthwiseWeightsUsePerGroupInputChannels) {
     EXPECT_EQ(grouped.getGroups(), 4u);
     const json groupedArch = grouped.architectureJson();
     EXPECT_EQ(groupedArch.at("groups").get<uint32_t>(), 4u);
-    EXPECT_EQ(groupedArch.at("parameters").at("weights").at("shape"), json::array({12, 2, 3}));
+    EXPECT_EQ(groupedArch.at("parameters").at("weights").at("shape"), json::array({12, 3, 2}));  // [K, R, C / groups]
 
     Api::Network depthwiseNetwork("conv1dDepthwise");
     Api::NetworkInput depthwiseInput = Api::NetworkInput::Builder()
                                            .network(depthwiseNetwork)
                                            .name("input")
-                                           .dimensions({8, 16})
+                                           .dimensions({16, 8})
                                            .dataType(DataType::FP16)
                                            .build();
     Api::Convolution1d depthwise = Api::Convolution1d::Builder()
@@ -436,13 +430,13 @@ TEST(Convolution1dApi, GroupedAndDepthwiseWeightsUsePerGroupInputChannels) {
                                        .causalPadding()
                                        .noActivation()
                                        .build();
-    EXPECT_EQ(depthwise.architectureJson().at("parameters").at("weights").at("shape"), json::array({8, 1, 5}));
+    EXPECT_EQ(depthwise.architectureJson().at("parameters").at("weights").at("shape"), json::array({8, 5, 1}));
 }
 
 TEST(Convolution1dApi, RejectsInvalidGroupDivisibility) {
     Api::Network network("conv1dBadGroups");
     Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({6, 16}).dataType(DataType::FP16).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({16, 6}).dataType(DataType::FP16).build();
     EXPECT_THROW((void)Api::Convolution1d::Builder()
                      .network(network)
                      .featureInput(input.getFeatureOutput().value())
@@ -480,8 +474,8 @@ TEST(Convolution1dApi, RaggedBuilderPreservesCanonicalPartitionAndChangesOnlyCha
     ASSERT_TRUE(conv.getRaggedFeatureInput().has_value());
     ASSERT_TRUE(conv.getRaggedFeatureOutput().has_value());
     EXPECT_EQ(conv.getRaggedFeatureInput()->getValues(), input.getValues());
-    EXPECT_EQ(conv.getRaggedFeatureInput()->getOffsets(), input.getOffsets());
-    EXPECT_EQ(conv.getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(conv.getRaggedFeatureInput()->getRowPartitionToken(), input.getRowPartitionToken());
+    EXPECT_EQ(conv.getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(conv.getRaggedFeatureOutput()->getMaxValuesPerRow(), input.getMaxValuesPerRow());
     EXPECT_TRUE(conv.getRaggedFeatureOutput()->sharesPartitionWith(input));
     ASSERT_TRUE(conv.getRaggedFeatureOutput()->hasMaxValuesPerRow());
@@ -498,23 +492,23 @@ TEST(Convolution1dApi, RaggedBuilderPreservesCanonicalPartitionAndChangesOnlyCha
     EXPECT_TRUE(arch.at("use_ragged").get<bool>());
     // A ragged grouped convolution holds its weights as its GEMM by group reads them: [C_in, R * C_out / groups].
     EXPECT_EQ(arch.at("parameters").at("weights").at("shape"), json::array({8, 15}));
-    EXPECT_EQ(arch.at("row_partition").at("id").get<uint64_t>(), input.getOffsets().getId());
+    EXPECT_EQ(arch.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
     EXPECT_EQ(arch.at("inputs").at(0).at("dimensions"), json::array({17, 8}));
     EXPECT_EQ(arch.at("outputs").at(0).at("dimensions"), json::array({17, 12}));
 
     ASSERT_EQ(conv.getFeatureInputs().size(), 2u);
     EXPECT_EQ(conv.getFeatureInputs()[0], input.getValues());
-    EXPECT_EQ(conv.getFeatureInputs()[1], input.getOffsets());
+    EXPECT_EQ(conv.getFeatureInputs()[1], input.getRowPartitionToken());
     EXPECT_TRUE(conv.mustConnectAllInputsToDriveOutput());
     EXPECT_EQ(conv.getConnectionType(input.getValues()), 0);
-    EXPECT_EQ(conv.getConnectionType(input.getOffsets()), 1);
+    EXPECT_EQ(conv.getConnectionType(input.getRowPartitionToken()), 1);
     EXPECT_EQ(conv.getConnectionType(conv.getRaggedFeatureOutput()->getValues()), 0);
 
     conv.resetGraphTraversalState();
     conv.informThatInputConnectionMade(input.getValues());
     EXPECT_TRUE(conv.getOutputsFromInput(input.getValues()).empty());
-    conv.informThatInputConnectionMade(input.getOffsets());
-    const vector<Api::Tensor> ready = conv.getOutputsFromInput(input.getOffsets());
+    conv.informThatInputConnectionMade(input.getRowPartitionToken());
+    const vector<Api::Tensor> ready = conv.getOutputsFromInput(input.getRowPartitionToken());
     ASSERT_EQ(ready.size(), 1u);
     EXPECT_EQ(ready[0], conv.getRaggedFeatureOutput()->getValues());
 }
@@ -564,12 +558,12 @@ TEST(Convolution1dApi, RaggedDeserializeRebuildsTheLayerFromItsInputAndRowPartit
               (vector<uint64_t>{42, 8}));
 }
 
-TEST(Convolution1dApi, U7LogicalRaggedConvolutionPlacesIndependentlyAtTwoBatchSizes) {
+TEST(Convolution1dApi, LogicalRaggedConvolutionPlacesIndependentlyAtTwoBatchSizes) {
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0)
         GTEST_SKIP() << "CUDA required to verify physical ragged convolution stamping.";
 
-    Api::Network network("ragged_conv_u7_two_placements");
+    Api::Network network("ragged_conv_logical_two_placements");
     Api::RaggedTensor input = Api::RaggedNetworkInput::Builder()
                                   .network(network)
                                   .name("tokens")
@@ -592,11 +586,9 @@ TEST(Convolution1dApi, U7LogicalRaggedConvolutionPlacesIndependentlyAtTwoBatchSi
         .inputTensor(conv.getRaggedFeatureOutput().value())
         .build();
     for (uint32_t b : {2u, 7u}) {
-        vector<Event> events;
         // This checks inference stamping at independent placements, not
         // training; no weight optimizer is configured for this network.
-        const auto placed = network.place(b, events, true, {0}, 1);
-        synchronizeEvents(events);
+        const auto placed = network.place(b, true, {0}, 1);
         ASSERT_NE(placed, nullptr);
         auto physical = std::dynamic_pointer_cast<Impl::RaggedCustomLayer>(
             placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(conv.getId()));
@@ -788,7 +780,7 @@ TEST(Convolution1dApi, RaggedGroupedAndDepthwiseWeightGeometryUsesTrailingChanne
               (vector<uint64_t>{40, 8}));
     EXPECT_EQ(depthwise.getRaggedFeatureOutput()->getDescriptorForPlacement(7).getValuesDimensions(),
               (vector<uint64_t>{140, 8}));
-    EXPECT_EQ(depthwise.getRaggedFeatureOutput()->getOffsets(), depthwiseInput.getOffsets());
+    EXPECT_EQ(depthwise.getRaggedFeatureOutput()->getRowPartitionToken(), depthwiseInput.getRowPartitionToken());
     EXPECT_EQ(depthwise.getRaggedFeatureOutput()->getMaxValuesPerRow(), 20u);
 }
 
@@ -821,7 +813,7 @@ TEST(Convolution1dApi, RaggedPublicLayerLowersToQualifiedCausalBackendForwardAnd
                                          .build();
     Api::GradientRivet inputRivet =
         Api::GradientRivet::Builder().network(network).tensor(networkInput.getValues()).build();
-    Api::RaggedTensor raggedInput(inputRivet.getFeatureOutput().value(), networkInput.getOffsets(), maxValuesPerRow);
+    Api::RaggedTensor raggedInput(inputRivet.getFeatureOutput().value(), networkInput.getRowPartitionToken(), maxValuesPerRow);
 
     Api::Convolution1d conv = Api::Convolution1d::Builder()
                                   .network(network)
@@ -853,9 +845,7 @@ TEST(Convolution1dApi, RaggedPublicLayerLowersToQualifiedCausalBackendForwardAnd
                                         .build();
     (void)sgd;
 
-    vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork &stamped = placed->getStampedNetwork(0);
     auto physicalValuesInput = stamped.getNamedInput("tokens.values");
@@ -1040,7 +1030,7 @@ TEST(Convolution1dApi, RaggedSerializationRoundTripPreservesExactCapacityContrac
         EXPECT_EQ(before.at("version").get<string>(), "1.0.0");
         EXPECT_TRUE(before.at("use_ragged").get<bool>());
         EXPECT_EQ(before.at("compute_data_type").get<DataType>(), DataType::TF32);
-        EXPECT_EQ(before.at("row_partition").at("id").get<uint64_t>(), input.getOffsets().getId());
+        EXPECT_EQ(before.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
         EXPECT_FALSE(before.contains("ragged_input"));
         EXPECT_FALSE(before.contains("ragged_output"));
 
@@ -1063,7 +1053,7 @@ TEST(Convolution1dApi, RaggedSerializationRoundTripPreservesExactCapacityContrac
         EXPECT_TRUE(loadedConv->getHasBias());
         EXPECT_EQ(loadedConv->getRaggedFeatureInput()->getValuesDimensions(), (vector<uint64_t>{48, 8}));
         EXPECT_EQ(loadedConv->getRaggedFeatureOutput()->getValuesDimensions(), (vector<uint64_t>{48, 12}));
-        EXPECT_EQ(loadedConv->getRaggedFeatureInput()->getOffsets(), loadedConv->getRaggedFeatureOutput()->getOffsets());
+        EXPECT_EQ(loadedConv->getRaggedFeatureInput()->getRowPartitionToken(), loadedConv->getRaggedFeatureOutput()->getRowPartitionToken());
         EXPECT_EQ(loadedConv->getRaggedFeatureInput()->getValuesDimensions().front(), 48u);
         EXPECT_EQ(loadedConv->getRaggedFeatureInput()->getOffsetsDimensions(), (vector<uint64_t>{1}));
         ASSERT_TRUE(loadedConv->getRaggedFeatureInput()->hasMaxValuesPerRow());
@@ -1143,9 +1133,7 @@ TEST(Convolution1dApi, RaggedPlacedSaveLoadRestoresStateAndTrainingExecution) {
             .momentum(0.0f)
             .build();
 
-        vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false, {0}, 1);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false, {0}, 1);
         ASSERT_NE(placed, nullptr);
         Impl::StampedNetwork &stamped = placed->getStampedNetwork(0);
         auto physicalConv = std::dynamic_pointer_cast<Impl::RaggedCustomLayer>(stamped.getPhysicalLayerFromApiLayer(conv.getId()));
@@ -1196,13 +1184,11 @@ TEST(Convolution1dApi, RaggedPlacedSaveLoadRestoresStateAndTrainingExecution) {
         ASSERT_TRUE(loadedConv->getUseRagged());
         ASSERT_TRUE(loadedConv->getRaggedFeatureInput().has_value());
         ASSERT_TRUE(loadedConv->getRaggedFeatureOutput().has_value());
-        EXPECT_EQ(loadedConv->getRaggedFeatureInput()->getOffsets(), loadedConv->getRaggedFeatureOutput()->getOffsets());
+        EXPECT_EQ(loadedConv->getRaggedFeatureInput()->getRowPartitionToken(), loadedConv->getRaggedFeatureOutput()->getRowPartitionToken());
         EXPECT_EQ(loadedConv->getRaggedFeatureInput()->getMaxValuesPerRow(), maxValuesPerRow);
         EXPECT_EQ(loadedConv->getRaggedFeatureOutput()->getMaxValuesPerRow(), maxValuesPerRow);
 
-        vector<Event> loadedInitDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> loadedPlaced = loadedNetwork.place(batchSize, loadedInitDoneEvents, false, {0}, 1);
-        synchronizeEvents(loadedInitDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> loadedPlaced = loadedNetwork.place(batchSize, false, {0}, 1);
         ASSERT_NE(loadedPlaced, nullptr);
         Impl::StampedNetwork &loadedStamped = loadedPlaced->getStampedNetwork(0);
         auto loadedPhysicalConv =
@@ -1266,8 +1252,8 @@ vector<float> rampValues(uint64_t count, float scale, uint64_t period, uint64_t 
 }
 
 // One training step of a depthwise convolution with bias and GELU: the forward values, dX, and the weights and biases
-// after one SGD step. Each row is one sequence: dense rows are (n, c) of [N, C, W] (element stride 1); ragged rows are
-// the rows of the partition (element stride C). `position` maps (row, output index, tap) to the input index or -1.
+// after one SGD step. Each row is one sequence: dense rows are the n of [N, W, C]; ragged rows are the rows of the
+// partition (both channels last). `position` maps (row, output index, tap) to the input index or -1.
 struct DepthwiseStepReference {
     vector<float> y, dx, dw, db;
 };
@@ -1302,10 +1288,18 @@ DepthwiseStepReference depthwiseGeluReference(const vector<float> &x,
             vector<float>(db.begin(), db.end())};
 }
 
-void expectSgdStep(const vector<float> &actual, const vector<float> &before, const vector<float> &gradient, float step, const char *what) {
+// `relative` is of the step. An FP32 convolution on cuDNN may compute on TF32 tensor cores, which the looser pair the
+// cuDNN cases pass allows for.
+void expectSgdStep(const vector<float> &actual,
+                   const vector<float> &before,
+                   const vector<float> &gradient,
+                   float step,
+                   const char *what,
+                   float relative = 1e-4f,
+                   float absolute = 1e-6f) {
     ASSERT_EQ(actual.size(), before.size()) << what;
     for (size_t i = 0; i < before.size(); ++i)
-        EXPECT_NEAR(actual[i], before[i] - step * gradient[i], 1e-6f + 1e-4f * std::fabs(step * gradient[i])) << what << " " << i;
+        EXPECT_NEAR(actual[i], before[i] - step * gradient[i], absolute + relative * std::fabs(step * gradient[i])) << what << " " << i;
 }
 
 }  // namespace
@@ -1314,7 +1308,7 @@ TEST(Convolution1dApi, RuleTSendsDepthwiseConvolutionsToTheDirectKernel) {
     auto dense = [](uint64_t channels, uint64_t outputs, uint64_t groups, uint32_t filterWidth, auto configure) {
         Api::Network network("conv1d_rule_t");
         Api::NetworkInput input =
-            Api::NetworkInput::Builder().network(network).name("input").dimensions({channels, 40}).dataType(DataType::BF16).build();
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({160, channels}).dataType(DataType::BF16).build();
         Api::Convolution1d::Builder builder;
         builder.network(network)
             .featureInput(input.getFeatureOutput().value())
@@ -1326,30 +1320,40 @@ TEST(Convolution1dApi, RuleTSendsDepthwiseConvolutionsToTheDirectKernel) {
         return builder.build().usesDirectKernel();
     };
     const auto keep = [](Api::Convolution1d::Builder &b) { b.causalPadding(); };
+    const uint32_t widest = ThorImplementation::DirectConv1d::kMaxWideKernelWidth;
+    const uint32_t unkept = ThorImplementation::DirectConv1d::kChannelsLastUnkeptMaxTaps;
+    // Dense: depthwise at stride 1 with a padding that keeps the width, to the wide kernels' limit.
     EXPECT_TRUE(dense(8, 8, 8, 4, keep));                                                   // GELU, the default
     EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().noActivation(); }));
     EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().activation(Api::Relu::Builder().build()); }));
     EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().noActivation().epilogue(Api::Convolution1d::epilogueInput().relu()); }));
-    EXPECT_TRUE(dense(8, 8, 8, 3, [](auto &b) { b.stride(2).dilation(3).samePadding(); }));
+    EXPECT_TRUE(dense(8, 8, 8, 3, [](auto &b) { b.dilation(3).samePadding(); }));
     EXPECT_TRUE(dense(8, 8, 8, 64, keep));
-    EXPECT_FALSE(dense(8, 8, 8, 65, keep));                                                 // wider than the kernels take
+    EXPECT_TRUE(dense(8, 8, 8, 65, keep));                                                  // the wide kernels
+    EXPECT_TRUE(dense(8, 8, 8, widest, keep));
+    EXPECT_FALSE(dense(8, 8, 8, widest + 1, keep));                                         // wider than the kernels take
     EXPECT_FALSE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().activation(Api::Softmax::Builder().build()); }));  // not pointwise
-    // Small groups, dense: up to 8 channels a group in and out and 28 taps (the larger channel count times the width).
-    EXPECT_TRUE(dense(8, 8, 4, 4, keep));                                                   // 2 in, 2 out, 4 taps wide
-    EXPECT_TRUE(dense(8, 8, 2, 3, keep));                                                   // 4 in, 4 out, 3 wide
-    EXPECT_TRUE(dense(8, 8, 2, 7, keep));                                                   // 4 in, 4 out, 7 wide: 28
-    EXPECT_TRUE(dense(8, 16, 8, 4, keep));                                                  // a depth multiplier: 1 in, 2 out
-    EXPECT_TRUE(dense(8, 2, 2, 3, keep));                                                   // a reduction: 4 in, 1 out
-    EXPECT_TRUE(dense(8, 8, 4, 14, keep));                                                  // 2 in, 2 out, 14 wide: 28
-    EXPECT_FALSE(dense(8, 8, 2, 8, keep));                                                  // 4 in, 4 out, 8 wide: 32
-    EXPECT_FALSE(dense(8, 8, 4, 15, keep));                                                 // 2 in, 2 out, 15 wide: 30
-    EXPECT_TRUE(dense(8, 8, 1, 3, keep));                                                   // 8 in, 8 out, 3 wide: 24
-    EXPECT_TRUE(dense(8, 40, 8, 4, keep));                                                  // 1 in, 5 out
-    EXPECT_FALSE(dense(8, 8, 1, 4, keep));                                                  // 8 in, 8 out, 4 wide: 32
-    EXPECT_FALSE(dense(8, 16, 1, 1, keep));                                                 // 16 out a group
-    EXPECT_FALSE(dense(16, 16, 1, 1, keep));                                                // 16 in a group
-    EXPECT_FALSE(dense(8, 72, 8, 3, keep));                                                 // 9 out a group
-    EXPECT_FALSE(dense(8, 8, 8, 4, [](auto &b) { b.padding(4, 0); }));                      // more padding than taps
+    // Dense at a stride or with a width that changes: the dense kernels, up to the taps their backward holds and where
+    // the stride and the dilation share no factor.
+    EXPECT_TRUE(dense(8, 8, 8, 3, [](auto &b) { b.stride(2).dilation(3).samePadding(); }));
+    EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.stride(2).causalPadding(); }));
+    EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.validPadding(); }));                      // the rows shorten
+    EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.padding(3, 1); }));                       // one value longer
+    EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.padding(1, 1); }));                       // one value shorter
+    EXPECT_TRUE(dense(8, 8, 8, unkept, [](auto &b) { b.stride(3).validPadding(); }));
+    EXPECT_FALSE(dense(8, 8, 8, unkept + 1, [](auto &b) { b.validPadding(); }));            // wider than the dense backward holds: cuDNN's
+    EXPECT_FALSE(dense(8, 8, 8, unkept + 1, [](auto &b) { b.stride(2).samePadding(); }));
+    EXPECT_FALSE(dense(8, 8, 8, 3, [](auto &b) { b.stride(2).dilation(2).samePadding(); }));  // a common factor: cuDNN's
+    EXPECT_FALSE(dense(8, 8, 8, 3, [](auto &b) { b.stride(6).dilation(4).validPadding(); }));
+    EXPECT_FALSE(dense(8, 8, 8, 4, [](auto &b) { b.padding(4, 0); }));                      // padding past the filter's reach
+    EXPECT_FALSE(dense(8, 8, 8, 4, [](auto &b) { b.padding(1, 5); }));
+    // Every other group count is cuDNN's.
+    EXPECT_FALSE(dense(8, 8, 4, 4, keep));                                                  // 2 in, 2 out a group
+    EXPECT_FALSE(dense(8, 8, 2, 3, keep));                                                  // 4 in, 4 out
+    EXPECT_FALSE(dense(8, 16, 8, 4, keep));                                                 // a depth multiplier: 1 in, 2 out
+    EXPECT_FALSE(dense(8, 2, 2, 3, keep));                                                  // a reduction: 4 in, 1 out
+    EXPECT_FALSE(dense(8, 8, 1, 3, keep));                                                  // channel mixing
+    EXPECT_FALSE(dense(16, 16, 1, 1, keep));
 
     auto ragged = [](uint64_t outputs, uint64_t groups, auto configure) {
         Api::Network network("ragged_conv1d_rule_t");
@@ -1382,7 +1386,7 @@ TEST(Convolution1dApi, RuleTSendsDepthwiseConvolutionsToTheDirectKernel) {
     EXPECT_EQ(sameGrouped.getPaddingRight(), 5u);
 }
 
-TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
+TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernelOrTheLibrary) {
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0)
         GTEST_SKIP() << "CUDA device required.";
@@ -1390,18 +1394,26 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
     constexpr uint32_t batchSize = 3;
     constexpr uint64_t channels = 8, width = 37, kernelWidth = 4;
     constexpr float learningRate = 0.01f;
+    // Stride 1 keeping the width runs on the direct kernels, and so does a stride or a padding that changes the width
+    // where the stride and the dilation share no factor; where they share one, cuDNN (checked to TF32 accuracy).
     struct Case {
         const char *name;
         uint32_t stride, dilation;
         Api::Convolution1dPaddingMode mode;
+        bool direct;
     };
-    for (const Case &geometry : {Case{"causal", 1, 1, Api::Convolution1dPaddingMode::CAUSAL},
-                                 Case{"same dilation 2", 1, 2, Api::Convolution1dPaddingMode::SAME_UPPER},
-                                 Case{"valid stride 2", 2, 1, Api::Convolution1dPaddingMode::VALID}}) {
+    for (const Case &geometry : {Case{"causal", 1, 1, Api::Convolution1dPaddingMode::CAUSAL, true},
+                                 Case{"same dilation 2", 1, 2, Api::Convolution1dPaddingMode::SAME_UPPER, true},
+                                 Case{"valid stride 2", 2, 1, Api::Convolution1dPaddingMode::VALID, true},
+                                 Case{"valid", 1, 1, Api::Convolution1dPaddingMode::VALID, true},
+                                 Case{"same stride 2", 2, 1, Api::Convolution1dPaddingMode::SAME_UPPER, true},
+                                 Case{"causal stride 3 dilation 2", 3, 2, Api::Convolution1dPaddingMode::CAUSAL, true},
+                                 Case{"valid stride 2 dilation 2", 2, 2, Api::Convolution1dPaddingMode::VALID, false}}) {
         SCOPED_TRACE(geometry.name);
-        Api::Network network(string("dense_depthwise_direct_") + geometry.name);
+        const float tolerance = geometry.direct ? 2e-5f : 2e-3f;
+        Api::Network network(string("dense_depthwise_") + geometry.name);
         Api::NetworkInput networkInput =
-            Api::NetworkInput::Builder().network(network).name("input").dimensions({channels, width}).dataType(DataType::FP32).build();
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({width, channels}).dataType(DataType::FP32).build();
         Api::GradientRivet inputRivet =
             Api::GradientRivet::Builder().network(network).tensor(networkInput.getFeatureOutput().value()).build();
         Api::Convolution1d::Builder builder;
@@ -1420,7 +1432,8 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
         else
             builder.validPadding();
         Api::Convolution1d conv = builder.build();
-        ASSERT_TRUE(conv.usesDirectKernel());
+        ASSERT_EQ(conv.usesDirectKernel(), geometry.direct);
+        ASSERT_EQ(conv.getWeightsShape(), (vector<uint64_t>{channels, kernelWidth, 1}));
         Api::GradientRivet outputRivet =
             Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
         Api::NetworkOutput output = Api::NetworkOutput::Builder()
@@ -1431,9 +1444,7 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
                                         .build();
         (void)Api::Sgd::Builder().network(network).initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
 
-        vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
         ASSERT_NE(placed, nullptr);
         Impl::StampedNetwork &stamped = placed->getStampedNetwork(0);
         auto physicalInput = stamped.getNamedInput("input");
@@ -1445,11 +1456,12 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
         auto trainable = std::dynamic_pointer_cast<Impl::TrainableLayer>(physicalConv);
         ASSERT_NE(trainable, nullptr);
 
-        const uint64_t outputWidth = conv.getFeatureOutput().value().getDimensions()[1];
-        const vector<float> weights = rampValues(channels * kernelWidth, 0.07f, 9, 1);
+        const uint64_t outputWidth = conv.getFeatureOutput().value().getDimensions()[0];
+        ASSERT_EQ(conv.getFeatureOutput().value().getDimensions()[1], channels);
+        const vector<float> weights = rampValues(channels * kernelWidth, 0.07f, 9, 1);  // [C, R, 1]
         const vector<float> biases = rampValues(channels, 0.05f, 5, 2);
-        const vector<float> x = rampValues(batchSize * channels * width, 0.09f, 13, 3);
-        const vector<float> dy = rampValues(batchSize * channels * outputWidth, 0.06f, 11, 4);
+        const vector<float> x = rampValues(batchSize * width * channels, 0.09f, 13, 3);
+        const vector<float> dy = rampValues(batchSize * outputWidth * channels, 0.06f, 11, 4);
 
         Stream stream = trainable->getStreams()[0];
         ASSERT_TRUE(trainable->getGradientUpdateStream().has_value());
@@ -1458,7 +1470,7 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
         setParameterFp32(trainable->getParameter("biases"), biases, stream);
         stream.synchronize();
 
-        Impl::Tensor xHost(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchSize, channels, width}));
+        Impl::Tensor xHost(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchSize, width, channels}));
         writeCpuFp32(xHost, x);
         physicalInput->forward(xHost, false, batchSize);
         physicalOutput->getOutputReadyEvent().synchronize();
@@ -1474,14 +1486,14 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
                             for (uint64_t k = 0; k < kernelWidth; ++k) {
                                 const int64_t p = static_cast<int64_t>(o * spatial.stride) - spatial.pre_padding +
                                                   static_cast<int64_t>(k * spatial.dilation);
-                                taps[k] = p >= 0 && p < static_cast<int64_t>(width) ? static_cast<int64_t>((n * channels + c) * width + p) : -1;
+                                taps[k] = p >= 0 && p < static_cast<int64_t>(width) ? static_cast<int64_t>((n * width + p) * channels + c) : -1;
                             }
-                            visit((n * channels + c) * outputWidth + o, c, taps);
+                            visit((n * outputWidth + o) * channels + c, c, taps);
                         }
                     }
                 }
             });
-        expectNearPrefix(readCpuFp32(physicalOutput->getFeatureOutput().value()), expected.y, expected.y.size(), 2e-5f);
+        expectNearPrefix(readCpuFp32(physicalOutput->getFeatureOutput().value()), expected.y, expected.y.size(), tolerance);
 
         Impl::Tensor errorInput = trainable->getErrorInputs()[0].value();
         Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
@@ -1491,12 +1503,13 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernel) {
         gradientStream.synchronize();
         stream.synchronize();
 
-        expectNearPrefix(readCpuFp32(copyToCpu(trainable->getErrorOutputs()[0].value(), stream)), expected.dx, expected.dx.size(), 2e-5f);
+        expectNearPrefix(readCpuFp32(copyToCpu(trainable->getErrorOutputs()[0].value(), stream)), expected.dx, expected.dx.size(), tolerance);
         const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
+        const float relative = geometry.direct ? 1e-4f : 4e-3f, absolute = geometry.direct ? 1e-6f : 3e-5f;
         expectSgdStep(readCpuFp32(copyToCpu(trainable->getParameter("weights")->getStorage().value(), gradientStream)),
-                      weights, expected.dw, step, "weights");
+                      weights, expected.dw, step, "weights", relative, absolute);
         expectSgdStep(readCpuFp32(copyToCpu(trainable->getParameter("biases")->getStorage().value(), gradientStream)),
-                      biases, expected.db, step, "biases");
+                      biases, expected.db, step, "biases", relative, absolute);
     }
 }
 
@@ -1512,7 +1525,7 @@ TEST(Convolution1dApi, TheStampedPlansAreTheOnesTheLayerRuns) {
     constexpr uint64_t channels = 8, width = 37, kernelWidth = 4;
     Api::Network network("conv1d_stamped_plans_for_diagnostics");
     Api::NetworkInput networkInput =
-        Api::NetworkInput::Builder().network(network).name("input").dimensions({channels, width}).dataType(DataType::FP32).build();
+        Api::NetworkInput::Builder().network(network).name("input").dimensions({width, channels}).dataType(DataType::FP32).build();
     Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(networkInput.getFeatureOutput().value()).build();
     Api::Convolution1d conv = Api::Convolution1d::Builder()
                                   .network(network)
@@ -1534,9 +1547,7 @@ TEST(Convolution1dApi, TheStampedPlansAreTheOnesTheLayerRuns) {
     // A learning rate that leaves the weights as they are, so the backward can be replayed after the layer's.
     (void)Api::Sgd::Builder().network(network).initialLearningRate(1e-20f).decay(0.0f).momentum(0.0f).build();
 
-    vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork &stamped = placed->getStampedNetwork(0);
     auto physicalInput = stamped.getNamedInput("input");
@@ -1547,7 +1558,7 @@ TEST(Convolution1dApi, TheStampedPlansAreTheOnesTheLayerRuns) {
     ASSERT_NE(physicalOutput, nullptr);
 
     Stream stream = physicalConv->getStreams()[0];
-    Impl::Tensor xHost(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchSize, channels, width}));
+    Impl::Tensor xHost(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchSize, width, channels}));
     writeCpuFp32(xHost, rampValues(batchSize * channels * width, 0.09f, 13, 3));
     physicalInput->forward(xHost, false, batchSize);
     physicalOutput->getOutputReadyEvent().synchronize();
@@ -1610,7 +1621,7 @@ TEST(Convolution1dApi, RaggedDepthwiseCausalAndSameTrainOnTheDirectKernel) {
                                              .maxValuesPerRow(maxValuesPerRow)
                                              .build();
         Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(networkInput.getValues()).build();
-        Api::RaggedTensor raggedInput(inputRivet.getFeatureOutput().value(), networkInput.getOffsets(), maxValuesPerRow);
+        Api::RaggedTensor raggedInput(inputRivet.getFeatureOutput().value(), networkInput.getRowPartitionToken(), maxValuesPerRow);
         Api::Convolution1d::Builder builder;
         builder.network(network)
             .featureInput(raggedInput)
@@ -1637,9 +1648,7 @@ TEST(Convolution1dApi, RaggedDepthwiseCausalAndSameTrainOnTheDirectKernel) {
                                         .build();
         (void)Api::Sgd::Builder().network(network).initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
 
-        vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
         ASSERT_NE(placed, nullptr);
         Impl::StampedNetwork &stamped = placed->getStampedNetwork(0);
         auto physicalValuesInput = stamped.getNamedInput("tokens.values");
@@ -1738,7 +1747,10 @@ TEST(Convolution1dApi, RaggedSamePaddingIsRecordedInTheArchitecture) {
     EXPECT_TRUE(arch.at("use_ragged").get<bool>());
 }
 
-TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
+// Dense convolutions that are not the direct kernels' (groups of several channels, channel mixing, a stride) run on cuDNN
+// through Expression::conv1d, channels last: x [N, W, C], weights [K, R, C / groups], y [N, W_out, K]. Checked to TF32
+// accuracy.
+TEST(Convolution1dApi, DenseGroupedAndMixingTrainOnTheLibrary) {
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0)
         GTEST_SKIP() << "CUDA device required.";
@@ -1762,11 +1774,11 @@ TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
         SCOPED_TRACE(c.name);
         const uint64_t kernelWidth = c.kernelWidth;
         const uint64_t cg = c.inputChannels / c.groups, m = c.outputChannels / c.groups;
-        Api::Network network(string("dense_grouped_direct_") + c.name);
+        Api::Network network(string("dense_grouped_library_") + c.name);
         Api::NetworkInput networkInput = Api::NetworkInput::Builder()
                                              .network(network)
                                              .name("input")
-                                             .dimensions({c.inputChannels, width})
+                                             .dimensions({width, c.inputChannels})
                                              .dataType(DataType::FP32)
                                              .build();
         Api::GradientRivet inputRivet =
@@ -1784,7 +1796,8 @@ TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
         else
             builder.causalPadding();
         Api::Convolution1d conv = builder.build();
-        ASSERT_TRUE(conv.usesDirectKernel());
+        ASSERT_FALSE(conv.usesDirectKernel());
+        ASSERT_EQ(conv.getWeightsShape(), (vector<uint64_t>{c.outputChannels, c.kernelWidth, cg}));
         Api::GradientRivet outputRivet =
             Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
         Api::NetworkOutput output = Api::NetworkOutput::Builder()
@@ -1795,9 +1808,7 @@ TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
                                         .build();
         (void)Api::Sgd::Builder().network(network).initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
 
-        vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
         ASSERT_NE(placed, nullptr);
         Impl::StampedNetwork &stamped = placed->getStampedNetwork(0);
         auto physicalInput = stamped.getNamedInput("input");
@@ -1807,7 +1818,8 @@ TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
         ASSERT_NE(trainable, nullptr);
         ASSERT_NE(physicalOutput, nullptr);
 
-        const uint64_t outputWidth = conv.getFeatureOutput().value().getDimensions()[1];
+        const uint64_t outputWidth = conv.getFeatureOutput().value().getDimensions()[0];
+        ASSERT_EQ(conv.getFeatureOutput().value().getDimensions()[1], c.outputChannels);
         const int64_t pre = conv.getPaddingLeft();
         const vector<float> weights = rampValues(c.outputChannels * cg * kernelWidth, 0.07f, 9, 1);
         const vector<float> biases = rampValues(c.outputChannels, 0.05f, 5, 2);
@@ -1821,7 +1833,7 @@ TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
         setParameterFp32(trainable->getParameter("biases"), biases, stream);
         stream.synchronize();
 
-        Impl::Tensor xHost(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchSize, c.inputChannels, width}));
+        Impl::Tensor xHost(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchSize, width, c.inputChannels}));
         writeCpuFp32(xHost, x);
         physicalInput->forward(xHost, false, batchSize);
         physicalOutput->getOutputReadyEvent().synchronize();
@@ -1832,16 +1844,19 @@ TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
             for (uint64_t co = 0; co < c.outputChannels; ++co) {
                 for (uint64_t o = 0; o < outputWidth; ++o) {
                     const auto position = [&](uint64_t k) { return static_cast<int64_t>(o * c.stride) - pre + static_cast<int64_t>(k); };
-                    const auto inputRow = [&](uint64_t ci) { return (n * c.inputChannels + co / m * cg + ci) * width; };
+                    const auto inputAt = [&](uint64_t ci, int64_t p) {
+                        return (n * width + static_cast<uint64_t>(p)) * c.inputChannels + co / m * cg + ci;
+                    };
+                    const auto weightAt = [&](uint64_t ci, uint64_t k) { return (co * kernelWidth + k) * cg + ci; };
                     double z = biases[co];
                     for (uint64_t ci = 0; ci < cg; ++ci) {
                         for (uint64_t k = 0; k < kernelWidth; ++k) {
                             const int64_t p = position(k);
                             if (p >= 0 && p < static_cast<int64_t>(width))
-                                z += static_cast<double>(weights[(co * cg + ci) * kernelWidth + k]) * x[inputRow(ci) + p];
+                                z += static_cast<double>(weights[weightAt(ci, k)]) * x[inputAt(ci, p)];
                         }
                     }
-                    const uint64_t out = (n * c.outputChannels + co) * outputWidth + o;
+                    const uint64_t out = (n * outputWidth + o) * c.outputChannels + co;
                     y[out] = geluValue(z);
                     const double dz = dy[out] * geluDerivative(z);
                     db[co] += dz;
@@ -1850,15 +1865,15 @@ TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
                             const int64_t p = position(k);
                             if (p < 0 || p >= static_cast<int64_t>(width))
                                 continue;
-                            dw[(co * cg + ci) * kernelWidth + k] += dz * x[inputRow(ci) + p];
-                            dx[inputRow(ci) + p] += dz * weights[(co * cg + ci) * kernelWidth + k];
+                            dw[weightAt(ci, k)] += dz * x[inputAt(ci, p)];
+                            dx[inputAt(ci, p)] += dz * weights[weightAt(ci, k)];
                         }
                     }
                 }
             }
         }
         const auto asFloat = [](const vector<double> &values) { return vector<float>(values.begin(), values.end()); };
-        expectNearPrefix(readCpuFp32(physicalOutput->getFeatureOutput().value()), asFloat(y), y.size(), 2e-5f);
+        expectNearPrefix(readCpuFp32(physicalOutput->getFeatureOutput().value()), asFloat(y), y.size(), 2e-3f);
 
         Impl::Tensor errorInput = trainable->getErrorInputs()[0].value();
         Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
@@ -1868,12 +1883,12 @@ TEST(Convolution1dApi, DenseSmallGroupsTrainOnTheDirectKernel) {
         gradientStream.synchronize();
         stream.synchronize();
 
-        expectNearPrefix(readCpuFp32(copyToCpu(trainable->getErrorOutputs()[0].value(), stream)), asFloat(dx), dx.size(), 2e-5f);
+        expectNearPrefix(readCpuFp32(copyToCpu(trainable->getErrorOutputs()[0].value(), stream)), asFloat(dx), dx.size(), 2e-3f);
         const float step = learningRate / (static_cast<float>(batchSize) * Impl::Loss::getLossScalingFactor());
         expectSgdStep(readCpuFp32(copyToCpu(trainable->getParameter("weights")->getStorage().value(), gradientStream)),
-                      weights, asFloat(dw), step, "weights");
+                      weights, asFloat(dw), step, "weights", 4e-3f, 3e-5f);
         expectSgdStep(readCpuFp32(copyToCpu(trainable->getParameter("biases")->getStorage().value(), gradientStream)),
-                      biases, asFloat(db), step, "biases");
+                      biases, asFloat(db), step, "biases", 4e-3f, 3e-5f);
     }
 }
 
@@ -2040,7 +2055,7 @@ TEST(Convolution1dApi, RaggedChannelMixingUsesTheGemmWithItsWeightsInTheGemmsLay
         // A dense convolution is not one, whatever its groups.
         Api::Network network("dense_conv1d_no_mixing_gemm");
         Api::NetworkInput input =
-            Api::NetworkInput::Builder().network(network).name("input").dimensions({8, 40}).dataType(DataType::FP32).build();
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({40, 8}).dataType(DataType::FP32).build();
         const Api::Convolution1d dense = Api::Convolution1d::Builder()
                                              .network(network)
                                              .featureInput(input.getFeatureOutput().value())
@@ -2049,7 +2064,7 @@ TEST(Convolution1dApi, RaggedChannelMixingUsesTheGemmWithItsWeightsInTheGemmsLay
                                              .causalPadding()
                                              .build();
         EXPECT_FALSE(dense.usesMixingGemm());
-        EXPECT_EQ(dense.getWeightsShape(), (vector<uint64_t>{12, 8, 4}));
+        EXPECT_EQ(dense.getWeightsShape(), (vector<uint64_t>{12, 4, 8}));  // [K, R, C / groups]
     }
     {
         // The architecture rebuilds the layer with its weights in the same layout, and an archive that holds them as
@@ -2111,7 +2126,7 @@ TEST(Convolution1dApi, RaggedChannelMixingCausalAndSameTrainOnTheGemmAndFold) {
                                                  .maxValuesPerRow(maxValuesPerRow)
                                                  .build();
             Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(networkInput.getValues()).build();
-            Api::RaggedTensor raggedInput(inputRivet.getFeatureOutput().value(), networkInput.getOffsets(), maxValuesPerRow);
+            Api::RaggedTensor raggedInput(inputRivet.getFeatureOutput().value(), networkInput.getRowPartitionToken(), maxValuesPerRow);
             Api::Convolution1d::Builder builder;
             builder.network(network)
                 .featureInput(raggedInput)
@@ -2138,9 +2153,7 @@ TEST(Convolution1dApi, RaggedChannelMixingCausalAndSameTrainOnTheGemmAndFold) {
                                             .build();
             (void)Api::Sgd::Builder().network(network).initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
 
-            vector<Event> initDoneEvents;
-            std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-            synchronizeEvents(initDoneEvents);
+            std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
             ASSERT_NE(placed, nullptr);
             Impl::StampedNetwork &stamped = placed->getStampedNetwork(0);
             auto physicalValuesInput = stamped.getNamedInput("tokens.values");
@@ -2245,9 +2258,7 @@ TEST(Convolution1dApi, RaggedChannelMixingCausalAndSameTrainOnTheGemmAndFold) {
         ASSERT_TRUE(conv.usesMixingGemm());
         (void)Api::RaggedNetworkOutput::Builder().network(network).name("output").inputTensor(conv.getRaggedFeatureOutput().value()).build();
         (void)Api::Sgd::Builder().network(network).initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
-        vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
         ASSERT_NE(placed, nullptr);
         auto physicalConv =
             std::dynamic_pointer_cast<Impl::RaggedCustomLayer>(placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(conv.getId()));
@@ -2275,9 +2286,10 @@ TEST(Convolution1dApi, EveryEngineInitializesItsFilterWithAConvolutionsFans) {
         bool direct, mixing;
     };
     const vector<Case> cases = {
-        // (A dense convolution that is not the direct kernel's runs on cuDNN, refused until Conv1d is channels-last.)
         {"dense depthwise, direct kernel", false, 64, 64, 64, 3, true, false},
-        {"dense small groups, direct kernel", false, 32, 32, 8, 3, true, false},
+        {"dense depthwise, wider than 64 taps", false, 64, 64, 64, 70, true, false},
+        {"dense small groups, cuDNN", false, 32, 32, 8, 3, false, false},
+        {"dense channel mixing, cuDNN", false, 32, 48, 1, 3, false, false},
         {"ragged depthwise, direct kernel", true, 64, 64, 64, 3, true, false},
         {"ragged channel mixing, GEMM and fold", true, 32, 48, 1, 3, false, true},
         {"ragged grouped, GEMM by group and fold", true, 32, 48, 4, 3, false, true},
@@ -2303,7 +2315,7 @@ TEST(Convolution1dApi, EveryEngineInitializesItsFilterWithAConvolutionsFans) {
             (void)Api::RaggedNetworkOutput::Builder().network(network).name("output").inputTensor(conv->getRaggedFeatureOutput().value()).build();
         } else {
             Api::NetworkInput input =
-                Api::NetworkInput::Builder().network(network).name("input").dimensions({c.channels, 24}).dataType(DataType::FP32).build();
+                Api::NetworkInput::Builder().network(network).name("input").dimensions({24, c.channels}).dataType(DataType::FP32).build();
             conv.emplace(builder.featureInput(input.getFeatureOutput().value()).build());
             (void)Api::NetworkOutput::Builder()
                 .network(network)
@@ -2316,9 +2328,7 @@ TEST(Convolution1dApi, EveryEngineInitializesItsFilterWithAConvolutionsFans) {
         ASSERT_EQ(conv->usesMixingGemm(), c.mixing);
         (void)Api::Sgd::Builder().network(network).initialLearningRate(0.01f).decay(0.0f).momentum(0.0f).build();
 
-        vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, false);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, false);
         ASSERT_NE(placed, nullptr);
         auto trainable =
             std::dynamic_pointer_cast<Impl::TrainableLayer>(placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(conv->getId()));

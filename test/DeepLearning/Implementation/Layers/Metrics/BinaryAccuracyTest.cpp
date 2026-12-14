@@ -24,7 +24,7 @@ using namespace std;
 
 using namespace ThorImplementation;
 
-TEST(BinaryAccuracy, R1CorrectnessReductionUsesFp16WorkspaceBeforeFp32CubAccumulation) {
+TEST(BinaryAccuracy, CorrectnessReductionUsesFp16WorkspaceBeforeFp32CubAccumulation) {
     const DynamicExpression expression = BinaryAccuracyDetail::makeExpression();
     const std::shared_ptr<const ExpressionDefinition> definition = expression.getSerializedDefinition();
     ASSERT_NE(definition, nullptr);

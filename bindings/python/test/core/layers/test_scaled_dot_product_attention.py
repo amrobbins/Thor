@@ -58,7 +58,7 @@ def test_scaled_dot_product_attention_exposes_ragged_bias_public_surface():
     output = attention.get_feature_output()
     assert isinstance(output, thor.RaggedTensor)
     assert output.values.get_dimensions() == [6, 2, 32]
-    assert output.offsets == q.offsets
+    assert output.row_partition_token == q.row_partition_token
 
 def test_scaled_dot_product_attention_canonical_ragged_offsets_scale_with_batch_size():
     n = _net("test_sdpa_canonical_ragged_offsets_batch_gt_one")
@@ -74,8 +74,8 @@ def test_scaled_dot_product_attention_canonical_ragged_offsets_scale_with_batch_
     attention = thor.layers.ScaledDotProductAttention(n, q)
 
     assert attention.get_use_ragged_input()
-    assert attention.get_query_ragged_input().offsets.get_dimensions() == [1]
-    assert attention.get_feature_output().offsets == q.offsets
+    assert attention.get_query_ragged_input().row_partition_token.get_dimensions() == [1]
+    assert attention.get_feature_output().row_partition_token == q.row_partition_token
 
 
 
@@ -189,7 +189,7 @@ def test_scaled_dot_product_attention_allows_cross_attention_separate_metadata()
     output = attention.get_feature_output()
     assert isinstance(output, thor.RaggedTensor)
     assert output.values.get_dimensions() == [4, 4, 16]
-    assert output.offsets == q.offsets
+    assert output.row_partition_token == q.row_partition_token
 
 def test_scaled_dot_product_attention_exposes_philox_dropout_and_serializes_public_surface():
     n = _net("test_sdpa_dropout_public_surface")
@@ -416,7 +416,7 @@ def test_scaled_dot_product_attention_dense_query_ragged_kv_public_surface():
     assert output.get_dimensions() == [3, 2, 16]
 
     arch = _only_layer_architecture(n, "scaled_dot_product_attention")
-    assert arch["version"] == "2.2.0"
+    assert arch["version"] == "1.0.0"
     assert arch["use_ragged_input"] is True
     assert arch["query_ragged"] is False
     assert arch["key_value_ragged"] is True
@@ -447,7 +447,7 @@ def test_scaled_dot_product_attention_ragged_query_dense_kv_public_surface():
     output = attention.get_feature_output()
     assert isinstance(output, thor.RaggedTensor)
     assert output.values.get_dimensions() == [4, 2, 16]
-    assert output.offsets == q.offsets
+    assert output.row_partition_token == q.row_partition_token
 
     arch = _only_layer_architecture(n, "scaled_dot_product_attention")
     assert arch["query_ragged"] is True

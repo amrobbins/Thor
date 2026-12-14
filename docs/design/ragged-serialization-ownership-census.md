@@ -1,6 +1,9 @@
 # Ragged serialization ownership census
 
-Status: `SERIALIZATION-OWNERSHIP-1A` census against the ThorKernels601 baseline.
+Status: `SERIALIZATION-OWNERSHIP-1A` census against the ThorKernels601 baseline. Historical: since the serialization
+reset (ThorKernels2070), `RaggedTensor`, `ragged_network_inputs` and `ragged_network_outputs` are version 1.0.0 and
+only the current grammar is read (no `offsets_tensor_id` / offsets NetworkOutput / packed-dimension records). The
+version numbers and compatibility statements below describe the old tree.
 
 This document records the current production artifact paths. It does **not** define or implement a new ragged schema.
 

@@ -57,9 +57,8 @@ def write_dense_indexed_dataset(
             )
         writer.close()
     except Exception:
-        # The writer destructor will make a best effort to close, but an
-        # incomplete cache is never reusable by callers because its manifest is
-        # not published until close succeeds.
+        # Remove the partial cache now, rather than when the writer is collected.
+        writer.discard()
         raise
     return thor.data.FileDataset.open(dataset_path)
 

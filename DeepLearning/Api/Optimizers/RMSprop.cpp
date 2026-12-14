@@ -58,38 +58,9 @@ json RMSprop::architectureJson() const {
     return j;
 }
 
-json RMSprop::serialize(thor_file::TarWriter& archiveWriter,
-                        Stream stream,
-                        shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                        std::string filenamePrefix,
-                        bool saveOptimizerState) const {
-    (void)stream;
-    json j = architectureJson();
-
-    if (saveOptimizerState) {
-        THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
-        THOR_THROW_IF_FALSE(!filenamePrefix.empty());
-
-        string optimizerName = filenamePrefix + "_rmsprop";
-        string squareAverageFile = optimizerName + "_square_average.tensor";
-        j["square_average_tensor"] = squareAverageFile;
-
-        shared_ptr<ThorImplementation::RMSprop> physicalRMSprop = dynamic_pointer_cast<ThorImplementation::RMSprop>(physicalOptimizer);
-        THOR_THROW_IF_FALSE(physicalRMSprop != nullptr);
-        optional<ThorImplementation::Tensor> squareAverage = physicalRMSprop->getParameter("square_average")->getStorage();
-        if (squareAverage.has_value())
-            archiveWriter.addArchiveFile(squareAverageFile, squareAverage.value());
-    }
-
-    if (saveOptimizerState)
-        writeSavedStateStorageJson(j, *physicalOptimizer);
-    return j;
-}
-
-shared_ptr<Optimizer> RMSprop::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    (void)network;
+shared_ptr<Optimizer> RMSprop::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j) {
     if (j.at("optimizer_type").get<string>() != "rmsprop")
-        throw runtime_error("Layer type mismatch in RMSprop::deserialize: " + j.at("optimizer_type").get<string>());
+        throw runtime_error("Optimizer type mismatch in RMSprop::deserialize: " + j.at("optimizer_type").get<string>());
     if (j.at("version").get<string>() != "1.0.0")
         throw runtime_error("Unsupported version in RMSprop::deserialize: " + j["version"].get<string>());
 
@@ -98,49 +69,13 @@ shared_ptr<Optimizer> RMSprop::deserialize(shared_ptr<thor_file::TarReader>& arc
     float rho = j.at("rho").get<float>();
     float epsilon = j.at("epsilon").get<float>();
 
-    optional<string> squareAverageFile;
-    if (j.contains("square_average_tensor"))
-        squareAverageFile = j.at("square_average_tensor").get<string>();
-
     RMSprop rmsprop(originalId);
-    rmsprop.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
+    rmsprop.readStateStorageOptionsJson(j);
     rmsprop.alpha = alpha;
     rmsprop.rho = rho;
     rmsprop.epsilon = epsilon;
-    rmsprop.archiveReader = archiveReader;
-    rmsprop.squareAverageFile = squareAverageFile;
+    rmsprop.readSavedStateFiles(j, archiveReader);
     return rmsprop.clone();
-}
-
-vector<Event> RMSprop::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                  bool isFirstStamp,
-                                  shared_ptr<ThorImplementation::Optimizer> sisterPhysicalOptimizer,
-                                  optional<Event> sisterOptimizerLoadedEvent) {
-    shared_ptr<ThorImplementation::RMSprop> physicalRMSprop = dynamic_pointer_cast<ThorImplementation::RMSprop>(physicalOptimizer);
-    THOR_THROW_IF_FALSE(physicalRMSprop != nullptr);
-
-    ThorImplementation::Tensor squareAverage = physicalRMSprop->getParameter("square_average")->getStorage().value();
-    Stream stream = physicalRMSprop->getGradientUpdateStream();
-
-    if (!isFirstStamp) {
-        THOR_THROW_IF_FALSE(sisterPhysicalOptimizer != nullptr);
-        if (sisterOptimizerLoadedEvent.has_value())
-            stream.waitEvent(sisterOptimizerLoadedEvent.value());
-        shared_ptr<ThorImplementation::RMSprop> sisterPhysicalRMSprop = dynamic_pointer_cast<ThorImplementation::RMSprop>(sisterPhysicalOptimizer);
-        THOR_THROW_IF_FALSE(sisterPhysicalRMSprop != nullptr);
-        THOR_THROW_IF_FALSE(sisterPhysicalRMSprop->getParameter("square_average")->getStorage().has_value());
-        squareAverage.copyFromAsync(sisterPhysicalRMSprop->getParameter("square_average")->getStorage().value(), stream);
-    } else if (squareAverageFile.has_value() && !shouldInitializeStateAsNew()) {
-        THOR_THROW_IF_FALSE(archiveReader != nullptr);
-        archiveReader->registerReadRequest(squareAverageFile.value(), squareAverage);
-
-        archiveReader = nullptr;
-        squareAverageFile.reset();
-    } else {
-        squareAverage.memsetAsync(stream, 0);
-    }
-
-    return {stream.putEvent(false, true)};
 }
 
 }  // namespace Thor

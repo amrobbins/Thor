@@ -20,31 +20,6 @@ bool validIndexDataType(DataType dataType) {
     return dataType == DataType::UINT32 || dataType == DataType::UINT64;
 }
 
-// Canonical layer references must match the original graph IDs and all semantic
-// fields, not merely resolve to some live tensor after deserialization.
-void checkCanonicalTensorRef(const json& saved, const Tensor& live) {
-    if (!saved.is_object() || saved.size() != 4 ||
-        saved.at("version").get<std::string>() != "1.0.0" ||
-        saved.at("id").get<uint64_t>() != live.getOriginalId() ||
-        saved.at("data_type").get<DataType>() != live.getDataType() ||
-        saved.at("dimensions").get<std::vector<uint64_t>>() != live.getDimensions()) {
-        throw std::runtime_error("RaggedGather semantic tensor reference mismatch.");
-    }
-}
-
-void checkCanonicalRaggedRef(const json& saved, const RaggedTensor& live) {
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(saved) ||
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(saved, "RaggedGather") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        saved.at("ragged_rank").get<uint32_t>() != 1 ||
-        saved.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow() ||
-        saved.contains("batch_size") || saved.contains("max_total_values")) {
-        throw std::runtime_error("RaggedGather canonical ragged reference mismatch.");
-    }
-    checkCanonicalTensorRef(saved.at("values"), live.getValues());
-    checkCanonicalTensorRef(saved.at("offsets"), live.getRowPartitionToken());
-}
-
 }  // namespace
 
 RaggedGather RaggedGather::makeLayer(const RaggedTensor& sourceInput,
@@ -94,8 +69,8 @@ RaggedGather RaggedGather::makeLayer(const RaggedTensor& sourceInput,
         output.getRowPartitionToken() != indicesInput.getRowPartitionToken() ||
         output.getValues() == sourceInput.getValues() ||
         output.getValues() == indicesInput.getValues() ||
-        output.getValues() == indicesInput.getOffsets() ||
-        output.getValues() == sourceInput.getOffsets() ||
+        output.getValues() == indicesInput.getRowPartitionToken() ||
+        output.getValues() == sourceInput.getRowPartitionToken() ||
         output.hasMaxValuesPerRow() != indicesInput.hasMaxValuesPerRow() ||
         (indicesInput.hasMaxValuesPerRow() && output.getMaxValuesPerRow() != indicesInput.getMaxValuesPerRow())) {
         throw std::runtime_error("RaggedGather serialized output must use source value geometry and preserve indices partition Q exactly.");
@@ -107,8 +82,8 @@ RaggedGather RaggedGather::makeLayer(const RaggedTensor& sourceInput,
     layer.raggedFeatureOutput = output;
     layer.sharedPartition = sourceInput.sharesPartitionWith(indicesInput);
     layer.indicesOffsetsInputPort = layer.sharedPartition ? 2U : 3U;
-    layer.featureInputs = {sourceInput.getValues(), indicesInput.getValues(), sourceInput.getOffsets()};
-    if (!layer.sharedPartition) layer.featureInputs.push_back(indicesInput.getOffsets());
+    layer.featureInputs = {sourceInput.getValues(), indicesInput.getValues(), sourceInput.getRowPartitionToken()};
+    if (!layer.sharedPartition) layer.featureInputs.push_back(indicesInput.getRowPartitionToken());
     layer.featureOutputs = {output.getValues()};
     layer.initialized = true;
     return layer;
@@ -144,8 +119,8 @@ void RaggedGather::resetGraphTraversalState() {
 int RaggedGather::getConnectionType(Tensor connectingTensor) const {
     if (connectingTensor == raggedSourceInput.getValues()) return 0;
     if (connectingTensor == raggedIndicesInput.getValues()) return 1;
-    if (connectingTensor == raggedSourceInput.getOffsets()) return 2;
-    if (!sharedPartition && connectingTensor == raggedIndicesInput.getOffsets()) return 3;
+    if (connectingTensor == raggedSourceInput.getRowPartitionToken()) return 2;
+    if (!sharedPartition && connectingTensor == raggedIndicesInput.getRowPartitionToken()) return 3;
     if (connectingTensor == raggedFeatureOutput.getValues()) return 0;
     throw std::runtime_error("Tensor is not connected to this RaggedGather layer.");
 }
@@ -153,8 +128,8 @@ int RaggedGather::getConnectionType(Tensor connectingTensor) const {
 std::optional<std::string> RaggedGather::getInputPortName(const Tensor& inputTensor) const {
     if (inputTensor == raggedSourceInput.getValues()) return "source_values";
     if (inputTensor == raggedIndicesInput.getValues()) return "indices_values";
-    if (inputTensor == raggedSourceInput.getOffsets()) return sharedPartition ? "shared_offsets" : "source_offsets";
-    if (!sharedPartition && inputTensor == raggedIndicesInput.getOffsets()) return "indices_offsets";
+    if (inputTensor == raggedSourceInput.getRowPartitionToken()) return sharedPartition ? "shared_offsets" : "source_offsets";
+    if (!sharedPartition && inputTensor == raggedIndicesInput.getRowPartitionToken()) return "indices_offsets";
     return std::nullopt;
 }
 
@@ -243,7 +218,7 @@ std::shared_ptr<ThorImplementation::Layer> RaggedGather::stamp(
 json RaggedGather::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
     return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "ragged_gather"},
                 {"ragged_source", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedSourceInput)},
                 {"ragged_indices", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedIndicesInput)},
@@ -252,47 +227,27 @@ json RaggedGather::architectureJson() const {
 
 void RaggedGather::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in RaggedGather::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "ragged_gather") {
         throw std::runtime_error("Layer type mismatch in RaggedGather::deserialize.");
     }
-    if (version == "1.1.0" && (!j.is_object() || j.size() != 6 ||
-                               j.at("factory") != Layer::Factory::Layer.value())) {
-        throw std::runtime_error("RaggedGather canonical layer schema has unexpected fields.");
+    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+        throw std::runtime_error("RaggedGather layer record has unexpected or missing fields.");
     }
 
-    const json& sourceJson = j.at("ragged_source");
-    const json& indicesJson = j.at("ragged_indices");
-    RaggedTensor source = SegmentedPrimitiveDetail::reconstructInput(sourceJson, network, "RaggedGather");
-    RaggedTensor indices = SegmentedPrimitiveDetail::reconstructInput(indicesJson, network, "RaggedGather");
-    if (version == "1.1.0") {
-        checkCanonicalRaggedRef(sourceJson, source);
-        checkCanonicalRaggedRef(indicesJson, indices);
-    }
-
-    const json& outputJson = j.at("ragged_output");
-    SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-        outputJson, indicesJson, indices, "RaggedGather");
+    RaggedTensor source = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_source"), network, "RaggedGather");
+    RaggedTensor indices = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_indices"), network, "RaggedGather");
+    // The output keeps the indices' row partition and owns its values.
     Tensor outputValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(
-        outputJson, indices, "RaggedGather");
-    if (version == "1.1.0") {
-        if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(outputJson) ||
-            outputJson.at("ragged_rank").get<uint32_t>() != 1 ||
-            outputJson.at("max_values_per_row").get<uint64_t>() != indices.getMaxValuesPerRow()) {
-            throw std::runtime_error("RaggedGather output partition reference is malformed.");
-        }
-        checkCanonicalTensorRef(outputJson.at("values"), outputValues);
-        checkCanonicalTensorRef(outputJson.at("offsets"), indices.getRowPartitionToken());
-    }
-    // Output identity is semantic in both archive grammars. A deserialized
-    // Tensor receives a new runtime ID even if its *original* ID aliases an
+        j.at("ragged_output"), indices, "RaggedGather");
+    // A deserialized Tensor receives a new runtime ID even if its *original* ID aliases an
     // input; the ordinary Tensor equality checks would not catch that.
     if (outputValues.getOriginalId() == source.getValues().getOriginalId() ||
         outputValues.getOriginalId() == indices.getValues().getOriginalId() ||
-        outputValues.getOriginalId() == source.getOffsets().getOriginalId() ||
-        outputValues.getOriginalId() == indices.getOffsets().getOriginalId()) {
+        outputValues.getOriginalId() == source.getRowPartitionToken().getOriginalId() ||
+        outputValues.getOriginalId() == indices.getRowPartitionToken().getOriginalId()) {
         throw std::runtime_error("RaggedGather output values must have a distinct graph identity.");
     }
     std::vector<uint64_t> expectedDimensions;
@@ -306,7 +261,6 @@ void RaggedGather::deserialize(const json& j, Network* network) {
     RaggedTensor output = indices.withValues(outputValues);
     RaggedGather layer = makeLayer(source, indices, output);
     layer.addToNetwork(network);
-
 }
 
 }  // namespace Thor

@@ -84,7 +84,7 @@ size_t countNodesWithProvenance(const PhysicalOutputs& outputs,
 }  // namespace
 
 #ifdef THOR_DEBUG
-TEST(ExpressionForwardReplayInstrumentation, Br60BLegacyPhysicalOutputsApiRejectsUndisclosedForwardRequirement) {
+TEST(ExpressionForwardReplayInstrumentation, LegacyPhysicalOutputsApiRejectsUndisclosedForwardRequirement) {
     const PhysicalOutputs forward = matmulTanhForward();
     try {
         (void)buildBackwardOutputs(
@@ -103,7 +103,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br60BLegacyPhysicalOutputsApiReject
     }
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br60BLegacyPhysicalOutputsApiAcceptsExplicitSavedForwardBinding) {
+TEST(ExpressionForwardReplayInstrumentation, LegacyPhysicalOutputsApiAcceptsExplicitSavedForwardBinding) {
     const PhysicalOutputs forward = matmulTanhForward();
     ASSERT_EQ(forward.outputs.size(), 1U);
     const uint32_t tanh_node = forward.outputs.front().node_idx;
@@ -136,7 +136,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br60BLegacyPhysicalOutputsApiAccept
     }));
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br60BLegacyPhysicalOutputsApiStillSupportsRootOnlyVjp) {
+TEST(ExpressionForwardReplayInstrumentation, LegacyPhysicalOutputsApiStillSupportsRootOnlyVjp) {
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
     const PhysicalOutputs forward = Expression::outputs({{"y", x * x}}).physicalOutputs();
 
@@ -153,7 +153,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br60BLegacyPhysicalOutputsApiStillS
     });
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br60ERootOnlyBackwardRemainsStandaloneCapable) {
+TEST(ExpressionForwardReplayInstrumentation, RootOnlyBackwardRemainsStandaloneCapable) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -163,7 +163,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br60ERootOnlyBackwardRemainsStandal
     EXPECT_FALSE(backward.requiresForwardExecutionForBackward());
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br60EComputedPrimalBackwardRequiresRealForwardExecution) {
+TEST(ExpressionForwardReplayInstrumentation, ComputedPrimalBackwardRequiresRealForwardExecution) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -179,7 +179,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br60EComputedPrimalBackwardRequires
 
     try {
         (void)backward.stamp({{"x", x_tensor}, {"dy", dy}}, stream);
-        FAIL() << "BR6.0E must reject standalone stamping before a computed-primal backward can execute.";
+        FAIL() << "Stamping must reject standalone stamping before a computed-primal backward can execute.";
     } catch (const std::runtime_error& error) {
         const std::string message = error.what();
         EXPECT_NE(message.find("requires retained values and/or backend state"), std::string::npos);
@@ -187,7 +187,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br60EComputedPrimalBackwardRequires
     }
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br60ERmsNormBackendStateRequiresRealForwardEvenWithoutSyntheticSavedInput) {
+TEST(ExpressionForwardReplayInstrumentation, RmsNormBackendStateRequiresRealForwardEvenWithoutSyntheticSavedInput) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -205,12 +205,12 @@ TEST(ExpressionForwardReplayInstrumentation, Br60ERmsNormBackendStateRequiresRea
                    input.name.rfind("__thor_saved_forward_matmul_epilogue_aux_", 0) == 0 ||
                    input.name.rfind("__thor_saved_forward_conditional_predicate_", 0) == 0;
         }))
-        << "The deferred RMSNorm VJP uses shape placeholders, so BR6.0E must detect its backend-state dependency "
+        << "The deferred RMSNorm VJP uses shape placeholders, so the compiler must detect its backend-state dependency "
            "from the real forward DAG.";
     EXPECT_TRUE(backward.requiresForwardExecutionForBackward());
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br60EUnrelatedRmsNormDoesNotDisableStandaloneRootOnlyVjp) {
+TEST(ExpressionForwardReplayInstrumentation, UnrelatedRmsNormDoesNotDisableStandaloneRootOnlyVjp) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -587,7 +587,7 @@ TEST(ExpressionForwardReplayInstrumentation, PhysicalSoftmaxBackwardConsumesReta
     EXPECT_EQ(counters.softmax.forward, 0U);
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br2RetainedForwardPlanFeedsBackwardRequirementWithoutReplay) {
+TEST(ExpressionForwardReplayInstrumentation, RetainedForwardPlanFeedsBackwardRequirementWithoutReplay) {
     REQUIRE_CUDA_DEVICE();
 
     const PhysicalOutputs forward = matmulTanhForward();
@@ -631,7 +631,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br2RetainedForwardPlanFeedsBackward
     }
     ASSERT_EQ(retained_nodes.size(), 1U);
     EXPECT_TRUE(forward_plan.retainedForwardValue(retained_nodes.front()) == forward_plan.output("y"))
-        << "When the required primal is already the public forward output, BR2 must reuse that producer tensor rather than creating a hidden duplicate.";
+        << "When the required primal is already the public forward output, retention must reuse that producer tensor rather than creating a hidden duplicate.";
 
     forward_plan.run();
     stream.synchronize();
@@ -652,10 +652,10 @@ TEST(ExpressionForwardReplayInstrumentation, Br2RetainedForwardPlanFeedsBackward
     const ExpressionTestExecutionCounters counters = expressionTestExecutionCounters();
     EXPECT_EQ(counters.matmul.backward_gradient, 1U);
     EXPECT_EQ(counters.matmul.forward, 0U)
-        << "A BR1 forward-value requirement bound to BR2 retained state must not launch a forward MATMUL during backward.";
+        << "A forward-value requirement bound to retained state must not launch a forward MATMUL during backward.";
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br5SavedForwardAutodiffRefusesFusedActivationWithoutForwardProvider) {
+TEST(ExpressionForwardReplayInstrumentation, SavedForwardAutodiffRefusesFusedActivationWithoutForwardProvider) {
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
     const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
     PhysicalOutputs forward =
@@ -678,10 +678,10 @@ TEST(ExpressionForwardReplayInstrumentation, Br5SavedForwardAutodiffRefusesFused
                 {"w", {3, 4}},
             }),
         std::runtime_error)
-        << "BR5 saved-forward autodiff must never silently replay a fused affine preactivation.";
+        << "Saved-forward autodiff must never silently replay a fused affine preactivation.";
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br5ExpConsumesRetainedForwardOutputWithoutReplay) {
+TEST(ExpressionForwardReplayInstrumentation, ExpConsumesRetainedForwardOutputWithoutReplay) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -723,7 +723,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br5ExpConsumesRetainedForwardOutput
         << "EXP backward must consume the already-produced forward EXP output.";
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br5Expm1UsesRetainedOutputInsteadOfLaunchingExpInBackward) {
+TEST(ExpressionForwardReplayInstrumentation, Expm1UsesRetainedOutputInsteadOfLaunchingExpInBackward) {
     const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
     const PhysicalOutputs forward = Expression::outputs({{"y", x_expr.expm1()}}).physicalOutputs();
     const BackwardBuildResult backward = buildBackwardOutputsWithForwardValueRequirements(
@@ -743,7 +743,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br5Expm1UsesRetainedOutputInsteadOf
         << "EXPM1 backward should use expm1(x)+1 from retained forward output rather than recomputing exp(x).";
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br5SoftmaxConsumesRetainedForwardOutputWithoutReplay) {
+TEST(ExpressionForwardReplayInstrumentation, SoftmaxConsumesRetainedForwardOutputWithoutReplay) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -788,7 +788,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br5SoftmaxConsumesRetainedForwardOu
     EXPECT_EQ(counters.softmax.forward, 0U);
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br5LogSoftmaxUsesRetainedOutputWithoutSecondSoftmax) {
+TEST(ExpressionForwardReplayInstrumentation, LogSoftmaxUsesRetainedOutputWithoutSecondSoftmax) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -836,7 +836,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br5LogSoftmaxUsesRetainedOutputWith
     EXPECT_EQ(counters.softmax.forward, 0U);
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br5Norm2ConsumesRetainedReductionOutputWithoutReplay) {
+TEST(ExpressionForwardReplayInstrumentation, Norm2ConsumesRetainedReductionOutputWithoutReplay) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -879,7 +879,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br5Norm2ConsumesRetainedReductionOu
     EXPECT_EQ(counters.reduction.forward, 0U);
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br5ReduceProdConsumesRetainedReductionOutputWithoutReplay) {
+TEST(ExpressionForwardReplayInstrumentation, ReduceProdConsumesRetainedReductionOutputWithoutReplay) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -921,7 +921,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br5ReduceProdConsumesRetainedReduct
     EXPECT_EQ(counters.reduction.forward, 0U);
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br2RetainsIntermediateWithoutAddingPublicOutput) {
+TEST(ExpressionForwardReplayInstrumentation, RetainsIntermediateWithoutAddingPublicOutput) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -962,7 +962,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br2RetainsIntermediateWithoutAdding
         << "Retaining an already-materialized MATMUL value must not introduce another MATMUL launch.";
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br3RetainedMatmulDescendantPreventsGemmLoweringDuplicateProducer) {
+TEST(ExpressionForwardReplayInstrumentation, RetainedMatmulDescendantPreventsGemmLoweringDuplicateProducer) {
     REQUIRE_CUDA_DEVICE();
 
     const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
@@ -1003,10 +1003,10 @@ TEST(ExpressionForwardReplayInstrumentation, Br3RetainedMatmulDescendantPrevents
     stream.synchronize();
     const ExpressionTestExecutionCounters counters = expressionTestExecutionCounters();
     EXPECT_EQ(counters.matmul.forward, 1U)
-        << "BR3 must prefer one MATMUL plus pointwise bias over a retained MATMUL plus duplicate fused GEMM.";
+        << "Retention must prefer one MATMUL plus pointwise bias over a retained MATMUL plus duplicate fused GEMM.";
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br3RetainedGeluPrerequisitesPreventActivationEpilogueDuplicateProducer) {
+TEST(ExpressionForwardReplayInstrumentation, RetainedGeluPrerequisitesPreventActivationEpilogueDuplicateProducer) {
     REQUIRE_CUDA_DEVICE();
 
     const PhysicalOutputs forward = affineGeluForward();
@@ -1054,15 +1054,15 @@ TEST(ExpressionForwardReplayInstrumentation, Br3RetainedGeluPrerequisitesPrevent
     stream.synchronize();
     const ExpressionTestExecutionCounters counters = expressionTestExecutionCounters();
     EXPECT_EQ(counters.matmul.forward, 1U)
-        << "Before BR4 supplies a cuBLASLt forward auxiliary value, FC-style GELU retention must execute exactly one affine GEMM.";
+        << "Without a cuBLASLt forward auxiliary value, FC-style GELU retention must execute exactly one affine GEMM.";
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br4IneligibleGeluAuxShapeFallsBackToBr3Retention) {
+TEST(ExpressionForwardReplayInstrumentation, IneligibleGeluAuxShapeFallsBackToPlainRetention) {
     REQUIRE_CUDA_DEVICE();
 
     // Width four cannot satisfy cuBLASLt GELU_AUX's multiple-of-eight AUX_LD
     // requirement in Thor's row-major mapping. The training preview must leave
-    // the exact expression unfused so BR1/BR2 ordinary retained values and BR3's
+    // the exact expression unfused so ordinary retained values and the
     // one-affine-producer protection remain the fallback.
     Stream stream(0);
     const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
@@ -1110,7 +1110,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br4IneligibleGeluAuxShapeFallsBackT
         retained_nodes, {{"x", x}, {"w", w}, {"bias", bias}}, stream);
     const std::vector<std::string> stage_kinds = forward_plan.stageKindNames();
     EXPECT_EQ(std::count(stage_kinds.begin(), stage_kinds.end(), "Matmul"), 1)
-        << "If GELU_AUX is ineligible, BR4 must preserve BR3's single-affine-producer fallback.";
+        << "If GELU_AUX is ineligible, the single-affine-producer fallback must remain.";
     resetExpressionTestExecutionCounters();
     forward_plan.run();
     stream.synchronize();
@@ -1118,7 +1118,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br4IneligibleGeluAuxShapeFallsBackT
     EXPECT_EQ(counters.matmul.forward, 1U);
 }
 
-TEST(ExpressionForwardReplayInstrumentation, Br60AOrdinaryAutoDiffRefusesFusedActivationWithoutForwardProvider) {
+TEST(ExpressionForwardReplayInstrumentation, OrdinaryAutoDiffRefusesFusedActivationWithoutForwardProvider) {
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
     const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
     PhysicalOutputs forward =
@@ -1141,7 +1141,7 @@ TEST(ExpressionForwardReplayInstrumentation, Br60AOrdinaryAutoDiffRefusesFusedAc
                 {"w", {3, 4}},
             }),
         std::runtime_error)
-        << "BR6.0A removes the legacy affine-preamble replay path from every AutoDiff entry point.";
+        << "There is no legacy affine-preamble replay path from every AutoDiff entry point.";
 }
 
 

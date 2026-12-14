@@ -7,21 +7,21 @@
 // read a row's whole vectors in parallel and the elements before and after them on thread 0 of the row's group, one at
 // a time and twice (for the max, then the sum), with scalar stores there too. Where a row is only 4- or 2-byte aligned
 // (10 or 50 16-bit classes: 20 or 100 bytes) those edges are much of the row; at the best lanes a row, FP16 65536 x 10
-// softmax took 6.9 us against cuDNN's 3.4, x 50 12.7 against 8.2, where rows on an 8-byte boundary were level (1710).
+// softmax took 6.9 us against cuDNN's 3.4, x 50 12.7 against 8.2, where rows on an 8-byte boundary were level.
 //
 // Here a group of G lanes takes a row (G a power of two up to 32, 256 / G rows a block, a block a round of rows; lane g
 // holds the row's elements c = g, g + G, ..., at most kShortRowsPerLane, in registers). A warp's 32 / G rows are one
 // contiguous span of each [rows, classes] tensor, so the warp copies the span between memory and a slice of shared
 // memory of its own in whole 16-byte vectors (element by element only in the at most two vectors at the span's ends that
-// it shares with the next warps), and the lanes read and write their elements there. Warp barriers only. 1715, FP16
+// it shares with the next warps), and the lanes read and write their elements there. Warp barriers only. FP16
 // 65536 rows of 6 / 10 / 14 / 30 / 50 classes: softmax 2.7 / 3.4 / 3.7 / 5.8 / 9.1 us against the row kernel's 3.4 / 7.1
 // / 6.5 / 8.3 / 13.2 (cuDNN 2.0 / 3.4 / 3.6 / 6.3 / 8.2), training 3.2 / 4.4 / 4.8 / 8.1 / 12.8 against 4.2 / 8.1 / 7.7 /
 // 10.0 / 16.2. On 8-byte-aligned rows (12, 20, 100 classes) the row kernel was level or ahead.
 //
-// Earlier forms, measured and removed: 1708's block-wide tiles with block barriers (too few blocks, nothing to overlap:
-// 2048 x 10 FP16 softmax 3.4 us against the row kernel's 2.5), 1709's element-wise loads and stores without the slice (a
+// Earlier forms, measured and removed: block-wide tiles with block barriers (too few blocks, nothing to overlap:
+// 2048 x 10 FP16 softmax 3.4 us against the row kernel's 2.5), element-wise loads and stores without the slice (a
 // warp's element store reaches several 32-byte sectors for a few bytes of each: 65536 x 50 softmax 15.7 us against
-// 9.1), and FP32 and dense-label training kernels (behind the row kernel everywhere measured, 1714).
+// 9.1), and FP32 and dense-label training kernels (behind the row kernel everywhere measured).
 //
 // The arithmetic is the row kernels', element for element: shift = max(M, -FLT_MAX), probabilities exp(z - shift) x
 // (1 / S), sparse gradient exp(z - shift) x (gradientScale / S) (with label smoothing fma(exp, factor, -gradientScale x
@@ -48,7 +48,7 @@ inline constexpr uint32_t kShortRowsWarps = kShortRowsThreads / 32;
 inline constexpr uint32_t kShortRowsPerLane = 16;   // elements a lane holds at most (registers)
 inline constexpr uint32_t kShortRowsSpan = 32 * kShortRowsPerLane;  // elements of a warp's rows at most (32 / G rows of at most 16 G)
 // The launch's choice of G: the fewest lanes holding at most this many elements each. With stores (a gradient or the
-// probabilities) 8; the loss alone 16 where that leaves at least kShortRowsFillThreads threads, else 8 (1709, FP16 x 10:
+// probabilities) 8; the loss alone 16 where that leaves at least kShortRowsFillThreads threads, else 8 (FP16 x 10:
 // the loss alone at 65536 rows 3.1 us with one lane a row against 4.0 with two; training and softmax faster with two).
 inline constexpr uint32_t kShortRowsTargetPerLane = 8;
 inline constexpr uint32_t kShortRowsLossTargetPerLane = 16;
@@ -186,7 +186,7 @@ inline constexpr uint32_t kStageVectors = (kShortRowsSpan * sizeof(E) + 32) / 16
 // An element's gradient as the row kernels make it: e = exp(z - shift), dense y its label; sparse: zero in a skipped
 // row, and at the label the row's one label value (labelGradient: (e / S - target) x scale, worked out once a row by
 // the lane that holds the label, as the row kernels patch the label's element once a row; a division an element here
-// made the labeled launches about 1.45 times the softmax alone, 1714).
+// made the labeled launches about 1.45 times the softmax alone).
 template <bool kDense, bool kSmooth>
 __device__ __forceinline__ float gradientValue(float e, float y, uint32_t c, uint32_t label, bool valid, float labelGradient, float factor,
                                                float gradientOffset, float gradientScale) {

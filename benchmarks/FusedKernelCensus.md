@@ -191,7 +191,7 @@ fiber or more); for a gather along another axis whose inner is at least a 64-byt
 32 tiles (any K up to 12288 for FP32 and FP16 / BF16, 6144 for FP8); and for one with a shorter inner where a block
 owns at least 2 fibers and 512 elements, in rows that are whole 16-byte stores or the whole inner. Else FiberWalk
 if the result is FP32 or J fits its elements, else Compare. The bounds come from the `_compare` / `_walk` /
-`_block` rows below, run on an RTX 5090 on 2026-12-08 to 2026-12-10 (logs 93, 95, 100, 101 and 106 to 113). On
+`_block` rows below, run on an RTX 5090. On
 the last axis past K = 4096 BlockSums was ahead by 1.2x to 2.3x in the eighteenth and nineteenth censuses: `k6144`
 (2 fibers a block) by 64 and by 1024; `k8192` and `k12288` (one a block) by 64 and by 1024, and `t4096_k12288`,
 whose result is past the device's cache. Along a
@@ -257,9 +257,8 @@ Rows on the path the kernel chooses:
 | `permutation_fp32_t8192_w256`, `_w1024`, `permutation_bf16_t8192_w1024` | `[8192, W]`, J = K = W, distinct | a gather by a whole permutation (argsort) |
 | `random_fp32_t8192_w256`, `_w1024`, `random_bf16_t8192_w1024` | `[8192, W]`, J = K = W, independent | about a third of the entries repeat an element |
 
-The `random_fp32_t8192_w256` / `_w1024` and `token_select_random_...` rows hold the indices the rows named
-`permutation_fp32_...` and `token_select_bf16_...` held before 2026-12-09 (log 92), when every row's indices were
-independent draws.
+The `random_fp32_t8192_w256` / `_w1024` and `token_select_random_...` rows hold independent draws of indices,
+which the rows named `permutation_fp32_...` and `token_select_bf16_...` do not.
 
 Rows named `take_along_axis_bw_both_<shape>_compare`, `..._walk` and `..._block` force one path each on the same shape:
 `[T, K]` gathered by J on the last axis, and `[B, K, 512]` along the middle axis. The middle-axis shapes come with
@@ -286,7 +285,7 @@ gives a multiprocessor of this architecture, and two fit the 100 KB the occupanc
 `bf16_b16_k4096_h512_j1024`, whose time is its waves, took 265.7 us in 13 tiles against 242.8 in 11 (188 expected of
 three at once, 268 of two). `[8192, 1024]` by 1024 went from 99.8 to 94.9 us and `[16384, 2048]` by 256 from 123.7
 to 117.4, which is its last wave filling; by 64 it did not move. The rows and the scope's option that made them are
-gone again (patch 2049).
+gone again.
 
 - With distinct indices they sit around the choice's bounds (J 4 / 8 / 32, K 64 / 128 / 512 / 4096, K x J 512, and
   2^16, 2^18 and 2^20 result elements, the small ones with long fibers and with short) and well inside them. A bound is
@@ -294,13 +293,13 @@ gone again (patch 2049).
 - The `..._random` and `..._one_element` pairs are a BF16 result's repeats: independent draws, every entry naming one
   element, and more indices than source elements. The walk's time should not depend on them.
 
-## FUSED-GATE regression invariant
+## Fused fast-path gate regression invariant
 
 The benchmark-backed fused fast paths are enforced during equation compilation, not only by this census.
 `CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread()` and
 `fusedGateRequiredSpecializedBroadcastElementsPerThread()` independently classify the ordinary layouts that
 have an ordained packet width. `EquationCompiler` compares that requirement with the dispatch-selected width
-before NVRTC compilation and throws a `FUSED-GATE` error if dispatch has silently narrowed the stage.
+before NVRTC compilation and throws a "Fused fast-path gate" error if dispatch has silently narrowed the stage.
 
 The current gate covers:
 

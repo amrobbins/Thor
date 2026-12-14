@@ -695,7 +695,7 @@ std::optional<uint64_t> StampedRmsNormBackward::runtimeLogicalByteCount(uint64_t
             return std::nullopt;
         }
 
-        // Match the fixed-shape LWA-3B semantic boundary rather than cuDNN's
+        // Match the fixed-shape semantic boundary rather than cuDNN's
         // physical ABI. x/scale/dY are logical reads when the active prefix is
         // non-empty. dX is an active-prefix write only when that route was
         // authored. dScale is a fixed-size requested result: even an empty

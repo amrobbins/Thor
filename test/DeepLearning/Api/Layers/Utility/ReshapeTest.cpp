@@ -149,13 +149,8 @@ TEST(UtilityApiLayers, ReshapeSerializeDeserialize) {
     Layer::deserialize(archiveReader, networkOutputJ, &newNetwork);
 
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork stampedNetwork = newPlacedNetwork->getStampedNetwork(0);
@@ -206,7 +201,7 @@ TEST(UtilityApiLayers, RaggedReshapePreservesPartitionAndReshapesOnlyTrailingVal
     const RaggedTensor output = reshape.getRaggedFeatureOutput().value();
     EXPECT_EQ(output.getValuesDimensions(), std::vector<uint64_t>({8, 4, 6}));
     EXPECT_EQ(output.getTrailingDimensions(), std::vector<uint64_t>({4, 6}));
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getDescriptorForPlacement(3).getMaxTotalValues(), 24u);
     EXPECT_EQ(output.getMaxValuesPerRow(), 8u);
     EXPECT_EQ(output.getOffsetsDataType(), DataType::UINT64);
@@ -215,7 +210,7 @@ TEST(UtilityApiLayers, RaggedReshapePreservesPartitionAndReshapesOnlyTrailingVal
 
     const json architecture = reshape.architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    EXPECT_EQ(architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getOffsets().getId());
+    EXPECT_EQ(architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 }
 
 TEST(UtilityApiLayers, RaggedReshapeRejectsChangingElementsPerPackedValue) {

@@ -277,11 +277,8 @@ TEST(RaggedCtcEndToEnd, FileDatasetFeedsCanonicalRaggedCtcForwardBackwardAndExac
         data->openSession(/*maxInFlightBatches=*/2, compiled.fieldRequirements);
     ASSERT_NE(session, nullptr);
 
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<Api::PlacedNetwork> placed =
-        graph.network->place(BATCH_SIZE, initDoneEvents, /*inferenceOnly=*/false);
-    for (Event& event : initDoneEvents)
-        event.synchronize();
+        graph.network->place(BATCH_SIZE, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
 
     std::shared_ptr<Impl::CtcLoss> physicalCtc;

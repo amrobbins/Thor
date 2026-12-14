@@ -112,7 +112,7 @@ TEST(RaggedMAEApi, RawPreservesExactPartitionAndCreatesTrainingRoot) {
         EXPECT_EQ(loss.getRaggedPredictions(), inputs.predictions);
         EXPECT_EQ(loss.getRaggedLabels(), inputs.labels);
         RaggedTensor raw = loss.getRaggedRawLoss();
-        EXPECT_EQ(raw.getOffsets(), inputs.predictions.getOffsets());
+        EXPECT_EQ(raw.getRowPartitionToken(), inputs.predictions.getRowPartitionToken());
         EXPECT_EQ(raw.getMaxValuesPerRow(), inputs.predictions.getMaxValuesPerRow());
         EXPECT_TRUE(raw.sharesPartitionWith(inputs.predictions));
         EXPECT_EQ(raw.getTrailingDimensions(), (vector<uint64_t>{2}));
@@ -359,10 +359,8 @@ TEST(RaggedMAEApi, PerRowExampleWeightsPlaceForScalarAndMultiAxisTrailingValues)
             .dataType(DataType::FP32)
             .build();
 
-        vector<Event> initializationDone;
-        shared_ptr<PlacedNetwork> placed = network.place(3, initializationDone, /*inferenceOnly=*/false);
+        shared_ptr<PlacedNetwork> placed = network.place(3, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initializationDone) event.synchronize();
         placed->synchronize();
     }
 }
@@ -455,10 +453,8 @@ TEST(RaggedMAEApi, PlacedBatchReportingAndBackwardUseLogicalRowsAndActivePrefix)
             .dataType(DataType::FP32)
             .build();
 
-        vector<Event> initializationDone;
-        shared_ptr<PlacedNetwork> placed = network.place(batchSize, initializationDone, /*inferenceOnly=*/false);
+        shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initializationDone) event.synchronize();
 
         shared_ptr<Impl::RaggedCustomLoss> physicalLoss;
         for (const shared_ptr<Impl::Layer>& layer : placed->getStampedNetwork(0).getOtherLayers()) {
@@ -469,7 +465,7 @@ TEST(RaggedMAEApi, PlacedBatchReportingAndBackwardUseLogicalRowsAndActivePrefix)
         }
         ASSERT_NE(physicalLoss, nullptr);
 
-        // RP6D mixed-consumer closure: the raw valuewise loss takes the managed
+        // Mixed consumers: the raw valuewise loss takes the managed
         // [1] active-count carrier while the downstream batch shaper separately
         // takes full [B+1] row boundaries from the same logical partition.
         Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
@@ -521,7 +517,7 @@ TEST(RaggedMAEApi, PlacedBatchReportingAndBackwardUseLogicalRowsAndActivePrefix)
         for (size_t i = 0; i < activePredictions.size(); ++i) {
             EXPECT_FLOAT_EQ(gradient[i], activePredictions[i] > 0.0f ? magnitude : -magnitude) << "index=" << i;
         }
-        // Deliberately do not inspect the inactive gradient tail. R10A's contract
+        // Deliberately do not inspect the inactive gradient tail. The ragged MAE contract
         // leaves packed capacity beyond offsets[B] undefined rather than zeroing it.
     }
 }
@@ -571,10 +567,8 @@ TEST(RaggedMAEApi, PerRowExampleWeightsScaleActiveLossAndGradientAndPreserveLogi
             .dataType(DataType::FP32)
             .build();
 
-        vector<Event> initializationDone;
-        shared_ptr<PlacedNetwork> placed = network.place(batchSize, initializationDone, /*inferenceOnly=*/false);
+        shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initializationDone) event.synchronize();
 
         shared_ptr<Impl::RaggedCustomLoss> physicalLoss;
         for (const shared_ptr<Impl::Layer>& layer : placed->getStampedNetwork(0).getOtherLayers()) {
@@ -676,10 +670,10 @@ TEST(RaggedMAEApi, SupportLayersSaveLoadWithCanonicalSharedPartition) {
         if (loadedRaw != nullptr) break;
     }
     ASSERT_NE(loadedRaw, nullptr);
-    EXPECT_EQ(loadedRaw->getRaggedPredictions().getOffsets(), loadedRaw->getRaggedLabels().getOffsets());
-    EXPECT_EQ(loadedRaw->getRaggedRawLoss().getOffsets(), loadedRaw->getRaggedPredictions().getOffsets());
+    EXPECT_EQ(loadedRaw->getRaggedPredictions().getRowPartitionToken(), loadedRaw->getRaggedLabels().getRowPartitionToken());
+    EXPECT_EQ(loadedRaw->getRaggedRawLoss().getRowPartitionToken(), loadedRaw->getRaggedPredictions().getRowPartitionToken());
     ASSERT_TRUE(loadedRaw->getRaggedExampleWeights().has_value());
-    EXPECT_EQ(loadedRaw->getRaggedExampleWeights()->getOffsets(), loadedRaw->getRaggedPredictions().getOffsets());
+    EXPECT_EQ(loadedRaw->getRaggedExampleWeights()->getRowPartitionToken(), loadedRaw->getRaggedPredictions().getRowPartitionToken());
     EXPECT_EQ(loadedRaw->getRaggedExampleWeights()->getTrailingDimensions(), (vector<uint64_t>{1}));
     ASSERT_TRUE(loadedRaw->getLossWeight().has_value());
     EXPECT_FLOAT_EQ(loadedRaw->getLossWeight().value(), 0.5f);

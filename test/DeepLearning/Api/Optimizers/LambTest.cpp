@@ -227,7 +227,7 @@ TEST(LambApi, DeserializeRoundTripArchitectureJson) {
 
     json j = lamb->architectureJson();
     std::shared_ptr<thor_file::TarReader> reader;
-    std::shared_ptr<Api::Optimizer> restoredBase = Api::Optimizer::deserialize(reader, j, nullptr);
+    std::shared_ptr<Api::Optimizer> restoredBase = Api::Optimizer::deserialize(reader, j);
     std::shared_ptr<Api::Lamb> restored = std::dynamic_pointer_cast<Api::Lamb>(restoredBase);
     ASSERT_NE(restored, nullptr);
 

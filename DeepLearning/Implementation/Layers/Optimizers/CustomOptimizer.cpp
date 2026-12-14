@@ -56,19 +56,56 @@ Expression CustomOptimizerUpdateContext::weightsRoundSeed() const {
 
 namespace {
 
-// Whether an update output is a new value the kernel computes in FP32: a fused pointwise node whose arithmetic is FP32
-// (asked for, or the default for pointwise nodes). Not a leaf (an unchanged input or a constant), not a stage
-// boundary (a matmul, a normalization: its own output policy), not a node asked to compute in 16 bits.
-bool isComputedInFp32(const Expression& expression) {
+// How an update output's root node computes, for an accumulating store: in FP32 (asked for, or the default for fused
+// pointwise nodes), in a narrow float (asked for: FP16, BF16, or FP8, which pointwise nodes compute in BF16), or
+// neither: a leaf (an unchanged input or a constant) or a stage boundary (a matmul, a normalization: its own output
+// policy), or a non-float compute dtype.
+enum class StoreRootCompute { Fp32, Narrow, Other };
+
+StoreRootCompute storeRootCompute(const Expression& expression) {
     if (!ExpressionInternalAccess::hasRoot(expression)) {
-        return false;
+        return StoreRootCompute::Other;
     }
     const ExprOp op = ExpressionInternalAccess::rootOp(expression);
     if (Expression::isLeafOp(op) || isExpressionCompilerStageBoundaryOp(op)) {
-        return false;
+        return StoreRootCompute::Other;
     }
     const std::optional<DataType> computeDType = ExpressionInternalAccess::rootSemantics(expression).compute_dtype;
-    return !computeDType.has_value() || computeDType.value() == DataType::FP32;
+    if (!computeDType.has_value() || computeDType.value() == DataType::FP32) {
+        return StoreRootCompute::Fp32;
+    }
+    switch (computeDType.value()) {
+        case DataType::FP16:
+        case DataType::BF16:
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
+            return StoreRootCompute::Narrow;
+        default:
+            return StoreRootCompute::Other;
+    }
+}
+
+// A root asked to compute in a narrow float, moved to FP32 for the stochastic store: the root node alone (typically the
+// update's final add, w - delta or beta * s + delta) computes in FP32 and gives its FP32 value; its operands keep the
+// arithmetic they ask for. Rounded to nearest in 16 bits first, an update under half a 16-bit step of the stored value
+// would be lost before the stochastic rounding saw it (BF16 compute into E4M3 weights: everything under 1/32 of an FP8
+// step); in FP32 the stochastic rounding gets all of it. The cost is one op in FP32 instead of 16 bits in a stage that is
+// memory bound, and the stochastic rounding's FP32 node already keeps the stage off the packed 16-bit paths.
+Expression withFp32Root(const Expression& expression) { return expression.withDTypes(DataType::FP32, DataType::FP32); }
+
+// The FP32 value an accumulating store rounds stochastically, or nullopt where the store is the expression's own
+// conversion (to nearest): a root computing in FP32 gives its value as is, a narrow-compute root is moved to FP32
+// (withFp32Root), anything else (storeRootCompute's Other) is not rounded stochastically.
+std::optional<Expression> stochasticStoreValue(const Expression& expression) {
+    switch (storeRootCompute(expression)) {
+        case StoreRootCompute::Fp32:
+            return expression.withOutputDType(DataType::FP32);
+        case StoreRootCompute::Narrow:
+            return withFp32Root(expression);
+        case StoreRootCompute::Other:
+            return std::nullopt;
+    }
+    return std::nullopt;
 }
 
 // Whether an accumulating store into `dtype` rounds stochastically: a narrow float that Thor's stochastic-rounding
@@ -274,16 +311,21 @@ CustomOptimizerUpdateExpression CustomOptimizer::buildAndValidateUpdateExpressio
         const DataType storageDType = context.stateDataType(name);
         if (!specIt->followsStateDataType) {
             // A fixed-dtype state (an optimizer's own state(name, dtype)): the update returns its new value as it chooses.
-            // An Accumulating one whose new value is computed in FP32 is stored as the setting says for its dtype, as the
-            // weights are; otherwise its store is the expression's own conversion (to nearest).
-            if (specIt->rounding == CustomOptimizerStateRounding::Accumulating && accumulatingStoreRoundsStochastically(storageDType) &&
-                isComputedInFp32(expression)) {
-                expression = expression.withOutputDType(DataType::FP32).stochasticRound(storageDType, context.stateRoundSeed());
+            // An Accumulating one whose new value is a computed value (stochasticStoreValue: in FP32, or moved to FP32
+            // from 16-bit compute) is stored as the setting says for its dtype, as the weights are; otherwise its store
+            // is the expression's own conversion (to nearest).
+            if (specIt->rounding == CustomOptimizerStateRounding::Accumulating && accumulatingStoreRoundsStochastically(storageDType)) {
+                if (std::optional<Expression> value = stochasticStoreValue(expression)) {
+                    expression = value->stochasticRound(storageDType, context.stateRoundSeed());
+                }
             }
             continue;
         }
         if (specIt->rounding == CustomOptimizerStateRounding::Accumulating && accumulatingStoreRoundsStochastically(storageDType)) {
-            expression = expression.stochasticRound(storageDType, context.stateRoundSeed());
+            // Returned in FP32 as asked, its value is rounded as is; a root asked to compute in 16 bits is moved to FP32
+            // first (withFp32Root), so its update reaches the rounding whole.
+            const Expression value = storeRootCompute(expression) == StoreRootCompute::Narrow ? withFp32Root(expression) : expression;
+            expression = value.stochasticRound(storageDType, context.stateRoundSeed());
         } else if (storageDType != DataType::FP32) {
             expression = expression.withOutputDType(storageDType);
         }
@@ -293,16 +335,21 @@ CustomOptimizerUpdateExpression CustomOptimizer::buildAndValidateUpdateExpressio
     }
 
     // Weights are an accumulating store: narrow weights (BF16, FP16, FP8) are stored rounded stochastically wherever the
-    // update computes the new weight in FP32 and Thor's stochastic-rounding setting says so for their dtype
-    // (Utilities/Common/RoundingSetting.h; on by default for BF16 and both FP8, off for FP16). An update under half a
-    // step of the weights' dtype (BF16: 8 significant bits, so Adam's ~1e-3 steps on weights of magnitude 1/4 and up;
-    // FP8: 3 or 4 bits) is then kept on average instead of lost at every update. Where the new weight is not an FP32
-    // value, or the setting says to nearest, it is stored as before (no FP32 stage is added to round it).
+    // update computes the new weight (a fused pointwise node) and Thor's stochastic-rounding setting says so for their
+    // dtype (Utilities/Common/RoundingSetting.h; on by default for BF16 and both FP8, off for FP16). An update under half
+    // a step of the weights' dtype (BF16: 8 significant bits, so Adam's ~1e-3 steps on weights of magnitude 1/4 and up;
+    // FP8: 3 or 4 bits) is then kept on average instead of lost at every update. A new weight computed in FP32 is
+    // rounded as is; one whose final op asks for 16-bit compute has that op moved to FP32 (withFp32Root), the rest of the
+    // update keeping its 16-bit arithmetic. Where the new weight is not a computed value (a leaf, a stage boundary), or
+    // the setting says to nearest, it is stored as before (no FP32 stage is added to round it).
     const DataType weightsDType = context.weightsTensor().getDataType();
     if (accumulatingStoreRoundsStochastically(weightsDType)) {
         for (auto& [name, expression] : updateExpression.outputs) {
-            if (name == "weights" && isComputedInFp32(expression)) {
-                expression = expression.withOutputDType(DataType::FP32).stochasticRound(weightsDType, context.weightsRoundSeed());
+            if (name != "weights") {
+                continue;
+            }
+            if (std::optional<Expression> value = stochasticStoreValue(expression)) {
+                expression = value->stochasticRound(weightsDType, context.weightsRoundSeed());
             }
         }
     }
@@ -619,7 +666,7 @@ void CustomOptimizer::restoreHyperParameters(const std::unordered_map<std::strin
         hyperParameterRestoreBuilder_(hyperParameters);
     }
     // Restored with the update count, the next update's seed is the one the source would use. A snapshot without the
-    // step (one from before it existed) leaves it.
+    // step leaves it.
     if (auto it = hyperParameters.find(kStateRoundStepName); it != hyperParameters.end() && it->second >= 0.0f) {
         setStateRoundStep(static_cast<uint32_t>(std::fmod(std::round(static_cast<double>(it->second)),
                                                           static_cast<double>(kStochasticRoundSeedSteps))));

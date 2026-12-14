@@ -216,26 +216,24 @@ struct StampedExecutionStage {
     const uint64_t flop_count = 0;
     const std::optional<RuntimeRaggedFusedFlopAccounting> runtime_ragged_fused_flop_accounting = std::nullopt;
 
-    // LWA-2A sidecar: pre-CSE logical FLOPs for the authored model
-    // computation represented by this physical stage. Existing flopCount()
-    // remains the post-CSE physical-plan estimate until the later telemetry
-    // migration explicitly switches consumers.
+    // Pre-CSE logical FLOPs for the authored model computation represented by this physical stage. flopCount() is the
+    // post-CSE physical-plan estimate.
     const std::optional<uint64_t> logical_flop_count = std::nullopt;
     const std::optional<RuntimeRaggedFusedFlopAccounting> logical_runtime_ragged_fused_flop_accounting = std::nullopt;
 
-    // LWA-4A sidecar: runtime-active authored logical bytes for fused/valuewise
+    // Runtime-active authored logical bytes for fused/valuewise
     // ragged work.  The fixed logical_byte_count remains the fallback for dense
     // work or when no authoritative host partition has been published.
     const std::optional<RuntimeRaggedFusedByteAccounting> logical_runtime_ragged_fused_byte_accounting = std::nullopt;
 
-    // LWA-3A/3B sidecar: authored fixed-shape logical tensor bytes for fused
+    // Authored fixed-shape logical tensor bytes for fused
     // and dedicated expression work. Runtime-active ragged stages override this
     // fallback using authoritative host semantic extent. This is model-work
     // accounting, not physical memory traffic; workspace/scratch/cache effects
     // do not belong here.
     const uint64_t logical_byte_count = 0;
 #ifdef THOR_DEBUG
-    // BR0: provenance is stamped from the source PhysicalExpression after the
+    // Provenance is stamped from the source PhysicalExpression after the
     // stage object is constructed. It is diagnostic-only and intentionally
     // does not participate in compilation/cache keys or runtime semantics.
     ExpressionExecutionProvenance execution_provenance = ExpressionExecutionProvenance::Forward;
@@ -414,7 +412,7 @@ struct StampedExecutionSchedule {
 struct StampedOutputMaterialization {
     StridedSpan source;
     Tensor destination;
-    DenseCopyPlan plan = {};  // 1388: stamped by StampedExecutionPlan (StridedCopy.h)
+    DenseCopyPlan plan = {};  // stamped by StampedExecutionPlan (StridedCopy.h)
 };
 
 class StampedExecutionPlan {

@@ -1395,7 +1395,7 @@ float twoByteStepAt(float magnitude, DataType dataType) {
 
 // What a layer with 16-bit weights runs once the state follows the weights: the dense kernel reads a 16-bit gradient
 // and weights, stores m and v through the stochastic rounding, and the weights rounded to nearest (FP16) or
-// stochastically (BF16, since 1684), all in one expression. Exact products again, so the moments must equal the host's
+// stochastically (BF16), all in one expression. Exact products again, so the moments must equal the host's
 // bit for bit.
 TEST(AdamTest, Bf16StateDenseStepsWithSixteenBitWeightsMatchTheHostReference) {
     Stream stream(gpuPlacement);

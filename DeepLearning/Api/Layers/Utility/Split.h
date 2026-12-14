@@ -82,7 +82,7 @@ class Split : public MultiConnectionLayer {
     // The ragged partition input is the physical layer's [1] active-count carrier.
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement getRaggedPartitionRequirementForInput(
         const Tensor &inputTensor) const override {
-        if (getUseRagged() && inputTensor == raggedFeatureInput->getOffsets())
+        if (getUseRagged() && inputTensor == raggedFeatureInput->getRowPartitionToken())
             return ThorImplementation::kRaggedTrailingConcatenatePartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
@@ -129,7 +129,7 @@ class Split : public MultiConnectionLayer {
             // Stamped from the values or the partition carrier, whichever is connected first; B comes from that
             // already-placed physical driver, never from the logical [M, ...].
             const RaggedTensor &input = raggedFeatureInput.value();
-            const bool partitionPort = connectingApiTensor == input.getOffsets();
+            const bool partitionPort = connectingApiTensor == input.getRowPartitionToken();
             THOR_THROW_IF_FALSE(partitionPort || connectingApiTensor == input.getValues());
             const ThorImplementation::RaggedTensorDescriptor placed =
                 SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(input, drivingLayer, "Split");
@@ -218,7 +218,7 @@ class Split::Builder {
         split.featureInputs.push_back(input);
         if (ragged) {
             split.raggedFeatureInput = _raggedFeatureInput;
-            split.featureInputs.push_back(_raggedFeatureInput->getOffsets());
+            split.featureInputs.push_back(_raggedFeatureInput->getRowPartitionToken());
         }
         for (size_t i = 0; i < _sizes.size(); ++i) {
             std::vector<uint64_t> pieceDimensions = dimensions;

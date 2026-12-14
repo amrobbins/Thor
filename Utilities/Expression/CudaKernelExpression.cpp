@@ -411,7 +411,7 @@ CudaKernelExpression::LaunchSpec CudaKernelExpression::LaunchSpec::deserialize(c
     const std::string kind_name = j.at("kind").get<std::string>();
     if (kind_name == "grid_1d") {
         return grid1D(
-            DimExpr::deserialize(j.at("elements")), j.value("block_size", uint32_t{256}), j.value("dynamic_shared_bytes", uint32_t{0}));
+            DimExpr::deserialize(j.at("elements")), j.at("block_size").get<uint32_t>(), j.at("dynamic_shared_bytes").get<uint32_t>());
     }
     throw std::runtime_error("Unknown CudaKernelExpression launch spec kind in serialized expression: " + kind_name);
 }
@@ -807,7 +807,7 @@ json CudaKernelExpression::architectureJson() const {
     }
 
     json j;
-    j["schema_version"] = backward_specs_.empty() ? 1 : 2;
+    j["schema_version"] = 1;
     j["name"] = name_;
     j["source"] = source_;
     j["entry"] = entry_;
@@ -872,8 +872,9 @@ json CudaKernelExpression::architectureJson() const {
 }
 
 CudaKernelExpression CudaKernelExpression::deserialize(const json& j, bool allow_unsafe_loaded_cuda_source) {
-    const int schema_version = j.value("schema_version", 1);
-    if (schema_version != 1 && schema_version != 2) {
+    // backward is present exactly when the kernel has backward kernels; the version does not say so.
+    const int schema_version = j.at("schema_version").get<int>();
+    if (schema_version != 1) {
         throw std::runtime_error("Unsupported CudaKernelExpression schema_version: " + std::to_string(schema_version));
     }
 
@@ -889,7 +890,7 @@ CudaKernelExpression CudaKernelExpression::deserialize(const json& j, bool allow
     for (const json& input_json : j.at("inputs")) {
         const std::string name = input_json.at("name").get<std::string>();
         const DataType dtype = input_json.at("dtype").get<DataType>();
-        const TensorParamSpec::Kind kind = tensorParamKindFromName(input_json.value("kind", std::string("tensor")));
+        const TensorParamSpec::Kind kind = tensorParamKindFromName(input_json.at("kind").get<std::string>());
         switch (kind) {
             case TensorParamSpec::Kind::Tensor:
                 builder.input(name, dtype);
@@ -953,7 +954,7 @@ CudaKernelExpression CudaKernelExpression::deserialize(const json& j, bool allow
     LaunchSpec launch_spec = LaunchSpec::deserialize(j.at("launch"));
     builder.launchGrid1D(launch_spec.elements, launch_spec.block_size, launch_spec.dynamic_shared_bytes);
 
-    if (schema_version >= 2 && j.contains("backward")) {
+    if (j.contains("backward")) {
         if (!j.at("backward").is_array()) {
             throw std::runtime_error("CudaKernelExpression serialized backward field must be an array.");
         }
@@ -972,8 +973,8 @@ CudaKernelExpression CudaKernelExpression::deserialize(const json& j, bool allow
     CudaKernelExpression result = builder.build();
     result.loaded_source_compilation_allowed_ = allow_unsafe_loaded_cuda_source;
 
-    const std::string expected_hash = j.value("compiled_source_hash", std::string{});
-    if (!expected_hash.empty() && expected_hash != stableSourceHash(result.compiledSource())) {
+    const std::string expected_hash = j.at("compiled_source_hash").get<std::string>();
+    if (expected_hash != stableSourceHash(result.compiledSource())) {
         throw std::runtime_error("CudaKernelExpression compiled_source_hash mismatch for loaded kernel '" + result.name_ + "'.");
     }
 
@@ -1041,8 +1042,8 @@ std::shared_ptr<CompiledCudaKernel> CudaKernelExpression::compile(int device_num
     {
         // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
         ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
-        CU_CHECK(cuModuleLoadData(&compiled->module, cubin.data()));
-        CU_CHECK(cuModuleGetFunction(&compiled->kernel, compiled->module, entry_.c_str()));
+        compiled->module = LoadedCudaModule::load(cubin, device_num);
+        compiled->kernel = compiled->module.function(entry_.c_str());
     }
     cacheInsert(key, compiled);
     return compiled;

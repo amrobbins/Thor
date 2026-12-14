@@ -59,15 +59,15 @@ Impl::DynamicExpression makeSerializableSquaredErrorLossExpression(const std::st
     return Impl::DynamicExpression::fromExpressionDefinition(definition);
 }
 
+// A supplied gradient (d loss / d predictions, without the loss weight or loss scaling, which Thor applies).
 Impl::DynamicExpression makeSerializableSquaredErrorGradientExpression(const std::string& predictionsName = "predictions",
                                                                        const std::string& labelsName = "labels",
-                                                                       const std::string& gradientName = "predictions_grad",
                                                                        DataType predictionsDataType = DataType::FP32) {
     Impl::Expression predictions = Impl::Expression::input(predictionsName, DataType::FP32, DataType::FP32);
     Impl::Expression labels = Impl::Expression::input(labelsName, DataType::FP32, DataType::FP32);
-    Impl::Expression gradient =
-        ((predictions - labels) * Impl::Expression(2.0f * Impl::Loss::getLossScalingFactor())).withOutputDType(predictionsDataType);
-    Impl::ExpressionDefinition definition = Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{gradientName, gradient}}));
+    Impl::Expression gradient = ((predictions - labels) * Impl::Expression(2.0f)).withOutputDType(predictionsDataType);
+    Impl::ExpressionDefinition definition =
+        Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{predictionsName + "_grad", gradient}}));
     return Impl::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -82,13 +82,14 @@ Impl::DynamicExpression makeSerializableValidityAwareLossExpression() {
     return Impl::DynamicExpression::fromExpressionDefinition(definition);
 }
 
+// Deliberately not the loss's derivative: it reads the validity mask, which a supplied gradient may do.
 Impl::DynamicExpression makeSerializableValidityAwareGradientExpression() {
     Impl::Expression predictions = Impl::Expression::input("predictions", DataType::FP32, DataType::FP32);
     Impl::Expression labels = Impl::Expression::input("labels", DataType::FP32, DataType::FP32);
     Impl::Expression validity = Impl::Expression::input(Thor::BATCH_VALIDITY_MASK_NAME, DataType::FP32, DataType::FP32);
     Impl::Expression validCount = validity.reduce_sum({0, 1}, {0}, DataType::FP32);
     Impl::Expression gradient =
-        ((predictions - labels) * validCount * Impl::Expression(Impl::Loss::getLossScalingFactor())).withOutputDType(DataType::FP32);
+        ((predictions - labels) * validCount).withOutputDType(DataType::FP32);
     Impl::ExpressionDefinition definition =
         Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{"predictions_grad", gradient}}));
     return Impl::DynamicExpression::fromExpressionDefinition(definition);
@@ -108,7 +109,7 @@ vector<float> runValidityAwareRawLoss(bool multiInput) {
                                         .network(network)
                                         .lossExpression(makeSerializableValidityAwareLossExpression())
                                         .gradientExpression(makeSerializableValidityAwareGradientExpression())
-                                        .input("predictions", predictions.getFeatureOutput().value(), "predictions_grad")
+                                        .input("predictions", predictions.getFeatureOutput().value())
                                         .auxiliaryInput("labels", labels.getFeatureOutput().value())
                                         .usesBatchValidity()
                                         .reportsRawLoss()
@@ -136,11 +137,8 @@ vector<float> runValidityAwareRawLoss(bool multiInput) {
     }
     NetworkOutput::Builder().network(network).name("raw_loss").inputTensor(rawLoss).dataType(DataType::FP32).build();
 
-    vector<Event> initializationDone;
-    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, initializationDone, /*inferenceOnly=*/true);
+    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, /*inferenceOnly=*/true);
     EXPECT_NE(placed, nullptr);
-    for (Event& event : initializationDone)
-        event.synchronize();
 
     Impl::TensorPlacement cpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
     Impl::Tensor predictionsCpu(cpuPlacement, Impl::TensorDescriptor(DataType::FP32, {batchCapacity, 1}));
@@ -196,7 +194,7 @@ float runValidityAwareGradientUpdate(bool multiInput) {
                                         .network(network)
                                         .lossExpression(makeSerializableValidityAwareLossExpression())
                                         .gradientExpression(makeSerializableValidityAwareGradientExpression())
-                                        .input("predictions", prediction.getFeatureOutput().value(), "predictions_grad")
+                                        .input("predictions", prediction.getFeatureOutput().value())
                                         .auxiliaryInput("labels", labels.getFeatureOutput().value())
                                         .usesBatchValidity()
                                         .reportsBatchLoss()
@@ -216,12 +214,9 @@ float runValidityAwareGradientUpdate(bool multiInput) {
     }
     NetworkOutput::Builder().network(network).name("loss").inputTensor(reportedLoss).dataType(DataType::FP32).build();
 
-    vector<Event> initializationDone;
-    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, initializationDone, /*inferenceOnly=*/false);
+    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, /*inferenceOnly=*/false);
     if (placed == nullptr)
         throw runtime_error("Validity-aware gradient test failed to place the network.");
-    for (Event& event : initializationDone)
-        event.synchronize();
 
     Impl::StampedNetwork& stampedNetwork = placed->getStampedNetwork(0);
     auto physicalPrediction = dynamic_pointer_cast<Impl::CustomLayer>(stampedNetwork.getPhysicalLayerFromApiLayer(prediction.getId()));
@@ -306,7 +301,7 @@ void custom_loss_cuda_squared_error_gradient_kernel(const float* predictions,
                       .input("predictions", DataType::FP32)
                       .input("labels", DataType::FP32)
                       .outputLike("predictions_grad", DataType::FP32, "predictions")
-                      .scalar("scale", DataType::FP32, 2.0f * Impl::Loss::getLossScalingFactor())
+                      .scalar("scale", DataType::FP32, 2.0f)
                       .scalar("n", DataType::INT64, Impl::CudaKernelExpression::DimExpr::numel("predictions_grad"))
                       .launchGrid1D(Impl::CudaKernelExpression::DimExpr::numel("predictions_grad"), 128)
                       .build();
@@ -350,12 +345,9 @@ float runCudaCustomLossGradientUpdate() {
     // the same release-safety contract as a real training run.
     network.captureCudaKernelSaveKeysToFile(keyCapturePath.string());
 
-    vector<Event> initializationDone;
-    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, initializationDone, /*inferenceOnly=*/false);
+    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, /*inferenceOnly=*/false);
     if (placed == nullptr)
         throw runtime_error("CUDA CustomLoss gradient test failed to place the network.");
-    for (Event& event : initializationDone)
-        event.synchronize();
 
     Impl::StampedNetwork& stampedNetwork = placed->getStampedNetwork(0);
     auto physicalPrediction = dynamic_pointer_cast<Impl::CustomLayer>(stampedNetwork.getPhysicalLayerFromApiLayer(prediction.getId()));
@@ -414,9 +406,7 @@ Impl::DynamicExpression makeSerializableConditionalSquaredErrorLossExpression() 
 Impl::DynamicExpression makeSerializableConditionalSquaredErrorGradientExpression() {
     Impl::Expression predictions = Impl::Expression::input("predictions", DataType::FP32, DataType::FP32);
     Impl::Expression labels = Impl::Expression::input("labels", DataType::FP32, DataType::FP32);
-    Impl::Expression baseGradient =
-        ((predictions - labels) * Impl::Expression(2.0f * Impl::Loss::getLossScalingFactor()))
-            .withOutputDType(DataType::FP32);
+    Impl::Expression baseGradient = ((predictions - labels) * Impl::Expression(2.0f)).withOutputDType(DataType::FP32);
     Impl::Expression predicate = labels.reduce_sum().greaterThan(Impl::Expression::constantScalar(0.0));
     Impl::Outputs thenBranch = Impl::Expression::outputs({{"predictions_grad", baseGradient}});
     Impl::Outputs elseBranch = Impl::Expression::outputs(
@@ -432,7 +422,9 @@ struct ConditionalCustomLossResult {
     float updatedWeight = 0.0f;
 };
 
+// suppliedGradient: the hand-written conditional gradient; otherwise autodiff derives it from the conditional loss.
 ConditionalCustomLossResult runConditionalCustomLossTraining(bool multiInput,
+                                                             bool suppliedGradient,
                                                              float labelValue,
                                                              uint32_t batchCapacity = 1,
                                                              uint32_t validExampleCount = 0,
@@ -460,36 +452,33 @@ ConditionalCustomLossResult runConditionalCustomLossTraining(bool multiInput,
 
     Tensor rawLoss;
     if (multiInput) {
-        MultiInputCustomLoss loss = MultiInputCustomLoss::Builder()
-                                        .network(network)
-                                        .lossExpression(makeSerializableConditionalSquaredErrorLossExpression())
-                                        .gradientExpression(makeSerializableConditionalSquaredErrorGradientExpression())
-                                        .input("predictions", prediction.getFeatureOutput().value(), "predictions_grad")
-                                        .auxiliaryInput("labels", labels.getFeatureOutput().value())
-                                        .lossWeight(0.5f)
-                                        .reportsRawLoss()
-                                        .build();
-        rawLoss = loss.getRawLoss();
+        MultiInputCustomLoss::Builder builder;
+        builder.network(network)
+            .lossExpression(makeSerializableConditionalSquaredErrorLossExpression())
+            .input("predictions", prediction.getFeatureOutput().value())
+            .auxiliaryInput("labels", labels.getFeatureOutput().value())
+            .lossWeight(0.5f)
+            .reportsRawLoss();
+        if (suppliedGradient)
+            builder.gradientExpression(makeSerializableConditionalSquaredErrorGradientExpression());
+        rawLoss = builder.build().getRawLoss();
     } else {
-        CustomLoss loss = CustomLoss::Builder()
-                              .network(network)
-                              .lossExpression(makeSerializableConditionalSquaredErrorLossExpression())
-                              .gradientExpression(makeSerializableConditionalSquaredErrorGradientExpression())
-                              .predictions(prediction.getFeatureOutput().value())
-                              .labels(labels.getFeatureOutput().value())
-                              .lossWeight(0.5f)
-                              .reportsRawLoss()
-                              .build();
-        rawLoss = loss.getRawLoss();
+        CustomLoss::Builder builder;
+        builder.network(network)
+            .lossExpression(makeSerializableConditionalSquaredErrorLossExpression())
+            .predictions(prediction.getFeatureOutput().value())
+            .labels(labels.getFeatureOutput().value())
+            .lossWeight(0.5f)
+            .reportsRawLoss();
+        if (suppliedGradient)
+            builder.gradientExpression(makeSerializableConditionalSquaredErrorGradientExpression());
+        rawLoss = builder.build().getRawLoss();
     }
     NetworkOutput::Builder().network(network).name("raw_loss").inputTensor(rawLoss).dataType(DataType::FP32).build();
 
-    vector<Event> initializationDone;
-    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, initializationDone, /*inferenceOnly=*/false);
+    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, /*inferenceOnly=*/false);
     if (placed == nullptr)
         throw runtime_error("Conditional CustomLoss training test failed to place the network.");
-    for (Event& event : initializationDone)
-        event.synchronize();
 
     Impl::StampedNetwork& stampedNetwork = placed->getStampedNetwork(0);
     auto physicalPrediction = dynamic_pointer_cast<Impl::CustomLayer>(stampedNetwork.getPhysicalLayerFromApiLayer(prediction.getId()));
@@ -581,11 +570,8 @@ TEST(CustomLossApi, CudaBackedLossAndGradientExecuteNumerically) {
                           .build();
     NetworkOutput::Builder().network(network).name("raw_loss").inputTensor(loss.getRawLoss()).dataType(DataType::FP32).build();
 
-    vector<Event> initializationDone;
-    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, initializationDone, /*inferenceOnly=*/true);
+    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initializationDone)
-        event.synchronize();
 
     Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
     Impl::Tensor predictionsCpu(cpu, Impl::TensorDescriptor(DataType::FP32, {batchCapacity, 1}));
@@ -621,44 +607,54 @@ TEST(CustomLossApi, ConditionalLossAndGradientAreWeightedAndTrainBothBranches) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
         GTEST_SKIP() << "Conditional CustomLoss training test requires a GPU";
 
-    const ConditionalCustomLossResult thenResult =
-        runConditionalCustomLossTraining(/*multiInput=*/false, /*labelValue=*/1.0f);
-    EXPECT_NEAR(thenResult.rawLoss, 0.5f, 1.0e-5f);
-    EXPECT_NEAR(thenResult.updatedWeight, 1.9f, 1.0e-5f);
+    for (bool suppliedGradient : {false, true}) {
+        SCOPED_TRACE(suppliedGradient ? "supplied gradient" : "derived gradient");
+        const ConditionalCustomLossResult thenResult =
+            runConditionalCustomLossTraining(/*multiInput=*/false, suppliedGradient, /*labelValue=*/1.0f);
+        EXPECT_NEAR(thenResult.rawLoss, 0.5f, 1.0e-5f);
+        EXPECT_NEAR(thenResult.updatedWeight, 1.9f, 1.0e-5f);
 
-    const ConditionalCustomLossResult elseResult =
-        runConditionalCustomLossTraining(/*multiInput=*/false, /*labelValue=*/-1.0f);
-    EXPECT_NEAR(elseResult.rawLoss, 13.5f, 1.0e-5f);
-    EXPECT_NEAR(elseResult.updatedWeight, 1.1f, 1.0e-5f);
+        const ConditionalCustomLossResult elseResult =
+            runConditionalCustomLossTraining(/*multiInput=*/false, suppliedGradient, /*labelValue=*/-1.0f);
+        EXPECT_NEAR(elseResult.rawLoss, 13.5f, 1.0e-5f);
+        EXPECT_NEAR(elseResult.updatedWeight, 1.1f, 1.0e-5f);
+    }
 }
 
 TEST(MultiInputCustomLossApi, ConditionalLossAndGradientAreWeightedAndTrainBothBranches) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
         GTEST_SKIP() << "Conditional MultiInputCustomLoss training test requires a GPU";
 
-    const ConditionalCustomLossResult thenResult =
-        runConditionalCustomLossTraining(/*multiInput=*/true, /*labelValue=*/1.0f);
-    EXPECT_NEAR(thenResult.rawLoss, 0.5f, 1.0e-5f);
-    EXPECT_NEAR(thenResult.updatedWeight, 1.9f, 1.0e-5f);
+    for (bool suppliedGradient : {false, true}) {
+        SCOPED_TRACE(suppliedGradient ? "supplied gradient" : "derived gradient");
+        const ConditionalCustomLossResult thenResult =
+            runConditionalCustomLossTraining(/*multiInput=*/true, suppliedGradient, /*labelValue=*/1.0f);
+        EXPECT_NEAR(thenResult.rawLoss, 0.5f, 1.0e-5f);
+        EXPECT_NEAR(thenResult.updatedWeight, 1.9f, 1.0e-5f);
 
-    const ConditionalCustomLossResult elseResult =
-        runConditionalCustomLossTraining(/*multiInput=*/true, /*labelValue=*/-1.0f);
-    EXPECT_NEAR(elseResult.rawLoss, 13.5f, 1.0e-5f);
-    EXPECT_NEAR(elseResult.updatedWeight, 1.1f, 1.0e-5f);
+        const ConditionalCustomLossResult elseResult =
+            runConditionalCustomLossTraining(/*multiInput=*/true, suppliedGradient, /*labelValue=*/-1.0f);
+        EXPECT_NEAR(elseResult.rawLoss, 13.5f, 1.0e-5f);
+        EXPECT_NEAR(elseResult.updatedWeight, 1.1f, 1.0e-5f);
+    }
 }
 
 TEST(CustomLossApi, ConditionalGradientFallbackMasksInvalidPartialBatchTail) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
         GTEST_SKIP() << "Conditional CustomLoss partial-batch training test requires a GPU";
 
-    const ConditionalCustomLossResult result = runConditionalCustomLossTraining(
-        /*multiInput=*/false,
-        /*labelValue=*/1.0f,
-        /*batchCapacity=*/4,
-        /*validExampleCount=*/2,
-        /*largeInvalidTail=*/true);
-    EXPECT_NEAR(result.rawLoss, 0.5f, 1.0e-5f);
-    EXPECT_NEAR(result.updatedWeight, 1.9f, 1.0e-5f);
+    for (bool suppliedGradient : {false, true}) {
+        SCOPED_TRACE(suppliedGradient ? "supplied gradient" : "derived gradient");
+        const ConditionalCustomLossResult result = runConditionalCustomLossTraining(
+            /*multiInput=*/false,
+            suppliedGradient,
+            /*labelValue=*/1.0f,
+            /*batchCapacity=*/4,
+            /*validExampleCount=*/2,
+            /*largeInvalidTail=*/true);
+        EXPECT_NEAR(result.rawLoss, 0.5f, 1.0e-5f);
+        EXPECT_NEAR(result.updatedWeight, 1.9f, 1.0e-5f);
+    }
 }
 
 TEST(CustomLossApi, BuildsAndSerializesExpressionBackedRawLoss) {
@@ -669,7 +665,6 @@ TEST(CustomLossApi, BuildsAndSerializesExpressionBackedRawLoss) {
     CustomLoss customLoss = CustomLoss::Builder()
                                 .network(network)
                                 .lossExpression(makeSerializableSquaredErrorLossExpression())
-                                .gradientExpression(makeSerializableSquaredErrorGradientExpression())
                                 .predictions(predictions)
                                 .labels(labels)
                                 .reportsRawLoss()
@@ -683,7 +678,7 @@ TEST(CustomLossApi, BuildsAndSerializesExpressionBackedRawLoss) {
     ASSERT_EQ(customLoss.getPredictionsName(), string("predictions"));
     ASSERT_EQ(customLoss.getLabelsName(), string("labels"));
     ASSERT_EQ(customLoss.getLossName(), string("loss"));
-    ASSERT_EQ(customLoss.getGradientName(), string("predictions_grad"));
+    ASSERT_FALSE(customLoss.getGradientExpression().has_value());
 
     shared_ptr<Layer> cloneLayer = customLoss.clone();
     CustomLoss* clone = dynamic_cast<CustomLoss*>(cloneLayer.get());
@@ -698,9 +693,71 @@ TEST(CustomLossApi, BuildsAndSerializesExpressionBackedRawLoss) {
     ASSERT_EQ(lossJson.at("predictions_name").get<string>(), string("predictions"));
     ASSERT_EQ(lossJson.at("labels_name").get<string>(), string("labels"));
     ASSERT_EQ(lossJson.at("loss_name").get<string>(), string("loss"));
-    ASSERT_EQ(lossJson.at("gradient_name").get<string>(), string("predictions_grad"));
+    ASSERT_FALSE(lossJson.contains("gradient_name"));
     ASSERT_TRUE(lossJson.contains("loss_expression"));
+    // The gradient is derived by autodiff, so nothing of it is saved.
+    ASSERT_FALSE(lossJson.contains("gradient_expression"));
+}
+
+TEST(CustomLossApi, SuppliedGradientExpressionIsSerialized) {
+    Network network("custom_loss_supplied_gradient");
+    Tensor predictions(DataType::FP32, {3});
+    Tensor labels(DataType::FP32, {3});
+
+    CustomLoss customLoss = CustomLoss::Builder()
+                                .network(network)
+                                .lossExpression(makeSerializableSquaredErrorLossExpression())
+                                .gradientExpression(makeSerializableSquaredErrorGradientExpression())
+                                .predictions(predictions)
+                                .labels(labels)
+                                .reportsRawLoss()
+                                .build();
+
+    ASSERT_TRUE(customLoss.getGradientExpression().has_value());
+    json lossJson = customLoss.architectureJson();
     ASSERT_TRUE(lossJson.contains("gradient_expression"));
+    ASSERT_FALSE(lossJson.contains("gradient_name"));
+}
+
+TEST(CustomLossApi, SuppliedGradientMustBeNamedForThePredictions) {
+    Network network("custom_loss_supplied_gradient_name");
+    Tensor predictions(DataType::FP32, {3});
+    Tensor labels(DataType::FP32, {3});
+
+    // A gradient output named anything but "predictions_grad" is not the gradient of "predictions".
+    Impl::Expression predictionsInput = Impl::Expression::input("predictions", DataType::FP32, DataType::FP32);
+    Impl::Expression labelsInput = Impl::Expression::input("labels", DataType::FP32, DataType::FP32);
+    Impl::Expression gradient = (predictionsInput - labelsInput) * Impl::Expression(2.0f);
+    Impl::DynamicExpression misnamedGradient = Impl::DynamicExpression::fromExpressionDefinition(
+        Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{"loss_grad", gradient}})));
+    EXPECT_THROW((void)CustomLoss::Builder()
+                     .network(network)
+                     .lossExpression(makeSerializableSquaredErrorLossExpression())
+                     .gradientExpression(misnamedGradient)
+                     .predictions(predictions)
+                     .labels(labels)
+                     .reportsRawLoss()
+                     .build(),
+                 std::runtime_error);
+}
+
+TEST(CustomLossApi, CudaKernelLossWithoutABackwardKernelNeedsASuppliedGradient) {
+    if (MachineEvaluator::instance().getNumGpus() == 0)
+        GTEST_SKIP() << "CUDA CustomLoss construction test requires a GPU";
+
+    Network network("cuda_custom_loss_without_backward");
+    Tensor predictions(DataType::FP32, {4});
+    Tensor labels(DataType::FP32, {4});
+
+    // Autodiff cannot differentiate a CUDA kernel that declares no backward kernel; building the loss says so.
+    EXPECT_THROW((void)CustomLoss::Builder()
+                     .network(network)
+                     .lossExpression(makeCudaSquaredErrorLossExpression())
+                     .predictions(predictions)
+                     .labels(labels)
+                     .reportsRawLoss()
+                     .build(),
+                 std::runtime_error);
 }
 
 TEST(CustomLossApi, NoReportingKeepsRawLossButGetLossThrows) {
@@ -711,7 +768,6 @@ TEST(CustomLossApi, NoReportingKeepsRawLossButGetLossThrows) {
     CustomLoss customLoss = CustomLoss::Builder()
                                 .network(network)
                                 .lossExpression(makeSerializableSquaredErrorLossExpression())
-                                .gradientExpression(makeSerializableSquaredErrorGradientExpression())
                                 .predictions(predictions)
                                 .labels(labels)
                                 .reportsNoLoss()
@@ -730,8 +786,7 @@ TEST(MultiInputCustomLossApi, NoReportingSerializesPhysicalLossAsRaw) {
     MultiInputCustomLoss customLoss = MultiInputCustomLoss::Builder()
                                           .network(network)
                                           .lossExpression(makeSerializableSquaredErrorLossExpression())
-                                          .gradientExpression(makeSerializableSquaredErrorGradientExpression())
-                                          .input("predictions", predictions, "predictions_grad")
+                                          .input("predictions", predictions)
                                           .auxiliaryInput("labels", labels)
                                           .reportsNoLoss()
                                           .build();
@@ -749,7 +804,6 @@ TEST(CustomLossApi, BuilderInfersNonDefaultExpressionNames) {
     CustomLoss customLoss = CustomLoss::Builder()
                                 .network(network)
                                 .lossExpression(makeSerializableSquaredErrorLossExpression("y_hat", "target", "mse"))
-                                .gradientExpression(makeSerializableSquaredErrorGradientExpression("y_hat", "target", "y_hat_grad"))
                                 .predictions(predictions)
                                 .labels(labels)
                                 .reportsRawLoss()
@@ -758,7 +812,6 @@ TEST(CustomLossApi, BuilderInfersNonDefaultExpressionNames) {
     ASSERT_EQ(customLoss.getPredictionsName(), string("y_hat"));
     ASSERT_EQ(customLoss.getLabelsName(), string("target"));
     ASSERT_EQ(customLoss.getLossName(), string("mse"));
-    ASSERT_EQ(customLoss.getGradientName(), string("y_hat_grad"));
     ASSERT_EQ(customLoss.getLoss().getDimensions(), vector<uint64_t>({5}));
 }
 
@@ -786,7 +839,6 @@ TEST(CustomLossApi, RejectsSavingNonSerializableLossExpression) {
     CustomLoss customLoss = CustomLoss::Builder()
                                 .network(network)
                                 .lossExpression(makeNonSerializableSquaredErrorLossExpression())
-                                .gradientExpression(makeSerializableSquaredErrorGradientExpression())
                                 .predictions(predictions)
                                 .labels(labels)
                                 .reportsRawLoss()
@@ -912,11 +964,8 @@ TEST(MultiInputCustomLossApi, WeightedMseKeepsTrainingGradientWhenPredictionIsRe
                   .build();
     NetworkOutput::Builder().network(network).name("loss").inputTensor(mse.getLoss()).dataType(DataType::FP32).build();
 
-    vector<Event> initializationDone;
-    shared_ptr<PlacedNetwork> placed = network.place(/*batchSize=*/2, initializationDone, /*inferenceOnly=*/false);
+    shared_ptr<PlacedNetwork> placed = network.place(/*batchSize=*/2, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initializationDone)
-        event.synchronize();
 
     shared_ptr<MultiInputCustomLoss> rawLoss;
     for (uint32_t i = 0; i < network.getNumLayers(); ++i) {
@@ -967,11 +1016,8 @@ TEST(CustomLossApi, PartialBatchMasksFusedGradientAndNormalizesUpdateByValidExam
     NetworkOutput lossOutput =
         NetworkOutput::Builder().network(network).name("loss").inputTensor(mse.getLoss()).dataType(DataType::FP32).build();
 
-    vector<Event> initializationDone;
-    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, initializationDone, /*inferenceOnly=*/false);
+    shared_ptr<PlacedNetwork> placed = network.place(batchCapacity, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initializationDone)
-        event.synchronize();
 
     Impl::StampedNetwork& stampedNetwork = placed->getStampedNetwork(0);
     auto physicalFc = dynamic_pointer_cast<Impl::CustomLayer>(stampedNetwork.getPhysicalLayerFromApiLayer(fc.getId()));
@@ -1072,12 +1118,9 @@ TEST(CustomLossApi, Rank3PrefixPreservingFusedGradientUsesReshapeCompatibleValid
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initializationDone;
     shared_ptr<PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchCapacity, initializationDone, /*inferenceOnly=*/false));
+    ASSERT_NO_THROW(placed = network.place(batchCapacity, /*inferenceOnly=*/false));
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initializationDone)
-        event.synchronize();
 
     Impl::StampedNetwork& stampedNetwork = placed->getStampedNetwork(0);
     auto physicalFc = dynamic_pointer_cast<Impl::CustomLayer>(stampedNetwork.getPhysicalLayerFromApiLayer(fc.getId()));
@@ -1126,7 +1169,6 @@ TEST(CustomLossApi, BatchValidityDeclarationMustMatchBothExpressionContracts) {
     EXPECT_THROW((void)CustomLoss::Builder()
                      .network(network)
                      .lossExpression(makeSerializableSquaredErrorLossExpression())
-                     .gradientExpression(makeSerializableSquaredErrorGradientExpression())
                      .predictions(predictions)
                      .labels(labels)
                      .usesBatchValidity()
@@ -1144,7 +1186,7 @@ TEST(MultiInputCustomLossApi, BatchValidityDeclarationMustMatchBothExpressionCon
                      .network(network)
                      .lossExpression(makeSerializableValidityAwareLossExpression())
                      .gradientExpression(makeSerializableValidityAwareGradientExpression())
-                     .input("predictions", predictions, "predictions_grad")
+                     .input("predictions", predictions)
                      .auxiliaryInput("labels", labels)
                      .reportsRawLoss()
                      .build(),
@@ -1152,8 +1194,7 @@ TEST(MultiInputCustomLossApi, BatchValidityDeclarationMustMatchBothExpressionCon
     EXPECT_THROW((void)MultiInputCustomLoss::Builder()
                      .network(network)
                      .lossExpression(makeSerializableSquaredErrorLossExpression())
-                     .gradientExpression(makeSerializableSquaredErrorGradientExpression())
-                     .input("predictions", predictions, "predictions_grad")
+                     .input("predictions", predictions)
                      .auxiliaryInput("labels", labels)
                      .usesBatchValidity()
                      .reportsRawLoss()
@@ -1168,7 +1209,6 @@ TEST(CustomLossApi, FullBatchRequirementIsSerializedAndPropagatedToPhysicalLoss)
     CustomLoss loss = CustomLoss::Builder()
                           .network(network)
                           .lossExpression(makeSerializableSquaredErrorLossExpression())
-                          .gradientExpression(makeSerializableSquaredErrorGradientExpression())
                           .predictions(predictions)
                           .labels(labels)
                           .requiresFullBatch()
@@ -1178,11 +1218,10 @@ TEST(CustomLossApi, FullBatchRequirementIsSerializedAndPropagatedToPhysicalLoss)
     EXPECT_TRUE(loss.architectureJson().at("requires_full_batch").get<bool>());
 
     Impl::CustomLoss physical(makeSerializableSquaredErrorLossExpression(),
-                              makeSerializableSquaredErrorGradientExpression(),
+                              std::nullopt,
                               "predictions",
                               "labels",
                               "loss",
-                              "predictions_grad",
                               DataType::FP32,
                               std::nullopt,
                               /*usesBatchValidity=*/false,
@@ -1197,8 +1236,7 @@ TEST(MultiInputCustomLossApi, FullBatchRequirementIsSerializedAndPropagatedToPhy
     MultiInputCustomLoss loss = MultiInputCustomLoss::Builder()
                                     .network(network)
                                     .lossExpression(makeSerializableSquaredErrorLossExpression())
-                                    .gradientExpression(makeSerializableSquaredErrorGradientExpression())
-                                    .input("predictions", predictions, "predictions_grad")
+                                    .input("predictions", predictions)
                                     .auxiliaryInput("labels", labels)
                                     .requiresFullBatch()
                                     .reportsRawLoss()
@@ -1207,9 +1245,9 @@ TEST(MultiInputCustomLossApi, FullBatchRequirementIsSerializedAndPropagatedToPhy
     EXPECT_TRUE(loss.architectureJson().at("requires_full_batch").get<bool>());
 
     Impl::MultiInputCustomLoss physical(makeSerializableSquaredErrorLossExpression(),
-                                        makeSerializableSquaredErrorGradientExpression(),
+                                        std::nullopt,
                                         {"predictions", "labels"},
-                                        {std::optional<std::string>("predictions_grad"), std::nullopt},
+                                        {true, false},
                                         "loss",
                                         DataType::FP32,
                                         std::nullopt,
@@ -1234,8 +1272,7 @@ TEST(CustomLossApi, BatchValidityAndFullBatchRequirementAreMutuallyExclusive) {
     EXPECT_ANY_THROW((void)MultiInputCustomLoss::Builder()
                          .network(network)
                          .lossExpression(makeSerializableSquaredErrorLossExpression())
-                         .gradientExpression(makeSerializableSquaredErrorGradientExpression())
-                         .input("predictions", predictions, "predictions_grad")
+                         .input("predictions", predictions)
                          .auxiliaryInput("labels", labels)
                          .requiresFullBatch()
                          .usesBatchValidity());
@@ -1251,10 +1288,10 @@ TEST(CustomLossApi, FullBatchRequirementsSurviveNetworkSaveLoad) {
             NetworkInput::Builder().network(network).name("predictions").dimensions({1}).dataType(DataType::FP32).build();
         NetworkInput labels = NetworkInput::Builder().network(network).name("labels").dimensions({1}).dataType(DataType::FP32).build();
 
+        // The CustomLoss derives its gradient; the MultiInputCustomLoss supplies one. Both survive the round trip.
         CustomLoss customLoss = CustomLoss::Builder()
                                     .network(network)
                                     .lossExpression(makeSerializableSquaredErrorLossExpression())
-                                    .gradientExpression(makeSerializableSquaredErrorGradientExpression())
                                     .predictions(predictions.getFeatureOutput().value())
                                     .labels(labels.getFeatureOutput().value())
                                     .requiresFullBatch()
@@ -1271,7 +1308,7 @@ TEST(CustomLossApi, FullBatchRequirementsSurviveNetworkSaveLoad) {
                                                   .network(network)
                                                   .lossExpression(makeSerializableSquaredErrorLossExpression())
                                                   .gradientExpression(makeSerializableSquaredErrorGradientExpression())
-                                                  .input("predictions", predictions.getFeatureOutput().value(), "predictions_grad")
+                                                  .input("predictions", predictions.getFeatureOutput().value())
                                                   .auxiliaryInput("labels", labels.getFeatureOutput().value())
                                                   .requiresFullBatch()
                                                   .reportsRawLoss()
@@ -1307,6 +1344,8 @@ TEST(CustomLossApi, FullBatchRequirementsSurviveNetworkSaveLoad) {
         EXPECT_TRUE(loadedMultiInputCustomLoss->requiresFullBatch());
         EXPECT_TRUE(loadedCustomLoss->architectureJson().at("requires_full_batch").get<bool>());
         EXPECT_TRUE(loadedMultiInputCustomLoss->architectureJson().at("requires_full_batch").get<bool>());
+        EXPECT_FALSE(loadedCustomLoss->getGradientExpression().has_value());
+        EXPECT_TRUE(loadedMultiInputCustomLoss->getGradientExpression().has_value());
     } catch (...) {
         std::filesystem::remove_all(archiveDir);
         throw;

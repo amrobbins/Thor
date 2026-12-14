@@ -9,6 +9,7 @@
 #include "CudaHelpers.h"
 #include "DeepLearning/Implementation/Tensor/StridedSpan.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/CudaDriver/LoadedCudaModule.h"
 #include "Utilities/Expression/CompiledStagePayload.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
@@ -63,7 +64,7 @@ struct CompiledEquation : public CompiledStagePayload {
     };
 
     EquationCacheKey key;
-    CUmodule module = nullptr;
+    LoadedCudaModule module;
     CUfunction kernel = nullptr;
     std::string kernel_name;
 
@@ -116,15 +117,6 @@ struct CompiledEquation : public CompiledStagePayload {
     CompiledEquation& operator=(const CompiledEquation&) = delete;
     CompiledEquation(CompiledEquation&&) = default;
     CompiledEquation& operator=(CompiledEquation&&) = default;
-
-    ~CompiledEquation() {
-        if (module != nullptr) {
-            try {
-                CU_CHECK(cuModuleUnload(module));
-            } catch (...) {
-            }
-        }
-    }
 
     [[nodiscard]] DataType stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const override;
     void addStageParameterFans(StageParameterFanContext& context) const override;

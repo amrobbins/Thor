@@ -66,7 +66,7 @@ class Concatenate : public MultiConnectionLayer {
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
         if (getUseRagged() && !raggedFeatureInputs.empty() &&
-            inputTensor == raggedFeatureInputs.front().getOffsets()) {
+            inputTensor == raggedFeatureInputs.front().getRowPartitionToken()) {
             return ThorImplementation::kRaggedTrailingConcatenatePartitionRequirement;
         }
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
@@ -267,7 +267,7 @@ class Concatenate::Builder {
 
             concatenate.raggedFeatureInputs = _raggedFeatureInputs;
             for (const RaggedTensor &input : _raggedFeatureInputs) concatenate.featureInputs.push_back(input.getValues());
-            concatenate.featureInputs.push_back(reference.getOffsets());
+            concatenate.featureInputs.push_back(reference.getRowPartitionToken());
             std::vector<uint64_t> outputValuesDimensions = reference.getValuesDimensions();
             outputValuesDimensions[concatenationAxis + 1] = outputTrailing[concatenationAxis];
             Tensor outputValues(outputDataTypeFor(), outputValuesDimensions);

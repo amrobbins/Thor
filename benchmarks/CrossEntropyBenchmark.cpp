@@ -1,6 +1,5 @@
 // Categorical cross-entropy with dense labels: the fused loss on the logits (launchCategoricalCrossEntropyWithLogits),
-// which the CategoricalCrossEntropy layer runs, against cuDNN's softmax and a device copy. (The loss on probabilities,
-// cuDNN softmax then the one-hot kernel, was the baseline until 1705, which deleted it: 1686's log has its numbers.)
+// which the CategoricalCrossEntropy layer runs, against cuDNN's softmax and a device copy.
 //
 // Variants, each the median us per launch and TB/s on the bytes that variant moves as it stands:
 //   softmax  cudnnSoftmaxForward (accurate, channel mode) logits -> probabilities: 2 x rows x classes x P.

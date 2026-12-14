@@ -18,14 +18,12 @@ using json = nlohmann::json;
 namespace Thor {
 namespace {
 
-// Preserve the legacy CustomLoss support-graph port names for the original
-// two-input GammaNLLLoss path. Publicly this tensor is still the distribution mean.
-constexpr const char* kMeanName = "predictions";
+constexpr const char* kMeanName = "mean";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kDispersionName = "dispersion";
 constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
-constexpr const char* kMeanGradientName = "gradient";
+constexpr const char* kMeanGradientName = "mean_grad";
 constexpr const char* kDispersionGradientName = "dispersion_grad";
 
 void validateFloatingDType(const char* tensorName, DataType dtype) {
@@ -137,7 +135,6 @@ ThorImplementation::DynamicExpression makeGammaNLLGradientExpression(DataType me
     ThorImplementation::Expression meanInput = ThorImplementation::Expression::input(kMeanName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression mean = positiveValue(meanInput, logMean, eps);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
 
     ThorImplementation::Expression meanGradient(0.0);
     std::optional<ThorImplementation::Expression> dispersionGradient;
@@ -176,11 +173,11 @@ ThorImplementation::DynamicExpression makeGammaNLLGradientExpression(DataType me
             dispersionGradient = dispersionGradient.value() * exampleWeights;
     }
 
-    meanGradient = (meanGradient * scale).withOutputDType(meanDType);
+    meanGradient = meanGradient.withOutputDType(meanDType);
     std::vector<std::pair<std::string, ThorImplementation::Expression>> outputs{{kMeanGradientName, meanGradient}};
     if (dispersionGradient.has_value()) {
         outputs.emplace_back(kDispersionGradientName,
-                             (dispersionGradient.value() * scale).withOutputDType(dispersionDType.value()));
+                             dispersionGradient.value().withOutputDType(dispersionDType.value()));
     }
 
     ThorImplementation::ExpressionDefinition definition =
@@ -204,10 +201,10 @@ void GammaNLLLoss::buildSupportLayersAndAddToNetwork() {
         if (lossShape == LossShape::PER_OUTPUT) throw invalid_argument("GammaNLLLoss LossShape::PER_OUTPUT is undefined for ragged sequences.");
         RaggedCustomLoss::Builder rawBuilder;
         rawBuilder.network(*network).predictions(raggedPredictionsTensor.value()).labels(raggedLabelsTensor.value())
-            .predictionsName(kMeanName).labelsName(kLabelsName).lossName(kLossName).gradientName(kMeanGradientName)
+            .predictionsName(kMeanName).labelsName(kLabelsName).lossName(kLossName)
             .lossDataType(lossDataType).lossWeight(lossWeight.value_or(1.0f));
         if (raggedDispersionTensor.has_value())
-            rawBuilder.secondaryInput(raggedDispersionTensor.value(), kDispersionName, kDispersionGradientName);
+            rawBuilder.secondaryInput(raggedDispersionTensor.value(), kDispersionName);
 
         optional<RaggedTensor> broadcastWeights;
         if (exampleWeightsTensor.has_value()) {
@@ -248,14 +245,14 @@ void GammaNLLLoss::buildSupportLayersAndAddToNetwork() {
                                                                logDispersion,
                                                                eps,
                                                                exampleWeightsTensor.has_value()))
-            .input(kMeanName, predictionsTensor, std::string(kMeanGradientName))
+            .input(kMeanName, predictionsTensor)
             .auxiliaryInput(kLabelsName, labelsTensor)
             .lossName(kLossName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss();
         if (dispersionTensor.has_value())
-            builder.input(kDispersionName, dispersionTensor.value(), std::string(kDispersionGradientName));
+            builder.input(kDispersionName, dispersionTensor.value());
         if (exampleWeightsTensor.has_value())
             builder.auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value());
         MultiInputCustomLoss rawGammaNLLLoss = builder.build();
@@ -271,7 +268,6 @@ void GammaNLLLoss::buildSupportLayersAndAddToNetwork() {
                                          .predictionsName(kMeanName)
                                          .labelsName(kLabelsName)
                                          .lossName(kLossName)
-                                         .gradientName(kMeanGradientName)
                                          .lossDataType(lossDataType)
                                          .lossWeight(lossWeight.value_or(1.0f))
                                          .reportsRawLoss()
@@ -292,10 +288,10 @@ json GammaNLLLoss::architectureJson() const {
         j["dispersion_tensor"] = dispersionTensor.value().architectureJson();
     j["eps"] = eps;
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedDispersionTensor.has_value()) j["ragged_dispersion"] = raggedDispersionTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedDispersionTensor.has_value()) j["ragged_dispersion"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedDispersionTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }
@@ -309,10 +305,10 @@ void GammaNLLLoss::deserialize(const json& j, Network* network) {
     if (j.contains("ragged_predictions")) {
         RaggedTensor mean = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "GammaNLLLoss");
         RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "GammaNLLLoss");
-        Builder builder; builder.network(*network).mean(mean).labels(labels).logMean(j.value("log_mean", false)).eps(j.value("eps", 1.0e-6f))
+        Builder builder; builder.network(*network).mean(mean).labels(labels).logMean(j.at("log_mean").get<bool>()).eps(j.at("eps").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>()).lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("ragged_dispersion")) builder.dispersion(SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_dispersion"), network, "GammaNLLLoss"));
-        builder.logDispersion(j.value("log_dispersion", false));
+        builder.logDispersion(j.at("log_dispersion").get<bool>());
         if (j.contains("example_weights_tensor")) builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
         switch (j.at("loss_shape").get<LossShape>()) { case LossShape::NONE: builder.reportsNoLoss(); break; case LossShape::RAW: builder.reportsRawLoss(); break; case LossShape::PER_EXAMPLE: builder.reportsPerExampleLoss(); break; case LossShape::BATCH: builder.reportsBatchLoss(); break; case LossShape::PER_OUTPUT: throw runtime_error("GammaNLLLoss serialized ragged PER_OUTPUT is unsupported."); }
         (void)builder.build(); return;
@@ -328,9 +324,9 @@ void GammaNLLLoss::deserialize(const json& j, Network* network) {
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.logMean = j.value("log_mean", false);
-    loss.logDispersion = j.value("log_dispersion", false);
-    loss.eps = j.value("eps", 1.0e-6f);
+    loss.logMean = j.at("log_mean").get<bool>();
+    loss.logDispersion = j.at("log_dispersion").get<bool>();
+    loss.eps = j.at("eps").get<float>();
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;
     if (j.contains("dispersion_tensor")) {

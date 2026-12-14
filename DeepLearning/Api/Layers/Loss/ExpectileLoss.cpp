@@ -24,7 +24,6 @@ constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateLabelsDType(DataType dtype) {
     ThorImplementation::RegressionLossDType::validateLabelsDType("ExpectileLoss", dtype);
@@ -99,59 +98,6 @@ ThorImplementation::DynamicExpression makeWeightedExpectileLossExpression(
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeExpectileGradientExpression(DataType predictionsDataType, float expectile) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions =
-        ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels =
-        ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0f);
-    ThorImplementation::Expression error = labels - predictions;
-    ThorImplementation::Expression predictionError = predictions - labels;
-    ThorImplementation::Expression underPredictionScale(4.0f * expectile);
-    ThorImplementation::Expression overPredictionScale(4.0f * (1.0f - expectile));
-    ThorImplementation::Expression asymmetricScale =
-        ThorImplementation::Expression::where(error > zero, underPredictionScale, overPredictionScale);
-    ThorImplementation::Expression gradient =
-        (asymmetricScale * predictionError *
-         ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeWeightedExpectileGradientExpression(
-    DataType predictionsDataType, float expectile, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions =
-        ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels =
-        ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression exampleWeights =
-        ThorImplementation::Expression::input(kExampleWeightsName, DataType::FP32, DataType::FP32);
-    if (raggedPredictionValueDimensions.has_value()) {
-        exampleWeights = exampleWeights.reshape(
-            raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
-    }
-    ThorImplementation::Expression zero(0.0f);
-    ThorImplementation::Expression error = labels - predictions;
-    ThorImplementation::Expression predictionError = predictions - labels;
-    ThorImplementation::Expression underPredictionScale(4.0f * expectile);
-    ThorImplementation::Expression overPredictionScale(4.0f * (1.0f - expectile));
-    ThorImplementation::Expression asymmetricScale =
-        ThorImplementation::Expression::where(error > zero, underPredictionScale, overPredictionScale);
-    ThorImplementation::Expression gradient =
-        (asymmetricScale * predictionError * exampleWeights *
-         ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
@@ -171,7 +117,6 @@ void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
@@ -191,12 +136,11 @@ void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
             rawBuilder.lossExpression(makeWeightedExpectileLossExpression(lossDataType, expectile, predictionValueDimensions))
-                .gradientExpression(makeWeightedExpectileGradientExpression(predictionsTensor.getDataType(), expectile, predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
             rawBuilder.lossExpression(makeExpectileLossExpression(lossDataType, expectile))
-                .gradientExpression(makeExpectileGradientExpression(predictionsTensor.getDataType(), expectile));
+                ;
         }
 
         RaggedCustomLoss rawLoss = rawBuilder.build();
@@ -233,8 +177,7 @@ void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
         MultiInputCustomLoss rawExpectileLoss = MultiInputCustomLoss::Builder()
             .network(*network)
             .lossExpression(makeWeightedExpectileLossExpression(lossDataType, expectile))
-            .gradientExpression(makeWeightedExpectileGradientExpression(predictionsTensor.getDataType(), expectile))
-            .input(kPredictionsName, predictionsTensor, std::string(kGradientName))
+            .input(kPredictionsName, predictionsTensor)
             .auxiliaryInput(kLabelsName, labelsTensor)
             .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
             .lossName(kLossName)
@@ -247,13 +190,11 @@ void ExpectileLoss::buildSupportLayersAndAddToNetwork() {
         CustomLoss rawExpectileLoss = CustomLoss::Builder()
             .network(*network)
             .lossExpression(makeExpectileLossExpression(lossDataType, expectile))
-            .gradientExpression(makeExpectileGradientExpression(predictionsTensor.getDataType(), expectile))
             .predictions(predictionsTensor)
             .labels(labelsTensor)
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
@@ -270,9 +211,9 @@ json ExpectileLoss::architectureJson() const {
     j["expectile"] = expectile;
     if (isRagged()) {
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     } else {
         j["loss_shape"] = lossShape;
     }
@@ -289,7 +230,7 @@ void ExpectileLoss::deserialize(const json& j, Network* network) {
         RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "ExpectileLoss");
         RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "ExpectileLoss");
         ExpectileLoss::Builder builder;
-        builder.network(*network).predictions(predictions).labels(labels).expectile(j.value("expectile", 0.5f));
+        builder.network(*network).predictions(predictions).labels(labels).expectile(j.at("expectile").get<float>());
         if (j.contains("example_weights_tensor")) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
@@ -317,7 +258,7 @@ void ExpectileLoss::deserialize(const json& j, Network* network) {
     loss.lossShape = j.at("loss_shape").get<LossShape>();
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.expectile = j.value("expectile", 0.5f);
+    loss.expectile = j.at("expectile").get<float>();
     THOR_THROW_IF_FALSE(loss.expectile > 0.0f && loss.expectile < 1.0f);
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;

@@ -35,11 +35,10 @@ class CtcLoss : public Loss {
 
     std::shared_ptr<Layer> clone() const override { return std::make_shared<CtcLoss>(*this); }
     std::string getLayerType() const override { return "CtcLoss"; }
-    std::string getLayerVersion() const override { return "2.0.0"; }
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (labelsRaggedTensor.isInitialized() && inputTensor == labelsRaggedTensor.getOffsets())
+        if (labelsRaggedTensor.isInitialized() && inputTensor == labelsRaggedTensor.getRowPartitionToken())
             return ThorImplementation::kCtcLossLabelPartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
@@ -53,7 +52,7 @@ class CtcLoss : public Loss {
 
     std::vector<Tensor> getLossInputTensors() const override {
         THOR_THROW_IF_FALSE(labelsRaggedTensor.isInitialized());
-        return {predictionsTensor, labelsRaggedTensor.getValues(), labelsRaggedTensor.getOffsets(), inputLengthsTensor};
+        return {predictionsTensor, labelsRaggedTensor.getValues(), labelsRaggedTensor.getRowPartitionToken(), inputLengthsTensor};
     }
 
     int getConnectionType(Tensor connectingTensor) const override {
@@ -61,7 +60,7 @@ class CtcLoss : public Loss {
             return static_cast<int>(ThorImplementation::Loss::ConnectionType::FORWARD_BACKWARD);
         if (labelsRaggedTensor.isInitialized() && connectingTensor == labelsRaggedTensor.getValues())
             return static_cast<int>(ThorImplementation::Loss::ConnectionType::LABELS);
-        if (labelsRaggedTensor.isInitialized() && connectingTensor == labelsRaggedTensor.getOffsets())
+        if (labelsRaggedTensor.isInitialized() && connectingTensor == labelsRaggedTensor.getRowPartitionToken())
             return ThorImplementation::CtcLoss::LABEL_OFFSETS_CONNECTION_TYPE;
         if (connectingTensor == inputLengthsTensor)
             return ThorImplementation::CtcLoss::INPUT_LENGTHS_CONNECTION_TYPE;
@@ -75,7 +74,7 @@ class CtcLoss : public Loss {
             return "predictions";
         if (labelsRaggedTensor.isInitialized() && inputTensor == labelsRaggedTensor.getValues())
             return "labels.values";
-        if (labelsRaggedTensor.isInitialized() && inputTensor == labelsRaggedTensor.getOffsets())
+        if (labelsRaggedTensor.isInitialized() && inputTensor == labelsRaggedTensor.getRowPartitionToken())
             return "labels.offsets";
         if (inputLengthsTensor.isInitialized() && inputTensor == inputLengthsTensor)
             return "input_lengths";
@@ -100,7 +99,7 @@ class CtcLoss : public Loss {
         (void)inferenceOnly;
         THOR_THROW_IF_FALSE(initialized);
         THOR_THROW_IF_FALSE(connectingApiTensor == predictionsTensor || connectingApiTensor == labelsRaggedTensor.getValues() ||
-                            connectingApiTensor == labelsRaggedTensor.getOffsets() || connectingApiTensor == inputLengthsTensor);
+                            connectingApiTensor == labelsRaggedTensor.getRowPartitionToken() || connectingApiTensor == inputLengthsTensor);
         return std::make_shared<ThorImplementation::CtcLoss>(oobGradientMode, lossWeight);
     }
 
@@ -224,7 +223,7 @@ class CtcLoss::Builder {
         THOR_THROW_IF_FALSE(_inputLengths.has_value());
 
         const Tensor labelValues = _labels->getValues();
-        const Tensor labelOffsets = _labels->getOffsets();
+        const Tensor labelOffsets = _labels->getRowPartitionToken();
         THOR_THROW_IF_FALSE(_predictions.value() != labelValues);
         THOR_THROW_IF_FALSE(_predictions.value() != labelOffsets);
         THOR_THROW_IF_FALSE(_predictions.value() != _inputLengths.value());

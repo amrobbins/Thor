@@ -2682,8 +2682,26 @@ Write one keyed contiguous sequence into a named window source.
 canonical NumPy/ml_dtypes representation of the source's Thor storage dtype.
 Multiple windowed fields may reference the same persisted sequence.
         )nbdoc");
-    dataset_writer.def("close", &DatasetWriter::close);
-    dataset_writer.def("is_closed", &DatasetWriter::isClosed);
+    dataset_writer.def(
+        "close",
+        &DatasetWriter::close,
+        R"nbdoc(
+Commit the dataset: finalize the shards, then write the manifest. Until ``close()``
+succeeds the directory is not a dataset. A failed ``close()`` (for example,
+``expected_num_examples`` not reached) leaves the writer open, to be completed and
+closed again or discarded.
+        )nbdoc");
+    dataset_writer.def(
+        "discard",
+        &DatasetWriter::discard,
+        R"nbdoc(
+Abandon an unclosed dataset: remove every file this writer created, and the dataset
+directory if the writer created it. No-op once closed or discarded. A writer that is
+garbage collected without being closed is discarded, never committed; so is a ``with``
+block that raises.
+        )nbdoc");
+    dataset_writer.def("is_closed", &DatasetWriter::isClosed, "True once closed or discarded.");
+    dataset_writer.def("is_discarded", &DatasetWriter::isDiscarded);
     dataset_writer.def("get_path", [](const DatasetWriter& self) { return self.path().string(); });
     dataset_writer.def("get_manifest_path", [](const DatasetWriter& self) { return self.manifestPath().string(); });
     dataset_writer.def("get_dataset_id", &DatasetWriter::getDatasetId,
@@ -2699,11 +2717,35 @@ Multiple windowed fields may reference the same persisted sequence.
     dataset_writer.def("get_preallocate", &DatasetWriter::getPreallocate);
     dataset_writer.def("get_num_examples", [](const DatasetWriter& self) { return self.numExamples(); });
     dataset_writer.def("__enter__", [](DatasetWriter& self) -> DatasetWriter& { return self; }, nb::rv_policy::reference_internal);
-    dataset_writer.def("__exit__",
-                                           [](DatasetWriter& self, nb::object, nb::object, nb::object) {
-                                               self.close();
-                                               return false;
-                                           });
+    dataset_writer.def(
+        "__exit__",
+        [](DatasetWriter& self, nb::object excType, nb::object, nb::object) {
+            // A failed discard is a warning, so it never replaces the exception that ended the block.
+            auto discardReportingFailure = [&self]() {
+                try {
+                    self.discard();
+                } catch (const std::exception& e) {
+                    warnPythonRuntimeWarning(e.what());
+                }
+            };
+            if (!excType.is_none()) {
+                // The block failed: what it wrote is not the dataset it meant.
+                discardReportingFailure();
+                return false;
+            }
+            try {
+                self.close();
+            } catch (...) {
+                // Leaving the block ends the writer: a dataset that could not be committed is removed, not left behind.
+                discardReportingFailure();
+                throw;
+            }
+            return false;
+        },
+        // A clean exit passes None for all three; nanobind rejects None for an object argument unless told.
+        "exc_type"_a.none(),
+        "exc"_a.none(),
+        "tb"_a.none());
 
     auto device_dataset_storage = nb::enum_<DeviceDatasetStorage>(training, "DeviceDatasetStorage")
                                       .value("OFF", DeviceDatasetStorage::OFF)
@@ -3623,7 +3665,7 @@ staged fits, for example a GLM pretrain and a later Transformer phase.
         "deserialize",
         [](const std::string& payload) {
             std::shared_ptr<thor_file::TarReader> archiveReader = nullptr;
-            return std::make_shared<TrainingStep>(TrainingStep::deserialize(nlohmann::json::parse(payload), archiveReader, nullptr));
+            return std::make_shared<TrainingStep>(TrainingStep::deserialize(nlohmann::json::parse(payload), archiveReader));
         },
         "architecture_json"_a);
 
@@ -3668,7 +3710,7 @@ staged fits, for example a GLM pretrain and a later Transformer phase.
         "deserialize",
         [](const std::string& payload) {
             std::shared_ptr<thor_file::TarReader> archiveReader = nullptr;
-            return std::make_shared<TrainingProgram>(TrainingProgram::deserialize(nlohmann::json::parse(payload), archiveReader, nullptr));
+            return std::make_shared<TrainingProgram>(TrainingProgram::deserialize(nlohmann::json::parse(payload), archiveReader));
         },
         "architecture_json"_a);
     training_program.def(

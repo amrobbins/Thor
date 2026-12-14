@@ -117,7 +117,7 @@ ThorImplementation::Tensor makeCpuTensor(ThorImplementation::DataType dataType,
 
 }  // namespace
 
-TEST(StampedNetworkLogicalFlopAccounting, Lwa2dFixedPerExampleLayersUseValidExamplesNotPhysicalBatchCapacity) {
+TEST(StampedNetworkLogicalFlopAccounting, FixedPerExampleLayersUseValidExamplesNotPhysicalBatchCapacity) {
     StampedNetworkForLogicalFlopAccountingTest stamped;
     stamped.setPhysicalBatchCapacityForTest(8);
 
@@ -140,7 +140,7 @@ TEST(StampedNetworkLogicalFlopAccounting, Lwa2dFixedPerExampleLayersUseValidExam
     EXPECT_EQ(stamped.getFloatingPointOperationsCurrentBatchTraining(3), 78u);
 }
 
-TEST(StampedNetworkLogicalWorkAccounting, Lwa5aCombinedTrainingQueryCollectsFlopsAndBytesTogether) {
+TEST(StampedNetworkLogicalWorkAccounting, CombinedTrainingQueryCollectsFlopsAndBytesTogether) {
     StampedNetworkForLogicalFlopAccountingTest stamped;
     CountingLogicalWorkLayer layer;
     stamped.addOtherLayerForTest(&layer);
@@ -156,7 +156,7 @@ TEST(StampedNetworkLogicalWorkAccounting, Lwa5aCombinedTrainingQueryCollectsFlop
     EXPECT_EQ(layer.backwardByteQueries, 1u);
 }
 
-TEST(StampedNetworkLogicalWorkAccounting, Lwa5aCombinedForwardQueryExcludesBackwardWork) {
+TEST(StampedNetworkLogicalWorkAccounting, CombinedForwardQueryExcludesBackwardWork) {
     StampedNetworkForLogicalFlopAccountingTest stamped;
     CountingLogicalWorkLayer layer;
     stamped.addOtherLayerForTest(&layer);
@@ -173,7 +173,7 @@ TEST(StampedNetworkLogicalWorkAccounting, Lwa5aCombinedForwardQueryExcludesBackw
 }
 
 
-TEST(StampedNetworkLogicalByteAccounting, Lwa3dOrdinaryLayerBoundaryUsesValidExamples) {
+TEST(StampedNetworkLogicalByteAccounting, OrdinaryLayerBoundaryUsesValidExamples) {
     StampedNetworkForLogicalFlopAccountingTest stamped;
 
     BoundaryLogicalByteLayer layer(
@@ -195,7 +195,7 @@ TEST(StampedNetworkLogicalByteAccounting, Lwa3dOrdinaryLayerBoundaryUsesValidExa
     EXPECT_EQ(stamped.getLogicalBytesCurrentBatchTraining(3), 192u);
 }
 
-TEST(StampedNetworkLogicalByteAccounting, Lwa3dFixedSizeResultCountsOncePerBatch) {
+TEST(StampedNetworkLogicalByteAccounting, FixedSizeResultCountsOncePerBatch) {
     StampedNetworkForLogicalFlopAccountingTest stamped;
 
     BoundaryLogicalByteLayer layer(

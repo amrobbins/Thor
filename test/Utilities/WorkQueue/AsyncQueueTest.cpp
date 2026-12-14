@@ -6,8 +6,11 @@
 #include "cuda_runtime.h"
 #include "gtest/gtest.h"
 
+#include <chrono>
+#include <future>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -123,6 +126,40 @@ TEST(AsyncQueue, nonBlockingApiWorks) {
         ASSERT_EQ(observedNumbers.size(), numIters);
         ASSERT_EQ(queue.capacity(), 100);
 
+        queue.close();
+    }
+}
+
+// A push wakes one waiter. When a peek takes that wake (it leaves the element), it passes the wake on, so a pop waiting
+// alongside it returns at once rather than at the 5 s safety recheck. Repeated so either waiter takes the wake.
+TEST(AsyncQueue, aPopWaitingAlongsideAPeekIsWokenByThePush) {
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        AsyncQueue<int> queue(4);
+        queue.open();
+
+        std::thread peeker([&queue]() {
+            // The peek sees the element if it is woken before the pop takes it; otherwise it waits until the close.
+            int peeked = 0;
+            if (queue.peek(peeked)) {
+                EXPECT_EQ(peeked, 7);
+            }
+        });
+        std::promise<int> popped;
+        std::future<int> poppedValue = popped.get_future();
+        std::thread popper([&queue, &popped]() {
+            int value = 0;
+            EXPECT_TRUE(queue.pop(value));
+            popped.set_value(value);
+        });
+        // Both are waiting on the empty queue.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        ASSERT_TRUE(queue.push(7));
+        ASSERT_EQ(poppedValue.wait_for(std::chrono::seconds(2)), std::future_status::ready) << "attempt " << attempt;
+        EXPECT_EQ(poppedValue.get(), 7);
+
+        peeker.join();
+        popper.join();
         queue.close();
     }
 }

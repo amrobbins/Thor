@@ -114,8 +114,8 @@ def test_ragged_softmax_is_ordinary_final_axis_and_distinct_from_segmented_with_
     ordinary = thor.activations.Softmax().add_to_network(net, tokens)
     segmented = thor.layers.SegmentedSoftmax(net, tokens).get_feature_output()
     assert isinstance(ordinary, thor.RaggedTensor)
-    assert ordinary.offsets == tokens.offsets
-    assert segmented.offsets == tokens.offsets
+    assert ordinary.row_partition_token == tokens.row_partition_token
+    assert segmented.row_partition_token == tokens.row_partition_token
     thor.layers.RaggedNetworkOutput(net, "ordinary", ordinary)
     thor.layers.RaggedNetworkOutput(net, "segmented", segmented)
 

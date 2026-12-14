@@ -434,15 +434,20 @@ Tensor Embedding::weights() const {
 
 uint64_t Embedding::logicalByteCountForward() { return logicalByteCountForward(0); }
 
+// The weight rows the active indices of one ragged application select: elementsPerValue indices per value, a row of
+// embeddingDim weights each.
+std::optional<uint64_t> Embedding::selectedWeightLogicalBytes(const Tensor& partitionCarrier, uint64_t validExampleCount) const {
+    const RaggedEmbeddingConfig& config = raggedConfig.value();
+    return logicalProduct({logicalPublishedActiveValues(partitionCarrier, config.maxTotalValues, validExampleCount),
+                           config.elementsPerValue,
+                           embeddingDim,
+                           static_cast<uint64_t>(TensorDescriptor::getElementSizeInBytes(weightsDataType))});
+}
+
 uint64_t Embedding::logicalByteCountForward(uint64_t validExampleCount) {
     if (isRagged()) {
         const RaggedEmbeddingConfig& config = raggedConfig.value();
-        const uint64_t validRows = validExampleCount == 0 ? config.batchSize : validExampleCount;
-        if (validRows > config.batchSize) return 0;
-
-        uint64_t bytes = 0;
-        const uint64_t weightElementBytes =
-            static_cast<uint64_t>(TensorDescriptor::getElementSizeInBytes(weightsDataType));
+        std::optional<uint64_t> bytes = 0;
         for (uint32_t app = 0; app < raggedApplicationCount(); ++app) {
             const uint32_t valuesSlot = raggedValuesSlot(app);
             const uint32_t offsetsSlot = raggedOffsetsSlot(app);
@@ -451,42 +456,15 @@ uint64_t Embedding::logicalByteCountForward(uint64_t validExampleCount) {
                 !featureInputs[offsetsSlot].has_value() || !featureOutputs[app].has_value()) {
                 return 0;
             }
-            const Tensor& partitionCarrier = featureInputs[offsetsSlot].value();
-            const std::optional<uint64_t> activeValues =
-                validRows == config.batchSize
-                    ? RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(partitionCarrier)
-                    : RowPartitionRuntime::getPublishedHostOffsetIfAvailable(partitionCarrier, validRows);
-            if (!activeValues.has_value() || activeValues.value() > config.maxTotalValues) return 0;
-
-            const Tensor& indices = featureInputs[valuesSlot].value();
-            const Tensor& output = featureOutputs[app].value();
-            if (indices.getArraySizeInBytes() % config.maxTotalValues != 0 ||
-                output.getArraySizeInBytes() % config.maxTotalValues != 0) {
-                return 0;
-            }
-            const uint64_t indexBytesPerValue = indices.getArraySizeInBytes() / config.maxTotalValues;
-            const uint64_t outputBytesPerValue = output.getArraySizeInBytes() / config.maxTotalValues;
-            if ((indexBytesPerValue != 0 && activeValues.value() > std::numeric_limits<uint64_t>::max() / indexBytesPerValue) ||
-                (outputBytesPerValue != 0 && activeValues.value() > std::numeric_limits<uint64_t>::max() / outputBytesPerValue)) {
-                return 0;
-            }
-            const uint64_t activeIndexBytes = activeValues.value() * indexBytesPerValue;
-            const uint64_t activeOutputBytes = activeValues.value() * outputBytesPerValue;
-            if (config.elementsPerValue != 0 && activeValues.value() > std::numeric_limits<uint64_t>::max() / config.elementsPerValue)
-                return 0;
-            const uint64_t activeIndexElements = activeValues.value() * config.elementsPerValue;
-            if (embeddingDim != 0 && activeIndexElements > std::numeric_limits<uint64_t>::max() / embeddingDim)
-                return 0;
-            const uint64_t selectedWeightElements = activeIndexElements * embeddingDim;
-            if (weightElementBytes != 0 && selectedWeightElements > std::numeric_limits<uint64_t>::max() / weightElementBytes)
-                return 0;
-            const uint64_t selectedWeightBytes = selectedWeightElements * weightElementBytes;
-
-            bytes = checkedLogicalByteAdd(bytes, activeIndexBytes, "Ragged Embedding forward indices");
-            bytes = checkedLogicalByteAdd(bytes, selectedWeightBytes, "Ragged Embedding forward selected weights");
-            bytes = checkedLogicalByteAdd(bytes, activeOutputBytes, "Ragged Embedding forward output");
+            // The active indices and output values, and the weight rows they select.
+            bytes = logicalSum({bytes,
+                                logicalPublishedActiveBytes(featureInputs[offsetsSlot].value(),
+                                                            config.maxTotalValues,
+                                                            validExampleCount,
+                                                            {featureInputs[valuesSlot], featureOutputs[app]}),
+                                selectedWeightLogicalBytes(featureInputs[offsetsSlot].value(), validExampleCount)});
         }
-        return bytes;
+        return bytes.value_or(0);
     }
 
     uint64_t bytes = 0;
@@ -519,12 +497,7 @@ uint64_t Embedding::logicalByteCountBackward(uint64_t validExampleCount) {
         const bool producesWeightGradient = !isInferenceOnly() && parameters[0]->isTrainingEnabled();
         if (!producesWeightGradient) return 0;
         const RaggedEmbeddingConfig& config = raggedConfig.value();
-        const uint64_t validRows = validExampleCount == 0 ? config.batchSize : validExampleCount;
-        if (validRows > config.batchSize) return 0;
-        const uint64_t weightElementBytes =
-            static_cast<uint64_t>(TensorDescriptor::getElementSizeInBytes(weightsDataType));
-
-        uint64_t bytes = 0;
+        std::optional<uint64_t> bytes = 0;
         for (uint32_t app = 0; app < raggedApplicationCount(); ++app) {
             const uint32_t valuesSlot = raggedValuesSlot(app);
             const uint32_t offsetsSlot = raggedOffsetsSlot(app);
@@ -533,42 +506,15 @@ uint64_t Embedding::logicalByteCountBackward(uint64_t validExampleCount) {
                 !featureInputs[offsetsSlot].has_value() || !errorInputs[app].has_value()) {
                 continue;
             }
-            const Tensor& partitionCarrier = featureInputs[offsetsSlot].value();
-            const std::optional<uint64_t> activeValues =
-                validRows == config.batchSize
-                    ? RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(partitionCarrier)
-                    : RowPartitionRuntime::getPublishedHostOffsetIfAvailable(partitionCarrier, validRows);
-            if (!activeValues.has_value() || activeValues.value() > config.maxTotalValues) return 0;
-
-            const Tensor& indices = featureInputs[valuesSlot].value();
-            const Tensor& upstreamGradient = errorInputs[app].value();
-            if (indices.getArraySizeInBytes() % config.maxTotalValues != 0 ||
-                upstreamGradient.getArraySizeInBytes() % config.maxTotalValues != 0) {
-                return 0;
-            }
-            const uint64_t indexBytesPerValue = indices.getArraySizeInBytes() / config.maxTotalValues;
-            const uint64_t gradientBytesPerValue = upstreamGradient.getArraySizeInBytes() / config.maxTotalValues;
-            if ((indexBytesPerValue != 0 && activeValues.value() > std::numeric_limits<uint64_t>::max() / indexBytesPerValue) ||
-                (gradientBytesPerValue != 0 && activeValues.value() > std::numeric_limits<uint64_t>::max() / gradientBytesPerValue)) {
-                return 0;
-            }
-            const uint64_t activeIndexBytes = activeValues.value() * indexBytesPerValue;
-            const uint64_t activeUpstreamBytes = activeValues.value() * gradientBytesPerValue;
-            if (config.elementsPerValue != 0 && activeValues.value() > std::numeric_limits<uint64_t>::max() / config.elementsPerValue)
-                return 0;
-            const uint64_t activeIndexElements = activeValues.value() * config.elementsPerValue;
-            if (embeddingDim != 0 && activeIndexElements > std::numeric_limits<uint64_t>::max() / embeddingDim)
-                return 0;
-            const uint64_t selectedGradientElements = activeIndexElements * embeddingDim;
-            if (weightElementBytes != 0 && selectedGradientElements > std::numeric_limits<uint64_t>::max() / weightElementBytes)
-                return 0;
-            const uint64_t selectedGradientBytes = selectedGradientElements * weightElementBytes;
-
-            bytes = checkedLogicalByteAdd(bytes, activeUpstreamBytes, "Ragged Embedding backward upstream gradient");
-            bytes = checkedLogicalByteAdd(bytes, activeIndexBytes, "Ragged Embedding backward indices");
-            bytes = checkedLogicalByteAdd(bytes, selectedGradientBytes, "Ragged Embedding backward sparse parameter gradient");
+            // The active upstream gradient and indices, and the sparse weight-gradient rows they write.
+            bytes = logicalSum({bytes,
+                                logicalPublishedActiveBytes(featureInputs[offsetsSlot].value(),
+                                                            config.maxTotalValues,
+                                                            validExampleCount,
+                                                            {errorInputs[app], featureInputs[valuesSlot]}),
+                                selectedWeightLogicalBytes(featureInputs[offsetsSlot].value(), validExampleCount)});
         }
-        return bytes;
+        return bytes.value_or(0);
     }
 
     uint64_t bytes = 0;

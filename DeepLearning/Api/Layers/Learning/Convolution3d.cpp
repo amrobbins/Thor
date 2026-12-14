@@ -1,5 +1,6 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
+#include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include <optional>
 #include <map>
 #include <set>
@@ -517,15 +518,19 @@ void Convolution3d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
         throw runtime_error("Unsupported version in Convolution3d::deserialize: " + j["version"].get<std::string>());
     if (j.at("layer_type").get<std::string>() != "convolution_3d")
         throw runtime_error("Layer type mismatch in Convolution3d::deserialize: " + j.at("layer_type").get<std::string>());
+    if (!j.is_object() || j.size() != 30 || j.at("factory") != Layer::Factory::Learning.value())
+        throw runtime_error("Convolution3d record has unexpected or missing fields.");
 
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
-    if (j.contains("epilogue_inputs")) {
-        for (const json& epilogueInputJson : j.at("epilogue_inputs")) {
-            std::string inputName = epilogueInputJson.at("name").get<std::string>();
-            validateEpilogueAuxInputName(inputName);
-            uint64_t originalTensorId = epilogueInputJson.at("tensor").at("id").get<uint64_t>();
-            epilogueInputBindings.emplace_back(inputName, network->getApiTensorByOriginalId(originalTensorId));
-        }
+    for (const json& epilogueInputJson : j.at("epilogue_inputs")) {
+        if (!epilogueInputJson.is_object() || epilogueInputJson.size() != 2)
+            throw runtime_error("Convolution3d epilogue auxiliary binding schema is invalid.");
+        std::string inputName = epilogueInputJson.at("name").get<std::string>();
+        validateEpilogueAuxInputName(inputName);
+        const json& tensorJson = epilogueInputJson.at("tensor");
+        Tensor tensor = network->getApiTensorByOriginalId(tensorJson.at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(tensorJson, tensor, "Convolution3d");
+        epilogueInputBindings.emplace_back(inputName, tensor);
     }
     std::vector<std::string> auxInputNames;
     auxInputNames.reserve(epilogueInputBindings.size());
@@ -535,7 +540,7 @@ void Convolution3d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
     }
 
     std::optional<ThorImplementation::Expression> epilogue = std::nullopt;
-    if (j.contains("epilogue") && !j.at("epilogue").is_null()) {
+    if (!j.at("epilogue").is_null()) {
         ThorImplementation::ExpressionDefinition epilogueDefinition =
             ThorImplementation::ExpressionDefinition::deserialize(j.at("epilogue"));
         epilogue = epilogueExpressionFromDefinition(epilogueDefinition, auxInputNames);
@@ -588,14 +593,15 @@ void Convolution3d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
     if (convolution3d.computeDataType != DataType::FP32 && convolution3d.computeDataType != DataType::TF32)
         throw runtime_error("Convolution3d serialized compute_data_type must be fp32 or tf32.");
 
-    if (j.contains("activation") && !j.at("activation").is_null()) {
+    if (!j.at("activation").is_null()) {
         convolution3d.activation = Activation::deserializeTemplate(j.at("activation"));
         Activation::requireLearningLayerFusion(convolution3d.activation, "Convolution3d");
     }
 
     for (const json& inputJson : j.at("inputs")) {
-        uint64_t originalTensorId = inputJson.at("id").get<uint64_t>();
-        convolution3d.featureInputs.push_back(network->getApiTensorByOriginalId(originalTensorId));
+        Tensor input = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(inputJson, input, "Convolution3d");
+        convolution3d.featureInputs.push_back(input);
         convolution3d.standaloneLayerFeatureInputs.push_back(convolution3d.featureInputs.back());
     }
     if (convolution3d.featureInputs.empty()) {
@@ -699,15 +705,13 @@ void Convolution3d::deserialize(shared_ptr<thor_file::TarReader>& archiveReader,
         }
     }
 
-    if (j.contains("parameters")) {
-        const json& parametersJson = j.at("parameters");
-        if (!parametersJson.is_object()) {
-            throw runtime_error("Convolution3d parameters must be an object keyed by parameter name.");
-        }
-        for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
-            ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
-            convolution3d.addParameter(std::make_shared<ParameterSpecification>(std::move(parameter)));
-        }
+    const json& parametersJson = j.at("parameters");
+    if (!parametersJson.is_object()) {
+        throw runtime_error("Convolution3d parameters must be an object keyed by parameter name.");
+    }
+    for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
+        ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
+        convolution3d.addParameter(std::make_shared<ParameterSpecification>(std::move(parameter)));
     }
 
     if (!convolution3d.hasParameter("weights")) {

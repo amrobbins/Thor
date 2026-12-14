@@ -158,7 +158,7 @@ __device__ __forceinline__ float convolutionValidationTolerance(float expected,
         // The validator's +/-1/16 operands and +/-1/256 products are exactly representable in both FP32 and TF32, so
         // any ordinary summation of them (in any order, atomics included) is exact, and so is the integer oracle.
         // Transform-based engines (FFT, Winograd) round in the transform; their measured errors on RTX 5090 were 0.4x
-        // to 6.2x eps * sum|products| (1774). Accept rounding up to the pairwise-summation bound
+        // to 6.2x eps * sum|products|. Accept rounding up to the pairwise-summation bound
         // ceil(log2(terms + 1)) * eps * terms / 256, but never half a product (1/512) or more, so a missing, extra or
         // wrong-signed product (an error of at least 1/256) is always caught.
         const float terms = static_cast<float>(max_reduction_terms);

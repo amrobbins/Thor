@@ -77,7 +77,7 @@
 // that every build holds its contests anew, and times each: how the selected kernels and the time they give vary from
 // contest to contest. Every ragged_mix_chunked row names the kernels its GEMMs run (after "picks").
 // --gemm-contest=reuse[,cold] (ragged_mix_chunked): reuse tells the GEMMs' contests which operands are the same memory
-// on every launch (CublasOperandReuse; what the classes do), cold holds them on cold operands as before patch 1912
+// on every launch (CublasOperandReuse; what the classes do), cold holds them on cold operands
 // (RaggedMixConv1dSpec::cold_gemm_contests). The last column names it (operands reused / operands cold).
 // --paths=ragged_group_blocks times those GEMMs straight on cuBLASLt with every packed operand, the outputs too, as
 // column blocks of its rows and only the active rows multiplied, described where it is timed.
@@ -139,9 +139,7 @@
 // --paths=dense_gemm times the GEMMs of a dense mixing convolution done as the ragged one is (W x X[n] into tap planes,
 // a fold to finish), the dense cases the layer does not send to the direct kernels, beside the dense rows; described
 // where it is timed. Rows dense_gemm_<compute>; the summary line adds the fold at 1.4 TB/s.
-// The padded cuDNN path of ragged convolutions (--paths=ragged: rows packed into a padded [B, C, 1, W] batch) is gone;
-// its last timings are in plans/Thor_Convolution1d_Redo_Log89 (128-tap depthwise) and Log75 (mixing). The ragged rows'
-// width and padded_us columns are 0.
+// The ragged rows' width and padded_us columns are 0.
 //
 // Usage: thor_conv1d_benchmark [--paths=direct,direct_dense[,layer,dense,dense_gemm,ragged,ragged_gemm,ragged_group_gemm,ragged_group_blocks,ragged_fold,ragged_unfold,ragged_filter,ragged_mix,dense_fused,dense_fused_bwd,dense_layout]] [--dtypes=bf16,fp32] [--epilogues=bias_relu[,none,bias_gelu]]
 //            [--lengths=full,uniform,skewed,short[,tiny]] [--case=NAME[,NAME...]] [--taps=rule[,gather,window]]
@@ -583,7 +581,7 @@ int main(int argc, char** argv) {
     // ragged_mix_chunked: builds of each convolution, each after the GEMM selections are forgotten (1: built once, with
     // whatever selections the process already holds).
     uint32_t contests = 1;
-    // ragged_mix_chunked: the operands of the GEMMs' contests: reuse (as the classes ask) or cold (as before patch 1912).
+    // ragged_mix_chunked: the operands of the GEMMs' contests: reuse (as the classes ask) or cold.
     std::vector<std::string> gemm_contests = {"reuse"};
     // 0: the rule (DirectConv1d::preferredValuesPerStep).
     std::vector<uint32_t> steps = {0};
@@ -2648,8 +2646,7 @@ int main(int argc, char** argv) {
     // mixConv1dPlaneCapBytes, half of L2 forward and, for groups narrower than 128 channels, backward; whole or 0: one
     // chunk; else MiB for both directions). --chunk-taps=N[,N...] instead times chunks of exactly N taps at every
     // bucket, whatever their planes' size: the tuning that shows how the time follows the chunk's width.
-    // The GEMMs' compute dtype is --gemm-compute's (default storage, as the layer's plans; until patch 1909 this path
-    // timed 16-bit values with fp32 compute).
+    // The GEMMs' compute dtype is --gemm-compute's (default storage, as the layer's plans).
     // Rows as ragged_mix's; width is the taps a chunk for the batch's bucket, stages the layout, stamp_ms what building
     // both directions took (every bucket's GEMM contests and kernels), on the first lengths mix.
     // Every lengths mix checks sampled outputs and gradients against host sums before it is timed.

@@ -146,8 +146,8 @@ class ScaledDotProductAttention : public CustomLayer {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        const bool queryOffsets = queryRaggedInput.has_value() && inputTensor == queryRaggedInput->getOffsets();
-        const bool keyValueOffsets = keyRaggedInput.has_value() && inputTensor == keyRaggedInput->getOffsets();
+        const bool queryOffsets = queryRaggedInput.has_value() && inputTensor == queryRaggedInput->getRowPartitionToken();
+        const bool keyValueOffsets = keyRaggedInput.has_value() && inputTensor == keyRaggedInput->getRowPartitionToken();
         if (queryOffsets || keyValueOffsets)
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
         return CustomLayer::getRaggedPartitionRequirementForInput(inputTensor);

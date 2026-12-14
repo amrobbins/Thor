@@ -1,4 +1,4 @@
-// Node-dims rules of the expression shape walkers (Phase 3c, plans/Thor_Expression_Refactor_3c_Shape_Review_2026-12-07.md).
+// Node-dims rules of the expression shape walkers.
 // Each test pins a rule where one walker disagreed with the others.
 
 #include "Utilities/Expression/AutoDiff.h"
@@ -42,7 +42,7 @@ std::unordered_map<std::string, Tensor> cpuInputs(const std::unordered_map<std::
 
 }  // namespace
 
-// F1: an attention-backward node's alpha_node is dO and its beta_node the bias. The GEMM-lowering walker took
+// An attention-backward node's alpha_node is dO and its beta_node the bias. The GEMM-lowering walker took
 // alpha_node for the bias and gave dBias dO's dims; dBias is the dense score-bias gradient [B, H, Sq, Sk], as the
 // attention-backward stage and AutoDiff's dims pass compute it.
 TEST(ShapeWalker, GemmOptimizationDimsOfAttentionBackwardBiasAreTheDenseScoreBiasDims) {
@@ -81,7 +81,7 @@ TEST(ShapeWalker, GemmOptimizationDimsOfAttentionBackwardBiasAreTheDenseScoreBia
     EXPECT_EQ(node_dims[d_bias_idx], (std::vector<uint64_t>{2, 4, 3, 5}));
 }
 
-// F2: the GEMM-lowering walker had no rule for SCAN, SEGMENTED_SCAN or SEGMENTED_BROADCAST, so an expression with one
+// The GEMM-lowering walker had no rule for SCAN, SEGMENTED_SCAN or SEGMENTED_BROADCAST, so an expression with one
 // of them (and a matmul + add pattern, which is what runs the walker) failed to compile. Their dims: a scan keeps its
 // input's; a segmented broadcast turns [B, D...] per-segment values into [max active values, D...].
 TEST(ShapeWalker, GemmOptimizationDimsCoverScansAndSegmentedBroadcast) {
@@ -128,7 +128,7 @@ TEST(ShapeWalker, GemmOptimizationDimsCoverScansAndSegmentedBroadcast) {
     EXPECT_EQ(node_dims[broadcast_idx], (std::vector<uint64_t>{10, 3}));
 }
 
-// F3: for dense attention the GEMM-lowering walker tested q heads % k heads before checking k heads, so zero K/V heads
+// For dense attention the GEMM-lowering walker tested q heads % k heads before checking k heads, so zero K/V heads
 // divided by zero (a crash, not an error). Tensors cannot have a zero dim, so the zero comes from a FILL node, whose
 // dims the walker takes as written.
 TEST(ShapeWalker, GemmOptimizationDimsRejectZeroAttentionHeadsWithoutDividingByZero) {
@@ -195,7 +195,7 @@ PhysicalOutputs forwardReshape(const std::vector<uint64_t>& fill_dims, const std
 
 }  // namespace
 
-// F4: both element-count helpers tested `max / dim` for overflow, so a zero dim divided by zero (SIGFPE). Tensors cannot
+// Both element-count helpers tested `max / dim` for overflow, so a zero dim divided by zero (SIGFPE). Tensors cannot
 // have a zero dim, but a FILL can; a reshape of one now fails the reshape's element-count check instead.
 
 // The GEMM-lowering walker's element count of a reshape's source (dimsNumelForRuntimeAlias) divided by a zero dim.
@@ -231,7 +231,7 @@ void resolveForwardDTypes(PhysicalOutputs& forward, const std::vector<std::strin
 
 }  // namespace
 
-// F6: AutoDiff's forward dims pass had no rule for EMBEDDING_LOOKUP or TAKE_ALONG_AXIS (nor STRIDED_VIEW_BACKWARD), and
+// AutoDiff's forward dims pass had no rule for EMBEDDING_LOOKUP or TAKE_ALONG_AXIS (nor STRIDED_VIEW_BACKWARD), and
 // it visits every forward node, so a backward with input dims failed on any graph that held one, even off the
 // gradient's path. It now takes the rules the GEMM-lowering walker and the stages use (ExprShapeRules.h). AutoDiff's
 // reverse-relevance pass, which also visits every node, had no EMBEDDING_LOOKUP case either.

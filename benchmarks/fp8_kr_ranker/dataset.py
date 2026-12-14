@@ -85,7 +85,7 @@ def load(path):
                 continue
             lines.append(line)
     if header.get("fp8_kr_ranker_training") != "1":
-        raise ValueError(f"{path}: not a KR ranker dataset (needs thor_fp8_kr_training_sweep 1158+)")
+        raise ValueError(f"{path}: not a KR ranker dataset (written by thor_fp8_kr_training_sweep)")
     if int(header.get("feature_count", "0")) != FEATURE_COUNT:
         raise ValueError(f"{path}: feature_count {header.get('feature_count')} != {FEATURE_COUNT}")
     cells = {}

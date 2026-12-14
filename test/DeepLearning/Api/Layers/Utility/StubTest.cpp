@@ -116,13 +116,8 @@ TEST(UtilityApiLayers, StubSerializeDeserialize) {
     Layer::deserialize(archiveReader, stubJ, &newNetwork);
 
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork stampedNetwork = newPlacedNetwork->getStampedNetwork(0);
@@ -164,12 +159,8 @@ TEST(UtilityApiLayers, StubExecutesAsPhysicalSinkAfterComputeLayer) {
                                       .build();
     Stub stub = Stub::Builder().network(network).inputTensor(typeConverter.getFeatureOutput().value()).build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, true);
+    shared_ptr<PlacedNetwork> placedNetwork = network.place(batchSize, true);
     ASSERT_NE(placedNetwork, nullptr);
-    for (Event &event : initDoneEvents) {
-        event.synchronize();
-    }
 
     ThorImplementation::StampedNetwork &stampedNetwork = placedNetwork->getStampedNetwork(0);
     shared_ptr<ThorImplementation::NetworkInput> physicalInput =

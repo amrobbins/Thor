@@ -751,7 +751,7 @@ void withPacketType(uint64_t packetBytes, Launch &&launch) {
 
 // The largest batch whose payload moves in its aligned packets of 1 or 2 bytes; a larger one, with both tensors on a
 // 16-byte boundary and rows of 16 bytes or more, moves in 16-byte packets (windowBytesKernel). Measured on the RTX 5090
-// (patches 1542, 1545, 1546; plans in L2): 1- and 2-byte packets 0.02-0.17 us faster up to 256 KiB, level or slower at
+// (plans in L2): 1- and 2-byte packets 0.02-0.17 us faster up to 256 KiB, level or slower at
 // 400 KiB, slower from 512 KiB, and the 16-byte packets 0.4-3 us faster from 1.5 MiB, half-valid windows most.
 constexpr uint64_t kNarrowPayloadMaxBatchBytes = 256 * 1024;
 

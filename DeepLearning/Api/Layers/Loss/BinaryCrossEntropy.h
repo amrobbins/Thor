@@ -9,7 +9,6 @@
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 
 #include "DeepLearning/Implementation/Layers/Loss.h"
-#include "DeepLearning/Implementation/Layers/Loss/BinaryCrossEntropy.h"
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -64,18 +63,14 @@ class BinaryCrossEntropy : public Loss {
         (void)placement;
         (void)drivingLayer;
         (void)drivingApiLayer;
+        (void)connectingApiTensor;
         (void)inferenceOnly;
-        THOR_THROW_IF_FALSE(initialized);
-        THOR_THROW_IF_FALSE(connectingApiTensor == predictionsTensor || connectingApiTensor == labelsTensor);
-
-        return std::make_shared<ThorImplementation::BinaryCrossEntropy>(lossDataType);
+        throw std::runtime_error("BinaryCrossEntropy is a compound API loss and should not be stamped directly.");
     }
 
     virtual bool isMultiLayer() const { return true; }
 
     virtual void buildSupportLayersAndAddToNetwork();
-
-    bool rawLossAddedToNetwork = false;
 };
 
 class BinaryCrossEntropy::Builder {
@@ -92,7 +87,6 @@ class BinaryCrossEntropy::Builder {
         if (!_lossShape.has_value()) _lossShape = LossShape::BATCH;
 
         BinaryCrossEntropy binaryCrossEntropy;
-        binaryCrossEntropy.rawLossAddedToNetwork = _rawLossAddedToNetwork.value_or(false);
         if (hasDensePredictions) {
             THOR_THROW_IF_FALSE(_predictions.value() != _labels.value());
             const std::vector<uint64_t> predictionDimensions = _predictions->getDimensions();
@@ -113,7 +107,6 @@ class BinaryCrossEntropy::Builder {
                 throw std::invalid_argument("BinaryCrossEntropy ragged predictions and labels must have identical value geometry.");
             if (_lossShape.value() == LossShape::PER_OUTPUT)
                 throw std::invalid_argument("BinaryCrossEntropy LossShape::PER_OUTPUT is undefined for ragged sequences.");
-            THOR_THROW_IF_FALSE(!binaryCrossEntropy.rawLossAddedToNetwork);
             binaryCrossEntropy.predictionsTensor = predictions.getValues();
             binaryCrossEntropy.labelsTensor = labels.getValues();
             binaryCrossEntropy.raggedPredictionsTensor = predictions;
@@ -131,15 +124,7 @@ class BinaryCrossEntropy::Builder {
         binaryCrossEntropy.initialized = true;
         binaryCrossEntropy.network = _network.value();
 
-        if (binaryCrossEntropy.rawLossAddedToNetwork) {
-            THOR_THROW_IF_FALSE(hasDensePredictions);
-            THOR_THROW_IF_FALSE(binaryCrossEntropy.lossShape == LossShape::PER_EXAMPLE);
-            binaryCrossEntropy.lossTensor = Tensor(_lossDataType.value(), _predictions->getDimensions());
-            binaryCrossEntropy.lossShaperInput = binaryCrossEntropy.lossTensor;
-            binaryCrossEntropy.addToNetwork(_network.value());
-        } else {
-            binaryCrossEntropy.buildSupportLayersAndAddToNetwork();
-        }
+        binaryCrossEntropy.buildSupportLayersAndAddToNetwork();
         return binaryCrossEntropy;
     }
 
@@ -240,16 +225,6 @@ class BinaryCrossEntropy::Builder {
         return *this;
     }
 
-   protected:
-    /**
-     * Legacy/internal path for reconstructing the historical raw BCE layer. Public BCE construction now routes through CustomLoss.
-     */
-    virtual BinaryCrossEntropy::Builder &rawLossAddedToNetwork() {
-        THOR_THROW_IF_FALSE(!_rawLossAddedToNetwork.has_value());
-        _rawLossAddedToNetwork = true;
-        return *this;
-    }
-
    private:
     std::optional<Network *> _network;
     std::optional<Tensor> _predictions;
@@ -259,7 +234,6 @@ class BinaryCrossEntropy::Builder {
     std::optional<LossShape> _lossShape;
     std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
-    std::optional<bool> _rawLossAddedToNetwork;
 
     friend class BinaryCrossEntropy;
 };

@@ -249,14 +249,10 @@ PoissonNLLRunResult runRawPoissonNLLLossNetwork(const vector<float>& predictions
                                         .dataType(Api::DataType::FP32)
                                         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, false, {0}, 1);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, false, {0}, 1);
     THOR_THROW_IF_FALSE(placedNetwork != nullptr);
     Stream stream(0);
-    for (Event& event : initDoneEvents)
-        stream.waitEvent(event);
     stream.synchronize();
-    initDoneEvents.clear();
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     shared_ptr<Impl::NetworkInput> physicalPredictionsInput =
@@ -351,14 +347,10 @@ PoissonNLLRunResult runRawWeightedPoissonNLLLossNetwork(const vector<float>& pre
                                         .dataType(Api::DataType::FP32)
                                         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, false, {0}, 1);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, false, {0}, 1);
     THOR_THROW_IF_FALSE(placedNetwork != nullptr);
     Stream stream(0);
-    for (Event& event : initDoneEvents)
-        stream.waitEvent(event);
     stream.synchronize();
-    initDoneEvents.clear();
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     shared_ptr<Impl::NetworkInput> physicalPredictionsInput =
@@ -463,14 +455,10 @@ GaussianNLLRunResult runRawGaussianNLLLossNetwork(const vector<float>& mean,
                                         .dataType(Api::DataType::FP32)
                                         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, false, {0}, 1);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, false, {0}, 1);
     THOR_THROW_IF_FALSE(placedNetwork != nullptr);
     Stream stream(0);
-    for (Event& event : initDoneEvents)
-        stream.waitEvent(event);
     stream.synchronize();
-    initDoneEvents.clear();
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     shared_ptr<Impl::NetworkInput> physicalMeanInput =

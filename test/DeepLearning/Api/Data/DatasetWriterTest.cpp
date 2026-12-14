@@ -425,7 +425,91 @@ TEST(DatasetWriterTest, ExpectedNumExamplesMustBeSatisfiedOnClose) {
         writer.writeIndexedExample(exampleViews(seasonality, monotone, weight));
 
         EXPECT_THROW(writer.close(), std::runtime_error);
+        EXPECT_FALSE(writer.isClosed());
     }
+    // Never committed, so the destructor discarded it.
+    EXPECT_FALSE(std::filesystem::exists(datasetPath));
+    std::filesystem::remove_all(datasetPath);
+}
+
+TEST(DatasetWriterTest, UnclosedWriterIsDiscardedNotCommitted) {
+    const std::filesystem::path datasetPath = makeTempDatasetPath("unclosed_discarded");
+    vector<float> seasonality{1.0f, 2.0f};
+    vector<float> monotone{10.0f, 11.0f, 12.0f};
+    vector<float> weight{0.5f};
+    {
+        DatasetWriter writer(datasetPath, testLayout(), 2);
+        for (int i = 0; i < 5; ++i) {
+            writer.writeIndexedExample(exampleViews(seasonality, monotone, weight));
+        }
+        ASSERT_TRUE(std::filesystem::exists(datasetPath));
+        EXPECT_FALSE(std::filesystem::exists(datasetPath / DatasetWriter::MANIFEST_FILENAME));
+    }
+    // The writer created the directory, so nothing of it remains.
+    EXPECT_FALSE(std::filesystem::exists(datasetPath));
+    std::filesystem::remove_all(datasetPath);
+}
+
+TEST(DatasetWriterTest, DiscardRemovesEverythingWrittenAndKeepsACallersDirectory) {
+    const std::filesystem::path datasetPath = makeTempDatasetPath("discard_existing_directory");
+    std::filesystem::create_directories(datasetPath);
+    DatasetLayout layout = DatasetLayout::fromTensorShapes(
+        vector<DatasetLayout::TensorShape>{DatasetLayout::TensorShape("weight", {1}, DataType::FP32)},
+        vector<DatasetLayout::RaggedTensorShape>{DatasetLayout::RaggedTensorShape("tokens", {2}, DataType::FP32)});
+    vector<float> weights{0.5f, 0.6f, 0.7f};
+    vector<float> tokens{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    vector<uint32_t> offsets{0, 1, 1, 3};
+
+    DatasetWriter writer(datasetPath, layout, 2);
+    writer.writeIndexedExamples(
+        {{"weight", tensorBatchView(weights, {3, 1})}},
+        {{"tokens", DatasetWriter::RaggedTensorBatchView{.dataType = DataType::FP32,
+                                                         .dimensions = {3, 2},
+                                                         .data = tokens.data(),
+                                                         .numBytes = tokens.size() * sizeof(float),
+                                                         .offsetsDataType = DataType::UINT32,
+                                                         .offsets = offsets.data(),
+                                                         .count = 3}}});
+    ASSERT_FALSE(std::filesystem::is_empty(datasetPath));
+
+    writer.discard();
+    EXPECT_TRUE(writer.isDiscarded());
+    EXPECT_TRUE(writer.isClosed());
+    // The caller's directory stays, empty: the shards, the ragged values and their directory are gone.
+    ASSERT_TRUE(std::filesystem::is_directory(datasetPath));
+    EXPECT_TRUE(std::filesystem::is_empty(datasetPath));
+
+    vector<float> moreWeights{0.8f};
+    vector<uint32_t> emptyRowOffsets{0, 0};
+    EXPECT_THROW(writer.writeIndexedExamples({{"weight", tensorBatchView(moreWeights, {1, 1})}},
+                                             {{"tokens", DatasetWriter::RaggedTensorBatchView{
+                                                             .dataType = DataType::FP32,
+                                                             .dimensions = {0, 2},
+                                                             .data = nullptr,
+                                                             .numBytes = 0,
+                                                             .offsetsDataType = DataType::UINT32,
+                                                             .offsets = emptyRowOffsets.data(),
+                                                             .count = 1}}}),
+                 std::runtime_error);
+    EXPECT_THROW(writer.close(), std::runtime_error);
+    EXPECT_NO_THROW(writer.discard());
+    std::filesystem::remove_all(datasetPath);
+}
+
+TEST(DatasetWriterTest, DiscardAfterCloseKeepsTheDataset) {
+    const std::filesystem::path datasetPath = makeTempDatasetPath("discard_after_close");
+    vector<float> seasonality{1.0f, 2.0f};
+    vector<float> monotone{10.0f, 11.0f, 12.0f};
+    vector<float> weight{0.5f};
+    {
+        DatasetWriter writer(datasetPath, testLayout(), 8);
+        writer.writeIndexedExample(exampleViews(seasonality, monotone, weight));
+        writer.close();
+        writer.discard();
+        EXPECT_FALSE(writer.isDiscarded());
+    }
+    EXPECT_TRUE(std::filesystem::exists(datasetPath / DatasetWriter::MANIFEST_FILENAME));
+    EXPECT_FALSE(std::filesystem::exists(datasetPath / (string(DatasetWriter::MANIFEST_FILENAME) + ".tmp")));
     std::filesystem::remove_all(datasetPath);
 }
 

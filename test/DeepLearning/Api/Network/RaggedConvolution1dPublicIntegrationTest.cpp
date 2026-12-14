@@ -61,11 +61,6 @@ uint64_t tensorNumel(const Impl::Tensor& tensor) {
     return count;
 }
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events) event.synchronize();
-    events.clear();
-}
-
 void writeCpuFp32(Impl::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensor.getDataType(), DataType::FP32);
@@ -115,7 +110,7 @@ void setLayerParameters(const shared_ptr<Impl::CustomLayer>& layer, float weight
     stream.synchronize();
 }
 
-struct F2ChainHandles {
+struct PublicChainHandles {
     Api::RaggedTensor networkInput;
     Api::RaggedTensor chainInput;
     vector<Api::RaggedTensor> stageOutputs;
@@ -132,8 +127,8 @@ struct F2ChainHandles {
     std::optional<uint64_t> denseGradientSinkId;
 };
 
-F2ChainHandles buildF2PublicChain(Api::Network& network, bool addGradientRivets, bool addRaggedNetworkOutput) {
-    F2ChainHandles handles;
+PublicChainHandles buildPublicChain(Api::Network& network, bool addGradientRivets, bool addRaggedNetworkOutput) {
+    PublicChainHandles handles;
     handles.networkInput = Api::RaggedNetworkInput::Builder()
                                .network(network)
                                .name("history")
@@ -148,7 +143,7 @@ F2ChainHandles buildF2PublicChain(Api::Network& network, bool addGradientRivets,
         Api::GradientRivet inputRivet =
             Api::GradientRivet::Builder().network(network).tensor(handles.networkInput.getValues()).build();
         handles.chainInput = Api::RaggedTensor(
-            inputRivet.getFeatureOutput().value(), handles.networkInput.getOffsets(), kMaxValuesPerRow);
+            inputRivet.getFeatureOutput().value(), handles.networkInput.getRowPartitionToken(), kMaxValuesPerRow);
     }
 
     Api::FullyConnected projectedHistory = Api::FullyConnected::Builder()
@@ -288,7 +283,7 @@ F2ChainHandles buildF2PublicChain(Api::Network& network, bool addGradientRivets,
 void expectSamePartitionContract(const Api::RaggedTensor& tensor,
                                  const Api::RaggedTensor& root,
                                  uint64_t channels) {
-    EXPECT_EQ(tensor.getOffsets(), root.getOffsets());
+    EXPECT_EQ(tensor.getRowPartitionToken(), root.getRowPartitionToken());
     ASSERT_TRUE(root.hasMaxValuesPerRow());
     ASSERT_TRUE(tensor.hasMaxValuesPerRow());
     EXPECT_EQ(tensor.getMaxValuesPerRow(), root.getMaxValuesPerRow());
@@ -346,7 +341,7 @@ void feedRaggedInput(Api::PlacedNetwork& placed,
         kBatchSize, kMaxTotalValues, DataType::UINT32, kMaxValuesPerRow);
     const std::vector<uint64_t> hostOffsets(kOffsets.begin(), kOffsets.end());
 
-    // RP6B makes hostOffsets authoritative and publishes them on every physical
+    // The runtime makes hostOffsets authoritative and publishes them on every physical
     // carrier that may satisfy HOST_EXTENT. This integration helper bypasses the
     // public Batch submission path, so reproduce that contract explicitly instead
     // of feeding only the hidden device-offset representation.
@@ -433,7 +428,7 @@ std::filesystem::path makeUniqueArchiveDir(const string& stem) {
 }
 
 vector<shared_ptr<Impl::CustomLayer>> getTrainablePhysicalLayers(Impl::StampedNetwork& stamped,
-                                                                  const F2ChainHandles& handles) {
+                                                                  const PublicChainHandles& handles) {
     const vector<uint64_t> ids = {handles.firstFullyConnectedId,
                                   handles.rmsNormId,
                                   handles.temporalProjectionId,
@@ -445,13 +440,13 @@ vector<shared_ptr<Impl::CustomLayer>> getTrainablePhysicalLayers(Impl::StampedNe
     layers.reserve(ids.size());
     for (uint64_t id : ids) {
         auto layer = std::dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(id));
-        if (layer == nullptr) throw std::runtime_error("F2 integration gate expected a ragged CustomLayer-backed trainable stage.");
+        if (layer == nullptr) throw std::runtime_error("Public-chain integration gate expected a ragged CustomLayer-backed trainable stage.");
         layers.push_back(layer);
     }
     return layers;
 }
 
-void initializeDeterministicPositiveParameters(Impl::StampedNetwork& stamped, const F2ChainHandles& handles) {
+void initializeDeterministicPositiveParameters(Impl::StampedNetwork& stamped, const PublicChainHandles& handles) {
     auto firstFc = std::dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(handles.firstFullyConnectedId));
     auto rms = std::dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(handles.rmsNormId));
     auto temporalFc = std::dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(handles.temporalProjectionId));
@@ -476,7 +471,7 @@ void initializeDeterministicPositiveParameters(Impl::StampedNetwork& stamped, co
     setLayerParameters(outputFc, 0.04f, 0.10f);
 }
 
-void assertPhysicalRaggedLayerFamilies(Impl::StampedNetwork& stamped, const F2ChainHandles& handles) {
+void assertPhysicalRaggedLayerFamilies(Impl::StampedNetwork& stamped, const PublicChainHandles& handles) {
     EXPECT_NE(std::dynamic_pointer_cast<Impl::RaggedFullyConnected>(
                   stamped.getPhysicalLayerFromApiLayer(handles.firstFullyConnectedId)),
               nullptr);
@@ -499,7 +494,7 @@ void assertPhysicalRaggedLayerFamilies(Impl::StampedNetwork& stamped, const F2Ch
     // Network::addToNetwork() stores a clone with a fresh API-layer id. Do not use
     // the builder-side ReLU id (or protected tensor-driver maps) to find the stamped
     // layer. The THOR_GTEST accessor is the supported inspection surface used by the
-    // activation tests for this exact clone-id behavior. In this F2 chain the three
+    // activation tests for this exact clone-id behavior. In this chain the three
     // convolutions plus the two standalone ReLUs are all RaggedCustomLayer-backed.
     size_t raggedCustomLayerCount = 0;
     for (const auto& [apiLayerId, physicalLayer] : stamped.getApiLayerToPhysicalLayer()) {
@@ -520,7 +515,7 @@ struct ConvParameterSnapshot {
 
 ConvParameterSnapshot snapshotConvParameters(const shared_ptr<Impl::RaggedCustomLayer>& conv) {
     if (conv == nullptr || !conv->getGradientUpdateStream().has_value())
-        throw std::runtime_error("F2 integration gate requires a placed trainable ragged convolution.");
+        throw std::runtime_error("Public-chain integration gate requires a placed trainable ragged convolution.");
     Stream gradientStream = conv->getGradientUpdateStream().value();
     ConvParameterSnapshot snapshot;
     snapshot.weights = readCpuFp32(copyToCpu(conv->getParameter("weights")->getStorage().value(), gradientStream));
@@ -530,9 +525,9 @@ ConvParameterSnapshot snapshotConvParameters(const shared_ptr<Impl::RaggedCustom
 
 }  // namespace
 
-TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPreservesCanonicalPartitionWithoutDenseFallback) {
-    Api::Network network("ragged_conv1d_f2_public_surface");
-    F2ChainHandles handles = buildF2PublicChain(network, false, true);
+TEST(RaggedConvolution1dPublicIntegration, PublicLayerChainPreservesCanonicalPartitionWithoutDenseFallback) {
+    Api::Network network("ragged_conv1d_chain_public_surface");
+    PublicChainHandles handles = buildPublicChain(network, false, true);
 
     ASSERT_EQ(handles.stageOutputs.size(), handles.stageChannels.size());
     for (size_t i = 0; i < handles.stageOutputs.size(); ++i) {
@@ -572,18 +567,18 @@ TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPreservesCanonicalPartiti
     EXPECT_EQ(placedOutput.getValuesDimensions(), (vector<uint64_t>{kMaxTotalValues, kInputFeatures}));
 }
 
-TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPlacesBackpropagatesAndRoundTripsForTraining) {
+TEST(RaggedConvolution1dPublicIntegration, PublicLayerChainPlacesBackpropagatesAndRoundTripsForTraining) {
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0)
-        GTEST_SKIP() << "CUDA device required for the ragged Convolution1d F2 public-layer production gate.";
+        GTEST_SKIP() << "CUDA device required for the ragged Convolution1d public-layer production gate.";
 
     const vector<float> inputValues = makePoisonedInputValues();
 
     // Backward gate. GradientRivet is test-only instrumentation around the public
     // chain; every production stage between the rivets is a normal Thor layer.
     {
-        Api::Network network("ragged_conv1d_f2_backward_gate");
-        F2ChainHandles handles = buildF2PublicChain(network, true, false);
+        Api::Network network("ragged_conv1d_chain_backward_gate");
+        PublicChainHandles handles = buildPublicChain(network, true, false);
         (void)Api::Sgd::Builder()
             .network(network)
             .initialLearningRate(kLearningRate)
@@ -591,9 +586,7 @@ TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPlacesBackpropagatesAndRo
             .momentum(0.0f)
             .build();
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = network.place(kBatchSize, initDoneEvents, false, {0}, 1);
-        synchronizeEvents(initDoneEvents);
+        shared_ptr<Api::PlacedNetwork> placed = network.place(kBatchSize, false, {0}, 1);
         ASSERT_NE(placed, nullptr);
         Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
         assertPhysicalRaggedLayerFamilies(stamped, handles);
@@ -656,11 +649,11 @@ TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPlacesBackpropagatesAndRo
 
     // Clean public-layer save/load gate: no GradientRivet or private expression
     // plumbing is part of the serialized model.
-    const string networkName = "ragged_conv1d_f2_save_load_gate";
+    const string networkName = "ragged_conv1d_chain_save_load_gate";
     const std::filesystem::path archiveDir = makeUniqueArchiveDir(networkName);
     try {
         Api::Network network(networkName);
-        F2ChainHandles handles = buildF2PublicChain(network, false, true);
+        PublicChainHandles handles = buildPublicChain(network, false, true);
         (void)Api::Sgd::Builder()
             .network(network)
             .initialLearningRate(kLearningRate)
@@ -668,9 +661,7 @@ TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPlacesBackpropagatesAndRo
             .momentum(0.0f)
             .build();
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = network.place(kBatchSize, initDoneEvents, false, {0}, 1);
-        synchronizeEvents(initDoneEvents);
+        shared_ptr<Api::PlacedNetwork> placed = network.place(kBatchSize, false, {0}, 1);
         ASSERT_NE(placed, nullptr);
         Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
         assertPhysicalRaggedLayerFamilies(stamped, handles);
@@ -711,7 +702,7 @@ TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPlacesBackpropagatesAndRo
             ASSERT_TRUE(conv->getUseRagged());
             ASSERT_TRUE(conv->getRaggedFeatureInput().has_value());
             ASSERT_TRUE(conv->getRaggedFeatureOutput().has_value());
-            EXPECT_EQ(conv->getRaggedFeatureInput()->getOffsets(), conv->getRaggedFeatureOutput()->getOffsets());
+            EXPECT_EQ(conv->getRaggedFeatureInput()->getRowPartitionToken(), conv->getRaggedFeatureOutput()->getRowPartitionToken());
             ASSERT_TRUE(conv->getRaggedFeatureOutput()->hasMaxValuesPerRow());
             EXPECT_EQ(conv->getRaggedFeatureOutput()->getMaxValuesPerRow(), kMaxValuesPerRow);
             loadedDilations.push_back(conv->getDilation());
@@ -719,9 +710,7 @@ TEST(RaggedConvolution1dPublicIntegration, F2StyleChainPlacesBackpropagatesAndRo
         EXPECT_EQ(loadedConvCount, 3u);
         EXPECT_EQ(loadedDilations, (vector<uint64_t>{1, 7, 28}));
 
-        vector<Event> loadedInitDoneEvents;
-        shared_ptr<Api::PlacedNetwork> loadedPlaced = loaded.place(kBatchSize, loadedInitDoneEvents, false, {0}, 1);
-        synchronizeEvents(loadedInitDoneEvents);
+        shared_ptr<Api::PlacedNetwork> loadedPlaced = loaded.place(kBatchSize, false, {0}, 1);
         ASSERT_NE(loadedPlaced, nullptr);
         const vector<float> loadedForward =
             runRaggedForward(*loadedPlaced, loadedInputs.front(), loadedOutputs.front(), inputValues);

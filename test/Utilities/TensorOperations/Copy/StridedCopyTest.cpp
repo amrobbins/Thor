@@ -128,7 +128,7 @@ TEST(StridedCopy, PlansFollowTheCanonicalLayout) {
     EXPECT_EQ(f.v_source_stride, 64U);
     EXPECT_EQ(denseCopyPlanName(f), "transpose_p1_w2_t32x32_b0");
     // From 4 MiB the side aims at 512 tiles (64 x 64, the 128-byte row); under 4 MiB at 1,024 (45 x 45), from the same
-    // smallest tile (1762).
+    // smallest tile.
     EXPECT_EQ(denseCopyPlanName(hostPlan({1024, 2048}, {1, 1100}, 2)), "transpose_p1_w2_t64x64_b0");
     EXPECT_EQ(DenseCopyInternal::workUnits(hostPlan({1024, 2048}, {1, 1100}, 2)), 512U);
     EXPECT_EQ(denseCopyPlanName(hostPlan({1024, 2047}, {1, 1100}, 2)), "transpose_p1_w2_t45x45_b0");
@@ -263,7 +263,7 @@ TEST(StridedCopy, PlansFollowTheCanonicalLayout) {
     EXPECT_EQ(denseCopyPlanName(hostPlan({3000, 2000, 3}, {3, 9000, 1}, 1)), "transpose_p3_w1_t11x900_b0");
     DenseCopyPlan g8 = hostPlan({40, 30, 8}, {8, 320, 1}, 4);  // a 32-byte row under 4 MiB: copied in order
     EXPECT_EQ(g8.family, DenseCopyFamily::RowCopy);
-    EXPECT_EQ(g8.word_bytes, 4U);  // up to 768 KiB, in 4-byte words (1761)
+    EXPECT_EQ(g8.word_bytes, 4U);  // up to 768 KiB, in 4-byte words
     EXPECT_EQ(g8.p, 8U);
     EXPECT_EQ(g8.outer_dims, (std::vector<uint64_t>{40, 30}));
     EXPECT_EQ(g8.outer_strides, (std::vector<uint64_t>{8, 320}));

@@ -48,7 +48,7 @@ class LayerNorm : public TrainableLayer {
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
         for (const RaggedTensor& ragged : raggedFeatureInputs) {
-            if (inputTensor == ragged.getOffsets())
+            if (inputTensor == ragged.getRowPartitionToken())
                 return ThorImplementation::RaggedPartitionRequirement::HOST_EXTENT;
         }
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);

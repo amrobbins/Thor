@@ -883,19 +883,19 @@ TEST(ExpressionGraphConditionalOps, ConditionalOutputsExposeContractAndRejectMis
     EXPECT_THROW((void)Outputs::conditional(predicate, then_outputs, mismatched_else), std::runtime_error);
 }
 
-TEST(ExpressionOutputMaterialization, DefaultContractPreservesLegacySerializationAndCanonicalIdentity) {
+TEST(ExpressionOutputMaterialization, DefaultContractIsOmittedFromSerializationAndRoundTrips) {
     Outputs outputs = Expression::outputs({{"y", Expression::input("x") + Expression::constantScalar(1.0)}});
     PhysicalOutputs physical = outputs.physicalOutputs();
 
     ASSERT_EQ(physical.outputs.size(), 1u);
     EXPECT_TRUE(physical.outputs[0].materialization.isDefault());
 
-    const std::string legacy_canonical = canonicalize(physical);
-    const std::string legacy_hash = expressionHash(physical);
+    const std::string default_canonical = canonicalize(physical);
+    const std::string default_hash = expressionHash(physical);
 
     physical.outputs[0].materialization = OutputMaterializationContract{};
-    EXPECT_EQ(canonicalize(physical), legacy_canonical);
-    EXPECT_EQ(expressionHash(physical), legacy_hash);
+    EXPECT_EQ(canonicalize(physical), default_canonical);
+    EXPECT_EQ(expressionHash(physical), default_hash);
 
     ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Outputs::fromPhysicalOutputs(physical));
     nlohmann::json payload = definition.architectureJson();
@@ -905,8 +905,31 @@ TEST(ExpressionOutputMaterialization, DefaultContractPreservesLegacySerializatio
     ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
     ASSERT_EQ(loaded.outputs.outputs.size(), 1u);
     EXPECT_TRUE(loaded.outputs.outputs[0].materialization.isDefault());
-    EXPECT_EQ(loaded.canonical_hash, legacy_hash);
+    EXPECT_EQ(loaded.canonical_hash, default_hash);
     EXPECT_EQ(loaded.architectureJson(), payload);
+}
+
+// Every field the writer always writes is required: a missing one is a runtime_error, not a silent default.
+TEST(ExpressionSerialization, AFieldTheWriterAlwaysWritesIsRequired) {
+    const ExpressionDefinition definition =
+        ExpressionDefinition::fromOutputs(Expression::outputs({{"y", Expression::input("x") + Expression::constantScalar(1.0)}}));
+    const nlohmann::json payload = definition.architectureJson();
+    (void)ExpressionDefinition::deserialize(payload);
+
+    for (const char* field : {"canonical_hash", "expected_input_names", "expected_output_names"}) {
+        nlohmann::json missing = payload;
+        missing.erase(field);
+        EXPECT_THROW((void)ExpressionDefinition::deserialize(missing), std::runtime_error) << field;
+    }
+    for (const char* field : {"lhs", "softmax_mode", "attention_scale", "rope_base", "scan_op", "output_dtype"}) {
+        nlohmann::json missing = payload;
+        missing.at("nodes").at(0).erase(field);
+        EXPECT_THROW((void)ExpressionDefinition::deserialize(missing), std::runtime_error) << field;
+    }
+    // A graph built in this process has no stored hash; fromGeneratedJson computes it.
+    nlohmann::json generated = payload;
+    generated.erase("canonical_hash");
+    EXPECT_EQ(ExpressionDefinition::fromGeneratedJson(generated).canonical_hash, definition.canonical_hash);
 }
 
 TEST(ExpressionOutputMaterialization, NonDefaultContractChangesCanonicalIdentityAndRoundTrips) {
@@ -4384,7 +4407,7 @@ TEST(ExpressionConvenienceOps, SumSquaresReductionDoesNotMaterializePointwiseSqu
     }
 }
 
-TEST(NewtonSchulzOrthogonalization, R1FrobeniusNormalizationUsesDirectNorm2Reduction) {
+TEST(NewtonSchulzOrthogonalization, FrobeniusNormalizationUsesDirectNorm2Reduction) {
     NewtonSchulzOrthogonalizationOptions options;
     options.numIterations = 0;
     Expression normalized = newtonSchulzOrthogonalize(Expression::input("x"), 3, 4, options);

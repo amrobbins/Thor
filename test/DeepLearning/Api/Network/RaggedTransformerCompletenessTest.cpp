@@ -223,15 +223,15 @@ void expectCombinedLayerFamilies(const Api::Network& network) {
 // Confirm this transformer integration is a connected, single-stage ragged
 // feed-forward chain, not merely four unrelated layer types in the archive.
 // The fixed-geometry transformer audit remains intentionally independent of
-// neutral GLU training (tested by SwigluNeutralG3).
+// neutral GLU training (tested by SwigluLogicalRagged).
 TEST(RaggedTransformerCompleteness, SwigluFeedForwardConnectionsSurviveSaveLoad) {
     const std::filesystem::path archiveDir = std::filesystem::temp_directory_path() /
-        "thor_ragged_transformer_g3_feed_forward";
+        "thor_ragged_transformer_feed_forward";
     std::filesystem::remove_all(archiveDir);
-    Api::Network network("g3_transformer_feed_forward");
+    Api::Network network("transformer_feed_forward");
     (void)buildAuditGraph(network, true);
     network.save(archiveDir.string(), true);
-    Api::Network loaded("g3_transformer_feed_forward");
+    Api::Network loaded("transformer_feed_forward");
     ASSERT_NO_THROW(loaded.load(archiveDir.string()));
     std::filesystem::remove_all(archiveDir);
 
@@ -273,7 +273,7 @@ TEST(RaggedTransformerCompleteness, SwigluFeedForwardConnectionsSurviveSaveLoad)
     EXPECT_EQ(dropoutOut.getValuesDimensions().back(), kFeatures);
     for (const auto& stage : {fcOut, gluIn, gluOut, normIn, normOut, dropoutIn, dropoutOut})
         EXPECT_TRUE(stage.sharesPartitionWith(fcOut));
-    EXPECT_EQ(swiglu->architectureJson().at("version"), "1.1.0");
+    EXPECT_EQ(swiglu->architectureJson().at("version"), "1.0.0");
 }
 
 TEST(RaggedTransformerCompleteness, ArchitectureOnlySaveLoadPreservesCombinedRaggedAndMixedContracts) {
@@ -297,12 +297,12 @@ TEST(RaggedTransformerCompleteness, ArchitectureOnlySaveLoadPreservesCombinedRag
         const std::vector<Api::RaggedNetworkOutputReference> outputs = loaded.getExternalRaggedNetworkOutputs();
         ASSERT_EQ(outputs.size(), 1U);
         EXPECT_EQ(outputs.front().name, "encoded_history");
-        EXPECT_EQ(outputs.front().raggedTensor.getOffsets().getDimensions(),
-                  inputs.front().raggedTensor.getOffsets().getDimensions());
-        EXPECT_EQ(outputs.front().raggedTensor.getOffsets().getDataType(),
-                  inputs.front().raggedTensor.getOffsets().getDataType());
+        EXPECT_EQ(outputs.front().raggedTensor.getRowPartitionToken().getDimensions(),
+                  inputs.front().raggedTensor.getRowPartitionToken().getDimensions());
+        EXPECT_EQ(outputs.front().raggedTensor.getRowPartitionToken().getDataType(),
+                  inputs.front().raggedTensor.getRowPartitionToken().getDataType());
 
-        // RP7 exports no physical offsets NetworkOutput. The logical output keeps
+        // The logical boundary exports no physical offsets NetworkOutput. The logical output keeps
         // the same row-partition token and the values NetworkOutput carries the
         // authoritative host partition at execution time.
         EXPECT_TRUE(outputs.front().raggedTensor.sharesPartitionWith(inputs.front().raggedTensor));
@@ -352,7 +352,7 @@ TEST(RaggedTransformerCompleteness, CloneSubgraphRemapsBothRaggedValuesAndOffset
 
     Api::ApiTensorRemap remap;
     remap.map(sourceGraph.history.getValues(), destinationHistory.getValues());
-    remap.map(sourceGraph.history.getOffsets(), destinationHistory.getOffsets());
+    remap.map(sourceGraph.history.getRowPartitionToken(), destinationHistory.getRowPartitionToken());
     remap.map(sourceGraph.future.getFeatureOutput().value(), destinationFuture.getFeatureOutput().value());
     remap.map(sourceGraph.historyOrigins.getFeatureOutput().value(), destinationOrigins.getFeatureOutput().value());
 
@@ -392,9 +392,7 @@ TEST(RaggedTransformerCompleteness, CloneSubgraphRemapsBothRaggedValuesAndOffset
 
     expectCombinedLayerFamilies(destination);
 
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = destination.place(kBatchSize, initDoneEvents, true));
-    for (Event& event : initDoneEvents) event.synchronize();
+    ASSERT_NO_THROW(placed = destination.place(kBatchSize, true));
     ASSERT_NE(placed, nullptr);
 }

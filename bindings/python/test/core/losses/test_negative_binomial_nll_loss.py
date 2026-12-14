@@ -185,7 +185,7 @@ def test_negative_binomial_nll_loss_elementwise_weights_scale_raw_loss():
     np.testing.assert_allclose(np.array(outputs["loss"].numpy(), copy=True), expected, rtol=2e-5, atol=2e-5)
 
 
-def _r10k_negative_binomial_ragged_inputs(network, prefix="r10k_nb"):
+def _negative_binomial_ragged_inputs(network, prefix="ragged_nb"):
     mean = thor.layers.RaggedNetworkInput(
         network, f"{prefix}_mean", thor.DataType.fp32, [2], max_values_per_row=4
     )
@@ -194,9 +194,9 @@ def _r10k_negative_binomial_ragged_inputs(network, prefix="r10k_nb"):
     return mean, dispersion, labels
 
 
-def test_negative_binomial_nll_loss_r10k_constructs_ragged_parameters_and_raw_loss():
-    n = thor.Network("r10k_negative_binomial_api")
-    mean, dispersion, labels = _r10k_negative_binomial_ragged_inputs(n)
+def test_negative_binomial_nll_loss_constructs_ragged_parameters_and_raw_loss():
+    n = thor.Network("ragged_negative_binomial_api")
+    mean, dispersion, labels = _negative_binomial_ragged_inputs(n)
     weights = thor.layers.NetworkInput(n, "weights", [1], thor.DataType.fp16).get_feature_output()
     loss = thor.losses.distribution.NegativeBinomialNLLLoss(
         n, mean, dispersion, labels,
@@ -211,12 +211,12 @@ def test_negative_binomial_nll_loss_r10k_constructs_ragged_parameters_and_raw_lo
     assert loss.get_labels() == labels
     assert loss.example_weights == weights
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == mean.offsets
+    assert loss.get_loss().row_partition_token == mean.row_partition_token
 
 
-def test_negative_binomial_nll_loss_r10k_rejects_ragged_per_output_and_mismatched_partition():
-    n = thor.Network("r10k_negative_binomial_reject")
-    mean, dispersion, labels = _r10k_negative_binomial_ragged_inputs(n)
+def test_negative_binomial_nll_loss_rejects_ragged_per_output_and_mismatched_partition():
+    n = thor.Network("ragged_negative_binomial_reject")
+    mean, dispersion, labels = _negative_binomial_ragged_inputs(n)
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.distribution.NegativeBinomialNLLLoss(
             n, mean, dispersion, labels, reported_loss_shape=thor.losses.LossShape.per_output

@@ -18,7 +18,6 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateLabelsDType(DataType dtype) {
     switch (dtype) {
@@ -40,15 +39,6 @@ void validatePredictionsDType(DataType dtype) {
     }
 }
 
-ThorImplementation::Expression signOf(const ThorImplementation::Expression& diff) {
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression positive(1.0);
-    ThorImplementation::Expression negative(-1.0);
-    return ThorImplementation::Expression::where(diff > zero,
-                                                 positive,
-                                                 ThorImplementation::Expression::where(diff < zero, negative, zero));
-}
-
 ThorImplementation::DynamicExpression makeHuberLossExpression(DataType lossDataType, float delta) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
@@ -61,25 +51,6 @@ ThorImplementation::DynamicExpression makeHuberLossExpression(DataType lossDataT
     ThorImplementation::Expression loss = ThorImplementation::Expression::where(absDiff <= deltaExpr, quadratic, linear).withOutputDType(lossDataType);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeHuberGradientExpression(DataType predictionsDataType, float delta) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression deltaExpr(delta);
-    ThorImplementation::Expression diff = predictions - labels;
-    ThorImplementation::Expression absDiff = diff.abs();
-    ThorImplementation::Expression quadraticGrad = diff;
-    ThorImplementation::Expression linearGrad = deltaExpr * signOf(diff);
-    ThorImplementation::Expression gradient =
-        (ThorImplementation::Expression::where(absDiff <= deltaExpr, quadraticGrad, linearGrad) *
-         ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -98,13 +69,11 @@ void HuberLoss::buildSupportLayersAndAddToNetwork() {
         RaggedCustomLoss rawHuberLoss = RaggedCustomLoss::Builder()
                                             .network(*network)
                                             .lossExpression(makeHuberLossExpression(lossDataType, delta))
-                                            .gradientExpression(makeHuberGradientExpression(predictionsTensor.getDataType(), delta))
                                             .predictions(raggedPredictionsTensor.value())
                                             .labels(raggedLabelsTensor.value())
                                             .predictionsName(kPredictionsName)
                                             .labelsName(kLabelsName)
                                             .lossName(kLossName)
-                                            .gradientName(kGradientName)
                                             .lossDataType(lossDataType)
                                             .lossWeight(lossWeight.value_or(1.0f))
                                             .build();
@@ -139,13 +108,11 @@ void HuberLoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawHuberLoss = CustomLoss::Builder()
                                   .network(*network)
                                   .lossExpression(makeHuberLossExpression(lossDataType, delta))
-                                  .gradientExpression(makeHuberGradientExpression(predictionsTensor.getDataType(), delta))
                                   .predictions(predictionsTensor)
                                   .labels(labelsTensor)
                                   .predictionsName(kPredictionsName)
                                   .labelsName(kLabelsName)
                                   .lossName(kLossName)
-                                  .gradientName(kGradientName)
                                   .lossDataType(lossDataType)
                                   .lossWeight(lossWeight.value_or(1.0f))
                                   .reportsRawLoss()
@@ -160,9 +127,9 @@ json HuberLoss::architectureJson() const {
     j["loss_shape"] = lossShape;
     j["delta"] = delta;
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }
@@ -177,7 +144,7 @@ void HuberLoss::deserialize(const json& j, Network* network) {
         RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "HuberLoss");
         RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "HuberLoss");
         HuberLoss::Builder builder;
-        builder.network(*network).predictions(predictions).labels(labels).delta(j.value("delta", 1.0f));
+        builder.network(*network).predictions(predictions).labels(labels).delta(j.at("delta").get<float>());
         builder.lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         switch (j.at("loss_shape").get<LossShape>()) {
@@ -201,7 +168,7 @@ void HuberLoss::deserialize(const json& j, Network* network) {
     huberLoss.lossShape = j.at("loss_shape").get<LossShape>();
     huberLoss.lossDataType = j.at("loss_data_type").get<DataType>();
     huberLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    huberLoss.delta = j.value("delta", 1.0f);
+    huberLoss.delta = j.at("delta").get<float>();
     huberLoss.predictionsTensor = predictions;
     huberLoss.labelsTensor = labels;
     huberLoss.network = network;

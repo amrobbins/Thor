@@ -785,7 +785,7 @@ TEST(EinsumPlanner, ExactCostCanPreferMoreFlopsToAvoidLargeMaterialization) {
     // that order materializes all 400 lhs elements. The backend-aware cost policy
     // therefore chooses operand 0 with operand 2 first: 600 total FMAs, zero
     // materialization. (With a = 1 the group flattens and acb is read in place,
-    // transposed, from 1764.)
+    // transposed.)
     const EinsumPairContractionPlan lower_flop_first =
         EinsumPlanner::planPair(plan.logical_operands[0],
                                 plan.logical_operands[1],

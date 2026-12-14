@@ -83,7 +83,7 @@ def test_split_ragged_pieces_share_the_input_partition():
     assert split.use_ragged
     assert all(isinstance(piece, thor.RaggedTensor) for piece in pieces)
     assert [piece.get_trailing_dimensions() for piece in pieces] == [[2], [3], [1]]
-    assert all(piece.offsets == history.offsets for piece in pieces)
+    assert all(piece.row_partition_token == history.row_partition_token for piece in pieces)
     assert pieces[1].values.get_data_type() == thor.DataType.fp16
 
 

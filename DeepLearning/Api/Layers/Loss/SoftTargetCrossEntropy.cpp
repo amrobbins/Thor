@@ -16,7 +16,6 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateLabelsDType(DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -42,19 +41,6 @@ ThorImplementation::DynamicExpression makeSoftTargetCrossEntropyLossExpression(D
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeSoftTargetCrossEntropyGradientExpression(DataType predictionsDataType) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression gradient =
-        ((logits.softmax() - labels) * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void SoftTargetCrossEntropy::buildSupportLayersAndAddToNetwork() {
@@ -66,13 +52,11 @@ void SoftTargetCrossEntropy::buildSupportLayersAndAddToNetwork() {
             RaggedCustomLoss::Builder()
                 .network(*network)
                 .lossExpression(makeSoftTargetCrossEntropyLossExpression(lossDataType))
-                .gradientExpression(makeSoftTargetCrossEntropyGradientExpression(predictionsTensor.getDataType()))
                 .predictions(raggedPredictionsTensor.value())
                 .labels(raggedLabelsTensor.value())
                 .predictionsName(kPredictionsName)
                 .labelsName(kLabelsName)
                 .lossName(kLossName)
-                .gradientName(kGradientName)
                 .lossDataType(lossDataType)
                 .lossWeight(lossWeight.value_or(1.0f))
                 .build();
@@ -106,13 +90,11 @@ void SoftTargetCrossEntropy::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawSoftTargetCrossEntropy = CustomLoss::Builder()
                                                .network(*network)
                                                .lossExpression(makeSoftTargetCrossEntropyLossExpression(lossDataType))
-                                               .gradientExpression(makeSoftTargetCrossEntropyGradientExpression(predictionsTensor.getDataType()))
                                                .predictions(predictionsTensor)
                                                .labels(labelsTensor)
                                                .predictionsName(kPredictionsName)
                                                .labelsName(kLabelsName)
                                                .lossName(kLossName)
-                                               .gradientName(kGradientName)
                                                .lossDataType(lossDataType)
                                                .lossWeight(lossWeight.value_or(1.0f))
                                                .reportsRawLoss()
@@ -126,9 +108,9 @@ void SoftTargetCrossEntropy::buildSupportLayersAndAddToNetwork() {
 json SoftTargetCrossEntropy::architectureJson() const {
     json j = Loss::architectureJson();
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     j["loss_shape"] = lossShape;
     return j;

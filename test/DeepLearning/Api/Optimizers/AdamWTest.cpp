@@ -300,7 +300,7 @@ TEST(AdamWApi, InitializeAsNewIgnoresSerializedStateAndResetsTime) {
     stateJson["v_tensor"] = "missing_adamw_v.tensor";
 
     std::shared_ptr<thor_file::TarReader> archiveReader;
-    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, stateJson, nullptr);
+    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, stateJson);
     std::shared_ptr<Api::AdamW> adamw = std::dynamic_pointer_cast<Api::AdamW>(optimizer);
     ASSERT_NE(adamw, nullptr);
     adamw->initializeStateAsNew();
@@ -416,7 +416,7 @@ TEST(AdamWApi, SerializeArchitectureOnlyAndDeserialize) {
     json j = adamw->architectureJson();
 
     std::shared_ptr<thor_file::TarReader> archiveReader;
-    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, j, nullptr);
+    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, j);
     std::shared_ptr<Api::AdamW> deserializedAdamW = std::dynamic_pointer_cast<Api::AdamW>(optimizer);
     ASSERT_NE(deserializedAdamW, nullptr);
 

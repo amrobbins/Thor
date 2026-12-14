@@ -190,8 +190,10 @@ class Network:
         batch_size : int
         inference_only : bool, default False
         forced_devices : list[int], default []
-            Device ids to force placement onto. Use Network.CPU for CPU.
+            Device ids to force placement onto. Thor places on one GPU today, so this is
+            [] or [0].
         forced_num_stamps_per_gpu : int, default 0
+            Stamps per GPU; 0 or 1 today.
         network_outputs_on_gpu : bool, default False
             Stamp NetworkOutput layers to GPU instead of CPU. When the producer tensor is
             already on that GPU, NetworkOutput aliases the producer instead of copying, so
@@ -219,9 +221,6 @@ class RaggedTensor:
     def values(self) -> Tensor: ...
 
     @property
-    def offsets(self) -> Tensor: ...
-
-    @property
     def row_partition_token(self) -> Tensor: ...
 
     @property
@@ -243,8 +242,6 @@ class RaggedTensor:
     def ragged_rank(self) -> int: ...
 
     def get_values(self) -> Tensor: ...
-
-    def get_offsets(self) -> Tensor: ...
 
     def get_row_partition_token(self) -> Tensor: ...
 

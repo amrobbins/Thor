@@ -81,7 +81,7 @@ TEST(LayerNormExecutionOwnership, EquivalentStampedOperationsShareSelectionButNo
         << "stamped execution must not consult or repopulate the process-global selection cache";
 }
 
-TEST(LayerNormForwardTrainingState1C1, RetentionAtPlacementProducesMeanAndInverseVariance) {
+TEST(LayerNormForwardTrainingState, RetentionAtPlacementProducesMeanAndInverseVariance) {
     if (cudaDeviceCount() < 1) {
         GTEST_SKIP() << "CUDA device required for cuDNN LayerNorm training statistics.";
     }
@@ -132,7 +132,7 @@ TEST(LayerNormForwardTrainingState1C1, RetentionAtPlacementProducesMeanAndInvers
     }
 }
 
-TEST(LayerNormForwardTrainingState1C1, IndependentlyStampedTrainingStatesDoNotSharePlansOrBuffers) {
+TEST(LayerNormForwardTrainingState, IndependentlyStampedTrainingStatesDoNotSharePlansOrBuffers) {
     if (cudaDeviceCount() < 1) {
         GTEST_SKIP() << "CUDA device required for cuDNN LayerNorm training ownership.";
     }
@@ -167,7 +167,7 @@ TEST(LayerNormForwardTrainingState1C1, IndependentlyStampedTrainingStatesDoNotSh
     EXPECT_TRUE(second_state->has_valid_state);
 }
 
-TEST(LayerNormForwardTrainingState1C1, RejectsIncorrectPreallocatedStatisticsShape) {
+TEST(LayerNormForwardTrainingState, RejectsIncorrectPreallocatedStatisticsShape) {
     if (cudaDeviceCount() < 1) {
         GTEST_SKIP() << "CUDA device required for LayerNorm statistics allocation checks.";
     }

@@ -100,11 +100,8 @@ def test_asgd_rejects_wrong_arity_and_kwargs():
         thor.optimizers.ASGD(network=n, alpha=0.01, extra=123)  # extra kw
 
 
-def test_asgd_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
-    assert isinstance(thor.optimizers.ASGD(), Optimizer)
+def test_asgd_is_optimizer_subclass():
+    assert isinstance(thor.optimizers.ASGD(), thor.optimizers.Optimizer)
 
 
 def test_asgd_multiple_optimizers_on_same_network_throws():

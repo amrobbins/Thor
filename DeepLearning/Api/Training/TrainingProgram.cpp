@@ -113,7 +113,7 @@ std::vector<StepExecutable> TrainingProgram::compile(PlacedNetwork& placedNetwor
 }
 
 
-TrainingProgram TrainingProgram::deserialize(const json& j, std::shared_ptr<thor_file::TarReader> archiveReader, Network* network) {
+TrainingProgram TrainingProgram::deserialize(const json& j, std::shared_ptr<thor_file::TarReader> archiveReader) {
     const std::string version = j.at("version").get<std::string>();
     if (version != "1.0.0") {
         throw std::runtime_error("Unsupported TrainingProgram version: " + version);
@@ -121,7 +121,7 @@ TrainingProgram TrainingProgram::deserialize(const json& j, std::shared_ptr<thor
 
     std::vector<std::shared_ptr<TrainingStep>> steps;
     for (const json& stepJson : j.at("steps")) {
-        steps.push_back(std::make_shared<TrainingStep>(TrainingStep::deserialize(stepJson, archiveReader, network)));
+        steps.push_back(std::make_shared<TrainingStep>(TrainingStep::deserialize(stepJson, archiveReader)));
     }
 
     return TrainingProgram(std::move(steps));

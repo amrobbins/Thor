@@ -451,6 +451,11 @@ void IndexedBatchAssembler::recordWorkerException(std::exception_ptr exception) 
     readyBatchQueue.close();
 }
 
+void IndexedBatchAssembler::fail(std::exception_ptr failure) {
+    THOR_THROW_IF_FALSE(failure != nullptr);
+    recordWorkerException(std::move(failure));
+}
+
 void IndexedBatchAssembler::throwIfWorkerFailed() const {
     std::exception_ptr exception;
     {

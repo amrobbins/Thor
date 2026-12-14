@@ -252,47 +252,24 @@ void CategoricalCrossEntropyWithLogits::backward(optional<Tensor> errorInput, ui
         previousLayer.value()->backward(errorOutput, resolved);
 }
 
-optional<uint64_t> CategoricalCrossEntropyWithLogits::publishedActiveRows(uint64_t validExamples) const {
-    THOR_THROW_IF_FALSE(activeCountInput.has_value());
-    const uint64_t examples = validExamples == 0 ? raggedBatchSize.value() : validExamples;
-    if (examples > raggedBatchSize.value()) return nullopt;
-    const optional<uint64_t> active = examples == raggedBatchSize.value()
-                                          ? RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(activeCountInput.value())
-                                          : RowPartitionRuntime::getPublishedHostOffsetIfAvailable(activeCountInput.value(), examples);
-    if (!active.has_value() || active.value() > numRows) return nullopt;
-    return active;
-}
-
 uint64_t CategoricalCrossEntropyWithLogits::logicalByteCountForward(uint64_t validExampleCount) {
     if (!usesRaggedActiveCount()) return Loss::logicalByteCountForward(validExampleCount);
-    if (!activeCountInput.has_value() || !featureInput.has_value() || !labelsInput.has_value() || !featureOutput.has_value() ||
-        numRows == 0)
+    if (!activeCountInput.has_value() || !featureInput.has_value() || !labelsInput.has_value() || !featureOutput.has_value())
         return 0;
-    const optional<uint64_t> activeRows = publishedActiveRows(validExampleCount);
-    if (!activeRows.has_value()) return 0;
-    // Every tensor here is [capacity, ...]: its bytes a row times the active rows (as the sparse-label loss counts).
-    uint64_t bytes = 0;
-    for (const Tensor &tensor : {featureInput.value(), labelsInput.value(), featureOutput.value()})
-        bytes = checkedLogicalByteAdd(bytes, tensor.getArraySizeInBytes() / numRows * activeRows.value(), "Ragged CE forward");
-    if (probabilitiesOutput.has_value())
-        bytes = checkedLogicalByteAdd(bytes, probabilitiesOutput.value().getArraySizeInBytes() / numRows * activeRows.value(),
-                                      "Ragged CE forward probabilities");
-    return bytes;
+    // Every tensor here is [numRows, ...]: its active rows are counted (as the sparse-label loss counts).
+    return logicalPublishedActiveBytes(
+               activeCountInput.value(), numRows, validExampleCount, {featureInput, labelsInput, featureOutput, probabilitiesOutput})
+        .value_or(0);
 }
 
 uint64_t CategoricalCrossEntropyWithLogits::logicalByteCountBackward(uint64_t validExampleCount) {
     if (!usesRaggedActiveCount()) return Loss::logicalByteCountBackward(validExampleCount);
     if (!trainingActive || isInferenceOnly()) return 0;
-    if (!activeCountInput.has_value() || !featureInput.has_value() || !labelsInput.has_value() || !errorOutput.has_value() ||
-        numRows == 0)
+    if (!activeCountInput.has_value() || !featureInput.has_value() || !labelsInput.has_value() || !errorOutput.has_value())
         return 0;
-    const optional<uint64_t> activeRows = publishedActiveRows(validExampleCount);
-    if (!activeRows.has_value()) return 0;
     // The gradient (written by the forward launch, from the logits and labels), counted here as the sparse-label loss does.
-    uint64_t bytes = 0;
-    for (const Tensor &tensor : {featureInput.value(), labelsInput.value(), errorOutput.value()})
-        bytes = checkedLogicalByteAdd(bytes, tensor.getArraySizeInBytes() / numRows * activeRows.value(), "Ragged CE backward");
-    return bytes;
+    return logicalPublishedActiveBytes(activeCountInput.value(), numRows, validExampleCount, {featureInput, labelsInput, errorOutput})
+        .value_or(0);
 }
 
 void CategoricalCrossEntropyWithLogits::ensureNoDeviceCrossing() {

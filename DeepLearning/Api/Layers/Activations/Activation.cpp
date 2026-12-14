@@ -40,13 +40,6 @@ using json = nlohmann::json;
 
 namespace Thor {
 
-unordered_map<string, Activation::Deserializer>& Activation::get_registry() {
-    static unordered_map<string, Deserializer> registry;
-    return registry;
-}
-
-void Activation::register_layer(string name, Deserializer fn) { get_registry().emplace(std::move(name), std::move(fn)); }
-
 ThorImplementation::RaggedExpression Activation::toRaggedExpression(
     const ThorImplementation::RaggedExpression& input) const {
     return input.mapValues([this](const ThorImplementation::Expression& values) { return toExpression(values); });
@@ -63,7 +56,7 @@ std::shared_ptr<ThorImplementation::Layer> Activation::stampExpressionBackedActi
     THOR_THROW_IF_FALSE(featureOutput.has_value());
 
     bool knownInput = connectingApiTensor == featureInput.value();
-    if (raggedFeatureInput.has_value() && connectingApiTensor == raggedFeatureInput->getOffsets()) {
+    if (raggedFeatureInput.has_value() && connectingApiTensor == raggedFeatureInput->getRowPartitionToken()) {
         knownInput = true;
     }
     for (const auto& [name, tensor] : epilogueInputBindings) {
@@ -164,7 +157,7 @@ void Activation::validateEpilogueAuxInputName(const std::string& inputName) {
 std::vector<Tensor> Activation::getFeatureInputs() const {
     std::vector<Tensor> inputs;
     if (featureInput.has_value()) inputs.push_back(featureInput.value());
-    if (raggedFeatureInput.has_value()) inputs.push_back(raggedFeatureInput->getOffsets());
+    if (raggedFeatureInput.has_value()) inputs.push_back(raggedFeatureInput->getRowPartitionToken());
     inputs.reserve(inputs.size() + epilogueInputBindings.size());
     for (const auto& [name, tensor] : epilogueInputBindings) {
         (void)name;
@@ -216,7 +209,7 @@ int Activation::getConnectionType(Tensor connectingTensor) const {
     if (connectingTensor == featureInput.value()) return 0;
     uint32_t nextPort = 1;
     if (raggedFeatureInput.has_value()) {
-        if (connectingTensor == raggedFeatureInput->getOffsets()) return 1;
+        if (connectingTensor == raggedFeatureInput->getRowPartitionToken()) return 1;
         nextPort = 2;
     }
     for (uint32_t i = 0; i < epilogueInputBindings.size(); ++i) {
@@ -240,7 +233,7 @@ uint64_t Activation::getExpressionBackedActivationMemRequirementInBytes(uint32_t
         }
         uint64_t bytes = batchSize * inputBytes + batchSize * outputBytes;
         // DEVICE_ACTIVE_COUNT reuses the logical partition token dtype and has physical shape [1].
-        const uint64_t carrierBytes = raggedFeatureInput->getOffsets().getTotalSizeInBytes();
+        const uint64_t carrierBytes = raggedFeatureInput->getRowPartitionToken().getTotalSizeInBytes();
         if (bytes > std::numeric_limits<uint64_t>::max() - carrierBytes) {
             throw std::overflow_error("Ragged activation memory requirement overflows uint64_t.");
         }
@@ -344,81 +337,41 @@ void Activation::initializeStandaloneActivation(RaggedTensor inputTensor,
 }
 
 void Activation::deserializeStandaloneFields(const json& j, Network* network) {
-    const bool useRagged = j.value("use_ragged", false);
-    const std::string version = j.at("version").get<std::string>();
-    Tensor inputTensor;
-    std::optional<RaggedTensor> raggedInput;
-    if (useRagged) {
-        const json& raggedJson = j.at("ragged_feature_input");
-        raggedInput = SegmentedPrimitiveDetail::reconstructInput(raggedJson, network, getLayerType().c_str());
-        // Older standalone-ragged versions are alternate JSON grammars, not
-        // a second model geometry. Both reconstruct through the logical graph.
-        const std::optional<std::string> canonicalRaggedVersion = standaloneRaggedSchemaVersion();
-        if (version != getLayerVersion() &&
-            (!canonicalRaggedVersion.has_value() || version != canonicalRaggedVersion.value())) {
-            throw std::runtime_error(getLayerType() + " serialized ragged version is unsupported: " + version);
-        }
-
-        const uint64_t serializedFeatureInputId = j.at("feature_input").at("id").get<uint64_t>();
-        if (serializedFeatureInputId != raggedJson.at("values").at("id").get<uint64_t>()) {
-            throw std::runtime_error("Activation serialized feature_input must match ragged input values.");
-        }
-        inputTensor = network->getApiTensorByOriginalId(serializedFeatureInputId);
-        if (inputTensor != raggedInput->getValues()) {
-            throw std::runtime_error("Activation reconstructed feature_input must match ragged input values.");
-        }
-    } else {
-        if (version != getLayerVersion()) {
-            throw std::runtime_error(getLayerType() + " serialized dense version is unsupported: " + version);
-        }
-        inputTensor = network->getApiTensorByOriginalId(j.at("feature_input").at("id").get<uint64_t>());
-    }
+    const SegmentedPrimitiveDetail::OptionallyRaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readOptionallyRaggedLayerTensors(j, network, getLayerType().c_str());
+    validateStandaloneInputDataType(tensors.input.getDataType());
 
     std::vector<std::pair<std::string, Tensor>> epilogueBindings;
-    if (j.contains("epilogue_inputs")) {
-        for (const json& epilogueInputJson : j.at("epilogue_inputs")) {
-            std::string inputName = epilogueInputJson.at("name").get<std::string>();
-            validateEpilogueAuxInputName(inputName);
-            epilogueBindings.emplace_back(inputName,
-                network->getApiTensorByOriginalId(epilogueInputJson.at("tensor").at("id").get<uint64_t>()));
-        }
+    for (const json& epilogueInputJson : j.at("epilogue_inputs")) {
+        std::string inputName = epilogueInputJson.at("name").get<std::string>();
+        validateEpilogueAuxInputName(inputName);
+        epilogueBindings.emplace_back(inputName,
+            network->getApiTensorByOriginalId(epilogueInputJson.at("tensor").at("id").get<uint64_t>()));
     }
     std::vector<std::string> auxInputNames;
     for (const auto& [name, tensor] : epilogueBindings) { (void)tensor; auxInputNames.push_back(name); }
 
     std::optional<ThorImplementation::Expression> epilogueExpression = std::nullopt;
-    if (j.contains("epilogue") && !j.at("epilogue").is_null()) {
+    if (!j.at("epilogue").is_null()) {
         ThorImplementation::ExpressionDefinition def = ThorImplementation::ExpressionDefinition::deserialize(j.at("epilogue"));
         epilogueExpression = epilogueExpressionFromDefinition(def, auxInputNames);
     } else if (!epilogueBindings.empty()) {
         throw std::runtime_error("Activation serialized epilogue_inputs require a non-null epilogue expression.");
     }
 
-    if (raggedInput.has_value()) {
-        initializeStandaloneActivation(raggedInput.value(), epilogueExpression, epilogueBindings);
-        // Reconstruct the saved output identity with graph-authoritative M.
-        // Concrete activations (including GLUs) still own their trailing shape.
-        const json& inputJson = j.at("ragged_feature_input");
-        const json& outputJson = j.at("ragged_feature_output");
-        const Tensor serializedOutput = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("feature_output"), outputJson, raggedInput.value(), getLayerType().c_str());
-        if (serializedOutput.getDataType() != featureOutput->getDataType() ||
-            serializedOutput.getDimensions() != featureOutput->getDimensions()) {
-            throw std::runtime_error(
-                "Activation output must match the concrete activation's semantic output descriptor.");
-        }
-        featureOutput = serializedOutput;
-        if (outputJson.at("values").at("id").get<uint64_t>() !=
-            j.at("feature_output").at("id").get<uint64_t>()) {
-            throw std::runtime_error("Activation serialized ragged output values must match feature_output.");
-        }
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            outputJson, inputJson, raggedInput.value(), getLayerType().c_str());
-        raggedFeatureOutput = raggedInput->withValues(featureOutput.value());
+    if (tensors.raggedInput.has_value()) {
+        initializeStandaloneActivation(tensors.raggedInput.value(), epilogueExpression, epilogueBindings);
     } else {
-        initializeStandaloneActivation(inputTensor, epilogueExpression, epilogueBindings);
-        featureOutput = Tensor::deserialize(j.at("feature_output"));
+        initializeStandaloneActivation(tensors.input, epilogueExpression, epilogueBindings);
     }
+    // Restore the saved output identity. The concrete activation (a GLU halves the last dimension) owns its shape.
+    if (tensors.output.getDataType() != featureOutput->getDataType() ||
+        tensors.output.getDimensions() != featureOutput->getDimensions()) {
+        throw std::runtime_error(
+            "Activation output must match the concrete activation's semantic output descriptor.");
+    }
+    featureOutput = tensors.output;
+    raggedFeatureOutput = tensors.raggedOutput;
     initialized = true;
 }
 
@@ -427,30 +380,16 @@ json Activation::architectureJson() const {
 
     json j;
     j["factory"] = Layer::Factory::Activation.value();
-    if (raggedFeatureInput.has_value()) {
-        const std::optional<std::string> canonicalRaggedVersion = standaloneRaggedSchemaVersion();
-        if (!canonicalRaggedVersion.has_value()) {
-            throw std::runtime_error(getLayerType() + " has no supported standalone ragged serialization schema.");
-        }
-        j["version"] = canonicalRaggedVersion.value();
-    } else {
-        j["version"] = getLayerVersion();
-    }
+    j["version"] = getLayerVersion();
     j["layer_type"] = to_snake_case(getLayerType());
 
     // Template activations embedded in expression-backed layers intentionally do not own API graph tensors.
     // Standalone activation layers still record their graph input/output tensors.
+    // A standalone layer records them and whether it is ragged; a template has no graph tensors and no mode.
     if (featureInput.has_value()) {
-        j["feature_input"] = featureInput.value().architectureJson();
-    }
-    if (featureOutput.has_value()) j["feature_output"] = featureOutput.value().architectureJson();
-    if (raggedFeatureInput.has_value()) {
-        j["use_ragged"] = true;
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["ragged_feature_input"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        j["ragged_feature_output"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
+        THOR_THROW_IF_FALSE(featureOutput.has_value());
+        SegmentedPrimitiveDetail::writeOptionallyRaggedLayerTensors(
+            j, featureInput.value(), featureOutput.value(), raggedFeatureInput, raggedFeatureOutput);
     }
     if (epilogue.has_value()) {
         std::vector<std::string> auxInputNames;
@@ -476,26 +415,10 @@ json Activation::architectureJson() const {
 }
 
 void Activation::deserialize(const json& j, Network* network) {
-    THOR_THROW_IF_FALSE(j.at("factory").get<std::string>() == Layer::Factory::Activation);
-    std::string type = j.at("layer_type").get<std::string>();
-
-    // Ragged standalone activations share one structural serialization contract.
-    // Instantiate the concrete activation from its template fields, then let the
-    // common Activation path reconnect canonical values/offset tensors.
-    if (j.value("use_ragged", false)) {
-        std::shared_ptr<Activation> activation = deserializeTemplate(j);
-        activation->deserializeStandaloneFields(j, network);
-        activation->addToNetwork(network);
-        return;
-    }
-
-    unordered_map<string, Activation::Deserializer>& registry = get_registry();
-    auto it = registry.find(type);
-    if (it == registry.end())
-        throw std::runtime_error("Unknown activation type: " + type);
-
-    auto deserializer = it->second;
-    deserializer(j, network);
+    std::shared_ptr<Activation> activation = deserializeTemplate(j);
+    THOR_THROW_IF_FALSE(activation != nullptr);
+    activation->deserializeStandaloneFields(j, network);
+    activation->addToNetwork(network);
 }
 
 std::shared_ptr<Activation> Activation::deserializeTemplate(const json& j) {
@@ -515,7 +438,7 @@ std::shared_ptr<Activation> Activation::deserializeTemplate(const json& j) {
     } else if (type == "glu") {
         activation = std::make_shared<Glu>();
     } else if (type == "elu") {
-        activation = std::make_shared<Elu>(j.value("alpha", 1.0f));
+        activation = std::make_shared<Elu>(j.at("alpha").get<float>());
     } else if (type == "exponential") {
         activation = std::make_shared<Exponential>();
     } else if (type == "gelu") {
@@ -525,7 +448,7 @@ std::shared_ptr<Activation> Activation::deserializeTemplate(const json& j) {
     } else if (type == "hard_swish") {
         activation = std::make_shared<HardSwish>();
     } else if (type == "hard_tanh") {
-        activation = std::make_shared<HardTanh>(j.value("min_value", -1.0), j.value("max_value", 1.0));
+        activation = std::make_shared<HardTanh>(j.at("min_value").get<double>(), j.at("max_value").get<double>());
     } else if (type == "mish") {
         activation = std::make_shared<Mish>();
     } else if (type == "reglu") {
@@ -551,15 +474,13 @@ std::shared_ptr<Activation> Activation::deserializeTemplate(const json& j) {
     } else if (type == "tanh") {
         activation = std::make_shared<Tanh>();
     } else if (type == "threshold") {
-        activation = std::make_shared<Threshold>(j.value("threshold", 0.0), j.value("value", 0.0));
+        activation = std::make_shared<Threshold>(j.at("threshold").get<double>(), j.at("value").get<double>());
     } else {
         throw std::runtime_error("Unknown activation template type: " + type);
     }
 
     const std::string version = j.at("version").get<std::string>();
-    const std::optional<std::string> raggedSchemaVersion = activation->standaloneRaggedSchemaVersion();
-    if (version != activation->getLayerVersion() &&
-        (!raggedSchemaVersion.has_value() || version != raggedSchemaVersion.value())) {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in Activation::deserializeTemplate: " + version);
     }
 

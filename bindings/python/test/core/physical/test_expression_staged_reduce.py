@@ -1220,7 +1220,7 @@ def test_argmin_multi_axis_preallocated_output(dtype: thor.DataType):
 
 
 # ---------------------------------------------------------------------------
-# Add to: bindings/python/test/core/physical/test_expression_backward_phase1.py
+# compile_backward of the reductions
 # ---------------------------------------------------------------------------
 
 

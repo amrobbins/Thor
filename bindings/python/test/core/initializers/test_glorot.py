@@ -51,8 +51,5 @@ def test_glorot_rejects_wrong_arity_and_kwargs():
         thor.initializers.Glorot(mode=thor.initializers.Glorot.Mode.UNIFORM, extra=1)  # extra kw
 
 
-def test_glorot_is_initializer_subclass_if_exposed():
-    Initializer = getattr(thor.initializers, "Initializer", None)
-    if Initializer is None:
-        pytest.skip("thor.initializers.Initializer not exposed in Python")
-    assert isinstance(thor.initializers.Glorot(), Initializer)
+def test_glorot_is_initializer_subclass():
+    assert isinstance(thor.initializers.Glorot(), thor.initializers.Initializer)

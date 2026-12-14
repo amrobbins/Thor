@@ -889,4 +889,3 @@ TEST(TarRoundTrip, CorruptSingleBitInPayload_ThrowsOnValidatedRead) {
     EXPECT_THROW({ r.executeReadRequests(); }, std::runtime_error);
 }
 
-// FIXME: Test multiple shards for a single file

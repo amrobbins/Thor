@@ -58,7 +58,7 @@ inline uint32_t placementBatchSizeForStamp(
                                      " dense driving descriptor does not match the logical dense input.");
         }
         placementBatchSize = physicalDimensions.front();
-    } else if (connectingApiTensor == logicalPartitionInput.getOffsets()) {
+    } else if (connectingApiTensor == logicalPartitionInput.getRowPartitionToken()) {
         if (physicalInput.getDataType() != logicalPartitionInput.getOffsetsDataType() ||
             physicalDimensions.size() != 1 || physicalDimensions.front() < 2) {
             throw std::runtime_error(std::string(layerName) +

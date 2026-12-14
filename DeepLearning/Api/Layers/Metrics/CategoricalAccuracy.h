@@ -27,7 +27,7 @@ class CategoricalAccuracy : public Metric {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedPredictions.has_value() && inputTensor == raggedPredictions->getOffsets())
+        if (raggedPredictions.has_value() && inputTensor == raggedPredictions->getRowPartitionToken())
             return ThorImplementation::kRaggedAccuracyPartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
@@ -45,7 +45,7 @@ class CategoricalAccuracy : public Metric {
         if (!getUseRagged())
             return Metric::getAllInputTensors();
         THOR_THROW_IF_FALSE(raggedLabels.has_value());
-        return {raggedPredictions->getValues(), raggedLabels->getValues(), raggedPredictions->getOffsets()};
+        return {raggedPredictions->getValues(), raggedLabels->getValues(), raggedPredictions->getRowPartitionToken()};
     }
 
     int getConnectionType(Tensor connectingTensor) const override {
@@ -55,7 +55,7 @@ class CategoricalAccuracy : public Metric {
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::FORWARD);
         if (connectingTensor == raggedLabels->getValues())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::LABELS);
-        if (connectingTensor == raggedPredictions->getOffsets())
+        if (connectingTensor == raggedPredictions->getRowPartitionToken())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL);
         if (connectingTensor == getMetric())
             return static_cast<int>(ThorImplementation::Metric::ConnectionType::METRIC);
@@ -69,7 +69,7 @@ class CategoricalAccuracy : public Metric {
             return "predictions";
         if (inputTensor == raggedLabels->getValues())
             return "labels";
-        if (inputTensor == raggedPredictions->getOffsets())
+        if (inputTensor == raggedPredictions->getRowPartitionToken())
             return "offsets";
         return std::nullopt;
     }
@@ -107,7 +107,7 @@ class CategoricalAccuracy : public Metric {
         THOR_THROW_IF_FALSE(raggedLabels.has_value());
         if (connectingApiTensor != raggedPredictions->getValues() &&
             connectingApiTensor != raggedLabels->getValues() &&
-            connectingApiTensor != raggedPredictions->getOffsets()) {
+            connectingApiTensor != raggedPredictions->getRowPartitionToken()) {
             throw std::invalid_argument("CategoricalAccuracy ragged stamp received an unrelated tensor.");
         }
         const ThorImplementation::RaggedCategoricalLabelFormat format =
@@ -116,7 +116,7 @@ class CategoricalAccuracy : public Metric {
         const RaggedTensor& connected = connectingApiTensor == raggedLabels->getValues()
             ? raggedLabels.value() : raggedPredictions.value();
         const auto physical = SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(
-            connected, drivingLayer, "CategoricalAccuracy", connectingApiTensor == raggedPredictions->getOffsets());
+            connected, drivingLayer, "CategoricalAccuracy", connectingApiTensor == raggedPredictions->getRowPartitionToken());
         const uint64_t batchSize = physical.getBatchSize();
         if (physical.getMaxTotalValues() !=
                 raggedPredictions->getDescriptorForPlacement(batchSize).getMaxTotalValues())

@@ -286,7 +286,7 @@ TEST(CudnnWorkspaceConcurrencyStress, LocalRmsNormAndAttentionPlansUseIndependen
     expectDistinctWorkspacePointers(attentionBranches, true);
     expectDistinctWorkspacePointers(attentionBranches, false);
 
-    // C13's runtime gate deliberately removes the global recipes before any
+    // This runtime gate deliberately removes the global recipes before any
     // concurrent launch. Every branch must remain fully executable using only
     // its independently prepared graph and workspace.
     rmsNorm.clearSelectionCache();

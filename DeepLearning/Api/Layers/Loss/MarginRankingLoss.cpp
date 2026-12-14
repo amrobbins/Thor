@@ -15,8 +15,6 @@ constexpr const char* kInput1Name = "input1";
 constexpr const char* kInput2Name = "input2";
 constexpr const char* kTargetName = "target";
 constexpr const char* kLossName = "loss";
-constexpr const char* kInput1GradientName = "input1_grad";
-constexpr const char* kInput2GradientName = "input2_grad";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -57,30 +55,12 @@ ThorImplementation::DynamicExpression makeMarginRankingLossExpression(DataType l
     ThorImplementation::Expression zero(0.0);
 
     ThorImplementation::Expression marginExpression(margin);
-    ThorImplementation::Expression loss = (marginExpression - target * (input1 - input2)).max(zero).withOutputDType(lossDataType);
+    // max(hinge, 0), written so the gradient at hinge = 0 is 0.
+    ThorImplementation::Expression hinge = marginExpression - target * (input1 - input2);
+    ThorImplementation::Expression loss = ThorImplementation::Expression::where(hinge > zero, hinge, zero).withOutputDType(lossDataType);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeMarginRankingGradientExpression(DataType inputDataType, float margin) {
-    validateScoreDType("input", inputDataType);
-
-    ThorImplementation::Expression input1 = ThorImplementation::Expression::input(kInput1Name, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression input2 = ThorImplementation::Expression::input(kInput2Name, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression target = ThorImplementation::Expression::input(kTargetName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression one(1.0);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-
-    ThorImplementation::Expression hinge = ThorImplementation::Expression(margin) - target * (input1 - input2);
-    ThorImplementation::Expression active = ThorImplementation::Expression::where(hinge > zero, one, zero);
-    ThorImplementation::Expression input1Gradient = (-target * active * scale).withOutputDType(inputDataType);
-    ThorImplementation::Expression input2Gradient = (target * active * scale).withOutputDType(inputDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kInput1GradientName, input1Gradient}, {kInput2GradientName, input2Gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -96,9 +76,8 @@ void MarginRankingLoss::buildSupportLayersAndAddToNetwork() {
     MultiInputCustomLoss rawMarginRankingLoss = MultiInputCustomLoss::Builder()
                                                     .network(*network)
                                                     .lossExpression(makeMarginRankingLossExpression(lossDataType, margin))
-                                                    .gradientExpression(makeMarginRankingGradientExpression(input1Tensor.getDataType(), margin))
-                                                    .input(kInput1Name, input1Tensor, kInput1GradientName)
-                                                    .input(kInput2Name, input2Tensor, kInput2GradientName)
+                                                    .input(kInput1Name, input1Tensor)
+                                                    .input(kInput2Name, input2Tensor)
                                                     .auxiliaryInput(kTargetName, targetTensor)
                                                     .lossName(kLossName)
                                                     .lossDataType(lossDataType)
@@ -147,7 +126,7 @@ void MarginRankingLoss::deserialize(const json& j, Network* network) {
     marginRankingLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     marginRankingLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    marginRankingLoss.margin = j.value("margin", 0.0f);
+    marginRankingLoss.margin = j.at("margin").get<float>();
     marginRankingLoss.input1Tensor = input1;
     marginRankingLoss.input2Tensor = input2;
     marginRankingLoss.targetTensor = target;

@@ -49,8 +49,8 @@ string readTextFile(const filesystem::path& path) {
     return contents.str();
 }
 
-vector<string> e3HotPathsUsingValueReturningPutEvent(const filesystem::path& root) {
-    // E3-owned synchronization is recurring and must use an owner-scoped Event.
+vector<string> hotPathsUsingValueReturningPutEvent(const filesystem::path& root) {
+    // Utility-layer synchronization is recurring and must use an owner-scoped Event.
     // These patterns identify the value-returning overloads putEvent(),
     // putEvent(bool), and putEvent(bool, bool). Calls with an Event argument are
     // intentionally not matched.
@@ -79,10 +79,10 @@ vector<string> e3HotPathsUsingValueReturningPutEvent(const filesystem::path& roo
 
 }  // namespace
 
-TEST(UtilityLayerEventReuse, E3OwnedHotPathsDoNotUseValueReturningPutEvent) {
-    const vector<string> matches = e3HotPathsUsingValueReturningPutEvent(findThorSourceRoot());
+TEST(UtilityLayerEventReuse, OwnedHotPathsDoNotUseValueReturningPutEvent) {
+    const vector<string> matches = hotPathsUsingValueReturningPutEvent(findThorSourceRoot());
     EXPECT_TRUE(matches.empty())
-        << "E3 utility-layer recurring synchronization must use owner-scoped reusable Events; found value-returning putEvent in: "
+        << "Utility-layer recurring synchronization must use owner-scoped reusable Events; found value-returning putEvent in: "
         << ([&] {
                ostringstream out;
                for (size_t i = 0; i < matches.size(); ++i) {

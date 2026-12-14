@@ -293,17 +293,17 @@ def test_poisson_nll_loss_save_load_round_trip_serializes_support_layers(tmp_pat
     assert sum(1 for layer in loaded_arch["layers"] if layer["layer_type"] == "loss_shaper") == 1
 
 
-def _r10i_poisson_ragged_pair(network, label_dtype=thor.DataType.uint16):
+def _poisson_ragged_pair(network, label_dtype=thor.DataType.uint16):
     predictions = thor.layers.RaggedNetworkInput(
         network,
-        "r10i_predictions",
+        "ragged_predictions",
         thor.DataType.fp32,
         [2],
         max_values_per_row=4,
     )
     labels = thor.layers.RaggedNetworkInput(
         network,
-        "r10i_labels",
+        "ragged_labels",
         label_dtype,
         [2],
         partition=predictions,
@@ -311,9 +311,9 @@ def _r10i_poisson_ragged_pair(network, label_dtype=thor.DataType.uint16):
     return predictions, labels
 
 
-def test_poisson_nll_loss_r10i_constructs_ragged_raw_and_preserves_partition():
+def test_poisson_nll_loss_constructs_ragged_raw_and_preserves_partition():
     n = _net()
-    predictions, labels = _r10i_poisson_ragged_pair(n)
+    predictions, labels = _poisson_ragged_pair(n)
     loss = thor.losses.distribution.PoissonNLLLoss(
         n,
         predictions,
@@ -324,12 +324,12 @@ def test_poisson_nll_loss_r10i_constructs_ragged_raw_and_preserves_partition():
     assert loss.get_predictions() == predictions
     assert loss.get_labels() == labels
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
 
 
-def test_poisson_nll_loss_r10i_rejects_per_output_and_different_partition():
+def test_poisson_nll_loss_rejects_per_output_and_different_partition():
     n = _net()
-    predictions, labels = _r10i_poisson_ragged_pair(n, thor.DataType.fp32)
+    predictions, labels = _poisson_ragged_pair(n, thor.DataType.fp32)
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.distribution.PoissonNLLLoss(
             n, predictions, labels, reported_loss_shape=thor.losses.LossShape.per_output
@@ -337,7 +337,7 @@ def test_poisson_nll_loss_r10i_rejects_per_output_and_different_partition():
 
     different_labels = thor.layers.RaggedNetworkInput(
         n,
-        "r10i_different_labels",
+        "ragged_different_labels",
         thor.DataType.fp32,
         [2],
         max_values_per_row=4,
@@ -346,9 +346,9 @@ def test_poisson_nll_loss_r10i_rejects_per_output_and_different_partition():
         thor.losses.distribution.PoissonNLLLoss(n, predictions, different_labels)
 
 
-def test_poisson_nll_loss_r10i_accepts_dense_per_row_weights():
+def test_poisson_nll_loss_accepts_dense_per_row_weights():
     n = _net()
-    predictions, labels = _r10i_poisson_ragged_pair(n, thor.DataType.fp32)
-    weights = thor.layers.NetworkInput(n, "r10i_weights", [1], thor.DataType.fp16).get_feature_output()
+    predictions, labels = _poisson_ragged_pair(n, thor.DataType.fp32)
+    weights = thor.layers.NetworkInput(n, "ragged_weights", [1], thor.DataType.fp16).get_feature_output()
     loss = thor.losses.distribution.PoissonNLLLoss(n, predictions, labels, example_weights=weights)
     assert loss.example_weights == weights

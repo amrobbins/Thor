@@ -233,13 +233,8 @@ TEST(UtilityApiLayers, NetworkInputOutputSerializeDeserialize) {
     Layer::deserialize(archiveReader, networkOutputJ, &newNetwork);
 
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork stampedNetwork = newPlacedNetwork->getStampedNetwork(0);
@@ -290,17 +285,12 @@ TEST(UtilityApiLayers, NetworkOutputAliasesProducerWhenOutputPlacementMatchesInp
                                       .dataType(DataType::FP32)
                                       .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<PlacedNetwork> placedNetwork = network.place(batchSize,
-                                                            initDoneEvents,
                                                             /*inferenceOnly=*/true,
                                                             /*forcedDevices=*/{0},
                                                             /*forcedNumStampsPerGpu=*/1,
                                                             /*networkOutputsOnGpu=*/true);
     ASSERT_NE(placedNetwork, nullptr);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
 
     ThorImplementation::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto stampedInput = dynamic_pointer_cast<ThorImplementation::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(networkInput.getId()));
@@ -338,17 +328,12 @@ TEST(UtilityApiLayers, NetworkOutputMaterializesWhenOutputPlacementDiffersFromIn
                                       .dataType(DataType::FP32)
                                       .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<PlacedNetwork> placedNetwork = network.place(batchSize,
-                                                            initDoneEvents,
                                                             /*inferenceOnly=*/true,
                                                             /*forcedDevices=*/{0},
                                                             /*forcedNumStampsPerGpu=*/1,
                                                             /*networkOutputsOnGpu=*/false);
     ASSERT_NE(placedNetwork, nullptr);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
 
     ThorImplementation::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto stampedInput = dynamic_pointer_cast<ThorImplementation::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(networkInput.getId()));
@@ -389,16 +374,12 @@ TEST(UtilityApiLayers, ProcessingFinishedSkipsSamePlacementOutputReadyWaitButKee
             .dataType(DataType::FP32)
             .build();
 
-        vector<Event> initDoneEvents;
         shared_ptr<PlacedNetwork> placedNetwork = network.place(batchSize,
-                                                                initDoneEvents,
                                                                 /*inferenceOnly=*/true,
                                                                 /*forcedDevices=*/{0},
                                                                 /*forcedNumStampsPerGpu=*/1,
                                                                 networkOutputsOnGpu);
         THOR_THROW_IF_FALSE(placedNetwork != nullptr);
-        for (Event& event : initDoneEvents)
-            event.synchronize();
 
         ThorImplementation::TensorPlacement gpuPlacement(
             ThorImplementation::TensorPlacement::MemDevices::GPU, 0);

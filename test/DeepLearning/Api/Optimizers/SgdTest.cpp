@@ -415,7 +415,7 @@ TEST(SgdApi, SerializeArchitectureOnlyAndDeserialize) {
     json j = sgd->architectureJson();
 
     std::shared_ptr<thor_file::TarReader> archiveReader;
-    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, j, nullptr);
+    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, j);
     std::shared_ptr<Api::Sgd> deserializedSgd = std::dynamic_pointer_cast<Api::Sgd>(optimizer);
     ASSERT_NE(deserializedSgd, nullptr);
 
@@ -439,6 +439,31 @@ TEST(SgdApi, SerializeArchitectureOnlyAndDeserialize) {
     EXPECT_FLOAT_EQ(physicalSgd->getMomentum(), momentum);
     EXPECT_EQ(physicalSgd->getUseNesterovMomentum(), useNesterovMomentum);
     EXPECT_EQ(physicalSgd->getEpoch(), 0u);
+}
+
+TEST(SgdApi, EachDeserializationGetsItsOwnIdAndKeepsTheSavedOne) {
+    std::shared_ptr<Api::Sgd> sgd = Api::Sgd::Builder().initialLearningRate(0.1f).build();
+    ASSERT_NE(sgd, nullptr);
+    const json j = sgd->architectureJson();
+
+    std::shared_ptr<thor_file::TarReader> archiveReader;
+    std::shared_ptr<Api::Optimizer> first = Api::Optimizer::deserialize(archiveReader, j);
+    std::shared_ptr<Api::Optimizer> second = Api::Optimizer::deserialize(archiveReader, j);
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    // Two loads of one saved optimizer are two optimizers: neither shares an id with the other or with the source.
+    EXPECT_EQ(first->getOriginalId(), sgd->getId());
+    EXPECT_EQ(second->getOriginalId(), sgd->getId());
+    EXPECT_NE(first->getId(), second->getId());
+    EXPECT_NE(first->getId(), sgd->getId());
+    EXPECT_NE(second->getId(), sgd->getId());
+
+    // A reload of a reload records the id it was saved under, not the first source's.
+    std::shared_ptr<Api::Optimizer> third = Api::Optimizer::deserialize(archiveReader, first->architectureJson());
+    ASSERT_NE(third, nullptr);
+    EXPECT_EQ(third->getOriginalId(), first->getId());
+    EXPECT_NE(third->getId(), first->getId());
 }
 
 TEST(SgdApi, SerializeWithStateRecordsPhysicalEpoch) {
@@ -474,13 +499,13 @@ TEST(SgdApi, SerializeWithStateRecordsPhysicalEpoch) {
     EXPECT_FLOAT_EQ(stateJson.at("momentum").get<float>(), momentum);
     EXPECT_EQ(stateJson.at("use_nesterov").get<bool>(), useNesterovMomentum);
     EXPECT_EQ(stateJson.at("epoch").get<uint64_t>(), 7u);
-    // With momentum the velocity is saved (since 1671), with its dtype: the weights' (FP32 here).
+    // With momentum the velocity is saved, with its dtype: the weights' (FP32 here).
     ASSERT_TRUE(stateJson.contains("velocity_tensor"));
     EXPECT_EQ(stateJson.at("velocity_tensor").get<std::string>(), "layer123_weights_sgd_velocity.tensor");
     EXPECT_EQ(stateJson.at("velocity_dtype").get<std::string>(), "fp32");
 
     std::shared_ptr<thor_file::TarReader> archiveReader;
-    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, stateJson, nullptr);
+    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, stateJson);
     std::shared_ptr<Api::Sgd> deserializedSgd = std::dynamic_pointer_cast<Api::Sgd>(optimizer);
     ASSERT_NE(deserializedSgd, nullptr);
 

@@ -59,12 +59,6 @@ uint64_t tensorNumel(const Impl::Tensor& tensor) {
     return numel;
 }
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 void writeCpuTensor(Impl::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensorNumel(tensor), values.size());
@@ -265,10 +259,8 @@ PlacedFullyConnectedFixture placeSingleFullyConnectedNetwork(Api::Network& netwo
                                                              const Api::FullyConnected& apiFc,
                                                              uint32_t batchSize,
                                                              bool inferenceOnly) {
-    vector<Event> initDoneEvents;
     PlacedFullyConnectedFixture fixture;
-    fixture.placedNetwork = network.place(batchSize, initDoneEvents, inferenceOnly);
-    synchronizeEvents(initDoneEvents);
+    fixture.placedNetwork = network.place(batchSize, inferenceOnly);
     EXPECT_NE(fixture.placedNetwork, nullptr);
     fixture.stampedNetwork = &fixture.placedNetwork->getStampedNetwork(0);
 
@@ -310,10 +302,8 @@ PlacedRaggedFullyConnectedFixture placeSingleRaggedFullyConnectedNetwork(Api::Ne
                                                                          const string& raggedInputName,
                                                                          uint32_t batchSize,
                                                                          bool inferenceOnly) {
-    vector<Event> initDoneEvents;
     PlacedRaggedFullyConnectedFixture fixture;
-    fixture.placedNetwork = network.place(batchSize, initDoneEvents, inferenceOnly);
-    synchronizeEvents(initDoneEvents);
+    fixture.placedNetwork = network.place(batchSize, inferenceOnly);
     EXPECT_NE(fixture.placedNetwork, nullptr);
     fixture.stampedNetwork = &fixture.placedNetwork->getStampedNetwork(0);
     fixture.physicalValuesInput = fixture.stampedNetwork->getNamedInput(raggedInputName + ".values");
@@ -621,16 +611,16 @@ TEST(FullyConnectedApi, RaggedBuilderPreservesRowPartitionAndUsesTokenWiseOutput
     ASSERT_TRUE(fc.getRaggedFeatureInput().has_value());
     ASSERT_TRUE(fc.getRaggedFeatureOutput().has_value());
     EXPECT_EQ(fc.getRaggedFeatureInput()->getValues(), input.getValues());
-    EXPECT_EQ(fc.getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(fc.getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
     ASSERT_TRUE(fc.getRaggedFeatureOutput()->hasMaxValuesPerRow());
     EXPECT_EQ(fc.getRaggedFeatureOutput()->getMaxValuesPerRow(), 17u);
     EXPECT_EQ(fc.getRaggedFeatureOutput()->getValuesDimensions(), (vector<uint64_t>{17, 3}));
     ASSERT_EQ(fc.getFeatureInputs().size(), 2u);
     EXPECT_EQ(fc.getFeatureInputs()[0], input.getValues());
-    EXPECT_EQ(fc.getFeatureInputs()[1], input.getOffsets());
+    EXPECT_EQ(fc.getFeatureInputs()[1], input.getRowPartitionToken());
     EXPECT_TRUE(fc.mustConnectAllInputsToDriveOutput());
     EXPECT_EQ(fc.getConnectionType(input.getValues()), 0);
-    EXPECT_EQ(fc.getConnectionType(input.getOffsets()), 1);
+    EXPECT_EQ(fc.getConnectionType(input.getRowPartitionToken()), 1);
     EXPECT_EQ(fc.getConnectionType(fc.getRaggedFeatureOutput()->getValues()), 0);
     fc.resetGraphTraversalState();
 
@@ -638,7 +628,7 @@ TEST(FullyConnectedApi, RaggedBuilderPreservesRowPartitionAndUsesTokenWiseOutput
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     ASSERT_EQ(architecture.at("ragged_inputs").size(), 1u);
     ASSERT_EQ(architecture.at("ragged_outputs").size(), 1u);
-    EXPECT_EQ(architecture.at("ragged_outputs").at(0).at("offsets").at("id").get<uint64_t>(), input.getOffsets().getId());
+    EXPECT_EQ(architecture.at("ragged_outputs").at(0).at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
     EXPECT_EQ(architecture.at("ragged_inputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
     EXPECT_EQ(architecture.at("ragged_outputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
 }
@@ -689,13 +679,13 @@ TEST(FullyConnectedApi, RaggedMultipleApplicationsExposeIndependentStructuralOff
 
     ASSERT_EQ(fc.getFeatureInputs().size(), 4u);
     EXPECT_EQ(fc.getFeatureInputs()[0], input0.getValues());
-    EXPECT_EQ(fc.getFeatureInputs()[1], input0.getOffsets());
+    EXPECT_EQ(fc.getFeatureInputs()[1], input0.getRowPartitionToken());
     EXPECT_EQ(fc.getFeatureInputs()[2], input1.getValues());
-    EXPECT_EQ(fc.getFeatureInputs()[3], input1.getOffsets());
+    EXPECT_EQ(fc.getFeatureInputs()[3], input1.getRowPartitionToken());
     EXPECT_EQ(fc.getConnectionType(input0.getValues()), 0);
-    EXPECT_EQ(fc.getConnectionType(input0.getOffsets()), 1);
+    EXPECT_EQ(fc.getConnectionType(input0.getRowPartitionToken()), 1);
     EXPECT_EQ(fc.getConnectionType(input1.getValues()), 2);
-    EXPECT_EQ(fc.getConnectionType(input1.getOffsets()), 3);
+    EXPECT_EQ(fc.getConnectionType(input1.getRowPartitionToken()), 3);
     EXPECT_EQ(fc.getConnectionType(fc.getRaggedFeatureOutput(0)->getValues()), 0);
     EXPECT_EQ(fc.getConnectionType(fc.getRaggedFeatureOutput(1)->getValues()), 1);
 
@@ -704,12 +694,12 @@ TEST(FullyConnectedApi, RaggedMultipleApplicationsExposeIndependentStructuralOff
     EXPECT_TRUE(fc.getOutputsFromInput(input0.getValues()).empty());
     fc.informThatInputConnectionMade(input1.getValues());
     EXPECT_TRUE(fc.getOutputsFromInput(input1.getValues()).empty());
-    fc.informThatInputConnectionMade(input0.getOffsets());
-    const vector<Api::Tensor> firstReady = fc.getOutputsFromInput(input0.getOffsets());
+    fc.informThatInputConnectionMade(input0.getRowPartitionToken());
+    const vector<Api::Tensor> firstReady = fc.getOutputsFromInput(input0.getRowPartitionToken());
     ASSERT_EQ(firstReady.size(), 1u);
     EXPECT_EQ(firstReady[0], fc.getRaggedFeatureOutput(0)->getValues());
-    fc.informThatInputConnectionMade(input1.getOffsets());
-    const vector<Api::Tensor> secondReady = fc.getOutputsFromInput(input1.getOffsets());
+    fc.informThatInputConnectionMade(input1.getRowPartitionToken());
+    const vector<Api::Tensor> secondReady = fc.getOutputsFromInput(input1.getRowPartitionToken());
     ASSERT_EQ(secondReady.size(), 1u);
     EXPECT_EQ(secondReady[0], fc.getRaggedFeatureOutput(1)->getValues());
 }
@@ -730,7 +720,7 @@ TEST(FullyConnectedApi, MultipleApplicationsAllowDistinctMAndRequireMatchingOffs
     const Api::RaggedTensor differentM = input("different_m", 6, DataType::UINT32);
     const Api::RaggedTensor differentOffsetsDtype = input("different_offsets", 5, DataType::UINT64);
 
-    // FC-1 permits independent semantic M values while sharing one projection.
+    // Independent semantic M values are permitted while sharing one projection.
     const Api::FullyConnected fc = Api::FullyConnected::Builder()
         .network(network)
         .featureInput(first)
@@ -752,7 +742,7 @@ TEST(FullyConnectedApi, MultipleApplicationsAllowDistinctMAndRequireMatchingOffs
     EXPECT_TRUE(fc.getRaggedFeatureOutput(0)->sharesPartitionWith(first));
     EXPECT_TRUE(fc.getRaggedFeatureOutput(1)->sharesPartitionWith(differentM));
     EXPECT_FALSE(fc.getRaggedFeatureOutput(0)->sharesPartitionWith(differentM));
-    EXPECT_EQ(fc.architectureJson().at("version"), "1.3.0");
+    EXPECT_EQ(fc.architectureJson().at("version"), "1.0.0");
 
     // Different M is valid, but applications still require compatible partition
     // offset dtypes for their shared physical projection implementation.
@@ -834,7 +824,7 @@ TEST(FullyConnectedApi, RaggedArchitectureSaveLoadRoundTripPreservesRowPartition
         EXPECT_EQ(loadedFc->getRaggedFeatureOutput()->getValuesDimensions(), (vector<uint64_t>{17, 3}));
         ASSERT_TRUE(loadedFc->getRaggedFeatureOutput()->hasMaxValuesPerRow());
         EXPECT_EQ(loadedFc->getRaggedFeatureOutput()->getMaxValuesPerRow(), 17u);
-        EXPECT_EQ(loadedFc->getRaggedFeatureOutput()->getOffsets(), loadedFc->getRaggedFeatureInput()->getOffsets());
+        EXPECT_EQ(loadedFc->getRaggedFeatureOutput()->getRowPartitionToken(), loadedFc->getRaggedFeatureInput()->getRowPartitionToken());
         const auto loadedArchitecture = loadedFc->architectureJson();
         EXPECT_TRUE(loadedArchitecture.at("use_ragged").get<bool>());
         EXPECT_EQ(loadedArchitecture.at("ragged_inputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
@@ -882,10 +872,8 @@ TEST(FullyConnectedApi, RaggedDropOutToFcLeavesInactiveCapacityToTheFcConsumer) 
                                     .dataType(DataType::FP32)
                                     .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed =
-        network.place(logicalBatchSize, initDoneEvents, /*inferenceOnly=*/true);
-    synchronizeEvents(initDoneEvents);
+        network.place(logicalBatchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalValuesInput = stamped.getNamedInput("tokens.values");
@@ -1158,7 +1146,7 @@ TEST(FullyConnectedApi, RaggedForwardBackwardSanitizesOnlySelectedConsumerBucket
             }
         }
 
-        // BR6.3A deliberately materializes parameter gradients for generic
+        // Shared backward deliberately materializes parameter gradients for generic
         // shared-backward candidates.  Validate the raw dW/db buffers directly
         // as well as the resulting SGD update.  This also ensures poisoned rows
         // beyond the selected ragged bucket do not contaminate the materialized
@@ -1837,7 +1825,7 @@ TEST(FullyConnectedApi, BackwardFlattensHigherRankFeatureInputWithoutMaterialize
     Impl::Tensor errorOutputHost = copyTensorToCpu(fixture.physicalFc->getErrorOutputs()[0].value(), stream);
     Impl::Tensor weightsAfterHost = copyTensorToCpu(fixture.physicalFc->getParameter("weights")->getStorage().value(), gradientStream);
     EXPECT_TRUE(fixture.physicalFc->getParameter("weights")->getOptimizer()->getWeightsGradient().has_value())
-        << "BR6.3A FullyConnected shared-backward preparation must materialize the weights gradient.";
+        << "FullyConnected shared-backward preparation must materialize the weights gradient.";
 
     stream.synchronize();
     gradientStream.synchronize();
@@ -2172,9 +2160,9 @@ TEST(FullyConnectedApi, BackwardNumericalWithSgdUpdate) {
     Impl::Tensor weightsAfterHost = copyTensorToCpu(fixture.physicalFc->getParameter("weights")->getStorage().value(), gradientStream);
     Impl::Tensor biasesAfterHost = copyTensorToCpu(fixture.physicalFc->getParameter("biases")->getStorage().value(), gradientStream);
     EXPECT_TRUE(fixture.physicalFc->getParameter("weights")->getOptimizer()->getWeightsGradient().has_value())
-        << "BR6.3A FullyConnected shared-backward preparation must materialize the weights gradient.";
+        << "FullyConnected shared-backward preparation must materialize the weights gradient.";
     EXPECT_TRUE(fixture.physicalFc->getParameter("biases")->getOptimizer()->getWeightsGradient().has_value())
-        << "BR6.3A FullyConnected shared-backward preparation must materialize the biases gradient.";
+        << "FullyConnected shared-backward preparation must materialize the biases gradient.";
 
     stream.synchronize();
     gradientStream.synchronize();
@@ -2736,7 +2724,7 @@ void runFullyConnectedAdamThreePasses(bool hasBias) {
 
         Impl::Tensor errorOutputHost = copyTensorToCpu(fixture.physicalFc->getErrorOutputs()[0].value(), stream);
         EXPECT_TRUE(physicalWeightsAdam->getWeightsGradient().has_value())
-            << "BR6.3A FullyConnected must keep the Adam weights gradient materialized.";
+            << "FullyConnected must keep the Adam weights gradient materialized.";
         Impl::Tensor weightsAfterHost = copyTensorToCpu(fixture.physicalFc->getParameter("weights")->getStorage().value(), gradientStream);
         Impl::Tensor weightsMHost = copyTensorToCpu(physicalWeightsAdam->getOptimizerParameterTensor("m"), gradientStream);
         Impl::Tensor weightsVHost = copyTensorToCpu(physicalWeightsAdam->getOptimizerParameterTensor("v"), gradientStream);
@@ -2756,7 +2744,7 @@ void runFullyConnectedAdamThreePasses(bool hasBias) {
             ASSERT_NE(physicalBiasesAdam, nullptr);
 
             EXPECT_TRUE(physicalBiasesAdam->getWeightsGradient().has_value())
-                << "BR6.3A FullyConnected must keep the Adam biases gradient materialized.";
+                << "FullyConnected must keep the Adam biases gradient materialized.";
             Impl::Tensor biasesAfterHost =
                 copyTensorToCpu(fixture.physicalFc->getParameter("biases")->getStorage().value(), gradientStream);
             Impl::Tensor biasesMHost = copyTensorToCpu(physicalBiasesAdam->getOptimizerParameterTensor("m"), gradientStream);
@@ -2825,7 +2813,7 @@ TEST(FullyConnectedApi, FirstClassResidualConfigurationSaveLoadRoundTrip) {
         EXPECT_FLOAT_EQ(fc.getOutputDropoutProbability(), dropoutProbability);
         EXPECT_EQ(fc.getOutputDropoutSeed(), dropoutSeed);
         const nlohmann::json before = fc.architectureJson();
-        EXPECT_EQ(before.at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(before.at("version").get<string>(), "1.0.0");
         EXPECT_TRUE(before.at("use_residual").get<bool>());
         EXPECT_FLOAT_EQ(before.at("output_dropout_probability").get<float>(), dropoutProbability);
         EXPECT_EQ(before.at("output_dropout_seed").get<int64_t>(), dropoutSeed);
@@ -2842,7 +2830,7 @@ TEST(FullyConnectedApi, FirstClassResidualConfigurationSaveLoadRoundTrip) {
         EXPECT_EQ(loadedFc->getResidualInput()->getDataType(), dataType);
         EXPECT_FLOAT_EQ(loadedFc->getOutputDropoutProbability(), dropoutProbability);
         EXPECT_EQ(loadedFc->getOutputDropoutSeed(), dropoutSeed);
-        EXPECT_EQ(loadedFc->architectureJson().at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(loadedFc->architectureJson().at("version").get<string>(), "1.0.0");
     } catch (...) {
         std::filesystem::remove_all(archiveDir);
         throw;
@@ -2909,9 +2897,7 @@ TEST(FullyConnectedApi, FirstClassResidualRunsForwardBackwardAndUpdatesWeights) 
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
@@ -3039,9 +3025,7 @@ TEST(FullyConnectedApi, OutputDropoutResidualUsesResidualPlusDroppedFcAndIdentit
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
@@ -3133,7 +3117,7 @@ TEST(FullyConnectedApi, RaggedFirstClassResidualWidthChangingProjectionPlacesFor
                                      .noActivation()
                                      .build();
     ASSERT_TRUE(expand.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(expand.getRaggedFeatureOutput()->getOffsets(), feature.getOffsets());
+    EXPECT_EQ(expand.getRaggedFeatureOutput()->getRowPartitionToken(), feature.getRowPartitionToken());
 
     shared_ptr<Api::Sgd> projectSgd =
         Api::Sgd::Builder().initialLearningRate(0.01f).decay(0.0f).momentum(0.0f).build();
@@ -3151,17 +3135,15 @@ TEST(FullyConnectedApi, RaggedFirstClassResidualWidthChangingProjectionPlacesFor
                                       .outputDropoutProbability(0.0f)
                                       .build();
     ASSERT_TRUE(project.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(project.getRaggedFeatureOutput()->getOffsets(), feature.getOffsets());
+    EXPECT_EQ(project.getRaggedFeatureOutput()->getRowPartitionToken(), feature.getRowPartitionToken());
     (void)Api::RaggedNetworkOutput::Builder()
         .network(network)
         .name("output")
         .inputTensor(project.getRaggedFeatureOutput().value())
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placed, nullptr);
 }
 
@@ -3208,17 +3190,15 @@ TEST(FullyConnectedApi, RaggedFirstClassResidualWidthChangingProjectionWithOutpu
                                       .outputDropoutSeed(3333)
                                       .build();
     ASSERT_TRUE(project.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(project.getRaggedFeatureOutput()->getOffsets(), feature.getOffsets());
+    EXPECT_EQ(project.getRaggedFeatureOutput()->getRowPartitionToken(), feature.getRowPartitionToken());
     (void)Api::RaggedNetworkOutput::Builder()
         .network(network)
         .name("output")
         .inputTensor(project.getRaggedFeatureOutput().value())
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placed, nullptr);
 }
 
@@ -3253,21 +3233,18 @@ TEST(FullyConnectedApi, RaggedFirstClassResidualOutputDropoutPlacesForTraining) 
                                  .outputDropoutSeed(2222)
                                  .build();
     ASSERT_TRUE(fc.getRaggedFeatureOutput().has_value());
-    // Residual + dropout adds no fields: it uses the existing 1.5.0
-    // residual grammar's output_dropout_probability/seed attributes.
-    EXPECT_EQ(fc.architectureJson().at("version"), "1.5.0");
+    // Residual + dropout adds no fields beyond output_dropout_probability/seed.
+    EXPECT_EQ(fc.architectureJson().at("version"), "1.0.0");
     EXPECT_FLOAT_EQ(fc.architectureJson().at("output_dropout_probability").get<float>(), 0.1f);
-    EXPECT_EQ(fc.getRaggedFeatureOutput()->getOffsets(), feature.getOffsets());
+    EXPECT_EQ(fc.getRaggedFeatureOutput()->getRowPartitionToken(), feature.getRowPartitionToken());
     (void)Api::RaggedNetworkOutput::Builder()
         .network(network)
         .name("output")
         .inputTensor(fc.getRaggedFeatureOutput().value())
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placed, nullptr);
     auto physicalFc = dynamic_pointer_cast<Impl::RaggedFullyConnected>(
         placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(fc.getId()));
@@ -3329,10 +3306,8 @@ TEST(FullyConnectedApi, RaggedFirstClassResidualOutputDropoutWithDownstreamLossP
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placed, nullptr);
 }
 
@@ -3404,7 +3379,7 @@ TEST(FullyConnectedApi, RaggedEpilogueAuxiliaryPreservesPartitionAndPlaces) {
                                  .epilogue(projected * 0.0f + auxiliaryInput)
                                  .build();
     ASSERT_TRUE(fc.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(fc.getRaggedFeatureOutput()->getOffsets(), feature.getOffsets());
+    EXPECT_EQ(fc.getRaggedFeatureOutput()->getRowPartitionToken(), feature.getRowPartitionToken());
     (void)Api::RaggedNetworkOutput::Builder()
         .network(network)
         .name("output")
@@ -3412,15 +3387,13 @@ TEST(FullyConnectedApi, RaggedEpilogueAuxiliaryPreservesPartitionAndPlaces) {
         .build();
 
     const nlohmann::json architecture = fc.architectureJson();
-    ASSERT_EQ(architecture.at("version").get<string>(), "1.7.0");
+    ASSERT_EQ(architecture.at("version").get<string>(), "1.0.0");
     ASSERT_EQ(architecture.at("epilogue_inputs").size(), 1u);
     EXPECT_EQ(architecture.at("epilogue_inputs").at(0).at("ragged_tensor").at("offsets").at("id").get<uint64_t>(),
-              feature.getOffsets().getOriginalId());
+              feature.getRowPartitionToken().getOriginalId());
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placed, nullptr);
     auto physicalFc = dynamic_pointer_cast<Impl::RaggedFullyConnected>(
         placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(fc.getId()));
@@ -3471,7 +3444,7 @@ TEST(FullyConnectedApi, RaggedEpilogueAuxiliaryRequiresExactRowPartition) {
 
     // A logically inconsistent M cannot even construct a RaggedTensor;
     // builder rejection for a different *valid* partition is covered above.
-    EXPECT_ANY_THROW((void)Api::RaggedTensor(feature.getValues(), feature.getOffsets(), 4));
+    EXPECT_ANY_THROW((void)Api::RaggedTensor(feature.getValues(), feature.getRowPartitionToken(), 4));
 }
 
 TEST(FullyConnectedApi, FirstClassResidualOutputDropoutRejectsCustomEpilogue) {
@@ -3557,9 +3530,7 @@ TEST(FullyConnectedApi, MultiInputEpilogueRunsForwardBackwardResidualAddAndUpdat
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
@@ -3671,10 +3642,8 @@ TEST(FullyConnectedApi, PrefixPreservingRank3ResidualEpiloguePlacesAndKeepsPubli
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placedNetwork;
-    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, /*inferenceOnly=*/true));
     ASSERT_NE(placedNetwork, nullptr);
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
@@ -3742,10 +3711,8 @@ TEST(FullyConnectedApi, PrefixPreservingRank3ResidualEpilogueTrainingBuildsFolde
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placedNetwork;
-    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placedNetwork, nullptr);
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
@@ -3853,9 +3820,7 @@ TEST(FullyConnectedApi, PrefixPreservingEpilogueOverThePrefixAxisRunsOnThePublic
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));

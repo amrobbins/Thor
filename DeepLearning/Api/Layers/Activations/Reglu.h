@@ -20,23 +20,6 @@ class Reglu : public GatedLinearUnitActivation {
 
     std::string getLayerType() const override { return "Reglu"; }
 
-    static void deserialize(const nlohmann::json& j, Network* network) {
-        if (j.at("version").get<std::string>() != "1.0.0")
-            throw std::runtime_error("Unsupported version in Reglu::deserialize: " + j["version"].get<std::string>());
-        if (j.at("layer_type").get<std::string>() != "reglu")
-            throw std::runtime_error("Layer type mismatch in Reglu::deserialize: " + j.at("layer_type").get<std::string>());
-
-        nlohmann::json input = j["feature_input"].get<nlohmann::json>();
-        uint64_t originalTensorId = input.at("id").get<uint64_t>();
-        Tensor featureInput = network->getApiTensorByOriginalId(originalTensorId);
-        Tensor featureOutput = Tensor::deserialize(j.at("feature_output").get<nlohmann::json>());
-
-        Reglu activation;
-        activation.featureInput = featureInput;
-        activation.featureOutput = featureOutput;
-        activation.initialized = true;
-        activation.addToNetwork(network);
-    }
 };
 
 class Reglu::Builder : public Activation::Builder {

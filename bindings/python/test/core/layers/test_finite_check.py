@@ -191,9 +191,9 @@ def test_ragged_finite_check_ignores_poisoned_inactive_capacity_and_reuses_parti
     assert check.get_use_ragged()
     output = check.get_feature_output()
     assert isinstance(output, thor.RaggedTensor)
-    assert output.get_offsets() == source.get_offsets()
+    assert output.get_row_partition_token() == source.get_row_partition_token()
     assert output.values.get_dimensions() == [2, 2]
-    assert output.offsets.get_dimensions() == [1]
+    assert output.row_partition_token.get_dimensions() == [1]
     thor.layers.RaggedNetworkOutput(network, "output", output)
 
     placed = network.place(3, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)

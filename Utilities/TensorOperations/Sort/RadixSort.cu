@@ -487,7 +487,7 @@ RadixSortPairsPlan planRadixSortPairs(DataType keyDataType, uint64_t capacity, u
         shift += bits;
     }
 
-    // Measured on 1609 (sm_120): the 512 tile is fastest up to 262144 pairs with digits of up to 7 bits; with 8-bit
+    // Measured on an RTX 5090 (sm_120): the 512 tile is fastest up to 262144 pairs with digits of up to 7 bits; with 8-bit
     // digits (256 bins, 2 pairs a bin in a 512 tile) the 4096 tile is faster from 262144; above, the 4096 tile.
     if (tilePairs == 0) {
         const bool wideDigits = plan.digitBits[0] == RadixSortPairsPlan::kMaxDigitBits;

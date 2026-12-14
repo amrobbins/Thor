@@ -26,20 +26,7 @@ class HardSigmoid : public Activation {
 
     std::string getLayerType() const override { return "HardSigmoid"; }
 
-    static void deserialize(const nlohmann::json &j, Network *network) {
-        if (j.at("version").get<std::string>() != "1.0.0")
-            throw std::runtime_error("Unsupported version in HardSigmoid::deserialize: " + j["version"].get<std::string>());
-        if (j.at("layer_type").get<std::string>() != "hard_sigmoid")
-            throw std::runtime_error("Layer type mismatch in HardSigmoid::deserialize: " + j.at("layer_type").get<std::string>());
-
-        HardSigmoid hardSigmoid;
-        hardSigmoid.deserializeStandaloneFields(j, network);
-        hardSigmoid.addToNetwork(network);
-    }
-
    protected:
-    std::optional<std::string> standaloneRaggedSchemaVersion() const override { return "1.1.0"; }
-
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
                                                      std::shared_ptr<ThorImplementation::Layer> drivingLayer,
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,

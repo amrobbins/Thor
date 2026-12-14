@@ -330,7 +330,7 @@ def test_gaussian_nll_loss_log_variance_and_weights_match_reference():
     np.testing.assert_allclose(np.array(outputs["loss"].numpy(), copy=True), expected, rtol=1e-5, atol=1e-6)
 
 
-def _r10j_gaussian_ragged_inputs(network, prefix="r10j_gaussian"):
+def _gaussian_ragged_inputs(network, prefix="ragged_gaussian"):
     predictions = thor.layers.RaggedNetworkInput(
         network,
         f"{prefix}_predictions",
@@ -355,9 +355,9 @@ def _r10j_gaussian_ragged_inputs(network, prefix="r10j_gaussian"):
     return predictions, labels, variance
 
 
-def test_gaussian_nll_loss_r10j_constructs_ragged_secondary_parameter_and_raw_loss():
-    n = thor.Network("r10j_gaussian_api")
-    predictions, labels, variance = _r10j_gaussian_ragged_inputs(n)
+def test_gaussian_nll_loss_constructs_ragged_secondary_parameter_and_raw_loss():
+    n = thor.Network("ragged_gaussian_api")
+    predictions, labels, variance = _gaussian_ragged_inputs(n)
     weights = thor.layers.NetworkInput(n, "weights", [1], thor.DataType.fp16).get_feature_output()
     loss = thor.losses.distribution.GaussianNLLLoss(
         n,
@@ -373,13 +373,13 @@ def test_gaussian_nll_loss_r10j_constructs_ragged_secondary_parameter_and_raw_lo
     assert loss.get_labels() == labels
     assert loss.variance == variance
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
     assert loss.example_weights == weights
 
 
-def test_gaussian_nll_loss_r10j_rejects_per_output_and_mismatched_partition():
-    n = thor.Network("r10j_gaussian_reject")
-    predictions, labels, variance = _r10j_gaussian_ragged_inputs(n, "base")
+def test_gaussian_nll_loss_rejects_per_output_and_mismatched_partition():
+    n = thor.Network("ragged_gaussian_reject")
+    predictions, labels, variance = _gaussian_ragged_inputs(n, "base")
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.distribution.GaussianNLLLoss(
             n, predictions, labels, variance, reported_loss_shape=thor.losses.LossShape.per_output

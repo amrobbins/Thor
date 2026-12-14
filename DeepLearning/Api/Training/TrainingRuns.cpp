@@ -21,6 +21,7 @@
 #include "DeepLearning/Implementation/Training/TrainingCheckpointRepository.h"
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/FilesystemDurability.h"
+#include "Utilities/Common/NotifiedWait.h"
 
 #include <algorithm>
 #include <atomic>
@@ -80,10 +81,9 @@ class InitialDeviceStartupOrder {
             return;
         }
 
-        while (nextRunIndex != runIndex) {
-            cancellationToken.throwIfCancellationRequested();
-            changed.wait_for(lock, std::chrono::milliseconds(50));
-        }
+        // Ends at this run's turn (each advance notifies) or at a cancellation (the token wakes the wait).
+        ThorImplementation::waitForNotification(
+            changed, lock, cancellationToken.stopToken(), ThorImplementation::kNotificationSafetyRecheckInterval, [&]() { return nextRunIndex == runIndex; });
         cancellationToken.throwIfCancellationRequested();
 
         try {
@@ -128,7 +128,7 @@ class InitialDeviceStartupOrder {
     }
 
     std::mutex mutex;
-    std::condition_variable changed;
+    std::condition_variable_any changed;
     std::vector<SlotState> slots;
     size_t nextRunIndex = 0;
 };
@@ -148,10 +148,8 @@ std::shared_ptr<PlacedNetwork> placeInferenceNetworkWithSerializedStartup(
         std::shared_ptr<PlacedNetwork> placed;
         std::exception_ptr startupFailure;
         try {
-            std::vector<Event> initDoneEvents;
             placed = network.place(
                 batchSize,
-                initDoneEvents,
                 /*inferenceOnly=*/true,
                 /*forcedDevices=*/{},
                 /*forcedNumStampsPerGpu=*/0,
@@ -159,9 +157,6 @@ std::shared_ptr<PlacedNetwork> placeInferenceNetworkWithSerializedStartup(
             THOR_THROW_IF_FALSE(placed->getNumStamps() == 1);
             THOR_THROW_IF_FALSE(
                 placed->getStampedNetwork(0).getGpuNum() == startupDeviceNum);
-            for (Event& event : initDoneEvents) {
-                event.synchronize();
-            }
 
             // Inference otherwise allocates NetworkInput / NetworkOutput slots
             // lazily on first use. Make that allocation part of the serialized
@@ -1924,9 +1919,13 @@ TrainingRunsResult TrainingRuns::fit(const TrainerFitOptions& options, const Tra
             }
 
             if (!joinedAny) {
+                // A sibling failure that cancels the rest is requested by a worker that then finishes and notifies. Once
+                // the unstarted runs are marked cancelled (nextRunIndex == runs.size()), the cancellation alone is no
+                // reason to wake: only a finished worker is.
                 std::unique_lock<std::mutex> lock(schedulingMutex);
-                schedulingChanged.wait(lock, [&]() {
-                    if (cancellationSource.token().isCancellationRequested() && failurePolicy == TrainingRunsFailurePolicy::CANCEL_SIBLINGS) {
+                ThorImplementation::waitForNotification(schedulingChanged, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
+                    if (cancellationSource.token().isCancellationRequested() && failurePolicy == TrainingRunsFailurePolicy::CANCEL_SIBLINGS &&
+                        nextRunIndex < runs.size()) {
                         return true;
                     }
                     for (size_t i = 0; i < workerFinished.size(); ++i) {

@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -115,6 +116,10 @@ class DeviceResidentNamedBatchSession : public Thor::BatchSession {
         uint64_t nextLogicalPosition = 0;
         uint64_t batchesGathered = 0;
         uint64_t batchesReturned = 0;
+        // Set when a returned batch's source-consumed event reports a device error. Whether that batch's reads finished
+        // is unknown, so its storage is kept here and never reused, and the next lease of this split throws the error.
+        std::exception_ptr releaseFailure;
+        std::vector<BatchStorage> unreusableBatches;
         mutable std::mutex mutex;
         std::condition_variable notEmpty;
         Stream gatherStream;

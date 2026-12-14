@@ -34,7 +34,7 @@ class RaggedSequenceConcatenate : public MultiConnectionLayer {
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
         for (const RaggedTensor& input : raggedFeatureInputs)
-            if (inputTensor == input.getOffsets())
+            if (inputTensor == input.getRowPartitionToken())
                 return ThorImplementation::kRaggedSequenceConcatenatePartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

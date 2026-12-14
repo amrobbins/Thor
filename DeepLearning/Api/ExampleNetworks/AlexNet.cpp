@@ -163,8 +163,7 @@ Network buildAlexNet() {
     NetworkInput imagesInput =
         NetworkInput::Builder().network(alexNet).name("examples").dimensions({224, 224, 3}).dataType(DataType::FP16).build();
 
-    // FIXME: put back once divide is implemented
-    // imagesInput = Divide::Builder.network(alexNet).numerator(imagesInput).denominator({255});
+    // The images are used as the dataset supplies them (mean-subtracted, above); they are not rescaled here.
     constexpr uint32_t NUM_CLASSES = 1000;
 
     Tensor topPathTensor = buildAlexnetConvolutionalPath(alexNet, imagesInput);

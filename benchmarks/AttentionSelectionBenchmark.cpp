@@ -1,10 +1,9 @@
 // thor_attention_selection_benchmark: how good Thor's cuDNN attention plan choice is, against every candidate.
 //
 // Thor picks a cuDNN Frontend SDPA plan by its own contest (CudnnFrontendPlanContest.h, shared with the convolutions):
-// the first 16 buildable, distinct candidates of heuristic modes A and B (1857; Mode B alone before), 10 rounds in
-// rotated order, batches of back-to-back executions behind a hold kernel, operands rotated through up to 12 slots,
-// ranked by a trimmed mean; a lone candidate is only checked to run (1857). 1856 compared it with cuDNN Frontend's own
-// Graph::autotune (plans/Thor_Attention_Contest_Log_2026-12-04.md); that comparison is gone.
+// the first 16 buildable, distinct candidates of heuristic modes A and B, 10 rounds in rotated order, batches of
+// back-to-back executions behind a hold kernel, operands rotated through up to 12 slots, ranked by a trimmed mean; a
+// lone candidate is only checked to run.
 //
 // For each case and pass (fwd: training forward with stats; bwd: backward), BF16, BSHD:
 //   thor       --repeats times: clear the selection cache, prepare (select_ms: the wall time, the contest included),

@@ -17,8 +17,5 @@ def test_exponential_rejects_unexpected_args():
         thor.activations.Exponential(alpha=1.0)
 
 
-def test_exponential_is_activation_subclass_if_exposed():
-    Activation = getattr(thor.activations, "Activation", None)
-    if Activation is None:
-        pytest.skip("thor.activations.Activation not exposed in Python")
-    assert isinstance(thor.activations.Exponential(), Activation)
+def test_exponential_is_activation_subclass():
+    assert isinstance(thor.activations.Exponential(), thor.activations.Activation)

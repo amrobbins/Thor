@@ -23,9 +23,6 @@ constexpr const char* kTargetName = "target";
 constexpr const char* kLogDegreesOfFreedomName = "log_degrees_of_freedom";
 constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
-constexpr const char* kLocationGradientName = "location_grad";
-constexpr const char* kLogScaleGradientName = "log_scale_grad";
-constexpr const char* kLogDegreesOfFreedomGradientName = "log_degrees_of_freedom_grad";
 constexpr double kLogPi = 1.1447298858494001741434273513531;
 
 void validateFloatingDType(const char* tensorName, DataType dtype) {
@@ -126,91 +123,6 @@ ThorImplementation::DynamicExpression makeStudentTNLLLossExpression(DataType los
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeStudentTNLLGradientExpression(DataType locationDType,
-                                                                        DataType logScaleDType,
-                                                                        optional<DataType> logDegreesOfFreedomDType,
-                                                                        float fixedDegreesOfFreedom,
-                                                                        float minimumDegreesOfFreedom,
-                                                                        bool weighted,
-                                                                        optional<vector<uint64_t>> raggedValueDimensions = nullopt) {
-    validateFloatingDType("location", locationDType);
-    validateFloatingDType("log_scale", logScaleDType);
-    if (logDegreesOfFreedomDType.has_value())
-        validateFloatingDType("log_degrees_of_freedom", logDegreesOfFreedomDType.value());
-
-    ThorImplementation::Expression location = ThorImplementation::Expression::input(kLocationName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression logScale = ThorImplementation::Expression::input(kLogScaleName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression target = ThorImplementation::Expression::input(kTargetName, DataType::FP32, DataType::FP32);
-    optional<ThorImplementation::Expression> logDegreesOfFreedom;
-    if (logDegreesOfFreedomDType.has_value()) {
-        logDegreesOfFreedom =
-            ThorImplementation::Expression::input(kLogDegreesOfFreedomName, DataType::FP32, DataType::FP32);
-    }
-
-    ThorImplementation::Expression degreesOfFreedom =
-        degreesOfFreedomExpression(logDegreesOfFreedom, fixedDegreesOfFreedom, minimumDegreesOfFreedom);
-    ThorImplementation::Expression inverseScale = (ThorImplementation::Expression(0.0) - logScale).exp();
-    ThorImplementation::Expression standardizedResidual = (location - target) * inverseScale;
-    ThorImplementation::Expression residualSquared = standardizedResidual * standardizedResidual;
-    ThorImplementation::Expression denominator = degreesOfFreedom + residualSquared;
-    ThorImplementation::Expression degreesOfFreedomPlusOne = degreesOfFreedom + ThorImplementation::Expression(1.0);
-
-    ThorImplementation::Expression locationGradient =
-        degreesOfFreedomPlusOne * standardizedResidual * inverseScale / denominator;
-    ThorImplementation::Expression logScaleGradient =
-        ThorImplementation::Expression(1.0) - degreesOfFreedomPlusOne * residualSquared / denominator;
-
-    optional<ThorImplementation::Expression> logDegreesOfFreedomGradient;
-    if (logDegreesOfFreedom.has_value()) {
-        ThorImplementation::Expression halfDegreesOfFreedom = degreesOfFreedom * ThorImplementation::Expression(0.5);
-        ThorImplementation::Expression halfDegreesOfFreedomPlusOne =
-            degreesOfFreedomPlusOne * ThorImplementation::Expression(0.5);
-        if (minimumDegreesOfFreedom == 0.0f) {
-            logDegreesOfFreedomGradient = ThorImplementation::Expression(0.5) *
-                (degreesOfFreedom * (halfDegreesOfFreedom.digamma() - halfDegreesOfFreedomPlusOne.digamma()) +
-                 ThorImplementation::Expression(1.0) +
-                 degreesOfFreedom * (residualSquared / degreesOfFreedom).log1p() -
-                 degreesOfFreedomPlusOne * residualSquared / denominator);
-        } else {
-            ThorImplementation::Expression degreesOfFreedomExcess = logDegreesOfFreedom.value().exp();
-            ThorImplementation::Expression dLossDNu = ThorImplementation::Expression(0.5) *
-                (halfDegreesOfFreedom.digamma() - halfDegreesOfFreedomPlusOne.digamma() +
-                 ThorImplementation::Expression(1.0) / degreesOfFreedom +
-                 (residualSquared / degreesOfFreedom).log1p() -
-                 degreesOfFreedomPlusOne * residualSquared / (degreesOfFreedom * denominator));
-            logDegreesOfFreedomGradient = degreesOfFreedomExcess * dLossDNu;
-        }
-    }
-
-    if (weighted) {
-        ThorImplementation::Expression exampleWeights =
-            ThorImplementation::Expression::input(kExampleWeightsName, DataType::FP32, DataType::FP32);
-        if (raggedValueDimensions.has_value())
-            exampleWeights = exampleWeights.reshape(raggedPackedScalarWeightBroadcastDimensions(raggedValueDimensions.value()));
-        locationGradient = locationGradient * exampleWeights;
-        logScaleGradient = logScaleGradient * exampleWeights;
-        if (logDegreesOfFreedomGradient.has_value())
-            logDegreesOfFreedomGradient = logDegreesOfFreedomGradient.value() * exampleWeights;
-    }
-
-    ThorImplementation::Expression lossScale(ThorImplementation::Loss::getLossScalingFactor());
-    locationGradient = (locationGradient * lossScale).withOutputDType(locationDType);
-    logScaleGradient = (logScaleGradient * lossScale).withOutputDType(logScaleDType);
-
-    vector<pair<string, ThorImplementation::Expression>> outputs;
-    outputs.emplace_back(kLocationGradientName, locationGradient);
-    outputs.emplace_back(kLogScaleGradientName, logScaleGradient);
-    if (logDegreesOfFreedomGradient.has_value()) {
-        outputs.emplace_back(kLogDegreesOfFreedomGradientName,
-                             (logDegreesOfFreedomGradient.value() * lossScale)
-                                 .withOutputDType(logDegreesOfFreedomDType.value()));
-    }
-
-    ThorImplementation::ExpressionDefinition definition =
-        ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs(outputs));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void StudentTNLLLoss::buildSupportLayersAndAddToNetwork() {
@@ -257,31 +169,20 @@ void StudentTNLLLoss::buildSupportLayersAndAddToNetwork() {
         builder.network(*network)
             .predictions(raggedPredictionsTensor.value())
             .labels(raggedLabelsTensor.value())
-            .secondaryInput(raggedLogScaleTensor.value(), kLogScaleName, kLogScaleGradientName)
+            .secondaryInput(raggedLogScaleTensor.value(), kLogScaleName)
             .lossExpression(makeStudentTNLLLossExpression(lossDataType,
                                                           logDegreesOfFreedomTensor.has_value(),
                                                           degreesOfFreedom,
                                                           minimumDegreesOfFreedom,
                                                           broadcastWeights.has_value(),
                                                           broadcastWeights.has_value() ? optional<vector<uint64_t>>(dims) : nullopt))
-            .gradientExpression(makeStudentTNLLGradientExpression(
-                predictionsTensor.getDataType(),
-                logScaleTensor.getDataType(),
-                logDegreesOfFreedomTensor.has_value() ? optional<DataType>(logDegreesOfFreedomTensor.value().getDataType()) : nullopt,
-                degreesOfFreedom,
-                minimumDegreesOfFreedom,
-                broadcastWeights.has_value(),
-                broadcastWeights.has_value() ? optional<vector<uint64_t>>(dims) : nullopt))
             .predictionsName(kLocationName)
             .labelsName(kTargetName)
             .lossName(kLossName)
-            .gradientName(kLocationGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (raggedLogDegreesOfFreedomTensor.has_value())
-            builder.secondaryInput(raggedLogDegreesOfFreedomTensor.value(),
-                                   kLogDegreesOfFreedomName,
-                                   kLogDegreesOfFreedomGradientName);
+            builder.secondaryInput(raggedLogDegreesOfFreedomTensor.value(), kLogDegreesOfFreedomName);
         if (broadcastWeights.has_value())
             builder.exampleWeights(broadcastWeights.value()).exampleWeightsName(kExampleWeightsName);
 
@@ -320,20 +221,10 @@ void StudentTNLLLoss::buildSupportLayersAndAddToNetwork() {
                                                       degreesOfFreedom,
                                                       minimumDegreesOfFreedom,
                                                       exampleWeightsTensor.has_value()))
-        .gradientExpression(makeStudentTNLLGradientExpression(predictionsTensor.getDataType(),
-                                                              logScaleTensor.getDataType(),
-                                                              logDegreesOfFreedomTensor.has_value()
-                                                                  ? optional<DataType>(logDegreesOfFreedomTensor.value().getDataType())
-                                                                  : nullopt,
-                                                              degreesOfFreedom,
-                                                              minimumDegreesOfFreedom,
-                                                              exampleWeightsTensor.has_value()))
-        .input(kLocationName, predictionsTensor, std::string(kLocationGradientName))
-        .input(kLogScaleName, logScaleTensor, std::string(kLogScaleGradientName));
+        .input(kLocationName, predictionsTensor)
+        .input(kLogScaleName, logScaleTensor);
     if (logDegreesOfFreedomTensor.has_value()) {
-        builder.input(kLogDegreesOfFreedomName,
-                      logDegreesOfFreedomTensor.value(),
-                      std::string(kLogDegreesOfFreedomGradientName));
+        builder.input(kLogDegreesOfFreedomName, logDegreesOfFreedomTensor.value());
     }
     builder.auxiliaryInput(kTargetName, labelsTensor)
         .lossName(kLossName)
@@ -359,12 +250,12 @@ json StudentTNLLLoss::architectureJson() const {
     else
         j["degrees_of_freedom"] = degreesOfFreedom;
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        j["ragged_log_scale"] = raggedLogScaleTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        j["ragged_log_scale"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLogScaleTensor);
         if (raggedLogDegreesOfFreedomTensor.has_value())
-            j["ragged_log_degrees_of_freedom"] = raggedLogDegreesOfFreedomTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+            j["ragged_log_degrees_of_freedom"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLogDegreesOfFreedomTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }
@@ -384,14 +275,14 @@ void StudentTNLLLoss::deserialize(const json& j, Network* network) {
             .location(location)
             .target(target)
             .logScale(logScale)
-            .minimumDegreesOfFreedom(j.value("minimum_degrees_of_freedom", 0.0f))
+            .minimumDegreesOfFreedom(j.at("minimum_degrees_of_freedom").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("ragged_log_degrees_of_freedom")) {
             builder.logDegreesOfFreedom(SegmentedPrimitiveDetail::reconstructInput(
                 j.at("ragged_log_degrees_of_freedom"), network, "StudentTNLLLoss"));
         } else {
-            builder.degreesOfFreedom(j.value("degrees_of_freedom", 3.0f));
+            builder.degreesOfFreedom(j.at("degrees_of_freedom").get<float>());
         }
         if (j.contains("example_weights_tensor"))
             builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
@@ -420,12 +311,12 @@ void StudentTNLLLoss::deserialize(const json& j, Network* network) {
     loss.predictionsTensor = location;
     loss.labelsTensor = target;
     loss.logScaleTensor = logScale;
-    loss.minimumDegreesOfFreedom = j.value("minimum_degrees_of_freedom", 0.0f);
+    loss.minimumDegreesOfFreedom = j.at("minimum_degrees_of_freedom").get<float>();
     if (j.contains("log_degrees_of_freedom_tensor")) {
         originalTensorId = j["log_degrees_of_freedom_tensor"].at("id").get<uint64_t>();
         loss.logDegreesOfFreedomTensor = network->getApiTensorByOriginalId(originalTensorId);
     } else {
-        loss.degreesOfFreedom = j.value("degrees_of_freedom", 3.0f);
+        loss.degreesOfFreedom = j.at("degrees_of_freedom").get<float>();
     }
     if (j.contains("example_weights_tensor")) {
         originalTensorId = j["example_weights_tensor"].at("id").get<uint64_t>();

@@ -71,13 +71,6 @@ uint64_t rmsTensorNumel(const Impl::Tensor& tensor) {
     return numel;
 }
 
-void rmsSynchronizeEvents(vector<Event>& events) {
-    for (Event& event : events) {
-        event.synchronize();
-    }
-    events.clear();
-}
-
 void rmsWriteCpuTensor(Impl::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), rmsCpuPlacement);
     ASSERT_EQ(rmsTensorNumel(tensor), values.size());
@@ -406,9 +399,7 @@ TEST(UtilityApiLayers, RMSNormMultiInputEpilogueRunsForwardBackwardResidualAddAn
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    rmsSynchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
@@ -565,9 +556,7 @@ TEST(UtilityApiLayers, RMSNormDenseFp16AndBf16BackwardMatchReferenceAndUpdateFp3
                                         .dataType(dataType)
                                         .build();
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-        rmsSynchronizeEvents(initDoneEvents);
+        shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
         ASSERT_NE(placedNetwork, nullptr);
         Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
         auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
@@ -668,7 +657,7 @@ TEST(UtilityApiLayers, RaggedRMSNormEpilogueAuxiliaryPreservesPartitionAndPlaces
                                .epilogue(normalized * 0.0f + auxiliaryInput)
                                .build();
     ASSERT_TRUE(rmsNorm.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(rmsNorm.getRaggedFeatureOutput()->getOffsets(), feature.getOffsets());
+    EXPECT_EQ(rmsNorm.getRaggedFeatureOutput()->getRowPartitionToken(), feature.getRowPartitionToken());
     (void)Api::RaggedNetworkOutput::Builder()
         .network(network)
         .name("output")
@@ -676,15 +665,13 @@ TEST(UtilityApiLayers, RaggedRMSNormEpilogueAuxiliaryPreservesPartitionAndPlaces
         .build();
 
     const nlohmann::json architecture = rmsNorm.architectureJson();
-    ASSERT_EQ(architecture.at("version").get<string>(), "1.1.0");
+    ASSERT_EQ(architecture.at("version").get<string>(), "1.0.0");
     ASSERT_EQ(architecture.at("epilogue_inputs").size(), 1u);
     EXPECT_EQ(architecture.at("epilogue_inputs").at(0).at("ragged_tensor").at("offsets").at("id").get<uint64_t>(),
-              feature.getOffsets().getOriginalId());
+              feature.getRowPartitionToken().getOriginalId());
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
-    rmsSynchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placed, nullptr);
     auto physicalRmsNorm = dynamic_pointer_cast<Impl::RaggedRMSNorm>(
         placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(rmsNorm.getId()));
@@ -731,7 +718,7 @@ TEST(UtilityApiLayers, RaggedRMSNormEpilogueAuxiliaryRequiresExactRowPartition) 
     // Inconsistent semantic M cannot produce a valid logical RaggedTensor.
     // Reject it at construction rather than letting an invalid model object
     // reach RMSNorm's auxiliary-partition validation.
-    EXPECT_ANY_THROW((void)Api::RaggedTensor(feature.getValues(), feature.getOffsets(), 4));
+    EXPECT_ANY_THROW((void)Api::RaggedTensor(feature.getValues(), feature.getRowPartitionToken(), 4));
 
     EXPECT_THROW(
         (void)Api::RMSNorm::Builder()
@@ -767,10 +754,10 @@ TEST(UtilityApiLayers, RMSNormAcceptsRaggedTensorPreservesPartitionAndUsesPacked
     ASSERT_TRUE(layer.getRaggedFeatureOutput().has_value());
     ASSERT_EQ(layer.getFeatureInputs().size(), 2u);
     EXPECT_EQ(layer.getFeatureInputs()[0], input.getValues());
-    EXPECT_EQ(layer.getFeatureInputs()[1], input.getOffsets());
+    EXPECT_EQ(layer.getFeatureInputs()[1], input.getRowPartitionToken());
     EXPECT_EQ(layer.getNormalizedShape(), (vector<uint64_t>{hidden}));
     EXPECT_EQ(layer.getRaggedFeatureOutput()->getValuesDimensions(), (vector<uint64_t>{17, hidden}));
-    EXPECT_EQ(layer.getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(layer.getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
     ASSERT_TRUE(layer.getRaggedFeatureOutput()->hasMaxValuesPerRow());
     EXPECT_EQ(layer.getRaggedFeatureOutput()->getMaxValuesPerRow(), 17u);
     EXPECT_TRUE(layer.outputTensorDimensionsIncludeBatch(layer.getFeatureOutput().value()));
@@ -843,8 +830,8 @@ TEST(UtilityApiLayers, RaggedRMSNormArchitectureSaveLoadPreservesCapacityContrac
         EXPECT_EQ(loadedRmsNorm->getRaggedFeatureInput()->getOffsetsDataType(), DataType::UINT64);
         EXPECT_EQ(loadedRmsNorm->getRaggedFeatureOutput()->getValuesDimensions(),
                   (vector<uint64_t>{maxValuesPerRow, hidden}));
-        EXPECT_EQ(loadedRmsNorm->getRaggedFeatureOutput()->getOffsets(),
-                  loadedRmsNorm->getRaggedFeatureInput()->getOffsets());
+        EXPECT_EQ(loadedRmsNorm->getRaggedFeatureOutput()->getRowPartitionToken(),
+                  loadedRmsNorm->getRaggedFeatureInput()->getRowPartitionToken());
         ASSERT_TRUE(loadedRmsNorm->getRaggedFeatureOutput()->hasMaxValuesPerRow());
         EXPECT_EQ(loadedRmsNorm->getRaggedFeatureOutput()->getMaxValuesPerRow(), maxValuesPerRow);
         const json loadedArchitecture = loadedRmsNorm->architectureJson();
@@ -877,9 +864,7 @@ TEST(UtilityApiLayers, RaggedRMSNormBf16PlacesWithFp32Scale) {
         .inputTensor(rmsNorm.getRaggedFeatureOutput().value())
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placed = network.place(logicalBatchSize, initDoneEvents, /*inferenceOnly=*/true);
-    rmsSynchronizeEvents(initDoneEvents);
+    shared_ptr<PlacedNetwork> placed = network.place(logicalBatchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
     auto physicalRmsNorm = dynamic_pointer_cast<Impl::RaggedRMSNorm>(
         placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(rmsNorm.getId()));
@@ -933,9 +918,7 @@ TEST(UtilityApiLayers, RaggedRMSNormForwardBackwardUsesCapacityBucketsAndIgnores
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(logicalBatchSize, initDoneEvents, /*inferenceOnly=*/false);
-    rmsSynchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(logicalBatchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalOutput = dynamic_pointer_cast<Impl::NetworkOutput>(stampedNetwork.getPhysicalLayerFromApiLayer(output.getId()));
@@ -1010,7 +993,7 @@ TEST(UtilityApiLayers, RaggedRMSNormForwardBackwardUsesCapacityBucketsAndIgnores
         rmsOutput.copyFromAsync(poisonedOutputHost, stream);
 
         // Bypass RaggedNetworkInput so the packed consumer sees deliberately
-        // poisoned inactive storage. RP6B HOST_EXTENT carries authoritative host
+        // poisoned inactive storage. HOST_EXTENT carries authoritative host
         // partition state on the placement-selected structural carrier; its payload
         // is not an offsets array and must not be overwritten as one.
         physicalRmsNorm->forward(packedInput, false, logicalBatchSize);
@@ -1193,9 +1176,7 @@ TEST(UtilityApiLayers, RMSNormEpilogueOverTheSequenceAxisRunsOnTheInputShapeAndT
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    rmsSynchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));

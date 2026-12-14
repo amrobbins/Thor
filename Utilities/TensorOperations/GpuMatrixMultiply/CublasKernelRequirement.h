@@ -87,7 +87,7 @@ struct CublasOperandAlignment {
 // input that a run of launches reads. In Thor's operand order. The selection contest times its candidates accordingly:
 // a reused operand stays on one instance, where the others rotate over more memory than L2 holds. It is part of a
 // selection's key, because the ranking depends on it: kernels that tie on cold operands were up to 24 % apart where
-// the output stays in L2 (the chunked ragged Conv1D, plans/Thor_Convolution1d_Redo_Log86). The default, nothing
+// the output stays in L2 (the chunked ragged Conv1D). The default, nothing
 // reused, is the contest on cold operands.
 struct CublasOperandReuse {
     bool a = false;

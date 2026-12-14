@@ -81,13 +81,6 @@ std::filesystem::path uniqueTempPath(const std::string& prefix) {
     return path;
 }
 
-void synchronizeEvents(std::vector<Event>& events) {
-    for (Event& event : events) {
-        event.synchronize();
-    }
-    events.clear();
-}
-
 
 bool releaseArtifactIoGateEnabled() {
     const char* value = std::getenv("THOR_RELEASE_ARTIFACT_IO_GATE");
@@ -193,15 +186,12 @@ TrainingRunsResult makeSavedManyOutputEnsembleMembers(const std::filesystem::pat
 void loadAndPlaceSavedEnsemble(const std::filesystem::path& ensembleDir) {
     Network loaded("ensemble_demand");
     loaded.load(ensembleDir.string());
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<PlacedNetwork> placed = loaded.place(/*batchSize=*/1,
-                                                         initDoneEvents,
                                                          /*inferenceOnly=*/true,
                                                          /*forcedDevices=*/std::vector<int32_t>{0},
                                                          /*forcedNumStampsPerGpu=*/1,
                                                          /*networkOutputsOnGpu=*/false);
     EXPECT_NE(placed, nullptr);
-    synchronizeEvents(initDoneEvents);
 }
 
 class TrainingRunsEnsembleArtifactIoBackendRegression : public ::testing::TestWithParam<BackendCase> {};

@@ -225,17 +225,17 @@ def test_binary_focal_loss_vector_numerical_forward_matches_reference(reported_l
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
-def _r10h_ragged_focal_pair(network, prediction_dtype=thor.DataType.fp32, label_dtype=thor.DataType.uint8):
+def _ragged_focal_pair(network, prediction_dtype=thor.DataType.fp32, label_dtype=thor.DataType.uint8):
     predictions = thor.layers.RaggedNetworkInput(
         network,
-        "r10h_focal_predictions",
+        "ragged_focal_predictions",
         prediction_dtype,
         [2],
         max_values_per_row=4,
     )
     labels = thor.layers.RaggedNetworkInput(
         network,
-        "r10h_focal_labels",
+        "ragged_focal_labels",
         label_dtype,
         [2],
         partition=predictions,
@@ -243,9 +243,9 @@ def _r10h_ragged_focal_pair(network, prediction_dtype=thor.DataType.fp32, label_
     return predictions, labels
 
 
-def test_binary_focal_loss_r10h_constructs_ragged_raw_and_preserves_partition():
+def test_binary_focal_loss_constructs_ragged_raw_and_preserves_partition():
     n = _net()
-    predictions, labels = _r10h_ragged_focal_pair(n)
+    predictions, labels = _ragged_focal_pair(n)
     loss = thor.losses.classification.BinaryFocalLoss(
         n,
         predictions,
@@ -258,16 +258,16 @@ def test_binary_focal_loss_r10h_constructs_ragged_raw_and_preserves_partition():
     assert loss.get_predictions() == predictions
     assert loss.get_labels() == labels
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
     assert loss.get_raw_loss().values.get_data_type() == thor.DataType.fp32
 
 
-def test_binary_focal_loss_r10h_rejects_different_partition():
+def test_binary_focal_loss_rejects_different_partition():
     n = _net()
-    predictions, labels = _r10h_ragged_focal_pair(n)
+    predictions, labels = _ragged_focal_pair(n)
     different_labels = thor.layers.RaggedNetworkInput(
         n,
-        "r10h_focal_different_labels",
+        "ragged_focal_different_labels",
         thor.DataType.uint8,
         [2],
         max_values_per_row=4,

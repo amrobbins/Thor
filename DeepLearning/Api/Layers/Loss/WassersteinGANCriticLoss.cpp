@@ -14,8 +14,6 @@ namespace {
 constexpr const char* kRealScoresName = "real_scores";
 constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kLossName = "loss";
-constexpr const char* kRealScoresGradientName = "real_scores_grad";
-constexpr const char* kFakeScoresGradientName = "fake_scores_grad";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -43,20 +41,6 @@ ThorImplementation::DynamicExpression makeWassersteinGANCriticLossExpression(Dat
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeWassersteinGANCriticGradientExpression(DataType scoresDataType) {
-    validateScoreDType("scores", scoresDataType);
-
-    ThorImplementation::Expression realScores = ThorImplementation::Expression::input(kRealScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-    ThorImplementation::Expression realGradient = ((realScores * ThorImplementation::Expression(0.0)) - scale).withOutputDType(scoresDataType);
-    ThorImplementation::Expression fakeGradient = ((fakeScores * ThorImplementation::Expression(0.0)) + scale).withOutputDType(scoresDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kRealScoresGradientName, realGradient}, {kFakeScoresGradientName, fakeGradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void WassersteinGANCriticLoss::buildSupportLayersAndAddToNetwork() {
@@ -67,10 +51,8 @@ void WassersteinGANCriticLoss::buildSupportLayersAndAddToNetwork() {
     MultiInputCustomLoss rawWassersteinGANCriticLoss = MultiInputCustomLoss::Builder()
                                                            .network(*network)
                                                            .lossExpression(makeWassersteinGANCriticLossExpression(lossDataType))
-                                                           .gradientExpression(
-                                                               makeWassersteinGANCriticGradientExpression(realScoresTensor.getDataType()))
-                                                           .input(kRealScoresName, realScoresTensor, kRealScoresGradientName)
-                                                           .input(kFakeScoresName, fakeScoresTensor, kFakeScoresGradientName)
+                                                           .input(kRealScoresName, realScoresTensor)
+                                                           .input(kFakeScoresName, fakeScoresTensor)
                                                            .lossName(kLossName)
                                                            .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))

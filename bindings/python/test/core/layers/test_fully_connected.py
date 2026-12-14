@@ -328,9 +328,9 @@ def test_fully_connected_accepts_ragged_input_and_preserves_partition():
     assert fc.get_use_ragged()
     assert isinstance(y, thor.RaggedTensor)
     assert y.values.get_dimensions() == [5, 3]
-    assert y.offsets.get_dimensions() == [1]
+    assert y.row_partition_token.get_dimensions() == [1]
     assert y.max_values_per_row == 5
-    assert y.offsets == x.offsets
+    assert y.row_partition_token == x.row_partition_token
 
     arch = _only_layer_architecture(n, "fully_connected")
     assert arch["use_ragged"] is True
@@ -463,11 +463,11 @@ def test_fully_connected_ragged_epilogue_auxiliary_is_active_prefix_aware_and_ro
     )
     y = fc.get_feature_output()
     assert isinstance(y, thor.RaggedTensor)
-    assert y.offsets == x.offsets
+    assert y.row_partition_token == x.row_partition_token
     thor.layers.RaggedNetworkOutput(n, "output", y)
 
     arch = _only_layer_architecture(n, "fully_connected")
-    assert arch["version"] == "1.7.0"  # One ragged epilogue auxiliary is a real feature schema.
+    assert arch["version"] == "1.0.0"
     assert arch["epilogue_inputs"][0]["name"] == "aux"
     assert arch["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"] == arch["ragged_inputs"][0]["offsets"]["id"]
 

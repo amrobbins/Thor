@@ -116,10 +116,10 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
         for (const RaggedTensor& ragged : raggedFeatureInputs) {
-            if (inputTensor == ragged.getOffsets()) {
+            if (inputTensor == ragged.getRowPartitionToken()) {
                 // The packed GEMM always needs host extent for bucket selection.
                 // Bias/activation/epilogue valuewise stages and the fused output-dropout
-                // post-op consume only the RP6B managed [1] active-count source.
+                // post-op consume only the managed [1] active-count source.
                 // That scalar carrier also publishes authoritative host state.
                 if (hasBias || activation != nullptr || epilogue.has_value() || outputDropoutProbability > 0.0f || getUseResidual())
                     return ThorImplementation::RaggedPartitionRequirement::HOST_EXTENT |
@@ -133,9 +133,9 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForPlacement(const Tensor& inputTensor, bool inferenceOnly) const override {
         for (const RaggedTensor& ragged : raggedFeatureInputs) {
-            if (inputTensor != ragged.getOffsets()) continue;
+            if (inputTensor != ragged.getRowPartitionToken()) continue;
 
-            // Forward inference keeps the RP6B scalar/host-only representations.
+            // Forward inference keeps the scalar/host-only representations.
             // During training, a biased FC's parameter-gradient graph performs a
             // row-segmented reduction for dBias so inactive packed capacity can
             // never contribute.  That backward-only operation genuinely consumes
@@ -239,8 +239,7 @@ class FullyConnected : public TrainableLayer, public TrainingDropoutControllable
     }
     std::optional<Tensor> residualInput;
     std::optional<RaggedTensor> raggedResidualInput;
-    // Application 0 uses the historical single-residual field. Subsequent
-    // applications own separate semantic partitions and residual values.
+    // Application 0's residual; each further application owns its own partition and residual values.
     std::vector<RaggedTensor> additionalRaggedResidualInputs;
 
     std::vector<std::string> epilogueAuxInputNames() const;
@@ -549,8 +548,8 @@ class FullyConnected::Builder {
     std::vector<std::shared_ptr<ParameterConstraint>> _biasesConstraints;
     bool _activationExplicitlyRemoved;
 
-    // FIXME: Future optimization, automatically fuse adjacent expressions from adjacent layers.
-    //        For now epilogue gives access to post layer fusion, if that optimization goes in, it can remain as a convenience feature.
+    // The epilogue fuses an expression after the layer. Should adjacent layers' expressions ever be fused automatically,
+    // it remains a convenience.
     std::optional<ThorImplementation::Expression> _epilogue;
     std::vector<std::pair<std::string, Tensor>> _epilogueInputBindings;
     std::vector<std::pair<std::string, RaggedTensor>> _raggedEpilogueInputBindings;

@@ -220,7 +220,6 @@ Tensor Tensor::startOfAllocation(const Tensor &allocation, TensorDescriptor desc
     Tensor tensor;
     tensor.placement = allocation.placement;
     tensor.descriptor = descriptor;
-    tensor.descriptorOverridden = false;
     tensor.backingMemory = std::make_shared<BackingMemory>(allocation.placement);
     tensor.backingMemory->mem = owner->mem;
     tensor.backingMemory->borrowedAllocation = owner;
@@ -235,7 +234,6 @@ Tensor Tensor::onBorrowedMemory(TensorPlacement placement, TensorDescriptor desc
     Tensor tensor;
     tensor.placement = placement;
     tensor.descriptor = descriptor;
-    tensor.descriptorOverridden = false;
     tensor.backingMemory = std::make_shared<BackingMemory>(placement);
     tensor.backingMemory->mem = address;
     tensor.backingMemory->externalOwner = std::move(owner);
@@ -290,7 +288,6 @@ void Tensor::construct(TensorPlacement placement, TensorDescriptor descriptor, u
     this->placement = placement;
 
     this->descriptor = descriptor;
-    descriptorOverridden = false;
 
     backingMemory = std::make_shared<BackingMemory>(placement);
     instanceId = nextInstanceId.fetch_add(1, std::memory_order_relaxed);
@@ -806,22 +803,7 @@ void Tensor::uploadSection(Tensor &dest, Stream &stream, uint64_t sourceOffset, 
 
 TensorDescriptor Tensor::getDescriptor() const {
     THOR_THROW_IF_FALSE(!uninitialized());
-
-    if (descriptorOverridden)
-        return overriddenDescriptor;
     return descriptor;
-}
-
-void Tensor::overrideDescriptor(TensorDescriptor overrideDescriptor) {
-    THOR_THROW_IF_FALSE(!uninitialized());
-
-    descriptorOverridden = true;
-    overriddenDescriptor = overrideDescriptor;
-}
-
-void Tensor::clearDescriptorOverride() {
-    THOR_THROW_IF_FALSE(!uninitialized());
-    descriptorOverridden = false;
 }
 
 void Tensor::copyFromAsyncImpl(Tensor source, Stream copyStream) {

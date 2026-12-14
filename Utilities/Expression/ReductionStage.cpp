@@ -616,7 +616,7 @@ std::shared_ptr<BuiltReduction> StampedEquation::buildReduction(ExprOp op,
                 throw std::runtime_error("Value-reduction planning received a non-value reduction op.");
             }
             built->value_op = toCubReductionOp(built->key.op);
-            // 1392: a pitched view the reducer reads in place is accepted (Reducer::pitchedCompleteLaunch).
+            // A pitched view the reducer reads in place is accepted (Reducer::pitchedCompleteLaunch).
             built->geometry =
                 Reducer::analyzeValueSpanGeometry(built->value_op.value(), input, axes, built->key.output_dtype);
             break;
@@ -1068,8 +1068,8 @@ void FusedEquation::StampContext::stampReductionStage(const CompiledExecutionSta
         outputTensor = Tensor(inputSpan.getPlacement(), outputDescriptor);
     }
 
-    // 1390: a rotated view (F / G) in two parts: the reduction of its bytes in physical order into a
-    // dense [a, b x p], then the dense copy of that read as the output's [b, a, p]. 1391: a sliced
+    // A rotated view (F / G) in two parts: the reduction of its bytes in physical order into a
+    // dense [a, b x p], then the dense copy of that read as the output's [b, a, p]. A sliced
     // pitched view (H) the same way: [O, R, Sr] into [O, Sr], then the copy of its [O, I] columns.
     if (const std::optional<ViewSplit> split =
             outputCopyReductionSplit(*stage.reduction, inputSpan);

@@ -22,8 +22,8 @@ CompiledEmbeddingSparseGradientCudaKernel compileEmbeddingSparseGradientCudaKern
     {
         // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
         ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
-        CU_CHECK(cuModuleLoadData(&compiled.module, cubin.data()));
-        CU_CHECK(cuModuleGetFunction(&compiled.function, compiled.module, kernelName.c_str()));
+        compiled.module = LoadedCudaModule::load(cubin, deviceNum);
+        compiled.function = compiled.module.function(kernelName.c_str());
     }
     return compiled;
 }

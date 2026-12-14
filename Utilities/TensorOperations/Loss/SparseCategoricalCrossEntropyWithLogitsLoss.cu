@@ -247,10 +247,10 @@ Launch planOf(const SparseCategoricalCrossEntropyWithLogitsArgs& args,
         if (bounded < inFlight) inFlight = bounded;
     }
     // A block a round where the launch knows its rounds: one wave of blocks each looping over its share of them ran up
-    // to 5% slower (1665: 4-5% at 32768 x 256 and 16-bit 8192 x 4096, 1-3% elsewhere), and spreading the rounds evenly
-    // over a wave was no better (1663). Blocks loop, one wave of them, in two cases: under the L2 bound, which is a
+    // to 5% slower (4-5% at 32768 x 256 and 16-bit 8192 x 4096, 1-3% elsewhere), and spreading the rounds evenly
+    // over a wave was no better. Blocks loop, one wave of them, in two cases: under the L2 bound, which is a
     // count of blocks in flight; and with a device active count, where the rounds past it are not known here and a
-    // block for each of them is started only to exit (1667, 30% of the capacity active: the loss alone up to 17%
+    // block for each of them is started only to exit (30% of the capacity active: the loss alone up to 17%
     // slower than with looping blocks, train +-4% either way; the cost grows as less of the capacity is used).
     uint64_t grid = rounds;
     if (tuning.gridBlocks != 0) {

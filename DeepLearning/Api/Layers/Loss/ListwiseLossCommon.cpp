@@ -99,7 +99,6 @@ Tensor buildRawListwiseLoss(Network& network,
                             Tensor labels,
                             const optional<Tensor>& mask,
                             ThorImplementation::DynamicExpression lossExpression,
-                            ThorImplementation::DynamicExpression gradientExpression,
                             DataType lossDataType,
                             std::optional<float> lossWeight) {
     validateLossDataType("listwise loss", lossDataType);
@@ -108,8 +107,7 @@ Tensor buildRawListwiseLoss(Network& network,
         MultiInputCustomLoss rawLoss = MultiInputCustomLoss::Builder()
                                            .network(network)
                                            .lossExpression(std::move(lossExpression))
-                                           .gradientExpression(std::move(gradientExpression))
-                                           .input(kPredictionsName, predictions, kGradientName)
+                                           .input(kPredictionsName, predictions)
                                            .auxiliaryInput(kLabelsName, labels)
                                            .auxiliaryInput(kMaskName, mask.value())
                                            .lossName(kLossName)
@@ -123,13 +121,11 @@ Tensor buildRawListwiseLoss(Network& network,
     CustomLoss rawLoss = CustomLoss::Builder()
                              .network(network)
                              .lossExpression(std::move(lossExpression))
-                             .gradientExpression(std::move(gradientExpression))
                              .predictions(predictions)
                              .labels(labels)
                              .predictionsName(kPredictionsName)
                              .labelsName(kLabelsName)
                              .lossName(kLossName)
-                             .gradientName(kGradientName)
                              .lossDataType(lossDataType)
                              .lossWeight(lossWeight.value_or(1.0f))
                              .reportsRawLoss()

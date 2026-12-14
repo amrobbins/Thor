@@ -38,9 +38,8 @@ def _conditional_squared_error_gradient():
     )
 
 
-@pytest.mark.cuda
-def test_conditional_custom_loss_training_graph_places_from_python():
-    network = thor.Network("python_conditional_custom_loss_training_graph")
+def _place_conditional_squared_error_training_graph(name, gradient_expression):
+    network = thor.Network(name)
     features = thor.layers.NetworkInput(network, "features", [1], thor.DataType.fp32).get_feature_output()
     optimizer = thor.optimizers.Sgd(initial_learning_rate=0.1, momentum=0.0)
     prediction = thor.layers.FullyConnected(
@@ -59,20 +58,35 @@ def test_conditional_custom_loss_training_graph_places_from_python():
     loss = thor.losses.CustomLoss(
         network,
         _conditional_squared_error_loss(),
-        _conditional_squared_error_gradient(),
         prediction.get_feature_output(),
         labels,
         thor.DataType.fp32,
         thor.losses.LossShape.raw,
+        gradient_expression=gradient_expression,
         loss_weight=0.5,
     )
     thor.layers.NetworkOutput(network, "loss", loss.get_loss(), thor.DataType.fp32)
 
-    placed = network.place(
+    return network.place(
         batch_size=2,
         inference_only=False,
         forced_devices=[0],
         forced_num_stamps_per_gpu=1,
+    )
+
+
+@pytest.mark.cuda
+def test_conditional_custom_loss_training_graph_places_from_python():
+    # The gradient is derived by autodiff from the conditional loss.
+    placed = _place_conditional_squared_error_training_graph("python_conditional_custom_loss_training_graph", None)
+    assert placed is not None
+    assert placed.get_num_trainable_layers() >= 1
+
+
+@pytest.mark.cuda
+def test_conditional_custom_loss_with_a_supplied_gradient_places_from_python():
+    placed = _place_conditional_squared_error_training_graph(
+        "python_conditional_custom_loss_supplied_gradient_training_graph", _conditional_squared_error_gradient()
     )
     assert placed is not None
     assert placed.get_num_trainable_layers() >= 1

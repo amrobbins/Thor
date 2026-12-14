@@ -11,6 +11,7 @@
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/CudaDriver/CudaGraph.h"
+#include "Utilities/CudaDriver/LoadedCudaModule.h"
 #include "Utilities/Expression/Expression.h"
 
 namespace ThorImplementation {
@@ -94,7 +95,7 @@ class SparseRowUpdatePlan {
     };
 
    private:
-    CUmodule module = nullptr;
+    LoadedCudaModule module;
     CUfunction kernel = nullptr;
     std::string kernelName;
     int deviceNum = 0;

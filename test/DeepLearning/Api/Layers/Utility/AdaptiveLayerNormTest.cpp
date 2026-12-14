@@ -67,17 +67,13 @@ TEST(UtilityApiLayers, AdaptiveLayerNormInferencePlacementAcceptsConnectionOwned
         .dataType(DataType::FP16)
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<PlacedNetwork> placed;
     ASSERT_NO_THROW(placed = network.place(
                         batchSize,
-                        initDoneEvents,
                         /*inferenceOnly=*/true,
                         vector<int32_t>{0},
                         /*forcedNumStampsPerGpu=*/1));
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents)
-        event.synchronize();
 }
 
 TEST(UtilityApiLayers, AdaptiveLayerNormAcceptsExplicitTrailingNormalizedShape) {
@@ -183,7 +179,7 @@ TEST(UtilityApiLayers, RaggedAdaptiveLayerNormUsesDensePerRowConditioningAndPres
     const RaggedTensor output = layer.getRaggedFeatureOutput().value();
     EXPECT_EQ(output.getValues().getDimensions(), (vector<uint64_t>{7, 32}));
     EXPECT_EQ(output.getValuesDataType(), DataType::FP16);
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getMaxValuesPerRow(), input.getMaxValuesPerRow());
     EXPECT_TRUE(output.sharesPartitionWith(input));
     ASSERT_TRUE(output.hasMaxValuesPerRow());
@@ -193,7 +189,7 @@ TEST(UtilityApiLayers, RaggedAdaptiveLayerNormUsesDensePerRowConditioningAndPres
     const vector<Tensor> physicalInputs = layer.getFeatureInputs();
     ASSERT_EQ(physicalInputs.size(), 4U);
     EXPECT_EQ(physicalInputs[0], input.getValues());
-    EXPECT_EQ(physicalInputs[1], input.getOffsets());
+    EXPECT_EQ(physicalInputs[1], input.getRowPartitionToken());
     EXPECT_EQ(physicalInputs[2], scale);
     EXPECT_EQ(physicalInputs[3], bias);
 
@@ -261,10 +257,8 @@ TEST(UtilityApiLayers, RaggedAdaptiveLayerNormInferencePlacementUsesSegmentedRow
         .inputTensor(layer.getRaggedFeatureOutput().value())
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<PlacedNetwork> placed;
     ASSERT_NO_THROW(placed = network.place(
-                        batchSize, initDoneEvents, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1));
+                        batchSize, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1));
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 }

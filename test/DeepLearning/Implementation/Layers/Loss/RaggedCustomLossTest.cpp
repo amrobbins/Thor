@@ -210,6 +210,7 @@ DynamicExpression makeSquaredErrorLossExpression(DataType lossDType) {
         });
 }
 
+// A supplied gradient: d loss / d predictions, without the loss weight or loss scaling, which the loss applies.
 DynamicExpression makeSquaredErrorGradientExpression() {
     return DynamicExpression(
         {"predictions", "labels"},
@@ -220,8 +221,7 @@ DynamicExpression makeSquaredErrorGradientExpression() {
             const DataType predictionDType = inputs.at("predictions").getDataType();
             Expression predictions = Expression::input("predictions", DataType::FP32, DataType::FP32);
             Expression labels = Expression::input("labels", DataType::FP32, DataType::FP32);
-            Expression scale(2.0f * Loss::getLossScalingFactor());
-            Expression gradient = ((predictions - labels) * scale).withOutputDType(predictionDType);
+            Expression gradient = ((predictions - labels) * Expression(2.0f)).withOutputDType(predictionDType);
             return compileOutputs(Expression::outputs({{"predictions_grad", gradient}}), inputs, outputs, stream);
         });
 }
@@ -253,8 +253,7 @@ DynamicExpression makeWeightedSquaredErrorGradientExpression() {
             Expression predictions = Expression::input("predictions", DataType::FP32, DataType::FP32);
             Expression labels = Expression::input("labels", DataType::FP32, DataType::FP32);
             Expression weights = Expression::input("example_weights", DataType::FP32, DataType::FP32);
-            Expression scale(2.0f * Loss::getLossScalingFactor());
-            Expression gradient = ((predictions - labels) * weights * scale).withOutputDType(predictionDType);
+            Expression gradient = ((predictions - labels) * weights * Expression(2.0f)).withOutputDType(predictionDType);
             return compileOutputs(Expression::outputs({{"predictions_grad", gradient}}), inputs, outputs, stream);
         });
 }
@@ -312,10 +311,8 @@ void runActivePrefixCase(DataType predictionDType, DataType labelDType, DataType
     Tensor labelsTensor = makeGpuFloatingTensor(labelDType, {maxTotalValues, width}, labels, stream);
     Tensor activeCountTensor = makeGpuActiveCount(activeCountDType, activeValues, stream);
 
-    RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32),
-                          makeSquaredErrorGradientExpression(),
-                          batchSize,
-                          maxTotalValues);
+    // The gradient is derived by autodiff from the loss, for every prediction dtype.
+    RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32), std::nullopt, batchSize, maxTotalValues);
     PassiveEndpoint predictionsSource;
     PassiveEndpoint labelsSource;
     PassiveEndpoint activeCountSource;
@@ -385,7 +382,7 @@ void runActivePrefixCase(DataType predictionDType, DataType labelDType, DataType
 }
 
 
-TEST(RaggedCustomLoss, Lwa4e3LogicalBytesUseAuthoredStampedExpressionsAndActiveHostPrefix) {
+TEST(RaggedCustomLoss, LogicalBytesUseAuthoredStampedExpressionsAndActiveHostPrefix) {
     REQUIRE_CUDA_DEVICE();
     constexpr uint64_t batchSize = 3;
     constexpr uint64_t width = 2;
@@ -401,10 +398,9 @@ TEST(RaggedCustomLoss, Lwa4e3LogicalBytesUseAuthoredStampedExpressionsAndActiveH
             activeCount.getTensorId(),
             {0, 2, 2, 5});
 
-        RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32),
-                              makeSquaredErrorGradientExpression(),
-                              batchSize,
-                              capacity);
+        // A derived gradient comes out of the loss's training plan; its backward share is that plan's work beyond the
+        // loss plan's.
+        RaggedCustomLoss loss(makeSquaredErrorLossExpression(DataType::FP32), std::nullopt, batchSize, capacity);
         PassiveEndpoint predictionsSource, labelsSource, activeCountSource, lossSink;
         EXPECT_TRUE(loss.connectToPreviousLayer(
                             &predictionsSource,
@@ -497,7 +493,6 @@ TEST(RaggedCustomLoss, PackedScalarExampleWeightsScaleLossAndGradientWithoutTouc
                               "predictions",
                               "labels",
                               "loss",
-                              "predictions_grad",
                               DataType::FP32,
                               std::nullopt,
                               std::string("example_weights"));

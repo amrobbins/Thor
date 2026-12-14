@@ -57,13 +57,13 @@ RaggedTensorDescriptor raggedDescriptor(std::vector<uint64_t> trailing_dims = {}
 }  // namespace
 
 // The CMake production gate deliberately runs this disabled preflight with
-// --gtest_also_run_disabled_tests. GPU-backed T9/materialization tests may skip
+// --gtest_also_run_disabled_tests. GPU-backed materialization tests may skip
 // without a CUDA device; the gate itself must never succeed vacuously that way.
 TEST(MaterializationBroadcastProductionGate, DISABLED_RequiresCudaDevice) {
     int device_count = 0;
     const cudaError_t status = cudaGetDeviceCount(&device_count);
     ASSERT_EQ(status, cudaSuccess) << cudaGetErrorString(status);
-    ASSERT_GT(device_count, 0) << "M11 production qualification requires a CUDA device.";
+    ASSERT_GT(device_count, 0) << "Materialization/broadcast production qualification requires a CUDA device.";
 }
 
 TEST(MaterializationBroadcastProductionGate, DenseAndRaggedShapeTransformsRemainSemanticallyDistinct) {
@@ -168,7 +168,7 @@ TEST(MaterializationBroadcastProductionGate, OutputStorageDtypeAndOwnershipStayO
         } else if (input.name == "scale" || input.name == "dy") {
             backward_input_dtypes.at(input.slot) = DataType::FP32;
         } else {
-            FAIL() << "Unexpected M11 backward input: " << input.name;
+            FAIL() << "Unexpected backward input: " << input.name;
         }
     }
     resolveOutputsDTypesInPlace(backward, backward_input_dtypes);

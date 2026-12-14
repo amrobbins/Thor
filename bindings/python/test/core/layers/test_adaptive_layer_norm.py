@@ -171,9 +171,9 @@ def test_ragged_adaptive_layer_norm_builds_row_conditioned_partition_preserving_
     output = aln.get_feature_output()
     assert isinstance(output, thor.RaggedTensor)
     assert aln.get_use_ragged()
-    assert output.offsets == tokens.offsets
+    assert output.row_partition_token == tokens.row_partition_token
     assert output.values.get_dimensions() == [5, 32]
-    assert output.offsets.get_dimensions() == [1]
+    assert output.row_partition_token.get_dimensions() == [1]
 
     arch = _only_layer_architecture(n, "adaptive_layer_norm")
     assert arch["use_ragged"] is True

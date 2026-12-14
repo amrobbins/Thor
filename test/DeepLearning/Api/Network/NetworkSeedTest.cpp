@@ -96,10 +96,8 @@ struct Weights {
 };
 
 std::shared_ptr<Api::PlacedNetwork> place(const TwoLayerNetwork& n, std::vector<int32_t> devices = {0}) {
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<Api::PlacedNetwork> placed =
-        n.network->place(/*batchSize=*/2, initDoneEvents, /*inferenceOnly=*/true, devices, /*forcedNumStampsPerGpu=*/1);
-    for (Event& event : initDoneEvents) event.synchronize();
+        n.network->place(/*batchSize=*/2, /*inferenceOnly=*/true, devices, /*forcedNumStampsPerGpu=*/1);
     EXPECT_NE(placed, nullptr);
     return placed;
 }

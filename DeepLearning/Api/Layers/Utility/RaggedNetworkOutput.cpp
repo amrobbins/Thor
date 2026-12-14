@@ -16,7 +16,7 @@ RaggedNetworkOutput RaggedNetworkOutput::Builder::build() {
 
     const std::string valuesOutputName = "__thor_ragged_output." + name_.value() + ".values";
 
-    // RP7: the public logical boundary exports values only. The row partition is
+    // The public logical boundary exports values only. The row partition is
     // semantic host state attached to that values tensor, not a second physical
     // offsets NetworkOutput. Placement forces HOST_EXTENT for this partition and
     // the implementation NetworkOutput propagates that state to its output slot.

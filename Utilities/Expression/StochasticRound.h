@@ -37,7 +37,7 @@ namespace ThorImplementation {
 //
 // That is a statement about one FP32 value, not about two kernels: the hash takes every bit, so a value one unit in its
 // last place away rounds on its own, and two kernels need not compute the same FP32 value. Each may contract a different
-// multiply of beta * state + (1 - beta) * g into the add (seen in 1659), and a contracted product is not rounded. With
+// multiply of beta * state + (1 - beta) * g into the add (it has been seen), and a contracted product is not rounded. With
 // betas like 0.9 a host loop and a kernel then store different BF16 values for up to a tenth of the elements an update,
 // one BF16 step apart, which is the size of the rounding's own noise. One kernel gives the same bits every run. A test
 // that wants bit equality with a host reference chooses betas and gradients whose products are exact in FP32 (see

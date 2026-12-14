@@ -37,8 +37,9 @@ struct CustomOptimizerStateSpec {
     CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Accumulating;
 
     // A state of the weights' shape (or `shape`) in a fixed dtype. Stored narrower than FP32, an Accumulating one is
-    // rounded as Thor's stochastic-rounding setting says for that dtype wherever the update computes its new value in
-    // FP32 (as the weights are); a Nearest one, and any whose new value is not an FP32 value, to nearest.
+    // rounded as Thor's stochastic-rounding setting says for that dtype wherever the update computes its new value (as
+    // the weights are): in FP32, or with a final op asking for 16-bit compute, which is moved to FP32 for the store. A
+    // Nearest one, and any whose new value is not a computed value (a leaf, a stage boundary), to nearest.
     static CustomOptimizerStateSpec sameShapeAsWeights(std::string name,
                                                        DataType dtype = DataType::FP32,
                                                        CustomOptimizerStateRounding rounding = CustomOptimizerStateRounding::Accumulating,

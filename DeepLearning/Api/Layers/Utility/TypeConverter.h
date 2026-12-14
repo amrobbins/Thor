@@ -46,7 +46,7 @@ class TypeConverter : public MultiConnectionLayer {
     int getConnectionType(Tensor connectingTensor) const override;
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getOffsets())
+        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

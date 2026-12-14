@@ -250,10 +250,10 @@ void CustomMetric::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "custom_metric")
         throw runtime_error("Layer type mismatch in CustomMetric::deserialize: " + j.at("layer_type").get<std::string>());
 
-    const std::string predictionsName = j.value("predictions_name", std::string("predictions"));
-    const std::string labelsName = j.value("labels_name", std::string("labels"));
-    const std::string metricName = j.value("metric_name", std::string("metric"));
-    const std::string displayName = j.value("display_name", std::string("Metric"));
+    const std::string predictionsName = j.at("predictions_name").get<std::string>();
+    const std::string labelsName = j.at("labels_name").get<std::string>();
+    const std::string metricName = j.at("metric_name").get<std::string>();
+    const std::string displayName = j.at("display_name").get<std::string>();
     if (j.contains("supports_partial_batches"))
         throw runtime_error("CustomMetric field supports_partial_batches is no longer supported; use uses_batch_validity.");
     if (j.contains("uses_batch_validity_mask"))

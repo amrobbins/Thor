@@ -377,7 +377,7 @@ TEST(CtcLossImplementationLayer, CreatesPerSampleLossAndPredictionGradientDescri
     LayerTestHelper::tearDownNetwork(network.layers);
 }
 
-TEST(CtcLossImplementationLayer, Lwa4e3LogicalBytesUsePackedLabelPrefixAndValidDenseRows) {
+TEST(CtcLossImplementationLayer, LogicalBytesUsePackedLabelPrefixAndValidDenseRows) {
     CtcLayerNetwork network = makeTinyCtcNetwork(false);
     LayerTestHelper::initializeNetwork(network.layers);
 

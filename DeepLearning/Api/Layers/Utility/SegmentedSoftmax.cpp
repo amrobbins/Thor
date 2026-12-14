@@ -29,7 +29,7 @@ SegmentedSoftmax SegmentedSoftmax::Builder::build() {
     layer.raggedFeatureInput = _featureInput.value();
     layer.raggedFeatureOutput = _featureInput->withValues(
         Tensor(_featureInput->getValuesDataType(), _featureInput->getValuesDimensions()));
-    layer.featureInputs = {_featureInput->getValues(), _featureInput->getOffsets()};
+    layer.featureInputs = {_featureInput->getValues(), _featureInput->getRowPartitionToken()};
     layer.featureOutputs = {layer.raggedFeatureOutput.getValues()};
     layer.initialized = true;
     layer.addToNetwork(_network.value());
@@ -123,7 +123,7 @@ json SegmentedSoftmax::architectureJson() const {
                         raggedFeatureOutput.hasMaxValuesPerRow() &&
                         raggedFeatureInput.sharesPartitionWith(raggedFeatureOutput));
     return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "segmented_softmax"},
                 {"ragged_feature_input",
                  SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput)},
@@ -133,33 +133,21 @@ json SegmentedSoftmax::architectureJson() const {
 
 void SegmentedSoftmax::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in SegmentedSoftmax::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "segmented_softmax") {
         throw std::runtime_error("Layer type mismatch in SegmentedSoftmax::deserialize: " + j.at("layer_type").get<std::string>());
     }
+    if (!j.is_object() || j.size() != 5 || j.at("factory") != Layer::Factory::Layer.value()) {
+        throw std::runtime_error("SegmentedSoftmax layer record has unexpected or missing fields.");
+    }
 
     RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "SegmentedSoftmax");
     SegmentedPrimitiveDetail::requireSupportedValueDataType(input.getValuesDataType(), "SegmentedSoftmax");
-    const json& outputJson = j.at("ragged_feature_output");
-    SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-        outputJson, j.at("ragged_feature_input"), input, "SegmentedSoftmax");
-    // Historical 1.0.0 output tensors may contain B*M as their leading
-    // serialized dimension. Validate their semantic trailing geometry and
-    // restore the original output ID at logical M.
-    const auto savedOutputDimensions =
-        outputJson.at("values").at("dimensions").get<std::vector<uint64_t>>();
-    const auto logicalDimensions = input.getValuesDimensions();
-    if (savedOutputDimensions.size() != logicalDimensions.size() ||
-        !std::equal(savedOutputDimensions.begin() + 1, savedOutputDimensions.end(),
-                    logicalDimensions.begin() + 1) ||
-        (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(outputJson, "SegmentedSoftmax") ==
-             SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL &&
-         savedOutputDimensions.front() != logicalDimensions.front())) {
-        throw std::runtime_error("Serialized segmented output geometry is inconsistent with logical input.");
-    }
-    Tensor outputValues = Tensor::deserializeWithDimensions(outputJson.at("values"), logicalDimensions);
+    // The output keeps the input's row partition and owns its values.
+    Tensor outputValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(
+        j.at("ragged_feature_output"), input, "SegmentedSoftmax");
     if (outputValues.getOriginalId() == input.getValues().getOriginalId()) {
         throw std::runtime_error("Serialized segmented output must have a distinct values identity.");
     }
@@ -171,7 +159,7 @@ void SegmentedSoftmax::deserialize(const json& j, Network* network) {
     SegmentedSoftmax layer;
     layer.raggedFeatureInput = input;
     layer.raggedFeatureOutput = output;
-    layer.featureInputs = {input.getValues(), input.getOffsets()};
+    layer.featureInputs = {input.getValues(), input.getRowPartitionToken()};
     layer.featureOutputs = {output.getValues()};
     layer.initialized = true;
     layer.addToNetwork(network);

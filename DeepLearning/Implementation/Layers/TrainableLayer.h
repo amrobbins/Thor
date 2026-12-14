@@ -390,7 +390,7 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
     virtual uint64_t flopCountForward() = 0;
     virtual uint64_t flopCountBackward() = 0;
 
-    // LWA-4A: trainable layers may own runtime-active logical extents whose
+    // Trainable layers may own runtime-active logical extents whose
     // semantic work depends on the valid row prefix of a partial batch. Default
     // implementations preserve their existing batch-local count; runtime-active
     // implementations can override these overloads without changing execution.
@@ -405,7 +405,7 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
 
     // Trainable layers already own batch-local stamped execution state, so
     // their logical-byte surfaces are expressed for the whole current batch.
-    // LWA-4 may override the valid-example overload for runtime-active/ragged
+    // Runtime-active/ragged layers may override the valid-example overload for their
     // specialization; fixed-shape implementations delegate to the no-argument
     // semantic count here.
     uint64_t logicalByteCountForward(uint64_t validExampleCount) override {
@@ -431,7 +431,8 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
     }
 
     // Setters/Getters
-    uint64_t getStampedId() const { return stampedId; }  // FIXME: Move to layer
+    // -1 when the layer was not given one. Multi-stamp placement, which is to use it, is not supported yet.
+    int64_t getStampedId() const { return stampedId; }
     std::optional<Stream> getGradientUpdateStream() const { return gradientUpdateStream; }
 
     void setGradientUpdateStreamPool(const std::shared_ptr<GradientUpdateStreamPool>& streamPool) {

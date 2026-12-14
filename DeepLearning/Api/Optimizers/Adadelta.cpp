@@ -58,44 +58,7 @@ json Adadelta::architectureJson() const {
     return j;
 }
 
-json Adadelta::serialize(thor_file::TarWriter& archiveWriter,
-                         Stream stream,
-                         shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                         std::string filenamePrefix,
-                         bool saveOptimizerState) const {
-    (void)stream;
-    json j = architectureJson();
-
-    if (saveOptimizerState) {
-        THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
-        THOR_THROW_IF_FALSE(!filenamePrefix.empty());
-
-        string optimizerName = filenamePrefix + "_adadelta";
-        string gradientSquareAverageFile = optimizerName + "_gradient_square_average.tensor";
-        string updateSquareAverageFile = optimizerName + "_update_square_average.tensor";
-        j["gradient_square_average_tensor"] = gradientSquareAverageFile;
-        j["update_square_average_tensor"] = updateSquareAverageFile;
-
-        shared_ptr<ThorImplementation::Adadelta> physicalAdadelta = dynamic_pointer_cast<ThorImplementation::Adadelta>(physicalOptimizer);
-        THOR_THROW_IF_FALSE(physicalAdadelta != nullptr);
-        optional<ThorImplementation::Tensor> gradientSquareAverage =
-            physicalAdadelta->getParameter("gradient_square_average")->getStorage();
-        if (gradientSquareAverage.has_value())
-            archiveWriter.addArchiveFile(gradientSquareAverageFile, gradientSquareAverage.value());
-
-        optional<ThorImplementation::Tensor> updateSquareAverage =
-            physicalAdadelta->getParameter("update_square_average")->getStorage();
-        if (updateSquareAverage.has_value())
-            archiveWriter.addArchiveFile(updateSquareAverageFile, updateSquareAverage.value());
-    }
-
-    if (saveOptimizerState)
-        writeSavedStateStorageJson(j, *physicalOptimizer);
-    return j;
-}
-
-shared_ptr<Optimizer> Adadelta::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    (void)network;
+shared_ptr<Optimizer> Adadelta::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j) {
     if (j.at("optimizer_type").get<string>() != "adadelta")
         throw runtime_error("Optimizer type mismatch in Adadelta::deserialize: " + j.at("optimizer_type").get<string>());
     if (j.at("version").get<string>() != "1.0.0")
@@ -106,66 +69,13 @@ shared_ptr<Optimizer> Adadelta::deserialize(shared_ptr<thor_file::TarReader>& ar
     float rho = j.at("rho").get<float>();
     float epsilon = j.at("epsilon").get<float>();
 
-    optional<string> gradientSquareAverageFile;
-    if (j.contains("gradient_square_average_tensor"))
-        gradientSquareAverageFile = j.at("gradient_square_average_tensor").get<string>();
-
-    optional<string> updateSquareAverageFile;
-    if (j.contains("update_square_average_tensor"))
-        updateSquareAverageFile = j.at("update_square_average_tensor").get<string>();
-
     Adadelta adadelta(originalId);
-    adadelta.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
+    adadelta.readStateStorageOptionsJson(j);
     adadelta.alpha = alpha;
     adadelta.rho = rho;
     adadelta.epsilon = epsilon;
-    adadelta.archiveReader = archiveReader;
-    adadelta.gradientSquareAverageFile = gradientSquareAverageFile;
-    adadelta.updateSquareAverageFile = updateSquareAverageFile;
+    adadelta.readSavedStateFiles(j, archiveReader);
     return adadelta.clone();
-}
-
-vector<Event> Adadelta::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                   bool isFirstStamp,
-                                   shared_ptr<ThorImplementation::Optimizer> sisterPhysicalOptimizer,
-                                   optional<Event> sisterOptimizerLoadedEvent) {
-    shared_ptr<ThorImplementation::Adadelta> physicalAdadelta = dynamic_pointer_cast<ThorImplementation::Adadelta>(physicalOptimizer);
-    THOR_THROW_IF_FALSE(physicalAdadelta != nullptr);
-
-    ThorImplementation::Tensor gradientSquareAverage =
-        physicalAdadelta->getParameter("gradient_square_average")->getStorage().value();
-    ThorImplementation::Tensor updateSquareAverage = physicalAdadelta->getParameter("update_square_average")->getStorage().value();
-    Stream stream = physicalAdadelta->getGradientUpdateStream();
-
-    if (!isFirstStamp) {
-        THOR_THROW_IF_FALSE(sisterPhysicalOptimizer != nullptr);
-        if (sisterOptimizerLoadedEvent.has_value())
-            stream.waitEvent(sisterOptimizerLoadedEvent.value());
-        shared_ptr<ThorImplementation::Adadelta> sisterPhysicalAdadelta =
-            dynamic_pointer_cast<ThorImplementation::Adadelta>(sisterPhysicalOptimizer);
-        THOR_THROW_IF_FALSE(sisterPhysicalAdadelta != nullptr);
-        THOR_THROW_IF_FALSE(sisterPhysicalAdadelta->getParameter("gradient_square_average")->getStorage().has_value());
-        THOR_THROW_IF_FALSE(sisterPhysicalAdadelta->getParameter("update_square_average")->getStorage().has_value());
-        gradientSquareAverage.copyFromAsync(
-            sisterPhysicalAdadelta->getParameter("gradient_square_average")->getStorage().value(), stream);
-        updateSquareAverage.copyFromAsync(sisterPhysicalAdadelta->getParameter("update_square_average")->getStorage().value(), stream);
-    } else if ((gradientSquareAverageFile.has_value() || updateSquareAverageFile.has_value()) &&
-               !shouldInitializeStateAsNew()) {
-        THOR_THROW_IF_FALSE(archiveReader != nullptr);
-        THOR_THROW_IF_FALSE(gradientSquareAverageFile.has_value());
-        THOR_THROW_IF_FALSE(updateSquareAverageFile.has_value());
-        archiveReader->registerReadRequest(gradientSquareAverageFile.value(), gradientSquareAverage);
-        archiveReader->registerReadRequest(updateSquareAverageFile.value(), updateSquareAverage);
-
-        archiveReader = nullptr;
-        gradientSquareAverageFile.reset();
-        updateSquareAverageFile.reset();
-    } else {
-        gradientSquareAverage.memsetAsync(stream, 0);
-        updateSquareAverage.memsetAsync(stream, 0);
-    }
-
-    return {stream.putEvent(false, true)};
 }
 
 }  // namespace Thor

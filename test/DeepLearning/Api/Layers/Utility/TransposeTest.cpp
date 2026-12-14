@@ -21,7 +21,7 @@ TEST(UtilityApiLayers, RaggedTransposePreservesPartitionAndSwapsOnlyFinalTrailin
     EXPECT_EQ(output.getValuesDimensions(), std::vector<uint64_t>({8, 2, 4, 3}));
     EXPECT_EQ(output.getTrailingDimensions(), std::vector<uint64_t>({2, 4, 3}));
     EXPECT_EQ(output.getValuesDataType(), DataType::FP16);
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getMaxValuesPerRow(), input.getMaxValuesPerRow());
     EXPECT_TRUE(output.sharesPartitionWith(input));
     EXPECT_EQ(output.getDescriptorForPlacement(3).getMaxTotalValues(), 24u);
@@ -29,11 +29,11 @@ TEST(UtilityApiLayers, RaggedTransposePreservesPartitionAndSwapsOnlyFinalTrailin
     EXPECT_EQ(output.getOffsetsDataType(), DataType::UINT64);
     ASSERT_TRUE(transpose.getFeatureOutput().has_value());
     EXPECT_FALSE(transpose.outputTensorDimensionsIncludeBatch(transpose.getFeatureOutput().value()));
-    EXPECT_EQ(transpose.getAllInputTensors(), std::vector<Tensor>({input.getValues(), input.getOffsets()}));
+    EXPECT_EQ(transpose.getAllInputTensors(), std::vector<Tensor>({input.getValues(), input.getRowPartitionToken()}));
 
     const json architecture = transpose.architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    EXPECT_EQ(architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getOffsets().getId());
+    EXPECT_EQ(architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 }
 
 TEST(UtilityApiLayers, RaggedTransposeRequiresAtLeastTwoTrailingDimensions) {

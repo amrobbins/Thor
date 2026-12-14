@@ -59,13 +59,24 @@ struct DirectConv1dKernel {
 // using it exists. For tests: equal layers compile once.
 [[nodiscard]] uint64_t directConv1dModulesCompiled();
 
+// For the other direct kernel classes (DirectConvNd.cpp): this file's kernel cache, occupancy and tensor checks.
+// A kernel of source for device_num in blocks of threads_per_block threads: its module from the cache, or compiled
+// (NVRTC) and loaded. Throws std::runtime_error where the device holds no block of that size of it.
+[[nodiscard]] DirectConv1dKernel compileDirectKernel(const std::string& source,
+                                                     const std::string& kernel_name,
+                                                     uint32_t tensor_inputs,
+                                                     int device_num,
+                                                     uint32_t threads_per_block);
+void releaseDirectKernel(DirectConv1dKernel& kernel);
+// Throws std::invalid_argument unless tensor is of dtype, on device_num's GPU, and at least min_elements long.
+void requireDirectKernelTensor(const Tensor& tensor, int device_num, DataType dtype, uint64_t min_elements, const char* what);
+
 class RaggedDirectConv1dForward {
    public:
     using Launch = DirectConv1dLaunch;
 
     static constexpr uint32_t kThreadsPerBlock = 256;
-    // The shortest lane of a launch that has a block on every SM. Measured on an RTX 5090 (the sweeps of patches
-    // 1814 and 1815): a launch on fewer blocks than the device has SMs is timed by its lane length, not by memory, so
+    // The shortest lane of a launch that has a block on every SM. Measured on an RTX 5090: a launch on fewer blocks than the device has SMs is timed by its lane length, not by memory, so
     // such a launch takes lanes as short as one value (128 KiB: 1.6 us at lanes of 1, 2.4 at 4, 5.5 at 16). Once every
     // SM has a block, lanes of 2 to 9 values measured alike and lanes of 1 slower (1.4 MiB: 3.1 us at 2 and 4, 3.3
     // at 1), so the floor from there is 4.
@@ -327,6 +338,172 @@ class DenseDirectConv1dForward {
     DirectConv1dKernel kernel_;
     uint32_t min_values_per_lane_ = 0;  // 0: the default rule
     double resident_grid_multiple_ = 1.0;
+};
+
+// Depthwise, forward, on dense [N, W, C] (channels last), at any stride, dilation and padding
+// (DirectConv1d::ChannelsLastForwardSpec). One launch.
+class ChannelsLastDirectConv1dForward {
+   public:
+    using Launch = DirectConv1dLaunch;  // values_per_lane: walk steps (outputs) per lane
+
+    static constexpr uint32_t kThreadsPerBlock = RaggedDirectConv1dForward::kThreadsPerBlock;
+    static constexpr uint32_t kSmallBlockThreads = 128;
+
+    // Compiles the kernel for spec on device_num (NVRTC, at construction).
+    ChannelsLastDirectConv1dForward(const DirectConv1d::ChannelsLastForwardSpec& spec, int device_num);
+    ~ChannelsLastDirectConv1dForward();
+    ChannelsLastDirectConv1dForward(const ChannelsLastDirectConv1dForward&) = delete;
+    ChannelsLastDirectConv1dForward& operator=(const ChannelsLastDirectConv1dForward&) = delete;
+
+    // y[n, wo, c] for the first active_rows batch items. Nothing of the other batch items is read or written.
+    //   x                 at least active_rows * W_in * C elements: [N, W_in, C], 16-byte aligned
+    //   y                 at least active_rows * W_out * C elements: [N, W_out, C], 16-byte aligned
+    //   filter            C * R elements: [C, R, 1]
+    //   channel_operands  one [C] tensor per epilogue channel operand
+    void run(const Tensor& x,
+             const Tensor& filter,
+             const std::vector<Tensor>& channel_operands,
+             Tensor& y,
+             uint64_t active_rows,
+             Stream& stream) const;
+
+    // The launch run() makes. A lane is a run of one row's walk steps (outputs dilation / gcd(stride, dilation)
+    // apart), laneSlots() threads: DirectConv1d::channelsLastLaneSteps of the shortest lane, which is the even split of
+    // every output over the block budget and at least the ragged kernels' floor and a pass. With setMinValuesPerLane
+    // the lane is that minimum or the even split, as it is, and at most the row's steps.
+    [[nodiscard]] Launch launchFor(uint64_t active_rows) const;
+
+    // Tuning, as on RaggedDirectConv1dForward.
+    void setMinValuesPerLane(uint32_t values);
+    void setResidentGridMultiple(double multiple);
+    void setMaxBlocksPerSm(uint32_t blocks);
+    DirectConv1dTuning tuneBlocksPerSm(const std::function<void()>& run, Stream& stream, double min_gain = 0.03);
+    // Tuning: the kernel in blocks of `threads` threads (whole warps). A strand finds its lane and channels from its
+    // number in the launch alone, so any size runs. At construction the blocks are kThreadsPerBlock, or
+    // kSmallBlockThreads where the device holds one block of kThreadsPerBlock of this kernel on an SM: an SM holds
+    // whole blocks, so a strand of 129 to 170 registers is 256 threads an SM in blocks of 256 and 384 in blocks of 128
+    // (measured: DirectConv1d::preferredValuesPerStep). Clears setMaxBlocksPerSm's limit. Throws where the device
+    // holds no block of that size.
+    void setThreadsPerBlock(uint32_t threads);
+
+    [[nodiscard]] const DirectConv1d::ChannelsLastForwardSpec& spec() const { return spec_; }
+    [[nodiscard]] const std::string& source() const { return source_.source; }
+    [[nodiscard]] uint32_t packetElements() const { return source_.packet_elements; }
+    [[nodiscard]] uint32_t valuesPerStep() const { return source_.values_per_step; }
+    [[nodiscard]] const DirectConv1d::ChannelsLastWalk& walk() const { return source_.walk; }
+    [[nodiscard]] uint64_t laneSlots() const { return source_.lane_slots; }
+    [[nodiscard]] uint64_t residentBlocks() const { return kernel_.resident_blocks; }
+    [[nodiscard]] uint32_t threadsPerBlock() const { return kernel_.threads_per_block; }
+    [[nodiscard]] uint32_t blocksPerSm() const { return kernel_.blocks_per_sm; }
+    [[nodiscard]] uint32_t naturalBlocksPerSm() const { return kernel_.natural_blocks_per_sm; }
+    [[nodiscard]] uint32_t smCount() const { return kernel_.sm_count; }
+    [[nodiscard]] uint32_t registersPerThread() const { return kernel_.registers_per_thread; }
+    [[nodiscard]] double compileMilliseconds() const { return kernel_.compile_ms; }
+
+   private:
+    DirectConv1d::ChannelsLastForwardSpec spec_;
+    DirectConv1d::ChannelsLastForwardSource source_;
+    int device_num_ = 0;
+    DirectConv1dKernel kernel_;
+    uint32_t min_values_per_lane_ = 0;  // 0: the default rule
+    double resident_grid_multiple_ = 1.0;
+};
+
+// Depthwise, backward, on dense channels-last values (DirectConv1d::ChannelsLastBackwardSpec): dX, dW and dBias from x
+// and dY, at a stride and a dilation with no common factor. The main kernel stores one set of sums of dW and dBias per
+// lanesPerSum() lanes; one launch where that is a single set, otherwise a small second one adds the sets in a fixed
+// order.
+class ChannelsLastDirectConv1dBackward {
+   public:
+    using Launch = DirectConv1dLaunch;  // values_per_lane: steps (outputs of one phase) per lane
+
+    static constexpr uint32_t kThreadsPerBlock = RaggedDirectConv1dForward::kThreadsPerBlock;
+
+    // Compiles the kernels for spec on device_num (NVRTC, at construction).
+    ChannelsLastDirectConv1dBackward(const DirectConv1d::ChannelsLastBackwardSpec& spec, int device_num);
+    ~ChannelsLastDirectConv1dBackward();
+    ChannelsLastDirectConv1dBackward(const ChannelsLastDirectConv1dBackward&) = delete;
+    ChannelsLastDirectConv1dBackward& operator=(const ChannelsLastDirectConv1dBackward&) = delete;
+
+    // The gradients of the first active_rows batch items. Nothing of the other batch items is read or written.
+    //   x        at least active_rows * W_in * C elements: [N, W_in, C], 16-byte aligned
+    //   dy       at least active_rows * W_out * C elements: [N, W_out, C], the output's dtype, 16-byte aligned
+    //   filter   C * R elements: [C, R, 1]
+    //   dx       as x; every element of the active rows is written. Not read or written without input_gradient.
+    //   dw       C * R elements, overwritten; dbias [C], overwritten when the epilogue has a bias operand. Neither is
+    //            read or written without filter_gradient.
+    //   scratch  FP32, at least scratchElements(active_rows), 16-byte aligned: the sets of sums between the two
+    //            launches. Not read or written when scratchElements(active_rows) is 0.
+    void run(const Tensor& x,
+             const Tensor& dy,
+             const Tensor& filter,
+             const std::vector<Tensor>& channel_operands,
+             Tensor& dx,
+             Tensor& dw,
+             Tensor& dbias,
+             Tensor& scratch,
+             uint64_t active_rows,
+             Stream& stream) const;
+
+    // The second launch alone: dW and dBias from the scratch a run on active_rows batch items left. For timing.
+    // Throws when !needsFinish(active_rows).
+    void finish(const Tensor& scratch, Tensor& dw, Tensor& dbias, uint64_t active_rows, Stream& stream) const;
+
+    // The launch run() makes. A lane is a run of one phase's steps of one row, laneSlots() threads:
+    // DirectConv1d::channelsLastLaneSteps of the shortest lane, which is the even split of the steps over the block
+    // budget and at least the ragged kernels' floor and a pass, and of the preferred lane, which is
+    // DirectConv1d::channelsLastPreferredLane of the lanes launchBlocksPerSm() blocks an SM hold where the budget is
+    // more than those. With setMinValuesPerLane the lane is that minimum or the even split over the budget, as it is,
+    // and at most the phase.
+    [[nodiscard]] Launch launchFor(uint64_t active_rows) const;
+    // The sets of sums run(active_rows) stores: its lanes over lanesPerSum(), 0 without filter_gradient.
+    [[nodiscard]] uint64_t sumSets(uint64_t active_rows) const;
+    // Whether run(active_rows) makes the second launch: more than one set of sums.
+    [[nodiscard]] bool needsFinish(uint64_t active_rows) const;
+    // FP32 elements of scratch run(active_rows) needs, with the current grid settings.
+    [[nodiscard]] uint64_t scratchElements(uint64_t active_rows) const;
+
+    // Tuning, as on RaggedDirectConv1dForward.
+    void setMinValuesPerLane(uint32_t values);
+    void setResidentGridMultiple(double multiple);
+    void setMaxBlocksPerSm(uint32_t blocks);
+    // The blocks an SM the launch means to fill: DirectConv1d::channelsLastBackwardBlocksPerSm of the kernel's packets
+    // until set. 0: every block of the budget, as the forward's launch.
+    void setLaunchBlocksPerSm(uint32_t blocks);
+    [[nodiscard]] uint32_t launchBlocksPerSm() const { return launch_blocks_per_sm_; }
+    DirectConv1dTuning tuneBlocksPerSm(const std::function<void()>& run, Stream& stream, double min_gain = 0.03);
+
+    [[nodiscard]] const DirectConv1d::ChannelsLastBackwardSpec& spec() const { return spec_; }
+    [[nodiscard]] const std::string& source() const { return source_.source; }
+    [[nodiscard]] const std::string& finishSource() const { return source_.finish_source; }
+    [[nodiscard]] uint32_t packetElements() const { return source_.packet_elements; }
+    [[nodiscard]] uint64_t strands() const { return source_.strands; }
+    [[nodiscard]] uint64_t laneSlots() const { return source_.lane_slots; }
+    [[nodiscard]] uint32_t lanesPerSum() const { return source_.lanes_per_sum; }
+    [[nodiscard]] uint64_t phases() const { return source_.phases; }
+    [[nodiscard]] const DirectConv1d::ChannelsLastBackwardSteps& steps() const { return source_.steps; }
+    [[nodiscard]] uint32_t valuesPerPass() const { return source_.values_per_pass; }
+    [[nodiscard]] uint32_t warmUpSteps() const { return source_.warm_up_steps; }
+    [[nodiscard]] uint32_t leadSteps() const { return source_.lead_steps; }
+    [[nodiscard]] bool biasGradient() const { return source_.bias_gradient; }
+    [[nodiscard]] uint64_t residentBlocks() const { return kernel_.resident_blocks; }
+    [[nodiscard]] uint32_t blocksPerSm() const { return kernel_.blocks_per_sm; }
+    [[nodiscard]] uint32_t naturalBlocksPerSm() const { return kernel_.natural_blocks_per_sm; }
+    [[nodiscard]] uint32_t smCount() const { return kernel_.sm_count; }
+    [[nodiscard]] uint32_t registersPerThread() const { return kernel_.registers_per_thread; }
+    [[nodiscard]] double compileMilliseconds() const { return kernel_.compile_ms + finish_.compile_ms; }
+
+   private:
+    void launchFinish(const void* scratch_pointer, void* dw_pointer, void* dbias_pointer, uint64_t sets, Stream& stream) const;
+
+    DirectConv1d::ChannelsLastBackwardSpec spec_;
+    DirectConv1d::ChannelsLastBackwardSource source_;
+    int device_num_ = 0;
+    DirectConv1dKernel kernel_;
+    DirectConv1dKernel finish_;  // no module without filter_gradient
+    uint32_t min_values_per_lane_ = 0;  // 0: the default rule
+    double resident_grid_multiple_ = 1.0;
+    uint32_t launch_blocks_per_sm_ = 0;  // 0: the budget's blocks
 };
 
 // Depthwise, backward, on packed ragged values: dX, dW and dBias from x and dY. The main kernel stores one set of sums

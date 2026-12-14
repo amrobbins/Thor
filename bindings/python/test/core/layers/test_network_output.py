@@ -85,7 +85,7 @@ def test_ragged_network_output_exposes_one_logical_output():
     assert isinstance(output.get_input(), thor.RaggedTensor)
     assert isinstance(output.get_feature_output(), thor.RaggedTensor)
     assert output.get_feature_output().values.get_dimensions() == [3, 2]
-    assert output.get_feature_output().offsets.get_dimensions() == [1]
+    assert output.get_feature_output().row_partition_token.get_dimensions() == [1]
 
     import json
 
@@ -96,7 +96,7 @@ def test_ragged_network_output_exposes_one_logical_output():
     assert logical["values_output_name"] == "__thor_ragged_output.tokens_out.values"
     assert "offsets_output_name" not in logical
     assert "offsets_tensor_id" not in logical
-    assert logical["row_partition_token_tensor_id"] == tokens.offsets.get_id()
+    assert logical["row_partition_token_tensor_id"] == tokens.row_partition_token.get_id()
 
     component_outputs = [
         layer for layer in arch["layers"] if layer["layer_type"] == "network_output" and layer["name"].startswith("__thor_ragged_output.")

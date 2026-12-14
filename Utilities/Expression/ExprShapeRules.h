@@ -2,7 +2,7 @@
 
 // Shape rules shared by the expression shape walkers: the GEMM-lowering pass's and the fused stage's
 // (FusedEquation.cpp), AutoDiff's forward dims pass, and the stages' own output dims. One rule per op, so the walkers
-// agree (Phase 3c, plans/Thor_Expression_Refactor_3c_Shape_Review_2026-12-07.md).
+// agree.
 
 #include <cstdint>
 #include <string>

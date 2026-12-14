@@ -20,10 +20,6 @@ class Lamb : public Optimizer {
     ~Lamb() override = default;
 
     std::shared_ptr<ThorImplementation::Optimizer> stamp(std::shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) override;
-    std::vector<Event> initialize(std::shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                  bool isFirstStamp,
-                                  std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
-                                  std::optional<Event> sisterOptimizerLoadedEvent) override;
 
     virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
@@ -44,8 +40,7 @@ class Lamb : public Optimizer {
                              std::string filenamePrefix,
                              bool saveOptimizerState) const override;
     static std::shared_ptr<Optimizer> deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader,
-                                                  const nlohmann::json& j,
-                                                  Network* network);
+                                                  const nlohmann::json& j);
 
     nlohmann::json architectureJson() const override;
 
@@ -63,9 +58,6 @@ class Lamb : public Optimizer {
     float weightDecay;
     float trustRatioEpsilon;
 
-    std::shared_ptr<thor_file::TarReader> archiveReader = nullptr;
-    std::optional<std::string> mFile;
-    std::optional<std::string> vFile;
 };
 
 class Lamb::Builder : public OptimizerStateDataTypeOption<Lamb::Builder> {

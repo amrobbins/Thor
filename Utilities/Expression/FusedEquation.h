@@ -55,7 +55,7 @@ struct CompiledExecutionStage {
 
     PhysicalExpression expr;
 #ifdef THOR_DEBUG
-    // BR0 diagnostic-only provenance copied from the source physical stage.
+    // Diagnostic-only provenance copied from the source physical stage.
     // Keep it outside cached backend payloads so instrumentation cannot affect
     // compilation/cache identities or algorithm selection.
     ExpressionExecutionProvenance execution_provenance = ExpressionExecutionProvenance::Forward;
@@ -550,10 +550,9 @@ class FusedEquation {
     // Stamp the real forward while retaining selected logical forward values for
     // later backward plans. Retained values are hidden from the public output
     // interface and are exposed only through StampedExecutionPlan::retainedForwardValue().
-    // BR3 makes GEMM-related forward rewrites retention-aware: an optimization
-    // may replace the retained node itself, but it may not swallow a retained
-    // descendant unless a backend auxiliary provider can preserve that value.
-    // BR4 adds that provider for qualified cuBLASLt GELU epilogues.
+    // GEMM-related forward rewrites are retention-aware: an optimization may replace the retained node itself, but it
+    // may not swallow a retained descendant unless a backend auxiliary provider (a qualified cuBLASLt GELU epilogue)
+    // can preserve that value.
     [[nodiscard]] StampedExecutionPlan stampRetainingForwardValues(
         const std::vector<uint32_t>& logical_forward_node_indices,
         const std::unordered_map<std::string, Tensor>& inputs,
@@ -562,7 +561,7 @@ class FusedEquation {
         const std::unordered_map<std::string, Tensor>& preallocated_outputs = {},
         const std::unordered_map<std::string, std::vector<uint64_t>>& requestedOutputShapes = {}) const;
 
-    // BR4: retain backend-provided forward epilogue auxiliary values separately
+    // Retains backend-provided forward epilogue auxiliary values separately
     // from logical node outputs. A MatmulEpilogueAux requirement names the fused
     // activation output node whose cuBLASLt GELU_AUX producer owns the exact
     // preactivation needed by DGELU backward.
@@ -594,7 +593,7 @@ class FusedEquation {
     // Build the shape/dtype-specialized forward expression AutoDiff should see
     // for training. Eligible GELU epilogues are exposed only when the same
     // physical cuBLASLt operation can emit the auxiliary preactivation; otherwise
-    // this returns the BR3-safe unfused graph.
+    // this returns the retention-safe unfused graph.
     [[nodiscard]] PhysicalOutputs physicalOutputsForTrainingBackward(
         const std::unordered_map<std::string, Tensor>& inputs,
         const std::unordered_map<std::string, TensorScalarBinding>& tensor_scalar_inputs = {}) const;

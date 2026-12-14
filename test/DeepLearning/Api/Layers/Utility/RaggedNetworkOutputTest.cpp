@@ -56,7 +56,7 @@ TEST(RaggedNetworkOutputApi, RegistersOneLogicalOutputBackedByValuesCarrier) {
     ASSERT_EQ(architecture.at("ragged_network_outputs").size(), 1u);
     const json& logicalOutput = architecture.at("ragged_network_outputs").at(0);
     EXPECT_EQ(logicalOutput.at("name").get<std::string>(), "tokens_out");
-    EXPECT_EQ(logicalOutput.at("version").get<std::string>(), "1.2.0");
+    EXPECT_EQ(logicalOutput.at("version").get<std::string>(), "1.0.0");
     EXPECT_FALSE(logicalOutput.contains("batch_size"));
     EXPECT_FALSE(logicalOutput.contains("max_total_values"));
     EXPECT_EQ(logicalOutput.at("values_tensor_id").get<uint64_t>(), output.getFeatureOutput().getValues().getId());
@@ -134,7 +134,7 @@ TEST(RaggedNetworkOutputApi, ArchitectureOnlySaveLoadRoundTripUsesCanonicalTenso
     EXPECT_EQ(loadedOutputs[0].name, "tokens_out");
     EXPECT_EQ(loadedOutputs[0].valuesOutputName, "__thor_ragged_output.tokens_out.values");
     EXPECT_EQ(loadedOutputs[0].raggedTensor.getValues().getDimensions(), (std::vector<uint64_t>{4, 2}));
-    EXPECT_EQ(loadedOutputs[0].raggedTensor.getOffsets().getDimensions(), (std::vector<uint64_t>{1}));
+    EXPECT_EQ(loadedOutputs[0].raggedTensor.getRowPartitionToken().getDimensions(), (std::vector<uint64_t>{1}));
     EXPECT_EQ(loadedOutputs[0].raggedTensor.getDescriptorForPlacement(2).getMaxTotalValues(), 8u);
     EXPECT_EQ(loadedOutputs[0].raggedTensor.getDescriptorForPlacement(7).getMaxTotalValues(), 28u);
     ASSERT_TRUE(loadedOutputs[0].raggedTensor.hasMaxValuesPerRow());
@@ -169,11 +169,9 @@ TEST(RaggedNetworkOutputApi, IdentityOutputPreservesLogicalValuesAndHostPartitio
                              .build();
     (void)RaggedNetworkOutput::Builder().network(network).name("tokens_out").inputTensor(input).build();
 
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<PlacedNetwork> placed =
-        network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+        network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     // The logical output itself requests only HOST_EXTENT. There is no public or
     // hidden [B+1] output path; inferLogical reconstructs its compatibility

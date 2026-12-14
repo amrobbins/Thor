@@ -32,7 +32,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
 
     std::vector<Tensor> getAllInputTensors() const override {
         if (!raggedFeatureInput.has_value()) return Layer::getAllInputTensors();
-        return {raggedFeatureInput->getValues(), raggedFeatureInput->getOffsets()};
+        return {raggedFeatureInput->getValues(), raggedFeatureInput->getRowPartitionToken()};
     }
     std::vector<Tensor> getOutputsFromInput(Tensor inputTensor) override;
     bool mustConnectAllInputsToDriveOutput() const override { return raggedFeatureInput.has_value(); }
@@ -41,7 +41,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
     int getConnectionType(Tensor connectingTensor) const override;
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getOffsets())
+        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::HOST_EXTENT;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
@@ -74,7 +74,7 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         (void)drivingApiLayer;
         THOR_THROW_IF_FALSE(initialized);
         bool knownInput = connectingApiTensor == getFeatureInput().value();
-        if (raggedFeatureInput.has_value() && connectingApiTensor == raggedFeatureInput->getOffsets()) knownInput = true;
+        if (raggedFeatureInput.has_value() && connectingApiTensor == raggedFeatureInput->getRowPartitionToken()) knownInput = true;
         THOR_THROW_IF_FALSE(knownInput);
 
         std::optional<ThorImplementation::DropOut::RaggedConfiguration> raggedConfiguration;

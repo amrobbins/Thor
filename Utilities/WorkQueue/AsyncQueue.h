@@ -1,6 +1,8 @@
 #pragma once
 
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/NotifiedWait.h"
+
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -43,6 +45,9 @@ class AsyncQueue {
     int capacity();
 
    private:
+    // Every change a waiter waits for is notified; this only rechecks, in case a notification is ever missed.
+    static constexpr std::chrono::seconds kSafetyRecheckInterval{5};
+
     bool queueOpen = false;
     uint32_t queueSize = 0;
 
@@ -123,18 +128,15 @@ void AsyncQueue<DataType>::close() {
 template <class DataType>
 void AsyncQueue<DataType>::waitForEmpty() {
     std::unique_lock<std::mutex> lck(mtx);
-    while (!storage.empty()) {
-        becameEmpty.wait_for(lck, std::chrono::seconds(5), [&] { return storage.empty(); });
-    }
+    ThorImplementation::waitForNotification(becameEmpty, lck, kSafetyRecheckInterval, [&] { return storage.empty(); });
 }
 
 template <class DataType>
 bool AsyncQueue<DataType>::push(const DataType &element) {
     std::unique_lock<std::mutex> lck(mtx);
 
-    while (queueOpen && storage.size() == queueSize) {
-        notFull.wait_for(lck, std::chrono::seconds(5), [&] { return !queueOpen || storage.size() != queueSize; });
-    }
+    ThorImplementation::waitForNotification(
+        notFull, lck, kSafetyRecheckInterval, [&] { return !queueOpen || storage.size() != queueSize; });
     if (!queueOpen)
         return false;
 
@@ -148,9 +150,7 @@ template <class DataType>
 bool AsyncQueue<DataType>::pop(DataType &element) {
     std::unique_lock<std::mutex> lck(mtx);
 
-    while (queueOpen && storage.empty()) {
-        notEmpty.wait_for(lck, std::chrono::seconds(5), [&] { return !queueOpen || !storage.empty(); });
-    }
+    ThorImplementation::waitForNotification(notEmpty, lck, kSafetyRecheckInterval, [&] { return !queueOpen || !storage.empty(); });
     if (!queueOpen)
         return false;
 
@@ -169,13 +169,16 @@ template <class DataType>
 bool AsyncQueue<DataType>::peek(DataType &element) {
     std::unique_lock<std::mutex> lck(mtx);
 
-    while (queueOpen && storage.empty()) {
-        notEmpty.wait_for(lck, std::chrono::seconds(5), [&] { return !queueOpen || !storage.empty(); });
-    }
+    const bool waited = queueOpen && storage.empty();
+    ThorImplementation::waitForNotification(notEmpty, lck, kSafetyRecheckInterval, [&] { return !queueOpen || !storage.empty(); });
     if (!queueOpen)
         return false;
 
     element = storage.front();
+    // A push wakes one waiter. A peek that took that wake leaves the element in place, so it passes the wake on: a pop
+    // waiting with it would otherwise sleep until the safety recheck.
+    if (waited)
+        notEmpty.notify_one();
 
     return true;
 }

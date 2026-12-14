@@ -19,8 +19,8 @@ RaggedTensor
 
 The `rowPartitionToken` exists because Thor's API graph is tensor-edge based. It
 lets a layer declare that it consumes partition `P`, but it is **not** a promise
-that a device `[B+1]` offsets tensor exists. `RaggedTensor::getOffsets()` remains
-a compatibility alias for this graph-local token; semantic partition equality is
+that a device `[B+1]` offsets tensor exists. It is reached through
+`RaggedTensor::getRowPartitionToken()`; semantic partition equality is
 `sharesPartitionWith()` / `RowPartitionId`, not Tensor equality.
 
 A partition-preserving operation carries the exact same `RowPartitionId` and
@@ -125,7 +125,7 @@ Examples include ordinary activations, FullyConnected, normalization, DropOut,
 TypeConverter, gradient-control layers, trailing shape operations, trailing-axis
 Concatenate/Slice, and ragged CustomLayer operations.
 
-These APIs may still call `getOffsets()` as a graph-topology compatibility handle,
+These APIs use `getRowPartitionToken()` as their graph-topology handle,
 but semantic compatibility uses `RowPartitionId`. Placement resolves that token to
 whatever physical representation the consumer declared.
 

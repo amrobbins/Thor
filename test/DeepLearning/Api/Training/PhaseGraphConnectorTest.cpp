@@ -164,12 +164,8 @@ TEST(PhaseGraphConnector, NonExternalOutputFeedsLocalConsumerButIsNotMaterialize
     EXPECT_TRUE(graph.outputTensorsByName.count("hidden"));
     EXPECT_TRUE(graph.outputTensorsByName.count("scores"));
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = graph.network->place(/*batchSize=*/2, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = graph.network->place(/*batchSize=*/2, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
 
     EXPECT_FALSE(containsName(placed->getStampedNetwork(0).getNamedOutputNames(), "hidden"));
     EXPECT_TRUE(containsName(placed->getStampedNetwork(0).getNamedOutputNames(), "scores"));
@@ -197,12 +193,8 @@ TEST(PhaseGraphConnector, OnePhaseOutputCanFeedMultipleDownstreamConsumersThroug
     ASSERT_TRUE(graph.outputTensorsByName.count("scores0"));
     ASSERT_TRUE(graph.outputTensorsByName.count("scores1"));
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = graph.network->place(/*batchSize=*/2, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = graph.network->place(/*batchSize=*/2, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
 
     bool foundTensorFanout = false;
     for (const std::shared_ptr<ThorImplementation::Layer>& layer : placed->getStampedNetwork(0).getOtherLayers()) {

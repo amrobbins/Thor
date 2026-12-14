@@ -24,6 +24,7 @@ class HingeGANGeneratorLoss : public Loss {
 
     Tensor getFakeScores() const { return fakeScoresTensor; }
     Tensor getPredictions() const override { return fakeScoresTensor; }
+    bool hasLabels() const override { return false; }
     Tensor getLabels() const override { return Tensor(); }
     std::optional<Tensor> getFeatureInput() const override { return fakeScoresTensor; }
     std::vector<Tensor> getLossInputTensors() const override { return {fakeScoresTensor}; }

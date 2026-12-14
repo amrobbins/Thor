@@ -200,7 +200,7 @@ def test_mse_constructs_ragged_raw_and_dense_reporting():
     assert raw_loss.get_predictions() == predictions
     assert raw_loss.get_labels() == labels
     assert isinstance(raw_loss.get_loss(), thor.RaggedTensor)
-    assert raw_loss.get_loss().offsets == predictions.offsets
+    assert raw_loss.get_loss().row_partition_token == predictions.row_partition_token
     assert raw_loss.get_raw_loss().values.get_data_type() == thor.DataType.fp32
 
     n2 = _net()

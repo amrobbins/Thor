@@ -217,9 +217,9 @@ json TrainingStep::architectureJson() const {
 std::string TrainingStep::architectureJsonString() const { return architectureJson().dump(); }
 
 
-TrainingStep TrainingStep::deserialize(const json& j, std::shared_ptr<thor_file::TarReader> archiveReader, Network* network) {
+TrainingStep TrainingStep::deserialize(const json& j, std::shared_ptr<thor_file::TarReader> archiveReader) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.1.0" && version != "1.2.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported TrainingStep version: " + version);
     }
 
@@ -229,20 +229,18 @@ TrainingStep TrainingStep::deserialize(const json& j, std::shared_ptr<thor_file:
     }
 
     std::vector<TrainingInputBinding> inputBindings;
-    if (j.contains("input_bindings")) {
-        for (const json& inputBindingJson : j.at("input_bindings")) {
-            inputBindings.push_back(TrainingInputBinding::deserialize(inputBindingJson));
-        }
+    for (const json& inputBindingJson : j.at("input_bindings")) {
+        inputBindings.push_back(TrainingInputBinding::deserialize(inputBindingJson));
     }
 
     std::shared_ptr<Optimizer> optimizer = nullptr;
     if (j.contains("optimizer")) {
-        optimizer = Optimizer::deserialize(archiveReader, j.at("optimizer"), network);
+        optimizer = Optimizer::deserialize(archiveReader, j.at("optimizer"));
     }
 
     const uint32_t repeatCount = j.at("repeat_count").get<uint32_t>();
     const GradientClearPolicy gradientClearPolicy = j.at("gradient_clear_policy").get<TrainingStep::GradientClearPolicy>();
-    const bool enabled = j.contains("enabled") ? j.at("enabled").get<bool>() : true;
+    const bool enabled = j.at("enabled").get<bool>();
 
     if (!j.contains("phases") || j.at("phases").empty()) {
         throw std::runtime_error("TrainingStep serialized data requires one or more TrainingPhase entries.");

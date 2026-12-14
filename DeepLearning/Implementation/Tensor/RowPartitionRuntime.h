@@ -19,8 +19,8 @@ using RowPartitionId = uint64_t;
 // are hostOffsets[i:i+2]. activeValueCount and maxActiveRowLength are derived from
 // that one publication and can never be updated independently.
 //
-// The offsets Tensor is an optional execution representation only. RP7 permits a
-// runtime partition to be carried solely by authoritative host metadata on another
+// The offsets Tensor is an optional execution representation only. A
+// runtime partition may be carried solely by authoritative host metadata on another
 // tensor; [B+1] offsets are materialized only where an execution or compatibility
 // boundary explicitly needs them. Generic Tensor payload mutations do not redefine
 // or invalidate the host partition.
@@ -57,7 +57,8 @@ class RowPartitionRuntime {
     // These helpers never inspect the carrier payload, copy the full offsets
     // vector, or synchronize with the device. They are intended for consumers
     // whose semantic work depends only on the complete active-value count or
-    // one valid-row prefix boundary.
+    // one valid-row prefix boundary. A row past the published partition is
+    // std::nullopt, like an unpublished partition.
     [[nodiscard]] static std::optional<uint64_t> getPublishedHostActiveValueCountIfAvailable(
         const Tensor& carrier);
     [[nodiscard]] static std::optional<uint64_t> getPublishedHostOffsetIfAvailable(

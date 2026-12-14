@@ -219,7 +219,7 @@ def test_categorical_accuracy_rejects_wrong_arity():
         thor.metrics.CategoricalAccuracy(n, preds, labels, thor.losses.LabelType.one_hot, None, 123)  # extra
 
 
-def _r10o_cpu_tensor(values, dtype):
+def _cpu_tensor(values, dtype):
     import numpy as np
 
     values = np.asarray(values, dtype=thor.physical.numpy_dtypes.from_thor(dtype), order="C")
@@ -230,7 +230,7 @@ def _r10o_cpu_tensor(values, dtype):
     return tensor
 
 
-def _r10o_categorical_inputs(network, offsets_dtype=thor.DataType.uint32, one_hot=False):
+def _categorical_inputs(network, offsets_dtype=thor.DataType.uint32, one_hot=False):
     predictions = thor.layers.RaggedNetworkInput(
         network,
         "predictions",
@@ -250,9 +250,9 @@ def _r10o_categorical_inputs(network, offsets_dtype=thor.DataType.uint32, one_ho
     (thor.losses.LabelType.index, False),
     (thor.losses.LabelType.one_hot, True),
 ])
-def test_r10o_categorical_accuracy_constructs_from_same_partition_ragged_tokens(offsets_dtype, label_type, one_hot):
+def test_categorical_accuracy_constructs_from_same_partition_ragged_tokens(offsets_dtype, label_type, one_hot):
     net = thor.Network(f"r10o_cat_api_{offsets_dtype}_{one_hot}")
-    predictions, labels = _r10o_categorical_inputs(net, offsets_dtype, one_hot)
+    predictions, labels = _categorical_inputs(net, offsets_dtype, one_hot)
 
     metric = thor.metrics.CategoricalAccuracy(net, predictions, labels, label_type, 3)
 
@@ -262,8 +262,8 @@ def test_r10o_categorical_accuracy_constructs_from_same_partition_ragged_tokens(
     assert metric.get_metric().get_data_type() == thor.DataType.fp32
 
 
-def test_r10o_categorical_accuracy_rejects_different_ragged_partitions():
-    net = thor.Network("r10o_cat_partition_reject")
+def test_categorical_accuracy_rejects_different_ragged_partitions():
+    net = thor.Network("ragged_cat_partition_reject")
     predictions = thor.layers.RaggedNetworkInput(
         net, "predictions", thor.DataType.fp32, [3],
         max_values_per_row=4,
@@ -281,11 +281,11 @@ def test_r10o_categorical_accuracy_rejects_different_ragged_partitions():
     (thor.DataType.uint32, "uint32"),
     (thor.DataType.uint64, "uint64"),
 ])
-def test_r10o_categorical_index_accuracy_keeps_sequence_and_class_axes_separate(offsets_dtype, np_offsets_dtype):
+def test_categorical_index_accuracy_keeps_sequence_and_class_axes_separate(offsets_dtype, np_offsets_dtype):
     import numpy as np
 
     net = thor.Network(f"r10o_cat_index_execute_{offsets_dtype}")
-    predictions, labels = _r10o_categorical_inputs(net, offsets_dtype, False)
+    predictions, labels = _categorical_inputs(net, offsets_dtype, False)
     metric = thor.metrics.CategoricalAccuracy(net, predictions, labels, thor.losses.LabelType.index, 3)
     thor.layers.NetworkOutput(net, "accuracy", metric.get_metric(), thor.DataType.fp32)
     placed = net.place(4, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
@@ -304,23 +304,23 @@ def test_r10o_categorical_index_accuracy_keeps_sequence_and_class_axes_separate(
     packed_labels[:5] = active_labels
     offsets_np = np.asarray([0, 2, 2, 5, 5], dtype=np.dtype(np_offsets_dtype))
     physical_predictions = thor.physical.PhysicalRaggedTensor(
-        _r10o_cpu_tensor(packed_predictions, thor.DataType.fp32),
-        _r10o_cpu_tensor(offsets_np, offsets_dtype),
+        _cpu_tensor(packed_predictions, thor.DataType.fp32),
+        _cpu_tensor(offsets_np, offsets_dtype),
         max_values_per_row=4,
     )
     outputs = placed.infer({
         "predictions": physical_predictions,
-        "labels": _r10o_cpu_tensor(packed_labels, thor.DataType.uint32),
+        "labels": _cpu_tensor(packed_labels, thor.DataType.uint32),
     })
     assert float(outputs["accuracy"].numpy().reshape(-1)[0]) == pytest.approx(3.0 / 5.0, rel=1e-6, abs=1e-6)
 
 
 @pytest.mark.cuda
-def test_r10o_categorical_one_hot_accuracy_argmaxes_each_active_token():
+def test_categorical_one_hot_accuracy_argmaxes_each_active_token():
     import numpy as np
 
-    net = thor.Network("r10o_cat_one_hot_execute")
-    predictions, labels = _r10o_categorical_inputs(net, thor.DataType.uint32, True)
+    net = thor.Network("ragged_cat_one_hot_execute")
+    predictions, labels = _categorical_inputs(net, thor.DataType.uint32, True)
     metric = thor.metrics.CategoricalAccuracy(net, predictions, labels, thor.losses.LabelType.one_hot, 3)
     thor.layers.NetworkOutput(net, "accuracy", metric.get_metric(), thor.DataType.fp32)
     placed = net.place(4, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
@@ -343,13 +343,13 @@ def test_r10o_categorical_one_hot_accuracy_argmaxes_each_active_token():
     packed_labels[:4] = active_labels
     offsets_np = np.asarray([0, 1, 1, 4, 4], dtype=np.uint32)
     physical_predictions = thor.physical.PhysicalRaggedTensor(
-        _r10o_cpu_tensor(packed_predictions, thor.DataType.fp32),
-        _r10o_cpu_tensor(offsets_np, thor.DataType.uint32),
+        _cpu_tensor(packed_predictions, thor.DataType.fp32),
+        _cpu_tensor(offsets_np, thor.DataType.uint32),
         max_values_per_row=4,
     )
     outputs = placed.infer({
         "predictions": physical_predictions,
-        "labels": _r10o_cpu_tensor(packed_labels, thor.DataType.fp32),
+        "labels": _cpu_tensor(packed_labels, thor.DataType.fp32),
     })
     # Tokens 0 and 2 are correct; tokens 1 and 3 are wrong.
     assert float(outputs["accuracy"].numpy().reshape(-1)[0]) == pytest.approx(0.5, rel=1e-6, abs=1e-6)

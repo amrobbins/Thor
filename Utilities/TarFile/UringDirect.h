@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Utilities/Common/NotifiedWait.h"
+
 #include <liburing.h>
 
 #include <algorithm>
@@ -1444,7 +1446,9 @@ class UringDirect {
 
     Completion waitFallbackCompletion() {
         std::unique_lock<std::mutex> lock(fallbackMutex_);
-        fallbackCompletedCv_.wait(lock, [this] { return !fallbackCompleted_.empty() || (fallbackStop_ && fallbackInFlight_ == 0); });
+        ThorImplementation::waitForNotification(fallbackCompletedCv_, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [this] {
+            return !fallbackCompleted_.empty() || (fallbackStop_ && fallbackInFlight_ == 0);
+        });
         if (fallbackCompleted_.empty()) {
             throw std::runtime_error("waitCompletion: no pending completion for pread/pwrite backend");
         }
@@ -1469,7 +1473,8 @@ class UringDirect {
             FallbackRequest req;
             {
                 std::unique_lock<std::mutex> lock(fallbackMutex_);
-                fallbackWorkCv_.wait(lock, [this] { return fallbackStop_ || !fallbackWork_.empty(); });
+                ThorImplementation::waitForNotification(
+                    fallbackWorkCv_, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [this] { return fallbackStop_ || !fallbackWork_.empty(); });
                 if (fallbackStop_ && fallbackWork_.empty()) {
                     break;
                 }
@@ -1508,6 +1513,8 @@ class UringDirect {
             fallbackStop_ = true;
         }
         fallbackWorkCv_.notify_all();
+        // A completion wait ends on fallbackStop_ too.
+        fallbackCompletedCv_.notify_all();
         for (std::thread& worker : fallbackWorkers_) {
             if (worker.joinable()) {
                 worker.join();
@@ -1720,7 +1727,8 @@ class UringDirect {
         }
         ++testFallbackWorkerStartedCountValue();
         testFallbackWorkerBlockCv().notify_all();
-        testFallbackWorkerBlockCv().wait(lock, [] { return !testFallbackWorkerBlockEnabled(); });
+        ThorImplementation::waitForNotification(
+            testFallbackWorkerBlockCv(), lock, ThorImplementation::kNotificationSafetyRecheckInterval, [] { return !testFallbackWorkerBlockEnabled(); });
     }
 #endif
 

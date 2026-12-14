@@ -993,8 +993,7 @@ std::optional<MatmulTensorLayout> directPlannerMatrixOperandLayout(
     }
     // Labels in another physical order (bqhd's batch b, h around q) are still a view when each matrix group flattens:
     // the batch axes keep their own strides, and planBatchedMatmulLayout decides from the strides whether cuBLASLt can
-    // address the matrices (row-major or transposed) and how the batch axes group (1764). Before, such an operand was
-    // always copied.
+    // address the matrices (row-major or transposed) and how the batch axes group.
     *reordered = operand_plan.requires_materialized_permutation || expected_source_labels != source.labels;
     if (*reordered) {
         std::vector<int32_t> expected_sorted = expected_source_labels;
@@ -1547,7 +1546,7 @@ void populatePlannerPhysicalCandidates(EinsumPairContractionPlan& plan,
 
     if (plan.matrix_multiply.has_value()) {
         const EinsumMatrixMultiplyPlan& matrix = *plan.matrix_multiply;
-        // Zero-copy candidates in natural-then-swapped order, as before 1759: when both write the result without a
+        // Zero-copy candidates in natural-then-swapped order: when both write the result without a
         // copy, the exact planner keeps the first on a cost tie, the natural GEMM viewed in the requested order.
         // Copied-to-dense candidates in preferred-orientation order: both copies cost the same and give the same
         // dense result, so dominance pruning keeps the first, the one that moves whole rows.

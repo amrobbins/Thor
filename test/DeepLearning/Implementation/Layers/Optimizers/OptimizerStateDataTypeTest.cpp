@@ -44,7 +44,7 @@ struct OptimizerCase {
     std::string name;
     std::function<std::shared_ptr<Optimizer>(uint64_t id)> make;
     // The state dtype an optimizer constructed without the option has for FP32 / BF16 weights (by the weights, for
-    // every optimizer, since 1672).
+    // every optimizer).
     DataType defaultStateForFp32Weights;
     DataType defaultStateForBf16Weights;
 };
@@ -238,7 +238,7 @@ TEST(OptimizerStateDataType, StateIsStoredInTheChosenDataTypeAndDefaultsFollowTh
 }
 
 // FP16 weights, where following the weights (BF16 state, the default) and the legacy choice of the weights' own dtype
-// (FP16 state: SGD's velocity before 1672, kept for saved networks that recorded it) differ.
+// (FP16 state: SGD's earlier velocity dtype, kept for saved networks that recorded it) differ.
 TEST(OptimizerStateDataType, Fp16WeightsGetBf16StateByDefaultAndFp16StateByTheLegacyWeightsDataTypeChoice) {
     Stream stream(gpuPlacement);
     uint64_t id = 1500;
@@ -351,7 +351,7 @@ TEST(OptimizerStateDataType, Bf16StateIsOneOfTheTwoBf16ValuesAroundTheFp32StateA
     }
 }
 
-// 1684: every optimizer computes its new weights in FP32, so BF16 weights are stored rounded stochastically: one of
+// Every optimizer computes its new weights in FP32, so BF16 weights are stored rounded stochastically: one of
 // the two BF16 values around what the same update gives FP32 weights holding the same values (FP32 state on both, so
 // only the weights' storage differs), and some away from the nearest. The rounding step advances for the weights.
 TEST(OptimizerStateDataType, Bf16WeightsAreOneOfTheTwoBf16ValuesAroundTheFp32WeightsAfterEveryUpdate) {

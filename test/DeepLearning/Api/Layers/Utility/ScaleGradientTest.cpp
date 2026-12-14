@@ -81,12 +81,8 @@ TEST(UtilityApiLayers, ScaleGradientSerializeDeserializeAndStamp) {
     Layer::deserialize(archiveReader, scaleJ, &loadedNetwork);
     Layer::deserialize(archiveReader, outputJ, &loadedNetwork);
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placed = loadedNetwork.place(2, initDoneEvents);
+    shared_ptr<PlacedNetwork> placed = loadedNetwork.place(2);
     ASSERT_NE(placed, nullptr);
-    for (Event &event : initDoneEvents)
-        stream.waitEvent(event);
-
     ThorImplementation::StampedNetwork stampedNetwork = placed->getStampedNetwork(0);
     vector<shared_ptr<ThorImplementation::Layer>> otherLayers = stampedNetwork.getOtherLayers();
     ASSERT_EQ(otherLayers.size(), 1U);

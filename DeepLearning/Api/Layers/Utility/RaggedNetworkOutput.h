@@ -12,7 +12,7 @@ namespace Thor {
 
 class Network;
 
-// Exposes a ragged tensor without extending its logical extent. RP7 emits only a
+// Exposes a ragged tensor without extending its logical extent. It emits only a
 // physical values NetworkOutput; the authoritative host row partition is carried
 // as metadata on that values tensor and inferLogical() reconstructs the runtime
 // compatibility offsets view from it. Values beyond hostOffsets[B] remain

@@ -13,7 +13,6 @@ namespace {
 
 constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kLossName = "loss";
-constexpr const char* kFakeScoresGradientName = "fake_scores_grad";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -35,18 +34,6 @@ ThorImplementation::DynamicExpression makeLSGANGeneratorLossExpression(DataType 
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeLSGANGeneratorGradientExpression(DataType scoresDataType, float target) {
-    validateScoreDType("scores", scoresDataType);
-
-    ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-    ThorImplementation::Expression gradient = ((fakeScores - ThorImplementation::Expression(target)) * scale).withOutputDType(scoresDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kFakeScoresGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void LSGANGeneratorLoss::buildSupportLayersAndAddToNetwork() {
@@ -56,9 +43,7 @@ void LSGANGeneratorLoss::buildSupportLayersAndAddToNetwork() {
     MultiInputCustomLoss rawLSGANGeneratorLoss = MultiInputCustomLoss::Builder()
                                                      .network(*network)
                                                      .lossExpression(makeLSGANGeneratorLossExpression(lossDataType, target))
-                                                     .gradientExpression(makeLSGANGeneratorGradientExpression(
-                                                         fakeScoresTensor.getDataType(), target))
-                                                     .input(kFakeScoresName, fakeScoresTensor, kFakeScoresGradientName)
+                                                     .input(kFakeScoresName, fakeScoresTensor)
                                                      .lossName(kLossName)
                                                      .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
@@ -100,7 +85,7 @@ void LSGANGeneratorLoss::deserialize(const json& j, Network* network) {
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.target = j.value("target", 1.0f);
+    loss.target = j.at("target").get<float>();
     loss.fakeScoresTensor = fakeScores;
     loss.network = network;
     loss.initialized = true;

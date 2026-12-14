@@ -355,6 +355,54 @@ def test_dataset_writer_expected_num_examples_enforced_on_close(tmp_path):
     writer.write_indexed_examples(_chunk(0, 1))
     with pytest.raises(RuntimeError, match="expected_num_examples"):
         writer.close()
+    assert not writer.is_closed()
+
+
+def test_dataset_writer_with_block_commits_on_success(tmp_path):
+    dataset_path = tmp_path / "committed_dataset"
+    with thor.data.DatasetWriter(dataset_path, _layout(), examples_per_shard=2) as writer:
+        writer.write_indexed_examples(_chunk(0, 3))
+    assert writer.is_closed()
+    assert not writer.is_discarded()
+    assert (dataset_path / "manifest.json").exists()
+    assert not (dataset_path / "manifest.json.tmp").exists()
+
+
+def test_dataset_writer_with_block_that_raises_leaves_no_dataset(tmp_path):
+    dataset_path = tmp_path / "abandoned_dataset"
+    with pytest.raises(ValueError, match="source ran dry"):
+        with thor.data.DatasetWriter(dataset_path, _layout(), examples_per_shard=2) as writer:
+            writer.write_indexed_examples(_chunk(0, 3))
+            raise ValueError("source ran dry")
+    assert writer.is_discarded()
+    assert not dataset_path.exists()
+
+
+def test_dataset_writer_with_block_whose_close_fails_leaves_no_dataset(tmp_path):
+    dataset_path = tmp_path / "short_dataset"
+    dataset_path.mkdir()
+    with pytest.raises(RuntimeError, match="expected_num_examples"):
+        with thor.data.DatasetWriter(
+            dataset_path, _layout(), examples_per_shard=10, expected_num_examples=2
+        ) as writer:
+            writer.write_indexed_examples(_chunk(0, 1))
+    assert writer.is_discarded()
+    # The caller made the directory, so it stays, empty.
+    assert dataset_path.is_dir()
+    assert list(dataset_path.iterdir()) == []
+
+
+def test_dataset_writer_discard_removes_what_it_wrote(tmp_path):
+    dataset_path = tmp_path / "discarded_dataset"
+    writer = thor.data.DatasetWriter(dataset_path, _layout(), examples_per_shard=2)
+    writer.write_indexed_examples(_chunk(0, 5))
+    writer.discard()
+    assert writer.is_closed()
+    assert not dataset_path.exists()
+    with pytest.raises(RuntimeError, match="discarded"):
+        writer.write_indexed_examples(_chunk(0, 1))
+    with pytest.raises(RuntimeError, match="discarded"):
+        writer.close()
 
 
 def test_dataset_writer_rejects_chunk_shape_mismatch(tmp_path):

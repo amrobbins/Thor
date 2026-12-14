@@ -9,7 +9,11 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -112,10 +116,49 @@ void Event::synchronize() {
     THOR_THROW_IF_FALSE(isInitialized());
 
     ScopedGpu scopedGpu(state->gpuNum);
-    CUDA_CHECK(cudaEventSynchronize(state->cudaEvent));
+    cudaError_t cudaEventSynchronizeStatus = cudaEventSynchronize(state->cudaEvent);
+#ifdef THOR_DEBUG
+    if (const std::optional<cudaError_t> injected = ThorImplementation::detail::takeInjectedEventSynchronizeFailureForTests();
+        injected.has_value())
+        cudaEventSynchronizeStatus = injected.value();
+#endif
+    CUDA_CHECK(cudaEventSynchronizeStatus);
 #ifdef THOR_DEBUG
     ThorImplementation::detail::recordCudaEventSynchronizeForTests();
 #endif
+}
+
+bool Event::synchronizeEachNoThrow(std::vector<Event> &events) noexcept {
+    bool allSucceeded = true;
+    for (Event &event : events) {
+        try {
+            event.synchronize();
+        } catch (const std::exception &) {
+            allSucceeded = false;
+        }
+    }
+    return allSucceeded;
+}
+
+bool Event::query() {
+    THOR_THROW_IF_FALSE(isInitialized());
+
+    ScopedGpu scopedGpu(state->gpuNum);
+    cudaError_t status = cudaEventQuery(state->cudaEvent);
+#ifdef THOR_DEBUG
+    if (const std::optional<cudaError_t> injected = ThorImplementation::detail::takeInjectedEventQueryFailureForTests();
+        injected.has_value())
+        status = injected.value();
+#endif
+    if (status == cudaErrorNotReady)
+        return false;
+    if (status != cudaSuccess) {
+        const char *name = cudaGetErrorName(status);
+        const char *description = cudaGetErrorString(status);
+        throw std::runtime_error(std::string("cudaEventQuery failed with ") + (name ? name : "cudaErrorUnknown") + " (" +
+                                 std::to_string(static_cast<int>(status)) + "): " + (description ? description : "<no description>"));
+    }
+    return true;
 }
 
 float Event::synchronizeAndReportElapsedTimeInMilliseconds(Event startEvent) {

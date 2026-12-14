@@ -14,11 +14,9 @@
 
 namespace ThorImplementation {
 
-// Execution semantics that belong to Attention itself rather than to whichever
-// physical executor currently hosts it. A1 keeps the existing CustomLayer
-// executor as a compatibility stamping scaffold while A2/A3 move forward/backward
-// ownership into Attention-owned native plans. A5 executes that strict shared
-// backward directly and no longer uses CustomLayer's split backward runtime.
+// Execution semantics that belong to Attention itself rather than to whichever physical executor hosts it. CustomLayer
+// stamps the expressions; the forward and backward plans are Attention's own, and Attention executes its shared
+// backward directly rather than through CustomLayer's split backward runtime.
 class AttentionTrainingExecutionContract final {
    public:
     static constexpr bool kForwardReplayAllowed = false;
@@ -52,8 +50,7 @@ class AttentionTrainingExecutionContract final {
 
 // Each application/variant owns the exact already-stamped real forward plan and,
 // when trainable, the Q/K/V/O/stats retained from that plan. Different gradient
-// destinations will branch inside one shared backward plan in A3 rather than
-// creating additional differentiated plans.
+// destinations branch inside one shared backward plan rather than creating additional differentiated plans.
 struct AttentionNativeExecutionVariantPlans {
     std::shared_ptr<StampedExecutionPlan> forward;
     std::shared_ptr<StampedExecutionPlan> backward;
@@ -91,9 +88,8 @@ struct AttentionNativeExecutionPlans {
 };
 
 // Attention owns its training execution contract and native forward/backward
-// plans.  CustomLayer remains only the temporary expression/connection stamping
-// scaffold; A5 no longer uses its split backward or optimizer-redifferentiation
-// runtime paths for Attention.
+// plans. CustomLayer only stamps the expressions and connections; Attention does not use its split backward or
+// optimizer-redifferentiation runtime paths.
 class Attention final : public CustomLayer, public TrainingDropoutControllable {
    public:
     Attention(DynamicExpression expr,
@@ -137,9 +133,8 @@ class Attention final : public CustomLayer, public TrainingDropoutControllable {
         return trainingExecutionContract;
     }
 
-    // Native ownership is inspectable for architectural tests. A2 installs the
-    // real forward/retained state, A3 installs the no-replay shared backward, and
-    // A5 executes that one plan as Attention's training backward.
+    // Native ownership is inspectable for architectural tests: the real forward and its retained state, and the
+    // no-replay shared backward that Attention executes as its training backward.
     [[nodiscard]] const AttentionNativeExecutionPlans& getNativeExecutionPlans() const {
         return nativeExecutionPlans;
     }

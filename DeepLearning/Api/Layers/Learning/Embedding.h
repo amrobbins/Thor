@@ -27,7 +27,6 @@ class Embedding : public TrainableLayer {
 
     std::shared_ptr<Layer> clone() const override { return std::make_shared<Embedding>(*this); }
 
-    std::string getLayerVersion() const override { return "1.1.0"; }
 
     nlohmann::json serialize(thor_file::TarWriter& archiveWriter,
                              Stream stream,
@@ -72,7 +71,7 @@ class Embedding : public TrainableLayer {
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
         for (const RaggedTensor& ragged : raggedFeatureInputs) {
-            if (inputTensor == ragged.getOffsets())
+            if (inputTensor == ragged.getRowPartitionToken())
                 return ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT;
         }
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);

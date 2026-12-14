@@ -78,38 +78,22 @@ json ASGD::architectureJson() const {
     return j;
 }
 
-json ASGD::serialize(thor_file::TarWriter& archiveWriter,
+json ASGD::serialize(thor_file::TarWriter &archiveWriter,
                      Stream stream,
                      shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
                      std::string filenamePrefix,
                      bool saveOptimizerState) const {
-    (void)stream;
-    json j = architectureJson();
-
+    json j = Optimizer::serialize(archiveWriter, stream, physicalOptimizer, filenamePrefix, saveOptimizerState);
     if (saveOptimizerState) {
-        THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
-        THOR_THROW_IF_FALSE(!filenamePrefix.empty());
-
-        string optimizerName = filenamePrefix + "_asgd";
-        string averagedWeightsFile = optimizerName + "_averaged_weights.tensor";
-        j["averaged_weights_tensor"] = averagedWeightsFile;
-
         shared_ptr<ThorImplementation::ASGD> physicalASGD = dynamic_pointer_cast<ThorImplementation::ASGD>(physicalOptimizer);
         THOR_THROW_IF_FALSE(physicalASGD != nullptr);
-        optional<ThorImplementation::Tensor> averagedWeights = physicalASGD->getParameter("averaged_weights")->getStorage();
-        if (averagedWeights.has_value())
-            archiveWriter.addArchiveFile(averagedWeightsFile, averagedWeights.value());
-
+        // The step count the updates have reached (the architecture's t is the one they started from).
         j["t"] = physicalASGD->getT();
     }
-
-    if (saveOptimizerState)
-        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
-shared_ptr<Optimizer> ASGD::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    (void)network;
+shared_ptr<Optimizer> ASGD::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j) {
     if (j.at("optimizer_type").get<string>() != "asgd")
         throw runtime_error("Optimizer type mismatch in ASGD::deserialize: " + j.at("optimizer_type").get<string>());
     if (j.at("version").get<string>() != "1.0.0")
@@ -123,52 +107,16 @@ shared_ptr<Optimizer> ASGD::deserialize(shared_ptr<thor_file::TarReader>& archiv
     float t0 = j.at("t0").get<float>();
     float weightDecay = j.at("weight_decay").get<float>();
 
-    optional<string> averagedWeightsFile;
-    if (j.contains("averaged_weights_tensor"))
-        averagedWeightsFile = j.at("averaged_weights_tensor").get<string>();
-
     ASGD asgd(originalId);
-    asgd.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
+    asgd.readStateStorageOptionsJson(j);
     asgd.t = t;
     asgd.alpha = alpha;
     asgd.lambd = lambd;
     asgd.power = power;
     asgd.t0 = t0;
     asgd.weightDecay = weightDecay;
-    asgd.archiveReader = archiveReader;
-    asgd.averagedWeightsFile = averagedWeightsFile;
+    asgd.readSavedStateFiles(j, archiveReader);
     return asgd.clone();
-}
-
-vector<Event> ASGD::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                               bool isFirstStamp,
-                               shared_ptr<ThorImplementation::Optimizer> sisterPhysicalOptimizer,
-                               optional<Event> sisterOptimizerLoadedEvent) {
-    shared_ptr<ThorImplementation::ASGD> physicalASGD = dynamic_pointer_cast<ThorImplementation::ASGD>(physicalOptimizer);
-    THOR_THROW_IF_FALSE(physicalASGD != nullptr);
-
-    ThorImplementation::Tensor averagedWeights = physicalASGD->getParameter("averaged_weights")->getStorage().value();
-    Stream stream = physicalASGD->getGradientUpdateStream();
-
-    if (!isFirstStamp) {
-        THOR_THROW_IF_FALSE(sisterPhysicalOptimizer != nullptr);
-        if (sisterOptimizerLoadedEvent.has_value())
-            stream.waitEvent(sisterOptimizerLoadedEvent.value());
-        shared_ptr<ThorImplementation::ASGD> sisterPhysicalASGD = dynamic_pointer_cast<ThorImplementation::ASGD>(sisterPhysicalOptimizer);
-        THOR_THROW_IF_FALSE(sisterPhysicalASGD != nullptr);
-        THOR_THROW_IF_FALSE(sisterPhysicalASGD->getParameter("averaged_weights")->getStorage().has_value());
-        averagedWeights.copyFromAsync(sisterPhysicalASGD->getParameter("averaged_weights")->getStorage().value(), stream);
-    } else if (averagedWeightsFile.has_value() && !shouldInitializeStateAsNew()) {
-        THOR_THROW_IF_FALSE(archiveReader != nullptr);
-        archiveReader->registerReadRequest(averagedWeightsFile.value(), averagedWeights);
-
-        archiveReader = nullptr;
-        averagedWeightsFile.reset();
-    } else {
-        averagedWeights.memsetAsync(stream, 0);
-    }
-
-    return {stream.putEvent(false, true)};
 }
 
 }  // namespace Thor

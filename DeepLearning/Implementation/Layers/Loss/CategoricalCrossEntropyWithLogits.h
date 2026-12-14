@@ -76,9 +76,6 @@ class CategoricalCrossEntropyWithLogits : public Loss {
     [[nodiscard]] uint64_t validRowsThisBatch() const;
     [[nodiscard]] bool usesRaggedActiveCount() const { return raggedBatchSize.has_value(); }
     [[nodiscard]] uint32_t resolveRaggedValidExampleCount(uint32_t validExampleCount) const;
-    // The active rows of the examples before validExamples (0: all), from the published host partition; nullopt
-    // where it is not published or does not fit the capacity.
-    [[nodiscard]] std::optional<uint64_t> publishedActiveRows(uint64_t validExamples) const;
 
     uint64_t numRows = 0;
     uint32_t numClasses = 0;

@@ -87,8 +87,7 @@ ThorImplementation::DynamicExpression makeMapeGradientExpression(DataType predic
     ThorImplementation::Expression gradient = signOf(effectiveDiff) * ThorImplementation::Expression(100.0f) / effectiveLabels.abs();
     gradient = gradient.clamp(-kMaxMagnitude, kMaxMagnitude);
     gradient = ThorImplementation::Expression::where(originalDiff == zero, zero, gradient);
-    gradient = (gradient * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-                   .withOutputDType(predictionsDataType);
+    gradient = gradient.withOutputDType(predictionsDataType);
     ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
         ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -114,7 +113,6 @@ void MAPE::buildSupportLayersAndAddToNetwork() {
                                         .predictionsName(kPredictionsName)
                                         .labelsName(kLabelsName)
                                         .lossName(kLossName)
-                                        .gradientName(kGradientName)
                                         .lossDataType(lossDataType)
                                         .lossWeight(lossWeight.value_or(1.0f))
                                         .build();
@@ -155,7 +153,6 @@ void MAPE::buildSupportLayersAndAddToNetwork() {
                              .predictionsName(kPredictionsName)
                              .labelsName(kLabelsName)
                              .lossName(kLossName)
-                             .gradientName(kGradientName)
                              .lossDataType(lossDataType)
                              .lossWeight(lossWeight.value_or(1.0f))
                              .reportsRawLoss()
@@ -170,9 +167,9 @@ json MAPE::architectureJson() const {
     j["layer_type"] = "mape";
     j["loss_shape"] = lossShape;
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }

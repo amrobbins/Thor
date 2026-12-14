@@ -3,8 +3,12 @@
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "DeepLearning/Implementation/Data/FileDatasetRuntimeAccess.h"
+#include "Utilities/Common/SynchronizationDiagnostics.h"
+#include "Utilities/Common/NotifiedWait.h"
 
+#include <exception>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -268,12 +272,7 @@ Batch IndexedNamedBatchSession::acquireBatch(ExampleType exampleType, uint64_t &
             // A session normally remains alive through BatchLease ownership. If
             // teardown has already broken that relationship, still keep host
             // buffers alive until all asynchronous input copies have completed.
-            try {
-                for (Event &event : consumedEvents) {
-                    event.synchronize();
-                }
-            } catch (...) {
-            }
+            Event::synchronizeEachNoThrow(consumedEvents);
         });
     addBatchSourceResource(batch, std::move(fieldNames), std::move(sourceOwner));
     return batch;
@@ -390,34 +389,35 @@ void IndexedNamedBatchSession::enqueueReturnedBuffers(
                 assembler->returnBuffers(*tensors, *raggedTensors);
             }
         } catch (...) {
-            if (recyclerFailure == nullptr) {
-                recyclerFailure = std::current_exception();
-            }
+            recordRecyclerFailureLocked(std::current_exception());
         }
         return;
     }
 
+    // Built first so it stays ours if the push throws: a deque push that throws has no effect.
+    PendingReturnedBuffers entry{exampleType, std::move(tensors), std::move(raggedTensors), std::move(consumedEvents)};
+    std::exception_ptr requeueFailure;
     try {
         std::lock_guard<std::mutex> guard(recyclerMutex);
+#ifdef THOR_DEBUG
+        if (ThorImplementation::detail::takeInjectedBatchRequeueFailureForTests()) throw std::bad_alloc();
+#endif
         if (!recyclerStopping) {
-            pendingReturnedBuffers.push_back(PendingReturnedBuffers{
-                exampleType,
-                tensors,
-                raggedTensors,
-                consumedEvents});
+            pendingReturnedBuffers.push_back(std::move(entry));
             recyclerNotEmpty.notify_one();
             return;
         }
     } catch (...) {
+        requeueFailure = std::current_exception();
     }
 
-    // The recycler is already shutting down. Do not destroy host source
-    // tensors until outstanding asynchronous copies have stopped reading them.
-    try {
-        for (Event &event : consumedEvents) {
-            event.synchronize();
-        }
-    } catch (...) {
+    // The recycler is shutting down, or requeuing failed (the queue allocates). Do not destroy the host source tensors
+    // until outstanding asynchronous copies have stopped reading them.
+    Event::synchronizeEachNoThrow(entry.consumedEvents);
+    if (requeueFailure != nullptr) {
+        // The buffers never get back to their assembler, so fail the session rather than leave an acquire waiting.
+        std::lock_guard<std::mutex> guard(recyclerMutex);
+        recordRecyclerFailureLocked(requeueFailure);
     }
 }
 
@@ -426,7 +426,7 @@ void IndexedNamedBatchSession::recyclerMain() noexcept {
         PendingReturnedBuffers pending;
         {
             std::unique_lock<std::mutex> lock(recyclerMutex);
-            recyclerNotEmpty.wait(lock, [&] {
+            ThorImplementation::waitForNotification(recyclerNotEmpty, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&] {
                 return recyclerStopping || !pendingReturnedBuffers.empty();
             });
             if (pendingReturnedBuffers.empty()) {
@@ -448,9 +448,23 @@ void IndexedNamedBatchSession::recyclerMain() noexcept {
             }
         } catch (...) {
             std::lock_guard<std::mutex> guard(recyclerMutex);
-            if (recyclerFailure == nullptr) {
-                recyclerFailure = std::current_exception();
-            }
+            recordRecyclerFailureLocked(std::current_exception());
+        }
+    }
+}
+
+// Called with recyclerMutex held. Keeps the first failure for acquireBatch to throw, and fails the assemblers too: buffers
+// that were not returned never will be, so an acquire already waiting on an assembler for them must wake and throw.
+void IndexedNamedBatchSession::recordRecyclerFailureLocked(std::exception_ptr failure) noexcept {
+    if (recyclerFailure == nullptr) {
+        recyclerFailure = failure;
+    }
+    if (recyclerStopping) {
+        return;  // cancel() is tearing the assemblers down; nothing waits on them.
+    }
+    for (IndexedBatchAssembler *assembler : {trainAssembler.get(), validateAssembler.get(), testAssembler.get()}) {
+        if (assembler != nullptr) {
+            assembler->fail(failure);
         }
     }
 }

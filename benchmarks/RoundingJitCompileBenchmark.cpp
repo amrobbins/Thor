@@ -1,12 +1,12 @@
-// What Utilities/Common/Rounding.h (included by every JIT kernel with a narrow float since 1744, as "thor/Rounding.h")
+// What Utilities/Common/Rounding.h (included by every JIT kernel with a narrow float, as "thor/Rounding.h")
 // costs a JIT compile. Every compile goes through EquationCompiler, as a fused kernel's does: compileToLtoIr (NVRTC,
 // with the embedded header) then linkToCubin (nvJitLink). NVRTC keeps no cache, so each sample is a full compile.
 //
 // Part 1, the header alone: one small FP32 -> FP16 kernel, compiled with
-//   fp16                 #include <cuda_fp16.h> and __float2half_rn   (what an FP16-only kernel included before 1744)
+//   fp16                 #include <cuda_fp16.h> and __float2half_rn   (what an FP16-only kernel would include without the header)
 //   all_types            + <cuda_bf16.h> and <cuda_fp8.h>
-//   rounding_fp16        thor/Rounding.h with only its FP16 section selected (what the emitters write since 1753)
-//   rounding_everything  thor/Rounding.h with every section (what the emitters wrote from 1744 to 1752)
+//   rounding_fp16        thor/Rounding.h with only its FP16 section selected (what the emitters write)
+//   rounding_everything  thor/Rounding.h with every section
 //   rounding_all_forms   every section, calling every family the emitters use (pairs, FP8, stochastic)
 // rounding_fp16 - fp16 is what the header adds to an FP16-only kernel now; rounding_everything - all_types is the
 // header's own text when every section is parsed.

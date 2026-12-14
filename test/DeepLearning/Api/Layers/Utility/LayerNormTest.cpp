@@ -86,7 +86,7 @@ TEST(UtilityApiLayers, RaggedLayerNormBuildsAndPreservesCanonicalPartition) {
     ASSERT_TRUE(layer.getRaggedFeatureOutput().has_value());
     const RaggedTensor output = layer.getRaggedFeatureOutput().value();
     EXPECT_EQ(output.getValues().getDimensions(), (vector<uint64_t>{7, 4}));
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_TRUE(layer.outputTensorDimensionsIncludeBatch(output.getValues()));
     EXPECT_EQ(output.getMaxValuesPerRow(), input.getMaxValuesPerRow());
     EXPECT_TRUE(output.sharesPartitionWith(input));

@@ -11,7 +11,7 @@ def test_ragged_tensor_wraps_logical_values_and_canonical_partition_token():
     ragged = thor.RaggedTensor(values, token, max_values_per_row=4)
 
     assert ragged.values == values
-    assert ragged.offsets == token
+    assert ragged.row_partition_token == token
     assert ragged.row_partition_token == token
     assert ragged.values_data_type == thor.DataType.fp16
     assert ragged.offsets_data_type == thor.DataType.uint64
@@ -29,7 +29,7 @@ def test_ragged_tensor_explicit_m_supports_multidimensional_trailing_values():
         max_values_per_row=5,
     )
     assert ragged.values.get_dimensions() == [5, 2, 3]
-    assert ragged.offsets.get_dimensions() == [1]
+    assert ragged.row_partition_token.get_dimensions() == [1]
     assert ragged.trailing_dimensions == [2, 3]
     assert ragged.max_values_per_row == 5
 

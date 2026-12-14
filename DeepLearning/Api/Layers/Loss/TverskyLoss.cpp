@@ -16,7 +16,6 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 constexpr double kOverlapEpsilon = 1.0e-7;
 
 void validateLabelsDType(DataType dtype) {
@@ -104,27 +103,6 @@ ThorImplementation::DynamicExpression makeTverskyLossExpression(DataType lossDat
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeTverskyGradientExpression(DataType predictionsDataType,
-                                                                    float alpha,
-                                                                    float beta,
-                                                                    float smooth,
-                                                                    const std::vector<uint64_t>& spatialReductionAxes) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-
-    TverskyTerms terms = makeTverskyTerms(predictions, labels, alpha, beta, smooth, spatialReductionAxes, {});
-    ThorImplementation::Expression gradient =
-        (((terms.numerator * terms.denominatorDerivative) - (labels * terms.denominator)) / (terms.denominator * terms.denominator) *
-         ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void TverskyLoss::buildSupportLayersAndAddToNetwork() {
@@ -141,13 +119,11 @@ void TverskyLoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawLoss = CustomLoss::Builder()
                              .network(*network)
                              .lossExpression(makeTverskyLossExpression(lossDataType, alpha, beta, smooth, spatialReductionAxes, lossSqueezeAxes))
-                             .gradientExpression(makeTverskyGradientExpression(predictionsTensor.getDataType(), alpha, beta, smooth, spatialReductionAxes))
                              .predictions(predictionsTensor)
                              .labels(labelsTensor)
                              .predictionsName(kPredictionsName)
                              .labelsName(kLabelsName)
                              .lossName(kLossName)
-                             .gradientName(kGradientName)
                              .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                              .reportsRawLoss()
@@ -183,9 +159,9 @@ void TverskyLoss::deserialize(const json& j, Network* network) {
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.alpha = j.value("alpha", 0.5f);
-    loss.beta = j.value("beta", 0.5f);
-    loss.smooth = j.value("smooth", 1.0f);
+    loss.alpha = j.at("alpha").get<float>();
+    loss.beta = j.at("beta").get<float>();
+    loss.smooth = j.at("smooth").get<float>();
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;
     loss.network = network;

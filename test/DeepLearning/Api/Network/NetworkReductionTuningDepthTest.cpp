@@ -47,10 +47,8 @@ uint64_t placeFp8SumNetwork(uint64_t width, std::optional<Depth> depth) {
     NetworkOutput::Builder().network(network).name("sum").inputTensor(sum.getMetric()).dataType(DataType::FP32).build();
 
     const uint64_t before = contestsSoFar();
-    std::vector<Event> initializationDone;
     std::shared_ptr<PlacedNetwork> placed =
-        network.place(/*batchSize=*/4, initializationDone, /*inferenceOnly=*/true, std::vector<int32_t>{0}, 1);
-    for (Event& event : initializationDone) event.synchronize();
+        network.place(/*batchSize=*/4, /*inferenceOnly=*/true, std::vector<int32_t>{0}, 1);
     EXPECT_NE(placed, nullptr);
     return contestsSoFar() - before;
 }

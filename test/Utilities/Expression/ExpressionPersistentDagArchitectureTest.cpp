@@ -449,13 +449,6 @@ uint64_t persistentDagTensorNumel(const Impl::Tensor& tensor) {
     return numel;
 }
 
-void persistentDagSynchronizeEvents(std::vector<Event>& events) {
-    for (Event& event : events) {
-        event.synchronize();
-    }
-    events.clear();
-}
-
 void persistentDagFillFp32Tensor(Impl::Tensor& tensor, float value) {
     ASSERT_EQ(tensor.getPlacement(), persistentDagCpuPlacement);
     ASSERT_EQ(tensor.getDataType(), DataType::FP32);
@@ -578,10 +571,8 @@ PersistentDagPlacedCustomLayerFixture placePersistentDagSingleCustomLayerNetwork
                                                                  const Api::NetworkOutput& api_output,
                                                                  const ApiLayer& api_layer,
                                                                  uint32_t batch_size) {
-    std::vector<Event> init_done_events;
     PersistentDagPlacedCustomLayerFixture fixture;
-    fixture.placed_network = network.place(batch_size, init_done_events, false);
-    persistentDagSynchronizeEvents(init_done_events);
+    fixture.placed_network = network.place(batch_size, false);
     EXPECT_NE(fixture.placed_network, nullptr);
     if (!fixture.placed_network) {
         return fixture;
@@ -2060,7 +2051,7 @@ TEST(ExpressionPersistentDagInvariant, LogicalFlopsDoNotDoubleCountSharedAuthore
         << "A shared authored DAG node is one logical operation even when multiple consumers reuse it.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3aLogicalBytesCountAuthoredOperationsBeforeStageLocalCse) {
+TEST(ExpressionPersistentDagInvariant, LogicalBytesCountAuthoredOperationsBeforeStageLocalCse) {
     const Expression x = Expression::input("logical_bytes_cse_x", DataType::FP32, DataType::FP32);
     const Expression a = x.sin().exp();
     const Expression b = x.sin().cos();
@@ -2094,7 +2085,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3aLogicalBytesCountAuthoredOperationsB
         << "Two authored SIN operations each logically read x and write their result; EXP and COS each read/write once.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3aLogicalBytesDoNotDoubleCountSharedAuthoredDagAncestry) {
+TEST(ExpressionPersistentDagInvariant, LogicalBytesDoNotDoubleCountSharedAuthoredDagAncestry) {
     const Expression x = Expression::input("logical_bytes_shared_x", DataType::FP32, DataType::FP32);
     const Expression shared = x.sin();
     const Expression a = shared.exp();
@@ -2117,7 +2108,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3aLogicalBytesDoNotDoubleCountSharedAu
         << "One authored shared SIN is one logical read/write even though EXP and COS both consume its result.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3aPureStructuralViewAddsNoLogicalBytes) {
+TEST(ExpressionPersistentDagInvariant, PureStructuralViewAddsNoLogicalBytes) {
     const Expression x = Expression::input("logical_bytes_view_x", DataType::FP32, DataType::FP32);
     const Expression y = x.reshape({8, 8}).sin();
 
@@ -2137,7 +2128,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3aPureStructuralViewAddsNoLogicalBytes
         << "RESHAPE is a logical alias; only SIN's tensor read and tensor result write count.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3aExplicitBroadcastAliasMatchesImplicitBroadcastLogicalBytes) {
+TEST(ExpressionPersistentDagInvariant, ExplicitBroadcastAliasMatchesImplicitBroadcastLogicalBytes) {
     auto logical_bytes = [](bool explicit_broadcast) {
         const Expression x = Expression::input("logical_bytes_broadcast_x", DataType::FP32, DataType::FP32);
         const Expression bias = Expression::input("logical_bytes_broadcast_bias", DataType::FP32, DataType::FP32);
@@ -2152,7 +2143,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3aExplicitBroadcastAliasMatchesImplici
                 return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
             });
         if (fused_stage_it == plan.stages.end()) {
-            throw std::runtime_error("Expected fused stage in LWA-3A broadcast accounting test.");
+            throw std::runtime_error("Expected fused stage in broadcast accounting test.");
         }
 
         std::vector<std::vector<uint64_t>> input_dims(fused_stage_it->expr.inputs.size());
@@ -2162,7 +2153,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3aExplicitBroadcastAliasMatchesImplici
             } else if (input.name == "logical_bytes_broadcast_bias") {
                 input_dims.at(input.slot) = {8};
             } else {
-                throw std::runtime_error("Unexpected input in LWA-3A broadcast accounting test: " + input.name);
+                throw std::runtime_error("Unexpected input in broadcast accounting test: " + input.name);
             }
         }
         return detail::fusedStageLogicalWorkForTests(*fused_stage_it, input_dims).bytes;
@@ -2174,7 +2165,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3aExplicitBroadcastAliasMatchesImplici
         << "Explicit zero-copy BROADCAST_TO must not inflate logical bytes relative to equivalent implicit broadcasting.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3aLogicalBytesScaleWithTensorStorageDType) {
+TEST(ExpressionPersistentDagInvariant, LogicalBytesScaleWithTensorStorageDType) {
     auto logical_bytes_for_dtype = [](DataType dtype) {
         const Expression x = Expression::input("logical_bytes_dtype_x", DataType::FP32, dtype);
         const Expression y = x.sin() + x.cos();
@@ -2186,7 +2177,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3aLogicalBytesScaleWithTensorStorageDT
                 return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
             });
         if (fused_stage_it == plan.stages.end()) {
-            throw std::runtime_error("Expected fused stage in LWA-3A dtype accounting test.");
+            throw std::runtime_error("Expected fused stage in dtype accounting test.");
         }
         constexpr uint64_t element_count = 64;
         return detail::fusedStageLogicalWorkForTests(*fused_stage_it, {{element_count}}).bytes;
@@ -2200,8 +2191,8 @@ TEST(ExpressionPersistentDagInvariant, Lwa3aLogicalBytesScaleWithTensorStorageDT
     EXPECT_EQ(logical_bytes_for_dtype(DataType::BF16), element_count * 2u * 7u);
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3bReductionLogicalBytesAreInputReadPlusResultWrite) {
-    const Expression x = Expression::input("lwa3b_reduction_x", DataType::FP32, DataType::FP32);
+TEST(ExpressionPersistentDagInvariant, ReductionLogicalBytesAreInputReadPlusResultWrite) {
+    const Expression x = Expression::input("bytes_reduction_x", DataType::FP32, DataType::FP32);
     PhysicalOutputs physical = Expression::outputs({{"y", x.reduce_sum({1}, {}, DataType::FP32)}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
 
@@ -2221,9 +2212,9 @@ TEST(ExpressionPersistentDagInvariant, Lwa3bReductionLogicalBytesAreInputReadPlu
         << "A dense reduction logically reads its input tensor once and writes its reduced result once.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3bMatmulLogicalBytesCountOperandsAndDeclaredResultNotKernelWorkspace) {
-    const Expression lhs = Expression::input("lwa3b_matmul_lhs", DataType::FP32, DataType::FP32);
-    const Expression rhs = Expression::input("lwa3b_matmul_rhs", DataType::FP32, DataType::FP32);
+TEST(ExpressionPersistentDagInvariant, MatmulLogicalBytesCountOperandsAndDeclaredResultNotKernelWorkspace) {
+    const Expression lhs = Expression::input("bytes_matmul_lhs", DataType::FP32, DataType::FP32);
+    const Expression rhs = Expression::input("bytes_matmul_rhs", DataType::FP32, DataType::FP32);
     PhysicalOutputs physical =
         Expression::outputs({{"y", Expression::matmul(lhs, rhs, false, false, DataType::FP32, DataType::FP32)}})
             .physicalOutputs();
@@ -2246,9 +2237,9 @@ TEST(ExpressionPersistentDagInvariant, Lwa3bMatmulLogicalBytesCountOperandsAndDe
         << "Logical matmul bytes are A+B reads plus C write; cuBLASLt workspace/tiling/cache traffic is not model work.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa6ComputeHeavyMatmulHasHigherLogicalArithmeticIntensityThanPointwiseAdd) {
-    const Expression lhs = Expression::input("lwa6_intensity_lhs", DataType::FP32, DataType::FP32);
-    const Expression rhs = Expression::input("lwa6_intensity_rhs", DataType::FP32, DataType::FP32);
+TEST(ExpressionPersistentDagInvariant, ComputeHeavyMatmulHasHigherLogicalArithmeticIntensityThanPointwiseAdd) {
+    const Expression lhs = Expression::input("intensity_lhs", DataType::FP32, DataType::FP32);
+    const Expression rhs = Expression::input("intensity_rhs", DataType::FP32, DataType::FP32);
     PhysicalOutputs matmul_physical =
         Expression::outputs({{"y", Expression::matmul(lhs, rhs, false, false, DataType::FP32, DataType::FP32)}})
             .physicalOutputs();
@@ -2266,7 +2257,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa6ComputeHeavyMatmulHasHigherLogicalAri
     const LogicalWorkCount matmul_work = detail::dedicatedStageLogicalWorkForTests(
         matmul_stage, {{128, 128}, {128, 128}}, {DataType::FP32, DataType::FP32});
 
-    const Expression x = Expression::input("lwa6_intensity_pointwise_x", DataType::FP32, DataType::FP32);
+    const Expression x = Expression::input("intensity_pointwise_x", DataType::FP32, DataType::FP32);
     PhysicalOutputs pointwise_physical = Expression::outputs({{"y", x + x}}).physicalOutputs();
     resolveOutputsDTypesInPlace(pointwise_physical, {DataType::FP32});
     detail::EquationCompilerPlanForTests pointwise_plan = detail::planEquationCompilerForTests(pointwise_physical);
@@ -2290,7 +2281,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa6ComputeHeavyMatmulHasHigherLogicalAri
     EXPECT_GT(matmul_intensity, pointwise_intensity);
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3bEmbeddingLookupCountsSelectedRowsNotWholeParameterTable) {
+TEST(ExpressionPersistentDagInvariant, EmbeddingLookupCountsSelectedRowsNotWholeParameterTable) {
     auto compiled = std::make_shared<CompiledEmbeddingLookup>();
     compiled->index_dtype = DataType::UINT32;
     compiled->weights_dtype = DataType::FP32;
@@ -2310,9 +2301,9 @@ TEST(ExpressionPersistentDagInvariant, Lwa3bEmbeddingLookupCountsSelectedRowsNot
         << "Embedding lookup charges indices, selected rows, and result writes; unused vocabulary capacity is not logical traffic.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3bDenseRmsNormExcludesWorkspaceAndRetainedBackendStatistics) {
-    const Expression x = Expression::input("lwa3b_rms_x", DataType::FP32, DataType::FP32);
-    const Expression scale = Expression::input("lwa3b_rms_scale", DataType::FP32, DataType::FP32);
+TEST(ExpressionPersistentDagInvariant, DenseRmsNormExcludesWorkspaceAndRetainedBackendStatistics) {
+    const Expression x = Expression::input("bytes_rms_x", DataType::FP32, DataType::FP32);
+    const Expression scale = Expression::input("bytes_rms_scale", DataType::FP32, DataType::FP32);
     PhysicalOutputs physical =
         Expression::outputs({{"y", Expression::rmsNorm(x, scale, 4, 1.0e-5, DataType::FP32, DataType::FP32)}})
             .physicalOutputs();
@@ -2335,7 +2326,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3bDenseRmsNormExcludesWorkspaceAndReta
 }
 
 
-TEST(ExpressionPersistentDagInvariant, Lwa3bRmsNormBackwardCountsSemanticOperandsAndRequestedGradients) {
+TEST(ExpressionPersistentDagInvariant, RmsNormBackwardCountsSemanticOperandsAndRequestedGradients) {
     auto compiled = std::make_shared<CompiledRmsNormBackward>();
     compiled->normalized_feature_count = 4;
     compiled->input_dtype = DataType::FP16;
@@ -2366,7 +2357,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3bRmsNormBackwardCountsSemanticOperand
         << "Backward logically reads x/scale/dY and writes requested dX/dScale; retained inv-variance is backend state.";
 }
 
-TEST(ExpressionPersistentDagInvariant, Lwa3bRuntimeActiveRaggedDedicatedStageDefersBytesUntilLwa4) {
+TEST(ExpressionPersistentDagInvariant, RuntimeActiveRaggedDedicatedStageDefersBytesToRuntimeAccounting) {
     auto compiled_rms = std::make_shared<CompiledRmsNorm>();
     compiled_rms->normalized_feature_count = 4;
     compiled_rms->packed_row_capacity = 8;
@@ -2387,7 +2378,7 @@ TEST(ExpressionPersistentDagInvariant, Lwa3bRuntimeActiveRaggedDedicatedStageDef
         {{64, 4}, {4}, {9}},
         {DataType::FP16, DataType::FP32, DataType::UINT32});
     EXPECT_EQ(work.bytes, 0u)
-        << "LWA-3B must not substitute packed capacity for runtime-active ragged logical bytes; LWA-4 supplies that extent.";
+        << "Fixed-shape accounting must not substitute packed capacity for runtime-active ragged logical bytes; the runtime accounting supplies that extent.";
 }
 
 // PERSISTENT-DAG INVARIANT:

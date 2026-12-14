@@ -56,12 +56,6 @@ uint64_t tensorNumel(const Impl::Tensor& tensor) {
     return numel;
 }
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 void writeCpuTensor(Impl::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensorNumel(tensor), values.size());
@@ -241,10 +235,8 @@ PlacedAttentionFixture placeSingleAttentionNetwork(Api::Network& network,
                                                    const Api::Attention& apiAttention,
                                                    uint32_t batchSize,
                                                    bool inferenceOnly) {
-    vector<Event> initDoneEvents;
     PlacedAttentionFixture fixture;
-    fixture.placedNetwork = network.place(batchSize, initDoneEvents, inferenceOnly);
-    synchronizeEvents(initDoneEvents);
+    fixture.placedNetwork = network.place(batchSize, inferenceOnly);
     EXPECT_NE(fixture.placedNetwork, nullptr);
     fixture.stampedNetwork = &fixture.placedNetwork->getStampedNetwork(0);
 
@@ -1158,9 +1150,7 @@ RaggedAttentionPoisonTrainingResult runRaggedQueryAttentionPoisonTrainingCase(
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     if (placed == nullptr) throw runtime_error("Ragged Attention poison training case failed to place network.");
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
 
@@ -1511,9 +1501,7 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     placedNetwork->setTrainingDropoutEnabled(trainingDropoutEnabled);
     require(placedNetwork->getNumTrainingDropoutControllableLayers() == 1,
             "Residual attention test expected one training-dropout-controllable physical layer.");
@@ -1558,7 +1546,7 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
     stream.synchronize();
 
 #ifdef THOR_DEBUG
-    // AB0 execution accounting starts after placement/initialization so it measures only
+    // Execution accounting starts after placement/initialization so it measures only
     // the one logical Attention operation exercised by this training batch.
     Impl::CudnnScaledDotProductAttention::resetTestExecutionCounters();
 #endif
@@ -1584,9 +1572,9 @@ ResidualAttentionTrainingResult runResidualAttentionTrainingCase(const string& n
         physicalAttention->getTrainingExecutionContract().activeTrainingVariant();
     const Impl::AttentionNativeExecutionVariantPlans& nativeVariant =
         physicalAttention->getNativeExecutionPlans().at(0, activeVariant);
-    require(nativeVariant.hasBackward(), "A3 expected Attention to own a stamped native shared backward plan.");
+    require(nativeVariant.hasBackward(), "Expected Attention to own a stamped native shared backward plan.");
     require(nativeVariant.hasRetainedForward() && nativeVariant.retained_forward->forward_state != nullptr,
-            "A4 expected Attention native backward ownership to retain the real forward state.");
+            "Expected Attention native backward ownership to retain the real forward state.");
     result.nativeRetainedForwardStateId =
         reinterpret_cast<uintptr_t>(nativeVariant.retained_forward->forward_state.get());
     result.nativeBackwardStageKinds = nativeVariant.backward->stageKindNames();
@@ -1690,7 +1678,7 @@ void expectResidualAttentionTrainingMatchesUnfused(bool crossAttention, bool cen
 
 }  // namespace
 
-TEST(AttentionApi, A1NativeTrainingExecutionContractForbidsReplay) {
+TEST(AttentionApi, NativeTrainingExecutionContractForbidsReplay) {
     using Contract = Impl::AttentionTrainingExecutionContract;
 
     EXPECT_FALSE(Contract::kForwardReplayAllowed);
@@ -1711,12 +1699,12 @@ TEST(AttentionApi, A1NativeTrainingExecutionContractForbidsReplay) {
     EXPECT_EQ(noDeterministicVariant.activeTrainingVariant(), Impl::kPrimaryDynamicExpressionVariant);
 }
 
-TEST(AttentionApi, A2RealForwardRetainsExactQkvoAndStatsWithoutRestamping) {
+TEST(AttentionApi, RealForwardRetainsExactQkvoAndStatsWithoutRestamping) {
     constexpr uint32_t batchSize = 2;
     constexpr uint64_t sequenceLength = 3;
     constexpr uint64_t features = 16;
 
-    Api::Network network("attention_api_a2_retained_real_forward_values");
+    Api::Network network("attention_api_retained_real_forward_values");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("tokens")
@@ -1743,9 +1731,7 @@ TEST(AttentionApi, A2RealForwardRetainsExactQkvoAndStatsWithoutRestamping) {
                                     .dataType(DataType::FP16)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalInput =
@@ -1849,9 +1835,9 @@ TEST(AttentionApi, A2RealForwardRetainsExactQkvoAndStatsWithoutRestamping) {
 #endif
 }
 
-TEST(AttentionApi, A2InferenceForwardDoesNotAllocateBackwardRetentionState) {
+TEST(AttentionApi, InferenceForwardDoesNotAllocateBackwardRetentionState) {
     constexpr uint32_t batchSize = 2;
-    Api::Network network("attention_api_a2_inference_has_no_retained_backward_state");
+    Api::Network network("attention_api_inference_has_no_retained_backward_state");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("tokens")
@@ -1874,9 +1860,7 @@ TEST(AttentionApi, A2InferenceForwardDoesNotAllocateBackwardRetentionState) {
                                     .dataType(DataType::FP16)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalAttention =
@@ -1945,7 +1929,7 @@ TEST(AttentionApi, AcceptsIndependentQueryKeyValueSourcesAndProjectionWidths) {
     EXPECT_EQ(attention.getFeatureOutput()->getDimensions(), (std::vector<uint64_t>{5, 40}));
 
     const nlohmann::json arch = attention.architectureJson();
-    EXPECT_EQ(arch.at("version").get<std::string>(), "2.0.0");
+    EXPECT_EQ(arch.at("version").get<std::string>(), "1.0.0");
     EXPECT_EQ(arch.at("query_input").at("dimensions"), nlohmann::json::array({5, 32}));
     EXPECT_EQ(arch.at("key_input").at("dimensions"), nlohmann::json::array({7, 48}));
     EXPECT_EQ(arch.at("value_input").at("dimensions"), nlohmann::json::array({7, 24}));
@@ -2010,7 +1994,7 @@ TEST(AttentionApi, FirstClassResidualSeparatesSdpaAndOutputDropoutConfiguration)
     EXPECT_FALSE(attention.hasEpilogue());
 
     const nlohmann::json architecture = attention.architectureJson();
-    EXPECT_EQ(architecture.at("version").get<std::string>(), "2.0.0");
+    EXPECT_EQ(architecture.at("version").get<std::string>(), "1.0.0");
     EXPECT_FLOAT_EQ(architecture.at("sdpa_dropout_probability").get<float>(), 0.20f);
     EXPECT_FALSE(architecture.contains("dropout_probability") || architecture.contains("dropout_seed") || architecture.contains("dropout_offset"));
     EXPECT_EQ(architecture.at("sdpa_dropout_seed").get<int64_t>(), 11);
@@ -2064,10 +2048,8 @@ TEST(AttentionApi, RaggedResidualStreamFanoutSumsOnlyActiveRows) {
         .dataType(DataType::BF16)
         .build();
 
-    vector<Event> initialization;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(2, initialization, /*inferenceOnly=*/false);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(2, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
-    synchronizeEvents(initialization);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalRivet = stamped.getPhysicalLayerFromApiLayer(rivet.getId());
     ASSERT_NE(physicalRivet, nullptr);
@@ -2106,11 +2088,11 @@ TEST(AttentionApi, FirstClassResidualPreservesRaggedQueryPartition) {
 
     EXPECT_TRUE(attention.getUseResidual());
     ASSERT_TRUE(attention.getRaggedResidualInput().has_value());
-    EXPECT_EQ(attention.getRaggedResidualInput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(attention.getRaggedResidualInput()->getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(attention.getInputNames(),
               (std::vector<std::string>{"query_input", "key_input", "value_input", "query_row_partition", "key_value_row_partition", "residual_input"}));
     ASSERT_TRUE(attention.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(attention.getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(attention.getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(attention.getRaggedFeatureOutput()->getValuesDimensions(), (std::vector<uint64_t>{4, 8}));
 
     Api::RaggedTensor differentPartition = Api::RaggedNetworkInput::Builder()
@@ -2172,9 +2154,9 @@ TEST(AttentionApi, FirstClassResidualAndOutputDropoutDeserializeRoundTrip) {
     EXPECT_EQ(restored->getResidualInput()->getOriginalId(), residual.getFeatureOutput()->getOriginalId());
     EXPECT_EQ(restored->getInputNames(), (std::vector<std::string>{"query_input", "key_input", "value_input", "residual_input"}));
 
-    nlohmann::json falselyLegacy = attention.architectureJson();
-    falselyLegacy["version"] = "1.0.0";
-    EXPECT_THROW(Api::Attention::deserialize(archiveReader, falselyLegacy, &network), std::runtime_error);
+    nlohmann::json wrongVersion = attention.architectureJson();
+    wrongVersion["version"] = "1.1.0";
+    EXPECT_THROW(Api::Attention::deserialize(archiveReader, wrongVersion, &network), std::runtime_error);
 }
 
 TEST(AttentionApi, RejectsInvalidFirstClassResidualAndOutputDropoutConfiguration) {
@@ -2239,28 +2221,6 @@ TEST(AttentionApi, RejectsInvalidFirstClassResidualAndOutputDropoutConfiguration
                      .epilogue(projected)
                      .build(),
                  std::invalid_argument);
-}
-
-TEST(AttentionApi, DeserializeRejectsVersionOneAttentionSourceInterface) {
-    Api::Network network("attention_api_deserialize_rejects_v1_source_interface");
-    Api::NetworkInput input =
-        Api::NetworkInput::Builder().network(network).name("tokens").dimensions({5, 8}).dataType(DataType::BF16).build();
-    Api::Attention attention = Api::Attention::Builder()
-                                   .network(network)
-                                   .queryInput(input.getFeatureOutput().value())
-                                   .keyInput(input.getFeatureOutput().value())
-                                   .valueInput(input.getFeatureOutput().value())
-                                   .numHeads(2)
-                                   .headDim(4)
-                                   .weightsDataType(DataType::BF16)
-                                   .computeDataType(DataType::FP32)
-                                   .outputDataType(DataType::BF16)
-                                   .build();
-
-    nlohmann::json legacyArchitecture = attention.architectureJson();
-    legacyArchitecture["version"] = "1.0.0";
-    std::shared_ptr<thor_file::TarReader> archiveReader;
-    EXPECT_THROW(Api::Attention::deserialize(archiveReader, legacyArchitecture, &network), std::runtime_error);
 }
 
 TEST(AttentionApi, BuildsSelfAttentionWithResidualAddEpilogue) {
@@ -2558,12 +2518,12 @@ TEST(AttentionApi, RaggedQueryDenseKvForwardBackwardAndUpdatesIgnoreInactivePois
     expectRaggedAttentionPoisonTrainingInvariant(/*denseContext=*/true);
 }
 
-TEST(AttentionApi, A3NativeSharedBackwardUsesRetainedForwardAndContainsNoAttentionReplay) {
+TEST(AttentionApi, NativeSharedBackwardUsesRetainedForwardAndContainsNoAttentionReplay) {
     for (const bool crossAttention : {false, true}) {
         SCOPED_TRACE(crossAttention ? "cross attention" : "self attention");
         const ResidualAttentionTrainingResult result = runResidualAttentionTrainingCase(
-            crossAttention ? "attention_api_a3_native_shared_backward_cross"
-                           : "attention_api_a3_native_shared_backward_self",
+            crossAttention ? "attention_api_native_shared_backward_cross"
+                           : "attention_api_native_shared_backward_self",
             true,
             crossAttention,
             0.125f,
@@ -2588,12 +2548,12 @@ TEST(AttentionApi, A3NativeSharedBackwardUsesRetainedForwardAndContainsNoAttenti
     }
 }
 
-TEST(AttentionApi, A4NativeBackwardIsStaticallyOwnedByExactStampedForwardState) {
+TEST(AttentionApi, NativeBackwardIsStaticallyOwnedByExactStampedForwardState) {
     for (const bool crossAttention : {false, true}) {
         SCOPED_TRACE(crossAttention ? "cross attention" : "self attention");
         const ResidualAttentionTrainingResult result = runResidualAttentionTrainingCase(
-            crossAttention ? "attention_api_a4_exact_forward_state_cross"
-                           : "attention_api_a4_exact_forward_state_self",
+            crossAttention ? "attention_api_exact_forward_state_cross"
+                           : "attention_api_exact_forward_state_self",
             true,
             crossAttention,
             0.125f,
@@ -2606,7 +2566,7 @@ TEST(AttentionApi, A4NativeBackwardIsStaticallyOwnedByExactStampedForwardState) 
         ASSERT_TRUE(diagnostic.linked_forward_state);
         EXPECT_EQ(diagnostic.linked_forward_state_id, result.nativeRetainedForwardStateId);
 
-        // A4 deliberately has no generation counters or runtime forward/backward
+        // Native ownership deliberately has no generation counters or runtime forward/backward
         // sequencing protocol. The ownership relationship is established once at
         // stamping: the native backward holds the exact state object retained by
         // its corresponding stamped real forward, and Thor's normal layer schedule
@@ -2617,7 +2577,7 @@ TEST(AttentionApi, A4NativeBackwardIsStaticallyOwnedByExactStampedForwardState) 
     }
 }
 
-TEST(AttentionApi, A4DistinctPlacedAttentionStampsOwnDistinctForwardState) {
+TEST(AttentionApi, DistinctPlacedAttentionStampsOwnDistinctForwardState) {
     struct PlacedAttentionOwner {
         shared_ptr<Api::Network> network;
         shared_ptr<Api::PlacedNetwork> placed;
@@ -2648,7 +2608,7 @@ TEST(AttentionApi, A4DistinctPlacedAttentionStampsOwnDistinctForwardState) {
                                        .sdpaDropout(0.125f, 1234, 5678)
                                        .optimizer(sgd)
                                        .build();
-        // A4 is testing ownership of a stamped training backward, so provide an
+        // This tests ownership of a stamped training backward, so provide an
         // explicit downstream gradient endpoint.  A bare NetworkOutput is forward-only
         // and correctly gives Attention no backward plan to own.
         Api::GradientRivet outputRivet =
@@ -2660,24 +2620,22 @@ TEST(AttentionApi, A4DistinctPlacedAttentionStampsOwnDistinctForwardState) {
                                         .dataType(DataType::FP16)
                                         .build();
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = network->place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-        synchronizeEvents(initDoneEvents);
+        shared_ptr<Api::PlacedNetwork> placed = network->place(batchSize, /*inferenceOnly=*/false);
         Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
         auto physicalAttention =
             dynamic_pointer_cast<Impl::Attention>(stamped.getPhysicalLayerFromApiLayer(attention.getId()));
         if (physicalAttention == nullptr) {
-            throw runtime_error("A4 failed to place physical Attention.");
+            throw runtime_error("Failed to place physical Attention.");
         }
 
         const Impl::AttentionNativeExecutionVariantPlans& variant =
             physicalAttention->getNativeExecutionPlans().at(0, Impl::kPrimaryDynamicExpressionVariant);
         if (!variant.hasRetainedForward() || !variant.hasBackward() || variant.retained_forward->forward_state == nullptr) {
-            throw runtime_error("A4 expected complete native forward/backward ownership for placed Attention.");
+            throw runtime_error("Expected complete native forward/backward ownership for placed Attention.");
         }
         const auto diagnostics = variant.backward->attentionBackwardStateDiagnostics();
         if (diagnostics.size() != 1U || !diagnostics.front().linked_forward_state) {
-            throw runtime_error("A4 expected one native AttentionBackward linked to its real forward state.");
+            throw runtime_error("Expected one native AttentionBackward linked to its real forward state.");
         }
 
         const uintptr_t retainedForwardStateId =
@@ -2692,8 +2650,8 @@ TEST(AttentionApi, A4DistinctPlacedAttentionStampsOwnDistinctForwardState) {
         };
     };
 
-    PlacedAttentionOwner first = placeAttention("attention_api_a4_stamp_state_owner_first");
-    PlacedAttentionOwner second = placeAttention("attention_api_a4_stamp_state_owner_second");
+    PlacedAttentionOwner first = placeAttention("attention_api_stamp_state_owner_first");
+    PlacedAttentionOwner second = placeAttention("attention_api_stamp_state_owner_second");
 
     ASSERT_NE(first.retainedForwardStateId, 0U);
     ASSERT_NE(second.retainedForwardStateId, 0U);
@@ -2702,9 +2660,9 @@ TEST(AttentionApi, A4DistinctPlacedAttentionStampsOwnDistinctForwardState) {
     EXPECT_NE(first.retainedForwardStateId, second.retainedForwardStateId);
 }
 
-TEST(AttentionApi, A3NativeSharedBackwardIgnoresUnusedSavedForwardBindings) {
+TEST(AttentionApi, NativeSharedBackwardIgnoresUnusedSavedForwardBindings) {
     constexpr uint32_t batchSize = 2;
-    Api::Network network("attention_api_a3_unused_saved_forward_binding");
+    Api::Network network("attention_api_unused_saved_forward_binding");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("tokens")
@@ -2732,16 +2690,14 @@ TEST(AttentionApi, A3NativeSharedBackwardIgnoresUnusedSavedForwardBindings) {
                                     .dataType(DataType::FP16)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalAttention =
         dynamic_pointer_cast<Impl::Attention>(stamped.getPhysicalLayerFromApiLayer(attention.getId()));
     ASSERT_NE(physicalAttention, nullptr);
 
     // With Attention's parameters frozen, this native plan only propagates the
-    // downstream gradient to its inputs.  Saved SDPA O is therefore a valid A2
+    // downstream gradient to its inputs.  Saved SDPA O is therefore a valid
     // retained candidate but is not referenced by this differentiated graph.
     // Placement must not pass that unused candidate to FusedEquation::stamp().
     const Impl::AttentionNativeExecutionVariantPlans& variant =
@@ -2752,9 +2708,9 @@ TEST(AttentionApi, A3NativeSharedBackwardIgnoresUnusedSavedForwardBindings) {
     EXPECT_EQ(std::count(kinds.begin(), kinds.end(), "AttentionBackward"), 1);
 }
 
-TEST(AttentionApi, A5NativeSharedBackwardWritesConnectedAndOptimizerGradientsDirectly) {
+TEST(AttentionApi, NativeSharedBackwardWritesConnectedAndOptimizerGradientsDirectly) {
     constexpr uint32_t batchSize = 2;
-    Api::Network network("attention_api_a5_native_gradient_destinations");
+    Api::Network network("attention_api_native_gradient_destinations");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("tokens")
@@ -2784,9 +2740,7 @@ TEST(AttentionApi, A5NativeSharedBackwardWritesConnectedAndOptimizerGradientsDir
                                     .dataType(DataType::FP16)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalAttention =
         dynamic_pointer_cast<Impl::Attention>(stamped.getPhysicalLayerFromApiLayer(attention.getId()));
@@ -2821,21 +2775,20 @@ TEST(AttentionApi, A5NativeSharedBackwardWritesConnectedAndOptimizerGradientsDir
 }
 
 #ifdef THOR_DEBUG
-TEST(AttentionApi, A5TrainingPhysicalAttentionExecutesExactlyOnceForwardAndBackward) {
+TEST(AttentionApi, TrainingPhysicalAttentionExecutesExactlyOnceForwardAndBackward) {
     for (const bool useAdamW : {false, true}) {
         SCOPED_TRACE(useAdamW ? "AdamW optimizer" : "SGD optimizer");
         const ResidualAttentionTrainingResult result = runResidualAttentionTrainingCase(
-            useAdamW ? "attention_api_a5_physical_execution_invariant_adamw"
-                     : "attention_api_a5_physical_execution_invariant_sgd",
+            useAdamW ? "attention_api_physical_execution_invariant_adamw"
+                     : "attention_api_physical_execution_invariant_sgd",
             true,
             false,
             0.0f,
             true,
             useAdamW);
 
-        // AB0 measured 4 forwards / 2 backwards for this same logical Attention.
-        // A5 cuts runtime over to the retained-state native shared VJP: backward
-        // must add no forward dispatch and exactly one physical AttentionBackward.
+        // Attention runs the retained-state native shared VJP: backward must add no forward dispatch and exactly one
+        // physical AttentionBackward.
         EXPECT_EQ(result.attentionExecutionsAfterForward.forwardCalls, 1U);
         EXPECT_EQ(result.attentionExecutionsAfterForward.backwardCalls, 0U);
         EXPECT_EQ(result.attentionExecutionsAfterBackward.forwardCalls, 1U);
@@ -2862,7 +2815,7 @@ Impl::CudnnScaledDotProductAttention::TestExecutionCounters runDenseQueryRaggedK
     constexpr uint64_t activeContextRows = 7;
     const DataType dataType = DataType::FP16;
 
-    Api::Network network("attention_api_a6_dense_query_ragged_kv_execution_count");
+    Api::Network network("attention_api_dense_query_ragged_kv_execution_count");
     Api::NetworkInput query = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("query")
@@ -2915,10 +2868,8 @@ Impl::CudnnScaledDotProductAttention::TestExecutionCounters runDenseQueryRaggedK
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
-    if (placed == nullptr) throw runtime_error("A6 dense-query/ragged-KV case failed to place network.");
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
+    if (placed == nullptr) throw runtime_error("Dense-query/ragged-KV case failed to place network.");
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalQuery = stamped.getNamedInput("query");
     auto physicalContextValues = stamped.getNamedInput("context.values");
@@ -2929,17 +2880,17 @@ Impl::CudnnScaledDotProductAttention::TestExecutionCounters runDenseQueryRaggedK
         dynamic_pointer_cast<Impl::NetworkOutput>(stamped.getPhysicalLayerFromApiLayer(output.getId()));
     if (physicalQuery == nullptr || physicalContextValues == nullptr || physicalContextOffsets == nullptr ||
         physicalAttention == nullptr || physicalOutput == nullptr) {
-        throw runtime_error("A6 dense-query/ragged-KV case failed to resolve physical layers.");
+        throw runtime_error("Dense-query/ragged-KV case failed to resolve physical layers.");
     }
     if (!physicalAttention->getGradientUpdateStream().has_value()) {
-        throw runtime_error("A6 dense-query/ragged-KV case requires a gradient update stream.");
+        throw runtime_error("Dense-query/ragged-KV case requires a gradient update stream.");
     }
     Stream computeStream = physicalAttention->getStreams()[0];
     Stream gradientStream = physicalAttention->getGradientUpdateStream().value();
     for (const string& parameterName : physicalAttention->listParameters()) {
         const shared_ptr<Impl::PhysicalParameter> parameter = physicalAttention->getParameter(parameterName);
         if (parameter == nullptr || !parameter->getStorage().has_value()) {
-            throw runtime_error("A6 dense-query/ragged-KV case encountered an unbacked parameter.");
+            throw runtime_error("Dense-query/ragged-KV case encountered an unbacked parameter.");
         }
         setParameterTensor(parameter,
                            deterministicValues(tensorNumel(parameter->getStorage().value()),
@@ -2970,7 +2921,7 @@ Impl::CudnnScaledDotProductAttention::TestExecutionCounters runDenseQueryRaggedK
     afterForward = Impl::CudnnScaledDotProductAttention::testExecutionCounters();
 
     if (physicalAttention->getErrorInputs().size() != 1U || !physicalAttention->getErrorInputs().front().has_value()) {
-        throw runtime_error("A6 dense-query/ragged-KV case expected one downstream error input.");
+        throw runtime_error("Dense-query/ragged-KV case expected one downstream error input.");
     }
     Impl::Tensor errorInput = physicalAttention->getErrorInputs().front().value();
     Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
@@ -2982,9 +2933,9 @@ Impl::CudnnScaledDotProductAttention::TestExecutionCounters runDenseQueryRaggedK
     return Impl::CudnnScaledDotProductAttention::testExecutionCounters();
 }
 
-TEST(AttentionApi, A6DenseCrossBiasRopeSdpaDropoutExecutesExactlyOnce) {
+TEST(AttentionApi, DenseCrossBiasRopeSdpaDropoutExecutesExactlyOnce) {
     const ResidualAttentionTrainingResult result = runResidualAttentionTrainingCase(
-        "attention_api_a6_dense_cross_bias_rope_sdpa_dropout",
+        "attention_api_dense_cross_bias_rope_sdpa_dropout",
         /*fused=*/true,
         /*crossAttention=*/true,
         /*dropoutProbability=*/0.125f,
@@ -2996,9 +2947,9 @@ TEST(AttentionApi, A6DenseCrossBiasRopeSdpaDropoutExecutesExactlyOnce) {
         result.attentionExecutionsAfterForward, result.attentionExecutionsAfterBackward);
 }
 
-TEST(AttentionApi, A6FrozenParametersStillExecuteOneAttentionBackwardForInputGradient) {
+TEST(AttentionApi, FrozenParametersStillExecuteOneAttentionBackwardForInputGradient) {
     const ResidualAttentionTrainingResult result = runResidualAttentionTrainingCase(
-        "attention_api_a6_frozen_parameters_input_gradient",
+        "attention_api_frozen_parameters_input_gradient",
         /*fused=*/true,
         /*crossAttention=*/false,
         /*dropoutProbability=*/0.0f,
@@ -3011,9 +2962,9 @@ TEST(AttentionApi, A6FrozenParametersStillExecuteOneAttentionBackwardForInputGra
         result.attentionExecutionsAfterForward, result.attentionExecutionsAfterBackward);
 }
 
-TEST(AttentionApi, A6DisabledTrainingDropoutVariantStillExecutesExactlyOnce) {
+TEST(AttentionApi, DisabledTrainingDropoutVariantStillExecutesExactlyOnce) {
     const ResidualAttentionTrainingResult result = runResidualAttentionTrainingCase(
-        "attention_api_a6_disabled_training_dropout_execution_count",
+        "attention_api_disabled_training_dropout_execution_count",
         /*fused=*/true,
         /*crossAttention=*/false,
         /*dropoutProbability=*/0.5f,
@@ -3023,13 +2974,13 @@ TEST(AttentionApi, A6DisabledTrainingDropoutVariantStillExecutesExactlyOnce) {
         result.attentionExecutionsAfterForward, result.attentionExecutionsAfterBackward);
 }
 
-TEST(AttentionApi, A6OutputDropoutResidualExecutesExactlyOnce) {
+TEST(AttentionApi, OutputDropoutResidualExecutesExactlyOnce) {
     constexpr uint32_t batchSize = 2;
     constexpr uint32_t sequenceLength = 3;
     constexpr uint32_t features = 8;
     const DataType dataType = DataType::BF16;
 
-    Api::Network network("attention_api_a6_output_dropout_execution_count");
+    Api::Network network("attention_api_output_dropout_execution_count");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("tokens")
@@ -3079,9 +3030,7 @@ TEST(AttentionApi, A6OutputDropoutResidualExecutesExactlyOnce) {
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalInput =
@@ -3127,11 +3076,11 @@ TEST(AttentionApi, A6OutputDropoutResidualExecutesExactlyOnce) {
     expectSinglePhysicalAttentionForwardBackward(afterForward, afterBackward);
 }
 
-TEST(AttentionApi, A6RaggedTrainingModesExecuteExactlyOnce) {
+TEST(AttentionApi, RaggedTrainingModesExecuteExactlyOnce) {
     for (const bool denseContext : {false, true}) {
         SCOPED_TRACE(denseContext ? "ragged query + dense K/V" : "fully ragged self-attention");
         const RaggedAttentionPoisonTrainingResult result = runRaggedQueryAttentionPoisonTrainingCase(
-            denseContext ? "attention_api_a6_ragged_query_dense_kv" : "attention_api_a6_fully_ragged_self",
+            denseContext ? "attention_api_ragged_query_dense_kv" : "attention_api_fully_ragged_self",
             denseContext,
             ThorTest::RaggedInactivePoison::PositiveFinite,
             ThorTest::RaggedInactivePoison::NaN);
@@ -3146,13 +3095,13 @@ TEST(AttentionApi, A6RaggedTrainingModesExecuteExactlyOnce) {
         denseQueryRaggedKvAfterForward, denseQueryRaggedKvAfterBackward);
 }
 
-TEST(AttentionApi, A6ThreeLayerStackExecutesThreeForwardsAndThreeBackwards) {
+TEST(AttentionApi, ThreeLayerStackExecutesThreeForwardsAndThreeBackwards) {
     constexpr uint32_t batchSize = 2;
     constexpr uint32_t sequenceLength = 4;
     constexpr uint32_t features = 16;
     const DataType dataType = DataType::BF16;
 
-    Api::Network network("attention_api_a6_three_layer_execution_count");
+    Api::Network network("attention_api_three_layer_execution_count");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("tokens")
@@ -3194,9 +3143,7 @@ TEST(AttentionApi, A6ThreeLayerStackExecutesThreeForwardsAndThreeBackwards) {
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalInput =
@@ -3323,11 +3270,9 @@ TEST(AttentionApi, TrainingDropoutFusedAdamWUpdateBindsTensorRuntimeScalars) {
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placedNetwork;
-    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
+    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placedNetwork, nullptr);
-    synchronizeEvents(initDoneEvents);
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput =
@@ -3418,9 +3363,7 @@ TEST(AttentionApi, OutputDropoutResidualUsesResidualPlusDroppedProjectionAndIden
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput =
@@ -3454,7 +3397,7 @@ TEST(AttentionApi, OutputDropoutResidualUsesResidualPlusDroppedProjectionAndIden
     const vector<float> deterministicOutput = readCpuTensor(physicalOutput->getFeatureOutput().value());
 
 #ifdef THOR_DEBUG
-    // A6 measures only the training pass. The deterministic validation forward above
+    // This measures only the training pass. The deterministic validation forward above
     // is an intentional reference computation and is excluded from the invariant.
     Impl::CudnnScaledDotProductAttention::resetTestExecutionCounters();
 #endif
@@ -3565,11 +3508,9 @@ TEST(AttentionApi, OutputDropoutResidualFusedAdamWUpdateBindsTensorRuntimeScalar
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placedNetwork;
-    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false));
+    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(placedNetwork, nullptr);
-    synchronizeEvents(initDoneEvents);
 
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput =
@@ -3997,15 +3938,14 @@ TEST(AttentionApi, ArchitectureJsonAndDeserializePreserveReleaseCriticalOptions)
     EXPECT_EQ(restoredRope.long_rope_short_factors, rope.long_rope_short_factors);
     EXPECT_EQ(restoredRope.long_rope_long_factors, rope.long_rope_long_factors);
 
-    nlohmann::json legacyArch = arch;
-    legacyArch.erase("rope_query_position_offset");
-    legacyArch.erase("rope_key_position_offset");
-    const uint32_t beforeLegacyRestoreCount = network.getNumTrainableLayers();
-    Api::Attention::deserialize(archiveReader, legacyArch, &network);
-    auto legacyRestored = dynamic_pointer_cast<Api::Attention>(network.getTrainableLayer(beforeLegacyRestoreCount));
-    ASSERT_NE(legacyRestored, nullptr);
-    EXPECT_EQ(legacyRestored->getQueryRopePositionOffset(), rope.position_offset);
-    EXPECT_EQ(legacyRestored->getKeyRopePositionOffset(), rope.position_offset);
+    // The per-side RoPE offsets are required; rope_options.position_offset is not a fallback for them.
+    nlohmann::json missingOffsets = arch;
+    missingOffsets.erase("rope_query_position_offset");
+    missingOffsets.erase("rope_key_position_offset");
+    EXPECT_THROW(Api::Attention::deserialize(archiveReader, missingOffsets, &network), std::runtime_error);
+    nlohmann::json missingRopeOption = arch;
+    missingRopeOption["rope_options"].erase("yarn_beta_fast");
+    EXPECT_THROW(Api::Attention::deserialize(archiveReader, missingRopeOption, &network), std::runtime_error);
 }
 
 TEST(AttentionApi, RejectsProjectionStorageDtypeMismatchInsteadOfDeferringToExpressionCompilation) {
@@ -4129,8 +4069,8 @@ TEST(AttentionApi, BuildsComposedAttentionWithCanonicalRaggedTensorInput) {
     EXPECT_TRUE(attention.getUseRagged());
     ASSERT_TRUE(attention.getRaggedQueryInput().has_value());
     ASSERT_TRUE(attention.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(attention.getRaggedQueryInput()->getOffsets(), input.getOffsets());
-    EXPECT_EQ(attention.getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(attention.getRaggedQueryInput()->getRowPartitionToken(), input.getRowPartitionToken());
+    EXPECT_EQ(attention.getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(attention.getRaggedFeatureOutput()->getValuesDimensions(), (std::vector<uint64_t>{4, 64}));
     EXPECT_EQ(attention.getRaggedFeatureOutput()->getMaxValuesPerRow(), input.getMaxValuesPerRow());
     EXPECT_EQ(attention.getRaggedFeatureOutput()->getOffsetsDimensions(), (std::vector<uint64_t>{1}));
@@ -4186,7 +4126,7 @@ TEST(AttentionApi, ArchitectureJsonAndDeserializePreserveCanonicalRaggedTensorIn
     EXPECT_EQ(restored->getRaggedQueryInput()->getValuesDimensions().front(), 8u);
     EXPECT_TRUE(restored->getRaggedFeatureOutput()->hasMaxValuesPerRow());
     EXPECT_EQ(restored->getRaggedFeatureOutput()->getMaxValuesPerRow(), 8u);
-    EXPECT_EQ(restored->getRaggedFeatureOutput()->getOffsets(), restored->getRaggedQueryInput()->getOffsets());
+    EXPECT_EQ(restored->getRaggedFeatureOutput()->getRowPartitionToken(), restored->getRaggedQueryInput()->getRowPartitionToken());
     EXPECT_EQ(restored->getInputNames(),
               (std::vector<std::string>{"query_input", "key_input", "value_input", "query_row_partition", "key_value_row_partition"}));
 }
@@ -4252,7 +4192,7 @@ TEST(AttentionApi, BuildsRaggedCrossAttentionWithIndependentPartitionsWithoutRop
     EXPECT_EQ(attention.getRaggedQueryInput()->getOffsetsDataType(), DataType::UINT32);
     EXPECT_EQ(attention.getRaggedKeyInput()->getOffsetsDataType(), DataType::UINT64);
     EXPECT_EQ(attention.getRaggedFeatureOutput()->getValuesDimensions(), (std::vector<uint64_t>{3, 40}));
-    EXPECT_EQ(attention.getRaggedFeatureOutput()->getOffsets(), decoder.getOffsets());
+    EXPECT_EQ(attention.getRaggedFeatureOutput()->getRowPartitionToken(), decoder.getRowPartitionToken());
     EXPECT_EQ(attention.getInputNames(),
               (std::vector<std::string>{"query_input", "key_input", "value_input", "query_row_partition", "key_value_row_partition"}));
 }
@@ -4363,7 +4303,7 @@ TEST(AttentionApi, RaggedQueryDenseKvInfersMixedModeAndRoundTripsArchitecture) {
     ASSERT_TRUE(attention.getRaggedQueryInput().has_value());
     EXPECT_FALSE(attention.getRaggedKeyInput().has_value());
     ASSERT_TRUE(attention.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(attention.getRaggedFeatureOutput()->getOffsets(), query.getOffsets());
+    EXPECT_EQ(attention.getRaggedFeatureOutput()->getRowPartitionToken(), query.getRowPartitionToken());
     EXPECT_EQ(attention.getInputNames(),
               (std::vector<std::string>{"query_input", "key_input", "value_input", "query_row_partition", "query_rope_position_offsets"}));
 
@@ -4382,7 +4322,7 @@ TEST(AttentionApi, RaggedQueryDenseKvInfersMixedModeAndRoundTripsArchitecture) {
     EXPECT_TRUE(restored->getQueryRagged());
     EXPECT_FALSE(restored->getKeyValueRagged());
     ASSERT_TRUE(restored->getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(restored->getRaggedFeatureOutput()->getOffsets(), restored->getRaggedQueryInput()->getOffsets());
+    EXPECT_EQ(restored->getRaggedFeatureOutput()->getRowPartitionToken(), restored->getRaggedQueryInput()->getRowPartitionToken());
     EXPECT_EQ(restored->getKeyRopePositionOffset(), 40);
 }
 
@@ -4433,9 +4373,7 @@ TEST(AttentionApi, MixedCrossAttentionModesPlaceWithRopeForTraining) {
             .inputTensor(rivet.getFeatureOutput().value())
             .dataType(DataType::FP16)
             .build();
-        std::vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(2, initDoneEvents, /*inferenceOnly=*/false);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(2, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
     };
 
@@ -4484,9 +4422,7 @@ TEST(AttentionApi, MixedCrossAttentionModesPlaceWithRopeForTraining) {
             .inputTensor(rivet.getFeatureOutput().value())
             .dataType(DataType::FP16)
             .build();
-        std::vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = network.place(2, initDoneEvents, /*inferenceOnly=*/false);
-        synchronizeEvents(initDoneEvents);
+        std::shared_ptr<Api::PlacedNetwork> placed = network.place(2, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
     };
 
@@ -4589,9 +4525,7 @@ TEST(AttentionApi, DenseQueryRaggedKvRopeMatchesUniformRaggedQueryReference) {
                                           .dataType(DataType::FP16)
                                           .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
 
@@ -4805,9 +4739,7 @@ TEST(AttentionApi, DenseQueryRaggedKvMatchesRightAlignedPaddedMaskedReference) {
                                              .dataType(DataType::FP16)
                                              .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
 
@@ -5020,9 +4952,7 @@ TEST(AttentionApi, RaggedQueryDenseKvMatchesRightAlignedPaddedQueryReference) {
                                              .dataType(DataType::FP16)
                                              .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
 
@@ -5412,9 +5342,7 @@ TEST(AttentionApi, RaggedCrossAttentionRopePerRowOriginsExecuteWithIndependentPa
                                     .dataType(DataType::FP16)
                                     .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-    synchronizeEvents(initDoneEvents);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
 
@@ -5643,7 +5571,7 @@ TEST(AttentionApi, ForwardWithCanonicalRaggedTensorMatchesPackedReference) {
                                    .attentionScale(c.attentionScale)
                                    .build();
     ASSERT_TRUE(attention.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(attention.getRaggedPartitionRequirementForInput(input.getOffsets()),
+    EXPECT_EQ(attention.getRaggedPartitionRequirementForInput(input.getRowPartitionToken()),
               Impl::RaggedPartitionRequirement::HOST_EXTENT |
                   Impl::RaggedPartitionRequirement::DEVICE_OFFSETS);
     Api::NetworkOutput output = Api::NetworkOutput::Builder()
@@ -5730,9 +5658,7 @@ TEST(AttentionApi, RaggedAttentionResidualAddUsesOffsetsRuntimeWithoutValuesMeta
                                     .dataType(DataType::FP16)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
 

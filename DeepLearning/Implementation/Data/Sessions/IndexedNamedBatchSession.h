@@ -108,6 +108,7 @@ class IndexedNamedBatchSession : public Thor::BatchSession {
     bool recyclerStopping = false;
     std::exception_ptr recyclerFailure;
 
+    void recordRecyclerFailureLocked(std::exception_ptr failure) noexcept;
     void rebuildAssemblers(bool wrapTail);
     void validateIndex(uint64_t index, const char *splitName) const;
     void validateIndices(const Thor::ExampleIndexSet &indices, const char *splitName) const;

@@ -10,10 +10,10 @@
 //   select_ms   the wall time of the selection
 // The summary groups the selections by kernel configuration.
 //
-// 1768 found the contest timing the host: each launch had its own new event pair, small GEMMs ran faster than the host
-// launched them, and contest times were 1.6x to 5x cold_us with large noise; 512^3 BF16 got a different kernel in every
-// process, up to 1.4x slower, and small_k4 up to 1.8x slower. 1771 times batches of back-to-back launches behind a hold
-// kernel; contest_us should now be close to cold_us.
+// The contest times batches of back-to-back launches behind a hold kernel, so contest_us should be close to cold_us.
+// (With a new event pair a launch, it timed the host: small GEMMs ran faster than the host launched them, contest
+// times were 1.6x to 5x cold_us with large noise, and 512^3 BF16 got a different kernel in every process, up to 1.4x
+// slower, and small_k4 up to 1.8x slower.)
 //
 // Usage: thor_gemm_selection_benchmark [--repeats=N] [--case=NAME] [--print-contest]
 //   --print-contest prints the full contest (every candidate's time) for each selection.
@@ -247,7 +247,7 @@ int main(int argc, char** argv) {
         {"small_k4", DataType::FP16, 128, 128, 4, false, true, 32},
         {"gemm_nn_4096", DataType::BF16, 4096, 4096, 4096, false, false, 1},
         // thor_einsum_benchmark's large projections (heads_in_dhk, heads_out_hkd, bilinear's GEMM): 16384 x 1024 x 1024.
-        // BF16 has run 7-15% over FP16 and over the canonical GEMM of the same shape in most runs since 1758.
+        // BF16 has run 7-15% over FP16 and over the canonical GEMM of the same shape in most runs.
         {"proj_16k", DataType::BF16, 16384, 1024, 1024, false, false, 1},
         {"proj_16k", DataType::FP16, 16384, 1024, 1024, false, false, 1},
     };

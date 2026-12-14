@@ -1050,7 +1050,7 @@ class L2Evictor {
                                                   16385,
                                                   127));
 
-    // FUSED-FP32-COMPUTE: benchmark the storage-driven packet rule directly.
+    // Benchmark the storage-driven packet rule of FP32 compute directly.
     // Low-precision storage on both sides must remain vector8 even though every
     // lane computes in FP32.  Any actual FP32 storage boundary is vector4 so no
     // tensor exceeds one naturally aligned 16-byte transaction per thread on

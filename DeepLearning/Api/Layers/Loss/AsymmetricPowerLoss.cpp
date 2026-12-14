@@ -27,7 +27,6 @@ constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateLevel(float level) {
     if (!std::isfinite(level) || level <= 0.0f || level >= 1.0f)
@@ -119,66 +118,6 @@ ThorImplementation::DynamicExpression makeWeightedAsymmetricPowerLossExpression(
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::Expression signOf(const ThorImplementation::Expression& value) {
-    ThorImplementation::Expression zero(0.0f);
-    ThorImplementation::Expression positive(1.0f);
-    ThorImplementation::Expression negative(-1.0f);
-    return ThorImplementation::Expression::where(
-        value > zero, positive, ThorImplementation::Expression::where(value < zero, negative, zero));
-}
-
-ThorImplementation::Expression meanPowerGradientTerm(const ThorImplementation::Expression& predictionMinusLabel,
-                                                      float exponent) {
-    ThorImplementation::Expression scale(exponent * ThorImplementation::Loss::getLossScalingFactor());
-    if (exponent == 1.0f)
-        return signOf(predictionMinusLabel) * scale;
-    if (exponent == 2.0f)
-        return predictionMinusLabel * scale;
-    ThorImplementation::Expression power(exponent - 1.0f);
-    return signOf(predictionMinusLabel) * predictionMinusLabel.abs().pow(power) * scale;
-}
-
-ThorImplementation::Expression asymmetricPowerGradientExpression(float level, float exponent) {
-    ThorImplementation::Expression predictions =
-        ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels =
-        ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression predictionMinusLabel = predictions - labels;
-    ThorImplementation::Expression labelMinusPrediction = labels - predictions;
-    return asymmetricWeight(labelMinusPrediction, level) * meanPowerGradientTerm(predictionMinusLabel, exponent);
-}
-
-ThorImplementation::DynamicExpression makeAsymmetricPowerGradientExpression(DataType predictionsDataType,
-                                                                             float level,
-                                                                             float exponent) {
-    validatePredictionsDType(predictionsDataType);
-    validateLevel(level);
-    validateExponent(exponent);
-    ThorImplementation::Expression gradient =
-        asymmetricPowerGradientExpression(level, exponent).withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeWeightedAsymmetricPowerGradientExpression(
-    DataType predictionsDataType, float level, float exponent, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
-    validatePredictionsDType(predictionsDataType);
-    validateLevel(level);
-    validateExponent(exponent);
-    ThorImplementation::Expression exampleWeights =
-        ThorImplementation::Expression::input(kExampleWeightsName, DataType::FP32, DataType::FP32);
-    if (raggedPredictionValueDimensions.has_value()) {
-        exampleWeights = exampleWeights.reshape(
-            raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
-    }
-    ThorImplementation::Expression gradient =
-        (asymmetricPowerGradientExpression(level, exponent) * exampleWeights).withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
@@ -199,7 +138,6 @@ void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
@@ -219,12 +157,11 @@ void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
             rawBuilder.lossExpression(makeWeightedAsymmetricPowerLossExpression(lossDataType, level, exponent, predictionValueDimensions))
-                .gradientExpression(makeWeightedAsymmetricPowerGradientExpression(predictionsTensor.getDataType(), level, exponent, predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
             rawBuilder.lossExpression(makeAsymmetricPowerLossExpression(lossDataType, level, exponent))
-                .gradientExpression(makeAsymmetricPowerGradientExpression(predictionsTensor.getDataType(), level, exponent));
+                ;
         }
 
         RaggedCustomLoss rawLoss = rawBuilder.build();
@@ -261,8 +198,7 @@ void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
         MultiInputCustomLoss rawAsymmetricPowerLoss = MultiInputCustomLoss::Builder()
             .network(*network)
             .lossExpression(makeWeightedAsymmetricPowerLossExpression(lossDataType, level, exponent))
-            .gradientExpression(makeWeightedAsymmetricPowerGradientExpression(predictionsTensor.getDataType(), level, exponent))
-            .input(kPredictionsName, predictionsTensor, std::string(kGradientName))
+            .input(kPredictionsName, predictionsTensor)
             .auxiliaryInput(kLabelsName, labelsTensor)
             .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
             .lossName(kLossName)
@@ -275,13 +211,11 @@ void AsymmetricPowerLoss::buildSupportLayersAndAddToNetwork() {
         CustomLoss rawAsymmetricPowerLoss = CustomLoss::Builder()
             .network(*network)
             .lossExpression(makeAsymmetricPowerLossExpression(lossDataType, level, exponent))
-            .gradientExpression(makeAsymmetricPowerGradientExpression(predictionsTensor.getDataType(), level, exponent))
             .predictions(predictionsTensor)
             .labels(labelsTensor)
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
@@ -299,9 +233,9 @@ json AsymmetricPowerLoss::architectureJson() const {
     j["exponent"] = exponent;
     if (isRagged()) {
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     } else {
         j["loss_shape"] = lossShape;
     }
@@ -318,7 +252,7 @@ void AsymmetricPowerLoss::deserialize(const json& j, Network* network) {
         RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "AsymmetricPowerLoss");
         RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "AsymmetricPowerLoss");
         AsymmetricPowerLoss::Builder builder;
-        builder.network(*network).predictions(predictions).labels(labels).level(j.value("level", 0.5f)).exponent(j.value("exponent", 1.5f));
+        builder.network(*network).predictions(predictions).labels(labels).level(j.at("level").get<float>()).exponent(j.at("exponent").get<float>());
         if (j.contains("example_weights_tensor")) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
@@ -346,8 +280,8 @@ void AsymmetricPowerLoss::deserialize(const json& j, Network* network) {
     loss.lossShape = j.at("loss_shape").get<LossShape>();
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.level = j.value("level", 0.5f);
-    loss.exponent = j.value("exponent", 1.5f);
+    loss.level = j.at("level").get<float>();
+    loss.exponent = j.at("exponent").get<float>();
     validateLevel(loss.level);
     validateExponent(loss.exponent);
     loss.predictionsTensor = predictions;

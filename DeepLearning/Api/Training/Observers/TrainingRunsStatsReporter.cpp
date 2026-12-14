@@ -1,4 +1,5 @@
 #include "DeepLearning/Api/Training/Observers/TrainingRunsStatsReporter.h"
+#include "Utilities/Common/NotifiedWait.h"
 
 #include <algorithm>
 #include <cmath>
@@ -750,7 +751,7 @@ void TrainingRunsStatsReporter::enqueueEvent(ReporterEvent event) {
 
 void TrainingRunsStatsReporter::flush() {
     std::unique_lock<std::mutex> lock(mutex);
-    drained.wait(lock, [this]() { return queue.empty() && !processingEvent; });
+    ThorImplementation::waitForNotification(drained, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [this]() { return queue.empty() && !processingEvent; });
     maybeEmitSummary(std::chrono::steady_clock::now(), true);
     flushOutputLocked();
 }
@@ -785,7 +786,8 @@ void TrainingRunsStatsReporter::workerLoop() noexcept {
             if (dirty && emittedAnySummary && maxSummaryLogsPerSecond > 0.0) {
                 workAvailable.wait_until(lock, nextDeadline, [this]() { return closeRequested || !queue.empty(); });
             } else {
-                workAvailable.wait(lock, [this]() { return closeRequested || !queue.empty() || dirty; });
+                ThorImplementation::waitForNotification(
+                    workAvailable, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [this]() { return closeRequested || !queue.empty() || dirty; });
             }
         }
 

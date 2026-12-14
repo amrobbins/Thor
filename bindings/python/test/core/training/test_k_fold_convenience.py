@@ -54,6 +54,37 @@ def test_make_k_fold_run_specs_supports_simple_positional_fold_factory():
     ]
 
 
+class _UninspectableFactory:
+    # inspect.signature() cannot read a __signature__ that is not a Signature: it raises.
+    __signature__ = "not a signature"
+
+    def __init__(self, error: Exception | None = None):
+        self.calls = []
+        self.error = error
+
+    def __call__(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if self.error is not None:
+            raise self.error
+        return _FakeTrainer(f"trainer_{args[0].fold_index}")
+
+
+def test_make_k_fold_run_specs_calls_an_uninspectable_factory_once_with_the_fold():
+    keys = [f"row_{i}" for i in range(6)]
+    manifest = thor.data.StratifiedSplitter(keys, [0, 0, 1, 1, 2, 2], mode="categorical", seed=3).k_fold(3)
+
+    factory = _UninspectableFactory()
+    specs = thor.training.make_k_fold_run_specs(manifest, make_trainer=factory, ensemble_group="plain_cv3")
+    assert [trainer.name for _, trainer, _, _ in specs] == ["trainer_0", "trainer_1", "trainer_2"]
+    assert [(len(args), kwargs) for args, kwargs in factory.calls] == [(1, {})] * 3
+
+    # A TypeError raised inside the factory is the factory's error: it propagates, and the factory is not run again.
+    failing = _UninspectableFactory(TypeError("raised inside the factory"))
+    with pytest.raises(TypeError, match="raised inside the factory"):
+        thor.training.make_k_fold_run_specs(manifest, make_trainer=failing, ensemble_group="plain_cv3")
+    assert len(failing.calls) == 1
+
+
 def test_make_k_fold_run_specs_rejects_duplicate_run_names_and_bad_weights():
     manifest = thor.data.StratifiedSplitter(["a", "b", "c", "d"], [0.0, 1.0, 2.0, 3.0], seed=5).k_fold(2)
 

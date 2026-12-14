@@ -52,9 +52,9 @@ def test_ragged_sequence_slice_builds_new_partition_and_compact_capacity():
     assert slice_layer.start == 1
     assert slice_layer.length == 2
     assert output.values.get_dimensions() == [2, 2]
-    assert output.offsets.get_dimensions() == [1]
-    assert output.offsets.get_data_type() == thor.DataType.uint64
-    assert output.offsets != source.offsets
+    assert output.row_partition_token.get_dimensions() == [1]
+    assert output.row_partition_token.get_data_type() == thor.DataType.uint64
+    assert output.row_partition_token != source.row_partition_token
 
     architecture = json.loads(network.get_architecture_json())
     layer = next(layer for layer in architecture["layers"] if layer["layer_type"] == "ragged_sequence_slice")

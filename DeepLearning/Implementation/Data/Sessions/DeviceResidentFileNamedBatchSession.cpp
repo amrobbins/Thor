@@ -3,9 +3,13 @@
 
 #include "DeepLearning/Implementation/Tensor/TensorSpan.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/SynchronizationDiagnostics.h"
+#include "Utilities/Common/NotifiedWait.h"
 
 #include <algorithm>
+#include <exception>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -365,26 +369,27 @@ DeviceResidentFileNamedBatchSession::~DeviceResidentFileNamedBatchSession() {
     cancel();
     for (auto &entry : splitRuntimes) {
         if (entry.second == nullptr) continue;
-        try {
-            std::lock_guard<std::mutex> guard(entry.second->mutex);
-            for (DeviceResidentFilePendingSelection &pending : entry.second->pendingSelections) {
-                for (Event &event : pending.consumedEvents) event.synchronize();
-            }
-            for (DeviceResidentFilePendingDirect &pending : entry.second->pendingDirectSlots) {
-                for (Event &event : pending.consumedEvents) event.synchronize();
-            }
-            for (DeviceResidentFilePendingRagged &pending : entry.second->pendingRaggedSlots) {
-                for (Event &event : pending.consumedEvents) event.synchronize();
-            }
-        } catch (...) {
+        std::lock_guard<std::mutex> guard(entry.second->mutex);
+        for (DeviceResidentFilePendingSelection &pending : entry.second->pendingSelections) {
+            Event::synchronizeEachNoThrow(pending.consumedEvents);
+        }
+        for (DeviceResidentFilePendingDirect &pending : entry.second->pendingDirectSlots) {
+            Event::synchronizeEachNoThrow(pending.consumedEvents);
+        }
+        for (DeviceResidentFilePendingRagged &pending : entry.second->pendingRaggedSlots) {
+            Event::synchronizeEachNoThrow(pending.consumedEvents);
         }
     }
 }
 
 void DeviceResidentFileNamedBatchSession::cancel() {
     if (cancelled.exchange(true, std::memory_order_acq_rel)) return;
+    // cancelled is not set under a split's mutex: taking the mutex before notifying ensures an acquire that found it unset
+    // is already waiting, so the notification cannot fall between its check and its wait.
     for (auto &entry : splitRuntimes) {
-        if (entry.second != nullptr) entry.second->notEmpty.notify_all();
+        if (entry.second == nullptr) continue;
+        { std::lock_guard<std::mutex> guard(entry.second->mutex); }
+        entry.second->notEmpty.notify_all();
     }
 }
 
@@ -711,6 +716,73 @@ void DeviceResidentFileNamedBatchSession::fillRowIndexTensor(
     }
 }
 
+namespace {
+
+// Takes a slot from a split's pool, a free one if there is one, else the oldest still being read, with the events
+// marking those reads (the caller waits on them). The caller holds the pool's lock and has checked one is there.
+template <typename Slot, typename Pending>
+void takeSlot(std::deque<std::shared_ptr<Slot>> &available,
+              std::deque<Pending> &pending,
+              std::shared_ptr<Slot> &slot,
+              std::vector<Event> &reads) {
+    if (!available.empty()) {
+        slot = std::move(available.front());
+        available.pop_front();
+        return;
+    }
+    THOR_THROW_IF_FALSE(!pending.empty());
+    slot = std::move(pending.front().slot);
+    reads = std::move(pending.front().consumedEvents);
+    pending.pop_front();
+}
+
+// Returns a slot to its split's pool: to `available` when nothing still reads it, else to `pending` with the events
+// marking its last reads (acquireBatch waits on those). The queues allocate. If requeuing fails, the slot is held until
+// its reads complete and then dropped, and the split is failed, so no acquire waits forever for the missing slot.
+template <typename Slot, typename Pending>
+void requeueSlot(std::mutex &mutex,
+                 std::condition_variable &notEmpty,
+                 std::exception_ptr &splitFailure,
+                 std::deque<std::shared_ptr<Slot>> &available,
+                 std::deque<Pending> &pending,
+                 std::shared_ptr<Slot> slot,
+                 std::vector<Event> consumedEvents) noexcept {
+    std::exception_ptr requeueFailure;
+    if (consumedEvents.empty()) {
+        try {
+            std::lock_guard<std::mutex> guard(mutex);
+#ifdef THOR_DEBUG
+            if (ThorImplementation::detail::takeInjectedBatchRequeueFailureForTests()) throw std::bad_alloc();
+#endif
+            available.push_back(std::move(slot));
+        } catch (...) {
+            requeueFailure = std::current_exception();
+        }
+    } else {
+        // Built first so it stays ours if the push throws: a deque push that throws has no effect.
+        Pending entry{std::move(slot), std::move(consumedEvents)};
+        try {
+            std::lock_guard<std::mutex> guard(mutex);
+#ifdef THOR_DEBUG
+            if (ThorImplementation::detail::takeInjectedBatchRequeueFailureForTests()) throw std::bad_alloc();
+#endif
+            pending.push_back(std::move(entry));
+        } catch (...) {
+            requeueFailure = std::current_exception();
+            Event::synchronizeEachNoThrow(entry.consumedEvents);
+        }
+    }
+    if (requeueFailure == nullptr) {
+        notEmpty.notify_one();
+        return;
+    }
+    std::lock_guard<std::mutex> guard(mutex);
+    if (splitFailure == nullptr) splitFailure = requeueFailure;
+    notEmpty.notify_all();
+}
+
+}  // namespace
+
 Batch DeviceResidentFileNamedBatchSession::acquireBatch(
     ExampleType exampleType,
     uint64_t &batchNum) {
@@ -723,7 +795,7 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
         throw std::runtime_error(
             "DeviceResidentFileNamedBatchSession cannot get a batch from an empty split.");
     }
-    runtime.notEmpty.wait(lock, [&] {
+    ThorImplementation::waitForNotification(runtime.notEmpty, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&] {
         const bool selectionReady =
             !runtime.availableSelections.empty() || !runtime.pendingSelections.empty();
         const bool directReady = directFieldNames.empty() ||
@@ -732,105 +804,113 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
         const bool raggedReady = raggedFieldNames.empty() ||
                                  !runtime.availableRaggedSlots.empty() ||
                                  !runtime.pendingRaggedSlots.empty();
-        return cancelled.load(std::memory_order_acquire) ||
+        return cancelled.load(std::memory_order_acquire) || runtime.failure != nullptr ||
                (selectionReady && directReady && raggedReady);
     });
     if (cancelled.load(std::memory_order_acquire)) {
         throw std::runtime_error("DeviceResidentFileNamedBatchSession has been cancelled.");
     }
+    if (runtime.failure != nullptr) {
+        std::rethrow_exception(runtime.failure);
+    }
 
+    // Every slot the batch needs is taken in this one locked section, so what the wait found ready is what is taken,
+    // however many threads lease this split. (Thor leases a split from one thread, but nothing here depends on that.)
+    // Slots still being read by an earlier batch come with the events marking those reads, all waited on together
+    // below, outside the lock: one unlock at most, and none when every slot is already free.
     std::shared_ptr<DeviceResidentFileSelectionSlot> selectionSlot;
-    if (!runtime.availableSelections.empty()) {
-        selectionSlot = std::move(runtime.availableSelections.front());
-        runtime.availableSelections.pop_front();
-    } else {
-        DeviceResidentFilePendingSelection pending = std::move(runtime.pendingSelections.front());
-        runtime.pendingSelections.pop_front();
-        lock.unlock();
-        for (Event &event : pending.consumedEvents) event.synchronize();
-        lock.lock();
-        selectionSlot = std::move(pending.slot);
-    }
-
     std::shared_ptr<DeviceResidentFileDirectSlot> directSlot;
-    if (!directFieldNames.empty()) {
-        if (!runtime.availableDirectSlots.empty()) {
-            directSlot = std::move(runtime.availableDirectSlots.front());
-            runtime.availableDirectSlots.pop_front();
-        } else {
-            DeviceResidentFilePendingDirect pending = std::move(runtime.pendingDirectSlots.front());
-            runtime.pendingDirectSlots.pop_front();
-            lock.unlock();
-            for (Event &event : pending.consumedEvents) event.synchronize();
-            lock.lock();
-            directSlot = std::move(pending.slot);
-        }
-    }
-
     std::shared_ptr<DeviceResidentFileRaggedSlot> raggedSlot;
-    if (!raggedFieldNames.empty()) {
-        if (!runtime.availableRaggedSlots.empty()) {
-            raggedSlot = std::move(runtime.availableRaggedSlots.front());
-            runtime.availableRaggedSlots.pop_front();
-        } else {
-            DeviceResidentFilePendingRagged pending = std::move(runtime.pendingRaggedSlots.front());
-            runtime.pendingRaggedSlots.pop_front();
-            lock.unlock();
-            for (Event &event : pending.consumedEvents) event.synchronize();
-            lock.lock();
-            raggedSlot = std::move(pending.slot);
-        }
-    }
+    std::vector<Event> selectionReads;
+    std::vector<Event> directReads;
+    std::vector<Event> raggedReads;
+    takeSlot(runtime.availableSelections, runtime.pendingSelections, selectionSlot, selectionReads);
+    if (!directFieldNames.empty())
+        takeSlot(runtime.availableDirectSlots, runtime.pendingDirectSlots, directSlot, directReads);
+    if (!raggedFieldNames.empty())
+        takeSlot(runtime.availableRaggedSlots, runtime.pendingRaggedSlots, raggedSlot, raggedReads);
 
-    if (cancelled.load(std::memory_order_acquire)) {
+    // With the lock held: back to the front of their pools, for slots no work of this batch has used.
+    auto returnTakenSlotsLocked = [&]() {
         runtime.availableSelections.push_front(std::move(selectionSlot));
         if (directSlot != nullptr) runtime.availableDirectSlots.push_front(std::move(directSlot));
         if (raggedSlot != nullptr) runtime.availableRaggedSlots.push_front(std::move(raggedSlot));
+    };
+
+    if (!selectionReads.empty() || !directReads.empty() || !raggedReads.empty()) {
+        lock.unlock();
+        try {
+            for (std::vector<Event> *reads : {&selectionReads, &directReads, &raggedReads}) {
+                for (Event &event : *reads) event.synchronize();
+            }
+        } catch (...) {
+            // A device error: the slots may still be read, so they are kept but never reused, and this and every later
+            // acquire of the split throws it rather than wait for slots that will not come back.
+            lock.lock();
+            if (runtime.failure == nullptr) runtime.failure = std::current_exception();
+            runtime.unreusableSlots.push_back(std::move(selectionSlot));
+            if (directSlot != nullptr) runtime.unreusableSlots.push_back(std::move(directSlot));
+            if (raggedSlot != nullptr) runtime.unreusableSlots.push_back(std::move(raggedSlot));
+            runtime.notEmpty.notify_all();
+            throw;
+        }
+        lock.lock();
+    }
+
+    if (cancelled.load(std::memory_order_acquire)) {
+        returnTakenSlotsLocked();
         throw std::runtime_error("DeviceResidentFileNamedBatchSession has been cancelled.");
     }
 
     batchNum = runtime.nextBatchNum;
-    const uint32_t validExampleCount =
-        usesWrappedBatchTailForRuntime()
-            ? ThorImplementation::fullBatchValidExampleCount(batchSize)
-            : ThorImplementation::validExamplesForBatch(
-                  batchNum, runtime.numExamples(), batchSize);
-    runtime.nextBatchNum = (runtime.nextBatchNum + 1) % runtime.batchesPerEpoch;
-    fillRowIndexTensor(runtime, *selectionSlot, validExampleCount);
+    uint32_t validExampleCount = 0;
+    try {
+        validExampleCount =
+            usesWrappedBatchTailForRuntime()
+                ? ThorImplementation::fullBatchValidExampleCount(batchSize)
+                : ThorImplementation::validExamplesForBatch(
+                      batchNum, runtime.numExamples(), batchSize);
+        runtime.nextBatchNum = (runtime.nextBatchNum + 1) % runtime.batchesPerEpoch;
+        fillRowIndexTensor(runtime, *selectionSlot, validExampleCount);
 
-    // Repack the plan spans immediately after the live row-index prefix.
-    // Inactive physical batch rows have no selection metadata and are not
-    // materialized by any device-resident field path.
-    uint64_t metadataWordsUsed = validExampleCount;
-    for (const std::string &planName : selectionSlot->state->windowPlanNames) {
-        const uint64_t bytesPerRow = residentDataset->compactWindowPlanBytesPerRow(planName);
-        THOR_THROW_IF_FALSE(bytesPerRow % sizeof(uint64_t) == 0);
-        const uint64_t wordsPerRow = bytesPerRow / sizeof(uint64_t);
+        // Repack the plan spans immediately after the live row-index prefix.
+        // Inactive physical batch rows have no selection metadata and are not
+        // materialized by any device-resident field path.
+        uint64_t metadataWordsUsed = validExampleCount;
+        for (const std::string &planName : selectionSlot->state->windowPlanNames) {
+            const uint64_t bytesPerRow = residentDataset->compactWindowPlanBytesPerRow(planName);
+            THOR_THROW_IF_FALSE(bytesPerRow % sizeof(uint64_t) == 0);
+            const uint64_t wordsPerRow = bytesPerRow / sizeof(uint64_t);
+            THOR_THROW_IF_FALSE(
+                validExampleCount == 0 ||
+                wordsPerRow <= std::numeric_limits<uint64_t>::max() / validExampleCount);
+            const uint64_t planWords = static_cast<uint64_t>(validExampleCount) * wordsPerRow;
+            THOR_THROW_IF_FALSE(planWords > 0);
+            const uint64_t metadataCapacityWords =
+                selectionSlot->state->selectionMetadataHost.getTotalNumElements();
+            THOR_THROW_IF_FALSE(metadataWordsUsed <= metadataCapacityWords);
+            THOR_THROW_IF_FALSE(planWords <= metadataCapacityWords - metadataWordsUsed);
+
+            selectionSlot->state->windowPlansHost.at(planName) =
+                TensorSpan(selectionSlot->state->selectionMetadataHost, metadataWordsUsed, planWords);
+            selectionSlot->state->windowPlansDevice.at(planName) =
+                TensorSpan(selectionSlot->state->selectionMetadataDevice, metadataWordsUsed, planWords);
+            residentDataset->stageCompactWindowPlan(
+                planName,
+                selectionSlot->state->rowIndicesHost,
+                validExampleCount,
+                selectionSlot->state->windowPlansHost.at(planName));
+            metadataWordsUsed += planWords;
+        }
         THOR_THROW_IF_FALSE(
-            validExampleCount == 0 ||
-            wordsPerRow <= std::numeric_limits<uint64_t>::max() / validExampleCount);
-        const uint64_t planWords = static_cast<uint64_t>(validExampleCount) * wordsPerRow;
-        THOR_THROW_IF_FALSE(planWords > 0);
-        const uint64_t metadataCapacityWords =
-            selectionSlot->state->selectionMetadataHost.getTotalNumElements();
-        THOR_THROW_IF_FALSE(metadataWordsUsed <= metadataCapacityWords);
-        THOR_THROW_IF_FALSE(planWords <= metadataCapacityWords - metadataWordsUsed);
-
-        selectionSlot->state->windowPlansHost.at(planName) =
-            TensorSpan(selectionSlot->state->selectionMetadataHost, metadataWordsUsed, planWords);
-        selectionSlot->state->windowPlansDevice.at(planName) =
-            TensorSpan(selectionSlot->state->selectionMetadataDevice, metadataWordsUsed, planWords);
-        residentDataset->stageCompactWindowPlan(
-            planName,
-            selectionSlot->state->rowIndicesHost,
-            validExampleCount,
-            selectionSlot->state->windowPlansHost.at(planName));
-        metadataWordsUsed += planWords;
+            metadataWordsUsed <= std::numeric_limits<uint64_t>::max() / sizeof(uint64_t));
+        selectionSlot->state->selectionMetadataUploadBytes =
+            metadataWordsUsed * sizeof(uint64_t);
+    } catch (...) {
+        // Only host staging has touched the slots: they go back to their pools whole.
+        returnTakenSlotsLocked();
+        throw;
     }
-    THOR_THROW_IF_FALSE(
-        metadataWordsUsed <= std::numeric_limits<uint64_t>::max() / sizeof(uint64_t));
-    selectionSlot->state->selectionMetadataUploadBytes =
-        metadataWordsUsed * sizeof(uint64_t);
     lock.unlock();
 
     bool selectionManagedByOwner = false;
@@ -952,6 +1032,8 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
                     if (auto session = weakSelf.lock()) {
                         session->releaseDirectSlot(
                             exampleType, std::move(directSlot), std::move(consumedEvents));
+                    } else {
+                        Event::synchronizeEachNoThrow(consumedEvents);
                     }
                 });
             directManagedByOwner = true;
@@ -965,6 +1047,8 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
                     if (auto session = weakSelf.lock()) {
                         session->releaseRaggedSlot(
                             exampleType, std::move(raggedSlot), std::move(consumedEvents));
+                    } else {
+                        Event::synchronizeEachNoThrow(consumedEvents);
                     }
                 },
                 raggedReadyEvent);
@@ -984,6 +1068,8 @@ Batch DeviceResidentFileNamedBatchSession::acquireBatch(
                     if (auto session = weakSelf.lock()) {
                         session->releaseSelectionSlot(
                             exampleType, std::move(selectionSlot), std::move(consumedEvents));
+                    } else {
+                        Event::synchronizeEachNoThrow(consumedEvents);
                     }
                 });
             selectionManagedByOwner = true;
@@ -1095,15 +1181,13 @@ void DeviceResidentFileNamedBatchSession::releaseSelectionSlot(
     std::vector<Event> consumedEvents) noexcept {
     if (selectionSlot == nullptr) return;
     auto found = splitRuntimes.find(exampleType);
-    if (found == splitRuntimes.end() || found->second == nullptr) return;
+    if (found == splitRuntimes.end() || found->second == nullptr) {
+        Event::synchronizeEachNoThrow(consumedEvents);
+        return;
+    }
     SplitRuntime &runtime = *found->second;
-    try {
-        std::lock_guard<std::mutex> guard(runtime.mutex);
-        if (consumedEvents.empty()) runtime.availableSelections.push_back(std::move(selectionSlot));
-        else runtime.pendingSelections.push_back(
-            DeviceResidentFilePendingSelection{std::move(selectionSlot), std::move(consumedEvents)});
-    } catch (...) { return; }
-    runtime.notEmpty.notify_one();
+    requeueSlot(runtime.mutex, runtime.notEmpty, runtime.failure, runtime.availableSelections, runtime.pendingSelections,
+                std::move(selectionSlot), std::move(consumedEvents));
 }
 
 void DeviceResidentFileNamedBatchSession::releaseDirectSlot(
@@ -1112,15 +1196,13 @@ void DeviceResidentFileNamedBatchSession::releaseDirectSlot(
     std::vector<Event> consumedEvents) noexcept {
     if (directSlot == nullptr) return;
     auto found = splitRuntimes.find(exampleType);
-    if (found == splitRuntimes.end() || found->second == nullptr) return;
+    if (found == splitRuntimes.end() || found->second == nullptr) {
+        Event::synchronizeEachNoThrow(consumedEvents);
+        return;
+    }
     SplitRuntime &runtime = *found->second;
-    try {
-        std::lock_guard<std::mutex> guard(runtime.mutex);
-        if (consumedEvents.empty()) runtime.availableDirectSlots.push_back(std::move(directSlot));
-        else runtime.pendingDirectSlots.push_back(
-            DeviceResidentFilePendingDirect{std::move(directSlot), std::move(consumedEvents)});
-    } catch (...) { return; }
-    runtime.notEmpty.notify_one();
+    requeueSlot(runtime.mutex, runtime.notEmpty, runtime.failure, runtime.availableDirectSlots,
+                runtime.pendingDirectSlots, std::move(directSlot), std::move(consumedEvents));
 }
 
 void DeviceResidentFileNamedBatchSession::releaseRaggedSlot(
@@ -1129,15 +1211,13 @@ void DeviceResidentFileNamedBatchSession::releaseRaggedSlot(
     std::vector<Event> consumedEvents) noexcept {
     if (raggedSlot == nullptr) return;
     auto found = splitRuntimes.find(exampleType);
-    if (found == splitRuntimes.end() || found->second == nullptr) return;
+    if (found == splitRuntimes.end() || found->second == nullptr) {
+        Event::synchronizeEachNoThrow(consumedEvents);
+        return;
+    }
     SplitRuntime &runtime = *found->second;
-    try {
-        std::lock_guard<std::mutex> guard(runtime.mutex);
-        if (consumedEvents.empty()) runtime.availableRaggedSlots.push_back(std::move(raggedSlot));
-        else runtime.pendingRaggedSlots.push_back(
-            DeviceResidentFilePendingRagged{std::move(raggedSlot), std::move(consumedEvents)});
-    } catch (...) { return; }
-    runtime.notEmpty.notify_one();
+    requeueSlot(runtime.mutex, runtime.notEmpty, runtime.failure, runtime.availableRaggedSlots,
+                runtime.pendingRaggedSlots, std::move(raggedSlot), std::move(consumedEvents));
 }
 
 void DeviceResidentFileNamedBatchSession::setBatchTailModeForRuntimeImpl(

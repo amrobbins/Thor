@@ -152,7 +152,7 @@ struct ExprNode {
     MatmulEpilogue matmul_epilogue = MatmulEpilogue::Default;
     MatmulBackwardEpilogue matmul_backward_epilogue = MatmulBackwardEpilogue::Default;
     uint32_t matmul_epilogue_aux = UINT32_MAX;
-    // BR4: the forward cuBLASLt GELU epilogue owns an auxiliary output containing
+    // The forward cuBLASLt GELU epilogue owns an auxiliary output containing
     // the preactivation required by DGELU. This is an output-state contract, not
     // an additional expression parent.
     bool matmul_forward_epilogue_aux = false;
@@ -567,7 +567,18 @@ struct ExpressionDefinition {
                                                         bool allow_unsafe_loaded_cuda_source = false,
                                                         const std::string& trusted_ed25519_public_key = "",
                                                         const std::string& trusted_source_decryption_key = "");
+    // For a graph Thor generated in this process rather than read from a saved record (CustomLayer's batch
+    // generalization): it has no stored canonical_hash, so the hash is computed, not checked. Everything else is read as
+    // deserialize() reads it.
+    [[nodiscard]] static ExpressionDefinition fromGeneratedJson(const nlohmann::json& j);
     void validate() const;
+
+   private:
+    [[nodiscard]] static ExpressionDefinition deserializeGraph(const nlohmann::json& j,
+                                                             bool allow_unsafe_loaded_cuda_source,
+                                                             const std::string& trusted_ed25519_public_key,
+                                                             const std::string& trusted_source_decryption_key,
+                                                             bool check_stored_hash);
 };
 
 class Outputs {
@@ -1089,16 +1100,20 @@ class Expression {
         return scaledDotProductAttention(q, k, v, bias, q_seq_len, kv_seq_len, std::move(options));
     }
 
-    // Refused (throws): Thor's cuDNN convolutions are channels-last only and Conv1d has not moved to channels-last yet.
+    // A cuDNN convolution along a sequence, channels last: input [N, W, C], filter [K, R, C / groups], output
+    // [N, W_out, K]. It is the conv2d of [N, W, 1, C] (reshapes of the same storage).
     [[nodiscard]] static Expression conv1d(const Expression& input,
                                            const Expression& filter,
                                            ConvolutionSpatial1d spatial = {},
                                            std::optional<DataType> compute_dtype = std::nullopt,
                                            std::optional<DataType> output_dtype = std::nullopt,
                                            uint64_t groups = 1);
-    // Thor's direct convolution (DIRECT_CONV1D): x [N, C_in, W], filter [C_out, C_in / groups, kernel_width], an optional
-    // bias [C_out], then `epilogue`, a pointwise expression of the single input "z" (z = convolution + bias, FP32) that
-    // runs in the same kernel; std::nullopt for none. Accumulates in FP32.
+    // Thor's direct convolution (DIRECT_CONV1D) on dense rows, channels last: depthwise, at stride 1 with a padding that
+    // keeps the width (causal or same) or, up to 32 taps, at any stride that shares no factor with the dilation and any
+    // padding of at most the filter's reach (DirectConv1d::denseDepthwiseCovers). x [N, W, C], filter
+    // [C, kernel_width, 1], groups = C, an optional bias [C], then
+    // `epilogue`, a pointwise expression of the single input "z" (z = convolution + bias, FP32) that runs in the same
+    // kernel; std::nullopt for none. Accumulates in FP32. Other dense convolutions are conv1d's.
     [[nodiscard]] static Expression directConv1d(const Expression& input,
                                                  const Expression& filter,
                                                  const std::optional<Expression>& bias,

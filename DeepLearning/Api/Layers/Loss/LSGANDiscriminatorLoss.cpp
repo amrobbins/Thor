@@ -14,8 +14,6 @@ namespace {
 constexpr const char* kRealScoresName = "real_scores";
 constexpr const char* kFakeScoresName = "fake_scores";
 constexpr const char* kLossName = "loss";
-constexpr const char* kRealScoresGradientName = "real_scores_grad";
-constexpr const char* kFakeScoresGradientName = "fake_scores_grad";
 
 void validateScoreDType(const char* tensorName, DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -46,20 +44,6 @@ ThorImplementation::DynamicExpression makeLSGANDiscriminatorLossExpression(DataT
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeLSGANDiscriminatorGradientExpression(DataType scoresDataType, float realTarget, float fakeTarget) {
-    validateScoreDType("scores", scoresDataType);
-
-    ThorImplementation::Expression realScores = ThorImplementation::Expression::input(kRealScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression fakeScores = ThorImplementation::Expression::input(kFakeScoresName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-    ThorImplementation::Expression realGradient = ((realScores - ThorImplementation::Expression(realTarget)) * scale).withOutputDType(scoresDataType);
-    ThorImplementation::Expression fakeGradient = ((fakeScores - ThorImplementation::Expression(fakeTarget)) * scale).withOutputDType(scoresDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kRealScoresGradientName, realGradient}, {kFakeScoresGradientName, fakeGradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void LSGANDiscriminatorLoss::buildSupportLayersAndAddToNetwork() {
@@ -71,10 +55,8 @@ void LSGANDiscriminatorLoss::buildSupportLayersAndAddToNetwork() {
                                                          .network(*network)
                                                          .lossExpression(makeLSGANDiscriminatorLossExpression(
                                                              lossDataType, realTarget, fakeTarget))
-                                                         .gradientExpression(makeLSGANDiscriminatorGradientExpression(
-                                                             realScoresTensor.getDataType(), realTarget, fakeTarget))
-                                                         .input(kRealScoresName, realScoresTensor, kRealScoresGradientName)
-                                                         .input(kFakeScoresName, fakeScoresTensor, kFakeScoresGradientName)
+                                                         .input(kRealScoresName, realScoresTensor)
+                                                         .input(kFakeScoresName, fakeScoresTensor)
                                                          .lossName(kLossName)
                                                          .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
@@ -120,8 +102,8 @@ void LSGANDiscriminatorLoss::deserialize(const json& j, Network* network) {
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.realTarget = j.value("real_target", 1.0f);
-    loss.fakeTarget = j.value("fake_target", 0.0f);
+    loss.realTarget = j.at("real_target").get<float>();
+    loss.fakeTarget = j.at("fake_target").get<float>();
     loss.realScoresTensor = realScores;
     loss.fakeScoresTensor = fakeScores;
     loss.network = network;

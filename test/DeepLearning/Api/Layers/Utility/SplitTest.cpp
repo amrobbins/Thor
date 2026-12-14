@@ -167,10 +167,8 @@ TEST(UtilityApiLayers, SplitPlacedSendsEachPieceToItsConsumer) {
             .build();
     }
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> placed = network.place(batchSize);
     ASSERT_NE(placed, nullptr);
-    for (Event &event : initDoneEvents) event.synchronize();
     ThorImplementation::TensorPlacement cpuPlacement(ThorImplementation::TensorPlacement::MemDevices::CPU);
     ThorImplementation::Tensor inputCpu(cpuPlacement, ThorImplementation::TensorDescriptor(DataType::FP32, {batchSize, 3, 6}));
     // Exact in every type (the INT32 column holds whole numbers).
@@ -279,24 +277,24 @@ TEST(UtilityApiLayers, RaggedSplitBuildsPiecesThatShareThePartition) {
     EXPECT_EQ(pieces[1].getValuesDataType(), DataType::FP32);
     for (uint32_t i = 0; i < pieces.size(); ++i) {
         EXPECT_TRUE(pieces[i].sharesPartitionWith(input));
-        EXPECT_EQ(pieces[i].getOffsets(), input.getOffsets());
+        EXPECT_EQ(pieces[i].getRowPartitionToken(), input.getRowPartitionToken());
         EXPECT_EQ(pieces[i].getMaxValuesPerRow(), 4U);
         EXPECT_EQ(pieces[i].getValues(), split.getFeatureOutputs()[i]);
         EXPECT_EQ(split.getConnectionType(pieces[i].getValues()), static_cast<int>(i));
     }
     ASSERT_EQ(split.getFeatureInputs().size(), 2U);
     EXPECT_EQ(split.getFeatureInputs()[0], input.getValues());
-    EXPECT_EQ(split.getFeatureInputs()[1], input.getOffsets());
+    EXPECT_EQ(split.getFeatureInputs()[1], input.getRowPartitionToken());
     EXPECT_EQ(split.getConnectionType(input.getValues()), 0);
-    EXPECT_EQ(split.getConnectionType(input.getOffsets()), 1);
-    EXPECT_EQ(split.getRaggedPartitionRequirementForInput(input.getOffsets()),
+    EXPECT_EQ(split.getConnectionType(input.getRowPartitionToken()), 1);
+    EXPECT_EQ(split.getRaggedPartitionRequirementForInput(input.getRowPartitionToken()),
               ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT);
 
     // The pieces are driven once the values and the partition are both connected.
     EXPECT_TRUE(split.mustConnectAllInputsToDriveOutput());
     split.resetGraphTraversalState();
-    split.informThatInputConnectionMade(input.getOffsets());
-    EXPECT_TRUE(split.getOutputsFromInput(input.getOffsets()).empty());
+    split.informThatInputConnectionMade(input.getRowPartitionToken());
+    EXPECT_TRUE(split.getOutputsFromInput(input.getRowPartitionToken()).empty());
     split.informThatInputConnectionMade(input.getValues());
     EXPECT_EQ(split.getOutputsFromInput(input.getValues()), split.getFeatureOutputs());
     split.resetGraphTraversalState();
@@ -326,7 +324,7 @@ TEST(UtilityApiLayers, RaggedSplitBuildsPiecesThatShareThePartition) {
     ASSERT_TRUE(restored->getUseRagged());
     ASSERT_EQ(restored->getFeatureInputs().size(), 2U);
     EXPECT_EQ(restored->getFeatureInputs()[0], input.getValues());
-    EXPECT_EQ(restored->getFeatureInputs()[1], input.getOffsets());
+    EXPECT_EQ(restored->getFeatureInputs()[1], input.getRowPartitionToken());
     const vector<RaggedTensor> restoredPieces = restored->getRaggedFeatureOutputs();
     ASSERT_EQ(restoredPieces.size(), 2U);
     for (uint32_t i = 0; i < 2; ++i) {
@@ -412,10 +410,8 @@ TEST(UtilityApiLayers, RaggedSplitSavedForwardAtTwoAndSeven) {
         }
         const json architectureBefore = network.architectureJson();
 
-        vector<Event> initEvents;
-        const auto placed = network.place(b, initEvents, /*inferenceOnly=*/true);
+        const auto placed = network.place(b, /*inferenceOnly=*/true);
         ASSERT_NE(placed, nullptr);
-        for (Event &event : initEvents) event.synchronize();
         auto &stamp = placed->getStampedNetwork(0);
         EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
         ASSERT_NE(stamp.getManagedPartitionActiveCountInputForTest(input.getRowPartitionId()), nullptr);
@@ -469,14 +465,14 @@ TEST(UtilityApiLayers, RaggedSplitSavedForwardAtTwoAndSeven) {
 
 namespace {
 
-Impl::DynamicExpression splitSquaredError(bool gradient) {
+Impl::DynamicExpression splitSquaredError() {
     const auto predictions = Impl::Expression::input("predictions", DataType::FP32, DataType::FP32);
     const auto labels = Impl::Expression::input("labels", DataType::FP32, DataType::FP32);
     const auto difference = predictions - labels;
-    auto result = gradient ? difference * Impl::Expression(2.0 * Impl::Loss::getLossScalingFactor()) : difference * difference;
+    auto result = difference * difference;
     result = result.withOutputDType(DataType::FP32);
     return Impl::DynamicExpression::fromExpressionDefinition(Impl::ExpressionDefinition::fromOutputs(
-        Impl::Expression::outputs({{gradient ? "predictions_grad" : "loss", result}})));
+        Impl::Expression::outputs({{"loss", result}})));
 }
 
 vector<float> downloadActive(const Impl::Tensor &source, uint64_t elements) {
@@ -532,15 +528,12 @@ TEST(UtilityApiLayers, RaggedSplitBackpropagatesEachPieceAndZerosForAnIntegralPi
                           .network(network)
                           .predictions(joined.getRaggedFeatureOutput().value())
                           .labels(targets)
-                          .lossExpression(splitSquaredError(false))
-                          .gradientExpression(splitSquaredError(true))
+                          .lossExpression(splitSquaredError())
                           .build();
     (void)NetworkOutput::Builder().network(network).name("raw_loss").inputTensor(loss.getRaggedRawLoss().getValues()).dataType(DataType::FP32).build();
 
-    vector<Event> initialization;
-    auto placed = network.place(b, initialization, /*inferenceOnly=*/false);
+    auto placed = network.place(b, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
-    for (auto &event : initialization) event.synchronize();
     auto &stamp = placed->getStampedNetwork(0);
     auto physical = dynamic_pointer_cast<Impl::RaggedSplit>(stamp.getPhysicalLayerFromApiLayer(split.getId()));
     auto physicalLoss = dynamic_pointer_cast<Impl::RaggedCustomLoss>(stamp.getPhysicalLayerFromApiLayer(loss.getId()));

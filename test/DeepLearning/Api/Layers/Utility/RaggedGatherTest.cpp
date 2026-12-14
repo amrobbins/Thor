@@ -36,7 +36,7 @@ TEST(UtilityApiLayers, RaggedGatherUsesIndicesPartitionQAndSourceValueGeometry) 
 
     EXPECT_EQ(output.getValuesDataType(), DataType::FP32);
     EXPECT_EQ(output.getValuesDimensions(), (vector<uint64_t>{4, 2, 3}));
-    EXPECT_EQ(output.getOffsets(), indices.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), indices.getRowPartitionToken());
     EXPECT_EQ(output.getOffsetsDataType(), DataType::UINT64);
     EXPECT_EQ(output.getMaxValuesPerRow(), indices.getMaxValuesPerRow());
     EXPECT_TRUE(output.sharesPartitionWith(indices));
@@ -47,8 +47,8 @@ TEST(UtilityApiLayers, RaggedGatherUsesIndicesPartitionQAndSourceValueGeometry) 
     ASSERT_EQ(graphInputs.size(), 4u);
     EXPECT_EQ(graphInputs[0], source.getValues());
     EXPECT_EQ(graphInputs[1], indices.getValues());
-    EXPECT_EQ(graphInputs[2], source.getOffsets());
-    EXPECT_EQ(graphInputs[3], indices.getOffsets());
+    EXPECT_EQ(graphInputs[2], source.getRowPartitionToken());
+    EXPECT_EQ(graphInputs[3], indices.getRowPartitionToken());
     ASSERT_EQ(gather.getFeatureOutputs().size(), 1u);
     EXPECT_EQ(gather.getFeatureOutputs()[0], output.getValues());
 
@@ -79,8 +79,8 @@ TEST(UtilityApiLayers, RaggedGatherDeduplicatesOffsetsWhenSourceAndIndicesShareP
 
     RaggedGather gather = RaggedGather::Builder().network(network).sourceInput(source).indicesInput(indices).build();
     ASSERT_EQ(gather.getFeatureInputs().size(), 3u);
-    EXPECT_EQ(gather.getFeatureInputs()[2], source.getOffsets());
-    EXPECT_EQ(gather.getRaggedFeatureOutput().getOffsets(), source.getOffsets());
+    EXPECT_EQ(gather.getFeatureInputs()[2], source.getRowPartitionToken());
+    EXPECT_EQ(gather.getRaggedFeatureOutput().getRowPartitionToken(), source.getRowPartitionToken());
 }
 
 TEST(UtilityApiLayers, RaggedGatherRejectsInvalidIndicesGeometry) {

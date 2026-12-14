@@ -51,10 +51,10 @@ def test_ragged_dense_adapters_build_lossless_partition_reusing_round_trip():
     assert isinstance(restored, thor.RaggedTensor)
     assert restored.values.get_dimensions() == [4, 2]
     assert source.values.get_dimensions() == [4, 2]
-    assert source.offsets.get_dimensions() == [1]
-    assert restored.offsets == source.offsets
-    assert restored.offsets.get_data_type() == thor.DataType.uint64
-    assert restored_layer.get_partition_input().offsets == source.offsets
+    assert source.row_partition_token.get_dimensions() == [1]
+    assert restored.row_partition_token == source.row_partition_token
+    assert restored.row_partition_token.get_data_type() == thor.DataType.uint64
+    assert restored_layer.get_partition_input().row_partition_token == source.row_partition_token
 
     architecture = json.loads(network.get_architecture_json())
     to_dense = next(layer for layer in architecture["layers"] if layer["layer_type"] == "ragged_to_padded_dense")

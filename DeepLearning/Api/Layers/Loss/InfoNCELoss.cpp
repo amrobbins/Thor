@@ -14,7 +14,6 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateLabelsDType(DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -43,24 +42,6 @@ ThorImplementation::DynamicExpression makeInfoNCELossExpression(DataType lossDat
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeInfoNCEGradientExpression(DataType predictionsDataType, float temperature) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression scaledLogits = logits / ThorImplementation::Expression(temperature);
-    ThorImplementation::Expression probabilities = scaledLogits.softmax();
-    ThorImplementation::Expression labelMass = labels.reduce_sum({1}, {});
-    ThorImplementation::Expression gradient = (((probabilities * labelMass) - labels) /
-                                               ThorImplementation::Expression(temperature) *
-                                               ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-                                                  .withOutputDType(predictionsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void InfoNCELoss::buildSupportLayersAndAddToNetwork() {
@@ -71,13 +52,11 @@ void InfoNCELoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawInfoNCELoss = CustomLoss::Builder()
                                     .network(*network)
                                     .lossExpression(makeInfoNCELossExpression(lossDataType, temperature))
-                                    .gradientExpression(makeInfoNCEGradientExpression(predictionsTensor.getDataType(), temperature))
                                     .predictions(predictionsTensor)
                                     .labels(labelsTensor)
                                     .predictionsName(kPredictionsName)
                                     .labelsName(kLabelsName)
                                     .lossName(kLossName)
-                                    .gradientName(kGradientName)
                                     .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                     .reportsRawLoss()
@@ -112,7 +91,7 @@ void InfoNCELoss::deserialize(const json& j, Network* network) {
     infoNCELoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     infoNCELoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    infoNCELoss.temperature = j.value("temperature", 1.0f);
+    infoNCELoss.temperature = j.at("temperature").get<float>();
     infoNCELoss.predictionsTensor = predictions;
     infoNCELoss.labelsTensor = labels;
     infoNCELoss.network = network;

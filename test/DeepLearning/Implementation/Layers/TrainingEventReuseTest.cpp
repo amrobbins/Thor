@@ -97,7 +97,7 @@ string readTextFile(const filesystem::path& path) {
     return contents.str();
 }
 
-vector<string> e4HotPathsUsingValueReturningPutEvent(const filesystem::path& root) {
+vector<string> hotPathsUsingValueReturningPutEvent(const filesystem::path& root) {
     const regex noArgumentPutEvent("putEvent\\s*\\(\\s*\\)");
     const regex booleanOnlyPutEvent("putEvent\\s*\\(\\s*(true|false)\\s*(,\\s*(true|false)\\s*)?\\)");
     const vector<filesystem::path> auditedFiles = {
@@ -152,10 +152,10 @@ TEST(TrainingEventReuse, TrainableDependenciesReuseOwnerScopedCudaEventsAcrossPa
     EXPECT_EQ(probe.weightsUpdatedEventId(), 0u);
 }
 
-TEST(TrainingEventReuse, E4OwnedHotPathsDoNotUseValueReturningPutEvent) {
-    const vector<string> matches = e4HotPathsUsingValueReturningPutEvent(findThorSourceRoot());
+TEST(TrainingEventReuse, OwnedHotPathsDoNotUseValueReturningPutEvent) {
+    const vector<string> matches = hotPathsUsingValueReturningPutEvent(findThorSourceRoot());
     EXPECT_TRUE(matches.empty())
-        << "E4 training/backward recurring synchronization must use owner-scoped reusable Events; found value-returning putEvent in: "
+        << "Training/backward recurring synchronization must use owner-scoped reusable Events; found value-returning putEvent in: "
         << ([&] {
                ostringstream out;
                for (size_t i = 0; i < matches.size(); ++i) {

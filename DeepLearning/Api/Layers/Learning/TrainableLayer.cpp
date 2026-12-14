@@ -70,39 +70,6 @@ bool TrainableLayer::hasOptimizer() const {
     return true;
 }
 
-// void TrainableLayer::stampOptimizer(const std::shared_ptr<ThorImplementation::TrainableLayer> &physicalTrainableLayer) const {
-//     if (physicalTrainableLayer->isInferenceOnly()) {
-//         return;
-//     }
-//
-//     const std::vector<std::string> physicalParameterNames = physicalTrainableLayer->listParameters();
-//     for (const std::string &parameterName : physicalParameterNames) {
-//         std::shared_ptr<ThorImplementation::PhysicalParameter> physicalParameter = physicalTrainableLayer->getParameter(parameterName);
-//         if (!physicalParameter->isTrainable()) {
-//             continue;
-//         }
-//
-//         std::shared_ptr<ParameterSpecification> apiParameter;
-//         if (hasParameter(parameterName)) {
-//             apiParameter = getParameterSpecification(parameterName);
-//             if (apiParameter->getInitializer() != nullptr) {
-//                 physicalParameter->setInitializer(apiParameter->getInitializer()->stamp());
-//             }
-//             if (!apiParameter->isTrainingInitiallyEnabled()) {
-//                 physicalParameter->setTrainingEnabled(false);
-//             }
-//         }
-//
-//         std::shared_ptr<Optimizer> parameterOptimizer = optimizerForParameter(apiParameter);
-//         if (parameterOptimizer == nullptr) {
-//             continue;
-//         }
-//
-//         std::shared_ptr<ThorImplementation::Optimizer> physicalOptimizer = parameterOptimizer->stamp(physicalTrainableLayer);
-//         physicalParameter->setOptimizer(physicalOptimizer);
-//     }
-// }
-
 void TrainableLayer::compile(std::shared_ptr<ThorImplementation::Layer> physicalLayer) { MultiConnectionLayer::compile(physicalLayer); }
 
 std::vector<Event> TrainableLayer::initialize(std::shared_ptr<ThorImplementation::TrainableLayer> layer,
@@ -151,7 +118,7 @@ std::vector<Event> TrainableLayer::initialize(std::shared_ptr<ThorImplementation
     return initDoneEvents;
 }
 
-void TrainableLayer::deserializeParameterArchitectureJson(const json &j, shared_ptr<thor_file::TarReader> &archiveReader) {
+void TrainableLayer::deserializeParameters(const json &j, shared_ptr<thor_file::TarReader> &archiveReader) {
     if (!j.contains("parameters")) {
         return;
     }
@@ -172,10 +139,6 @@ void TrainableLayer::deserializeParameterArchitectureJson(const json &j, shared_
     }
 }
 
-void TrainableLayer::deserializeParameters(const json &j, shared_ptr<thor_file::TarReader> &archiveReader) {
-    deserializeParameterArchitectureJson(j, archiveReader);
-}
-
 uint64_t TrainableLayer::getParameterBytes() const {
     uint64_t parameterBytes = 0;
     for (const auto &param : parameters) {
@@ -194,7 +157,6 @@ json TrainableLayer::architectureJson() const {
     j["layer_type"] = getLayerType();
     string layerName = string("layer") + to_string(getId());
     j["layer_name"] = layerName;
-    // j["activation"] = activation->architectureJson();
 
     if (!parameters.empty()) {
         json parameters_json = json::object();
@@ -203,33 +165,6 @@ json TrainableLayer::architectureJson() const {
         }
         j["parameters"] = parameters_json;
     }
-
-    // json inputs = json::array();
-    // for (uint32_t i = 0; i < standaloneFCFeatureInputs.size(); ++i) {
-    //     inputs.push_back(standaloneFCFeatureInputs[i].architectureJson());
-    // }
-    // j["inputs"] = inputs;
-    //
-    // // Output connections
-    // json outputs = json::array();
-    // for (uint32_t i = 0; i < standaloneFCFeatureOutputs.size(); ++i) {
-    //     outputs.push_back(standaloneFCFeatureOutputs[i].architectureJson());
-    // }
-    // j["outputs"] = outputs;
-    //
-    // if (weightsInitializer != nullptr) {
-    //     j["weights_initializer"] = weightsInitializer->architectureJson();
-    // }
-    // if (biasesInitializer != nullptr) {
-    //     j["biases_initializer"] = biasesInitializer->architectureJson();
-    // }
-    //
-    // if (hasOptimizer()) {
-    //     j["weights_optimizer"] = weightsOptimizer->architectureJson();
-    //     if (hasBias) {
-    //         j["biases_optimizer"] = biasesOptimizer->architectureJson();
-    //     }
-    // }
 
     return j;
 }

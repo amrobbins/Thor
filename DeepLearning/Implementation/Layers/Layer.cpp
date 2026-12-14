@@ -1,6 +1,8 @@
 #include "Layer.h"
 
+#include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/LogicalWork.h"
 
 #include <limits>
 #include <stdexcept>
@@ -50,6 +52,71 @@ uint64_t Layer::logicalTensorBytesForBatch(const Tensor& tensor,
         throw std::runtime_error("Logical byte accounting active tensor byte count overflow.");
     }
     return bytesPerExample * resolvedValidExampleCount;
+}
+
+std::optional<uint64_t> Layer::logicalPublishedActiveValues(const Tensor& carrier,
+                                                           uint64_t valueCapacity,
+                                                           uint64_t validExampleCount) {
+    const std::optional<uint64_t> active =
+        validExampleCount == 0 ? RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(carrier)
+                               : RowPartitionRuntime::getPublishedHostOffsetIfAvailable(carrier, validExampleCount);
+    if (!active.has_value() || *active > valueCapacity) return std::nullopt;
+    return active;
+}
+
+std::optional<uint64_t> Layer::logicalPublishedActiveBytes(const Tensor& carrier,
+                                                          uint64_t valueCapacity,
+                                                          uint64_t validExampleCount,
+                                                          std::initializer_list<std::optional<Tensor>> tensors) {
+    const std::optional<uint64_t> active = logicalPublishedActiveValues(carrier, valueCapacity, validExampleCount);
+    if (!active.has_value()) return std::nullopt;
+    std::optional<uint64_t> bytes = 0;
+    for (const std::optional<Tensor>& tensor : tensors) {
+        if (tensor.has_value()) bytes = logicalSum({bytes, logicalActiveBytes(tensor.value(), valueCapacity, *active)});
+    }
+    return bytes;
+}
+
+std::optional<uint64_t> Layer::logicalActiveBytes(const TensorDescriptor& descriptor, uint64_t capacity, uint64_t active) {
+    if (capacity == 0 || active > capacity) return std::nullopt;
+    const uint64_t totalBytes = descriptor.getArraySizeInBytes();
+    if (totalBytes % capacity != 0) return std::nullopt;
+    // active <= capacity, so the product is at most totalBytes.
+    return active * (totalBytes / capacity);
+}
+
+std::optional<uint64_t> Layer::logicalActiveBytes(const Tensor& tensor, uint64_t capacity, uint64_t active) {
+    return logicalActiveBytes(tensor.getDescriptor(), capacity, active);
+}
+
+std::optional<uint64_t> Layer::logicalActiveRowBytes(const TensorDescriptor& descriptor, uint64_t activeRows) {
+    const std::vector<uint64_t> dimensions = descriptor.getDimensions();
+    if (dimensions.empty()) return std::nullopt;
+    return logicalActiveBytes(descriptor, dimensions.front(), activeRows);
+}
+
+std::optional<uint64_t> Layer::logicalActiveRowBytes(const Tensor& tensor, uint64_t activeRows) {
+    return logicalActiveRowBytes(tensor.getDescriptor(), activeRows);
+}
+
+std::optional<uint64_t> Layer::logicalSum(std::initializer_list<std::optional<uint64_t>> terms) noexcept {
+    std::optional<uint64_t> sum = 0;
+    for (const std::optional<uint64_t>& term : terms) {
+        if (!term.has_value()) return std::nullopt;
+        sum = tryAddLogicalCount(*sum, *term);
+        if (!sum.has_value()) return std::nullopt;
+    }
+    return sum;
+}
+
+std::optional<uint64_t> Layer::logicalProduct(std::initializer_list<std::optional<uint64_t>> factors) noexcept {
+    std::optional<uint64_t> product = 1;
+    for (const std::optional<uint64_t>& factor : factors) {
+        if (!factor.has_value()) return std::nullopt;
+        product = tryMultiplyLogicalCount(*product, *factor);
+        if (!product.has_value()) return std::nullopt;
+    }
+    return product;
 }
 
 uint64_t Layer::logicalByteCountForward(uint64_t validExampleCount) {

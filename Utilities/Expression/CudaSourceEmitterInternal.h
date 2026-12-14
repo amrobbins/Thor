@@ -2,7 +2,7 @@
 
 // What the CUDA source emitter's files share. CudaSourceEmitter.cpp holds the kernel skeletons and the public entry
 // points; CudaSourceEmitterCommon.cpp the utilities; CudaSourceEmitterSelection.cpp which kernel form a stage gets (the
-// FUSED-GATE side); CudaSourceEmitterNodes.cpp node emission (scalar and index-aware); CudaSourceEmitterLanes.cpp the
+// fast-path gate side); CudaSourceEmitterNodes.cpp node emission (scalar and index-aware); CudaSourceEmitterLanes.cpp the
 // vector2, float2 and FP8 lane forms. A function used by one file only stays static there.
 
 #include "Utilities/Expression/CudaSourceEmitter.h"

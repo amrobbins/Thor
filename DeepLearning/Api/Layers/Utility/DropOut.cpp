@@ -36,7 +36,7 @@ int DropOut::getConnectionType(Tensor connectingTensor) const {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     THOR_THROW_IF_FALSE(featureOutput.has_value());
     if (connectingTensor == featureInput.value()) return 0;
-    if (raggedFeatureInput.has_value() && connectingTensor == raggedFeatureInput->getOffsets()) return 1;
+    if (raggedFeatureInput.has_value() && connectingTensor == raggedFeatureInput->getRowPartitionToken()) return 1;
     if (connectingTensor == featureOutput.value()) return 0;
     throw std::runtime_error("Tensor is not connected to this DropOut layer.");
 }
@@ -49,19 +49,11 @@ json DropOut::architectureJson() const {
 
     json j;
     j["factory"] = Layer::Factory::Layer.value();
-    j["version"] = raggedFeatureInput.has_value() ? "1.1.0" : getLayerVersion();
+    j["version"] = getLayerVersion();
     j["layer_type"] = to_snake_case(getLayerType());
 
-    j["feature_input"] = featureInput.value().architectureJson();
-    j["feature_output"] = featureOutput.value().architectureJson();
-    if (raggedFeatureInput.has_value()) {
-        j["use_ragged"] = true;
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["ragged_feature_input"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        j["ragged_feature_output"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
-    }
+    SegmentedPrimitiveDetail::writeOptionallyRaggedLayerTensors(
+        j, featureInput.value(), featureOutput.value(), raggedFeatureInput, raggedFeatureOutput);
 
     j["drop_proportion"] = dropProportion;
     return j;
@@ -69,46 +61,23 @@ json DropOut::architectureJson() const {
 
 void DropOut::deserialize(const json &j, Network *network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in DropOut::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "drop_out")
         throw runtime_error("Layer type mismatch in DropOut::deserialize: " + j.at("layer_type").get<string>());
 
     DropOut dropOut;
-    const bool useRagged = j.value("use_ragged", false);
-    if (useRagged) {
-        RaggedTensor raggedInput =
-            SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "DropOut");
-        const uint64_t valuesId = j.at("ragged_feature_input").at("values").at("id").get<uint64_t>();
-        if (j.at("feature_input").at("id").get<uint64_t>() != valuesId)
-            throw runtime_error("DropOut serialized ragged feature_input must reference the ragged values tensor.");
-        Tensor values = network->getApiTensorByOriginalId(valuesId);
-        if (values != raggedInput.getValues())
-            throw runtime_error("DropOut reconstructed feature_input must match its ragged input values.");
-        if (!ThorImplementation::DropOut::supportsDataType(values.getDataType()))
-            throw runtime_error("Serialized ragged DropOut values dtype is unsupported.");
-
-        Tensor outputValues = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("feature_output"), j.at("ragged_feature_output"), raggedInput, "DropOut");
-        if (outputValues.getDimensions() != values.getDimensions() || outputValues.getDataType() != values.getDataType())
-            throw runtime_error("DropOut serialized ragged output descriptor must match its input values descriptor.");
-        const json& outputJson = j.at("ragged_feature_output");
-        if (outputJson.at("values").at("id").get<uint64_t>() != j.at("feature_output").at("id").get<uint64_t>())
-            throw runtime_error("DropOut serialized ragged output values must match feature_output.");
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            outputJson, j.at("ragged_feature_input"), raggedInput, "DropOut");
-
-        dropOut.raggedFeatureInput = raggedInput;
-        dropOut.raggedFeatureOutput = raggedInput.withValues(outputValues);
-        dropOut.featureInput = values;
-        dropOut.featureOutput = outputValues;
-    } else {
-        if (version != "1.0.0")
-            throw runtime_error("DropOut version 1.1.0 is reserved for canonical ragged schema.");
-        const uint64_t originalTensorId = j.at("feature_input").at("id").get<uint64_t>();
-        dropOut.featureInput = network->getApiTensorByOriginalId(originalTensorId);
-        dropOut.featureOutput = Tensor::deserialize(j.at("feature_output"));
-    }
+    const SegmentedPrimitiveDetail::OptionallyRaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readOptionallyRaggedLayerTensors(j, network, "DropOut");
+    if (!ThorImplementation::DropOut::supportsDataType(tensors.input.getDataType()))
+        throw runtime_error("Serialized DropOut input dtype is unsupported.");
+    if (tensors.output.getDimensions() != tensors.input.getDimensions() ||
+        tensors.output.getDataType() != tensors.input.getDataType())
+        throw runtime_error("DropOut serialized output descriptor must match its input.");
+    dropOut.featureInput = tensors.input;
+    dropOut.featureOutput = tensors.output;
+    dropOut.raggedFeatureInput = tensors.raggedInput;
+    dropOut.raggedFeatureOutput = tensors.raggedOutput;
 
     dropOut.dropProportion = j.at("drop_proportion").get<float>();
     if (dropOut.dropProportion < 0.0f || dropOut.dropProportion > 1.0f)

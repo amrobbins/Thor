@@ -107,7 +107,7 @@ TEST(CtcLossApiLayer, BuildsRawCudnnCtcLossWithCanonicalRaggedLabels) {
 
     EXPECT_TRUE(loss.isInitialized());
     EXPECT_EQ(loss.getLayerType(), "CtcLoss");
-    EXPECT_EQ(loss.getLayerVersion(), "2.0.0");
+    EXPECT_EQ(loss.getLayerVersion(), "1.0.0");
     EXPECT_EQ(loss.getLoss().getDataType(), Api::DataType::FP32);
     EXPECT_EQ(loss.getLoss().getDimensions(), vector<uint64_t>{1});
     EXPECT_EQ(loss.getRaggedLabels(), tensors.labels);
@@ -116,17 +116,17 @@ TEST(CtcLossApiLayer, BuildsRawCudnnCtcLossWithCanonicalRaggedLabels) {
     EXPECT_EQ(loss.getConnectionType(tensors.logits.getFeatureOutput().value()),
               static_cast<int>(Impl::Loss::ConnectionType::FORWARD_BACKWARD));
     EXPECT_EQ(loss.getConnectionType(tensors.labels.getValues()), static_cast<int>(Impl::Loss::ConnectionType::LABELS));
-    EXPECT_EQ(loss.getConnectionType(tensors.labels.getOffsets()), Impl::CtcLoss::LABEL_OFFSETS_CONNECTION_TYPE);
+    EXPECT_EQ(loss.getConnectionType(tensors.labels.getRowPartitionToken()), Impl::CtcLoss::LABEL_OFFSETS_CONNECTION_TYPE);
     EXPECT_EQ(loss.getConnectionType(tensors.inputLengths.getFeatureOutput().value()), Impl::CtcLoss::INPUT_LENGTHS_CONNECTION_TYPE);
     EXPECT_EQ(loss.getInputPortName(tensors.labels.getValues()), optional<string>("labels.values"));
-    EXPECT_EQ(loss.getInputPortName(tensors.labels.getOffsets()), optional<string>("labels.offsets"));
+    EXPECT_EQ(loss.getInputPortName(tensors.labels.getRowPartitionToken()), optional<string>("labels.offsets"));
 
     const json architecture = network.architectureJson();
     EXPECT_EQ(countLayersOfType(architecture, "ctc_loss"), 1u);
     EXPECT_EQ(countLayersOfType(architecture, "loss_shaper"), 0u);
 
     const json& ctcJson = findOnlyLayerOfType(architecture, "ctc_loss");
-    EXPECT_EQ(ctcJson.at("version").get<string>(), "2.0.0");
+    EXPECT_EQ(ctcJson.at("version").get<string>(), "1.0.0");
     EXPECT_EQ(ctcJson.at("loss_shape").get<Api::Loss::LossShape>(), Api::Loss::LossShape::RAW);
     EXPECT_EQ(ctcJson.at("loss_data_type").get<Api::DataType>(), Api::DataType::FP32);
     EXPECT_FALSE(ctcJson.contains("max_label_length"));
@@ -209,7 +209,7 @@ TEST(CtcLossApiLayer, JsonDeserializerRestoresCanonicalRaggedInputsAndRejectsLeg
 
     const json originalArchitecture = originalNetwork.architectureJson();
     const json originalCtcJson = originalLoss.architectureJson();
-    EXPECT_EQ(originalCtcJson.at("version").get<string>(), "2.0.0");
+    EXPECT_EQ(originalCtcJson.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(originalCtcJson.contains("labels_ragged_tensor"));
     EXPECT_FALSE(originalCtcJson.contains("labels_tensor"));
     EXPECT_FALSE(originalCtcJson.contains("label_lengths_tensor"));
@@ -231,7 +231,7 @@ TEST(CtcLossApiLayer, JsonDeserializerRestoresCanonicalRaggedInputsAndRejectsLeg
         }
     }
     ASSERT_NE(restoredLoss, nullptr);
-    EXPECT_EQ(restoredLoss->getLayerVersion(), "2.0.0");
+    EXPECT_EQ(restoredLoss->getLayerVersion(), "1.0.0");
     EXPECT_EQ(restoredLoss->getRaggedLabels().getValuesDataType(), Api::DataType::INT32);
     EXPECT_EQ(restoredLoss->getRaggedLabels().getOffsetsDataType(), Api::DataType::UINT64);
     EXPECT_TRUE(restoredLoss->getRaggedLabels().getTrailingDimensions().empty());
@@ -242,18 +242,16 @@ TEST(CtcLossApiLayer, JsonDeserializerRestoresCanonicalRaggedInputsAndRejectsLeg
               (vector<uint64_t>{14}));
     EXPECT_EQ(restoredLoss->getOobGradientMode(), Impl::CtcLossOobGradientMode::SKIP);
 
-    json legacyJson = originalCtcJson;
-    legacyJson["version"] = "1.0.0";
-    Api::Network legacyNetwork("ctc_legacy_deserialize_rejected");
-    EXPECT_THROW(Api::Loss::deserialize(legacyJson, &legacyNetwork), runtime_error);
+    json otherVersionJson = originalCtcJson;
+    otherVersionJson["version"] = "2.0.0";
+    Api::Network otherVersionNetwork("ctc_other_version_rejected");
+    EXPECT_THROW(Api::Loss::deserialize(otherVersionJson, &otherVersionNetwork), runtime_error);
 }
 
-// CTC requires physical DEVICE_OFFSETS, but this is a placement requirement,
-// not permission to serialize a batch-fixed label architecture. Check a real
-// historical-grammar network at two independent placements rather than
-// duplicating the numerical CTC implementation tests.
-TEST(CtcLossApiLayer, HistoricalPackedLabelsRecoverLogicalMAndPlaceAtTwoBatchSizes) {
-    const string name = "ctc_legacy_packed_labels";
+// CTC requires physical DEVICE_OFFSETS, but this is a placement requirement, not permission to serialize a
+// batch-fixed label architecture: a saved network loads and places at two independent batch sizes.
+TEST(CtcLossApiLayer, SavedLabelsLoadAndPlaceAtTwoBatchSizes) {
+    const string name = "ctc_labels_reference";
     Api::Network source(name);
     auto logits = input(source, "logits", {4, 3}, Api::DataType::FP32);
     auto lengths = input(source, "input_lengths", {1}, Api::DataType::INT32);
@@ -268,30 +266,13 @@ TEST(CtcLossApiLayer, HistoricalPackedLabelsRecoverLogicalMAndPlaceAtTwoBatchSiz
     Api::NetworkOutput::Builder().network(source).name("loss")
         .inputTensor(loss.getLoss()).dataType(Api::DataType::FP32).build();
 
-    json record = source.architectureJson();
-    uint32_t found = 0;
-    for (json& layer : record.at("layers")) {
-        const string type = layer.at("layer_type").get<string>();
-        if (type == "ctc_loss") {
-            auto& archivedLabels = layer.at("labels_ragged_tensor");
-            archivedLabels["version"] = "1.0.0";
-            archivedLabels.erase("max_values_per_row");
-            archivedLabels["batch_size"] = 87;        // Obsolete, deliberately wrong.
-            archivedLabels["max_total_values"] = 991; // Not 5*M.
-            archivedLabels["values"]["dimensions"][0] = 15;
-            archivedLabels["offsets"]["dimensions"][0] = 6;
-            ++found;
-        } else if (type == "network_input") {
-            const string inputName = layer.at("name").get<string>();
-            if (inputName != "labels.values" && inputName != "__thor_row_partition.labels") continue;
-            const uint64_t packed = inputName == "labels.values" ? 15 : 6;
-            layer["dimensions"][0] = packed;
-            for (const char* key : {"feature_input", "feature_output"})
-                layer[key]["dimensions"][0] = packed;
-        }
-    }
-    ASSERT_EQ(found, 1u);
+    const json labelsJson = loss.architectureJson().at("labels_ragged_tensor");
+    EXPECT_EQ(labelsJson.at("layer_ragged_reference_version").get<string>(), "1.0.0");
+    EXPECT_EQ(labelsJson.at("max_values_per_row").get<uint64_t>(), 3u);
+    EXPECT_FALSE(labelsJson.contains("version"));
+    EXPECT_FALSE(labelsJson.contains("batch_size"));
 
+    const json record = source.architectureJson();
     const auto archive = std::filesystem::temp_directory_path() /
         ("thor_ctc_geometry_" + to_string(chrono::steady_clock::now().time_since_epoch().count()));
     const string encoded = record.dump(4);
@@ -319,17 +300,15 @@ TEST(CtcLossApiLayer, HistoricalPackedLabelsRecoverLogicalMAndPlaceAtTwoBatchSiz
                   (vector<uint64_t>{3 * batchSize}));
         EXPECT_EQ(logical.getDescriptorForPlacement(batchSize).getOffsetsDescriptor().getDimensions(),
                   (vector<uint64_t>{batchSize + 1}));
-        EXPECT_EQ(restored->getRaggedPartitionRequirementForInput(logical.getOffsets()),
+        EXPECT_EQ(restored->getRaggedPartitionRequirementForInput(logical.getRowPartitionToken()),
                   Impl::kCtcLossLabelPartitionRequirement);
         EXPECT_FALSE(restored->architectureJson().at("labels_ragged_tensor").contains("batch_size"));
-        vector<Event> initialized;
-        auto placed = loaded.place(batchSize, initialized, /*inferenceOnly=*/true);
+        auto placed = loaded.place(batchSize, /*inferenceOnly=*/true);
         ASSERT_NE(placed, nullptr);
-        for (auto& event : initialized) event.synchronize();
     }
     std::filesystem::remove_all(archive);
 
-    // A trustworthy semantic M still must agree with the source graph.
+    // The serialized semantic M must agree with the source graph.
     json invalid = loss.architectureJson();
     invalid["labels_ragged_tensor"]["max_values_per_row"] = 4;
     Api::Network invalidNetwork("ctc_invalid_semantic_m");

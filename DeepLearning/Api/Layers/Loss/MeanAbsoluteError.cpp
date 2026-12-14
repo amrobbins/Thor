@@ -24,7 +24,6 @@ constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateLabelsDType(DataType dtype) {
     ThorImplementation::RegressionLossDType::validateLabelsDType("MAE", dtype);
@@ -84,50 +83,6 @@ ThorImplementation::DynamicExpression makeWeightedMAELossExpression(
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeMAEGradientExpression(DataType predictionsDataType) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression positive(1.0);
-    ThorImplementation::Expression negative(-1.0);
-    ThorImplementation::Expression diff = predictions - labels;
-    ThorImplementation::Expression sign =
-        ThorImplementation::Expression::where(diff > zero, positive, ThorImplementation::Expression::where(diff < zero, negative, zero));
-    ThorImplementation::Expression gradient =
-        (sign * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor())).withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeWeightedMAEGradientExpression(
-    DataType predictionsDataType, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression exampleWeights =
-        ThorImplementation::Expression::input(kExampleWeightsName, DataType::FP32, DataType::FP32);
-    if (raggedPredictionValueDimensions.has_value()) {
-        exampleWeights = exampleWeights.reshape(
-            raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
-    }
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression positive(1.0);
-    ThorImplementation::Expression negative(-1.0);
-    ThorImplementation::Expression diff = predictions - labels;
-    ThorImplementation::Expression sign =
-        ThorImplementation::Expression::where(diff > zero, positive, ThorImplementation::Expression::where(diff < zero, negative, zero));
-    ThorImplementation::Expression gradient =
-        (sign * exampleWeights * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void MAE::buildSupportLayersAndAddToNetwork() {
@@ -146,7 +101,6 @@ void MAE::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
@@ -166,12 +120,11 @@ void MAE::buildSupportLayersAndAddToNetwork() {
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
             rawBuilder.lossExpression(makeWeightedMAELossExpression(lossDataType, predictionValueDimensions))
-                .gradientExpression(makeWeightedMAEGradientExpression(predictionsTensor.getDataType(), predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
             rawBuilder.lossExpression(makeMAELossExpression(lossDataType))
-                .gradientExpression(makeMAEGradientExpression(predictionsTensor.getDataType()));
+                ;
         }
 
         RaggedCustomLoss rawMAE = rawBuilder.build();
@@ -208,8 +161,7 @@ void MAE::buildSupportLayersAndAddToNetwork() {
         MultiInputCustomLoss rawMAE = MultiInputCustomLoss::Builder()
                                           .network(*network)
                                           .lossExpression(makeWeightedMAELossExpression(lossDataType))
-                                          .gradientExpression(makeWeightedMAEGradientExpression(predictionsTensor.getDataType()))
-                                          .input(kPredictionsName, predictionsTensor, std::string(kGradientName))
+                                          .input(kPredictionsName, predictionsTensor)
                                           .auxiliaryInput(kLabelsName, labelsTensor)
                                           .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
                                           .lossName(kLossName)
@@ -222,13 +174,11 @@ void MAE::buildSupportLayersAndAddToNetwork() {
         CustomLoss rawMAE = CustomLoss::Builder()
                                 .network(*network)
                                 .lossExpression(makeMAELossExpression(lossDataType))
-                                .gradientExpression(makeMAEGradientExpression(predictionsTensor.getDataType()))
                                 .predictions(predictionsTensor)
                                 .labels(labelsTensor)
                                 .predictionsName(kPredictionsName)
                                 .labelsName(kLabelsName)
                                 .lossName(kLossName)
-                                .gradientName(kGradientName)
                                 .lossDataType(lossDataType)
                                 .lossWeight(lossWeight.value_or(1.0f))
                                 .reportsRawLoss()
@@ -246,9 +196,9 @@ json MAE::architectureJson() const {
         // Unlike the graph-visible raw support layer, the MAE facade remembers
         // the user-requested reporting shape when serialized directly.
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }

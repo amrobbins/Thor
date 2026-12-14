@@ -6,6 +6,7 @@
 #include <string>
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/Common/DiagnosticsLevel.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
@@ -20,19 +21,16 @@ namespace ThorImplementation {
 
 namespace {
 
-static bool thorMatmulDiagnosticsEnabled() {
-    const char* value = std::getenv("THOR_MATMUL_DIAGNOSTICS");
-    return value != nullptr && value[0] != '\0' && std::string(value) != "0";
+// THOR_MATMUL_DIAGNOSTICS: 1 prints each distinct matmul build once; 2 / verbose / full adds the kernel choice's detail.
+// Read once.
+static DiagnosticsLevel thorMatmulDiagnosticsLevel() {
+    static const DiagnosticsLevel level = diagnosticsLevelFromEnvironment("THOR_MATMUL_DIAGNOSTICS");
+    return level;
 }
 
-static bool thorMatmulDiagnosticsVerbose() {
-    const char* value = std::getenv("THOR_MATMUL_DIAGNOSTICS");
-    if (value == nullptr) {
-        return false;
-    }
-    const std::string mode(value);
-    return mode == "2" || mode == "verbose" || mode == "VERBOSE" || mode == "full" || mode == "FULL";
-}
+static bool thorMatmulDiagnosticsEnabled() { return thorMatmulDiagnosticsLevel() >= DiagnosticsLevel::ON; }
+
+static bool thorMatmulDiagnosticsVerbose() { return thorMatmulDiagnosticsLevel() >= DiagnosticsLevel::VERBOSE; }
 
 static const char* matmulExprOpName(ExprOp op) {
     switch (op) {
@@ -326,7 +324,7 @@ std::optional<uint64_t> StampedMatmul::runtimeLogicalByteCount(uint64_t valid_ex
         }
 
         // A zero-sized output consumes no matrix operands.  This mirrors the
-        // active-prefix convention used by the other LWA-4 operators: fixed
+        // active-prefix convention used by the other ragged operators: fixed
         // parameters are not charged when there is no logical operation.
         if (geometry->m == 0 || geometry->n == 0) {
             return 0;
@@ -2513,7 +2511,7 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
         if (!auxTensor.has_value() || !stage.matmul->forward_epilogue_aux ||
             stage.matmul->epilogue != MatmulEpilogue::Gelu) {
             throw std::runtime_error(
-                "BR4 expected a fused forward GELU matmul auxiliary tensor, but the stamped producer did not provide one.");
+                "Expected a fused forward GELU matmul auxiliary tensor, but the stamped producer did not provide one.");
         }
         auto [existing_it, inserted] =
             retained_forward_epilogue_aux_values.emplace(retained_aux_it->second, auxTensor.value());

@@ -35,7 +35,7 @@ def test_ctc_loss_uses_canonical_ragged_labels():
     assert isinstance(loss, thor.losses.CtcLoss)
     assert isinstance(loss.get_labels(), thor.RaggedTensor)
     assert loss.get_labels().values == labels.values
-    assert loss.get_labels().offsets == labels.offsets
+    assert loss.get_labels().row_partition_token == labels.row_partition_token
     assert loss.get_input_lengths() == input_lengths
     assert loss.get_out_of_bounds_gradients() == "skip"
     assert loss.get_loss().get_dimensions() == [1]

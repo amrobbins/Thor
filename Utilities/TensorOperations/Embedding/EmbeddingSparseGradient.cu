@@ -2,6 +2,7 @@
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Event.h"
+#include "Utilities/CudaDriver/LoadedCudaModule.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/TensorOperations/Embedding/EmbeddingSparseGradientCudaCompile.h"
@@ -417,7 +418,7 @@ uint32_t reduceBlockThreadsForEmbeddingSparseGradient(uint64_t embeddingDim) {
     return THREADS_PER_BLOCK;
 }
 
-// 1625: the low-run reducer's blocks hold about 256 threads (a whole number of rows and of warps) instead of about 1024.
+// The low-run reducer's blocks hold about 256 threads (a whole number of rows and of warps) instead of about 1024.
 // A thread sums its own run's tokens in order, so the block size does not change any result. At 39 registers a
 // 1024-thread block is alone on its SM (32 warps); 256-thread blocks fit 6 to an SM (48 warps), and a small bucket
 // spreads over more SMs (16K rows at D64: 1024 blocks over 170 SMs, not 256 blocks in 1.5 waves). The high-run and
@@ -474,9 +475,9 @@ bool hasHighRunCtaEmbeddingSparseGradientReducer(uint64_t embeddingDim) {
     return hasVectorizedJitEmbeddingSparseGradientReducer(embeddingDim);
 }
 
-// 1627: a high run (lowRunMax + 1 to ultraHighRunMin - 1 tokens) is summed by a group of tokenLanes threads a vector,
+// A high run (lowRunMax + 1 to ultraHighRunMin - 1 tokens) is summed by a group of tokenLanes threads a vector,
 // lane l taking the run's tokens l, l + tokenLanes, ... four at a time, then lane 0 adding the lanes' sums in order.
-// Up to 1626 one block of about 1024 threads took one row (64 lanes a vector at D64): at 32 tokens a row half the
+// With one block of about 1024 threads a row (64 lanes a vector at D64), at 32 tokens a row half the
 // lanes had nothing to do, and 32,768 rows were 32,768 blocks of one row each, alone on their SM (benchmark: 451 µs
 // at 1M tokens, D64, against 65 µs for the same tokens in 16-token rows on the low reducer). Eight lanes, a block of
 // about 256 threads holding a whole number of rows: a 32-token row is 4 tokens a lane (one batch of loads), a
@@ -762,7 +763,7 @@ std::string emitSparseGradientReduceKernelSource(DataType rowDType,
         ss << "  const unsigned int globalVectorIndex = blockIdx.y * vectorsPerTile + vectorInTile;\n";
         ss << "  const unsigned long long bucketRow = static_cast<unsigned long long>(blockIdx.x) * rowsPerBlock + rowInBlock;\n";
         ss << "  if (bucketRow >= static_cast<unsigned long long>(numRunRows[0]) || globalVectorIndex >= numVectors) return;\n";
-        // 1626: the low bucket's entry carries the run's index, start, length and key (low 32 bits): one load where
+        // The low bucket's entry carries the run's index, start, length and key (low 32 bits): one load where
         // the run's offset, count and key were a second, dependent one.
         ss << "  const uint4 entry = reinterpret_cast<const uint4*>(runRowIndices)[bucketRow];\n";
         ss << "  const unsigned long long row = static_cast<unsigned long long>(entry.x);\n";
@@ -835,9 +836,9 @@ std::string emitSparseGradientReduceKernelSource(DataType rowDType,
         };
 
         if (sparseRowUpdate != nullptr) {
-            // 1628: the update's loads (the weight row and any optimizer state) go out here, before the sum: their
+            // The update's loads (the weight row and any optimizer state) go out here, before the sum: their
             // addresses are known from the entry, so they are in flight with the token ids and the upstream rows
-            // instead of after them (1626 at 16K: 41% of the stall samples waited for the weight row).
+            // instead of after them (after them, at 16K tokens 41% of the stall samples waited for the weight row).
             ss << "  const unsigned long long sru_logical_row = row;\n";
             if (rowDType == DataType::UINT64) {
                 ss << "  const unsigned long long sru_indexed_row = static_cast<unsigned long long>(outputRows[row]);\n";
@@ -1360,13 +1361,13 @@ struct PreparedEmbeddingSparseGradient {
     Tensor numUltraHighPartials;
     uint64_t maxUltraHighPartials = 1;
 
-    CUmodule reduceModule = nullptr;
+    LoadedCudaModule reduceModule;
     CUfunction reduceKernel = nullptr;
-    CUmodule highRunReduceModule = nullptr;
+    LoadedCudaModule highRunReduceModule;
     CUfunction highRunReduceKernel = nullptr;
-    CUmodule ultraHighPartialReduceModule = nullptr;
+    LoadedCudaModule ultraHighPartialReduceModule;
     CUfunction ultraHighPartialReduceKernel = nullptr;
-    CUmodule ultraHighFinalReduceModule = nullptr;
+    LoadedCudaModule ultraHighFinalReduceModule;
     CUfunction ultraHighFinalReduceKernel = nullptr;
     std::string reduceKernelName;
     std::string highRunReduceKernelName;
@@ -1376,32 +1377,7 @@ struct PreparedEmbeddingSparseGradient {
     std::unordered_map<std::string, Tensor> sparseRowUpdateRuntimeScalarTensors;
 };
 
-PreparedEmbeddingSparseGradient::~PreparedEmbeddingSparseGradient() {
-    if (reduceModule != nullptr) {
-        try {
-            CU_CHECK(cuModuleUnload(reduceModule));
-        } catch (...) {
-        }
-    }
-    if (highRunReduceModule != nullptr) {
-        try {
-            CU_CHECK(cuModuleUnload(highRunReduceModule));
-        } catch (...) {
-        }
-    }
-    if (ultraHighPartialReduceModule != nullptr) {
-        try {
-            CU_CHECK(cuModuleUnload(ultraHighPartialReduceModule));
-        } catch (...) {
-        }
-    }
-    if (ultraHighFinalReduceModule != nullptr) {
-        try {
-            CU_CHECK(cuModuleUnload(ultraHighFinalReduceModule));
-        } catch (...) {
-        }
-    }
-}
+PreparedEmbeddingSparseGradient::~PreparedEmbeddingSparseGradient() = default;
 
 __global__ void expandEmbeddingSparseGradientUltraHighPartialMetadataKernel(const uint32_t* __restrict__ numUltraHighRunRows,
                                                                             const uint32_t* __restrict__ ultraHighRunRows,
@@ -1510,7 +1486,7 @@ void compileGraphReduceKernel(PreparedEmbeddingSparseGradient& prepared) {
     CUDA_CHECK(cudaFree(nullptr));
     CompiledEmbeddingSparseGradientCudaKernel compiled =
         compileEmbeddingSparseGradientCudaKernel(src, prepared.reduceKernelName, prepared.deviceNum);
-    prepared.reduceModule = compiled.module;
+    prepared.reduceModule = std::move(compiled.module);
     prepared.reduceKernel = compiled.function;
 
     if (hasHighRunCtaEmbeddingSparseGradientReducer(prepared.embeddingDim)) {
@@ -1533,7 +1509,7 @@ void compileGraphReduceKernel(PreparedEmbeddingSparseGradient& prepared) {
         }
         CompiledEmbeddingSparseGradientCudaKernel compiledHigh =
             compileEmbeddingSparseGradientCudaKernel(highSrc, prepared.highRunReduceKernelName, prepared.deviceNum);
-        prepared.highRunReduceModule = compiledHigh.module;
+        prepared.highRunReduceModule = std::move(compiledHigh.module);
         prepared.highRunReduceKernel = compiledHigh.function;
     }
 
@@ -1557,7 +1533,7 @@ void compileGraphReduceKernel(PreparedEmbeddingSparseGradient& prepared) {
         }
         CompiledEmbeddingSparseGradientCudaKernel compiledUltraPartial =
             compileEmbeddingSparseGradientCudaKernel(ultraPartialSrc, prepared.ultraHighPartialReduceKernelName, prepared.deviceNum);
-        prepared.ultraHighPartialReduceModule = compiledUltraPartial.module;
+        prepared.ultraHighPartialReduceModule = std::move(compiledUltraPartial.module);
         prepared.ultraHighPartialReduceKernel = compiledUltraPartial.function;
 
         prepared.ultraHighFinalReduceKernelName = sparseGradientUltraHighFinalReduceKernelName(
@@ -1579,7 +1555,7 @@ void compileGraphReduceKernel(PreparedEmbeddingSparseGradient& prepared) {
         }
         CompiledEmbeddingSparseGradientCudaKernel compiledUltraFinal =
             compileEmbeddingSparseGradientCudaKernel(ultraFinalSrc, prepared.ultraHighFinalReduceKernelName, prepared.deviceNum);
-        prepared.ultraHighFinalReduceModule = compiledUltraFinal.module;
+        prepared.ultraHighFinalReduceModule = std::move(compiledUltraFinal.module);
         prepared.ultraHighFinalReduceKernel = compiledUltraFinal.function;
     }
 }

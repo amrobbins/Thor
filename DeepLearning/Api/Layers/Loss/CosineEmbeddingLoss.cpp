@@ -15,8 +15,6 @@ constexpr const char* kInput1Name = "input1";
 constexpr const char* kInput2Name = "input2";
 constexpr const char* kTargetName = "target";
 constexpr const char* kLossName = "loss";
-constexpr const char* kInput1GradientName = "input1_grad";
-constexpr const char* kInput2GradientName = "input2_grad";
 
 void validateEmbeddingDType(const char* tensorName, DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -79,40 +77,14 @@ ThorImplementation::DynamicExpression makeCosineEmbeddingLossExpression(DataType
 
     CosineTerms terms = cosineTerms(input1, input2, eps);
     ThorImplementation::Expression positiveLoss = one - terms.cosine;
-    ThorImplementation::Expression negativeLoss = (terms.cosine - ThorImplementation::Expression(margin)).max(zero);
+    // max(cosine - margin, 0), written so the gradient at cosine = margin is 0.
+    ThorImplementation::Expression excess = terms.cosine - ThorImplementation::Expression(margin);
+    ThorImplementation::Expression negativeLoss = ThorImplementation::Expression::where(excess > zero, excess, zero);
     ThorImplementation::Expression loss = ThorImplementation::Expression::where(target > zero, positiveLoss, negativeLoss)
                                           .withOutputDType(lossDataType);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeCosineEmbeddingGradientExpression(DataType inputDataType, float margin, float eps) {
-    validateEmbeddingDType("input", inputDataType);
-
-    ThorImplementation::Expression input1 = ThorImplementation::Expression::input(kInput1Name, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression input2 = ThorImplementation::Expression::input(kInput2Name, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression target = ThorImplementation::Expression::input(kTargetName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression one(1.0);
-    ThorImplementation::Expression negativeOne(-1.0);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-
-    CosineTerms terms = cosineTerms(input1, input2, eps);
-    ThorImplementation::Expression activeNegative = ThorImplementation::Expression::where(terms.cosine - ThorImplementation::Expression(margin) > zero,
-                                                                                           one,
-                                                                                           zero);
-    ThorImplementation::Expression dLossDCos = ThorImplementation::Expression::where(target > zero, negativeOne, activeNegative);
-
-    ThorImplementation::Expression dCosDInput1 = (input2 / terms.denom) - ((terms.cosine * input1) / terms.input1Sq);
-    ThorImplementation::Expression dCosDInput2 = (input1 / terms.denom) - ((terms.cosine * input2) / terms.input2Sq);
-
-    ThorImplementation::Expression input1Gradient = (dLossDCos * dCosDInput1 * scale).withOutputDType(inputDataType);
-    ThorImplementation::Expression input2Gradient = (dLossDCos * dCosDInput2 * scale).withOutputDType(inputDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kInput1GradientName, input1Gradient}, {kInput2GradientName, input2Gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -131,9 +103,8 @@ void CosineEmbeddingLoss::buildSupportLayersAndAddToNetwork() {
     MultiInputCustomLoss rawCosineEmbeddingLoss = MultiInputCustomLoss::Builder()
                                                       .network(*network)
                                                       .lossExpression(makeCosineEmbeddingLossExpression(lossDataType, margin, eps))
-                                                      .gradientExpression(makeCosineEmbeddingGradientExpression(input1Tensor.getDataType(), margin, eps))
-                                                      .input(kInput1Name, input1Tensor, kInput1GradientName)
-                                                      .input(kInput2Name, input2Tensor, kInput2GradientName)
+                                                      .input(kInput1Name, input1Tensor)
+                                                      .input(kInput2Name, input2Tensor)
                                                       .auxiliaryInput(kTargetName, targetTensor)
                                                       .lossName(kLossName)
                                                       .lossDataType(lossDataType)
@@ -183,8 +154,8 @@ void CosineEmbeddingLoss::deserialize(const json& j, Network* network) {
     cosineEmbeddingLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     cosineEmbeddingLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    cosineEmbeddingLoss.margin = j.value("margin", 0.0f);
-    cosineEmbeddingLoss.eps = j.value("eps", 1.0e-8f);
+    cosineEmbeddingLoss.margin = j.at("margin").get<float>();
+    cosineEmbeddingLoss.eps = j.at("eps").get<float>();
     cosineEmbeddingLoss.input1Tensor = input1;
     cosineEmbeddingLoss.input2Tensor = input2;
     cosineEmbeddingLoss.targetTensor = target;

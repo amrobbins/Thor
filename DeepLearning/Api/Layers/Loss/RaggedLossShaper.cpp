@@ -13,28 +13,6 @@ using namespace std;
 
 namespace Thor {
 namespace {
-void validateCanonicalTensorReference(const json& serialized, const Tensor& live) {
-    if (!serialized.is_object() || serialized.size() != 4 ||
-        serialized.at("version").get<string>() != "1.0.0" ||
-        serialized.at("id").get<uint64_t>() != live.getOriginalId() ||
-        serialized.at("data_type").get<DataType>() != live.getDataType() ||
-        serialized.at("dimensions").get<vector<uint64_t>>() != live.getDimensions()) {
-        throw runtime_error("RaggedLossShaper canonical tensor reference disagrees with its logical tensor.");
-    }
-}
-
-void validateCanonicalInputReference(const json& serialized, const RaggedTensor& live) {
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(serialized) ||
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(serialized, "RaggedLossShaper") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        serialized.at("ragged_rank").get<uint32_t>() != 1 ||
-        serialized.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow()) {
-        throw runtime_error("RaggedLossShaper canonical input reference has invalid semantic geometry.");
-    }
-    validateCanonicalTensorReference(serialized.at("values"), live.getValues());
-    validateCanonicalTensorReference(serialized.at("offsets"), live.getRowPartitionToken());
-}
-
 uint64_t checkedAdd(uint64_t left, uint64_t right) {
     if (left > numeric_limits<uint64_t>::max() - right)
         throw overflow_error("RaggedLossShaper memory requirement overflows uint64_t.");
@@ -62,7 +40,7 @@ RaggedLossShaper RaggedLossShaper::Builder::build() {
     layer.raggedLossInput = _lossInput.value();
     layer.outputLossType = _outputLossType.value();
     layer.lossOutput = Tensor(layer.raggedLossInput.getValuesDataType(), {1});
-    layer.featureInputs = {layer.raggedLossInput.getValues(), layer.raggedLossInput.getOffsets()};
+    layer.featureInputs = {layer.raggedLossInput.getValues(), layer.raggedLossInput.getRowPartitionToken()};
     layer.featureOutputs = {layer.lossOutput};
     layer.initialized = true;
     layer.addToNetwork(_network.value());
@@ -72,7 +50,7 @@ RaggedLossShaper RaggedLossShaper::Builder::build() {
 int RaggedLossShaper::getConnectionType(Tensor connectingTensor) const {
     if (connectingTensor == raggedLossInput.getValues())
         return static_cast<int>(ThorImplementation::RaggedLossShaper::InputConnection::VALUES);
-    if (connectingTensor == raggedLossInput.getOffsets())
+    if (connectingTensor == raggedLossInput.getRowPartitionToken())
         return static_cast<int>(ThorImplementation::RaggedLossShaper::InputConnection::OFFSETS);
     if (connectingTensor == lossOutput)
         return 0;
@@ -99,7 +77,7 @@ void RaggedLossShaper::resetGraphTraversalState() {
 
 optional<string> RaggedLossShaper::getInputPortName(const Tensor& inputTensor) const {
     if (inputTensor == raggedLossInput.getValues()) return "raw_loss_values";
-    if (inputTensor == raggedLossInput.getOffsets()) return "offsets";
+    if (inputTensor == raggedLossInput.getRowPartitionToken()) return "offsets";
     return nullopt;
 }
 
@@ -181,7 +159,7 @@ shared_ptr<ThorImplementation::Layer> RaggedLossShaper::stamp(ThorImplementation
 
 json RaggedLossShaper::architectureJson() const {
     return json{{"factory", Layer::Factory::Loss.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "ragged_loss_shaper"},
                 {"loss_shape", outputLossType == ThorImplementation::RaggedLossShaper::OutputLossType::BATCH
                                    ? Loss::LossShape::BATCH
@@ -192,19 +170,14 @@ json RaggedLossShaper::architectureJson() const {
 
 void RaggedLossShaper::deserialize(const json& j, Network* network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in RaggedLossShaper::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "ragged_loss_shaper")
         throw runtime_error("Layer type mismatch in RaggedLossShaper::deserialize.");
-    if (version == "1.1.0" && (!j.is_object() || j.size() != 6 ||
-                               j.at("factory") != Layer::Factory::Loss.value()))
-        throw runtime_error("RaggedLossShaper canonical ragged layer schema contains missing or extra fields.");
+    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Loss.value())
+        throw runtime_error("RaggedLossShaper layer record has unexpected or missing fields.");
 
-    const json& inputJson = j.at("ragged_loss_input");
-    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(inputJson, network, "RaggedLossShaper");
-    if (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(inputJson, "RaggedLossShaper") ==
-        SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL)
-        validateCanonicalInputReference(inputJson, input);
+    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_loss_input"), network, "RaggedLossShaper");
     const Loss::LossShape serializedShape = j.at("loss_shape").get<Loss::LossShape>();
     ThorImplementation::RaggedLossShaper::OutputLossType outputType;
     if (serializedShape == Loss::LossShape::BATCH) {
@@ -214,13 +187,10 @@ void RaggedLossShaper::deserialize(const json& j, Network* network) {
     } else {
         throw runtime_error("Serialized RaggedLossShaper must be BATCH or PER_EXAMPLE.");
     }
-    const json& outputJson = j.at("loss_output");
-    Tensor output = Tensor::deserialize(outputJson);
-    if (version == "1.1.0") {
-        validateCanonicalTensorReference(outputJson, output);
-    }
+    Tensor output = Tensor::deserialize(j.at("loss_output"));
+    SegmentedPrimitiveDetail::requireTensorReference(j.at("loss_output"), output, "RaggedLossShaper");
     if (output.getOriginalId() == input.getValues().getOriginalId() ||
-        output.getOriginalId() == input.getOffsets().getOriginalId())
+        output.getOriginalId() == input.getRowPartitionToken().getOriginalId())
         throw runtime_error("RaggedLossShaper output must have a distinct tensor identity.");
     if (output.getDimensions() != vector<uint64_t>{1} || output.getDataType() != input.getValuesDataType())
         throw runtime_error("Serialized RaggedLossShaper output must be scalar-feature [1] with raw loss dtype.");
@@ -229,7 +199,7 @@ void RaggedLossShaper::deserialize(const json& j, Network* network) {
     layer.raggedLossInput = input;
     layer.outputLossType = outputType;
     layer.lossOutput = output;
-    layer.featureInputs = {input.getValues(), input.getOffsets()};
+    layer.featureInputs = {input.getValues(), input.getRowPartitionToken()};
     layer.featureOutputs = {output};
     layer.initialized = true;
     layer.addToNetwork(network);

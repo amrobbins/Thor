@@ -222,10 +222,10 @@ std::optional<DataType> optionalDTypeFromJson(const json& value) {
 
 void setOptionalDTypeJson(json& dst, const char* key, const std::optional<DataType>& dtype) { dst[key] = optionalDTypeJson(dtype); }
 
+// Always written (null when unset), so required.
 void parseOptionalDTypeField(const json& src, const char* key, std::optional<DataType>& dst) {
     if (!src.contains(key)) {
-        dst = std::nullopt;
-        return;
+        throw std::runtime_error(std::string("Serialized expression node requires field '") + key + "'.");
     }
     dst = optionalDTypeFromJson(src.at(key));
 }
@@ -286,10 +286,14 @@ uint64_t fnv1a64(const std::string& text) {
     return hash;
 }
 
-bool hasLegacyConv3dSpatialSemantics(const ConvolutionSpatial3d& spatial) {
-    return spatial.dilation_d == 1 && spatial.dilation_h == 1 && spatial.dilation_w == 1 &&
-           spatial.pre_padding_d == spatial.post_padding_d && spatial.pre_padding_h == spatial.post_padding_h &&
-           spatial.pre_padding_w == spatial.post_padding_w;
+// A required field of a serialized node: missing is a runtime_error naming the field, like every other schema error here.
+template <typename T>
+T requiredNodeField(const nlohmann::json& j, const char* key, const char* what) {
+    const auto it = j.find(key);
+    if (it == j.end()) {
+        throw std::runtime_error(std::string("Serialized ") + what + " requires field '" + key + "'.");
+    }
+    return it->get<T>();
 }
 
 std::string hex64(uint64_t value) {
@@ -320,12 +324,6 @@ json exprNodeToJson(const ExprNode& node) {
     j["matmul_packed_row_binding"] = static_cast<int>(node.matmul_packed_row_binding);
     j["matmul_packed_row_capacity"] = node.matmul_packed_row_capacity;
     if (node.matmul_column_groups != 1) j["matmul_column_groups"] = node.matmul_column_groups;
-    j["conv_stride_d"] = node.conv_spatial_3d.stride_d;
-    j["conv_stride_h"] = isConv2dExpressionOp(node.op) ? node.conv_spatial_2d.stride_h : node.conv_spatial_3d.stride_h;
-    j["conv_stride_w"] = isConv2dExpressionOp(node.op) ? node.conv_spatial_2d.stride_w : node.conv_spatial_3d.stride_w;
-    if (!isConv3dExpressionOp(node.op)) {
-        j["conv_pad_d"] = node.conv_spatial_3d.pre_padding_d;
-    }
     j["conv_groups"] = node.conv_groups;
     j["ragged_conv_stride"] = node.ragged_conv_spatial_1d.stride;
     j["ragged_conv_dilation"] = node.ragged_conv_spatial_1d.dilation;
@@ -335,7 +333,10 @@ json exprNodeToJson(const ExprNode& node) {
     j["ragged_conv1d_output_channels"] = node.ragged_conv1d_output_channels;
     j["ragged_conv1d_kernel_width"] = node.ragged_conv1d_kernel_width;
     j["ragged_conv1d_groups"] = node.ragged_conv1d_groups;
+    // The geometry is written only on the convolution nodes that use it.
     if (isConv2dExpressionOp(node.op)) {
+        j["conv_stride_h"] = node.conv_spatial_2d.stride_h;
+        j["conv_stride_w"] = node.conv_spatial_2d.stride_w;
         j["conv_pre_padding_h"] = node.conv_spatial_2d.pre_padding_h;
         j["conv_post_padding_h"] = node.conv_spatial_2d.post_padding_h;
         j["conv_pre_padding_w"] = node.conv_spatial_2d.pre_padding_w;
@@ -343,6 +344,9 @@ json exprNodeToJson(const ExprNode& node) {
         j["conv_dilation_h"] = node.conv_spatial_2d.dilation_h;
         j["conv_dilation_w"] = node.conv_spatial_2d.dilation_w;
     } else if (isConv3dExpressionOp(node.op)) {
+        j["conv_stride_d"] = node.conv_spatial_3d.stride_d;
+        j["conv_stride_h"] = node.conv_spatial_3d.stride_h;
+        j["conv_stride_w"] = node.conv_spatial_3d.stride_w;
         j["conv_pre_padding_d"] = node.conv_spatial_3d.pre_padding_d;
         j["conv_post_padding_d"] = node.conv_spatial_3d.post_padding_d;
         j["conv_pre_padding_h"] = node.conv_spatial_3d.pre_padding_h;
@@ -352,9 +356,6 @@ json exprNodeToJson(const ExprNode& node) {
         j["conv_dilation_d"] = node.conv_spatial_3d.dilation_d;
         j["conv_dilation_h"] = node.conv_spatial_3d.dilation_h;
         j["conv_dilation_w"] = node.conv_spatial_3d.dilation_w;
-    } else {
-        j["conv_pad_h"] = node.conv_spatial_3d.pre_padding_h;
-        j["conv_pad_w"] = node.conv_spatial_3d.pre_padding_w;
     }
     j["softmax_algorithm"] = static_cast<int>(node.softmax_algorithm);
     j["softmax_mode"] = static_cast<int>(node.softmax_mode);
@@ -475,33 +476,33 @@ json exprNodeToJson(const ExprNode& node) {
 ExprNode exprNodeFromJson(const json& j) {
     ExprNode node;
     node.op = exprOpFromExternalName(j.at("op").get<std::string>());
-    node.lhs = j.value("lhs", UINT32_MAX);
-    node.rhs = j.value("rhs", UINT32_MAX);
-    node.aux = j.value("aux", UINT32_MAX);
-    node.input_slot = j.value("input_slot", UINT32_MAX);
-    node.scalar_fp = j.value("scalar_fp", 0.0);
-    node.alpha_fp = j.value("alpha_fp", 1.0);
-    node.beta_fp = j.value("beta_fp", 0.0);
-    node.alpha_node = j.value("alpha_node", UINT32_MAX);
-    node.beta_node = j.value("beta_node", UINT32_MAX);
-    node.transpose_lhs = j.value("transpose_lhs", false);
-    node.transpose_rhs = j.value("transpose_rhs", false);
-    node.transpose_aux = j.value("transpose_aux", false);
-    node.matmul_epilogue = matmulEpilogueFromName(j.value("matmul_epilogue", std::string("default")));
-    node.matmul_backward_epilogue = matmulBackwardEpilogueFromName(j.value("matmul_backward_epilogue", std::string("default")));
-    node.matmul_epilogue_aux = j.value("matmul_epilogue_aux", UINT32_MAX);
-    node.matmul_forward_epilogue_aux = j.value("matmul_forward_epilogue_aux", false);
-    node.matmul_packed_row_binding = static_cast<MatmulPackedRowBinding>(j.value("matmul_packed_row_binding", 0));
-    node.matmul_packed_row_capacity = j.value("matmul_packed_row_capacity", uint64_t{0});
+    node.lhs = requiredNodeField<uint32_t>(j, "lhs", "expression node");
+    node.rhs = requiredNodeField<uint32_t>(j, "rhs", "expression node");
+    node.aux = requiredNodeField<uint32_t>(j, "aux", "expression node");
+    node.input_slot = requiredNodeField<uint32_t>(j, "input_slot", "expression node");
+    node.scalar_fp = requiredNodeField<double>(j, "scalar_fp", "expression node");
+    node.alpha_fp = requiredNodeField<double>(j, "alpha_fp", "expression node");
+    node.beta_fp = requiredNodeField<double>(j, "beta_fp", "expression node");
+    node.alpha_node = requiredNodeField<uint32_t>(j, "alpha_node", "expression node");
+    node.beta_node = requiredNodeField<uint32_t>(j, "beta_node", "expression node");
+    node.transpose_lhs = requiredNodeField<bool>(j, "transpose_lhs", "expression node");
+    node.transpose_rhs = requiredNodeField<bool>(j, "transpose_rhs", "expression node");
+    node.transpose_aux = requiredNodeField<bool>(j, "transpose_aux", "expression node");
+    node.matmul_epilogue = matmulEpilogueFromName(requiredNodeField<std::string>(j, "matmul_epilogue", "expression node"));
+    node.matmul_backward_epilogue = matmulBackwardEpilogueFromName(requiredNodeField<std::string>(j, "matmul_backward_epilogue", "expression node"));
+    node.matmul_epilogue_aux = requiredNodeField<uint32_t>(j, "matmul_epilogue_aux", "expression node");
+    node.matmul_forward_epilogue_aux = requiredNodeField<bool>(j, "matmul_forward_epilogue_aux", "expression node");
+    node.matmul_packed_row_binding = static_cast<MatmulPackedRowBinding>(requiredNodeField<int>(j, "matmul_packed_row_binding", "expression node"));
+    node.matmul_packed_row_capacity = requiredNodeField<uint64_t>(j, "matmul_packed_row_capacity", "expression node");
     node.matmul_column_groups = j.value("matmul_column_groups", uint32_t{1});
-    node.ragged_conv_spatial_1d.stride = j.value("ragged_conv_stride", 1);
-    node.ragged_conv_spatial_1d.dilation = j.value("ragged_conv_dilation", 1);
-    node.ragged_conv_spatial_1d.pre_padding = j.value("ragged_conv_pre_padding", 0);
-    node.ragged_conv_spatial_1d.post_padding = j.value("ragged_conv_post_padding", 0);
-    node.ragged_conv1d_input_channels = j.value("ragged_conv1d_input_channels", uint64_t{0});
-    node.ragged_conv1d_output_channels = j.value("ragged_conv1d_output_channels", uint64_t{0});
-    node.ragged_conv1d_kernel_width = j.value("ragged_conv1d_kernel_width", uint64_t{0});
-    node.ragged_conv1d_groups = j.value("ragged_conv1d_groups", uint64_t{1});
+    node.ragged_conv_spatial_1d.stride = requiredNodeField<int>(j, "ragged_conv_stride", "expression node");
+    node.ragged_conv_spatial_1d.dilation = requiredNodeField<int>(j, "ragged_conv_dilation", "expression node");
+    node.ragged_conv_spatial_1d.pre_padding = requiredNodeField<int>(j, "ragged_conv_pre_padding", "expression node");
+    node.ragged_conv_spatial_1d.post_padding = requiredNodeField<int>(j, "ragged_conv_post_padding", "expression node");
+    node.ragged_conv1d_input_channels = requiredNodeField<uint64_t>(j, "ragged_conv1d_input_channels", "expression node");
+    node.ragged_conv1d_output_channels = requiredNodeField<uint64_t>(j, "ragged_conv1d_output_channels", "expression node");
+    node.ragged_conv1d_kernel_width = requiredNodeField<uint64_t>(j, "ragged_conv1d_kernel_width", "expression node");
+    node.ragged_conv1d_groups = requiredNodeField<uint64_t>(j, "ragged_conv1d_groups", "expression node");
     node.direct_conv1d_epilogue = j.value("direct_conv1d_epilogue", std::string{});
     node.direct_conv1d_fold = j.value("direct_conv1d_fold", false);
     if (node.direct_conv1d_fold && node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
@@ -527,24 +528,18 @@ ExprNode exprNodeFromJson(const json& j) {
         throw std::runtime_error("Serialized direct_conv1d_epilogue is valid only on direct_conv1d nodes.");
     }
     if (isConv2dExpressionOp(node.op)) {
-        if (!j.contains("conv_pre_padding_h") || !j.contains("conv_post_padding_h") ||
-            !j.contains("conv_pre_padding_w") || !j.contains("conv_post_padding_w") || !j.contains("conv_groups")) {
-            throw std::runtime_error(
-                "Serialized Conv2D expression requires current explicit pre/post padding and groups fields; "
-                "legacy convolution serialization is not supported.");
-        }
-        node.conv_groups = j.at("conv_groups").get<uint64_t>();
+        node.conv_groups = requiredNodeField<uint64_t>(j, "conv_groups", "Conv2D expression");
         if (node.conv_groups == 0) {
             throw std::runtime_error("Serialized Conv2D expression groups must be positive.");
         }
-        node.conv_spatial_2d.stride_h = j.at("conv_stride_h").get<int32_t>();
-        node.conv_spatial_2d.stride_w = j.at("conv_stride_w").get<int32_t>();
-        node.conv_spatial_2d.dilation_h = j.at("conv_dilation_h").get<int32_t>();
-        node.conv_spatial_2d.dilation_w = j.at("conv_dilation_w").get<int32_t>();
-        node.conv_spatial_2d.pre_padding_h = j.at("conv_pre_padding_h").get<int32_t>();
-        node.conv_spatial_2d.post_padding_h = j.at("conv_post_padding_h").get<int32_t>();
-        node.conv_spatial_2d.pre_padding_w = j.at("conv_pre_padding_w").get<int32_t>();
-        node.conv_spatial_2d.post_padding_w = j.at("conv_post_padding_w").get<int32_t>();
+        node.conv_spatial_2d.stride_h = requiredNodeField<int32_t>(j, "conv_stride_h", "Conv2D expression");
+        node.conv_spatial_2d.stride_w = requiredNodeField<int32_t>(j, "conv_stride_w", "Conv2D expression");
+        node.conv_spatial_2d.dilation_h = requiredNodeField<int32_t>(j, "conv_dilation_h", "Conv2D expression");
+        node.conv_spatial_2d.dilation_w = requiredNodeField<int32_t>(j, "conv_dilation_w", "Conv2D expression");
+        node.conv_spatial_2d.pre_padding_h = requiredNodeField<int32_t>(j, "conv_pre_padding_h", "Conv2D expression");
+        node.conv_spatial_2d.post_padding_h = requiredNodeField<int32_t>(j, "conv_post_padding_h", "Conv2D expression");
+        node.conv_spatial_2d.pre_padding_w = requiredNodeField<int32_t>(j, "conv_pre_padding_w", "Conv2D expression");
+        node.conv_spatial_2d.post_padding_w = requiredNodeField<int32_t>(j, "conv_post_padding_w", "Conv2D expression");
         if (node.conv_spatial_2d.stride_h <= 0 || node.conv_spatial_2d.stride_w <= 0) {
             throw std::runtime_error("Serialized Conv2D expression stride must be positive.");
         }
@@ -556,52 +551,22 @@ ExprNode exprNodeFromJson(const json& j) {
             throw std::runtime_error("Serialized Conv2D expression padding must be non-negative.");
         }
     } else if (isConv3dExpressionOp(node.op)) {
-        if (!j.contains("conv_groups")) {
-            throw std::runtime_error("Serialized Conv3D expression requires current groups field.");
-        }
-        node.conv_groups = j.at("conv_groups").get<uint64_t>();
+        node.conv_groups = requiredNodeField<uint64_t>(j, "conv_groups", "Conv3D expression");
         if (node.conv_groups == 0) {
             throw std::runtime_error("Serialized Conv3D expression groups must be positive.");
         }
-
-        constexpr const char* current_spatial_fields[] = {
-            "conv_pre_padding_d",  "conv_post_padding_d", "conv_pre_padding_h",
-            "conv_post_padding_h", "conv_pre_padding_w",  "conv_post_padding_w",
-            "conv_dilation_d",     "conv_dilation_h",     "conv_dilation_w",
-        };
-        bool has_any_current_spatial_field = false;
-        bool has_all_current_spatial_fields = true;
-        for (const char* field : current_spatial_fields) {
-            has_any_current_spatial_field = has_any_current_spatial_field || j.contains(field);
-            has_all_current_spatial_fields = has_all_current_spatial_fields && j.contains(field);
-        }
-        if (has_any_current_spatial_field && !has_all_current_spatial_fields) {
-            throw std::runtime_error("Serialized Conv3D expression has an incomplete spatial descriptor.");
-        }
-
-        node.conv_spatial_3d.stride_d = j.value("conv_stride_d", 1);
-        node.conv_spatial_3d.stride_h = j.value("conv_stride_h", 1);
-        node.conv_spatial_3d.stride_w = j.value("conv_stride_w", 1);
-        if (has_all_current_spatial_fields) {
-            node.conv_spatial_3d.dilation_d = j.at("conv_dilation_d").get<int32_t>();
-            node.conv_spatial_3d.dilation_h = j.at("conv_dilation_h").get<int32_t>();
-            node.conv_spatial_3d.dilation_w = j.at("conv_dilation_w").get<int32_t>();
-            node.conv_spatial_3d.pre_padding_d = j.at("conv_pre_padding_d").get<int32_t>();
-            node.conv_spatial_3d.post_padding_d = j.at("conv_post_padding_d").get<int32_t>();
-            node.conv_spatial_3d.pre_padding_h = j.at("conv_pre_padding_h").get<int32_t>();
-            node.conv_spatial_3d.post_padding_h = j.at("conv_post_padding_h").get<int32_t>();
-            node.conv_spatial_3d.pre_padding_w = j.at("conv_pre_padding_w").get<int32_t>();
-            node.conv_spatial_3d.post_padding_w = j.at("conv_post_padding_w").get<int32_t>();
-        } else {
-            // Accept the pre-CR1.1 physical expression schema. It represented only
-            // unit dilation and symmetric padding, so the translation is exact.
-            node.conv_spatial_3d.dilation_d = 1;
-            node.conv_spatial_3d.dilation_h = 1;
-            node.conv_spatial_3d.dilation_w = 1;
-            node.conv_spatial_3d.pre_padding_d = node.conv_spatial_3d.post_padding_d = j.value("conv_pad_d", 0);
-            node.conv_spatial_3d.pre_padding_h = node.conv_spatial_3d.post_padding_h = j.value("conv_pad_h", 0);
-            node.conv_spatial_3d.pre_padding_w = node.conv_spatial_3d.post_padding_w = j.value("conv_pad_w", 0);
-        }
+        node.conv_spatial_3d.stride_d = requiredNodeField<int32_t>(j, "conv_stride_d", "Conv3D expression");
+        node.conv_spatial_3d.stride_h = requiredNodeField<int32_t>(j, "conv_stride_h", "Conv3D expression");
+        node.conv_spatial_3d.stride_w = requiredNodeField<int32_t>(j, "conv_stride_w", "Conv3D expression");
+        node.conv_spatial_3d.dilation_d = requiredNodeField<int32_t>(j, "conv_dilation_d", "Conv3D expression");
+        node.conv_spatial_3d.dilation_h = requiredNodeField<int32_t>(j, "conv_dilation_h", "Conv3D expression");
+        node.conv_spatial_3d.dilation_w = requiredNodeField<int32_t>(j, "conv_dilation_w", "Conv3D expression");
+        node.conv_spatial_3d.pre_padding_d = requiredNodeField<int32_t>(j, "conv_pre_padding_d", "Conv3D expression");
+        node.conv_spatial_3d.post_padding_d = requiredNodeField<int32_t>(j, "conv_post_padding_d", "Conv3D expression");
+        node.conv_spatial_3d.pre_padding_h = requiredNodeField<int32_t>(j, "conv_pre_padding_h", "Conv3D expression");
+        node.conv_spatial_3d.post_padding_h = requiredNodeField<int32_t>(j, "conv_post_padding_h", "Conv3D expression");
+        node.conv_spatial_3d.pre_padding_w = requiredNodeField<int32_t>(j, "conv_pre_padding_w", "Conv3D expression");
+        node.conv_spatial_3d.post_padding_w = requiredNodeField<int32_t>(j, "conv_post_padding_w", "Conv3D expression");
 
         if (node.conv_spatial_3d.stride_d <= 0 || node.conv_spatial_3d.stride_h <= 0 || node.conv_spatial_3d.stride_w <= 0) {
             throw std::runtime_error("Serialized Conv3D expression stride must be positive.");
@@ -614,122 +579,110 @@ ExprNode exprNodeFromJson(const json& j) {
             node.conv_spatial_3d.pre_padding_w < 0 || node.conv_spatial_3d.post_padding_w < 0) {
             throw std::runtime_error("Serialized Conv3D expression padding must be non-negative.");
         }
-    } else {
-        // Preserve the legacy generic fields in non-convolution expression JSON.
-        // They have no semantic effect for these nodes but keeping the defaults
-        // avoids unrelated architecture-json churn in this representation patch.
-        node.conv_spatial_3d.stride_d = j.value("conv_stride_d", 1);
-        node.conv_spatial_3d.stride_h = j.value("conv_stride_h", 1);
-        node.conv_spatial_3d.stride_w = j.value("conv_stride_w", 1);
-        node.conv_spatial_3d.pre_padding_d = node.conv_spatial_3d.post_padding_d = j.value("conv_pad_d", 0);
-        node.conv_spatial_3d.pre_padding_h = node.conv_spatial_3d.post_padding_h = j.value("conv_pad_h", 0);
-        node.conv_spatial_3d.pre_padding_w = node.conv_spatial_3d.post_padding_w = j.value("conv_pad_w", 0);
     }
-    node.softmax_algorithm = static_cast<cudnnSoftmaxAlgorithm_t>(j.value("softmax_algorithm", static_cast<int>(CUDNN_SOFTMAX_ACCURATE)));
-    node.softmax_mode = static_cast<cudnnSoftmaxMode_t>(j.value("softmax_mode", static_cast<int>(CUDNN_SOFTMAX_MODE_CHANNEL)));
+    node.softmax_algorithm = static_cast<cudnnSoftmaxAlgorithm_t>(requiredNodeField<int>(j, "softmax_algorithm", "expression node"));
+    node.softmax_mode = static_cast<cudnnSoftmaxMode_t>(requiredNodeField<int>(j, "softmax_mode", "expression node"));
     node.attention_q_layout =
-        static_cast<AttentionTensorLayout>(j.value("attention_q_layout", static_cast<int>(AttentionTensorLayout::BHSD)));
+        static_cast<AttentionTensorLayout>(requiredNodeField<int>(j, "attention_q_layout", "expression node"));
     node.attention_k_layout =
-        static_cast<AttentionTensorLayout>(j.value("attention_k_layout", static_cast<int>(AttentionTensorLayout::BHSD)));
+        static_cast<AttentionTensorLayout>(requiredNodeField<int>(j, "attention_k_layout", "expression node"));
     node.attention_v_layout =
-        static_cast<AttentionTensorLayout>(j.value("attention_v_layout", static_cast<int>(AttentionTensorLayout::BHSD)));
+        static_cast<AttentionTensorLayout>(requiredNodeField<int>(j, "attention_v_layout", "expression node"));
     node.attention_o_layout =
-        static_cast<AttentionTensorLayout>(j.value("attention_o_layout", static_cast<int>(AttentionTensorLayout::BHSD)));
-    node.attention_mask_kind = static_cast<AttentionMaskKind>(j.value("attention_mask_kind", static_cast<int>(AttentionMaskKind::None)));
-    node.attention_diagonal_left_bound = j.value("attention_diagonal_left_bound", int64_t{0});
-    node.attention_diagonal_right_bound = j.value("attention_diagonal_right_bound", int64_t{0});
-    node.attention_has_scale = j.value("attention_has_scale", false);
-    node.attention_scale = j.value("attention_scale", 0.0f);
-    node.attention_use_alibi_mask = j.value("attention_use_alibi_mask", false);
-    node.attention_use_bias = j.value("attention_use_bias", false);
-    node.attention_use_padding_mask = j.value("attention_use_padding_mask", false);
-    node.attention_use_ragged_offsets = j.value("attention_use_ragged_offsets", false);
+        static_cast<AttentionTensorLayout>(requiredNodeField<int>(j, "attention_o_layout", "expression node"));
+    node.attention_mask_kind = static_cast<AttentionMaskKind>(requiredNodeField<int>(j, "attention_mask_kind", "expression node"));
+    node.attention_diagonal_left_bound = requiredNodeField<int64_t>(j, "attention_diagonal_left_bound", "expression node");
+    node.attention_diagonal_right_bound = requiredNodeField<int64_t>(j, "attention_diagonal_right_bound", "expression node");
+    node.attention_has_scale = requiredNodeField<bool>(j, "attention_has_scale", "expression node");
+    node.attention_scale = requiredNodeField<float>(j, "attention_scale", "expression node");
+    node.attention_use_alibi_mask = requiredNodeField<bool>(j, "attention_use_alibi_mask", "expression node");
+    node.attention_use_bias = requiredNodeField<bool>(j, "attention_use_bias", "expression node");
+    node.attention_use_padding_mask = requiredNodeField<bool>(j, "attention_use_padding_mask", "expression node");
+    node.attention_use_ragged_offsets = requiredNodeField<bool>(j, "attention_use_ragged_offsets", "expression node");
     node.attention_ragged_query_max_sequence_length =
-        j.value("attention_ragged_query_max_sequence_length", uint64_t{0});
+        requiredNodeField<uint64_t>(j, "attention_ragged_query_max_sequence_length", "expression node");
     node.attention_ragged_kv_max_sequence_length =
-        j.value("attention_ragged_kv_max_sequence_length", uint64_t{0});
-    node.attention_use_paged_kv_cache = j.value("attention_use_paged_kv_cache", false);
-    node.attention_paged_kv_max_sequence_length = j.value("attention_paged_kv_max_sequence_length", int64_t{0});
-    node.attention_dropout_probability = j.value("attention_dropout_probability", 0.0f);
-    node.attention_use_fp8_forward_scaling = j.value("attention_use_fp8_forward_scaling", false);
-    node.attention_seq_len_q_node = j.value("attention_seq_len_q_node", UINT32_MAX);
-    node.attention_seq_len_kv_node = j.value("attention_seq_len_kv_node", UINT32_MAX);
-    node.attention_ragged_offset_q_node = j.value("attention_ragged_offset_q_node", UINT32_MAX);
-    node.attention_ragged_offset_kv_node = j.value("attention_ragged_offset_kv_node", UINT32_MAX);
-    node.attention_page_table_k_node = j.value("attention_page_table_k_node", UINT32_MAX);
-    node.attention_page_table_v_node = j.value("attention_page_table_v_node", UINT32_MAX);
-    node.attention_dropout_seed_node = j.value("attention_dropout_seed_node", UINT32_MAX);
-    node.attention_dropout_offset_node = j.value("attention_dropout_offset_node", UINT32_MAX);
-    node.attention_descale_q_node = j.value("attention_descale_q_node", UINT32_MAX);
-    node.attention_descale_k_node = j.value("attention_descale_k_node", UINT32_MAX);
-    node.attention_descale_v_node = j.value("attention_descale_v_node", UINT32_MAX);
-    node.attention_descale_s_node = j.value("attention_descale_s_node", UINT32_MAX);
-    node.attention_scale_s_node = j.value("attention_scale_s_node", UINT32_MAX);
-    node.attention_scale_o_node = j.value("attention_scale_o_node", UINT32_MAX);
-    node.attention_amax_s_node = j.value("attention_amax_s_node", UINT32_MAX);
-    node.attention_amax_o_node = j.value("attention_amax_o_node", UINT32_MAX);
-    node.rope_sequence_axis = j.value("rope_sequence_axis", uint32_t{2});
-    node.rope_head_dim_axis = j.value("rope_head_dim_axis", uint32_t{3});
-    node.rope_rotary_dim = j.value("rope_rotary_dim", uint64_t{0});
-    node.rope_base = j.value("rope_base", 10000.0);
-    node.rope_position_offset = j.value("rope_position_offset", int64_t{0});
-    node.rope_interleaved = j.value("rope_interleaved", false);
-    node.rope_inverse = j.value("rope_inverse", false);
-    node.rope_scaling_kind = static_cast<RotaryScalingKind>(j.value("rope_scaling_kind", static_cast<int>(RotaryScalingKind::None)));
-    node.rope_scaling_factor = j.value("rope_scaling_factor", 1.0);
-    node.rope_original_max_position_embeddings = j.value("rope_original_max_position_embeddings", uint64_t{0});
-    node.rope_attention_factor = j.value("rope_attention_factor", 1.0);
-    node.rope_yarn_beta_fast = j.value("rope_yarn_beta_fast", 32.0);
-    node.rope_yarn_beta_slow = j.value("rope_yarn_beta_slow", 1.0);
-    node.rope_llama3_low_freq_factor = j.value("rope_llama3_low_freq_factor", 1.0);
-    node.rope_llama3_high_freq_factor = j.value("rope_llama3_high_freq_factor", 4.0);
-    node.rope_long_rope_short_factors = j.value("rope_long_rope_short_factors", std::vector<double>{});
-    node.rope_long_rope_long_factors = j.value("rope_long_rope_long_factors", std::vector<double>{});
-    node.rope_effective_sequence_length_node = j.value("rope_effective_sequence_length_node", UINT32_MAX);
-    node.rope_position_ids_node = j.value("rope_position_ids_node", UINT32_MAX);
-    node.rope_allow_in_place_materialization = j.value("rope_allow_in_place_materialization", false);
-    node.rms_norm_normalized_feature_count = j.value("rms_norm_normalized_feature_count", uint64_t{0});
-    node.rms_norm_epsilon = j.value("rms_norm_epsilon", 1.0e-5);
-    node.rms_norm_fused_activation = j.contains("rms_norm_fused_activation")
-                                         ? cudnnRmsNormFusedActivationFromString(j.at("rms_norm_fused_activation").get<std::string>())
-                                         : CudnnRmsNormFusedActivation::NONE;
-    node.rms_norm_packed_row_capacity = j.value("rms_norm_packed_row_capacity", uint64_t{0});
-    node.layer_norm_normalized_feature_count = j.value("layer_norm_normalized_feature_count", uint64_t{0});
-    node.layer_norm_epsilon = j.value("layer_norm_epsilon", 1.0e-5);
-    node.layer_norm_packed_row_capacity = j.value("layer_norm_packed_row_capacity", uint64_t{0});
-    node.embedding_has_padding_index = j.value("embedding_has_padding_index", false);
-    node.embedding_padding_index = j.value("embedding_padding_index", uint64_t{0});
-    node.scan_op = scanOpFromString(j.value("scan_op", std::string("sum")));
-    node.scan_mode = scanModeFromString(j.value("scan_mode", std::string("exclusive")));
-    node.scan_axis = j.value("scan_axis", UINT64_MAX);
-    node.scan_reverse = j.value("scan_reverse", false);
+        requiredNodeField<uint64_t>(j, "attention_ragged_kv_max_sequence_length", "expression node");
+    node.attention_use_paged_kv_cache = requiredNodeField<bool>(j, "attention_use_paged_kv_cache", "expression node");
+    node.attention_paged_kv_max_sequence_length = requiredNodeField<int64_t>(j, "attention_paged_kv_max_sequence_length", "expression node");
+    node.attention_dropout_probability = requiredNodeField<float>(j, "attention_dropout_probability", "expression node");
+    node.attention_use_fp8_forward_scaling = requiredNodeField<bool>(j, "attention_use_fp8_forward_scaling", "expression node");
+    node.attention_seq_len_q_node = requiredNodeField<uint32_t>(j, "attention_seq_len_q_node", "expression node");
+    node.attention_seq_len_kv_node = requiredNodeField<uint32_t>(j, "attention_seq_len_kv_node", "expression node");
+    node.attention_ragged_offset_q_node = requiredNodeField<uint32_t>(j, "attention_ragged_offset_q_node", "expression node");
+    node.attention_ragged_offset_kv_node = requiredNodeField<uint32_t>(j, "attention_ragged_offset_kv_node", "expression node");
+    node.attention_page_table_k_node = requiredNodeField<uint32_t>(j, "attention_page_table_k_node", "expression node");
+    node.attention_page_table_v_node = requiredNodeField<uint32_t>(j, "attention_page_table_v_node", "expression node");
+    node.attention_dropout_seed_node = requiredNodeField<uint32_t>(j, "attention_dropout_seed_node", "expression node");
+    node.attention_dropout_offset_node = requiredNodeField<uint32_t>(j, "attention_dropout_offset_node", "expression node");
+    node.attention_descale_q_node = requiredNodeField<uint32_t>(j, "attention_descale_q_node", "expression node");
+    node.attention_descale_k_node = requiredNodeField<uint32_t>(j, "attention_descale_k_node", "expression node");
+    node.attention_descale_v_node = requiredNodeField<uint32_t>(j, "attention_descale_v_node", "expression node");
+    node.attention_descale_s_node = requiredNodeField<uint32_t>(j, "attention_descale_s_node", "expression node");
+    node.attention_scale_s_node = requiredNodeField<uint32_t>(j, "attention_scale_s_node", "expression node");
+    node.attention_scale_o_node = requiredNodeField<uint32_t>(j, "attention_scale_o_node", "expression node");
+    node.attention_amax_s_node = requiredNodeField<uint32_t>(j, "attention_amax_s_node", "expression node");
+    node.attention_amax_o_node = requiredNodeField<uint32_t>(j, "attention_amax_o_node", "expression node");
+    node.rope_sequence_axis = requiredNodeField<uint32_t>(j, "rope_sequence_axis", "expression node");
+    node.rope_head_dim_axis = requiredNodeField<uint32_t>(j, "rope_head_dim_axis", "expression node");
+    node.rope_rotary_dim = requiredNodeField<uint64_t>(j, "rope_rotary_dim", "expression node");
+    node.rope_base = requiredNodeField<double>(j, "rope_base", "expression node");
+    node.rope_position_offset = requiredNodeField<int64_t>(j, "rope_position_offset", "expression node");
+    node.rope_interleaved = requiredNodeField<bool>(j, "rope_interleaved", "expression node");
+    node.rope_inverse = requiredNodeField<bool>(j, "rope_inverse", "expression node");
+    node.rope_scaling_kind = static_cast<RotaryScalingKind>(requiredNodeField<int>(j, "rope_scaling_kind", "expression node"));
+    node.rope_scaling_factor = requiredNodeField<double>(j, "rope_scaling_factor", "expression node");
+    node.rope_original_max_position_embeddings = requiredNodeField<uint64_t>(j, "rope_original_max_position_embeddings", "expression node");
+    node.rope_attention_factor = requiredNodeField<double>(j, "rope_attention_factor", "expression node");
+    node.rope_yarn_beta_fast = requiredNodeField<double>(j, "rope_yarn_beta_fast", "expression node");
+    node.rope_yarn_beta_slow = requiredNodeField<double>(j, "rope_yarn_beta_slow", "expression node");
+    node.rope_llama3_low_freq_factor = requiredNodeField<double>(j, "rope_llama3_low_freq_factor", "expression node");
+    node.rope_llama3_high_freq_factor = requiredNodeField<double>(j, "rope_llama3_high_freq_factor", "expression node");
+    node.rope_long_rope_short_factors = requiredNodeField<std::vector<double>>(j, "rope_long_rope_short_factors", "expression node");
+    node.rope_long_rope_long_factors = requiredNodeField<std::vector<double>>(j, "rope_long_rope_long_factors", "expression node");
+    node.rope_effective_sequence_length_node = requiredNodeField<uint32_t>(j, "rope_effective_sequence_length_node", "expression node");
+    node.rope_position_ids_node = requiredNodeField<uint32_t>(j, "rope_position_ids_node", "expression node");
+    node.rope_allow_in_place_materialization = requiredNodeField<bool>(j, "rope_allow_in_place_materialization", "expression node");
+    node.rms_norm_normalized_feature_count = requiredNodeField<uint64_t>(j, "rms_norm_normalized_feature_count", "expression node");
+    node.rms_norm_epsilon = requiredNodeField<double>(j, "rms_norm_epsilon", "expression node");
+    node.rms_norm_fused_activation = cudnnRmsNormFusedActivationFromString(
+        requiredNodeField<std::string>(j, "rms_norm_fused_activation", "expression node"));
+    node.rms_norm_packed_row_capacity = requiredNodeField<uint64_t>(j, "rms_norm_packed_row_capacity", "expression node");
+    node.layer_norm_normalized_feature_count = requiredNodeField<uint64_t>(j, "layer_norm_normalized_feature_count", "expression node");
+    node.layer_norm_epsilon = requiredNodeField<double>(j, "layer_norm_epsilon", "expression node");
+    node.layer_norm_packed_row_capacity = requiredNodeField<uint64_t>(j, "layer_norm_packed_row_capacity", "expression node");
+    node.embedding_has_padding_index = requiredNodeField<bool>(j, "embedding_has_padding_index", "expression node");
+    node.embedding_padding_index = requiredNodeField<uint64_t>(j, "embedding_padding_index", "expression node");
+    node.scan_op = scanOpFromString(requiredNodeField<std::string>(j, "scan_op", "expression node"));
+    node.scan_mode = scanModeFromString(requiredNodeField<std::string>(j, "scan_mode", "expression node"));
+    node.scan_axis = requiredNodeField<uint64_t>(j, "scan_axis", "expression node");
+    node.scan_reverse = requiredNodeField<bool>(j, "scan_reverse", "expression node");
     {
-        const int source = j.value("ragged_runtime_extent_source",
-                                   static_cast<int>(RaggedRuntimeExtentSource::DEVICE_OFFSETS));
+        const int source = requiredNodeField<int>(j, "ragged_runtime_extent_source", "expression node");
         if (source < static_cast<int>(RaggedRuntimeExtentSource::DEVICE_OFFSETS) ||
             source > static_cast<int>(RaggedRuntimeExtentSource::HOST_EXTENT)) {
             throw std::runtime_error("Serialized ragged runtime extent has an invalid physical source.");
         }
         node.ragged_runtime_extent_source = static_cast<RaggedRuntimeExtentSource>(source);
     }
-    node.ragged_runtime_batch_size = j.value("ragged_runtime_batch_size", uint64_t{0});
-    node.ragged_runtime_max_active_values = j.value("ragged_runtime_max_active_values", uint64_t{0});
-    node.ragged_runtime_max_values_per_row = j.value("ragged_runtime_max_values_per_row", uint64_t{0});
-    node.ragged_runtime_elements_per_value = j.value("ragged_runtime_elements_per_value", uint64_t{1});
-    node.segmented_broadcast_normalize_by_length = j.value("segmented_broadcast_normalize_by_length", false);
+    node.ragged_runtime_batch_size = requiredNodeField<uint64_t>(j, "ragged_runtime_batch_size", "expression node");
+    node.ragged_runtime_max_active_values = requiredNodeField<uint64_t>(j, "ragged_runtime_max_active_values", "expression node");
+    node.ragged_runtime_max_values_per_row = requiredNodeField<uint64_t>(j, "ragged_runtime_max_values_per_row", "expression node");
+    node.ragged_runtime_elements_per_value = requiredNodeField<uint64_t>(j, "ragged_runtime_elements_per_value", "expression node");
+    node.segmented_broadcast_normalize_by_length = requiredNodeField<bool>(j, "segmented_broadcast_normalize_by_length", "expression node");
     parseOptionalDTypeField(j, "input_tensor_dtype", node.input_tensor_dtype);
     parseOptionalDTypeField(j, "output_dtype", node.output_dtype);
     parseOptionalDTypeField(j, "compute_dtype", node.compute_dtype);
     parseOptionalDTypeField(j, "backward_output_dtype", node.backward_output_dtype);
     parseOptionalDTypeField(j, "backward_compute_dtype", node.backward_compute_dtype);
-    node.reduction_axes = j.value("reduction_axes", std::vector<uint64_t>{});
-    node.reshape_dims = j.value("reshape_dims", std::vector<uint64_t>{});
-    node.view_dims = j.value("view_dims", std::vector<uint64_t>{});
-    node.view_strides = j.value("view_strides", std::vector<uint64_t>{});
-    node.view_element_offset = j.value("view_element_offset", uint64_t{0});
-    node.squeeze_axes = j.value("squeeze_axes", std::vector<uint64_t>{});
-    node.unsqueeze_axes = j.value("unsqueeze_axes", std::vector<uint64_t>{});
-    node.fill_dims = j.value("fill_dims", std::vector<uint64_t>{});
+    node.reduction_axes = requiredNodeField<std::vector<uint64_t>>(j, "reduction_axes", "expression node");
+    node.reshape_dims = requiredNodeField<std::vector<uint64_t>>(j, "reshape_dims", "expression node");
+    node.view_dims = requiredNodeField<std::vector<uint64_t>>(j, "view_dims", "expression node");
+    node.view_strides = requiredNodeField<std::vector<uint64_t>>(j, "view_strides", "expression node");
+    node.view_element_offset = requiredNodeField<uint64_t>(j, "view_element_offset", "expression node");
+    node.squeeze_axes = requiredNodeField<std::vector<uint64_t>>(j, "squeeze_axes", "expression node");
+    node.unsqueeze_axes = requiredNodeField<std::vector<uint64_t>>(j, "unsqueeze_axes", "expression node");
+    node.fill_dims = requiredNodeField<std::vector<uint64_t>>(j, "fill_dims", "expression node");
     node.broadcast_dims = j.value("broadcast_dims", std::vector<uint64_t>{});
     node.take_along_axis_source_length = j.value("take_along_axis_source_length", uint64_t{0});
     if (node.take_along_axis_source_length != 0 && node.op != ExprOp::TAKE_ALONG_AXIS_BACKWARD) {
@@ -738,9 +691,9 @@ ExprNode exprNodeFromJson(const json& j) {
     if (node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD && node.take_along_axis_source_length == 0) {
         throw std::runtime_error("Serialized take_along_axis_backward requires a non-zero take_along_axis_source_length.");
     }
-    node.cuda_kernel_spec_index = j.value("cuda_kernel_spec_index", UINT32_MAX);
-    node.cuda_kernel_output_index = j.value("cuda_kernel_output_index", UINT32_MAX);
-    node.cuda_kernel_input_nodes = j.value("cuda_kernel_input_nodes", std::vector<uint32_t>{});
+    node.cuda_kernel_spec_index = requiredNodeField<uint32_t>(j, "cuda_kernel_spec_index", "expression node");
+    node.cuda_kernel_output_index = requiredNodeField<uint32_t>(j, "cuda_kernel_output_index", "expression node");
+    node.cuda_kernel_input_nodes = requiredNodeField<std::vector<uint32_t>>(j, "cuda_kernel_input_nodes", "expression node");
     return node;
 }
 
@@ -857,13 +810,6 @@ static std::string formatOptionalDTypeCanonical(const std::optional<DataType>& d
 }
 
 static void appendOutputMaterializationCanonical(std::ostringstream& ss, const OutputMaterializationContract& materialization) {
-    // Preserve the exact legacy canonical representation for the default
-    // contract so schema-v1 expressions written before output materialization
-    // metadata existed retain their canonical hashes.
-    if (materialization.isDefault()) {
-        return;
-    }
-
     ss << ";materialization={storage_dtype=" << formatOptionalDTypeCanonical(materialization.storage_dtype)
        << ";require_distinct_storage=" << (materialization.require_distinct_storage ? "true" : "false") << "}";
 }
@@ -1216,29 +1162,18 @@ static std::string canonicalizeNode(const PhysicalExpression& expr,
             } else if (n.op == ExprOp::CONV2D || n.op == ExprOp::CONV2D_BACKWARD_DATA || n.op == ExprOp::CONV2D_BACKWARD_FILTER ||
                        n.op == ExprOp::CONV3D || n.op == ExprOp::CONV3D_BACKWARD_DATA || n.op == ExprOp::CONV3D_BACKWARD_FILTER) {
                 if (n.op == ExprOp::CONV3D || n.op == ExprOp::CONV3D_BACKWARD_DATA || n.op == ExprOp::CONV3D_BACKWARD_FILTER) {
-                    if (hasLegacyConv3dSpatialSemantics(n.conv_spatial_3d)) {
-                        // Preserve the exact pre-CR1.1 canonical representation for
-                        // existing unit-dilation, symmetric-padding Conv3D graphs.
-                        out += ";sD=" + std::to_string(n.conv_spatial_3d.stride_d);
-                        out += ";pD=" + std::to_string(n.conv_spatial_3d.pre_padding_d);
-                        out += ";sH=" + std::to_string(n.conv_spatial_3d.stride_h);
-                        out += ";sW=" + std::to_string(n.conv_spatial_3d.stride_w);
-                        out += ";pH=" + std::to_string(n.conv_spatial_3d.pre_padding_h);
-                        out += ";pW=" + std::to_string(n.conv_spatial_3d.pre_padding_w);
-                    } else {
-                        out += ";sD=" + std::to_string(n.conv_spatial_3d.stride_d);
-                        out += ";sH=" + std::to_string(n.conv_spatial_3d.stride_h);
-                        out += ";sW=" + std::to_string(n.conv_spatial_3d.stride_w);
-                        out += ";preD=" + std::to_string(n.conv_spatial_3d.pre_padding_d);
-                        out += ";postD=" + std::to_string(n.conv_spatial_3d.post_padding_d);
-                        out += ";preH=" + std::to_string(n.conv_spatial_3d.pre_padding_h);
-                        out += ";postH=" + std::to_string(n.conv_spatial_3d.post_padding_h);
-                        out += ";preW=" + std::to_string(n.conv_spatial_3d.pre_padding_w);
-                        out += ";postW=" + std::to_string(n.conv_spatial_3d.post_padding_w);
-                        out += ";dD=" + std::to_string(n.conv_spatial_3d.dilation_d);
-                        out += ";dH=" + std::to_string(n.conv_spatial_3d.dilation_h);
-                        out += ";dW=" + std::to_string(n.conv_spatial_3d.dilation_w);
-                    }
+                    out += ";sD=" + std::to_string(n.conv_spatial_3d.stride_d);
+                    out += ";sH=" + std::to_string(n.conv_spatial_3d.stride_h);
+                    out += ";sW=" + std::to_string(n.conv_spatial_3d.stride_w);
+                    out += ";preD=" + std::to_string(n.conv_spatial_3d.pre_padding_d);
+                    out += ";postD=" + std::to_string(n.conv_spatial_3d.post_padding_d);
+                    out += ";preH=" + std::to_string(n.conv_spatial_3d.pre_padding_h);
+                    out += ";postH=" + std::to_string(n.conv_spatial_3d.post_padding_h);
+                    out += ";preW=" + std::to_string(n.conv_spatial_3d.pre_padding_w);
+                    out += ";postW=" + std::to_string(n.conv_spatial_3d.post_padding_w);
+                    out += ";dD=" + std::to_string(n.conv_spatial_3d.dilation_d);
+                    out += ";dH=" + std::to_string(n.conv_spatial_3d.dilation_h);
+                    out += ";dW=" + std::to_string(n.conv_spatial_3d.dilation_w);
                 } else {
                     out += ";sH=" + std::to_string(n.conv_spatial_2d.stride_h);
                     out += ";sW=" + std::to_string(n.conv_spatial_2d.stride_w);
@@ -2301,6 +2236,16 @@ ExpressionDefinition ExpressionDefinition::deserialize(const json& j,
                                                        bool allow_unsafe_loaded_cuda_source,
                                                        const std::string& trusted_ed25519_public_key,
                                                        const std::string& trusted_source_decryption_key) {
+    return deserializeGraph(j, allow_unsafe_loaded_cuda_source, trusted_ed25519_public_key, trusted_source_decryption_key, true);
+}
+
+ExpressionDefinition ExpressionDefinition::fromGeneratedJson(const json& j) { return deserializeGraph(j, false, "", "", false); }
+
+ExpressionDefinition ExpressionDefinition::deserializeGraph(const json& j,
+                                                            bool allow_unsafe_loaded_cuda_source,
+                                                            const std::string& trusted_ed25519_public_key,
+                                                            const std::string& trusted_source_decryption_key,
+                                                            bool check_stored_hash) {
     if (j.at("type").get<std::string>() != "thor.expression") {
         throw std::runtime_error("ExpressionDefinition::deserialize type mismatch: " + j.at("type").get<std::string>());
     }
@@ -2333,9 +2278,10 @@ ExpressionDefinition ExpressionDefinition::deserialize(const json& j,
 
     ExpressionDefinition definition;
     definition.outputs.expr = std::make_shared<PhysicalExpression>();
-    definition.expected_input_names = expression_json.value("expected_input_names", std::vector<std::string>{});
-    definition.expected_output_names = expression_json.value("expected_output_names", std::vector<std::string>{});
-    definition.canonical_hash = expression_json.value("canonical_hash", std::string{});
+    definition.expected_input_names =
+        requiredNodeField<std::vector<std::string>>(expression_json, "expected_input_names", "ExpressionDefinition");
+    definition.expected_output_names =
+        requiredNodeField<std::vector<std::string>>(expression_json, "expected_output_names", "ExpressionDefinition");
     if (j.contains("cuda_kernel_manifest_signature")) {
         definition.cuda_kernel_manifest_signature = j.at("cuda_kernel_manifest_signature");
     }
@@ -2389,16 +2335,16 @@ ExpressionDefinition ExpressionDefinition::deserialize(const json& j,
         }
         auto conditional = std::make_shared<PhysicalConditionalOutputs>();
         conditional->predicate =
-            deserialize(conditional_json.at("predicate"), allow_unsafe_loaded_cuda_source, trusted_ed25519_public_key,
-                        trusted_source_decryption_key)
+            deserializeGraph(conditional_json.at("predicate"), allow_unsafe_loaded_cuda_source, trusted_ed25519_public_key,
+                             trusted_source_decryption_key, check_stored_hash)
                 .outputs;
         conditional->then_branch =
-            deserialize(conditional_json.at("then_branch"), allow_unsafe_loaded_cuda_source, trusted_ed25519_public_key,
-                        trusted_source_decryption_key)
+            deserializeGraph(conditional_json.at("then_branch"), allow_unsafe_loaded_cuda_source, trusted_ed25519_public_key,
+                             trusted_source_decryption_key, check_stored_hash)
                 .outputs;
         conditional->else_branch =
-            deserialize(conditional_json.at("else_branch"), allow_unsafe_loaded_cuda_source, trusted_ed25519_public_key,
-                        trusted_source_decryption_key)
+            deserializeGraph(conditional_json.at("else_branch"), allow_unsafe_loaded_cuda_source, trusted_ed25519_public_key,
+                             trusted_source_decryption_key, check_stored_hash)
                 .outputs;
         definition.outputs.conditional = std::move(conditional);
     }
@@ -2406,9 +2352,13 @@ ExpressionDefinition ExpressionDefinition::deserialize(const json& j,
     definition.validate();
 
     const std::string computed_hash = expressionHash(definition.outputs);
-    if (!definition.canonical_hash.empty() && definition.canonical_hash != computed_hash) {
-        throw std::runtime_error("ExpressionDefinition canonical_hash mismatch. Expected '" + definition.canonical_hash +
-                                 "' but computed '" + computed_hash + "'.");
+    if (check_stored_hash) {
+        // Read after the graph, so a malformed node reports its own error first.
+        const std::string stored_hash = requiredNodeField<std::string>(expression_json, "canonical_hash", "ExpressionDefinition");
+        if (stored_hash != computed_hash) {
+            throw std::runtime_error("ExpressionDefinition canonical_hash mismatch. Expected '" + stored_hash +
+                                     "' but computed '" + computed_hash + "'.");
+        }
     }
     definition.canonical_hash = computed_hash;
     return definition;
@@ -4246,17 +4196,36 @@ Expression Expression::conv1d(const Expression& input,
                               std::optional<DataType> compute_dtype,
                               std::optional<DataType> output_dtype,
                               uint64_t groups) {
-    (void)input;
-    (void)filter;
-    (void)spatial;
-    (void)compute_dtype;
-    (void)output_dtype;
-    (void)groups;
-    // Thor's cuDNN convolutions are channels-last only; conv1d's [N, C, W] cuDNN lowering is refused until Conv1d itself
-    // moves to channels-last.
-    throw std::runtime_error(
-        "Expression::conv1d is unavailable: Thor's cuDNN convolutions are channels-last only, and Conv1d has not moved "
-        "to channels-last yet.");
+    if (spatial.stride <= 0)
+        throw std::runtime_error("conv1d stride must be positive.");
+    if (spatial.dilation <= 0)
+        throw std::runtime_error("conv1d dilation must be positive.");
+    if (spatial.pre_padding < 0 || spatial.post_padding < 0)
+        throw std::runtime_error("conv1d padding must be non-negative.");
+    if (groups == 0)
+        throw std::runtime_error("conv1d groups must be positive.");
+
+    // The sequence axis is the 2d convolution's height, and its width is 1.
+    ConvolutionSpatial2d spatial2d;
+    spatial2d.stride_h = spatial.stride;
+    spatial2d.stride_w = 1;
+    spatial2d.dilation_h = spatial.dilation;
+    spatial2d.dilation_w = 1;
+    spatial2d.pre_padding_h = spatial.pre_padding;
+    spatial2d.post_padding_h = spatial.post_padding;
+    spatial2d.pre_padding_w = 0;
+    spatial2d.post_padding_w = 0;
+
+    // Channels last: [N, W, C] -> [N, W, 1, C] and [K, R, C / groups] -> [K, R, 1, C / groups], the same bytes. A dense
+    // RESHAPE is a storage alias the compiler recognizes. 0 copies the source's extent at that position and max() is
+    // the one inferred extent, so no runtime dimension has to be known while the expression is authored; that is also
+    // why the unit axis sits before the channels and not before the sequence.
+    constexpr uint64_t copy_dim = 0;
+    constexpr uint64_t infer_dim = std::numeric_limits<uint64_t>::max();
+    const Expression input2d = input.reshape({copy_dim, copy_dim, 1, infer_dim});
+    const Expression filter2d = filter.reshape({copy_dim, copy_dim, 1, infer_dim});
+    const Expression output2d = Expression::conv2d(input2d, filter2d, spatial2d, compute_dtype, output_dtype, groups);
+    return output2d.reshape({copy_dim, copy_dim, infer_dim});
 }
 
 Expression Expression::directConv1d(const Expression& input,

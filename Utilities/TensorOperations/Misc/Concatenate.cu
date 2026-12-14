@@ -76,11 +76,11 @@ __device__ __forceinline__ IndexT sliceOfPacket(IndexT packet, const FastDivisor
  * The concatenate and the split, with the grid over the packed tensor. A run of blocks per array reached the packed
  * tensor at a stride: splitting, where spans are short, a warp's load touched a sector per packet and used a part of
  * it, and the blocks of the array beside it asked for the same sectors again (the split of 8 arrays of 16 bytes took
- * 4.3 us where its concatenate took 3.4, patch 1557); concatenating, every resident block wrote span-long runs across
- * the whole packed tensor at once, 4 to 9% over copy from 33 MiB (patch 1559). Here consecutive threads take
+ * 4.3 us where its concatenate took 3.4); concatenating, every resident block wrote span-long runs across
+ * the whole packed tensor at once, 4 to 9% over copy from 33 MiB. Here consecutive threads take
  * consecutive packets of the packed tensor (where the launch's arrays follow each other in it), and each array's store
  * is read or written in runs of a span: measured 0.1-0.5 us faster at small sizes both ways, and the concatenate of
- * 33-67 MiB from 9% to 1-3% over copy (patches 1560, 1562).
+ * 33-67 MiB from 9% to 1-3% over copy.
  *
  * slicePackets are the packets of one slice that the launch's arrays hold. A slice of at most a block's threads of
  * them (columnPackets = slicePackets) is a column of the block, and a block takes columns = 256 / slicePackets whole
@@ -91,7 +91,7 @@ __device__ __forceinline__ IndexT sliceOfPacket(IndexT packet, const FastDivisor
  * packet is a byte of the launch (arrayOfPacket); in a longer one a binary search of the arrays' first packets (four
  * steps for 16 arrays). Both read the launch, a __grid_constant__ parameter, at a thread's own index: constant-memory
  * loads, and a warp's packets name a few arrays at most. (A chain of selects over the 16 arrays cost a hundred
- * instructions per thread before the first load, which a 1- or 2-byte packet did not repay, patch 1559.)
+ * instructions per thread before the first load, which a 1- or 2-byte packet did not repay.)
  *
  * The threads past columns * columnPackets, and past the end of a long slice, have no packet and leave. A slice past
  * the last is the last slice again, so no load or store is under a test, and a thread issues all its loads before any
@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(kThreadsPerBlock) slicesKernel(const __grid_co
     if (threadIdx.x >= launch.columns * launch.columnPackets) return;
     const uint32_t column = RowOfPacket32{launch.columnOf}(threadIdx.x);
     // A slice of up to 256 packets is one block's column: the block is its group and needs no division (the chunk's
-    // division, test and branch cost 0.05-0.12 us at small sizes when every slice took them, patch 1563).
+    // division, test and branch cost 0.05-0.12 us at small sizes when every slice took them).
     uint32_t group = blockIdx.x;
     IndexT packetInSlice = static_cast<IndexT>(threadIdx.x - column * launch.columnPackets);
     uint32_t arrayIndex = 0;
@@ -345,7 +345,7 @@ struct ArrayPlan {
 };
 
 // A launch is planned on the stack: no allocation between the call and the kernel launch (the planning's heap
-// vectors put the CPU's enqueue at 1.45-1.6 us a launch, patch 1557, against 1.3 for the old kernels).
+// vectors put the CPU's enqueue at 1.45-1.6 us a launch, against 1.3 with the plan on the stack).
 struct Plan {
     uint8_t *packed = nullptr;
     uint64_t packedSliceBytes = 0;
@@ -389,7 +389,7 @@ constexpr uint32_t kMaxPacketsPerThread64 = 4;
 // Shifted 16-byte packets hold four words each until their store: 2 at most, as in the ragged materialization.
 constexpr uint32_t kMaxShiftedPacketsPerThread = 2;
 // Arrays of 1- and 2-byte packets stay in them while this many per thread keep them within kSpreadMaxBlocks blocks
-// (the ragged materialization's bound, measured on both sides in patch 1553).
+// (the ragged materialization's bound, measured on both sides of it).
 constexpr uint32_t kNarrowSpreadPacketsPerThread = 4;
 
 uint32_t blocksForPackets(uint64_t packets, uint32_t packetsPerThread) {
@@ -584,7 +584,7 @@ void launchGroup(const Plan &plan, uint32_t route, const Group &group) {
  * its offset in the packed slice, the packed slice and both stores start, so one array's odd span does not narrow the
  * others. Arrays of 1- and 2-byte packets are fastest as such while the most packets a thread takes keep them within
  * kSpreadMaxBlocks blocks; a larger set of them moves in shifted 16-byte packets instead (measured for the ragged
- * materialization, patch 1553) when every span is at least a packet and the stores start on 16-byte boundaries, and
+ * materialization) when every span is at least a packet and the stores start on 16-byte boundaries, and
  * stays in narrow packets otherwise. Splitting, each array decides for itself. Concatenating, the head of a row is
  * written by the packet that ends the row before it, which belongs to another array, so either every array moves in
  * shifted packets or none does. Each route launches its arrays kMaxArraysPerLaunch at a time, the widest packets
@@ -665,7 +665,7 @@ void launchSameType(void *packed, const std::vector<void *> &splits, uint64_t ou
  * those of converting the array first; an array of the packed tensor's own type is copied.
  *
  * A packet is a power of two of elements, at most the elements of 16 bytes of the wider of the array's type and the
- * packed tensor's (the width TypeConverter's kernel measured fastest, patch 1518), so each side of a packet is one
+ * packed tensor's (the width TypeConverter's kernel measured fastest), so each side of a packet is one
  * access of 16 bytes or fewer. An array's packet is the largest whose accesses are aligned on both sides: one that
  * divides its span, its place in the packed slice and the packed slice, in elements, and on whose boundaries both
  * stores start; down to one element, which always is.
@@ -676,10 +676,10 @@ void launchSameType(void *packed, const std::vector<void *> &splits, uint64_t ou
  * the first conversion and every conversion is done before the first store; smaller packets (spans that do not hold
  * whole ones) go one after another. A place past the last slice is loaded as the thread's first and not stored.
  * One packet per thread while the launch is within kConvertSpreadMaxBlocks blocks, four past that: at one, a launch
- * of a few MiB was bound by its blocks and threads, 1.3 to 1.6 times a copy of the same bytes (patch 1576). The
+ * of a few MiB was bound by its blocks and threads, 1.3 to 1.6 times a copy of the same bytes. The
  * bound is under slicesKernel's 768: a thread here does more before its first load, and at 512 blocks of one packet
  * an INT32 to FP32 launch was 0.63 us behind the byte kernel on the same grid and bytes, while at 256 blocks of
- * four it was level with it or ahead (patch 1578).
+ * four it was level with it or ahead.
  *
  * In the short case a thread's place is read from the launch: role[thread] holds its array, its column and its packet
  * in the array's span, filled on the host so that the threads of arrays of one type and packet follow each other, all
@@ -695,7 +695,7 @@ void launchSameType(void *packed, const std::vector<void *> &splits, uint64_t ou
  * its threads store zero packets before the switch and load nothing.
  *
  * A thread's loads are inside its type's case, behind the switch (a load of its table and an indirect branch).
- * Issued ahead of it by their byte width (patch 1580) they gained 0.03 to 0.13 us on launches of one packet a thread,
+ * Issued ahead of it by their byte width they gained 0.03 to 0.13 us on launches of one packet a thread,
  * but a load whose width is a run-time choice was not kept whole in every kernel (the 2-byte packed split kernels
  * issued a 16-byte load as three), 15 to 33% slower at 2 to 8 MiB; taken out again.
  */

@@ -12,32 +12,6 @@
 using json = nlohmann::json;
 
 namespace Thor {
-namespace {
-// For canonical logical references, every field is durable
-// semantic state. Look up by saved original ID, then verify the nested record.
-void validateSemanticTensorReference(const json& serialized, const Tensor& live) {
-    if (!serialized.is_object() || serialized.size() != 4 ||
-        serialized.at("version").get<std::string>() != "1.0.0" ||
-        serialized.at("id").get<uint64_t>() != live.getOriginalId() ||
-        serialized.at("data_type").get<DataType>() != live.getDataType() ||
-        serialized.at("dimensions").get<std::vector<uint64_t>>() != live.getDimensions()) {
-        throw std::runtime_error("RaggedToPaddedDense semantic tensor reference disagrees with its original graph tensor.");
-    }
-}
-
-void validateSemanticInputReference(const json& serialized, const RaggedTensor& live) {
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(serialized) ||
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(serialized, "RaggedToPaddedDense") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        serialized.at("ragged_rank").get<uint32_t>() != 1 ||
-        serialized.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow() ||
-        serialized.contains("batch_size") || serialized.contains("max_total_values")) {
-        throw std::runtime_error("RaggedToPaddedDense semantic partition reference is malformed.");
-    }
-    validateSemanticTensorReference(serialized.at("values"), live.getValues());
-    validateSemanticTensorReference(serialized.at("offsets"), live.getRowPartitionToken());
-}
-}  // namespace
 
 
 RaggedToPaddedDense RaggedToPaddedDense::Builder::build() {
@@ -60,7 +34,7 @@ RaggedToPaddedDense RaggedToPaddedDense::Builder::build() {
     RaggedToPaddedDense layer;
     layer.raggedFeatureInput = _featureInput.value();
     layer.paddingValue = _paddingValue;
-    layer.featureInputs = {_featureInput->getValues(), _featureInput->getOffsets()};
+    layer.featureInputs = {_featureInput->getValues(), _featureInput->getRowPartitionToken()};
     layer.featureOutputs = {Tensor(_featureInput->getValuesDataType(), outputDimensions)};
     layer.initialized = true;
     layer.addToNetwork(_network.value());
@@ -85,14 +59,14 @@ void RaggedToPaddedDense::resetGraphTraversalState() {
 
 int RaggedToPaddedDense::getConnectionType(Tensor connectingTensor) const {
     if (connectingTensor == raggedFeatureInput.getValues()) return 0;
-    if (connectingTensor == raggedFeatureInput.getOffsets()) return 1;
+    if (connectingTensor == raggedFeatureInput.getRowPartitionToken()) return 1;
     if (!featureOutputs.empty() && connectingTensor == featureOutputs.front()) return 0;
     throw std::runtime_error("Tensor is not connected to this RaggedToPaddedDense layer.");
 }
 
 std::optional<std::string> RaggedToPaddedDense::getInputPortName(const Tensor& inputTensor) const {
     if (inputTensor == raggedFeatureInput.getValues()) return "values";
-    if (inputTensor == raggedFeatureInput.getOffsets()) return "offsets";
+    if (inputTensor == raggedFeatureInput.getRowPartitionToken()) return "offsets";
     return std::nullopt;
 }
 
@@ -195,7 +169,7 @@ std::shared_ptr<ThorImplementation::Layer> RaggedToPaddedDense::stamp(
 json RaggedToPaddedDense::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized && featureOutputs.size() == 1);
     return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "ragged_to_padded_dense"},
                 {"ragged_feature_input", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput)},
                 {"padding_value", paddingValue},
@@ -204,38 +178,22 @@ json RaggedToPaddedDense::architectureJson() const {
 
 void RaggedToPaddedDense::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in RaggedToPaddedDense::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "ragged_to_padded_dense") {
         throw std::runtime_error("Layer type mismatch in RaggedToPaddedDense::deserialize: " + j.at("layer_type").get<std::string>());
     }
-    if (version == "1.1.0" && (!j.is_object() || j.size() != 6 ||
-                               j.at("factory") != Layer::Factory::Layer.value())) {
-        throw std::runtime_error("RaggedToPaddedDense canonical ragged layer schema has unexpected or missing fields.");
+    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+        throw std::runtime_error("RaggedToPaddedDense layer record has unexpected or missing fields.");
     }
 
-    const json& inputJson = j.at("ragged_feature_input");
-    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(inputJson, network, "RaggedToPaddedDense");
-    // The layer version describes an archive grammar, not the model's
-    // placement geometry. Validate semantic references whenever that grammar
-    // is present, including when an older layer record embeds it.
-    if (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(inputJson, "RaggedToPaddedDense") ==
-        SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL) {
-        validateSemanticInputReference(inputJson, input);
-    }
-    if (!input.hasMaxValuesPerRow()) {
-        throw std::runtime_error("RaggedToPaddedDense serialized input must carry max_values_per_row.");
-    }
-    const json& outputJson = j.at("feature_output");
-    Tensor output = Tensor::deserialize(outputJson);
-    if (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(inputJson, "RaggedToPaddedDense") ==
-        SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL) {
-        validateSemanticTensorReference(outputJson, output);
-        if (output.getOriginalId() == input.getValues().getOriginalId() ||
-            output.getOriginalId() == input.getOffsets().getOriginalId()) {
-            throw std::runtime_error("RaggedToPaddedDense output must have its own values tensor identity.");
-        }
+    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "RaggedToPaddedDense");
+    Tensor output = Tensor::deserialize(j.at("feature_output"));
+    SegmentedPrimitiveDetail::requireTensorReference(j.at("feature_output"), output, "RaggedToPaddedDense");
+    if (output.getOriginalId() == input.getValues().getOriginalId() ||
+        output.getOriginalId() == input.getRowPartitionToken().getOriginalId()) {
+        throw std::runtime_error("RaggedToPaddedDense output must have its own values tensor identity.");
     }
     std::vector<uint64_t> expectedDimensions;
     expectedDimensions.push_back(input.getMaxValuesPerRow());
@@ -248,7 +206,7 @@ void RaggedToPaddedDense::deserialize(const json& j, Network* network) {
     RaggedToPaddedDense layer;
     layer.raggedFeatureInput = input;
     layer.paddingValue = j.at("padding_value").get<double>();
-    layer.featureInputs = {input.getValues(), input.getOffsets()};
+    layer.featureInputs = {input.getValues(), input.getRowPartitionToken()};
     layer.featureOutputs = {output};
     layer.initialized = true;
     layer.addToNetwork(network);

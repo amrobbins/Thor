@@ -1,5 +1,6 @@
 #include "Utilities/CudaDriver/CudaGraph.h"
 #include "Utilities/CudaDriver/CudaGraphDynamicGrid.h"
+#include "Utilities/CudaDriver/LoadedCudaModule.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/SparseRowGradient.h"
 #include "Utilities/Expression/SparseRowUpdate.h"
 #include "Utilities/TensorOperations/Embedding/EmbeddingSparseGradient.h"
@@ -50,7 +51,7 @@ extern "C" __global__ void write_offset(unsigned int* out, unsigned int offset, 
 )CUDA";
 
 struct TestCudaModule {
-    CUmodule module = nullptr;
+    LoadedCudaModule module;
     CUfunction writeBlockX = nullptr;
     CUfunction writeBlockXY = nullptr;
     CUfunction writeOrdinaryCapture = nullptr;
@@ -62,24 +63,15 @@ struct TestCudaModule {
         EquationSignature signature = FusedEquation::buildSignature(0, deviceNum, false);
         std::vector<char> lto = EquationCompiler::compileToLtoIr(kCudaGraphTestKernels, "write_block_x", signature);
         std::vector<char> cubin = EquationCompiler::linkToCubin(lto, signature);
-        CU_CHECK(cuModuleLoadData(&module, cubin.data()));
-        CU_CHECK(cuModuleGetFunction(&writeBlockX, module, "write_block_x"));
-        CU_CHECK(cuModuleGetFunction(&writeBlockXY, module, "write_block_xy"));
-        CU_CHECK(cuModuleGetFunction(&writeOrdinaryCapture, module, "write_ordinary_capture"));
-        CU_CHECK(cuModuleGetFunction(&writeOffset, module, "write_offset"));
+        module = LoadedCudaModule::load(cubin, deviceNum);
+        writeBlockX = module.function("write_block_x");
+        writeBlockXY = module.function("write_block_xy");
+        writeOrdinaryCapture = module.function("write_ordinary_capture");
+        writeOffset = module.function("write_offset");
     }
 
     TestCudaModule(const TestCudaModule&) = delete;
     TestCudaModule& operator=(const TestCudaModule&) = delete;
-
-    ~TestCudaModule() {
-        if (module != nullptr) {
-            try {
-                CU_CHECK(cuModuleUnload(module));
-            } catch (...) {
-            }
-        }
-    }
 };
 
 void writeGpuScalar(Tensor& tensor, uint64_t value, Stream stream) {

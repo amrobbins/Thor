@@ -154,7 +154,7 @@ TEST(ExpressionBatchedMatmulExecution, DenseRegularBatchUsesOneStridedBatchedMat
     EXPECT_GE(diagnostics[0].kernel.algorithm_id, 0);
     EXPECT_NE(diagnostics[0].kernel.execution_state_id, 0u);
 
-    // C9: an equivalent independently stamped expression may reuse the immutable
+    // An equivalent independently stamped expression may reuse the immutable
     // measured selection, but it must materialize its own descriptor-bearing kernel.
     StampedExecutionPlan second_plan = equation.stamp({{"lhs", lhs}, {"rhs", rhs}}, streamB);
     const std::vector<StampedMatmulStageDiagnostic> second_diagnostics = second_plan.matmulStageDiagnostics();

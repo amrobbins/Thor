@@ -16,7 +16,6 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 constexpr double kOverlapEpsilon = 1.0e-7;
 
 void validateLabelsDType(DataType dtype) {
@@ -80,31 +79,6 @@ ThorImplementation::DynamicExpression makeDiceLossExpression(DataType lossDataTy
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeDiceGradientExpression(DataType predictionsDataType,
-                                                                 float smooth,
-                                                                 const std::vector<uint64_t>& spatialReductionAxes) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression two(2.0);
-    ThorImplementation::Expression smoothExpr(smooth);
-
-    ThorImplementation::Expression intersection = (predictions * labels).reduce_sum(spatialReductionAxes, {}, DataType::FP32);
-    ThorImplementation::Expression predictionSum = predictions.reduce_sum(spatialReductionAxes, {}, DataType::FP32);
-    ThorImplementation::Expression labelSum = labels.reduce_sum(spatialReductionAxes, {}, DataType::FP32);
-    ThorImplementation::Expression numerator = (two * intersection) + smoothExpr;
-    ThorImplementation::Expression denominator = (predictionSum + labelSum + smoothExpr).max(ThorImplementation::Expression(kOverlapEpsilon));
-    ThorImplementation::Expression gradient =
-        (((numerator - (two * labels * denominator)) / (denominator * denominator)) *
-         ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void DiceLoss::buildSupportLayersAndAddToNetwork() {
@@ -119,13 +93,11 @@ void DiceLoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawLoss = CustomLoss::Builder()
                              .network(*network)
                              .lossExpression(makeDiceLossExpression(lossDataType, smooth, spatialReductionAxes, lossSqueezeAxes))
-                             .gradientExpression(makeDiceGradientExpression(predictionsTensor.getDataType(), smooth, spatialReductionAxes))
                              .predictions(predictionsTensor)
                              .labels(labelsTensor)
                              .predictionsName(kPredictionsName)
                              .labelsName(kLabelsName)
                              .lossName(kLossName)
-                             .gradientName(kGradientName)
                              .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                              .reportsRawLoss()
@@ -159,7 +131,7 @@ void DiceLoss::deserialize(const json& j, Network* network) {
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.smooth = j.value("smooth", 1.0f);
+    loss.smooth = j.at("smooth").get<float>();
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;
     loss.network = network;

@@ -147,7 +147,29 @@ std::vector<float> copyNhwcToNcw(const Tensor& gpu, Stream& stream) {
     return ncw;
 }
 
-// FP32-compute convolutions may run on TF32 tensor cores (owner\'s decision, 2026-11-29), so FP32 results are checked
+// Expression::conv1d's own layout, channels last and rank 3: dims {a, b, w} of the CPU references upload as [a, w, b],
+// and an [a, w, b] result reads back as [a, b, w].
+Tensor makeNwcGpuTensor(const std::vector<uint64_t>& ncw_dims, const std::vector<float>& ncw_values, Stream& stream) {
+    Tensor nhwc = makeNhwcGpuTensor(ncw_dims, ncw_values, stream);
+    nhwc.reshape({ncw_dims.at(0), ncw_dims.at(2), ncw_dims.at(1)});  // [a, 1, w, b] and [a, w, b] are the same bytes
+    return nhwc;
+}
+
+std::vector<float> copyNwcToNcw(const Tensor& gpu, Stream& stream) {
+    const std::vector<uint64_t> dims = gpu.getDimensions();
+    if (dims.size() != 3)
+        throw std::runtime_error("copyNwcToNcw expects an [a, w, b] tensor.");
+    const uint64_t a = dims[0], w = dims[1], b = dims[2];
+    const std::vector<float> nwc = copyToCpu(gpu, stream);
+    std::vector<float> ncw(nwc.size());
+    for (uint64_t i = 0; i < a; ++i)
+        for (uint64_t j = 0; j < b; ++j)
+            for (uint64_t x = 0; x < w; ++x)
+                ncw.at((i * b + j) * w + x) = nwc.at((i * w + x) * b + j);
+    return ncw;
+}
+
+// FP32-compute convolutions may run on TF32 tensor cores (owner's decision, 2026-11-29), so FP32 results are checked
 // to TF32 accuracy.
 void expectClose(const std::vector<float>& actual, const std::vector<float>& expected, float tolerance = 1.0e-3F) {
     ASSERT_EQ(actual.size(), expected.size());
@@ -277,7 +299,8 @@ std::vector<float> filterGradReference(const std::vector<float>& input,
 }
 
 // A width-only convolution as Thor's cuDNN stage runs it: conv2d over channels-last [N, 1, W, C] with a [K, 1, R, C / g]
-// filter. (Expression::conv1d itself is refused until Conv1d moves to channels-last.)
+// filter. The stage tests below use it; Expression::conv1d's own lowering ([N, W, C] as [N, W, 1, C]) has its tests
+// first.
 ConvolutionSpatial2d widthOnlySpatial(const ConvolutionSpatial1d& spatial) {
     ConvolutionSpatial2d spatial2d;
     spatial2d.stride_w = spatial.stride;
@@ -308,15 +331,85 @@ TEST(ConvolutionSpatial1d, PaddingResolversProduceModernGeometry) {
               (ConvolutionSpatial1d{.stride = 2, .dilation = 1, .pre_padding = 0, .post_padding = 1}));
 }
 
-// Thor's cuDNN convolutions are channels-last only; conv1d's [N, C, W] cuDNN lowering is refused until Conv1d moves.
-TEST(ExpressionConv1d, IsRefusedUntilConv1dIsChannelsLast) {
+// Expression::conv1d is channels last, [N, W, C] with a [K, R, C / groups] filter: one CONV2D of width 1 whose height is
+// the sequence, between reshapes of the same storage.
+TEST(ExpressionConv1d, LowersToOneWidthOneConv2dAlongTheHeight) {
+    const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::explicitPadding(2, 1, 2, 3);
     const Expression input = Expression::input("input", DataType::FP32, DataType::FP32);
     const Expression filter = Expression::input("filter", DataType::FP32, DataType::FP32);
-    try {
-        (void)Expression::conv1d(input, filter, ConvolutionSpatial1d::causal(3, 1, 1));
-        FAIL() << "Expression::conv1d must be refused.";
-    } catch (const std::runtime_error& error) {
-        EXPECT_NE(std::string(error.what()).find("channels-last"), std::string::npos) << error.what();
+    const PhysicalOutputs outputs =
+        Expression::outputs({{"output", Expression::conv1d(input, filter, spatial, DataType::FP32, DataType::FP32, 2)}}).physicalOutputs();
+    const ExprNode* conv = nullptr;
+    for (const ExprNode& node : outputs.expr->nodes) {
+        if (node.op == ExprOp::CONV2D) {
+            ASSERT_EQ(conv, nullptr) << "conv1d must lower to one CONV2D.";
+            conv = &node;
+        }
+    }
+    ASSERT_NE(conv, nullptr);
+    EXPECT_EQ(conv->conv_groups, 2u);
+    ConvolutionSpatial2d expected;
+    expected.stride_h = spatial.stride;
+    expected.dilation_h = spatial.dilation;
+    expected.pre_padding_h = spatial.pre_padding;
+    expected.post_padding_h = spatial.post_padding;
+    EXPECT_EQ(conv->conv_spatial_2d, expected);
+
+    PhysicalOutputs resolved = outputs;
+    resolveOutputsDTypesInPlace(resolved, {DataType::FP32, DataType::FP32});
+    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(resolved);
+    ASSERT_EQ(stages.size(), 1u);  // the reshapes are storage aliases, not stages
+    EXPECT_EQ(stages.front().kind, PhysicalExecutionStage::Kind::Convolution);
+}
+
+TEST(ExpressionConv1d, ChannelsLastForwardAndBackwardMatchTheCpuReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    struct Geometry {
+        uint64_t n, c, w, k, r, groups;
+        ConvolutionSpatial1d spatial;
+    };
+    const std::vector<Geometry> geometries = {
+        {2, 2, 9, 3, 3, 1, ConvolutionSpatial1d::explicitPadding(2, 1, 2, 2)},
+        {3, 4, 12, 6, 4, 2, ConvolutionSpatial1d::causal(4)},
+        {2, 6, 10, 6, 3, 6, ConvolutionSpatial1d::valid(2)},
+    };
+    for (const Geometry& g : geometries) {
+        SCOPED_TRACE("C=" + std::to_string(g.c) + " K=" + std::to_string(g.k) + " groups=" + std::to_string(g.groups));
+        const uint64_t out_width = outputWidth(g.w, g.r, g.spatial);
+        const uint64_t c_per_group = g.c / g.groups;
+        std::vector<float> input(g.n * g.c * g.w), filter(g.k * c_per_group * g.r), grad_output(g.n * g.k * out_width);
+        for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.125F;
+        for (size_t i = 0; i < filter.size(); ++i) filter[i] = static_cast<float>(static_cast<int>(i % 7) - 3) * 0.2F;
+        for (size_t i = 0; i < grad_output.size(); ++i) grad_output[i] = static_cast<float>(static_cast<int>(i % 11) - 5) * 0.1F;
+
+        const Tensor input_gpu = makeNwcGpuTensor({g.n, g.c, g.w}, input, stream);
+        const Tensor filter_gpu = makeNwcGpuTensor({g.k, c_per_group, g.r}, filter, stream);
+        const Tensor grad_gpu = makeNwcGpuTensor({g.n, g.k, out_width}, grad_output, stream);
+        ASSERT_EQ(input_gpu.getDimensions(), (std::vector<uint64_t>{g.n, g.w, g.c}));
+        ASSERT_EQ(filter_gpu.getDimensions(), (std::vector<uint64_t>{g.k, g.r, c_per_group}));
+
+        const Expression x = Expression::input("input", DataType::FP32, DataType::FP32);
+        const Expression w = Expression::input("filter", DataType::FP32, DataType::FP32);
+        FusedEquation forward = FusedEquation::compile(
+            Expression::outputs({{"output", Expression::conv1d(x, w, g.spatial, DataType::FP32, DataType::FP32, g.groups)}}).physicalOutputs(), 0);
+        StampedExecutionPlan forward_plan = forward.stamp({{"input", input_gpu}, {"filter", filter_gpu}}, stream);
+        forward_plan.run();
+        stream.synchronize();
+        ASSERT_EQ(forward_plan.output("output").getDimensions(), (std::vector<uint64_t>{g.n, out_width, g.k}));
+        expectClose(copyNwcToNcw(forward_plan.output("output"), stream),
+                    forwardReference(input, filter, g.n, g.c, g.w, g.k, g.r, g.spatial, g.groups));
+
+        FusedEquation backward = forward.compileBackward({"input", "filter"}, std::optional<std::string>{"doutput"});
+        StampedExecutionPlan backward_plan = backward.stamp({{"input", input_gpu}, {"filter", filter_gpu}, {"doutput", grad_gpu}}, stream);
+        backward_plan.run();
+        stream.synchronize();
+        ASSERT_EQ(backward_plan.output("input_grad").getDimensions(), input_gpu.getDimensions());
+        ASSERT_EQ(backward_plan.output("filter_grad").getDimensions(), filter_gpu.getDimensions());
+        expectClose(copyNwcToNcw(backward_plan.output("input_grad"), stream),
+                    dataGradReference(grad_output, filter, g.n, g.c, g.w, g.k, g.r, g.spatial, g.groups));
+        expectClose(copyNwcToNcw(backward_plan.output("filter_grad"), stream),
+                    filterGradReference(input, grad_output, g.n, g.c, g.w, g.k, g.r, g.spatial, g.groups));
     }
 }
 
@@ -379,7 +472,7 @@ TEST(ExpressionConv1d, ForwardAndBackwardMatchIndependentCpuReference) {
     FusedEquation forward = FusedEquation::compile(conv1dOutputs(spatial).physicalOutputs(), 0);
     const std::vector<float> expected_forward =
         forwardReference(input, filter, n_count, c_count, input_width, k_count, kernel_width, spatial);
-    // C11 autotunes and independently validates only the first equivalent stamp.
+    // Selection autotunes and independently validates only the first equivalent stamp.
     // Later stamps reuse only that immutable selection recipe and exact-replay it
     // into fresh operation-local executables. Repeated execution therefore checks
     // both the cache-hit path and the no-shared-executable ownership boundary.
@@ -441,7 +534,7 @@ TEST(ExpressionConv1d, ForwardAndBackwardMatchIndependentCpuReference) {
     clearCudnnFrontendConvolutionSelectionCacheForTests();
 }
 
-TEST(ExpressionConv1d, C13EquivalentStampedPlansShareSelectionButRemainExecutionLocalAfterCacheClear) {
+TEST(ExpressionConv1d, EquivalentStampedPlansShareSelectionButRemainExecutionLocalAfterCacheClear) {
     REQUIRE_CUDA_DEVICE();
     const ScopedConvolutionWorkspaceLimit pinned_limit("256");
     Stream streamA(0);

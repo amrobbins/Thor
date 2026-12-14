@@ -29,12 +29,6 @@ using std::vector;
 
 Impl::TensorPlacement batchNormCpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
 
-void synchronizeBatchNormEvents(vector<Event>& events) {
-    for (Event& event : events) {
-        event.synchronize();
-    }
-}
-
 vector<float> readBatchNormParameter(const shared_ptr<Impl::PhysicalParameter>& parameter, Stream& stream) {
     EXPECT_NE(parameter, nullptr);
     if (parameter == nullptr || !parameter->getStorage().has_value()) {
@@ -88,10 +82,8 @@ struct PlacedBatchNormFixture {
 };
 
 PlacedBatchNormFixture placeBatchNorm(Api::Network& network, const Api::BatchNormalization& batchNorm, uint32_t batchSize) {
-    vector<Event> initDoneEvents;
     PlacedBatchNormFixture fixture;
-    fixture.placedNetwork = network.place(batchSize, initDoneEvents, true);
-    synchronizeBatchNormEvents(initDoneEvents);
+    fixture.placedNetwork = network.place(batchSize, true);
     EXPECT_NE(fixture.placedNetwork, nullptr);
     if (fixture.placedNetwork == nullptr) {
         return fixture;

@@ -1,9 +1,10 @@
 #include "test/DeepLearning/Implementation/Layers/LayerTestHelper.h"
 #include "test/DeepLearning/Implementation/Layers/NoOpLayer.h"
 
-#include "DeepLearning/Implementation/Layers/Loss/MeanSquaredError.h"
+#include "DeepLearning/Implementation/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
+#include "Utilities/Expression/Expression.h"
 
 #include "gtest/gtest.h"
 
@@ -17,10 +18,19 @@ using namespace ThorImplementation;
 
 namespace {
 
-// MeanSquaredError with a view of which plans it stamped.
-class InspectableMeanSquaredError : public MeanSquaredError {
+// loss = (predictions - labels)^2, the gradient by autodiff: what the public MSE builds.
+DynamicExpression squaredErrorExpression() {
+    Expression predictions = Expression::input("predictions", DataType::FP32, DataType::FP32);
+    Expression labels = Expression::input("labels", DataType::FP32, DataType::FP32);
+    Expression diff = predictions - labels;
+    return DynamicExpression::fromExpressionDefinition(ExpressionDefinition::fromOutputs(
+        Expression::outputs({{"loss", (diff * diff).withOutputDType(DataType::FP32)}})));
+}
+
+// A squared-error CustomLoss with a view of which plans it stamped.
+class InspectableSquaredErrorLoss : public CustomLoss {
    public:
-    using MeanSquaredError::MeanSquaredError;
+    InspectableSquaredErrorLoss() : CustomLoss(squaredErrorExpression(), std::nullopt) {}
     bool lossAndGradientInOneLaunch() const { return lossAndGradientStamped != nullptr; }
     bool separateGradientPlan() const { return gradientStamped != nullptr; }
 };
@@ -31,11 +41,11 @@ struct MseNetwork {
     vector<shared_ptr<Layer>> layers;
     shared_ptr<NetworkInput> predictionsInput;
     shared_ptr<NetworkInput> labelsInput;
-    shared_ptr<InspectableMeanSquaredError> loss;
+    shared_ptr<InspectableSquaredErrorLoss> loss;
     shared_ptr<NetworkOutput> lossOutput;
 };
 
-// predictions -> NoOpLayer -> MSE (FP32 throughout). The NoOpLayer is not a CustomLayer, so the loss computes its own
+// predictions -> NoOpLayer -> squared-error loss (FP32 throughout). The NoOpLayer is not a CustomLayer, so the loss computes its own
 // gradient rather than fusing it into the layer that produced the predictions.
 MseNetwork buildMseNetwork(const Tensor& predictionsGpu, const Tensor& labelsGpu) {
     const TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
@@ -43,7 +53,7 @@ MseNetwork buildMseNetwork(const Tensor& predictionsGpu, const Tensor& labelsGpu
     net.predictionsInput = make_shared<NetworkInput>(predictionsGpu);
     shared_ptr<NoOpLayer> noOpLayer = make_shared<NoOpLayer>();
     net.labelsInput = make_shared<NetworkInput>(labelsGpu);
-    net.loss = make_shared<InspectableMeanSquaredError>(DataType::FP32);
+    net.loss = make_shared<InspectableSquaredErrorLoss>();
     net.lossOutput = make_shared<NetworkOutput>(gpuPlacement);
     net.layers = {net.predictionsInput, noOpLayer, net.labelsInput, net.loss, net.lossOutput};
 

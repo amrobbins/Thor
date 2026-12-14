@@ -20,10 +20,6 @@ class Lars : public Optimizer {
     ~Lars() override = default;
 
     std::shared_ptr<ThorImplementation::Optimizer> stamp(std::shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) override;
-    std::vector<Event> initialize(std::shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                  bool isFirstStamp,
-                                  std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
-                                  std::optional<Event> sisterOptimizerLoadedEvent) override;
 
     virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
@@ -38,14 +34,8 @@ class Lars : public Optimizer {
     virtual void setUseNesterovMomentum(bool newUseNesterovMomentum);
     virtual bool getUseNesterovMomentum();
 
-    nlohmann::json serialize(thor_file::TarWriter& archiveWriter,
-                             Stream stream,
-                             std::shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                             std::string filenamePrefix,
-                             bool saveOptimizerState) const override;
     static std::shared_ptr<Optimizer> deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader,
-                                                  const nlohmann::json& j,
-                                                  Network* network);
+                                                  const nlohmann::json& j);
 
     nlohmann::json architectureJson() const override;
 
@@ -62,8 +52,6 @@ class Lars : public Optimizer {
     float epsilon;
     bool useNesterovMomentum;
 
-    std::shared_ptr<thor_file::TarReader> archiveReader = nullptr;
-    std::optional<std::string> velocityFile;
 };
 
 class Lars::Builder : public OptimizerStateDataTypeOption<Lars::Builder> {

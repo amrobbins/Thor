@@ -156,9 +156,9 @@ void runPublicRuntimeCase(Api::DataType offsetsDtype) {
                                             .partitionInput(tokens)
                                             .build();
 
-    EXPECT_EQ(softmax.getRaggedFeatureOutput().getOffsets(), tokens.getOffsets());
-    EXPECT_EQ(logSoftmax.getRaggedFeatureOutput().getOffsets(), tokens.getOffsets());
-    EXPECT_EQ(broadcast.getRaggedFeatureOutput().getOffsets(), tokens.getOffsets());
+    EXPECT_EQ(softmax.getRaggedFeatureOutput().getRowPartitionToken(), tokens.getRowPartitionToken());
+    EXPECT_EQ(logSoftmax.getRaggedFeatureOutput().getRowPartitionToken(), tokens.getRowPartitionToken());
+    EXPECT_EQ(broadcast.getRaggedFeatureOutput().getRowPartitionToken(), tokens.getRowPartitionToken());
     EXPECT_EQ(broadcast.getRaggedFeatureOutput().getTrailingDimensions(), (vector<uint64_t>{3}));
 
     (void)Api::RaggedNetworkOutput::Builder()
@@ -177,10 +177,8 @@ void runPublicRuntimeCase(Api::DataType offsetsDtype) {
         .inputTensor(broadcast.getRaggedFeatureOutput())
         .build();
 
-    vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     Batch batch;
     batch.insert("tokens", makeRaggedInput(offsetsDtype, {0, 2, 2, 5}));
@@ -256,23 +254,45 @@ TEST(SegmentedPrimitiveApi, CommonLayerRaggedJsonHelperRoundTripsLogicalReferenc
     EXPECT_EQ(neutralRoundTrip.getRowPartitionToken().getOriginalId(), neutral.getRowPartitionToken().getOriginalId());
     EXPECT_TRUE(neutralRoundTrip.sharesPartitionWith(neutral));
 
-    // The reference version describes an input grammar, not an alternate model
-    // geometry. An older archive's redundant marker remains readable.
-    nlohmann::json oldCanonical = neutralJson;
-    oldCanonical["geometry_mode"] = "placement_neutral";
-    const auto oldCanonicalRoundTrip = Api::SegmentedPrimitiveDetail::reconstructInput(
-        oldCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest");
-    EXPECT_TRUE(oldCanonicalRoundTrip.sharesPartitionWith(neutral));
-    EXPECT_EQ(oldCanonicalRoundTrip.getMaxValuesPerRow(), 5U);
-    oldCanonical["geometry_mode"] = "fixed";
-    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
-                     oldCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
-                 std::runtime_error);
-
-    // Every reader using the shared reconstruction helper must reject unknown
-    // model fields, even when its owning layer has no local schema checker.
-    // The old six-field canonical marker remains accepted above.
+    // Every reader using the shared reconstruction helper reads only the 1.0.0
+    // reference, even when its owning layer has no local schema checker.
     auto malformedCanonical = neutralJson;
+    malformedCanonical["geometry_mode"] = "placement_neutral";
+    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
+                     malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
+                 std::runtime_error);
+    malformedCanonical = neutralJson;
+    malformedCanonical.erase("layer_ragged_reference_version");
+    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
+                     malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
+                 std::runtime_error);
+    malformedCanonical = neutralJson;
+    malformedCanonical["layer_ragged_reference_version"] = "1.1.0";
+    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
+                     malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
+                 std::runtime_error);
+    malformedCanonical = neutralJson;
+    malformedCanonical["values"]["dimensions"] = vector<uint64_t>{10, 3};
+    malformedCanonical["offsets"]["dimensions"] = vector<uint64_t>{3};
+    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
+                     malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
+                 std::runtime_error);
+    malformedCanonical = neutralJson;
+    malformedCanonical["values"]["dimensions"][1] = 4;
+    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
+                     malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
+                 std::runtime_error);
+    malformedCanonical = neutralJson;
+    malformedCanonical["offsets"]["data_type"] = nlohmann::json(Api::DataType::UINT64);
+    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
+                     malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
+                 std::runtime_error);
+    malformedCanonical = neutralJson;
+    malformedCanonical["offsets"]["id"] = neutral.getValues().getOriginalId();
+    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
+                     malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
+                 std::exception);
+    malformedCanonical = neutralJson;
     malformedCanonical["batch_size"] = 2;
     EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(
                      malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
@@ -293,76 +313,11 @@ TEST(SegmentedPrimitiveApi, CommonLayerRaggedJsonHelperRoundTripsLogicalReferenc
                      malformedCanonical, &neutralNetwork, "SegmentedPrimitiveHelperTest")),
                  std::runtime_error);
 
-    EXPECT_NO_THROW(Api::SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-        neutralJson, neutralJson, neutralRoundTrip, "SegmentedPrimitiveHelperTest"));
-    nlohmann::json mismatchedPartitionMetadata = neutralJson;
-    mismatchedPartitionMetadata["max_values_per_row"] = 6;
-    EXPECT_THROW((Api::SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-                     mismatchedPartitionMetadata, neutralJson, neutralRoundTrip, "SegmentedPrimitiveHelperTest")),
-                 std::runtime_error);
 }
 
-TEST(SegmentedPrimitiveApi, HistoricalRaggedReferenceGrammarUsesLiveLogicalMNotArchivedBatch) {
-    Api::Network network("segmented_common_helper_legacy_normalization");
-    Api::RaggedTensor input = Api::RaggedNetworkInput::Builder()
-                                  .network(network)
-                                  .name("tokens")
-                                  .valuesDataType(Api::DataType::FP32)
-                                  .trailingDimensions({2})
-                                  .maxValuesPerRow(4)
-                                  .build();
-    auto historical = Api::SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(input);
-    historical.erase("layer_ragged_reference_version");
-    historical.erase("geometry_mode");
-    historical.erase("max_values_per_row"); // Recoverable from original graph source.
-    historical["batch_size"] = 2;
-    historical["max_total_values"] = 8;
-    historical["values"]["dimensions"] = vector<uint64_t>{8, 2};
-    historical["offsets"]["dimensions"] = vector<uint64_t>{3};
-
-    auto loaded = Api::SegmentedPrimitiveDetail::reconstructInput(historical, &network, "LegacyGrammar");
-    EXPECT_TRUE(loaded.sharesPartitionWith(input));
-    EXPECT_EQ(loaded.getValues().getOriginalId(), input.getValues().getOriginalId());
-    EXPECT_EQ(loaded.getMaxValuesPerRow(), 4U);
-    EXPECT_EQ(loaded.getDescriptorForPlacement(2).getMaxTotalValues(), 8U);
-    EXPECT_EQ(loaded.getDescriptorForPlacement(7).getMaxTotalValues(), 28U);
-
-    // Only the archived physical hints vary; the reconstructed logical model must not.
-    historical["batch_size"] = 99;
-    historical["max_total_values"] = 999;
-    historical["values"]["dimensions"][0] = 999;
-    historical["offsets"]["dimensions"][0] = 100;
-    auto reloaded = Api::SegmentedPrimitiveDetail::reconstructInput(historical, &network, "LegacyGrammar");
-    EXPECT_EQ(reloaded.getMaxValuesPerRow(), 4U);
-    EXPECT_TRUE(reloaded.sharesPartitionWith(input));
-    EXPECT_NO_THROW(Api::SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-        historical, historical, reloaded, "LegacyGrammar"));
-
-    auto malformed = historical;
-    malformed["max_values_per_row"] = 3;
-    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(malformed, &network, "LegacyGrammar")),
-                 std::runtime_error);
-    malformed = historical;
-    malformed["offsets"]["id"] = input.getValues().getOriginalId();
-    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(malformed, &network, "LegacyGrammar")),
-                 std::exception);
-    malformed = historical;
-    malformed["values"]["dimensions"][1] = 3;
-    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(malformed, &network, "LegacyGrammar")),
-                 std::runtime_error);
-    malformed = historical;
-    malformed["offsets"]["data_type"] = "fp32";
-    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(malformed, &network, "LegacyGrammar")),
-                 std::runtime_error);
-    malformed = historical;
-    malformed["layer_ragged_reference_version"] = "1.0.0";
-    EXPECT_THROW((Api::SegmentedPrimitiveDetail::reconstructInput(malformed, &network, "LegacyGrammar")),
-                 std::runtime_error);
-}
-
-TEST(SegmentedPrimitiveApi, HistoricalSoftmaxAndLogSoftmaxLayerReadersNormalizePhysicalReferences) {
+TEST(SegmentedPrimitiveApi, SoftmaxAndLogSoftmaxReadOnlyTheirOneZeroZeroRecord) {
     for (bool logMode : {false, true}) {
-        Api::Network network(logMode ? "historical_log_softmax" : "historical_softmax");
+        Api::Network network(logMode ? "log_softmax_record" : "softmax_record");
         Api::RaggedTensor input = Api::RaggedNetworkInput::Builder()
                                       .network(network).name("tokens")
                                       .valuesDataType(Api::DataType::FP32)
@@ -376,24 +331,25 @@ TEST(SegmentedPrimitiveApi, HistoricalSoftmaxAndLogSoftmaxLayerReadersNormalizeP
             auto layer = Api::SegmentedSoftmax::Builder().network(network).featureInput(input).build();
             layerJson = layer.architectureJson();
         }
-        layerJson["version"] = "1.0.0";
-        for (const char* field : {"ragged_feature_input", "ragged_feature_output"}) {
-            auto& record = layerJson[field];
-            record.erase("geometry_mode");
-            record.erase("layer_ragged_reference_version");
-            record["batch_size"] = 2;
-            record["max_total_values"] = 8;
-            record["values"]["dimensions"] = vector<uint64_t>{8, 1};
-            record["offsets"]["dimensions"] = vector<uint64_t>{3};
-        }
-        ASSERT_NO_THROW({
-            if (logMode) Api::SegmentedLogSoftmax::deserialize(layerJson, &network);
-            else Api::SegmentedSoftmax::deserialize(layerJson, &network);
-        });
-        auto malformed = layerJson;
-        malformed["ragged_feature_output"]["offsets"]["id"] = input.getValues().getOriginalId();
-        if (logMode) EXPECT_THROW(Api::SegmentedLogSoftmax::deserialize(malformed, &network), std::exception);
-        else EXPECT_THROW(Api::SegmentedSoftmax::deserialize(malformed, &network), std::exception);
+        EXPECT_EQ(layerJson.at("version").get<std::string>(), "1.0.0");
+        const auto deserialize = [&](const nlohmann::json& j) {
+            if (logMode) Api::SegmentedLogSoftmax::deserialize(j, &network);
+            else Api::SegmentedSoftmax::deserialize(j, &network);
+        };
+        ASSERT_NO_THROW(deserialize(layerJson));
+
+        auto rejected = layerJson;
+        rejected["version"] = "1.1.0";
+        EXPECT_THROW(deserialize(rejected), std::runtime_error);
+        rejected = layerJson;
+        rejected["ragged_feature_output"]["offsets"]["id"] = input.getValues().getOriginalId();
+        EXPECT_THROW(deserialize(rejected), std::exception);
+        rejected = layerJson;
+        rejected["ragged_feature_output"]["values"]["dimensions"] = vector<uint64_t>{8, 1};
+        EXPECT_THROW(deserialize(rejected), std::runtime_error);
+        rejected = layerJson;
+        rejected["extra"] = 1;
+        EXPECT_THROW(deserialize(rejected), std::runtime_error);
     }
 }
 
@@ -445,7 +401,7 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedSoftmaxSaveLoadReplacesPlacementGeom
             }
         }
         ASSERT_NE(softmaxJson, nullptr);
-        EXPECT_EQ(softmaxJson->at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(softmaxJson->at("version").get<std::string>(), "1.0.0");
         const nlohmann::json& inputJson = softmaxJson->at("ragged_feature_input");
         const nlohmann::json& outputJson = softmaxJson->at("ragged_feature_output");
         for (const nlohmann::json* raggedJson : {&inputJson, &outputJson}) {
@@ -511,11 +467,9 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedSoftmaxSaveLoadReplacesPlacementGeom
         EXPECT_EQ(loadedSoftmaxJson->at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(),
                   loadedInput.getRowPartitionToken().getId());
 
-        std::vector<Event> initDoneEvents;
         std::shared_ptr<Api::PlacedNetwork> placed =
-            loaded.place(placementBatchSize, initDoneEvents, /*inferenceOnly=*/true);
+            loaded.place(placementBatchSize, /*inferenceOnly=*/true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         const uint64_t expectedCapacity = static_cast<uint64_t>(placementBatchSize) * maxValuesPerRow;
         std::shared_ptr<Impl::NetworkInput> valuesInput =
@@ -610,7 +564,7 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedLogSoftmaxSaveLoadReplacesPlacementG
             }
         }
         ASSERT_NE(logSoftmaxJson, nullptr);
-        EXPECT_EQ(logSoftmaxJson->at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(logSoftmaxJson->at("version").get<std::string>(), "1.0.0");
         const nlohmann::json& inputJson = logSoftmaxJson->at("ragged_feature_input");
         const nlohmann::json& outputJson = logSoftmaxJson->at("ragged_feature_output");
         for (const nlohmann::json* raggedJson : {&inputJson, &outputJson}) {
@@ -676,11 +630,9 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedLogSoftmaxSaveLoadReplacesPlacementG
         EXPECT_EQ(loadedLogSoftmaxJson->at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(),
                   loadedInput.getRowPartitionToken().getId());
 
-        std::vector<Event> initDoneEvents;
         std::shared_ptr<Api::PlacedNetwork> placed =
-            loaded.place(placementBatchSize, initDoneEvents, /*inferenceOnly=*/true);
+            loaded.place(placementBatchSize, /*inferenceOnly=*/true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         const uint64_t expectedCapacity = static_cast<uint64_t>(placementBatchSize) * maxValuesPerRow;
         std::shared_ptr<Impl::NetworkInput> valuesInput =
@@ -762,7 +714,7 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedBroadcastBatchRecoveryCoversDenseAnd
                   dense.getFeatureOutput().value(),
                   partition,
                   offsetsDriver,
-                  partition.getOffsets(),
+                  partition.getRowPartitionToken(),
                   "SegmentedBroadcast"),
               7U);
 }
@@ -803,11 +755,9 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedBroadcastBuildsAndExecutesAtDifferen
             .inputTensor(logicalOutput)
             .build();
 
-        std::vector<Event> initDoneEvents;
         std::shared_ptr<Api::PlacedNetwork> placed =
-            network.place(placementBatchSize, initDoneEvents, /*inferenceOnly=*/true);
+            network.place(placementBatchSize, /*inferenceOnly=*/true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         const uint64_t expectedCapacity = static_cast<uint64_t>(placementBatchSize) * maxValuesPerRow;
         std::shared_ptr<Impl::NetworkInput> valuesInput =
@@ -923,7 +873,7 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedBroadcastSaveLoadReplacesPlacementGe
             }
         }
         ASSERT_NE(broadcastJson, nullptr);
-        EXPECT_EQ(broadcastJson->at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(broadcastJson->at("version").get<std::string>(), "1.0.0");
         EXPECT_EQ(broadcastJson->at("feature_input").at("id").get<uint64_t>(), dense.getFeatureOutput()->getId());
         EXPECT_EQ(broadcastJson->at("feature_input").at("dimensions").get<std::vector<uint64_t>>(),
                   (std::vector<uint64_t>{3}));
@@ -1006,7 +956,7 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedBroadcastSaveLoadReplacesPlacementGe
             }
         }
         ASSERT_NE(loadedBroadcastJson, nullptr);
-        EXPECT_EQ(loadedBroadcastJson->at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(loadedBroadcastJson->at("version").get<std::string>(), "1.0.0");
         EXPECT_EQ(loadedBroadcastJson->at("feature_input").at("id").get<uint64_t>(),
                   loadedBroadcast->getDenseFeatureInput().getId());
         EXPECT_EQ(loadedBroadcastJson->at("partition_input").at("values").at("id").get<uint64_t>(),
@@ -1018,11 +968,9 @@ TEST(SegmentedPrimitiveApi, LogicalSegmentedBroadcastSaveLoadReplacesPlacementGe
         EXPECT_EQ(loadedBroadcastJson->at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(),
                   loadedPartition.getRowPartitionToken().getId());
 
-        std::vector<Event> initDoneEvents;
         std::shared_ptr<Api::PlacedNetwork> placed =
-            loaded.place(placementBatchSize, initDoneEvents, /*inferenceOnly=*/true);
+            loaded.place(placementBatchSize, /*inferenceOnly=*/true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         const uint64_t expectedCapacity = static_cast<uint64_t>(placementBatchSize) * maxValuesPerRow;
         std::shared_ptr<Impl::NetworkInput> valuesInput =
@@ -1096,9 +1044,9 @@ TEST(SegmentedPrimitiveApi, BuildersPreservePartitionAndRejectFp64) {
                                             .featureInput(dense.getFeatureOutput().value())
                                             .partitionInput(input)
                                             .build();
-    EXPECT_EQ(softmax.getRaggedFeatureOutput().getOffsets(), input.getOffsets());
-    EXPECT_EQ(logSoftmax.getRaggedFeatureOutput().getOffsets(), input.getOffsets());
-    EXPECT_EQ(broadcast.getRaggedFeatureOutput().getOffsets(), input.getOffsets());
+    EXPECT_EQ(softmax.getRaggedFeatureOutput().getRowPartitionToken(), input.getRowPartitionToken());
+    EXPECT_EQ(logSoftmax.getRaggedFeatureOutput().getRowPartitionToken(), input.getRowPartitionToken());
+    EXPECT_EQ(broadcast.getRaggedFeatureOutput().getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(broadcast.getRaggedFeatureOutput().getValuesDimensions(), (vector<uint64_t>{3, 5}));
 
     Api::Network fp64Network("segmented_primitive_fp64_rejected");
@@ -1125,8 +1073,8 @@ TEST(SegmentedPrimitiveApi, BuildersPreservePartitionAndRejectFp64) {
 }
 
 
-TEST(SegmentedPrimitiveApi, HistoricalThreeLayerArchiveLoadsLogicalAtTwoPlacements) {
-    const std::string name = "segmented_primitive_historical_round_trip";
+TEST(SegmentedPrimitiveApi, ThreeLayerArchiveLoadsLogicalAtTwoPlacements) {
+    const std::string name = "segmented_primitive_round_trip";
     constexpr uint64_t m = 4;
     Api::Network network(name);
     Api::RaggedTensor input = Api::RaggedNetworkInput::Builder()
@@ -1149,39 +1097,12 @@ TEST(SegmentedPrimitiveApi, HistoricalThreeLayerArchiveLoadsLogicalAtTwoPlacemen
     (void)Api::RaggedNetworkOutput::Builder().network(network).name("broadcast")
         .inputTensor(broadcast.getRaggedFeatureOutput()).build();
 
-    nlohmann::json historical = network.architectureJson();
-    uint32_t migrated = 0;
-    for (auto& layer : historical.at("layers")) {
-        const std::string type = layer.at("layer_type").get<std::string>();
-        if (type == "segmented_softmax" || type == "segmented_log_softmax" || type == "segmented_broadcast") {
-            layer["version"] = "1.0.0";
-            for (const char* key : {"ragged_feature_input", "partition_input", "ragged_feature_output"}) {
-                if (!layer.contains(key)) continue;
-                auto& ref = layer.at(key);
-                ref.erase("layer_ragged_reference_version");
-                ref.erase("geometry_mode");
-                ref.erase("max_values_per_row");
-                ref["batch_size"] = 91;
-                ref["max_total_values"] = 999;
-                ref["values"]["dimensions"][0] = 12;
-                ref["offsets"]["dimensions"][0] = 4;
-            }
-            ++migrated;
-        } else if (type == "network_input") {
-            const std::string inputName = layer.at("name").get<std::string>();
-            if (inputName != "tokens.values" && inputName != "__thor_row_partition.tokens") continue;
-            const uint64_t leading = inputName == "tokens.values" ? 12 : 4;
-            layer["dimensions"][0] = leading;
-            for (const char* key : {"feature_input", "feature_output"})
-                layer[key]["dimensions"][0] = leading;
-        }
-    }
-    ASSERT_EQ(migrated, 3u);
+    const nlohmann::json saved = network.architectureJson();
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
     const std::filesystem::path archive = std::filesystem::temp_directory_path() /
-        ("thor_historical_seg_primitives_" + std::to_string(nonce));
+        ("thor_seg_primitives_" + std::to_string(nonce));
     std::filesystem::remove_all(archive);
-    const std::string encoded = historical.dump(4);
+    const std::string encoded = saved.dump(4);
     Impl::Tensor bytes(cpuPlacement, Impl::TensorDescriptor(Api::DataType::UINT8, {encoded.size()}));
     std::memcpy(bytes.getMemPtr<void>(), encoded.data(), encoded.size());
     thor_file::TarWriter writer(name);
@@ -1199,10 +1120,8 @@ TEST(SegmentedPrimitiveApi, HistoricalThreeLayerArchiveLoadsLogicalAtTwoPlacemen
             EXPECT_EQ(output.raggedTensor.getOffsetsDimensions(), (vector<uint64_t>{1}));
             EXPECT_EQ(output.raggedTensor.getDescriptorForPlacement(b).getMaxTotalValues(), b * m);
         }
-        vector<Event> events;
-        auto placed = loaded.place(b, events, true);
+        auto placed = loaded.place(b, true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : events) event.synchronize();
     }
     std::filesystem::remove_all(archive);
 }

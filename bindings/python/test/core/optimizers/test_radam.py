@@ -101,11 +101,8 @@ def test_radam_rejects_wrong_arity_and_kwargs():
         thor.optimizers.RAdam(alpha=0.002, extra=123, network=n)  # extra kw
 
 
-def test_radam_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
-    assert isinstance(thor.optimizers.RAdam(), Optimizer)
+def test_radam_is_optimizer_subclass():
+    assert isinstance(thor.optimizers.RAdam(), thor.optimizers.Optimizer)
 
 
 def test_radam_multiple_optimizers_on_same_network_throws():

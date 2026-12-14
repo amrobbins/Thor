@@ -157,8 +157,7 @@ class StampedNetwork {
     [[nodiscard]] LogicalWorkCount getLogicalWorkCurrentBatchTraining(uint64_t validExampleCount);
 
     // Batch-local logical tensor bytes. These use the same submitted semantic
-    // example count as logical FLOPs and are still a sidecar in LWA-3D; queued
-    // training/rate reporting is plumbed in LWA-5.
+    // example count as logical FLOPs.
     [[nodiscard]] uint64_t getLogicalBytesCurrentBatchForward(uint64_t validExampleCount);
     [[nodiscard]] uint64_t getLogicalBytesCurrentBatchBackward(uint64_t validExampleCount);
     [[nodiscard]] uint64_t getLogicalBytesCurrentBatchTraining(uint64_t validExampleCount);
@@ -289,26 +288,6 @@ class StampedNetwork {
     std::shared_ptr<ThorImplementation::Layer> getPhysicalLayerFromApiLayer(std::shared_ptr<Thor::Layer> apiLayer) {
         return apiLayerToPhysicalLayerShared[apiLayer->getId()];
     }
-    // void recordIfParameterizable(std::shared_ptr<Thor::Layer> layer, std::shared_ptr<ThorImplementation::Layer> implementationLayer) {
-    //     std::shared_ptr<Thor::Parameterizable> parameterizable = dynamic_pointer_cast<Thor::Parameterizable>(layer);
-    //     if (parameterizable != nullptr) {
-    //         auto implementationParameterizable = std::dynamic_pointer_cast<ThorImplementation::Parameterizable>(implementationLayer);
-    //         THOR_THROW_IF_FALSE(implementationParameterizable != nullptr);
-    //         apiParameterizableToPhysicalParameterizable[parameterizable->getId()] = implementationParameterizable;
-    //     }
-    // }
-    // std::shared_ptr<ThorImplementation::Parameterizable> getPhysicalParameterizableFromApiParameterizable(uint64_t apiParameterizableId)
-    // {
-    //     auto it = apiParameterizableToPhysicalParameterizable.find(apiParameterizableId);
-    //     THOR_THROW_IF_FALSE(it != apiParameterizableToPhysicalParameterizable.end());
-    //     return it->second;
-    // }
-    // std::shared_ptr<ThorImplementation::Parameterizable> getPhysicalParameterizableFromApiParameterizable(
-    //     std::shared_ptr<Thor::Layer> apiParameterizable) {
-    //     THOR_THROW_IF_FALSE(apiParameterizable != nullptr);
-    //     uint64_t apiParameterizableId = apiParameterizable->getId();
-    //     return getPhysicalParameterizableFromApiParameterizable(apiParameterizableId);
-    // }
 
 #if defined(THOR_GTEST) || defined(__JETBRAINS_IDE__)
     std::map<uint64_t, std::shared_ptr<ThorImplementation::Layer>> getApiLayerToPhysicalLayer() { return apiLayerToPhysicalLayerShared; }
@@ -375,7 +354,6 @@ class StampedNetwork {
     std::vector<std::shared_ptr<ThorImplementation::TrainableLayer>> trainableLayersShared;
     std::shared_ptr<GradientUpdateStreamPool> gradientUpdateStreamPool;
     std::vector<std::shared_ptr<ThorImplementation::Layer>> otherLayersShared;
-    std::vector<Event> initializationDoneEvents;
     std::map<Thor::Tensor, std::shared_ptr<ThorImplementation::Layer>> apiTensorToPhysicalDrivingLayerShared;
     std::map<uint64_t, std::shared_ptr<ThorImplementation::Layer>> apiLayerToPhysicalLayerShared;
     std::map<std::shared_ptr<ThorImplementation::Layer>, uint64_t, StampedNetwork::LayerComparatorShared> physicalLayerToApiLayerShared;
@@ -425,9 +403,7 @@ class StampedNetwork {
     // Declare the operations' tables (once) and give the ring at least `slotCount` slots.
     void reserveBatchMetadataSlots(uint32_t slotCount);
 
-    // std::map<uint64_t, std::shared_ptr<ThorImplementation::Parameterizable>> apiParameterizableToPhysicalParameterizable;
-    // FIXME: get rid of raw pointers
-    // For performance, store and use the raw pointers
+    // Raw pointers, for the per-batch walks: the stamp owns the layers through its shared_ptr lists, which outlive these.
     std::vector<ThorImplementation::NetworkInput *> inputs;
     std::vector<ThorImplementation::NetworkOutput *> outputs;
     std::vector<ThorImplementation::TrainableLayer *> trainableLayers;

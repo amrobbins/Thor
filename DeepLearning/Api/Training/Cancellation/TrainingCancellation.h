@@ -1,9 +1,9 @@
 #pragma once
 
-#include <atomic>
-#include <memory>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
+#include <utility>
 
 namespace Thor {
 
@@ -19,9 +19,10 @@ class TrainingInterrupted : public std::runtime_error {
 
 class TrainingCancellationToken {
    public:
-    TrainingCancellationToken() : requested(std::make_shared<std::atomic_bool>(false)) {}
+    // A token no source cancels.
+    TrainingCancellationToken() = default;
 
-    [[nodiscard]] bool isCancellationRequested() const { return requested != nullptr && requested->load(std::memory_order_acquire); }
+    [[nodiscard]] bool isCancellationRequested() const { return stopToken_.stop_requested(); }
 
     void throwIfCancellationRequested(const std::string& message = "Training cancelled.") const {
         if (isCancellationRequested()) {
@@ -29,26 +30,30 @@ class TrainingCancellationToken {
         }
     }
 
-   private:
-    explicit TrainingCancellationToken(std::shared_ptr<std::atomic_bool> requested) : requested(std::move(requested)) {}
+    // How a blocked wait learns of a cancellation without polling: a std::stop_callback on this token runs when
+    // cancellation is requested (at once if it already was), and a std::condition_variable_any wait given it wakes then.
+    [[nodiscard]] const std::stop_token& stopToken() const { return stopToken_; }
 
-    std::shared_ptr<std::atomic_bool> requested;
+   private:
+    explicit TrainingCancellationToken(std::stop_token stopToken) : stopToken_(std::move(stopToken)) {}
+
+    std::stop_token stopToken_;
 
     friend class TrainingCancellationSource;
 };
 
 class TrainingCancellationSource {
    public:
-    TrainingCancellationSource() : requested(std::make_shared<std::atomic_bool>(false)) {}
+    [[nodiscard]] TrainingCancellationToken token() const { return TrainingCancellationToken(source.get_token()); }
 
-    [[nodiscard]] TrainingCancellationToken token() const { return TrainingCancellationToken(requested); }
+    // Cancels every token of this source, running their stop callbacks on this thread.
+    void requestCancellation() const { source.request_stop(); }
 
-    void requestCancellation() const { requested->store(true, std::memory_order_release); }
-
-    [[nodiscard]] bool isCancellationRequested() const { return requested->load(std::memory_order_acquire); }
+    [[nodiscard]] bool isCancellationRequested() const { return source.stop_requested(); }
 
    private:
-    std::shared_ptr<std::atomic_bool> requested;
+    // request_stop() is const in effect (the stop state is shared, not part of the source's value).
+    mutable std::stop_source source;
 };
 
 }  // namespace Thor

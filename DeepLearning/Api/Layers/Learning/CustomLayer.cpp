@@ -26,24 +26,32 @@ namespace {
 
 constexpr const char* kRaggedOffsetsInputName = ThorImplementation::RaggedCustomLayer::RAGGED_OFFSETS_INPUT_NAME;
 
-// RaggedTensor reference version 1.1.0 also occurred in archives whose
-// per-layer tensor references described physical [B*M,...] values and [B+1]
-// offsets. The network loader recovers logical M from its authoritative source
-// before deserializing this layer. Treat those physical extents as historical
-// storage metadata, never as a model batch-size constraint.
-bool validArchivedRaggedReferenceGeometry(const std::string& version,
-                                          const std::vector<uint64_t>& archivedValues,
-                                          const std::vector<uint64_t>& archivedOffsets,
-                                          uint64_t semanticM) {
-    if (version != "1.1.0") return true; // 1.0.0 retained its existing compatibility grammar.
-    if (archivedValues.empty() || archivedOffsets.size() != 1 || semanticM == 0)
-        return false;
-    const uint64_t historicalOffsetsCount = archivedOffsets.front();
-    if (historicalOffsetsCount == 1) return archivedValues.front() == semanticM;
-    if (historicalOffsetsCount <= 1) return false;
-    const uint64_t historicalBatch = historicalOffsetsCount - 1;
-    return historicalBatch <= std::numeric_limits<uint64_t>::max() / semanticM &&
-           archivedValues.front() == historicalBatch * semanticM;
+// A ragged interface tensor is written as RaggedTensor::architectureJson(): logical values [M, ...] and a [1]
+// row-partition token. It must describe exactly the tensors the layer's dense interface already names.
+void requireSerializedRaggedReference(const json& tensorJson,
+                                      const Thor::Tensor& values,
+                                      const Thor::Tensor& partition,
+                                      const char* direction,
+                                      uint32_t interfaceIndex,
+                                      const std::string& name) {
+    const std::string context = std::string("Serialized ragged CustomLayer ") + direction + " '" + name + "' (application " +
+                                std::to_string(interfaceIndex) + ")";
+    const std::string version = tensorJson.at("version").get<std::string>();
+    if (version != "1.0.0")
+        throw runtime_error(context + " has an unsupported reference version: " + version);
+    if (tensorJson.at("ragged_rank").get<uint32_t>() != 1)
+        throw runtime_error(context + " must have ragged rank one.");
+    const std::vector<uint64_t> dimensions = values.getDimensions();
+    const json& valuesJson = tensorJson.at("values");
+    const json& offsetsJson = tensorJson.at("offsets");
+    if (dimensions.empty() || partition.getDimensions() != std::vector<uint64_t>{1} ||
+        valuesJson.at("dimensions").get<std::vector<uint64_t>>() != dimensions ||
+        offsetsJson.at("dimensions").get<std::vector<uint64_t>>() != std::vector<uint64_t>{1} ||
+        valuesJson.at("data_type").get<DataType>() != values.getDataType() ||
+        offsetsJson.at("data_type").get<DataType>() != partition.getDataType() ||
+        tensorJson.at("max_values_per_row").get<uint64_t>() != dimensions.front()) {
+        throw runtime_error(context + " does not match its logical tensors.");
+    }
 }
 
 PhysicalTensor makeFakePlacedTensor(const Thor::Tensor& apiTensor, uint64_t batchSize, bool dimensionsIncludeBatch = false) {
@@ -194,7 +202,8 @@ bool generalizeBatchDependentJson(json& result,
                 return false;
             }
             if (it.key() == "canonical_hash") {
-                result[it.key()] = "";
+                // The generalized graph is a new one; ExpressionDefinition::fromGeneratedJson computes its hash.
+                result.erase(it.key());
                 continue;
             }
             if (isSymbolicShapeField(it.key()) && it.value().is_array()) {
@@ -912,7 +921,7 @@ void CustomLayer::analyzeSerializableExpression(const SerializationProbe& batchO
     }
 
     try {
-        ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::deserialize(generalized);
+        ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromGeneratedJson(generalized);
         definition.validate();
         validateDefinitionAgainstProbes(definition);
         serializableExpressionDefinition = std::make_shared<ThorImplementation::ExpressionDefinition>(std::move(definition));
@@ -1003,7 +1012,7 @@ void CustomLayer::enableRaggedInterfaces(const std::vector<RaggedTensorMap>& rag
             const RaggedTensor& ragged = found->second;
             if (!commonPartition.has_value()) {
                 commonPartition = ragged;
-                commonOffsets = ragged.getOffsets();
+                commonOffsets = ragged.getRowPartitionToken();
             } else if (!commonPartition->sharesPartitionWith(ragged)) {
                 throw std::invalid_argument(
                     "All RaggedTensor inputs in one CustomLayer interface must share the exact same row partition.");
@@ -1040,7 +1049,7 @@ void CustomLayer::enableRaggedInterfaces(const std::vector<RaggedTensorMap>& rag
 
     for (uint32_t interfaceIndex = 0; interfaceIndex < outputInterfaces.size(); ++interfaceIndex) {
         const RaggedTensor& partition = raggedInputs[interfaceIndex].at(inputNames.front());
-        const Tensor offsets = partition.getOffsets();
+        const Tensor offsets = partition.getRowPartitionToken();
         RaggedTensorMap outputInterface;
         for (const std::string& outputName : outputNames) {
             const Tensor& outputValues = outputInterfaces[interfaceIndex].at(outputName);
@@ -1242,7 +1251,7 @@ ThorImplementation::RaggedPartitionRequirement CustomLayer::getRaggedPartitionRe
         for (const RaggedTensorMap& inputInterface : raggedInputInterfaces) {
             if (inputInterface.empty()) continue;
             const RaggedTensor& partition = inputInterface.at(inputNames.front());
-            if (inputTensor == partition.getOffsets())
+            if (inputTensor == partition.getRowPartitionToken())
                 return ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT;
         }
     }
@@ -1270,7 +1279,7 @@ ThorImplementation::RaggedPartitionRequirement CustomLayer::getRaggedPartitionRe
         for (const RaggedTensorMap& inputInterface : raggedInputInterfaces) {
             if (inputInterface.empty()) continue;
             const RaggedTensor& partition = inputInterface.at(inputNames.front());
-            if (inputTensor != partition.getOffsets()) continue;
+            if (inputTensor != partition.getRowPartitionToken()) continue;
 
             // Preserve stronger declarations made by specialized CustomLayer
             // subclasses (for example Attention's HOST_EXTENT | DEVICE_OFFSETS).
@@ -1490,7 +1499,7 @@ std::shared_ptr<ThorImplementation::Layer> CustomLayer::stamp(ThorImplementation
         }
 
         const ThorImplementation::RaggedPartitionRequirement placementRequirement =
-            getRaggedPartitionRequirementForPlacement(referenceInput.getOffsets(), inferenceOnly);
+            getRaggedPartitionRequirementForPlacement(referenceInput.getRowPartitionToken(), inferenceOnly);
         const bool usesDeviceOffsets = ThorImplementation::hasRaggedPartitionRequirement(
             placementRequirement, ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS);
         const bool usesDeviceActiveCount = ThorImplementation::hasRaggedPartitionRequirement(
@@ -1659,8 +1668,6 @@ void CustomLayer::deserialize(std::shared_ptr<thor_file::TarReader>& archiveRead
 
     std::vector<std::string> inputNames = j.at("input_names").get<std::vector<std::string>>();
     std::vector<std::string> outputNames = j.at("output_names").get<std::vector<std::string>>();
-    if (j.contains("uses_batch_validity_mask"))
-        throw runtime_error("CustomLayer field uses_batch_validity_mask is no longer supported; use uses_batch_validity.");
     const bool usesBatchValidity = j.at("uses_batch_validity").get<bool>();
     const bool requiresFullBatch = j.at("requires_full_batch").get<bool>();
     ThorImplementation::ExpressionDefinition expressionDefinition = ThorImplementation::ExpressionDefinition::deserialize(
@@ -1680,27 +1687,14 @@ void CustomLayer::deserialize(std::shared_ptr<thor_file::TarReader>& archiveRead
         inputInterfaces.push_back(std::move(inputInterface));
     }
 
-    const bool useRagged = j.value("use_ragged", false);
+    const bool useRagged = j.at("use_ragged").get<bool>();
     std::vector<TensorMap> outputInterfaces;
     for (uint32_t interfaceIndex = 0; interfaceIndex < j.at("output_interfaces").size(); ++interfaceIndex) {
         const json& interfaceJson = j.at("output_interfaces").at(interfaceIndex);
         TensorMap outputInterface;
         for (const std::string& name : outputNames) {
             const json& outputJson = interfaceJson.at(name);
-            if (!useRagged) {
-                outputInterface.emplace(name, Tensor::deserialize(outputJson));
-                continue;
-            }
-            if (interfaceIndex >= inputInterfaces.size() || inputNames.empty()) {
-                throw runtime_error("Serialized ragged CustomLayer output has no authoritative logical input.");
-            }
-            const auto sourceDimensions = inputInterfaces.at(interfaceIndex).at(inputNames.front()).getDimensions();
-            auto logicalDimensions = outputJson.at("dimensions").get<std::vector<uint64_t>>();
-            if (sourceDimensions.empty() || logicalDimensions.empty() || logicalDimensions.front() == 0) {
-                throw runtime_error("Serialized ragged CustomLayer output has invalid semantic geometry.");
-            }
-            logicalDimensions.front() = sourceDimensions.front();
-            outputInterface.emplace(name, Tensor::deserializeWithDimensions(outputJson, logicalDimensions));
+            outputInterface.emplace(name, Tensor::deserialize(outputJson));
         }
         outputInterfaces.push_back(std::move(outputInterface));
     }
@@ -1754,41 +1748,8 @@ void CustomLayer::deserialize(std::shared_ptr<thor_file::TarReader>& archiveRead
                 if (commonOffsets.has_value() && commonOffsets.value() != offsets)
                     throw runtime_error("Serialized ragged CustomLayer inputs in one application do not share offsets.");
                 commonOffsets = offsets;
-                const std::string referenceVersion = tensorJson.at("version").get<std::string>();
-                if (referenceVersion != "1.0.0" && referenceVersion != "1.1.0") {
-                    throw runtime_error("Unsupported ragged CustomLayer input reference version: " + referenceVersion);
-                }
-                if (tensorJson.at("ragged_rank").get<uint32_t>() != 1) {
-                    throw runtime_error("Ragged CustomLayer input must have ragged rank one.");
-                }
-                const auto dimensions = values.getDimensions();
-                if (dimensions.empty() || offsets.getDimensions() != std::vector<uint64_t>{1}) {
-                    throw runtime_error("Serialized ragged CustomLayer input lacks semantic M or a canonical partition token.");
-                }
-                const auto& valuesJson = tensorJson.at("values");
-                const auto& offsetsJson = tensorJson.at("offsets");
-                const auto oldDimensions = valuesJson.at("dimensions").get<std::vector<uint64_t>>();
-                const auto oldOffsetsDimensions = offsetsJson.at("dimensions").get<std::vector<uint64_t>>();
-                if (oldDimensions.size() != dimensions.size() || oldDimensions.empty() ||
-                    oldOffsetsDimensions.size() != 1 || oldOffsetsDimensions.front() == 0 ||
-                    !std::equal(dimensions.begin() + 1, dimensions.end(), oldDimensions.begin() + 1) ||
-                    valuesJson.at("data_type").get<DataType>() != values.getDataType() ||
-                    offsetsJson.at("data_type").get<DataType>() != offsets.getDataType() ||
-                    (tensorJson.contains("max_values_per_row") &&
-                     tensorJson.at("max_values_per_row").get<uint64_t>() != dimensions.front())) {
-                    throw runtime_error("Serialized ragged CustomLayer input semantic metadata mismatch.");
-                }
-                if (!validArchivedRaggedReferenceGeometry(referenceVersion, oldDimensions,
-                                                          oldOffsetsDimensions, dimensions.front())) {
-                    std::ostringstream details;
-                    details << "Serialized ragged CustomLayer canonical input geometry mismatch: application="
-                            << interfaceIndex << " name=" << name << " version=" << referenceVersion
-                            << " archived_values_first=" << oldDimensions.front()
-                            << " archived_offsets_count=" << oldOffsetsDimensions.front()
-                            << " semantic_M=" << dimensions.front() << ".";
-                    throw runtime_error(details.str());
-                }
-                raggedInputInterface.emplace(name, RaggedTensor::logical(values, offsets, dimensions.front()));
+                requireSerializedRaggedReference(tensorJson, values, offsets, "input", interfaceIndex, name);
+                raggedInputInterface.emplace(name, RaggedTensor::logical(values, offsets, values.getDimensions().front()));
             }
             if (!commonOffsets.has_value())
                 throw runtime_error("Serialized ragged CustomLayer application has no inputs.");
@@ -1803,44 +1764,10 @@ void CustomLayer::deserialize(std::shared_ptr<thor_file::TarReader>& archiveRead
                     throw runtime_error("Serialized ragged CustomLayer values metadata disagrees with its logical output interface.");
                 if (offsetsId != commonOffsets->getOriginalId())
                     throw runtime_error("Serialized ragged CustomLayer output must preserve its application's input offsets.");
-                const std::string referenceVersion = tensorJson.at("version").get<std::string>();
-                if (referenceVersion != "1.0.0" && referenceVersion != "1.1.0") {
-                    throw runtime_error("Unsupported ragged CustomLayer output reference version: " + referenceVersion);
-                }
-                if (tensorJson.at("ragged_rank").get<uint32_t>() != 1) {
-                    throw runtime_error("Ragged CustomLayer output must have ragged rank one.");
-                }
                 const Tensor& outputValues = outputInterfaces[interfaceIndex].at(name);
-                const auto logicalDimensions = outputValues.getDimensions();
-                const auto& valuesJson = tensorJson.at("values");
-                const auto& offsetsJson = tensorJson.at("offsets");
-                const auto archivedDimensions = valuesJson.at("dimensions").get<std::vector<uint64_t>>();
-                const auto archivedOffsetsDimensions = offsetsJson.at("dimensions").get<std::vector<uint64_t>>();
-                if (logicalDimensions.empty() || archivedDimensions.size() != logicalDimensions.size() ||
-                    archivedDimensions.empty() || archivedOffsetsDimensions.size() != 1 ||
-                    archivedOffsetsDimensions.front() == 0 ||
-                    !std::equal(logicalDimensions.begin() + 1, logicalDimensions.end(), archivedDimensions.begin() + 1) ||
-                    valuesJson.at("data_type").get<DataType>() != outputValues.getDataType() ||
-                    offsetsJson.at("data_type").get<DataType>() != commonOffsets->getDataType() ||
-                    (tensorJson.contains("max_values_per_row") &&
-                     tensorJson.at("max_values_per_row").get<uint64_t>() != logicalDimensions.front())) {
-                    throw runtime_error("Serialized ragged CustomLayer output semantic metadata mismatch.");
-                }
-                if (!validArchivedRaggedReferenceGeometry(referenceVersion, archivedDimensions,
-                                                          archivedOffsetsDimensions, logicalDimensions.front()) ||
-                    (referenceVersion == "1.1.0" &&
-                     j.at("output_interfaces").at(interfaceIndex).at(name).at("dimensions")
-                         .get<std::vector<uint64_t>>() != archivedDimensions)) {
-                    std::ostringstream details;
-                    details << "Serialized ragged CustomLayer canonical output geometry mismatch: application="
-                            << interfaceIndex << " name=" << name << " version=" << referenceVersion
-                            << " archived_values_first=" << archivedDimensions.front()
-                            << " archived_offsets_count=" << archivedOffsetsDimensions.front()
-                            << " semantic_M=" << logicalDimensions.front() << ".";
-                    throw runtime_error(details.str());
-                }
+                requireSerializedRaggedReference(tensorJson, outputValues, commonOffsets.value(), "output", interfaceIndex, name);
                 raggedOutputInterface.emplace(
-                    name, RaggedTensor::logical(outputValues, commonOffsets.value(), logicalDimensions.front()));
+                    name, RaggedTensor::logical(outputValues, commonOffsets.value(), outputValues.getDimensions().front()));
             }
             raggedInputs.push_back(std::move(raggedInputInterface));
             raggedOutputs.push_back(std::move(raggedOutputInterface));

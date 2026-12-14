@@ -74,85 +74,50 @@ json Reshape::architectureJson() const {
 
     json j;
     j["factory"] = Layer::Factory::Layer.value();
-    j["version"] = raggedFeatureInput.has_value() ? "1.1.0" : getLayerVersion();
+    j["version"] = getLayerVersion();
     j["layer_type"] = to_snake_case(getLayerType());
-    j["feature_input"] = featureInput.value().architectureJson();
-    j["feature_output"] = featureOutput.value().architectureJson();
-    j["use_ragged"] = raggedFeatureInput.has_value();
-    if (raggedFeatureInput.has_value()) {
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["ragged_feature_input"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        j["ragged_feature_output"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
-    }
+    SegmentedPrimitiveDetail::writeOptionallyRaggedLayerTensors(
+        j, featureInput.value(), featureOutput.value(), raggedFeatureInput, raggedFeatureOutput);
     return j;
 }
 
 void Reshape::deserialize(const json &j, Network *network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in Reshape::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "reshape")
         throw runtime_error("Layer type mismatch in Reshape::deserialize: " + j.at("layer_type").get<string>());
 
     Reshape reshape;
-    const bool useRagged = j.value("use_ragged", false);
-    if (useRagged) {
-        RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "Reshape");
-        const uint64_t featureInputId = j.at("feature_input").at("id").get<uint64_t>();
-        if (featureInputId != j.at("ragged_feature_input").at("values").at("id").get<uint64_t>()) {
-            throw runtime_error("Reshape serialized feature_input must match its ragged input values.");
-        }
-        Tensor featureInput = network->getApiTensorByOriginalId(featureInputId);
-        if (featureInput != input.getValues()) {
-            throw runtime_error("Reshape reconstructed feature_input must match its ragged input values.");
-        }
-
-        Tensor outputValues = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("feature_output"), j.at("ragged_feature_output"), input, "Reshape");
-        const json& outputJson = j.at("ragged_feature_output");
-        if (outputJson.at("values").at("id").get<uint64_t>() != j.at("feature_output").at("id").get<uint64_t>()) {
-            throw runtime_error("Reshape serialized ragged output values must match feature_output.");
-        }
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            outputJson, j.at("ragged_feature_input"), input, "Reshape");
-
-        const vector<uint64_t> outputDimensions = outputValues.getDimensions();
-        const uint64_t expectedLeading = input.getMaxValuesPerRow();
-        if (outputDimensions.size() < 2 || outputDimensions.front() != expectedLeading) {
-            throw runtime_error("Ragged Reshape serialized output must preserve the logical packed-row dimension.");
+    const SegmentedPrimitiveDetail::OptionallyRaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readOptionallyRaggedLayerTensors(j, network, "Reshape");
+    const vector<uint64_t> outputDimensions = tensors.output.getDimensions();
+    if (tensors.raggedInput.has_value()) {
+        const RaggedTensor& input = tensors.raggedInput.value();
+        if (outputDimensions.size() < 2) {
+            throw runtime_error("Ragged Reshape serialized output must keep the logical packed-row dimension.");
         }
         vector<uint64_t> outputTrailing(outputDimensions.begin() + 1, outputDimensions.end());
         if (checkedElementCount(input.getTrailingDimensions(), "serialized ragged input trailing shape") !=
             checkedElementCount(outputTrailing, "serialized ragged output trailing shape")) {
             throw runtime_error("Ragged Reshape serialized output must preserve elements per packed value.");
         }
-        if (outputValues.getDataType() != input.getValuesDataType()) {
+        if (tensors.output.getDataType() != input.getValuesDataType()) {
             throw runtime_error("Ragged Reshape serialized output dtype must match its input.");
         }
-
-        reshape.featureInput = featureInput;
-        reshape.featureOutput = outputValues;
-        reshape.raggedFeatureInput = input;
-        reshape.raggedFeatureOutput = input.withValues(outputValues);
         // stamp() derives the concrete [B*M, ...] shape from logical M.
         reshape.newDimensions = outputDimensions;
     } else {
-        if (version != "1.0.0")
-            throw runtime_error("Reshape version 1.1.0 is reserved for canonical ragged schema.");
-        const uint64_t originalTensorId = j.at("feature_input").at("id").get<uint64_t>();
-        Tensor featureInput = network->getApiTensorByOriginalId(originalTensorId);
-        Tensor featureOutput = Tensor::deserialize(j.at("feature_output"));
-        if (featureInput.getTotalNumElements() != featureOutput.getTotalNumElements()) {
+        if (tensors.input.getTotalNumElements() != tensors.output.getTotalNumElements()) {
             throw runtime_error("In Reshape::deserialize, input and output element counts must match.");
         }
-        reshape.featureInput = featureInput;
-        reshape.featureOutput = featureOutput;
         reshape.newDimensions = {0U};
-        const vector<uint64_t> outputDimensions = featureOutput.getDimensions();
         reshape.newDimensions.insert(reshape.newDimensions.end(), outputDimensions.begin(), outputDimensions.end());
     }
+    reshape.featureInput = tensors.input;
+    reshape.featureOutput = tensors.output;
+    reshape.raggedFeatureInput = tensors.raggedInput;
+    reshape.raggedFeatureOutput = tensors.raggedOutput;
     reshape.initialized = true;
     reshape.addToNetwork(network);
 }

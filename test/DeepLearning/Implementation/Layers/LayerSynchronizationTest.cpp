@@ -155,14 +155,10 @@ PlacedGradientStreamTarget makePlacedGradientStreamTarget(const string &networkN
     Thor::NetworkOutput::Builder().network(network).name("output").inputTensor(latest).dataType(DataType::FP32).build();
     Thor::Sgd::Builder().network(network).initialLearningRate(0.01f).decay(0.0f).momentum(0.0f).build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Thor::PlacedNetwork> placedNetwork = network.place(2,
-                                                                  initDoneEvents,
                                                                   /*inferenceOnly=*/false,
                                                                   vector<int32_t>{0},
                                                                   /*forcedNumStampsPerGpu=*/1);
-    for (Event &event : initDoneEvents)
-        event.synchronize();
 
     vector<Stream> gradientUpdateStreams;
     gradientUpdateStreams.reserve(fullyConnectedLayerIds.size());
@@ -198,14 +194,10 @@ PlacedSynchronizationTarget makePlacedSynchronizationTarget(const string &networ
         .build();
     Thor::Sgd::Builder().network(network).initialLearningRate(0.01f).decay(0.0f).momentum(0.0f).build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Thor::PlacedNetwork> placedNetwork = network.place(2,
-                                                                  initDoneEvents,
                                                                   /*inferenceOnly=*/false,
                                                                   vector<int32_t>{0},
                                                                   /*forcedNumStampsPerGpu=*/1);
-    for (Event &event : initDoneEvents)
-        event.synchronize();
 
     shared_ptr<TrainableLayer> physicalFullyConnected =
         dynamic_pointer_cast<TrainableLayer>(placedNetwork->getStampedNetwork(0).getPhysicalLayerFromApiLayer(fullyConnected.getId()));
@@ -760,15 +752,11 @@ TEST(LayerSynchronization, ProcessingFinishedEventJoinsDeferredSecondaryMetricSt
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Thor::PlacedNetwork> placedNetwork = network.place(batchSize,
-                                                                  initDoneEvents,
                                                                   /*inferenceOnly=*/true,
                                                                   vector<int32_t>{0},
                                                                   /*forcedNumStampsPerGpu=*/1);
     ASSERT_NE(placedNetwork, nullptr);
-    for (Event &event : initDoneEvents)
-        event.synchronize();
 
     placedNetwork->preallocateInputSlots(1);
     placedNetwork->preallocateOutputSlots(1);

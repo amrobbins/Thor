@@ -130,7 +130,7 @@ def test_concatenate_ragged_preserves_shared_partition_and_serializes():
     assert concatenate.use_ragged
     assert isinstance(joined, thor.RaggedTensor)
     assert joined.get_trailing_dimensions() == [5]
-    assert joined.offsets == history.offsets
+    assert joined.row_partition_token == history.row_partition_token
     assert joined.max_values_per_row == history.max_values_per_row == 4
 
     architecture = json.loads(network.get_architecture_json())

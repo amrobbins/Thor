@@ -46,12 +46,6 @@ uint64_t tensorNumel(const Impl::Tensor& tensor) {
 
 
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 void writeCpuTensor(Impl::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensorNumel(tensor), values.size());
@@ -406,10 +400,8 @@ PlacedConvolution2dFixture placeSingleConvolution2dNetwork(Api::Network& network
                                                            const Api::Convolution2d& apiConvolution,
                                                            uint32_t batchSize,
                                                            bool inferenceOnly) {
-    vector<Event> initDoneEvents;
     PlacedConvolution2dFixture fixture;
-    fixture.placedNetwork = network.place(batchSize, initDoneEvents, inferenceOnly);
-    synchronizeEvents(initDoneEvents);
+    fixture.placedNetwork = network.place(batchSize, inferenceOnly);
     EXPECT_NE(fixture.placedNetwork, nullptr);
     fixture.stampedNetwork = &fixture.placedNetwork->getStampedNetwork(0);
 
@@ -961,12 +953,10 @@ TEST(Convolution2dApi, MultiInputEpilogueRunsForwardResidualAdd) {
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
     // This test only drives forward inference after manually setting the
     // convolution weights.  Placing for training requires every trainable
     // layer to have an optimizer, which is intentionally irrelevant here.
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/true);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
     auto physicalResidual = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(residual.getId()));
@@ -1078,9 +1068,7 @@ TEST(Convolution2dApi, MultiInputEpilogueRunsForwardBackwardResidualAddAndUpdate
                                     .dataType(dataType)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placedNetwork = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
     Impl::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
     auto physicalInput = dynamic_pointer_cast<Impl::NetworkInput>(stampedNetwork.getPhysicalLayerFromApiLayer(input.getId()));
@@ -1329,9 +1317,9 @@ TEST(Convolution2dApi, ThreePassForwardBackwardWithSgdUpdatesWeightsAndBiases) {
 
         Impl::Tensor errorOutputHost = copyTensorToCpu(fixture.physicalConvolution->getErrorOutputs()[0].value(), stream);
         EXPECT_TRUE(fixture.physicalConvolution->getParameter("weights")->getOptimizer()->getWeightsGradient().has_value())
-            << "BR6.3A Convolution2d shared-backward preparation must materialize the weights gradient.";
+            << "Convolution2d shared-backward preparation must materialize the weights gradient.";
         EXPECT_TRUE(fixture.physicalConvolution->getParameter("biases")->getOptimizer()->getWeightsGradient().has_value())
-            << "BR6.3A Convolution2d shared-backward preparation must materialize the biases gradient.";
+            << "Convolution2d shared-backward preparation must materialize the biases gradient.";
         Impl::Tensor weightsAfterHost =
             copyTensorToCpu(fixture.physicalConvolution->getParameter("weights")->getStorage().value(), gradientStream);
         Impl::Tensor biasesAfterHost =

@@ -340,7 +340,7 @@ TEST(RowPartition, RuntimeExtentRejectsInvalidStaticCapacityAndElementsPerValue)
 }
 
 template <typename OffsetT>
-void expectR10LMetricStructuralHelpersDType() {
+void expectMetricStructuralHelpersDType() {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -362,9 +362,9 @@ void expectR10LMetricStructuralHelpersDType() {
     EXPECT_FLOAT_EQ(count.front(), 15.0F);
 }
 
-TEST(RowPartition, R10LMetricStructuralHelpersUint32) { expectR10LMetricStructuralHelpersDType<uint32_t>(); }
+TEST(RowPartition, MetricStructuralHelpersUint32) { expectMetricStructuralHelpersDType<uint32_t>(); }
 
-TEST(RowPartition, R10LMetricStructuralHelpersUint64) { expectR10LMetricStructuralHelpersDType<uint64_t>(); }
+TEST(RowPartition, MetricStructuralHelpersUint64) { expectMetricStructuralHelpersDType<uint64_t>(); }
 
 TEST(RowPartition, OffsetsToLengthsUint32) { expectOffsetsToLengthsDType<uint32_t>(); }
 

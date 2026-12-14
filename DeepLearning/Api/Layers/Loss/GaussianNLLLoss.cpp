@@ -122,7 +122,6 @@ ThorImplementation::DynamicExpression makeGaussianNLLGradientExpression(DataType
     ThorImplementation::Expression target = ThorImplementation::Expression::input(kTargetName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression variance = ThorImplementation::Expression::input(kVarianceName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression diff = mean - target;
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
 
     ThorImplementation::Expression meanGradient = [&]() {
         if (logVariance)
@@ -150,8 +149,8 @@ ThorImplementation::DynamicExpression makeGaussianNLLGradientExpression(DataType
         varianceGradient = varianceGradient * exampleWeights;
     }
 
-    meanGradient = (meanGradient * scale).withOutputDType(meanDType);
-    varianceGradient = (varianceGradient * scale).withOutputDType(varianceDType);
+    meanGradient = meanGradient.withOutputDType(meanDType);
+    varianceGradient = varianceGradient.withOutputDType(varianceDType);
 
     ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
         ThorImplementation::Expression::outputs({{kMeanGradientName, meanGradient}, {kVarianceGradientName, varianceGradient}}));
@@ -191,7 +190,7 @@ void GaussianNLLLoss::buildSupportLayersAndAddToNetwork() {
         builder.network(*network)
             .predictions(raggedPredictionsTensor.value())
             .labels(raggedLabelsTensor.value())
-            .secondaryInput(raggedVarianceTensor.value(), kVarianceName, kVarianceGradientName)
+            .secondaryInput(raggedVarianceTensor.value(), kVarianceName)
             .lossExpression(makeGaussianNLLLossExpression(lossDataType,
                                                           logVariance,
                                                           full,
@@ -211,7 +210,6 @@ void GaussianNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kMeanName)
             .labelsName(kTargetName)
             .lossName(kLossName)
-            .gradientName(kMeanGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (broadcastWeights.has_value())
@@ -253,9 +251,9 @@ void GaussianNLLLoss::buildSupportLayersAndAddToNetwork() {
                                                               logVariance,
                                                               eps,
                                                               exampleWeightsTensor.has_value()))
-        .input(kMeanName, predictionsTensor, std::string(kMeanGradientName))
+        .input(kMeanName, predictionsTensor)
         .auxiliaryInput(kTargetName, labelsTensor)
-        .input(kVarianceName, varianceTensor, std::string(kVarianceGradientName))
+        .input(kVarianceName, varianceTensor)
         .lossName(kLossName)
         .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
@@ -277,10 +275,10 @@ json GaussianNLLLoss::architectureJson() const {
     j["full"] = full;
     j["eps"] = eps;
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        j["ragged_variance"] = raggedVarianceTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        j["ragged_variance"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedVarianceTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }
@@ -300,9 +298,9 @@ void GaussianNLLLoss::deserialize(const json& j, Network* network) {
             .mean(mean)
             .target(target)
             .variance(variance)
-            .logVariance(j.value("log_variance", false))
-            .full(j.value("full", false))
-            .eps(j.value("eps", 1.0e-6f))
+            .logVariance(j.at("log_variance").get<bool>())
+            .full(j.at("full").get<bool>())
+            .eps(j.at("eps").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor"))
@@ -329,9 +327,9 @@ void GaussianNLLLoss::deserialize(const json& j, Network* network) {
     loss.lossShape = j.at("loss_shape").get<LossShape>();
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.logVariance = j.value("log_variance", false);
-    loss.full = j.value("full", false);
-    loss.eps = j.value("eps", 1.0e-6f);
+    loss.logVariance = j.at("log_variance").get<bool>();
+    loss.full = j.at("full").get<bool>();
+    loss.eps = j.at("eps").get<float>();
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;
     loss.varianceTensor = variance;

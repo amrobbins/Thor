@@ -103,11 +103,8 @@ def test_lamb_rejects_wrong_types_and_kwargs():
         thor.optimizers.Lamb(bogus=123, network=n)
 
 
-def test_lamb_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
-    assert isinstance(thor.optimizers.Lamb(), Optimizer)
+def test_lamb_is_optimizer_subclass():
+    assert isinstance(thor.optimizers.Lamb(), thor.optimizers.Optimizer)
 
 
 def test_lamb_multiple_optimizers_on_same_network_throws():

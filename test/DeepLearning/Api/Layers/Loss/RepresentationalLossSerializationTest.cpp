@@ -294,7 +294,7 @@ TEST(RepresentationalLossSerialization, LoadedMultiInputCustomLossPreservesAuxil
             uint32_t differentiableInputs = 0;
             uint32_t auxiliaryInputs = 0;
             for (const MultiInputCustomLoss::InputSpec& input : loss->getInputs()) {
-                if (input.gradientName.has_value())
+                if (input.differentiable)
                     ++differentiableInputs;
                 else
                     ++auxiliaryInputs;

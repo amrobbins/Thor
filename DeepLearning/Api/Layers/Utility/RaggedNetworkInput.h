@@ -12,7 +12,7 @@ namespace Thor {
 
 class Network;
 
-// Declares a logical ragged network boundary. RP7 exposes only packed values as
+// Declares a logical ragged network boundary. It exposes only packed values as
 // a public NetworkInput. The row partition is supplied semantically by the Batch;
 // a hidden API-only partition token preserves graph topology but is never stamped
 // into a GPU offsets input. Builder::partition(...) declares a values-only boundary

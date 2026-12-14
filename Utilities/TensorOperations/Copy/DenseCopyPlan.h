@@ -120,10 +120,10 @@
 //   170 rows of 500 13.29 -> 14.16, FP16 13 x 17823 rows of 33 20.2 -> 21.0) and 0.97 to 1.04 on single words 32 bytes
 //   apart or less: likely where a grid of under one resident wave of 4 KiB steps became several waves of 1 KiB (not
 //   measured).
-// - Small copies (1761, 1762). Every measurement above is the audit's, cold (inputs and outputs in DRAM). An einsum's
+// - Small copies. Every measurement above is the audit's, cold (inputs and outputs in DRAM). An einsum's
 //   copies around a GEMM are often small and L2-resident (thor_einsum_benchmark's small profile: 0.5 to 2 MiB, inputs
-//   of 8 sets), and there the plans' few CTAs made them slower than Expression's fused gather of one element a thread,
-//   which they replaced in 1760: a 512 KiB head permute in 16-byte words was 32 CTAs (16 KiB a step), BF16
+//   of 8 sets), and there the plans' few CTAs made them slower than the fused gather of one element a thread
+//   they replaced: a 512 KiB head permute in 16-byte words was 32 CTAs (16 KiB a step), BF16
 //   attn_values_bqhd 5.3 -> 6.7 us, head split / merge 1.44 (gather) against 2.16. So:
 //   - A row copy of up to ROW_COPY_SHORT_MAX_BYTES in words wider than 4 bytes takes 4-byte words (8-byte for 8-byte
 //     elements) and so the short step: 1 KiB a CTA, 512 CTAs for 512 KiB.
@@ -132,11 +132,11 @@
 //   - A transpose of 2-byte words or wider under TRANSPOSE_SMALL_COPY_MAX_BYTES aims at
 //     TRANSPOSE_SMALL_COPY_TARGET_TILES tiles instead of TRANSPOSE_TARGET_TILES, with the same smallest tile
 //     (TRANSPOSE_MIN_TILE_WORDS): a 2 MiB 2-byte transpose takes 32 x 32 tiles (1,024) instead of 45 x 45 (529).
-//   In the small profile (1761), against 1760: head split / merge BF16 2.16 -> 1.60 us (FP32 2.81 -> 2.32; the gather
-//   1.43 and 2.08), attn_values_bqhd BF16 6.68 -> 5.85, the 1024^2 BF16 transpose 3.95 -> 3.24. 1761 also let small
-//   transposes take tiles from 256 words (16 x 16 2-byte words, 1,024 tiles for 512 KiB); those were slower: rotate3
+//   In the small profile, against the plans without these rules: head split / merge BF16 2.16 -> 1.60 us (FP32 2.81 ->
+//   2.32; the gather 1.43 and 2.08), attn_values_bqhd BF16 6.68 -> 5.85, the 1024^2 BF16 transpose 3.95 -> 3.24. Small
+//   transposes were also tried with tiles from 256 words (16 x 16 2-byte words, 1,024 tiles for 512 KiB); those were slower: rotate3
 //   BF16 1 MiB 2.33 -> 2.64 us, the 512 KiB weight transposes of heads_out_hdk BF16 6.66 -> 7.36 and kbm,bkn->bmn 4.81
-//   -> 5.16. 1762 keeps the 1,024-word smallest tile. Expression's transpose op (the emitter's tiled transpose, which
+//   -> 5.16, so the smallest tile stays 1,024 words. Expression's transpose op (the emitter's tiled transpose, which
 //   packs 2-byte pairs) took 2.01 us on that 1024^2 BF16 transpose, so a small 2-byte transpose has room left.
 
 #include <cstdint>

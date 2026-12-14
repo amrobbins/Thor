@@ -1365,8 +1365,8 @@ static void lowerOutputStorageDTypes(PhysicalExpression& expr, std::vector<Named
         cast_node.backward_compute_dtype = requested_dtype;
 #ifdef THOR_DEBUG
         // Output-materialization casts are compiler-inserted wrappers around an
-        // existing logical value. Preserve that value's provenance so BR0 does
-        // not relabel a backward/replay terminal cast as ordinary forward work.
+        // existing logical value. Preserve that value's provenance so the execution
+        // counters do not relabel a backward/replay terminal cast as ordinary forward work.
         cast_node.execution_provenance = expr.nodes.at(output.node_idx).execution_provenance;
 #endif
         const uint32_t cast_idx = static_cast<uint32_t>(expr.nodes.size());

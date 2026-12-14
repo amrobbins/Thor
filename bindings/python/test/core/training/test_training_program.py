@@ -181,7 +181,7 @@ def test_training_phase_enable_disable_and_serialization():
     assert phase.is_enabled()
 
     arch = json.loads(phase.get_architecture_json())
-    assert arch["version"] == "1.1.0"
+    assert arch["version"] == "1.0.0"
     assert arch["name"] == "daily_prediction"
     assert arch["enabled"] is True
     assert arch["network"]["name"] == "daily_phase_network"
@@ -210,7 +210,7 @@ def test_training_phase_external_flags_derive_local_and_external_outputs():
     assert phase.get_outputs()["hidden"] == hidden
 
     arch = json.loads(phase.get_architecture_json())
-    assert arch["version"] == "1.1.0"
+    assert arch["version"] == "1.0.0"
     assert arch["network"]["name"] == "feature_preprocessing_network"
 
     restored = thor.training.TrainingPhase.deserialize(phase.get_architecture_json())

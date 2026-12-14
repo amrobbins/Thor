@@ -1045,11 +1045,10 @@ list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
         "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Sort/RadixSortOneBlock.cu"
 )
 # The cross-entropy losses on logits (sparse and dense labels) have no cross-translation-unit device dependencies
-# either, and under device LTO their kernels' code moved the same way: patch 1687 added kernels of their own to both
-# files (the probabilities output, templates the existing kernels do not instantiate) and the existing kernels changed
+# either, and under device LTO their kernels' code moved the same way: when kernels of their own were added to both
+# files (the probabilities output, templates the existing kernels do not instantiate), the existing kernels changed
 # with them, the sparse 16-bit one-vector kernel from 40 registers to 64 (four 256-thread blocks an SM where it had
-# six) and FP16 8192 x 256 training 12.8% slower (sparse_ce_1673.csv against sparse_ce_1687.csv); the dense ones
-# gained stack frames.
+# six) and FP16 8192 x 256 training 12.8% slower; the dense ones gained stack frames.
 list(APPEND THOR_SELF_CONTAINED_CUDA_SOURCES
         "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Loss/SparseCategoricalCrossEntropyWithLogitsLoss.cu"
         "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/Loss/CategoricalCrossEntropyWithLogitsLoss.cu"
@@ -1519,20 +1518,6 @@ foreach (_thor_cuda_include_dir IN LISTS THOR_CUDA_INCLUDE_DIRS)
     )
 endforeach ()
 
-# G4-C3: explicitly opt-in *diagnostic* callbacks at the cuDNN SDPA owner.
-# OFF in all normal builds: no hooks or probes enter the production hot path.
-option(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT
-       "Instrument cuDNN SDPA allocation owner scopes for the G4-C3 workstation benchmark" OFF)
-if (THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-    if (_thor_python_release_wheel_bundle)
-        message(FATAL_ERROR "G4-C3 cuDNN allocation instrumentation is source-benchmark only, not for release wheels")
-    endif ()
-    # Recompile only the cuDNN owner translation unit, not the entire Thor DSO.
-    set_property(SOURCE
-        "${CMAKE_SOURCE_DIR}/Utilities/TensorOperations/GpuAttention/CudnnAttention.cpp"
-        APPEND PROPERTY COMPILE_DEFINITIONS THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT=1)
-endif ()
-
 target_compile_definitions(Thor PRIVATE
         THOR_CUDA_INCLUDE_DIR="${THOR_CUDA_INCLUDE_DIR}"
         THOR_CUDA_CCCL_INCLUDE_DIR="${THOR_CUDA_CCCL_INCLUDE_DIR}"
@@ -1890,7 +1875,7 @@ add_custom_target(check-release-shared-ownership
         VERBATIM
 )
 
-# M11 expression materialization/broadcast production gate. This intentionally
+# Expression materialization/broadcast production gate. This intentionally
 # gathers the structural contract tests, runtime output-ownership checks and explicit
 # dense/ragged broadcast tests into one qualification target. The disabled preflight prevents a GPU-less
 # machine from passing the gate merely because CUDA-backed tests skipped.
@@ -1926,15 +1911,15 @@ add_custom_target(check-materialization-broadcast-cpp
         "--gtest_filter=${THOR_MATERIALIZATION_BROADCAST_GTEST_FILTER}"
         DEPENDS thor_tests
         USES_TERMINAL
-        COMMENT "Thor: running M11 C++ materialization/broadcast production gate"
+        COMMENT "Thor: running the C++ materialization/broadcast production gate"
         VERBATIM
 )
 
-# R11D rank-1 ragged support closure qualification. This gathers the canonical boundary,
+# Rank-1 ragged support contract qualification. This gathers the canonical boundary,
 # public API, partition-preservation, poisoned-tail, changing-runtime-extent,
 # save/load/clone, mixed-attention and representative backward regressions into
 # one executable contract gate. The disabled preflight prevents a GPU-less
-# machine from passing because constituent CUDA tests skipped. R11D gathers the
+# machine from passing because constituent CUDA tests skipped. It gathers the
 # shipped rank-1 ragged surface here rather than duplicating its numerical tests.
 set(THOR_RAGGED_SUPPORT_CONTRACT_GTEST_FILTER
         "RaggedSupportContract.*:
@@ -1945,7 +1930,7 @@ RaggedTransformerCompleteness.*:
 Activations.ShapePreservingBuildersInferRaggedFromInputAndPreserveOffsets:
 Activations.RaggedSoftmax*:
 CudnnRaggedSoftmaxDescriptor.*:
-CudnnRaggedSoftmaxR11A1.*:
+CudnnRaggedSoftmaxExecution.*:
 GatedLinearUnits.Ragged*:
 FullyConnectedApi.Ragged*:
 EmbeddingApi.Ragged*:
@@ -1983,22 +1968,26 @@ RaggedCtcEndToEnd.*:
 TrainingRunsResult.Save*Ragged*:
 RaggedConvolution1dPublicIntegration.*:
 RaggedMAEApi.*:
-RaggedRegressionR10E.*:
-RaggedRegressionR10F.*:
-RaggedRegressionR10G.*:
-RaggedClassificationR10H.*:
-RaggedDistributionR10I.*:
-RaggedDistributionR10J.*:
-RaggedDistributionR10K.*:
-RaggedCategoricalR11C.*:
-RaggedSparseCategoricalR11C1.*:
+RaggedMseAndMeanPowerError.*:
+RaggedHuberSmoothL1Mape.*:
+RaggedQuantileExpectileAsymmetricPower.*:
+RaggedBinaryClassificationLoss.*:
+RaggedPoissonGammaTweedie.*:
+RaggedGaussianLaplaceNll.*:
+RaggedStudentTNegativeBinomial.*:
+RaggedCategoricalCrossEntropy.*:
+RaggedSparseCategoricalCrossEntropy.*:
 RaggedCustomLoss.*:
 RaggedLossShaper.*:
 SparseCategoricalCrossEntropyWithLogits.Ragged*:
 SparseCategoricalCrossEntropyWithLogitsLoss.Ragged*:
-ReductionMetricApi.R10L*:
-ReductionMetricApi.R10M*:
-ReductionMetricApi.R10N*:
+ReductionMetricApi.RaggedSumAndMeanBuildWithDistinctAggregationContracts:
+ReductionMetricApi.PlacedRaggedSumAndMeanExposeActiveScalarStatisticsForBothOffsetWidths:
+ReductionMetricApi.RaggedMinAndMaxBuildWithExtremaAggregationContracts:
+ReductionMetricApi.RaggedExtremaIgnoreEmptyRowsAndPublishNoContributionForAllEmptyBatch:
+ReductionMetricApi.WeightedMeanBuildsFromSamePartitionRaggedValuesAndWeights:
+ReductionMetricApi.RaggedWeightedMeanUsesActivePrefixAndClampsPartialTail:
+ReductionMetricApi.WeightedMeanRejectsDifferentRaggedPartitions:
 ReductionMetricApi.UnaryMetricsRejectUnsupportedStorageDTypes:
 ReductionMetricApi.WeightedMeanRejectsUnsupportedStorageDTypes:
 RaggedAccuracyApi.*:
@@ -2055,21 +2044,6 @@ target_compile_options(thor_embedding_sparse_backward_profile PRIVATE
         $<$<CONFIG:Debug>:-O0 -ggdb>
 )
 
-add_executable(thor_softmax_benchmark EXCLUDE_FROM_ALL
-        benchmarks/SoftmaxBenchmark.cpp
-)
-thor_apply_linker_settings(thor_softmax_benchmark)
-thor_enable_release_host_lto(thor_softmax_benchmark)
-thor_enable_release_no_semantic_interposition(thor_softmax_benchmark)
-target_link_libraries(thor_softmax_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
-target_link_libraries(thor_softmax_benchmark PRIVATE OpenMP::OpenMP_CXX)
-target_link_libraries(thor_softmax_benchmark PRIVATE PkgConfig::LIBURING)
-target_compile_options(thor_softmax_benchmark PRIVATE
-        $<$<CONFIG:Release>:-O3>
-        $<$<CONFIG:RelWithDebInfo>:-O3>
-        $<$<CONFIG:Debug>:-O0 -ggdb>
-)
-
 # Thor's scan kernels (SegmentedScan, ScanMinMaxBackward) in TB/s by row count.
 add_executable(thor_scan_benchmark EXCLUDE_FROM_ALL
         benchmarks/ScanBenchmark.cpp
@@ -2084,12 +2058,11 @@ target_compile_options(thor_scan_benchmark PRIVATE
         $<$<CONFIG:Debug>:-O0>
 )
 
-# SERIALIZATION-OWNERSHIP-2C-G4-A: executable public-layer SDPA benchmark
-# preflight.  Keep this separate from expression-only Python performance tests.
-# G4-A validates actual GPU execution; G4-B adds matched event timing.
+# The public-layer SDPA benchmark: actual GPU execution of the placed layer and matched event timing. Separate from the
+# expression-only Python performance tests.
 add_executable(thor_sdpa_public_layer_benchmark EXCLUDE_FROM_ALL
         benchmarks/SdpaPublicLayerPerformanceBenchmark.cpp
-        # G4-B1 true backward uses the existing test-only gradient rivet; it
+        # The training backward uses the test-only gradient rivet; it
         # is not a production layer and needs its API vtable definitions.
         test/DeepLearning/Api/Helpers/GradientRivet.cpp
 )
@@ -2224,7 +2197,7 @@ target_compile_options(thor_ragged_dense_adapter_benchmark PRIVATE
         $<$<CONFIG:Debug>:-O0>
 )
 
-# The scalar-bound parameter constraint (launchClampParameter) against a device copy (1720).
+# The scalar-bound parameter constraint (launchClampParameter) against a device copy.
 add_executable(thor_parameter_constraint_benchmark EXCLUDE_FROM_ALL
         benchmarks/ParameterConstraintBenchmark.cu
 )
@@ -2241,7 +2214,7 @@ target_compile_options(thor_parameter_constraint_benchmark PRIVATE
         $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-G>
 )
 
-# The GPU finite check (launchFiniteCheck) against the kernel it replaced and a device copy (1722).
+# The GPU finite check (launchFiniteCheck) against the kernel it replaced and a device copy.
 add_executable(thor_finite_check_benchmark EXCLUDE_FROM_ALL
         benchmarks/FiniteCheckBenchmark.cu
 )
@@ -2259,7 +2232,7 @@ target_compile_options(thor_finite_check_benchmark PRIVATE
 )
 
 # Training batches a second on a very small network, below the Trainer: the CUDA launch floor, the stamp's host submit
-# cost, and the GPU's own time per batch (gated), so the limit can be named (1766).
+# cost, and the GPU's own time per batch (gated), so the limit can be named.
 add_executable(thor_small_network_step_benchmark EXCLUDE_FROM_ALL
         benchmarks/SmallNetworkStepBenchmark.cpp
         benchmarks/SmallNetworkStepBenchmarkKernels.cu
@@ -2293,7 +2266,7 @@ target_compile_options(thor_rounding_exhaustive_test PRIVATE
         $<$<CONFIG:Debug>:-O0>
 )
 
-# The dense optimizer update (Optimizer::updateWeights) on 16-bit weights: BF16 weights (stochastic rounding, 1684)
+# The dense optimizer update (Optimizer::updateWeights) on 16-bit weights: BF16 weights (stochastic rounding)
 # against FP16 weights (rounding to nearest), the same bytes (host code only).
 add_executable(thor_optimizer_update_benchmark EXCLUDE_FROM_ALL
         benchmarks/OptimizerUpdateBenchmark.cpp
@@ -2585,6 +2558,34 @@ target_link_libraries(thor_conv1d_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRAR
 target_link_libraries(thor_conv1d_benchmark PRIVATE OpenMP::OpenMP_CXX)
 target_link_libraries(thor_conv1d_benchmark PRIVATE PkgConfig::LIBURING)
 target_compile_options(thor_conv1d_benchmark PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# The NCW and the channels-last direct conv1d kernels side by side, on the same rows in one run.
+add_executable(thor_conv1d_kernel_compare EXCLUDE_FROM_ALL
+        benchmarks/Conv1dKernelComparison.cpp
+)
+thor_apply_linker_settings(thor_conv1d_kernel_compare)
+target_link_libraries(thor_conv1d_kernel_compare PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_conv1d_kernel_compare PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_conv1d_kernel_compare PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_conv1d_kernel_compare PRIVATE
+        $<$<CONFIG:Release>:-O3>
+        $<$<CONFIG:RelWithDebInfo>:-O3>
+        $<$<CONFIG:Debug>:-O0 -ggdb>
+)
+
+# The direct depthwise kernels of rank 2 and 3, kernel by kernel, on the production benchmark's depthwise shapes.
+add_executable(thor_convnd_kernel_benchmark EXCLUDE_FROM_ALL
+        benchmarks/ConvNdKernelBenchmark.cpp
+)
+thor_apply_linker_settings(thor_convnd_kernel_benchmark)
+target_link_libraries(thor_convnd_kernel_benchmark PRIVATE Thor ${THOR_CUDA_LINK_LIBRARIES})
+target_link_libraries(thor_convnd_kernel_benchmark PRIVATE OpenMP::OpenMP_CXX)
+target_link_libraries(thor_convnd_kernel_benchmark PRIVATE PkgConfig::LIBURING)
+target_compile_options(thor_convnd_kernel_benchmark PRIVATE
         $<$<CONFIG:Release>:-O3>
         $<$<CONFIG:RelWithDebInfo>:-O3>
         $<$<CONFIG:Debug>:-O0 -ggdb>
@@ -3076,7 +3077,7 @@ if (TARGET _thor)
     add_dependencies(thor_tests _thor)
 endif ()
 
-# Full M11 gate: the C++ qualification above plus the four ProductTransformer
+# Full materialization/broadcast gate: the C++ qualification above plus the ProductTransformer
 # ragged FFN/encoder placement diagnostics that originally exposed the
 # materialization/shape-boundary regression. Run pytest against the build-tree
 # package so this target verifies the freshly built bindings rather than an
@@ -3090,13 +3091,13 @@ if (THOR_PYTHON_TESTS)
             -k "test_product_transformer_ragged_ffn_fused_fc_postop_places_for_training or test_product_transformer_ragged_encoder_block_with_fused_residual_dropout_places_for_training"
             DEPENDS check-materialization-broadcast-cpp _thor
             USES_TERMINAL
-            COMMENT "Thor: running full M11 materialization/broadcast gate including ProductTransformer diagnostics"
+            COMMENT "Thor: running the full materialization/broadcast gate including ProductTransformer diagnostics"
             VERBATIM
     )
 else ()
     add_custom_target(check-materialization-broadcast
             DEPENDS check-materialization-broadcast-cpp
-            COMMENT "Thor: running M11 materialization/broadcast gate (Python diagnostics disabled)"
+            COMMENT "Thor: running the materialization/broadcast gate (Python diagnostics disabled)"
     )
 endif ()
 

@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "Utilities/Common/CudnnFrontendPlanContest.h"
+#include "Utilities/Common/DiagnosticsLevel.h"
 #include "Utilities/CudaDriver/CudaGraph.h"
 #include "Utilities/Expression/ConvolutionKernelValidation.h"
 #include "Utilities/Expression/ConvolutionWorkspacePolicy.h"
@@ -36,31 +37,18 @@ constexpr int64_t CUDNN_FRONTEND_CONV_W_UID = 7'100'002;
 
 constexpr int64_t CUDNN_FRONTEND_CONV_Y_UID = 7'100'003;
 
-static bool thorConvolutionDiagnosticsEnabled() {
-    const char* value = std::getenv("THOR_CONVOLUTION_DIAGNOSTICS");
-    return value != nullptr && value[0] != '\0' && std::string(value) != "0";
-}
-
 // THOR_CONVOLUTION_DIAGNOSTICS: 1 prints each selection; 2 / verbose / full adds every candidate's score; 3 / trace
-// also prints every convolution execution.
-static bool thorConvolutionDiagnosticsTrace() {
-    const char* value = std::getenv("THOR_CONVOLUTION_DIAGNOSTICS");
-    if (value == nullptr) {
-        return false;
-    }
-    const std::string mode(value);
-    return mode == "3" || mode == "trace" || mode == "TRACE";
+// also prints every convolution execution. Read once: every launch checks it.
+static DiagnosticsLevel thorConvolutionDiagnosticsLevel() {
+    static const DiagnosticsLevel level = diagnosticsLevelFromEnvironment("THOR_CONVOLUTION_DIAGNOSTICS");
+    return level;
 }
 
-static bool thorConvolutionDiagnosticsVerbose() {
-    const char* value = std::getenv("THOR_CONVOLUTION_DIAGNOSTICS");
-    if (value == nullptr) {
-        return false;
-    }
-    const std::string mode(value);
-    return mode == "2" || mode == "verbose" || mode == "VERBOSE" || mode == "full" || mode == "FULL" ||
-           thorConvolutionDiagnosticsTrace();
-}
+static bool thorConvolutionDiagnosticsEnabled() { return thorConvolutionDiagnosticsLevel() >= DiagnosticsLevel::ON; }
+
+static bool thorConvolutionDiagnosticsVerbose() { return thorConvolutionDiagnosticsLevel() >= DiagnosticsLevel::VERBOSE; }
+
+static bool thorConvolutionDiagnosticsTrace() { return thorConvolutionDiagnosticsLevel() >= DiagnosticsLevel::TRACE; }
 
 }  // namespace
 
@@ -500,8 +488,8 @@ struct FrontendConvolutionCorrectnessValidation {
 };
 
 static CudnnFrontendPlanSelectionCache<std::string>& frontendConvolutionSelectionCache() {
-    // C11: this is deliberately the only process-global convolution cache.  Its
-    // value type is the immutable C2 recipe; live Frontend graphs and workspaces
+    // This is deliberately the only process-global convolution cache. Its
+    // value type is the immutable selected recipe; live Frontend graphs and workspaces
     // remain owned by the individual stamped operation.
     static CudnnFrontendPlanSelectionCache<std::string> selections(kConvolutionSelectionCacheCapacity);
     return selections;
@@ -1061,7 +1049,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         try {
             // Recreate the exact structured winner through the common cuDNN Frontend
             // recipe replay path. This move-only executable exists only long enough
-            // to prove the recipe correct; C11 publishes the immutable recipe and
+            // to prove the recipe correct; selection publishes the immutable recipe and
             // production subsequently replays a fresh stamp-local executable from it.
             ScopedGpu candidate_graph_gpu(stream.getGpuNum());
             CudnnFrontendExecutablePlan candidate_plan = replayCudnnFrontendExecutablePlan(
@@ -1185,7 +1173,7 @@ static CudnnFrontendPlanSelection autotuneFrontendConvolutionSelection(
         std::fflush(stderr);
     }
 
-    // This is the C11 publication boundary.  Nothing leaves selection until an
+    // This is the publication boundary. Nothing leaves selection until an
     // exact replay of this recipe has passed Thor's independent mathematical
     // reference.  The caller may therefore publish only this immutable value to
     // the process-global cache; the validated executable itself remains local

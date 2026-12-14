@@ -61,6 +61,10 @@
 //            [--layers=conv1d,conv2d,conv3d] [--layouts=dense,ragged] [--dtypes=bf16,fp32]
 //            [--activations=gelu,relu[,none]] [--lengths=full,uniform[,short]] [--case=NAME[,NAME...]]
 //            [--modes=train,infer] [--samples=9] [--interval-us=1000] [--max-instances=64] [--no-stages] [--csv=FILE]
+//            [--depthwise]
+// --depthwise keeps the depthwise cases only (groups == C_in == C_out); for conv1d those are the direct kernels' rows.
+// The output's header names what the environment set for a dense Conv1d's direct kernels (DirectConv1dStage.h): which
+// kernels, and the share of the device's blocks their launches fill (1 where it is not set).
 
 #include "DeepLearning/Api/Layers/Activations/Gelu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
@@ -82,6 +86,7 @@
 #include "Utilities/Common/Event.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Common/TimingContestHold.h"
+#include "Utilities/Expression/DirectConv1dStage.h"
 #include "Utilities/Expression/StampedEquation.h"
 #include "benchmarks/ColdTiming.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
@@ -131,8 +136,9 @@ struct Shape {
     bool input_gradient = true;  // false: the layer reads a network input, and its backward has no dX
 };
 
-// conv1d: depthwise across channel counts, tap counts, dilation, stride and small batches; the small groups the direct
-// kernels take; the mixing and wider grouped shapes the layer sends to cuDNN (dense) or the GEMM and fold (ragged).
+// conv1d: depthwise across channel counts, tap counts, dilation, stride and small batches (the direct kernels: ragged,
+// and dense within DirectConv1d::denseDepthwiseCovers); the grouped and mixing shapes the layer sends to cuDNN (dense)
+// or the GEMM and fold (ragged).
 // conv2d: ResNet-50 stages (the 7x7 stem, with and without dX, 3x3 at each width, 1x1 projections, the strided 1x1
 // downsample), a strided 3x3, MobileNet depthwise and its 1x1 expand and project, ConvNeXt 7x7 depthwise, ResNeXt
 // groups, a wide U-Net decoder level, and batch 1. conv3d: video 3x3x3 at two sizes, a 1x1x1 projection and a
@@ -228,14 +234,10 @@ std::string joinDims(const std::vector<uint32_t>& dims) {
     return out;
 }
 
-// One example's input dims in its layer's layout: Convolution2d and Convolution3d are channels-last [spatial..., C];
-// Convolution1d is still [C, W] until it moves (its cuDNN path is refused until then; its direct kernels run).
+// One example's input dims: every convolution is channels-last, [spatial..., C].
 std::vector<uint64_t> exampleDims(const Shape& shape) {
-    const bool channels_last = shape.size.size() != 1;
-    std::vector<uint64_t> dims;
-    if (!channels_last) dims.push_back(shape.c_in);
-    dims.insert(dims.end(), shape.size.begin(), shape.size.end());
-    if (channels_last) dims.push_back(shape.c_in);
+    std::vector<uint64_t> dims(shape.size.begin(), shape.size.end());
+    dims.push_back(shape.c_in);
     return dims;
 }
 
@@ -399,8 +401,8 @@ std::vector<Shape> sweepShapes() {
     add3(4, 64, {16, 56, 56}, 64, {3, 3, 3}, 1, 1);
     add3(1, 64, {8, 28, 28}, 64, {3, 3, 3}, 1, 1);
 
-    // conv1d, base: N 16, 512 channels, 2048 wide, 3 taps. Mixing shapes are refused until Conv1d is channels-last
-    // (error rows); they are here so the baseline exists when it moves.
+    // conv1d, base: N 16, 512 channels, 2048 wide, 3 taps. Dense: depthwise is the direct kernels' (at a stride or a
+    // width that changes, up to 32 taps where the stride and the dilation share no factor), every other shape cuDNN's.
     const auto add1 = [&](uint32_t n, uint64_t c_in, uint64_t w, uint64_t c_out, uint32_t r, uint32_t stride, uint32_t dilation,
                           uint32_t groups, Padding padding) {
         add(1, n, c_in, {w}, c_out, {r}, stride, dilation, groups, padding);
@@ -410,12 +412,18 @@ std::vector<Shape> sweepShapes() {
     for (uint64_t c : {64, 256, 1024}) add1(16, c, 2048, c, 3, 1, 1, 1, same);                         // mixing channels
     for (uint64_t cg : {2, 4, 8, 16, 64}) add1(16, 512, 2048, 512, 3, 1, 1, static_cast<uint32_t>(512 / cg), same);
     add1(16, 512, 2048, 512, 3, 1, 1, 1, same);
-    for (uint32_t r : {1, 7, 15, 31, 63, 127}) add1(16, 512, 2048, 512, r, 1, 1, 512, same);           // depthwise taps
+    for (uint32_t r : {1, 7, 15, 23, 31, 39, 47, 51, 55, 59, 63, 127}) add1(16, 512, 2048, 512, r, 1, 1, 512, same);  // depthwise taps
     for (uint32_t r : {1, 7}) add1(16, 512, 2048, 512, r, 1, 1, 1, same);                              // mixing taps
     add1(16, 512, 2048, 512, 4, 1, 1, 512, Padding::CAUSAL);
     add1(16, 512, 2048, 512, 3, 2, 1, 512, same);                                                      // stride
     add1(16, 512, 2048, 512, 3, 2, 1, 1, same);
+    add1(16, 512, 2048, 512, 7, 2, 1, 512, same);                                                      // depthwise: stride and taps
+    add1(16, 512, 2048, 512, 15, 4, 1, 512, same);
+    for (uint32_t r : {47, 63}) add1(16, 512, 2048, 512, r, 2, 1, 512, same);                          // long filters at a stride
+    add1(16, 512, 2048, 512, 33, 8, 1, 512, same);  // a strand that holds 240 floats with 34 sums: a long window of x
+    add1(16, 512, 2048, 512, 3, 1, 1, 512, Padding::VALID);                                            // the rows shorten
     for (uint32_t d : {2, 8}) add1(16, 512, 2048, 512, 3, 1, d, 512, same);                            // dilation
+    for (uint32_t r : {7, 15, 31, 63}) add1(16, 512, 2048, 512, r, 1, 2, 512, same);                   // dilation and taps
     add1(128, 512, 128, 512, 3, 1, 1, 512, same);                                                      // width, batch
     add1(2, 512, 16384, 512, 3, 1, 1, 512, same);
     add1(1, 512, 2048, 512, 3, 1, 1, 512, same);
@@ -766,7 +774,7 @@ PlacedLayer placeLayer(const Shape& shape,
         Api::Convolution1d::Builder builder;
         builder.network(network).numOutputChannels(static_cast<uint32_t>(shape.c_out)).filterWidth(shape.filter[0]).groups(shape.groups).hasBias(true);
         if (ragged) {
-            builder.featureInput(Api::RaggedTensor(riveted, ragged_input->getOffsets(), shape.size[0]));
+            builder.featureInput(Api::RaggedTensor(riveted, ragged_input->getRowPartitionToken(), shape.size[0]));
         } else {
             builder.featureInput(riveted);
             builder.stride(shape.stride);
@@ -855,9 +863,7 @@ PlacedLayer placeLayer(const Shape& shape,
                                     .build();
     (void)Api::Sgd::Builder().network(network).initialLearningRate(1e-20f).decay(0.0f).momentum(0.0f).build();
 
-    std::vector<Event> init_done;
-    out.placed = network.place(shape.n, init_done, inference);
-    for (Event& event : init_done) event.synchronize();
+    out.placed = network.place(shape.n, inference);
     if (out.placed == nullptr) throw std::runtime_error("placement failed");
     Impl::StampedNetwork& stamped = out.placed->getStampedNetwork(0);
     out.layer = std::dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(layer_id));
@@ -925,6 +931,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> length_mixes = {"full", "uniform"};
     std::vector<std::string> modes = {"train", "infer"};
     std::vector<std::string> only_cases;
+    bool depthwise_only = false;
     std::vector<std::string> suites = {"production"};
     uint32_t random_count = 24;
     uint64_t seed = 1;
@@ -966,13 +973,15 @@ int main(int argc, char** argv) {
             max_instances = std::max<uint64_t>(1, std::stoull(value("--max-instances=")));
         } else if (arg.rfind("--csv=", 0) == 0) {
             csv_path = value("--csv=");
+        } else if (arg == "--depthwise") {
+            depthwise_only = true;
         } else {
             std::fprintf(stderr,
                          "usage: %s [--suite=production[,sweep,random]] [--random=24] [--seed=1] "
                          "[--layers=conv1d,conv2d,conv3d] [--layouts=dense,ragged] [--dtypes=bf16,fp32] "
                          "[--activations=gelu,relu[,none]] [--lengths=full,uniform[,short]] [--case=NAME[,NAME...]] "
                          "[--modes=train,infer] [--samples=9] [--interval-us=1000] [--max-instances=64] [--no-stages] "
-                         "[--csv=FILE]\n",
+                         "[--csv=FILE] [--depthwise]\n",
                          argv[0]);
             return 2;
         }
@@ -1034,6 +1043,7 @@ int main(int argc, char** argv) {
         const Shape& shape = entry.second;
         if (!contains(layers, layerName(shape.rank))) continue;
         if (!only_cases.empty() && !contains(only_cases, shape.name)) continue;
+        if (depthwise_only && !(shape.groups == shape.c_in && shape.c_in == shape.c_out)) continue;
         selected.push_back(&entry);
         for (DataType dtype : dtypes) {
             const uint64_t eb = elementBytes(dtype);
@@ -1059,6 +1069,24 @@ int main(int argc, char** argv) {
     }
     std::printf("# l2_bytes=%llu samples=%d interval_us=%.0f max_instances=%llu\n", static_cast<unsigned long long>(l2_bytes), samples,
                 interval_us, static_cast<unsigned long long>(max_instances));
+    {
+        const auto kernelsName = [](Impl::DenseKernels kernels) {
+            return kernels == Impl::DenseKernels::DENSE ? "dense" : kernels == Impl::DenseKernels::RAGGED ? "ragged" : "measured";
+        };
+        // "rule" where a switch is not set: the backward's own launch is not a share of the blocks, and its pass is
+        // the kernel's choice.
+        const auto orRule = [](const std::string& set) { return set.empty() ? std::string("rule") : set; };
+        const auto shareName = [](std::optional<double> share) {
+            char text[32] = "";
+            if (share.has_value()) std::snprintf(text, sizeof(text), "%g", share.value());
+            return std::string(text);
+        };
+        const auto stepsName = [](std::optional<uint32_t> steps) { return steps.has_value() ? std::to_string(steps.value()) : std::string(); };
+        std::printf("# conv1d_dense_kernels forward=%s backward=%s forward_grid=%s backward_grid=%s backward_pass=%s\n",
+                    kernelsName(Impl::denseForwardKernels()), kernelsName(Impl::denseBackwardKernels()),
+                    orRule(shareName(Impl::denseForwardGridMultiple())).c_str(), orRule(shareName(Impl::denseBackwardGridMultiple())).c_str(),
+                    orRule(stepsName(Impl::denseBackwardPassSteps())).c_str());
+    }
     std::unordered_map<int, double> gemm_tflops;
     for (DataType dtype : dtypes) {
         gemm_tflops[static_cast<int>(dtype)] = gemmTflops(dtype, bench);

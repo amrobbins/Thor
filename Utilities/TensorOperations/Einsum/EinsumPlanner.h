@@ -69,7 +69,7 @@ struct EinsumOperandPlan {
 // logical view may require operand-local materialization even when this flag is
 // false. When it is true, the labels are in another physical order: the operand
 // is still read in place when each matrix group flattens and cuBLASLt can address
-// the result (1764, einsumReorderedViewGroupingPays below); otherwise optimized
+// the result (einsumReorderedViewGroupingPays below); otherwise optimized
 // execution materializes only this operand into canonical dense matrix-group
 // order before GEMM. It never implies construction of the full generic
 // broadcast product.
@@ -408,12 +408,12 @@ struct EinsumPlan {
 struct BatchedMatmulLayoutPlan;
 
 // An operand whose labels are not in [batch..., group..., group...] order (`bqhd` with batch labels b and h) is read
-// in place when cuBLASLt can address it (1764), but its batch axes may not form one strided batch, and each group is a
-// launch. reordered_views views (1 or 2) are kept when any of these holds, else they are copied as before 1764:
+// in place when cuBLASLt can address it, but its batch axes may not form one strided batch, and each group is a
+// launch. reordered_views views (1 or 2) are kept when any of these holds, else they are copied:
 // - the GEMM is one strided batch;
 // - the views save at least as many copies as there are groups (each extra launch about costs a copy);
 // - each group does at least EINSUM_REORDERED_VIEW_MIN_GROUP_FMAS multiply-adds, enough that launches don't matter.
-// thor_einsum_benchmark (1766), small profile, BF16: bqhd,bkhd->bhqk in 2 groups saving 2 copies 8.26 -> 5.91 us;
+// thor_einsum_benchmark, small profile, BF16: bqhd,bkhd->bhqk in 2 groups saving 2 copies 8.26 -> 5.91 us;
 // bhqk,bkhd->bqhd in 2 groups saving 1 copy 5.85 -> 7.67. Large profile, 4 groups of 2^30 multiply-adds: FP32
 // 254 -> 232 and 282 -> 238 us, BF16 level. The planner and Einsum's lowering both apply this.
 inline constexpr uint64_t EINSUM_REORDERED_VIEW_MIN_GROUP_FMAS = uint64_t{1} << 30;

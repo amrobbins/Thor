@@ -63,9 +63,9 @@ RaggedTensor buildPredictions(Network& network,
 
 }  // namespace
 
-TEST(RaggedAccuracyApi, R10OBinaryBuildsAsTokenRatioAndSerializesPartition) {
+TEST(RaggedAccuracyApi, BinaryBuildsAsTokenRatioAndSerializesPartition) {
     for (DataType offsetsDType : {DataType::UINT32, DataType::UINT64}) {
-        Network network("r10o_binary_build_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
+        Network network("accuracy_binary_build_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
         RaggedTensor predictions = buildPredictions(network, "predictions", offsetsDType, {1});
         RaggedTensor labels = RaggedNetworkInput::Builder()
                                   .network(network)
@@ -79,11 +79,11 @@ TEST(RaggedAccuracyApi, R10OBinaryBuildsAsTokenRatioAndSerializesPartition) {
         EXPECT_TRUE(metric.getUseRagged());
         EXPECT_EQ(metric.getAggregation(), MetricAggregation::RATIO);
         ASSERT_EQ(metric.getAllInputTensors().size(), 3U);
-        EXPECT_EQ(metric.getConnectionType(predictions.getOffsets()),
+        EXPECT_EQ(metric.getConnectionType(predictions.getRowPartitionToken()),
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL));
         ASSERT_TRUE(metric.getRaggedPredictions().has_value());
         ASSERT_TRUE(metric.getRaggedLabels().has_value());
-        EXPECT_EQ(metric.getRaggedPredictions()->getOffsets(), metric.getRaggedLabels()->getOffsets());
+        EXPECT_EQ(metric.getRaggedPredictions()->getRowPartitionToken(), metric.getRaggedLabels()->getRowPartitionToken());
 
         const json j = metric.architectureJson();
         EXPECT_EQ(j.at("aggregation").get<MetricAggregation>(), MetricAggregation::RATIO);
@@ -97,13 +97,13 @@ TEST(RaggedAccuracyApi, R10OBinaryBuildsAsTokenRatioAndSerializesPartition) {
         ASSERT_NE(clone, nullptr);
         ASSERT_TRUE(clone->getRaggedPredictions().has_value());
         ASSERT_TRUE(clone->getRaggedLabels().has_value());
-        EXPECT_EQ(clone->getRaggedPredictions()->getOffsets(), clone->getRaggedLabels()->getOffsets());
+        EXPECT_EQ(clone->getRaggedPredictions()->getRowPartitionToken(), clone->getRaggedLabels()->getRowPartitionToken());
     }
 }
 
-TEST(RaggedAccuracyApi, R10OCategoricalBuildsIndexAndPerClassContracts) {
+TEST(RaggedAccuracyApi, CategoricalBuildsIndexAndPerClassContracts) {
     for (bool indexLabels : {false, true}) {
-        Network network(indexLabels ? "r10o_cat_index_build" : "r10o_cat_per_class_build");
+        Network network(indexLabels ? "accuracy_cat_index_build" : "accuracy_cat_per_class_build");
         RaggedTensor predictions = buildPredictions(network, "predictions", DataType::UINT32, {3});
         RaggedTensor labels = RaggedNetworkInput::Builder()
                                   .network(network)
@@ -122,7 +122,7 @@ TEST(RaggedAccuracyApi, R10OCategoricalBuildsIndexAndPerClassContracts) {
 
         EXPECT_TRUE(metric.getUseRagged());
         EXPECT_EQ(metric.getAggregation(), MetricAggregation::RATIO);
-        EXPECT_EQ(metric.getConnectionType(predictions.getOffsets()),
+        EXPECT_EQ(metric.getConnectionType(predictions.getRowPartitionToken()),
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL));
         const json j = metric.architectureJson();
         EXPECT_EQ(j.at("aggregation").get<MetricAggregation>(), MetricAggregation::RATIO);
@@ -133,8 +133,8 @@ TEST(RaggedAccuracyApi, R10OCategoricalBuildsIndexAndPerClassContracts) {
     }
 }
 
-TEST(RaggedAccuracyApi, R10ORejectsDifferentPartitionsAndConfusedClassAxis) {
-    Network network("r10o_reject");
+TEST(RaggedAccuracyApi, RejectsDifferentPartitionsAndConfusedClassAxis) {
+    Network network("accuracy_reject");
     RaggedTensor binaryPredictions = buildPredictions(network, "binary_predictions", DataType::UINT32, {1});
     RaggedTensor separateBinaryLabels = RaggedNetworkInput::Builder()
                                             .network(network)
@@ -190,11 +190,9 @@ TEST(RaggedAccuracyApi, HostExtentOnlyDoesNotMaterializeDevicePartitionRepresent
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initializationDone;
     std::shared_ptr<PlacedNetwork> placed = network.place(
-        batchSize, initializationDone, /*inferenceOnly=*/true, std::vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
+        batchSize, /*inferenceOnly=*/true, std::vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initializationDone) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(predictions.getRowPartitionId());
@@ -204,15 +202,15 @@ TEST(RaggedAccuracyApi, HostExtentOnlyDoesNotMaterializeDevicePartitionRepresent
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(predictions.getRowPartitionId()), nullptr);
 }
 
-TEST(RaggedAccuracyApi, R10OBinaryPartialTailUsesAuthoritativeHostBoundaryAtValidLogicalRowCount) {
+TEST(RaggedAccuracyApi, BinaryPartialTailUsesAuthoritativeHostBoundaryAtValidLogicalRowCount) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
-        GTEST_SKIP() << "R10O ragged BinaryAccuracy execution requires a GPU";
+        GTEST_SKIP() << "Ragged BinaryAccuracy execution requires a GPU";
 
     constexpr uint32_t batchSize = 4;
     constexpr uint64_t maxValuesPerRow = 4;
     constexpr uint64_t maxTotalValues = batchSize * maxValuesPerRow;
     for (DataType offsetsDType : {DataType::UINT32, DataType::UINT64}) {
-        Network network("r10o_binary_partial_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
+        Network network("accuracy_binary_partial_" + ThorImplementation::TensorDescriptor::getElementTypeName(offsetsDType));
         RaggedTensor predictions = buildPredictions(network, "predictions", offsetsDType, {1});
         RaggedTensor labels = RaggedNetworkInput::Builder()
                                   .network(network)
@@ -224,11 +222,9 @@ TEST(RaggedAccuracyApi, R10OBinaryPartialTailUsesAuthoritativeHostBoundaryAtVali
         BinaryAccuracy metric = BinaryAccuracy::Builder().network(network).predictions(predictions).labels(labels).build();
         NetworkOutput::Builder().network(network).name("accuracy").inputTensor(metric.getMetric()).dataType(DataType::FP32).build();
 
-        vector<Event> initializationDone;
         shared_ptr<PlacedNetwork> placed = network.place(
-            batchSize, initializationDone, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
+            batchSize, /*inferenceOnly=*/true, vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initializationDone) event.synchronize();
         placed->preallocateInputSlots(1);
         placed->preallocateOutputSlots(1);
         placed->synchronize();
@@ -284,11 +280,11 @@ TEST(RaggedAccuracyApi, R10OBinaryPartialTailUsesAuthoritativeHostBoundaryAtVali
 
 // One real archive exercises the shared metric stamping contract without
 // duplicating the existing tokenwise numerical and partial-batch tests.
-TEST(RaggedAccuracyApi, U7GMetricsRecoverLogicalPartitionsAndPlaceAtTwoBatchSizes) {
+TEST(RaggedAccuracyApi, MetricsRecoverLogicalPartitionsAndPlaceAtTwoBatchSizes) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
         GTEST_SKIP() << "Metric placement regression requires a GPU";
 
-    const string name = "u7g_metric_geometry";
+    const string name = "logical_metric_geometry";
     const auto archive = std::filesystem::temp_directory_path() /
         (name + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::remove_all(archive);
@@ -341,13 +337,11 @@ TEST(RaggedAccuracyApi, U7GMetricsRecoverLogicalPartitionsAndPlaceAtTwoBatchSize
             EXPECT_EQ(input.raggedTensor.getValuesDimensions().front(), 3U);
             EXPECT_EQ(input.raggedTensor.getDescriptorForPlacement(batchSize).getMaxTotalValues(), batchSize * 3U);
         }
-        vector<Event> initializationDone;
         shared_ptr<PlacedNetwork> placed;
         ASSERT_NO_THROW(placed = loaded.place(
-            batchSize, initializationDone, /*inferenceOnly=*/true, vector<int32_t>{0},
+            batchSize, /*inferenceOnly=*/true, vector<int32_t>{0},
             /*forcedNumStampsPerGpu=*/1));
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initializationDone) event.synchronize();
         placed->synchronize();
     }
     std::filesystem::remove_all(archive);

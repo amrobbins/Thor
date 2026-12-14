@@ -416,47 +416,19 @@ class DropOut : public Layer, public TrainingDropoutControllable {
         plan->runOn(runStream);
     }
 
+    // In-place dropout still logically reads and writes the active values.
     [[nodiscard]] uint64_t raggedLogicalByteCount(const std::optional<Tensor>& input,
                                                    const std::optional<Tensor>& output,
-                                                   uint64_t validExampleCount) const noexcept {
-        try {
-            if (!raggedConfiguration.has_value() || !rowPartitionInput.has_value() ||
-                !input.has_value() || !output.has_value()) return 0;
-
-            std::optional<uint64_t> activeValues;
-            if (validExampleCount == 0) {
-                activeValues = RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(rowPartitionInput.value());
-            } else {
-                activeValues = RowPartitionRuntime::getPublishedHostOffsetIfAvailable(rowPartitionInput.value(), validExampleCount);
-            }
-            if (!activeValues.has_value() || *activeValues > raggedConfiguration->fullCapacityRows) return 0;
-
-            const auto tensorBytesForActiveValues = [&](const Tensor& tensor) -> std::optional<uint64_t> {
-                const uint64_t totalElements = tensor.getTotalNumElements();
-                if (raggedConfiguration->fullCapacityRows == 0 || raggedConfiguration->elementsPerValue == 0) return std::nullopt;
-                if (raggedConfiguration->fullCapacityRows > std::numeric_limits<uint64_t>::max() /
-                        raggedConfiguration->elementsPerValue) return std::nullopt;
-                const uint64_t capacityElements =
-                    raggedConfiguration->fullCapacityRows * raggedConfiguration->elementsPerValue;
-                if (totalElements != capacityElements) return std::nullopt;
-                const uint64_t totalBytes = tensor.getArraySizeInBytes();
-                if (totalBytes % capacityElements != 0) return std::nullopt;
-                const uint64_t bytesPerElement = totalBytes / capacityElements;
-                if (*activeValues > std::numeric_limits<uint64_t>::max() / raggedConfiguration->elementsPerValue) return std::nullopt;
-                const uint64_t activeElements = *activeValues * raggedConfiguration->elementsPerValue;
-                if (bytesPerElement != 0 && activeElements > std::numeric_limits<uint64_t>::max() / bytesPerElement) return std::nullopt;
-                return activeElements * bytesPerElement;
-            };
-
-            const std::optional<uint64_t> inputBytes = tensorBytesForActiveValues(input.value());
-            const std::optional<uint64_t> outputBytes = tensorBytesForActiveValues(output.value());
-            if (!inputBytes.has_value() || !outputBytes.has_value() ||
-                *outputBytes > std::numeric_limits<uint64_t>::max() - *inputBytes) return 0;
-            // In-place dropout still logically reads and writes the active value.
-            return *inputBytes + *outputBytes;
-        } catch (...) {
+                                                   uint64_t validExampleCount) const {
+        if (!raggedConfiguration.has_value() || !rowPartitionInput.has_value() || !input.has_value() || !output.has_value())
             return 0;
-        }
+        const uint64_t capacityRows = raggedConfiguration->fullCapacityRows;
+        const std::optional<uint64_t> activeValues =
+            logicalPublishedActiveValues(rowPartitionInput.value(), capacityRows, validExampleCount);
+        if (!activeValues.has_value()) return 0;
+        return logicalSum({logicalActiveBytes(input.value(), capacityRows, *activeValues),
+                           logicalActiveBytes(output.value(), capacityRows, *activeValues)})
+            .value_or(0);
     }
 
     void validateRaggedTensorShape(const Tensor& tensor) const {

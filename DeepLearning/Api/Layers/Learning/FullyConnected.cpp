@@ -44,43 +44,6 @@ bool supportedRaggedFcStorageType(DataType dataType) {
     return dataType == DataType::FP16 || dataType == DataType::BF16 || dataType == DataType::FP32;
 }
 
-// Version 1.3.0 is the basic logical ragged projection, including multiple applications.
-// Version 1.4.0 adds an activation template, including multiple applications.
-// Version 1.5.0 adds first-class residual with an identical canonical partition;
-// its existing activation and dropout fields can compose with the residual.
-// An application count of one retains the two historical residual reference
-// objects. Multiple applications carry ordered arrays of the same reference
-// grammar under those existing keys, validated per independent partition.
-// Version 1.6.0 adds output dropout (optionally following activation), including multiple applications.
-// Version 1.7.0 adds a custom epilogue with any number of same-partition
-// auxiliary inputs; its existing activation, dropout, and residual fields may
-// compose. Multiple applications repeat the existing named binding objects in
-// application-major order, one complete set per independent partition.
-// These are extensions of existing optional fields, not new grammars.
-// Older 1.0/1.1/1.2 are historical input grammars; they do not select a geometry mode.
-void validateCanonicalFcTensorReference(const json& record, const Tensor& live) {
-    if (!record.is_object() || record.size() != 4 ||
-        record.at("version").get<std::string>() != "1.0.0" ||
-        record.at("id").get<uint64_t>() != live.getOriginalId() ||
-        record.at("data_type").get<DataType>() != live.getDataType() ||
-        record.at("dimensions").get<std::vector<uint64_t>>() != live.getDimensions()) {
-        throw std::runtime_error("FullyConnected canonical tensor reference differs from its live graph tensor.");
-    }
-}
-
-void validateCanonicalFcRaggedReference(const json& record, const RaggedTensor& live) {
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(record) ||
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(record, "FullyConnected") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        record.at("ragged_rank").get<uint32_t>() != 1 ||
-        record.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow() ||
-        record.contains("batch_size") || record.contains("max_total_values")) {
-        throw std::runtime_error("FullyConnected canonical ragged reference has invalid semantic geometry.");
-    }
-    validateCanonicalFcTensorReference(record.at("values"), live.getValues());
-    validateCanonicalFcTensorReference(record.at("offsets"), live.getRowPartitionToken());
-}
-
 bool isFullyConnectedFloatingDataType(DataType dataType) {
     switch (dataType) {
         case DataType::FP8_E4M3:
@@ -599,7 +562,7 @@ ThorImplementation::DynamicExpression buildFullyConnectedExpression(uint64_t api
                     // auxiliary input viewed the same way; the public shape is restored once after it. (Dense inputs
                     // once did this too: a rank-3 epilogue on the public shape put one upstream gradient in both the
                     // public and the folded domain of one backward fused stage, which a fused stage could not index
-                    // until patch 2007. Dense epilogues now run on the public shape, and sinkReshapesBelowPointwiseOps
+                    // then. Dense epilogues now run on the public shape, and sinkReshapesBelowPointwiseOps
                     // folds a pointwise one back before the backward is built.)
                     Expression effectiveEpilogue = epilogue.value();
                     for (const std::string& auxInputName : epilogueAuxInputNames) {
@@ -962,7 +925,7 @@ std::vector<Tensor> FullyConnected::getFeatureInputs() const {
         for (uint32_t i = 0; i < raggedFeatureInputs.size(); ++i) {
             const RaggedTensor& ragged = raggedFeatureInputs[i];
             inputs.push_back(ragged.getValues());
-            inputs.push_back(ragged.getOffsets());
+            inputs.push_back(ragged.getRowPartitionToken());
             if (residualInput.has_value()) {
                 const auto residual = getRaggedResidualInput(i);
                 THOR_THROW_IF_FALSE(residual.has_value());
@@ -994,7 +957,7 @@ std::vector<uint32_t> FullyConnected::inputPortIndicesForTensor(Tensor tensor) c
         for (uint32_t i = 0; i < raggedFeatureInputs.size(); ++i) {
             if (tensor.getOriginalId() == raggedFeatureInputs[i].getValues().getOriginalId())
                 ports.push_back(i * stride);
-            if (tensor.getOriginalId() == raggedFeatureInputs[i].getOffsets().getOriginalId())
+            if (tensor.getOriginalId() == raggedFeatureInputs[i].getRowPartitionToken().getOriginalId())
                 ports.push_back(i * stride + 1);
             if (residualInput.has_value()) {
                 const auto residual = getRaggedResidualInput(i);
@@ -1486,7 +1449,7 @@ std::shared_ptr<ThorImplementation::Layer> FullyConnected::stamp(ThorImplementat
             if (connectingApiTensor.getOriginalId() == candidate.getValues().getOriginalId()) {
                 drivingRagged = &candidate;
                 drivingPartitionPort = false;
-            } else if (connectingApiTensor.getOriginalId() == candidate.getOffsets().getOriginalId() &&
+            } else if (connectingApiTensor.getOriginalId() == candidate.getRowPartitionToken().getOriginalId() &&
                        drivingRagged == nullptr) {
                 drivingRagged = &candidate;
                 drivingPartitionPort = true;
@@ -1598,13 +1561,7 @@ json FullyConnected::architectureJson() const {
 
     json j;
     j["factory"] = Layer::Factory::Learning.value();
-    // Preserve every established canonical schema version. The version
-    // distinguishes actual projection features, never model geometry modes.
-    j["version"] = !raggedFeatureInputs.empty()
-        ? (epilogue.has_value() ? "1.7.0" : (residualInput.has_value() ? "1.5.0" :
-           (outputDropoutProbability > 0.0f ? "1.6.0" :
-           (activation != nullptr ? "1.4.0" : "1.3.0"))))
-        : ((residualInput.has_value() || outputDropoutProbability > 0.0f) ? "1.1.0" : getLayerVersion());
+    j["version"] = getLayerVersion();
     j["layer_type"] = "fully_connected";
     string layerName = string("layer") + to_string(getId());
     j["layer_name"] = layerName;
@@ -1615,32 +1572,27 @@ json FullyConnected::architectureJson() const {
     j["compute_data_type"] = computeDataType;
     j["output_data_type"] = outputDataType;
     j["output_dropout_probability"] = outputDropoutProbability;
-    // null: the seed comes from the network's seed (Network::setSeed). Older jsons always hold an integer.
+    // null: the seed comes from the network's seed (Network::setSeed).
     if (outputDropoutSeed.has_value())
         j["output_dropout_seed"] = outputDropoutSeed.value();
     else
         j["output_dropout_seed"] = nullptr;
     j["use_residual"] = residualInput.has_value();
     if (residualInput.has_value()) {
-        if (additionalRaggedResidualInputs.empty()) {
-            // Preserve the existing object grammar for every historical
-            // single-application archive.
-            j["residual_input"] = residualInput->architectureJson();
-            if (raggedResidualInput.has_value())
-                j["ragged_residual_input"] =
-                    SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedResidualInput.value());
+        // One residual per application, in application order; a ragged layer also records each one's partition.
+        json residualValues = json::array();
+        if (raggedFeatureInputs.empty()) {
+            residualValues.push_back(residualInput->architectureJson());
         } else {
-            json residualValues = json::array();
             json residualRagged = json::array();
             for (uint32_t i = 0; i < raggedFeatureInputs.size(); ++i) {
                 const RaggedTensor residual = getRaggedResidualInput(i).value();
                 residualValues.push_back(residual.getValues().architectureJson());
-                residualRagged.push_back(
-                    SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(residual));
+                residualRagged.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(residual));
             }
-            j["residual_input"] = std::move(residualValues);
             j["ragged_residual_input"] = std::move(residualRagged);
         }
+        j["residual_input"] = std::move(residualValues);
     }
     j["use_ragged"] = !raggedFeatureInputs.empty();
     if (!raggedFeatureInputs.empty()) {
@@ -1710,147 +1662,67 @@ json FullyConnected::serialize(thor_file::TarWriter& archiveWriter,
 }
 
 void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    const std::string serializedVersion = j.at("version").get<std::string>();
-    if (serializedVersion != "1.0.0" && serializedVersion != "1.1.0" &&
-        serializedVersion != "1.2.0" && serializedVersion != "1.3.0" &&
-        serializedVersion != "1.4.0" && serializedVersion != "1.5.0" &&
-        serializedVersion != "1.6.0" && serializedVersion != "1.7.0")
-        throw runtime_error("Unsupported version in FullyConnected::deserialize: " + serializedVersion);
+    const std::string version = j.at("version").get<std::string>();
+    if (version != "1.0.0")
+        throw runtime_error("Unsupported version in FullyConnected::deserialize: " + version);
     if (j.at("layer_type").get<std::string>() != "fully_connected")
         throw runtime_error("Layer type mismatch in FullyConnected::deserialize: " + j.at("layer_type").get<std::string>());
 
-    // 1.2.0 was the historical packed ragged-epilogue grammar. A canonical
-    // 1.7.0 reference must not become a 1.2.0 artifact merely by changing the
-    // layer version string; genuinely archived 1.2.0 packed references remain
-    // readable through reconstructInput().
-    if (serializedVersion == "1.2.0" && j.value("use_ragged", false)) {
-        for (const char* key : {"ragged_inputs", "ragged_outputs"}) {
-            if (!j.contains(key) || !j.at(key).is_array()) {
-                throw runtime_error("FullyConnected historical 1.2.0 requires packed ragged references.");
-            }
-            for (const json& reference : j.at(key)) {
-                if (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(reference, "FullyConnected") !=
-                    SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::HISTORICAL_PACKED) {
-                    throw runtime_error("FullyConnected historical 1.2.0 cannot use canonical ragged references.");
-                }
-            }
-        }
-    }
-    const bool canonicalRaggedSchema = serializedVersion == "1.3.0" || serializedVersion == "1.4.0" ||
-                         serializedVersion == "1.5.0" || serializedVersion == "1.6.0" ||
-                         serializedVersion == "1.7.0";
-    const bool hasV14ActivationSchema = serializedVersion == "1.4.0";
-    const bool hasV15ResidualSchema = serializedVersion == "1.5.0";
-    const bool hasV16DropoutSchema = serializedVersion == "1.6.0";
-    const bool hasV17EpilogueSchema = serializedVersion == "1.7.0";
-    // The established 1.7.0 grammar already has optional activation, dropout,
-    // and residual fields. A residual contributes exactly two reference objects.
-    const bool canonicalResidual = hasV15ResidualSchema || (hasV17EpilogueSchema && j.value("use_residual", false));
-    if (canonicalRaggedSchema && (!j.is_object() || j.size() != (canonicalResidual ? 24u : 22u) ||
-                    !j.at("use_ragged").get<bool>() ||
-                    !j.at("preserve_input_prefix_dimensions").get<bool>() ||
-                    j.at("use_residual").get<bool>() != canonicalResidual ||
-                    (canonicalResidual ? (j.at("inputs").size() == 1
-                        ? (!j.at("residual_input").is_object() ||
-                           !j.at("ragged_residual_input").is_object())
-                        : (!(hasV15ResidualSchema || hasV17EpilogueSchema) || !j.at("residual_input").is_array() ||
-                           !j.at("ragged_residual_input").is_array() ||
-                           j.at("residual_input").size() != j.at("inputs").size() ||
-                           j.at("ragged_residual_input").size() != j.at("inputs").size()))
-                                     : (j.contains("residual_input") || j.contains("ragged_residual_input"))) ||
-                    ((hasV16DropoutSchema || hasV15ResidualSchema || hasV17EpilogueSchema)
-                        ? (!std::isfinite(j.at("output_dropout_probability").get<float>()) ||
-                           (hasV16DropoutSchema ? j.at("output_dropout_probability").get<float>() <= 0.0f
-                                           : j.at("output_dropout_probability").get<float>() < 0.0f) ||
-                           j.at("output_dropout_probability").get<float>() >= 1.0f)
-                        : j.at("output_dropout_probability").get<float>() != 0.0f) ||
-                    !(j.at("output_dropout_seed").is_number_integer() || j.at("output_dropout_seed").is_null()) ||
-                    (hasV14ActivationSchema ? !j.at("activation").is_object() :
-                     (hasV15ResidualSchema || hasV16DropoutSchema || hasV17EpilogueSchema)
-                         ? (!j.at("activation").is_null() && !j.at("activation").is_object())
-                         : !j.at("activation").is_null()) ||
-                    (hasV17EpilogueSchema ? (!j.at("epilogue").is_object() ||
-                        !j.at("epilogue_inputs").is_array())
-                        : (!j.at("epilogue").is_null() || !j.at("epilogue_inputs").is_array() ||
-                           !j.at("epilogue_inputs").empty())) ||
-                    !j.at("inputs").is_array() || j.at("inputs").empty() ||
-                    !j.at("outputs").is_array() ||
-                    j.at("outputs").size() != j.at("inputs").size() ||
-                    !j.at("ragged_inputs").is_array() ||
-                    j.at("ragged_inputs").size() != j.at("inputs").size() ||
-                    !j.at("ragged_outputs").is_array() ||
-                    j.at("ragged_outputs").size() != j.at("inputs").size())) {
-        throw runtime_error("FullyConnected canonical archive requires supported 1.3.0-1.7.0 "
-                            "projections with exact application-specific residual bindings.");
-    }
+    // The optional parts are keyed: use_ragged adds ragged_inputs and ragged_outputs; use_residual adds residual_input
+    // (one per application) and, when ragged, ragged_residual_input. activation and epilogue are null when absent.
+    const bool useRagged = j.at("use_ragged").get<bool>();
+    const bool useResidual = j.at("use_residual").get<bool>();
+    const size_t expectedKeys = 20 + (useRagged ? 2 : 0) + (useResidual ? (useRagged ? 2 : 1) : 0);
+    if (!j.is_object() || j.size() != expectedKeys || j.at("factory") != Layer::Factory::Learning.value())
+        throw runtime_error("FullyConnected record has unexpected or missing fields.");
 
-    if (canonicalResidual && j.at("inputs").size() > 1) {
-        std::set<uint64_t> ids;
-        for (uint32_t i = 0; i < j.at("inputs").size(); ++i) {
-            const json& value = j.at("residual_input").at(i);
-            const json& ragged = j.at("ragged_residual_input").at(i);
-            if (!value.is_object() || !ragged.is_object() ||
-                !value.contains("id") || !value.at("id").is_number_unsigned() ||
-                !ids.insert(value.at("id").get<uint64_t>()).second)
-                throw runtime_error("FullyConnected multi-application residual references must be unique objects.");
-        }
-    }
-    if (hasV17EpilogueSchema) {
-        const uint32_t applications = static_cast<uint32_t>(j.at("inputs").size());
-        const json& bindings = j.at("epilogue_inputs");
-        if (bindings.size() % applications != 0) {
-            throw runtime_error("FullyConnected 1.7.0 epilogue auxiliary bindings have incomplete application groups.");
-        }
-        const uint32_t auxiliaryCount = static_cast<uint32_t>(bindings.size() / applications);
-        std::set<std::string> names;
-        for (uint32_t i = 0; i < bindings.size(); ++i) {
-            const json& binding = bindings.at(i);
-            if (!binding.is_object() || binding.size() != 3 ||
-                !binding.contains("name") || !binding.at("name").is_string() ||
-                !binding.contains("tensor") || !binding.at("tensor").is_object() ||
-                !binding.contains("ragged_tensor") || !binding.at("ragged_tensor").is_object() ||
-                (i < auxiliaryCount && !names.insert(binding.at("name").get<std::string>()).second) ||
-                (i >= auxiliaryCount && binding.at("name") != bindings.at(i % auxiliaryCount).at("name"))) {
-                throw runtime_error("FullyConnected 1.7.0 epilogue auxiliary binding schema is invalid.");
-            }
-        }
-    }
+    const json& inputsJson = j.at("inputs");
+    const json& outputsJson = j.at("outputs");
+    if (!inputsJson.is_array() || inputsJson.empty() || !outputsJson.is_array() || outputsJson.size() != inputsJson.size())
+        throw runtime_error("FullyConnected deserialize expected equal, non-zero numbers of inputs and outputs.");
+    const uint32_t applications = static_cast<uint32_t>(inputsJson.size());
+    if (useRagged && (!j.at("ragged_inputs").is_array() || j.at("ragged_inputs").size() != applications ||
+                      !j.at("ragged_outputs").is_array() || j.at("ragged_outputs").size() != applications))
+        throw runtime_error("FullyConnected serialized ragged metadata does not match its input/output arity.");
+
+    // Epilogue auxiliary inputs. A ragged layer has one group of bindings per application, each naming the same
+    // auxiliary inputs in the same order on that application's partition.
+    const json& bindingsJson = j.at("epilogue_inputs");
+    const uint32_t bindingGroups = useRagged ? applications : 1;
+    if (!bindingsJson.is_array() || bindingsJson.size() % bindingGroups != 0)
+        throw runtime_error("FullyConnected epilogue auxiliary bindings have incomplete application groups.");
+    const uint32_t auxiliaryCount = static_cast<uint32_t>(bindingsJson.size() / bindingGroups);
+    std::vector<std::string> auxInputNames;
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
     std::vector<std::pair<std::string, RaggedTensor>> raggedEpilogueInputBindings;
-    if (j.contains("epilogue_inputs")) {
-        for (const json& epilogueInputJson : j.at("epilogue_inputs")) {
-            std::string inputName = epilogueInputJson.at("name").get<std::string>();
-            validateEpilogueAuxInputName(inputName);
-            uint64_t originalTensorId = epilogueInputJson.at("tensor").at("id").get<uint64_t>();
-            Tensor values = network->getApiTensorByOriginalId(originalTensorId);
-            if (hasV17EpilogueSchema) validateCanonicalFcTensorReference(epilogueInputJson.at("tensor"), values);
-            epilogueInputBindings.emplace_back(inputName, values);
-            if (epilogueInputJson.contains("ragged_tensor")) {
-                const json& raggedJson = epilogueInputJson.at("ragged_tensor");
-                if (raggedJson.at("values").at("id").get<uint64_t>() != originalTensorId) {
-                    throw runtime_error("FullyConnected serialized ragged epilogue input values metadata is inconsistent.");
-                }
-                RaggedTensor ragged = SegmentedPrimitiveDetail::reconstructInput(
-                    raggedJson, network, "FullyConnected epilogue auxiliary");
-                if (hasV17EpilogueSchema)
-                    validateCanonicalFcRaggedReference(raggedJson, ragged);
-                if (ragged.getValues().getOriginalId() != values.getOriginalId()) {
-                    throw runtime_error("FullyConnected epilogue auxiliary values identity does not match the graph.");
-                }
-                raggedEpilogueInputBindings.emplace_back(inputName, ragged);
-            }
+    for (uint32_t i = 0; i < bindingsJson.size(); ++i) {
+        const json& binding = bindingsJson.at(i);
+        if (!binding.is_object() || binding.size() != (useRagged ? 3U : 2U))
+            throw runtime_error("FullyConnected epilogue auxiliary binding schema is invalid.");
+        const std::string inputName = binding.at("name").get<std::string>();
+        validateEpilogueAuxInputName(inputName);
+        if (i < auxiliaryCount) {
+            if (std::find(auxInputNames.begin(), auxInputNames.end(), inputName) != auxInputNames.end())
+                throw runtime_error("FullyConnected epilogue auxiliary input names must be unique.");
+            auxInputNames.push_back(inputName);
+        } else if (inputName != auxInputNames[i % auxiliaryCount]) {
+            throw runtime_error("FullyConnected epilogue auxiliary binding groups must name the same inputs in order.");
         }
-    }
-    std::vector<std::string> auxInputNames;
-    auxInputNames.reserve(epilogueInputBindings.size());
-    for (const auto& [name, tensor] : epilogueInputBindings) {
-        (void)tensor;
-        if (std::find(auxInputNames.begin(), auxInputNames.end(), name) == auxInputNames.end())
-            auxInputNames.push_back(name);
+        const json& tensorJson = binding.at("tensor");
+        Tensor values = network->getApiTensorByOriginalId(tensorJson.at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(tensorJson, values, "FullyConnected");
+        epilogueInputBindings.emplace_back(inputName, values);
+        if (useRagged) {
+            RaggedTensor ragged = SegmentedPrimitiveDetail::reconstructInput(
+                binding.at("ragged_tensor"), network, "FullyConnected epilogue auxiliary");
+            if (ragged.getValues().getOriginalId() != values.getOriginalId())
+                throw runtime_error("FullyConnected epilogue auxiliary values identity does not match the graph.");
+            raggedEpilogueInputBindings.emplace_back(inputName, ragged);
+        }
     }
 
     std::optional<ThorImplementation::Expression> epilogue = std::nullopt;
-    if (j.contains("epilogue") && !j.at("epilogue").is_null()) {
+    if (!j.at("epilogue").is_null()) {
         ThorImplementation::ExpressionDefinition epilogueDefinition =
             ThorImplementation::ExpressionDefinition::deserialize(j.at("epilogue"));
         epilogue = epilogueExpressionFromDefinition(epilogueDefinition, auxInputNames);
@@ -1858,47 +1730,31 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
         throw runtime_error("FullyConnected serialized epilogue_inputs require a non-null epilogue expression.");
     }
 
-    const float outputDropoutProbability = j.value("output_dropout_probability", 0.0f);
+    const float outputDropoutProbability = j.at("output_dropout_probability").get<float>();
+    if (!std::isfinite(outputDropoutProbability) || outputDropoutProbability < 0.0f || outputDropoutProbability >= 1.0f) {
+        throw runtime_error("FullyConnected serialized output_dropout_probability must be finite and in [0, 1).");
+    }
+    // null: the seed comes from the network's seed.
     std::optional<int64_t> outputDropoutSeed;
-    if (!j.contains("output_dropout_seed"))
-        outputDropoutSeed = 0;  // a json from before dropout was configurable
-    else if (!j.at("output_dropout_seed").is_null())
-        outputDropoutSeed = j.at("output_dropout_seed").get<int64_t>();
+    if (!j.at("output_dropout_seed").is_null()) outputDropoutSeed = j.at("output_dropout_seed").get<int64_t>();
+
     std::optional<Tensor> residualInput = std::nullopt;
     std::vector<Tensor> applicationResidualValues;
-    if (j.value("use_residual", false)) {
-        if (!j.contains("residual_input"))
-            throw runtime_error("FullyConnected serialized residual is missing residual_input metadata.");
+    if (useResidual) {
         const json& references = j.at("residual_input");
-        if (references.is_array()) {
-            if (!canonicalResidual || references.size() != j.at("inputs").size() || references.size() < 2)
-                throw runtime_error("FullyConnected canonical multi-application residual bindings require exact arity.");
-            for (const json& reference : references) {
-                const uint64_t id = reference.at("id").get<uint64_t>();
-                Tensor value = network->getApiTensorByOriginalId(id);
-                validateCanonicalFcTensorReference(reference, value);
-                applicationResidualValues.push_back(value);
-            }
-        } else {
-            const uint64_t id = references.at("id").get<uint64_t>();
-            Tensor value = network->getApiTensorByOriginalId(id);
-            if (canonicalRaggedSchema) validateCanonicalFcTensorReference(references, value);
+        if (!references.is_array() || references.size() != applications)
+            throw runtime_error("FullyConnected residual_input must hold one tensor per application.");
+        if (!useRagged && applications != 1)
+            throw runtime_error("FullyConnected multiple residual applications require ragged inputs.");
+        for (const json& reference : references) {
+            Tensor value = network->getApiTensorByOriginalId(reference.at("id").get<uint64_t>());
+            SegmentedPrimitiveDetail::requireTensorReference(reference, value, "FullyConnected");
             applicationResidualValues.push_back(value);
         }
         residualInput = applicationResidualValues.front();
     }
-    if (serializedVersion == "1.0.0" && (residualInput.has_value() || outputDropoutProbability > 0.0f)) {
-        throw runtime_error("FullyConnected 1.0.0 archives cannot contain residual/output-dropout semantics.");
-    }
-    if (!std::isfinite(outputDropoutProbability) || outputDropoutProbability < 0.0f || outputDropoutProbability >= 1.0f) {
-        throw runtime_error("FullyConnected serialized output_dropout_probability must be finite and in [0, 1).");
-    }
-    if (epilogue.has_value() && (residualInput.has_value() || outputDropoutProbability > 0.0f) &&
-        !j.value("use_ragged", false)) {
+    if (epilogue.has_value() && (residualInput.has_value() || outputDropoutProbability > 0.0f) && !useRagged) {
         throw runtime_error("FullyConnected serialized dense epilogue cannot be combined with residual/output dropout.");
-    }
-    if (!raggedEpilogueInputBindings.empty() && serializedVersion != "1.2.0" && !hasV17EpilogueSchema) {
-        throw runtime_error("FullyConnected serialized ragged epilogue inputs require historical 1.2.0 or epilogue schema 1.7.0.");
     }
 
     FullyConnected fullyConnected(epilogue,
@@ -1910,7 +1766,7 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
                                   std::nullopt);
     fullyConnected.numOutputFeatures = j.at("num_output_features").get<uint32_t>();
     fullyConnected.hasBias = j.at("has_bias").get<bool>();
-    fullyConnected.preserveInputPrefixDimensions = j.value("preserve_input_prefix_dimensions", false);
+    fullyConnected.preserveInputPrefixDimensions = j.at("preserve_input_prefix_dimensions").get<bool>();
     fullyConnected.weightsDataType = j.at("weights_data_type").get<DataType>();
     fullyConnected.computeDataType = j.at("compute_data_type").get<DataType>();
     fullyConnected.outputDataType = j.at("output_data_type").get<DataType>();
@@ -1920,62 +1776,29 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
         throw runtime_error("FullyConnected serialized output dropout supports FP16, BF16, and FP32 output storage.");
     }
 
-    if (j.contains("activation") && !j.at("activation").is_null()) {
+    if (!j.at("activation").is_null()) {
         fullyConnected.activation = Activation::deserializeTemplate(j.at("activation"));
         Activation::requireLearningLayerFusion(fullyConnected.activation, "FullyConnected");
     }
 
-    for (const json& inputJson : j.at("inputs")) {
-        uint64_t originalTensorId = inputJson.at("id").get<uint64_t>();
-        fullyConnected.featureInputs.push_back(network->getApiTensorByOriginalId(originalTensorId));
-    }
-    for (size_t i = 0; i < j.at("outputs").size(); ++i) {
-        const json& outputJson = j.at("outputs").at(i);
-        if (j.value("use_ragged", false)) {
-            const RaggedTensor logicalInput = SegmentedPrimitiveDetail::reconstructInput(
-                j.at("ragged_inputs").at(i), network, "FullyConnected");
-            fullyConnected.featureOutputs.push_back(SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-                outputJson, j.at("ragged_outputs").at(i), logicalInput, "FullyConnected"));
-        } else {
-            fullyConnected.featureOutputs.push_back(Tensor::deserialize(outputJson, archiveReader.get()));
-        }
-    }
-    if (fullyConnected.featureInputs.size() != fullyConnected.featureOutputs.size()) {
-        throw runtime_error("FullyConnected deserialize expected equal numbers of inputs and outputs.");
-    }
-    const bool useRagged = j.value("use_ragged", false);
-    if (epilogue.has_value()) {
-        validateFullyConnectedEpilogue(epilogue.value(), auxInputNames, useRagged, fullyConnected.featureOutputs);
-    }
-    if (useRagged && epilogue.has_value() && serializedVersion != "1.2.0" && !hasV17EpilogueSchema) {
-        throw runtime_error("FullyConnected serialized ragged custom epilogue requires historical 1.2.0 or epilogue schema 1.7.0.");
+    for (const json& inputJson : inputsJson) {
+        Tensor input = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(inputJson, input, "FullyConnected");
+        fullyConnected.featureInputs.push_back(input);
     }
     if (useRagged) {
-        if (!j.contains("ragged_inputs") || !j.contains("ragged_outputs") ||
-            j.at("ragged_inputs").size() != fullyConnected.featureInputs.size() ||
-            j.at("ragged_outputs").size() != fullyConnected.featureOutputs.size()) {
-            throw runtime_error("FullyConnected serialized ragged metadata does not match its input/output arity.");
-        }
-        // Every application shares the projection shape and learned parameters,
-        // while its canonical partition remains independent. Neither application
-        // order nor placement B is allowed to redefine this topology.
+        // Every application shares the projection shape and learned parameters, while its partition stays its own.
+        // Each output keeps its input's partition and owns its values.
         std::set<uint64_t> inputValueIds;
         std::set<uint64_t> outputValueIds;
-        for (uint32_t i = 0; i < fullyConnected.featureInputs.size(); ++i) {
-            const json& raggedInputJson = j.at("ragged_inputs").at(i);
-            RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(
-                raggedInputJson, network, "FullyConnected");
-            const RaggedTensor raggedOutput = raggedInput.withValues(fullyConnected.featureOutputs[i]);
-            if (canonicalRaggedSchema) {
-                validateCanonicalFcTensorReference(j.at("inputs").at(i), fullyConnected.featureInputs[i]);
-                validateCanonicalFcTensorReference(j.at("outputs").at(i), fullyConnected.featureOutputs[i]);
-                validateCanonicalFcRaggedReference(raggedInputJson, raggedInput);
-                validateCanonicalFcRaggedReference(j.at("ragged_outputs").at(i), raggedOutput);
-            }
-            SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-                j.at("ragged_outputs").at(i), raggedInputJson, raggedInput, "FullyConnected");
+        for (uint32_t i = 0; i < applications; ++i) {
+            const RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(
+                j.at("ragged_inputs").at(i), network, "FullyConnected");
+            const Tensor output = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
+                outputsJson.at(i), j.at("ragged_outputs").at(i), raggedInput, "FullyConnected");
+            const RaggedTensor raggedOutput = raggedInput.withValues(output);
             if (!inputValueIds.insert(raggedInput.getValues().getOriginalId()).second ||
-                !outputValueIds.insert(raggedOutput.getValues().getOriginalId()).second ||
+                !outputValueIds.insert(output.getOriginalId()).second ||
                 (i > 0 && (raggedInput.getValuesDataType() !=
                                fullyConnected.raggedFeatureInputs.front().getValuesDataType() ||
                            raggedInput.getOffsetsDataType() !=
@@ -1983,83 +1806,55 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
                            raggedInput.getTrailingDimensions() !=
                                fullyConnected.raggedFeatureInputs.front().getTrailingDimensions())) ||
                 raggedInput.getValues().getOriginalId() != fullyConnected.featureInputs[i].getOriginalId() ||
-                raggedOutput.getValues().getOriginalId() == raggedInput.getValues().getOriginalId() ||
-                raggedOutput.getValues().getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
+                output.getOriginalId() == raggedInput.getValues().getOriginalId() ||
+                output.getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
                 raggedInput.getValues().getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
                 raggedInput.getTrailingDimensions().size() != 1 ||
-                raggedInput.getValuesDataType() != fullyConnected.featureInputs[i].getDataType() ||
                 !supportedRaggedFcStorageType(raggedInput.getValuesDataType()) ||
-                !supportedRaggedFcStorageType(raggedOutput.getValuesDataType()) ||
+                !supportedRaggedFcStorageType(output.getDataType()) ||
                 raggedOutput.getTrailingDimensions() != std::vector<uint64_t>{fullyConnected.numOutputFeatures} ||
-                raggedOutput.getValuesDataType() != fullyConnected.outputDataType ||
+                output.getDataType() != fullyConnected.outputDataType ||
                 !fullyConnected.preserveInputPrefixDimensions ||
                 fullyConnected.numOutputFeatures == 0 ||
                 fullyConnected.numOutputFeatures > static_cast<uint32_t>(std::numeric_limits<int>::max())) {
                 throw runtime_error("FullyConnected reconstructed tensors violate projection semantics.");
             }
+            fullyConnected.featureOutputs.push_back(output);
             fullyConnected.raggedFeatureInputs.push_back(raggedInput);
             fullyConnected.raggedFeatureOutputs.push_back(raggedOutput);
         }
+    } else {
+        for (const json& outputJson : outputsJson)
+            fullyConnected.featureOutputs.push_back(Tensor::deserialize(outputJson, archiveReader.get()));
     }
-    if (useRagged) {
-        if (fullyConnected.epilogueInputBindings.size() != fullyConnected.raggedEpilogueInputBindings.size()) {
-            throw runtime_error("FullyConnected serialized ragged epilogue auxiliary inputs must carry ragged metadata.");
-        }
-        if (!fullyConnected.raggedEpilogueInputBindings.empty()) {
-            const uint32_t auxiliaryCount = static_cast<uint32_t>(auxInputNames.size());
-            if (fullyConnected.raggedEpilogueInputBindings.size() !=
-                auxiliaryCount * fullyConnected.raggedFeatureInputs.size()) {
-                throw runtime_error("FullyConnected serialized ragged epilogue bindings do not match application arity.");
-            }
-            for (uint32_t i = 0; i < fullyConnected.raggedEpilogueInputBindings.size(); ++i) {
-                const auto& [name, auxiliary] = fullyConnected.raggedEpilogueInputBindings[i];
-                const uint32_t application = i / auxiliaryCount;
-                const RaggedTensor& feature = fullyConnected.raggedFeatureInputs[application];
-                const bool sameMaxValuesPerRow =
-                    auxiliary.hasMaxValuesPerRow() == feature.hasMaxValuesPerRow() &&
-                    (!feature.hasMaxValuesPerRow() || auxiliary.getMaxValuesPerRow() == feature.getMaxValuesPerRow());
-                if (!auxiliary.sharesPartitionWith(feature) || !sameMaxValuesPerRow ||
-                    auxiliary.getValues().getDimensions() !=
-                        std::vector<uint64_t>{feature.getMaxValuesPerRow(), fullyConnected.numOutputFeatures} ||
-                    auxiliary.getValuesDataType() != fullyConnected.outputDataType ||
-                    auxiliary.getValues().getOriginalId() ==
-                        fullyConnected.featureOutputs[application].getOriginalId()) {
-                    throw runtime_error("FullyConnected serialized ragged epilogue input '" + name +
-                                        "' does not preserve the feature row partition.");
-                }
-            }
-        }
-    } else if (!fullyConnected.raggedEpilogueInputBindings.empty()) {
-        throw runtime_error("FullyConnected dense serialized epilogue inputs cannot contain ragged metadata.");
+    if (epilogue.has_value()) {
+        validateFullyConnectedEpilogue(epilogue.value(), auxInputNames, useRagged, fullyConnected.featureOutputs);
     }
-    if (residualInput.has_value()) {
-        if (applicationResidualValues.size() != fullyConnected.featureOutputs.size()) {
-            throw runtime_error("FullyConnected residual application count does not match its outputs.");
+    for (uint32_t i = 0; i < fullyConnected.raggedEpilogueInputBindings.size(); ++i) {
+        const auto& [name, auxiliary] = fullyConnected.raggedEpilogueInputBindings[i];
+        const uint32_t application = i / auxiliaryCount;
+        const RaggedTensor& feature = fullyConnected.raggedFeatureInputs[application];
+        if (!auxiliary.sharesPartitionWith(feature) ||
+            auxiliary.getMaxValuesPerRow() != feature.getMaxValuesPerRow() ||
+            auxiliary.getValues().getDimensions() !=
+                std::vector<uint64_t>{feature.getMaxValuesPerRow(), fullyConnected.numOutputFeatures} ||
+            auxiliary.getValuesDataType() != fullyConnected.outputDataType ||
+            auxiliary.getValues().getOriginalId() == fullyConnected.featureOutputs[application].getOriginalId()) {
+            throw runtime_error("FullyConnected serialized ragged epilogue input '" + name +
+                                "' does not preserve the feature row partition.");
         }
-        const bool multipleResiduals = applicationResidualValues.size() > 1;
-        if (multipleResiduals && (!useRagged || !canonicalResidual)) {
-            throw runtime_error("FullyConnected multiple residual applications require canonical ragged residual semantics.");
-        }
+    }
+    if (useResidual) {
         if (useRagged) {
-            if (!j.contains("ragged_residual_input"))
-                throw runtime_error("FullyConnected ragged residual metadata is missing.");
             const json& records = j.at("ragged_residual_input");
-            if (multipleResiduals ? (!records.is_array() || records.size() != applicationResidualValues.size())
-                                  : !records.is_object()) {
-                throw runtime_error("FullyConnected ragged residual metadata must match application arity.");
-            }
+            if (!records.is_array() || records.size() != applications)
+                throw runtime_error("FullyConnected ragged_residual_input must hold one reference per application.");
             std::set<uint64_t> residualValueIds;
-            for (uint32_t i = 0; i < applicationResidualValues.size(); ++i) {
-                const json& valueRecord = multipleResiduals ? j.at("residual_input").at(i) : j.at("residual_input");
-                const json& raggedRecord = multipleResiduals ? records.at(i) : records;
+            for (uint32_t i = 0; i < applications; ++i) {
                 const Tensor& residualValue = applicationResidualValues[i];
                 const RaggedTensor& feature = fullyConnected.raggedFeatureInputs[i];
                 RaggedTensor residual = SegmentedPrimitiveDetail::reconstructInput(
-                    raggedRecord, network, "FullyConnected residual application");
-                if (canonicalRaggedSchema) {
-                    validateCanonicalFcTensorReference(valueRecord, residualValue);
-                    validateCanonicalFcRaggedReference(raggedRecord, residual);
-                }
+                    records.at(i), network, "FullyConnected residual application");
                 if (residual.getValues().getOriginalId() != residualValue.getOriginalId() ||
                     residual.getValues().getDataType() != fullyConnected.outputDataType ||
                     residual.getValues().getDimensions() != fullyConnected.featureOutputs[i].getDimensions() ||
@@ -2072,77 +1867,65 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
                 if (i == 0) fullyConnected.raggedResidualInput = residual;
                 else fullyConnected.additionalRaggedResidualInputs.push_back(residual);
             }
-        } else {
-            if (multipleResiduals || j.contains("ragged_residual_input"))
-                throw runtime_error("FullyConnected dense residual cannot contain multi-application ragged metadata.");
-            if (residualInput->getDataType() != fullyConnected.outputDataType ||
-                residualInput->getDimensions() != fullyConnected.featureOutputs.front().getDimensions())
-                throw runtime_error("FullyConnected serialized dense residual descriptor is invalid.");
+        } else if (residualInput->getDataType() != fullyConnected.outputDataType ||
+                   residualInput->getDimensions() != fullyConnected.featureOutputs.front().getDimensions()) {
+            throw runtime_error("FullyConnected serialized dense residual descriptor is invalid.");
         }
-    } else if (j.contains("ragged_residual_input")) {
-        throw runtime_error("FullyConnected residual metadata is present without a residual input.");
     }
 
     for (uint32_t i = 0; i < fullyConnected.featureInputs.size(); ++i) {
         fullyConnected.outputTensorFromInputTensor[fullyConnected.featureInputs[i]] = fullyConnected.featureOutputs[i];
         fullyConnected.inputTensorFromOutputTensor[fullyConnected.featureOutputs[i]] = fullyConnected.featureInputs[i];
     }
-    if (fullyConnected.residualInput.has_value()) {
-        for (uint32_t i = 0; i < applicationResidualValues.size(); ++i)
-            fullyConnected.outputTensorFromInputTensor[applicationResidualValues[i]] = fullyConnected.featureOutputs[i];
-    }
-    if (!fullyConnected.epilogueInputBindings.empty()) {
-        const uint32_t auxiliaryCount = static_cast<uint32_t>(auxInputNames.size());
-        for (uint32_t i = 0; i < fullyConnected.epilogueInputBindings.size(); ++i) {
-            const auto& [name, tensor] = fullyConnected.epilogueInputBindings[i];
-            (void)name;
-            const uint32_t application = useRagged ? i / auxiliaryCount : 0;
-            if (tensor.getDataType() != fullyConnected.featureOutputs[application].getDataType()) {
-                throw runtime_error("FullyConnected serialized epilogue input dtype does not match its application's output dtype.");
-            }
-            if (tensor.getDimensions() != fullyConnected.featureOutputs[application].getDimensions()) {
-                throw runtime_error("FullyConnected serialized epilogue input shape does not match its application's output shape.");
-            }
-            fullyConnected.outputTensorFromInputTensor[tensor] = fullyConnected.featureOutputs[application];
+    for (uint32_t i = 0; i < applicationResidualValues.size(); ++i)
+        fullyConnected.outputTensorFromInputTensor[applicationResidualValues[i]] = fullyConnected.featureOutputs[i];
+    for (uint32_t i = 0; i < fullyConnected.epilogueInputBindings.size(); ++i) {
+        const auto& [name, tensor] = fullyConnected.epilogueInputBindings[i];
+        (void)name;
+        const uint32_t application = useRagged ? i / auxiliaryCount : 0;
+        if (tensor.getDataType() != fullyConnected.featureOutputs[application].getDataType()) {
+            throw runtime_error("FullyConnected serialized epilogue input dtype does not match its application's output dtype.");
         }
+        if (tensor.getDimensions() != fullyConnected.featureOutputs[application].getDimensions()) {
+            throw runtime_error("FullyConnected serialized epilogue input shape does not match its application's output shape.");
+        }
+        fullyConnected.outputTensorFromInputTensor[tensor] = fullyConnected.featureOutputs[application];
     }
 
-    if (j.contains("parameters")) {
-        const json& parametersJson = j.at("parameters");
-        if (!parametersJson.is_object()) {
-            throw runtime_error("FullyConnected parameters must be an object keyed by parameter name.");
+    const json& parametersJson = j.at("parameters");
+    if (!parametersJson.is_object()) {
+        throw runtime_error("FullyConnected parameters must be an object keyed by parameter name.");
+    }
+    if (useRagged) {
+        // Check the learned inference-state shapes against this layer's
+        // semantic projection, not against placement-selected B*M.
+        if (parametersJson.size() != (fullyConnected.hasBias ? 2u : 1u)) {
+            throw runtime_error("FullyConnected ragged parameter inventory differs from the projection configuration.");
         }
-        if (canonicalRaggedSchema) {
-            // Check the learned inference-state shapes against this layer's
-            // semantic projection, not against placement-selected B*M.
-            if (parametersJson.size() != (fullyConnected.hasBias ? 2u : 1u)) {
-                throw runtime_error("FullyConnected canonical schema parameter inventory differs from the projection configuration.");
+        const uint64_t inFeatures = fullyConnected.raggedFeatureInputs.front().getTrailingDimensions().at(0);
+        auto checkParameter = [&](const char* name, const std::vector<uint64_t>& shape, DataType dtype) {
+            const json& entry = parametersJson.at(name);
+            if (!entry.is_object() || entry.at("name").get<std::string>() != name) {
+                throw runtime_error("FullyConnected ragged parameter identity is invalid.");
             }
-            const uint64_t inFeatures = fullyConnected.raggedFeatureInputs.front().getTrailingDimensions().at(0);
-            auto checkParameter = [&](const char* name, const std::vector<uint64_t>& shape, DataType dtype) {
-                const json& entry = parametersJson.at(name);
-                if (!entry.is_object() || entry.at("name").get<std::string>() != name) {
-                    throw runtime_error("FullyConnected canonical schema parameter identity is invalid.");
+            if (entry.contains("storage")) {
+                const json& storage = entry.at("storage");
+                if (storage.at("dimensions").get<std::vector<uint64_t>>() != shape ||
+                    storage.at("data_type").get<DataType>() != dtype) {
+                    throw runtime_error("FullyConnected ragged stored parameter shape or dtype is invalid.");
                 }
-                if (entry.contains("storage")) {
-                    const json& storage = entry.at("storage");
-                    if (storage.at("dimensions").get<std::vector<uint64_t>>() != shape ||
-                        storage.at("data_type").get<DataType>() != dtype) {
-                        throw runtime_error("FullyConnected canonical schema stored parameter shape or dtype is invalid.");
-                    }
-                } else if (entry.at("shape").get<std::vector<uint64_t>>() != shape ||
-                           entry.at("dtype").get<DataType>() != dtype) {
-                    throw runtime_error("FullyConnected canonical schema parameter shape or dtype is invalid.");
-                }
-            };
-            checkParameter("weights", {inFeatures, fullyConnected.numOutputFeatures}, fullyConnected.weightsDataType);
-            if (fullyConnected.hasBias)
-                checkParameter("biases", {fullyConnected.numOutputFeatures}, fullyConnected.outputDataType);
-        }
-        for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
-            ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
-            fullyConnected.addParameter(std::make_shared<ParameterSpecification>(std::move(parameter)));
-        }
+            } else if (entry.at("shape").get<std::vector<uint64_t>>() != shape ||
+                       entry.at("dtype").get<DataType>() != dtype) {
+                throw runtime_error("FullyConnected ragged parameter shape or dtype is invalid.");
+            }
+        };
+        checkParameter("weights", {inFeatures, fullyConnected.numOutputFeatures}, fullyConnected.weightsDataType);
+        if (fullyConnected.hasBias)
+            checkParameter("biases", {fullyConnected.numOutputFeatures}, fullyConnected.outputDataType);
+    }
+    for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
+        ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
+        fullyConnected.addParameter(std::make_shared<ParameterSpecification>(std::move(parameter)));
     }
 
     if (!fullyConnected.hasParameter("weights")) {

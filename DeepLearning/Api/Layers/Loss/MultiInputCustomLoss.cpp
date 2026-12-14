@@ -1,6 +1,7 @@
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
 
 #include "DeepLearning/Api/Network/Network.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossGradientExpression.h"
 #include "Utilities/Expression/FusedEquation.h"
 
 #include <set>
@@ -15,7 +16,7 @@ namespace Thor {
 
 
 MultiInputCustomLoss::MultiInputCustomLoss(ThorImplementation::DynamicExpression lossExpression,
-                                           ThorImplementation::DynamicExpression gradientExpression,
+                                           optional<ThorImplementation::DynamicExpression> gradientExpression,
                                            vector<InputSpec> inputs,
                                            string lossName,
                                            optional<Tensor> lossTensor,
@@ -40,7 +41,8 @@ MultiInputCustomLoss::MultiInputCustomLoss(ThorImplementation::DynamicExpression
         throw runtime_error("MultiInputCustomLoss requires at least one differentiable input.");
 
     validateExpressionNames(this->lossExpression, {this->lossName}, "loss");
-    validateExpressionNames(this->gradientExpression, gradientNames, "gradient");
+    if (this->gradientExpression.has_value())
+        validateExpressionNames(this->gradientExpression.value(), gradientNames, "gradient");
 
     Tensor inferredLossTensor = inferLossTensor();
     lossDataType = requestedLossDataType.value_or(inferredLossTensor.getDataType());
@@ -78,8 +80,8 @@ set<string> MultiInputCustomLoss::toNameSet(const vector<string>& names) { retur
 set<string> MultiInputCustomLoss::gradientNameSet(const vector<InputSpec>& inputs) {
     set<string> names;
     for (const InputSpec& input : inputs) {
-        if (input.gradientName.has_value())
-            names.insert(input.gradientName.value());
+        if (input.differentiable)
+            names.insert(ThorImplementation::lossGradientName(input.name));
     }
     return names;
 }
@@ -126,16 +128,10 @@ void MultiInputCustomLoss::validateInputSpecs() const {
 
     bool hasDifferentiableInput = false;
     set<string> names;
-    set<string> gradientNames;
     set<Tensor> tensors;
     for (const InputSpec& input : inputs) {
         validateName(input.name, "input");
-        if (input.gradientName.has_value()) {
-            hasDifferentiableInput = true;
-            validateName(input.gradientName.value(), "gradient output");
-            if (!gradientNames.insert(input.gradientName.value()).second)
-                throw runtime_error("MultiInputCustomLoss gradient output name '" + input.gradientName.value() + "' is duplicated.");
-        }
+        hasDifferentiableInput = hasDifferentiableInput || input.differentiable;
         if (!input.tensor.isInitialized())
             throw runtime_error("MultiInputCustomLoss input '" + input.name + "' tensor is not initialized.");
         if (!names.insert(input.name).second)
@@ -216,13 +212,29 @@ Tensor MultiInputCustomLoss::inferExpressionTensor(const ThorImplementation::Dyn
 Tensor MultiInputCustomLoss::inferLossTensor() const { return inferExpressionTensor(lossExpression, lossName, "loss"); }
 
 void MultiInputCustomLoss::validateGradientTensors() const {
+    // Derived gradients are derived here too, so a loss autodiff can't differentiate is reported when it is built.
+    optional<ThorImplementation::DynamicExpression> derived;
+    if (!gradientExpression.has_value()) {
+        vector<string> differentiableInputs;
+        unordered_map<string, DataType> gradientDTypes;
+        for (const InputSpec& input : inputs) {
+            if (!input.differentiable)
+                continue;
+            differentiableInputs.push_back(input.name);
+            gradientDTypes.emplace(ThorImplementation::lossGradientName(input.name), input.tensor.getDataType());
+        }
+        derived = ThorImplementation::autodiffLossGradientExpression(
+            lossExpression, std::move(differentiableInputs), std::move(gradientDTypes), "MultiInputCustomLoss");
+    }
+    const ThorImplementation::DynamicExpression& gradient = gradientExpression.has_value() ? gradientExpression.value() : derived.value();
     for (const InputSpec& input : inputs) {
-        if (!input.gradientName.has_value())
+        if (!input.differentiable)
             continue;
-        Tensor inferredGradientTensor = inferExpressionTensor(gradientExpression, input.gradientName.value(), "gradient");
+        const string gradientName = ThorImplementation::lossGradientName(input.name);
+        Tensor inferredGradientTensor = inferExpressionTensor(gradient, gradientName, "gradient");
         if (inferredGradientTensor.getDataType() != input.tensor.getDataType() ||
             inferredGradientTensor.getDimensions() != input.tensor.getDimensions()) {
-            throw runtime_error("MultiInputCustomLoss gradient expression output '" + input.gradientName.value() +
+            throw runtime_error("MultiInputCustomLoss gradient output '" + gradientName +
                                 "' must match input '" + input.name + "'. Expected " + input.tensor.getDescriptorString() + ", got " +
                                 inferredGradientTensor.getDescriptorString() + ".");
         }
@@ -276,19 +288,19 @@ shared_ptr<ThorImplementation::Layer> MultiInputCustomLoss::stamp(ThorImplementa
     THOR_THROW_IF_FALSE(isInputTensor);
 
     vector<string> inputNames;
-    vector<optional<string>> gradientNames;
+    vector<bool> differentiable;
     inputNames.reserve(inputs.size());
-    gradientNames.reserve(inputs.size());
+    differentiable.reserve(inputs.size());
     for (const InputSpec& input : inputs) {
         inputNames.push_back(input.name);
-        gradientNames.push_back(input.gradientName);
+        differentiable.push_back(input.differentiable);
     }
 
     shared_ptr<ThorImplementation::MultiInputCustomLoss> customLoss = make_shared<ThorImplementation::MultiInputCustomLoss>(
         lossExpression,
         gradientExpression,
         inputNames,
-        gradientNames,
+        differentiable,
         lossName,
         lossDataType,
         lossWeight,
@@ -302,7 +314,6 @@ void MultiInputCustomLoss::buildSupportLayersAndAddToNetwork() {
     MultiInputCustomLoss::Builder builder;
     builder.network(*network)
         .lossExpression(lossExpression)
-        .gradientExpression(gradientExpression)
         .lossName(lossName)
         .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
@@ -311,9 +322,11 @@ void MultiInputCustomLoss::buildSupportLayersAndAddToNetwork() {
         builder.usesBatchValidity();
     if (fullBatchRequired)
         builder.requiresFullBatch();
+    if (gradientExpression.has_value())
+        builder.gradientExpression(gradientExpression.value());
     for (const InputSpec& input : inputs) {
-        if (input.gradientName.has_value())
-            builder.input(input.name, input.tensor, input.gradientName.value());
+        if (input.differentiable)
+            builder.input(input.name, input.tensor);
         else
             builder.auxiliaryInput(input.name, input.tensor);
     }
@@ -330,7 +343,7 @@ uint64_t MultiInputCustomLoss::getFirstInstanceMemRequirementInBytes(uint32_t ba
     uint64_t bytes = 4;
     for (const InputSpec& input : inputs) {
         bytes += batchSize * input.tensor.getTotalSizeInBytes();
-        if (input.gradientName.has_value())
+        if (input.differentiable)
             bytes += batchSize * input.tensor.getTotalSizeInBytes();
     }
     bytes += batchSize * lossTensor.getTotalSizeInBytes();
@@ -360,9 +373,7 @@ json MultiInputCustomLoss::architectureJson() const {
     for (const InputSpec& input : inputs) {
         json inputJson;
         inputJson["name"] = input.name;
-        inputJson["differentiable"] = input.gradientName.has_value();
-        if (input.gradientName.has_value())
-            inputJson["gradient_name"] = input.gradientName.value();
+        inputJson["differentiable"] = input.differentiable;
         inputJson["tensor"] = input.tensor.architectureJson();
         j["inputs"].push_back(inputJson);
     }
@@ -373,14 +384,18 @@ json MultiInputCustomLoss::architectureJson() const {
             "MultiInputCustomLoss loss expression is not serializable. Construct it from a ThorImplementation::ExpressionDefinition or "
             "DynamicExpression::fromExpressionDefinition(...). Arbitrary DynamicExpression builders cannot be saved.");
     }
-    auto serializedGradientDefinition = gradientExpression.getSerializedDefinition();
-    if (serializedGradientDefinition == nullptr) {
-        throw runtime_error(
-            "MultiInputCustomLoss gradient expression is not serializable. Construct it from a ThorImplementation::ExpressionDefinition or "
-            "DynamicExpression::fromExpressionDefinition(...). Arbitrary DynamicExpression builders cannot be saved.");
-    }
     j["loss_expression"] = serializedLossDefinition->architectureJson();
-    j["gradient_expression"] = serializedGradientDefinition->architectureJson();
+    // Present exactly when the gradients are supplied rather than derived by autodiff.
+    if (gradientExpression.has_value()) {
+        auto serializedGradientDefinition = gradientExpression.value().getSerializedDefinition();
+        if (serializedGradientDefinition == nullptr) {
+            throw runtime_error(
+                "MultiInputCustomLoss gradient expression is not serializable. Construct it from a "
+                "ThorImplementation::ExpressionDefinition or DynamicExpression::fromExpressionDefinition(...). Arbitrary "
+                "DynamicExpression builders cannot be saved.");
+        }
+        j["gradient_expression"] = serializedGradientDefinition->architectureJson();
+    }
     return j;
 }
 
@@ -396,10 +411,7 @@ void MultiInputCustomLoss::deserialize(const json& j, Network* network) {
     for (const json& inputJson : j.at("inputs")) {
         uint64_t originalTensorId = inputJson.at("tensor").at("id").get<uint64_t>();
         Tensor tensor = network->getApiTensorByOriginalId(originalTensorId);
-        optional<string> gradientName = nullopt;
-        if (inputJson.value("differentiable", inputJson.contains("gradient_name")))
-            gradientName = inputJson.at("gradient_name").get<string>();
-        inputs.push_back(InputSpec{inputJson.at("name").get<string>(), tensor, gradientName});
+        inputs.push_back(InputSpec{inputJson.at("name").get<string>(), tensor, inputJson.at("differentiable").get<bool>()});
     }
 
     Tensor rawLossTensor = Tensor::deserialize(j["loss_shaper_input_tensor"]);
@@ -413,16 +425,20 @@ void MultiInputCustomLoss::deserialize(const json& j, Network* network) {
         network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
         network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : string{},
         network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : string{});
-    ThorImplementation::ExpressionDefinition gradientDefinition = ThorImplementation::ExpressionDefinition::deserialize(
-        j.at("gradient_expression"),
-        network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
-        network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : string{},
-        network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : string{});
+    optional<ThorImplementation::DynamicExpression> gradientExpression;
+    if (j.contains("gradient_expression")) {
+        gradientExpression = ThorImplementation::DynamicExpression::fromExpressionDefinition(
+            ThorImplementation::ExpressionDefinition::deserialize(
+                j.at("gradient_expression"),
+                network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
+                network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : string{},
+                network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : string{}));
+    }
 
     MultiInputCustomLoss customLoss(ThorImplementation::DynamicExpression::fromExpressionDefinition(lossDefinition),
-                                    ThorImplementation::DynamicExpression::fromExpressionDefinition(gradientDefinition),
+                                    std::move(gradientExpression),
                                     inputs,
-                                    j.value("loss_name", string("loss")),
+                                    j.at("loss_name").get<std::string>(),
                                     rawLossTensor,
                                     j.at("loss_data_type").get<DataType>(),
                                     ThorImplementation::lossWeightFromJson(j),

@@ -30,7 +30,7 @@ void enforceFusedFastPathGate(std::string_view path, std::optional<uint32_t> req
         return;
     }
     throw std::runtime_error(
-        "FUSED-GATE: ordinary eligible " + std::string(path) + " stage requires at least " +
+        "Fused fast-path gate: ordinary eligible " + std::string(path) + " stage requires at least " +
         std::to_string(required.value()) + " elements/thread, but dispatch selected " + std::to_string(selected) +
         ". Update the fast path or explicitly narrow the gate only with benchmark evidence.");
 }
@@ -226,20 +226,14 @@ shared_ptr<CompiledEquation> EquationCompiler::loadCubin(const EquationCacheKey&
                                                          const std::vector<DataType>& input_dtypes,
                                                          const std::vector<DataType>& output_dtypes,
                                                          int device_num) {
-    CUmodule module;
-    CUfunction fn;
-
+    auto out = make_shared<CompiledEquation>();
     {
         // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
         ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
-        CU_CHECK(cuModuleLoadData(&module, cubin.data()));
-        CU_CHECK(cuModuleGetFunction(&fn, module, kernel_name.c_str()));
+        out->module = LoadedCudaModule::load(cubin, device_num);
+        out->kernel = out->module.function(kernel_name.c_str());
     }
-
-    auto out = make_shared<CompiledEquation>();
     out->key = key;
-    out->module = module;
-    out->kernel = fn;
     out->kernel_name = kernel_name;
     out->input_kinds = input_kinds;
     out->input_dtypes = input_dtypes;

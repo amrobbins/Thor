@@ -20,8 +20,6 @@ class TarReader;
 
 namespace Thor {
 
-class Network;
-
 class TrainingStep {
    public:
     enum class GradientClearPolicy { CLEAR_BEFORE_STEP, ACCUMULATE };
@@ -57,11 +55,9 @@ class TrainingStep {
     [[nodiscard]] bool updatesParameter(const ParameterReference& parameter) const;
     [[nodiscard]] nlohmann::json architectureJson() const;
     [[nodiscard]] std::string architectureJsonString() const;
-    static TrainingStep deserialize(const nlohmann::json& j,
-                                    std::shared_ptr<thor_file::TarReader> archiveReader = nullptr,
-                                    Network* network = nullptr);
+    static TrainingStep deserialize(const nlohmann::json& j, std::shared_ptr<thor_file::TarReader> archiveReader = nullptr);
 
-    [[nodiscard]] std::string getVersion() const { return "1.2.0"; }
+    [[nodiscard]] std::string getVersion() const { return "1.0.0"; }
 
    private:
     friend class StepExecutable;

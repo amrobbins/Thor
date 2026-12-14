@@ -34,22 +34,7 @@ class Threshold : public Activation {
         return j;
     }
 
-    static void deserialize(const nlohmann::json &j, Network *network) {
-        if (j.at("version").get<std::string>() != "1.0.0")
-            throw std::runtime_error("Unsupported version in Threshold::deserialize: " + j["version"].get<std::string>());
-        if (j.at("layer_type").get<std::string>() != "threshold")
-            throw std::runtime_error("Layer type mismatch in Threshold::deserialize: " + j.at("layer_type").get<std::string>());
-        double thresholdValue = j.value("threshold", 0.0);
-        double value = j.value("value", 0.0);
-
-        Threshold activation(thresholdValue, value);
-        activation.deserializeStandaloneFields(j, network);
-        activation.addToNetwork(network);
-    }
-
    protected:
-    std::optional<std::string> standaloneRaggedSchemaVersion() const override { return "1.1.0"; }
-
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
                                                      std::shared_ptr<ThorImplementation::Layer> drivingLayer,
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,

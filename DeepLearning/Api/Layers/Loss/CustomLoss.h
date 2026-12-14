@@ -22,14 +22,16 @@ class CustomLoss : public Loss {
    public:
     class Builder;
 
+    // The gradient is derived by autodiff from the loss expression unless gradientExpression supplies it (for a loss
+    // whose intended gradient is not the derivative of its loss, or whose ops autodiff can't differentiate): d loss /
+    // d predictions, output `<predictionsName>_grad`. Either way Thor scales it by the loss weight and loss scaling.
     CustomLoss(ThorImplementation::DynamicExpression lossExpression,
-               ThorImplementation::DynamicExpression gradientExpression,
+               std::optional<ThorImplementation::DynamicExpression> gradientExpression,
                Tensor predictions,
                Tensor labels,
                std::string predictionsName = "predictions",
                std::string labelsName = "labels",
                std::string lossName = "loss",
-               std::string gradientName = "predictions_grad",
                std::optional<Tensor> lossTensor = std::nullopt,
                std::optional<DataType> lossDataType = std::nullopt,
                std::optional<float> lossWeight = std::nullopt,
@@ -44,9 +46,9 @@ class CustomLoss : public Loss {
     const std::string& getPredictionsName() const { return predictionsName; }
     const std::string& getLabelsName() const { return labelsName; }
     const std::string& getLossName() const { return lossName; }
-    const std::string& getGradientName() const { return gradientName; }
     const ThorImplementation::DynamicExpression& getLossExpression() const { return lossExpression; }
-    const ThorImplementation::DynamicExpression& getGradientExpression() const { return gradientExpression; }
+    // The supplied gradient expression; nullopt when the gradient is derived by autodiff.
+    const std::optional<ThorImplementation::DynamicExpression>& getGradientExpression() const { return gradientExpression; }
     bool usesBatchValidity() const { return batchValidityMaskEnabled; }
     bool requiresFullBatch() const { return fullBatchRequired; }
     [[nodiscard]] std::optional<std::string> getInputPortName(const Tensor& inputTensor) const override {
@@ -100,11 +102,10 @@ class CustomLoss : public Loss {
     void validateGradientTensor() const;
 
     ThorImplementation::DynamicExpression lossExpression;
-    ThorImplementation::DynamicExpression gradientExpression;
+    std::optional<ThorImplementation::DynamicExpression> gradientExpression;
     std::string predictionsName = "predictions";
     std::string labelsName = "labels";
     std::string lossName = "loss";
-    std::string gradientName = "predictions_grad";
     bool batchValidityMaskEnabled = false;
     bool fullBatchRequired = false;
 };
@@ -116,7 +117,6 @@ class CustomLoss::Builder {
     virtual CustomLoss build() {
         THOR_THROW_IF_FALSE(_network.has_value());
         THOR_THROW_IF_FALSE(_lossExpression != nullptr);
-        THOR_THROW_IF_FALSE(_gradientExpression != nullptr);
         THOR_THROW_IF_FALSE(_predictions.has_value());
         THOR_THROW_IF_FALSE(_labels.has_value());
         THOR_THROW_IF_FALSE(_predictions.value() != _labels.value());
@@ -150,21 +150,15 @@ class CustomLoss::Builder {
         if (!_lossName.has_value() && expectedOutputs.size() == 1)
             lossName = expectedOutputs[0];
 
-        std::string gradientName = _gradientName.value_or(predictionsName + "_grad");
-        const std::vector<std::string>& expectedGradientOutputs = _gradientExpression->getExpectedOutputNames();
-        if (!_gradientName.has_value() && expectedGradientOutputs.size() == 1)
-            gradientName = expectedGradientOutputs[0];
-
         LossShape lossShape = _lossShape.value_or(LossShape::BATCH);
 
         CustomLoss customLoss(*_lossExpression,
-                              *_gradientExpression,
+                              _gradientExpression,
                               _predictions.value(),
                               _labels.value(),
                               std::move(predictionsName),
                               std::move(labelsName),
                               std::move(lossName),
-                              std::move(gradientName),
                               _lossTensor,
                               _lossDataType,
                               ThorImplementation::normalizeLossWeight(_lossWeight),
@@ -197,9 +191,11 @@ class CustomLoss::Builder {
         return *this;
     }
 
+    // Optional: replaces the gradient autodiff derives from the loss expression. It computes d loss / d predictions as
+    // the output `<predictionsName>_grad`, without the loss weight or loss scaling, which Thor applies.
     virtual CustomLoss::Builder& gradientExpression(ThorImplementation::DynamicExpression expression) {
-        THOR_THROW_IF_FALSE(this->_gradientExpression == nullptr);
-        this->_gradientExpression = std::make_shared<ThorImplementation::DynamicExpression>(std::move(expression));
+        THOR_THROW_IF_FALSE(!this->_gradientExpression.has_value());
+        this->_gradientExpression = std::move(expression);
         return *this;
     }
 
@@ -232,12 +228,6 @@ class CustomLoss::Builder {
     virtual CustomLoss::Builder& lossName(std::string name) {
         THOR_THROW_IF_FALSE(!this->_lossName.has_value());
         this->_lossName = std::move(name);
-        return *this;
-    }
-
-    virtual CustomLoss::Builder& gradientName(std::string name) {
-        THOR_THROW_IF_FALSE(!this->_gradientName.has_value());
-        this->_gradientName = std::move(name);
         return *this;
     }
 
@@ -293,8 +283,8 @@ class CustomLoss::Builder {
     }
 
     /**
-     * Declares that both expressions consume runtime batch-validity information through the current reserved FP32
-     * Thor::BATCH_VALIDITY_MASK_NAME expression input.
+     * Declares that the loss expression (and a supplied gradient expression) consume runtime batch-validity information
+     * through the current reserved FP32 Thor::BATCH_VALIDITY_MASK_NAME expression input.
      */
     virtual CustomLoss::Builder& usesBatchValidity() {
         THOR_THROW_IF_FALSE(!_usesBatchValidity);
@@ -313,14 +303,13 @@ class CustomLoss::Builder {
    private:
     std::optional<Network*> _network;
     std::shared_ptr<ThorImplementation::DynamicExpression> _lossExpression;
-    std::shared_ptr<ThorImplementation::DynamicExpression> _gradientExpression;
+    std::optional<ThorImplementation::DynamicExpression> _gradientExpression;
     std::optional<Tensor> _predictions;
     std::optional<Tensor> _labels;
     std::optional<Tensor> _lossTensor;
     std::optional<std::string> _predictionsName;
     std::optional<std::string> _labelsName;
     std::optional<std::string> _lossName;
-    std::optional<std::string> _gradientName;
     std::optional<LossShape> _lossShape;
     std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;

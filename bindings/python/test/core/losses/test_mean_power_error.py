@@ -197,7 +197,7 @@ def test_mean_power_error_constructs_ragged_raw_and_preserves_exponent():
     assert loss.get_predictions() == predictions
     assert loss.get_labels() == labels
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
     assert loss.get_raw_loss().values.get_data_type() == thor.DataType.fp32
 
 

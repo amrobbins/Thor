@@ -49,6 +49,9 @@ class Loss : public Layer {
     void resetGraphTraversalState() override { numInputConnectionsMade = 0; }
 
     virtual Tensor getPredictions() const { return predictionsTensor; }
+    // False for a loss with no labels input (it is compared against other inputs, or against nothing); getLabels() then
+    // throws or returns an empty Tensor.
+    virtual bool hasLabels() const { return true; }
     virtual Tensor getLabels() const { return labelsTensor; }
     virtual Tensor getLoss() const {
         if (lossShape == LossShape::NONE)
@@ -153,8 +156,8 @@ class Loss : public Layer {
         // Labels
         uint64_t labelsBytes = labelsTensor.getTotalSizeInBytes();
 
-        // Error Output
-        uint64_t errorOutputBytes = predictionsTensor.getTotalSizeInBytes();  // FIXME this is not present for inference only
+        // Error output: not allocated by a loss placed for inference, but counted so this stays an upper bound.
+        uint64_t errorOutputBytes = predictionsTensor.getTotalSizeInBytes();
 
         // Predictions
         uint64_t predictionsOutputBytes = predictionsTensor.getTotalSizeInBytes();

@@ -113,8 +113,8 @@ struct RaggedMixConv1dSpec {
     bool zero_input_tail = true;
     // The GEMMs' selection contests are told which operands are the same memory on every launch (CublasOperandReuse):
     // the planes and their gradient, which live in the scratch, and x and dX, which every chunk of a run reads or adds
-    // to. Tuning: true holds the contests on cold operands, as before patch 1912, when the kernel selected for a
-    // grouped shape changed from contest to contest and with it the convolution's time by up to 24 %.
+    // to. Tuning: true holds the contests on cold operands, where the kernel selected for a grouped shape changed from
+    // contest to contest and with it the convolution's time by up to 24 %.
     bool cold_gemm_contests = false;
 };
 

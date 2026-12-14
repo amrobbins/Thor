@@ -185,7 +185,7 @@ def test_mae_constructs_ragged_raw_and_preserves_partition():
     assert loss.get_labels() == labels
     raw = loss.get_loss()
     assert isinstance(raw, thor.RaggedTensor)
-    assert raw.offsets == predictions.offsets
+    assert raw.row_partition_token == predictions.row_partition_token
     assert raw.trailing_dimensions == [2]
     assert loss.get_raw_loss() == raw
 
@@ -198,7 +198,7 @@ def test_mae_constructs_ragged_dense_reporting_shapes():
         reported = loss.get_loss()
         assert isinstance(reported, thor.Tensor)
         assert reported.get_dimensions() == [1]
-        assert loss.get_raw_loss().offsets == predictions.offsets
+        assert loss.get_raw_loss().row_partition_token == predictions.row_partition_token
 
 
 def test_mae_ragged_rejects_per_output_and_different_partition():

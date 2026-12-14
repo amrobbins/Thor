@@ -253,7 +253,7 @@ def test_student_t_nll_loss_save_load_round_trip_serializes_support_layers(tmp_p
     assert sum(1 for layer in loaded_arch["layers"] if layer["layer_type"] == "loss_shaper") == 1
 
 
-def _r10k_student_t_ragged_inputs(network, prefix="r10k_student_t", learned_df=False):
+def _student_t_ragged_inputs(network, prefix="ragged_student_t", learned_df=False):
     location = thor.layers.RaggedNetworkInput(
         network, f"{prefix}_location", thor.DataType.fp32, [2], max_values_per_row=4
     )
@@ -265,9 +265,9 @@ def _r10k_student_t_ragged_inputs(network, prefix="r10k_student_t", learned_df=F
     return location, log_scale, labels, log_df
 
 
-def test_student_t_nll_loss_r10k_constructs_ragged_fixed_and_learned_df():
-    fixed_network = thor.Network("r10k_student_t_fixed")
-    location, log_scale, labels, _ = _r10k_student_t_ragged_inputs(fixed_network)
+def test_student_t_nll_loss_constructs_ragged_fixed_and_learned_df():
+    fixed_network = thor.Network("ragged_student_t_fixed")
+    location, log_scale, labels, _ = _student_t_ragged_inputs(fixed_network)
     fixed = thor.losses.distribution.StudentTNLLLoss(
         fixed_network, location, log_scale, labels, degrees_of_freedom=4.5,
         reported_loss_shape=thor.losses.LossShape.raw,
@@ -278,10 +278,10 @@ def test_student_t_nll_loss_r10k_constructs_ragged_fixed_and_learned_df():
     assert fixed.get_labels() == labels
     assert fixed.learned_log_degrees_of_freedom is None
     assert isinstance(fixed.get_loss(), thor.RaggedTensor)
-    assert fixed.get_loss().offsets == location.offsets
+    assert fixed.get_loss().row_partition_token == location.row_partition_token
 
-    learned_network = thor.Network("r10k_student_t_learned")
-    location, log_scale, labels, log_df = _r10k_student_t_ragged_inputs(learned_network, learned_df=True)
+    learned_network = thor.Network("ragged_student_t_learned")
+    location, log_scale, labels, log_df = _student_t_ragged_inputs(learned_network, learned_df=True)
     weights = thor.layers.NetworkInput(learned_network, "weights", [1], thor.DataType.fp16).get_feature_output()
     learned = thor.losses.distribution.StudentTNLLLoss(
         learned_network, location, log_scale, labels,
@@ -296,9 +296,9 @@ def test_student_t_nll_loss_r10k_constructs_ragged_fixed_and_learned_df():
     assert isinstance(learned.get_raw_loss(), thor.RaggedTensor)
 
 
-def test_student_t_nll_loss_r10k_rejects_ragged_per_output_and_mismatched_learned_df_partition():
-    n = thor.Network("r10k_student_t_reject")
-    location, log_scale, labels, _ = _r10k_student_t_ragged_inputs(n)
+def test_student_t_nll_loss_rejects_ragged_per_output_and_mismatched_learned_df_partition():
+    n = thor.Network("ragged_student_t_reject")
+    location, log_scale, labels, _ = _student_t_ragged_inputs(n)
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.distribution.StudentTNLLLoss(
             n, location, log_scale, labels, reported_loss_shape=thor.losses.LossShape.per_output

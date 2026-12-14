@@ -17,8 +17,5 @@ def test_swish_rejects_unexpected_args():
         thor.activations.Swish(alpha=1.0)
 
 
-def test_swish_is_activation_subclass_if_exposed():
-    Activation = getattr(thor.activations, "Activation", None)
-    if Activation is None:
-        pytest.skip("thor.activations.Activation not exposed in Python")
-    assert isinstance(thor.activations.Swish(), Activation)
+def test_swish_is_activation_subclass():
+    assert isinstance(thor.activations.Swish(), thor.activations.Activation)

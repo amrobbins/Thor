@@ -90,7 +90,7 @@ void MachineEvaluator::getDeviceProps() {
         CUDA_CHECK(ScopedGpu::setCurrentDevice(i));
 
         cudaDeviceProp deviceProp;
-        cudaGetDeviceProperties(&deviceProp, i);
+        CUDA_CHECK(cudaGetDeviceProperties(&deviceProp, i));
         deviceProps.push_back(deviceProp);
     }
 
@@ -104,8 +104,8 @@ void MachineEvaluator::getGpuPciBusIds() {
         gpuPciBusId.push_back(deviceProps[i].pciBusID);
         gpuNumFromBusId[deviceProps[i].pciBusID] = i;
         orderedGpuPciBusIds.insert(deviceProps[i].pciBusID);
-        // FIXME: consider deviceProp.pciDomainID, deviceProp.pciDeviceID also. For now assuming there is only one
-        // domain and host device
+        // GPUs are ordered by PCI bus id alone, which assumes one PCI domain (pciDomainID) and one device per bus
+        // (pciDeviceID). Multiple GPUs are not supported yet.
     }
 
     for (int pciBusId : orderedGpuPciBusIds) {

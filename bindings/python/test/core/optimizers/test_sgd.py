@@ -97,9 +97,6 @@ def test_sgd_rejects_wrong_arity_and_kwargs():
         thor.optimizers.Sgd(network=n, initial_learning_rate=0.1, extra=123)  # extra kw
 
 
-def test_sgd_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
+def test_sgd_is_optimizer_subclass():
     n = _net()
-    assert isinstance(thor.optimizers.Sgd(network=n), Optimizer)
+    assert isinstance(thor.optimizers.Sgd(network=n), thor.optimizers.Optimizer)

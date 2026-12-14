@@ -319,7 +319,7 @@ def test_sparse_categorical_cross_entropy_rejects_negative_ignore_index():
         thor.losses.SparseCategoricalCrossEntropy(n, preds, labels, 10, ignore_index=-1)
 
 
-def _r11c_categorical_ce_ragged_pair(network, *, offsets_dtype=thor.DataType.uint32, prefix="r11c_ce"):
+def _categorical_ce_ragged_pair(network, *, offsets_dtype=thor.DataType.uint32, prefix="ragged_ce"):
     predictions = thor.layers.RaggedNetworkInput(
         network,
         f"{prefix}_predictions",
@@ -339,9 +339,9 @@ def _r11c_categorical_ce_ragged_pair(network, *, offsets_dtype=thor.DataType.uin
 
 
 @pytest.mark.parametrize("offsets_dtype", [thor.DataType.uint32, thor.DataType.uint64])
-def test_categorical_cross_entropy_r11c_constructs_ragged_dense_targets_and_preserves_partition(offsets_dtype):
+def test_categorical_cross_entropy_constructs_ragged_dense_targets_and_preserves_partition(offsets_dtype):
     n = thor.Network(f"test_categorical_ce_r11c_{offsets_dtype}")
-    predictions, labels = _r11c_categorical_ce_ragged_pair(n, offsets_dtype=offsets_dtype)
+    predictions, labels = _categorical_ce_ragged_pair(n, offsets_dtype=offsets_dtype)
     loss = thor.losses.CategoricalCrossEntropy(
         n,
         predictions,
@@ -354,17 +354,17 @@ def test_categorical_cross_entropy_r11c_constructs_ragged_dense_targets_and_pres
     probabilities = loss.get_predictions()
     assert isinstance(probabilities, thor.RaggedTensor)
     assert probabilities != predictions
-    assert probabilities.offsets == predictions.offsets
+    assert probabilities.row_partition_token == predictions.row_partition_token
     assert loss.get_labels() == labels
     assert isinstance(loss.get_raw_loss(), thor.RaggedTensor)
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
     assert loss.get_loss().values.get_dimensions() == [4, 3]
 
 
-def test_categorical_cross_entropy_r11c_rejects_per_output_mixed_inputs_and_different_partition():
-    n = thor.Network("test_categorical_ce_r11c_reject")
-    predictions, labels = _r11c_categorical_ce_ragged_pair(n)
+def test_categorical_cross_entropy_rejects_per_output_mixed_inputs_and_different_partition():
+    n = thor.Network("test_categorical_ce_ragged_reject")
+    predictions, labels = _categorical_ce_ragged_pair(n)
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.CategoricalCrossEntropy(
             n, predictions, labels, reported_loss_shape=thor.losses.LossShape.per_output
@@ -372,7 +372,7 @@ def test_categorical_cross_entropy_r11c_rejects_per_output_mixed_inputs_and_diff
 
     different = thor.layers.RaggedNetworkInput(
         n,
-        "r11c_ce_different",
+        "ragged_ce_different",
         thor.DataType.fp32,
         [3],
         max_values_per_row=4,
@@ -384,13 +384,13 @@ def test_categorical_cross_entropy_r11c_rejects_per_output_mixed_inputs_and_diff
         thor.losses.CategoricalCrossEntropy(n, predictions, _tensor_1d(3))
 
 
-def _r11c1_sparse_ragged_inputs(
+def _sparse_ragged_inputs(
     network,
     *,
     offsets_dtype=thor.DataType.uint32,
     label_dtype=thor.DataType.uint32,
     mask_dtype=thor.DataType.uint8,
-    prefix="r11c1_sparse",
+    prefix="ragged_sparse",
 ):
     predictions = thor.layers.RaggedNetworkInput(
         network,
@@ -418,25 +418,25 @@ def _r11c1_sparse_ragged_inputs(
 
 
 @pytest.mark.parametrize("label_dtype", [thor.DataType.uint8, thor.DataType.uint16, thor.DataType.uint32])
-def test_sparse_categorical_cross_entropy_r11c1_accepts_all_sparse_label_dtypes(label_dtype):
+def test_sparse_categorical_cross_entropy_accepts_all_sparse_label_dtypes(label_dtype):
     n = thor.Network(f"test_sparse_categorical_ce_r11c1_label_{label_dtype}")
-    predictions, labels, mask = _r11c1_sparse_ragged_inputs(n, label_dtype=label_dtype)
+    predictions, labels, mask = _sparse_ragged_inputs(n, label_dtype=label_dtype)
     loss = thor.losses.SparseCategoricalCrossEntropy(n, predictions, labels, 3, mask=mask)
     assert isinstance(loss, thor.losses.SparseCategoricalCrossEntropy)
 
 
 @pytest.mark.parametrize("mask_dtype", [thor.DataType.bool, thor.DataType.uint8, thor.DataType.fp16, thor.DataType.fp32])
-def test_sparse_categorical_cross_entropy_r11c1_accepts_all_mask_dtypes(mask_dtype):
+def test_sparse_categorical_cross_entropy_accepts_all_mask_dtypes(mask_dtype):
     n = thor.Network(f"test_sparse_categorical_ce_r11c1_mask_{mask_dtype}")
-    predictions, labels, mask = _r11c1_sparse_ragged_inputs(n, mask_dtype=mask_dtype)
+    predictions, labels, mask = _sparse_ragged_inputs(n, mask_dtype=mask_dtype)
     loss = thor.losses.SparseCategoricalCrossEntropy(n, predictions, labels, 3, mask=mask)
     assert isinstance(loss, thor.losses.SparseCategoricalCrossEntropy)
 
 
 @pytest.mark.parametrize("offsets_dtype", [thor.DataType.uint32, thor.DataType.uint64])
-def test_sparse_categorical_cross_entropy_r11c1_constructs_ragged_scalar_targets_and_preserves_partition(offsets_dtype):
+def test_sparse_categorical_cross_entropy_constructs_ragged_scalar_targets_and_preserves_partition(offsets_dtype):
     n = thor.Network(f"test_sparse_categorical_ce_r11c1_{offsets_dtype}")
-    predictions, labels, mask = _r11c1_sparse_ragged_inputs(n, offsets_dtype=offsets_dtype)
+    predictions, labels, mask = _sparse_ragged_inputs(n, offsets_dtype=offsets_dtype)
     loss = thor.losses.SparseCategoricalCrossEntropy(
         n,
         predictions,
@@ -453,17 +453,17 @@ def test_sparse_categorical_cross_entropy_r11c1_constructs_ragged_scalar_targets
     probabilities = loss.get_predictions()
     assert isinstance(probabilities, thor.RaggedTensor)
     assert probabilities != predictions
-    assert probabilities.offsets == predictions.offsets
+    assert probabilities.row_partition_token == predictions.row_partition_token
     assert probabilities.values.get_dimensions() == predictions.values.get_dimensions()
     assert loss.get_labels() == labels
     assert isinstance(loss.get_raw_loss(), thor.RaggedTensor)
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
     assert loss.get_loss().values.get_dimensions() == [5]
 
 
-def test_sparse_categorical_cross_entropy_r11c1_accepts_trailing_singleton_labels_and_mask():
-    n = thor.Network("test_sparse_categorical_ce_r11c1_singleton")
+def test_sparse_categorical_cross_entropy_accepts_trailing_singleton_labels_and_mask():
+    n = thor.Network("test_sparse_categorical_ce_ragged_singleton")
     predictions = thor.layers.RaggedNetworkInput(
         n,
         "predictions",
@@ -478,9 +478,9 @@ def test_sparse_categorical_cross_entropy_r11c1_accepts_trailing_singleton_label
 
 
 @pytest.mark.parametrize("shape", ["batch", "per_example", "raw", "none"])
-def test_sparse_categorical_cross_entropy_r11c1_reporting_shapes_construct(shape):
+def test_sparse_categorical_cross_entropy_reporting_shapes_construct(shape):
     n = thor.Network(f"test_sparse_categorical_ce_r11c1_{shape}")
-    predictions, labels, _ = _r11c1_sparse_ragged_inputs(n, prefix=shape)
+    predictions, labels, _ = _sparse_ragged_inputs(n, prefix=shape)
     loss = thor.losses.SparseCategoricalCrossEntropy(
         n,
         predictions,
@@ -499,9 +499,9 @@ def test_sparse_categorical_cross_entropy_r11c1_reporting_shapes_construct(shape
         assert loss.get_loss().get_dimensions() == [1]
 
 
-def test_sparse_categorical_cross_entropy_r11c1_rejects_per_output_mixed_inputs_and_partition_mismatch():
-    n = thor.Network("test_sparse_categorical_ce_r11c1_reject")
-    predictions, labels, _ = _r11c1_sparse_ragged_inputs(n)
+def test_sparse_categorical_cross_entropy_rejects_per_output_mixed_inputs_and_partition_mismatch():
+    n = thor.Network("test_sparse_categorical_ce_ragged_reject")
+    predictions, labels, _ = _sparse_ragged_inputs(n)
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.SparseCategoricalCrossEntropy(
             n,
@@ -529,9 +529,9 @@ def test_sparse_categorical_cross_entropy_r11c1_rejects_per_output_mixed_inputs_
         thor.losses.SparseCategoricalCrossEntropy(n, predictions, labels, 3, mask=dense_mask)
 
 
-def test_sparse_categorical_cross_entropy_r11c1_rejects_bad_scalar_dtype_mask_geometry_and_class_count():
-    n = thor.Network("test_sparse_categorical_ce_r11c1_validation")
-    predictions, labels, _ = _r11c1_sparse_ragged_inputs(n)
+def test_sparse_categorical_cross_entropy_rejects_bad_scalar_dtype_mask_geometry_and_class_count():
+    n = thor.Network("test_sparse_categorical_ce_ragged_validation")
+    predictions, labels, _ = _sparse_ragged_inputs(n)
 
     wrong_label_dtype = thor.layers.RaggedNetworkInput(
         n, "wrong_label_dtype", thor.DataType.fp32, [], partition=predictions

@@ -140,10 +140,8 @@ TEST(UtilityApiLayers, LogicalSliceActiveCountManagedCarrierSuppliesPlacementDes
         .inputTensor(slice.getRaggedFeatureOutput().value())
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(placementBatchSize, initDoneEvents, true);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(placementBatchSize, true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -237,7 +235,7 @@ TEST(UtilityApiLayers, LogicalSliceTransposeChainSaveLoadReplacesPlacementGeomet
         const nlohmann::json& sliceJson = findLayerJson(architecture, "slice");
         const nlohmann::json& transposeJson = findLayerJson(architecture, "transpose");
         for (const nlohmann::json* layerJson : {&sliceJson, &transposeJson}) {
-            EXPECT_EQ(layerJson->at("version").get<std::string>(), "1.1.0");
+            EXPECT_EQ(layerJson->at("version").get<std::string>(), "1.0.0");
             ASSERT_TRUE(layerJson->at("use_ragged").get<bool>());
             expectCanonicalRaggedReference(layerJson->at("ragged_feature_input"), maxValuesPerRow);
             expectCanonicalRaggedReference(layerJson->at("ragged_feature_output"), maxValuesPerRow);
@@ -283,10 +281,8 @@ TEST(UtilityApiLayers, LogicalSliceTransposeChainSaveLoadReplacesPlacementGeomet
         EXPECT_EQ(loadedTranspose->getRaggedFeatureOutput()->getValuesDimensions(), (std::vector<uint64_t>{4, 3, 2}));
 
         const nlohmann::json architectureBeforePlacement = loaded.architectureJson();
-        std::vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        std::shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         const uint64_t expectedCapacity = static_cast<uint64_t>(placementBatchSize) * maxValuesPerRow;
         Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
@@ -347,12 +343,12 @@ TEST(UtilityApiLayers, LogicalSliceTransposeChainSaveLoadReplacesPlacementGeomet
     std::filesystem::remove_all(archive);
 }
 
-TEST(UtilityApiLayers, HistoricalSliceTransposeReadersDiscardPackedGeometryAndPlaceAtTwoBatches) {
+TEST(UtilityApiLayers, SliceTransposeArchiveLoadsLogicalAndPlacesAtTwoBatches) {
     constexpr uint64_t m = 4;
-    const std::string networkName = "historical_slice_transpose_reconstruction";
+    const std::string networkName = "slice_transpose_reconstruction";
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
     const std::filesystem::path archive = std::filesystem::temp_directory_path() /
-                                          ("thor_historical_slice_transpose_" + std::to_string(nonce));
+                                          ("thor_slice_transpose_" + std::to_string(nonce));
     std::filesystem::remove_all(archive);
 
     Api::Network network(networkName);
@@ -368,36 +364,8 @@ TEST(UtilityApiLayers, HistoricalSliceTransposeReadersDiscardPackedGeometryAndPl
     (void)Api::RaggedNetworkOutput::Builder().network(network).name("result")
         .inputTensor(transpose.getRaggedFeatureOutput().value()).build();
 
-    nlohmann::json oldArtifact = network.architectureJson();
-    uint32_t changed = 0;
-    for (auto& layerJson : oldArtifact.at("layers")) {
-        const std::string layerType = layerJson.at("layer_type").get<std::string>();
-        if (layerType == "slice" || layerType == "transpose") {
-            layerJson["version"] = "1.0.0";
-            for (const char* key : {"ragged_feature_input", "ragged_feature_output"}) {
-                auto& reference = layerJson.at(key);
-                reference.erase("layer_ragged_reference_version");
-                reference.erase("geometry_mode");
-                reference.erase("max_values_per_row");
-                reference["batch_size"] = 91; // Ignored obsolete metadata.
-                reference["max_total_values"] = 999;
-                reference["values"]["dimensions"][0] = 12; // Old physical [B*M].
-                reference["offsets"]["dimensions"][0] = 4;
-            }
-            layerJson["feature_input"]["dimensions"][0] = 12;
-            layerJson["feature_output"]["dimensions"][0] = 12;
-            ++changed;
-        } else if (layerType == "network_input") {
-            const std::string name = layerJson.at("name").get<std::string>();
-            if (name != "tokens.values" && name != "__thor_row_partition.tokens") continue;
-            const uint64_t physicalLeading = name == "tokens.values" ? 12 : 4;
-            layerJson["dimensions"][0] = physicalLeading;
-            for (const char* key : {"feature_input", "feature_output"})
-                layerJson[key]["dimensions"][0] = physicalLeading;
-        }
-    }
-    ASSERT_EQ(changed, 2u);
-    const std::string encoded = oldArtifact.dump(4);
+    const nlohmann::json saved = network.architectureJson();
+    const std::string encoded = saved.dump(4);
     Impl::Tensor bytes(cpuPlacement, Impl::TensorDescriptor(Api::DataType::UINT8, {encoded.size()}));
     std::memcpy(bytes.getMemPtr<void>(), encoded.data(), encoded.size());
     thor_file::TarWriter writer(networkName);
@@ -421,10 +389,8 @@ TEST(UtilityApiLayers, HistoricalSliceTransposeReadersDiscardPackedGeometryAndPl
                   loadedTranspose->getRaggedFeatureOutput()->getRowPartitionToken());
         EXPECT_EQ(loadedTranspose->getRaggedFeatureOutput()->getDescriptorForPlacement(b).getValuesDimensions(),
                   (std::vector<uint64_t>{b * m, 3, 2}));
-        std::vector<Event> events;
-        auto placed = loaded.place(b, events, true);
+        auto placed = loaded.place(b, true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : events) event.synchronize();
     }
     std::filesystem::remove_all(archive);
 }

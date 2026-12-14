@@ -2,6 +2,7 @@
 
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/ScopedGpu.h"
+#include "Utilities/CudaDriver/LoadedCudaModule.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -15,6 +16,11 @@
 #include <vector>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 
@@ -59,7 +65,7 @@ void requireGpuSpan(const TensorSpan& span, int device_num, DataType dtype, uint
 
 // A compiled and loaded module and what the device says of its kernel; unloaded with the last kernel using it.
 struct DirectConv1dModule {
-    CUmodule module = nullptr;
+    LoadedCudaModule module;
     CUfunction function = nullptr;
     uint32_t registers_per_thread = 0;
     uint32_t natural_blocks_per_sm = 0;
@@ -68,14 +74,6 @@ struct DirectConv1dModule {
     DirectConv1dModule() = default;
     DirectConv1dModule(const DirectConv1dModule&) = delete;
     DirectConv1dModule& operator=(const DirectConv1dModule&) = delete;
-    ~DirectConv1dModule() {
-        if (module != nullptr) {
-            try {
-                CU_CHECK(cuModuleUnload(module));
-            } catch (...) {
-            }
-        }
-    }
 };
 
 namespace {
@@ -93,6 +91,48 @@ std::mutex module_cache_mutex;
 std::unordered_map<std::string, std::weak_ptr<const DirectConv1dModule>>& moduleCache() {
     static auto* cache = new std::unordered_map<std::string, std::weak_ptr<const DirectConv1dModule>>();  // never destroyed
     return *cache;
+}
+
+// THOR_DIRECT_CONV1D_KERNEL_DUMP=<directory>: every kernel this file compiles is written there as it is loaded, its
+// device code (<kernel>.<hash of what it was compiled from>.cubin, which cuobjdump -sass lists) beside its source
+// (.cu) and what the device holds of it (.occupancy: registers a thread, blocks an SM, SMs, threads a block).
+// benchmarks/conv1d_kernel_sass.py turns the directory into SASS listings and a summary. For reading what the compiler
+// made of a kernel; nothing else reads the files.
+// The files' path without its suffix, with the directory made; empty when the variable is not set.
+std::string kernelDumpStem(const std::string& kernel_name, const std::string& key) {
+    const char* directory = std::getenv("THOR_DIRECT_CONV1D_KERNEL_DUMP");
+    if (directory == nullptr || directory[0] == '\0') return {};
+    std::filesystem::create_directories(directory);
+    char hash[17];
+    std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(std::hash<std::string>{}(key)));
+    return (std::filesystem::path(directory) / (kernel_name + "." + hash)).string();
+}
+
+void writeKernelDump(const std::string& path, const char* data, size_t bytes) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(data, static_cast<std::streamsize>(bytes));
+    file.close();
+    if (!file) throw std::runtime_error("Direct conv1d: could not write " + path + " (THOR_DIRECT_CONV1D_KERNEL_DUMP).");
+}
+
+void dumpKernel(const std::string& kernel_name, const std::string& key, const std::string& source, const std::vector<char>& cubin) {
+    const std::string stem = kernelDumpStem(kernel_name, key);
+    if (stem.empty()) return;
+    writeKernelDump(stem + ".cubin", cubin.data(), cubin.size());
+    writeKernelDump(stem + ".cu", source.data(), source.size());
+}
+
+void dumpOccupancy(const std::string& kernel_name,
+                   const std::string& key,
+                   int registers,
+                   int blocks_per_sm,
+                   int sm_count,
+                   uint32_t threads_per_block) {
+    const std::string stem = kernelDumpStem(kernel_name, key);
+    if (stem.empty()) return;
+    const std::string text = "registers=" + std::to_string(registers) + "\nblocks_per_sm=" + std::to_string(blocks_per_sm) +
+                             "\nsm_count=" + std::to_string(sm_count) + "\nthreads_per_block=" + std::to_string(threads_per_block) + "\n";
+    writeKernelDump(stem + ".occupancy", text.data(), text.size());
 }
 
 std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
@@ -122,11 +162,12 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
     const EquationSignature sig = FusedEquation::buildSignature(tensor_inputs, device_num, /*use_fast_math=*/false);
     const std::vector<char> ltoir = EquationCompiler::compileToLtoIr(source, kernel_name, sig);
     const std::vector<char> cubin = EquationCompiler::linkToCubin(ltoir, sig);
+    dumpKernel(kernel_name, key, source, cubin);
     {
         // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
         ScopedGpuModuleLoadMeasurement module_load_measurement;
-        CU_CHECK(cuModuleLoadData(&loaded->module, cubin.data()));
-        CU_CHECK(cuModuleGetFunction(&loaded->function, loaded->module, kernel_name.c_str()));
+        loaded->module = LoadedCudaModule::load(cubin, device_num);
+        loaded->function = loaded->module.function(kernel_name.c_str());
     }
     int registers = 0;
     CU_CHECK(cuFuncGetAttribute(&registers, CU_FUNC_ATTRIBUTE_NUM_REGS, loaded->function));
@@ -135,6 +176,7 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
     CU_CHECK(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, loaded->function, static_cast<int>(threads_per_block), 0));
     cudaDeviceProp properties{};
     CUDA_CHECK(cudaGetDeviceProperties(&properties, device_num));
+    dumpOccupancy(kernel_name, key, registers, blocks_per_sm, properties.multiProcessorCount, threads_per_block);
     if (blocks_per_sm <= 0 || properties.multiProcessorCount <= 0)
         throw NoResidentBlocks("Direct conv1d: the occupancy query returned no resident blocks (" + std::to_string(registers) +
                                " registers a thread, blocks of " + std::to_string(threads_per_block) + ").");
@@ -176,6 +218,23 @@ DirectConv1dKernel compileKernel(const std::string& source,
 void unloadKernel(DirectConv1dKernel& kernel) {
     kernel.module.reset();
     kernel.function = nullptr;
+}
+
+// The kernel in blocks of `threads` threads, for a kernel whose threads find their work from blockIdx * blockDim +
+// threadIdx alone: the blocks of that size an SM holds, by the driver, and no cap (capBlocksPerSm) from the size
+// before. A size no block of fits leaves the kernel as it was and returns false.
+bool setKernelThreadsPerBlock(DirectConv1dKernel& kernel, uint32_t threads, int device_num) {
+    ScopedGpu scoped(device_num);
+    int blocks = 0;
+    if (CudaDriverApi::instance().cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel.function, static_cast<int>(threads), 0) !=
+            CUDA_SUCCESS ||
+        blocks <= 0)
+        return false;
+    kernel.dynamic_shared_bytes = 0;  // a cap was for the size before
+    kernel.threads_per_block = threads;
+    kernel.natural_blocks_per_sm = kernel.blocks_per_sm = static_cast<uint32_t>(blocks);
+    kernel.resident_blocks = static_cast<uint64_t>(kernel.blocks_per_sm) * kernel.sm_count;
+    return true;
 }
 
 // Limits the kernel to at most max_blocks_per_sm resident blocks on an SM (0: no limit) by having launches give each
@@ -413,6 +472,20 @@ void launchByTap(const DirectConv1dKernel& kernel, const void* filter_pointer, v
 }
 
 }  // namespace
+
+DirectConv1dKernel compileDirectKernel(const std::string& source,
+                                       const std::string& kernel_name,
+                                       uint32_t tensor_inputs,
+                                       int device_num,
+                                       uint32_t threads_per_block) {
+    return compileKernel(source, kernel_name, tensor_inputs, device_num, threads_per_block);
+}
+
+void releaseDirectKernel(DirectConv1dKernel& kernel) { unloadKernel(kernel); }
+
+void requireDirectKernelTensor(const Tensor& tensor, int device_num, DataType dtype, uint64_t min_elements, const char* what) {
+    requireGpuTensor(tensor, device_num, dtype, min_elements, what);
+}
 
 RaggedDirectConv1dForward::RaggedDirectConv1dForward(const DirectConv1d::RaggedForwardSpec& spec, int device_num)
     : spec_(spec),
@@ -1235,6 +1308,311 @@ void DenseDirectConv1dForward::run(const Tensor& x,
     ScopedGpu scoped(device_num_);
     CU_CHECK(cuLaunchKernel(kernel_.function, launch.grid_blocks, 1, 1, kThreadsPerBlock, 1, 1, kernel_.dynamic_shared_bytes, stream, arguments,
                             nullptr));
+}
+
+ChannelsLastDirectConv1dForward::ChannelsLastDirectConv1dForward(const DirectConv1d::ChannelsLastForwardSpec& spec, int device_num)
+    : spec_(spec),
+      source_(DirectConv1d::emitChannelsLastForward(spec)),
+      device_num_(device_num),
+      kernel_(compileKernel(source_.source, source_.kernel_name, static_cast<uint32_t>(2 + spec_.epilogue.channel_operands.size()),
+                            device_num)) {
+    // A strand that leaves an SM one block of kThreadsPerBlock runs in smaller blocks: more strands an SM.
+    if (kernel_.natural_blocks_per_sm == 1) (void)setKernelThreadsPerBlock(kernel_, kSmallBlockThreads, device_num_);
+}
+
+ChannelsLastDirectConv1dForward::~ChannelsLastDirectConv1dForward() { unloadKernel(kernel_); }
+
+void ChannelsLastDirectConv1dForward::setMinValuesPerLane(uint32_t values) { min_values_per_lane_ = values; }
+
+void ChannelsLastDirectConv1dForward::setMaxBlocksPerSm(uint32_t blocks) { capBlocksPerSm(kernel_, blocks, device_num_); }
+
+void ChannelsLastDirectConv1dForward::setThreadsPerBlock(uint32_t threads) {
+    if (threads == 0 || threads % 32 != 0 || threads > 1024)
+        throw std::invalid_argument("Direct conv1d: a block is whole warps, at most 1024 threads.");
+    if (!setKernelThreadsPerBlock(kernel_, threads, device_num_))
+        throw std::invalid_argument("Direct conv1d: the device holds no block of " + std::to_string(threads) + " threads of this kernel.");
+}
+
+DirectConv1dTuning ChannelsLastDirectConv1dForward::tuneBlocksPerSm(const std::function<void()>& run, Stream& stream, double min_gain) {
+    return tuneCap(kernel_, device_num_, run, stream, min_gain);
+}
+
+void ChannelsLastDirectConv1dForward::setResidentGridMultiple(double multiple) {
+    requireGridMultiple(multiple);
+    resident_grid_multiple_ = multiple;
+}
+
+ChannelsLastDirectConv1dForward::Launch ChannelsLastDirectConv1dForward::launchFor(uint64_t active_rows) const {
+    Launch launch;
+    if (active_rows == 0) return launch;
+    const uint64_t phase_steps = source_.walk.phase_steps;
+    if (active_rows > (1ULL << 62) / (source_.walk.phases * phase_steps)) throw std::invalid_argument("Direct conv1d: too many active elements.");
+    // The lane length of an even split of every phase's steps (each as long as the longest), a pass at least; then a
+    // lane is that many steps of one phase of one row.
+    const Launch even = layoutLaunch(active_rows * source_.walk.phases * phase_steps, source_.lane_slots, kernel_, min_values_per_lane_,
+                                     resident_grid_multiple_,
+                                     std::max<uint32_t>(RaggedDirectConv1dForward::kDefaultMinValuesPerLane, source_.values_per_step));
+    uint64_t steps = std::max<uint64_t>(1, std::min<uint64_t>(even.values_per_lane, phase_steps));
+    // The rule's lanes stay within the block budget and end with a pass; a set lane length is taken as it is.
+    if (min_values_per_lane_ == 0) steps = DirectConv1d::channelsLastLaneSteps(phase_steps, steps, steps, source_.values_per_step, 0);
+    const uint64_t segments = phase_steps / steps + (phase_steps % steps != 0);
+    if (active_rows > (1ULL << 62) / (source_.walk.phases * segments) ||
+        active_rows * source_.walk.phases * segments > (1ULL << 62) / source_.lane_slots)
+        throw std::invalid_argument("Direct conv1d: the launch needs too many threads.");
+    launch.values_per_lane = static_cast<uint32_t>(steps);
+    launch.lanes = active_rows * source_.walk.phases * segments;
+    const uint64_t threads = launch.lanes * source_.lane_slots;
+    const uint64_t blocks = threads / kernel_.threads_per_block + (threads % kernel_.threads_per_block != 0);
+    if (blocks > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        throw std::invalid_argument("Direct conv1d: the launch needs more than 2^31 blocks.");
+    launch.grid_blocks = static_cast<uint32_t>(blocks);
+    return launch;
+}
+
+void ChannelsLastDirectConv1dForward::run(const Tensor& x,
+                                          const Tensor& filter,
+                                          const std::vector<Tensor>& channel_operands,
+                                          Tensor& y,
+                                          uint64_t active_rows,
+                                          Stream& stream) const {
+    if (active_rows == 0) return;
+    if (active_rows >= std::numeric_limits<uint32_t>::max()) throw std::invalid_argument("Direct conv1d: too many batch items.");
+    if (active_rows > (1ULL << 62) / (spec_.channels * std::max(spec_.input_width, spec_.output_width)))
+        throw std::invalid_argument("Direct conv1d: too many active elements.");
+    if (channel_operands.size() != spec_.epilogue.channel_operands.size())
+        throw std::invalid_argument("Direct conv1d: wrong number of epilogue channel operands.");
+    requireGpuTensor(x, device_num_, spec_.input_dtype, active_rows * spec_.input_width * spec_.channels, "x");
+    requireGpuTensor(y, device_num_, spec_.output_dtype, active_rows * spec_.output_width * spec_.channels, "y");
+    requireGpuTensor(filter, device_num_, spec_.filter_dtype, spec_.channels * spec_.kernel_width, "filter");
+    for (size_t i = 0; i < channel_operands.size(); ++i)
+        requireGpuTensor(channel_operands[i], device_num_, spec_.epilogue.channel_operands[i], spec_.channels, "channel operand");
+    // Packets are loaded and stored at multiples of their size from the tensor's start.
+    if (!x.isAligned(source_.input_packet_bytes) || !y.isAligned(source_.output_packet_bytes))
+        throw std::invalid_argument("Direct conv1d: x and y must be aligned to their packet size.");
+    if (stream.getGpuNum() != device_num_) throw std::invalid_argument("Direct conv1d: the stream is on another GPU.");
+
+    const Launch launch = launchFor(active_rows);
+
+    const void* x_pointer = x.getMemPtr<void>();
+    const void* filter_pointer = filter.getMemPtr<void>();
+    void* y_pointer = y.getMemPtr<void>();
+    constexpr size_t kMaxOperands = 8;
+    if (channel_operands.size() > kMaxOperands) throw std::invalid_argument("Direct conv1d: at most 8 epilogue channel operands.");
+    const void* operand_pointers[kMaxOperands];
+    unsigned int rows_argument = static_cast<unsigned int>(active_rows);
+    unsigned int steps_argument = launch.values_per_lane;
+
+    void* arguments[5 + kMaxOperands];
+    size_t count = 0;
+    arguments[count++] = &x_pointer;
+    arguments[count++] = &filter_pointer;
+    for (size_t i = 0; i < channel_operands.size(); ++i) {
+        operand_pointers[i] = channel_operands[i].getMemPtr<void>();
+        arguments[count++] = &operand_pointers[i];
+    }
+    arguments[count++] = &y_pointer;
+    arguments[count++] = &rows_argument;
+    arguments[count++] = &steps_argument;
+
+    ScopedGpu scoped(device_num_);
+    CU_CHECK(cuLaunchKernel(kernel_.function, launch.grid_blocks, 1, 1, kernel_.threads_per_block, 1, 1, kernel_.dynamic_shared_bytes, stream, arguments,
+                            nullptr));
+}
+
+ChannelsLastDirectConv1dBackward::ChannelsLastDirectConv1dBackward(const DirectConv1d::ChannelsLastBackwardSpec& spec, int device_num)
+    : spec_(spec),
+      source_(DirectConv1d::emitChannelsLastBackward(spec)),
+      device_num_(device_num),
+      launch_blocks_per_sm_(source_.launch_blocks_per_sm) {
+    kernel_ = compileKernel(source_.source, source_.kernel_name, static_cast<uint32_t>(3 + spec_.forward.epilogue.channel_operands.size()),
+                            device_num);
+    if (!source_.finish_source.empty()) {
+        try {
+            finish_ = compileKernel(source_.finish_source, source_.finish_kernel_name, 1, device_num);
+        } catch (...) {
+            unloadKernel(kernel_);
+            throw;
+        }
+    }
+}
+
+ChannelsLastDirectConv1dBackward::~ChannelsLastDirectConv1dBackward() {
+    unloadKernel(kernel_);
+    unloadKernel(finish_);
+}
+
+void ChannelsLastDirectConv1dBackward::setMinValuesPerLane(uint32_t values) { min_values_per_lane_ = values; }
+
+void ChannelsLastDirectConv1dBackward::setMaxBlocksPerSm(uint32_t blocks) { capBlocksPerSm(kernel_, blocks, device_num_); }
+
+DirectConv1dTuning ChannelsLastDirectConv1dBackward::tuneBlocksPerSm(const std::function<void()>& run, Stream& stream, double min_gain) {
+    return tuneCap(kernel_, device_num_, run, stream, min_gain);
+}
+
+void ChannelsLastDirectConv1dBackward::setResidentGridMultiple(double multiple) {
+    requireGridMultiple(multiple);
+    resident_grid_multiple_ = multiple;
+}
+
+void ChannelsLastDirectConv1dBackward::setLaunchBlocksPerSm(uint32_t blocks) { launch_blocks_per_sm_ = blocks; }
+
+ChannelsLastDirectConv1dBackward::Launch ChannelsLastDirectConv1dBackward::launchFor(uint64_t active_rows) const {
+    Launch launch;
+    if (active_rows == 0) return launch;
+    const uint64_t phase_steps = source_.steps.steps;
+    if (active_rows > (1ULL << 62) / (source_.phases * phase_steps)) throw std::invalid_argument("Direct conv1d: too many active elements.");
+    // The lane length of an even split of every step; then a lane is that many steps of one phase of one row.
+    const uint64_t active_steps = active_rows * source_.phases * phase_steps;
+    const uint32_t floor_steps = std::max(RaggedDirectConv1dForward::kDefaultMinValuesPerLane, source_.values_per_pass);
+    const Launch even = layoutLaunch(active_steps, source_.lane_slots, kernel_, min_values_per_lane_, resident_grid_multiple_, floor_steps);
+    uint64_t steps = std::max<uint64_t>(1, std::min<uint64_t>(even.values_per_lane, phase_steps));
+    // The rule's lanes stay within the block budget, are those of the blocks an SM the launch means to fill where those
+    // are fewer (whole lanes to a run: DirectConv1d::channelsLastPreferredLane), and end with a pass; a set lane length
+    // is taken as it is.
+    if (min_values_per_lane_ == 0) {
+        uint64_t preferred = steps;
+        const uint64_t budget_blocks =
+            std::max<uint64_t>(1, static_cast<uint64_t>(std::llround(static_cast<double>(kernel_.resident_blocks) * resident_grid_multiple_)));
+        const uint64_t meant_blocks = static_cast<uint64_t>(kernel_.sm_count) * launch_blocks_per_sm_;
+        if (meant_blocks != 0 && meant_blocks < budget_blocks) {
+            const uint64_t meant_lanes = std::max<uint64_t>(1, meant_blocks * kernel_.threads_per_block / source_.lane_slots);
+            preferred = DirectConv1d::channelsLastPreferredLane(phase_steps, active_rows * source_.phases, meant_lanes);
+        }
+        steps = DirectConv1d::channelsLastLaneSteps(phase_steps, steps, preferred, source_.values_per_pass, source_.warm_up_steps);
+    }
+    const uint64_t segments = phase_steps / steps + (phase_steps % steps != 0);
+    if (active_rows > (1ULL << 62) / (source_.phases * segments) ||
+        active_rows * source_.phases * segments > (1ULL << 62) / source_.lane_slots)
+        throw std::invalid_argument("Direct conv1d: the launch needs too many threads.");
+    launch.values_per_lane = static_cast<uint32_t>(steps);
+    launch.lanes = active_rows * source_.phases * segments;
+    const uint64_t threads = launch.lanes * source_.lane_slots;
+    const uint64_t blocks = threads / kThreadsPerBlock + (threads % kThreadsPerBlock != 0);
+    if (blocks > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()))
+        throw std::invalid_argument("Direct conv1d: the launch needs more than 2^31 blocks.");
+    launch.grid_blocks = static_cast<uint32_t>(blocks);
+    return launch;
+}
+
+uint64_t ChannelsLastDirectConv1dBackward::sumSets(uint64_t active_rows) const {
+    if (!spec_.filter_gradient || active_rows == 0) return 0;
+    const uint64_t lanes = launchFor(active_rows).lanes;
+    return lanes / source_.lanes_per_sum + (lanes % source_.lanes_per_sum != 0);
+}
+
+bool ChannelsLastDirectConv1dBackward::needsFinish(uint64_t active_rows) const {
+    // A strand's channels are its own: one set has every term of dW and dBias, and the main kernel stores them.
+    return sumSets(active_rows) > 1;
+}
+
+uint64_t ChannelsLastDirectConv1dBackward::scratchElements(uint64_t active_rows) const {
+    const uint64_t sets = sumSets(active_rows);
+    if (sets <= 1) return 0;
+    if (sets > (1ULL << 62) / source_.scratch_values_per_sum) throw std::invalid_argument("Direct conv1d: the launch needs too much scratch.");
+    return sets * source_.scratch_values_per_sum;
+}
+
+void ChannelsLastDirectConv1dBackward::run(const Tensor& x,
+                                           const Tensor& dy,
+                                           const Tensor& filter,
+                                           const std::vector<Tensor>& channel_operands,
+                                           Tensor& dx,
+                                           Tensor& dw,
+                                           Tensor& dbias,
+                                           Tensor& scratch,
+                                           uint64_t active_rows,
+                                           Stream& stream) const {
+    if (active_rows == 0) return;
+    const DirectConv1d::ChannelsLastForwardSpec& forward = spec_.forward;
+    if (active_rows >= std::numeric_limits<uint32_t>::max()) throw std::invalid_argument("Direct conv1d: too many batch items.");
+    if (active_rows > (1ULL << 62) / (forward.channels * std::max(forward.input_width, forward.output_width)))
+        throw std::invalid_argument("Direct conv1d: too many active elements.");
+    if (channel_operands.size() != forward.epilogue.channel_operands.size())
+        throw std::invalid_argument("Direct conv1d: wrong number of epilogue channel operands.");
+    const uint64_t input_elements = active_rows * forward.input_width * forward.channels;
+    requireGpuTensor(x, device_num_, forward.input_dtype, input_elements, "x");
+    requireGpuTensor(dy, device_num_, forward.output_dtype, active_rows * forward.output_width * forward.channels, "dy");
+    requireGpuTensor(filter, device_num_, forward.filter_dtype, forward.channels * forward.kernel_width, "filter");
+    for (size_t i = 0; i < channel_operands.size(); ++i)
+        requireGpuTensor(channel_operands[i], device_num_, forward.epilogue.channel_operands[i], forward.channels, "channel operand");
+    // Packets are loaded and stored at multiples of their size from the tensor's start.
+    if (!x.isAligned(source_.input_packet_bytes) || !dy.isAligned(source_.output_packet_bytes))
+        throw std::invalid_argument("Direct conv1d: x and dy must be aligned to their packet size.");
+    if (spec_.input_gradient) {
+        requireGpuTensor(dx, device_num_, forward.input_dtype, input_elements, "dx");
+        if (!dx.isAligned(source_.input_packet_bytes)) throw std::invalid_argument("Direct conv1d: dx must be aligned to its packet size.");
+    }
+    const Launch launch = launchFor(active_rows);
+    const uint64_t sets = spec_.filter_gradient ? launch.lanes / source_.lanes_per_sum + (launch.lanes % source_.lanes_per_sum != 0) : 0;
+    const bool finish_needed = sets > 1;
+    if (sets > std::numeric_limits<uint32_t>::max()) throw std::invalid_argument("Direct conv1d: the launch has too many sets of sums.");
+    if (spec_.filter_gradient) {
+        requireGpuTensor(dw, device_num_, spec_.filter_gradient_dtype, forward.channels * forward.kernel_width, "dw");
+        if (source_.bias_gradient) requireGpuTensor(dbias, device_num_, spec_.bias_gradient_dtype, forward.channels, "dbias");
+    }
+    if (finish_needed) {
+        requireGpuTensor(scratch, device_num_, DataType::FP32, sets * source_.scratch_values_per_sum, "scratch");
+        if (!scratch.isAligned(16)) throw std::invalid_argument("Direct conv1d: scratch must be 16-byte aligned.");
+    }
+    if (stream.getGpuNum() != device_num_) throw std::invalid_argument("Direct conv1d: the stream is on another GPU.");
+
+    const void* x_pointer = x.getMemPtr<void>();
+    const void* dy_pointer = dy.getMemPtr<void>();
+    const void* filter_pointer = filter.getMemPtr<void>();
+    void* dx_pointer = spec_.input_gradient ? dx.getMemPtr<void>() : nullptr;
+    void* scratch_pointer = finish_needed ? scratch.getMemPtr<void>() : nullptr;
+    void* dw_pointer = spec_.filter_gradient ? dw.getMemPtr<void>() : nullptr;
+    void* dbias_pointer = source_.bias_gradient ? dbias.getMemPtr<void>() : nullptr;
+    constexpr size_t kMaxOperands = 8;
+    if (channel_operands.size() > kMaxOperands) throw std::invalid_argument("Direct conv1d: at most 8 epilogue channel operands.");
+    const void* operand_pointers[kMaxOperands];
+    unsigned int rows_argument = static_cast<unsigned int>(active_rows);
+    unsigned int steps_argument = launch.values_per_lane;
+
+    void* arguments[9 + kMaxOperands];
+    size_t count = 0;
+    arguments[count++] = &x_pointer;
+    arguments[count++] = &dy_pointer;
+    arguments[count++] = &filter_pointer;
+    for (size_t i = 0; i < channel_operands.size(); ++i) {
+        operand_pointers[i] = channel_operands[i].getMemPtr<void>();
+        arguments[count++] = &operand_pointers[i];
+    }
+    arguments[count++] = &dx_pointer;
+    arguments[count++] = &scratch_pointer;
+    arguments[count++] = &dw_pointer;
+    arguments[count++] = &dbias_pointer;
+    arguments[count++] = &rows_argument;
+    arguments[count++] = &steps_argument;
+
+    ScopedGpu scoped(device_num_);
+    CU_CHECK(cuLaunchKernel(kernel_.function, launch.grid_blocks, 1, 1, kThreadsPerBlock, 1, 1, kernel_.dynamic_shared_bytes, stream, arguments,
+                            nullptr));
+    if (finish_needed) launchFinish(scratch_pointer, dw_pointer, dbias_pointer, sets, stream);
+}
+
+void ChannelsLastDirectConv1dBackward::finish(const Tensor& scratch, Tensor& dw, Tensor& dbias, uint64_t active_rows, Stream& stream) const {
+    if (!needsFinish(active_rows)) throw std::invalid_argument("Direct conv1d: this launch has no finish.");
+    const DirectConv1d::ChannelsLastForwardSpec& forward = spec_.forward;
+    const uint64_t sets = sumSets(active_rows);
+    requireGpuTensor(dw, device_num_, spec_.filter_gradient_dtype, forward.channels * forward.kernel_width, "dw");
+    if (source_.bias_gradient) requireGpuTensor(dbias, device_num_, spec_.bias_gradient_dtype, forward.channels, "dbias");
+    requireGpuTensor(scratch, device_num_, DataType::FP32, sets * source_.scratch_values_per_sum, "scratch");
+    if (!scratch.isAligned(16)) throw std::invalid_argument("Direct conv1d: scratch must be 16-byte aligned.");
+    if (stream.getGpuNum() != device_num_) throw std::invalid_argument("Direct conv1d: the stream is on another GPU.");
+    ScopedGpu scoped(device_num_);
+    launchFinish(scratch.getMemPtr<void>(), dw.getMemPtr<void>(), source_.bias_gradient ? dbias.getMemPtr<void>() : nullptr, sets, stream);
+}
+
+// The finish adds the sets in order; the emitter says how many threads it takes (DirectConv1d::ChannelsLastBackwardSpec).
+// The caller has made the device current.
+void ChannelsLastDirectConv1dBackward::launchFinish(const void* scratch_pointer, void* dw_pointer, void* dbias_pointer, uint64_t sets,
+                                                    Stream& stream) const {
+    unsigned int sets_argument = static_cast<unsigned int>(sets);
+    void* arguments[] = {&scratch_pointer, &dw_pointer, &dbias_pointer, &sets_argument};
+    const uint64_t blocks = source_.finish_threads / kThreadsPerBlock + (source_.finish_threads % kThreadsPerBlock != 0);
+    if (blocks > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) throw std::invalid_argument("Direct conv1d: the finish has too many blocks.");
+    CU_CHECK(cuLaunchKernel(finish_.function, static_cast<uint32_t>(blocks), 1, 1, kThreadsPerBlock, 1, 1, 0, stream, arguments, nullptr));
 }
 
 DenseDirectConv1dBackward::DenseDirectConv1dBackward(const DirectConv1d::DenseBackwardSpec& spec, int device_num)

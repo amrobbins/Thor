@@ -24,7 +24,6 @@ constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateLabelsDType(DataType dtype) {
     ThorImplementation::RegressionLossDType::validateLabelsDType("QuantileLoss", dtype);
@@ -55,17 +54,25 @@ vector<uint64_t> raggedPackedScalarWeightBroadcastDimensions(const vector<uint64
     return dimensions;
 }
 
+// q * error above zero, (q - 1) * error below it, and a constant 0 at a tie, so the gradient there is 0.
+ThorImplementation::Expression pinball(const ThorImplementation::Expression& error,
+                                       const ThorImplementation::Expression& underPredictionLoss,
+                                       const ThorImplementation::Expression& overPredictionLoss) {
+    ThorImplementation::Expression zero(0.0);
+    return ThorImplementation::Expression::where(
+        error > zero, underPredictionLoss, ThorImplementation::Expression::where(error < zero, overPredictionLoss, zero));
+}
+
 ThorImplementation::DynamicExpression makeQuantileLossExpression(DataType lossDataType, float quantile) {
     ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
     ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
     ThorImplementation::Expression q(quantile);
     ThorImplementation::Expression qMinusOne(quantile - 1.0f);
     ThorImplementation::Expression error = labels - predictions;
     ThorImplementation::Expression overPredictionLoss = qMinusOne * error;
     ThorImplementation::Expression underPredictionLoss = q * error;
     ThorImplementation::Expression loss =
-        ThorImplementation::Expression::where(error > zero, underPredictionLoss, overPredictionLoss).withOutputDType(lossDataType);
+        pinball(error, underPredictionLoss, overPredictionLoss).withOutputDType(lossDataType);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
@@ -81,66 +88,16 @@ ThorImplementation::DynamicExpression makeWeightedQuantileLossExpression(
         exampleWeights = exampleWeights.reshape(
             raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
     }
-    ThorImplementation::Expression zero(0.0);
     ThorImplementation::Expression q(quantile);
     ThorImplementation::Expression qMinusOne(quantile - 1.0f);
     ThorImplementation::Expression error = labels - predictions;
     ThorImplementation::Expression overPredictionLoss = qMinusOne * error;
     ThorImplementation::Expression underPredictionLoss = q * error;
     ThorImplementation::Expression loss =
-        (ThorImplementation::Expression::where(error > zero, underPredictionLoss, overPredictionLoss) * exampleWeights)
+        (pinball(error, underPredictionLoss, overPredictionLoss) * exampleWeights)
             .withOutputDType(lossDataType);
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeQuantileGradientExpression(DataType predictionsDataType, float quantile) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression underPredictionGradient(-quantile);
-    ThorImplementation::Expression overPredictionGradient(1.0f - quantile);
-    ThorImplementation::Expression error = labels - predictions;
-    ThorImplementation::Expression subgradient = ThorImplementation::Expression::where(
-        error > zero,
-        underPredictionGradient,
-        ThorImplementation::Expression::where(error < zero, overPredictionGradient, zero));
-    ThorImplementation::Expression gradient =
-        (subgradient * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeWeightedQuantileGradientExpression(
-    DataType predictionsDataType, float quantile, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression exampleWeights =
-        ThorImplementation::Expression::input(kExampleWeightsName, DataType::FP32, DataType::FP32);
-    if (raggedPredictionValueDimensions.has_value()) {
-        exampleWeights = exampleWeights.reshape(
-            raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
-    }
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression negativeQ(-quantile);
-    ThorImplementation::Expression oneMinusQ(1.0f - quantile);
-    ThorImplementation::Expression error = labels - predictions;
-    ThorImplementation::Expression subgradient =
-        ThorImplementation::Expression::where(error > zero,
-                                             negativeQ,
-                                             ThorImplementation::Expression::where(error < zero, oneMinusQ, zero));
-    ThorImplementation::Expression gradient =
-        (subgradient * exampleWeights * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -163,7 +120,6 @@ void QuantileLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
@@ -183,12 +139,11 @@ void QuantileLoss::buildSupportLayersAndAddToNetwork() {
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
             rawBuilder.lossExpression(makeWeightedQuantileLossExpression(lossDataType, quantile, predictionValueDimensions))
-                .gradientExpression(makeWeightedQuantileGradientExpression(predictionsTensor.getDataType(), quantile, predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
             rawBuilder.lossExpression(makeQuantileLossExpression(lossDataType, quantile))
-                .gradientExpression(makeQuantileGradientExpression(predictionsTensor.getDataType(), quantile));
+                ;
         }
 
         RaggedCustomLoss rawLoss = rawBuilder.build();
@@ -225,8 +180,7 @@ void QuantileLoss::buildSupportLayersAndAddToNetwork() {
         MultiInputCustomLoss rawQuantileLoss = MultiInputCustomLoss::Builder()
             .network(*network)
             .lossExpression(makeWeightedQuantileLossExpression(lossDataType, quantile))
-            .gradientExpression(makeWeightedQuantileGradientExpression(predictionsTensor.getDataType(), quantile))
-            .input(kPredictionsName, predictionsTensor, std::string(kGradientName))
+            .input(kPredictionsName, predictionsTensor)
             .auxiliaryInput(kLabelsName, labelsTensor)
             .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
             .lossName(kLossName)
@@ -239,13 +193,11 @@ void QuantileLoss::buildSupportLayersAndAddToNetwork() {
         CustomLoss rawQuantileLoss = CustomLoss::Builder()
             .network(*network)
             .lossExpression(makeQuantileLossExpression(lossDataType, quantile))
-            .gradientExpression(makeQuantileGradientExpression(predictionsTensor.getDataType(), quantile))
             .predictions(predictionsTensor)
             .labels(labelsTensor)
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f))
             .reportsRawLoss()
@@ -262,9 +214,9 @@ json QuantileLoss::architectureJson() const {
     j["quantile"] = quantile;
     if (isRagged()) {
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     } else {
         j["loss_shape"] = lossShape;
     }
@@ -281,7 +233,7 @@ void QuantileLoss::deserialize(const json& j, Network* network) {
         RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "QuantileLoss");
         RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "QuantileLoss");
         QuantileLoss::Builder builder;
-        builder.network(*network).predictions(predictions).labels(labels).quantile(j.value("quantile", 0.5f));
+        builder.network(*network).predictions(predictions).labels(labels).quantile(j.at("quantile").get<float>());
         if (j.contains("example_weights_tensor")) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
@@ -309,7 +261,7 @@ void QuantileLoss::deserialize(const json& j, Network* network) {
     loss.lossShape = j.at("loss_shape").get<LossShape>();
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.quantile = j.value("quantile", 0.5f);
+    loss.quantile = j.at("quantile").get<float>();
     THOR_THROW_IF_FALSE(loss.quantile > 0.0f && loss.quantile < 1.0f);
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;

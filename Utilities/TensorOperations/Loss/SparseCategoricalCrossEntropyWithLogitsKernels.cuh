@@ -31,14 +31,14 @@
 // The label's logit is read again after the reductions: by the thread that stored the label's gradient vector (which
 // then stores that element once more with the -1), and by thread 0 for the loss. Keeping it in the registers of the
 // thread that first read it, with the -1 folded into the stored vector, measured no faster in training (within 0.5%)
-// and 3-7% slower for the loss alone at 256 classes (1667, 1670). Requesting a row's logits before its label is known
-// measured no faster either and read every skipped row for nothing (1667).
+// and 3-7% slower for the loss alone at 256 classes. Requesting a row's logits before its label is known
+// measured no faster either and read every skipped row for nothing.
 //
 // kProbabilities (a kernel of its own for each form, chosen when the launch is given a probabilities tensor): the
 // row's softmax, exp(z - M) / S, is stored as well, for every row before the active count whatever its label: a row
 // whose label skips it is then read like any other (its loss and gradient stay 0). The single-pass kernel stores it
 // from the registers the gradient is stored from; the two-pass kernel in its second pass, which then also runs without
-// a gradient. Without kProbabilities none of that code exists: those kernels are the ones measured through 1675.
+// a gradient. Without kProbabilities none of that code exists: those kernels are the ones measured without it.
 // Every element's probability is exp(z - M) x (1 / S), the edges' too, as in the dense-label kernel: launches of the
 // two kernels with the same layout store the same bits. softmaxOfLogitsRows (launchSoftmaxOfLogits) is the
 // kProbabilities body without labels (kLabeled false): no label read, no loss, no gradient, the same probabilities.
@@ -148,8 +148,8 @@ inline Layout layoutFor(uint32_t elementBytes,
     return l;
 }
 
-// The launch's own most threads a row (0: layoutFor's choice) for rows that are not a whole number of vectors, from the
-// 1710 lane sweep (RTX 5090; 2048, 16384 and 65536 rows; FP16 and FP32). layoutFor gives such a row a lane a vector;
+// The launch's own most threads a row (0: layoutFor's choice) for rows that are not a whole number of vectors, from a lane
+// sweep (RTX 5090; 2048, 16384 and 65536 rows; FP16 and FP32). layoutFor gives such a row a lane a vector;
 // fewer lanes holding more of it measured faster:
 //   where the launch stores (a gradient or the probabilities), rows of up to 40 vectors: two vectors a lane (single
 //     pass). Sparse FP16 65536 rows of 20 / 50 / 100 / 255 classes training 6.43 / 14.57 / 16.98 / 43.44 us against 7.48
@@ -750,10 +750,10 @@ __global__ void __launch_bounds__(kBound) sparseCrossEntropyRows(const RowsParam
 
 // The one-vector single-pass kernel for FP32 logits without the probabilities, register-capped: three 512-thread
 // blocks an SM, so at most 40 registers and six of the launch's 256-thread blocks an SM (1020 resident, against 680 at
-// the 56 registers it takes uncapped). It replaces the uncapped one there (1690, RTX 5090, against the uncapped
+// the 56 registers it takes uncapped). It replaces the uncapped one there (RTX 5090, against the uncapped
 // kernel: 40 registers and 8 bytes of stack; 32768 x 100 train 16.7 against 18.3 us, eval 9.8 against 11.1; 32768 x
 // 1000 eval 78.6 against 84.0, train 170.0 against 169.4; 2048 x 100 train 2.73 against 2.65). For 16-bit logits it
-// spilled 32 bytes and lost (1689), so they keep the uncapped kernel. Not smoothed: with label smoothing the FP32
+// spilled 32 bytes and lost, so they keep the uncapped kernel. Not smoothed: with label smoothing the FP32
 // one-vector launch runs the uncapped kernel.
 template <typename T>
 __global__ void __launch_bounds__(kSingleBound, kCappedMinBlocks) sparseCrossEntropyRowsCapped(const RowsParams p) {

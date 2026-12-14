@@ -16,7 +16,6 @@ inline constexpr const char* kPredictionsName = "predictions";
 inline constexpr const char* kLabelsName = "labels";
 inline constexpr const char* kMaskName = "mask";
 inline constexpr const char* kLossName = "loss";
-inline constexpr const char* kGradientName = "predictions_grad";
 
 // Fixed-size listwise masks use mask > 0.5 as valid and mask <= 0.5 as padded/ignored.
 // Padded documents contribute zero loss and zero prediction gradient. A fully padded list row
@@ -47,7 +46,6 @@ Tensor buildRawListwiseLoss(Network& network,
                             Tensor labels,
                             const std::optional<Tensor>& mask,
                             ThorImplementation::DynamicExpression lossExpression,
-                            ThorImplementation::DynamicExpression gradientExpression,
                             DataType lossDataType,
                             std::optional<float> lossWeight);
 Tensor shapeRawListwiseLoss(Network& network, Tensor rawLoss, Loss::LossShape lossShape);

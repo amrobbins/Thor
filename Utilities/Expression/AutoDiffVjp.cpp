@@ -1641,9 +1641,8 @@ void normalizationVjp(VjpContext& ctx,
                     throw std::runtime_error(
                         "Autodiff packed LayerNorm requires a direct connector-owned runtime extent matching capacity.");
                 }
-                // 1V binds HOST_EXTENT and must not require device offsets.
-                // 1W legitimately carries DEVICE_OFFSETS for its adjacent
-                // segmented broadcasts. Preserve the actual source of each
+                // A plain ragged LayerNorm binds HOST_EXTENT and must not require device offsets; an adaptive
+                // one legitimately carries DEVICE_OFFSETS for its adjacent segmented broadcasts. Preserve the actual source of each
                 // graph instead of rewriting either placement contract.
             }
             uint32_t dY = shapeGradLikeNodeOutput(grad, static_cast<uint32_t>(node_idx), node_dims);
@@ -1942,7 +1941,7 @@ void matmulConvolutionVjp(VjpContext& ctx,
                 // cuBLASLt epilogue path.  Plain input nodes do not have their runtime dtype resolved
                 // while the backward graph is being built, so use the forward GEMM's public output
                 // dtype as the requested materialized dtype for dAux.  Without this, an FP16 bias
-                // gradient reduction resolves to the reduction default FP32 output and M3 must add
+                // gradient reduction resolves to the reduction default FP32 output and output materialization must add
                 // an unnecessary compiler-local cast for callers that request the FP16 public grad.
                 aux_grad_dtype = preferredGradValueDType(node);
             }

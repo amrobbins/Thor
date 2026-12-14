@@ -121,7 +121,7 @@ TEST(RaggedNetworkInputApi, BuildsLogicalRaggedInputWithPublicValuesAndHiddenPar
     const json& raggedInput = architecture.at("ragged_network_inputs").at(0);
     EXPECT_EQ(raggedInput.at("name").get<std::string>(), "labels");
     EXPECT_EQ(raggedInput.at("values_input_name").get<std::string>(), "labels.values");
-    EXPECT_EQ(raggedInput.at("version").get<std::string>(), "1.3.0");
+    EXPECT_EQ(raggedInput.at("version").get<std::string>(), "1.0.0");
     EXPECT_FALSE(raggedInput.contains("batch_size"));
     EXPECT_FALSE(raggedInput.contains("max_total_values"));
     EXPECT_FALSE(raggedInput.contains("offsets_input_name"));
@@ -250,7 +250,7 @@ TEST(RaggedNetworkInputApi, ArchitectureOnlySaveLoadRoundTripUsesCanonicalTensor
     EXPECT_EQ(loadedInputs[0].name, "labels");
     EXPECT_EQ(loadedInputs[0].valuesInputName, "labels.values");
     EXPECT_EQ(loadedInputs[0].raggedTensor.getValues().getDimensions(), (std::vector<uint64_t>{4, 2}));
-    EXPECT_EQ(loadedInputs[0].raggedTensor.getOffsets().getDimensions(), (std::vector<uint64_t>{1}));
+    EXPECT_EQ(loadedInputs[0].raggedTensor.getRowPartitionToken().getDimensions(), (std::vector<uint64_t>{1}));
     ASSERT_TRUE(loadedInputs[0].raggedTensor.hasMaxValuesPerRow());
     EXPECT_EQ(loadedInputs[0].raggedTensor.getMaxValuesPerRow(), 4u);
 
@@ -301,7 +301,7 @@ TEST(RaggedNetworkInputApi, LogicalBoundarySaveLoadAndReplacesPlacementGeometryP
         const json architecture = network.architectureJson();
         ASSERT_EQ(architecture.at("ragged_network_inputs").size(), 1u);
         const json& inputBoundary = architecture.at("ragged_network_inputs").at(0);
-        EXPECT_EQ(inputBoundary.at("version").get<std::string>(), "1.3.0");
+        EXPECT_EQ(inputBoundary.at("version").get<std::string>(), "1.0.0");
         EXPECT_FALSE(inputBoundary.contains("geometry_mode"));
         EXPECT_EQ(inputBoundary.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
         EXPECT_FALSE(inputBoundary.contains("batch_size"));
@@ -309,7 +309,7 @@ TEST(RaggedNetworkInputApi, LogicalBoundarySaveLoadAndReplacesPlacementGeometryP
 
         ASSERT_EQ(architecture.at("ragged_network_outputs").size(), 1u);
         const json& outputBoundary = architecture.at("ragged_network_outputs").at(0);
-        EXPECT_EQ(outputBoundary.at("version").get<std::string>(), "1.2.0");
+        EXPECT_EQ(outputBoundary.at("version").get<std::string>(), "1.0.0");
         EXPECT_FALSE(outputBoundary.contains("geometry_mode"));
         EXPECT_EQ(outputBoundary.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
 
@@ -338,11 +338,9 @@ TEST(RaggedNetworkInputApi, LogicalBoundarySaveLoadAndReplacesPlacementGeometryP
         EXPECT_EQ(loadedInput.getOffsetsDimensions(), (std::vector<uint64_t>{1}));
 
         const json logicalArchitectureBeforePlacement = loaded.architectureJson();
-        std::vector<Event> initDoneEvents;
         std::shared_ptr<PlacedNetwork> placed =
-            loaded.place(placementBatchSize, initDoneEvents, /*inferenceOnly=*/true);
+            loaded.place(placementBatchSize, /*inferenceOnly=*/true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         const uint64_t expectedCapacity = placementBatchSize * maxValuesPerRow;
         std::shared_ptr<ThorImplementation::NetworkInput> valuesInput =
@@ -407,13 +405,13 @@ TEST(RaggedNetworkInputApi, LogicalSharedPartitionKeepsCanonicalOwnerSemantics) 
     }
     ASSERT_NE(ownerBoundary, nullptr);
     ASSERT_NE(sharedBoundary, nullptr);
-    EXPECT_EQ(ownerBoundary->at("version").get<std::string>(), "1.3.0");
+    EXPECT_EQ(ownerBoundary->at("version").get<std::string>(), "1.0.0");
     EXPECT_FALSE(ownerBoundary->contains("geometry_mode"));
     EXPECT_EQ(ownerBoundary->at("max_values_per_row").get<uint64_t>(), 6u);
     EXPECT_FALSE(ownerBoundary->contains("batch_size"));
     EXPECT_FALSE(ownerBoundary->contains("max_total_values"));
 
-    EXPECT_EQ(sharedBoundary->at("version").get<std::string>(), "1.3.0");
+    EXPECT_EQ(sharedBoundary->at("version").get<std::string>(), "1.0.0");
     EXPECT_FALSE(sharedBoundary->contains("geometry_mode"));
     EXPECT_EQ(sharedBoundary->at("partition_input_name").get<std::string>(), "feature");
     EXPECT_FALSE(sharedBoundary->contains("row_partition_token_tensor_id"));
@@ -460,11 +458,7 @@ TEST(RaggedNetworkInputApi, PlacedNetworkExposesLogicalInputName) {
 
     NetworkOutput::Builder().network(network).name("label_values").inputTensor(labels.getValues()).dataType(DataType::INT32).build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
 
     EXPECT_TRUE(placed->hasNetworkInput("labels"));
     EXPECT_FALSE(placed->hasNetworkInput("labels.values"));
@@ -508,10 +502,8 @@ TEST(RaggedNetworkInputApi, FlattenedTensorMapSubmissionIsRejectedButLogicalBatc
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const ThorImplementation::TensorPlacement cpuPlacement(
         ThorImplementation::TensorPlacement::MemDevices::CPU);
@@ -550,7 +542,7 @@ TEST(RaggedNetworkInputApi, FlattenedTensorMapSubmissionIsRejectedButLogicalBatc
     EXPECT_EQ(logicalOutputs.at("projected_values").getDescriptor().getDimensions(),
               (std::vector<uint64_t>{maxTotalValues, outputWidth}));
 
-    // RP7: this host-extent-only graph has no physical partition tensor at all.
+    // This host-extent-only graph has no physical partition tensor at all.
     EXPECT_EQ(placed->getStampedNetwork(0).getNamedInput("labels.offsets"), nullptr);
     EXPECT_EQ(placed->getStampedNetwork(0).getManagedPartitionOffsetsInputForTest(
                   labels.getRowPartitionId()),
@@ -635,12 +627,10 @@ TEST(RaggedNetworkInputApi, HostExtentOnlyChainDoesNotMaterializeDevicePartition
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
-    // RP6B HOST_EXTENT is host metadata carried by the packed values input. A
+    // HOST_EXTENT is host metadata carried by the packed values input. A
     // graph whose only partition consumers are packed GEMM stages must not
     // allocate either GPU representation of the partition.
     const auto& stamp = placed->getStampedNetwork(0);
@@ -709,10 +699,8 @@ TEST(RaggedNetworkInputApi, DeviceActiveCountConsumerMaterializesOnlyManagedScal
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
@@ -756,10 +744,8 @@ TEST(RaggedNetworkInputApi, FusedFullyConnectedMaterializesManagedActiveCountWit
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
@@ -826,10 +812,8 @@ TEST(RaggedNetworkInputApi, RaggedCustomLossForwardAndBackwardUseManagedActiveCo
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(predictions.getRowPartitionId());
@@ -869,7 +853,7 @@ TEST(RaggedNetworkInputApi, BiasedFullyConnectedTrainingKeepsBackwardFullOffsets
                                     .noActivation()
                                     .build();
     ASSERT_TRUE(projection.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(projection.getRaggedPartitionRequirementForPlacement(input.getOffsets(), /*inferenceOnly=*/false),
+    EXPECT_EQ(projection.getRaggedPartitionRequirementForPlacement(input.getRowPartitionToken(), /*inferenceOnly=*/false),
               ThorImplementation::RaggedPartitionRequirement::HOST_EXTENT |
                   ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS);
     NetworkOutput::Builder()
@@ -879,10 +863,8 @@ TEST(RaggedNetworkInputApi, BiasedFullyConnectedTrainingKeepsBackwardFullOffsets
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -930,10 +912,8 @@ TEST(RaggedNetworkInputApi, FullyConnectedOutputDropoutMaterializesManagedActive
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
@@ -973,10 +953,8 @@ TEST(RaggedNetworkInputApi, RMSNormEpilogueMaterializesManagedActiveCountWithout
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
@@ -1040,10 +1018,8 @@ TEST(RaggedNetworkInputApi, PartitionPreservingValuewiseUtilitiesShareManagedAct
         .dataType(DataType::BF16)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
@@ -1073,10 +1049,8 @@ TEST(RaggedNetworkInputApi, LogicalRaggedOutputDoesNotPromotePartitionToHostExte
         .inputTensor(input)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -1115,10 +1089,8 @@ TEST(RaggedNetworkInputApi, ValuesOnlyGraphDoesNotMaterializeAnyPartitionReprese
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -1186,10 +1158,8 @@ TEST(RaggedNetworkInputApi, MetadataOnlyPartitionPreservingChainCarriesHostExten
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -1248,10 +1218,8 @@ TEST(RaggedNetworkInputApi, HostExtentAndActiveCountCompositionMaterializesOnlyM
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -1294,10 +1262,8 @@ TEST(RaggedNetworkInputApi, FullOffsetsOnlyConsumerDoesNotMaterializeRedundantAc
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -1378,10 +1344,8 @@ TEST(RaggedNetworkInputApi, MixedPartitionConsumersMaterializeAndRouteScalarAndO
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -1448,10 +1412,8 @@ TEST(RaggedNetworkInputApi, InternallyCreatedConcatenateValuesOnlyDoesNotMateria
         .inputTensor(joined)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     for (const ThorImplementation::RowPartitionId sourcePartition : {left.getRowPartitionId(), right.getRowPartitionId()}) {
@@ -1520,10 +1482,8 @@ TEST(RaggedNetworkInputApi, InternallyCreatedConcatenateCutsARowFarLongerThanThe
         .inputTensor(joined)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     auto physicalConcatenate = std::dynamic_pointer_cast<ThorImplementation::RaggedSequenceConcatenate>(
@@ -1601,10 +1561,8 @@ TEST(RaggedNetworkInputApi, InternallyCreatedConcatenateKeepsEachQueuedBatchsCop
         .inputTensor(concatenate.getRaggedFeatureOutput())
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
     placed->preallocateInputSlots(queueDepth);
     placed->preallocateOutputSlots(queueDepth);
     placed->synchronize();
@@ -1722,10 +1680,8 @@ TEST(RaggedNetworkInputApi, ManagedPartitionCarriersTakeEachQueuedBatchsBytesFro
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
     placed->preallocateInputSlots(queueDepth);
     placed->preallocateOutputSlots(queueDepth);
     placed->synchronize();
@@ -1851,10 +1807,8 @@ TEST(RaggedNetworkInputApi, InternallyCreatedConcatenateReusesSharedAuthoritativ
         .inputTensor(joined)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     auto physicalConcatenate = std::dynamic_pointer_cast<ThorImplementation::RaggedSequenceConcatenate>(
@@ -1916,10 +1870,8 @@ TEST(RaggedNetworkInputApi, InternallyCreatedConcatenateActiveCountMaterializesO
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getInternalRowPartitionRequirementsForTest(joined.getRowPartitionId());
@@ -1983,10 +1935,8 @@ TEST(RaggedNetworkInputApi, InternallyCreatedConcatenateHostExtentUsesValuesCarr
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getInternalRowPartitionRequirementsForTest(joined.getRowPartitionId());
@@ -2040,10 +1990,8 @@ TEST(RaggedNetworkInputApi, InternallyCreatedSliceConsumesManagedOutputOffsetsAn
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     const auto requirements = stamp.getInternalRowPartitionRequirementsForTest(sliced.getRowPartitionId());
@@ -2117,10 +2065,8 @@ TEST(RaggedNetworkInputApi, InternallyCreatedPartitionDerivationRecursesAcrossCo
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     const auto joinedRequirements = stamp.getInternalRowPartitionRequirementsForTest(joined.getRowPartitionId());
@@ -2202,7 +2148,7 @@ TEST(RaggedNetworkInputApi, SharedPartitionDeclaresOnlyValuesBoundaryAndReusesCa
                             .partition(feature)
                             .build();
 
-    EXPECT_EQ(mask.getOffsets(), feature.getOffsets());
+    EXPECT_EQ(mask.getRowPartitionToken(), feature.getRowPartitionToken());
     EXPECT_EQ(mask.getValuesDimensions().front(), feature.getMaxValuesPerRow());
     EXPECT_TRUE(mask.sharesPartitionWith(feature));
     ASSERT_TRUE(mask.hasMaxValuesPerRow());
@@ -2265,7 +2211,7 @@ TEST(RaggedNetworkInputApi, SharedPartitionSaveLoadResolvesOwnerIndependentlyOfS
                               .trailingDimensions({})
                               .partition(owner)
                               .build();
-    ASSERT_EQ(shared.getOffsets(), owner.getOffsets());
+    ASSERT_EQ(shared.getRowPartitionToken(), owner.getRowPartitionToken());
 
     const json architecture = network.architectureJson();
     ASSERT_EQ(architecture.at("ragged_network_inputs").size(), 2u);
@@ -2300,7 +2246,7 @@ TEST(RaggedNetworkInputApi, SharedPartitionSaveLoadResolvesOwnerIndependentlyOfS
     ASSERT_TRUE(sharedIt->partitionInputName.has_value());
     EXPECT_EQ(sharedIt->partitionInputName.value(), "z_feature");
     EXPECT_EQ(sharedIt->raggedTensor.getRowPartitionToken(), ownerIt->raggedTensor.getRowPartitionToken());
-    EXPECT_EQ(sharedIt->raggedTensor.getOffsets(), ownerIt->raggedTensor.getOffsets());
+    EXPECT_EQ(sharedIt->raggedTensor.getRowPartitionToken(), ownerIt->raggedTensor.getRowPartitionToken());
     EXPECT_EQ(sharedIt->raggedTensor.getMaxValuesPerRow(), ownerIt->raggedTensor.getMaxValuesPerRow());
 
     std::filesystem::remove_all(archiveDir);

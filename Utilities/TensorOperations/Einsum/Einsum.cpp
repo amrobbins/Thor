@@ -628,8 +628,7 @@ struct FlattenedLogicalGroup {
     }
     // Labels in another physical order (bqhd's batch b, h around q) are still a view when each matrix group flattens:
     // the batch axes keep their own strides, and planBatchedMatmulLayout decides from the strides whether cuBLASLt can
-    // address the matrices (row-major or transposed) and how the batch axes group (1764). Before, such an operand was
-    // always copied. EinsumPlanner.cpp's directPlannerMatrixOperandLayout makes the same choice.
+    // address the matrices (row-major or transposed) and how the batch axes group. EinsumPlanner.cpp's directPlannerMatrixOperandLayout makes the same choice.
     *reordered = operand_plan.requires_materialized_permutation || expected_source_labels != source.labels;
     if (*reordered) {
         std::vector<int32_t> expected_sorted = expected_source_labels;
@@ -679,9 +678,8 @@ struct FlattenedLogicalGroup {
 }
 
 // A materialized operand is written [batch..., first..., second...], the GEMM's untransposed order: Thor's dense copy
-// writes any permutation at copy speed (1760), and cuBLASLt's FP32 GEMM with a transposed right operand ran up to 12%
-// slower than untransposed (thor_einsum_benchmark, 1757-1759). 1759 wrote operands transposed when that kept the
-// source's innermost axis, for the fused copy kernel that 1760 replaced with the dense copy.
+// writes any permutation at copy speed, and cuBLASLt's FP32 GEMM with a transposed right operand ran up to 12%
+// slower than untransposed (thor_einsum_benchmark).
 [[nodiscard]] MatrixOperandLayoutPlan materializedMatrixOperandLayout(const EinsumPlan& plan,
                                                                        const EinsumMatrixOperandPlan& operand,
                                                                        uint64_t logical_rows,

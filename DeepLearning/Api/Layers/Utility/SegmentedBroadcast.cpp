@@ -35,7 +35,7 @@ SegmentedBroadcast SegmentedBroadcast::Builder::build() {
     layer.denseFeatureInput = _featureInput.value();
     layer.partitionInput = _partitionInput.value();
     layer.raggedFeatureOutput = _partitionInput->withValues(Tensor(_featureInput->getDataType(), outputDimensions));
-    layer.featureInputs = {_featureInput.value(), _partitionInput->getOffsets()};
+    layer.featureInputs = {_featureInput.value(), _partitionInput->getRowPartitionToken()};
     layer.featureOutputs = {layer.raggedFeatureOutput.getValues()};
     layer.initialized = true;
     layer.addToNetwork(_network.value());
@@ -131,7 +131,7 @@ std::shared_ptr<ThorImplementation::Layer> SegmentedBroadcast::stamp(
 json SegmentedBroadcast::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
     return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "segmented_broadcast"},
                 {"feature_input", denseFeatureInput.architectureJson()},
                 {"partition_input",
@@ -142,21 +142,23 @@ json SegmentedBroadcast::architectureJson() const {
 
 void SegmentedBroadcast::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in SegmentedBroadcast::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "segmented_broadcast") {
         throw std::runtime_error("Layer type mismatch in SegmentedBroadcast::deserialize: " + j.at("layer_type").get<std::string>());
     }
+    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+        throw std::runtime_error("SegmentedBroadcast layer record has unexpected or missing fields.");
+    }
 
     Tensor denseInput = network->getApiTensorByOriginalId(j.at("feature_input").at("id").get<uint64_t>());
+    SegmentedPrimitiveDetail::requireTensorReference(j.at("feature_input"), denseInput, "SegmentedBroadcast");
     SegmentedPrimitiveDetail::requireSupportedValueDataType(denseInput.getDataType(), "SegmentedBroadcast");
     RaggedTensor partition = SegmentedPrimitiveDetail::reconstructInput(j.at("partition_input"), network, "SegmentedBroadcast");
-    const json& outputJson = j.at("ragged_feature_output");
-    SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-        outputJson, j.at("partition_input"), partition, "SegmentedBroadcast");
+    // The output keeps the partition input's row partition and owns its values.
     Tensor outputValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(
-        outputJson, partition, "SegmentedBroadcast");
+        j.at("ragged_feature_output"), partition, "SegmentedBroadcast");
     const std::vector<uint64_t> denseInputDimensions = denseInput.getDimensions();
     std::vector<uint64_t> expectedOutputDimensions;
     expectedOutputDimensions.reserve(denseInputDimensions.size() + 1);
@@ -172,7 +174,7 @@ void SegmentedBroadcast::deserialize(const json& j, Network* network) {
     layer.denseFeatureInput = denseInput;
     layer.partitionInput = partition;
     layer.raggedFeatureOutput = output;
-    layer.featureInputs = {denseInput, partition.getOffsets()};
+    layer.featureInputs = {denseInput, partition.getRowPartitionToken()};
     layer.featureOutputs = {output.getValues()};
     layer.initialized = true;
     layer.addToNetwork(network);

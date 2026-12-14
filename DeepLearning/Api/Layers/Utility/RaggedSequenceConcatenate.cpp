@@ -17,27 +17,6 @@ using json = nlohmann::json;
 namespace Thor {
 namespace {
 
-void checkCanonicalTensor(const json& saved, const Tensor& live) {
-    if (!saved.is_object() || saved.size() != 4 ||
-        saved.at("version").get<std::string>() != "1.0.0" ||
-        saved.at("id").get<uint64_t>() != live.getOriginalId() ||
-        saved.at("data_type").get<DataType>() != live.getDataType() ||
-        saved.at("dimensions").get<std::vector<uint64_t>>() != live.getDimensions())
-        throw std::runtime_error("RaggedSequenceConcatenate canonical tensor reference mismatch.");
-}
-
-void checkCanonicalRagged(const json& saved, const RaggedTensor& live) {
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(saved) ||
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(saved, "RaggedSequenceConcatenate") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        saved.at("ragged_rank").get<uint32_t>() != 1 ||
-        saved.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow() ||
-        saved.contains("batch_size") || saved.contains("max_total_values"))
-        throw std::runtime_error("RaggedSequenceConcatenate canonical ragged reference mismatch.");
-    checkCanonicalTensor(saved.at("values"), live.getValues());
-    checkCanonicalTensor(saved.at("offsets"), live.getRowPartitionToken());
-}
-
 uint64_t checkedAdd(uint64_t a, uint64_t b, const char* what) {
     if (a > std::numeric_limits<uint64_t>::max() - b) throw std::overflow_error(what);
     return a + b;
@@ -92,7 +71,7 @@ RaggedSequenceConcatenate RaggedSequenceConcatenate::makeLayer(
                                            "RaggedSequenceConcatenate output max_values_per_row overflow.");
 
         if (uniquePartitions.insert(input.getRowPartitionId()).second) {
-            uniqueOffsets.push_back(input.getOffsets());
+            uniqueOffsets.push_back(input.getRowPartitionToken());
         }
     }
 
@@ -111,11 +90,11 @@ RaggedSequenceConcatenate RaggedSequenceConcatenate::makeLayer(
     }
     {
         const Tensor& values = output.getValues();
-        const Tensor& offsets = output.getOffsets();
+        const Tensor& offsets = output.getRowPartitionToken();
         if (values.getOriginalId() == offsets.getOriginalId())
             throw std::runtime_error("RaggedSequenceConcatenate output values/partition IDs must differ.");
         for (const auto& input : inputs) {
-            for (const auto& id : {input.getValues().getOriginalId(), input.getOffsets().getOriginalId()})
+            for (const auto& id : {input.getValues().getOriginalId(), input.getRowPartitionToken().getOriginalId()})
                 if (values.getOriginalId() == id || offsets.getOriginalId() == id)
                     throw std::runtime_error("RaggedSequenceConcatenate output must have new tensor identities.");
         }
@@ -133,7 +112,7 @@ RaggedSequenceConcatenate RaggedSequenceConcatenate::makeLayer(
     layer.featureInputs.reserve(inputs.size() + layer.uniqueOffsetsInputs.size());
     for (const RaggedTensor& input : inputs) layer.featureInputs.push_back(input.getValues());
     for (const Tensor& offsets : layer.uniqueOffsetsInputs) layer.featureInputs.push_back(offsets);
-    layer.featureOutputs = {output.getValues(), output.getOffsets()};
+    layer.featureOutputs = {output.getValues(), output.getRowPartitionToken()};
     layer.initialized = true;
     return layer;
 }
@@ -186,12 +165,12 @@ std::optional<std::string> RaggedSequenceConcatenate::getInputPortName(const Ten
 
 std::optional<std::string> RaggedSequenceConcatenate::getOutputPortName(const Tensor& outputTensor) const {
     if (outputTensor == raggedFeatureOutput.getValues()) return "values";
-    if (outputTensor == raggedFeatureOutput.getOffsets()) return "offsets";
+    if (outputTensor == raggedFeatureOutput.getRowPartitionToken()) return "offsets";
     return std::nullopt;
 }
 
 bool RaggedSequenceConcatenate::outputTensorDimensionsIncludeBatch(const Tensor& outputTensor) const {
-    if (outputTensor != raggedFeatureOutput.getValues() && outputTensor != raggedFeatureOutput.getOffsets()) {
+    if (outputTensor != raggedFeatureOutput.getValues() && outputTensor != raggedFeatureOutput.getRowPartitionToken()) {
         throw std::invalid_argument("Tensor is not an output of this RaggedSequenceConcatenate layer.");
     }
     return true;
@@ -253,7 +232,7 @@ std::shared_ptr<ThorImplementation::Layer> RaggedSequenceConcatenate::stamp(
         else {
             const Tensor& token = uniqueOffsetsInputs[port - numValues];
             for (const auto& candidate : raggedFeatureInputs)
-                if (candidate.getOffsets() == token) { input = &candidate; break; }
+                if (candidate.getRowPartitionToken() == token) { input = &candidate; break; }
         }
         if (input == nullptr) throw std::runtime_error("RaggedSequenceConcatenate unrecognized structural port.");
         const bool structuralPort = port >= static_cast<int>(numValues);
@@ -313,7 +292,7 @@ json RaggedSequenceConcatenate::architectureJson() const {
     for (const RaggedTensor& input : raggedFeatureInputs)
         inputs.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(input));
     return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "ragged_sequence_concatenate"},
                 {"ragged_inputs", inputs},
                 {"ragged_output", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput)}};
@@ -321,11 +300,10 @@ json RaggedSequenceConcatenate::architectureJson() const {
 
 void RaggedSequenceConcatenate::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw std::runtime_error("Unsupported version in RaggedSequenceConcatenate::deserialize: " + version);
-    if (version == "1.1.0" && (!j.is_object() || j.size() != 5 ||
-                               j.at("factory") != Layer::Factory::Layer.value()))
-        throw std::runtime_error("RaggedSequenceConcatenate canonical layer has unexpected fields.");
+    if (!j.is_object() || j.size() != 5 || j.at("factory") != Layer::Factory::Layer.value())
+        throw std::runtime_error("RaggedSequenceConcatenate layer record has unexpected or missing fields.");
     if (j.at("layer_type").get<std::string>() != "ragged_sequence_concatenate") {
         throw std::runtime_error("Layer type mismatch in RaggedSequenceConcatenate::deserialize: " +
                                  j.at("layer_type").get<std::string>());
@@ -338,18 +316,15 @@ void RaggedSequenceConcatenate::deserialize(const json& j, Network* network) {
     for (const json& inputJson : j.at("ragged_inputs")) {
         RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(
             inputJson, network, "RaggedSequenceConcatenate");
-        if (version == "1.1.0") checkCanonicalRagged(inputJson, input);
         outputM = checkedAdd(outputM, input.getMaxValuesPerRow(),
                              "RaggedSequenceConcatenate semantic output M overflow.");
         inputs.push_back(input);
     }
 
-    const json& outputJson = j.at("ragged_output");
     RaggedTensor output = SegmentedPrimitiveDetail::reconstructNewPartitionOutput(
-        outputJson, outputM, inputs.front().getValuesDataType(),
+        j.at("ragged_output"), outputM, inputs.front().getValuesDataType(),
         inputs.front().getOffsetsDataType(), inputs.front().getTrailingDimensions(),
         "RaggedSequenceConcatenate");
-    if (version == "1.1.0") checkCanonicalRagged(outputJson, output);
     RaggedSequenceConcatenate layer = makeLayer(inputs, output);
     layer.addToNetwork(network);
 }

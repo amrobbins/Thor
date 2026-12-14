@@ -49,7 +49,7 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
 
     // mem requirements are the weights
     uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override {
-        // FIXME: workspace? Or do I assume no workspace at first and can add one later if have extra mem?
+        // Workspace is not included: it depends on the kernels selected at stamp time, after this estimate.
         return getOutputTensorBytes(batchSize) + getParameterBytes();
     }
 
@@ -67,9 +67,6 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
 
    protected:
     void compile(std::shared_ptr<ThorImplementation::Layer> physicalLayer) override;
-
-    // FIXME: Delete
-    void deserializeParameterArchitectureJson(const nlohmann::json &j, std::shared_ptr<thor_file::TarReader> &archiveReader);
 
     void serializeParameters(nlohmann::json &j,
                              thor_file::TarWriter &archiveWriter,

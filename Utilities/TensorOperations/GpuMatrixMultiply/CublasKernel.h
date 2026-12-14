@@ -260,12 +260,18 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         THOR_THROW_IF_FALSE(mapTensorDataTypeToCublasDataType(D.getDescriptor().getDataType()) ==
                             state->cublasKernelRequirement.operationType.DDataType);
 
-        // FIXME: Why was this there? What is the current support surface?
-        // THOR_THROW_IF_FALSE(C.getMemPtr() != A.getMemPtr());
-        // THOR_THROW_IF_FALSE(C.getMemPtr() != B.getMemPtr());
+        // cuBLASLt computes D in place over C (C == D), but D must not overlap A or B: they are read while it is written.
+        THOR_THROW_IF_FALSE(!bytesOverlap(A, D));
+        THOR_THROW_IF_FALSE(!bytesOverlap(B, D));
         requireOperandAlignment(A, B, C, D);
 
         THOR_THROW_IF_FALSE(runWithoutChecks(A, B, C, D, workspace, alpha, beta, stream, pointerMode, fp8Scales) == CUBLAS_STATUS_SUCCESS);
+    }
+
+    static bool bytesOverlap(const Tensor &x, const Tensor &y) {
+        const char *xBegin = static_cast<const char *>(x.getMemPtr());
+        const char *yBegin = static_cast<const char *>(y.getMemPtr());
+        return xBegin < yBegin + y.getArraySizeInBytes() && yBegin < xBegin + x.getArraySizeInBytes();
     }
 
     inline cublasStatus_t launchUncheckedPrevalidated(const TensorSpan &A,
@@ -341,6 +347,7 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
 
         if (usesFp8ColumnMajorLtPath()) {
             validateFp8GemmShapeOrThrow("CublasKernel::runWithoutChecks");
+            requireFp8InputScalesForFp32Output(fp8Scales);
             // FP8 runs column-major, D^T = op(B)^T * op(A)^T: cuBLASLt's first operand is external B and its second is
             // external A, each read as stored, so the row-major contract D = alpha * op(A) * op(B) + beta * C holds.
             ltA = B.address();
@@ -588,6 +595,19 @@ class CublasKernel final : public AcceleratorBackendLocalExecutionStateTag {
         if ((k % 2) != 0) {
             throw std::runtime_error(context + " FP8 cuBLASLt GEMM requires even K.");
         }
+    }
+
+    // FP8 inputs into an FP32 C and D run only with explicit tensorwide A and B scales, as chooseOptimalGemmKernel selects them.
+    void requireFp8InputScalesForFp32Output(CublasFp8MatmulScales fp8Scales) const {
+        const OperationType &operationType = state->cublasKernelRequirement.operationType;
+        if (operationType.CDataType != CUDA_R_32F || operationType.DDataType != CUDA_R_32F) {
+            return;
+        }
+        if (fp8Scales.hasAScale() && fp8Scales.hasBScale()) {
+            return;
+        }
+        throw std::invalid_argument(
+            "CublasKernel: an FP8-input GEMM into FP32 C and D needs explicit tensorwide A_SCALE_POINTER and B_SCALE_POINTER.");
     }
 
     size_t totalWorkspaceSizeInBytes() const { return static_cast<size_t>(state->cublasKernelOptions.workspaceSizeInBytes); }

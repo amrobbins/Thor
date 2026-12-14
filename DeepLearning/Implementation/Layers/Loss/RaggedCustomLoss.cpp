@@ -2,6 +2,7 @@
 #include "DeepLearning/Implementation/Layers/DistinctProducerStreamJoin.h"
 #include "DeepLearning/Implementation/Layers/DistinctTargetStreamFanout.h"
 
+#include "DeepLearning/Implementation/Layers/Loss/LossGradientExpression.h"
 #include "DeepLearning/Implementation/Layers/Loss/RegressionLossDType.h"
 #include "DeepLearning/Implementation/Layers/Loss/WeightedLossExpression.h"
 #include "DeepLearning/Implementation/ThorError.h"
@@ -58,18 +59,16 @@ uint64_t checkedElementsPerValue(const vector<uint64_t>& dimensions) {
 }  // namespace
 
 RaggedCustomLoss::RaggedCustomLoss(DynamicExpression lossExpression,
-                                   DynamicExpression gradientExpression,
+                                   optional<DynamicExpression> gradientExpression,
                                    uint64_t batchSize,
                                    uint64_t maxTotalValues,
                                    string predictionsName,
                                    string labelsName,
                                    string lossName,
-                                   string gradientName,
                                    DataType lossDataType,
                                    optional<float> lossWeight,
                                    optional<string> exampleWeightsName,
-                                   vector<string> secondaryInputNames,
-                                   vector<string> secondaryGradientNames)
+                                   vector<string> secondaryInputNames)
     : Loss(lossDataType),
       lossExpression(std::move(lossExpression)),
       gradientExpression(std::move(gradientExpression)),
@@ -78,16 +77,15 @@ RaggedCustomLoss::RaggedCustomLoss(DynamicExpression lossExpression,
       predictionsName(std::move(predictionsName)),
       labelsName(std::move(labelsName)),
       lossName(std::move(lossName)),
-      gradientName(std::move(gradientName)),
+      gradientName(lossGradientName(this->predictionsName)),
       lossWeight(normalizeLossWeight(lossWeight)),
       exampleWeightsName(std::move(exampleWeightsName)) {
-    if (secondaryInputNames.size() != secondaryGradientNames.size())
-        throw invalid_argument("RaggedCustomLoss secondary input and gradient names must be configured in pairs.");
     secondaryInputs.reserve(secondaryInputNames.size());
-    for (size_t i = 0; i < secondaryInputNames.size(); ++i) {
+    for (string& secondaryInputName : secondaryInputNames) {
+        string secondaryGradientName = lossGradientName(secondaryInputName);
         secondaryInputs.push_back(SecondaryInputState{
-            .inputName = std::move(secondaryInputNames[i]),
-            .gradientName = std::move(secondaryGradientNames[i]),
+            .inputName = std::move(secondaryInputName),
+            .gradientName = std::move(secondaryGradientName),
         });
     }
     if (batchSize == 0 || batchSize > numeric_limits<uint32_t>::max())
@@ -98,16 +96,10 @@ RaggedCustomLoss::RaggedCustomLoss(DynamicExpression lossExpression,
     validatePublicName(this->predictionsName, "predictions input");
     validatePublicName(this->labelsName, "labels input");
     validatePublicName(this->lossName, "loss output");
-    validatePublicName(this->gradientName, "gradient output");
     if (this->exampleWeightsName.has_value())
         validatePublicName(this->exampleWeightsName.value(), "example_weights input");
-    set<string> gradientNames{this->gradientName};
-    for (const SecondaryInputState& secondary : secondaryInputs) {
+    for (const SecondaryInputState& secondary : secondaryInputs)
         validatePublicName(secondary.inputName, "secondary input");
-        validatePublicName(secondary.gradientName, "secondary gradient output");
-        if (!gradientNames.insert(secondary.gradientName).second)
-            throw invalid_argument("RaggedCustomLoss secondary gradient names must be distinct from every other gradient output.");
-    }
     if (this->predictionsName == this->labelsName)
         throw invalid_argument("RaggedCustomLoss predictions and labels input names must be distinct.");
     if (this->predictionsName == RAGGED_OFFSETS_INPUT_NAME || this->labelsName == RAGGED_OFFSETS_INPUT_NAME ||
@@ -123,37 +115,12 @@ RaggedCustomLoss::RaggedCustomLoss(DynamicExpression lossExpression,
         throw invalid_argument("RaggedCustomLoss example_weights input name must be distinct from other inputs.");
 
     validateExpressionContract(this->lossExpression, {this->lossName}, "loss");
-    set<string> gradientOutputs{this->gradientName};
-    for (const SecondaryInputState& secondary : secondaryInputs) gradientOutputs.insert(secondary.gradientName);
-    validateExpressionContract(this->gradientExpression, gradientOutputs, "gradient");
+    if (this->gradientExpression.has_value()) {
+        set<string> gradientOutputs{this->gradientName};
+        for (const SecondaryInputState& secondary : secondaryInputs) gradientOutputs.insert(secondary.gradientName);
+        validateExpressionContract(this->gradientExpression.value(), gradientOutputs, "gradient");
+    }
 }
-
-RaggedCustomLoss::RaggedCustomLoss(DynamicExpression lossExpression,
-                                   DynamicExpression gradientExpression,
-                                   uint64_t batchSize,
-                                   uint64_t maxTotalValues,
-                                   string predictionsName,
-                                   string labelsName,
-                                   string lossName,
-                                   string gradientName,
-                                   DataType lossDataType,
-                                   optional<float> lossWeight,
-                                   optional<string> exampleWeightsName,
-                                   optional<string> secondaryInputName,
-                                   optional<string> secondaryGradientName)
-    : RaggedCustomLoss(std::move(lossExpression),
-                       std::move(gradientExpression),
-                       batchSize,
-                       maxTotalValues,
-                       std::move(predictionsName),
-                       std::move(labelsName),
-                       std::move(lossName),
-                       std::move(gradientName),
-                       lossDataType,
-                       lossWeight,
-                       std::move(exampleWeightsName),
-                       secondaryInputName.has_value() ? vector<string>{std::move(secondaryInputName.value())} : vector<string>{},
-                       secondaryGradientName.has_value() ? vector<string>{std::move(secondaryGradientName.value())} : vector<string>{}) {}
 
 void RaggedCustomLoss::validateExpressionContract(const DynamicExpression& expression,
                                                    const set<string>& expectedOutputNames,
@@ -402,33 +369,82 @@ void RaggedCustomLoss::compileImpl() {
     (void)elementsPerValue();
 
     TensorMap inputs = buildInputs();
-    const DynamicExpression weightedLoss =
-        applyLossWeightToDynamicExpression(lossExpression, {{lossName, lossDataType}}, lossWeight, "RaggedCustomLoss loss");
-    const DynamicExpression wrappedLoss = withRaggedExtent(weightedLoss, {{lossName, lossDataType}}, "loss");
+    const DynamicExpression wrappedLoss = withRaggedExtent(weightedLossExpression(), {{lossName, lossDataType}}, "loss");
     TensorMap lossOutputs{{lossName, featureOutput.value()}};
     lossPrepared = make_shared<PreparedDynamicExpression>(wrappedLoss.prepare(inputs, lossOutputs, stream));
     lossPreRunHook = lossPrepared->preForwardHook();
     lossStamped = make_shared<StampedExecutionPlan>(lossPrepared->stamp(lossOutputs));
 
+    lossAndGradientPrepared.reset();
+    lossAndGradientStamped.reset();
+    lossAndGradientPreRunHook = nullptr;
+    gradientPrepared.reset();
+    gradientStamped.reset();
+    gradientPreRunHook = nullptr;
     if (!isInferenceOnly()) {
-        unordered_map<string, DataType> gradientDTypes{{gradientName, predictions.getDataType()}};
         TensorMap gradientOutputs{{gradientName, errorOutput.value()}};
         for (const SecondaryInputState& secondary : secondaryInputs) {
             THOR_THROW_IF_FALSE(secondary.input.has_value() && secondary.errorOutput.has_value());
-            gradientDTypes.emplace(secondary.gradientName, secondary.input->getDataType());
             gradientOutputs.emplace(secondary.gradientName, secondary.errorOutput.value());
         }
-        const DynamicExpression weightedGradient = applyLossWeightToDynamicExpression(
-            gradientExpression, gradientDTypes, lossWeight, "RaggedCustomLoss gradient");
-        const DynamicExpression wrappedGradient = withRaggedExtent(weightedGradient, gradientDTypes, "gradient");
-        gradientPrepared = make_shared<PreparedDynamicExpression>(wrappedGradient.prepare(inputs, gradientOutputs, stream));
-        gradientPreRunHook = gradientPrepared->preForwardHook();
-        gradientStamped = make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
-    } else {
-        gradientPrepared.reset();
-        gradientStamped.reset();
-        gradientPreRunHook = nullptr;
+        TensorMap trainingOutputs = lossOutputs;
+        trainingOutputs.insert(gradientOutputs.begin(), gradientOutputs.end());
+        optional<DynamicExpressionBuild> combined = buildWeightedLossAndGradient(inputs, trainingOutputs);
+        if (combined.has_value()) {
+            lossAndGradientPrepared = make_shared<PreparedDynamicExpression>(std::move(combined.value()), stream);
+            lossAndGradientPreRunHook = lossAndGradientPrepared->preForwardHook();
+            lossAndGradientStamped = make_shared<StampedExecutionPlan>(lossAndGradientPrepared->stamp(trainingOutputs));
+        } else {
+            const DynamicExpression wrappedGradient = withRaggedExtent(weightedGradientExpression(), gradientDataTypes(), "gradient");
+            gradientPrepared = make_shared<PreparedDynamicExpression>(wrappedGradient.prepare(inputs, gradientOutputs, stream));
+            gradientPreRunHook = gradientPrepared->preForwardHook();
+            gradientStamped = make_shared<StampedExecutionPlan>(gradientPrepared->stamp(gradientOutputs));
+        }
     }
+}
+
+DynamicExpression RaggedCustomLoss::weightedLossExpression() const {
+    return applyLossWeightToDynamicExpression(lossExpression, {{lossName, lossDataType}}, lossWeight, "RaggedCustomLoss loss");
+}
+
+vector<string> RaggedCustomLoss::differentiableInputNames() const {
+    vector<string> names{predictionsName};
+    for (const SecondaryInputState& secondary : secondaryInputs) names.push_back(secondary.inputName);
+    return names;
+}
+
+unordered_map<string, DataType> RaggedCustomLoss::gradientDataTypes() const {
+    THOR_THROW_IF_FALSE(featureInput.has_value());
+    unordered_map<string, DataType> gradientDTypes{{gradientName, featureInput->getDataType()}};
+    for (const SecondaryInputState& secondary : secondaryInputs) {
+        THOR_THROW_IF_FALSE(secondary.input.has_value());
+        gradientDTypes.emplace(secondary.gradientName, secondary.input->getDataType());
+    }
+    return gradientDTypes;
+}
+
+DynamicExpression RaggedCustomLoss::weightedGradientExpression() const {
+    unordered_map<string, DataType> gradientDTypes = gradientDataTypes();
+    if (!gradientExpression.has_value())
+        return autodiffLossGradientExpression(
+            weightedLossExpression(), differentiableInputNames(), std::move(gradientDTypes), "RaggedCustomLoss");
+    DynamicExpression scaled =
+        scaledSuppliedLossGradientExpression(gradientExpression.value(), gradientDTypes, "RaggedCustomLoss gradient");
+    return applyLossWeightToDynamicExpression(scaled, std::move(gradientDTypes), lossWeight, "RaggedCustomLoss gradient");
+}
+
+optional<DynamicExpressionBuild> RaggedCustomLoss::buildWeightedLossAndGradient(const TensorMap& inputs, const TensorMap& outputs) {
+    unordered_map<string, DataType> outputDTypes = gradientDataTypes();
+    if (!gradientExpression.has_value()) {
+        DynamicExpression lossAndGradient = autodiffLossAndGradientExpression(
+            weightedLossExpression(), differentiableInputNames(), outputDTypes, "RaggedCustomLoss");
+        outputDTypes.emplace(lossName, lossDataType);
+        return withRaggedExtent(lossAndGradient, outputDTypes, "loss and gradient").build(inputs, outputs, stream);
+    }
+    const DynamicExpression wrappedLoss = withRaggedExtent(weightedLossExpression(), {{lossName, lossDataType}}, "loss");
+    const DynamicExpression wrappedGradient = withRaggedExtent(weightedGradientExpression(), outputDTypes, "gradient");
+    return combineLossAndGradientBuilds(
+        wrappedLoss.build(inputs, {}, stream), wrappedGradient.build(inputs, {}, stream), outputs, stream.getGpuNum());
 }
 
 void RaggedCustomLoss::initialize() {
@@ -456,8 +472,15 @@ uint64_t RaggedCustomLoss::logicalByteCountBackward(uint64_t validExampleCount) 
     // weights, and any number of secondary differentiable inputs. Delegating to
     // the stamped authored expression keeps those operand/result semantics exact
     // and automatically excludes structural active-count metadata. A pruned or
-    // inference-only loss authors no model backward work.
-    if (!trainingActive || isInferenceOnly() || gradientStamped == nullptr) return 0;
+    // inference-only loss authors no model backward work. When one plan computes the loss and its gradients, the
+    // backward share is that plan's work beyond the loss plan's.
+    if (!trainingActive || isInferenceOnly()) return 0;
+    if (lossAndGradientStamped != nullptr) {
+        const uint64_t lossAndGradientBytes = lossAndGradientStamped->logicalByteCount(validExampleCount);
+        const uint64_t lossBytes = lossStamped == nullptr ? 0 : lossStamped->logicalByteCount(validExampleCount);
+        return lossAndGradientBytes > lossBytes ? lossAndGradientBytes - lossBytes : 0;
+    }
+    if (gradientStamped == nullptr) return 0;
     return gradientStamped->logicalByteCount(validExampleCount);
 }
 
@@ -465,6 +488,9 @@ void RaggedCustomLoss::cleanup() {
     lossStamped.reset();
     lossPrepared.reset();
     lossPreRunHook = nullptr;
+    lossAndGradientStamped.reset();
+    lossAndGradientPrepared.reset();
+    lossAndGradientPreRunHook = nullptr;
     gradientStamped.reset();
     gradientPrepared.reset();
     gradientPreRunHook = nullptr;
@@ -610,9 +636,16 @@ void RaggedCustomLoss::advanceDataIfReady(bool validationPass) {
         return;
 
     synchronizeComputeStreamForInputs();
-    infer(featureInput, featureOutput, stream);
-
     const bool trainingPass = !isInferenceOnly() && !validationPass && trainingActive;
+    if (trainingPass && lossAndGradientStamped != nullptr) {
+        // The gradients come out of the loss's plan; backProp has nothing left to run.
+        if (lossAndGradientPreRunHook)
+            lossAndGradientPreRunHook(stream);
+        lossAndGradientStamped->run();
+    } else {
+        infer(featureInput, featureOutput, stream);
+    }
+
     if (!trainingPass)
         markAuxiliaryInputsReusableAfterCompute();
 
@@ -648,7 +681,10 @@ void RaggedCustomLoss::backProp(optional<Tensor> labels,
     (void)predictions;
     (void)lossGradient;
     THOR_THROW_IF_FALSE(runStream == stream);
-    THOR_THROW_IF_FALSE(gradientStamped != nullptr);
+    THOR_THROW_IF_FALSE(hasGradientPlan());
+    // A training forward pass already wrote the gradients when one plan computes the loss and its gradients.
+    if (gradientStamped == nullptr)
+        return;
     if (gradientPreRunHook)
         gradientPreRunHook(stream);
     gradientStamped->run();
@@ -660,7 +696,7 @@ void RaggedCustomLoss::backward(optional<Tensor> incomingError, uint32_t validEx
         throw invalid_argument("RaggedCustomLoss is a gradient origin and does not accept an incoming error tensor.");
     if (isInferenceOnly())
         throw logic_error("RaggedCustomLoss backward cannot run for an inference-only layer.");
-    if (!errorOutput.has_value() || gradientStamped == nullptr)
+    if (!errorOutput.has_value() || !hasGradientPlan())
         throw logic_error("RaggedCustomLoss backward requires compiled prediction-gradient storage.");
 
     const uint32_t resolved = validExampleCount == 0 ? currentValidExampleCount : resolveValidExampleCount(validExampleCount);

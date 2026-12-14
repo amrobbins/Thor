@@ -12,6 +12,7 @@
 #include "DeepLearning/Implementation/Training/DeviceStartupCoordinator.h"
 #include "Utilities/Data/Readers/IndexedDatasetReader.h"
 #include "Utilities/Common/LowPrecisionFloat.h"
+#include "Utilities/Common/SynchronizationDiagnostics.h"
 #include "DeepLearning/Api/Data/DatasetWriter.h"
 #include "DeepLearning/Implementation/Data/Materialization/NamedDatasetMaterializer.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
@@ -39,6 +40,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -5116,17 +5118,12 @@ TEST(DeviceResidentFileNamedBatchSessionTest, MixedReferenceBatchSubmitsThroughP
         .dataType(DataType::FP32)
         .build();
 
-    std::vector<Event> initializationDone;
     std::shared_ptr<Thor::PlacedNetwork> placed = network.place(
         batchSize,
-        initializationDone,
         /*inferenceOnly=*/true,
         std::vector<int32_t>{0},
         /*forcedNumStampsPerGpu=*/1);
     ASSERT_NE(placed, nullptr);
-    for (Event &event : initializationDone) {
-        event.synchronize();
-    }
     placed->configureBatchInputSources({
         {"dense", deviceSession.getBatchFieldSourceDescription("dense")},
         {"history", deviceSession.getBatchFieldSourceDescription("history")},
@@ -5807,6 +5804,287 @@ TEST(DeviceResidentNamedBatchSessionTest, SourceBatchTensorsRecycleBeforeWholeBa
     firstLease.reset();
     session.reset();
     std::filesystem::remove_all(datasetPath);
+}
+
+TEST(DeviceResidentNamedBatchSessionTest, ADeviceErrorOnReleaseIsThrownByTheNextLeaseAndTheStorageIsNotReused) {
+#ifndef THOR_DEBUG
+    GTEST_SKIP() << "Injecting an event query failure needs a THOR_DEBUG build.";
+#else
+    requireCudaDevice("CUDA device is required for device batch session release-error tests.");
+    ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
+
+    const std::filesystem::path datasetPath = makeTempDatasetPath("canonical_device_release_error");
+    const DatasetLayout layout = testLayout();
+    writeCanonicalDataset(datasetPath, layout);
+    std::shared_ptr<Thor::FileDataset> dataset = Thor::FileDataset::open(datasetPath);
+
+    TestIndexedNamedBatchSession source(
+        dataset, vector<uint64_t>{0, 1, 2, 3}, vector<uint64_t>{}, vector<uint64_t>{}, 2, 1, false, std::nullopt);
+    MaterializedNamedDatasetSnapshot snapshot = materializeNamedDatasetSnapshot(materializationDescription(source), 2);
+    std::shared_ptr<DeviceResidentNamedDataset> resident =
+        DeviceResidentNamedDataset::fromSnapshot(snapshot, TensorPlacement(TensorPlacement::MemDevices::GPU, 0));
+
+    // One batch of storage: the next lease needs the first batch's storage back.
+    auto session = std::make_shared<DeviceResidentNamedBatchSession>(
+        Thor::DeviceDatasetLease(resident),
+        Thor::DatasetSplitManifest(*dataset, {0, 1, 2, 3}, {}, vector<uint64_t>{}),
+        Thor::BatchPolicy(2, false),
+        1);
+
+    uint64_t firstBatchNum = 99;
+    BatchLease firstLease = session->leaseBatch(ExampleType::TRAIN, firstBatchNum);
+    ASSERT_TRUE(firstLease.get().allFieldsHaveSourceReferences());
+
+    // The release finds its source-consumed event in a device error.
+    ThorImplementation::failNextEventQueriesForTests(cudaErrorLaunchFailure);
+    firstLease.releaseSourceResourcesExcept();
+
+    auto expectLeaseThrowsTheReleaseError = [&session]() {
+        auto lease = std::async(std::launch::async, [session] {
+            uint64_t batchNum = 99;
+            return session->leaseBatch(ExampleType::TRAIN, batchNum);
+        });
+        ASSERT_EQ(lease.wait_for(std::chrono::seconds(2)), std::future_status::ready)
+            << "A lease waited for storage whose release reported a device error";
+        try {
+            (void)lease.get();
+            FAIL() << "A lease succeeded after a release reported a device error";
+        } catch (const std::runtime_error& e) {
+            EXPECT_NE(std::string(e.what()).find("source-consumed event reported a device error"), std::string::npos) << e.what();
+            EXPECT_NE(std::string(e.what()).find("cudaErrorLaunchFailure"), std::string::npos) << e.what();
+        }
+    };
+    // The failed storage is never handed out again: every later lease of the split reports the error.
+    expectLeaseThrowsTheReleaseError();
+    expectLeaseThrowsTheReleaseError();
+
+    ThorImplementation::failNextEventQueriesForTests(cudaSuccess, 0);
+    firstLease.reset();
+    session.reset();
+    std::filesystem::remove_all(datasetPath);
+#endif
+}
+
+// The session's next leases must throw `std::bad_alloc` (the injected requeue failure) at once, not wait.
+void expectNextLeasesThrowTheRequeueFailure(const std::shared_ptr<BatchSession> &session) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto lease = std::async(std::launch::async, [session] {
+            uint64_t batchNum = 99;
+            return session->leaseBatch(ExampleType::TRAIN, batchNum);
+        });
+        ASSERT_EQ(lease.wait_for(std::chrono::seconds(2)), std::future_status::ready)
+            << "A lease waited for a batch buffer that could not be returned to its pool";
+        EXPECT_THROW((void)lease.get(), std::bad_alloc);
+    }
+}
+
+TEST(DeviceResidentNamedBatchSessionTest, StorageThatCannotBeRequeuedFailsTheNextLeases) {
+#ifndef THOR_DEBUG
+    GTEST_SKIP() << "Injecting a requeue failure needs a THOR_DEBUG build.";
+#else
+    requireCudaDevice("CUDA device is required for device batch session release-error tests.");
+    ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
+
+    const std::filesystem::path datasetPath = makeTempDatasetPath("canonical_device_requeue_failure");
+    const DatasetLayout layout = testLayout();
+    writeCanonicalDataset(datasetPath, layout);
+    std::shared_ptr<Thor::FileDataset> dataset = Thor::FileDataset::open(datasetPath);
+
+    TestIndexedNamedBatchSession source(
+        dataset, vector<uint64_t>{0, 1, 2, 3}, vector<uint64_t>{}, vector<uint64_t>{}, 2, 1, false, std::nullopt);
+    MaterializedNamedDatasetSnapshot snapshot = materializeNamedDatasetSnapshot(materializationDescription(source), 2);
+    std::shared_ptr<DeviceResidentNamedDataset> resident =
+        DeviceResidentNamedDataset::fromSnapshot(snapshot, TensorPlacement(TensorPlacement::MemDevices::GPU, 0));
+
+    // One batch of storage: the next lease needs the first batch's storage back.
+    auto session = std::make_shared<DeviceResidentNamedBatchSession>(
+        Thor::DeviceDatasetLease(resident),
+        Thor::DatasetSplitManifest(*dataset, {0, 1, 2, 3}, {}, vector<uint64_t>{}),
+        Thor::BatchPolicy(2, false),
+        1);
+
+    uint64_t firstBatchNum = 99;
+    BatchLease firstLease = session->leaseBatch(ExampleType::TRAIN, firstBatchNum);
+    ThorImplementation::failNextBatchRequeuesForTests(1);
+    firstLease.releaseSourceResourcesExcept();
+    expectNextLeasesThrowTheRequeueFailure(session);
+
+    ThorImplementation::failNextBatchRequeuesForTests(0);
+    firstLease.reset();
+    session.reset();
+    std::filesystem::remove_all(datasetPath);
+#endif
+}
+
+TEST(IndexedNamedBatchSessionTest, BuffersThatCannotBeRequeuedFailTheNextLeases) {
+#ifndef THOR_DEBUG
+    GTEST_SKIP() << "Injecting a requeue failure needs a THOR_DEBUG build.";
+#else
+    requireCudaDevice("CUDA device is required to record a source consumption on a stream.");
+    ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
+
+    const std::filesystem::path datasetPath = makeTempDatasetPath("indexed_requeue_failure");
+    writeCanonicalDataset(datasetPath, testLayout());
+    std::shared_ptr<Thor::FileDataset> dataset = Thor::FileDataset::open(datasetPath);
+    auto session = std::make_shared<TestIndexedNamedBatchSession>(
+        dataset, vector<uint64_t>{0, 1, 2, 3}, vector<uint64_t>{}, vector<uint64_t>{}, 2, 1, false, std::nullopt);
+
+    uint64_t batchNum = 99;
+    BatchLease lease = session->leaseBatch(ExampleType::TRAIN, batchNum);
+    // A consumer read the batch on a stream, so its buffers go back through the recycler's queue.
+    Stream stream(0);
+    const std::optional<Thor::BatchSourceReference> reference = lease.get().getSourceReference("daily_weight");
+    ASSERT_TRUE(reference.has_value());
+    (void)reference->recordConsumption(stream);
+    ThorImplementation::failNextBatchRequeuesForTests(1);
+    lease.releaseSourceResourcesExcept();
+    expectNextLeasesThrowTheRequeueFailure(session);
+
+    ThorImplementation::failNextBatchRequeuesForTests(0);
+    lease.reset();
+    session.reset();
+    std::filesystem::remove_all(datasetPath);
+#endif
+}
+
+// A device-resident file session over the mixed dense + ragged dataset (3 training rows, batch 2: 2 batches an epoch),
+// with up to 2 batches in flight.
+struct MixedResidentFileSession {
+    std::filesystem::path datasetPath;
+    std::shared_ptr<TestIndexedNamedBatchSession> source;
+    std::shared_ptr<BatchSession> session;
+
+    explicit MixedResidentFileSession(const std::string &name) : datasetPath(makeTempDatasetPath(name)) {
+        Thor::resetDeviceDatasetMemoryReservationsForTesting();
+        writeMixedDenseRaggedSessionDataset(datasetPath);
+        std::shared_ptr<Thor::FileDataset> dataset = Thor::FileDataset::open(datasetPath);
+        Thor::DatasetSplitManifest splits(
+            *dataset, vector<uint64_t>{2, 0, 1}, vector<uint64_t>{}, vector<uint64_t>{});
+        Thor::DatasetFieldMaterializationRequirements requirements =
+            raggedRequirements(*dataset, 2, 4, DataType::UINT32);
+        const Thor::DatasetField &featuresField = dataset->getField("features");
+        requirements.emplace(
+            featuresField.id,
+            Thor::DatasetFieldMaterializationRequirement::dense(featuresField.id));
+        source = std::make_shared<TestIndexedNamedBatchSession>(
+            dataset, splits, Thor::BatchPolicy(2, false), 2, requirements);
+        constexpr uint64_t ampleBytes =
+            ThorImplementation::DEVICE_STARTUP_SAFETY_RESERVE_BYTES + (1ull << 20);
+        session = selectDeviceStorage(
+                      source,
+                      Thor::DeviceDatasetStorage::STRICT,
+                      TensorPlacement(TensorPlacement::MemDevices::GPU, 0),
+                      2,
+                      ampleBytes)
+                      .session;
+    }
+
+    ~MixedResidentFileSession() {
+        session.reset();
+        source.reset();
+        std::filesystem::remove_all(datasetPath);
+    }
+};
+
+TEST(DeviceResidentFileNamedBatchSessionTest, SlotsThatCannotBeRequeuedFailTheNextLeases) {
+#ifndef THOR_DEBUG
+    GTEST_SKIP() << "Injecting a requeue failure needs a THOR_DEBUG build.";
+#else
+    requireCudaDevice("CUDA device is required for resident ragged dataset tests.");
+    ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
+    MixedResidentFileSession resident("resident_requeue_failure");
+    ASSERT_NE(std::dynamic_pointer_cast<DeviceResidentFileNamedBatchSession>(resident.session), nullptr);
+
+    uint64_t batchNum = 99;
+    BatchLease lease = resident.session->leaseBatch(ExampleType::TRAIN, batchNum);
+    ThorImplementation::failNextBatchRequeuesForTests(1);
+    lease.releaseSourceResourcesExcept();
+    expectNextLeasesThrowTheRequeueFailure(resident.session);
+
+    ThorImplementation::failNextBatchRequeuesForTests(0);
+    lease.reset();
+#endif
+}
+
+TEST(DeviceResidentFileNamedBatchSessionTest, ADeviceErrorWaitingOnASlotsReadsFailsThatLeaseAndLaterOnes) {
+#ifndef THOR_DEBUG
+    GTEST_SKIP() << "Injecting an event synchronize failure needs a THOR_DEBUG build.";
+#else
+    requireCudaDevice("CUDA device is required for resident ragged dataset tests.");
+    ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
+    MixedResidentFileSession resident("resident_slot_wait_failure");
+    ASSERT_NE(std::dynamic_pointer_cast<DeviceResidentFileNamedBatchSession>(resident.session), nullptr);
+
+    auto leaseOrError = [&resident]() -> std::optional<std::string> {
+        auto lease = std::async(std::launch::async, [session = resident.session] {
+            uint64_t batchNum = 99;
+            BatchLease leased = session->leaseBatch(ExampleType::TRAIN, batchNum);
+            leased.releaseSourceResourcesExcept();
+        });
+        if (lease.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+            ADD_FAILURE() << "A lease waited after a slot's reads reported a device error";
+            resident.session->cancel();  // so get() returns
+        }
+        try {
+            lease.get();
+            return std::nullopt;
+        } catch (const std::runtime_error &e) {
+            return std::string(e.what());
+        }
+    };
+
+    // Returned slots are pending (each carries the events of its last reads), so once the free ones are used up a lease
+    // waits on a returned slot's events: that wait reports the error.
+    ThorImplementation::failNextEventSynchronizesForTests(cudaErrorLaunchFailure);
+    std::optional<std::string> failure;
+    for (int lease = 0; lease < 8 && !failure.has_value(); ++lease) {
+        failure = leaseOrError();
+    }
+    ThorImplementation::failNextEventSynchronizesForTests(cudaSuccess, 0);
+    ASSERT_TRUE(failure.has_value()) << "No lease waited on a returned slot's reads";
+    EXPECT_NE(failure->find("cudaErrorLaunchFailure"), std::string::npos) << *failure;
+
+    // The slots it held are never handed out again: every later lease of the split reports the same error.
+    for (int lease = 0; lease < 2; ++lease) {
+        const std::optional<std::string> later = leaseOrError();
+        ASSERT_TRUE(later.has_value()) << "A lease succeeded after a slot's reads reported a device error";
+        EXPECT_NE(later->find("cudaErrorLaunchFailure"), std::string::npos) << *later;
+    }
+#endif
+}
+
+TEST(DeviceResidentFileNamedBatchSessionTest, ConcurrentLeasesOfOneSplitEachGetAWholeBatch) {
+    requireCudaDevice("CUDA device is required for resident ragged dataset tests.");
+    ScopedEnvVar scopedBackend("THOR_IO_BACKEND", "pread_buffered");
+    MixedResidentFileSession resident("resident_concurrent_leases");
+    ASSERT_NE(std::dynamic_pointer_cast<DeviceResidentFileNamedBatchSession>(resident.session), nullptr);
+
+    // Two threads lease the split at once, taking pending (still-being-read) slots as well as free ones. Each lease
+    // must get a whole batch, and together they must walk the epochs: 2 batches an epoch, so each batch number 20 times.
+    constexpr int kLeasesPerThread = 20;
+    auto leaseRepeatedly = [session = resident.session]() {
+        std::vector<uint64_t> batchNums;
+        for (int i = 0; i < kLeasesPerThread; ++i) {
+            uint64_t batchNum = 99;
+            BatchLease lease = session->leaseBatch(ExampleType::TRAIN, batchNum);
+            THOR_THROW_IF_FALSE(lease.get().isDeviceBatchReference("features"));
+            THOR_THROW_IF_FALSE(lease.get().isRaggedTensor("labels"));
+            waitForBatchFieldReady(lease.get(), "labels");
+            batchNums.push_back(batchNum);
+            lease.releaseSourceResourcesExcept();
+        }
+        return batchNums;
+    };
+    auto first = std::async(std::launch::async, leaseRepeatedly);
+    auto second = std::async(std::launch::async, leaseRepeatedly);
+    ASSERT_EQ(first.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+    ASSERT_EQ(second.wait_for(std::chrono::seconds(60)), std::future_status::ready);
+
+    std::map<uint64_t, int> leasesPerBatchNum;
+    for (std::vector<uint64_t> batchNums : {first.get(), second.get()}) {
+        for (uint64_t batchNum : batchNums) leasesPerBatchNum[batchNum] += 1;
+    }
+    EXPECT_EQ(leasesPerBatchNum, (std::map<uint64_t, int>{{0, kLeasesPerThread}, {1, kLeasesPerThread}}));
 }
 
 TEST(DeviceResidentNamedBatchSessionTest, CancellationUnblocksOnlyTheCancelledSession) {

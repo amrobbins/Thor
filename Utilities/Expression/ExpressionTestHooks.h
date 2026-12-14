@@ -39,8 +39,7 @@ struct FusedStageFlopCountsForTests {
     const std::vector<std::vector<uint64_t>>& stage_input_dims);
 
 // Computes authored logical FLOPs and logical tensor bytes for one fused stage.
-// Byte accounting is fixed-shape in LWA-3A; runtime-active ragged byte
-// specialization is added later without changing this semantic definition.
+// Fixed-shape byte accounting; runtime-active ragged stages specialize it without changing this semantic definition.
 [[nodiscard]] LogicalWorkCount fusedStageLogicalWorkForTests(
     const PhysicalExecutionStage& stage,
     const std::vector<std::vector<uint64_t>>& stage_input_dims);

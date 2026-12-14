@@ -50,38 +50,9 @@ json Adagrad::architectureJson() const {
     return j;
 }
 
-json Adagrad::serialize(thor_file::TarWriter& archiveWriter,
-                        Stream stream,
-                        shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                        std::string filenamePrefix,
-                        bool saveOptimizerState) const {
-    (void)stream;
-    json j = architectureJson();
-
-    if (saveOptimizerState) {
-        THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
-        THOR_THROW_IF_FALSE(!filenamePrefix.empty());
-
-        string optimizerName = filenamePrefix + "_adagrad";
-        string accumulatorFile = optimizerName + "_accumulator.tensor";
-        j["accumulator_tensor"] = accumulatorFile;
-
-        shared_ptr<ThorImplementation::Adagrad> physicalAdagrad = dynamic_pointer_cast<ThorImplementation::Adagrad>(physicalOptimizer);
-        THOR_THROW_IF_FALSE(physicalAdagrad != nullptr);
-        optional<ThorImplementation::Tensor> accumulator = physicalAdagrad->getParameter("accumulator")->getStorage();
-        if (accumulator.has_value())
-            archiveWriter.addArchiveFile(accumulatorFile, accumulator.value());
-    }
-
-    if (saveOptimizerState)
-        writeSavedStateStorageJson(j, *physicalOptimizer);
-    return j;
-}
-
-shared_ptr<Optimizer> Adagrad::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    (void)network;
+shared_ptr<Optimizer> Adagrad::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j) {
     if (j.at("optimizer_type").get<string>() != "adagrad")
-        throw runtime_error("Layer type mismatch in Adagrad::deserialize: " + j.at("type").get<string>());
+        throw runtime_error("Optimizer type mismatch in Adagrad::deserialize: " + j.at("optimizer_type").get<string>());
     if (j.at("version").get<string>() != "1.0.0")
         throw runtime_error("Unsupported version in Adagrad::deserialize: " + j["version"].get<string>());
 
@@ -89,48 +60,12 @@ shared_ptr<Optimizer> Adagrad::deserialize(shared_ptr<thor_file::TarReader>& arc
     float alpha = j.at("alpha").get<float>();
     float epsilon = j.at("epsilon").get<float>();
 
-    optional<string> accumulatorFile;
-    if (j.contains("accumulator_tensor"))
-        accumulatorFile = j.at("accumulator_tensor").get<string>();
-
     Adagrad adagrad(originalId);
-    adagrad.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
+    adagrad.readStateStorageOptionsJson(j);
     adagrad.alpha = alpha;
     adagrad.epsilon = epsilon;
-    adagrad.archiveReader = archiveReader;
-    adagrad.accumulatorFile = accumulatorFile;
+    adagrad.readSavedStateFiles(j, archiveReader);
     return adagrad.clone();
-}
-
-vector<Event> Adagrad::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                  bool isFirstStamp,
-                                  shared_ptr<ThorImplementation::Optimizer> sisterPhysicalOptimizer,
-                                  optional<Event> sisterOptimizerLoadedEvent) {
-    shared_ptr<ThorImplementation::Adagrad> physicalAdagrad = dynamic_pointer_cast<ThorImplementation::Adagrad>(physicalOptimizer);
-    THOR_THROW_IF_FALSE(physicalAdagrad != nullptr);
-
-    ThorImplementation::Tensor accumulator = physicalAdagrad->getParameter("accumulator")->getStorage().value();
-    Stream stream = physicalAdagrad->getGradientUpdateStream();
-
-    if (!isFirstStamp) {
-        THOR_THROW_IF_FALSE(sisterPhysicalOptimizer != nullptr);
-        if (sisterOptimizerLoadedEvent.has_value())
-            stream.waitEvent(sisterOptimizerLoadedEvent.value());
-        shared_ptr<ThorImplementation::Adagrad> sisterPhysicalAdagrad = dynamic_pointer_cast<ThorImplementation::Adagrad>(sisterPhysicalOptimizer);
-        THOR_THROW_IF_FALSE(sisterPhysicalAdagrad != nullptr);
-        THOR_THROW_IF_FALSE(sisterPhysicalAdagrad->getParameter("accumulator")->getStorage().has_value());
-        accumulator.copyFromAsync(sisterPhysicalAdagrad->getParameter("accumulator")->getStorage().value(), stream);
-    } else if (accumulatorFile.has_value() && !shouldInitializeStateAsNew()) {
-        THOR_THROW_IF_FALSE(archiveReader != nullptr);
-        archiveReader->registerReadRequest(accumulatorFile.value(), accumulator);
-
-        archiveReader = nullptr;
-        accumulatorFile.reset();
-    } else {
-        accumulator.memsetAsync(stream, 0);
-    }
-
-    return {stream.putEvent(false, true)};
 }
 
 }  // namespace Thor

@@ -498,7 +498,7 @@ const SharedBackwardInspectableCustomLayer::Build& clearSharedBackwardBuild(
         return build.accumulateWrtNames.empty();
     });
     if (it == builds.end()) {
-        throw std::runtime_error("Expected BR6.2 clear shared-backward build was not built.");
+        throw std::runtime_error("Expected clear shared-backward build was not built.");
     }
     return *it;
 }
@@ -510,7 +510,7 @@ const SharedBackwardInspectableCustomLayer::StampedPlan& clearStampedSharedBackw
         return plan.accumulateWrtNames.empty();
     });
     if (it == plans.end()) {
-        throw std::runtime_error("Expected BR6.3B clear shared-backward plan was not stamped.");
+        throw std::runtime_error("Expected clear shared-backward plan was not stamped.");
     }
     return *it;
 }
@@ -527,7 +527,7 @@ const SharedBackwardInspectableCustomLayer::Build& sharedBackwardBuildForApplica
     });
     if (it == builds.end()) {
         throw std::runtime_error(
-            std::string("Expected BR6 shared-backward ") + (accumulate ? "accumulate" : "clear") +
+            std::string("Expected shared-backward ") + (accumulate ? "accumulate" : "clear") +
             " build for application " + std::to_string(applicationIndex) + ".");
     }
     return *it;
@@ -697,7 +697,7 @@ DynamicExpression buildFlopDistinctTrainingVariantExpression(const TensorPlaceme
 
         // Deliberately make the alternate variant substantially more expensive
         // in both forward and backward so stale primary-variant accounting cannot
-        // accidentally satisfy the LWA-2C regression.
+        // accidentally satisfy this regression.
         const Expression alternate = x.sin().exp() + x.cos();
         const Outputs alternateOutputs = Expression::outputs({{"feature_output", alternate}});
 
@@ -1134,7 +1134,7 @@ DynamicExpression buildSquaredErrorGradientExpression(const TensorPlacement& pla
         (void)stream;
         auto predictions = Expression::input("predictions");
         auto labels = Expression::input("labels");
-        auto scale = Expression(2.0f * Loss::getLossScalingFactor());
+        auto scale = Expression(2.0f);
         auto expressionOutputs = Expression::outputs({{"predictions_grad", (predictions - labels) * scale}});
         return DynamicExpressionBuild{
             std::make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
@@ -1370,7 +1370,7 @@ TEST(CustomLayer, BackwardCapableExecutionVariantUsesMatchingForwardAndBackwardP
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
-TEST(CustomLayer, Lwa2cLogicalFlopsFollowSubmittedTrainingVariant) {
+TEST(CustomLayer, LogicalFlopsFollowSubmittedTrainingVariant) {
     const uint64_t batchSize = 1;
     const uint64_t features = 3;
     constexpr DynamicExpressionVariantId alternateVariant = 7;
@@ -1421,7 +1421,7 @@ TEST(CustomLayer, Lwa2cLogicalFlopsFollowSubmittedTrainingVariant) {
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
-TEST(CustomLayer, Lwa2cForwardFlopsRetainSubmittedEvaluationVariantAfterForwardOnlyReset) {
+TEST(CustomLayer, ForwardFlopsRetainSubmittedEvaluationVariantAfterForwardOnlyReset) {
     const uint64_t batchSize = 1;
     const uint64_t features = 3;
 
@@ -1441,7 +1441,7 @@ TEST(CustomLayer, Lwa2cForwardFlopsRetainSubmittedEvaluationVariantAfterForwardO
     ASSERT_GT(primaryForwardFlops, 0u);
 
     // Validation clears forwardVariantThisPass immediately because there is no
-    // matching backward drain.  LWA-2C still needs the post-submit accounting
+    // matching backward drain. Logical-work accounting still needs the post-submit
     // query to see the evaluation variant that actually executed.
     input.forward(featureIn_h, true, batchSize);
     const uint64_t evaluationForwardFlops = custom.flopCountForward();
@@ -1470,7 +1470,7 @@ TEST(CustomLayer, ForwardOnlyExecutionVariantCannotBeSelectedForTraining) {
     cleanupLayers({&input, &custom, &sink});
 }
 
-TEST(CustomLayer, Br63aBackwardCapableExecutionVariantUsesMatchingMaterializedOptimizerPlan) {
+TEST(CustomLayer, BackwardCapableExecutionVariantUsesMatchingMaterializedOptimizerPlan) {
     const uint64_t batchSize = 2;
     const uint64_t features = 2;
     constexpr DynamicExpressionVariantId alternateVariant = 7;
@@ -1498,7 +1498,7 @@ TEST(CustomLayer, Br63aBackwardCapableExecutionVariantUsesMatchingMaterializedOp
     compileAndInitialize({&input, &gradientRivet, &bridge, &custom, &sink});
 
     ASSERT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "BR6.3A must allocate the reusable parameter-gradient bridge before any execution variant runs.";
+        << "Must allocate the reusable parameter-gradient bridge before any execution variant runs.";
 
     custom.selectTrainingVariant(alternateVariant);
     input.forward(featureIn_h, false, batchSize);
@@ -1791,7 +1791,7 @@ TEST(CustomLayer, ConditionalTrainingFallsBackToMaterializedCustomLossAndOptimiz
     cleanupLayers({&input, &labelsInput, &gradientRivet, &bridge, &custom, &loss, &lossSink});
 }
 
-TEST(CustomLayer, Br67ConditionalSharedBackwardOwnsDxAndBranchLocalParameterGradientsAcrossApplications) {
+TEST(CustomLayer, ConditionalSharedBackwardOwnsDxAndBranchLocalParameterGradientsAcrossApplications) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
 
@@ -1834,9 +1834,9 @@ TEST(CustomLayer, Br67ConditionalSharedBackwardOwnsDxAndBranchLocalParameterGrad
     ASSERT_TRUE(scaleA->getOptimizer()->getWeightsGradient().has_value());
     ASSERT_TRUE(scaleB->getOptimizer()->getWeightsGradient().has_value());
     ASSERT_EQ(custom.sharedBackwardBuilds().size(), 4u)
-        << "BR6.7 must build clear+accumulate shared conditional VJPs for both applications.";
+        << "Must build clear+accumulate shared conditional VJPs for both applications.";
     ASSERT_EQ(custom.stampedSharedBackwardPlans().size(), 4u)
-        << "BR6.7 must stamp clear+accumulate shared conditional plans for both applications.";
+        << "Must stamp clear+accumulate shared conditional plans for both applications.";
     for (const auto& build : custom.sharedBackwardBuilds()) {
         EXPECT_TRUE(build.backwardBuild.outputs.isConditional());
         if (!build.accumulateWrtNames.empty()) {
@@ -1966,7 +1966,7 @@ TEST(CustomLayer, Br67ConditionalSharedBackwardOwnsDxAndBranchLocalParameterGrad
         {&input0, &input1, &rivet0, &rivet1, &bridge0, &bridge1, &custom, &sink0, &sink1});
 }
 
-TEST(CustomLayer, Br62CombinedRmsNormBuildOwnsDxAndDscaleInOnePhysicalBackwardStage) {
+TEST(CustomLayer, CombinedRmsNormBuildOwnsDxAndDscaleInOnePhysicalBackwardStage) {
     const uint64_t batchSize = 2;
     const uint64_t features = 8;
 
@@ -1994,7 +1994,7 @@ TEST(CustomLayer, Br62CombinedRmsNormBuildOwnsDxAndDscaleInOnePhysicalBackwardSt
     compileAndInitialize({&input, &gradientRivet, &bridge, &custom, &sink});
 
     ASSERT_EQ(custom.sharedBackwardBuilds().size(), 1u)
-        << "BR6.8 should not build an unreachable accumulate VJP for a single-application layer.";
+        << "Should not build an unreachable accumulate VJP for a single-application layer.";
 
     const auto& clear = clearSharedBackwardBuild(custom);
     EXPECT_TRUE(clear.accumulateWrtNames.empty());
@@ -2029,12 +2029,12 @@ TEST(CustomLayer, Br62CombinedRmsNormBuildOwnsDxAndDscaleInOnePhysicalBackwardSt
         }
     }
     EXPECT_EQ(rmsBackwardStages, 1u)
-        << "BR6.2 combined CustomLayer VJP must collapse RMSNorm dX/dScale into one physical backward stage.";
+        << "Combined CustomLayer VJP must collapse RMSNorm dX/dScale into one physical backward stage.";
 
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
-TEST(CustomLayer, Br63bCombinedRmsNormPlansStampAgainstRealDxAndDscaleDestinations) {
+TEST(CustomLayer, CombinedRmsNormPlansStampAgainstRealDxAndDscaleDestinations) {
     const uint64_t batchSize = 2;
     const uint64_t features = 8;
 
@@ -2061,7 +2061,7 @@ TEST(CustomLayer, Br63bCombinedRmsNormPlansStampAgainstRealDxAndDscaleDestinatio
     compileAndInitialize({&input, &gradientRivet, &bridge, &custom, &sink});
 
     ASSERT_EQ(custom.stampedSharedBackwardPlans().size(), 1u)
-        << "BR6.8 should stamp only the reachable clear shared VJP for a single-application layer.";
+        << "Should stamp only the reachable clear shared VJP for a single-application layer.";
 
     const auto& clear = clearStampedSharedBackwardPlan(custom);
     ASSERT_NE(clear.backwardPlan, nullptr);
@@ -2088,7 +2088,7 @@ TEST(CustomLayer, Br63bCombinedRmsNormPlansStampAgainstRealDxAndDscaleDestinatio
 }
 
 
-TEST(CustomLayer, Br65GenericRmsNormExecutesOneRealForwardAndOneSharedBackward) {
+TEST(CustomLayer, GenericRmsNormExecutesOneRealForwardAndOneSharedBackward) {
     const uint64_t batchSize = 2;
     const uint64_t features = 8;
 
@@ -2133,7 +2133,7 @@ TEST(CustomLayer, Br65GenericRmsNormExecutesOneRealForwardAndOneSharedBackward) 
 #ifdef THOR_DEBUG
     const ExpressionTestExecutionCounters forwardCounters = expressionTestExecutionCounters();
     EXPECT_EQ(forwardCounters.rms_norm.forward, 1u)
-        << "BR6.5 must execute the real RMSNorm forward exactly once.";
+        << "Must execute the real RMSNorm forward exactly once.";
     EXPECT_EQ(forwardCounters.rms_norm.backward_gradient, 0u);
 #endif
 
@@ -2168,16 +2168,16 @@ TEST(CustomLayer, Br65GenericRmsNormExecutesOneRealForwardAndOneSharedBackward) 
 #ifdef THOR_DEBUG
     const ExpressionTestExecutionCounters counters = expressionTestExecutionCounters();
     EXPECT_EQ(counters.rms_norm.forward, 0u)
-        << "BR6.5 backward must consume retained RMSNorm state rather than replaying forward.";
+        << "Backward must consume retained RMSNorm state rather than replaying forward.";
     EXPECT_EQ(counters.rms_norm.backward_gradient, 1u)
-        << "BR6.5 must execute exactly one physical RmsNormBackward for the shared dX+dScale VJP.";
+        << "Must execute exactly one physical RmsNormBackward for the shared dX+dScale VJP.";
 #endif
 
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
 
-TEST(CustomLayer, Br64SharedBackwardSerializesCrossApplicationParameterGradientWritesInArrivalOrder) {
+TEST(CustomLayer, SharedBackwardSerializesCrossApplicationParameterGradientWritesInArrivalOrder) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
 
@@ -2244,7 +2244,7 @@ TEST(CustomLayer, Br64SharedBackwardSerializesCrossApplicationParameterGradientW
     ASSERT_TRUE(foundApp0Clear);
     ASSERT_TRUE(foundApp1Accumulate);
     EXPECT_EQ(custom.flopCountBackward(), expectedBackwardFlops)
-        << "BR6.8 backward FLOP accounting must model one clear contribution plus later accumulate contributions.";
+        << "Backward FLOP accounting must model one clear contribution plus later accumulate contributions.";
     ASSERT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value());
 
     input0.forward(x0_h, false, batchSize);
@@ -2360,7 +2360,7 @@ TEST(CustomLayer, GraphScopedBackwardAndOptimizerImportsPreserveSharedAncestry) 
         << "The constrained weights output and untouched velocity output must lower with one shared velocity-update ADD.";
 }
 
-TEST(CustomLayer, Br66SingleApplicationExpressionLocalGradientFusesOptimizerIntoSharedBackward) {
+TEST(CustomLayer, SingleApplicationExpressionLocalGradientFusesOptimizerIntoSharedBackward) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
     constexpr float learningRate = 4.0f;
@@ -2400,7 +2400,7 @@ TEST(CustomLayer, Br66SingleApplicationExpressionLocalGradientFusesOptimizerInto
 
     ASSERT_TRUE(scale->getStorage().has_value());
     EXPECT_FALSE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "BR6.6 expression-local single-application dW must not allocate an optimizer-owned dense gradient.";
+        << "Expression-local single-application dW must not allocate an optimizer-owned dense gradient.";
 
     const auto& builds = custom.sharedBackwardBuilds();
     auto clearIt = std::find_if(builds.begin(), builds.end(), [](const auto& build) {
@@ -2460,7 +2460,7 @@ TEST(CustomLayer, Br66SingleApplicationExpressionLocalGradientFusesOptimizerInto
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
-TEST(CustomLayer, Lwa2bForwardFlopsUsePreCseLogicalAccounting) {
+TEST(CustomLayer, ForwardFlopsUsePreCseLogicalAccounting) {
     const uint64_t batchSize = 4;
     const uint64_t features = 16;
     TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
@@ -2483,12 +2483,12 @@ TEST(CustomLayer, Lwa2bForwardFlopsUsePreCseLogicalAccounting) {
 
     constexpr uint64_t logicalFlopsPerElement = 40;
     EXPECT_EQ(custom.flopCountForward(), batchSize * features * logicalFlopsPerElement)
-        << "CustomLayer forward telemetry must consume the LWA-2A pre-CSE logical FLOP sidecar.";
+        << "CustomLayer forward telemetry must consume the pre-CSE logical FLOP count.";
 
     cleanupLayers({&input, &custom, &sinkA, &sinkB});
 }
 
-TEST(CustomLayer, Lwa2bLogicalBackwardFlopsAreInvariantToDenseOptimizerFusion) {
+TEST(CustomLayer, LogicalBackwardFlopsAreInvariantToDenseOptimizerFusion) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
     TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
@@ -2578,7 +2578,7 @@ TEST(CustomLayer, Lwa2bLogicalBackwardFlopsAreInvariantToDenseOptimizerFusion) {
 }
 
 
-TEST(CustomLayer, Lwa3cForwardBytesUsePreCseLogicalAccounting) {
+TEST(CustomLayer, ForwardBytesUsePreCseLogicalAccounting) {
     const uint64_t batchSize = 4;
     const uint64_t features = 16;
     TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
@@ -2609,7 +2609,7 @@ TEST(CustomLayer, Lwa3cForwardBytesUsePreCseLogicalAccounting) {
     cleanupLayers({&input, &custom, &sinkA, &sinkB});
 }
 
-TEST(CustomLayer, Lwa3cLogicalBackwardBytesAreInvariantToDenseOptimizerFusion) {
+TEST(CustomLayer, LogicalBackwardBytesAreInvariantToDenseOptimizerFusion) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
     TensorDescriptor descriptor(DataType::FP32, {batchSize, features});
@@ -2698,7 +2698,7 @@ TEST(CustomLayer, Lwa3cLogicalBackwardBytesAreInvariantToDenseOptimizerFusion) {
         << "Enabling dense optimizer fusion must not change CustomLayer model logical byte accounting.";
 }
 
-TEST(CustomLayer, Lwa3cLogicalBytesFollowSubmittedTrainingVariant) {
+TEST(CustomLayer, LogicalBytesFollowSubmittedTrainingVariant) {
     const uint64_t batchSize = 1;
     const uint64_t features = 3;
     constexpr DynamicExpressionVariantId alternateVariant = 7;
@@ -2749,7 +2749,7 @@ TEST(CustomLayer, Lwa3cLogicalBytesFollowSubmittedTrainingVariant) {
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
-TEST(CustomLayer, Lwa3cForwardBytesRetainSubmittedEvaluationVariantAfterForwardOnlyReset) {
+TEST(CustomLayer, ForwardBytesRetainSubmittedEvaluationVariantAfterForwardOnlyReset) {
     const uint64_t batchSize = 1;
     const uint64_t features = 3;
 
@@ -2776,7 +2776,7 @@ TEST(CustomLayer, Lwa3cForwardBytesRetainSubmittedEvaluationVariantAfterForwardO
     cleanupLayers({&input, &custom, &sink});
 }
 
-TEST(CustomLayer, Br66SingleApplicationStageBoundaryGradientRemainsMaterialized) {
+TEST(CustomLayer, SingleApplicationStageBoundaryGradientRemainsMaterialized) {
     const uint64_t batchSize = 2;
     const uint64_t inputFeatures = 8;
     const uint64_t outputFeatures = 8;
@@ -2820,7 +2820,7 @@ TEST(CustomLayer, Br66SingleApplicationStageBoundaryGradientRemainsMaterialized)
     }
     ASSERT_TRUE(dWeightNode.has_value());
     EXPECT_TRUE(expressionSubgraphContainsStageBoundary(*clear.backwardBuild.outputs.expr, dWeightNode.value()))
-        << "BR6.6 optimizer fusion must stop at the physical Matmul/GEMM backward stage boundary.";
+        << "Optimizer fusion must stop at the physical Matmul/GEMM backward stage boundary.";
 
     ASSERT_EQ(custom.stampedSharedBackwardPlans().size(), 1u);
     const auto& stampedClear = clearStampedSharedBackwardPlan(custom);
@@ -2833,7 +2833,7 @@ TEST(CustomLayer, Br66SingleApplicationStageBoundaryGradientRemainsMaterialized)
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
-TEST(CustomLayer, Br66MultipleApplicationsKeepExpressionLocalGradientMaterializedAndAccumulated) {
+TEST(CustomLayer, MultipleApplicationsKeepExpressionLocalGradientMaterializedAndAccumulated) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
 
@@ -2878,7 +2878,7 @@ TEST(CustomLayer, Br66MultipleApplicationsKeepExpressionLocalGradientMaterialize
         {&input0, &input1, &rivet0, &rivet1, &bridge0, &bridge1, &custom, &sink0, &sink1});
 
     ASSERT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "BR6.6 must not fuse an optimizer into one application when another application still contributes dW.";
+        << "Must not fuse an optimizer into one application when another application still contributes dW.";
 
     input0.forward(x0_h, false, batchSize);
     input1.forward(x1_h, false, batchSize);
@@ -2915,7 +2915,7 @@ TEST(CustomLayer, Br66MultipleApplicationsKeepExpressionLocalGradientMaterialize
         {&input0, &input1, &rivet0, &rivet1, &bridge0, &bridge1, &custom, &sink0, &sink1});
 }
 
-TEST(CustomLayer, Br68SingleApplicationClearBuildIncludesInactiveParameterAndSkipsAccumulatePlan) {
+TEST(CustomLayer, SingleApplicationClearBuildIncludesInactiveParameterAndSkipsAccumulatePlan) {
     const uint64_t batchSize = 2;
     const uint64_t features = 4;
 
@@ -3135,7 +3135,7 @@ TEST(CustomLayer, ClearAndAccumulatePlansKeepOneProducerVjpPerContribution) {
         {&input0, &input1, &rivet0, &rivet1, &bridge0, &bridge1, &custom, &sink0, &sink1});
 }
 
-TEST(CustomLayer, Br62CombinedMatmulGeluBuildSharesOneActivationAdjointBeforeDxAndDw) {
+TEST(CustomLayer, CombinedMatmulGeluBuildSharesOneActivationAdjointBeforeDxAndDw) {
     const uint64_t batchSize = 2;
     const uint64_t inputFeatures = 8;
     const uint64_t outputFeatures = 8;
@@ -3213,7 +3213,7 @@ TEST(CustomLayer, Br62CombinedMatmulGeluBuildSharesOneActivationAdjointBeforeDxA
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
-TEST(CustomLayer, Br63aSingleInputTrainableParameterUsesMaterializedSgdGradientBridge) {
+TEST(CustomLayer, SingleInputTrainableParameterUsesMaterializedSgdGradientBridge) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
 
@@ -3241,7 +3241,7 @@ TEST(CustomLayer, Br63aSingleInputTrainableParameterUsesMaterializedSgdGradientB
     ASSERT_TRUE(custom.getGradientUpdateStream().has_value());
     ASSERT_TRUE(scale->getStorage().has_value());
     EXPECT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "BR6.3A generic shared-backward preparation must materialize the SGD gradient buffer.";
+        << "Generic shared-backward preparation must materialize the SGD gradient buffer.";
 
     Stream gradientUpdateStream = custom.getGradientUpdateStream().value();
 
@@ -3272,7 +3272,7 @@ TEST(CustomLayer, Br63aSingleInputTrainableParameterUsesMaterializedSgdGradientB
     cleanupLayers({&input, &gradientRivet, &bridge, &custom, &sink});
 }
 
-TEST(CustomLayer, Br63aSingleInputTrainableParameterUsesMaterializedAdamGradientBridgeAcrossPasses) {
+TEST(CustomLayer, SingleInputTrainableParameterUsesMaterializedAdamGradientBridgeAcrossPasses) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
     const float alpha = 0.2f;
@@ -3302,7 +3302,7 @@ TEST(CustomLayer, Br63aSingleInputTrainableParameterUsesMaterializedAdamGradient
     ASSERT_TRUE(custom.getGradientUpdateStream().has_value());
     ASSERT_TRUE(scale->getStorage().has_value());
     EXPECT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "BR6.3A generic shared-backward preparation must materialize the Adam gradient buffer.";
+        << "Generic shared-backward preparation must materialize the Adam gradient buffer.";
 
     Stream gradientUpdateStream = custom.getGradientUpdateStream().value();
 
@@ -3446,7 +3446,7 @@ TEST(CustomLayer, CustomLossGradientFusesIntoDrivingCustomLayerAndMatchesNumeric
     cleanupLayers({&xInput, &yInput, &labelsInput, &xRivet, &yRivet, &xBridge, &yBridge, &custom, &loss, &lossSink});
 }
 
-TEST(CustomLayer, Br63aCustomLossGradientFusionFeedsMaterializedSgdOptimizerUpdateNumerically) {
+TEST(CustomLayer, CustomLossGradientFusionFeedsMaterializedSgdOptimizerUpdateNumerically) {
     const uint64_t batchSize = 2;
     const uint64_t features = 3;
     const float learningRate = 0.5f;
@@ -3485,7 +3485,7 @@ TEST(CustomLayer, Br63aCustomLossGradientFusionFeedsMaterializedSgdOptimizerUpda
     ASSERT_TRUE(loss.isGradientFusedIntoDrivingLayer());
     EXPECT_EQ(custom.getNumFusedCustomLossGradients(), 1u);
     EXPECT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "CustomLoss seeding may remain fused, but BR6.3A must materialize the parameter gradient for shared backward.";
+        << "CustomLoss seeding may remain fused, but shared backward must materialize the parameter gradient for shared backward.";
 
     std::vector<float> expectedLoss(xValues.size());
     std::vector<float> expectedInputGrad(xValues.size());
@@ -3567,7 +3567,7 @@ void expectMaterializedSgdOptimizerAppliesConstraintNumericallyDuringBr63a(std::
     ASSERT_TRUE(loss.isGradientFusedIntoDrivingLayer());
     EXPECT_EQ(custom.getNumFusedCustomLossGradients(), 1u);
     EXPECT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "CustomLoss seeding may remain fused, but BR6.3A must materialize the parameter gradient for shared backward.";
+        << "CustomLoss seeding may remain fused, but shared backward must materialize the parameter gradient for shared backward.";
 
     std::vector<float> expectedLoss(xValues.size());
     std::vector<float> expectedInputGrad(xValues.size());
@@ -3610,33 +3610,33 @@ void expectMaterializedSgdOptimizerAppliesConstraintNumericallyDuringBr63a(std::
     cleanupLayers({&input, &labelsInput, &gradientRivet, &bridge, &custom, &loss, &lossSink});
 }
 
-TEST(CustomLayer, Br63aMaterializedSgdOptimizerAppliesNonNegativeConstraintNumerically) {
+TEST(CustomLayer, MaterializedSgdOptimizerAppliesNonNegativeConstraintNumerically) {
     expectMaterializedSgdOptimizerAppliesConstraintNumericallyDuringBr63a(
         std::make_shared<NonNegativeParameterConstraint>(),
         std::vector<float>({-10.0f, -10.0f, -10.0f, -10.0f, -10.0f, -10.0f}),
         [](float value) { return std::max(value, 0.0f); });
 }
 
-TEST(CustomLayer, Br63aMaterializedSgdOptimizerAppliesNonPositiveConstraintNumerically) {
+TEST(CustomLayer, MaterializedSgdOptimizerAppliesNonPositiveConstraintNumerically) {
     expectMaterializedSgdOptimizerAppliesConstraintNumericallyDuringBr63a(std::make_shared<NonPositiveParameterConstraint>(),
                                                                          std::vector<float>({10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f}),
                                                                          [](float value) { return std::min(value, 0.0f); });
 }
 
-TEST(CustomLayer, Br63aMaterializedSgdOptimizerAppliesMinConstraintNumerically) {
+TEST(CustomLayer, MaterializedSgdOptimizerAppliesMinConstraintNumerically) {
     expectMaterializedSgdOptimizerAppliesConstraintNumericallyDuringBr63a(
         std::make_shared<MinParameterConstraint>(-0.5),
         std::vector<float>({-10.0f, -10.0f, -10.0f, -10.0f, -10.0f, -10.0f}),
         [](float value) { return std::max(value, -0.5f); });
 }
 
-TEST(CustomLayer, Br63aMaterializedSgdOptimizerAppliesMaxConstraintNumerically) {
+TEST(CustomLayer, MaterializedSgdOptimizerAppliesMaxConstraintNumerically) {
     expectMaterializedSgdOptimizerAppliesConstraintNumericallyDuringBr63a(std::make_shared<MaxParameterConstraint>(0.75),
                                                                          std::vector<float>({10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f}),
                                                                          [](float value) { return std::min(value, 0.75f); });
 }
 
-TEST(CustomLayer, Br63aMaterializedSgdOptimizerAppliesMinMaxConstraintNumerically) {
+TEST(CustomLayer, MaterializedSgdOptimizerAppliesMinMaxConstraintNumerically) {
     expectMaterializedSgdOptimizerAppliesConstraintNumericallyDuringBr63a(
         std::make_shared<MinMaxParameterConstraint>(-0.5, 0.75),
         std::vector<float>({-10.0f, 0.25f, 10.0f, -10.0f, 0.25f, 10.0f}),
@@ -3682,7 +3682,7 @@ TEST(CustomLayer, CustomLossGradientStaysFusedWhenLossIsMaterializedToNetworkOut
     ASSERT_TRUE(loss.isGradientFusedIntoDrivingLayer());
     EXPECT_EQ(custom.getNumFusedCustomLossGradients(), 1u);
     EXPECT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "Materializing the loss output must preserve fused loss seeding while BR6.3A keeps dW materialized.";
+        << "Materializing the loss output must preserve fused loss seeding while shared backward keeps dW materialized.";
     ASSERT_TRUE(loss.getLossOutput().has_value());
     ASSERT_TRUE(lossOutput.getFeatureInput().has_value());
     ASSERT_TRUE(lossOutput.getFeatureOutput().has_value());
@@ -3774,7 +3774,7 @@ TEST(CustomLayer, CustomLossGradientFusesThroughForwardOnlyFanoutAndStillMateria
     EXPECT_TRUE(lossSink.getFeatureInput().value() == loss.getLossOutput().value())
         << "The loss forward expression should materialize directly into the loss output tensor consumed by reporting.";
     EXPECT_TRUE(scale->getOptimizer()->getWeightsGradient().has_value())
-        << "Forward-only fanout must preserve fused loss seeding while BR6.3A keeps dW materialized.";
+        << "Forward-only fanout must preserve fused loss seeding while shared backward keeps dW materialized.";
 
     std::vector<float> expectedLoss(xValues.size());
     std::vector<float> expectedInputGrad(xValues.size());
@@ -4051,7 +4051,7 @@ TEST(CustomLayer, PromotedBf16InputBackwardRequirementsPreservePhysicalGradientS
     valuesBridge.connectToNextLayer(&custom);
     custom.connectToNextLayer(&sink);
 
-    // BR2/BR4 requirement-mode backward differentiates a training-build forward
+    // Requirement-mode (saved-forward) backward differentiates a training-build forward
     // expression.  That build is already dtype-resolved inside FusedEquation, so
     // CustomLayer must still restore the physical input-gradient storage contract
     // before AutoDiff chooses the terminal values_grad materialization dtype.

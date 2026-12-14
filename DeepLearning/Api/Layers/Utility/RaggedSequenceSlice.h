@@ -32,7 +32,7 @@ class RaggedSequenceSlice : public MultiConnectionLayer {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedFeatureInput.isInitialized() && inputTensor == raggedFeatureInput.getOffsets())
+        if (raggedFeatureInput.isInitialized() && inputTensor == raggedFeatureInput.getRowPartitionToken())
             return ThorImplementation::kRaggedSequenceSlicePartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
@@ -47,13 +47,13 @@ class RaggedSequenceSlice : public MultiConnectionLayer {
 
     Tensor getFeatureOutput(Tensor inputTensor) const override {
         if (inputTensor == raggedFeatureInput.getValues()) return raggedFeatureOutput.getValues();
-        if (inputTensor == raggedFeatureInput.getOffsets()) return raggedFeatureOutput.getOffsets();
+        if (inputTensor == raggedFeatureInput.getRowPartitionToken()) return raggedFeatureOutput.getRowPartitionToken();
         throw std::logic_error("Tensor is not an input to this RaggedSequenceSlice layer.");
     }
 
     Tensor getFeatureInput(Tensor outputTensor) const override {
         if (outputTensor == raggedFeatureOutput.getValues()) return raggedFeatureInput.getValues();
-        if (outputTensor == raggedFeatureOutput.getOffsets()) return raggedFeatureInput.getOffsets();
+        if (outputTensor == raggedFeatureOutput.getRowPartitionToken()) return raggedFeatureInput.getRowPartitionToken();
         throw std::logic_error("Tensor is not an output of this RaggedSequenceSlice layer.");
     }
 

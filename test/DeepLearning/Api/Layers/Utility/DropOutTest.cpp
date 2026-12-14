@@ -185,13 +185,8 @@ TEST(UtilityApiLayers, DropOutSerializeDeserialize) {
     Layer::deserialize(archiveReader, networkOutputJ, &newNetwork);
 
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork stampedNetwork = newPlacedNetwork->getStampedNetwork(0);
@@ -260,12 +255,8 @@ TEST(UtilityApiLayers, NetworkAndPlacedNetworkControlTrainingDropoutWithoutSeria
     const json architecture = dropOut.architectureJson();
     ASSERT_FALSE(architecture.contains("training_dropout_enabled"));
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placedNetwork = network.place(/*batchSize=*/2, initDoneEvents, /*inferenceOnly=*/false);
+    shared_ptr<PlacedNetwork> placedNetwork = network.place(/*batchSize=*/2, /*inferenceOnly=*/false);
     ASSERT_NE(placedNetwork, nullptr);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
 
     ASSERT_EQ(placedNetwork->getNumTrainingDropoutControllableLayers(), 1U);
     ASSERT_FALSE(placedNetwork->isTrainingDropoutEnabled());
@@ -303,9 +294,9 @@ TEST(UtilityApiLayers, RaggedDropOutPreservesPartitionWithoutReserveSpace) {
     ASSERT_TRUE(dropOut.getRaggedFeatureOutput().has_value());
     ASSERT_EQ(dropOut.getAllInputTensors().size(), 2u);
     EXPECT_EQ(dropOut.getAllInputTensors()[0], input.getValues());
-    EXPECT_EQ(dropOut.getAllInputTensors()[1], input.getOffsets());
+    EXPECT_EQ(dropOut.getAllInputTensors()[1], input.getRowPartitionToken());
     EXPECT_EQ(dropOut.getRaggedFeatureInput().value(), input);
-    EXPECT_EQ(dropOut.getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(dropOut.getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(dropOut.getRaggedFeatureOutput()->getValuesDimensions(), input.getValuesDimensions());
     EXPECT_EQ(dropOut.getOutputTensorBytes(batchSize), batchSize * input.getValues().getTotalSizeInBytes());
 
@@ -335,10 +326,8 @@ TEST(UtilityApiLayers, RaggedDropOutPlacesForInferenceAndPreservesLogicalOutput)
         .inputTensor(dropOut.getRaggedFeatureOutput().value())
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placed = network.place(3, initDoneEvents, /*inferenceOnly=*/true);
+    shared_ptr<PlacedNetwork> placed = network.place(3, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     ThorImplementation::StampedNetwork stamped = placed->getStampedNetwork(0);
     auto physicalDropOut = dynamic_pointer_cast<ThorImplementation::DropOut>(
@@ -382,7 +371,7 @@ TEST(UtilityApiLayers, LogicalDropOutSerializesSemanticGeometryAndAccountsPlacem
               2U * 7U * maxValuesPerRow * 2U * sizeof(float));
 
     const json architecture = dropOut.architectureJson();
-    EXPECT_EQ(architecture.at("version").get<string>(), "1.1.0");
+    EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     EXPECT_FALSE(architecture.contains("training_dropout_enabled"));
     const json& inputJson = architecture.at("ragged_feature_input");
@@ -397,7 +386,7 @@ TEST(UtilityApiLayers, LogicalDropOutSerializesSemanticGeometryAndAccountsPlacem
     EXPECT_EQ(outputJson.at("values").at("id").get<uint64_t>(), architecture.at("feature_output").at("id").get<uint64_t>());
 
     json wrongVersion = architecture;
-    wrongVersion["version"] = "9.0.0";
+    wrongVersion["version"] = "1.1.0";
     EXPECT_THROW(DropOut::deserialize(wrongVersion, &network), runtime_error);
 
     json wrongPartition = architecture;
@@ -408,7 +397,7 @@ TEST(UtilityApiLayers, LogicalDropOutSerializesSemanticGeometryAndAccountsPlacem
     wrongOutputValues["ragged_feature_output"]["values"]["id"] = input.getValues().getId();
     EXPECT_THROW(DropOut::deserialize(wrongOutputValues, &network), runtime_error);
 
-    Network fixedNetwork("fixed_dropout_compatibility");
+    Network fixedNetwork("second_dropout_network");
     RaggedTensor fixedInput = RaggedNetworkInput::Builder()
                                   .network(fixedNetwork)
                                   .name("history")
@@ -424,7 +413,7 @@ TEST(UtilityApiLayers, LogicalDropOutSerializesSemanticGeometryAndAccountsPlacem
         .inputTensor(fixed.getRaggedFeatureOutput().value())
         .build();
     const json fixedJson = fixed.architectureJson();
-    EXPECT_EQ(fixedJson.at("version").get<string>(), "1.1.0");
+    EXPECT_EQ(fixedJson.at("version").get<string>(), "1.0.0");
     EXPECT_EQ(fixedJson.at("ragged_feature_input").at("max_values_per_row").get<uint64_t>(), 4U);
     EXPECT_FALSE(fixedJson.at("ragged_feature_input").contains("batch_size"));
     EXPECT_FALSE(fixedJson.at("ragged_feature_input").contains("max_total_values"));
@@ -437,7 +426,7 @@ TEST(UtilityApiLayers, LogicalDropOutSerializesSemanticGeometryAndAccountsPlacem
                                           ("thor_dropout_fixed_" + to_string(nonce));
     filesystem::remove_all(fixedArchive);
     fixedNetwork.save(fixedArchive.string(), true);
-    Network fixedReloaded("fixed_dropout_compatibility");
+    Network fixedReloaded("second_dropout_network");
     ASSERT_NO_THROW(fixedReloaded.load(fixedArchive.string()));
     shared_ptr<DropOut> reloadedDropOut;
     for (uint32_t i = 0; i < fixedReloaded.getNumLayers(); ++i) {
@@ -448,7 +437,7 @@ TEST(UtilityApiLayers, LogicalDropOutSerializesSemanticGeometryAndAccountsPlacem
     ASSERT_TRUE(reloadedDropOut->getRaggedFeatureInput().has_value());
         EXPECT_EQ(reloadedDropOut->getRaggedFeatureInput()->getMaxValuesPerRow(), 4U);
         EXPECT_EQ(reloadedDropOut->getRaggedFeatureInput()->getOffsetsDimensions(), (vector<uint64_t>{1}));
-    EXPECT_EQ(reloadedDropOut->architectureJson().at("version").get<string>(), "1.1.0");
+    EXPECT_EQ(reloadedDropOut->architectureJson().at("version").get<string>(), "1.0.0");
     filesystem::remove_all(fixedArchive);
 }
 
@@ -483,7 +472,7 @@ TEST(UtilityApiLayers, LogicalDropOutSaveLoadReplacesCapacityAtDifferentBatchesA
         savedValuesOriginalId = input.getValues().getOriginalId();
         savedPartitionOriginalId = input.getRowPartitionToken().getOriginalId();
         savedOutputOriginalId = dropOut.getFeatureOutput()->getOriginalId();
-        EXPECT_EQ(dropOut.architectureJson().at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(dropOut.architectureJson().at("version").get<string>(), "1.0.0");
         network.save(archive.string(), true);
     }
 
@@ -544,10 +533,8 @@ TEST(UtilityApiLayers, LogicalDropOutSaveLoadReplacesCapacityAtDifferentBatchesA
         EXPECT_EQ(loadedDropOut->getRaggedFeatureOutput()->getRowPartitionToken(), loadedInput.getRowPartitionToken());
 
         const json architectureBeforePlacement = loaded.architectureJson();
-        vector<Event> initDoneEvents;
-        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         auto& stamped = placed->getStampedNetwork(0);
         const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(loadedInput.getRowPartitionId());
@@ -620,10 +607,8 @@ TEST(UtilityApiLayers, LogicalDropOutZeroRateAndTrainingPlacementPreserveRuntime
     TestableDropOut testableZero(zero);
     EXPECT_EQ(testableZero.firstInstanceMemRequirementInBytes(batchSize, gpuPlacement), 0U);
     EXPECT_FALSE(zero.architectureJson().contains("training_dropout_enabled"));
-    vector<Event> zeroEvents;
-    auto zeroPlaced = zeroNetwork.place(batchSize, zeroEvents, false);
+    auto zeroPlaced = zeroNetwork.place(batchSize, false);
     ASSERT_NE(zeroPlaced, nullptr);
-    for (Event& event : zeroEvents) event.synchronize();
     auto physicalZero = dynamic_pointer_cast<ThorImplementation::DropOut>(
         zeroPlaced->getStampedNetwork(0).getPhysicalLayerFromApiLayer(zero.getId()));
     ASSERT_NE(physicalZero, nullptr);
@@ -653,10 +638,8 @@ TEST(UtilityApiLayers, LogicalDropOutZeroRateAndTrainingPlacementPreserveRuntime
         .build();
     trainingNetwork.setTrainingDropoutEnabled(false);
     EXPECT_FALSE(training.architectureJson().contains("training_dropout_enabled"));
-    vector<Event> trainingEvents;
-    auto trainingPlaced = trainingNetwork.place(batchSize, trainingEvents, false);
+    auto trainingPlaced = trainingNetwork.place(batchSize, false);
     ASSERT_NE(trainingPlaced, nullptr);
-    for (Event& event : trainingEvents) event.synchronize();
     auto physicalTraining = dynamic_pointer_cast<ThorImplementation::DropOut>(
         trainingPlaced->getStampedNetwork(0).getPhysicalLayerFromApiLayer(training.getId()));
     ASSERT_NE(physicalTraining, nullptr);

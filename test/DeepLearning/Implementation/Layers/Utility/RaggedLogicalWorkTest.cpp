@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -69,7 +70,64 @@ class RaggedToPaddedDenseLogicalWorkProbe final : public RaggedToPaddedDense {
     }
 };
 
-TEST(RaggedLogicalWork, Lwa4e1RaggedConcatenateUsesActivePrefixAndAuthoredGradientsOnly) {
+// Layer's protected logical-count helpers.
+struct LogicalCounts : Layer {
+    using Layer::logicalActiveBytes;
+    using Layer::logicalActiveRowBytes;
+    using Layer::logicalProduct;
+    using Layer::logicalPublishedActiveBytes;
+    using Layer::logicalPublishedActiveValues;
+    using Layer::logicalSum;
+};
+
+TEST(RaggedLogicalWork, LayerLogicalCountsAreUnknownRatherThanThrowing) {
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+    EXPECT_EQ(LogicalCounts::logicalSum({}), 0u);
+    EXPECT_EQ(LogicalCounts::logicalSum({1, 2, 3}), 6u);
+    EXPECT_FALSE(LogicalCounts::logicalSum({1, std::nullopt, 3}).has_value());
+    EXPECT_FALSE(LogicalCounts::logicalSum({max, 1}).has_value());
+    EXPECT_EQ(LogicalCounts::logicalProduct({}), 1u);
+    EXPECT_EQ(LogicalCounts::logicalProduct({2, 3, 4}), 24u);
+    EXPECT_FALSE(LogicalCounts::logicalProduct({2, std::nullopt}).has_value());
+    EXPECT_FALSE(LogicalCounts::logicalProduct({max, 2}).has_value());
+
+    // 6 rows of 5 FP32: 20 bytes a row.
+    const TensorDescriptor rows(DataType::FP32, {6, 5});
+    EXPECT_EQ(LogicalCounts::logicalActiveRowBytes(rows, 0), 0u);
+    EXPECT_EQ(LogicalCounts::logicalActiveRowBytes(rows, 4), 80u);
+    EXPECT_EQ(LogicalCounts::logicalActiveRowBytes(rows, 6), 120u);
+    EXPECT_FALSE(LogicalCounts::logicalActiveRowBytes(rows, 7).has_value());
+    // As 10 units of 12 bytes; not a whole number of 7 or 0 units.
+    EXPECT_EQ(LogicalCounts::logicalActiveBytes(rows, 10, 3), 36u);
+    EXPECT_FALSE(LogicalCounts::logicalActiveBytes(rows, 7, 1).has_value());
+    EXPECT_FALSE(LogicalCounts::logicalActiveBytes(rows, 0, 0).has_value());
+}
+
+TEST(RaggedLogicalWork, PublishedActiveValuesAreUnknownUnpublishedOrPastThePartition) {
+    REQUIRE_CUDA_DEVICE();
+    TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
+    constexpr uint64_t batch_size = 3;
+    constexpr uint64_t capacity = 8;
+    Tensor values(gpu, TensorDescriptor(DataType::FP32, {capacity, 2}));
+    Tensor carrier(gpu, TensorDescriptor(DataType::UINT32, {1}));
+    const RowPartitionDescriptor partition(batch_size, capacity, DataType::UINT32);
+
+    EXPECT_FALSE(LogicalCounts::logicalPublishedActiveValues(carrier, capacity, 0).has_value());
+    EXPECT_FALSE(LogicalCounts::logicalPublishedActiveBytes(carrier, capacity, 0, {values}).has_value());
+
+    RowPartitionRuntime::publishHostState(carrier, partition, carrier.getTensorId(), {0, 2, 5, 7});
+    EXPECT_EQ(LogicalCounts::logicalPublishedActiveValues(carrier, capacity, 0), 7u);
+    EXPECT_EQ(LogicalCounts::logicalPublishedActiveValues(carrier, capacity, 2), 5u);
+    EXPECT_EQ(LogicalCounts::logicalPublishedActiveValues(carrier, capacity, batch_size), 7u);
+    EXPECT_FALSE(LogicalCounts::logicalPublishedActiveValues(carrier, capacity, batch_size + 1).has_value());
+    // More active values than the capacity counted against.
+    EXPECT_FALSE(LogicalCounts::logicalPublishedActiveValues(carrier, 6, 0).has_value());
+    // Each connected tensor's active values; an unconnected one is skipped.
+    EXPECT_EQ(LogicalCounts::logicalPublishedActiveBytes(carrier, capacity, 2, {values, std::nullopt, values}),
+              2u * 5u * 2u * sizeof(float));
+}
+
+TEST(RaggedLogicalWork, RaggedConcatenateUsesActivePrefixAndAuthoredGradientsOnly) {
     REQUIRE_CUDA_DEVICE();
     TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
     constexpr uint64_t batch_size = 3;
@@ -111,13 +169,17 @@ TEST(RaggedLogicalWork, Lwa4e1RaggedConcatenateUsesActivePrefixAndAuthoredGradie
         EXPECT_EQ(concatenate.logicalByteCountForward(valid_rows), 5U * bytes_per_active_row);
         EXPECT_EQ(concatenate.logicalByteCountForward(0), 8U * bytes_per_active_row);
 
+        // More valid examples than the partition has rows: unknown, counted as 0.
+        EXPECT_EQ(concatenate.logicalByteCountForward(batch_size + 1), 0U);
+        EXPECT_EQ(concatenate.logicalByteCountBackward(batch_size + 1), 0U);
+
         return observed;
     };
 
     EXPECT_EQ(work_for_capacity(8), work_for_capacity(16));
 }
 
-TEST(RaggedLogicalWork, Lwa4e1DenseRaggedAdaptersIgnorePackedAndPaddedCapacity) {
+TEST(RaggedLogicalWork, DenseRaggedAdaptersIgnorePackedAndPaddedCapacity) {
     REQUIRE_CUDA_DEVICE();
     TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
     constexpr uint64_t batch_size = 3;

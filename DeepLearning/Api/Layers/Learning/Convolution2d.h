@@ -56,7 +56,6 @@ class Convolution2d : public TrainableLayer {
     DataType getComputeDataType() const { return computeDataType; }
 
     std::string getLayerType() const override { return "Convolution2d"; }
-    std::string getLayerVersion() const override { return "1.0.0"; }
 
     nlohmann::json serialize(thor_file::TarWriter &archiveWriter,
                              Stream stream,
@@ -165,11 +164,6 @@ class Convolution2d : public TrainableLayer {
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,
                                                      Thor::Tensor connectingApiTensor,
                                                      const bool inferenceOnly) const override;
-
-    std::vector<Event> initialize(std::shared_ptr<ThorImplementation::TrainableLayer> layer,
-                                  bool isFirstStamp,
-                                  std::shared_ptr<ThorImplementation::TrainableLayer> sisterLayer,
-                                  std::optional<Event> sisterLayerLoadedEvent);
 
     std::vector<Tensor> standaloneLayerFeatureInputs;
     std::vector<Tensor> standaloneLayerFeatureOutputs;

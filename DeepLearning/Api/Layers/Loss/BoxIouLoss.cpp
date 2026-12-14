@@ -114,8 +114,8 @@ void BoxIouLoss::deserializeInto(const json& j, Network* network, BoxIouLoss& lo
         throw runtime_error("Unsupported version in BoxIouLoss::deserialize: " + j.at("version").get<string>());
     if (j.at("layer_type").get<string>() != expectedLayerType)
         throw runtime_error("Layer type mismatch in BoxIouLoss::deserialize: " + j.at("layer_type").get<string>());
-    if (j.value("box_format", string("xyxy")) != "xyxy")
-        throw runtime_error("Unsupported BoxIouLoss box_format: " + j.value("box_format", string("")));
+    if (j.at("box_format").get<std::string>() != "xyxy")
+        throw runtime_error("Unsupported BoxIouLoss box_format: " + j.at("box_format").get<std::string>());
 
     uint64_t originalTensorId = j.at("predictions_tensor").at("id").get<uint64_t>();
     Tensor predictions = network->getApiTensorByOriginalId(originalTensorId);
@@ -126,7 +126,7 @@ void BoxIouLoss::deserializeInto(const json& j, Network* network, BoxIouLoss& lo
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.eps = j.value("eps", 1.0e-7f);
+    loss.eps = j.at("eps").get<float>();
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;
     loss.network = network;

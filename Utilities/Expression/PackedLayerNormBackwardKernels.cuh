@@ -83,7 +83,7 @@ THOR_PLNB_HOST_DEVICE constexpr uint32_t maxThreadsFor(uint32_t vecWidth, uint32
 // The main kernel's launch bound, which is also its register cap (64K registers an SM / the bound). Chunked rows:
 // their largest block. One pass: 512, except that the 16-bit one-vector kernel also exists with 768 (at most 85
 // registers: three 256-thread blocks an SM). Measured on a 5090: 768 is the one for rows of several groups a block
-// (1648 against 1647: bf16 512-1024 at 8192 rows +6-10%); 512 for rows of one group (hidden 2048 / 4096 at 2048
+// (bf16 512-1024 at 8192 rows +6-10% over 512); 512 for rows of one group (hidden 2048 / 4096 at 2048
 // rows: 1.49 / 1.66 TB/s against 1.41 / 1.59, the same grid).
 THOR_PLNB_HOST_DEVICE constexpr uint32_t defaultBoundFor(uint32_t vecWidth, uint32_t vecs, uint32_t chunks) {
     return chunks > 1 ? maxThreadsFor(vecWidth, vecs, chunks) : 512u;
@@ -647,7 +647,7 @@ __global__ void __launch_bounds__(kRowSumsThreads)
 // an SM (1646: 8 columns 0.4-0.6 us faster than 32 up to hidden 1024, 1.8 us slower at 256 blocks on 170 SMs).
 // kRows rows of one column of both partial arrays, a stride apart, added in row order; the addresses move on past them.
 // Every row is there (no liveness test a load) and an address is the one before plus the stride, kept that way by
-// making each opaque. 1651's loop tested each of a step's 16 rows and the compiler put a load's whole address under
+// making each opaque. A loop that tested each of a step's 16 rows and the compiler put a load's whole address under
 // its test: the thread id read again, the constants loaded again and a 64-bit multiply, 14 instructions a load -- 530
 // a step, most of them for rows that were not there (4 to 11 of the 16 at 256 to 680 partial rows, 8 columns a block).
 // Here a row is 6 (two loads, two adds, two address adds).

@@ -16,7 +16,6 @@ namespace {
 constexpr const char *kPredictionsName = "predictions";
 constexpr const char *kLabelsName = "labels";
 constexpr const char *kLossName = "loss";
-constexpr const char *kGradientName = "predictions_grad";
 
 ThorImplementation::DynamicExpression makeBinaryCrossEntropyLossExpression(DataType lossDataType) {
     ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
@@ -31,23 +30,9 @@ ThorImplementation::DynamicExpression makeBinaryCrossEntropyLossExpression(DataT
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeBinaryCrossEntropyGradientExpression(DataType predictionsDataType) {
-    THOR_THROW_IF_FALSE(predictionsDataType == DataType::FP16 || predictionsDataType == DataType::FP32);
-
-    ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression gradient =
-        ((logits.sigmoid() - labels) * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void BinaryCrossEntropy::buildSupportLayersAndAddToNetwork() {
-    THOR_THROW_IF_FALSE(!rawLossAddedToNetwork);
     if (isRagged()) {
         if (lossShape == LossShape::PER_OUTPUT)
             throw invalid_argument("BinaryCrossEntropy LossShape::PER_OUTPUT is undefined for ragged sequences.");
@@ -56,13 +41,11 @@ void BinaryCrossEntropy::buildSupportLayersAndAddToNetwork() {
         RaggedCustomLoss rawBinaryCrossEntropy = RaggedCustomLoss::Builder()
                                                      .network(*network)
                                                      .lossExpression(makeBinaryCrossEntropyLossExpression(lossDataType))
-                                                     .gradientExpression(makeBinaryCrossEntropyGradientExpression(predictionsTensor.getDataType()))
                                                      .predictions(raggedPredictionsTensor.value())
                                                      .labels(raggedLabelsTensor.value())
                                                      .predictionsName(kPredictionsName)
                                                      .labelsName(kLabelsName)
                                                      .lossName(kLossName)
-                                                     .gradientName(kGradientName)
                                                      .lossDataType(lossDataType)
                                                      .lossWeight(lossWeight.value_or(1.0f))
                                                      .build();
@@ -93,16 +76,15 @@ void BinaryCrossEntropy::buildSupportLayersAndAddToNetwork() {
         return;
     }
 
+    THOR_THROW_IF_FALSE(predictionsTensor.getDataType() == DataType::FP16 || predictionsTensor.getDataType() == DataType::FP32);
     CustomLoss rawBinaryCrossEntropy = CustomLoss::Builder()
                                            .network(*network)
                                            .lossExpression(makeBinaryCrossEntropyLossExpression(lossDataType))
-                                           .gradientExpression(makeBinaryCrossEntropyGradientExpression(predictionsTensor.getDataType()))
                                            .predictions(predictionsTensor)
                                            .labels(labelsTensor)
                                            .predictionsName(kPredictionsName)
                                            .labelsName(kLabelsName)
                                            .lossName(kLossName)
-                                           .gradientName(kGradientName)
                                            .reportsRawLoss()
                                            .lossDataType(lossDataType)
                                            .lossWeight(lossWeight.value_or(1.0f))
@@ -116,9 +98,9 @@ json BinaryCrossEntropy::architectureJson() const {
         json j = Loss::architectureJson();
         j["layer_type"] = "binary_cross_entropy";
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
         return j;
     }
 
@@ -166,27 +148,9 @@ void BinaryCrossEntropy::deserialize(const json &j, Network *network) {
         return;
     }
 
-    // Only connect the historical single raw-loss BCE layer and add it to the network.
-    // New saves will contain a raw custom_loss support layer instead.
-    BinaryCrossEntropy binaryCrossEntropy;
-    THOR_THROW_IF_FALSE(j.at("loss_shape").get<LossShape>() == LossShape::RAW);
-    binaryCrossEntropy.lossShape = LossShape::RAW;
-    binaryCrossEntropy.lossDataType = j.at("loss_data_type").get<DataType>();
-
-    binaryCrossEntropy.lossWeight = ThorImplementation::lossWeightFromJson(j);
-
-    uint64_t originalTensorId;
-    originalTensorId = j["predictions_tensor"].at("id").get<uint64_t>();
-    binaryCrossEntropy.predictionsTensor = network->getApiTensorByOriginalId(originalTensorId);
-    originalTensorId = j["labels_tensor"].at("id").get<uint64_t>();
-    binaryCrossEntropy.labelsTensor = network->getApiTensorByOriginalId(originalTensorId);
-    binaryCrossEntropy.rawLossAddedToNetwork = true;
-
-    binaryCrossEntropy.lossTensor = Tensor::deserialize(j["loss_shaper_input_tensor"]);
-    binaryCrossEntropy.lossShaperInput = binaryCrossEntropy.lossTensor;
-
-    binaryCrossEntropy.initialized = true;
-    binaryCrossEntropy.addToNetwork(network);
+    // A dense BinaryCrossEntropy never enters the network (its raw CustomLoss and any loss shaper do, and are saved as
+    // their own records), so Thor never writes a dense binary_cross_entropy record.
+    throw runtime_error("BinaryCrossEntropy::deserialize: a dense binary_cross_entropy record is not one Thor writes.");
 }
 
 }  // namespace Thor

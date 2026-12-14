@@ -52,22 +52,16 @@ class RaggedTensor {
         THOR_THROW_IF_FALSE(initialized);
         return values;
     }
-    // Graph-local structural row-partition token. This exists for compatibility
-    // with API layers that still express partition dependencies as Tensor edges.
-    // It must never be interpreted as an automatically materialized device offsets
-    // buffer. Prefer this name in new graph/runtime code.
+    // Graph-local structural row-partition token. API layers express partition
+    // dependencies as Tensor edges through it. It must never be interpreted as an
+    // automatically materialized device offsets buffer.
     Tensor getRowPartitionToken() const {
         THOR_THROW_IF_FALSE(initialized);
         return rowPartitionToken;
     }
 
-    // Transitional source-compatibility alias. Direct standalone RaggedTensor values
-    // may still be constructed from a real offsets Tensor, but Network execution is
-    // requirement-driven and may never materialize that payload on device.
-    Tensor getOffsets() const { return getRowPartitionToken(); }
-
-    // Logical row-partition identity. RP4 decouples semantic partition
-    // comparisons from any physical partition representation. The compatibility
+    // Logical row-partition identity. It decouples semantic partition
+    // comparisons from any physical partition representation. The
     // row-partition token seeds identity for independently-constructed siblings in
     // one graph, while partition-preserving operations propagate the identity
     // explicitly. Consumers must compare partitions through sharesPartitionWith(),
@@ -124,7 +118,7 @@ class RaggedTensor {
     nlohmann::json serialize(thor_file::TarWriter &archiveWriter) const;
     static RaggedTensor deserialize(const nlohmann::json &j, thor_file::TarReader *archiveReader = nullptr);
 
-    std::string getVersion() const { return "1.1.0"; }
+    std::string getVersion() const { return "1.0.0"; }
 
    private:
     static bool offsetsDataTypeValid(DataType dataType) {

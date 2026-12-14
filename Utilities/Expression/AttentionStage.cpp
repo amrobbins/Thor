@@ -623,8 +623,8 @@ std::optional<uint64_t> runtimeLogicalAttentionBytes(
         bytes, logicalTensorBytesForActiveElements(o_elements, output, "runtimeLogicalAttentionBytes o"),
         "runtimeLogicalAttentionBytes o");
 
-    // Additive bias is an authored dense score-space tensor. Match the existing
-    // fixed-shape LWA-3B contract by charging its distinct stored payload once;
+    // Additive bias is an authored dense score-space tensor. Match the
+    // fixed-shape contract by charging its distinct stored payload once;
     // batch/head/sequence broadcasting does not multiply logical tensor bytes.
     if (attention.use_bias) {
         if (!bias.has_value()) {
@@ -636,7 +636,7 @@ std::optional<uint64_t> runtimeLogicalAttentionBytes(
     }
 
     // FP8 scale/descale/amax tensors are numerical model operands/results, not
-    // structural metadata. Preserve LWA-3B's authored-tensor accounting for
+    // structural metadata. Keep the fixed-shape authored-tensor accounting for
     // them while offsets, sequence metadata, RNG carriers and workspace remain
     // excluded.
     if (attention.use_fp8_forward_scaling) {

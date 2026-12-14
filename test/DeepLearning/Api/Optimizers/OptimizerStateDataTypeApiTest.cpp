@@ -1,5 +1,5 @@
-// The state dtype option through the API: every optimizer's Builder takes it, the json records it (and a json from
-// before the option keeps the state it had), a stamp carries it and the saved rounding step to the physical optimizer,
+// The state dtype option through the API: every optimizer's Builder takes it, the json records it (and a json without
+// the record is rejected), a stamp carries it and the saved rounding step to the physical optimizer,
 // and a json saved with state records each state's dtype.
 
 #include "DeepLearning/Api/Optimizers/ASGD.h"
@@ -97,7 +97,7 @@ std::string expectedJsonName(Default byDefault, const Option& option) {
 
 std::shared_ptr<Api::Optimizer> deserialized(const json& j) {
     std::shared_ptr<thor_file::TarReader> noArchive;
-    return Api::Optimizer::deserialize(noArchive, j, nullptr);
+    return Api::Optimizer::deserialize(noArchive, j);
 }
 
 const std::vector<Option>& everyOption() {
@@ -145,19 +145,12 @@ TEST(OptimizerStateDataTypeApi, EveryBuilderTakesTheStateDataTypeAndTheJsonRecor
             EXPECT_EQ(loaded->isStateDataTypeWeightsDataType(), optimizer->isStateDataTypeWeightsDataType()) << label;
             EXPECT_EQ(loaded->architectureJson().at("state_dtype"), j.at("state_dtype")) << label;
 
-            // A json from before the option: the state it had then (FP32; SGD's velocity the weights' dtype), not the
-            // default of a new optimizer.
-            json legacy = j;
-            legacy.erase("state_dtype");
-            legacy.erase("state_round_step");
-            std::shared_ptr<Api::Optimizer> fromLegacy = deserialized(legacy);
-            ASSERT_NE(fromLegacy, nullptr) << label;
-            if (c.name == "sgd") {
-                EXPECT_TRUE(fromLegacy->isStateDataTypeWeightsDataType()) << label;
-                EXPECT_FALSE(fromLegacy->getStateDataType().has_value()) << label;
-            } else {
-                EXPECT_FALSE(fromLegacy->isStateDataTypeWeightsDataType()) << label;
-                EXPECT_EQ(fromLegacy->getStateDataType(), std::optional<DataType>(DataType::FP32)) << label;
+            // The json must record the state dtype.
+            json withoutStateDataType = j;
+            withoutStateDataType.erase("state_dtype");
+            {
+                SCOPED_TRACE(label);
+                EXPECT_THROW((void)deserialized(withoutStateDataType), std::exception);
             }
 
             json unsupported = j;

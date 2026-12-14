@@ -1,11 +1,10 @@
-// SERIALIZATION-OWNERSHIP-2C-G4-C2: optional steady-state host allocator audit.
+// The public ScaledDotProductAttention layer, placed and run end to end: an execution smoke test and whole-submission
+// timings.
 //
-// G4-B1 reports reproducible whole-submission timings (including host staging),
-// NOT isolated SDPA kernel latency. CUDA timing-stream events include host enqueue
-// gaps and must not be mislabeled as attention-only device time. G4-B2 adds
-// a steady-state CUDA-profiler capture range for external GPU-kernel tracing;
-// actual device durations come from the profiler, not this CSV.
-// The historical fixed and placement-neutral cases below share the same public
+// The timings are whole submissions (including host staging), NOT isolated SDPA kernel latency. CUDA timing-stream
+// events include host enqueue gaps and must not be mislabeled as attention-only device time. A steady-state
+// CUDA-profiler capture range brackets the timed window for external GPU-kernel tracing; actual device durations come
+// from the profiler, not this CSV. The fixed and placement-neutral cases below share the same public
 // ScaledDotProductAttention builder and the same semantic active input values.
 
 #include "DeepLearning/Api/Data/Batch.h"
@@ -45,27 +44,6 @@
 #include <utility>
 #include <variant>
 #include <vector>
-
-// Optional Linux/GLIBC benchmark-only malloc probe loaded via LD_PRELOAD.
-// Weak imports preserve the uninstrumented production/benchmark executable.
-// See docs/performance/SdpaPublicLayerG4C2.md for attribution limits.
-extern "C" {
-struct SdpaCudnnAllocPhaseSnapshot {
-    uint64_t calls, malloc_calls, calloc_calls, realloc_calls, free_calls;
-    uint64_t posix_memalign_calls, aligned_alloc_calls, requested_bytes;
-};
-struct SdpaCudnnAllocStageSnapshot {
-    uint64_t malloc_calls, calloc_calls, free_calls, requested_bytes;
-};
-struct SdpaHostAllocSnapshot {
-    uint64_t malloc_calls, calloc_calls, realloc_calls, free_calls;
-    uint64_t posix_memalign_calls, aligned_alloc_calls, requested_bytes;
-    SdpaCudnnAllocPhaseSnapshot cudnn_forward, cudnn_backward;
-    SdpaCudnnAllocStageSnapshot cudnn_stage[2][3];
-};
-void thor_sdpa_host_alloc_start() __attribute__((weak));
-void thor_sdpa_host_alloc_stop(SdpaHostAllocSnapshot*) __attribute__((weak));
-}
 
 namespace {
 namespace Api = Thor;
@@ -206,23 +184,19 @@ struct Built {
     uint64_t sdpaLayerId = 0;
 };
 
-Impl::DynamicExpression mse(bool gradient, DataType dtype) {
+Impl::DynamicExpression mse(DataType dtype) {
     auto p = Impl::Expression::input("predictions", dtype, DataType::FP32);
     auto y = Impl::Expression::input("labels", dtype, DataType::FP32);
     const auto delta = p - y;
-    const auto result = gradient
-        ? delta * Impl::Expression(2.0 * Impl::Loss::getLossScalingFactor())
-        : delta * delta;
-    return Impl::DynamicExpression::fromExpressionDefinition(
-        Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{
-            gradient ? "predictions_grad" : "loss", result.withOutputDType(dtype)}})));
+    return Impl::DynamicExpression::fromExpressionDefinition(Impl::ExpressionDefinition::fromOutputs(
+        Impl::Expression::outputs({{"loss", (delta * delta).withOutputDType(dtype)}})));
 }
 
 Built buildNetwork(const Case& c, Geometry geometry, bool training = false) {
     Built built(c, geometry);
     Api::Network& n = *built.network;
     require(!training || geometry != Geometry::Dense,
-            "G4-B1 training is matched fixed/neutral ragged only");
+            "training is measured on the matched fixed and neutral ragged geometries only");
     Api::ScaledDotProductAttention::Builder attention;
     attention.network(n).computeDataType(DataType::FP32);
     if (c.causal) attention.maskKind(Impl::AttentionMaskKind::CausalTopLeft);
@@ -260,7 +234,7 @@ Built buildNetwork(const Case& c, Geometry geometry, bool training = false) {
             .valuesDataType(c.dtype).trailingDimensions({c.kvHeads,c.headDim})
             .partition(*built.k).build();
         if (training) {
-            // Real RAW-loss-connected gradients, exactly as in the accepted F1 tests.
+            // Real RAW-loss-connected gradients, as in the SDPA backward tests.
             built.labels = Api::RaggedNetworkInput::Builder().network(n).name("labels")
                 .valuesDataType(c.dtype).trailingDimensions({c.queryHeads,c.headDim})
                 .partition(*built.q).build();
@@ -291,7 +265,7 @@ Built buildNetwork(const Case& c, Geometry geometry, bool training = false) {
     if (training) {
         const auto loss = Api::RaggedCustomLoss::Builder().network(n)
             .predictions(*sdpa.getRaggedFeatureOutput()).labels(*built.labels)
-            .lossExpression(mse(false, c.dtype)).gradientExpression(mse(true, c.dtype)).build();
+            .lossExpression(mse(c.dtype)).build();
         (void)Api::NetworkOutput::Builder().network(n).name("raw_loss")
             .inputTensor(loss.getRaggedRawLoss().getValues()).dataType(c.dtype).build();
     }
@@ -341,11 +315,9 @@ struct ExecutionResult {
 
 ExecutionResult execute(const Case& c, Geometry geometry, int gpu) {
     Built built = buildNetwork(c, geometry);
-    std::vector<Event> initDone;
-    // The true value selects inference-only for the G4-A smoke path.
-    auto placed = built.network->place(c.batch, initDone, true, {gpu}, 1);
+    // The true value selects inference-only for the execution smoke path.
+    auto placed = built.network->place(c.batch, true, {gpu}, 1);
     require(placed != nullptr, "public-layer placement returned null");
-    for (auto& event : initDone) event.synchronize();
     require(placed->getStampedNetwork(0).getGpuNum() == static_cast<uint32_t>(gpu),
             "placement selected a different GPU than --gpu");
     auto physical = std::dynamic_pointer_cast<Impl::CustomLayer>(
@@ -457,8 +429,6 @@ struct TimingOptions {
     // unset means measure both inference and connected training
     std::optional<bool> selectedTraining;
     bool captureGpuKernels = false;
-    bool auditHostAllocations = false;
-    bool auditCudnnScopes = false;
 };
 
 void verifyBackward(const Case& c, Impl::CustomLayer& physical) {
@@ -494,10 +464,8 @@ void measureOne(const Case& c, Geometry geometry, bool training,
     require(geometry != Geometry::Dense, "matched timing requires fixed/neutral ragged geometry");
     auto built = buildNetwork(c, geometry, training);
     const auto stampStart = std::chrono::steady_clock::now();
-    std::vector<Event> initDone;
-    auto placed = built.network->place(c.batch, initDone, !training, {opt.gpu}, 1);
+    auto placed = built.network->place(c.batch, !training, {opt.gpu}, 1);
     require(placed != nullptr, "place returned null");
-    for (auto& event : initDone) event.synchronize();
     const auto stampEnd = std::chrono::steady_clock::now();
     const double stampMs = std::chrono::duration<double, std::milli>(stampEnd-stampStart).count();
     auto physical = std::dynamic_pointer_cast<Impl::CustomLayer>(
@@ -508,17 +476,13 @@ void measureOne(const Case& c, Geometry geometry, bool training,
     for (int i = 0; i < opt.pool; ++i) pool.emplace_back(makeBatch(c, built));
     // The physical graph and its device allocations stay resident for all trials.
     // Pool rotations use independent *host* buffers; they are not an independent
-    // GPU input pool. G4-C must audit this distinction before device parity.
+    // GPU input pool.
     Stream timingStream(opt.gpu);
     Event first(opt.gpu, true, false), last(opt.gpu, true, true);
-    auto submit = [&](int slot, bool timed, double& hostMs, double& windowMs,
-                      SdpaHostAllocSnapshot& allocation) {
+    auto submit = [&](int slot, bool timed, double& hostMs, double& windowMs) {
         std::map<std::string, Impl::Tensor> outputs;
         std::map<std::string, Event> ready;
         const auto before = std::chrono::steady_clock::now();
-        // Start after preparation/warmup and before public submission, including
-        // any concurrent host work inside this process. Not SDPA-local counts.
-        if (timed && opt.auditHostAllocations) thor_sdpa_host_alloc_start();
         if (timed) timingStream.putEvent(first, true, false);
         Event done = placed->submitBatch(0, pool[slot], outputs, ready, !training);
         if (timed) {
@@ -530,29 +494,9 @@ void measureOne(const Case& c, Geometry geometry, bool training,
         if (timed) windowMs = last.synchronizeAndReportElapsedTimeInMilliseconds(first);
         hostMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now()-before).count();
-        if (timed && opt.auditHostAllocations) thor_sdpa_host_alloc_stop(&allocation);
-        if (timed && opt.auditCudnnScopes) {
-            require(allocation.cudnn_forward.calls >= 1 &&
-                    (!training || allocation.cudnn_backward.calls >= 1),
-                    "G4-C3 cuDNN owner scope missing: configure -DTHOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT=ON, rebuild Thor and preload updated probe");
-            for (int phase = 0; phase < (training ? 2 : 1); ++phase) {
-                const auto& total = phase == 0 ? allocation.cudnn_forward : allocation.cudnn_backward;
-                uint64_t mallocSum=0, callocSum=0, freeSum=0, byteSum=0;
-                for (const auto& stage : allocation.cudnn_stage[phase]) {
-                    mallocSum += stage.malloc_calls;
-                    callocSum += stage.calloc_calls;
-                    freeSum += stage.free_calls;
-                    byteSum += stage.requested_bytes;
-                }
-                require(mallocSum == total.malloc_calls && callocSum == total.calloc_calls &&
-                        freeSum == total.free_calls && byteSum == total.requested_bytes,
-                        "G4-C4 phase attribution does not sum to wrapper totals: rebuild diagnostic Thor and the preload probe from the same patch");
-            }
-        }
     };
     double hostMs = 0., windowMs = 0.;
-    SdpaHostAllocSnapshot allocation{};
-    for (int i=0; i<opt.warmup; ++i) submit(i % opt.pool, false, hostMs, windowMs, allocation);
+    for (int i=0; i<opt.warmup; ++i) submit(i % opt.pool, false, hostMs, windowMs);
     placed->synchronize();
     if (training) verifyBackward(c, *physical);
     std::cerr << "WARMUP_COMPLETE case=" << c.name
@@ -571,7 +515,7 @@ void measureOne(const Case& c, Geometry geometry, bool training,
     }
     for (int trial = 0; trial < opt.trials; ++trial) {
         for (int iter = 0; iter < opt.iterations; ++iter) {
-            submit((trial*opt.iterations+iter) % opt.pool, true, hostMs, windowMs, allocation);
+            submit((trial*opt.iterations+iter) % opt.pool, true, hostMs, windowMs);
             csv << c.name << ',' << (geometry == Geometry::Fixed ? "fixed" : "neutral")
                 << ',' << (training ? "fwd_plus_true_bwd" : "forward_inference")
                 << ',' << c.batch << ',' << offsetsFor(c,true).back()
@@ -581,34 +525,7 @@ void measureOne(const Case& c, Geometry geometry, bool training,
                 << ',' << (c.causal ? "causal_top_left" : "none")
                 << "," << dtypeName(c.dtype) << "," << stampMs << ',' << opt.warmup << ',' << trial
                 << ',' << iter << ',' << hostMs << ',' << windowMs
-                << ",submit_and_wait,host_enqueue_included,unknown"
-                << ',' << (opt.auditHostAllocations ? "process_all_threads" : "not_measured")
-                << ',' << allocation.malloc_calls << ',' << allocation.calloc_calls
-                << ',' << allocation.realloc_calls << ',' << allocation.free_calls
-                << ',' << allocation.posix_memalign_calls << ',' << allocation.aligned_alloc_calls
-                << ',' << allocation.requested_bytes
-                << ',' << allocation.cudnn_forward.calls
-                << ',' << allocation.cudnn_forward.malloc_calls
-                << ',' << allocation.cudnn_forward.calloc_calls
-                << ',' << allocation.cudnn_forward.realloc_calls
-                << ',' << allocation.cudnn_forward.free_calls
-                << ',' << allocation.cudnn_forward.posix_memalign_calls
-                << ',' << allocation.cudnn_forward.aligned_alloc_calls
-                << ',' << allocation.cudnn_forward.requested_bytes
-                << ',' << allocation.cudnn_backward.calls
-                << ',' << allocation.cudnn_backward.malloc_calls
-                << ',' << allocation.cudnn_backward.calloc_calls
-                << ',' << allocation.cudnn_backward.realloc_calls
-                << ',' << allocation.cudnn_backward.free_calls
-                << ',' << allocation.cudnn_backward.posix_memalign_calls
-                << ',' << allocation.cudnn_backward.aligned_alloc_calls
-                << ',' << allocation.cudnn_backward.requested_bytes;
-            for (const auto& phase : allocation.cudnn_stage) {
-                for (const auto& stage : phase)
-                    csv << ',' << stage.malloc_calls << ',' << stage.calloc_calls
-                        << ',' << stage.free_calls << ',' << stage.requested_bytes;
-            }
-            csv << '\n';
+                << ",submit_and_wait,host_enqueue_included,unknown\n";
         }
         csv.flush();
     }
@@ -670,8 +587,6 @@ int main(int argc, char** argv) {
                 else throw std::invalid_argument("--profile-mode must be inference or training");
             }
             else if (arg == "--capture-gpu-kernels") timing.captureGpuKernels = true;
-            else if (arg == "--audit-host-allocations") timing.auditHostAllocations = true;
-            else if (arg == "--audit-cudnn-scopes") timing.auditCudnnScopes = true;
             else if (arg == "--list") listOnly = true;
             else if (arg == "--matrix-csv") matrixCsv = true;
             else if (arg == "--all") all = true;
@@ -683,8 +598,6 @@ int main(int argc, char** argv) {
                           << "--measure [--csv PATH] [--warmup N] [--trials N] [--iterations N] [--pool N]\n"
                           << "          [--profile-geometry fixed|neutral] [--profile-mode inference|training]\n"
                           << "          [--capture-gpu-kernels] (requires nsys --capture-range=cudaProfilerApi)\n"
-                          << "          [--audit-host-allocations] (requires LD_PRELOAD malloc probe)\n"
-                          << "          [--audit-cudnn-scopes] (requires owner-audit Thor build and updated probe)\n"
                           << "Measured CSV data include host enqueue gaps; extract isolated GPU kernels from nsys traces.\n";
                 return 0;
             } else throw std::invalid_argument("unknown/unfinished argument: " + arg);
@@ -727,16 +640,6 @@ int main(int argc, char** argv) {
                     "--profile-geometry/--profile-mode require --measure");
         }
         if (measure) {
-            require(!timing.auditCudnnScopes || timing.auditHostAllocations,
-                    "--audit-cudnn-scopes requires --audit-host-allocations");
-            if (timing.auditHostAllocations) {
-                require(thor_sdpa_host_alloc_start && thor_sdpa_host_alloc_stop,
-                        "--audit-host-allocations requires preloading libsdpa_host_alloc_probe.so");
-                require(!timing.captureGpuKernels,
-                        "run allocator and Nsight capture separately to avoid profiler interference");
-                require(timing.selectedGeometry.has_value() && timing.selectedTraining.has_value(),
-                        "allocation audit requires one --profile-geometry and one --profile-mode per process");
-            }
             require(timing.warmup >= 1 && timing.trials >= 1 && timing.iterations >= 1 && timing.pool >= 2,
                     "--warmup/--trials/--iterations must be positive and --pool >= 2");
             std::ofstream file;
@@ -745,7 +648,7 @@ int main(int argc, char** argv) {
                 require(file.good(), "unable to create CSV output: " + csvPath);
             }
             std::ostream& csv = csvPath.empty() ? std::cout : file;
-            csv << "case,geometry,mode,batch,q_active,kv_active,q_capacity,kv_capacity,mask,dtype,stamp_ms,warmup,trial,iteration,host_ms,cuda_completion_window_ms,measurement_scope,stream_window_caveat,engine,host_alloc_scope,malloc_calls,calloc_calls,realloc_calls,free_calls,posix_memalign_calls,aligned_alloc_calls,requested_bytes,cudnn_forward_calls,cudnn_forward_malloc_calls,cudnn_forward_calloc_calls,cudnn_forward_realloc_calls,cudnn_forward_free_calls,cudnn_forward_posix_memalign_calls,cudnn_forward_aligned_alloc_calls,cudnn_forward_requested_bytes,cudnn_backward_calls,cudnn_backward_malloc_calls,cudnn_backward_calloc_calls,cudnn_backward_realloc_calls,cudnn_backward_free_calls,cudnn_backward_posix_memalign_calls,cudnn_backward_aligned_alloc_calls,cudnn_backward_requested_bytes,cudnn_forward_binding_validation_malloc_calls,cudnn_forward_binding_validation_calloc_calls,cudnn_forward_binding_validation_free_calls,cudnn_forward_binding_validation_requested_bytes,cudnn_forward_ragged_metadata_malloc_calls,cudnn_forward_ragged_metadata_calloc_calls,cudnn_forward_ragged_metadata_free_calls,cudnn_forward_ragged_metadata_requested_bytes,cudnn_forward_executable_malloc_calls,cudnn_forward_executable_calloc_calls,cudnn_forward_executable_free_calls,cudnn_forward_executable_requested_bytes,cudnn_backward_binding_validation_malloc_calls,cudnn_backward_binding_validation_calloc_calls,cudnn_backward_binding_validation_free_calls,cudnn_backward_binding_validation_requested_bytes,cudnn_backward_ragged_metadata_malloc_calls,cudnn_backward_ragged_metadata_calloc_calls,cudnn_backward_ragged_metadata_free_calls,cudnn_backward_ragged_metadata_requested_bytes,cudnn_backward_executable_malloc_calls,cudnn_backward_executable_calloc_calls,cudnn_backward_executable_free_calls,cudnn_backward_executable_requested_bytes\n";
+            csv << "case,geometry,mode,batch,q_active,kv_active,q_capacity,kv_capacity,mask,dtype,stamp_ms,warmup,trial,iteration,host_ms,cuda_completion_window_ms,measurement_scope,stream_window_caveat,engine\n";
             bool matched = false;
             for (const auto& c : kCases) {
                 if (!all && c.name != selected) continue;
@@ -759,7 +662,7 @@ int main(int argc, char** argv) {
                       << " NOTE: no isolated attention-kernel timing yet\n";
             return 0;
         }
-        std::cout << "G4-A public-layer CUDA execution smoke; GPU=" << gpu
+        std::cout << "Public-layer SDPA CUDA execution smoke; GPU=" << gpu
                   << " name=" << properties.name << '\n';
         bool executed = false;
         for (const auto& c : kCases) {
@@ -772,7 +675,7 @@ int main(int argc, char** argv) {
         std::cout << "PUBLIC_SDPA_GPU_EXECUTED; no performance measurements asserted\n";
         return 0;
     } catch (const std::exception& e) {
-        std::cerr << "G4-A failure: " << e.what() << '\n';
+        std::cerr << "SDPA public-layer benchmark failure: " << e.what() << '\n';
         return 1;
     }
 }

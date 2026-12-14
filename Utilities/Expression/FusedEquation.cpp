@@ -444,10 +444,9 @@ static std::vector<uint32_t> narrowedReductionAxes(const std::vector<uint64_t>& 
     return narrowed;
 }
 
-// 1390 (plans/Thor_Tiled_View_Replacement_Plan_2026-11-12.md): how a value-reduction stage runs `span`. The reducer
-// reads its input and writes its output in physical order, and refuses a view whose retained axes are permuted (F / G)
-// or whose rows have gaps (H). A rotated view, and (1391, phase 7 A) a pitched view whose rows read at their pitch
-// cost less than its packed copy, run in two parts: the reduction of the bytes, then the dense copy of its output
+// How a value-reduction stage runs `span`. The reducer reads its input and writes its output in physical order, and
+// refuses a view whose retained axes are permuted (F / G) or whose rows have gaps (H). A rotated view, and a pitched
+// view whose rows read at their pitch cost less than its packed copy, run in two parts: the reduction of the bytes, then the dense copy of its output
 // (ViewSplit::copiesOutput). Any other view the reducer does not run reads its dense copy, in its own
 // dtype (stageInputTakesStridedSpan).
 std::optional<ViewSplit> outputCopyReductionSplit(const CompiledReduction& reduction,
@@ -467,7 +466,7 @@ bool reductionReadsSpanInPlace(const CompiledExecutionStage& stage, const Stride
     if (!stage.reduction || span.isDenseContiguous()) {
         return true;
     }
-    // 1392: Reducer::readsSpanInPlace also takes a pitched view the reducer reads at its row and slab pitches.
+    // Reducer::readsSpanInPlace also takes a pitched view the reducer reads at its row and slab pitches.
     if (Reducer::readsSpanInPlace(
             span, narrowedReductionAxes(stage.reduction->reduction_axes), stage.reduction->output_dtype)) {
         return true;
@@ -1463,7 +1462,7 @@ static void optimizeExpressionGemmPatternsInPlace(
             continue;
         }
         if (gemmRewriteWouldBypassRetainedDescendant(expr, node_idx, retained_forward_nodes)) {
-            // BR3: lowering an ADD/SUB into GEMM is allowed to replace the
+            // Lowering an ADD/SUB into GEMM is allowed to replace the
             // requested value at node_idx itself, but it must not make a retained
             // descendant reachable only through a separate hidden-output branch.
             // Without a backend auxiliary provider that would turn retention into
@@ -2017,7 +2016,8 @@ static void addDirectConv1dParameterFanOverrides(const CompiledExecutionStage& s
         if (filter_dims.size() != 3 || conv.groups == 0) {
             throw std::runtime_error("Direct Conv1D parameter fan override inference expects a rank-3 filter.");
         }
-        maybe_add(stage.input_value_ids[1], filter_dims[1] * filter_dims[2], (filter_dims[0] / conv.groups) * filter_dims[2]);
+        // [C_out, C_in / groups, R] (ragged) or [C, R, 1] (dense, channels last): R * C_in / groups in, R * C_out / groups out.
+        maybe_add(stage.input_value_ids[1], filter_dims[1] * filter_dims[2], (filter_dims[0] / conv.groups) * taps);
     }
     if (conv.hasBiasTensor()) {
         const size_t bias_input = 1u + filter_inputs;
@@ -2505,51 +2505,6 @@ static void collectReachableLocalNodes(const PhysicalExpression& expr, uint32_t 
     }
 }
 
-// static bool resolveLayoutFromDims(const std::vector<std::vector<uint64_t>>& inputs, std::vector<uint64_t>& outputDimensions);
-
-// static std::vector<uint64_t> applySqueezeDims(const std::vector<uint64_t>& input_dims, const std::vector<uint64_t>& squeeze_axes) {
-//     if (squeeze_axes.empty()) {
-//         return input_dims;
-//     }
-//
-//     std::vector<uint64_t> normalized = squeeze_axes;
-//     std::sort(normalized.begin(), normalized.end());
-//     normalized.erase(std::unique(normalized.begin(), normalized.end()), normalized.end());
-//
-//     if (normalized.size() == 1 && normalized[0] == UINT64_MAX) {
-//         std::vector<uint64_t> out_dims;
-//         out_dims.reserve(input_dims.size());
-//         for (uint64_t dim : input_dims) {
-//             if (dim != 1) {
-//                 out_dims.push_back(dim);
-//             }
-//         }
-//         return out_dims;
-//     }
-//
-//     std::vector<uint64_t> out_dims;
-//     out_dims.reserve(input_dims.size());
-//     size_t next_axis_i = 0;
-//     uint64_t next_axis = normalized.empty() ? UINT64_MAX : normalized[0];
-//     for (uint64_t axis = 0; axis < input_dims.size(); ++axis) {
-//         if (next_axis_i < normalized.size() && axis == next_axis) {
-//             if (input_dims[axis] != 1) {
-//                 throw std::runtime_error("squeeze axes must refer to singleton dimensions.");
-//             }
-//             ++next_axis_i;
-//             next_axis = next_axis_i < normalized.size() ? normalized[next_axis_i] : UINT64_MAX;
-//             continue;
-//         }
-//         out_dims.push_back(input_dims[axis]);
-//     }
-//
-//     if (next_axis_i != normalized.size()) {
-//         throw std::runtime_error("squeeze axes are invalid for the input rank.");
-//     }
-//
-//     return out_dims;
-// }
-
 std::vector<uint64_t> inferRmsNormOutputDims(uint64_t normalized_feature_count,
                                                     const std::vector<uint64_t>& input_dims,
                                                     const std::vector<uint64_t>& scale_dims) {
@@ -2868,33 +2823,6 @@ static void optimizePhysicalOutputsTreeForTrainingBackwardInPlace(
     optimizePhysicalOutputsTreeForTrainingBackwardInPlace(
         outputs.conditional->else_branch, dtype_resolved_outputs.conditional->else_branch, values_by_name);
 }
-
-// static std::vector<uint64_t> applyUnsqueezeDims(const std::vector<uint64_t>& input_dims, const std::vector<uint64_t>& unsqueeze_axes) {
-//     std::vector<uint64_t> out_dims;
-//     out_dims.reserve(input_dims.size() + unsqueeze_axes.size());
-//
-//     const uint64_t output_rank = static_cast<uint64_t>(input_dims.size() + unsqueeze_axes.size());
-//     size_t input_i = 0;
-//     size_t axis_i = 0;
-//
-//     for (uint64_t out_axis = 0; out_axis < output_rank; ++out_axis) {
-//         if (axis_i < unsqueeze_axes.size() && unsqueeze_axes[axis_i] == out_axis) {
-//             out_dims.push_back(1);
-//             ++axis_i;
-//         } else {
-//             if (input_i >= input_dims.size()) {
-//                 throw std::runtime_error("unsqueeze axes are invalid for the input rank.");
-//             }
-//             out_dims.push_back(input_dims[input_i++]);
-//         }
-//     }
-//
-//     if (input_i != input_dims.size() || axis_i != unsqueeze_axes.size()) {
-//         throw std::runtime_error("unsqueeze axes are invalid for the input rank.");
-//     }
-//
-//     return out_dims;
-// }
 
 uint64_t checkedAddU64(uint64_t a, uint64_t b, const char* what) {
     unsigned __int128 s = static_cast<unsigned __int128>(a) + static_cast<unsigned __int128>(b);
@@ -3577,18 +3505,65 @@ static uint64_t computeFusedStageLogicalBytes(
     return total;
 }
 
+// Whether a value of these dims spans the packed capacity of a ragged stage: its leading dim is the capacity (or, rank 1,
+// a whole number of capacities).
+static bool dimsSpanPackedCapacity(const std::vector<uint64_t>& dims, uint64_t max_active_values) {
+    if (dims.empty()) {
+        return false;
+    }
+    if (dims.size() >= 2) {
+        return dims.front() == max_active_values;
+    }
+    return dims.front() >= max_active_values && dims.front() % max_active_values == 0;
+}
+
+// The packed value domain of a ragged fused stage: the numel of one packed-capacity value for each row width its
+// markers carry, and the stage inputs of exactly that size (other than the partition carrier).
+struct PackedValueDomain {
+    std::unordered_set<uint64_t> value_numels;
+    std::unordered_set<uint32_t> input_slots;
+};
+
+static PackedValueDomain packedValueDomain(const std::vector<std::vector<uint64_t>>& stage_input_dims,
+                                           uint32_t partition_input_slot,
+                                           uint64_t max_active_values,
+                                           const std::unordered_set<uint64_t>& elements_per_value,
+                                           const char* where) {
+    PackedValueDomain domain;
+    for (uint64_t width : elements_per_value) {
+        domain.value_numels.insert(checkedMulU64(max_active_values, width, where));
+    }
+    for (uint32_t input_slot = 0; input_slot < stage_input_dims.size(); ++input_slot) {
+        const std::vector<uint64_t>& dims = stage_input_dims[input_slot];
+        if (input_slot != partition_input_slot && !dims.empty() && domain.value_numels.contains(numelFromDims(dims))) {
+            domain.input_slots.insert(input_slot);
+        }
+    }
+    return domain;
+}
+
+// A ragged fused stage evaluates only the active values of its packed domain. A packed-value constant (an autodiff seed
+// or zero gradient) is produced over that domain alone, as a packed input is read over it.
+static bool isPackedValueFill(const ExprNode& node,
+                              const std::vector<uint64_t>& dims,
+                              uint64_t max_active_values,
+                              const std::unordered_set<uint64_t>& packed_value_numels) {
+    return node.op == ExprOp::FILL && dimsSpanPackedCapacity(dims, max_active_values) &&
+           packed_value_numels.contains(numelFromDims(dims));
+}
+
 static std::optional<RaggedFusedStageByteModelSpec> computeActiveExtentFusedStageLogicalByteModel(
     const PhysicalExpression& expr,
     const std::vector<std::vector<uint64_t>>& stage_input_dims,
     const std::vector<CompiledStageOutput>& outputs,
     uint64_t max_active_values,
-    const std::unordered_set<uint32_t>& active_extent_input_slots,
+    const PackedValueDomain& packed_domain,
     const std::vector<uint32_t>& logical_node_multiplicities = {}) {
     if (!logical_node_multiplicities.empty() && logical_node_multiplicities.size() != expr.nodes.size()) {
         throw std::runtime_error(
             "Active-extent fused logical-byte node multiplicity metadata does not match the physical node count.");
     }
-    if (max_active_values == 0 || active_extent_input_slots.empty()) {
+    if (max_active_values == 0 || packed_domain.input_slots.empty()) {
         return std::nullopt;
     }
 
@@ -3607,13 +3582,17 @@ static std::optional<RaggedFusedStageByteModelSpec> computeActiveExtentFusedStag
         }
         const ExprNode& node = expr.nodes[i];
         if (node.op == ExprOp::INPUT) {
-            active_extent_node[i] = active_extent_input_slots.contains(node.input_slot);
+            active_extent_node[i] = packed_domain.input_slots.contains(node.input_slot);
+            continue;
+        }
+        if (isPackedValueFill(node, node_dims[i], max_active_values, packed_domain.value_numels)) {
+            active_extent_node[i] = true;
             continue;
         }
         if (node.op == ExprOp::RAGGED_VALUEWISE_EXTENT) {
             // The marker preserves the active packed domain for downstream
             // fused operations. Canonical RaggedExpression value inputs are
-            // seeded through active_extent_input_slots; the structural marker
+            // seeded through packed_domain.input_slots; the structural marker
             // itself contributes no logical tensor bytes.
             active_extent_node[i] = true;
             continue;
@@ -3708,12 +3687,12 @@ static std::optional<RaggedFusedStageFlopModelSpec> computeActiveExtentFusedStag
     const std::vector<std::vector<uint64_t>>& stage_input_dims,
     const std::vector<CompiledStageOutput>& outputs,
     uint64_t max_active_values,
-    const std::unordered_set<uint32_t>& active_extent_input_slots,
+    const PackedValueDomain& packed_domain,
     const std::vector<uint32_t>& logical_node_multiplicities = {}) {
     if (!logical_node_multiplicities.empty() && logical_node_multiplicities.size() != expr.nodes.size()) {
         throw std::runtime_error("Active-extent fused logical node multiplicity metadata does not match the physical node count.");
     }
-    if (max_active_values == 0 || active_extent_input_slots.empty()) {
+    if (max_active_values == 0 || packed_domain.input_slots.empty()) {
         return std::nullopt;
     }
 
@@ -3723,16 +3702,6 @@ static std::optional<RaggedFusedStageFlopModelSpec> computeActiveExtentFusedStag
     }
     const std::vector<std::vector<uint64_t>> node_dims =
         inferFusedStageNodeDimsForReachable(expr, stage_input_dims, reachable_nodes);
-
-    auto carries_active_extent = [&](const std::vector<uint64_t>& dims) {
-        if (dims.empty()) {
-            return false;
-        }
-        if (dims.size() >= 2) {
-            return dims.front() == max_active_values;
-        }
-        return dims.front() >= max_active_values && dims.front() % max_active_values == 0;
-    };
 
     // Track whether each fused node belongs to the packed-ragged value domain.
     // This is intentionally driven from the actual packed input slots, not by
@@ -3751,7 +3720,9 @@ static std::optional<RaggedFusedStageFlopModelSpec> computeActiveExtentFusedStag
 
         const ExprNode& node = expr.nodes[i];
         if (node.op == ExprOp::INPUT) {
-            active_extent_node[i] = active_extent_input_slots.contains(node.input_slot);
+            active_extent_node[i] = packed_domain.input_slots.contains(node.input_slot);
+        } else if (isPackedValueFill(node, node_dims[i], max_active_values, packed_domain.value_numels)) {
+            active_extent_node[i] = true;
         } else {
             auto inherit = [&](uint32_t input_node) {
                 return input_node != UINT32_MAX && input_node < i && active_extent_node[input_node];
@@ -3768,7 +3739,7 @@ static std::optional<RaggedFusedStageFlopModelSpec> computeActiveExtentFusedStag
         }
 
         if (active_extent_node[i]) {
-            if (!carries_active_extent(node_dims[i])) {
+            if (!dimsSpanPackedCapacity(node_dims[i], max_active_values)) {
                 // A non-zero fused computation that consumes the active packed
                 // domain but reduces it to a fixed-size result needs a different
                 // runtime model.  Such reductions are normally split into their
@@ -3876,32 +3847,15 @@ static std::optional<RaggedFusedStageFlopModelSpec> computeRaggedFusedStageFlopM
         throw std::runtime_error("Ragged fused FLOP accounting partition input shape does not match its physical source.");
     }
 
-    std::unordered_set<uint32_t> active_extent_input_slots;
-    for (uint32_t input_slot = 0; input_slot < stage_input_dims.size(); ++input_slot) {
-        if (input_slot == metadata.partition_input_slot) {
-            continue;
-        }
-        const std::vector<uint64_t>& dims = stage_input_dims[input_slot];
-        if (dims.empty()) {
-            continue;
-        }
-        const uint64_t input_numel = numelFromDims(dims);
-        for (uint64_t elements_per_value : metadata.elements_per_value) {
-            const uint64_t packed_numel = checkedMulU64(
-                metadata.max_active_values, elements_per_value, "computeRaggedFusedStageFlopModel");
-            if (input_numel == packed_numel) {
-                active_extent_input_slots.insert(input_slot);
-                break;
-            }
-        }
-    }
+    const PackedValueDomain packed_domain = packedValueDomain(
+        stage_input_dims, metadata.partition_input_slot, metadata.max_active_values, metadata.elements_per_value, "computeRaggedFusedStageFlopModel");
 
     std::optional<RaggedFusedStageFlopModelSpec> model = computeActiveExtentFusedStageFlopModel(
         expr,
         stage_input_dims,
         outputs,
         metadata.max_active_values,
-        active_extent_input_slots,
+        packed_domain,
         logical_node_multiplicities);
     if (!model.has_value()) {
         return std::nullopt;
@@ -3978,34 +3932,15 @@ static std::optional<RaggedFusedStageByteModelSpec> computeRaggedFusedStageLogic
         }
     }
 
-    std::unordered_set<uint32_t> active_extent_input_slots;
-    for (uint32_t input_slot = 0; input_slot < stage_input_dims.size(); ++input_slot) {
-        if (input_slot == metadata.partition_input_slot) {
-            continue;
-        }
-        const std::vector<uint64_t>& dims = stage_input_dims[input_slot];
-        if (dims.empty()) {
-            continue;
-        }
-        const uint64_t input_numel = numelFromDims(dims);
-        for (uint64_t elements_per_value : metadata.elements_per_value) {
-            const uint64_t packed_numel = checkedMulU64(
-                metadata.max_active_values,
-                elements_per_value,
-                "computeRaggedFusedStageLogicalByteModel");
-            if (input_numel == packed_numel) {
-                active_extent_input_slots.insert(input_slot);
-                break;
-            }
-        }
-    }
+    const PackedValueDomain packed_domain = packedValueDomain(
+        stage_input_dims, metadata.partition_input_slot, metadata.max_active_values, metadata.elements_per_value, "computeRaggedFusedStageLogicalByteModel");
 
     std::optional<RaggedFusedStageByteModelSpec> model = computeActiveExtentFusedStageLogicalByteModel(
         expr,
         stage_input_dims,
         outputs,
         metadata.max_active_values,
-        active_extent_input_slots,
+        packed_domain,
         logical_node_multiplicities);
     if (!model.has_value()) {
         return std::nullopt;
@@ -7550,7 +7485,7 @@ StampedExecutionPlan FusedEquation::stampRetainingForwardValues(
         }
         if (!public_output_nodes.contains(node_idx) && !isDirectConv1dFoldNode(*outputs_template.expr, node_idx)) {
             throw std::runtime_error(
-                "BR4 forward matmul epilogue auxiliary retention currently requires the fused GELU node to be a "
+                "Forward matmul epilogue auxiliary retention requires the fused GELU node to be a "
                 "public forward output; node " +
                 std::to_string(node_idx) + " is not one.");
         }
@@ -7643,7 +7578,7 @@ StampedExecutionPlan FusedEquation::stampRetainingForwardValuesImpl(
             }
             if (!public_output_nodes.contains(node_idx) && !isDirectConv1dFoldNode(*outputs_template.expr, node_idx)) {
                 throw std::runtime_error(
-                    "BR4 forward matmul epilogue auxiliary retention currently requires the fused GELU node to be a "
+                    "Forward matmul epilogue auxiliary retention requires the fused GELU node to be a "
                     "public forward output; node " +
                     std::to_string(node_idx) + " is not one.");
             }
@@ -8450,7 +8385,7 @@ StampedExecutionPlan FusedEquation::StampContext::stamp() {
         alias_by_value_id.emplace(alias.value_id, alias);
     }
 
-    // BR4 maps each requested logical GELU output to the compiled value produced
+    // Map each requested logical GELU output to the compiled value produced
     // by its fused MATMUL/GEMM stage. Capture the stamped operation's auxiliary
     // tensor at stage-construction time; producer indices can be reordered later.
     if (!equation.retained_forward_epilogue_aux_node_indices.empty()) {
@@ -9787,7 +9722,7 @@ FusedEquation::ParameterFanOverrideMap FusedEquation::getParameterFanOverrides(
     }
 
     // A cuDNN convolution may read its operands through dense reshapes of root inputs: conv1d views its input
-    // [N, C, W] as [N, C, 1, W] and its filter [K, C, R] as [K, C, 1, R], which are storage aliases with value ids of
+    // [N, W, C] as [N, W, 1, C] and its filter [K, R, C] as [K, R, 1, C], which are storage aliases with value ids of
     // their own. The filter behind such a view is still the parameter. (A strided or offset view is not followed.)
     std::unordered_map<uint32_t, std::string> root_input_name_through_reshapes = root_input_name_by_slot;
     for (bool changed = true; changed;) {

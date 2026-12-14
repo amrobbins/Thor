@@ -45,39 +45,6 @@ ThorImplementation::DynamicExpression makeListNetLossExpression(DataType lossDat
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeListNetGradientExpression(DataType predictionsDataType,
-                                                                    float scoreTemperature,
-                                                                    float labelTemperature,
-                                                                    bool useMask) {
-    Common::validatePredictionsDType("ListNetLoss", predictionsDataType);
-    Common::validatePositiveTemperature("ListNetLoss", "scoreTemperature", scoreTemperature);
-    Common::validatePositiveTemperature("ListNetLoss", "labelTemperature", labelTemperature);
-
-    ThorImplementation::Expression scores = Common::predictionsInput();
-    ThorImplementation::Expression labels = Common::labelsInput();
-    ThorImplementation::Expression scaledScores = scores / ThorImplementation::Expression(scoreTemperature);
-    ThorImplementation::Expression scaledLabels = labels / ThorImplementation::Expression(labelTemperature);
-    ThorImplementation::Expression validMask(1.0);
-    if (useMask) {
-        validMask = Common::validDocumentMask();
-        scaledScores = Common::maskPaddedDocuments(scaledScores, validMask);
-        scaledLabels = Common::maskPaddedDocuments(scaledLabels, validMask);
-    }
-
-    ThorImplementation::Expression scoreProbabilities = scaledScores.softmax();
-    ThorImplementation::Expression targetProbabilities = scaledLabels.softmax();
-    ThorImplementation::Expression gradient = ((scoreProbabilities - targetProbabilities) /
-                                               ThorImplementation::Expression(scoreTemperature) *
-                                               ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()));
-    if (useMask)
-        gradient = Common::zeroPaddedDocuments(gradient, validMask);
-    gradient = gradient.withOutputDType(predictionsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{Common::kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void ListNetLoss::buildSupportLayersAndAddToNetwork() {
@@ -94,10 +61,6 @@ void ListNetLoss::buildSupportLayersAndAddToNetwork() {
                                                                              scoreTemperature,
                                                                              labelTemperature,
                                                                              maskTensor.has_value()),
-                                                   makeListNetGradientExpression(predictionsTensor.getDataType(),
-                                                                                 scoreTemperature,
-                                                                                 labelTemperature,
-                                                                                 maskTensor.has_value()),
                                                    lossDataType,
                                                    lossWeight);
     lossTensor = Common::shapeRawListwiseLoss(*network, lossShaperInput, lossShape);
@@ -127,7 +90,10 @@ void ListNetLoss::deserialize(const json& j, Network* network) {
     Tensor labels = network->getApiTensorByOriginalId(originalTensorId);
 
     std::optional<Tensor> mask = std::nullopt;
-    if (j.value("has_mask", false) || j.contains("mask_tensor")) {
+    const bool hasMask = j.at("has_mask").get<bool>();
+    if (hasMask != j.contains("mask_tensor"))
+        throw runtime_error("ListNetLoss has mask_tensor exactly when has_mask is true.");
+    if (hasMask) {
         originalTensorId = j.at("mask_tensor").at("id").get<uint64_t>();
         mask = network->getApiTensorByOriginalId(originalTensorId);
     }
@@ -137,8 +103,8 @@ void ListNetLoss::deserialize(const json& j, Network* network) {
     listNetLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     listNetLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    listNetLoss.scoreTemperature = j.value("score_temperature", 1.0f);
-    listNetLoss.labelTemperature = j.value("label_temperature", 1.0f);
+    listNetLoss.scoreTemperature = j.at("score_temperature").get<float>();
+    listNetLoss.labelTemperature = j.at("label_temperature").get<float>();
     listNetLoss.predictionsTensor = predictions;
     listNetLoss.labelsTensor = labels;
     listNetLoss.maskTensor = mask;

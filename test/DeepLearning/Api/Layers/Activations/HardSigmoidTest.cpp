@@ -111,13 +111,8 @@ TEST(Activations, HardSigmoidSerializeDeserialize) {
     // Now stamp the network and test serialization
     Stream stream(0);
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> initialPlacedNetwork = initialNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> initialPlacedNetwork = initialNetwork.place(batchSize);
     ASSERT_TRUE(initialPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     // Fetch the layer from the network
     ASSERT_EQ(initialPlacedNetwork->getNumStamps(), 1UL);
@@ -169,16 +164,12 @@ TEST(Activations, HardSigmoidSerializeDeserialize) {
     Network newNetwork("newNetwork");
 
     NetworkInput::deserialize(networkInputJ, &newNetwork);
-    HardSigmoid::deserialize(hardSigmoidJ, &newNetwork);
+    Activation::deserialize(hardSigmoidJ, &newNetwork);
     NetworkOutput::deserialize(networkOutputJ, &newNetwork);
 
     batchSize = 1 + (rand() % 16);
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork &newStamp = newPlacedNetwork->getStampedNetwork(0);
@@ -245,14 +236,9 @@ TEST(Activations, HardSigmoidRegistered) {
     Activation::deserialize(hardSigmoidJ, &newNetwork);
     NetworkOutput::deserialize(networkOutputJ, &newNetwork);
 
-    vector<Event> initDoneEvents;
     uint32_t batchSize = 1 + (rand() % 16);
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork &stampedNetwork = newPlacedNetwork->getStampedNetwork(0);

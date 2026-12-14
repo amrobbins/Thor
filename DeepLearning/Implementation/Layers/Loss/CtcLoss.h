@@ -82,6 +82,7 @@ class CtcLoss : public Loss {
 
    private:
     static std::vector<uint64_t> rawLossDimensionsForProbabilities(const std::vector<uint64_t>& probabilityDimensions);
+    [[nodiscard]] std::optional<uint64_t> logicalLabelledRowBytes(const Tensor& result, uint64_t validExampleCount) const;
     void validateConnectedDescriptors();
     void runCudnn(Stream stream);
 

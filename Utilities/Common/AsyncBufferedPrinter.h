@@ -50,6 +50,7 @@ class AsyncBufferedPrinter {
     void workerLoop() noexcept;
     void appendLocked(std::string_view text, AsyncBufferedPrinterDestination destination);
     void requestSaturationWarningLocked();
+    void waitForSpaceLocked(std::unique_lock<std::mutex> &lock, std::size_t bytesToQueue);
     [[nodiscard]] std::size_t queuedBytesFor(std::string_view text, AsyncBufferedPrinterDestination destination) const;
     static void writeAll(int fd, const char* data, std::size_t bytes) noexcept;
     static void appendRed(std::string& out, std::string_view text);

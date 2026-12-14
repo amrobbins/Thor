@@ -1701,7 +1701,7 @@ TEST(DeviceCrossing, Crosses) {
     Tensor outputGpu = layers.back()->getFeatureOutput().value();
 
     // Network is runnable here. Repeat the crossing so DeviceCrossing must
-    // re-record each owner-scoped dependency event many times; E1 rejects
+    // re-record each owner-scoped dependency event many times; the event pool rejects
     // accidentally reusing one event across producer GPUs.
     Stream outputStream = networkOutput->getStream();
     float *destMem = (float *)destCpu.getMemPtr();

@@ -23,9 +23,7 @@ def test_new_activation_constructs(cls, args):
     activation = cls(*args)
     assert activation is not None
     assert isinstance(activation, cls)
-    Activation = getattr(thor.activations, "Activation", None)
-    if Activation is not None:
-        assert isinstance(activation, Activation)
+    assert isinstance(activation, thor.activations.Activation)
 
 
 def test_hard_tanh_rejects_invalid_range():

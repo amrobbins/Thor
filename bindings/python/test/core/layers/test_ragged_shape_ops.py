@@ -51,13 +51,13 @@ def test_ragged_shape_ops_preserve_partition_and_transform_only_trailing_shape()
     assert isinstance(reshaped, thor.RaggedTensor)
     assert isinstance(flattened, thor.RaggedTensor)
     assert isinstance(transposed, thor.RaggedTensor)
-    assert reshaped.offsets == tokens.offsets
-    assert flattened.offsets == tokens.offsets
-    assert transposed.offsets == tokens.offsets
+    assert reshaped.row_partition_token == tokens.row_partition_token
+    assert flattened.row_partition_token == tokens.row_partition_token
+    assert transposed.row_partition_token == tokens.row_partition_token
     assert reshaped.values.get_dimensions() == [3, 4, 6]
     assert flattened.values.get_dimensions() == [3, 2, 12]
     assert transposed.values.get_dimensions() == [3, 2, 4, 3]
-    assert tokens.offsets.get_dimensions() == [1]
+    assert tokens.row_partition_token.get_dimensions() == [1]
 
     architecture = json.loads(network.get_architecture_json())
     by_type = {layer["layer_type"]: layer for layer in architecture["layers"] if layer["layer_type"] in {"reshape", "flatten", "transpose"}}

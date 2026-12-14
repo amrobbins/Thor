@@ -106,6 +106,17 @@ TEST(LogicalWorkCount, LogicalTensorBytesUseSemanticPayloadExtent) {
     EXPECT_EQ(*fp16Active, 74U);
 }
 
+TEST(LogicalWorkCount, CountArithmeticIsNulloptOnOverflow) {
+    constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
+    static_assert(tryAddLogicalCount(max - 1, 1) == max);
+    static_assert(!tryAddLogicalCount(max, 1).has_value());
+    static_assert(tryMultiplyLogicalCount(0, max) == 0);
+    static_assert(tryMultiplyLogicalCount(max / 2, 2) == max - 1);
+    static_assert(!tryMultiplyLogicalCount(max / 2 + 1, 2).has_value());
+    EXPECT_FALSE(tryAddLogicalCount(max, 1).has_value());
+    EXPECT_FALSE(tryMultiplyLogicalCount(max / 2 + 1, 2).has_value());
+}
+
 TEST(LogicalWorkCount, LogicalTensorByteOverflowIsNonThrowingAccountingFailure) {
     constexpr uint64_t max = std::numeric_limits<uint64_t>::max();
     constexpr auto bytes = tryLogicalTensorByteCount(max, 2);

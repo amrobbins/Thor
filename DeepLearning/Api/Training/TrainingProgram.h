@@ -16,7 +16,6 @@ class TarReader;
 
 namespace Thor {
 
-class Network;
 class PlacedNetwork;
 
 class TrainingProgram {
@@ -36,9 +35,7 @@ class TrainingProgram {
     [[nodiscard]] nlohmann::json architectureJson() const;
     [[nodiscard]] std::string architectureJsonString() const;
     [[nodiscard]] std::vector<StepExecutable> compile(PlacedNetwork& placedNetwork, bool resolveEmptyUpdateParametersAsAllTrainable = true) const;
-    static TrainingProgram deserialize(const nlohmann::json& j,
-                                       std::shared_ptr<thor_file::TarReader> archiveReader = nullptr,
-                                       Network* network = nullptr);
+    static TrainingProgram deserialize(const nlohmann::json& j, std::shared_ptr<thor_file::TarReader> archiveReader = nullptr);
     [[nodiscard]] std::string getVersion() const { return "1.0.0"; }
 
    private:

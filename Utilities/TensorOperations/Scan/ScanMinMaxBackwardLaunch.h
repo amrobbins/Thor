@@ -21,9 +21,9 @@ __host__ __device__ inline constexpr uint32_t formatBytes(FloatFormat format) {
 }
 
 inline constexpr uint32_t kGradientItems = 8;   // elements per chunk: 32 bytes of FP32 in the kernel
-inline constexpr uint32_t kGradientChunks = 1;  // chunks per thread (1497: two are no faster and take 66 to 72 registers)
+inline constexpr uint32_t kGradientChunks = 1;  // chunks per thread (two are no faster and take 66 to 72 registers)
 // Blocks per SM the kernel is compiled for (its __launch_bounds__ minimum): 4 x 256 threads caps it at 64 registers.
-// Without the cap, 1498's ragged kernels took 74 to 80 and an SM held 3 (plans/Thor_Scan_MinMax_Backward_Log_2026-11-20.md).
+// Without the cap the ragged kernels took 74 to 80 and an SM held 3.
 inline constexpr uint32_t kGradientMinBlocks = 4;
 
 // Elements per tile.

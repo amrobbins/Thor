@@ -1435,7 +1435,7 @@ BackwardBuildResult CustomLayer::buildBackwardOutputsForApplication(
             seededBackwardBuild.forward_value_requirements.begin(),
             seededBackwardBuild.forward_value_requirements.end(),
             [&](const ForwardValueRequirement& requirement) {
-                // A fused CustomLoss needs the actual prediction value. BR4 may
+                // A fused CustomLoss needs the actual prediction value. A GELU epilogue may
                 // already have declared a MatmulEpilogueAux requirement at this
                 // same logical output node for GELU backward; that tensor is the
                 // preactivation and must never be substituted for the post-GELU
@@ -2489,7 +2489,7 @@ void CustomLayer::compileImpl() {
             app.stampedVariants.emplace(variantId, std::move(variant));
         }
 
-        // BR2 must discover every saved-forward dependency before stamping the real
+        // Every saved-forward dependency must be discovered before stamping the real
         // forward.  A backward plan stores Tensor handles from that one forward plan,
         // so replacing a previously stamped plan after binding a backward would leave
         // the backward attached to tensors that are never produced.  Centralize forward
@@ -3151,7 +3151,7 @@ void CustomLayer::compileImpl() {
                 }
                 for (const ForwardValueRequirement& requirement : build->forward_value_requirements) {
                     if (requirement.forward_node_index == UINT32_MAX || requirement.backward_input_name.empty()) {
-                        throw runtime_error("CustomLayer BR2/BR4 preflight produced an incomplete saved-forward requirement.");
+                        throw runtime_error("CustomLayer saved-forward preflight produced an incomplete saved-forward requirement.");
                     }
                     switch (requirement.kind) {
                         case ForwardValueRequirementKind::NodeOutput:
@@ -3167,7 +3167,7 @@ void CustomLayer::compileImpl() {
                             // forward conditional's predicate child plan.
                             break;
                         default:
-                            throw runtime_error("CustomLayer BR4 preflight produced an unknown saved-forward requirement kind.");
+                            throw runtime_error("CustomLayer saved-forward preflight produced an unknown saved-forward requirement kind.");
                     }
                 }
             };
@@ -3193,7 +3193,7 @@ void CustomLayer::compileImpl() {
                 stampForwardVariant(variantId, retainedForwardNodes, retainedForwardEpilogueAuxNodes);
             } else if (!retainedForwardNodes.empty() || !retainedForwardEpilogueAuxNodes.empty()) {
                 // A specialization that asks for the legacy native shared plan but does
-                // not execute it would have stamped the forward before generic BR2
+                // not execute it would have stamped the forward before the generic saved-forward
                 // requirements were known. No current layer has that contract; reject it
                 // rather than silently replacing the plan and invalidating native state.
                 throw runtime_error(

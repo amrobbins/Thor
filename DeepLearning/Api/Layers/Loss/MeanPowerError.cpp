@@ -27,7 +27,6 @@ constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kExampleWeightsName = "example_weights";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 
 void validateExponent(float exponent) {
     if (!std::isfinite(exponent) || exponent < 1.0f) {
@@ -101,56 +100,6 @@ ThorImplementation::DynamicExpression makeWeightedMeanPowerLossExpression(
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::Expression signOf(const ThorImplementation::Expression& diff) {
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression positive(1.0);
-    ThorImplementation::Expression negative(-1.0);
-    return ThorImplementation::Expression::where(diff > zero,
-                                                 positive,
-                                                 ThorImplementation::Expression::where(diff < zero, negative, zero));
-}
-
-ThorImplementation::Expression meanPowerGradientExpression(float exponent) {
-    validateExponent(exponent);
-    ThorImplementation::Expression predictions = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression diff = predictions - labels;
-    ThorImplementation::Expression scale(exponent * ThorImplementation::Loss::getLossScalingFactor());
-    if (exponent == 1.0f) {
-        return signOf(diff) * scale;
-    }
-    ThorImplementation::Expression absDiff = diff.abs();
-    ThorImplementation::Expression power(exponent - 1.0f);
-    return signOf(diff) * absDiff.pow(power) * scale;
-}
-
-ThorImplementation::DynamicExpression makeMeanPowerGradientExpression(float exponent, DataType predictionsDataType) {
-    validateExponent(exponent);
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression gradient = meanPowerGradientExpression(exponent).withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeWeightedMeanPowerGradientExpression(
-    float exponent, DataType predictionsDataType, optional<vector<uint64_t>> raggedPredictionValueDimensions = nullopt) {
-    validateExponent(exponent);
-    validatePredictionsDType(predictionsDataType);
-    ThorImplementation::Expression exampleWeights =
-        ThorImplementation::Expression::input(kExampleWeightsName, DataType::FP32, DataType::FP32);
-    if (raggedPredictionValueDimensions.has_value()) {
-        exampleWeights = exampleWeights.reshape(
-            raggedPackedScalarWeightBroadcastDimensions(raggedPredictionValueDimensions.value()));
-    }
-    ThorImplementation::Expression gradient =
-        (meanPowerGradientExpression(exponent) * exampleWeights).withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void MeanPowerError::buildSupportLayersAndAddToNetwork() {
@@ -170,7 +119,6 @@ void MeanPowerError::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kPredictionsName)
             .labelsName(kLabelsName)
             .lossName(kLossName)
-            .gradientName(kGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
 
@@ -190,12 +138,11 @@ void MeanPowerError::buildSupportLayersAndAddToNetwork() {
                                                      .build();
             const vector<uint64_t> predictionValueDimensions = raggedPredictionsTensor->getValuesDimensions();
             rawBuilder.lossExpression(makeWeightedMeanPowerLossExpression(exponent, lossDataType, predictionValueDimensions))
-                .gradientExpression(makeWeightedMeanPowerGradientExpression(exponent, predictionsTensor.getDataType(), predictionValueDimensions))
                 .exampleWeights(weightBroadcast.getRaggedFeatureOutput())
                 .exampleWeightsName(kExampleWeightsName);
         } else {
             rawBuilder.lossExpression(makeMeanPowerLossExpression(exponent, lossDataType))
-                .gradientExpression(makeMeanPowerGradientExpression(exponent, predictionsTensor.getDataType()));
+                ;
         }
 
         RaggedCustomLoss rawMeanPowerError = rawBuilder.build();
@@ -233,8 +180,7 @@ void MeanPowerError::buildSupportLayersAndAddToNetwork() {
             MultiInputCustomLoss::Builder()
                 .network(*network)
                 .lossExpression(makeWeightedMeanPowerLossExpression(exponent, lossDataType))
-                .gradientExpression(makeWeightedMeanPowerGradientExpression(exponent, predictionsTensor.getDataType()))
-                .input(kPredictionsName, predictionsTensor, std::string(kGradientName))
+                .input(kPredictionsName, predictionsTensor)
                 .auxiliaryInput(kLabelsName, labelsTensor)
                 .auxiliaryInput(kExampleWeightsName, exampleWeightsTensor.value())
                 .lossName(kLossName)
@@ -247,13 +193,11 @@ void MeanPowerError::buildSupportLayersAndAddToNetwork() {
         CustomLoss rawMeanPowerError = CustomLoss::Builder()
                                            .network(*network)
                                            .lossExpression(makeMeanPowerLossExpression(exponent, lossDataType))
-                                           .gradientExpression(makeMeanPowerGradientExpression(exponent, predictionsTensor.getDataType()))
                                            .predictions(predictionsTensor)
                                            .labels(labelsTensor)
                                            .predictionsName(kPredictionsName)
                                            .labelsName(kLabelsName)
                                            .lossName(kLossName)
-                                           .gradientName(kGradientName)
                                            .lossDataType(lossDataType)
                                            .lossWeight(lossWeight.value_or(1.0f))
                                            .reportsRawLoss()
@@ -272,9 +216,9 @@ json MeanPowerError::architectureJson() const {
         // Unlike the graph-visible raw support layer, the MeanPowerError facade remembers
         // the user-requested reporting shape when serialized directly.
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }
@@ -289,7 +233,7 @@ void MeanPowerError::deserialize(const json& j, Network* network) {
         RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "MeanPowerError");
         RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "MeanPowerError");
         MeanPowerError::Builder builder;
-        builder.network(*network).predictions(predictions).labels(labels).exponent(j.value("exponent", 1.5f));
+        builder.network(*network).predictions(predictions).labels(labels).exponent(j.at("exponent").get<float>());
         if (j.contains("example_weights_tensor")) {
             const uint64_t weightsId = j.at("example_weights_tensor").at("id").get<uint64_t>();
             builder.exampleWeights(network->getApiTensorByOriginalId(weightsId));
@@ -318,7 +262,7 @@ void MeanPowerError::deserialize(const json& j, Network* network) {
     meanPowerError.lossDataType = j.at("loss_data_type").get<DataType>();
 
     meanPowerError.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    meanPowerError.exponent = j.value("exponent", 1.5f);
+    meanPowerError.exponent = j.at("exponent").get<float>();
     validateExponent(meanPowerError.exponent);
     meanPowerError.predictionsTensor = predictions;
     meanPowerError.labelsTensor = labels;

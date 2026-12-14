@@ -20,10 +20,6 @@ class ASGD : public Optimizer {
     ~ASGD() override = default;
 
     std::shared_ptr<ThorImplementation::Optimizer> stamp(std::shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) override;
-    std::vector<Event> initialize(std::shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                  bool isFirstStamp,
-                                  std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
-                                  std::optional<Event> sisterOptimizerLoadedEvent) override;
 
     virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
@@ -43,8 +39,7 @@ class ASGD : public Optimizer {
                              std::string filenamePrefix,
                              bool saveOptimizerState) const override;
     static std::shared_ptr<Optimizer> deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader,
-                                                  const nlohmann::json& j,
-                                                  Network* network);
+                                                  const nlohmann::json& j);
 
     nlohmann::json architectureJson() const override;
 
@@ -61,8 +56,6 @@ class ASGD : public Optimizer {
     float t0;
     float weightDecay;
 
-    std::shared_ptr<thor_file::TarReader> archiveReader = nullptr;
-    std::optional<std::string> averagedWeightsFile;
 };
 
 class ASGD::Builder : public OptimizerStateDataTypeOption<ASGD::Builder> {

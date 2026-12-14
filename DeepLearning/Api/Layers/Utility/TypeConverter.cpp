@@ -43,7 +43,7 @@ TypeConverter TypeConverter::Builder::build() {
     if (_raggedFeatureInput.has_value()) {
         typeConverter.raggedFeatureInput = _raggedFeatureInput.value();
         typeConverter.raggedFeatureOutput = _raggedFeatureInput->withValues(outputValues);
-        typeConverter.featureInputs = {_raggedFeatureInput->getValues(), _raggedFeatureInput->getOffsets()};
+        typeConverter.featureInputs = {_raggedFeatureInput->getValues(), _raggedFeatureInput->getRowPartitionToken()};
     } else {
         typeConverter.featureInputs = {_featureInput.value()};
     }
@@ -238,75 +238,37 @@ json TypeConverter::architectureJson() const {
 
     json j;
     j["factory"] = Layer::Factory::Layer.value();
-    j["version"] = raggedFeatureInput.has_value() ? "1.1.0" : getLayerVersion();
+    j["version"] = getLayerVersion();
     j["layer_type"] = to_snake_case(getLayerType());
 
-    j["feature_input"] = featureInputs.front().architectureJson();
-    j["feature_output"] = featureOutputs.front().architectureJson();
-    if (raggedFeatureInput.has_value()) {
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["use_ragged"] = true;
-        j["ragged_feature_input"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        j["ragged_feature_output"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
-    }
+    SegmentedPrimitiveDetail::writeOptionallyRaggedLayerTensors(
+        j, featureInputs.front(), featureOutputs.front(), raggedFeatureInput, raggedFeatureOutput);
 
     return j;
 }
 
 void TypeConverter::deserialize(const json &j, Network *network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in TypeConverter::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "type_converter")
         throw runtime_error("Layer type mismatch in TypeConverter::deserialize: " + j.at("layer_type").get<string>());
 
     TypeConverter typeConverter;
-    const bool useRagged = j.value("use_ragged", false);
-    if (useRagged) {
-        RaggedTensor raggedInput =
-            SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "TypeConverter");
-        const uint64_t featureInputId = j.at("feature_input").at("id").get<uint64_t>();
-        if (featureInputId != j.at("ragged_feature_input").at("values").at("id").get<uint64_t>()) {
-            throw runtime_error("TypeConverter serialized feature_input must match its ragged input values.");
-        }
-        Tensor values = network->getApiTensorByOriginalId(featureInputId);
-        if (values != raggedInput.getValues()) {
-            throw runtime_error("TypeConverter reconstructed feature_input must match its ragged input values.");
-        }
-
-        const json& outputJson = j.at("ragged_feature_output");
-        if (outputJson.at("values").at("id").get<uint64_t>() != j.at("feature_output").at("id").get<uint64_t>()) {
-            throw runtime_error("TypeConverter serialized ragged output values must match feature_output.");
-        }
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            outputJson, j.at("ragged_feature_input"), raggedInput, "TypeConverter");
-        // The historical feature_output and ragged output may both describe
-        // packed [B*M, ...] capacity. Only the owning logical input supplies M.
-        Tensor outputValues = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("feature_output"), outputJson, raggedInput, "TypeConverter");
-        if (outputValues.getOriginalId() == values.getOriginalId()) {
-            throw runtime_error("TypeConverter output values must have a distinct graph identity.");
-        }
-        if (outputValues.getDimensions() != raggedInput.getValuesDimensions()) {
-            throw runtime_error("TypeConverter serialized ragged output logical shape must match its input.");
-        }
-
-        RaggedTensor raggedOutput = raggedInput.withValues(outputValues);
-        typeConverter.raggedFeatureInput = raggedInput;
-        typeConverter.raggedFeatureOutput = raggedOutput;
-        typeConverter.featureInputs = {values, raggedInput.getOffsets()};
-        typeConverter.featureOutputs = {outputValues};
-    } else {
-        if (version != "1.0.0")
-            throw runtime_error("TypeConverter version 1.1.0 is reserved for canonical ragged schema.");
-        const uint64_t originalTensorId = j.at("feature_input").at("id").get<uint64_t>();
-        Tensor input = network->getApiTensorByOriginalId(originalTensorId);
-        Tensor output = Tensor::deserialize(j.at("feature_output"));
-        typeConverter.featureInputs = {input};
-        typeConverter.featureOutputs = {output};
+    const SegmentedPrimitiveDetail::OptionallyRaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readOptionallyRaggedLayerTensors(j, network, "TypeConverter");
+    if (tensors.output.getOriginalId() == tensors.input.getOriginalId()) {
+        throw runtime_error("TypeConverter output values must have a distinct graph identity.");
     }
+    if (tensors.output.getDimensions() != tensors.input.getDimensions()) {
+        throw runtime_error("TypeConverter serialized output shape must match its input.");
+    }
+    typeConverter.raggedFeatureInput = tensors.raggedInput;
+    typeConverter.raggedFeatureOutput = tensors.raggedOutput;
+    typeConverter.featureInputs = tensors.raggedInput.has_value()
+        ? vector<Tensor>{tensors.input, tensors.raggedInput->getRowPartitionToken()}
+        : vector<Tensor>{tensors.input};
+    typeConverter.featureOutputs = {tensors.output};
 
     typeConverter.initialized = true;
     typeConverter.addToNetwork(network);

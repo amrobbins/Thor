@@ -114,27 +114,28 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
 
         const Tensor &featureInputTensor = inputs.at("feature_input");
         const Tensor &wTensor = inputs.at("weights");
+        // Channels last: feature_input [N, W, C], weights [K, R, C / groups], feature_output [N, W_out, K].
         if (featureInputTensor.getDimensions().size() != 3)
-            throw runtime_error("Convolution1d expects feature_input to be 3D NCW.");
+            throw runtime_error("Convolution1d expects feature_input to be 3D [N, W, C] (channels last).");
         if (wTensor.getDimensions().size() != 3)
-            throw runtime_error("Convolution1d expects weights to be 3D KCW.");
-        if (groups == 0 || featureInputTensor.getDimensions()[1] != wTensor.getDimensions()[1] * groups ||
+            throw runtime_error("Convolution1d expects weights to be 3D [K, R, C / groups] (channels last).");
+        if (groups == 0 || featureInputTensor.getDimensions()[2] != wTensor.getDimensions()[2] * groups ||
             wTensor.getDimensions()[0] % groups != 0)
             throw runtime_error("Convolution1d grouped channel geometry is invalid.");
         THOR_THROW_IF_FALSE(featureInputTensor.getPlacement() == placement);
         THOR_THROW_IF_FALSE(wTensor.getPlacement() == placement);
 
         const uint64_t expectedOutputWidth =
-            spatial.outputWidth(featureInputTensor.getDimensions()[2], wTensor.getDimensions()[2]);
+            spatial.outputWidth(featureInputTensor.getDimensions()[1], wTensor.getDimensions()[1]);
 
         optional<ImplDataType> featureOutputDType = nullopt;
         if (outputs.contains("feature_output")) {
             const Tensor &featureOutputTensor = outputs.at("feature_output");
             if (featureOutputTensor.getDimensions().size() != 3)
-                throw runtime_error("Convolution1d expects feature_output to be 3D NCW.");
+                throw runtime_error("Convolution1d expects feature_output to be 3D [N, W_out, K] (channels last).");
             if (featureOutputTensor.getDimensions()[0] != featureInputTensor.getDimensions()[0] ||
-                featureOutputTensor.getDimensions()[1] != wTensor.getDimensions()[0] ||
-                featureOutputTensor.getDimensions()[2] != expectedOutputWidth) {
+                featureOutputTensor.getDimensions()[1] != expectedOutputWidth ||
+                featureOutputTensor.getDimensions()[2] != wTensor.getDimensions()[0]) {
                 throw runtime_error("Convolution1d feature_output shape does not match the implied convolution output shape.");
             }
             THOR_THROW_IF_FALSE(featureOutputTensor.getPlacement() == placement);
@@ -157,9 +158,10 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
         }
 
         if (directEpilogue.has_value()) {
-            // Rule T: one direct launch per direction, the bias and the epilogue in it (no auxiliary inputs here).
+            // Depthwise within the direct kernels' rule: one direct launch per direction, the bias and the epilogue in
+            // it (no auxiliary inputs here).
             Expression fout = Expression::directConv1d(
-                fin, w, b, wTensor.getDimensions()[2], spatial, groups, directEpilogue.value(), featureOutputDType);
+                fin, w, b, wTensor.getDimensions()[1], spatial, groups, directEpilogue.value(), featureOutputDType);
             auto expressionOutputs = Expression::outputs({{"feature_output", fout}});
             return DynamicExpressionBuild{
                 make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
@@ -172,7 +174,7 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
 
         Expression fout = Expression::conv1d(fin, w, spatial, computeDataType, featureOutputDType, groups);
         if (b.has_value())
-            fout = fout + b->unsqueeze({0, 2});
+            fout = fout + b->unsqueeze({0, 1});
 
         if (activation != nullptr)
             fout = activation->toExpression(fout);
@@ -180,7 +182,7 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
         for (const string &auxInputName : epilogueAuxInputNames) {
             const Tensor &auxTensor = inputs.at(auxInputName);
             const vector<uint64_t> expectedAuxShape = {
-                featureInputTensor.getDimensions()[0], wTensor.getDimensions()[0], expectedOutputWidth};
+                featureInputTensor.getDimensions()[0], expectedOutputWidth, wTensor.getDimensions()[0]};
             if (auxTensor.getDimensions() != expectedAuxShape) {
                 throw runtime_error("Convolution1d epilogue auxiliary input '" + auxInputName +
                                     "' shape must match the convolution feature output shape.");
@@ -301,15 +303,15 @@ Convolution1d Convolution1d::Builder::build() {
     convolution1d.weightsOptimizer = _weightsOptimizer;
     convolution1d.biasesOptimizer = _biasesOptimizer;
 
-    // The convolved axis: W of a dense [C, W] input, the max values per row (M) of a ragged [M, C] input.
+    // Channels last. The convolved axis: W of a dense [W, C] input, the max values per row (M) of a ragged [M, C] input.
     const Tensor &input = convolution1d.featureInputs.front();
     const vector<uint64_t> inputDimensions = input.getDimensions();
     if (inputDimensions.size() != 2) {
         throw invalid_argument(convolution1d.raggedFeatureInput.has_value()
                                    ? "Convolution1d ragged feature_input values must be [M, channels]."
-                                   : "Convolution1d feature_input must be a 2D CW tensor (no batch dimension).");
+                                   : "Convolution1d feature_input must be a 2D [W, C] tensor (channels last, no batch dimension).");
     }
-    const uint64_t sequenceWidth = convolution1d.raggedFeatureInput.has_value() ? inputDimensions[0] : inputDimensions[1];
+    const uint64_t sequenceWidth = inputDimensions[0];
     convolution1d.spatial = resolveSpatial(convolution1d.paddingMode,
                                            sequenceWidth,
                                            convolution1d.filterWidth,
@@ -320,9 +322,7 @@ Convolution1d Convolution1d::Builder::build() {
     convolution1d.validate();
 
     const DataType dataType = input.getDataType();
-    const uint64_t inputChannels = convolution1d.raggedFeatureInput.has_value() ? inputDimensions[1] : inputDimensions[0];
     ParameterSpecification::Builder weightsParameterBuilder;
-    (void)inputChannels;
     weightsParameterBuilder.name("weights")
         .shape(convolution1d.getWeightsShape())
         .dtype(dataType)
@@ -344,10 +344,10 @@ Convolution1d Convolution1d::Builder::build() {
         convolution1d.addParameter(make_shared<ParameterSpecification>(biasesParameterBuilder.build()));
     }
 
-    const vector<uint64_t> outputDimensions =
-        convolution1d.raggedFeatureInput.has_value()
-            ? vector<uint64_t>{sequenceWidth, convolution1d.numOutputChannels}
-            : vector<uint64_t>{convolution1d.numOutputChannels, convolution1d.spatial.outputWidth(sequenceWidth, convolution1d.filterWidth)};
+    const vector<uint64_t> outputDimensions = {
+        convolution1d.raggedFeatureInput.has_value() ? sequenceWidth
+                                                     : convolution1d.spatial.outputWidth(sequenceWidth, convolution1d.filterWidth),
+        convolution1d.numOutputChannels};
     convolution1d.connectFeatureOutput(Tensor(dataType, outputDimensions));
     convolution1d.initialized = true;
     convolution1d.addToNetwork(_network.value());
@@ -366,9 +366,9 @@ void Convolution1d::validate() const {
     if (inputDimensions.size() != 2) {
         throw invalid_argument(raggedFeatureInput.has_value()
                                    ? "Convolution1d ragged feature_input values must be [M, channels]."
-                                   : "Convolution1d feature_input must be a 2D CW tensor (no batch dimension).");
+                                   : "Convolution1d feature_input must be a 2D [W, C] tensor (channels last, no batch dimension).");
     }
-    const uint64_t inputChannels = raggedFeatureInput.has_value() ? inputDimensions[1] : inputDimensions[0];
+    const uint64_t inputChannels = inputDimensions[1];
     if (inputChannels % groups != 0 || numOutputChannels % groups != 0)
         throw invalid_argument("Convolution1d requires input and output channels divisible by groups.");
     if (computeDataType != DataType::FP32 && computeDataType != DataType::TF32)
@@ -402,7 +402,7 @@ void Convolution1d::validate() const {
                 "a depthwise convolution (groups equal to the input and output channels) takes a pointwise activation.");
         }
     } else {
-        (void)spatial.outputWidth(inputDimensions[1], filterWidth);
+        (void)spatial.outputWidth(inputDimensions[0], filterWidth);
     }
     if (epilogue.has_value())
         validateEpilogueExpression(epilogue.value(), epilogueAuxInputNames());
@@ -420,42 +420,36 @@ optional<ThorImplementation::Expression> Convolution1d::directKernelEpilogue() c
     if (dimensions.size() != 2)
         return nullopt;
     const bool ragged = raggedFeatureInput.has_value();
-    const uint64_t channels = ragged ? dimensions[1] : dimensions[0];  // input channels
+    const uint64_t channels = dimensions[1];  // input channels
     const DataType dtype = input.getDataType();
     if (dtype != DataType::FP16 && dtype != DataType::BF16 && dtype != DataType::FP32)
         return nullopt;
     if (groups == 0 || channels % groups != 0 || numOutputChannels % groups != 0 || channels > (1ULL << 31))
         return nullopt;
-    // The kernels' limits (DirectConv1dSource.cpp). A ragged depthwise filter past the 64 taps a strand holds runs on the
-    // wide kernels, as wide as a fold goes; a dense one that wide is cuDNN's.
-    const uint32_t widest = ragged ? Direct::kMaxWideKernelWidth : Direct::kMaxKernelWidth;
-    if (filterWidth > widest || spatial.stride < 1 || spatial.stride > (1 << 16) || spatial.dilation < 1 ||
-        spatial.dilation > (1 << 20) || spatial.pre_padding < 0 ||
-        static_cast<uint64_t>(spatial.pre_padding) > static_cast<uint64_t>(spatial.dilation) * (filterWidth - 1))
+    // The kernels' limits (DirectConv1dSource.cpp): depthwise, with at most a dilated filter's reach of padding on
+    // either side. A filter past the 64 taps a strand holds runs on the wide kernels, as wide as a fold goes.
+    if (filterWidth == 0 || filterWidth > Direct::kMaxWideKernelWidth || spatial.stride < 1 || spatial.stride > (1 << 16) ||
+        spatial.dilation < 1 || spatial.dilation > (1 << 20) || spatial.pre_padding < 0 || spatial.post_padding < 0)
         return nullopt;
-    if (ragged) {
-        // The ragged kernels are depthwise.
-        if (groups != channels || numOutputChannels != channels)
-            return nullopt;
-    } else {
-        // Dense: depthwise, and the small groups the kernels are measured to be the ones to use for.
+    const uint64_t reach = static_cast<uint64_t>(spatial.dilation) * (filterWidth - 1);
+    if (static_cast<uint64_t>(spatial.pre_padding) > reach || static_cast<uint64_t>(spatial.post_padding) > reach)
+        return nullopt;
+    if (groups != channels || numOutputChannels != channels)
+        return nullopt;
+    if (!ragged) {
+        // Dense: at stride 1 with a padding that keeps the width (causal or same), N uniform rows of W values to the
+        // same kernels or the dense channels-last ones; at another stride or padding the dense ones, up to the taps
+        // their backward holds and where the stride and the dilation share no factor. Every other dense convolution is
+        // cuDNN's.
+        uint64_t outputWidth = 0;
         try {
-            Direct::DenseForwardSpec spec;
-            spec.input_dtype = spec.filter_dtype = spec.output_dtype = dtype;
-            spec.channels = numOutputChannels;
-            spec.channels_per_group = channels / groups;
-            spec.outputs_per_group = numOutputChannels / groups;
-            spec.input_width = dimensions[1];
-            spec.output_width = spatial.outputWidth(dimensions[1], filterWidth);
-            spec.kernel_width = filterWidth;
-            spec.stride = static_cast<uint32_t>(spatial.stride);
-            spec.dilation = static_cast<uint32_t>(spatial.dilation);
-            spec.pre_padding = static_cast<uint32_t>(spatial.pre_padding);
-            if (!Direct::directKernelsPreferred(spec))
-                return nullopt;
+            outputWidth = spatial.outputWidth(dimensions[0], filterWidth);
         } catch (const exception &) {
-            return nullopt;  // a shape the kernels do not take
+            return nullopt;  // the filter does not fit the padded row: validate() refuses it
         }
+        if (!Direct::denseDepthwiseCovers(filterWidth, static_cast<uint64_t>(spatial.stride), static_cast<uint64_t>(spatial.dilation),
+                                          outputWidth == dimensions[0]))
+            return nullopt;
     }
 
     const Expression z = Expression::input(ThorImplementation::kDirectConv1dEpilogueInput);
@@ -516,19 +510,21 @@ vector<uint64_t> Convolution1d::getWeightsShape() const {
     THOR_THROW_IF_FALSE(featureInputs.size() == 1);
     const vector<uint64_t> dimensions = featureInputs.front().getDimensions();
     THOR_THROW_IF_FALSE(dimensions.size() == 2 && groups != 0);
-    const uint64_t inputChannels = raggedFeatureInput.has_value() ? dimensions[1] : dimensions[0];
+    const uint64_t inputChannels = dimensions[1];
     if (usesMixingGemm())
         return {inputChannels, static_cast<uint64_t>(filterWidth) * (numOutputChannels / groups)};
-    return {numOutputChannels, inputChannels / groups, filterWidth};
+    // A ragged depthwise filter is [C, 1, R]; a dense filter is channels last, [K, R, C / groups]. (For a depthwise
+    // filter the two are the same bytes.)
+    if (raggedFeatureInput.has_value())
+        return {numOutputChannels, inputChannels / groups, filterWidth};
+    return {numOutputChannels, filterWidth, inputChannels / groups};
 }
 
 void Convolution1d::connectFeatureOutput(Tensor featureOutput) {
     const Tensor &input = featureInputs.front();
     const vector<uint64_t> inputDimensions = input.getDimensions();
-    const vector<uint64_t> expectedDimensions =
-        raggedFeatureInput.has_value()
-            ? vector<uint64_t>{inputDimensions[0], numOutputChannels}
-            : vector<uint64_t>{numOutputChannels, spatial.outputWidth(inputDimensions[1], filterWidth)};
+    const vector<uint64_t> expectedDimensions = {
+        raggedFeatureInput.has_value() ? inputDimensions[0] : spatial.outputWidth(inputDimensions[0], filterWidth), numOutputChannels};
     if (featureOutput.getDimensions() != expectedDimensions || featureOutput.getDataType() != input.getDataType())
         throw invalid_argument("Convolution1d feature output shape or dtype does not match its convolution geometry.");
 
@@ -567,7 +563,7 @@ vector<string> Convolution1d::epilogueAuxInputNames() const {
 
 vector<Tensor> Convolution1d::getFeatureInputs() const {
     if (raggedFeatureInput.has_value())
-        return {raggedFeatureInput->getValues(), raggedFeatureInput->getOffsets()};
+        return {raggedFeatureInput->getValues(), raggedFeatureInput->getRowPartitionToken()};
 
     vector<Tensor> inputs = featureInputs;
     inputs.reserve(inputs.size() + epilogueInputBindings.size());
@@ -583,7 +579,7 @@ vector<uint32_t> Convolution1d::inputPortIndicesForTensor(Tensor tensor) const {
     if (raggedFeatureInput.has_value()) {
         if (tensor.getOriginalId() == raggedFeatureInput->getValues().getOriginalId())
             ports.push_back(0);
-        if (tensor.getOriginalId() == raggedFeatureInput->getOffsets().getOriginalId())
+        if (tensor.getOriginalId() == raggedFeatureInput->getRowPartitionToken().getOriginalId())
             ports.push_back(1);
         return ports;
     }
@@ -769,7 +765,6 @@ json Convolution1d::architectureJson() const {
     j["version"] = getLayerVersion();
     j["layer_type"] = "convolution_1d";
     j["layer_name"] = string("layer") + to_string(getId());
-    j["data_layout"] = "NCW";
     j["filter_width"] = filterWidth;
     j["stride"] = spatial.stride;
     j["dilation"] = spatial.dilation;

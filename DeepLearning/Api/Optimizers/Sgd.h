@@ -24,10 +24,6 @@ class Sgd : public Optimizer {
 
     std::shared_ptr<ThorImplementation::Optimizer> stamp(std::shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) override;
     // With momentum: the velocity copied from the sister stamp, read from a saved network, or zero.
-    std::vector<Event> initialize(std::shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                  bool isFirstStamp,
-                                  std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
-                                  std::optional<Event> sisterOptimizerLoadedEvent) override;
 
     virtual void setConstantLearningRate(float newCurrentLearningRate);
     virtual void setInitialLearningRate(float newInitialLearningRate);
@@ -46,8 +42,7 @@ class Sgd : public Optimizer {
                              std::string filenamePrefix,
                              bool saveOptimizerState) const override;
     static std::shared_ptr<Optimizer> deserialize(std::shared_ptr<thor_file::TarReader> &archiveReader,
-                                                  const nlohmann::json &j,
-                                                  Network *network);
+                                                  const nlohmann::json &j);
 
     nlohmann::json architectureJson() const override;
 
@@ -63,8 +58,6 @@ class Sgd : public Optimizer {
     bool useNesterovMomentum;
     uint64_t startResumeEpoch = 0;
 
-    std::shared_ptr<thor_file::TarReader> archiveReader = nullptr;
-    std::optional<std::string> velocityFile;
 };
 
 class Sgd::Builder : public OptimizerStateDataTypeOption<Sgd::Builder> {

@@ -28,7 +28,7 @@ using namespace ThorImplementation;
 
 namespace {
 
-TEST(RaggedPartitionRequirementRP5, RequirementFlagsAreIndependentAndComposable) {
+TEST(RaggedPartitionRequirement, RequirementFlagsAreIndependentAndComposable) {
     const RaggedPartitionRequirement combined =
         RaggedPartitionRequirement::HOST_EXTENT | RaggedPartitionRequirement::DEVICE_OFFSETS;
 
@@ -39,7 +39,7 @@ TEST(RaggedPartitionRequirementRP5, RequirementFlagsAreIndependentAndComposable)
     EXPECT_FALSE(consumesAnyRaggedPartitionInformation(RaggedPartitionRequirement::NONE));
 }
 
-TEST(RaggedPartitionRequirementRP5, DirectRaggedOperatorsDeclareOnlyThePhysicalInformationTheyConsume) {
+TEST(RaggedPartitionRequirement, DirectRaggedOperatorsDeclareOnlyThePhysicalInformationTheyConsume) {
     EXPECT_EQ(kRaggedRuntimeExtentPartitionRequirement, RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT);
     EXPECT_EQ(kRowPartitionActiveScalarRequirement, RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT);
     EXPECT_EQ(kRaggedDropOutPartitionRequirement, RaggedPartitionRequirement::HOST_EXTENT);
@@ -67,7 +67,7 @@ TEST(RaggedPartitionRequirementRP5, DirectRaggedOperatorsDeclareOnlyThePhysicalI
     EXPECT_EQ(StampedSanitizePackedTail::raggedPartitionRequirement(), RaggedPartitionRequirement::HOST_EXTENT);
 }
 
-TEST(RaggedPartitionRequirementRP5, CompilerPayloadsDistinguishScalarExtentFromFullOffsets) {
+TEST(RaggedPartitionRequirement, CompilerPayloadsDistinguishScalarExtentFromFullOffsets) {
     CompiledEquation fused;
     EXPECT_EQ(fused.raggedPartitionRequirement(), RaggedPartitionRequirement::NONE);
     fused.uses_device_runtime_extent = true;
@@ -154,7 +154,7 @@ TEST(RaggedPartitionRequirementRP5, CompilerPayloadsDistinguishScalarExtentFromF
     EXPECT_EQ(attentionBackward.raggedPartitionRequirement(), RaggedPartitionRequirement::DEVICE_OFFSETS);
 }
 
-TEST(RaggedPartitionRequirementRP5, StructuralCompilerStagesDeclareFullBoundaryNeeds) {
+TEST(RaggedPartitionRequirement, StructuralCompilerStagesDeclareFullBoundaryNeeds) {
     CompiledSegmentedReduction segmentedReduction(
         ExprOp::SEGMENTED_REDUCE_SUM, DataType::FP32, DataType::FP32, DataType::UINT32, 1);
     CompiledSegmentedBroadcast segmentedBroadcast(DataType::FP32, DataType::FP32, DataType::UINT32, 64, 1, false);
@@ -174,7 +174,7 @@ TEST(RaggedPartitionRequirementRP5, StructuralCompilerStagesDeclareFullBoundaryN
     EXPECT_EQ(denseScan.raggedPartitionRequirement(), RaggedPartitionRequirement::NONE);
 }
 
-TEST(RaggedPartitionRequirementRP5, CompiledExecutionPlanAggregatesStageRequirementsForLaterPhysicalization) {
+TEST(RaggedPartitionRequirement, CompiledExecutionPlanAggregatesStageRequirementsForLaterPhysicalization) {
     PhysicalExpression expr;
     auto fused = std::make_shared<CompiledEquation>();
     fused->uses_device_runtime_extent = true;

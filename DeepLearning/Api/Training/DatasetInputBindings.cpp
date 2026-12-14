@@ -61,7 +61,7 @@ LogicalNetworkInputs collectLogicalNetworkInputs(const Network &network) {
         if (!raggedPhysicalNames.insert(ragged.valuesInputName).second) {
             throw std::runtime_error("Network contains overlapping RaggedNetworkInput values components.");
         }
-        // The row-partition token is non-external in RP7, so only the packed
+        // The row-partition token is non-external, so only the packed
         // values NetworkInput participates in the public dataset binding surface.
     }
 

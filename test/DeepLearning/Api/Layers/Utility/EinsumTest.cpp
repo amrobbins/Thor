@@ -274,9 +274,7 @@ TEST(EinsumApi, ArchitectureRoundTripPreservesEquationAndDuplicateOperandOccurre
     Api::Layer::deserialize(unusedArchiveReader, einsumJson, &restored);
     Api::NetworkOutput::deserialize(outputJson, &restored);
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = restored.place(2, initDoneEvents, /*inferenceOnly=*/true);
-    synchronize(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = restored.place(2, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
 
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
@@ -334,9 +332,7 @@ TEST(EinsumApi, PlacedLayerRunsBatchedForwardAndBackwardThroughRegularGraphConne
                                     .dataType(DataType::FP32)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batch, initDoneEvents, /*inferenceOnly=*/false);
-    synchronize(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batch, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
 
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
@@ -435,9 +431,7 @@ TEST(EinsumApi, DuplicateSymbolicOperandPlacesAsTwoPhysicalOperandsWithLiveBackw
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batch, initDoneEvents, /*inferenceOnly=*/false);
-    synchronize(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batch, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
 
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
@@ -523,9 +517,7 @@ TEST(EinsumApi, ThreeStageForwardThenBackwardPropagatesThroughEveryEinsum) {
                                     .dataType(DataType::FP32)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batch, initDoneEvents, /*inferenceOnly=*/false);
-    synchronize(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batch, /*inferenceOnly=*/false);
     ASSERT_NE(placed, nullptr);
 
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);

@@ -162,7 +162,7 @@ TEST(EquationCompiler, OutputStorageContractFollowsBackingStorageDTypeThroughAli
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
 
     // The graph exposes FP32 logically, but the runtime tensor backing x is BF16.
-    // M3 must inspect physical storage through the alias instead of concluding
+    // Output materialization must inspect physical storage through the alias instead of concluding
     // that y is already materialized as FP32 from output_dtype alone.
     resolveOutputsDTypesInPlace(physical, {DataType::BF16});
     ASSERT_TRUE(physical.expr->nodes.at(physical.outputs[0].node_idx).output_dtype.has_value());
@@ -219,7 +219,7 @@ TEST(AutoDiff, TerminalDTypeMaterializationUsesCompilerLocalCastInsteadOfZeroAdd
         } else if (input.name == "scale" || input.name == "dy") {
             backward_input_dtypes.at(input.slot) = DataType::FP32;
         } else {
-            FAIL() << "Unexpected M4 backward input: " << input.name;
+            FAIL() << "Unexpected backward input: " << input.name;
         }
     }
     resolveOutputsDTypesInPlace(backward, backward_input_dtypes);
@@ -313,7 +313,7 @@ TEST(AutoDiff, DuplicateNamedGradientsShareMathematicalNodeAndRequestDistinctSto
     EXPECT_EQ(rhs_grad.name, "rhs_grad");
 
     // d(lhs + rhs)/d lhs and d(lhs + rhs)/d rhs are exactly the same upstream
-    // value. M6 must keep that mathematical sharing instead of manufacturing a
+    // value. AutoDiff must keep that mathematical sharing instead of manufacturing a
     // WHERE(g, g) node merely to obtain another terminal node id.
     EXPECT_EQ(lhs_grad.node_idx, rhs_grad.node_idx);
     EXPECT_FALSE(lhs_grad.materialization.require_distinct_storage);
@@ -425,13 +425,13 @@ TEST(AutoDiff, MaterializationPolicyKeepsPhysicalRequirementsOutOfMathematicalGr
         } else if (input.name == "scale" || input.name == "dy") {
             backward_input_dtypes.at(input.slot) = DataType::FP32;
         } else {
-            FAIL() << "Unexpected M7 backward input: " << input.name;
+            FAIL() << "Unexpected backward input: " << input.name;
         }
     }
     resolveOutputsDTypesInPlace(backward, backward_input_dtypes);
 
-    // M3 lowers the shared storage requirement once, compiler-locally. Both
-    // named outputs can reference that physical CAST while M5 handles distinct
+    // The compiler lowers the shared storage requirement once, locally. Both
+    // named outputs can reference that physical CAST while stamping handles distinct
     // returned storage during stamping.
     const auto stages = EquationCompiler::splitAtReductionBoundaries(backward);
     size_t cast_count = 0;
@@ -1567,7 +1567,7 @@ TEST(CudaSourceEmitter, RaggedBf16ValuewiseUsesSixteenBytePacketsAndKeepsPartiti
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     // Public vector eligibility intentionally remains false for ragged because
     // specialized-broadcast compilation uses that query. The flat emitter has a
-    // narrower FUSED-RAGGED-FLAT opt-in.
+    // narrower flat-ragged opt-in.
     EXPECT_FALSE(CudaSourceEmitter::getVectorizedStageStorageDType(stages[0]).has_value());
     EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stages[0]), 8U);
 
@@ -2073,8 +2073,8 @@ TEST(EquationCompiler, RaggedTerminalPointwiseWrappersWithSameRowWidthStillShare
     EXPECT_NO_THROW((void)CudaSourceEmitter::emitFlat(stages[0], "ragged_terminal_same_width_pointwise_wrappers"));
 }
 
-// An embedding lookup another stage reads is its own EmbeddingLookup stage, as a requested one is. Until patch 1949 the
-// planner's dependency path had no embedding branch and sent the node to buildReductionStage, which threw.
+// An embedding lookup another stage reads is its own EmbeddingLookup stage, as a requested one is (the planner's
+// dependency path has its own embedding branch).
 TEST(EquationCompiler, EmbeddingLookupReadByAnotherStageGetsItsOwnStage) {
     auto indices = Expression::input("indices");
     auto weights = Expression::input("weights", DataType::FP32, DataType::FP32);

@@ -153,13 +153,8 @@ TEST(UtilityApiLayers, TypeConverterSerializeDeserialize) {
     Layer::deserialize(archiveReader, networkOutputJ, &newNetwork);
 
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork stampedNetwork = newPlacedNetwork->getStampedNetwork(0);
@@ -215,11 +210,8 @@ TEST(UtilityApiLayers, TypeConverterPreservesAlreadyPhysicalBatchDimensions) {
         .dataType(DataType::FP16)
         .build();
 
-    std::vector<Event> initDone;
-    std::shared_ptr<PlacedNetwork> placed = network.place(2, initDone);
+    std::shared_ptr<PlacedNetwork> placed = network.place(2);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDone)
-        event.synchronize();
 
     ThorImplementation::StampedNetwork stamped = placed->getStampedNetwork(0);
     ASSERT_EQ(stamped.getNumTrainableLayers(), 1U);
@@ -248,13 +240,13 @@ TEST(UtilityApiLayers, TypeConverterRaggedBuildsAndPreservesPartition) {
     const RaggedTensor output = typeConverter.getRaggedFeatureOutput().value();
     EXPECT_EQ(output.getValuesDataType(), DataType::BF16);
     EXPECT_EQ(output.getValuesDimensions(), std::vector<uint64_t>({8, 3}));
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(typeConverter.getFeatureInputs().size(), 2U);
     EXPECT_EQ(typeConverter.getFeatureInputs()[0], input.getValues());
-    EXPECT_EQ(typeConverter.getFeatureInputs()[1], input.getOffsets());
+    EXPECT_EQ(typeConverter.getFeatureInputs()[1], input.getRowPartitionToken());
 
     const json j = typeConverter.architectureJson();
     EXPECT_TRUE(j.at("use_ragged").get<bool>());
-    EXPECT_EQ(j.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(), input.getOffsets().getId());
-    EXPECT_EQ(j.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getOffsets().getId());
+    EXPECT_EQ(j.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
+    EXPECT_EQ(j.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 }

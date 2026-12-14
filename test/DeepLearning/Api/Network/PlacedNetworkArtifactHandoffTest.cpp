@@ -5,7 +5,9 @@
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
+#include "DeepLearning/Api/Optimizers/Adafactor.h"
 #include "DeepLearning/Api/Optimizers/Adam.h"
+#include "DeepLearning/Api/Optimizers/Muon.h"
 #include "DeepLearning/Api/Optimizers/RMSprop.h"
 #include "DeepLearning/Api/Optimizers/Sgd.h"
 #include "DeepLearning/Api/Training/PhaseGraphConnector.h"
@@ -22,12 +24,14 @@
 #include "cuda_bf16.h"
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -53,13 +57,6 @@ uint64_t tensorNumel(const Impl::Tensor& tensor) {
         numel *= dim;
     }
     return numel;
-}
-
-void synchronizeEvents(std::vector<Event>& events) {
-    for (Event& event : events) {
-        event.synchronize();
-    }
-    events.clear();
 }
 
 void writeCpuTensor(Impl::Tensor& tensor, const std::vector<float>& values) {
@@ -224,13 +221,10 @@ struct PlacedFcGraph {
 };
 
 PlacedFcGraph placeNetworkWithSingleFc(std::shared_ptr<Api::Network> network) {
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<Api::PlacedNetwork> placed = network->place(kBatchSize,
-                                                                initDoneEvents,
                                                                 /*inferenceOnly=*/false,
                                                                 std::vector<int32_t>{0},
                                                                 /*forcedNumStampsPerGpu=*/1);
-    synchronizeEvents(initDoneEvents);
     EXPECT_NE(placed, nullptr);
 
     std::shared_ptr<Api::FullyConnected> apiFc = findOnlyLayerOfType<Api::FullyConnected>(*network);
@@ -312,13 +306,10 @@ PlacedConvolution2dGraph placeComposedConvolution2dGraph(const std::string& comp
     Api::ComposedPhaseGraph graph = Api::buildComposedPhaseGraphByName(
         std::vector<Api::PhaseGraphNetworkSpec>{{"forecast_phase", phaseNetwork, true}}, options);
 
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<Api::PlacedNetwork> placed = graph.network->place(kBatchSize,
-                                                                      initDoneEvents,
                                                                       /*inferenceOnly=*/false,
                                                                       std::vector<int32_t>{0},
                                                                       /*forcedNumStampsPerGpu=*/1);
-    synchronizeEvents(initDoneEvents);
     EXPECT_NE(placed, nullptr);
 
     auto apiInput = findOnlyLayerOfType<Api::NetworkInput>(*graph.network);
@@ -895,7 +886,7 @@ TEST(PlacedNetworkArtifactHandoff, DirectSameNetworkArtifactLoadConvertsRecorded
     }
 }
 
-// A momentum SGD's velocity is saved with the network (it was not before 1671) and comes back through both load
+// A momentum SGD's velocity is saved with the network and comes back through both load
 // paths: a loaded network placed anew, and a placed network's training state loaded from the artifact.
 TEST(PlacedNetworkArtifactHandoff, SavedMomentumSgdVelocityLoadsThroughNetworkLoadAndArtifactLoad) {
     const std::vector<float> weightValues = {-0.75f, 0.125f, 0.5f, 1.0f, -1.25f, 1.75f};
@@ -969,6 +960,104 @@ TEST(PlacedNetworkArtifactHandoff, SavedMomentumSgdVelocityLoadsThroughNetworkLo
     std::filesystem::remove_all(archiveDir);
 }
 
+// Muon and Adafactor hand each parameter's updates to an optimizer they select for its weights; their state is the
+// selected optimizer's. It is saved with the network and comes back through both load paths: a loaded network placed
+// anew, and a placed network's training state loaded from the artifact.
+static void expectSelectedOptimizerStateLoadsThroughNetworkLoadAndArtifactLoad(
+    const std::string& testName,
+    const std::function<std::shared_ptr<Api::Optimizer>(float alpha)>& makeOptimizer,
+    const std::map<std::string, std::vector<std::string>>& expectedStateByParameter) {
+    const auto buildPlaced = [&](const std::string& networkName) {
+        return placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork(networkName,
+                                                                        /*attachAdamOptimizers=*/true,
+                                                                        kDataType,
+                                                                        kDataType,
+                                                                        kDataType,
+                                                                        kNumOutputFeatures,
+                                                                        std::nullopt,
+                                                                        makeOptimizer));
+    };
+    const auto optimizerOf = [](PlacedFcGraph& graph, const std::string& parameterName) {
+        std::shared_ptr<Impl::PhysicalParameter> parameter = graph.physicalFc->getParameter(parameterName);
+        EXPECT_NE(parameter, nullptr);
+        return parameter == nullptr ? nullptr : parameter->getOptimizer();
+    };
+    const auto expectStateRestored = [&](PlacedFcGraph& graph,
+                                         const std::map<std::string, std::vector<float>>& expectedValues,
+                                         const std::string& loadPath) {
+        Stream stream = graph.physicalFc->getStreams()[0];
+        for (const auto& [key, values] : expectedValues) {
+            const std::string parameterName = key.substr(0, key.find('/'));
+            const std::string stateName = key.substr(key.find('/') + 1);
+            std::shared_ptr<Impl::Optimizer> optimizer = optimizerOf(graph, parameterName);
+            ASSERT_NE(optimizer, nullptr);
+            expectAllClose(readDeviceTensor(optimizer->getOptimizerParameterTensor(stateName), stream),
+                           values,
+                           loadPath + " " + key,
+                           /*absoluteTolerance=*/0.0f);
+        }
+    };
+
+    const std::filesystem::path archiveDir = makeUniqueTestArchiveDir(testName);
+    try {
+        PlacedFcGraph source = buildPlaced(testName + "_source");
+        Stream sourceStream = source.physicalFc->getStreams()[0];
+        std::map<std::string, std::vector<float>> expectedValues;
+        float next = 0.125f;
+        for (const auto& [parameterName, expectedStateNames] : expectedStateByParameter) {
+            std::shared_ptr<Impl::Optimizer> optimizer = optimizerOf(source, parameterName);
+            ASSERT_NE(optimizer, nullptr);
+            std::vector<std::string> stateNames = optimizer->stateOptimizer().listParameters();
+            std::sort(stateNames.begin(), stateNames.end());
+            ASSERT_EQ(stateNames, expectedStateNames) << parameterName;
+            for (const std::string& stateName : stateNames) {
+                Impl::Tensor state = optimizer->getOptimizerParameterTensor(stateName);
+                std::vector<float> values(state.getTotalNumElements());
+                for (float& value : values) {
+                    value = next;
+                    next += 0.25f;
+                }
+                setDeviceTensor(state, values, sourceStream);
+                expectedValues.emplace(parameterName + "/" + stateName, std::move(values));
+            }
+        }
+        sourceStream.synchronize();
+        source.placed->save(archiveDir.string(), /*overwrite=*/true, /*saveOptimizerState=*/true);
+
+        {
+            auto loaded = std::make_shared<Api::Network>(source.network->getNetworkName());
+            loaded->load(archiveDir.string());
+            PlacedFcGraph placed = placeNetworkWithSingleFc(loaded);
+            expectStateRestored(placed, expectedValues, "network load");
+        }
+        {
+            PlacedFcGraph destination = buildPlaced(testName + "_destination");
+            destination.placed->loadTrainingStateFromSameNetworkArtifact(archiveDir.string(), source.network->getNetworkName());
+            expectStateRestored(destination, expectedValues, "artifact load");
+        }
+    } catch (...) {
+        std::filesystem::remove_all(archiveDir);
+        throw;
+    }
+    std::filesystem::remove_all(archiveDir);
+}
+
+TEST(PlacedNetworkArtifactHandoff, SavedMuonStateLoadsThroughNetworkLoadAndArtifactLoad) {
+    // The 2-D weights take Muon's matrix optimizer, the biases its AdamW fallback.
+    expectSelectedOptimizerStateLoadsThroughNetworkLoadAndArtifactLoad(
+        "muon_state",
+        [](float alpha) -> std::shared_ptr<Api::Optimizer> { return Api::Muon::Builder().alpha(alpha).build(); },
+        {{"weights", {"momentum"}}, {"biases", {"m", "v"}}});
+}
+
+TEST(PlacedNetworkArtifactHandoff, SavedAdafactorStateLoadsThroughNetworkLoadAndArtifactLoad) {
+    // The 2-D weights take the factored second moment, the biases the full one.
+    expectSelectedOptimizerStateLoadsThroughNetworkLoadAndArtifactLoad(
+        "adafactor_state",
+        [](float alpha) -> std::shared_ptr<Api::Optimizer> { return Api::Adafactor::Builder().alpha(alpha).build(); },
+        {{"weights", {"column_second_moment", "row_second_moment"}}, {"biases", {"second_moment"}}});
+}
+
 TEST(PlacedNetworkArtifactHandoff, DirectSameNetworkArtifactLoadRejectsStructurallyIncompatibleNetwork) {
     const std::filesystem::path archiveDir = makeUniqueTestArchiveDir("direct_same_network_handoff_incompatible");
     try {
@@ -995,16 +1084,16 @@ TEST(PlacedNetworkArtifactHandoff, DirectSameNetworkArtifactLoadRejectsStructura
     std::filesystem::remove_all(archiveDir);
 }
 
-TEST(PlacedNetworkArtifactHandoff, DirectArtifactLoadRejectsLegacyArtifactWithoutCloneSourceKeys) {
+TEST(PlacedNetworkArtifactHandoff, DirectArtifactLoadRejectsArtifactWithoutCloneSourceKeys) {
     const std::filesystem::path archiveDir = makeUniqueTestArchiveDir("direct_clone_handoff_no_source_keys");
     try {
-        PlacedFcGraph legacySource = placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork("legacy_source_without_clone_keys"));
-        legacySource.placed->save(archiveDir.string(), /*overwrite=*/true, /*saveOptimizerState=*/true);
+        PlacedFcGraph plainSource = placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork("source_without_clone_keys"));
+        plainSource.placed->save(archiveDir.string(), /*overwrite=*/true, /*saveOptimizerState=*/true);
 
-        PlacedFcGraph legacyDestination = placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork("legacy_destination_without_clone_keys"));
+        PlacedFcGraph plainDestination = placeNetworkWithSingleFc(buildFullyConnectedPhaseNetwork("destination_without_clone_keys_plain"));
         expectRuntimeErrorContains(
             [&]() {
-                legacyDestination.placed->loadMatchingTrainingStateFromArtifact(archiveDir.string(), legacySource.network->getNetworkName());
+                plainDestination.placed->loadMatchingTrainingStateFromArtifact(archiveDir.string(), plainSource.network->getNetworkName());
             },
             "artifact is missing clone_source_keys");
     } catch (...) {

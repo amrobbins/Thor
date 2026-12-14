@@ -4,35 +4,28 @@
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Network/StampedNetwork.h"
 
+#include <algorithm>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
 using namespace std;
 using json = nlohmann::json;
 
 namespace Thor {
 
-atomic<int64_t> Optimizer::nextId(2);
-unordered_map<uint64_t, uint64_t> Optimizer::orignalIdToId;
-std::mutex Optimizer::originalIdMapLock;
+atomic<uint64_t> Optimizer::nextId(2);
 
 Optimizer::Optimizer() : id(nextId.fetch_add(1)) { originalId = id; }
 
-Optimizer::Optimizer(uint64_t originalId) {
-    lock_guard<mutex> lock(originalIdMapLock);
-    this->originalId = originalId;
-    if (orignalIdToId.contains(originalId)) {
-        id = orignalIdToId[originalId];
-    } else {
-        id = nextId.fetch_add(1);
-        orignalIdToId[originalId] = id;
-    }
-}
+Optimizer::Optimizer(uint64_t originalId) : originalId(originalId), id(nextId.fetch_add(1)) {}
 
 void Optimizer::addToNetwork(Network *network) {
     THOR_THROW_IF_FALSE(network != nullptr);
     network->addToNetwork(this);
 }
 
-// Update all optimizers in the network, each belonging to a trainable layer.
-// The thought with this pattern is that the base optimizer keeps the knowledge about how to properly update all optimizers in the network.
 void Optimizer::updateHyperParameters(PlacedNetwork *placedNetwork, uint64_t epoch, uint64_t batch, uint64_t batchesPerEpoch) {
     uint32_t numStamps = placedNetwork->getNumStamps();
     unordered_set<uint32_t> updated;
@@ -91,9 +84,6 @@ void Optimizer::setStateDataTypeOption(std::optional<DataType> stateDataType) {
 
 void Optimizer::setStateDataTypeOption(StateDataTypeChoice choice) {
     switch (choice) {
-        case StateDataTypeChoice::FP32:
-            setStateDataTypeOption(std::optional<DataType>(DataType::FP32));
-            return;
         case StateDataTypeChoice::ByWeights:
             setStateDataTypeOption(std::optional<DataType>(std::nullopt));
             return;
@@ -124,42 +114,141 @@ void Optimizer::writeStateStorageOptionsJson(json &j) const {
     j["state_round_step"] = stateRoundStep_;
 }
 
-void Optimizer::readStateStorageOptionsJson(const json &j, StateDataTypeChoice withoutRecord) {
-    if (!j.contains("state_dtype")) {
-        setStateDataTypeOption(withoutRecord);
+void Optimizer::readStateStorageOptionsJson(const json &j) {
+    const string name = j.at("state_dtype").get<string>();
+    if (name == "auto") {
+        setStateDataTypeOption(StateDataTypeChoice::ByWeights);
+    } else if (name == "weights") {
+        setStateDataTypeOption(StateDataTypeChoice::WeightsDataType);
+    } else if (name == "fp32" || name == "bf16") {
+        setStateDataTypeOption(std::optional<DataType>(stateDataTypeFromName(name)));
     } else {
-        const string name = j.at("state_dtype").get<string>();
-        if (name == "auto") {
-            setStateDataTypeOption(StateDataTypeChoice::ByWeights);
-        } else if (name == "weights") {
-            setStateDataTypeOption(StateDataTypeChoice::WeightsDataType);
-        } else if (name == "fp32" || name == "bf16") {
-            setStateDataTypeOption(std::optional<DataType>(stateDataTypeFromName(name)));
-        } else {
-            throw runtime_error("Unsupported state_dtype in " + j.value("optimizer_type", string("an optimizer's")) + " json: " + name);
-        }
+        throw runtime_error("Unsupported state_dtype in " + j.at("optimizer_type").get<string>() + " json: " + name);
     }
-    stateRoundStep_ = j.value("state_round_step", uint32_t{0});
+    stateRoundStep_ = j.at("state_round_step").get<uint32_t>();
 }
 
-void Optimizer::writeSavedStateStorageJson(json &j, ThorImplementation::Optimizer &stateOwner) {
-    static const string kTensorSuffix = "_tensor";
-    vector<pair<string, string>> dataTypes;
-    for (const auto &[key, value] : j.items()) {
-        if (!value.is_string() || key.size() <= kTensorSuffix.size() ||
-            key.compare(key.size() - kTensorSuffix.size(), kTensorSuffix.size(), kTensorSuffix) != 0) {
-            continue;
-        }
-        const string stateName = key.substr(0, key.size() - kTensorSuffix.size());
-        if (!stateOwner.hasParameter(stateName))
-            continue;
-        std::optional<ThorImplementation::Tensor> storage = stateOwner.getParameter(stateName)->getStorage();
-        if (storage.has_value())
-            dataTypes.emplace_back(stateName + "_dtype", stateDataTypeName(storage.value().getDataType()));
+namespace {
+
+const string kStateFileKeySuffix = "_tensor";
+
+// The state a json key names a saved file of ("<state>_tensor"), if it is one.
+optional<string> stateNameOfFileKey(const string &key) {
+    if (key.size() <= kStateFileKeySuffix.size() ||
+        key.compare(key.size() - kStateFileKeySuffix.size(), kStateFileKeySuffix.size(), kStateFileKeySuffix) != 0)
+        return nullopt;
+    return key.substr(0, key.size() - kStateFileKeySuffix.size());
+}
+
+// A placed optimizer's state, in name order (the order its files are saved in).
+vector<string> stateNamesOf(ThorImplementation::Optimizer &stateOwner) {
+    vector<string> names = stateOwner.listParameters();
+    sort(names.begin(), names.end());
+    return names;
+}
+
+ThorImplementation::Tensor stateStorage(ThorImplementation::Optimizer &stateOwner, const string &name) {
+    std::optional<ThorImplementation::Tensor> storage = stateOwner.getParameter(name)->getStorage();
+    THOR_THROW_IF_FALSE(storage.has_value());
+    return storage.value();
+}
+
+string listOfNames(const vector<string> &names) {
+    string list;
+    for (const string &name : names)
+        list += (list.empty() ? "" : ", ") + name;
+    return list.empty() ? string("<none>") : list;
+}
+
+}  // namespace
+
+json Optimizer::serialize(thor_file::TarWriter &archiveWriter,
+                          Stream stream,
+                          shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
+                          string filenamePrefix,
+                          bool saveOptimizerState) const {
+    (void)stream;
+    json j = architectureJson();
+    if (!saveOptimizerState)
+        return j;
+
+    THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
+    THOR_THROW_IF_FALSE(!filenamePrefix.empty());
+    ThorImplementation::Optimizer &stateOwner = physicalOptimizer->stateOptimizer();
+    const string filePrefix = filenamePrefix + "_" + j.at("optimizer_type").get<string>() + "_";
+    for (const string &name : stateNamesOf(stateOwner)) {
+        const ThorImplementation::Tensor storage = stateStorage(stateOwner, name);
+        const string file = filePrefix + name + ".tensor";
+        j[name + kStateFileKeySuffix] = file;
+        // What an artifact load converts from when the destination stores the state in another dtype.
+        j[name + "_dtype"] = stateDataTypeName(storage.getDataType());
+        archiveWriter.addArchiveFile(file, storage);
     }
-    for (const auto &[key, name] : dataTypes)
-        j[key] = name;
     j["state_round_step"] = stateOwner.getStateRoundStep();
+    return j;
+}
+
+void Optimizer::readSavedStateFiles(const json &j, shared_ptr<thor_file::TarReader> &archiveReader) {
+    savedStateFiles.clear();
+    for (const auto &[key, value] : j.items()) {
+        if (const optional<string> name = stateNameOfFileKey(key); name.has_value() && value.is_string())
+            savedStateFiles.emplace(name.value(), value.get<string>());
+    }
+    savedStateArchiveReader = savedStateFiles.empty() ? nullptr : archiveReader;
+}
+
+vector<Event> Optimizer::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
+                                    bool isFirstStamp,
+                                    shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
+                                    optional<Event> sisterOptimizerLoadedEvent) {
+    THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
+    ThorImplementation::Optimizer &stateOwner = physicalOptimizer->stateOptimizer();
+    const vector<string> stateNames = stateNamesOf(stateOwner);
+    const bool loadSavedState = isFirstStamp && !savedStateFiles.empty() && !shouldInitializeStateAsNew();
+
+    if (loadSavedState) {
+        // A saved state is this optimizer's, name for name: one saved with other options (amsgrad, a factored second
+        // moment) is not silently replaced by a fresh state.
+        vector<string> savedNames;
+        for (const auto &[name, file] : savedStateFiles) {
+            (void)file;
+            savedNames.push_back(name);
+        }
+        if (savedNames != stateNames) {
+            throw runtime_error(getType() + " was saved with state [" + listOfNames(savedNames) + "], but placed it has state [" +
+                                listOfNames(stateNames) + "].");
+        }
+    }
+    if (stateNames.empty())
+        return {};
+
+    Stream stream = stateOwner.getGradientUpdateStream();
+    if (!isFirstStamp) {
+        // Stamps on one GPU share their weights; the first stamp's optimizer state is set already.
+        THOR_THROW_IF_FALSE(physicalSisterOptimizer != nullptr);
+        ThorImplementation::Optimizer &sisterStateOwner = physicalSisterOptimizer->stateOptimizer();
+        if (sisterOptimizerLoadedEvent.has_value())
+            stream.waitEvent(sisterOptimizerLoadedEvent.value());
+        for (const string &name : stateNames) {
+            if (!sisterStateOwner.hasParameter(name))
+                throw runtime_error(getType() + " state '" + name + "' is missing from the stamp it is copied from.");
+            stateStorage(stateOwner, name).copyFromAsync(stateStorage(sisterStateOwner, name), stream);
+        }
+    } else if (loadSavedState) {
+        THOR_THROW_IF_FALSE(savedStateArchiveReader != nullptr);
+        for (const string &name : stateNames) {
+            ThorImplementation::Tensor storage = stateStorage(stateOwner, name);
+            savedStateArchiveReader->registerReadRequest(savedStateFiles.at(name), storage);
+        }
+        // The archive's files may not last past this placement.
+        savedStateArchiveReader = nullptr;
+        savedStateFiles.clear();
+    } else {
+        for (const string &name : stateNames)
+            stateOwner.getParameter(name)->initialize(stream);
+    }
+
+    return {stream.putEvent(false, true)};
 }
 
 unordered_map<string, Optimizer::Deserializer> &Optimizer::getRegistry() {
@@ -169,7 +258,7 @@ unordered_map<string, Optimizer::Deserializer> &Optimizer::getRegistry() {
 
 void Optimizer::registerLayer(string name, Deserializer fn) { getRegistry().emplace(std::move(name), std::move(fn)); }
 
-shared_ptr<Optimizer> Optimizer::deserialize(shared_ptr<thor_file::TarReader> &archiveReader, const json &j, Network *network) {
+shared_ptr<Optimizer> Optimizer::deserialize(shared_ptr<thor_file::TarReader> &archiveReader, const json &j) {
     THOR_THROW_IF_FALSE(j.contains("optimizer_type"));
     string optimizerType = j.at("optimizer_type").get<string>();
 
@@ -179,7 +268,7 @@ shared_ptr<Optimizer> Optimizer::deserialize(shared_ptr<thor_file::TarReader> &a
         throw runtime_error("Unknown optimizer type: " + optimizerType);
 
     Deserializer deserializer = it->second;
-    return deserializer(archiveReader, j, network);
+    return deserializer(archiveReader, j);
 }
 
 }  // namespace Thor

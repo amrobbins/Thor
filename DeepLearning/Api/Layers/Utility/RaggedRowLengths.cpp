@@ -41,7 +41,7 @@ RaggedRowLengths RaggedRowLengths::Builder::build() {
     // Row lengths are a property of the partition only. Deliberately depend on
     // offsets, not packed values, so cloning/serialization and graph liveness do
     // not invent a mathematical dependency on values.
-    layer.featureInput = _featureInput->getOffsets();
+    layer.featureInput = _featureInput->getRowPartitionToken();
     layer.featureOutput = Tensor(DataType::INT32, {1});
     layer.initialized = true;
     layer.addToNetwork(_network.value());
@@ -130,7 +130,7 @@ json RaggedRowLengths::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
     THOR_THROW_IF_FALSE(featureInput.has_value() && featureOutput.has_value());
     return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "ragged_row_lengths"},
                 {"ragged_feature_input",
                  SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput)},
@@ -140,36 +140,20 @@ json RaggedRowLengths::architectureJson() const {
 
 void RaggedRowLengths::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in RaggedRowLengths::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "ragged_row_lengths") {
         throw std::runtime_error("Layer type mismatch in RaggedRowLengths::deserialize: " + j.at("layer_type").get<std::string>());
     }
+    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+        throw std::runtime_error("RaggedRowLengths layer record has unexpected or missing fields.");
+    }
 
-    const json& inputJson = j.at("ragged_feature_input");
-    RaggedTensor ragged = SegmentedPrimitiveDetail::reconstructInput(inputJson, network, "RaggedRowLengths");
-    // Older reference grammar may contain packed physical extents. The
-    // authoritative logical M and partition come from the graph's source.
-    const bool semanticReference =
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(inputJson, "RaggedRowLengths") ==
-        SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL;
-
-    const json& offsetsJson = j.at("offsets_input");
-    const uint64_t serializedOffsetsId = offsetsJson.at("id").get<uint64_t>();
-    if (serializedOffsetsId != inputJson.at("offsets").at("id").get<uint64_t>()) {
-        throw std::runtime_error("RaggedRowLengths serialized offsets_input must match its ragged input partition token.");
-    }
-    const auto archivedOffsets = offsetsJson.at("dimensions").get<std::vector<uint64_t>>();
-    if (archivedOffsets.size() != 1 || archivedOffsets.front() == 0 ||
-        (semanticReference && archivedOffsets != ragged.getOffsetsDimensions()) ||
-        offsetsJson.at("data_type").get<DataType>() != ragged.getOffsetsDataType()) {
-        throw std::runtime_error("RaggedRowLengths serialized offsets_input descriptor must match its logical partition token.");
-    }
-    Tensor offsets = network->getApiTensorByOriginalId(serializedOffsetsId);
-    if (offsets != ragged.getOffsets()) {
-        throw std::runtime_error("RaggedRowLengths reconstructed offsets_input must match its ragged input partition token.");
-    }
+    RaggedTensor ragged = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "RaggedRowLengths");
+    // offsets_input is the ragged input's partition token, recorded as the layer's graph input.
+    Tensor offsets = ragged.getRowPartitionToken();
+    SegmentedPrimitiveDetail::requireTensorReference(j.at("offsets_input"), offsets, "RaggedRowLengths");
 
     Tensor output = Tensor::deserialize(j.at("feature_output"));
     if (output.getDataType() != DataType::INT32 || output.getDimensions() != std::vector<uint64_t>{1}) {

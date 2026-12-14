@@ -738,12 +738,12 @@ def _host_to_gpu_channels_last(arr: np.ndarray, dtype: thor.DataType, stream: St
     bias included) move their channel axis last on the way in."""
     if arr.ndim >= 4:
         arr = np.ascontiguousarray(np.moveaxis(arr, 1, -1))
-    return _host_to_gpu_channels_last(arr, dtype, stream, gpu_num)
+    return _host_to_gpu(arr, dtype, stream, gpu_num)
 
 
 def _copy_to_host_fp32_channels_first(device_tensor: PhysicalTensor, stream: Stream) -> np.ndarray:
     """The inverse of _host_to_gpu_channels_last for a result: the channel axis moves back to position 1."""
-    host = _copy_to_host_fp32_channels_first(device_tensor, stream)
+    host = _copy_to_host_fp32(device_tensor, stream)
     return np.ascontiguousarray(np.moveaxis(host, -1, 1)) if host.ndim >= 4 else host
 
 

@@ -30,11 +30,6 @@ namespace {
 
 Impl::TensorPlacement cpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events) event.synchronize();
-    events.clear();
-}
-
 shared_ptr<Api::RaggedRowLengths> findRowLengths(Api::Network& network) {
     for (uint32_t layerIndex = 0; layerIndex < network.getNumLayers(); ++layerIndex) {
         auto rowLengths = std::dynamic_pointer_cast<Api::RaggedRowLengths>(network.getLayer(layerIndex));
@@ -138,7 +133,7 @@ TEST(RaggedRowLengthsApi, LogicalSerializationIsSemanticAndRejectsVersionGeometr
                                                   .build();
 
     const nlohmann::json neutralJson = neutralRowLengths.architectureJson();
-    EXPECT_EQ(neutralJson.at("version").get<std::string>(), "1.1.0");
+    EXPECT_EQ(neutralJson.at("version").get<std::string>(), "1.0.0");
     const nlohmann::json& raggedJson = neutralJson.at("ragged_feature_input");
     EXPECT_EQ(raggedJson.at("layer_ragged_reference_version").get<std::string>(), "1.0.0");
     EXPECT_FALSE(raggedJson.contains("geometry_mode"));
@@ -153,9 +148,11 @@ TEST(RaggedRowLengthsApi, LogicalSerializationIsSemanticAndRejectsVersionGeometr
     EXPECT_EQ(neutralJson.at("offsets_input").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
     EXPECT_EQ(neutralJson.at("feature_output").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
 
-    nlohmann::json neutralAsFixed = neutralJson;
-    neutralAsFixed["version"] = "1.0.0";
-    EXPECT_NO_THROW(Api::RaggedRowLengths::deserialize(neutralAsFixed, &neutralNetwork));
+    EXPECT_NO_THROW(Api::RaggedRowLengths::deserialize(neutralJson, &neutralNetwork));
+
+    nlohmann::json otherVersion = neutralJson;
+    otherVersion["version"] = "1.1.0";
+    EXPECT_THROW(Api::RaggedRowLengths::deserialize(otherVersion, &neutralNetwork), std::runtime_error);
 
     nlohmann::json wrongOffsetsIdentity = neutralJson;
     wrongOffsetsIdentity["offsets_input"]["id"] = neutralInput.getValues().getId();
@@ -168,23 +165,6 @@ TEST(RaggedRowLengthsApi, LogicalSerializationIsSemanticAndRejectsVersionGeometr
     nlohmann::json wrongOutputShape = neutralJson;
     wrongOutputShape["feature_output"]["dimensions"] = vector<uint64_t>{2};
     EXPECT_THROW(Api::RaggedRowLengths::deserialize(wrongOutputShape, &neutralNetwork), std::runtime_error);
-
-    Api::Network fixedNetwork("ragged_row_lengths_fixed_json");
-    Api::RaggedTensor fixedInput = Api::RaggedNetworkInput::Builder()
-                                       .network(fixedNetwork)
-                                       .name("history")
-                                       .valuesDataType(DataType::FP32)
-                                       .offsetsDataType(DataType::UINT32)
-                                       .trailingDimensions({2})
-                                       .maxValuesPerRow(3).build();
-    Api::RaggedRowLengths fixedRowLengths = Api::RaggedRowLengths::Builder()
-                                                .network(fixedNetwork)
-                                                .featureInput(fixedInput)
-                                                .build();
-    nlohmann::json fixedAsNeutral = fixedRowLengths.architectureJson();
-    ASSERT_EQ(fixedAsNeutral.at("version").get<std::string>(), "1.1.0");
-    EXPECT_FALSE(fixedAsNeutral.at("ragged_feature_input").contains("batch_size"));
-    EXPECT_NO_THROW(Api::RaggedRowLengths::deserialize(fixedAsNeutral, &fixedNetwork));
 }
 
 TEST(RaggedRowLengthsApi, LogicalSaveLoadReplacesPlacementGeometryPerBatchAndExecutesEmptyRows) {
@@ -227,7 +207,7 @@ TEST(RaggedRowLengthsApi, LogicalSaveLoadReplacesPlacementGeometryPerBatchAndExe
         savedOutputOriginalId = rowLengths.getFeatureOutput()->getOriginalId();
 
         const nlohmann::json layerJson = rowLengths.architectureJson();
-        EXPECT_EQ(layerJson.at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(layerJson.at("version").get<std::string>(), "1.0.0");
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("max_total_values"));
         network.save(archive.string(), true);
@@ -253,10 +233,8 @@ TEST(RaggedRowLengthsApi, LogicalSaveLoadReplacesPlacementGeometryPerBatchAndExe
         EXPECT_EQ(loadedRowLengths->getFeatureOutput()->getDimensions(), (vector<uint64_t>{1}));
 
         const nlohmann::json architectureBeforePlacement = loaded.architectureJson();
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        synchronizeEvents(initDoneEvents);
 
         Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
         const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(loadedInput.getRowPartitionId());
@@ -342,7 +320,7 @@ TEST(RaggedRowLengthsApi, CanonicalSerializationLoadsIndependentlyOfPlacementBat
             .build();
 
         const nlohmann::json serialized = rowLengths.architectureJson();
-        EXPECT_EQ(serialized.at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(serialized.at("version").get<std::string>(), "1.0.0");
         EXPECT_FALSE(serialized.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(serialized.at("ragged_feature_input").contains("max_total_values"));
         EXPECT_EQ(serialized.at("ragged_feature_input").at("max_values_per_row").get<uint64_t>(), 3U);
@@ -359,7 +337,7 @@ TEST(RaggedRowLengthsApi, CanonicalSerializationLoadsIndependentlyOfPlacementBat
         EXPECT_EQ(loadedRowLengths->getRaggedFeatureInput().getValuesDimensions().front(),
                   loadedRowLengths->getRaggedFeatureInput().getMaxValuesPerRow());
         EXPECT_EQ(loadedRowLengths->getRaggedFeatureInput().getOffsetsDimensions(), (vector<uint64_t>{1}));
-        EXPECT_EQ(loadedRowLengths->architectureJson().at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(loadedRowLengths->architectureJson().at("version").get<std::string>(), "1.0.0");
         EXPECT_EQ(loadedRowLengths->getRaggedFeatureInput().getDescriptorForPlacement(2).getMaxTotalValues(), 6U);
         EXPECT_EQ(loadedRowLengths->getRaggedFeatureInput().getDescriptorForPlacement(7).getMaxTotalValues(), 21U);
     } catch (...) {
@@ -367,37 +345,4 @@ TEST(RaggedRowLengthsApi, CanonicalSerializationLoadsIndependentlyOfPlacementBat
         throw;
     }
     std::filesystem::remove_all(archive);
-}
-
-TEST(RaggedRowLengthsApi, HistoricalOffsetsGrammarUsesGraphPartitionRatherThanArchivedBatch) {
-    Api::Network network("row_lengths_historical_grammar");
-    const Api::RaggedTensor source = Api::RaggedNetworkInput::Builder()
-        .network(network).name("rows")
-        .valuesDataType(DataType::FP32).offsetsDataType(DataType::UINT32)
-        .trailingDimensions({2}).maxValuesPerRow(4).build();
-    const auto rowLengths = Api::RaggedRowLengths::Builder().network(network).featureInput(source).build();
-    nlohmann::json archived = rowLengths.architectureJson();
-    archived["version"] = "1.0.0";
-    auto& ragged = archived["ragged_feature_input"];
-    ragged.erase("layer_ragged_reference_version");
-    ragged.erase("geometry_mode");
-    ragged.erase("max_values_per_row");
-    ragged["batch_size"] = 19;
-    ragged["max_total_values"] = 999;
-    ragged["values"]["dimensions"][0] = 76;
-    ragged["offsets"]["dimensions"][0] = 20;
-    archived["offsets_input"]["dimensions"] = std::vector<uint64_t>{20};
-    EXPECT_NO_THROW(Api::RaggedRowLengths::deserialize(archived, &network));
-    auto loaded = std::dynamic_pointer_cast<Api::RaggedRowLengths>(
-        network.getLayer(network.getNumLayers() - 1));
-    ASSERT_NE(loaded, nullptr);
-    EXPECT_EQ(loaded->getRaggedFeatureInput().getValuesDimensions(),
-              (std::vector<uint64_t>{4, 2}));
-    EXPECT_EQ(loaded->getRaggedFeatureInput().getOffsetsDimensions(),
-              (std::vector<uint64_t>{1}));
-    EXPECT_EQ(loaded->getOutputTensorBytes(2), 2U * sizeof(int32_t));
-    EXPECT_EQ(loaded->getOutputTensorBytes(7), 7U * sizeof(int32_t));
-    // Semantic dtype and original partition identity remain authoritative.
-    archived["offsets_input"]["id"] = source.getValues().getOriginalId();
-    EXPECT_THROW(Api::RaggedRowLengths::deserialize(archived, &network), std::runtime_error);
 }

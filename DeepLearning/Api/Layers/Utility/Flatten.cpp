@@ -69,83 +69,50 @@ json Flatten::architectureJson() const {
 
     json j;
     j["factory"] = Layer::Factory::Layer.value();
-    j["version"] = raggedFeatureInput.has_value() ? "1.1.0" : getLayerVersion();
+    j["version"] = getLayerVersion();
     j["layer_type"] = to_snake_case(getLayerType());
-    j["feature_input"] = featureInput.value().architectureJson();
-    j["feature_output"] = featureOutput.value().architectureJson();
-    j["use_ragged"] = raggedFeatureInput.has_value();
-    if (raggedFeatureInput.has_value()) {
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["ragged_feature_input"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        j["ragged_feature_output"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
-    }
+    SegmentedPrimitiveDetail::writeOptionallyRaggedLayerTensors(
+        j, featureInput.value(), featureOutput.value(), raggedFeatureInput, raggedFeatureOutput);
     return j;
 }
 
 void Flatten::deserialize(const json &j, Network *network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in Flatten::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "flatten")
         throw runtime_error("Layer type mismatch in Flatten::deserialize: " + j.at("layer_type").get<string>());
 
     Flatten flatten;
-    if (j.value("use_ragged", false)) {
-        RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "Flatten");
-        const uint64_t featureInputId = j.at("feature_input").at("id").get<uint64_t>();
-        if (featureInputId != j.at("ragged_feature_input").at("values").at("id").get<uint64_t>()) {
-            throw runtime_error("Flatten serialized feature_input must match its ragged input values.");
-        }
-        Tensor featureInput = network->getApiTensorByOriginalId(featureInputId);
-        if (featureInput != input.getValues()) {
-            throw runtime_error("Flatten reconstructed feature_input must match its ragged input values.");
-        }
-
-        Tensor outputValues = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("feature_output"), j.at("ragged_feature_output"), input, "Flatten");
-        const json& outputJson = j.at("ragged_feature_output");
-        if (outputJson.at("values").at("id").get<uint64_t>() != j.at("feature_output").at("id").get<uint64_t>()) {
-            throw runtime_error("Flatten serialized ragged output values must match feature_output.");
-        }
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            outputJson, j.at("ragged_feature_input"), input, "Flatten");
-
-        const vector<uint64_t> outputDimensions = outputValues.getDimensions();
-        const uint64_t expectedLeading = input.getMaxValuesPerRow();
-        if (outputDimensions.size() < 2 || outputDimensions.front() != expectedLeading) {
-            throw runtime_error("Ragged Flatten serialized output must preserve the logical packed-row dimension.");
+    const SegmentedPrimitiveDetail::OptionallyRaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readOptionallyRaggedLayerTensors(j, network, "Flatten");
+    if (tensors.raggedInput.has_value()) {
+        const RaggedTensor& input = tensors.raggedInput.value();
+        const vector<uint64_t> outputDimensions = tensors.output.getDimensions();
+        if (outputDimensions.size() < 2) {
+            throw runtime_error("Ragged Flatten serialized output must keep the logical packed-row dimension.");
         }
         const vector<uint64_t> inputTrailing = input.getTrailingDimensions();
         const vector<uint64_t> outputTrailing(outputDimensions.begin() + 1, outputDimensions.end());
-        if (outputTrailing.empty() || outputTrailing.size() >= inputTrailing.size()) {
+        if (outputTrailing.size() >= inputTrailing.size()) {
             throw runtime_error("Ragged Flatten serialized output must reduce the trailing value rank.");
         }
         const vector<uint64_t> expectedTrailing =
             flattenedDimensions(inputTrailing, static_cast<uint32_t>(outputTrailing.size()), "serialized ragged input");
-        if (expectedTrailing != outputTrailing || outputValues.getDataType() != input.getValuesDataType()) {
+        if (expectedTrailing != outputTrailing || tensors.output.getDataType() != input.getValuesDataType()) {
             throw runtime_error("Ragged Flatten serialized output dimensions are inconsistent with its input.");
         }
-
-        flatten.featureInput = featureInput;
-        flatten.featureOutput = outputValues;
-        flatten.raggedFeatureInput = input;
-        flatten.raggedFeatureOutput = input.withValues(outputValues);
     } else {
-        if (version != "1.0.0")
-            throw runtime_error("Flatten version 1.1.0 is reserved for the canonical ragged schema.");
-        const uint64_t originalTensorId = j.at("feature_input").at("id").get<uint64_t>();
-        Tensor featureInput = network->getApiTensorByOriginalId(originalTensorId);
-        Tensor featureOutput = Tensor::deserialize(j.at("feature_output"));
-        const vector<uint64_t> expectedDimensions =
-            flattenedDimensions(featureInput.getDimensions(), static_cast<uint32_t>(featureOutput.getDimensions().size()), "serialized dense input");
-        if (featureOutput.getDimensions() != expectedDimensions) {
+        const vector<uint64_t> expectedDimensions = flattenedDimensions(
+            tensors.input.getDimensions(), static_cast<uint32_t>(tensors.output.getDimensions().size()), "serialized dense input");
+        if (tensors.output.getDimensions() != expectedDimensions) {
             throw runtime_error("Flatten serialized output dimensions are inconsistent with its input.");
         }
-        flatten.featureInput = featureInput;
-        flatten.featureOutput = featureOutput;
     }
+    flatten.featureInput = tensors.input;
+    flatten.featureOutput = tensors.output;
+    flatten.raggedFeatureInput = tensors.raggedInput;
+    flatten.raggedFeatureOutput = tensors.raggedOutput;
     flatten.initialized = true;
     flatten.addToNetwork(network);
 }

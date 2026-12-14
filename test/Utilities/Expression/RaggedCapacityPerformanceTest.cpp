@@ -366,7 +366,7 @@ TEST(RaggedCapacityPerformance, MixedDenseQueryRaggedKvAttentionFlopsUseRuntimeL
     EXPECT_EQ(plan.logicalByteCount(1), (2u + 4u + 4u + 2u) * bytes_per_token);
 }
 
-TEST(RaggedCapacityPerformance, Lwa4c1RaggedAttentionForwardLogicalWorkIsPrefixExactAndCapacityInvariant) {
+TEST(RaggedCapacityPerformance, RaggedAttentionForwardLogicalWorkIsPrefixExactAndCapacityInvariant) {
     REQUIRE_CUDA_DEVICE();
     constexpr uint64_t batch_size = 2;
     constexpr uint64_t heads = 1;
@@ -443,7 +443,7 @@ TEST(RaggedCapacityPerformance, Lwa4c1RaggedAttentionForwardLogicalWorkIsPrefixE
     EXPECT_EQ(logical_work_for_capacity(8), logical_work_for_capacity(16));
 }
 
-TEST(RaggedCapacityPerformance, Lwa4c1SelfAttentionUsesExactPrefixSquaredRowGeometry) {
+TEST(RaggedCapacityPerformance, SelfAttentionUsesExactPrefixSquaredRowGeometry) {
     REQUIRE_CUDA_DEVICE();
     constexpr uint64_t batch_size = 3;
     constexpr uint64_t capacity = 10;
@@ -542,7 +542,7 @@ TEST(RaggedCapacityPerformance, PackedMatmulFlopsUseRuntimeActiveRowsForForwardD
     EXPECT_EQ(wgrad_plan.flopCount(), 0u);
 }
 
-TEST(RaggedCapacityPerformance, Lwa4b3PackedMatmulLogicalWorkUsesOneRuntimeMknGeometry) {
+TEST(RaggedCapacityPerformance, PackedMatmulLogicalWorkUsesOneRuntimeMknGeometry) {
     REQUIRE_CUDA_DEVICE();
     constexpr uint64_t batch_size = 2;
     constexpr uint64_t input_width = 4;
@@ -554,7 +554,7 @@ TEST(RaggedCapacityPerformance, Lwa4b3PackedMatmulLogicalWorkUsesOneRuntimeMknGe
         Tensor x(gpuPlacement, TensorDescriptor(DataType::FP32, {capacity, input_width}));
         Tensor w(gpuPlacement, TensorDescriptor(DataType::FP32, {input_width, output_width}));
         Tensor dy(gpuPlacement, TensorDescriptor(DataType::FP32, {capacity, output_width}));
-        // Keep the device carrier stale. LWA telemetry must use only the
+        // Keep the device carrier stale. Logical-work telemetry must use only the
         // authoritative host partition published below.
         Tensor offsets(gpuPlacement, TensorDescriptor(DataType::UINT32, {batch_size + 1}));
         RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32));
@@ -953,7 +953,7 @@ TEST(RaggedCapacityPerformance, RaggedNormalizationFlopsUseRuntimeActiveValues) 
     EXPECT_EQ(rms_backward_plan.flopCount(), 0u);
 }
 
-TEST(RaggedCapacityPerformance, Lwa4c2RaggedAttentionBackwardLogicalWorkUsesRequestedRoutesAndActivePrefix) {
+TEST(RaggedCapacityPerformance, RaggedAttentionBackwardLogicalWorkUsesRequestedRoutesAndActivePrefix) {
     REQUIRE_CUDA_DEVICE();
     constexpr uint64_t batch_size = 2;
     constexpr uint64_t heads = 1;

@@ -25,7 +25,7 @@ namespace ThorImplementation {
 // bytesAs() reads part of a dense span's bytes as a dense span of another dtype (the slots of a reduction autotuner's
 // byte arenas); getStorage() then counts that span's storage in the source tensor's elements, not its own.
 // withLayout() reads a dense span's elements under another layout (a strided span inside a span). asDense() reads a
-// permuted dense span's elements as dense, in storage order (1365: a value reduction of the same bytes).
+// permuted dense span's elements as dense, in storage order (for a value reduction of the same bytes).
 class StridedSpan {
    public:
     // An empty span (no tensor): a placeholder, as an uninitialized Tensor is.
@@ -91,7 +91,7 @@ class StridedSpan {
         return out;
     }
 
-    // 1391 (phase 7 A): the elements of this span's dtype from its first element to the end of its source tensor: what
+    // The elements of this span's dtype from its first element to the end of its source tensor: what
     // a layout from the same first element may reach (withSourceLayout).
     [[nodiscard]] uint64_t sourceElementsFromFirst() const {
         if (!isInitialized()) return 0;
@@ -101,7 +101,7 @@ class StridedSpan {
         return startByte >= sourceBytes || elementBytes == 0 ? 0 : (sourceBytes - startByte) / elementBytes;
     }
 
-    // 1391 (phase 7 A): this span's source read under another layout from the same first element. The layout may reach
+    // This span's source read under another layout from the same first element. The layout may reach
     // elements past this span's own (the gap after its last row) but none past its source tensor's last element; a
     // consumer that reads them must not let them change its result. Throws std::invalid_argument when the layout would
     // leave the source.
@@ -126,7 +126,7 @@ class StridedSpan {
         return out;
     }
 
-    // 1365: this span's elements read as a dense span of `newDims` in storage order: the same storage from the same
+    // This span's elements read as a dense span of `newDims` in storage order: the same storage from the same
     // first element, so element order changes. For an order-insensitive consumer such as a value reduction, a
     // permuted dense tensor is the dense tensor of its bytes. Throws std::invalid_argument unless the layout is a
     // compact permutation (isCompactPermutation) and `newDims` has its element count.

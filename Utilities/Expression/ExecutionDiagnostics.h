@@ -21,7 +21,7 @@ enum class ExpressionPhysicalExecutionKind : uint8_t {
 }  // namespace detail
 
 #ifdef THOR_DEBUG
-// BR0 physical execution instrumentation. These counters are incremented at
+// Physical execution instrumentation. These counters are incremented at
 // stamped-stage submission time, immediately before the backend operation is
 // launched, and distinguish real forward work from derivative work.
 struct ExpressionPhysicalExecutionProvenanceCounters {

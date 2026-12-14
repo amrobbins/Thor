@@ -23,6 +23,7 @@
 #include "DeepLearning/Implementation/Training/DeviceStartupCoordinator.h"
 #include "DeepLearning/Implementation/Training/PhaseWallThroughputTracker.h"
 #include "DeepLearning/Implementation/Training/TrainingCheckpointRepository.h"
+#include "Utilities/Common/NotifiedWait.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Common/FilesystemDurability.h"
 #include "Utilities/Expression/CudaHelpers.h"
@@ -36,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +60,8 @@
 #include <string>
 #include <sstream>
 #include <system_error>
+#include <semaphore.h>
+#include <stop_token>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -789,6 +793,17 @@ const NativeQueuedRunState& queuedRunState(
     THOR_THROW_IF_FALSE(state.runState != nullptr);
     return *state.runState;
 }
+
+// Every wait on a scheduling window's state is woken by notification: each change a wait can be waiting for (a batch
+// completing or popped, a segment prepared, a failure, a cancellation or interrupt, scheduling finishing, a host
+// decision) is made under the run-state mutex and then notified here, to every waiter. The waits recheck at this
+// safety interval only in case a notification is ever missed (waitForNotification counts it in debug builds).
+
+void notifyQueuedRunStateChanged(NativeQueuedSchedulingWindowState& state) {
+    state.runState->batchFinished.notify_all();
+    state.runState->batchPopped.notify_all();
+    state.hostDecisionFinished.notify_all();
+}
 std::optional<ThorImplementation::LogicalWorkCount> bestEffortCurrentBatchLogicalWork(
     ThorImplementation::StampedNetwork& stampedNetwork,
     TrainingEventPhase phase,
@@ -814,9 +829,20 @@ void requestQueuedTrainingCancellation(const std::shared_ptr<NativeQueuedSchedul
         std::lock_guard<std::mutex> lock(state->runState->mutex);
         state->runState->cancelRequested = true;
     }
-    state->runState->batchFinished.notify_all();
-    state->runState->batchPopped.notify_all();
-    state->hostDecisionFinished.notify_all();
+    notifyQueuedRunStateChanged(*state);
+}
+
+// Ctrl-C: cancels as requestQueuedTrainingCancellation does, and reports the run as interrupted.
+void requestQueuedTrainingInterrupt(const std::shared_ptr<NativeQueuedSchedulingWindowState>& state) {
+    if (state == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->runState->mutex);
+        state->runState->cancelRequested = true;
+        state->runState->interruptRequested = true;
+    }
+    notifyQueuedRunStateChanged(*state);
 }
 
 void continueQueuedTrainingAfterHostDecision(
@@ -830,7 +856,7 @@ void continueQueuedTrainingAfterHostDecision(
             completedEpoch >= state->latestResolvedHostDecisionEpoch);
         state->latestResolvedHostDecisionEpoch = completedEpoch;
     }
-    state->hostDecisionFinished.notify_all();
+    notifyQueuedRunStateChanged(*state);
 }
 
 void stopQueuedTrainingAfterHostDecision(
@@ -844,7 +870,7 @@ void stopQueuedTrainingAfterHostDecision(
         state->latestResolvedHostDecisionEpoch = completedEpoch;
         state->stopSchedulingAfterHostDecision = true;
     }
-    state->hostDecisionFinished.notify_all();
+    notifyQueuedRunStateChanged(*state);
 }
 
 std::set<std::string> networkOutputNames(Network& network) {
@@ -1160,7 +1186,8 @@ class GpuSubmitCoordinator {
             std::function<void()> task;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                cv.wait(lock, [this]() { return stopping || !queue.empty(); });
+                ThorImplementation::waitForNotification(
+                    cv, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [this]() { return stopping || !queue.empty(); });
                 if (queue.empty() && stopping) {
                     break;
                 }
@@ -1184,7 +1211,7 @@ class GpuSubmitCoordinator {
 // The coordinator's purpose is one thread making the submissions to a GPU: several threads making CUDA calls to one
 // GPU were measured to be much slower. A run that is the only one submitting to its GPU already is that one thread
 // (its scheduler), so its batches submit inline: handing each to the worker and waiting for it cost 10-25 us a batch
-// on small networks (1766) and made the run's scheduler and the worker two threads instead of one. While two or more
+// on small networks and made the run's scheduler and the worker two threads instead of one. While two or more
 // runs submit to a GPU, every one of them hands its submissions to that GPU's worker, as before.
 class GpuSubmitCoordinatorRegistry {
    public:
@@ -1536,23 +1563,97 @@ void emitNativeQueueSubmitTimingDiagnostic(TrainingEventPhase phase,
 }
 
 volatile std::sig_atomic_t gNativeQueuedSigintRequested = 0;
+sem_t gNativeQueuedSigintPosted;
 
-void handleNativeQueuedSigint(int) { gNativeQueuedSigintRequested = 1; }
+// The handler only records Ctrl-C and posts a semaphore, both async-signal-safe.
+void handleNativeQueuedSigint(int) {
+    gNativeQueuedSigintRequested = 1;
+    sem_post(&gNativeQueuedSigintPosted);
+}
 
-class NativeQueuedSigintScope {
+// Ctrl-C during native queued training. A watcher thread turns the handler's post into a stop request on
+// interruptToken(), whose callbacks mark each running scheduling window interrupted and wake its waits: an interrupt is
+// a notification, not something a wait polls for. One handler serves every concurrent run (TrainingRuns runs several):
+// installed with the first and restored after the last, so the handler a run restores is never another run's.
+class NativeQueuedSigintMonitor {
    public:
-    NativeQueuedSigintScope() {
+    static NativeQueuedSigintMonitor& instance() {
+        static NativeQueuedSigintMonitor monitor;
+        return monitor;
+    }
+
+    void acquire() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (users++ > 0) {
+            return;
+        }
+        if (!semaphoreInitialized) {
+            THOR_THROW_IF_FALSE(sem_init(&gNativeQueuedSigintPosted, 0, 0) == 0);
+            semaphoreInitialized = true;
+        }
+        // A Ctrl-C that landed after the last run restored its handler is not this run's.
+        while (sem_trywait(&gNativeQueuedSigintPosted) == 0) {
+        }
         gNativeQueuedSigintRequested = 0;
+        interruptSource = std::stop_source();
+        stopWatching = false;
+        watcher = std::thread([this]() { watch(); });
         previousHandler = std::signal(SIGINT, handleNativeQueuedSigint);
     }
 
-    ~NativeQueuedSigintScope() { std::signal(SIGINT, previousHandler); }
+    void release() noexcept {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (users == 0 || --users > 0) {
+            return;
+        }
+        std::signal(SIGINT, previousHandler);
+        stopWatching = true;
+        sem_post(&gNativeQueuedSigintPosted);
+        if (watcher.joinable()) {
+            watcher.join();
+        }
+    }
 
-    bool interrupted() const { return gNativeQueuedSigintRequested != 0; }
+    [[nodiscard]] bool interrupted() const { return gNativeQueuedSigintRequested != 0; }
+
+    // Stopped at Ctrl-C (its stop callbacks run on the watcher thread).
+    [[nodiscard]] std::stop_token interruptToken() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return interruptSource.get_token();
+    }
 
    private:
     using SignalHandler = void (*)(int);
+
+    void watch() {
+        while (true) {
+            while (sem_wait(&gNativeQueuedSigintPosted) != 0 && errno == EINTR) {
+            }
+            if (stopWatching.load(std::memory_order_acquire)) {
+                return;
+            }
+            interruptSource.request_stop();
+        }
+    }
+
+    std::mutex mutex;
+    uint32_t users = 0;
+    bool semaphoreInitialized = false;
     SignalHandler previousHandler = SIG_DFL;
+    // Replaced only while no run (and so no watcher) uses it.
+    std::stop_source interruptSource;
+    std::atomic<bool> stopWatching{false};
+    std::thread watcher;
+};
+
+class NativeQueuedSigintScope {
+   public:
+    NativeQueuedSigintScope() { NativeQueuedSigintMonitor::instance().acquire(); }
+    ~NativeQueuedSigintScope() { NativeQueuedSigintMonitor::instance().release(); }
+    NativeQueuedSigintScope(const NativeQueuedSigintScope&) = delete;
+    NativeQueuedSigintScope& operator=(const NativeQueuedSigintScope&) = delete;
+
+    [[nodiscard]] bool interrupted() const { return NativeQueuedSigintMonitor::instance().interrupted(); }
 };
 
 class EpochLossAccumulator {
@@ -2015,11 +2116,33 @@ class TrainingArtifactManager {
         if (!retainPreviousCheckpoints) {
             // Cleanup is deliberately after COMPLETED. Failure can only leave
             // redundant generations/pointers, never remove the selected state.
-            try {
-                checkpointRepository->compactCompletedRepository();
-            } catch (...) {
-            }
+            cleanUpCheckpointsBestEffort("compacting the completed repository",
+                                         [&]() { checkpointRepository->compactCompletedRepository(); });
         }
+    }
+
+    // Checkpoint cleanup is best effort: a failure only leaves redundant generations on disk, so training goes on. A
+    // lasting one (permissions, a full disk) would grow the repository every epoch unnoticed, so the first is reported.
+    template <class Cleanup>
+    void cleanUpCheckpointsBestEffort(const char* what, Cleanup&& cleanup) noexcept {
+        try {
+            cleanup();
+        } catch (const std::exception& e) {
+            warnCheckpointCleanupFailureOnce(what, e.what());
+        } catch (...) {
+            warnCheckpointCleanupFailureOnce(what, "an unknown exception");
+        }
+    }
+
+    void warnCheckpointCleanupFailureOnce(const char* what, const char* reason) noexcept {
+        if (checkpointCleanupFailureWarned) {
+            return;
+        }
+        checkpointCleanupFailureWarned = true;
+        std::cerr << "Thor warning: checkpoint cleanup failed while " << what << " in '"
+                  << checkpointRepository->getRootDirectory().string() << "': " << reason
+                  << ". Training continues, but redundant checkpoint generations may accumulate there. "
+                  << "Later cleanup failures in this training run are not reported.\n";
     }
 
     struct PublishedCheckpoint {
@@ -2097,10 +2220,9 @@ class TrainingArtifactManager {
                 if (oldGeneration == generation.name) {
                     continue;
                 }
-                try {
+                cleanUpCheckpointsBestEffort("retiring a previous checkpoint generation", [&]() {
                     checkpointRepository->retireGenerationIfUnreferenced(oldGeneration);
-                } catch (...) {
-                }
+                });
             }
         }
 
@@ -2333,17 +2455,16 @@ class TrainingArtifactManager {
         nlohmann::json persisted;
         try {
             in >> persisted;
-            if (!persisted.is_object() || persisted.value("schema_version", 0) != 2 ||
-                persisted.value("latest_epoch", std::numeric_limits<uint64_t>::max()) != metadata.latestEpoch ||
-                persisted.value("completed_epoch", std::numeric_limits<uint64_t>::max()) != metadata.completedEpoch ||
-                persisted.value("completion_reason", std::string{}) != metadata.completionReason ||
-                persisted.value("check_best_model_every_epochs", std::numeric_limits<uint32_t>::max()) !=
-                    metadata.checkBestModelEveryEpochs ||
-                persisted.value("first_model_selection_epoch", std::numeric_limits<uint64_t>::max()) !=
-                    metadata.firstModelSelectionEpoch) {
+            // Every field is required: a missing one throws and the file does not match.
+            if (!persisted.is_object() || persisted.at("schema_version").get<int>() != 1 ||
+                persisted.at("latest_epoch").get<uint64_t>() != metadata.latestEpoch ||
+                persisted.at("completed_epoch").get<uint64_t>() != metadata.completedEpoch ||
+                persisted.at("completion_reason").get<std::string>() != metadata.completionReason ||
+                persisted.at("check_best_model_every_epochs").get<uint32_t>() != metadata.checkBestModelEveryEpochs ||
+                persisted.at("first_model_selection_epoch").get<uint64_t>() != metadata.firstModelSelectionEpoch) {
                 return false;
             }
-            const bool persistedHasBest = persisted.value("has_best_candidate", false);
+            const bool persistedHasBest = persisted.at("has_best_candidate").get<bool>();
             if (persistedHasBest != metadata.bestEpoch.has_value()) {
                 return false;
             }
@@ -2370,7 +2491,7 @@ class TrainingArtifactManager {
                 throw std::runtime_error("Unable to open training selection metadata file for writing: " + tmpPath.string());
             }
             out << "{\n";
-            out << "  \"schema_version\": 2,\n";
+            out << "  \"schema_version\": 1,\n";
             out << "  \"latest_epoch\": " << metadata.latestEpoch << ",\n";
             out << "  \"latest_score\": ";
             writeOptionalDouble(out, metadata.latestScore);
@@ -2432,6 +2553,7 @@ class TrainingArtifactManager {
     DeviceDatasetStorageReport deviceDatasetStorageReport{};
     std::unique_ptr<ThorImplementation::TrainingCheckpointRepository> checkpointRepository{};
     std::optional<BestCandidate> bestCandidate{};
+    bool checkpointCleanupFailureWarned = false;
 };
 
 void ensureNativeQueuedPlanCompatible(const ExecutableTrainingPlan& plan, const Network& network, bool evaluateOnly) {
@@ -3047,8 +3169,8 @@ void CUDART_CB completeNativeQueuedBatch(void* data) {
         state->completedBatchCallbacks += 1;
         params->completionCallbackFinished = true;
     }
-    state->runState->batchFinished.notify_all();
-    state->hostDecisionFinished.notify_all();
+    // A failed batch sets the failure: a producer waiting for a free slot must wake too.
+    notifyQueuedRunStateChanged(*state);
 }
 
 bool isBatchDataReadyUnlocked(const NativeQueuedSchedulingWindowState& state) {
@@ -3062,15 +3184,11 @@ bool isBatchDataReadyUnlocked(const NativeQueuedSchedulingWindowState& state) {
 
 void waitForBatchDataUnlocked(NativeQueuedSchedulingWindowState& state, std::unique_lock<std::mutex>& lock) {
     NativeQueuedRunState& runState = queuedRunState(state);
-    while (runState.failure == nullptr && !isBatchDataReadyUnlocked(state)) {
-        if (runState.cancelRequested && runState.inFlightBatches == 0) {
-            return;
-        }
-        if (state.schedulingFinished && runState.inFlightBatches == 0) {
-            return;
-        }
-        runState.batchFinished.wait_for(lock, std::chrono::milliseconds(50));
-    }
+    // A failure, the head batch ready, or nothing left in flight once cancelled or once scheduling finished.
+    ThorImplementation::waitForNotification(runState.batchFinished, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
+        return runState.failure != nullptr || isBatchDataReadyUnlocked(state) ||
+               ((runState.cancelRequested || state.schedulingFinished) && runState.inFlightBatches == 0);
+    });
 }
 
 struct BatchPopResult {
@@ -3183,7 +3301,7 @@ BatchPopResult popBatchData(
     result.inFlightAfterPop = state->runState->inFlightBatches;
 
     lock.unlock();
-    state->runState->batchPopped.notify_all();
+    notifyQueuedRunStateChanged(*state);
     return result;
 }
 
@@ -3244,9 +3362,9 @@ void releaseSchedulingWindowStateReferencesAfterAbort(
         // submittedWorkDrained=true and are cleaned up below.
         return;
     }
-    while (queuedCompletionCallbacksPendingUnlocked(*state)) {
-        state->runState->batchFinished.wait_for(lock, std::chrono::milliseconds(50));
-    }
+    ThorImplementation::waitForNotification(state->runState->batchFinished, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
+        return !queuedCompletionCallbacksPendingUnlocked(*state);
+    });
 
     for (NativeBatchCompletionParams& params : state->runState->completionParams) {
         if (!params.batchLease.empty()) {
@@ -3293,7 +3411,7 @@ void releaseSchedulingWindowStateReferencesAfterAbort(
     lock.unlock();
 
     leasesToRelease.clear();
-    state->runState->batchPopped.notify_all();
+    notifyQueuedRunStateChanged(*state);
 }
 
 void emitTrainingEvent(TrainingObserver& observer, const TrainingEvent& event) {
@@ -3366,7 +3484,7 @@ bool waitForRequiredHostDecision(
     const uint64_t requiredEpoch =
         segment->requiredHostDecisionEpoch.value();
     std::unique_lock<std::mutex> lock(state->runState->mutex);
-    state->hostDecisionFinished.wait(lock, [&]() {
+    ThorImplementation::waitForNotification(state->hostDecisionFinished, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
         return state->runState->failure != nullptr ||
                state->runState->cancelRequested ||
                state->stopSchedulingAfterHostDecision ||
@@ -3642,9 +3760,11 @@ class NativeQueuedSegmentScheduler {
             const auto reserveStart = diagnosticNow(collectQueueDiagnostics);
             {
                 std::unique_lock<std::mutex> lock(state->runState->mutex);
-                while (state->runState->failure == nullptr && !state->runState->cancelRequested && state->runState->inFlightBatches >= options.maxInFlightBatches) {
-                    state->runState->batchPopped.wait(lock);
-                }
+                ThorImplementation::waitForNotification(
+                    state->runState->batchPopped, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
+                        return state->runState->failure != nullptr || state->runState->cancelRequested ||
+                               state->runState->inFlightBatches < options.maxInFlightBatches;
+                    });
                 if (state->runState->failure != nullptr || state->runState->cancelRequested) {
                     return;
                 }
@@ -4112,9 +4232,7 @@ struct NativeQueuedSchedulerCommandCompletion {
 
     void wait() const {
         std::unique_lock<std::mutex> lock(mutex);
-        while (!finished) {
-            finishedCondition.wait(lock);
-        }
+        ThorImplementation::waitForNotification(finishedCondition, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [this]() { return finished; });
     }
 
     mutable std::mutex mutex;
@@ -4248,7 +4366,7 @@ class NativeQueuedSchedulerWorker {
             std::optional<NativeQueuedSchedulerCommand> command;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                workAvailable.wait(lock, [this]() {
+                ThorImplementation::waitForNotification(workAvailable, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [this]() {
                     return stopping || pendingCommand.has_value();
                 });
                 if (!pendingCommand.has_value()) {
@@ -4281,14 +4399,18 @@ class NativeQueuedSchedulerWorker {
 
     void executeCommand(NativeQueuedSchedulerCommand& command) noexcept {
         try {
+            bool alreadyStopped = false;
             {
                 std::lock_guard<std::mutex> lock(command.state->runState->mutex);
                 if (command.state->runState->failure != nullptr ||
                     command.state->runState->cancelRequested) {
                     command.state->schedulingFinished = true;
-                    command.state->runState->batchFinished.notify_all();
-                    return;
+                    alreadyStopped = true;
                 }
+            }
+            if (alreadyStopped) {
+                notifyQueuedRunStateChanged(*command.state);
+                return;
             }
 
             NativeQueuedSegmentScheduler scheduler(
@@ -4311,7 +4433,7 @@ class NativeQueuedSchedulerWorker {
                 std::lock_guard<std::mutex> lock(command.state->runState->mutex);
                 command.state->schedulingFinished = true;
             }
-            command.state->runState->batchFinished.notify_all();
+            notifyQueuedRunStateChanged(*command.state);
             resources->recordEventReuseForTests();
         } catch (...) {
             {
@@ -4322,8 +4444,8 @@ class NativeQueuedSchedulerWorker {
                 command.state->runState->cancelRequested = true;
                 command.state->schedulingFinished = true;
             }
-            command.state->runState->batchFinished.notify_all();
-            command.state->runState->batchPopped.notify_all();
+            // The host-decision wait reads the failure too.
+            notifyQueuedRunStateChanged(*command.state);
         }
     }
 
@@ -4341,10 +4463,27 @@ class NativeQueuedSchedulerWorker {
     std::thread worker;
 };
 
+// While a scheduling window runs, a cancellation of its run (the request's token) or a Ctrl-C marks its state and wakes
+// every wait on it, wherever the wait is (the consumer, the scheduler thread, a host decision).
+class NativeQueuedWindowStopCallbacks {
+   public:
+    NativeQueuedWindowStopCallbacks(const std::shared_ptr<NativeQueuedSchedulingWindowState>& state,
+                                    const TrainingCancellationToken& cancellationToken)
+        : onCancellation(cancellationToken.stopToken(), [state]() { requestQueuedTrainingCancellation(state); }),
+          onInterrupt(NativeQueuedSigintMonitor::instance().interruptToken(), [state]() { requestQueuedTrainingInterrupt(state); }) {}
+
+   private:
+    std::stop_callback<std::function<void()>> onCancellation;
+    std::stop_callback<std::function<void()>> onInterrupt;
+};
+
 struct NativeQueuedSchedulingWindowExecution {
     std::shared_ptr<NativeQueuedSchedulingWindowState> state;
     std::shared_ptr<NativeQueuedSchedulerCommandCompletion>
         schedulerCommandCompletion;
+    // Registered before the window's scheduler starts; it is released with the execution, never while holding the
+    // run-state mutex (a running callback takes it).
+    std::shared_ptr<NativeQueuedWindowStopCallbacks> stopCallbacks;
     std::vector<std::shared_ptr<QueuedWorkSegmentState>> segments;
     std::chrono::high_resolution_clock::time_point startedAt{};
 };
@@ -4435,7 +4574,7 @@ void prepareQueuedWorkSegmentForScheduling(
             std::chrono::high_resolution_clock::now();
         segment->prepared = true;
     }
-    state->runState->batchFinished.notify_all();
+    notifyQueuedRunStateChanged(*state);
 }
 
 bool isTrainedModelSelectionDecisionEpoch(
@@ -4718,6 +4857,7 @@ NativeQueuedSchedulingWindowExecution launchNativeQueuedSchedulingWindow(
     execution.startedAt = std::chrono::high_resolution_clock::now();
     execution.state = std::make_shared<NativeQueuedSchedulingWindowState>(runState);
     execution.state->segments = execution.segments;
+    execution.stopCallbacks = std::make_shared<NativeQueuedWindowStopCallbacks>(execution.state, request.cancellationToken);
 
     execution.schedulerCommandCompletion = schedulerWorker->submit(
         NativeQueuedSchedulerCommand{
@@ -4742,13 +4882,11 @@ void waitForSchedulerCommandCompletion(
 void waitForInitialQueueCompletion(
     const NativeQueuedSchedulingWindowExecution& execution) {
     std::unique_lock<std::mutex> lock(execution.state->runState->mutex);
-    while (execution.state->runState->failure == nullptr &&
-           !execution.state->runState->cancelRequested &&
-           execution.state->completedBatchCallbacks == 0 &&
-           !execution.state->schedulingFinished) {
-        execution.state->runState->batchFinished.wait_for(
-            lock, std::chrono::milliseconds(50));
-    }
+    ThorImplementation::waitForNotification(
+        execution.state->runState->batchFinished, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
+            return execution.state->runState->failure != nullptr || execution.state->runState->cancelRequested ||
+                   execution.state->completedBatchCallbacks != 0 || execution.state->schedulingFinished;
+        });
 
     const std::exception_ptr failure = execution.state->runState->failure;
     const bool cancelRequested = execution.state->runState->cancelRequested;
@@ -4818,9 +4956,7 @@ bool abortNativeQueuedSchedulingWindowExecution(
         execution.state->runState->cancelRequested = true;
         execution.state->schedulingFinished = true;
     }
-    execution.state->runState->batchFinished.notify_all();
-    execution.state->runState->batchPopped.notify_all();
-    execution.state->hostDecisionFinished.notify_all();
+    notifyQueuedRunStateChanged(*execution.state);
 
     std::set<BatchSession*> cancelledSessions;
     for (const std::shared_ptr<QueuedWorkSegmentState>& segment :
@@ -5163,23 +5299,18 @@ NativeQueuedStartupState startNativeQueuedTrainingWithMemoryAdmissionRetry(
         bool retryWithoutDeviceDataset = false;
         bool initialModelSelectionEvaluationFailed = false;
         try {
-            std::vector<Event> initDoneEvents;
             {
                 // The run's seed for this placement (weights, dropout), the one the data order came from.
                 PlacementSeedOverrideScope placementSeedScope(*executionGraph.network, request.placementSeed);
                 attempt.placedNetwork = executionGraph.network->place(
                     batchSize,
-                    initDoneEvents,
                     /*inferenceOnly=*/evaluateOnly);
             }
             THOR_THROW_IF_FALSE(attempt.placedNetwork->getNumStamps() == 1);
             THOR_THROW_IF_FALSE(
                 attempt.placedNetwork->getStampedNetwork(0).getGpuNum() ==
                 startupDeviceNum);
-            for (Event& event : initDoneEvents) {
-                request.cancellationToken.throwIfCancellationRequested();
-                event.synchronize();
-            }
+            request.cancellationToken.throwIfCancellationRequested();
 
             configureWrappedTailFallback(
                 attempt.placedNetwork,
@@ -5487,11 +5618,8 @@ NativeQueuedStartupState startNativeQueuedTrainingWithMemoryAdmissionRetry(
                                DeviceStartupMemoryFailureDisposition::
                                    WAIT_FOR_MODEL_RELEASE) {
             notifyStatus(TrainingRunStatus::WAITING_FOR_MEMORY);
-            startupGuard.waitForModelRelease(
-                [&]() {
-                    request.cancellationToken.throwIfCancellationRequested();
-                },
-                retainedPlacement);
+            (void)startupGuard.waitForModelRelease(request.cancellationToken.stopToken(), retainedPlacement);
+            request.cancellationToken.throwIfCancellationRequested();
             notifyStatus(TrainingRunStatus::STARTING);
             reopenSessionIfNeeded();
             // Keep the same FIFO turn and retry from a completely fresh
@@ -6164,13 +6292,11 @@ void runNativeQueuedTraining(const TrainingRunRequest& inputRequest, TrainingObs
                 THOR_THROW_IF_FALSE(segment != nullptr);
                 {
                     std::unique_lock<std::mutex> lock(state->runState->mutex);
-                    while (state->runState->failure == nullptr &&
-                           !state->runState->cancelRequested &&
-                           !segment->prepared &&
-                           !state->schedulingFinished) {
-                        state->runState->batchFinished.wait_for(
-                            lock, std::chrono::milliseconds(50));
-                    }
+                    ThorImplementation::waitForNotification(
+                        state->runState->batchFinished, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() {
+                            return state->runState->failure != nullptr || state->runState->cancelRequested ||
+                                   segment->prepared || state->schedulingFinished;
+                        });
                     if (!segment->prepared) {
                         return;
                     }
@@ -6235,14 +6361,7 @@ void runNativeQueuedTraining(const TrainingRunRequest& inputRequest, TrainingObs
                 cancelAdditionalValidationSessions();
             }
             if (sigintScope.interrupted()) {
-                {
-                    std::lock_guard<std::mutex> lock(state->runState->mutex);
-                    state->runState->cancelRequested = true;
-                    state->runState->interruptRequested = true;
-                }
-                state->runState->batchFinished.notify_all();
-                state->runState->batchPopped.notify_all();
-                state->hostDecisionFinished.notify_all();
+                requestQueuedTrainingInterrupt(state);
                 cancelBatchSession(effectiveSession);
                 cancelAdditionalValidationSessions();
             }

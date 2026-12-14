@@ -27,7 +27,7 @@ class SegmentedReduction : public MultiConnectionLayer {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedFeatureInput.isInitialized() && inputTensor == raggedFeatureInput.getOffsets())
+        if (raggedFeatureInput.isInitialized() && inputTensor == raggedFeatureInput.getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

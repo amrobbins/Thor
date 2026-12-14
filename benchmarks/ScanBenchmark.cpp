@@ -11,8 +11,7 @@
 // rows and in every combination of dtypes is ScanMinMaxBackwardTest.
 // TB/s counts what the backward must move at least: x, dy and dx (12 B per element in FP32). Each cell's dx is checked
 // exactly against the backward's definition on the host, converted to dx's format (dy is a multiple of 1/4, so every
-// sum is exact in any order), then run once more and compared byte for byte. (The backward Thor ran before 1505, an arg
-// scan and a sort-based scatter-add, was timed beside it until 1500: 5.2 to 5.7 ms at 64M FP32 against 0.51 to 0.56.)
+// sum is exact in any order), then run once more and compared byte for byte.
 // Each cell is TB/s and its percentage of the input dtype's device-to-device copy. Every timed run starts with L2
 // scrubbed. TB/s counts the bytes a scan must move: the input and the output (an arg scan's output is its UINT32
 // indices; tkv also counts the values it writes, once).

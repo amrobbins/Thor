@@ -14,7 +14,6 @@ namespace {
 constexpr const char* kPredictionsName = "predictions";
 constexpr const char* kLabelsName = "labels";
 constexpr const char* kLossName = "loss";
-constexpr const char* kGradientName = "predictions_grad";
 constexpr double kTargetLogEpsilon = 1.0e-36;
 
 void validateLabelsDType(DataType dtype) {
@@ -40,19 +39,6 @@ ThorImplementation::DynamicExpression makeKLDivLossExpression(DataType lossDataT
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeKLDivGradientExpression(DataType predictionsDataType) {
-    validatePredictionsDType(predictionsDataType);
-
-    ThorImplementation::Expression logits = ThorImplementation::Expression::input(kPredictionsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression labels = ThorImplementation::Expression::input(kLabelsName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression gradient =
-        ((logits.softmax() - labels) * ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()))
-            .withOutputDType(predictionsDataType);
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void KLDivLoss::buildSupportLayersAndAddToNetwork() {
@@ -62,13 +48,11 @@ void KLDivLoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss rawKLDivLoss = CustomLoss::Builder()
                                   .network(*network)
                                   .lossExpression(makeKLDivLossExpression(lossDataType))
-                                  .gradientExpression(makeKLDivGradientExpression(predictionsTensor.getDataType()))
                                   .predictions(predictionsTensor)
                                   .labels(labelsTensor)
                                   .predictionsName(kPredictionsName)
                                   .labelsName(kLabelsName)
                                   .lossName(kLossName)
-                                  .gradientName(kGradientName)
                                   .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
                                   .reportsRawLoss()

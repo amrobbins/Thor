@@ -44,7 +44,7 @@ FiniteCheck::~FiniteCheck() = default;
 
 vector<Tensor> FiniteCheck::getAllInputTensors() const {
     if (!raggedFeatureInput.has_value()) return Layer::getAllInputTensors();
-    return {raggedFeatureInput->getValues(), raggedFeatureInput->getOffsets()};
+    return {raggedFeatureInput->getValues(), raggedFeatureInput->getRowPartitionToken()};
 }
 
 vector<Tensor> FiniteCheck::getOutputsFromInput(Tensor inputTensor) {
@@ -73,7 +73,7 @@ int FiniteCheck::getConnectionType(Tensor connectingTensor) const {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     THOR_THROW_IF_FALSE(featureOutput.has_value());
     if (connectingTensor == featureInput.value()) return 0;
-    if (raggedFeatureInput.has_value() && connectingTensor == raggedFeatureInput->getOffsets()) return 1;
+    if (raggedFeatureInput.has_value() && connectingTensor == raggedFeatureInput->getRowPartitionToken()) return 1;
     if (connectingTensor == featureOutput.value()) return 0;
     throw runtime_error("Tensor is not connected to this FiniteCheck layer.");
 }
@@ -89,7 +89,7 @@ shared_ptr<ThorImplementation::Layer> FiniteCheck::stamp(ThorImplementation::Ten
     THOR_THROW_IF_FALSE(initialized);
     THOR_THROW_IF_FALSE(featureInput.has_value());
     bool knownInput = connectingApiTensor == featureInput.value();
-    if (raggedFeatureInput.has_value() && connectingApiTensor == raggedFeatureInput->getOffsets()) knownInput = true;
+    if (raggedFeatureInput.has_value() && connectingApiTensor == raggedFeatureInput->getRowPartitionToken()) knownInput = true;
     THOR_THROW_IF_FALSE(knownInput);
 
     warnIfEnabled(*this);
@@ -145,18 +145,10 @@ json FiniteCheck::architectureJson() const {
     j["factory"] = Layer::Factory::Layer.value();
     THOR_THROW_IF_FALSE(raggedFeatureInput.has_value() == raggedFeatureOutput.has_value());
 
-    j["version"] = raggedFeatureInput.has_value() ? "1.2.0" : getLayerVersion();
+    j["version"] = getLayerVersion();
     j["layer_type"] = to_snake_case(getLayerType());
-    j["feature_input"] = featureInput.value().architectureJson();
-    j["feature_output"] = featureOutput.value().architectureJson();
-    j["use_ragged"] = raggedFeatureInput.has_value();
-    if (raggedFeatureInput.has_value()) {
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["ragged_feature_input"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        j["ragged_feature_output"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
-    }
+    SegmentedPrimitiveDetail::writeOptionallyRaggedLayerTensors(
+        j, featureInput.value(), featureOutput.value(), raggedFeatureInput, raggedFeatureOutput);
     j["tensor_label"] = tensorLabel;
     j["enabled"] = enabled;
     j["check_forward"] = checkForward;
@@ -168,66 +160,29 @@ json FiniteCheck::architectureJson() const {
 
 void FiniteCheck::deserialize(const json &j, Network *network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0" && version != "1.2.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in FiniteCheck::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "finite_check")
         throw runtime_error("Layer type mismatch in FiniteCheck::deserialize: " + j.at("layer_type").get<string>());
 
-    const bool serializedUseRagged = j.value("use_ragged", false);
-    if (version == "1.2.0" && !serializedUseRagged) {
-        throw runtime_error("FiniteCheck version 1.2.0 is reserved for canonical ragged schema.");
+    const SegmentedPrimitiveDetail::OptionallyRaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readOptionallyRaggedLayerTensors(j, network, "FiniteCheck");
+    if (tensors.output.getDimensions() != tensors.input.getDimensions() ||
+        tensors.output.getDataType() != tensors.input.getDataType()) {
+        throw runtime_error("FiniteCheck serialized output must preserve its input descriptor.");
     }
-    const bool useRagged = (version == "1.1.0" || version == "1.2.0") && serializedUseRagged;
-
-    Tensor featureInput;
-    optional<RaggedTensor> raggedInput;
-    if (useRagged) {
-        const json& inputJson = j.at("ragged_feature_input");
-        raggedInput = SegmentedPrimitiveDetail::reconstructInput(inputJson, network, "FiniteCheck");
-
-        const uint64_t serializedFeatureInputId = j.at("feature_input").at("id").get<uint64_t>();
-        if (serializedFeatureInputId != inputJson.at("values").at("id").get<uint64_t>()) {
-            throw runtime_error("FiniteCheck serialized ragged feature_input must reference the ragged values tensor.");
-        }
-        featureInput = network->getApiTensorByOriginalId(serializedFeatureInputId);
-        if (featureInput != raggedInput->getValues()) {
-            throw runtime_error("FiniteCheck reconstructed feature_input must match its ragged input values tensor.");
-        }
-    } else {
-        const json input = j.at("feature_input").get<json>();
-        featureInput = network->getApiTensorByOriginalId(input.at("id").get<uint64_t>());
-    }
-    Tensor featureOutput = raggedInput.has_value()
-        ? SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-              j.at("feature_output"), j.at("ragged_feature_output"), raggedInput.value(), "FiniteCheck")
-        : Tensor::deserialize(j.at("feature_output"));
 
     FiniteCheck finiteCheck;
-    finiteCheck.featureInput = featureInput;
-    finiteCheck.featureOutput = featureOutput;
-    if (raggedInput.has_value()) {
-        const json& inputJson = j.at("ragged_feature_input");
-        const json& outputJson = j.at("ragged_feature_output");
-        const json& denseOutputJson = j.at("feature_output");
-        if (outputJson.at("values").at("id").get<uint64_t>() != denseOutputJson.at("id").get<uint64_t>()) {
-            throw runtime_error("FiniteCheck serialized ragged output values must match feature_output.");
-        }
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            outputJson, inputJson, raggedInput.value(), "FiniteCheck");
-        if (featureOutput.getDimensions() != raggedInput->getValues().getDimensions() ||
-            featureOutput.getDataType() != raggedInput->getValues().getDataType()) {
-            throw runtime_error(
-                "FiniteCheck serialized ragged output must preserve the logical values descriptor and row partition.");
-        }
-        finiteCheck.raggedFeatureInput = raggedInput;
-        finiteCheck.raggedFeatureOutput = raggedInput->withValues(featureOutput);
-    }
-    finiteCheck.tensorLabel = j.value("tensor_label", string{});
-    finiteCheck.enabled = j.value("enabled", true);
-    finiteCheck.checkForward = j.value("check_forward", true);
-    finiteCheck.checkBackward = j.value("check_backward", true);
-    finiteCheck.failOnNonFinite = j.value("fail_on_non_finite", true);
-    finiteCheck.maxReportedIndices = j.value("max_reported_indices", 8U);
+    finiteCheck.featureInput = tensors.input;
+    finiteCheck.featureOutput = tensors.output;
+    finiteCheck.raggedFeatureInput = tensors.raggedInput;
+    finiteCheck.raggedFeatureOutput = tensors.raggedOutput;
+    finiteCheck.tensorLabel = j.at("tensor_label").get<string>();
+    finiteCheck.enabled = j.at("enabled").get<bool>();
+    finiteCheck.checkForward = j.at("check_forward").get<bool>();
+    finiteCheck.checkBackward = j.at("check_backward").get<bool>();
+    finiteCheck.failOnNonFinite = j.at("fail_on_non_finite").get<bool>();
+    finiteCheck.maxReportedIndices = j.at("max_reported_indices").get<uint32_t>();
     if (!finiteCheck.checkForward && !finiteCheck.checkBackward)
         throw runtime_error("Deserialized FiniteCheck must check forward, backward, or both.");
     if (finiteCheck.maxReportedIndices > ThorImplementation::FINITE_CHECK_MAX_REPORTED_INDICES)

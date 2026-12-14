@@ -129,7 +129,7 @@ def test_scale_gradient_accepts_ragged_tensor_and_preserves_partition():
 
     assert scale.get_use_ragged() is True
     assert isinstance(y, thor.RaggedTensor)
-    assert y.offsets == x.offsets
+    assert y.row_partition_token == x.row_partition_token
     assert y.max_values_per_row == 8
     assert scale.get_scale() == pytest.approx(-0.5)
 

@@ -42,19 +42,9 @@
 
 #include "omp.h"
 
-// FIXME: at some point, considering the desire to sorta parity with TF, each input connection to say a FC layer creates a new layer
-//        just they share weights. That way feedback back into an FC layer does not create a cycle and topological sort
-//        can still be used to stamp the graph
-//        - or perhaps -
-//        update the api to provide an output tensor each time an input tensor is given very much like tensorflow, then
-//        ensure the topological sort considers the flow of tensors and not layers - so the output of an FC could drive the input
-//        of the same FC no problem. In fact, I am not sure if I tried that today would the network report a cycle or be fine with it.
-//
-//        Actually, this is the doc from network:
-//         * A deadlock cycle occurs when a layer that requires all of its input to arrive before it drives its output
-//         * is connected in a way where there is a path from its output to its input.
-//        So I think I just remembered wrong. I think regular cycles are currently ok, so it is just a question of API:
-//        1 input tensor yields 1 output tensor. Usually (always?) they will need to be the same size.
+// Design note: a layer fed by several inputs is one layer with one set of weights, and a cycle through a layer is
+// allowed unless that layer needs all of its inputs before it drives its output (a deadlock cycle; see Network.cpp). A
+// TensorFlow-like API, where each input connection returns its own output tensor, has been considered.
 
 #include "DeepLearning/Api/Network/StampedNetwork.h"
 #include <optional>
@@ -179,8 +169,8 @@ class Network {
     [[nodiscard]] std::optional<GraphValidationIssue> getLastGraphValidationIssue() const { return lastGraphValidationIssue; }
     [[nodiscard]] std::string getLastGraphValidationError() const;
 
+    // Returns once every stamp's parameters and optimizer state are initialized, so a batch can be submitted at once.
     virtual std::shared_ptr<PlacedNetwork> place(uint32_t batchSize,
-                                                 std::vector<Event> &initDoneEvents,
                                                  bool inferenceOnly = false,
                                                  std::vector<int32_t> forcedDevices = std::vector<int32_t>(),
                                                  uint32_t forcedNumStampsPerGpu = 0,
@@ -252,7 +242,7 @@ class Network {
     [[nodiscard]] bool shouldInitializeOptimizerAsNew(uint64_t parameterizableId) const {
         return optimizerResetPending || optimizerResetLayerIds.contains(parameterizableId);
     }
-    // 1170: how much stamp-time autotuning this network's reductions may spend (Quick / Regular / Ultra; see
+    // How much stamp-time autotuning this network's reductions may spend (Quick / Regular / Ultra; see
     // Reduction/ReductionTuningDepth.h). Unset, the usual case, means Regular. place() stamps every layer under this
     // depth on whichever thread calls it, so placements by training runners and executors follow it too. A network
     // composed from others (training phases, evaluators, ensembles: cloneSubgraphInto) takes the deepest depth set on
@@ -277,8 +267,8 @@ class Network {
         const std::vector<std::string>& outputNames,
         bool inferenceOnly);
     [[nodiscard]] std::vector<std::string> getTrainingOnlyNetworkInputNames();
-    // Physical public graph inputs. RP7 exposes only the packed-values component
-    // of a logical RaggedNetworkInput; row-partition device representations are
+    // Physical public graph inputs. Only the packed-values component
+    // of a logical RaggedNetworkInput is public; row-partition device representations are
     // hidden requirement-driven inputs owned by the stamp.
     [[nodiscard]] std::vector<std::shared_ptr<NetworkInput>> getExternalNetworkInputs() const;
     // Logical external boundary names. A RaggedNetworkInput contributes exactly one name.
@@ -291,7 +281,7 @@ class Network {
     [[nodiscard]] std::vector<NetworkLossReference> getReportableLosses();
     [[nodiscard]] std::vector<NetworkMetricReference> getReportableMetrics();
 
-    // FIXME: I will need to support indexing layers by their name.
+    // Trainable layers are indexed by position; indexing them by name is not supported yet.
     uint32_t getNumTrainableLayers() { return allTrainableLayersInNetwork.size(); }
     std::shared_ptr<TrainableLayer> getTrainableLayer(uint32_t i) { return allTrainableLayersInNetwork[i]; }
     std::vector<ParameterReference> getTrainableParameterReferences(bool trainingEnabledOnly = true) const;
@@ -304,12 +294,6 @@ class Network {
     [[nodiscard]] bool hasApiTensorByOriginalId(uint64_t originalId) const;
     Tensor resolveApiTensorByOriginalId(uint64_t originalId) const;
     Tensor getApiTensorByOriginalId(uint64_t originalId);
-
-    // Load-only: an archived ragged boundary may describe packed physical shapes.
-    // Decode only its identified source tensors with semantic dimensions;
-    // ordinary dense Tensor JSON is never reinterpreted.
-    Tensor deserializeBoundarySourceTensor(const nlohmann::json& tensorJson) const;
-    std::optional<std::vector<uint64_t>> logicalBoundaryDimensionsOnLoad(uint64_t originalTensorId) const;
 
     ApiSubgraphCloneResult cloneSubgraphInto(const Network& sourceNetwork,
                                               const std::vector<std::string>& outputNames,
@@ -327,6 +311,9 @@ class Network {
                                      const std::string& valuesOutputName);
     [[nodiscard]] bool hasRaggedNetworkOutput(const std::string& name) const;
     [[nodiscard]] std::vector<RaggedNetworkOutputReference> getExternalRaggedNetworkOutputs() const;
+    // Reads the "ragged_network_inputs" / "ragged_network_outputs" records appendRaggedNetworkBoundaryJson writes,
+    // once the network's layers are loaded.
+    void restoreRaggedNetworkBoundaries(const nlohmann::json& modelJson);
     [[nodiscard]] std::vector<std::string> getExternalNetworkOutputNames() const;
 
    protected:
@@ -374,7 +361,7 @@ class Network {
     struct RaggedNetworkInputRecord {
         std::string name;
         std::string valuesInputName;
-        // API-only graph token source. New RP7 boundaries use a non-external
+        // API-only graph token source. A boundary uses a non-external
         // NetworkInput with this name; loaded legacy models may point at their old
         // external .offsets NetworkInput. Placement never stamps either form.
         std::string partitionTokenInputName;
@@ -383,17 +370,9 @@ class Network {
     };
     std::map<std::string, RaggedNetworkInputRecord> raggedNetworkInputs;
 
-    // Transient during Network::load(), keyed by archived original tensor ID.
-    // Neither this index nor the archived physical extents enter model state.
-    std::map<uint64_t, std::vector<uint64_t>> loadingLogicalBoundaryDimensions_;
-    void indexRaggedBoundarySourceGeometry(const nlohmann::json& modelJson);
-
     struct RaggedNetworkOutputRecord {
         std::string name;
         std::string valuesOutputName;
-        // Old archives may still contain the former internal offsets NetworkOutput.
-        // Keep its name only so logical inference can hide that compatibility output.
-        std::optional<std::string> legacyOffsetsOutputName;
         RaggedTensor raggedTensor;
     };
     std::map<std::string, RaggedNetworkOutputRecord> raggedNetworkOutputs;

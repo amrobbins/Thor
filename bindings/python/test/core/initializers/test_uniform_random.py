@@ -39,8 +39,5 @@ def test_uniform_random_rejects_wrong_arity_and_kwargs():
         thor.initializers.UniformRandom(min_value=0.0, max_value=1.0, extra=123)
 
 
-def test_uniform_random_is_initializer_subclass_if_exposed():
-    Initializer = getattr(thor.initializers, "Initializer", None)
-    if Initializer is None:
-        pytest.skip("thor.initializers.Initializer not exposed in Python")
-    assert isinstance(thor.initializers.UniformRandom(0.0, 1.0), Initializer)
+def test_uniform_random_is_initializer_subclass():
+    assert isinstance(thor.initializers.UniformRandom(0.0, 1.0), thor.initializers.Initializer)

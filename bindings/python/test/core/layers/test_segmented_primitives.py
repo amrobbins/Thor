@@ -45,11 +45,11 @@ def _network(name: str, offsets_dtype: thor.DataType = thor.DataType.uint32):
 
 def test_segmented_primitives_preserve_partition_and_reject_fp64():
     network, tokens, _, softmax, log_softmax, broadcast = _network("segmented-primitives-shape")
-    assert softmax.get_feature_output().offsets == tokens.offsets
-    assert log_softmax.get_feature_output().offsets == tokens.offsets
-    assert broadcast.get_feature_output().offsets == tokens.offsets
+    assert softmax.get_feature_output().row_partition_token == tokens.row_partition_token
+    assert log_softmax.get_feature_output().row_partition_token == tokens.row_partition_token
+    assert broadcast.get_feature_output().row_partition_token == tokens.row_partition_token
     assert broadcast.get_feature_output().values.get_dimensions() == [3, 3]
-    assert tokens.offsets.get_dimensions() == [1]
+    assert tokens.row_partition_token.get_dimensions() == [1]
 
     architecture = json.loads(network.get_architecture_json())
     layer_types = {layer["layer_type"] for layer in architecture["layers"]}

@@ -65,8 +65,8 @@ json CategoricalAccuracy::architectureJson() const {
                 {"layer_type", "categorical_accuracy"},
                 {"aggregation", getAggregation()},
                 {"label_type", labelType},
-                {"ragged_predictions", raggedPredictions->architectureJson()},
-                {"ragged_labels", raggedLabels->architectureJson()},
+                {"ragged_predictions", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictions)},
+                {"ragged_labels", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabels)},
                 {"metric", metricTensor.architectureJson()}};
 }
 

@@ -35,7 +35,7 @@ inline constexpr uint32_t kChunks = 4;       // chunks per thread
 inline constexpr uint32_t kChunkBytes = 32;  // bytes of the wider of input and output per chunk
 
 // Elements per chunk and per tile for element sizes of input and output: a chunk is 32 bytes of the wider side, so
-// every scan loads or stores 32 bytes per chunk (plans/Thor_Scan_Kernel_Log9_2026-11-18.md, which kernels to keep).
+// every scan loads or stores 32 bytes per chunk.
 inline constexpr uint32_t chunkElements(uint32_t input_bytes, uint32_t output_bytes) {
     return kChunkBytes / (input_bytes > output_bytes ? input_bytes : output_bytes);
 }

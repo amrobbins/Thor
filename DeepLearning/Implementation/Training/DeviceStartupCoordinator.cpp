@@ -1,6 +1,7 @@
 #include "DeepLearning/Implementation/Training/DeviceStartupCoordinator.h"
 
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
+#include "Utilities/Common/NotifiedWait.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/Expression/CudaHelpers.h"
 
@@ -22,8 +23,10 @@ namespace ThorImplementation {
 
 class DeviceStartupState {
    public:
+    // Every change of the serving ticket and of the loaded models is notified; waits only recheck, in case a notification
+    // is ever missed.
     std::mutex mutex;
-    std::condition_variable changed;
+    std::condition_variable_any changed;
     std::atomic<uint64_t> nextTicket{0};
     uint64_t servingTicket = 0;
     std::set<uint64_t> abandonedTickets;
@@ -156,7 +159,7 @@ DeviceStartupGuard DeviceStartupReservation::acquire() {
     }
 
     std::unique_lock<std::mutex> lock(state->mutex);
-    state->changed.wait(lock, [&]() {
+    waitForNotification(state->changed, lock, kNotificationSafetyRecheckInterval, [&]() {
         return state->servingTicket == ticket;
     });
     active = false;
@@ -316,8 +319,8 @@ uint64_t DeviceStartupGuard::getRetryableLoadedModelCount(
     return count;
 }
 
-void DeviceStartupGuard::waitForModelRelease(
-    const std::function<void()>& interruptionCheck,
+bool DeviceStartupGuard::waitForModelRelease(
+    std::stop_token cancellation,
     const Thor::PlacedNetwork* retainedPlacement) {
     if (!ownsLock()) {
         throw std::logic_error(
@@ -329,15 +332,10 @@ void DeviceStartupGuard::waitForModelRelease(
     }
 
     const uint64_t observedGeneration = state->modelReleaseGeneration;
-    while (state->modelReleaseGeneration == observedGeneration) {
-        if (interruptionCheck) {
-            interruptionCheck();
-        }
-        state->changed.wait_for(lock, std::chrono::milliseconds(100));
-    }
-    if (interruptionCheck) {
-        interruptionCheck();
-    }
+    return waitForNotification(
+        state->changed, lock, std::move(cancellation), kNotificationSafetyRecheckInterval, [&]() {
+            return state->modelReleaseGeneration != observedGeneration;
+        });
 }
 
 DeviceStartupReservation reserveDeviceStartupTurn(int deviceNum) {

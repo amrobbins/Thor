@@ -17,10 +17,13 @@ namespace ThorImplementation {
 
 class MultiInputCustomLoss : public Loss {
    public:
+    // The gradients are derived by autodiff from the loss expression unless gradientExpression supplies them: d loss /
+    // d input for each differentiable input, outputs `<input>_grad` (lossGradientName). Either way they are scaled by the
+    // loss weight and the loss scaling factor here.
     MultiInputCustomLoss(DynamicExpression lossExpression,
-                         DynamicExpression gradientExpression,
+                         std::optional<DynamicExpression> gradientExpression,
                          std::vector<std::string> inputNames,
-                         std::vector<std::optional<std::string>> gradientNames,
+                         std::vector<bool> differentiable,
                          std::string lossName = "loss",
                          DataType lossDataType = DataType::FP32,
                          std::optional<float> lossWeight = std::nullopt,
@@ -61,15 +64,21 @@ class MultiInputCustomLoss : public Loss {
                                        const std::set<std::string>& expectedOutputNames,
                                        const std::string& what) const;
     DynamicExpression weightedLossExpression() const;
+    // The weighted, scaled gradients, each stored in its input's dtype: derived from the weighted loss, or the supplied ones.
     DynamicExpression weightedGradientExpression() const;
+    // The weighted loss and gradients as one build writing `outputs`, or nullopt when supplied gradients can't share the
+    // loss's graph.
+    std::optional<DynamicExpressionBuild> buildWeightedLossAndGradient(const TensorMap& inputs, const TensorMap& outputs);
+    std::unordered_map<std::string, DataType> gradientDataTypes() const;
 
     std::pair<std::vector<uint64_t>, DataType> inferExpressionOutputDescriptor(const DynamicExpression& expression,
                                                                                 const std::string& outputName,
                                                                                 const std::string& what) const;
 
     DynamicExpression lossExpression;
-    DynamicExpression gradientExpression;
+    std::optional<DynamicExpression> gradientExpression;
     std::vector<std::string> inputNames;
+    // lossGradientName(inputNames[i]) for a differentiable input, nullopt for an auxiliary one.
     std::vector<std::optional<std::string>> gradientNames;
     std::string lossName;
     std::optional<float> lossWeight;
@@ -94,9 +103,17 @@ class MultiInputCustomLoss : public Loss {
     std::shared_ptr<StampedExecutionPlan> lossStamped;
     std::function<void(Stream&)> lossPreRunHook;
 
+    // Used in training passes: one plan computes the loss and its gradients, reading the inputs once. Supplied gradients
+    // that can't share the loss's graph run as the gradient plan below, after the loss plan.
+    std::shared_ptr<PreparedDynamicExpression> lossAndGradientPrepared;
+    std::shared_ptr<StampedExecutionPlan> lossAndGradientStamped;
+    std::function<void(Stream&)> lossAndGradientPreRunHook;
+
     std::shared_ptr<PreparedDynamicExpression> gradientPrepared;
     std::shared_ptr<StampedExecutionPlan> gradientStamped;
     std::function<void(Stream&)> gradientPreRunHook;
+
+    bool hasGradientPlan() const { return lossAndGradientStamped != nullptr || gradientStamped != nullptr; }
 
    private:
     static std::string joinNames(const std::set<std::string>& names);

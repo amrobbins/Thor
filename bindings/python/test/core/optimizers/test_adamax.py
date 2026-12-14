@@ -101,11 +101,8 @@ def test_adamax_rejects_wrong_arity_and_kwargs():
         thor.optimizers.Adamax(alpha=0.002, extra=123, network=n)  # extra kw
 
 
-def test_adamax_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
-    assert isinstance(thor.optimizers.Adamax(), Optimizer)
+def test_adamax_is_optimizer_subclass():
+    assert isinstance(thor.optimizers.Adamax(), thor.optimizers.Optimizer)
 
 
 def test_adamax_multiple_optimizers_on_same_network_throws():

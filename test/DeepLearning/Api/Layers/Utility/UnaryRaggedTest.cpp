@@ -198,7 +198,7 @@ TEST(UtilityApiLayers, LogicalUnaryFiveLayerChainSaveLoadReplacesPlacementGeomet
         const nlohmann::json architecture = network.architectureJson();
         for (const std::string& layerType : {"type_converter", "flatten", "reshape", "stop_gradient", "scale_gradient"}) {
             const nlohmann::json& layerJson = findLayerJson(architecture, layerType);
-            EXPECT_EQ(layerJson.at("version").get<std::string>(), "1.1.0") << layerType;
+            EXPECT_EQ(layerJson.at("version").get<std::string>(), "1.0.0") << layerType;
             EXPECT_TRUE(layerJson.at("use_ragged").get<bool>()) << layerType;
             expectCanonicalRaggedReference(layerJson.at("ragged_feature_input"), maxValuesPerRow);
             expectCanonicalRaggedReference(layerJson.at("ragged_feature_output"), maxValuesPerRow);
@@ -259,10 +259,8 @@ TEST(UtilityApiLayers, LogicalUnaryFiveLayerChainSaveLoadReplacesPlacementGeomet
         EXPECT_FLOAT_EQ(loadedScale->getScale(), 0.5F);
 
         const nlohmann::json architectureBeforePlacement = loaded.architectureJson();
-        std::vector<Event> initDoneEvents;
-        std::shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        std::shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         const uint64_t expectedCapacity = static_cast<uint64_t>(placementBatchSize) * maxValuesPerRow;
         std::shared_ptr<Impl::NetworkInput> valuesInput = placed->getStampedNetwork(0).getNamedInput("tokens.values");
@@ -343,10 +341,8 @@ TEST(UtilityApiLayers, TypeConverterActiveCountManagedCarrierSuppliesPlacementDe
         .inputTensor(converter.getRaggedFeatureOutput().value())
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<Api::PlacedNetwork> placed = network.place(placementBatchSize, initDoneEvents, true);
+    std::shared_ptr<Api::PlacedNetwork> placed = network.place(placementBatchSize, true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -387,14 +383,12 @@ TEST(UtilityApiLayers, TypeConverterActiveCountManagedCarrierSuppliesPlacementDe
     EXPECT_EQ(fromActiveCountDriver, expected);
 }
 
-TEST(UtilityApiLayers, HistoricalUnaryReferencesAndPackedOutputsReconstructLogicalAtTwoBatches) {
-    // This replaces the old fixed-writer test: current builders must never
-    // produce fixed model geometry. Only historical *readers* accept that JSON.
+TEST(UtilityApiLayers, UnaryRaggedArchiveLoadsLogicalAtTwoBatches) {
     constexpr uint64_t m = 4;
-    const std::string networkName = "historical_unary_grammar_reconstruction";
+    const std::string networkName = "unary_ragged_reconstruction";
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
     const std::filesystem::path archive = std::filesystem::temp_directory_path() /
-        ("thor_historical_unary_" + std::to_string(nonce));
+        ("thor_unary_ragged_" + std::to_string(nonce));
     std::filesystem::remove_all(archive);
 
     Api::Network network(networkName);
@@ -418,44 +412,9 @@ TEST(UtilityApiLayers, HistoricalUnaryReferencesAndPackedOutputsReconstructLogic
     (void)Api::RaggedNetworkOutput::Builder().network(network).name("result")
         .inputTensor(converter.getRaggedFeatureOutput().value()).build();
 
-    nlohmann::json oldArtifact = network.architectureJson();
-    uint32_t migratedCount = 0;
-    for (auto& layerJson : oldArtifact.at("layers")) {
-        const std::string layerType = layerJson.at("layer_type").get<std::string>();
-        if (layerType != "flatten" && layerType != "reshape" &&
-            layerType != "stop_gradient" && layerType != "scale_gradient" &&
-            layerType != "drop_out" && layerType != "type_converter") continue;
-        // Old layers serialized physical packed output leading extents and
-        // carried a separate old-format reference. M comes from the boundary.
-        layerJson["version"] = "1.0.0";
-        for (const char* field : {"ragged_feature_input", "ragged_feature_output"}) {
-            auto& reference = layerJson.at(field);
-            reference.erase("layer_ragged_reference_version");
-            reference.erase("geometry_mode");
-            reference.erase("max_values_per_row");
-            reference["batch_size"] = 99;  // Deliberately false obsolete metadata.
-            reference["max_total_values"] = 777;
-            reference["values"]["dimensions"][0] = 12;
-            reference["offsets"]["dimensions"][0] = 4;
-        }
-        layerJson["feature_input"]["dimensions"][0] = 12;
-        layerJson["feature_output"]["dimensions"][0] = 12;
-        ++migratedCount;
-    }
-    ASSERT_EQ(migratedCount, 6u);
-    // U1's source importer also has to discard archived physical [B*M] and
-    // [B+1] without altering ordinary dense source handling.
-    for (auto& layerJson : oldArtifact.at("layers")) {
-        if (layerJson.at("layer_type") != "network_input") continue;
-        const std::string name = layerJson.at("name").get<std::string>();
-        if (name != "tokens.values" && name != "__thor_row_partition.tokens") continue;
-        const uint64_t archivedLeading = name == "tokens.values" ? 12 : 4;
-        layerJson["dimensions"][0] = archivedLeading;
-        for (const char* field : {"feature_input", "feature_output"})
-            layerJson[field]["dimensions"][0] = archivedLeading;
-    }
-    // An actual Thor archive, not a direct helper call or a rewritten live graph.
-    const std::string encoded = oldArtifact.dump(4);
+    const nlohmann::json saved = network.architectureJson();
+    // An actual Thor archive, not a direct helper call.
+    const std::string encoded = saved.dump(4);
     Impl::Tensor bytes(cpuPlacement, Impl::TensorDescriptor(Api::DataType::UINT8, {encoded.size()}));
     std::memcpy(bytes.getMemPtr<void>(), encoded.data(), encoded.size());
     thor_file::TarWriter writer(networkName);
@@ -493,11 +452,9 @@ TEST(UtilityApiLayers, HistoricalUnaryReferencesAndPackedOutputsReconstructLogic
                   (std::vector<uint64_t>{batchSize * m, 3, 2}));
         EXPECT_EQ(restoredConverter->getRaggedFeatureOutput()->getRowPartitionToken(),
                   boundary[0].raggedTensor.getRowPartitionToken());
-        // The same historical artifact is independently placeable at either B.
-        std::vector<Event> events;
-        auto placed = restored.place(batchSize, events, true);
+        // The same artifact is independently placeable at either B.
+        auto placed = restored.place(batchSize, true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : events) event.synchronize();
     }
     std::filesystem::remove_all(archive);
 }

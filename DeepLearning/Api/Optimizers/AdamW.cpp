@@ -82,40 +82,17 @@ json AdamW::serialize(thor_file::TarWriter &archiveWriter,
                       shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
                       std::string filenamePrefix,
                       bool saveOptimizerState) const {
-    (void)stream;
-    json j = architectureJson();
-
+    json j = Optimizer::serialize(archiveWriter, stream, physicalOptimizer, filenamePrefix, saveOptimizerState);
     if (saveOptimizerState) {
-        THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
-        THOR_THROW_IF_FALSE(!filenamePrefix.empty());
-
-        string optimizerName = filenamePrefix + "_adamw";
-        string mFile = optimizerName + "_m.tensor";
-        string vFile = optimizerName + "_v.tensor";
-        j["m_tensor"] = mFile;
-        j["v_tensor"] = vFile;
-
         shared_ptr<ThorImplementation::AdamW> physicalAdamW = dynamic_pointer_cast<ThorImplementation::AdamW>(physicalOptimizer);
         THOR_THROW_IF_FALSE(physicalAdamW != nullptr);
-        std::optional<ThorImplementation::Tensor> m = physicalAdamW->getParameter("m")->getStorage();
-
-        if (m.has_value())
-            archiveWriter.addArchiveFile(mFile, m.value());
-
-        std::optional<ThorImplementation::Tensor> v = physicalAdamW->getParameter("v")->getStorage();
-        if (v.has_value())
-            archiveWriter.addArchiveFile(vFile, v.value());
-
+        // The step count the updates have reached (the architecture's t is the one they started from).
         j["t"] = physicalAdamW->getT();
     }
-
-    if (saveOptimizerState)
-        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
-shared_ptr<Optimizer> AdamW::deserialize(shared_ptr<thor_file::TarReader> &archiveReader, const json &j, Network *network) {
-    (void)network;
+shared_ptr<Optimizer> AdamW::deserialize(shared_ptr<thor_file::TarReader> &archiveReader, const json &j) {
     if (j.at("optimizer_type").get<string>() != "adamw")
         throw runtime_error("Optimizer type mismatch in AdamW::deserialize: " + j.at("optimizer_type").get<string>());
     if (j.at("version").get<string>() != "1.0.0")
@@ -129,70 +106,16 @@ shared_ptr<Optimizer> AdamW::deserialize(shared_ptr<thor_file::TarReader> &archi
     float epsilon = j.at("epsilon").get<float>();
     float weightDecay = j.at("weight_decay").get<float>();
 
-    std::optional<string> mFile;
-    std::optional<string> vFile;
-    if (j.contains("m_tensor")) {
-        THOR_THROW_IF_FALSE(j.contains("v_tensor"));
-        mFile = j.at("m_tensor").get<string>();
-        vFile = j.at("v_tensor").get<string>();
-    }
-
     AdamW adamw(originalId);
-    adamw.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
+    adamw.readStateStorageOptionsJson(j);
     adamw.t = t;
     adamw.alpha = alpha;
     adamw.beta1 = beta1;
     adamw.beta2 = beta2;
     adamw.epsilon = epsilon;
     adamw.weightDecay = weightDecay;
-    adamw.archiveReader = archiveReader;
-    adamw.mFile = mFile;
-    adamw.vFile = vFile;
+    adamw.readSavedStateFiles(j, archiveReader);
     return adamw.clone();
-}
-
-vector<Event> AdamW::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                bool isFirstStamp,
-                                shared_ptr<ThorImplementation::Optimizer> sisterPhysicalOptimizer,
-                                std::optional<Event> sisterOptimizerLoadedEvent) {
-    shared_ptr<ThorImplementation::AdamW> physicalAdamW = dynamic_pointer_cast<ThorImplementation::AdamW>(physicalOptimizer);
-    THOR_THROW_IF_FALSE(physicalAdamW != nullptr);
-
-    ThorImplementation::Tensor m = physicalAdamW->getParameter("m")->getStorage().value();
-    ThorImplementation::Tensor v = physicalAdamW->getParameter("v")->getStorage().value();
-    Stream stream = physicalAdamW->getGradientUpdateStream();
-
-    // Parameter values are initialized right now, based on 1 of 3 methods:
-    // 1. Copy from another optimizer whose parameters have already been set - when stamping more than one stamp
-    //      * So this is once per GPU since multiple stamps on the same GPU share the weights
-    // 2. Copy from a file - when loading a saved network with a saved optimizer
-    // 3. Run an initializer to set the weights - on an untrained network or when the optimizer has not been saved
-    if (!isFirstStamp) {
-        THOR_THROW_IF_FALSE(sisterPhysicalOptimizer != nullptr);
-        if (sisterOptimizerLoadedEvent.has_value())
-            stream.waitEvent(sisterOptimizerLoadedEvent.value());
-        shared_ptr<ThorImplementation::AdamW> sisterPhysicalAdamW = dynamic_pointer_cast<ThorImplementation::AdamW>(sisterPhysicalOptimizer);
-        THOR_THROW_IF_FALSE(sisterPhysicalAdamW != nullptr);
-        THOR_THROW_IF_FALSE(sisterPhysicalAdamW->getParameter("m")->getStorage().has_value());
-        THOR_THROW_IF_FALSE(sisterPhysicalAdamW->getParameter("v")->getStorage().has_value());
-        m.copyFromAsync(sisterPhysicalAdamW->getParameter("m")->getStorage().value(), stream);
-        v.copyFromAsync(sisterPhysicalAdamW->getParameter("v")->getStorage().value(), stream);
-    } else if (mFile.has_value() && !shouldInitializeStateAsNew()) {
-        THOR_THROW_IF_FALSE(vFile.has_value());
-        THOR_THROW_IF_FALSE(archiveReader != nullptr);
-        archiveReader->registerReadRequest(mFile.value(), m);
-        archiveReader->registerReadRequest(vFile.value(), v);
-
-        // Can't use the files later, they may not still be there
-        archiveReader = nullptr;
-        mFile.reset();
-        vFile.reset();
-    } else {
-        m.memsetAsync(stream, 0);
-        v.memsetAsync(stream, 0);
-    }
-
-    return {stream.putEvent(false, true)};
 }
 
 }  // namespace Thor

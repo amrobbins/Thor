@@ -4517,9 +4517,6 @@ def test_rope_scaling_parameterization_validation_errors(kwargs, match):
     ],
 )
 def test_public_attention_accepts_rope_scaling_parameterizations(scaling_kind, kwargs):
-    if not hasattr(thor.layers, "Attention"):
-        pytest.skip("thor.layers.Attention is not exposed in this build")
-
     dtype = thor.DataType.fp16
     network = thor.Network(f"test_public_attention_rope_scaling_{scaling_kind}")
     feature_input = thor.layers.NetworkInput(network, "feature_input", [7, 32], dtype).get_feature_output()
@@ -4552,9 +4549,6 @@ def test_public_attention_accepts_rope_scaling_parameterizations(scaling_kind, k
 
 
 def test_public_attention_exposes_dropout_configuration():
-    if not hasattr(thor.layers, "Attention"):
-        pytest.skip("thor.layers.Attention is not exposed in this build")
-
     dtype = thor.DataType.fp16
     network = thor.Network("test_public_attention_exposes_dropout_configuration")
     feature_input = thor.layers.NetworkInput(network, "feature_input", [7, 32], dtype).get_feature_output()
@@ -4585,9 +4579,6 @@ def test_public_attention_exposes_dropout_configuration():
 
 
 def test_public_attention_rejects_invalid_dropout_configuration():
-    if not hasattr(thor.layers, "Attention"):
-        pytest.skip("thor.layers.Attention is not exposed in this build")
-
     dtype = thor.DataType.fp16
     network = thor.Network("test_public_attention_rejects_invalid_dropout_configuration")
     feature_input = thor.layers.NetworkInput(network, "feature_input", [7, 32], dtype).get_feature_output()

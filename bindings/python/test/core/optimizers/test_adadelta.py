@@ -86,11 +86,8 @@ def test_adadelta_rejects_wrong_arity_and_kwargs():
         thor.optimizers.Adadelta(alpha=1.0, extra=123, network=n)  # extra kw
 
 
-def test_adadelta_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
-    assert isinstance(thor.optimizers.Adadelta(), Optimizer)
+def test_adadelta_is_optimizer_subclass():
+    assert isinstance(thor.optimizers.Adadelta(), thor.optimizers.Optimizer)
 
 
 def test_adadelta_multiple_optimizers_on_same_network_throws():

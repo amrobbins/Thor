@@ -465,7 +465,7 @@ std::vector<DataType> rootInputDTypes(const PhysicalExpression& expr,
     return dtypes;
 }
 
-// 1624: FP16 and BF16 rows move four elements as one 8-byte access when the address allows it, else as two 4-byte
+// FP16 and BF16 rows move four elements as one 8-byte access when the address allows it, else as two 4-byte
 // pairs, else as four scalars. The address is checked on the device, so a row of any alignment is correct, and the
 // values are the same on every path: each lane is converted on its own, rounding to nearest even.
 void appendTwoByteVector4Helpers(std::ostringstream& ss, bool includeMasked) {
@@ -1257,7 +1257,7 @@ SparseRowUpdateFusionSource emitVector4SparseRowUpdateFusionSource(
         slotByInputSlot[namedInput.slot] = &inputSlots[namedInput.slot];
     }
 
-    // 1628: the tensor loads (the weight row, the optimizer's state), their offsets and (1629) the runtime scalars'
+    // The tensor loads (the weight row, the optimizer's state), their offsets and the runtime scalars'
     // loads go to loadSource, which needs only the sru_ row and vector variables, so a reducer can issue them before
     // its sum; the rest (the sum's local input, literals, math, stores) goes to computeSource. bodySource is the two in
     // order.
@@ -1301,8 +1301,8 @@ SparseRowUpdateFusionSource emitVector4SparseRowUpdateFusionSource(
                 if (slot.inputKind != NamedInput::Kind::RuntimeScalarFp32) {
                     throw std::runtime_error("Sparse row update fusion source runtime scalar node was not bound to a runtime scalar input.");
                 }
-                // 1629: a runtime scalar is read from device memory, so it goes with the loads too (1628 at 16K: 17.7% of
-                // the stall samples waited for the step, read after the sum).
+                // A runtime scalar is read from device memory, so it goes with the loads too (read after the sum, at
+                // 16K tokens 17.7% of the stall samples waited for the step).
                 loads << "  const float4 " << ref(nodeIdx) << " = " << splatFloat4("sru_in" + std::to_string(node.input_slot) + "[0]") << ";\n";
                 break;
             }
@@ -1350,13 +1350,7 @@ SparseRowUpdatePlan& SparseRowUpdatePlan::operator=(SparseRowUpdatePlan&& other)
     if (this == &other) {
         return *this;
     }
-    if (module != nullptr) {
-        try {
-            CU_CHECK(cuModuleUnload(module));
-        } catch (...) {
-        }
-    }
-    module = other.module;
+    module = std::move(other.module);
     kernel = other.kernel;
     kernelName = std::move(other.kernelName);
     deviceNum = other.deviceNum;
@@ -1370,19 +1364,11 @@ SparseRowUpdatePlan& SparseRowUpdatePlan::operator=(SparseRowUpdatePlan&& other)
     inputSlots = std::move(other.inputSlots);
     outputSlots = std::move(other.outputSlots);
     indexedOutputsByName = std::move(other.indexedOutputsByName);
-    other.module = nullptr;
     other.kernel = nullptr;
     return *this;
 }
 
-SparseRowUpdatePlan::~SparseRowUpdatePlan() {
-    if (module != nullptr) {
-        try {
-            CU_CHECK(cuModuleUnload(module));
-        } catch (...) {
-        }
-    }
-}
+SparseRowUpdatePlan::~SparseRowUpdatePlan() = default;
 
 SparseRowUpdateFusionSource SparseRowUpdatePlan::emitFusionSource(
     PhysicalOutputs outputs,
@@ -1605,8 +1591,8 @@ std::unique_ptr<SparseRowUpdatePlan> SparseRowUpdatePlan::compile(
     {
         // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
         ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
-        CU_CHECK(cuModuleLoadData(&plan->module, cubin.data()));
-        CU_CHECK(cuModuleGetFunction(&plan->kernel, plan->module, kernelName.c_str()));
+        plan->module = LoadedCudaModule::load(cubin, plan->deviceNum);
+        plan->kernel = plan->module.function(kernelName.c_str());
     }
     return plan;
 }

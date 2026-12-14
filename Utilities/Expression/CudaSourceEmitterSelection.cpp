@@ -1,4 +1,4 @@
-// Which kernel form a fused stage gets (the FUSED-GATE side of the CUDA source emitter): vectorized storage and compute
+// Which kernel form a fused stage gets (the fast-path gate side of the CUDA source emitter): vectorized storage and compute
 // dtypes, ragged value-wise extents, wide and flat elements per thread, the transposed vector paths, and the fused gate's
 // requirements. The emitter's files are listed in CudaSourceEmitterInternal.h.
 #include "Utilities/Expression/CudaSourceEmitter.h"
@@ -570,7 +570,7 @@ uint32_t wideScalarSpecializedBroadcastElementsPerThread(
     // packet may not cross a row/cycle boundary, native operands must be
     // contiguous, and scalar broadcasts must truly be invariant across it.
     // Row widths that are not a full-packet multiple take the widest smaller
-    // packet that divides them (FUSED-GATE only ordains full packets).
+    // packet that divides them (the fast-path gate only ordains full packets).
     const auto packet_fits = [&](uint32_t packet_scalars) {
         for (const SpecializedBroadcastGroup& group : groups) {
             if ((group.output_dims.back() % packet_scalars) != 0ULL || (group.numel % packet_scalars) != 0ULL ||
@@ -912,7 +912,7 @@ std::optional<uint32_t> CudaSourceEmitter::fusedGateRequiredFlatElementsPerThrea
         if (structural_slots.contains(slot)) {
             continue;
         }
-        // FUSED-GATE intentionally covers the ordinary tensor-streaming families
+        // The fast-path gate intentionally covers the ordinary tensor-streaming families
         // established by the census. Runtime scalar and other non-tensor inputs are
         // left outside the invariant until separately benchmarked.
         if (stage.expr.inputs[slot].kind != NamedInput::Kind::Tensor) {
@@ -982,7 +982,7 @@ uint32_t CudaSourceEmitter::flatElementsPerThread(const PhysicalExecutionStage& 
         }
     }
 
-    // FUSED-RAGGED-FLAT handles packed low-precision arithmetic above.  The
+    // The flat ragged path above handles packed low-precision arithmetic. The
     // wide-scalar fallback is storage-driven: homogeneous BF16/FP16 storage uses
     // eight logical values/thread even when compute is FP32, while any FP32
     // storage uses the proven four-value mixed geometry.
@@ -1091,7 +1091,7 @@ std::optional<uint32_t> CudaSourceEmitter::fusedGateRequiredSpecializedBroadcast
     } else if (std::any_of(value_dtypes.begin(), value_dtypes.end(), [](DataType dtype) { return dtype == DataType::FP32; })) {
         required_elements_per_thread = 4u;
     } else {
-        // As with flat FUSED-GATE, mixed BF16/FP16 without FP32 remains
+        // As with the flat fast-path gate, mixed BF16/FP16 without FP32 remains
         // intentionally outside the benchmark-backed invariant.
         return std::nullopt;
     }

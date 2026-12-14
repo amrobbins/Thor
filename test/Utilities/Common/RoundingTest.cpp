@@ -158,8 +158,8 @@ TEST(Rounding, StochasticRuleMatchesItsDefinition) {
     }
 }
 
-// The BF16 rule as StochasticRound.h wrote it from 1684 to 1741, kept here as the fixed reference.
-static float bf16StochasticAsOf1684(float x, float seed) {
+// The BF16 rule as StochasticRound.h first wrote it, kept here as the fixed reference.
+static float bf16StochasticReference(float x, float seed) {
     uint32_t bits;
     uint32_t seedBits;
     std::memcpy(&bits, &x, sizeof(bits));
@@ -173,7 +173,7 @@ static float bf16StochasticAsOf1684(float x, float seed) {
     return out;
 }
 
-// The BF16 rule is the one Thor has applied since 1684: the same bits for every input and seed, through the header and
+// The BF16 rule is the reference one: the same bits for every input and seed, through the header and
 // through the expression op's host form.
 TEST(Rounding, Bf16StochasticKeepsTodaysBits) {
     const StochasticRoundingForTest on(StochasticRoundingForTest::kAll);  // as a user would set it
@@ -185,7 +185,7 @@ TEST(Rounding, Bf16StochasticKeepsTodaysBits) {
             const uint32_t b = static_cast<uint32_t>(bits);
             std::memcpy(&x, &b, sizeof(x));
             const unsigned int got = __bfloat16_as_ushort(toBf16Stochastic(x, seedWord));
-            const unsigned int want = __bfloat16_as_ushort(toBf16(bf16StochasticAsOf1684(x, seed)));
+            const unsigned int want = __bfloat16_as_ushort(toBf16(bf16StochasticReference(x, seed)));
             ASSERT_EQ(__bfloat16_as_ushort(toBf16(ThorImplementation::stochasticRoundBf16(x, seed))), want);  // the op's host form
             ASSERT_EQ(got, want) << std::hexfloat << x << " seed " << seed;
         }

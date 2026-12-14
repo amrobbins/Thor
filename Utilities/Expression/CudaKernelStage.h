@@ -32,7 +32,7 @@ struct ConditionalGraphCaptureAccess;
 struct CompiledCudaKernel : public CompiledStagePayload {
     std::string cache_key;
     std::string kernel_name;
-    CUmodule module = nullptr;
+    LoadedCudaModule module;
     CUfunction kernel = nullptr;
     int device_num = 0;
 
@@ -41,15 +41,6 @@ struct CompiledCudaKernel : public CompiledStagePayload {
     CompiledCudaKernel& operator=(const CompiledCudaKernel&) = delete;
     CompiledCudaKernel(CompiledCudaKernel&&) = default;
     CompiledCudaKernel& operator=(CompiledCudaKernel&&) = default;
-
-    ~CompiledCudaKernel() {
-        if (module != nullptr) {
-            try {
-                CU_CHECK(cuModuleUnload(module));
-            } catch (...) {
-            }
-        }
-    }
 
     [[nodiscard]] DataType stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const override;
     void checkStageArity(const CompiledExecutionStage& stage) const override;

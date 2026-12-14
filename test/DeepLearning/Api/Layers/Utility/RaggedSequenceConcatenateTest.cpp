@@ -53,20 +53,20 @@ TEST(UtilityApiLayers, RaggedSequenceConcatenateBuildsNewCanonicalPartitionDescr
     EXPECT_EQ(output.getOffsetsDimensions(), (vector<uint64_t>{1}));
     ASSERT_TRUE(output.hasMaxValuesPerRow());
     EXPECT_EQ(output.getMaxValuesPerRow(), 7u);
-    EXPECT_NE(output.getOffsets(), left.getOffsets());
-    EXPECT_NE(output.getOffsets(), right.getOffsets());
+    EXPECT_NE(output.getRowPartitionToken(), left.getRowPartitionToken());
+    EXPECT_NE(output.getRowPartitionToken(), right.getRowPartitionToken());
 
     const vector<Tensor> graphInputs = concatenate.getFeatureInputs();
     ASSERT_EQ(graphInputs.size(), 4u);
     EXPECT_EQ(graphInputs[0], left.getValues());
     EXPECT_EQ(graphInputs[1], right.getValues());
-    EXPECT_EQ(graphInputs[2], left.getOffsets());
-    EXPECT_EQ(graphInputs[3], right.getOffsets());
+    EXPECT_EQ(graphInputs[2], left.getRowPartitionToken());
+    EXPECT_EQ(graphInputs[3], right.getRowPartitionToken());
 
     const vector<Tensor> graphOutputs = concatenate.getFeatureOutputs();
     ASSERT_EQ(graphOutputs.size(), 2u);
     EXPECT_EQ(graphOutputs[0], output.getValues());
-    EXPECT_EQ(graphOutputs[1], output.getOffsets());
+    EXPECT_EQ(graphOutputs[1], output.getRowPartitionToken());
 
     const json architecture = concatenate.architectureJson();
     EXPECT_EQ(architecture.at("layer_type").get<string>(), "ragged_sequence_concatenate");
@@ -79,7 +79,7 @@ TEST(UtilityApiLayers, RaggedSequenceConcatenateBuildsNewCanonicalPartitionDescr
     auto *clone = dynamic_cast<RaggedSequenceConcatenate *>(cloneBase.get());
     ASSERT_NE(clone, nullptr);
     EXPECT_EQ(clone->getId(), concatenate.getId());
-    EXPECT_EQ(clone->getRaggedFeatureOutput().getOffsets(), output.getOffsets());
+    EXPECT_EQ(clone->getRaggedFeatureOutput().getRowPartitionToken(), output.getRowPartitionToken());
 }
 
 TEST(UtilityApiLayers, RaggedSequenceConcatenateDeduplicatesSharedStructuralPartitionPorts) {
@@ -98,7 +98,7 @@ TEST(UtilityApiLayers, RaggedSequenceConcatenateDeduplicatesSharedStructuralPart
     Slice right = Slice::Builder().network(network).featureInput(source).axis(0).start(2).length(2).build();
     ASSERT_TRUE(left.getRaggedFeatureOutput().has_value());
     ASSERT_TRUE(right.getRaggedFeatureOutput().has_value());
-    ASSERT_EQ(left.getRaggedFeatureOutput()->getOffsets(), right.getRaggedFeatureOutput()->getOffsets());
+    ASSERT_EQ(left.getRaggedFeatureOutput()->getRowPartitionToken(), right.getRaggedFeatureOutput()->getRowPartitionToken());
 
     RaggedSequenceConcatenate concatenate = RaggedSequenceConcatenate::Builder()
                                                   .network(network)
@@ -109,14 +109,14 @@ TEST(UtilityApiLayers, RaggedSequenceConcatenateDeduplicatesSharedStructuralPart
     // Two distinct value ports plus one shared structural offsets port.
     const vector<Tensor> graphInputs = concatenate.getFeatureInputs();
     ASSERT_EQ(graphInputs.size(), 3u);
-    EXPECT_EQ(graphInputs[2], source.getOffsets());
+    EXPECT_EQ(graphInputs[2], source.getRowPartitionToken());
 
     const RaggedTensor output = concatenate.getRaggedFeatureOutput();
     EXPECT_EQ(output.getValuesDimensions(), (vector<uint64_t>{6, 2}));
     EXPECT_EQ(output.getDescriptorForPlacement(2).getValuesDimensions(), (vector<uint64_t>{12, 2}));
     EXPECT_EQ(output.getDescriptorForPlacement(7).getValuesDimensions(), (vector<uint64_t>{42, 2}));
     EXPECT_EQ(output.getMaxValuesPerRow(), 6u);
-    EXPECT_NE(output.getOffsets(), source.getOffsets());
+    EXPECT_NE(output.getRowPartitionToken(), source.getRowPartitionToken());
 }
 
 

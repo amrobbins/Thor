@@ -123,8 +123,7 @@ void runMisalignedStridedBatchedGemm(DataType dtype) {
     }
     const float alpha = 1.0f;
     const float beta = 0.0f;
-    cublas.stridedBatchedGemm(
-        A, B, D, D, workspace, m, k, k, n, k, n, n, n, false, false, false, &alpha, &beta, dataTypes, batchConfig, stream);
+    ASSERT_EQ(kernel.launchUncheckedPrevalidated(A, B, D, D, workspace, &alpha, &beta, stream), CUBLAS_STATUS_SUCCESS);
 
     const std::vector<float> a = copyStorageToHost<T>(storageA, stream);
     const std::vector<float> b = copyStorageToHost<T>(storageB, stream);

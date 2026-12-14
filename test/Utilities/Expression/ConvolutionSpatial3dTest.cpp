@@ -135,7 +135,8 @@ TEST(ConvolutionSpatial3d, PhysicalExpressionSerializationRoundTripsCanonicalDes
     EXPECT_EQ(loaded.architectureJson(), payload);
 }
 
-TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerAcceptsLegacySymmetricSchema) {
+// The pre-CR1.1 form (conv_pad_*, no dilation or asymmetric padding) is not read.
+TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerRejectsTheOldSymmetricSchema) {
     const ConvolutionSpatial3d expected = makeLegacySpatial(2, 3, 4, 1, 2, 3);
     constexpr uint64_t groups = 2;
     const ExpressionDefinition definition =
@@ -163,9 +164,7 @@ TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerAcceptsLegacySymmetricS
     }
     ASSERT_TRUE(found_conv);
 
-    const ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
-    EXPECT_EQ(onlyNodeWithOp(loaded.outputs, ExprOp::CONV3D).conv_spatial_3d, expected);
-    EXPECT_EQ(onlyNodeWithOp(loaded.outputs, ExprOp::CONV3D).conv_groups, groups);
+    EXPECT_THROW((void)ExpressionDefinition::deserialize(payload), std::runtime_error);
 }
 
 TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerRejectsInvalidCanonicalDescriptor) {

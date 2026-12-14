@@ -42,37 +42,6 @@ ThorImplementation::DynamicExpression makeListwiseSoftmaxCrossEntropyLossExpress
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
-ThorImplementation::DynamicExpression makeListwiseSoftmaxCrossEntropyGradientExpression(DataType predictionsDataType,
-                                                                                        float temperature,
-                                                                                        bool useMask) {
-    Common::validatePredictionsDType("ListwiseSoftmaxCrossEntropyLoss", predictionsDataType);
-    Common::validatePositiveTemperature("ListwiseSoftmaxCrossEntropyLoss", "temperature", temperature);
-
-    ThorImplementation::Expression scores = Common::predictionsInput();
-    ThorImplementation::Expression labels = Common::labelsInput();
-    ThorImplementation::Expression scaledScores = scores / ThorImplementation::Expression(temperature);
-    ThorImplementation::Expression effectiveLabels = labels;
-    ThorImplementation::Expression validMask(1.0);
-    if (useMask) {
-        validMask = Common::validDocumentMask();
-        scaledScores = Common::maskPaddedDocuments(scaledScores, validMask);
-        effectiveLabels = Common::zeroPaddedDocuments(labels, validMask);
-    }
-
-    ThorImplementation::Expression probabilities = scaledScores.softmax();
-    ThorImplementation::Expression labelMass = effectiveLabels.reduce_sum({1}, {}, DataType::FP32);
-    ThorImplementation::Expression gradient = (((probabilities * labelMass) - effectiveLabels) /
-                                               ThorImplementation::Expression(temperature) *
-                                               ThorImplementation::Expression(ThorImplementation::Loss::getLossScalingFactor()));
-    if (useMask)
-        gradient = Common::zeroPaddedDocuments(gradient, validMask);
-    gradient = gradient.withOutputDType(predictionsDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{Common::kGradientName, gradient}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
 }  // namespace
 
 void ListwiseSoftmaxCrossEntropyLoss::buildSupportLayersAndAddToNetwork() {
@@ -87,9 +56,6 @@ void ListwiseSoftmaxCrossEntropyLoss::buildSupportLayersAndAddToNetwork() {
                                                    makeListwiseSoftmaxCrossEntropyLossExpression(lossDataType,
                                                                                                  temperature,
                                                                                                  maskTensor.has_value()),
-                                                   makeListwiseSoftmaxCrossEntropyGradientExpression(predictionsTensor.getDataType(),
-                                                                                                     temperature,
-                                                                                                     maskTensor.has_value()),
                                                    lossDataType,
                                                    lossWeight);
     lossTensor = Common::shapeRawListwiseLoss(*network, lossShaperInput, lossShape);
@@ -118,7 +84,10 @@ void ListwiseSoftmaxCrossEntropyLoss::deserialize(const json& j, Network* networ
     Tensor labels = network->getApiTensorByOriginalId(originalTensorId);
 
     std::optional<Tensor> mask = std::nullopt;
-    if (j.value("has_mask", false) || j.contains("mask_tensor")) {
+    const bool hasMask = j.at("has_mask").get<bool>();
+    if (hasMask != j.contains("mask_tensor"))
+        throw runtime_error("ListwiseSoftmaxCrossEntropyLoss has mask_tensor exactly when has_mask is true.");
+    if (hasMask) {
         originalTensorId = j.at("mask_tensor").at("id").get<uint64_t>();
         mask = network->getApiTensorByOriginalId(originalTensorId);
     }
@@ -128,7 +97,7 @@ void ListwiseSoftmaxCrossEntropyLoss::deserialize(const json& j, Network* networ
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.temperature = j.value("temperature", 1.0f);
+    loss.temperature = j.at("temperature").get<float>();
     loss.predictionsTensor = predictions;
     loss.labelsTensor = labels;
     loss.maskTensor = mask;

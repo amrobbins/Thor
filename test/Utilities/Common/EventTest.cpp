@@ -276,3 +276,21 @@ TEST(Event, DistinctHandlesMayCopyAndDestroyOneEventConcurrently) {
     EXPECT_EQ(stableSources.front().getEvent(), rootCudaEvent);
     stableSources.front().synchronize();
 }
+
+TEST(Event, SynchronizeEachNoThrowWaitsPastAFailedWait) {
+    Stream stream(0);
+    // The uninitialized event's wait throws; the waits after it still run.
+    std::vector<Event> events{stream.putEvent(), Event(), stream.putEvent(), stream.putEvent()};
+#ifdef THOR_DEBUG
+    ThorImplementation::resetSynchronizationOperationCountsForTests();
+#endif
+    EXPECT_FALSE(Event::synchronizeEachNoThrow(events));
+#ifdef THOR_DEBUG
+    EXPECT_EQ(ThorImplementation::synchronizationOperationCountsForTests().hostEventSynchronizeCount, 3u);
+#endif
+
+    std::vector<Event> good{stream.putEvent(), stream.putEvent()};
+    EXPECT_TRUE(Event::synchronizeEachNoThrow(good));
+    std::vector<Event> none;
+    EXPECT_TRUE(Event::synchronizeEachNoThrow(none));
+}

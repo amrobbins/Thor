@@ -92,40 +92,24 @@ json RaggedTensor::serialize(thor_file::TarWriter &archiveWriter) const {
 
 RaggedTensor RaggedTensor::deserialize(const json &j, thor_file::TarReader *archiveReader) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in RaggedTensor::deserialize: " + version);
     }
     if (j.at("ragged_rank").get<uint32_t>() != 1) {
         throw std::runtime_error("Unsupported ragged_rank in RaggedTensor::deserialize: " + std::to_string(j.at("ragged_rank").get<uint32_t>()));
     }
-    // Old version strings describe input grammar, not a fixed-batch model.
-    // A historical packed capacity is not sufficient to infer a semantic M.
-    if (!j.contains("max_values_per_row")) {
-        throw std::runtime_error("RaggedTensor::deserialize: historical archive has no independently recoverable max_values_per_row");
-    }
     const uint64_t m = j.at("max_values_per_row").get<uint64_t>();
-    THOR_THROW_IF_FALSE(m > 0);
-
-    const json &valuesJson = j.at("values");
-    const json &offsetsJson = j.at("offsets");
-    const auto archivedValuesDimensions = valuesJson.at("dimensions").get<std::vector<uint64_t>>();
-    const auto archivedOffsetsDimensions = offsetsJson.at("dimensions").get<std::vector<uint64_t>>();
-    THOR_THROW_IF_FALSE(!archivedValuesDimensions.empty());
-    THOR_THROW_IF_FALSE(archivedOffsetsDimensions.size() == 1 && archivedOffsetsDimensions.front() > 0);
-    for (uint64_t dim : archivedValuesDimensions) THOR_THROW_IF_FALSE(dim > 0);
-
-    // The canonical [1] partition-token representation is already logical,
-    // so its values must agree with M. Older [B+1] offsets are only physical
-    // storage hints; do not interpret either them or top-level B/total fields
-    // as logical geometry or as placement restrictions.
-    if (archivedOffsetsDimensions.front() == 1) {
-        THOR_THROW_IF_FALSE(archivedValuesDimensions.front() == m);
+    // Logical geometry: values [M, trailing...] and a [1] row-partition token.
+    const auto valuesDimensions = j.at("values").at("dimensions").get<std::vector<uint64_t>>();
+    const auto offsetsDimensions = j.at("offsets").at("dimensions").get<std::vector<uint64_t>>();
+    if (m == 0 || valuesDimensions.empty() || valuesDimensions.front() != m ||
+        offsetsDimensions != std::vector<uint64_t>{1}) {
+        throw std::runtime_error("RaggedTensor::deserialize: values must be [max_values_per_row, ...] and offsets [1].");
     }
-    std::vector<uint64_t> logicalValuesDimensions = archivedValuesDimensions;
-    logicalValuesDimensions.front() = m;
-    Tensor logicalValues = Tensor::deserializeWithDimensions(valuesJson, logicalValuesDimensions, archiveReader);
-    Tensor logicalPartition = Tensor::deserializeWithDimensions(offsetsJson, {1}, archiveReader);
-    RaggedTensor ragged = RaggedTensor::logical(std::move(logicalValues), std::move(logicalPartition), m);
+    for (uint64_t dim : valuesDimensions) THOR_THROW_IF_FALSE(dim > 0);
+    Tensor values = Tensor::deserialize(j.at("values"), archiveReader);
+    Tensor partition = Tensor::deserialize(j.at("offsets"), archiveReader);
+    RaggedTensor ragged = RaggedTensor::logical(std::move(values), std::move(partition), m);
     ragged.originalId = j.at("id").get<uint64_t>();
     return ragged;
 }

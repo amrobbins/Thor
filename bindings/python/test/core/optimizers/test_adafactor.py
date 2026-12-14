@@ -107,11 +107,8 @@ def test_adafactor_rejects_wrong_arity_and_kwargs():
         thor.optimizers.Adafactor(alpha=0.001, extra=123, network=n)  # extra kw
 
 
-def test_adafactor_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
-    assert isinstance(thor.optimizers.Adafactor(), Optimizer)
+def test_adafactor_is_optimizer_subclass():
+    assert isinstance(thor.optimizers.Adafactor(), thor.optimizers.Optimizer)
 
 
 def test_adafactor_multiple_optimizers_on_same_network_throws():

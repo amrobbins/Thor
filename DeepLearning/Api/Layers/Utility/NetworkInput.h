@@ -80,7 +80,7 @@ class NetworkInput : public Layer {
     }
 
     // Narrow placement hook for logical inputs whose serialized/API shape is not
-    // itself the physical runtime shape. SERIALIZATION-OWNERSHIP-1B uses this only
+    // itself the physical runtime shape. Used only
     // for logical RaggedNetworkInput packed values; ordinary dense and
     // ragged physical inputs continue through stamp(..., batchSize).
     std::shared_ptr<ThorImplementation::NetworkInput> stampWithPhysicalDimensions(

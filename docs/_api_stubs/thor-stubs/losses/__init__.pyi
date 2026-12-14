@@ -77,18 +77,19 @@ class CustomLoss(Loss):
     """
     Expression-backed custom loss.
 
-    A CUDA-backed loss does not need a separate CudaKernelLoss type. Build one
-    CudaKernelExpression for the raw loss, another for dLoss/dPredictions, convert
-    both with ``as_dynamic_expression()``, and pass them here. The same
-    Network-level CUDA-kernel source inspection and save/load key policy applies.
+    The gradient is derived by autodiff from the loss expression. Pass ``gradient_expression`` only for a loss whose
+    intended gradient is not the derivative of its loss expression, or whose ops autodiff cannot differentiate (for
+    example a CudaKernelExpression without a backward kernel).
+
+    A CUDA-backed loss does not need a separate CudaKernelLoss type. Build a CudaKernelExpression for the raw loss (and, if
+    its kernel has no backward, another for dLoss/dPredictions), convert with ``as_dynamic_expression()``, and pass them
+    here. The same Network-level CUDA-kernel source inspection and save/load key policy applies.
 
     Parameters
     ----------
     network : thor.Network
     loss_expression : thor.physical.DynamicExpression
         Expression that maps predictions and labels to a raw per-example loss tensor.
-    gradient_expression : thor.physical.DynamicExpression
-        Expression that maps predictions and labels to dLoss/dPredictions. Its output descriptor must match predictions.
     predictions : thor.Tensor
     labels : thor.Tensor
     loss_data_type : thor.DataType, default thor.DataType.FP32
@@ -97,15 +98,18 @@ class CustomLoss(Loss):
     predictions_name : str, default "predictions"
     labels_name : str, default "labels"
     loss_name : str, default "loss"
-    gradient_name : str, default "predictions_grad"
+    gradient_expression : thor.physical.DynamicExpression or None, default None
+        Replaces the derived gradient: maps predictions and labels to dLoss/dPredictions as the output
+        ``<predictions_name>_grad``, whose descriptor must match predictions. Thor applies the loss weight and loss scaling.
+    loss_weight : float or None, default None
     uses_batch_validity : bool, default False
-        Declares that both expressions consume runtime batch validity. Thor currently supplies it through
+        Declares that the loss expression (and a supplied gradient expression) consume runtime batch validity. Thor currently supplies it through
         ``thor.BATCH_VALIDITY_MASK_NAME`` as an FP32 prefix mask.
     requires_full_batch : bool, default False
         Rejects partial-tail submissions for a batch-coupled loss that does not implement masked semantics.
     """
 
-    def __init__(self, network: thor.Network, loss_expression: thor.physical.DynamicExpression, gradient_expression: thor.physical.DynamicExpression, predictions: thor.Tensor, labels: thor.Tensor, loss_data_type: thor.DataType = thor.DataType.fp32, reported_loss_shape: LossShape = LossShape.batch, predictions_name: str = 'predictions', labels_name: str = 'labels', loss_name: str = 'loss', gradient_name: str = 'predictions_grad', *, loss_weight: float | None = None, uses_batch_validity: bool | None = False, requires_full_batch: bool = False) -> None:
+    def __init__(self, network: thor.Network, loss_expression: thor.physical.DynamicExpression, predictions: thor.Tensor, labels: thor.Tensor, loss_data_type: thor.DataType = thor.DataType.fp32, reported_loss_shape: LossShape = LossShape.batch, predictions_name: str = 'predictions', labels_name: str = 'labels', loss_name: str = 'loss', *, gradient_expression: thor.physical.DynamicExpression | None = None, loss_weight: float | None = None, uses_batch_validity: bool | None = False, requires_full_batch: bool = False) -> None:
         """Construct an expression-backed CustomLoss."""
 
     @property
@@ -116,9 +120,6 @@ class CustomLoss(Loss):
 
     @property
     def loss_name(self) -> str: ...
-
-    @property
-    def gradient_name(self) -> str: ...
 
     @property
     def uses_batch_validity(self) -> bool: ...

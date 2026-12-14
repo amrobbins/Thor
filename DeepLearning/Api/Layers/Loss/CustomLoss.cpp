@@ -1,6 +1,7 @@
 #include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
 
 #include "DeepLearning/Api/Network/Network.h"
+#include "DeepLearning/Implementation/Layers/Loss/LossGradientExpression.h"
 #include "Utilities/Expression/FusedEquation.h"
 
 #include <limits>
@@ -16,13 +17,12 @@ namespace Thor {
 
 
 CustomLoss::CustomLoss(ThorImplementation::DynamicExpression lossExpression,
-                       ThorImplementation::DynamicExpression gradientExpression,
+                       std::optional<ThorImplementation::DynamicExpression> gradientExpression,
                        Tensor predictions,
                        Tensor labels,
                        std::string predictionsName,
                        std::string labelsName,
                        std::string lossName,
-                       std::string gradientName,
                        std::optional<Tensor> lossTensor,
                        std::optional<DataType> requestedLossDataType,
                        std::optional<float> lossWeight,
@@ -33,7 +33,6 @@ CustomLoss::CustomLoss(ThorImplementation::DynamicExpression lossExpression,
       predictionsName(std::move(predictionsName)),
       labelsName(std::move(labelsName)),
       lossName(std::move(lossName)),
-      gradientName(std::move(gradientName)),
       batchValidityMaskEnabled(usesBatchValidity),
       fullBatchRequired(requiresFullBatch) {
     if (batchValidityMaskEnabled && fullBatchRequired)
@@ -42,7 +41,6 @@ CustomLoss::CustomLoss(ThorImplementation::DynamicExpression lossExpression,
     validateName(this->predictionsName, "predictions input");
     validateName(this->labelsName, "labels input");
     validateName(this->lossName, "loss output");
-    validateName(this->gradientName, "gradient output");
     if (this->predictionsName == this->labelsName)
         throw runtime_error("CustomLoss predictions and labels input names must be distinct.");
 
@@ -50,7 +48,10 @@ CustomLoss::CustomLoss(ThorImplementation::DynamicExpression lossExpression,
     labelsTensor = std::move(labels);
 
     validateExpressionNames(this->lossExpression, this->lossName, "loss");
-    validateExpressionNames(this->gradientExpression, this->gradientName, "gradient");
+    if (this->gradientExpression.has_value()) {
+        validateExpressionNames(
+            this->gradientExpression.value(), ThorImplementation::lossGradientName(this->predictionsName), "gradient");
+    }
 
     Tensor inferredLossTensor = inferLossTensor();
     lossDataType = requestedLossDataType.value_or(inferredLossTensor.getDataType());
@@ -190,7 +191,14 @@ Tensor CustomLoss::inferExpressionTensor(const ThorImplementation::DynamicExpres
 Tensor CustomLoss::inferLossTensor() const { return inferExpressionTensor(lossExpression, lossName, "loss"); }
 
 void CustomLoss::validateGradientTensor() const {
-    Tensor inferredGradientTensor = inferExpressionTensor(gradientExpression, gradientName, "gradient");
+    // A derived gradient is derived here too, so a loss autodiff can't differentiate is reported when it is built.
+    const std::string gradientName = ThorImplementation::lossGradientName(predictionsName);
+    const ThorImplementation::DynamicExpression gradient =
+        gradientExpression.has_value()
+            ? gradientExpression.value()
+            : ThorImplementation::autodiffLossGradientExpression(
+                  lossExpression, {predictionsName}, {{gradientName, predictionsTensor.getDataType()}}, "CustomLoss");
+    Tensor inferredGradientTensor = inferExpressionTensor(gradient, gradientName, "gradient");
     if (inferredGradientTensor.getDataType() != predictionsTensor.getDataType() ||
         inferredGradientTensor.getDimensions() != predictionsTensor.getDimensions()) {
         throw runtime_error("CustomLoss gradient expression output must match predictions. Expected " +
@@ -215,7 +223,6 @@ std::shared_ptr<ThorImplementation::Layer> CustomLoss::stamp(ThorImplementation:
         predictionsName,
         labelsName,
         lossName,
-        gradientName,
         lossDataType,
         lossWeight,
         batchValidityMaskEnabled,
@@ -228,16 +235,16 @@ void CustomLoss::buildSupportLayersAndAddToNetwork() {
     CustomLoss::Builder rawLossBuilder;
     rawLossBuilder.network(*network)
         .lossExpression(lossExpression)
-        .gradientExpression(gradientExpression)
         .predictions(predictionsTensor)
         .labels(labelsTensor)
         .predictionsName(predictionsName)
         .labelsName(labelsName)
         .lossName(lossName)
-        .gradientName(gradientName)
         .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
         .reportsRawLoss();
+    if (gradientExpression.has_value())
+        rawLossBuilder.gradientExpression(gradientExpression.value());
     if (batchValidityMaskEnabled)
         rawLossBuilder.usesBatchValidity();
     if (fullBatchRequired)
@@ -285,7 +292,6 @@ json CustomLoss::architectureJson() const {
     j["predictions_name"] = predictionsName;
     j["labels_name"] = labelsName;
     j["loss_name"] = lossName;
-    j["gradient_name"] = gradientName;
     j["uses_batch_validity"] = batchValidityMaskEnabled;
     j["requires_full_batch"] = fullBatchRequired;
     ThorImplementation::addLossWeightToJson(j, lossWeight);
@@ -296,14 +302,17 @@ json CustomLoss::architectureJson() const {
             "CustomLoss loss expression is not serializable. Construct it from a ThorImplementation::ExpressionDefinition or "
             "DynamicExpression::fromExpressionDefinition(...). Arbitrary DynamicExpression builders cannot be saved.");
     }
-    auto serializedGradientDefinition = gradientExpression.getSerializedDefinition();
-    if (serializedGradientDefinition == nullptr) {
-        throw runtime_error(
-            "CustomLoss gradient expression is not serializable. Construct it from a ThorImplementation::ExpressionDefinition or "
-            "DynamicExpression::fromExpressionDefinition(...). Arbitrary DynamicExpression builders cannot be saved.");
-    }
     j["loss_expression"] = serializedLossDefinition->architectureJson();
-    j["gradient_expression"] = serializedGradientDefinition->architectureJson();
+    // Present exactly when the gradient is supplied rather than derived by autodiff.
+    if (gradientExpression.has_value()) {
+        auto serializedGradientDefinition = gradientExpression.value().getSerializedDefinition();
+        if (serializedGradientDefinition == nullptr) {
+            throw runtime_error(
+                "CustomLoss gradient expression is not serializable. Construct it from a ThorImplementation::ExpressionDefinition "
+                "or DynamicExpression::fromExpressionDefinition(...). Arbitrary DynamicExpression builders cannot be saved.");
+        }
+        j["gradient_expression"] = serializedGradientDefinition->architectureJson();
+    }
     return j;
 }
 
@@ -315,10 +324,9 @@ void CustomLoss::deserialize(const json& j, Network* network) {
 
     THOR_THROW_IF_FALSE(j.at("loss_shape").get<LossShape>() == LossShape::RAW);
 
-    const std::string predictionsName = j.value("predictions_name", std::string("predictions"));
-    const std::string labelsName = j.value("labels_name", std::string("labels"));
-    const std::string lossName = j.value("loss_name", std::string("loss"));
-    const std::string gradientName = j.value("gradient_name", predictionsName + "_grad");
+    const std::string predictionsName = j.at("predictions_name").get<std::string>();
+    const std::string labelsName = j.at("labels_name").get<std::string>();
+    const std::string lossName = j.at("loss_name").get<std::string>();
     if (j.contains("uses_batch_validity_mask"))
         throw runtime_error("CustomLoss field uses_batch_validity_mask is no longer supported; use uses_batch_validity.");
     const bool usesBatchValidity = j.at("uses_batch_validity").get<bool>();
@@ -336,20 +344,23 @@ void CustomLoss::deserialize(const json& j, Network* network) {
         network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
         network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : std::string{},
         network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : std::string{});
-    ThorImplementation::ExpressionDefinition gradientDefinition = ThorImplementation::ExpressionDefinition::deserialize(
-        j.at("gradient_expression"),
-        network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
-        network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : std::string{},
-        network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : std::string{});
+    std::optional<ThorImplementation::DynamicExpression> gradientExpression;
+    if (j.contains("gradient_expression")) {
+        gradientExpression = ThorImplementation::DynamicExpression::fromExpressionDefinition(
+            ThorImplementation::ExpressionDefinition::deserialize(
+                j.at("gradient_expression"),
+                network != nullptr && network->allowUnsafeLoadedCudaKernelSourceCompilation(),
+                network != nullptr ? network->trustedLoadedCudaKernelPublicKey() : std::string{},
+                network != nullptr ? network->trustedLoadedCudaKernelSourceDecryptionKey() : std::string{}));
+    }
 
     CustomLoss customLoss(ThorImplementation::DynamicExpression::fromExpressionDefinition(lossDefinition),
-                          ThorImplementation::DynamicExpression::fromExpressionDefinition(gradientDefinition),
+                          std::move(gradientExpression),
                           predictions,
                           labels,
                           predictionsName,
                           labelsName,
                           lossName,
-                          gradientName,
                           rawLossTensor,
                           j.at("loss_data_type").get<DataType>(),
                           ThorImplementation::lossWeightFromJson(j),

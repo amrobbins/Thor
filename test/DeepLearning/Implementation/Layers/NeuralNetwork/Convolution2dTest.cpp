@@ -870,7 +870,7 @@ TEST(Convolution2d, DirectBackwardConnectionNumerical) {
         convErrorOutput_h.copyFromAsync(convErrorOutput, stream);
 
         EXPECT_TRUE(adamWeights->getWeightsGradient().has_value())
-            << "BR6.3A Convolution2d must keep the Adam weights gradient materialized.";
+            << "Convolution2d must keep the Adam weights gradient materialized.";
         Tensor weightsAfter_h = copyTensorToCpu(conv.getParameter("weights")->getStorage().value(), gradientUpdateStream);
         Tensor weightsM_h = copyTensorToCpu(adamWeights->getOptimizerParameterTensor("m"), gradientUpdateStream);
         Tensor weightsV_h = copyTensorToCpu(adamWeights->getOptimizerParameterTensor("v"), gradientUpdateStream);
@@ -881,7 +881,7 @@ TEST(Convolution2d, DirectBackwardConnectionNumerical) {
         if (hasBias) {
             ASSERT_TRUE(adamBiases != nullptr);
             EXPECT_TRUE(adamBiases->getWeightsGradient().has_value())
-                << "BR6.3A Convolution2d must keep the Adam biases gradient materialized.";
+                << "Convolution2d must keep the Adam biases gradient materialized.";
             biasesAfter_h = copyTensorToCpu(conv.getParameter("biases")->getStorage().value(), gradientUpdateStream);
             biasesM_h = copyTensorToCpu(adamBiases->getOptimizerParameterTensor("m"), gradientUpdateStream);
             biasesV_h = copyTensorToCpu(adamBiases->getOptimizerParameterTensor("v"), gradientUpdateStream);
@@ -1063,7 +1063,7 @@ TEST(Convolution2d, DirectBackwardConnectionNumericalThreePasses) {
             convErrorOutput_h.copyFromAsync(convErrorOutput, stream);
 
             EXPECT_TRUE(adamWeights->getWeightsGradient().has_value())
-                << "BR6.3A Convolution2d must keep the Adam weights gradient materialized.";
+                << "Convolution2d must keep the Adam weights gradient materialized.";
             Tensor weightsAfter_h = copyTensorToCpu(conv.getParameter("weights")->getStorage().value(), gradientUpdateStream);
             Tensor weightsM_h = copyTensorToCpu(adamWeights->getOptimizerParameterTensor("m"), gradientUpdateStream);
             Tensor weightsV_h = copyTensorToCpu(adamWeights->getOptimizerParameterTensor("v"), gradientUpdateStream);
@@ -1074,7 +1074,7 @@ TEST(Convolution2d, DirectBackwardConnectionNumericalThreePasses) {
             if (hasBias) {
                 ASSERT_TRUE(adamBiases != nullptr);
                 EXPECT_TRUE(adamBiases->getWeightsGradient().has_value())
-                    << "BR6.3A Convolution2d must keep the Adam biases gradient materialized.";
+                    << "Convolution2d must keep the Adam biases gradient materialized.";
                 biasesAfter_h = copyTensorToCpu(conv.getParameter("biases")->getStorage().value(), gradientUpdateStream);
                 biasesM_h = copyTensorToCpu(adamBiases->getOptimizerParameterTensor("m"), gradientUpdateStream);
                 biasesV_h = copyTensorToCpu(adamBiases->getOptimizerParameterTensor("v"), gradientUpdateStream);

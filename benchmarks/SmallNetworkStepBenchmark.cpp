@@ -360,9 +360,7 @@ class SmallNetworkRun {
             (void)Thor::Adam::Builder().network(*network).alpha(1.0e-3f).build();
         }
 
-        std::vector<Event> initDone;
-        placed = network->place(config.batch, initDone, /*inferenceOnly=*/false, std::vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
-        for (Event& event : initDone) event.synchronize();
+        placed = network->place(config.batch, /*inferenceOnly=*/false, std::vector<int32_t>{0}, /*forcedNumStampsPerGpu=*/1);
 
         const uint32_t depth = opts.queueDepth;
         placed->preallocateOutputSlots(depth);

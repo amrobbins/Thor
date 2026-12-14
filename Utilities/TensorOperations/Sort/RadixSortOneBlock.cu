@@ -74,7 +74,7 @@ __device__ __forceinline__ uint32_t exchangeSlot(uint32_t place) { return place 
 // digit) are straight lines: a fixed number of loads, all issued before the first is used, and what lies past the
 // pass's warps, bins or chunks is read (it is inside the arrays) and left out of the sum. As loops of one load a
 // step, each waited for, a block of fewer threads than bins lost 0.3 to 0.5 us a pass for every further digit a
-// thread took (1630's times).
+// thread took.
 // The launch bounds hold the kernel to 64 registers, as the pass kernels of RadixSort.cu are held.
 template <typename KeyT, int MaxWarps>
 __global__ void __launch_bounds__(MaxWarps * 32, 1024 / (MaxWarps * 32))

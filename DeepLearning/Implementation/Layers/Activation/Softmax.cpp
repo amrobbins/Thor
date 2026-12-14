@@ -93,7 +93,7 @@ void Softmax::infer(std::optional<Tensor> inputTensor, std::optional<Tensor> out
 
     // Thor's softmax kernel (the probabilities kernel of the cross-entropy losses on logits, without labels): one read,
     // one write, at the memory rate for rows of any length, where cuDNN's falls to 0.55-0.87 TB/s from 32768 classes up
-    // (1692, RTX 5090). The same bits as a cross-entropy loss's probabilities output for the same logits.
+    // (RTX 5090). The same bits as a cross-entropy loss's probabilities output for the same logits.
     const uintptr_t inputAddress = reinterpret_cast<uintptr_t>(inputTensor.value().getMemPtr());
     const uintptr_t outputAddress = reinterpret_cast<uintptr_t>(outputTensor.value().getMemPtr());
     const bool alignedAlike = inputAddress % 16 == outputAddress % 16;  // the kernel's 16-byte vectors (tensors are)

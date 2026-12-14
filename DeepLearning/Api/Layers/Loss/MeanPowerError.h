@@ -7,7 +7,6 @@
 #include "DeepLearning/Api/Layers/Loss/LossShaper.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 #include "DeepLearning/Api/Network/Network.h"
-#include "DeepLearning/Implementation/Layers/Loss/MeanPowerError.h"
 #include <cmath>
 #include <optional>
 
@@ -64,14 +63,12 @@ class MeanPowerError : public Loss {
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,
                                                      Thor::Tensor connectingApiTensor,
                                                      const bool inferenceOnly) const override {
-        // FIXME: How to prune backward then.
-        THOR_THROW_IF_FALSE(initialized);
-        THOR_THROW_IF_FALSE(connectingApiTensor == predictionsTensor || connectingApiTensor == labelsTensor);
-
-        std::shared_ptr<ThorImplementation::MeanPowerError> meanPowerError =
-            std::make_shared<ThorImplementation::MeanPowerError>(lossDataType, exponent);
-
-        return meanPowerError;
+        (void)placement;
+        (void)drivingLayer;
+        (void)drivingApiLayer;
+        (void)connectingApiTensor;
+        (void)inferenceOnly;
+        throw std::runtime_error("MeanPowerError is a compound API loss and should not be stamped directly.");
     }
 
     uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override {

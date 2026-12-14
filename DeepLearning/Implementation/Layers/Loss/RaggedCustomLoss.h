@@ -50,34 +50,20 @@ class RaggedCustomLoss : public Loss {
         SECONDARY_INPUT_BASE = SECONDARY_INPUT,
     };
 
+    // The gradients (of predictions and of each secondary input) are derived by autodiff from the loss expression unless
+    // gradientExpression supplies them: d loss / d input, outputs `<input>_grad` (lossGradientName). Either way they are
+    // scaled by the loss weight and the loss scaling factor here.
     RaggedCustomLoss(DynamicExpression lossExpression,
-                     DynamicExpression gradientExpression,
+                     std::optional<DynamicExpression> gradientExpression,
                      uint64_t batchSize,
                      uint64_t maxTotalValues,
                      std::string predictionsName = "predictions",
                      std::string labelsName = "labels",
                      std::string lossName = "loss",
-                     std::string gradientName = "predictions_grad",
                      DataType lossDataType = DataType::FP32,
                      std::optional<float> lossWeight = std::nullopt,
                      std::optional<std::string> exampleWeightsName = std::nullopt,
-                     std::vector<std::string> secondaryInputNames = {},
-                     std::vector<std::string> secondaryGradientNames = {});
-
-    // Source-compatible one-secondary constructor retained for existing internal consumers.
-    RaggedCustomLoss(DynamicExpression lossExpression,
-                     DynamicExpression gradientExpression,
-                     uint64_t batchSize,
-                     uint64_t maxTotalValues,
-                     std::string predictionsName,
-                     std::string labelsName,
-                     std::string lossName,
-                     std::string gradientName,
-                     DataType lossDataType,
-                     std::optional<float> lossWeight,
-                     std::optional<std::string> exampleWeightsName,
-                     std::optional<std::string> secondaryInputName,
-                     std::optional<std::string> secondaryGradientName);
+                     std::vector<std::string> secondaryInputNames = {});
 
     ~RaggedCustomLoss() override = default;
 
@@ -150,6 +136,14 @@ class RaggedCustomLoss : public Loss {
                                     const std::set<std::string>& expectedOutputNames,
                                     const char* what) const;
     TensorMap buildInputs() const;
+    DynamicExpression weightedLossExpression() const;
+    std::unordered_map<std::string, DataType> gradientDataTypes() const;
+    std::vector<std::string> differentiableInputNames() const;
+    // The weighted, scaled gradients: derived from the weighted loss, or the supplied ones.
+    DynamicExpression weightedGradientExpression() const;
+    // The weighted loss and gradients over the active prefix as one build writing `outputs`, or nullopt when supplied
+    // gradients can't share the loss's graph.
+    std::optional<DynamicExpressionBuild> buildWeightedLossAndGradient(const TensorMap& inputs, const TensorMap& outputs);
     uint64_t elementsPerValue() const;
     uint32_t resolveValidExampleCount(uint32_t validExampleCount) const;
     void recordLogicalBatchCardinality(uint32_t validExampleCount);
@@ -163,19 +157,19 @@ class RaggedCustomLoss : public Loss {
                   Stream stream) override;
 
     DynamicExpression lossExpression;
-    DynamicExpression gradientExpression;
+    std::optional<DynamicExpression> gradientExpression;
     uint64_t batchSize;
     uint64_t maxTotalValues;
     std::string predictionsName;
     std::string labelsName;
     std::string lossName;
-    std::string gradientName;
+    std::string gradientName;  // lossGradientName(predictionsName)
     std::optional<float> lossWeight;
     std::optional<std::string> exampleWeightsName;
 
     struct SecondaryInputState {
         std::string inputName;
-        std::string gradientName;
+        std::string gradientName;  // lossGradientName(inputName)
         std::optional<Tensor> input;
         std::optional<Tensor> errorOutput;
         std::optional<Layer*> previousLayer;
@@ -201,9 +195,17 @@ class RaggedCustomLoss : public Loss {
     std::shared_ptr<StampedExecutionPlan> lossStamped;
     std::function<void(Stream&)> lossPreRunHook;
 
+    // Used in training passes: one plan computes the loss and its gradients in the forward pass, reading the inputs
+    // once. Supplied gradients that can't share the loss's graph run as the gradient plan below, in backward.
+    std::shared_ptr<PreparedDynamicExpression> lossAndGradientPrepared;
+    std::shared_ptr<StampedExecutionPlan> lossAndGradientStamped;
+    std::function<void(Stream&)> lossAndGradientPreRunHook;
+
     std::shared_ptr<PreparedDynamicExpression> gradientPrepared;
     std::shared_ptr<StampedExecutionPlan> gradientStamped;
     std::function<void(Stream&)> gradientPreRunHook;
+
+    bool hasGradientPlan() const { return lossAndGradientStamped != nullptr || gradientStamped != nullptr; }
 };
 
 }  // namespace ThorImplementation

@@ -35,16 +35,16 @@ using InferenceOutputValue = std::variant<ThorImplementation::Tensor, ThorImplem
  */
 class PlacedNetwork {
    public:
-    // Deep-copy the network; steal stamps from caller's lvalue vector
+    // Copies the network (a shallow copy: the API layers are shared with the caller's Network); takes the stamps from
+    // the caller's vector.
     PlacedNetwork(const std::string& networkName, const Network& network, std::vector<ThorImplementation::StampedNetwork>& initialStamps)
         : networkName(networkName), network(network), stampedNetworks(std::exchange(initialStamps, {})) {
-        // FIXME: Make a Network deep copy constructor
         THOR_THROW_IF_FALSE(stampedNetworks.size() >= 1);
     }
 
     ~PlacedNetwork();
 
-    // Deep-copy the network; move the rvalue
+    // Copies the network (shallowly, as above); takes the stamps.
     PlacedNetwork(const Network& network, std::vector<ThorImplementation::StampedNetwork>&& initialStamps)
         : network(network), stampedNetworks(std::move(initialStamps)) {
         THOR_THROW_IF_FALSE(stampedNetworks.size() >= 1);

@@ -152,7 +152,6 @@ uint64_t allocateApiTensorOriginalIdForClone(const json& tensorJson) {
 }
 
 void rewriteApiTensorIdsForClone(json& value,
-                                 const std::set<uint64_t>& cloneGraphTensorOriginalIds,
                                  const std::map<uint64_t, uint64_t>& sourceOriginalIdBySerializedTensorId,
                                  const std::set<uint64_t>& clonedLayerOutputOriginalIds,
                                  std::map<uint64_t, uint64_t>& destinationOriginalIdBySourceOriginalId,
@@ -167,19 +166,13 @@ void rewriteApiTensorIdsForClone(json& value,
         // canonicalize the serialized id back to the source tensor's originalId
         // before consulting destinationOriginalIdBySourceOriginalId.
         auto sourceOriginalIt = sourceOriginalIdBySerializedTensorId.find(serializedTensorId);
-        uint64_t sourceOriginalId = 0;
-        if (sourceOriginalIt != sourceOriginalIdBySerializedTensorId.end()) {
-            sourceOriginalId = sourceOriginalIt->second;
-        } else if (cloneGraphTensorOriginalIds.count(serializedTensorId) != 0) {
-            // Be tolerant of older/manual layer JSON that stored the API tensor
-            // originalId directly instead of Tensor::architectureJson()'s live id.
-            sourceOriginalId = serializedTensorId;
-        } else {
+        if (sourceOriginalIt == sourceOriginalIdBySerializedTensorId.end()) {
             // Some layer JSON contains non-API tensor-shaped metadata, such as
             // saved parameter storage descriptors.  Only rewrite tensors that
             // are part of the source API subgraph being cloned.
             return;
         }
+        const uint64_t sourceOriginalId = sourceOriginalIt->second;
 
         auto mappedIt = destinationOriginalIdBySourceOriginalId.find(sourceOriginalId);
         if (mappedIt == destinationOriginalIdBySourceOriginalId.end()) {
@@ -198,7 +191,6 @@ void rewriteApiTensorIdsForClone(json& value,
     if (value.is_object()) {
         for (auto it = value.begin(); it != value.end(); ++it) {
             rewriteApiTensorIdsForClone(it.value(),
-                                        cloneGraphTensorOriginalIds,
                                         sourceOriginalIdBySerializedTensorId,
                                         clonedLayerOutputOriginalIds,
                                         destinationOriginalIdBySourceOriginalId,
@@ -210,7 +202,6 @@ void rewriteApiTensorIdsForClone(json& value,
     if (value.is_array()) {
         for (json& element : value) {
             rewriteApiTensorIdsForClone(element,
-                                        cloneGraphTensorOriginalIds,
                                         sourceOriginalIdBySerializedTensorId,
                                         clonedLayerOutputOriginalIds,
                                         destinationOriginalIdBySourceOriginalId,
@@ -545,11 +536,7 @@ ApiSubgraphCloneResult Network::cloneSubgraphInto(const Network& sourceNetworkCo
         collectUpstream(outputTensor);
     }
 
-    std::set<uint64_t> cloneGraphTensorOriginalIds;
-    auto rememberCloneGraphTensor = [&](const Tensor& tensor) {
-        cloneGraphTensorOriginalIds.insert(tensor.getOriginalId());
-        rememberSourceCloneGraphTensor(tensor);
-    };
+    auto rememberCloneGraphTensor = [&](const Tensor& tensor) { rememberSourceCloneGraphTensor(tensor); };
     for (const auto& [sourceOriginalId, _] : initialRemap.entriesBySourceOriginalId()) {
         Tensor sourceTensor = sourceNetwork.resolveApiTensorByOriginalId(sourceOriginalId);
         rememberCloneGraphTensor(sourceTensor);
@@ -596,7 +583,6 @@ ApiSubgraphCloneResult Network::cloneSubgraphInto(const Network& sourceNetworkCo
         }
         prefixLayerNamesForClone(layerJson, options.namePrefix);
         rewriteApiTensorIdsForClone(layerJson,
-                                    cloneGraphTensorOriginalIds,
                                     sourceOriginalIdBySerializedTensorId,
                                     clonedLayerOutputOriginalIds,
                                     destinationOriginalIdBySourceOriginalId,
@@ -647,7 +633,7 @@ ApiSubgraphCloneResult Network::cloneSubgraphInto(const Network& sourceNetworkCo
 
     this->rebuildApiGraphIndexes(options.inferenceOnly);
 
-    // 1170: a composed network tunes its reductions at the deepest depth set on any network it was cloned from.
+    // A composed network tunes its reductions at the deepest depth set on any network it was cloned from.
     if (const auto sourceDepth = sourceNetworkConst.reductionTuningDepth) {
         if (!reductionTuningDepth || ThorImplementation::reductionTuningDepthRank(*sourceDepth) >
                                          ThorImplementation::reductionTuningDepthRank(*reductionTuningDepth)) {
@@ -789,8 +775,8 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
     for (uint64_t ordinal = 0; ordinal < allLayersInNetworkList.size(); ++ordinal)
         layerOrdinalById[allLayersInNetworkList[ordinal]->getId()] = ordinal;
 
-    // FIXME: check for non-first instance to use shared weights
-    // FIXME: support other gpus
+    // Every stamp is costed as a first instance, with its own weights: multiple stamps sharing weights, and other GPUs,
+    // are not supported yet.
     firstInstanceBytes = computeFirstInstanceMemRequirements(batchSize, TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum));
     nonFirstInstanceBytes = computeNonFirstInstanceMemRequirements(batchSize, TensorPlacement(TensorPlacement::MemDevices::GPU, gpuNum));
     stampedNetwork.bytesRequired = firstInstanceBytes;
@@ -840,7 +826,7 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
     THOR_THROW_IF_FALSE(gradientUpdateStreamPool->getDeviceNum() == gpuNum);
     stampedNetwork.gradientUpdateStreamPool = gradientUpdateStreamPool;
     try {
-        // FIXME: need to throw GPU_OUT_OF_MEMORY when stamping and run out of memory
+        // Running out of device memory while stamping throws from the allocation (there is no GPU_OUT_OF_MEMORY status).
 
         for (const shared_ptr<Layer>& layer : network) {
             if (layer != nullptr) {
@@ -861,19 +847,6 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
                     THOR_THROW_IF_FALSE(loadingLayer != nullptr);
                     requirements |= loadingLayer->getRaggedPartitionRequirementForPlacement(
                         logicalPartitionToken, inferenceOnly);
-                    // Pre-RP7 archives may contain the former hidden offsets
-                    // NetworkOutput. Keep those archives executable by treating
-                    // that compatibility layer as an explicit DEVICE_OFFSETS
-                    // consumer; new graphs never create it.
-                    if (auto legacyOutput = std::dynamic_pointer_cast<NetworkOutput>(loadingLayer)) {
-                        for (const auto& [outputName, outputRecord] : raggedNetworkOutputs) {
-                            (void)outputName;
-                            if (outputRecord.legacyOffsetsOutputName.has_value() &&
-                                outputRecord.legacyOffsetsOutputName.value() == legacyOutput->getName()) {
-                                requirements |= ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
-                            }
-                        }
-                    }
                 }
             }
             return requirements;
@@ -1064,7 +1037,7 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
             stampLayer(inputTensor.value(), layer, gpuNum, batchSize, stampedNetwork, inferenceOnly);
         }
 
-        // RP6B production closure: verify that requirement aggregation and the
+        // Verify that requirement aggregation and the
         // concrete hidden-input registry agree before compilation. This catches
         // accidental reintroduction of unconditional offsets/scalar allocation
         // and guarantees managed partition inputs remain outside the public API.
@@ -1181,15 +1154,9 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
                     }
                 }
                 vector<Event> layerEvents = trainableLayer->initialize(implementationTrainableLayer, true, nullptr, std::nullopt);
-                stampedNetwork.initializationDoneEvents.insert(stampedNetwork.initializationDoneEvents.end(),
-                                                               layerEvents.begin(),
-                                                               layerEvents.end());
                 initDoneEvents.insert(initDoneEvents.end(), make_move_iterator(layerEvents.begin()), make_move_iterator(layerEvents.end()));
             } else {
                 vector<Event> layerEvents = layer->initialize(implementationLayer);
-                stampedNetwork.initializationDoneEvents.insert(stampedNetwork.initializationDoneEvents.end(),
-                                                               layerEvents.begin(),
-                                                               layerEvents.end());
                 initDoneEvents.insert(initDoneEvents.end(), make_move_iterator(layerEvents.begin()), make_move_iterator(layerEvents.end()));
             }
         }
@@ -1263,7 +1230,6 @@ Network::StatusCode Network::connect(bool inferenceOnly) {
 }
 
 shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
-                                         vector<Event> &initDoneEvents,
                                          bool inferenceOnly,
                                          vector<int32_t> forcedDevices,
                                          uint32_t forcedNumStampsPerGpu,
@@ -1288,8 +1254,7 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
     const bool initializeOptimizersAsNew =
         !inferenceOnly && (optimizerResetPending || !optimizerResetLayerIds.empty());
 
-    // FIXME: multiple stamps, multiple gpus
-    // FIXME: smart placement and stamping
+    // One stamp on GPU 0: multiple stamps and multiple GPUs, and choosing a placement for them, are not supported yet.
     THOR_THROW_IF_FALSE(forcedNumStampsPerGpu == 0 || forcedNumStampsPerGpu == 1);
     vector<int32_t> gpu0 = {0};
     THOR_THROW_IF_FALSE(forcedDevices == gpu0 || forcedDevices.empty());
@@ -1332,17 +1297,24 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
         markOptimizersToInitializeAsNew();
     }
 
+    // The initializers run on upload streams that a batch's processing does not wait on, so placement waits for them
+    // before it returns: a caller can never read a parameter before it is written.
+    vector<Event> initDoneEvents;
+    auto waitForInitialization = [&initDoneEvents]() {
+        for (Event &event : initDoneEvents)
+            event.synchronize();
+        initDoneEvents.clear();
+    };
     try {
-        // 1170: every reduction stamped by this placement (expressions, losses, metrics, optimizers) autotunes at the
+        // Every reduction stamped by this placement (expressions, losses, metrics, optimizers) autotunes at the
         // network's depth. The scope is thread-local, so concurrent placements of different networks do not mix.
         ThorImplementation::ScopedReductionTuningDepth reductionTuningScope(getReductionTuningDepth());
-        // FIXME: pull preOptimize into initialize
+        // Every device is pre-optimized before any stamp is made.
         for (uint32_t i = 0; i < devices.size(); ++i) {
             preOptimize(devices[i], batchSize);
         }
         for (uint32_t i = 0; i < devices.size(); ++i) {
             for (uint32_t j = 0; j < numStampsPerDevice[i]; ++j) {
-                // FIXME: need to propagate inferenceOnly from here through to the API layer to the implementation layer
                 StatusCode statusCode = stampNetwork(devices[i],
                                                      initDoneEvents,
                                                      batchSize,
@@ -1355,6 +1327,7 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
             }
         }
 
+        waitForInitialization();
         for (ThorImplementation::StampedNetwork &stampedNetwork : stampedNetworks)
             stampedNetwork.reportStreamScratch("network=" + networkName);
 
@@ -1364,6 +1337,11 @@ shared_ptr<PlacedNetwork> Network::place(uint32_t batchSize,
         }
         return placedNetwork;
     } catch (...) {
+        // The stamps are freed after this; let initialization already queued on their memory finish first.
+        try {
+            waitForInitialization();
+        } catch (...) {
+        }
         if (initializeOptimizersAsNew) {
             clearOptimizersInitializeAsNew();
         }
@@ -1586,24 +1564,6 @@ void Network::registerRaggedNetworkOutput(const std::string& name,
     record.name = name;
     record.valuesOutputName = valuesOutputName;
     record.raggedTensor = raggedTensor;
-
-    // Pre-RP7 boundaries encoded the row-partition token through a second
-    // NetworkOutput. That compatibility output consumes the logical partition
-    // token, while the loading-layer index is derived/lazy during deserialization.
-    // Discover the input relationship directly from the authoritative layer list.
-    for (const std::shared_ptr<Layer>& layer : allLayersInNetworkList) {
-        const std::shared_ptr<NetworkOutput> candidate = std::dynamic_pointer_cast<NetworkOutput>(layer);
-        if (candidate == nullptr || !candidate->getFeatureInput().has_value()) continue;
-        // An old offsets NetworkOutput may carry the archived partition as its
-        // output tensor; earlier writers also used the input tensor directly.
-        const bool ownsToken = candidate->getFeatureInput().value() == raggedTensor.getRowPartitionToken() ||
-            (candidate->getFeatureOutput().has_value() &&
-             candidate->getFeatureOutput().value() == raggedTensor.getRowPartitionToken());
-        if (!ownsToken) continue;
-        if (candidate->getName() == valuesOutputName) continue;
-        THOR_THROW_IF_FALSE(!record.legacyOffsetsOutputName.has_value());
-        record.legacyOffsetsOutputName = candidate->getName();
-    }
     raggedNetworkOutputs[name] = std::move(record);
 }
 
@@ -1630,7 +1590,7 @@ std::vector<std::string> Network::getExternalNetworkOutputNames() const {
 }
 
 void Network::appendRaggedNetworkBoundaryJson(json& modelJson) const {
-    // RP7 serializes logical boundary topology without public offsets component
+    // Serializes logical boundary topology without public offsets component
     // names. The graph-local row-partition token is still referenced by tensor id
     // so existing API layer schemas can reconstruct their structural edges; it is
     // a non-executing token, not a physical offsets promise.
@@ -1638,10 +1598,7 @@ void Network::appendRaggedNetworkBoundaryJson(json& modelJson) const {
         modelJson["ragged_network_inputs"] = json::array();
         for (const auto& [name, record] : raggedNetworkInputs) {
             (void)name;
-            // These version strings describe the RP7 boundary grammar, not a
-            // fixed versus neutral execution mode. Historical JSON is parsed
-            // into the same logical tensor irrespective of its old version.
-            json entry{{"version", "1.3.0"},
+            json entry{{"version", "1.0.0"},
                        {"name", record.name},
                        {"values_input_name", record.valuesInputName},
                        {"values_tensor_id", record.raggedTensor.getValues().getId()}};
@@ -1660,8 +1617,7 @@ void Network::appendRaggedNetworkBoundaryJson(json& modelJson) const {
         modelJson["ragged_network_outputs"] = json::array();
         for (const auto& [name, record] : raggedNetworkOutputs) {
             (void)name;
-            // Schema version identifies the partition-token grammar only.
-            json entry{{"version", "1.2.0"},
+            json entry{{"version", "1.0.0"},
                        {"name", record.name},
                        {"values_output_name", record.valuesOutputName},
                        {"values_tensor_id", record.raggedTensor.getValues().getId()},
@@ -1669,6 +1625,79 @@ void Network::appendRaggedNetworkBoundaryJson(json& modelJson) const {
             if (record.raggedTensor.hasMaxValuesPerRow())
                 entry["max_values_per_row"] = record.raggedTensor.getMaxValuesPerRow();
             modelJson["ragged_network_outputs"].push_back(std::move(entry));
+        }
+    }
+}
+
+void Network::restoreRaggedNetworkBoundaries(const json& modelJson) {
+    // The values NetworkInputs/NetworkOutputs and partition tokens are already loaded with their logical
+    // [M, ...] and [1] dimensions; these records only re-establish which of them form each ragged boundary.
+    raggedNetworkInputs.clear();
+    if (modelJson.contains("ragged_network_inputs")) {
+        const json& raggedInputs = modelJson.at("ragged_network_inputs");
+        if (!raggedInputs.is_array()) {
+            throw runtime_error("\"ragged_network_inputs\" is not a JSON array");
+        }
+        // Partition owners first, then the inputs that share an owner's partition.
+        auto loadRaggedInput = [this](const json& raggedInputJson, bool sharedPartition) {
+            const string version = raggedInputJson.at("version").get<string>();
+            if (version != "1.0.0") {
+                throw runtime_error("Unsupported ragged_network_inputs version: " + version);
+            }
+            const bool hasPartitionSource = raggedInputJson.contains("partition_input_name");
+            if (hasPartitionSource != sharedPartition) return;
+            const string name = raggedInputJson.at("name").get<string>();
+            const string valuesInputName = raggedInputJson.at("values_input_name").get<string>();
+            Tensor values = getApiTensorByOriginalId(raggedInputJson.at("values_tensor_id").get<uint64_t>());
+            if (hasPartitionSource) {
+                const string partitionInputName = raggedInputJson.at("partition_input_name").get<string>();
+                auto sourceIt = raggedNetworkInputs.find(partitionInputName);
+                if (sourceIt == raggedNetworkInputs.end()) {
+                    throw runtime_error("Shared ragged input '" + name + "' references missing partition input '" +
+                                        partitionInputName + "'.");
+                }
+                registerRaggedNetworkInput(name, sourceIt->second.raggedTensor.withValues(values), valuesInputName, partitionInputName);
+                return;
+            }
+            Tensor partitionToken = getApiTensorByOriginalId(raggedInputJson.at("row_partition_token_tensor_id").get<uint64_t>());
+            if (!raggedInputJson.contains("max_values_per_row")) {
+                throw runtime_error("Ragged input '" + name + "' has no max_values_per_row");
+            }
+            const uint64_t m = raggedInputJson.at("max_values_per_row").get<uint64_t>();
+            if (values.getDimensions().empty() || values.getDimensions().front() != m) {
+                throw runtime_error("Ragged input '" + name + "' semantic M does not match its logical values tensor");
+            }
+            registerRaggedNetworkInput(name, RaggedTensor::logical(values, partitionToken, m), valuesInputName);
+        };
+        for (const json& raggedInputJson : raggedInputs) loadRaggedInput(raggedInputJson, /*sharedPartition=*/false);
+        for (const json& raggedInputJson : raggedInputs) loadRaggedInput(raggedInputJson, /*sharedPartition=*/true);
+    }
+
+    raggedNetworkOutputs.clear();
+    if (modelJson.contains("ragged_network_outputs")) {
+        const json& raggedOutputs = modelJson.at("ragged_network_outputs");
+        if (!raggedOutputs.is_array()) {
+            throw runtime_error("\"ragged_network_outputs\" is not a JSON array");
+        }
+        for (const json& raggedOutputJson : raggedOutputs) {
+            const string version = raggedOutputJson.at("version").get<string>();
+            if (version != "1.0.0") {
+                throw runtime_error("Unsupported ragged_network_outputs version: " + version);
+            }
+            const string name = raggedOutputJson.at("name").get<string>();
+            const string valuesOutputName = raggedOutputJson.at("values_output_name").get<string>();
+            Tensor values = getApiTensorByOriginalId(raggedOutputJson.at("values_tensor_id").get<uint64_t>());
+            Tensor partitionToken =
+                getApiTensorByOriginalId(raggedOutputJson.at("row_partition_token_tensor_id").get<uint64_t>());
+            if (values.getDimensions().empty()) {
+                throw runtime_error("Ragged output '" + name + "' has no logical values dimensions");
+            }
+            RaggedTensor raggedTensor = RaggedTensor::logical(values, partitionToken, values.getDimensions().front());
+            if (raggedOutputJson.contains("max_values_per_row") &&
+                raggedOutputJson.at("max_values_per_row").get<uint64_t>() != raggedTensor.getMaxValuesPerRow()) {
+                throw runtime_error("Ragged output '" + name + "' semantic M does not match its logical values tensor");
+            }
+            registerRaggedNetworkOutput(name, raggedTensor, valuesOutputName);
         }
     }
 }
@@ -1736,198 +1765,6 @@ std::string Network::cudaKernelSourceInfoJsonString() const {
     return ThorImplementation::cudaKernelSourceInspectionListToJson(cudaKernelSourceInfo()).dump(4);
 }
 
-// This index is for load-time source ownership only. Historical boundary
-// declarations can supply a trustworthy semantic per-row M even though the
-// nested NetworkInput tensors were saved with a physical [B*M,...] shape.
-// Identify those source tensor IDs before deserializing any API layers.
-std::optional<std::vector<uint64_t>> Network::logicalBoundaryDimensionsOnLoad(uint64_t originalTensorId) const {
-    const auto found = loadingLogicalBoundaryDimensions_.find(originalTensorId);
-    if (found == loadingLogicalBoundaryDimensions_.end()) return std::nullopt;
-    return found->second;
-}
-
-Tensor Network::deserializeBoundarySourceTensor(const json& tensorJson) const {
-    Tensor restored = Tensor::deserialize(tensorJson);
-    if (auto logical = logicalBoundaryDimensionsOnLoad(restored.getOriginalId())) {
-        restored.dimensions = *logical;  // Network owns the archived source reconstruction.
-    }
-    return restored;
-}
-
-void Network::indexRaggedBoundarySourceGeometry(const json& modelJson) {
-    loadingLogicalBoundaryDimensions_.clear();
-    if (!modelJson.contains("ragged_network_inputs") && !modelJson.contains("ragged_network_outputs")) return;
-
-    const json& layers = modelJson.at("layers");
-    std::map<std::string, const json*> inputsByName;
-    std::map<std::string, const json*> outputsByName;
-    std::map<uint64_t, const json*> inputsByOutputId;
-    for (const json& layer : layers) {
-        const std::string type = layer.value("layer_type", std::string{});
-        if (type != "network_input" && type != "network_output") continue;
-        const std::string name = layer.at("name").get<std::string>();
-        if (type == "network_input") {
-            if (!inputsByName.emplace(name, &layer).second)
-                throw std::runtime_error("Duplicate archived NetworkInput name: " + name);
-            const uint64_t id = layer.at("feature_output").at("id").get<uint64_t>();
-            // A pass-through NetworkInput names an already-owned API tensor.
-            // Multiple member-scoped aliases may legitimately share its ID;
-            // only real sources are candidates for boundary token ownership.
-            if (layer.contains("pass_through_source")) {
-                const uint64_t sourceId = layer.at("pass_through_source").at("id").get<uint64_t>();
-                if (id != sourceId ||
-                    layer.at("feature_input").at("id").get<uint64_t>() != sourceId)
-                    throw std::runtime_error("Invalid archived pass-through NetworkInput tensor alias: " + name);
-                continue;
-            }
-            if (!inputsByOutputId.emplace(id, &layer).second)
-                throw std::runtime_error("Duplicate archived NetworkInput tensor ID");
-        } else {
-            if (!outputsByName.emplace(name, &layer).second)
-                throw std::runtime_error("Duplicate archived NetworkOutput name: " + name);
-        }
-    }
-    auto recordDimensions = [this](uint64_t tensorId, const std::vector<uint64_t>& dimensions) {
-        if (dimensions.empty() || std::any_of(dimensions.begin(), dimensions.end(), [](uint64_t v) { return v == 0; }))
-            throw std::runtime_error("Ragged boundary has invalid semantic dimensions");
-        const auto [it, inserted] = loadingLogicalBoundaryDimensions_.emplace(tensorId, dimensions);
-        if (!inserted && it->second != dimensions)
-            throw std::runtime_error("Conflicting logical dimensions for archived ragged tensor ID " + std::to_string(tensorId));
-    };
-    auto sourceLayer = [](const std::map<std::string, const json*>& byName, const std::string& name,
-                          const char* kind) -> const json& {
-        auto it = byName.find(name);
-        if (it == byName.end()) throw std::runtime_error(std::string("Ragged boundary missing archived ") + kind + " '" + name + "'");
-        return *it->second;
-    };
-    auto logicalDimensions = [](const json& layer, uint64_t M) {
-        const auto archived = layer.at("feature_output").at("dimensions").get<std::vector<uint64_t>>();
-        if (archived.empty()) throw std::runtime_error("Ragged values source has no trailing dimensions");
-        std::vector<uint64_t> logical = archived;
-        logical.front() = M;
-        return logical;
-    };
-    auto markSource = [&](const json& layer, uint64_t archivedOutputId, const std::vector<uint64_t>& logical) {
-        if (layer.at("feature_output").at("id").get<uint64_t>() != archivedOutputId)
-            throw std::runtime_error("Ragged boundary references the wrong original source tensor ID");
-        if (layer.contains("pass_through_source"))
-            throw std::runtime_error("Ragged boundary source unexpectedly aliases another NetworkInput");
-        if (layer.at("feature_input").at("dimensions").get<std::vector<uint64_t>>() !=
-                layer.at("feature_output").at("dimensions").get<std::vector<uint64_t>>() ||
-            layer.at("dimensions").get<std::vector<uint64_t>>() !=
-                layer.at("feature_output").at("dimensions").get<std::vector<uint64_t>>() ||
-            layer.at("feature_input").at("data_type") != layer.at("feature_output").at("data_type") ||
-            layer.at("data_type") != layer.at("feature_output").at("data_type"))
-            throw std::runtime_error("Inconsistent archived ragged NetworkInput source");
-        recordDimensions(layer.at("feature_input").at("id").get<uint64_t>(), logical);
-        recordDimensions(archivedOutputId, logical);
-    };
-
-    std::map<std::string, const json*> boundaries;
-    std::map<uint64_t, uint64_t> MByCanonicalTokenId;
-    if (modelJson.contains("ragged_network_inputs")) {
-        const json& entries = modelJson.at("ragged_network_inputs");
-        if (!entries.is_array()) throw std::runtime_error("ragged_network_inputs must be an array");
-        for (const json& entry : entries) {
-            const std::string name = entry.at("name").get<std::string>();
-            if (!boundaries.emplace(name, &entry).second)
-                throw std::runtime_error("Duplicate archived ragged boundary: " + name);
-        }
-    }
-    std::map<std::string, uint64_t> MByBoundary;
-    std::set<std::string> resolving;
-    std::function<uint64_t(const std::string&)> resolveM = [&](const std::string& name) -> uint64_t {
-        if (auto known = MByBoundary.find(name); known != MByBoundary.end()) return known->second;
-        auto it = boundaries.find(name);
-        if (it == boundaries.end()) throw std::runtime_error("Missing shared ragged partition owner: " + name);
-        if (!resolving.insert(name).second) throw std::runtime_error("Cycle in shared ragged partition ownership: " + name);
-        const json& entry = *it->second;
-        uint64_t M = 0;
-        if (entry.contains("partition_input_name")) {
-            M = resolveM(entry.at("partition_input_name").get<std::string>());
-            if (entry.contains("max_values_per_row") && entry.at("max_values_per_row").get<uint64_t>() != M)
-                throw std::runtime_error("Shared ragged boundary disagrees with canonical semantic M: " + name);
-        } else {
-            if (!entry.contains("max_values_per_row"))
-                throw std::runtime_error("Unrecoverable historical ragged boundary '" + name +
-                    "': no independently serialized semantic max_values_per_row (M)");
-            M = entry.at("max_values_per_row").get<uint64_t>();
-        }
-        if (M == 0) throw std::runtime_error("Invalid semantic M for ragged boundary: " + name);
-        resolving.erase(name);
-        MByBoundary[name] = M;
-        return M;
-    };
-    for (const auto& [name, entry] : boundaries) {
-        const uint64_t M = resolveM(name);
-        const std::string valuesName = entry->at("values_input_name").get<std::string>();
-        const uint64_t valuesId = entry->at("values_tensor_id").get<uint64_t>();
-        const json& valuesLayer = sourceLayer(inputsByName, valuesName, "values NetworkInput");
-        markSource(valuesLayer, valuesId, logicalDimensions(valuesLayer, M));
-        if (!entry->contains("partition_input_name")) {
-            const bool token = entry->contains("row_partition_token_tensor_id");
-            const uint64_t tokenId = entry->at(token ? "row_partition_token_tensor_id" : "offsets_tensor_id").get<uint64_t>();
-            auto tokenSource = inputsByOutputId.find(tokenId);
-            if (tokenSource == inputsByOutputId.end())
-                throw std::runtime_error("Missing archived row-partition token source for " + name);
-            const json& tokenLayer = *tokenSource->second;
-            const auto archived = tokenLayer.at("feature_output").at("dimensions").get<std::vector<uint64_t>>();
-            if (archived.size() != 1)
-                throw std::runtime_error("Invalid archived row-partition token rank for " + name);
-            markSource(tokenLayer, tokenId, {1});
-            MByCanonicalTokenId[tokenId] = M;
-        }
-    }
-
-    // The external logical output may have been saved as a packed NetworkOutput
-    // too. Output semantic M is either explicit or inherited from its already
-    // identified source tensor. Never derive it from archived B or total capacity.
-    if (modelJson.contains("ragged_network_outputs")) {
-        const json& entries = modelJson.at("ragged_network_outputs");
-        if (!entries.is_array()) throw std::runtime_error("ragged_network_outputs must be an array");
-        for (const json& entry : entries) {
-            const std::string name = entry.at("name").get<std::string>();
-            const std::string outputName = entry.at("values_output_name").get<std::string>();
-            const json& layer = sourceLayer(outputsByName, outputName, "values NetworkOutput");
-            const uint64_t id = entry.at("values_tensor_id").get<uint64_t>();
-            if (layer.at("feature_output").at("id").get<uint64_t>() != id)
-                throw std::runtime_error("Ragged output has inconsistent original tensor ID: " + name);
-            const uint64_t inputId = layer.at("feature_input").at("id").get<uint64_t>();
-            const auto inherited = logicalBoundaryDimensionsOnLoad(inputId);
-            uint64_t M = 0;
-            if (entry.contains("max_values_per_row")) M = entry.at("max_values_per_row").get<uint64_t>();
-            else if (inherited.has_value()) M = inherited->at(0);
-            else {
-                uint64_t canonicalTokenId = 0;
-                if (entry.contains("row_partition_token_tensor_id")) {
-                    canonicalTokenId = entry.at("row_partition_token_tensor_id").get<uint64_t>();
-                } else if (entry.contains("offsets_output_name")) {
-                    const json& offsetsLayer = sourceLayer(outputsByName,
-                        entry.at("offsets_output_name").get<std::string>(), "offsets NetworkOutput");
-                    canonicalTokenId = offsetsLayer.at("feature_input").at("id").get<uint64_t>();
-                }
-                if (auto tokenIt = MByCanonicalTokenId.find(canonicalTokenId); tokenIt != MByCanonicalTokenId.end())
-                    M = tokenIt->second;
-            }
-            if (M == 0) throw std::runtime_error("Unrecoverable historical ragged output '" + name +
-                "': no independently recoverable semantic M");
-            if (M == 0 || (inherited.has_value() && inherited->at(0) != M))
-                throw std::runtime_error("Ragged output disagrees with the logical source M: " + name);
-            recordDimensions(id, logicalDimensions(layer, M));
-            // Pre-RP7 archives materialized an obsolete offsets NetworkOutput.
-            // Its original tensor ID remains an alias of the canonical token.
-            if (entry.contains("offsets_output_name")) {
-                const json& offsetsLayer = sourceLayer(outputsByName,
-                    entry.at("offsets_output_name").get<std::string>(), "offsets NetworkOutput");
-                const uint64_t offsetsId = entry.at("offsets_tensor_id").get<uint64_t>();
-                if (offsetsLayer.at("feature_output").at("id").get<uint64_t>() != offsetsId)
-                    throw std::runtime_error("Ragged output has inconsistent offsets tensor ID: " + name);
-                recordDimensions(offsetsId, {1});
-            }
-        }
-    }
-}
-
 void Network::load(const string &directory) { load(directory, false, "", ""); }
 
 void Network::load(const string &directory, bool allowUnsafeLoadedCudaKernelSource) { load(directory, allowUnsafeLoadedCudaKernelSource, "", ""); }
@@ -1965,11 +1802,8 @@ void Network::load(const string &directory,
     if (!layers.is_array()) {
         throw runtime_error("\"layers\" is not a JSON array");
     }
-    // Resolve semantic boundary ownership before importing any NetworkInput or
-    // NetworkOutput JSON; later layers must see [M,...] and a [1] token.
-    indexRaggedBoundarySourceGeometry(modelJson);
     if (modelJson.contains("default_optimizer"))
-        defaultOptimizer = Optimizer::deserialize(archiveReader, modelJson["default_optimizer"], this);
+        defaultOptimizer = Optimizer::deserialize(archiveReader, modelJson["default_optimizer"]);
 
     const size_t firstLoadedLayerIndex = allLayersInNetworkList.size();
     for (const json &layerJson : layers) {
@@ -1994,105 +1828,7 @@ void Network::load(const string &directory,
     }
     loadedFromArchive = true;
 
-    raggedNetworkInputs.clear();
-    if (modelJson.contains("ragged_network_inputs")) {
-        const json raggedInputs = modelJson["ragged_network_inputs"];
-        if (!raggedInputs.is_array()) {
-            throw runtime_error("\"ragged_network_inputs\" is not a JSON array");
-        }
-        auto loadRaggedInput = [this](const json& raggedInputJson, bool sharedPartition) {
-            const string raggedInputVersion = raggedInputJson.at("version").get<string>();
-            if (raggedInputVersion != "1.0.0" && raggedInputVersion != "1.1.0" &&
-                raggedInputVersion != "1.2.0" && raggedInputVersion != "1.3.0" &&
-                raggedInputVersion != "1.4.0") {
-                throw runtime_error("Unsupported ragged_network_inputs version: " + raggedInputVersion);
-            }
-            const bool hasPartitionSource = raggedInputJson.contains("partition_input_name");
-            if (hasPartitionSource != sharedPartition) return;
-            const string name = raggedInputJson.at("name").get<string>();
-            const string valuesInputName = raggedInputJson.at("values_input_name").get<string>();
-            const uint64_t valuesTensorId = raggedInputJson.at("values_tensor_id").get<uint64_t>();
-            Tensor values = getApiTensorByOriginalId(valuesTensorId);
-            if (hasPartitionSource) {
-                const string partitionInputName = raggedInputJson.at("partition_input_name").get<string>();
-                auto sourceIt = raggedNetworkInputs.find(partitionInputName);
-                if (sourceIt == raggedNetworkInputs.end()) {
-                    throw runtime_error("Shared ragged input '" + name + "' references missing partition input '" +
-                                        partitionInputName + "'.");
-                }
-                // Old geometry_mode was a writer-side marker, not model state.
-                // Shared partition identity is resolved from the canonical owner.
-                RaggedTensor raggedTensor = sourceIt->second.raggedTensor.withValues(values);
-                registerRaggedNetworkInput(name, raggedTensor, valuesInputName, partitionInputName);
-            } else {
-                // Both version strings use the same RP7 partition-token grammar.
-                // Neither selects an execution-time batch geometry.
-                const bool rp7Boundary = raggedInputVersion == "1.3.0" || raggedInputVersion == "1.4.0";
-                const uint64_t partitionTokenTensorId = rp7Boundary
-                    ? raggedInputJson.at("row_partition_token_tensor_id").get<uint64_t>()
-                    : raggedInputJson.at("offsets_tensor_id").get<uint64_t>();
-                Tensor partitionToken = getApiTensorByOriginalId(partitionTokenTensorId);
-                // Old versions are alternate syntaxes, never fixed model modes.
-                // Source tensor dimensions were normalized before any layer load.
-                if (!raggedInputJson.contains("max_values_per_row")) {
-                    throw runtime_error("Unrecoverable historical ragged input: missing semantic M");
-                }
-                RaggedTensor raggedTensor = RaggedTensor::logical(
-                    values, partitionToken, raggedInputJson.at("max_values_per_row").get<uint64_t>());
-                // For pre-RP7 archives partitionToken is the old public .offsets
-                // NetworkInput. registerRaggedNetworkInput discovers its owning input layer and
-                // treats it as a topology token; placement deliberately does not stamp it.
-                registerRaggedNetworkInput(name, raggedTensor, valuesInputName);
-            }
-        };
-        for (const json& raggedInputJson : raggedInputs) loadRaggedInput(raggedInputJson, /*sharedPartition=*/false);
-        for (const json& raggedInputJson : raggedInputs) loadRaggedInput(raggedInputJson, /*sharedPartition=*/true);
-    }
-
-    raggedNetworkOutputs.clear();
-    if (modelJson.contains("ragged_network_outputs")) {
-        const json raggedOutputs = modelJson["ragged_network_outputs"];
-        if (!raggedOutputs.is_array()) {
-            throw runtime_error("\"ragged_network_outputs\" is not a JSON array");
-        }
-        for (const json& raggedOutputJson : raggedOutputs) {
-            const string raggedOutputVersion = raggedOutputJson.at("version").get<string>();
-            if (raggedOutputVersion != "1.0.0" && raggedOutputVersion != "1.1.0" &&
-                raggedOutputVersion != "1.2.0" && raggedOutputVersion != "1.3.0") {
-                throw runtime_error("Unsupported ragged_network_outputs version: " + raggedOutputVersion);
-            }
-            const string name = raggedOutputJson.at("name").get<string>();
-            const string valuesOutputName = raggedOutputJson.at("values_output_name").get<string>();
-            const uint64_t valuesTensorId = raggedOutputJson.at("values_tensor_id").get<uint64_t>();
-            Tensor values = getApiTensorByOriginalId(valuesTensorId);
-
-            if (raggedOutputVersion == "1.2.0" || raggedOutputVersion == "1.3.0") {
-                const uint64_t partitionTokenTensorId =
-                    raggedOutputJson.at("row_partition_token_tensor_id").get<uint64_t>();
-                Tensor partitionToken = getApiTensorByOriginalId(partitionTokenTensorId);
-                RaggedTensor raggedTensor = RaggedTensor::logical(
-                    values, partitionToken, values.getDimensions().at(0));
-                if (raggedOutputJson.contains("max_values_per_row") &&
-                    raggedOutputJson.at("max_values_per_row").get<uint64_t>() != raggedTensor.getMaxValuesPerRow()) {
-                    throw runtime_error("Ragged output semantic M does not match its logical values tensor");
-                }
-                registerRaggedNetworkOutput(name, raggedTensor, valuesOutputName);
-            } else {
-                const string offsetsOutputName = raggedOutputJson.at("offsets_output_name").get<string>();
-                const uint64_t offsetsTensorId = raggedOutputJson.at("offsets_tensor_id").get<uint64_t>();
-                Tensor offsets = getApiTensorByOriginalId(offsetsTensorId);
-                RaggedTensor raggedTensor = RaggedTensor::logical(
-                    values, offsets, values.getDimensions().at(0));
-                if (raggedOutputJson.contains("max_values_per_row") &&
-                    raggedOutputJson.at("max_values_per_row").get<uint64_t>() != raggedTensor.getMaxValuesPerRow()) {
-                    throw runtime_error("Ragged output semantic M does not match its logical values tensor");
-                }
-                registerRaggedNetworkOutput(name, raggedTensor, valuesOutputName);
-                THOR_THROW_IF_FALSE(raggedNetworkOutputs.at(name).legacyOffsetsOutputName == offsetsOutputName);
-            }
-        }
-    }
-    loadingLogicalBoundaryDimensions_.clear();
+    restoreRaggedNetworkBoundaries(modelJson);
 }
 
 
@@ -2730,11 +2466,7 @@ std::vector<NetworkLossReference> Network::collectReportableLossesFromCurrentGra
         std::optional<Tensor> exampleWeights;
         std::shared_ptr<MultiInputCustomLoss> multiInputCustomLoss = std::dynamic_pointer_cast<MultiInputCustomLoss>(loss);
         if (multiInputCustomLoss != nullptr) {
-            try {
-                predictions = multiInputCustomLoss->getPredictions();
-            } catch (const std::exception&) {
-                continue;
-            }
+            predictions = multiInputCustomLoss->getPredictions();
             for (const MultiInputCustomLoss::InputSpec& input : multiInputCustomLoss->getInputs()) {
                 if (input.isDifferentiable()) {
                     continue;
@@ -2749,22 +2481,22 @@ std::vector<NetworkLossReference> Network::collectReportableLossesFromCurrentGra
                 continue;
             }
         } else {
-            try {
-                // A loss on logits that stores their softmax (the fused cross-entropy losses): where that probabilities
-                // output is exposed it is the cut point, so an ensemble averages the probabilities (a mixture of the
-                // members; the predictions it reports) and rebuilds the loss on their log. Otherwise the cut is
-                // upstream of the logits, as for any other loss.
-                const std::optional<Tensor> probabilities = loss->getProbabilitiesOutput();
-                if (probabilities.has_value() && outputNamesByTensor.count(probabilities.value()) != 0) {
-                    predictions = probabilities.value();
-                    predictionsAreLossProbabilities = true;
-                } else {
-                    predictions = probabilities.has_value() ? loss->getFeatureInput().value() : loss->getPredictions();
-                }
-                labels = loss->getLabels();
-            } catch (const std::exception&) {
+            // A loss without labels is compared against no network input, so it has no reportable target.
+            if (!loss->hasLabels()) {
                 continue;
             }
+            // A loss on logits that stores their softmax (the fused cross-entropy losses): where that probabilities
+            // output is exposed it is the cut point, so an ensemble averages the probabilities (a mixture of the
+            // members; the predictions it reports) and rebuilds the loss on their log. Otherwise the cut is
+            // upstream of the logits, as for any other loss.
+            const std::optional<Tensor> probabilities = loss->getProbabilitiesOutput();
+            if (probabilities.has_value() && outputNamesByTensor.count(probabilities.value()) != 0) {
+                predictions = probabilities.value();
+                predictionsAreLossProbabilities = true;
+            } else {
+                predictions = probabilities.has_value() ? loss->getFeatureInput().value() : loss->getPredictions();
+            }
+            labels = loss->getLabels();
             exampleWeights = loss->getExampleWeights();
         }
 
@@ -3130,15 +2862,14 @@ std::vector<NetworkMetricReference> Network::collectReportableMetricsFromCurrent
             continue;
         }
 
-        Tensor predictions;
-        std::optional<Tensor> labels;
-        try {
-            predictions = metric->getPredictions();
-            if (metric->requiresLabels()) {
-                labels = metric->getLabels();
-            }
-        } catch (const std::exception&) {
+        // A metric not connected to a prediction has no model boundary to report against.
+        if (!metric->getFeatureInput().has_value()) {
             continue;
+        }
+        const Tensor predictions = metric->getPredictions();
+        std::optional<Tensor> labels;
+        if (metric->requiresLabels()) {
+            labels = metric->getLabels();
         }
 
         std::vector<std::string> predictionOutputNames = predictionOutputNamesForTensor(predictions);
@@ -4566,9 +4297,7 @@ void Network::consumeOptimizerReset() {
 
 // For future multi-gpu support, optimizers for the same layer on different GPU's will need to accumulate into a single weights memory
 // and then broadcast the updated weights to the optimizers on the other gpus.
-// FIXME: What is the right place for network/optimizer interaction code? Is it here? Is it in Optimizer?
-//  I also have Optimizer::updateHyperParameters so currently there is code like that in both places.
-//  This pattern needs to be revisited.
+// Open design question: network/optimizer interaction lives both here and in Optimizer::updateHyperParameters.
 void Network::attachOptimizerToLayers(bool replaceIfExisting) {
     // Once the optimizer is distributed to the layers, the layers own the optimizer instances.
     // If additional layers are added later on, attachOptimizerToLayers(false) will need to be called before training more.
@@ -4704,7 +4433,7 @@ void Network::stampLayer(Tensor inputTensor,
         // Output-driver mappings are initialized exactly once, when the physical
         // layer is created. Multi-input API layers are revisited for their later
         // inputs; rewriting these mappings on those visits would discard any
-        // fanout already installed on an output. RP6C HOST_EXTENT carriers for
+        // fanout already installed on an output. HOST_EXTENT carriers for
         // internally-created partitions rely on that fanout surviving until the
         // producer's remaining source inputs have been connected.
         vector<Tensor> apiOutputTensors = layer->getAllOutputTensors();
@@ -4793,16 +4522,8 @@ void Network::stampNetworkOutput(Tensor inputTensor,
     shared_ptr<Thor::Layer> apiDrivingLayer =
         apiTensorToApiDrivingLayer.count(inputTensor) == 0 ? nullptr : apiTensorToApiDrivingLayer[inputTensor];
     if (routedRowPartitionId.has_value()) {
-        ThorImplementation::RaggedPartitionRequirement requirement =
+        const ThorImplementation::RaggedPartitionRequirement requirement =
             networkOutput->getRaggedPartitionRequirementForPlacement(inputTensor, inferenceOnly);
-        for (const auto& [outputName, outputRecord] : raggedNetworkOutputs) {
-            (void)outputName;
-            if (outputRecord.legacyOffsetsOutputName.has_value() &&
-                outputRecord.legacyOffsetsOutputName.value() == networkOutput->getName()) {
-                requirement = ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
-                break;
-            }
-        }
         physicalDrivingLayer = stampedNetwork.selectRowPartitionDrivingLayer(
             routedRowPartitionId.value(), requirement);
         apiDrivingLayer = nullptr;

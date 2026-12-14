@@ -144,25 +144,11 @@ bool PhysicalParameter::applyConstraints() {
 
 bool PhysicalParameter::hasOptimizer() { return optimizer != nullptr; }
 void PhysicalParameter::setOptimizer(std::optional<shared_ptr<Optimizer>> newOptimizer) { this->optimizer = newOptimizer.value_or(nullptr); }
-// void PhysicalParameter::setOptimizer(const std::optional<shared_ptr<Optimizer>>& newOptimizer) {
-//     if (newOptimizer.has_value() && newOptimizer.value() != nullptr) {
-//         this->optimizer = newOptimizer.value()->clone();
-//     } else {
-//         this->optimizer = nullptr;
-//     }
-// }
 shared_ptr<Optimizer> PhysicalParameter::getOptimizer() { return optimizer; }
 void PhysicalParameter::clearOptimizer() { optimizer = nullptr; }
 
 bool PhysicalParameter::hasInitializer() { return initializer != nullptr; }
 void PhysicalParameter::setInitializer(std::optional<shared_ptr<Initializer>> newInitializer) { this->initializer = newInitializer.value_or(nullptr); }
-// void PhysicalParameter::setInitializer(const std::optional<shared_ptr<Initializer>>& newInitializer) {
-//     if (newInitializer.has_value() && newInitializer.value() != nullptr) {
-//         this->initializer = newInitializer.value()->clone();
-//     } else {
-//         this->initializer = nullptr;
-//     }
-// }
 shared_ptr<Initializer> PhysicalParameter::getInitializer() { return initializer; }
 void PhysicalParameter::clearInitializer() { initializer = nullptr; }
 

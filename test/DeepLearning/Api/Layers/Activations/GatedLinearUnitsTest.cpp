@@ -61,7 +61,7 @@ void expectRaggedGatedActivationBuilds(const string& expectedLayerType) {
     const RaggedTensor output = activation->getRaggedFeatureOutput().value();
     EXPECT_EQ(output.getValuesDataType(), DataType::FP32);
     EXPECT_EQ(output.getValuesDimensions(), (vector<uint64_t>{11, 3, 5}));
-    EXPECT_EQ(output.getOffsets(), featureInput.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), featureInput.getRowPartitionToken());
     EXPECT_EQ(output.getMaxValuesPerRow(), featureInput.getMaxValuesPerRow());
     EXPECT_TRUE(output.sharesPartitionWith(featureInput));
     EXPECT_EQ(output.getDescriptorForPlacement(2).getMaxTotalValues(), 22u);
@@ -207,11 +207,8 @@ TEST(GatedLinearUnits, PlacedSwigluPreservesBatchAndPrefixDimensions) {
                                .dataType(DataType::BF16)
                                .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<PlacedNetwork> placedNetwork;
-    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true));
-    for (Event& event : initDoneEvents)
-        event.synchronize();
+    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, /*inferenceOnly=*/true));
     ASSERT_NE(placedNetwork, nullptr);
 
     ThorImplementation::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);
@@ -304,11 +301,8 @@ TEST(GatedLinearUnits, TransformerSwiGluFeedForwardBlockPlacesWithTokenwiseResid
                                .dataType(DataType::BF16)
                                .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<PlacedNetwork> placedNetwork;
-    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true));
-    for (Event& event : initDoneEvents)
-        event.synchronize();
+    ASSERT_NO_THROW(placedNetwork = network.place(batchSize, /*inferenceOnly=*/true));
     ASSERT_NE(placedNetwork, nullptr);
 
     ThorImplementation::StampedNetwork& stampedNetwork = placedNetwork->getStampedNetwork(0);

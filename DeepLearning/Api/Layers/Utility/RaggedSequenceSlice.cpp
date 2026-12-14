@@ -17,31 +17,6 @@ using json = nlohmann::json;
 namespace Thor {
 namespace {
 
-// The original graph ID is authoritative. A matching ID alone does not
-// establish that the saved nested dtype/dimensions or logical geometry are valid.
-void validateCanonicalTensor(const json& saved, const Tensor& live) {
-    if (!saved.is_object() || saved.size() != 4 ||
-        saved.at("version").get<std::string>() != "1.0.0" ||
-        saved.at("id").get<uint64_t>() != live.getOriginalId() ||
-        saved.at("data_type").get<DataType>() != live.getDataType() ||
-        saved.at("dimensions").get<std::vector<uint64_t>>() != live.getDimensions()) {
-        throw std::runtime_error("RaggedSequenceSlice canonical tensor reference mismatch.");
-    }
-}
-
-void validateCanonicalRagged(const json& saved, const RaggedTensor& live) {
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(saved) ||
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(saved, "RaggedSequenceSlice") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        saved.at("ragged_rank").get<uint32_t>() != 1 ||
-        saved.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow() ||
-        saved.contains("batch_size") || saved.contains("max_total_values")) {
-        throw std::runtime_error("RaggedSequenceSlice canonical ragged reference mismatch.");
-    }
-    validateCanonicalTensor(saved.at("values"), live.getValues());
-    validateCanonicalTensor(saved.at("offsets"), live.getRowPartitionToken());
-}
-
 uint64_t deriveOutputM(const RaggedTensor& input, uint64_t start, uint64_t length) {
     if (length == 0) throw std::invalid_argument("RaggedSequenceSlice length must be greater than zero.");
     if (!input.hasMaxValuesPerRow() || input.getMaxValuesPerRow() == 0)
@@ -77,15 +52,15 @@ RaggedSequenceSlice RaggedSequenceSlice::makeLayer(const RaggedTensor& input,
         throw std::runtime_error("RaggedSequenceSlice output descriptor disagrees with slice semantics.");
     }
     if (output.sharesPartitionWith(input) ||
-        output.getValues() == input.getValues() || output.getValues() == input.getOffsets() ||
-        output.getOffsets() == input.getValues() || output.getOffsets() == input.getOffsets()) {
+        output.getValues() == input.getValues() || output.getValues() == input.getRowPartitionToken() ||
+        output.getRowPartitionToken() == input.getValues() || output.getRowPartitionToken() == input.getRowPartitionToken()) {
         throw std::runtime_error("RaggedSequenceSlice must create distinct values and a new row partition.");
     }
     if (output.getValues().getOriginalId() == input.getValues().getOriginalId() ||
-                    output.getValues().getOriginalId() == input.getOffsets().getOriginalId() ||
-                    output.getOffsets().getOriginalId() == input.getValues().getOriginalId() ||
-                    output.getOffsets().getOriginalId() == input.getOffsets().getOriginalId() ||
-                    output.getValues().getOriginalId() == output.getOffsets().getOriginalId()) {
+                    output.getValues().getOriginalId() == input.getRowPartitionToken().getOriginalId() ||
+                    output.getRowPartitionToken().getOriginalId() == input.getValues().getOriginalId() ||
+                    output.getRowPartitionToken().getOriginalId() == input.getRowPartitionToken().getOriginalId() ||
+                    output.getValues().getOriginalId() == output.getRowPartitionToken().getOriginalId()) {
         throw std::runtime_error("RaggedSequenceSlice logical output identities must be distinct.");
     }
 
@@ -94,8 +69,8 @@ RaggedSequenceSlice RaggedSequenceSlice::makeLayer(const RaggedTensor& input,
     layer.length = length;
     layer.raggedFeatureInput = input;
     layer.raggedFeatureOutput = output;
-    layer.featureInputs = {input.getValues(), input.getOffsets()};
-    layer.featureOutputs = {output.getValues(), output.getOffsets()};
+    layer.featureInputs = {input.getValues(), input.getRowPartitionToken()};
+    layer.featureOutputs = {output.getValues(), output.getRowPartitionToken()};
     layer.initialized = true;
     return layer;
 }
@@ -130,26 +105,26 @@ void RaggedSequenceSlice::resetGraphTraversalState() {
 
 int RaggedSequenceSlice::getConnectionType(Tensor connectingTensor) const {
     if (connectingTensor == raggedFeatureInput.getValues()) return 0;
-    if (connectingTensor == raggedFeatureInput.getOffsets()) return 1;
+    if (connectingTensor == raggedFeatureInput.getRowPartitionToken()) return 1;
     if (connectingTensor == raggedFeatureOutput.getValues()) return 0;
-    if (connectingTensor == raggedFeatureOutput.getOffsets()) return 1;
+    if (connectingTensor == raggedFeatureOutput.getRowPartitionToken()) return 1;
     throw std::runtime_error("Tensor is not connected to this RaggedSequenceSlice layer.");
 }
 
 std::optional<std::string> RaggedSequenceSlice::getInputPortName(const Tensor& inputTensor) const {
     if (inputTensor == raggedFeatureInput.getValues()) return "values";
-    if (inputTensor == raggedFeatureInput.getOffsets()) return "offsets";
+    if (inputTensor == raggedFeatureInput.getRowPartitionToken()) return "offsets";
     return std::nullopt;
 }
 
 std::optional<std::string> RaggedSequenceSlice::getOutputPortName(const Tensor& outputTensor) const {
     if (outputTensor == raggedFeatureOutput.getValues()) return "values";
-    if (outputTensor == raggedFeatureOutput.getOffsets()) return "offsets";
+    if (outputTensor == raggedFeatureOutput.getRowPartitionToken()) return "offsets";
     return std::nullopt;
 }
 
 bool RaggedSequenceSlice::outputTensorDimensionsIncludeBatch(const Tensor& outputTensor) const {
-    if (outputTensor != raggedFeatureOutput.getValues() && outputTensor != raggedFeatureOutput.getOffsets()) {
+    if (outputTensor != raggedFeatureOutput.getValues() && outputTensor != raggedFeatureOutput.getRowPartitionToken()) {
         throw std::invalid_argument("Tensor is not an output of this RaggedSequenceSlice layer.");
     }
     return true;
@@ -232,7 +207,7 @@ std::shared_ptr<ThorImplementation::Layer> RaggedSequenceSlice::stamp(
 json RaggedSequenceSlice::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
     return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "ragged_sequence_slice"},
                 {"start", start},
                 {"length", length},
@@ -242,28 +217,23 @@ json RaggedSequenceSlice::architectureJson() const {
 
 void RaggedSequenceSlice::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in RaggedSequenceSlice::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "ragged_sequence_slice") {
         throw std::runtime_error("Layer type mismatch in RaggedSequenceSlice::deserialize.");
     }
-    if (version == "1.1.0" && (!j.is_object() || j.size() != 7 ||
-                               j.at("factory") != Layer::Factory::Layer.value())) {
-        throw std::runtime_error("RaggedSequenceSlice canonical layer has unexpected or missing fields.");
+    if (!j.is_object() || j.size() != 7 || j.at("factory") != Layer::Factory::Layer.value()) {
+        throw std::runtime_error("RaggedSequenceSlice layer record has unexpected or missing fields.");
     }
-    const json& inputJson = j.at("ragged_input");
-    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(inputJson, network, "RaggedSequenceSlice");
-    if (version == "1.1.0") validateCanonicalRagged(inputJson, input);
+    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_input"), network, "RaggedSequenceSlice");
     const uint64_t start = j.at("start").get<uint64_t>();
     const uint64_t length = j.at("length").get<uint64_t>();
 
-    const json& outputJson = j.at("ragged_output");
     const uint64_t outputM = deriveOutputM(input, start, length);
     RaggedTensor output = SegmentedPrimitiveDetail::reconstructNewPartitionOutput(
-        outputJson, outputM, input.getValuesDataType(), input.getOffsetsDataType(),
+        j.at("ragged_output"), outputM, input.getValuesDataType(), input.getOffsetsDataType(),
         input.getTrailingDimensions(), "RaggedSequenceSlice");
-    if (version == "1.1.0") validateCanonicalRagged(outputJson, output);
     RaggedSequenceSlice layer = makeLayer(input, start, length, output);
     layer.addToNetwork(network);
 }

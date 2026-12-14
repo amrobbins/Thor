@@ -52,6 +52,16 @@ namespace ThorImplementation {
  * throwing.  Logical-work telemetry is diagnostic: an accounting overflow must
  * never be allowed to fail already-submitted model work.
  */
+[[nodiscard]] constexpr std::optional<uint64_t> tryAddLogicalCount(uint64_t lhs, uint64_t rhs) noexcept {
+    if (rhs > std::numeric_limits<uint64_t>::max() - lhs) return std::nullopt;
+    return lhs + rhs;
+}
+
+[[nodiscard]] constexpr std::optional<uint64_t> tryMultiplyLogicalCount(uint64_t lhs, uint64_t rhs) noexcept {
+    if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) return std::nullopt;
+    return lhs * rhs;
+}
+
 struct LogicalWorkCount {
     uint64_t floatingPointOperations = 0;
     uint64_t bytes = 0;
@@ -62,10 +72,10 @@ struct LogicalWorkCount {
 
     [[nodiscard]] static constexpr std::optional<LogicalWorkCount> tryAdd(
         LogicalWorkCount lhs, LogicalWorkCount rhs) noexcept {
-        const auto flops = tryAddUint64(lhs.floatingPointOperations, rhs.floatingPointOperations);
+        const auto flops = tryAddLogicalCount(lhs.floatingPointOperations, rhs.floatingPointOperations);
         if (!flops.has_value()) return std::nullopt;
 
-        const auto logicalBytes = tryAddUint64(lhs.bytes, rhs.bytes);
+        const auto logicalBytes = tryAddLogicalCount(lhs.bytes, rhs.bytes);
         if (!logicalBytes.has_value()) return std::nullopt;
 
         return LogicalWorkCount{.floatingPointOperations = *flops, .bytes = *logicalBytes};
@@ -73,10 +83,10 @@ struct LogicalWorkCount {
 
     [[nodiscard]] static constexpr std::optional<LogicalWorkCount> tryScale(
         LogicalWorkCount work, uint64_t factor) noexcept {
-        const auto flops = tryMultiplyUint64(work.floatingPointOperations, factor);
+        const auto flops = tryMultiplyLogicalCount(work.floatingPointOperations, factor);
         if (!flops.has_value()) return std::nullopt;
 
-        const auto logicalBytes = tryMultiplyUint64(work.bytes, factor);
+        const auto logicalBytes = tryMultiplyLogicalCount(work.bytes, factor);
         if (!logicalBytes.has_value()) return std::nullopt;
 
         return LogicalWorkCount{.floatingPointOperations = *flops, .bytes = *logicalBytes};
@@ -96,16 +106,6 @@ struct LogicalWorkCount {
     }
 
    private:
-    [[nodiscard]] static constexpr std::optional<uint64_t> tryAddUint64(uint64_t lhs, uint64_t rhs) noexcept {
-        if (rhs > std::numeric_limits<uint64_t>::max() - lhs) return std::nullopt;
-        return lhs + rhs;
-    }
-
-    [[nodiscard]] static constexpr std::optional<uint64_t> tryMultiplyUint64(uint64_t lhs, uint64_t rhs) noexcept {
-        if (lhs != 0 && rhs > std::numeric_limits<uint64_t>::max() / lhs) return std::nullopt;
-        return lhs * rhs;
-    }
-
     [[nodiscard]] static constexpr uint64_t roundedUnsignedMean(uint64_t lhs, uint64_t rhs) noexcept {
         // Divide before adding so max-valued branch estimates cannot overflow.
         const uint64_t halves = lhs / 2 + rhs / 2;
@@ -121,10 +121,7 @@ struct LogicalWorkCount {
  */
 [[nodiscard]] constexpr std::optional<uint64_t> tryLogicalTensorByteCount(
     uint64_t activeElements, uint64_t elementSizeBytes) noexcept {
-    if (activeElements != 0 && elementSizeBytes > std::numeric_limits<uint64_t>::max() / activeElements) {
-        return std::nullopt;
-    }
-    return activeElements * elementSizeBytes;
+    return tryMultiplyLogicalCount(activeElements, elementSizeBytes);
 }
 
 }  // namespace ThorImplementation

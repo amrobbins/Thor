@@ -43,7 +43,7 @@ class CudaSourceEmitter {
     static std::optional<DataType> getVectorizedStageStorageDType(const PhysicalExecutionStage& stage);
     static std::optional<DataType> getVectorizedStageStorageDType(const CompiledExecutionStage& stage);
 
-    // FUSED-GATE is deliberately independent from the emitter-selection helpers below.
+    // The fused fast-path gate is deliberately independent from the emitter-selection helpers below.
     // These queries classify only ordinary, benchmark-ordained fast-path shapes.
     // EquationCompiler compares the selected launch width against the returned minimum
     // and fails compilation if a future dispatch change silently narrows an eligible

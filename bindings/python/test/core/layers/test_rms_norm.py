@@ -346,11 +346,11 @@ def test_rms_norm_ragged_epilogue_auxiliary_is_active_prefix_aware_and_round_tri
     )
     y = rms_norm.get_feature_output()
     assert isinstance(y, thor.RaggedTensor)
-    assert y.offsets == x.offsets
+    assert y.row_partition_token == x.row_partition_token
     thor.layers.RaggedNetworkOutput(n, "output", y)
 
     arch = _only_layer_architecture(n, "rms_norm")
-    assert arch["version"] == "1.1.0"
+    assert arch["version"] == "1.0.0"
     assert arch["epilogue_inputs"][0]["name"] == "aux"
     assert arch["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"] == arch["ragged_inputs"][0]["offsets"]["id"]
 
@@ -430,8 +430,8 @@ def test_rms_norm_accepts_ragged_tensor_and_preserves_partition():
     assert rn.get_use_ragged() is True
     assert isinstance(y, thor.RaggedTensor)
     assert y.values.get_dimensions() == [33, 4]
-    assert y.offsets.get_dimensions() == [1]
-    assert y.offsets == x.offsets
+    assert y.row_partition_token.get_dimensions() == [1]
+    assert y.row_partition_token == x.row_partition_token
     assert rn.get_normalized_shape() == [4]
 
     arch = _only_layer_architecture(n, "rms_norm")

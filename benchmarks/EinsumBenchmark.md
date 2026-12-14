@@ -40,7 +40,7 @@ reductions, copies and fused kernels were much slower than today.
   over `--max-tree-intermediate-mib` (1024): such a tree is never the fastest. Every tree timed is checked against
   production.
 - `fused_us`, `copy_us` (unary permutations): the permutation as Expression's fused gather (the strided view times one,
-  so not a pure copy; einsum's copies around a GEMM were this gather through 1759 and are DenseCopy stages from 1760)
+  so not a pure copy; einsum's copies around a GEMM are DenseCopy stages)
   and as a direct DenseCopy (`planCopyToDense`).
 - `transpose_us`, `transpose_stages` (a permutation of the last two axes only, `transpose`): Expression's transpose op,
   whose output takes the emitter's tiled shared-memory transpose, and the stages it stamped.

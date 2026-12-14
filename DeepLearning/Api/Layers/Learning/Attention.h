@@ -168,8 +168,8 @@ class Attention : public CustomLayer, public TrainingDropoutControllable {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        const bool queryOffsets = raggedQueryInput.has_value() && inputTensor == raggedQueryInput->getOffsets();
-        const bool keyValueOffsets = raggedKeyInput.has_value() && inputTensor == raggedKeyInput->getOffsets();
+        const bool queryOffsets = raggedQueryInput.has_value() && inputTensor == raggedQueryInput->getRowPartitionToken();
+        const bool keyValueOffsets = raggedKeyInput.has_value() && inputTensor == raggedKeyInput->getRowPartitionToken();
         if (queryOffsets || keyValueOffsets) {
             // cuDNN attention consumes every row boundary; the surrounding Q/K/V
             // and output packed matmuls also select capacity from authoritative

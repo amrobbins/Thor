@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -102,6 +103,11 @@ class DeviceResidentFileNamedBatchSession : public Thor::BatchSession {
         std::deque<DeviceResidentFilePendingSelection> pendingSelections;
         std::deque<DeviceResidentFilePendingDirect> pendingDirectSlots;
         std::deque<DeviceResidentFilePendingRagged> pendingRaggedSlots;
+        // Set when a slot could not be returned to its pool, or waiting on a slot's reads reported a device error:
+        // every later acquire throws it rather than wait for a slot that will not come back.
+        std::exception_ptr failure;
+        // Slots whose reads reported a device error: kept alive (they may still be read), never reused.
+        std::vector<std::shared_ptr<void>> unreusableSlots;
         std::unique_ptr<FullPeriodRandom> randomizer;
         std::unique_ptr<IndexedDatasetReader::Session> readerSession;
         uint64_t nextBatchNum = 0;

@@ -50,12 +50,6 @@ uint64_t tensorNumel(const Impl::Tensor& tensor) {
     return numel;
 }
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events)
-        event.synchronize();
-    events.clear();
-}
-
 void writeCpuTensor(Impl::Tensor& tensor, const vector<float>& values) {
     ASSERT_EQ(tensor.getPlacement(), cpuPlacement);
     ASSERT_EQ(tensor.getDataType(), DataType::FP32);
@@ -369,10 +363,8 @@ PlacedCustomLayerFixture placeSingleCustomLayerNetwork(Api::Network& network,
                                                        const Api::CustomLayer& apiCustomLayer,
                                                        uint32_t batchSize,
                                                        bool inferenceOnly) {
-    vector<Event> initDoneEvents;
     PlacedCustomLayerFixture fixture;
-    fixture.placedNetwork = network.place(batchSize, initDoneEvents, inferenceOnly);
-    synchronizeEvents(initDoneEvents);
+    fixture.placedNetwork = network.place(batchSize, inferenceOnly);
     EXPECT_NE(fixture.placedNetwork, nullptr);
     fixture.stampedNetwork = &fixture.placedNetwork->getStampedNetwork(0);
 
@@ -400,16 +392,14 @@ vector<float> runForward(Impl::NetworkInput& physicalInput,
 }
 
 
-// The historical format used physical extents in the *CustomLayer reference*
-// even though the input boundary supplied a separately recoverable semantic M.
-// Verify archive compatibility without retaining historical B after load.
-TEST(CustomLayerApi, HistoricalPhysicalRaggedCustomLayerReferencesLoadWithLogicalGeometry) {
+// A saved ragged CustomLayer loads with logical geometry (no placement batch), and a reference whose geometry
+// disagrees with its logical tensor is rejected rather than reinterpreted.
+TEST(CustomLayerApi, RaggedCustomLayerReferencesLoadWithLogicalGeometry) {
     if (MachineEvaluator::instance().getNumGpus() == 0)
         GTEST_SKIP() << "Ragged CustomLayer archive fixture requires a GPU";
 
     constexpr uint64_t M = 3;
-    constexpr uint64_t archivedBatch = 4;
-    const string name = "custom_layer_historical_physical_references";
+    const string name = "custom_layer_ragged_references";
     const filesystem::path dir = makeUniqueTestArchiveDir(name);
     try {
         Api::Network network(name);
@@ -434,24 +424,19 @@ TEST(CustomLayerApi, HistoricalPhysicalRaggedCustomLayerReferencesLoadWithLogica
             writer.addArchiveFile(name + ".thor.json", bytes);
             writer.createArchive(dir, /*overwriteIfExists=*/true);
         };
-        auto historical = canonical;
         bool foundCustom = false;
-        for (auto& layer : historical.at("layers")) {
-            if (layer.at("layer_type") != "custom_layer") continue;
+        for (const auto& layer : canonical.at("layers")) {
+            if (layer.at("layer_type").get<string>() != "custom_layer") continue;
             foundCustom = true;
-            auto& archivedInput = layer.at("ragged_input_interfaces").at(0).at("x");
-            auto& archivedOutput = layer.at("ragged_output_interfaces").at(0).at("y");
-            ASSERT_EQ(archivedInput.at("version"), "1.1.0");
-            ASSERT_EQ(archivedOutput.at("version"), "1.1.0");
-            archivedInput.at("values").at("dimensions").at(0) = archivedBatch * M;
-            archivedInput.at("offsets").at("dimensions").at(0) = archivedBatch + 1;
-            archivedOutput.at("values").at("dimensions").at(0) = archivedBatch * M;
-            archivedOutput.at("offsets").at("dimensions").at(0) = archivedBatch + 1;
-            layer.at("input_interfaces").at(0).at("x").at("dimensions").at(0) = archivedBatch * M;
-            layer.at("output_interfaces").at(0).at("y").at("dimensions").at(0) = archivedBatch * M;
+            const auto& savedInput = layer.at("ragged_input_interfaces").at(0).at("x");
+            const auto& savedOutput = layer.at("ragged_output_interfaces").at(0).at("y");
+            EXPECT_EQ(savedInput.at("version").get<string>(), "1.0.0");
+            EXPECT_EQ(savedOutput.at("version").get<string>(), "1.0.0");
+            EXPECT_EQ(savedInput.at("values").at("dimensions").at(0).get<uint64_t>(), M);
+            EXPECT_EQ(savedInput.at("offsets").at("dimensions").get<vector<uint64_t>>(), vector<uint64_t>{1});
         }
         ASSERT_TRUE(foundCustom);
-        archiveVariant(historical);
+        archiveVariant(canonical);
         {
             Api::Network restored(name);
             ASSERT_NO_THROW(restored.load(dir.string()));
@@ -463,23 +448,22 @@ TEST(CustomLayerApi, HistoricalPhysicalRaggedCustomLayerReferencesLoadWithLogica
                           .getDescriptorForPlacement(7).getMaxTotalValues(), 7 * M);
         }
 
-        // A physically inconsistent reference is corruption, not a reason to
-        // infer M or to silently assign the checkpoint's old batch size.
-        auto corruptInput = historical;
+        // A reference with a packed leading extent is rejected, not reinterpreted as M.
+        auto corruptInput = canonical;
         for (auto& layer : corruptInput.at("layers")) {
             if (layer.at("layer_type") == "custom_layer")
                 layer.at("ragged_input_interfaces").at(0).at("x")
-                     .at("values").at("dimensions").at(0) = archivedBatch * M - 1;
+                     .at("values").at("dimensions").at(0) = 4 * M;
         }
         archiveVariant(corruptInput);
         Api::Network rejectsInput(name);
         EXPECT_THROW(rejectsInput.load(dir.string()), std::runtime_error);
 
-        auto corruptOutput = historical;
+        auto corruptOutput = canonical;
         for (auto& layer : corruptOutput.at("layers")) {
             if (layer.at("layer_type") == "custom_layer")
                 layer.at("ragged_output_interfaces").at(0).at("y")
-                     .at("values").at("dimensions").at(0) = archivedBatch * M - 1;
+                     .at("values").at("dimensions").at(0) = 4 * M;
         }
         archiveVariant(corruptOutput);
         Api::Network rejectsOutput(name);
@@ -518,7 +502,7 @@ TEST(CustomLayerApi, RaggedMultipleApplicationsSaveLoadPreservesIndependentParti
                                        .trailingDimensions({4})
                                        .maxValuesPerRow(capacity)
                                        .build();
-        ASSERT_NE(first.getOffsets(), second.getOffsets());
+        ASSERT_NE(first.getRowPartitionToken(), second.getRowPartitionToken());
 
         Impl::Expression x = Impl::Expression::input("x", DataType::FP32, DataType::FP32);
         Impl::ExpressionDefinition definition =
@@ -532,10 +516,10 @@ TEST(CustomLayerApi, RaggedMultipleApplicationsSaveLoadPreservesIndependentParti
                                       .inputInterface(Api::CustomLayer::RaggedTensorMap{{"x", second}})
                                       .build();
         ASSERT_TRUE(custom.getUseRagged());
-        ASSERT_EQ(custom.getRaggedInputInterface(0).at("x").getOffsets(), first.getOffsets());
-        ASSERT_EQ(custom.getRaggedInputInterface(1).at("x").getOffsets(), second.getOffsets());
-        ASSERT_EQ(custom.getRaggedOutput("y", 0).getOffsets(), first.getOffsets());
-        ASSERT_EQ(custom.getRaggedOutput("y", 1).getOffsets(), second.getOffsets());
+        ASSERT_EQ(custom.getRaggedInputInterface(0).at("x").getRowPartitionToken(), first.getRowPartitionToken());
+        ASSERT_EQ(custom.getRaggedInputInterface(1).at("x").getRowPartitionToken(), second.getRowPartitionToken());
+        ASSERT_EQ(custom.getRaggedOutput("y", 0).getRowPartitionToken(), first.getRowPartitionToken());
+        ASSERT_EQ(custom.getRaggedOutput("y", 1).getRowPartitionToken(), second.getRowPartitionToken());
 
         (void)Api::RaggedNetworkOutput::Builder()
             .network(network)
@@ -560,22 +544,20 @@ TEST(CustomLayerApi, RaggedMultipleApplicationsSaveLoadPreservesIndependentParti
         std::shared_ptr<Api::CustomLayer> loadedCustom = findOnlyLayerOfType<Api::CustomLayer>(loaded);
         ASSERT_NE(loadedCustom, nullptr);
         ASSERT_TRUE(loadedCustom->getUseRagged());
-        ASSERT_EQ(loadedCustom->getRaggedInputInterface(0).at("x").getOffsets(),
-                  loadedCustom->getRaggedOutput("y", 0).getOffsets());
-        ASSERT_EQ(loadedCustom->getRaggedInputInterface(1).at("x").getOffsets(),
-                  loadedCustom->getRaggedOutput("y", 1).getOffsets());
-        EXPECT_NE(loadedCustom->getRaggedInputInterface(0).at("x").getOffsets(),
-                  loadedCustom->getRaggedInputInterface(1).at("x").getOffsets());
+        ASSERT_EQ(loadedCustom->getRaggedInputInterface(0).at("x").getRowPartitionToken(),
+                  loadedCustom->getRaggedOutput("y", 0).getRowPartitionToken());
+        ASSERT_EQ(loadedCustom->getRaggedInputInterface(1).at("x").getRowPartitionToken(),
+                  loadedCustom->getRaggedOutput("y", 1).getRowPartitionToken());
+        EXPECT_NE(loadedCustom->getRaggedInputInterface(0).at("x").getRowPartitionToken(),
+                  loadedCustom->getRaggedInputInterface(1).at("x").getRowPartitionToken());
         const nlohmann::json loadedJson = loadedCustom->architectureJson();
         EXPECT_TRUE(loadedJson.at("use_ragged").get<bool>());
         ASSERT_EQ(loadedJson.at("ragged_input_interfaces").size(), 2u);
         ASSERT_EQ(loadedJson.at("ragged_output_interfaces").size(), 2u);
 
         for (const uint32_t placementBatch : {2U, 7U}) {
-            vector<Event> initDoneEvents;
             shared_ptr<Api::PlacedNetwork> placed;
-            ASSERT_NO_THROW(placed = loaded.place(placementBatch, initDoneEvents, true));
-            synchronizeEvents(initDoneEvents);
+            ASSERT_NO_THROW(placed = loaded.place(placementBatch, true));
             ASSERT_NE(placed, nullptr);
             EXPECT_EQ(loadedCustom->getRaggedOutput("y", 0)
                           .getDescriptorForPlacement(placementBatch).getMaxTotalValues(),
@@ -637,9 +619,7 @@ TEST(CustomLayerApi, RaggedTrainablePlacedSaveLoadRestoresParameterState) {
                                       .build();
         (void)Api::RaggedNetworkOutput::Builder().network(network).name("result").inputTensor(custom.getRaggedOutput("y")).build();
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-        synchronizeEvents(initDoneEvents);
+        shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
         ASSERT_NE(placed, nullptr);
         auto physical = std::dynamic_pointer_cast<Impl::RaggedCustomLayer>(
             placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(custom.getId()));
@@ -657,9 +637,7 @@ TEST(CustomLayerApi, RaggedTrainablePlacedSaveLoadRestoresParameterState) {
         std::shared_ptr<Api::CustomLayer> loadedCustom = findOnlyLayerOfType<Api::CustomLayer>(loaded);
         ASSERT_NE(loadedCustom, nullptr);
         ASSERT_TRUE(loadedCustom->getUseRagged());
-        vector<Event> loadedInitEvents;
-        shared_ptr<Api::PlacedNetwork> loadedPlaced = loaded.place(batchSize, loadedInitEvents, true);
-        synchronizeEvents(loadedInitEvents);
+        shared_ptr<Api::PlacedNetwork> loadedPlaced = loaded.place(batchSize, true);
         ASSERT_NE(loadedPlaced, nullptr);
         auto loadedPhysical = std::dynamic_pointer_cast<Impl::RaggedCustomLayer>(
             loadedPlaced->getStampedNetwork(0).getPhysicalLayerFromApiLayer(loadedCustom->getId()));
@@ -963,9 +941,7 @@ TEST(CustomLayerApi, LogicalCompositionSaveLoadExecutesExpectedMasks) {
         EXPECT_NE(loadedJson.at("expression").dump().find("logical_and"), string::npos);
         EXPECT_NE(loadedJson.at("expression").dump().find("logical_or"), string::npos);
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = loaded.place(batchSize, initDoneEvents, true);
-        synchronizeEvents(initDoneEvents);
+        shared_ptr<Api::PlacedNetwork> placed = loaded.place(batchSize, true);
         ASSERT_NE(placed, nullptr);
         auto& stamped = placed->getStampedNetwork(0);
 
@@ -1395,16 +1371,14 @@ TEST(CustomLayerApi, RaggedSingleInputPreservesPartitionAndPlaces) {
     ASSERT_TRUE(custom.getUseRagged());
     ASSERT_EQ(custom.getFeatureInputs().size(), 2u);
     EXPECT_EQ(custom.getFeatureInputs()[0], input.getValues());
-    EXPECT_EQ(custom.getFeatureInputs()[1], input.getOffsets());
+    EXPECT_EQ(custom.getFeatureInputs()[1], input.getRowPartitionToken());
     Api::RaggedTensor output = custom.getRaggedOutput("y");
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getValuesDimensions(), (vector<uint64_t>{capacity, 4}));
 
     (void)Api::RaggedNetworkOutput::Builder().network(network).name("result").inputTensor(output).build();
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, true));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, true));
     ASSERT_NE(placed, nullptr);
 }
 
@@ -1444,9 +1418,7 @@ TEST(CustomLayerApi, RaggedPointwiseMaterializesManagedActiveCountWithoutFullOff
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
     ASSERT_NE(placed, nullptr);
 
     auto& stamp = placed->getStampedNetwork(0);
@@ -1495,13 +1467,11 @@ TEST(CustomLayerApi, RaggedCompositePointwiseExpressionStampsAsSingleRaggedCusto
                                   .build();
 
     Api::RaggedTensor output = custom.getRaggedOutput("activity");
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     (void)Api::RaggedNetworkOutput::Builder().network(network).name("result").inputTensor(output).build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, true));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, true));
     ASSERT_NE(placed, nullptr);
 
     auto physical = std::dynamic_pointer_cast<Impl::RaggedCustomLayer>(
@@ -1559,17 +1529,15 @@ TEST(CustomLayerApi, RaggedMultiInputMultiOutputCanChangeTrailingShapeWithoutExp
     EXPECT_EQ(custom.getFeatureInputs().size(), 3u);
     Api::RaggedTensor wideOutput = custom.getRaggedOutput("wide");
     Api::RaggedTensor narrowOutput = custom.getRaggedOutput("narrow");
-    EXPECT_EQ(wideOutput.getOffsets(), lhs.getOffsets());
-    EXPECT_EQ(narrowOutput.getOffsets(), lhs.getOffsets());
+    EXPECT_EQ(wideOutput.getRowPartitionToken(), lhs.getRowPartitionToken());
+    EXPECT_EQ(narrowOutput.getRowPartitionToken(), lhs.getRowPartitionToken());
     EXPECT_EQ(wideOutput.getValuesDimensions(), (vector<uint64_t>{capacity, 4}));
     EXPECT_EQ(narrowOutput.getValuesDimensions(), (vector<uint64_t>{capacity, 2}));
 
     (void)Api::RaggedNetworkOutput::Builder().network(network).name("wide_out").inputTensor(wideOutput).build();
     (void)Api::RaggedNetworkOutput::Builder().network(network).name("narrow_out").inputTensor(narrowOutput).build();
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, true));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, true));
     ASSERT_NE(placed, nullptr);
 }
 
@@ -1672,15 +1640,13 @@ TEST(CustomLayerApi, RaggedTrainableParameterStampsIntoRaggedCustomLayer) {
     // Forward-only placement needs only the managed scalar. Training keeps full
     // offsets because a trainable broadcast parameter's backward reduction is
     // row-segmented and therefore genuinely consumes row boundaries.
-    EXPECT_EQ(custom.getRaggedPartitionRequirementForPlacement(input.getOffsets(), /*inferenceOnly=*/true),
+    EXPECT_EQ(custom.getRaggedPartitionRequirementForPlacement(input.getRowPartitionToken(), /*inferenceOnly=*/true),
               Impl::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT);
-    EXPECT_EQ(custom.getRaggedPartitionRequirementForPlacement(input.getOffsets(), /*inferenceOnly=*/false),
+    EXPECT_EQ(custom.getRaggedPartitionRequirementForPlacement(input.getRowPartitionToken(), /*inferenceOnly=*/false),
               Impl::RaggedPartitionRequirement::DEVICE_OFFSETS);
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, true));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, true));
     ASSERT_NE(placed, nullptr);
 
     auto physical = std::dynamic_pointer_cast<Impl::RaggedCustomLayer>(
@@ -1694,10 +1660,8 @@ TEST(CustomLayerApi, RaggedTrainableParameterStampsIntoRaggedCustomLayer) {
     ASSERT_TRUE(physical->getFeatureInputs()[1].has_value());
     EXPECT_EQ(physical->getFeatureInputs()[1]->getDimensions(), (vector<uint64_t>{1}));
 
-    vector<Event> trainingInitDoneEvents;
     shared_ptr<Api::PlacedNetwork> trainingPlaced;
-    ASSERT_NO_THROW(trainingPlaced = network.place(batchSize, trainingInitDoneEvents, /*inferenceOnly=*/false));
-    synchronizeEvents(trainingInitDoneEvents);
+    ASSERT_NO_THROW(trainingPlaced = network.place(batchSize, /*inferenceOnly=*/false));
     ASSERT_NE(trainingPlaced, nullptr);
     auto trainingPhysical = std::dynamic_pointer_cast<Impl::RaggedCustomLayer>(
         trainingPlaced->getStampedNetwork(0).getPhysicalLayerFromApiLayer(custom.getId()));

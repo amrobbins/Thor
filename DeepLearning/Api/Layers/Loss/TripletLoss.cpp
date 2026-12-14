@@ -15,9 +15,6 @@ constexpr const char* kAnchorName = "anchor";
 constexpr const char* kPositiveName = "positive";
 constexpr const char* kNegativeName = "negative";
 constexpr const char* kLossName = "loss";
-constexpr const char* kAnchorGradientName = "anchor_grad";
-constexpr const char* kPositiveGradientName = "positive_grad";
-constexpr const char* kNegativeGradientName = "negative_grad";
 
 void validateEmbeddingDType(const char* tensorName, DataType dtype) {
     if (dtype != DataType::FP16 && dtype != DataType::FP32) {
@@ -51,40 +48,12 @@ ThorImplementation::DynamicExpression makeTripletLossExpression(DataType lossDat
 
     ThorImplementation::Expression dAp = squaredDistance(anchor, positive, eps).sqrt();
     ThorImplementation::Expression dAn = squaredDistance(anchor, negative, eps).sqrt();
-    ThorImplementation::Expression loss = (dAp - dAn + ThorImplementation::Expression(margin)).max(zero).withOutputDType(lossDataType);
+    // max(hinge, 0), written so the gradient at hinge = 0 is 0.
+    ThorImplementation::Expression hinge = dAp - dAn + ThorImplementation::Expression(margin);
+    ThorImplementation::Expression loss = ThorImplementation::Expression::where(hinge > zero, hinge, zero).withOutputDType(lossDataType);
 
     ThorImplementation::ExpressionDefinition definition =
         ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs({{kLossName, loss}}));
-    return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
-}
-
-ThorImplementation::DynamicExpression makeTripletGradientExpression(DataType inputDataType, float margin, float eps) {
-    validateEmbeddingDType("input", inputDataType);
-
-    ThorImplementation::Expression anchor = ThorImplementation::Expression::input(kAnchorName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression positive = ThorImplementation::Expression::input(kPositiveName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression negative = ThorImplementation::Expression::input(kNegativeName, DataType::FP32, DataType::FP32);
-    ThorImplementation::Expression zero(0.0);
-    ThorImplementation::Expression scale(ThorImplementation::Loss::getLossScalingFactor());
-
-    ThorImplementation::Expression ap = anchor - positive;
-    ThorImplementation::Expression an = anchor - negative;
-    ThorImplementation::Expression dAp =
-        (ap.reduce_sum_squares({1}, {}, DataType::FP32) + ThorImplementation::Expression(eps)).sqrt();
-    ThorImplementation::Expression dAn =
-        (an.reduce_sum_squares({1}, {}, DataType::FP32) + ThorImplementation::Expression(eps)).sqrt();
-    ThorImplementation::Expression active = ThorImplementation::Expression::where(dAp - dAn + ThorImplementation::Expression(margin) > zero,
-                                                                                   ThorImplementation::Expression(1.0),
-                                                                                   zero);
-
-    ThorImplementation::Expression anchorGradient = (active * ((ap / dAp) - (an / dAn)) * scale).withOutputDType(inputDataType);
-    ThorImplementation::Expression positiveGradient = (active * (-(ap / dAp)) * scale).withOutputDType(inputDataType);
-    ThorImplementation::Expression negativeGradient = (active * (an / dAn) * scale).withOutputDType(inputDataType);
-
-    ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
-        ThorImplementation::Expression::outputs({{kAnchorGradientName, anchorGradient},
-                                                 {kPositiveGradientName, positiveGradient},
-                                                 {kNegativeGradientName, negativeGradient}}));
     return ThorImplementation::DynamicExpression::fromExpressionDefinition(definition);
 }
 
@@ -101,10 +70,9 @@ void TripletLoss::buildSupportLayersAndAddToNetwork() {
     MultiInputCustomLoss rawTripletLoss = MultiInputCustomLoss::Builder()
                                               .network(*network)
                                               .lossExpression(makeTripletLossExpression(lossDataType, margin, eps))
-                                              .gradientExpression(makeTripletGradientExpression(anchorTensor.getDataType(), margin, eps))
-                                              .input(kAnchorName, anchorTensor, kAnchorGradientName)
-                                              .input(kPositiveName, positiveTensor, kPositiveGradientName)
-                                              .input(kNegativeName, negativeTensor, kNegativeGradientName)
+                                              .input(kAnchorName, anchorTensor)
+                                              .input(kPositiveName, positiveTensor)
+                                              .input(kNegativeName, negativeTensor)
                                               .lossName(kLossName)
                                               .lossDataType(lossDataType)
                                        .lossWeight(lossWeight.value_or(1.0f))
@@ -153,8 +121,8 @@ void TripletLoss::deserialize(const json& j, Network* network) {
     tripletLoss.lossDataType = j.at("loss_data_type").get<DataType>();
 
     tripletLoss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    tripletLoss.margin = j.value("margin", 1.0f);
-    tripletLoss.eps = j.value("eps", 1.0e-6f);
+    tripletLoss.margin = j.at("margin").get<float>();
+    tripletLoss.eps = j.at("eps").get<float>();
     tripletLoss.anchorTensor = anchor;
     tripletLoss.positiveTensor = positive;
     tripletLoss.negativeTensor = negative;

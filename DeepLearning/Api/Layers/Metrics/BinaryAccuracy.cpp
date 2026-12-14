@@ -43,8 +43,8 @@ json BinaryAccuracy::architectureJson() const {
                 {"version", getLayerVersion()},
                 {"layer_type", "binary_accuracy"},
                 {"aggregation", getAggregation()},
-                {"ragged_predictions", raggedPredictions->architectureJson()},
-                {"ragged_labels", raggedLabels->architectureJson()},
+                {"ragged_predictions", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictions)},
+                {"ragged_labels", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabels)},
                 {"metric", metricTensor.architectureJson()}};
 }
 

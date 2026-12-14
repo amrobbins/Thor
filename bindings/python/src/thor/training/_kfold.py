@@ -42,10 +42,9 @@ def _call_user_factory(factory: Callable[..., Any], **available_kwargs: Any) -> 
     try:
         signature = inspect.signature(factory)
     except (TypeError, ValueError):
-        try:
-            return factory(**available_kwargs)
-        except TypeError:
-            return factory(available_kwargs["fold"])
+        # No readable signature (an extension callable, say): the fold, positionally, is the one call every simple factory
+        # accepts. It is made once, so a TypeError raised inside the factory reaches the caller instead of a second call.
+        return factory(available_kwargs["fold"])
 
     parameters = signature.parameters
     accepts_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in parameters.values())
@@ -91,7 +90,8 @@ def make_k_fold_run_specs(
     TrainingData recipe. ``make_trainer`` is called once per fold. It may accept any of these
     keyword arguments when useful: ``fold``, ``run_name``, ``ensemble_group``,
     ``test_keys``, and ``test_groups``. For simple callables, a single
-    positional ``fold`` argument is also supported.
+    positional ``fold`` argument is also supported; a callable whose signature
+    cannot be inspected is called that way.
 
     ``split`` may be a plain ``StratifiedKFoldManifest`` or a
     ``StratifiedHoldoutKFoldManifest``. For holdout manifests, the shared

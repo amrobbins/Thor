@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -55,7 +56,11 @@ std::optional<uint64_t> RowPartitionRuntime::getPublishedHostActiveValueCountIfA
 std::optional<uint64_t> RowPartitionRuntime::getPublishedHostOffsetIfAvailable(
     const Tensor& carrier, uint64_t row) {
     THOR_THROW_IF_FALSE(carrier.isInitialized());
-    return carrier.getRowPartitionHostOffset(row);
+    const auto hostState = carrier.backingMemory->rowPartitionHostState;
+    if (hostState == nullptr || row >= hostState->offsets.size()) {
+        return std::nullopt;
+    }
+    return hostState->offsets[row];
 }
 
 std::optional<uint64_t> RowPartitionRuntime::getPublishedHostNonEmptyRowCountIfAvailable(
@@ -133,8 +138,8 @@ void RowPartitionRuntime::registerLogicalWorkNonEmptyRowCount(const Tensor& carr
         }
         state->nonEmptyRowCount = prefix.back();
         logicalWorkState.nonEmptyRowCountPrefixPublicationGeneration = state->publicationGeneration;
-    } catch (...) {
-        // Logical-work metadata is best-effort and must never make stamping fail.
+    } catch (const std::bad_alloc&) {
+        // Logical-work metadata is best-effort: running out of memory for it must never make stamping fail.
     }
 }
 
@@ -279,136 +284,128 @@ void RowPartitionRuntime::registerLogicalWorkRowPartitionPair(const Tensor& firs
         secondEntry.localPublicationGeneration = secondState->publicationGeneration;
         secondEntry.partnerPublicationGeneration = firstState->publicationGeneration;
         secondEntry.sumRowLengthProducts = summary;
-    } catch (...) {
-        // Logical-work metadata is best-effort and must never make stamping fail.
+    } catch (const std::bad_alloc&) {
+        // Logical-work metadata is best-effort: running out of memory for it must never make stamping fail.
     }
 }
 
 std::optional<uint64_t> RowPartitionRuntime::getPublishedHostRowLengthProductSumIfAvailable(
     const Tensor& firstCarrier, const Tensor& secondCarrier) noexcept {
-    try {
-        if (!firstCarrier.isInitialized() || !secondCarrier.isInitialized()) {
-            return std::nullopt;
-        }
-        const auto firstMemory = firstCarrier.backingMemory;
-        const auto secondMemory = secondCarrier.backingMemory;
-        const auto firstState = firstMemory->rowPartitionHostState;
-        const auto secondState = secondMemory->rowPartitionHostState;
-        if (firstState == nullptr || secondState == nullptr) {
-            return std::nullopt;
-        }
-
-        if (firstMemory == secondMemory) {
-            return firstState->sumSquaredRowLengths;
-        }
-
-        auto findValidSummary = [](const auto& entries,
-                                   const auto& localState,
-                                   const auto& partnerMemory,
-                                   const auto& partnerState) -> std::optional<uint64_t> {
-            for (const auto& entry : entries) {
-                const auto partner = entry.partner.lock();
-                if (partner == nullptr || partner.get() != partnerMemory.get()) {
-                    continue;
-                }
-                if (entry.localPublicationGeneration == localState->publicationGeneration &&
-                    entry.partnerPublicationGeneration == partnerState->publicationGeneration) {
-                    return entry.sumRowLengthProducts;
-                }
-                return std::nullopt;
-            }
-            return std::nullopt;
-        };
-
-        if (firstMemory->rowPartitionLogicalWorkState != nullptr) {
-            if (const std::optional<uint64_t> summary =
-                    findValidSummary(firstMemory->rowPartitionLogicalWorkState->pairs,
-                                     firstState,
-                                     secondMemory,
-                                     secondState);
-                summary.has_value()) {
-                return summary;
-            }
-        }
-        if (secondMemory->rowPartitionLogicalWorkState == nullptr) {
-            return std::nullopt;
-        }
-        return findValidSummary(secondMemory->rowPartitionLogicalWorkState->pairs,
-                                secondState,
-                                firstMemory,
-                                firstState);
-    } catch (...) {
+    if (!firstCarrier.isInitialized() || !secondCarrier.isInitialized()) {
         return std::nullopt;
     }
+    const auto firstMemory = firstCarrier.backingMemory;
+    const auto secondMemory = secondCarrier.backingMemory;
+    const auto firstState = firstMemory->rowPartitionHostState;
+    const auto secondState = secondMemory->rowPartitionHostState;
+    if (firstState == nullptr || secondState == nullptr) {
+        return std::nullopt;
+    }
+
+    if (firstMemory == secondMemory) {
+        return firstState->sumSquaredRowLengths;
+    }
+
+    auto findValidSummary = [](const auto& entries,
+                               const auto& localState,
+                               const auto& partnerMemory,
+                               const auto& partnerState) -> std::optional<uint64_t> {
+        for (const auto& entry : entries) {
+            const auto partner = entry.partner.lock();
+            if (partner == nullptr || partner.get() != partnerMemory.get()) {
+                continue;
+            }
+            if (entry.localPublicationGeneration == localState->publicationGeneration &&
+                entry.partnerPublicationGeneration == partnerState->publicationGeneration) {
+                return entry.sumRowLengthProducts;
+            }
+            return std::nullopt;
+        }
+        return std::nullopt;
+    };
+
+    if (firstMemory->rowPartitionLogicalWorkState != nullptr) {
+        if (const std::optional<uint64_t> summary =
+                findValidSummary(firstMemory->rowPartitionLogicalWorkState->pairs,
+                                 firstState,
+                                 secondMemory,
+                                 secondState);
+            summary.has_value()) {
+            return summary;
+        }
+    }
+    if (secondMemory->rowPartitionLogicalWorkState == nullptr) {
+        return std::nullopt;
+    }
+    return findValidSummary(secondMemory->rowPartitionLogicalWorkState->pairs,
+                            secondState,
+                            firstMemory,
+                            firstState);
 }
 
 std::optional<uint64_t> RowPartitionRuntime::getPublishedHostRowLengthProductSumForPrefixIfAvailable(
     const Tensor& firstCarrier, const Tensor& secondCarrier, uint64_t validRowCount) noexcept {
-    try {
-        if (!firstCarrier.isInitialized() || !secondCarrier.isInitialized()) {
-            return std::nullopt;
-        }
-        const auto firstMemory = firstCarrier.backingMemory;
-        const auto secondMemory = secondCarrier.backingMemory;
-        const auto firstState = firstMemory->rowPartitionHostState;
-        const auto secondState = secondMemory->rowPartitionHostState;
-        if (firstState == nullptr || secondState == nullptr ||
-            firstState->offsets.size() != secondState->offsets.size() ||
-            validRowCount >= firstState->offsets.size()) {
-            return std::nullopt;
-        }
-
-        if (firstMemory == secondMemory) {
-            const auto* logicalWorkState = firstMemory->rowPartitionLogicalWorkState.get();
-            if (logicalWorkState == nullptr ||
-                logicalWorkState->squaredRowLengthPrefixPublicationGeneration != firstState->publicationGeneration ||
-                logicalWorkState->squaredRowLengthPrefix.size() != firstState->offsets.size()) {
-                return std::nullopt;
-            }
-            return logicalWorkState->squaredRowLengthPrefix[validRowCount];
-        }
-
-        auto findValidPrefix = [validRowCount](const auto& entries,
-                                               const auto& localState,
-                                               const auto& partnerMemory,
-                                               const auto& partnerState) -> std::optional<uint64_t> {
-            for (const auto& entry : entries) {
-                const auto partner = entry.partner.lock();
-                if (partner == nullptr || partner.get() != partnerMemory.get()) {
-                    continue;
-                }
-                if (entry.localPublicationGeneration != localState->publicationGeneration ||
-                    entry.partnerPublicationGeneration != partnerState->publicationGeneration ||
-                    !entry.sumRowLengthProducts.has_value() ||
-                    entry.rowLengthProductPrefix == nullptr ||
-                    validRowCount >= entry.rowLengthProductPrefix->size()) {
-                    return std::nullopt;
-                }
-                return entry.rowLengthProductPrefix->at(validRowCount);
-            }
-            return std::nullopt;
-        };
-
-        if (firstMemory->rowPartitionLogicalWorkState != nullptr) {
-            if (const std::optional<uint64_t> summary =
-                    findValidPrefix(firstMemory->rowPartitionLogicalWorkState->pairs,
-                                    firstState,
-                                    secondMemory,
-                                    secondState);
-                summary.has_value()) {
-                return summary;
-            }
-        }
-        if (secondMemory->rowPartitionLogicalWorkState == nullptr) {
-            return std::nullopt;
-        }
-        return findValidPrefix(secondMemory->rowPartitionLogicalWorkState->pairs,
-                               secondState,
-                               firstMemory,
-                               firstState);
-    } catch (...) {
+    if (!firstCarrier.isInitialized() || !secondCarrier.isInitialized()) {
         return std::nullopt;
     }
+    const auto firstMemory = firstCarrier.backingMemory;
+    const auto secondMemory = secondCarrier.backingMemory;
+    const auto firstState = firstMemory->rowPartitionHostState;
+    const auto secondState = secondMemory->rowPartitionHostState;
+    if (firstState == nullptr || secondState == nullptr ||
+        firstState->offsets.size() != secondState->offsets.size() ||
+        validRowCount >= firstState->offsets.size()) {
+        return std::nullopt;
+    }
+
+    if (firstMemory == secondMemory) {
+        const auto* logicalWorkState = firstMemory->rowPartitionLogicalWorkState.get();
+        if (logicalWorkState == nullptr ||
+            logicalWorkState->squaredRowLengthPrefixPublicationGeneration != firstState->publicationGeneration ||
+            logicalWorkState->squaredRowLengthPrefix.size() != firstState->offsets.size()) {
+            return std::nullopt;
+        }
+        return logicalWorkState->squaredRowLengthPrefix[validRowCount];
+    }
+
+    auto findValidPrefix = [validRowCount](const auto& entries,
+                                           const auto& localState,
+                                           const auto& partnerMemory,
+                                           const auto& partnerState) -> std::optional<uint64_t> {
+        for (const auto& entry : entries) {
+            const auto partner = entry.partner.lock();
+            if (partner == nullptr || partner.get() != partnerMemory.get()) {
+                continue;
+            }
+            if (entry.localPublicationGeneration != localState->publicationGeneration ||
+                entry.partnerPublicationGeneration != partnerState->publicationGeneration ||
+                !entry.sumRowLengthProducts.has_value() ||
+                entry.rowLengthProductPrefix == nullptr ||
+                validRowCount >= entry.rowLengthProductPrefix->size()) {
+                return std::nullopt;
+            }
+            return (*entry.rowLengthProductPrefix)[validRowCount];
+        }
+        return std::nullopt;
+    };
+
+    if (firstMemory->rowPartitionLogicalWorkState != nullptr) {
+        if (const std::optional<uint64_t> summary =
+                findValidPrefix(firstMemory->rowPartitionLogicalWorkState->pairs,
+                                firstState,
+                                secondMemory,
+                                secondState);
+            summary.has_value()) {
+            return summary;
+        }
+    }
+    if (secondMemory->rowPartitionLogicalWorkState == nullptr) {
+        return std::nullopt;
+    }
+    return findValidPrefix(secondMemory->rowPartitionLogicalWorkState->pairs,
+                           secondState,
+                           firstMemory,
+                           firstState);
 }
 
 void RowPartitionRuntime::publishValidatedHostState(Tensor carrier,
@@ -768,8 +765,8 @@ uint64_t RowPartitionRuntime::requireHostActiveValueCount() const {
 RaggedRuntimeExtent RowPartitionRuntime::getRuntimeExtent(uint64_t elementsPerValue) const {
     THOR_THROW_IF_FALSE(initialized);
     // A device-side active-count view is an execution representation, not a
-    // substitute for the semantic row partition. RP2 requires the authoritative
-    // host partition to be bound before an executing RaggedTensor exposes a
+    // substitute for the semantic row partition. The authoritative
+    // host partition must be bound before an executing RaggedTensor exposes a
     // runtime extent, even though the eventual CUDA consumer reads only the
     // explicitly selected device execution representation.
     (void)requireHostOffsets();

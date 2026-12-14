@@ -64,7 +64,7 @@ TEST(MetricEpochAccumulator, CombinesUnevenTailBatchesByDeclaredContract) {
 }
 
 
-TEST(MetricEpochAccumulator, R10LRaggedMeanAggregatesActiveScalarsAcrossUnequalAndEmptyBatches) {
+TEST(MetricEpochAccumulator, RaggedMeanAggregatesActiveScalarsAcrossUnequalAndEmptyBatches) {
     MetricEpochAccumulator ratio(MetricAggregation::RATIO);
 
     // Two active scalars with mean 5.0.
@@ -88,7 +88,7 @@ TEST(MetricEpochAccumulator, R10LRaggedMeanAggregatesActiveScalarsAcrossUnequalA
 }
 
 
-TEST(MetricEpochAccumulator, R10MExtremaIgnoreNoContributionBatches) {
+TEST(MetricEpochAccumulator, ExtremaIgnoreNoContributionBatches) {
     MetricEpochAccumulator minimum(MetricAggregation::MIN);
     minimum.add(batchStat(MetricAggregation::MIN, 4.0, 3));
     minimum.add(batchStat(MetricAggregation::MIN, 0.0, 5, std::nullopt, std::nullopt, false));
@@ -112,7 +112,7 @@ TEST(MetricEpochAccumulator, R10MExtremaIgnoreNoContributionBatches) {
     EXPECT_EQ(maximum.statistic()->validExamples, 10u);
 }
 
-TEST(MetricEpochAccumulator, R10MAllEmptyExtremaPopulationHasNoResult) {
+TEST(MetricEpochAccumulator, AllEmptyExtremaPopulationHasNoResult) {
     MetricEpochAccumulator minimum(MetricAggregation::MIN);
     minimum.add(batchStat(MetricAggregation::MIN, 0.0, 4, std::nullopt, std::nullopt, false));
     minimum.add(batchStat(MetricAggregation::MIN, 0.0, 2, std::nullopt, std::nullopt, false));
@@ -127,7 +127,7 @@ TEST(MetricEpochAccumulator, R10MAllEmptyExtremaPopulationHasNoResult) {
     EXPECT_FALSE(maximum.statistic().has_value());
 }
 
-TEST(MetricEpochAccumulator, R10MNoContributionIsExtremaOnly) {
+TEST(MetricEpochAccumulator, NoContributionIsExtremaOnly) {
     MetricEpochAccumulator sum(MetricAggregation::SUM);
     EXPECT_THROW(sum.add(batchStat(MetricAggregation::SUM, 0.0, 4, std::nullopt, std::nullopt, false)),
                  std::logic_error);
@@ -136,7 +136,7 @@ TEST(MetricEpochAccumulator, R10MNoContributionIsExtremaOnly) {
                  std::logic_error);
 }
 
-TEST(MetricEpochAccumulator, R10NRatioNoContributionRequiresMetricOptIn) {
+TEST(MetricEpochAccumulator, RatioNoContributionRequiresMetricOptIn) {
     MetricEpochAccumulator ratio(MetricAggregation::RATIO);
     EXPECT_NO_THROW(ratio.add(
         batchStat(MetricAggregation::RATIO, 0.0, 4, 0.0, 0.0, false, true)));
@@ -172,7 +172,7 @@ TEST(MetricEpochAccumulator, RatioReturnsZeroWhenSignedWeightsCancel) {
     EXPECT_DOUBLE_EQ(combined->denominator.value(), 0.0);
 }
 
-TEST(MetricEpochAccumulator, R10NOptedInRatioHasNoResultWhenEpochWeightCancelsToZero) {
+TEST(MetricEpochAccumulator, OptedInRatioHasNoResultWhenEpochWeightCancelsToZero) {
     MetricEpochAccumulator ratio(MetricAggregation::RATIO);
     ratio.add(batchStat(MetricAggregation::RATIO, 2.0, 4, 4.0, 2.0, true, true));
     ratio.add(batchStat(MetricAggregation::RATIO, 3.0, 2, -6.0, -2.0, true, true));
@@ -291,7 +291,7 @@ TEST(MetricEpochAccumulator, RatioAcceptsFp32ScaleRoundingDifference) {
                                         static_cast<double>(denominator))));
 }
 
-TEST(MetricEpochAccumulator, R10NWeightedMeanAggregatesGlobalWeightedSufficientStatistics) {
+TEST(MetricEpochAccumulator, WeightedMeanAggregatesGlobalWeightedSufficientStatistics) {
     MetricEpochAccumulator ratio(MetricAggregation::RATIO);
 
     // Local weighted means 2 and 10 with very different denominator mass.
@@ -313,7 +313,7 @@ TEST(MetricEpochAccumulator, R10NWeightedMeanAggregatesGlobalWeightedSufficientS
     EXPECT_EQ(combined->validExamples, 11u);
 }
 
-TEST(MetricEpochAccumulator, R10NZeroWeightRatioPopulationHasNoResultUntilAContributingBatchArrives) {
+TEST(MetricEpochAccumulator, ZeroWeightRatioPopulationHasNoResultUntilAContributingBatchArrives) {
     MetricEpochAccumulator ratio(MetricAggregation::RATIO);
 
     ratio.add(batchStat(MetricAggregation::RATIO, 0.0, 4, 0.0, 0.0, false, true));
@@ -330,7 +330,7 @@ TEST(MetricEpochAccumulator, R10NZeroWeightRatioPopulationHasNoResultUntilAContr
     EXPECT_EQ(combined->validExamples, 6u);
 }
 
-TEST(MetricEpochAccumulator, R10OAccuracyAggregatesCorrectAndTokenCountsAcrossUnequalBatches) {
+TEST(MetricEpochAccumulator, AccuracyAggregatesCorrectAndTokenCountsAcrossUnequalBatches) {
     MetricEpochAccumulator ratio(MetricAggregation::RATIO);
 
     // Batch-local accuracies are 1/2 and 9/10. Averaging them would produce

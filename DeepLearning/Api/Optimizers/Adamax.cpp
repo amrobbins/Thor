@@ -68,45 +68,22 @@ json Adamax::architectureJson() const {
     return j;
 }
 
-json Adamax::serialize(thor_file::TarWriter& archiveWriter,
+json Adamax::serialize(thor_file::TarWriter &archiveWriter,
                        Stream stream,
                        shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
                        std::string filenamePrefix,
                        bool saveOptimizerState) const {
-    (void)stream;
-    json j = architectureJson();
-
+    json j = Optimizer::serialize(archiveWriter, stream, physicalOptimizer, filenamePrefix, saveOptimizerState);
     if (saveOptimizerState) {
-        THOR_THROW_IF_FALSE(physicalOptimizer != nullptr);
-        THOR_THROW_IF_FALSE(!filenamePrefix.empty());
-
-        string optimizerName = filenamePrefix + "_adamax";
-        string mFile = optimizerName + "_m.tensor";
-        string uFile = optimizerName + "_u.tensor";
-        j["m_tensor"] = mFile;
-        j["u_tensor"] = uFile;
-
         shared_ptr<ThorImplementation::Adamax> physicalAdamax = dynamic_pointer_cast<ThorImplementation::Adamax>(physicalOptimizer);
         THOR_THROW_IF_FALSE(physicalAdamax != nullptr);
-
-        optional<ThorImplementation::Tensor> m = physicalAdamax->getParameter("m")->getStorage();
-        if (m.has_value())
-            archiveWriter.addArchiveFile(mFile, m.value());
-
-        optional<ThorImplementation::Tensor> u = physicalAdamax->getParameter("u")->getStorage();
-        if (u.has_value())
-            archiveWriter.addArchiveFile(uFile, u.value());
-
+        // The step count the updates have reached (the architecture's t is the one they started from).
         j["t"] = physicalAdamax->getT();
     }
-
-    if (saveOptimizerState)
-        writeSavedStateStorageJson(j, *physicalOptimizer);
     return j;
 }
 
-shared_ptr<Optimizer> Adamax::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    (void)network;
+shared_ptr<Optimizer> Adamax::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const json& j) {
     if (j.at("optimizer_type").get<string>() != "adamax")
         throw runtime_error("Optimizer type mismatch in Adamax::deserialize: " + j.at("optimizer_type").get<string>());
     if (j.at("version").get<string>() != "1.0.0")
@@ -119,63 +96,15 @@ shared_ptr<Optimizer> Adamax::deserialize(shared_ptr<thor_file::TarReader>& arch
     float beta2 = j.at("beta2").get<float>();
     float epsilon = j.at("epsilon").get<float>();
 
-    optional<string> mFile;
-    optional<string> uFile;
-    if (j.contains("m_tensor")) {
-        THOR_THROW_IF_FALSE(j.contains("u_tensor"));
-        mFile = j.at("m_tensor").get<string>();
-        uFile = j.at("u_tensor").get<string>();
-    }
-
     Adamax adamax(originalId);
-    adamax.readStateStorageOptionsJson(j, StateDataTypeChoice::FP32);
+    adamax.readStateStorageOptionsJson(j);
     adamax.t = t;
     adamax.alpha = alpha;
     adamax.beta1 = beta1;
     adamax.beta2 = beta2;
     adamax.epsilon = epsilon;
-    adamax.archiveReader = archiveReader;
-    adamax.mFile = mFile;
-    adamax.uFile = uFile;
+    adamax.readSavedStateFiles(j, archiveReader);
     return adamax.clone();
-}
-
-vector<Event> Adamax::initialize(shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                 bool isFirstStamp,
-                                 shared_ptr<ThorImplementation::Optimizer> sisterPhysicalOptimizer,
-                                 optional<Event> sisterOptimizerLoadedEvent) {
-    shared_ptr<ThorImplementation::Adamax> physicalAdamax = dynamic_pointer_cast<ThorImplementation::Adamax>(physicalOptimizer);
-    THOR_THROW_IF_FALSE(physicalAdamax != nullptr);
-
-    ThorImplementation::Tensor m = physicalAdamax->getParameter("m")->getStorage().value();
-    ThorImplementation::Tensor u = physicalAdamax->getParameter("u")->getStorage().value();
-    Stream stream = physicalAdamax->getGradientUpdateStream();
-
-    if (!isFirstStamp) {
-        THOR_THROW_IF_FALSE(sisterPhysicalOptimizer != nullptr);
-        if (sisterOptimizerLoadedEvent.has_value())
-            stream.waitEvent(sisterOptimizerLoadedEvent.value());
-        shared_ptr<ThorImplementation::Adamax> sisterPhysicalAdamax = dynamic_pointer_cast<ThorImplementation::Adamax>(sisterPhysicalOptimizer);
-        THOR_THROW_IF_FALSE(sisterPhysicalAdamax != nullptr);
-        THOR_THROW_IF_FALSE(sisterPhysicalAdamax->getParameter("m")->getStorage().has_value());
-        THOR_THROW_IF_FALSE(sisterPhysicalAdamax->getParameter("u")->getStorage().has_value());
-        m.copyFromAsync(sisterPhysicalAdamax->getParameter("m")->getStorage().value(), stream);
-        u.copyFromAsync(sisterPhysicalAdamax->getParameter("u")->getStorage().value(), stream);
-    } else if (mFile.has_value() && !shouldInitializeStateAsNew()) {
-        THOR_THROW_IF_FALSE(uFile.has_value());
-        THOR_THROW_IF_FALSE(archiveReader != nullptr);
-        archiveReader->registerReadRequest(mFile.value(), m);
-        archiveReader->registerReadRequest(uFile.value(), u);
-
-        archiveReader = nullptr;
-        mFile.reset();
-        uFile.reset();
-    } else {
-        m.memsetAsync(stream, 0);
-        u.memsetAsync(stream, 0);
-    }
-
-    return {stream.putEvent(false, true)};
 }
 
 }  // namespace Thor

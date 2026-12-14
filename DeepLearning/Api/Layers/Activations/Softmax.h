@@ -48,7 +48,7 @@ class Softmax : public Activation {
         const ThorImplementation::RaggedExpression& input) const override {
         // Ordinary ragged Softmax is tokenwise: normalize independently over the
         // final trailing/channel dimension for every active packed value.  Do not
-        // route this through the default mapValues(toExpression) hook: R11A's
+        // route this through the default mapValues(toExpression) hook:
         // RaggedExpression::softmax() carries the exact active-prefix metadata and
         // lowers to the dedicated ragged softmax forward/backward boundary.
         return input.softmax();
@@ -72,39 +72,8 @@ class Softmax : public Activation {
         return softmax;
     }
 
-    static void deserialize(const nlohmann::json &j, Network *network) {
-        if (j.at("version").get<std::string>() != "1.0.0" &&
-            j.at("version").get<std::string>() != "1.1.0")
-            throw std::runtime_error("Unsupported version in Softmax::deserialize: " + j["version"].get<std::string>());
-        if (j.at("layer_type").get<std::string>() != "softmax")
-            throw std::runtime_error("Layer type mismatch in Softmax::deserialize: " + j.at("layer_type").get<std::string>());
-
-        if (j.value("use_ragged", false)) {
-            Softmax softmax;
-            softmax.initialized = true;
-            softmax.deserializeStandaloneFields(j, network);
-            THOR_THROW_IF_FALSE(softmax.getFeatureInput().has_value());
-            validateFeatureInputDataType(softmax.getFeatureInput().value().getDataType());
-            softmax.addToNetwork(network);
-            return;
-        }
-
-        nlohmann::json input = j["feature_input"].get<nlohmann::json>();
-        uint64_t originalTensorId = input.at("id").get<uint64_t>();
-        Tensor featureInput = network->getApiTensorByOriginalId(originalTensorId);
-        validateFeatureInputDataType(featureInput.getDataType());
-
-        Tensor featureOutput = Tensor::deserialize(j.at("feature_output").get<nlohmann::json>());
-
-        Softmax softmax;
-        softmax.featureInput = featureInput;
-        softmax.featureOutput = featureOutput;
-        softmax.initialized = true;
-        softmax.addToNetwork(network);
-    }
-
    protected:
-    std::optional<std::string> standaloneRaggedSchemaVersion() const override { return "1.1.0"; }
+    void validateStandaloneInputDataType(DataType dataType) const override { validateFeatureInputDataType(dataType); }
 
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
                                                      std::shared_ptr<ThorImplementation::Layer> drivingLayer,
@@ -119,7 +88,7 @@ class Softmax : public Activation {
 
         if (backwardComputedExternally) {
             // Loss-owned softmax keeps the legacy dense external-backward physical-layer contract.
-            // CategoricalCrossEntropy is still dense-only in R11B, so this path has no
+            // CategoricalCrossEntropy's softmax is dense, so this path has no
             // row-partition input and must be driven by the values tensor itself.
             THOR_THROW_IF_FALSE(connectingApiTensor == featureInput.value());
             return std::make_shared<ThorImplementation::Softmax>(true);

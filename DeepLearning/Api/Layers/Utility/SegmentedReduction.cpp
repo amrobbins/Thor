@@ -84,7 +84,7 @@ SegmentedReduction SegmentedReduction::Builder::build() {
     SegmentedReduction reduction;
     reduction.raggedFeatureInput = _featureInput.value();
     reduction.reductionType = _reductionType.value();
-    reduction.featureInputs = {_featureInput->getValues(), _featureInput->getOffsets()};
+    reduction.featureInputs = {_featureInput->getValues(), _featureInput->getRowPartitionToken()};
     reduction.featureOutputs = {Tensor(_featureInput->getValuesDataType(), outputDimensions)};
     reduction.initialized = true;
     reduction.addToNetwork(_network.value());
@@ -217,7 +217,7 @@ json SegmentedReduction::architectureJson() const {
     THOR_THROW_IF_FALSE(featureInputs.size() == 2);
     THOR_THROW_IF_FALSE(featureOutputs.size() == 1);
     return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.1.0"},
+                {"version", "1.0.0"},
                 {"layer_type", "segmented_reduction"},
                 {"reduction_type", typeName(reductionType)},
                 {"ragged_feature_input",
@@ -227,23 +227,20 @@ json SegmentedReduction::architectureJson() const {
 
 void SegmentedReduction::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0") {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in SegmentedReduction::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "segmented_reduction") {
         throw std::runtime_error("Layer type mismatch in SegmentedReduction::deserialize: " + j.at("layer_type").get<std::string>());
     }
-
-    const json& inputJson = j.at("ragged_feature_input");
-    RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(inputJson, network, "SegmentedReduction");
-    // Versions are input grammars, not execution geometry. The shared reader
-    // resolves either grammar against the owning logical graph; archived B and
-    // aggregate capacity must never select a fixed-batch model.
-    if (!raggedInput.hasMaxValuesPerRow() || raggedInput.getOffsetsDimensions() != std::vector<uint64_t>{1}) {
-        throw std::runtime_error("SegmentedReduction requires recoverable logical ragged geometry.");
+    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+        throw std::runtime_error("SegmentedReduction layer record has unexpected or missing fields.");
     }
 
+    RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "SegmentedReduction");
+
     Tensor output = Tensor::deserialize(j.at("feature_output"));
+    SegmentedPrimitiveDetail::requireTensorReference(j.at("feature_output"), output, "SegmentedReduction");
     std::vector<uint64_t> expectedDimensions = raggedInput.getTrailingDimensions();
     if (expectedDimensions.empty()) expectedDimensions = {1};
     if (output.getDimensions() != expectedDimensions || output.getDataType() != raggedInput.getValuesDataType()) {
@@ -256,7 +253,7 @@ void SegmentedReduction::deserialize(const json& j, Network* network) {
     if (reduction.reductionType == Type::MEAN && !isFloatingPoint(raggedInput.getValuesDataType())) {
         throw std::runtime_error("SegmentedReduction serialized mean requires floating-point ragged values.");
     }
-    reduction.featureInputs = {raggedInput.getValues(), raggedInput.getOffsets()};
+    reduction.featureInputs = {raggedInput.getValues(), raggedInput.getRowPartitionToken()};
     reduction.featureOutputs = {output};
     reduction.initialized = true;
     reduction.addToNetwork(network);

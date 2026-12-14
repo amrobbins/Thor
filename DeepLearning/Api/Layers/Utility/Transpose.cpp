@@ -82,7 +82,7 @@ Transpose Transpose::Builder::build() {
 vector<Tensor> Transpose::getAllInputTensors() const {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     if (!raggedFeatureInput.has_value()) return {featureInput.value()};
-    return {raggedFeatureInput->getValues(), raggedFeatureInput->getOffsets()};
+    return {raggedFeatureInput->getValues(), raggedFeatureInput->getRowPartitionToken()};
 }
 
 vector<Tensor> Transpose::getOutputsFromInput(Tensor inputTensor) {
@@ -110,7 +110,7 @@ int Transpose::getConnectionType(Tensor connectingTensor) const {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     THOR_THROW_IF_FALSE(featureOutput.has_value());
     if (connectingTensor == featureInput.value()) return 0;
-    if (raggedFeatureInput.has_value() && connectingTensor == raggedFeatureInput->getOffsets()) return 1;
+    if (raggedFeatureInput.has_value() && connectingTensor == raggedFeatureInput->getRowPartitionToken()) return 1;
     if (connectingTensor == featureOutput.value()) return 0;
     throw runtime_error("Tensor is not connected to this Transpose layer.");
 }
@@ -195,7 +195,7 @@ json Transpose::architectureJson() const {
 
     json j;
     j["factory"] = Layer::Factory::Layer.value();
-    j["version"] = raggedFeatureInput.has_value() ? "1.1.0" : getLayerVersion();
+    j["version"] = getLayerVersion();
     j["layer_type"] = to_snake_case(getLayerType());
     j["output_data_type"] = outputDataType;
     if (epilogue.has_value()) {
@@ -204,97 +204,48 @@ json Transpose::architectureJson() const {
     } else {
         j["epilogue"] = nullptr;
     }
-    j["feature_input"] = featureInput.value().architectureJson();
-    j["feature_output"] = featureOutput.value().architectureJson();
-    j["use_ragged"] = raggedFeatureInput.has_value();
-    if (raggedFeatureInput.has_value()) {
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["ragged_feature_input"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        j["ragged_feature_output"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
-    }
+    SegmentedPrimitiveDetail::writeOptionallyRaggedLayerTensors(
+        j, featureInput.value(), featureOutput.value(), raggedFeatureInput, raggedFeatureOutput);
     return j;
 }
 
 void Transpose::deserialize(const json &j, Network *network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in Transpose::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "transpose")
         throw runtime_error("Layer type mismatch in Transpose::deserialize: " + j.at("layer_type").get<string>());
 
     optional<ThorImplementation::Expression> epilogue = nullopt;
-    if (j.contains("epilogue") && !j.at("epilogue").is_null()) {
+    if (!j.at("epilogue").is_null()) {
         ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::deserialize(j.at("epilogue"));
         epilogue = epilogueExpressionFromDefinition(definition);
     }
 
     Transpose transpose(epilogue);
-    const bool useRagged = j.value("use_ragged", false);
-    if (useRagged && epilogue.has_value()) {
+    const SegmentedPrimitiveDetail::OptionallyRaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readOptionallyRaggedLayerTensors(j, network, "Transpose");
+    if (tensors.raggedInput.has_value() && epilogue.has_value()) {
         // As in Builder::build: on a ragged input the epilogue runs on the packed values.
         LayerEpilogue::validatePointwise(makeEpilogueDefinition(epilogue.value()), "Transpose");
     }
-    Tensor featureOutput;
-    transpose.outputDataType = j.contains("output_data_type")
-        ? j.at("output_data_type").get<DataType>()
-        : j.at("feature_output").at("data_type").get<DataType>();
-
-    if (useRagged) {
-        const json& inputJson = j.at("ragged_feature_input");
-        RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(inputJson, network, "Transpose");
-        const uint64_t featureInputId = j.at("feature_input").at("id").get<uint64_t>();
-        if (featureInputId != inputJson.at("values").at("id").get<uint64_t>()) {
-            throw runtime_error("Transpose serialized feature_input must match its ragged input values.");
-        }
-        Tensor featureInput = network->getApiTensorByOriginalId(featureInputId);
-        if (featureInput != input.getValues()) {
-            throw runtime_error("Transpose reconstructed feature_input must match its ragged input values.");
-        }
-
-        featureOutput = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("feature_output"), j.at("ragged_feature_output"), input, "Transpose");
-        if (featureOutput.getDataType() != transpose.outputDataType) {
-            throw runtime_error("Transpose::deserialize feature_output dtype must match output_data_type.");
-        }
-        vector<uint64_t> expectedDimensions = input.getValuesDimensions();
-        if (expectedDimensions.size() < 3) {
-            throw runtime_error("Ragged Transpose::deserialize requires at least two trailing value dimensions.");
-        }
-        swap(expectedDimensions[expectedDimensions.size() - 2], expectedDimensions[expectedDimensions.size() - 1]);
-        if (featureOutput.getDimensions() != expectedDimensions) {
-            throw runtime_error("Ragged Transpose::deserialize feature_output dimensions do not match the trailing-dimension transpose.");
-        }
-        const json& outputJson = j.at("ragged_feature_output");
-        if (outputJson.at("values").at("id").get<uint64_t>() != j.at("feature_output").at("id").get<uint64_t>()) {
-            throw runtime_error("Ragged Transpose serialized ragged output values must match feature_output.");
-        }
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            outputJson, inputJson, input, "Transpose");
-
-        transpose.featureInput = featureInput;
-        transpose.featureOutput = featureOutput;
-        transpose.raggedFeatureInput = input;
-        transpose.raggedFeatureOutput = input.withValues(featureOutput);
-    } else {
-        if (version != "1.0.0")
-            throw runtime_error("Transpose version 1.1.0 is reserved for canonical ragged schema.");
-        featureOutput = Tensor::deserialize(j.at("feature_output"));
-        if (featureOutput.getDataType() != transpose.outputDataType) {
-            throw runtime_error("Transpose::deserialize feature_output dtype must match output_data_type.");
-        }
-        const uint64_t originalTensorId = j.at("feature_input").at("id").get<uint64_t>();
-        Tensor featureInput = network->getApiTensorByOriginalId(originalTensorId);
-        vector<uint64_t> expectedDimensions = featureInput.getDimensions();
-        if (expectedDimensions.size() < 2) throw runtime_error("Transpose::deserialize requires feature input rank >= 2.");
-        swap(expectedDimensions[expectedDimensions.size() - 2], expectedDimensions[expectedDimensions.size() - 1]);
-        if (featureOutput.getDimensions() != expectedDimensions) {
-            throw runtime_error("Transpose::deserialize feature_output dimensions do not match feature_input trailing-dimension transpose.");
-        }
-        transpose.featureInput = featureInput;
-        transpose.featureOutput = featureOutput;
+    transpose.outputDataType = j.at("output_data_type").get<DataType>();
+    if (tensors.output.getDataType() != transpose.outputDataType) {
+        throw runtime_error("Transpose::deserialize feature_output dtype must match output_data_type.");
     }
+    // A ragged input transposes its two last trailing dimensions; its leading dimension is M.
+    vector<uint64_t> expectedDimensions = tensors.input.getDimensions();
+    if (expectedDimensions.size() < (tensors.raggedInput.has_value() ? 3U : 2U)) {
+        throw runtime_error("Transpose::deserialize requires two dimensions to transpose.");
+    }
+    swap(expectedDimensions[expectedDimensions.size() - 2], expectedDimensions[expectedDimensions.size() - 1]);
+    if (tensors.output.getDimensions() != expectedDimensions) {
+        throw runtime_error("Transpose::deserialize feature_output dimensions do not match the trailing-dimension transpose.");
+    }
+    transpose.featureInput = tensors.input;
+    transpose.featureOutput = tensors.output;
+    transpose.raggedFeatureInput = tensors.raggedInput;
+    transpose.raggedFeatureOutput = tensors.raggedOutput;
 
     transpose.initialized = true;
     transpose.addToNetwork(network);

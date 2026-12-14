@@ -4638,7 +4638,7 @@ def test_trainer_fit_returns_result_and_persists_selection_metadata(tmp_path):
     assert _training_artifact_best_dir(save_dir).exists()
 
     metadata = _training_selection_metadata(save_dir)
-    assert metadata["schema_version"] == 2
+    assert metadata["schema_version"] == 1
     assert metadata["latest_epoch"] == 2
     assert metadata["latest_score"] == pytest.approx(2.0)
     assert metadata["latest_training_loss"] is not None
@@ -4850,7 +4850,7 @@ def test_trainer_model_selection_score_none_skips_candidate_for_epoch(tmp_path):
     assert result.best_score == pytest.approx(2.0)
 
     metadata = _training_selection_metadata(save_dir)
-    assert metadata["schema_version"] == 2
+    assert metadata["schema_version"] == 1
     assert metadata["latest_epoch"] == 2
     assert metadata["latest_score"] == pytest.approx(2.0)
     assert metadata["has_best_candidate"] is True
@@ -4998,7 +4998,7 @@ def test_trainer_first_model_selection_epoch_can_complete_without_candidate_or_s
     assert not _training_artifact_best_dir(save_dir).exists()
 
     metadata = _training_selection_metadata(save_dir)
-    assert metadata["schema_version"] == 2
+    assert metadata["schema_version"] == 1
     assert metadata["latest_epoch"] == 2
     assert metadata["latest_score"] is None
     assert metadata["latest_training_loss"] is not None
@@ -5076,7 +5076,7 @@ def test_trainer_first_model_selection_epoch_is_phase_local_across_fit_calls(tmp
     assert _training_artifact_best_dir(save_dir).exists()
 
     metadata = _training_selection_metadata(save_dir)
-    assert metadata["schema_version"] == 2
+    assert metadata["schema_version"] == 1
     assert metadata["latest_epoch"] == 5
     assert metadata["latest_score"] == pytest.approx(5.0)
     assert metadata["has_best_candidate"] is True
@@ -5159,7 +5159,7 @@ def test_training_runs_first_model_selection_epoch_is_phase_local_across_fit_cal
     assert _training_artifact_best_dir(save_dir).exists()
 
     metadata = _training_selection_metadata(save_dir)
-    assert metadata["schema_version"] == 2
+    assert metadata["schema_version"] == 1
     assert metadata["latest_epoch"] == 5
     assert metadata["latest_score"] == pytest.approx(5.0)
     assert metadata["has_best_candidate"] is True

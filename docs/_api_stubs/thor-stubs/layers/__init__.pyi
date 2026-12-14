@@ -543,7 +543,11 @@ class Concatenate(Layer):
 
 class Convolution1d(TrainableLayer):
     """
-    Trainable 1D convolution over a dense CW ``thor.Tensor`` or a logical ``thor.RaggedTensor``.
+    Trainable 1D convolution over a dense ``thor.Tensor`` or a logical ``thor.RaggedTensor``.
+
+    The layer is channels last: a dense input is ``[width, channels]`` per example and
+    its output ``[output_width, num_output_channels]``; a ragged input's values are
+    ``[max_values_per_row, channels]``.
 
     Dense inputs retain the existing padding surface: ``"valid"``, ``"same"``
     (SAME_UPPER), ``"causal"``, or an explicit ``(left, right)`` pair. Ragged
@@ -551,11 +555,9 @@ class Convolution1d(TrainableLayer):
     channel-mixing (every group count but depthwise) and depthwise convolutions;
     both preserve the exact input row partition while changing the trailing
     channel count.
-    Depthwise convolutions (``groups`` equal to the input and output channels),
-    and dense convolutions with up to 8 channels a group in and out and at most 28
-    taps (the larger channel count times the kernel width: 7 taps at 4 channels,
-    3 at 8),
-    in fp16, bf16 or fp32 with a pointwise
+    Depthwise convolutions (``groups`` equal to the input and output channels) on
+    ragged inputs, and on dense inputs at stride 1 with ``"causal"`` or ``"same"``
+    padding, in fp16, bf16 or fp32 with a pointwise
     activation and epilogue, run on Thor's direct kernels: one launch per
     direction, the bias and activation in the same launch, and no library plan
     selection at placement (``get_uses_direct_kernel()``).
@@ -569,8 +571,9 @@ class Convolution1d(TrainableLayer):
     reads them, ``[input_channels, filter_width * m]`` with ``m =
     num_output_channels / groups``: element ``[ci, k * m + c]`` is tap ``k`` from
     input channel ``ci`` to output channel ``c`` of its group (with one group,
-    ``[ci, k * num_output_channels + co]``). Every other layer's weights are
-    ``[num_output_channels, input_channels / groups, filter_width]``.
+    ``[ci, k * num_output_channels + co]``). A dense layer's weights are channels
+    last, ``[num_output_channels, filter_width, input_channels / groups]``; a ragged
+    depthwise layer's are ``[channels, 1, filter_width]``.
     Other convolutions run on cuDNN.
     ``compute_data_type=thor.DataType.fp32`` requests strict FP32 convolution
     math. ``thor.DataType.tf32`` explicitly permits TensorFloat-32 execution

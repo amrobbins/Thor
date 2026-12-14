@@ -217,8 +217,8 @@ def test_layer_norm_accepts_ragged_tensor_and_preserves_partition():
     assert ln.get_use_ragged() is True
     assert isinstance(y, thor.RaggedTensor)
     assert y.values.get_dimensions() == [9, 4]
-    assert y.offsets.get_dimensions() == [1]
-    assert y.offsets == x.offsets
+    assert y.row_partition_token.get_dimensions() == [1]
+    assert y.row_partition_token == x.row_partition_token
     assert y.max_values_per_row == 9
     assert ln.get_normalized_shape() == [4]
 

@@ -14,6 +14,7 @@
 #include <cudnn.h>
 
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <queue>
 #include <random>
@@ -476,6 +477,7 @@ class Layer {
     // leading batch extent. Structural/view layers and operations with extra
     // semantic operands override this surface. Physical workspace, staging,
     // synchronization, and device-transfer traffic are not logical bytes.
+    // 0 when the count is unknown, e.g. a ragged extent whose host row partition is not published yet.
     virtual uint64_t logicalByteCountForward(uint64_t validExampleCount);
     virtual uint64_t logicalByteCountBackward(uint64_t validExampleCount);
 
@@ -514,6 +516,35 @@ class Layer {
                                                uint64_t validExampleCount,
                                                uint64_t physicalBatchCapacity);
     static uint64_t logicalBatchCapacityFromTensor(const Tensor& tensor);
+
+    // Logical counts that may be unknown. These never throw for a count that cannot be formed: an extent not yet
+    // published, a tensor that is not a whole number of units, or a uint64_t overflow is std::nullopt
+    // (Utilities/LogicalWork.h). An override reports std::nullopt as 0.
+
+    // The packed values of a ragged tensor's first validExampleCount rows (all of its rows when 0), from the host
+    // row partition published on carrier. nullopt until it is published, when it has fewer rows, or when the count
+    // exceeds valueCapacity.
+    [[nodiscard]] static std::optional<uint64_t> logicalPublishedActiveValues(const Tensor& carrier,
+                                                                             uint64_t valueCapacity,
+                                                                             uint64_t validExampleCount);
+    // The active bytes of each connected tensor, every one holding valueCapacity units, for the active values
+    // logicalPublishedActiveValues finds on carrier.
+    [[nodiscard]] static std::optional<uint64_t> logicalPublishedActiveBytes(const Tensor& carrier,
+                                                                            uint64_t valueCapacity,
+                                                                            uint64_t validExampleCount,
+                                                                            std::initializer_list<std::optional<Tensor>> tensors);
+    // The bytes of the first `active` of the `capacity` equal units (rows or packed values) a tensor holds. nullopt
+    // when it is not a whole number of units or active exceeds capacity.
+    [[nodiscard]] static std::optional<uint64_t> logicalActiveBytes(const TensorDescriptor& descriptor,
+                                                                   uint64_t capacity,
+                                                                   uint64_t active);
+    [[nodiscard]] static std::optional<uint64_t> logicalActiveBytes(const Tensor& tensor, uint64_t capacity, uint64_t active);
+    // logicalActiveBytes with the tensor's leading dimension as its units.
+    [[nodiscard]] static std::optional<uint64_t> logicalActiveRowBytes(const TensorDescriptor& descriptor, uint64_t activeRows);
+    [[nodiscard]] static std::optional<uint64_t> logicalActiveRowBytes(const Tensor& tensor, uint64_t activeRows);
+    // nullopt when any term is unknown or the result overflows.
+    [[nodiscard]] static std::optional<uint64_t> logicalSum(std::initializer_list<std::optional<uint64_t>> terms) noexcept;
+    [[nodiscard]] static std::optional<uint64_t> logicalProduct(std::initializer_list<std::optional<uint64_t>> factors) noexcept;
 
     static void appendSynchronizeEvent(std::vector<Event> &events,
                                        std::set<uint64_t> &synchronizedStreamIds,

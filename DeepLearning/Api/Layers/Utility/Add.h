@@ -36,7 +36,7 @@ class Add : public MultiConnectionLayer {
     int getConnectionType(Tensor connectingTensor) const override;
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedLeft.has_value() && inputTensor == raggedLeft->getOffsets())
+        if (raggedLeft.has_value() && inputTensor == raggedLeft->getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

@@ -31,21 +31,7 @@ class Elu : public Activation {
         return j;
     }
 
-    static void deserialize(const nlohmann::json &j, Network *network) {
-        if (j.at("version").get<std::string>() != "1.0.0")
-            throw std::runtime_error("Unsupported version in Elu::deserialize: " + j["version"].get<std::string>());
-        if (j.at("layer_type").get<std::string>() != "elu")
-            throw std::runtime_error("Layer type mismatch in Elu::deserialize: " + j.at("layer_type").get<std::string>());
-        float alpha = j.at("alpha").get<float>();
-
-        Elu activation(alpha);
-        activation.deserializeStandaloneFields(j, network);
-        activation.addToNetwork(network);
-    }
-
    protected:
-    std::optional<std::string> standaloneRaggedSchemaVersion() const override { return "1.1.0"; }
-
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
                                                      std::shared_ptr<ThorImplementation::Layer> drivingLayer,
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,

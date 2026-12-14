@@ -43,38 +43,6 @@ constexpr const char* kFp8AmaxSInputName = "fp8_amax_s";
 constexpr const char* kFp8AmaxOInputName = "fp8_amax_o";
 constexpr const char* kOutputName = "output";
 
-// Historical versions are alternative input grammars, not execution modes.
-// 2.2.0 records canonical logical references, never placed batch geometry.
-constexpr const char* kCanonicalSdpaSchemaVersion = "2.2.0";
-
-void validateCanonicalTensorReference(const json& reference, const Thor::Tensor& live, const char* field) {
-    // Compare the original graph ID, not the clone-local allocated tensor ID.
-    // The live graph is authoritative for dtype and every logical dimension.
-    if (!reference.is_object() || reference.size() != 4 || !reference.contains("version") ||
-        reference.at("version") != "1.0.0" || !reference.contains("id") ||
-        !reference.contains("data_type") || !reference.contains("dimensions") ||
-        reference.at("id").get<uint64_t>() != live.getOriginalId() ||
-        reference.at("data_type").get<DataType>() != live.getDataType() ||
-        reference.at("dimensions").get<std::vector<uint64_t>>() != live.getDimensions()) {
-        throw std::runtime_error(std::string("ScaledDotProductAttention canonical archive tensor reference mismatch: ") + field);
-    }
-}
-
-void validateCanonicalRaggedReference(const json& reference, const Thor::RaggedTensor& live, const char* field) {
-    if (!Thor::SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(reference) ||
-        Thor::SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(reference, "ScaledDotProductAttention") !=
-            Thor::SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        !live.hasMaxValuesPerRow() || live.getValuesDimensions().front() != live.getMaxValuesPerRow() ||
-        live.getOffsetsDimensions() != std::vector<uint64_t>{1} ||
-        reference.at("ragged_rank").get<uint32_t>() != 1 ||
-        reference.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow()) {
-        throw std::runtime_error(std::string("ScaledDotProductAttention invalid canonical ragged reference: ") + field);
-    }
-    validateCanonicalTensorReference(reference.at("values"), live.getValues(), field);
-    validateCanonicalTensorReference(reference.at("offsets"), live.getRowPartitionToken(), field);
-}
-
-
 std::string dtypeName(DataType dtype) {
     switch (dtype) {
         case DataType::FP16: return "fp16";
@@ -1051,7 +1019,7 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
             throw std::invalid_argument("ScaledDotProductAttention query cannot be provided as both Tensor and RaggedTensor.");
         }
         _queryInput = _queryRaggedInput->getValues();
-        _queryRaggedOffsetsInput = _queryRaggedInput->getOffsets();
+        _queryRaggedOffsetsInput = _queryRaggedInput->getRowPartitionToken();
     }
     if (keyValueRagged) {
         if (_keyInput.has_value() || _valueInput.has_value()) {
@@ -1063,7 +1031,7 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
         }
         _keyInput = _keyRaggedInput->getValues();
         _valueInput = _valueRaggedInput->getValues();
-        _keyValueRaggedOffsetsInput = _keyRaggedInput->getOffsets();
+        _keyValueRaggedOffsetsInput = _keyRaggedInput->getRowPartitionToken();
     }
     const bool anyRaggedInput = queryRagged || keyValueRagged;
     if (!_tensorLayout.has_value()) {
@@ -1193,9 +1161,7 @@ ScaledDotProductAttention ScaledDotProductAttention::Builder::build() {
 json ScaledDotProductAttention::architectureJson() const {
     json j;
     j["factory"] = Layer::Factory::Learning.value();
-    // Retain the established ragged/dense writer grammars, not execution geometry modes.
-    j["version"] = (queryRaggedInput.has_value() || keyRaggedInput.has_value())
-                       ? kCanonicalSdpaSchemaVersion : "2.1.0";
+    j["version"] = getLayerVersion();
     j["layer_type"] = "scaled_dot_product_attention";
     j["layer_name"] = std::string("layer") + std::to_string(getId());
 
@@ -1206,7 +1172,7 @@ json ScaledDotProductAttention::architectureJson() const {
     j["use_alibi_mask"] = useAlibiMask;
     j["attention_scale"] = attentionScale.has_value() ? json(attentionScale.value()) : json(nullptr);
     j["dropout_probability"] = dropoutProbability;
-    // null: the seed comes from the network's seed (Network::setSeed). Older jsons always hold an integer.
+    // null: the seed comes from the network's seed (Network::setSeed).
     j["dropout_seed"] = dropoutSeed.has_value() ? json(dropoutSeed.value()) : json(nullptr);
     j["dropout_offset"] = dropoutOffset;
     j["use_bias"] = getInputInterface().contains(kBiasInputName);
@@ -1264,222 +1230,115 @@ json ScaledDotProductAttention::serialize(thor_file::TarWriter& archiveWriter,
 
 void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    const bool canonicalArchive = version == kCanonicalSdpaSchemaVersion;
-    if (version != "2.0.0" && version != "2.1.0" && !canonicalArchive) {
+    if (version != "1.0.0") {
         throw std::runtime_error("Unsupported version in ScaledDotProductAttention::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "scaled_dot_product_attention") {
         throw std::runtime_error("Layer type mismatch in ScaledDotProductAttention::deserialize: " + j.at("layer_type").get<std::string>());
     }
 
-    Tensor queryInput = network->getApiTensorByOriginalId(j.at("query_input").at("id").get<uint64_t>());
-    Tensor keyInput = network->getApiTensorByOriginalId(j.at("key_input").at("id").get<uint64_t>());
-    Tensor valueInput = network->getApiTensorByOriginalId(j.at("value_input").at("id").get<uint64_t>());
-    std::optional<Tensor> biasInput = std::nullopt;
-    if (j.value("use_bias", false) || j.contains("bias_input")) {
-        if (!j.contains("bias_input")) {
-            throw std::runtime_error("ScaledDotProductAttention deserialize missing bias_input.");
+    // Each use_* flag (and query_ragged / key_value_ragged) adds its own tensor records; nothing else is optional.
+    const bool useBias = j.at("use_bias").get<bool>();
+    const bool useSequenceLengths = j.at("use_sequence_lengths").get<bool>();
+    const bool queryRagged = j.at("query_ragged").get<bool>();
+    const bool keyValueRagged = j.at("key_value_ragged").get<bool>();
+    const bool useFp8 = j.at("use_fp8_forward_scaling").get<bool>();
+    if (j.at("use_ragged_input").get<bool>() != (queryRagged || keyValueRagged)) {
+        throw std::runtime_error("ScaledDotProductAttention use_ragged_input must equal query_ragged || key_value_ragged.");
+    }
+    const size_t expectedKeys = 26 + (useBias ? 1 : 0) + (useSequenceLengths ? 2 : 0) + (queryRagged ? 1 : 0) +
+                                (keyValueRagged ? 2 : 0) + (useFp8 ? 8 : 0);
+    if (!j.is_object() || j.size() != expectedKeys || j.at("factory") != Layer::Factory::Learning.value()) {
+        throw std::runtime_error("ScaledDotProductAttention record has unexpected or missing fields.");
+    }
+    if (!j.at("parameters").is_object() || !j.at("parameters").empty()) {
+        throw std::runtime_error("ScaledDotProductAttention has no parameters.");
+    }
+
+    auto tensorFromReference = [&](const char* field) -> Tensor {
+        const json& reference = j.at(field);
+        Tensor tensor = network->getApiTensorByOriginalId(reference.at("id").get<uint64_t>());
+        Thor::SegmentedPrimitiveDetail::requireTensorReference(reference, tensor, "ScaledDotProductAttention");
+        return tensor;
+    };
+    auto optionalTensor = [&](bool present, const char* field) -> std::optional<Tensor> {
+        if (!present) return std::nullopt;
+        return tensorFromReference(field);
+    };
+    auto raggedFromReference = [&](const char* field, const Tensor& values) -> RaggedTensor {
+        RaggedTensor ragged =
+            Thor::SegmentedPrimitiveDetail::reconstructInput(j.at(field), network, "ScaledDotProductAttention");
+        if (ragged.getValues() != values) {
+            throw std::runtime_error(std::string("ScaledDotProductAttention ") + field + " values do not match its tensor record.");
         }
-        biasInput = network->getApiTensorByOriginalId(j.at("bias_input").at("id").get<uint64_t>());
-    }
-
-    if (j.contains("sequence_lengths_input") || j.contains("ragged_offsets_input") ||
-        j.contains("use_separate_sequence_lengths") || j.contains("use_separate_ragged_offsets")) {
-        throw std::runtime_error(
-            "ScaledDotProductAttention deserialize does not support legacy single-metadata fields; use query/key-value sequence lengths or canonical RaggedTensor inputs.");
-    }
-
-    std::optional<Tensor> querySequenceLengthsInput = std::nullopt;
-    std::optional<Tensor> keyValueSequenceLengthsInput = std::nullopt;
-    if (j.value("use_sequence_lengths", false) || j.contains("query_sequence_lengths_input") ||
-        j.contains("key_value_sequence_lengths_input")) {
-        if (!j.contains("query_sequence_lengths_input") || !j.contains("key_value_sequence_lengths_input")) {
-            throw std::runtime_error(
-                "ScaledDotProductAttention deserialize missing query_sequence_lengths_input/key_value_sequence_lengths_input.");
-        }
-        querySequenceLengthsInput = network->getApiTensorByOriginalId(j.at("query_sequence_lengths_input").at("id").get<uint64_t>());
-        keyValueSequenceLengthsInput =
-            network->getApiTensorByOriginalId(j.at("key_value_sequence_lengths_input").at("id").get<uint64_t>());
-    }
-
-    if (j.contains("use_ragged_offsets") || j.contains("query_ragged_offsets_input") ||
-        j.contains("key_value_ragged_offsets_input")) {
-        throw std::runtime_error(
-            "ScaledDotProductAttention archives with raw ragged-offset inputs are unsupported; use canonical RaggedTensor inputs.");
-    }
-    auto raggedFromMetadata = [&](const json& r, const char* field) -> RaggedTensor {
-        if (!r.contains("values") || !r.contains("offsets"))
-            throw std::runtime_error(std::string("ScaledDotProductAttention deserialize malformed ") + field + ".");
-        // Historical 2.0.0/2.1.0 ragged references are alternative input
-        // grammars, not a fixed-batch execution contract. Resolve the
-        // authoritative logical M and partition from the loaded source graph.
-        // The shared helper ignores obsolete packed B/capacity hints but
-        // validates semantic IDs, dtypes, trailing dimensions and M when given.
-        RaggedTensor ragged = Thor::SegmentedPrimitiveDetail::reconstructInput(r, network, field);
-        if (canonicalArchive) validateCanonicalRaggedReference(r, ragged, field);
         return ragged;
     };
+
+    Tensor queryInput = tensorFromReference("query_input");
+    Tensor keyInput = tensorFromReference("key_input");
+    Tensor valueInput = tensorFromReference("value_input");
+    std::optional<Tensor> biasInput = optionalTensor(useBias, "bias_input");
+    std::optional<Tensor> querySequenceLengthsInput = optionalTensor(useSequenceLengths, "query_sequence_lengths_input");
+    std::optional<Tensor> keyValueSequenceLengthsInput =
+        optionalTensor(useSequenceLengths, "key_value_sequence_lengths_input");
+
     std::optional<RaggedTensor> queryRaggedInput = std::nullopt;
     std::optional<RaggedTensor> keyRaggedInput = std::nullopt;
     std::optional<RaggedTensor> valueRaggedInput = std::nullopt;
     std::optional<Tensor> queryRaggedOffsetsInput = std::nullopt;
     std::optional<Tensor> keyValueRaggedOffsetsInput = std::nullopt;
-    const bool legacyAllRagged = version == "2.0.0" && (j.value("use_ragged_input", false) || j.contains("query_ragged_input"));
-    const bool queryRagged = version == "2.0.0" ? legacyAllRagged : j.value("query_ragged", j.contains("query_ragged_input"));
-    const bool keyValueRagged =
-        version == "2.0.0" ? legacyAllRagged : j.value("key_value_ragged", j.contains("key_ragged_input") || j.contains("value_ragged_input"));
-    if (canonicalArchive && (!j.contains("query_ragged") || !j.contains("key_value_ragged") ||
-                           !j.contains("use_ragged_input") || !(queryRagged || keyValueRagged))) {
-        throw std::runtime_error("ScaledDotProductAttention canonical archive requires explicit ragged-domain flags.");
-    }
-    if (j.contains("use_ragged_input") && j.at("use_ragged_input").get<bool>() != (queryRagged || keyValueRagged)) {
-        throw std::runtime_error("ScaledDotProductAttention deserialize use_ragged_input disagrees with query/key-value ragged metadata.");
-    }
     if (queryRagged) {
-        if (!j.contains("query_ragged_input")) {
-            throw std::runtime_error("ScaledDotProductAttention deserialize missing canonical RaggedTensor query metadata.");
-        }
-        queryRaggedInput = raggedFromMetadata(j.at("query_ragged_input"), "query_ragged_input");
-        queryInput = queryRaggedInput->getValues();
-        queryRaggedOffsetsInput = queryRaggedInput->getOffsets();
-    } else if (j.contains("query_ragged_input")) {
-        throw std::runtime_error("ScaledDotProductAttention deserialize query_ragged_input requires query_ragged=true.");
+        queryRaggedInput = raggedFromReference("query_ragged_input", queryInput);
+        queryRaggedOffsetsInput = queryRaggedInput->getRowPartitionToken();
     }
     if (keyValueRagged) {
-        if (!j.contains("key_ragged_input") || !j.contains("value_ragged_input")) {
-            throw std::runtime_error("ScaledDotProductAttention deserialize missing canonical RaggedTensor key/value metadata.");
-        }
-        keyRaggedInput = raggedFromMetadata(j.at("key_ragged_input"), "key_ragged_input");
-        valueRaggedInput = raggedFromMetadata(j.at("value_ragged_input"), "value_ragged_input");
+        keyRaggedInput = raggedFromReference("key_ragged_input", keyInput);
+        valueRaggedInput = raggedFromReference("value_ragged_input", valueInput);
         if (!keyRaggedInput->sharesPartitionWith(valueRaggedInput.value()) ||
             keyRaggedInput->getMaxValuesPerRow() != valueRaggedInput->getMaxValuesPerRow()) {
             throw std::runtime_error("ScaledDotProductAttention deserialize ragged key/value inputs do not share one logical row partition.");
         }
-        keyInput = keyRaggedInput->getValues();
-        valueInput = valueRaggedInput->getValues();
-        keyValueRaggedOffsetsInput = keyRaggedInput->getOffsets();
-    } else if (j.contains("key_ragged_input") || j.contains("value_ragged_input")) {
-        throw std::runtime_error("ScaledDotProductAttention deserialize ragged key/value metadata requires key_value_ragged=true.");
+        keyValueRaggedOffsetsInput = keyRaggedInput->getRowPartitionToken();
     }
-    std::optional<Tensor> fp8DescaleQInput = std::nullopt;
-    std::optional<Tensor> fp8DescaleKInput = std::nullopt;
-    std::optional<Tensor> fp8DescaleVInput = std::nullopt;
-    std::optional<Tensor> fp8DescaleSInput = std::nullopt;
-    std::optional<Tensor> fp8ScaleSInput = std::nullopt;
-    std::optional<Tensor> fp8ScaleOInput = std::nullopt;
-    std::optional<Tensor> fp8AmaxSInput = std::nullopt;
-    std::optional<Tensor> fp8AmaxOInput = std::nullopt;
-    if (j.value("use_fp8_forward_scaling", false) || j.contains("fp8_descale_q_input")) {
-        const std::vector<const char*> required = {"fp8_descale_q_input",
-                                                  "fp8_descale_k_input",
-                                                  "fp8_descale_v_input",
-                                                  "fp8_descale_s_input",
-                                                  "fp8_scale_s_input",
-                                                  "fp8_scale_o_input",
-                                                  "fp8_amax_s_input",
-                                                  "fp8_amax_o_input"};
-        for (const char* name : required) {
-            if (!j.contains(name)) {
-                throw std::runtime_error(std::string("ScaledDotProductAttention deserialize missing ") + name + ".");
-            }
-        }
-        fp8DescaleQInput = network->getApiTensorByOriginalId(j.at("fp8_descale_q_input").at("id").get<uint64_t>());
-        fp8DescaleKInput = network->getApiTensorByOriginalId(j.at("fp8_descale_k_input").at("id").get<uint64_t>());
-        fp8DescaleVInput = network->getApiTensorByOriginalId(j.at("fp8_descale_v_input").at("id").get<uint64_t>());
-        fp8DescaleSInput = network->getApiTensorByOriginalId(j.at("fp8_descale_s_input").at("id").get<uint64_t>());
-        fp8ScaleSInput = network->getApiTensorByOriginalId(j.at("fp8_scale_s_input").at("id").get<uint64_t>());
-        fp8ScaleOInput = network->getApiTensorByOriginalId(j.at("fp8_scale_o_input").at("id").get<uint64_t>());
-        fp8AmaxSInput = network->getApiTensorByOriginalId(j.at("fp8_amax_s_input").at("id").get<uint64_t>());
-        fp8AmaxOInput = network->getApiTensorByOriginalId(j.at("fp8_amax_o_input").at("id").get<uint64_t>());
-    }
+    std::optional<Tensor> fp8DescaleQInput = optionalTensor(useFp8, "fp8_descale_q_input");
+    std::optional<Tensor> fp8DescaleKInput = optionalTensor(useFp8, "fp8_descale_k_input");
+    std::optional<Tensor> fp8DescaleVInput = optionalTensor(useFp8, "fp8_descale_v_input");
+    std::optional<Tensor> fp8DescaleSInput = optionalTensor(useFp8, "fp8_descale_s_input");
+    std::optional<Tensor> fp8ScaleSInput = optionalTensor(useFp8, "fp8_scale_s_input");
+    std::optional<Tensor> fp8ScaleOInput = optionalTensor(useFp8, "fp8_scale_o_input");
+    std::optional<Tensor> fp8AmaxSInput = optionalTensor(useFp8, "fp8_amax_s_input");
+    std::optional<Tensor> fp8AmaxOInput = optionalTensor(useFp8, "fp8_amax_o_input");
 
-    if (canonicalArchive) {
-        // No runtime placement state belongs in an SDPA model artifact.
-        for (const char* forbidden : {"batch_size", "max_total_values", "active_extent", "physical_offsets",
-                                      "physical_batch_size", "workspace", "execution_plan"}) {
-            if (j.contains(forbidden)) {
-                throw std::runtime_error(std::string("ScaledDotProductAttention canonical artifact contains runtime field: ") + forbidden);
-            }
-        }
-        validateCanonicalTensorReference(j.at("query_input"), queryInput, "query_input");
-        validateCanonicalTensorReference(j.at("key_input"), keyInput, "key_input");
-        validateCanonicalTensorReference(j.at("value_input"), valueInput, "value_input");
-        if (queryRagged) {
-            validateCanonicalRaggedReference(j.at("query_ragged_input"), queryRaggedInput.value(), "query_ragged_input");
-            if (j.at("query_input").at("id") != j.at("query_ragged_input").at("values").at("id")) {
-                throw std::runtime_error("ScaledDotProductAttention canonical query and ragged values IDs disagree.");
-            }
-        }
-        if (keyValueRagged) {
-            validateCanonicalRaggedReference(j.at("key_ragged_input"), keyRaggedInput.value(), "key_ragged_input");
-            validateCanonicalRaggedReference(j.at("value_ragged_input"), valueRaggedInput.value(), "value_ragged_input");
-            if (j.at("key_input").at("id") != j.at("key_ragged_input").at("values").at("id") ||
-                j.at("value_input").at("id") != j.at("value_ragged_input").at("values").at("id")) {
-                throw std::runtime_error("ScaledDotProductAttention canonical K/V ragged values IDs disagree.");
-            }
-        }
-        if (biasInput.has_value()) validateCanonicalTensorReference(j.at("bias_input"), biasInput.value(), "bias_input");
-        if (querySequenceLengthsInput.has_value()) {
-            validateCanonicalTensorReference(j.at("query_sequence_lengths_input"), querySequenceLengthsInput.value(), "query_sequence_lengths_input");
-            validateCanonicalTensorReference(j.at("key_value_sequence_lengths_input"), keyValueSequenceLengthsInput.value(), "key_value_sequence_lengths_input");
-        }
-        if (fp8DescaleQInput.has_value()) {
-            for (const auto& [name, tensor] : std::vector<std::pair<const char*, Tensor>>{
-                     {"fp8_descale_q_input", fp8DescaleQInput.value()},
-                     {"fp8_descale_k_input", fp8DescaleKInput.value()},
-                     {"fp8_descale_v_input", fp8DescaleVInput.value()},
-                     {"fp8_descale_s_input", fp8DescaleSInput.value()},
-                     {"fp8_scale_s_input", fp8ScaleSInput.value()},
-                     {"fp8_scale_o_input", fp8ScaleOInput.value()},
-                     {"fp8_amax_s_input", fp8AmaxSInput.value()},
-                     {"fp8_amax_o_input", fp8AmaxOInput.value()}}) {
-                validateCanonicalTensorReference(j.at(name), tensor, name);
-            }
-        }
-    }
-
-    // A ragged query owns a packed output, whose archived leading extent may
-    // be B*M. Its logical extent is always the recovered query M, even for
-    // historical readers. Dense-query outputs retain ordinary dense geometry.
-    Tensor output;
+    // The layer owns its output. A ragged query's output is [M, heads, value dim], with the query's M.
+    Tensor output = Tensor::deserialize(j.at("output"), archiveReader.get());
     if (queryRagged) {
-        const auto archivedOutputDims = j.at("output").at("dimensions").get<std::vector<uint64_t>>();
+        const auto outputDims = output.getDimensions();
         const auto queryDims = queryInput.getDimensions();
-        if (archivedOutputDims.size() != 3 || archivedOutputDims.front() == 0 ||
-            archivedOutputDims.at(1) != queryDims.at(1) || archivedOutputDims.at(2) == 0) {
-            throw std::runtime_error("ScaledDotProductAttention deserialize ragged output trailing geometry is invalid.");
+        if (outputDims.size() != 3 || outputDims.front() != queryRaggedInput->getMaxValuesPerRow() ||
+            outputDims.at(1) != queryDims.at(1) || outputDims.at(2) == 0) {
+            throw std::runtime_error("ScaledDotProductAttention deserialize ragged output geometry is invalid.");
         }
-        if (canonicalArchive && archivedOutputDims.front() != queryRaggedInput->getMaxValuesPerRow()) {
-            throw std::runtime_error("ScaledDotProductAttention deserialize semantic output M mismatch.");
-        }
-        auto logicalOutputDims = archivedOutputDims;
-        logicalOutputDims.front() = queryRaggedInput->getMaxValuesPerRow();
-        output = Tensor::deserializeWithDimensions(j.at("output"), logicalOutputDims, archiveReader.get());
-    } else {
-        output = Tensor::deserialize(j.at("output"), archiveReader.get());
     }
 
     const ThorImplementation::AttentionTensorLayout tensorLayout =
-        attentionTensorLayoutFromString(j.value("tensor_layout", std::string("bhsd")));
+        attentionTensorLayoutFromString(j.at("tensor_layout").get<std::string>());
     if ((queryRagged || keyValueRagged) && tensorLayout != ThorImplementation::AttentionTensorLayout::BSHD) {
         throw std::runtime_error(
             "ScaledDotProductAttention deserialize mixed/ragged inputs require BSHD token-major layout.");
     }
-    const ThorImplementation::AttentionMaskKind maskKind = attentionMaskKindFromString(j.value("mask_kind", std::string("none")));
-    const int64_t diagonalLeftBound = j.value("diagonal_left_bound", int64_t{0});
-    const int64_t diagonalRightBound = j.value("diagonal_right_bound", int64_t{0});
-    const bool useAlibiMask = j.value("use_alibi_mask", false);
+    const ThorImplementation::AttentionMaskKind maskKind = attentionMaskKindFromString(j.at("mask_kind").get<std::string>());
+    const int64_t diagonalLeftBound = j.at("diagonal_left_bound").get<int64_t>();
+    const int64_t diagonalRightBound = j.at("diagonal_right_bound").get<int64_t>();
+    const bool useAlibiMask = j.at("use_alibi_mask").get<bool>();
     std::optional<double> attentionScale = std::nullopt;
-    if (j.contains("attention_scale") && !j.at("attention_scale").is_null()) {
+    if (!j.at("attention_scale").is_null()) {
         attentionScale = j.at("attention_scale").get<double>();
     }
-    const float dropoutProbability = j.value("dropout_probability", 0.0f);
+    const float dropoutProbability = j.at("dropout_probability").get<float>();
+    // null: the seed comes from the network's seed.
     std::optional<int64_t> dropoutSeed;
-    if (!j.contains("dropout_seed"))
-        dropoutSeed = 0;  // a json from before the seed was saved: what it ran with
-    else if (!j.at("dropout_seed").is_null())
-        dropoutSeed = j.at("dropout_seed").get<int64_t>();
-    const int64_t dropoutOffset = j.value("dropout_offset", int64_t{0});
+    if (!j.at("dropout_seed").is_null()) dropoutSeed = j.at("dropout_seed").get<int64_t>();
+    const int64_t dropoutOffset = j.at("dropout_offset").get<int64_t>();
     auto dropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
     const DataType computeDataType = j.at("compute_data_type").get<DataType>();
     const DataType outputDataType = j.at("output_data_type").get<DataType>();
@@ -1595,7 +1454,6 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
         throw std::runtime_error("ScaledDotProductAttention deserialize output tensor does not match configured output dtype/dimensions.");
     }
 
-    const bool useSequenceLengths = querySequenceLengthsInput.has_value();
     std::vector<std::string> inputNames =
         attentionInputNames(biasInput.has_value(), useSequenceLengths, queryRagged, keyValueRagged, useFp8ForwardScaling);
     CustomLayer::TensorMap inputInterface = attentionInputInterface(queryInput,

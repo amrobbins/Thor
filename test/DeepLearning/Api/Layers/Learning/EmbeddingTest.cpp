@@ -85,7 +85,7 @@ TEST(EmbeddingApi, RaggedBuildPreservesPartitionAndUsesPackedCapacityMemoryAccou
     ASSERT_TRUE(embedding.getRaggedFeatureOutput().has_value());
     const RaggedTensor output = embedding.getRaggedFeatureOutput().value();
     EXPECT_EQ(output.getValuesDimensions(), (vector<uint64_t>{7, embeddingDim}));
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getMaxValuesPerRow(), input.getMaxValuesPerRow());
     EXPECT_EQ(output.getOffsetsDimensions(), (vector<uint64_t>{1}));
     ASSERT_TRUE(output.hasMaxValuesPerRow());
@@ -94,13 +94,13 @@ TEST(EmbeddingApi, RaggedBuildPreservesPartitionAndUsesPackedCapacityMemoryAccou
     const vector<Tensor> physicalInputs = embedding.getFeatureInputs();
     ASSERT_EQ(physicalInputs.size(), 2u);
     EXPECT_EQ(physicalInputs[0], input.getValues());
-    EXPECT_EQ(physicalInputs[1], input.getOffsets());
+    EXPECT_EQ(physicalInputs[1], input.getRowPartitionToken());
     EXPECT_TRUE(embedding.outputTensorDimensionsIncludeBatch(output.getValues()));
     EXPECT_EQ(embedding.getOutputTensorBytes(batchSize),
               batchSize * output.getValues().getTotalSizeInBytes());
 
     const json architecture = embedding.architectureJson();
-    EXPECT_EQ(architecture.at("version").get<string>(), "1.1.0");
+    EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     ASSERT_EQ(architecture.at("ragged_inputs").size(), 1u);
     ASSERT_EQ(architecture.at("ragged_outputs").size(), 1u);
@@ -135,11 +135,9 @@ TEST(EmbeddingApi, RaggedValuesOnlyOutputUsesManagedActiveCountWithoutFullOffset
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true));
+    ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/true));
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) event.synchronize();
 
     const auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
@@ -188,8 +186,8 @@ TEST(EmbeddingApi, RaggedMultipleApplicationsPlaceWithIndependentCanonicalPartit
                               .build();
     ASSERT_TRUE(embedding.getRaggedFeatureOutput(0).has_value());
     ASSERT_TRUE(embedding.getRaggedFeatureOutput(1).has_value());
-    EXPECT_EQ(embedding.getRaggedFeatureOutput(0)->getOffsets(), a.getOffsets());
-    EXPECT_EQ(embedding.getRaggedFeatureOutput(1)->getOffsets(), b.getOffsets());
+    EXPECT_EQ(embedding.getRaggedFeatureOutput(0)->getRowPartitionToken(), a.getRowPartitionToken());
+    EXPECT_EQ(embedding.getRaggedFeatureOutput(1)->getRowPartitionToken(), b.getRowPartitionToken());
     ASSERT_EQ(embedding.getFeatureInputs().size(), 4u);
     EXPECT_TRUE(embedding.getRaggedFeatureOutput(0)->sharesPartitionWith(a));
     EXPECT_TRUE(embedding.getRaggedFeatureOutput(1)->sharesPartitionWith(b));
@@ -206,11 +204,9 @@ TEST(EmbeddingApi, RaggedMultipleApplicationsPlaceWithIndependentCanonicalPartit
         .build();
 
     for (uint32_t placementB : {2u, 7u}) {
-        vector<Event> initDoneEvents;
         shared_ptr<PlacedNetwork> placed;
-        ASSERT_NO_THROW(placed = network.place(placementB, initDoneEvents, /*inferenceOnly=*/true));
+        ASSERT_NO_THROW(placed = network.place(placementB, /*inferenceOnly=*/true));
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
     }
 }
 
@@ -256,7 +252,7 @@ TEST(EmbeddingApi, RaggedArchitectureSaveLoadPreservesCapacityAndPartitionMetada
         EXPECT_EQ(loadedEmbedding->getRaggedFeatureInput()->getOffsetsDataType(), DataType::UINT64);
         ASSERT_TRUE(loadedEmbedding->getRaggedFeatureInput()->hasMaxValuesPerRow());
         EXPECT_EQ(loadedEmbedding->getRaggedFeatureInput()->getMaxValuesPerRow(), maxValuesPerRow);
-        EXPECT_EQ(loadedEmbedding->getRaggedFeatureOutput()->getOffsets(), loadedEmbedding->getRaggedFeatureInput()->getOffsets());
+        EXPECT_EQ(loadedEmbedding->getRaggedFeatureOutput()->getRowPartitionToken(), loadedEmbedding->getRaggedFeatureInput()->getRowPartitionToken());
         EXPECT_EQ(loadedEmbedding->getRaggedFeatureOutput()->getValuesDimensions(), (vector<uint64_t>{maxValuesPerRow, 6}));
     } catch (...) {
         filesystem::remove_all(archive);
@@ -304,8 +300,8 @@ Batch embeddingBatch1U(const RaggedTensor& tokens, uint32_t b) {
 
 } // namespace
 
-TEST(RaggedEmbedding1U, SemanticGeometryMemoryAndStrictReferences) {
-    Network network("neutral_embedding_1u_schema");
+TEST(RaggedEmbedding, SemanticGeometryMemoryAndStrictReferences) {
+    Network network("neutral_embedding_logical_schema");
     const RaggedTensor input = neutralTokens1U(network);
     Embedding embedding = Embedding::Builder().network(network).featureInput(input)
         .vocabularySize(16).embeddingDim(3).paddingIndex(0).weightsDataType(DataType::FP32).build();
@@ -327,7 +323,7 @@ TEST(RaggedEmbedding1U, SemanticGeometryMemoryAndStrictReferences) {
     }
     EXPECT_ANY_THROW((void)embedding.getOutputTensorBytes(0));
     const json record = embedding.architectureJson();
-    EXPECT_EQ(record.at("version"), "1.1.0");
+    EXPECT_EQ(record.at("version"), "1.0.0");
     for (const char* key : {"ragged_inputs", "ragged_outputs"}) {
         const json& r = record.at(key).at(0);
         EXPECT_FALSE(r.contains("geometry_mode"));
@@ -337,22 +333,12 @@ TEST(RaggedEmbedding1U, SemanticGeometryMemoryAndStrictReferences) {
     }
     std::shared_ptr<thor_file::TarReader> reader;
     auto rejected = [&](const json& corrupt) { EXPECT_ANY_THROW(Embedding::deserialize(reader, corrupt, &network)); };
-    // A previous writer emitted 1.2.0 only to distinguish the canonical
-    // logical grammar from the bugged packed representation. It remains a
-    // readable historical input version, not a different execution mode.
-    json priorCanonical = record;
-    priorCanonical["version"] = "1.2.0";
-    // Earlier canonical archives had a redundant mode marker; it is accepted
-    // only for reading and does not alter the logical M or partition.
-    for (const char* key : {"ragged_inputs", "ragged_outputs"}) {
-        for (auto& reference : priorCanonical[key]) {
-            reference["geometry_mode"] = "placement_neutral";
-        }
-    }
-    ASSERT_NO_THROW(Embedding::deserialize(reader, priorCanonical, &network));
     ASSERT_NO_THROW(Embedding::deserialize(reader, record, &network));
-    json bad = record; bad["version"] = "1.0.0"; rejected(bad);
-    bad = record; bad["version"] = "1.3.0"; rejected(bad);
+    json bad = record; bad["version"] = "1.1.0"; rejected(bad);
+    // Only the 1.0.0 ragged reference is read; the obsolete geometry_mode marker is not.
+    bad = record; bad["ragged_inputs"][0]["geometry_mode"] = "placement_neutral"; rejected(bad);
+    bad = record; bad.erase("sparse_gradients"); rejected(bad);
+    bad = record; bad.erase("padding_index"); rejected(bad);
     bad = record; bad["max_total_values"] = 28; rejected(bad);
     bad = record; bad["ragged_inputs"][0]["batch_size"] = 7; rejected(bad);
     bad = record; bad["ragged_outputs"][0]["max_total_values"] = 28; rejected(bad);
@@ -368,39 +354,15 @@ TEST(RaggedEmbedding1U, SemanticGeometryMemoryAndStrictReferences) {
     bad = record; bad["parameters"]["weights"]["shape"] = vector<uint64_t>{16, 4}; rejected(bad);
     bad = record; bad["padding_index"] = 20; rejected(bad);
     bad = record; bad["extra_runtime_batch_size"] = 7; rejected(bad);
-
-    auto historical = [](json ref) {
-        ref.erase("layer_ragged_reference_version");
-        ref.erase("geometry_mode");
-        ref["batch_size"] = 91;      // obsolete execution hint, not semantic M
-        ref["max_total_values"] = 999;
-        ref["values"]["dimensions"][0] = 123;
-        ref["offsets"]["dimensions"] = vector<uint64_t>{92};
-        return ref;
-    };
-    json historicalLayer = record;
-    historicalLayer["version"] = "1.1.0";
-    historicalLayer["ragged_inputs"][0] = historical(historicalLayer["ragged_inputs"][0]);
-    historicalLayer["ragged_outputs"][0] = historical(historicalLayer["ragged_outputs"][0]);
-    historicalLayer["inputs"][0]["dimensions"][0] = 123;
-    historicalLayer["outputs"][0]["dimensions"][0] = 123;
-    bad = historicalLayer; bad["version"] = "1.2.0"; rejected(bad);
-    ASSERT_NO_THROW(Embedding::deserialize(reader, historicalLayer, &network));
-    auto recovered = dynamic_pointer_cast<Embedding>(network.getLayer(network.getNumLayers()-1));
-    ASSERT_NE(recovered, nullptr);
-    ASSERT_TRUE(recovered->getRaggedFeatureOutput().has_value());
-    for (uint32_t b : {2u,7u})
-        EXPECT_EQ(recovered->getRaggedFeatureOutput()->getDescriptorForPlacement(b).getMaxTotalValues(), b*4u);
-    bad = historicalLayer; bad["ragged_outputs"][0]["offsets"]["id"] = input.getValues().getOriginalId(); rejected(bad);
 }
 
-TEST(RaggedEmbedding1U, SavedNetworkReplacesAtB2AndB7WithEmptyRowsAndPadding) {
+TEST(RaggedEmbedding, SavedNetworkReplacesAtB2AndB7WithEmptyRowsAndPadding) {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
         GTEST_SKIP() << "CUDA device unavailable";
-    const auto archive = uniqueArchivePath("neutral_embedding_1u_saved");
+    const auto archive = uniqueArchivePath("neutral_embedding_logical_saved");
     {
-        Network network("neutral_embedding_1u_run");
+        Network network("neutral_embedding_logical_run");
         const auto input = neutralTokens1U(network);
         const auto embedding = Embedding::Builder().network(network).featureInput(input)
             .vocabularySize(16).embeddingDim(3).paddingIndex(0).weightsDataType(DataType::FP32).build();
@@ -410,7 +372,7 @@ TEST(RaggedEmbedding1U, SavedNetworkReplacesAtB2AndB7WithEmptyRowsAndPadding) {
     }
     for (uint32_t b : {2u, 7u}) {
         SCOPED_TRACE(::testing::Message() << "B=" << b);
-        Network network("neutral_embedding_1u_run");
+        Network network("neutral_embedding_logical_run");
         ASSERT_NO_THROW(network.load(archive.string()));
         auto inputs = network.getExternalRaggedNetworkInputs();
         ASSERT_EQ(inputs.size(), 1u);
@@ -420,11 +382,9 @@ TEST(RaggedEmbedding1U, SavedNetworkReplacesAtB2AndB7WithEmptyRowsAndPadding) {
         ASSERT_TRUE(embedding->getRaggedFeatureOutput().has_value());
         EXPECT_TRUE(embedding->getRaggedFeatureOutput()->sharesPartitionWith(input));
         const json before = network.architectureJson();
-        vector<Event> events;
         shared_ptr<PlacedNetwork> placed;
-        ASSERT_NO_THROW(placed = network.place(b, events, true));
+        ASSERT_NO_THROW(placed = network.place(b, true));
         ASSERT_NE(placed, nullptr);
-        for (Event& e : events) e.synchronize();
         auto& stamped = placed->getStampedNetwork(0);
         ASSERT_EQ(stamped.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);
         auto activeCount = stamped.getManagedPartitionActiveCountInputForTest(input.getRowPartitionId());
@@ -459,14 +419,14 @@ TEST(RaggedEmbedding1U, SavedNetworkReplacesAtB2AndB7WithEmptyRowsAndPadding) {
 }
 
 
-TEST(RaggedEmbedding1U, SavedTrainingBackpropagatesSparseWeightsWithoutPaddingOrInactiveRows) {
+TEST(RaggedEmbedding, SavedTrainingBackpropagatesSparseWeightsWithoutPaddingOrInactiveRows) {
     namespace Impl = ThorImplementation;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0)
         GTEST_SKIP() << "CUDA device unavailable";
-    const auto archive = uniqueArchivePath("neutral_embedding_1u_train");
+    const auto archive = uniqueArchivePath("neutral_embedding_logical_train");
     {
-        Network network("neutral_embedding_1u_train");
+        Network network("neutral_embedding_logical_train");
         (void)Sgd::Builder().network(network).initialLearningRate(0.01f)
             .decay(0.0f).momentum(0.0f).build();
         const auto tokens = neutralTokens1U(network);
@@ -480,20 +440,16 @@ TEST(RaggedEmbedding1U, SavedTrainingBackpropagatesSparseWeightsWithoutPaddingOr
         auto loss = Impl::DynamicExpression::fromExpressionDefinition(
             Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{
                 "loss", (delta * delta).withOutputDType(DataType::FP32)}})));
-        auto grad = Impl::DynamicExpression::fromExpressionDefinition(
-            Impl::ExpressionDefinition::fromOutputs(Impl::Expression::outputs({{
-                "predictions_grad", (delta * Impl::Expression(2.0 * Impl::Loss::getLossScalingFactor()))
-                    .withOutputDType(DataType::FP32)}})));
         auto raw = RaggedCustomLoss::Builder().network(network)
             .predictions(embedding.getRaggedFeatureOutput().value()).labels(labels)
-            .lossExpression(loss).gradientExpression(grad).build();
+            .lossExpression(loss).build();
         (void)NetworkOutput::Builder().network(network).name("raw_loss")
             .inputTensor(raw.getRaggedRawLoss().getValues()).dataType(DataType::FP32).build();
         network.save(archive.string(), true);
     }
     for (uint32_t b : {2u, 7u}) {
         SCOPED_TRACE(::testing::Message() << "B=" << b);
-        Network network("neutral_embedding_1u_train");
+        Network network("neutral_embedding_logical_train");
         ASSERT_NO_THROW(network.load(archive.string()));
         const auto allInputs = network.getExternalRaggedNetworkInputs();
         ASSERT_EQ(allInputs.size(), 2u);
@@ -509,10 +465,8 @@ TEST(RaggedEmbedding1U, SavedTrainingBackpropagatesSparseWeightsWithoutPaddingOr
         const auto embedding = findOnlyLayerOfType<Embedding>(network);
         ASSERT_NE(embedding, nullptr);
         const json before = network.architectureJson();
-        vector<Event> events;
-        auto placed = network.place(b, events, /*inferenceOnly=*/false);
+        auto placed = network.place(b, /*inferenceOnly=*/false);
         ASSERT_NE(placed, nullptr);
-        for (auto& event : events) event.synchronize();
         auto physical = dynamic_pointer_cast<Impl::Embedding>(
             placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(embedding->getId()));
         ASSERT_NE(physical, nullptr);

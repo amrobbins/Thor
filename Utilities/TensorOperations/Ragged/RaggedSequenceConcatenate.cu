@@ -260,7 +260,7 @@ void launchBytes(const SequenceLaunch &launch, uint64_t activeOutputValues, cuda
 //
 // Packets of 1 and 2 bytes are the faster way for a table that the most of them a lane takes keep within
 // kSpreadMaxBlocks blocks. A larger table of them is bound by its instructions and moves in 16-byte packets instead
-// (the ragged materialization's rule, measured there on both sides of the bound, patch 1553).
+// (the ragged materialization's rule, measured there on both sides of the bound).
 template <typename SpanT, bool OutputIsDestination>
 void launchWithSpans(const SequenceLaunch &launch, uint64_t packetBytes, uint64_t activeOutputValues, cudaStream_t stream) {
     if (packetBytes < sizeof(uint32_t)) {

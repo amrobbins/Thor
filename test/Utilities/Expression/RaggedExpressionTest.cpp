@@ -1262,9 +1262,8 @@ TEST(RaggedExpression, OrdinarySoftmaxCompilerConsumesExtentAndAutodiffUsesDedic
 }
 
 // A requested output that is a ragged Softmax backward must have its dY produced before it, as a dependency would.
-// Scaling the forward makes dY a computed value (3 * dy) rather than an input. Until patch 1949 the requested-output
-// path of the planner did not emit that operand (only the dependency path did), so the stage referenced a value no
-// earlier stage produced.
+// Scaling the forward makes dY a computed value (3 * dy) rather than an input, which the requested-output path of the
+// planner must emit before the stage that reads it.
 TEST(RaggedExpression, RequestedSoftmaxBackwardOutputEmitsComputedGradientFirst) {
     for (bool logarithmic : {false, true}) {
         SCOPED_TRACE(logarithmic ? "log_softmax" : "softmax");
@@ -1312,7 +1311,7 @@ TEST(RaggedExpression, RequestedSoftmaxBackwardOutputEmitsComputedGradientFirst)
     }
 }
 
-TEST(RaggedExpression, Lwa4aLogicalWorkUsesAuthoritativeHostValidRowPrefix) {
+TEST(RaggedExpression, LogicalWorkUsesAuthoritativeHostValidRowPrefix) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1365,7 +1364,7 @@ TEST(RaggedExpression, Lwa4aLogicalWorkUsesAuthoritativeHostValidRowPrefix) {
     EXPECT_EQ(plan.logicalByteCount(), 0U);
 }
 
-TEST(RaggedExpression, Lwa4aDeviceActiveCountCarrierUsesPublishedHostPartition) {
+TEST(RaggedExpression, DeviceActiveCountCarrierUsesPublishedHostPartition) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1404,7 +1403,7 @@ TEST(RaggedExpression, Lwa4aDeviceActiveCountCarrierUsesPublishedHostPartition) 
     EXPECT_EQ(plan.logicalByteCount(2), 5U * channels * sizeof(float) * 2U);
 }
 
-TEST(RaggedExpression, Lwa4aLogicalWorkIsInvariantToUnusedPackedCapacity) {
+TEST(RaggedExpression, LogicalWorkIsInvariantToUnusedPackedCapacity) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1433,7 +1432,41 @@ TEST(RaggedExpression, Lwa4aLogicalWorkIsInvariantToUnusedPackedCapacity) {
     EXPECT_EQ(logical_work_for_capacity(8), logical_work_for_capacity(16));
 }
 
-TEST(RaggedExpression, Lwa4b1RaggedSoftmaxLogicalWorkUsesActivePrefixAndIgnoresUnusedCapacity) {
+TEST(RaggedExpression, PackedCapacityFillIsCountedOverTheActivePrefixOnly) {
+    // Autodiff seeds a derived gradient with FILL(1) in the shape of its packed output. The ragged stage produces that
+    // constant over the active values alone, as it reads a packed input over them.
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    constexpr uint64_t batch_size = 3;
+    constexpr uint64_t channels = 2;
+    const std::vector<uint64_t> host_offsets{0, 2, 5, 7};
+
+    auto logical_work_for_capacity = [&](uint64_t capacity) {
+        const RaggedTensorDescriptor descriptor =
+            makeDescriptor(DataType::FP32, {channels}, batch_size, capacity, DataType::UINT32);
+        const RaggedExpression ragged = RaggedExpression::input("x", descriptor);
+        const Expression y = ragged.getValues() * Expression::fill(3.0, {capacity, channels}, DataType::FP32);
+
+        Tensor values = makeGpuTensor<float>(
+            {capacity, channels}, std::vector<float>(capacity * channels, 1.0F), stream);
+        Tensor offsets = makeGpuTensor<uint32_t>({batch_size + 1}, {0U, 0U, 0U, 0U}, stream);
+        RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32));
+        partition.setHostOffsets(host_offsets);
+
+        FusedEquation equation =
+            FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+        StampedExecutionPlan plan = equation.stamp({{"x.values", values}, {"x.offsets", offsets}}, stream);
+        // The fill's write, the reads of x and the fill, and the write of y.
+        EXPECT_EQ(plan.logicalByteCount(), 7U * channels * sizeof(float) * 4U);
+        EXPECT_EQ(plan.logicalByteCount(2), 5U * channels * sizeof(float) * 4U);
+        return std::vector<uint64_t>{plan.logicalFlopCount(), plan.logicalByteCount(), plan.logicalByteCount(2)};
+    };
+
+    EXPECT_EQ(logical_work_for_capacity(8), logical_work_for_capacity(16));
+}
+
+TEST(RaggedExpression, RaggedSoftmaxLogicalWorkUsesActivePrefixAndIgnoresUnusedCapacity) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1497,7 +1530,7 @@ TEST(RaggedExpression, Lwa4b1RaggedSoftmaxLogicalWorkUsesActivePrefixAndIgnoresU
     EXPECT_EQ(logical_work_for(8, true), logical_work_for(16, true));
 }
 
-TEST(RaggedExpression, Lwa4b1SegmentedScanAndMinMaxBackwardUseOnlyActivePrefix) {
+TEST(RaggedExpression, SegmentedScanAndMinMaxBackwardUseOnlyActivePrefix) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1505,11 +1538,11 @@ TEST(RaggedExpression, Lwa4b1SegmentedScanAndMinMaxBackwardUseOnlyActivePrefix) 
     const std::vector<uint64_t> host_offsets{0, 2, 5, 7};
 
     auto logical_work_for_capacity = [&](uint64_t capacity) {
-        // Keep this test isolated to the LWA-4B1 scan family.  Using a higher-
+        // Keep this test isolated to the scan family.  Using a higher-
         // level RaggedExpression operation such as segment_softmax() also lowers
         // segmented reduction/broadcast stages, whose runtime-active accounting
-        // deliberately belongs to LWA-4B2 and can therefore still use capacity
-        // in this patch series.
+        // has its own tests (SegmentedReductionsUseActivePrefix...,
+        // SegmentedBroadcastBackwardUsesSameValidPrefix...).
         //
         // A plain segmented scan is still a genuine row-partition-driven ragged
         // operator: its semantic extent comes from the authoritative host offsets.
@@ -1566,7 +1599,7 @@ TEST(RaggedExpression, Lwa4b1SegmentedScanAndMinMaxBackwardUseOnlyActivePrefix) 
     EXPECT_EQ(logical_work_for_capacity(8), logical_work_for_capacity(16));
 }
 
-TEST(RaggedExpression, Lwa4b1SegmentedReduceMinMaxBackwardUsesActivePrefixAndValidSegmentGradient) {
+TEST(RaggedExpression, SegmentedReduceMinMaxBackwardUsesActivePrefixAndValidSegmentGradient) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1591,8 +1624,8 @@ TEST(RaggedExpression, Lwa4b1SegmentedReduceMinMaxBackwardUsesActivePrefixAndVal
         auto [forward_plan, backward_plan] = backward.stampForwardBackwardPair(
             {{"x.values", values}, {"x.offsets", offsets}, {"dy", dy}}, stream);
 
-        // Forward segmented reduction remains LWA-4B2. This gates only the
-        // min/max backward routing stage included in LWA-4B1.
+        // Forward segmented reduction has its own test. This gates only the
+        // min/max backward routing stage.
         const uint64_t full_active_values = 7U;
         const uint64_t prefix_active_values = 5U;
         constexpr uint64_t valid_rows = 2;
@@ -1612,7 +1645,7 @@ TEST(RaggedExpression, Lwa4b1SegmentedReduceMinMaxBackwardUsesActivePrefixAndVal
     EXPECT_EQ(logical_work_for_capacity(8), logical_work_for_capacity(16));
 }
 
-TEST(RaggedExpression, Lwa4b1PackedLayerNormCountsActivePrefixAndFixedAffineOperands) {
+TEST(RaggedExpression, PackedLayerNormCountsActivePrefixAndFixedAffineOperands) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1660,7 +1693,7 @@ TEST(RaggedExpression, Lwa4b1PackedLayerNormCountsActivePrefixAndFixedAffineOper
     EXPECT_EQ(logical_work_for_capacity(9), logical_work_for_capacity(18));
 }
 
-TEST(RaggedExpression, Lwa4b1PackedRmsNormUsesActivePrefixRequestedOutputsAndCapacityInvariantWork) {
+TEST(RaggedExpression, PackedRmsNormUsesActivePrefixRequestedOutputsAndCapacityInvariantWork) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1761,7 +1794,7 @@ TEST(RaggedExpression, Lwa4b1PackedRmsNormUsesActivePrefixRequestedOutputsAndCap
 }
 
 
-TEST(RaggedExpression, Lwa4b2SegmentedReductionsUseActivePrefixValidRowsAndExactMeanDistribution) {
+TEST(RaggedExpression, SegmentedReductionsUseActivePrefixValidRowsAndExactMeanDistribution) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -1787,7 +1820,7 @@ TEST(RaggedExpression, Lwa4b2SegmentedReductionsUseActivePrefixValidRowsAndExact
                 case ExprOp::SEGMENTED_REDUCE_MEAN:
                     return ragged.segment_mean();
                 default:
-                    throw std::invalid_argument("LWA-4B2 test requires a segmented reduction op.");
+                    throw std::invalid_argument("Test requires a segmented reduction op.");
             }
         }();
 
@@ -1859,7 +1892,7 @@ TEST(RaggedExpression, Lwa4b2SegmentedReductionsUseActivePrefixValidRowsAndExact
     EXPECT_EQ(empty[3], prefix_output_elements * sizeof(float));
 }
 
-TEST(RaggedExpression, Lwa4b2SegmentedBroadcastBackwardUsesSameValidPrefixAndIgnoresCapacity) {
+TEST(RaggedExpression, SegmentedBroadcastBackwardUsesSameValidPrefixAndIgnoresCapacity) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
 
@@ -2322,7 +2355,7 @@ TEST(RaggedExpression, BroadcastParameterGradientReducesOnlyAuthoritativePackedR
     EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(backward));
 }
 
-TEST(RaggedExpression, T9DAllDifferentiableActiveLocalBroadcastParametersUseSegmentedReduction) {
+TEST(RaggedExpression, AllDifferentiableActiveLocalBroadcastParametersUseSegmentedReduction) {
     constexpr uint64_t batch_size = 3;
     constexpr uint64_t max_total_values = 8;
     constexpr uint64_t width = 4;
@@ -2359,7 +2392,7 @@ TEST(RaggedExpression, T9DAllDifferentiableActiveLocalBroadcastParametersUseSegm
                 case BinaryKind::Where:
                     return Expression::where(x > Expression::constantScalar(0.0), x, parameter);
             }
-            throw std::logic_error("unhandled T9D binary-kind test case");
+            throw std::logic_error("unhandled binary-kind test case");
         }();
         const PhysicalOutputs forward = Expression::outputs(
             {{"y", value.withRaggedRuntimeExtent(offsets, batch_size, max_total_values, width)}})
@@ -3912,7 +3945,7 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
     compiled->scale_dtype = DataType::FP32;
     compiled->output_dtype = DataType::FP32;
     compiled->compute_dtype = DataType::FP32;
-    compiled->debug_name = "c6_packed_rmsnorm_forward";
+    compiled->debug_name = "packed_rmsnorm_forward";
 
     CudnnRmsNorm& rms_norm = CudnnRmsNorm::instance();
     rms_norm.clearSelectionCache();
@@ -3943,7 +3976,7 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
     compiled_backward->dx_dtype = DataType::FP32;
     compiled_backward->dscale_dtype = DataType::FP32;
     compiled_backward->compute_dtype = DataType::FP32;
-    compiled_backward->debug_name = "c6_packed_rmsnorm_backward";
+    compiled_backward->debug_name = "packed_rmsnorm_backward";
 
     StampedRmsNormBackward linked_backward(
         compiled_backward, x_a, scale_a, dy, dx, dscale, stream_a, offsets_a);
@@ -3952,13 +3985,13 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
     resetExpressionTestExecutionCounters();
 #endif
     EXPECT_THROW(linked_backward.runOn(stream_a), std::runtime_error)
-        << "BR5 standalone RMSNorm backward must fail instead of regenerating forward statistics.";
+        << "Standalone RMSNorm backward must fail instead of regenerating forward statistics.";
 #ifdef THOR_DEBUG
     EXPECT_EQ(expressionTestExecutionCounters().rms_norm.total(), 0U)
         << "A rejected standalone RMSNorm backward must not launch any RMSNorm work.";
 #endif
     ASSERT_TRUE(linked_backward.tryLinkForwardStateFrom(stamp_a))
-        << "BR5 RMSNorm backward must consume the exact invVariance retained by its matching real forward.";
+        << "RMSNorm backward must consume the exact invVariance retained by its matching real forward.";
 
     // Everything below is execution only. Selection state can disappear and
     // every bucket transition must choose among already-owned local plans.
@@ -3986,7 +4019,7 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
 #ifdef THOR_DEBUG
     const ExpressionTestExecutionCounters backward_counters = expressionTestExecutionCounters();
     EXPECT_EQ(backward_counters.rms_norm.forward, 0U)
-        << "BR5 forbids RMSNorm backward from regenerating invVariance with a private forward execution.";
+        << "RMSNorm backward must not regenerate invVariance with a private forward execution.";
 #endif
 }
 
@@ -4315,7 +4348,7 @@ TEST(RaggedExpression, RaggedAttentionBackwardConsumesMatchingQueryExtentOnUpstr
     }
 }
 
-TEST(RaggedExpression, LayerNormT8CCanonicalIdentityAndSerializationPreserveConfiguration) {
+TEST(RaggedExpression, LayerNormCanonicalIdentityAndSerializationPreserveConfiguration) {
     const RaggedExpression input =
         RaggedExpression::input("tokens", makeDescriptor(DataType::FP32, {4}, 3, 11, DataType::UINT32));
     const Expression scale = Expression::input("scale", std::nullopt, DataType::FP32);

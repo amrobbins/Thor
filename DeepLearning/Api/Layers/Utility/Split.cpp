@@ -22,9 +22,9 @@ json Split::architectureJson() const {
     j["layer_type"] = to_snake_case(getLayerType());
     j["axis"] = axis;
     j["sizes"] = sizes;
+    j["use_ragged"] = getUseRagged();
     if (getUseRagged()) {
         // The pieces share the input's partition.
-        j["use_ragged"] = true;
         j["ragged_input"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
         json raggedOutputs = json::array();
         for (const RaggedTensor &output : raggedFeatureOutputs)
@@ -48,7 +48,7 @@ void Split::deserialize(const json &j, Network *network) {
     Split split;
     split.axis = j.at("axis").get<uint32_t>();
     split.sizes = j.at("sizes").get<vector<uint64_t>>();
-    const bool ragged = j.value("use_ragged", false);
+    const bool ragged = j.at("use_ragged").get<bool>();
     const json &outputs = j.at("outputs");
     if (!outputs.is_array() || outputs.size() != split.sizes.size() || split.sizes.size() < 2)
         throw runtime_error("Split artifact needs one output per size, two or more.");
@@ -60,18 +60,15 @@ void Split::deserialize(const json &j, Network *network) {
         raggedOutputs = &j.at("ragged_outputs");
         if (j.contains("inputs") || !raggedOutputs->is_array() || raggedOutputs->size() != split.sizes.size())
             throw runtime_error("Split ragged artifact needs a ragged input and one ragged output per size.");
-        const json &raggedInput = j.at("ragged_input");
-        if (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(raggedInput, "Split") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL)
-            throw runtime_error("Split ragged artifact requires a canonical ragged input reference.");
-        split.raggedFeatureInput = SegmentedPrimitiveDetail::reconstructInput(raggedInput, network, "Split");
+        split.raggedFeatureInput = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_input"), network, "Split");
         input = split.raggedFeatureInput->getValues();
-        split.featureInputs = {input, split.raggedFeatureInput->getOffsets()};
+        split.featureInputs = {input, split.raggedFeatureInput->getRowPartitionToken()};
     } else {
         const json &inputs = j.at("inputs");
         if (j.contains("ragged_input") || j.contains("ragged_outputs") || !inputs.is_array() || inputs.size() != 1)
             throw runtime_error("Split artifact needs one input.");
         input = network->getApiTensorByOriginalId(inputs.at(0).at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(inputs.at(0), input, "Split");
         split.featureInputs.push_back(input);
     }
     const vector<uint64_t> dimensions = input.getDimensions();
@@ -92,14 +89,7 @@ void Split::deserialize(const json &j, Network *network) {
         total += split.sizes[i];
         split.featureOutputs.push_back(piece);
         split.inputTensorFromOutputTensor[piece] = input;
-        if (ragged) {
-            if (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(raggedOutputs->at(i), "Split") !=
-                SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL)
-                throw runtime_error("Split ragged artifact requires canonical ragged output references.");
-            SegmentedPrimitiveDetail::validateSerializedPreservedPartition(raggedOutputs->at(i), j.at("ragged_input"),
-                                                                           split.raggedFeatureInput.value(), "Split");
-            split.raggedFeatureOutputs.push_back(split.raggedFeatureInput->withValues(piece));
-        }
+        if (ragged) split.raggedFeatureOutputs.push_back(split.raggedFeatureInput->withValues(piece));
     }
     if (total != dimensions[valuesAxis]) throw runtime_error("Split artifact sizes do not sum to the input's extent.");
 

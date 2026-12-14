@@ -1,5 +1,6 @@
 #include "Utilities/WorkQueue/AsyncTensorQueue.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Common/NotifiedWait.h"
 
 using namespace ThorImplementation;
 
@@ -56,11 +57,7 @@ void AsyncTensorQueue::close() {
 bool AsyncTensorQueue::getBufferToLoad(Tensor &bufferToLoad) {
     std::unique_lock<std::mutex> lck(mtx);
 
-    while (emptyBuffers.empty()) {
-        if (!queueOpen)
-            break;
-        notFull.wait(lck);
-    }
+    waitForNotification(notFull, lck, kNotificationSafetyRecheckInterval, [&] { return !queueOpen || !emptyBuffers.empty(); });
     if (!queueOpen)
         return false;
 
@@ -89,11 +86,7 @@ bool AsyncTensorQueue::bufferLoaded(Tensor loadedBuffer) {
 bool AsyncTensorQueue::getBufferToUnload(Tensor &bufferToUnload) {
     std::unique_lock<std::mutex> lck(mtx);
 
-    while (loadedBuffers.empty()) {
-        if (!queueOpen)
-            break;
-        notEmpty.wait(lck);
-    }
+    waitForNotification(notEmpty, lck, kNotificationSafetyRecheckInterval, [&] { return !queueOpen || !loadedBuffers.empty(); });
     if (!queueOpen)
         return false;
 

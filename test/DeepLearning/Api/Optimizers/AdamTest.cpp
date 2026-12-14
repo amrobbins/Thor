@@ -216,7 +216,7 @@ TEST(AdamApi, BuilderCustomValuesStampAndCompilePhysicalAdam) {
 }
 
 // The state's dtype: chosen in the builder, stamped into the physical optimizer (by the weights when unset), kept
-// through the json, and FP32 for a json written before the choice existed.
+// through the json, which must record it.
 TEST(AdamApi, StateDataTypeIsStampedSerializedAndDeserialized) {
     Stream stream(gpuPlacement);
 
@@ -243,7 +243,7 @@ TEST(AdamApi, StateDataTypeIsStampedSerializedAndDeserialized) {
 
         std::shared_ptr<thor_file::TarReader> archiveReader;
         std::shared_ptr<Api::Adam> deserialized =
-            std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(archiveReader, j, nullptr));
+            std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(archiveReader, j));
         ASSERT_NE(deserialized, nullptr);
         EXPECT_EQ(deserialized->getStateDataType(), c.option) << c.name;
 
@@ -270,23 +270,18 @@ TEST(AdamApi, StateDataTypeIsStampedSerializedAndDeserialized) {
         EXPECT_EQ(requireOptimizerStorage(stampCompileAdam(*byDefault, fp16Weights, stream), "m").getDataType(), DataType::BF16);
     }
 
-    // A json from before the option: FP32 state, whatever the weights; the rounding step starts at 0.
-    json legacy = Api::Adam::Builder().build()->architectureJson();
-    legacy.erase("state_dtype");
-    legacy.erase("state_round_step");
+    // The json must record the state dtype and the rounding step.
     std::shared_ptr<thor_file::TarReader> archiveReader;
-    std::shared_ptr<Api::Adam> fromLegacy =
-        std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(archiveReader, legacy, nullptr));
-    ASSERT_NE(fromLegacy, nullptr);
-    EXPECT_EQ(fromLegacy->getStateDataType(), std::optional<DataType>(DataType::FP32));
-    Impl::Tensor bf16Weights(gpuPlacement, Impl::TensorDescriptor(DataType::BF16, {2, 3}));
-    std::shared_ptr<Impl::Adam> physicalFromLegacy = stampCompileAdam(*fromLegacy, bf16Weights, stream);
-    EXPECT_EQ(requireOptimizerStorage(physicalFromLegacy, "m").getDataType(), DataType::FP32);
-    EXPECT_EQ(physicalFromLegacy->getStateRoundStep(), 0u);
+    json withoutStateDataType = Api::Adam::Builder().build()->architectureJson();
+    withoutStateDataType.erase("state_dtype");
+    EXPECT_THROW((void)Api::Optimizer::deserialize(archiveReader, withoutStateDataType), std::exception);
+    json withoutRoundStep = Api::Adam::Builder().build()->architectureJson();
+    withoutRoundStep.erase("state_round_step");
+    EXPECT_THROW((void)Api::Optimizer::deserialize(archiveReader, withoutRoundStep), std::exception);
 
     json unsupported = Api::Adam::Builder().build()->architectureJson();
     unsupported["state_dtype"] = "fp16";
-    EXPECT_THROW((void)Api::Optimizer::deserialize(archiveReader, unsupported, nullptr), std::runtime_error);
+    EXPECT_THROW((void)Api::Optimizer::deserialize(archiveReader, unsupported), std::runtime_error);
 }
 
 TEST(AdamApi, InitializeFirstStampZerosMomentParameters) {
@@ -380,6 +375,33 @@ TEST(AdamApi, InitializeNonFirstStampCopiesMomentParametersFromSisterOptimizer) 
     expectAllClose(copyGpuFp32TensorToValues(targetV, stream), expectedV);
 }
 
+TEST(AdamApi, InitializeRejectsSavedStateThatDoesNotMatchThePlacedState) {
+    Stream stream(gpuPlacement);
+
+    std::shared_ptr<Api::Adam> adam = Api::Adam::Builder().alpha(0.01f).amsgrad(true).build();
+    ASSERT_NE(adam, nullptr);
+    Impl::Tensor weights(gpuPlacement, Impl::TensorDescriptor(DataType::FP32, {2, 2}));
+    std::shared_ptr<Impl::Adam> physicalAdam = stampCompileAdam(*adam, weights, stream);
+
+    thor_file::TarWriter archiveWriter("adam_api_mismatched_state_test");
+    json stateJson = adam->serialize(archiveWriter, stream, physicalAdam, "layer123_weights", /*saveOptimizerState=*/true);
+    // A save without amsgrad's vhat, loaded into an Adam that uses amsgrad: vhat is not silently started from zero.
+    stateJson.erase("vhat_tensor");
+    std::shared_ptr<thor_file::TarReader> noArchive;
+    std::shared_ptr<Api::Adam> loaded = std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(noArchive, stateJson));
+    ASSERT_NE(loaded, nullptr);
+    Impl::Tensor loadedWeights(gpuPlacement, Impl::TensorDescriptor(DataType::FP32, {2, 2}));
+    std::shared_ptr<Impl::Adam> physicalLoaded = stampCompileAdam(*loaded, loadedWeights, stream);
+
+    try {
+        (void)loaded->initialize(physicalLoaded, /*isFirstStamp=*/true, nullptr, std::nullopt);
+        FAIL() << "A saved state without vhat initialized an amsgrad Adam.";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("was saved with state [m, v], but placed it has state [m, v, vhat]"), std::string::npos)
+            << e.what();
+    }
+}
+
 TEST(AdamApi, SerializeArchitectureOnlyAndDeserialize) {
     constexpr float alpha = 0.123f;
     constexpr float beta1 = 0.456f;
@@ -392,7 +414,7 @@ TEST(AdamApi, SerializeArchitectureOnlyAndDeserialize) {
     json j = adam->architectureJson();
 
     std::shared_ptr<thor_file::TarReader> archiveReader;
-    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, j, nullptr);
+    std::shared_ptr<Api::Optimizer> optimizer = Api::Optimizer::deserialize(archiveReader, j);
     std::shared_ptr<Api::Adam> deserializedAdam = std::dynamic_pointer_cast<Api::Adam>(optimizer);
     ASSERT_NE(deserializedAdam, nullptr);
 
@@ -466,7 +488,7 @@ TEST(AdamApi, SerializeWithStateRecordsMomentFilesAndPhysicalTime) {
         loadedJson.erase("vhat_tensor");
         std::shared_ptr<thor_file::TarReader> noArchive;
         std::shared_ptr<Api::Adam> loaded =
-            std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(noArchive, loadedJson, nullptr));
+            std::dynamic_pointer_cast<Api::Adam>(Api::Optimizer::deserialize(noArchive, loadedJson));
         ASSERT_NE(loaded, nullptr);
         Impl::Tensor loadedWeights(gpuPlacement, Impl::TensorDescriptor(DataType::FP32, {2, 2}));
         std::shared_ptr<Impl::Adam> physicalLoaded = stampCompileAdam(*loaded, loadedWeights, stream);

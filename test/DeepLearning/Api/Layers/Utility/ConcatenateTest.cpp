@@ -191,10 +191,8 @@ TEST(UtilityApiLayers, ConcatenateOfDifferentDataTypesTakesARequiredOutputType) 
 
     // Placed, the stamped layer converts each input to the output's type.
     Stream stream(0);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placed = network.place(4, initDoneEvents);
+    shared_ptr<PlacedNetwork> placed = network.place(4);
     ASSERT_NE(placed, nullptr);
-    for (Event &event : initDoneEvents) stream.waitEvent(event);
     ThorImplementation::StampedNetwork stamped = placed->getStampedNetwork(0);
     shared_ptr<ThorImplementation::Concatenate> physical;
     for (const auto &layer : stamped.getOtherLayers()) {
@@ -344,13 +342,8 @@ TEST(UtilityApiLayers, ConcatenateSerializeDeserialize) {
     NetworkOutput::deserialize(networkOutputJ, &newNetwork);
 
     uint32_t batchSize = 1 + (rand() % 16);
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize, initDoneEvents);
+    shared_ptr<PlacedNetwork> newPlacedNetwork = newNetwork.place(batchSize);
     ASSERT_TRUE(newPlacedNetwork != nullptr);
-    for (uint32_t i = 0; i < initDoneEvents.size(); ++i) {
-        stream.waitEvent(initDoneEvents[i]);
-    }
-    initDoneEvents.clear();
 
     ASSERT_EQ(newPlacedNetwork->getNumStamps(), 1UL);
     ThorImplementation::StampedNetwork stampedNetwork = newPlacedNetwork->getStampedNetwork(0);
@@ -558,12 +551,12 @@ TEST(UtilityApiLayers, RaggedConcatenateBuildsPreservesPartitionAndStampsDedicat
                                   .concatenationAxis(1)
                                   .build();
     ASSERT_TRUE(concatenate.getUseRagged());
-    EXPECT_EQ(concatenate.getRaggedPartitionRequirementForInput(input.getOffsets()),
+    EXPECT_EQ(concatenate.getRaggedPartitionRequirementForInput(input.getRowPartitionToken()),
               ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT);
     ASSERT_TRUE(concatenate.getRaggedFeatureOutput().has_value());
     const RaggedTensor output = concatenate.getRaggedFeatureOutput().value();
     EXPECT_EQ(output.getValuesDimensions(), (vector<uint64_t>{maxValuesPerRow, 2, 5}));
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getMaxValuesPerRow(), maxValuesPerRow);
     EXPECT_TRUE(output.sharesPartitionWith(input));
     ASSERT_TRUE(output.hasMaxValuesPerRow());
@@ -576,10 +569,8 @@ TEST(UtilityApiLayers, RaggedConcatenateBuildsPreservesPartitionAndStampsDedicat
               architecture.at("ragged_inputs").at(0).at("offsets").at("id").get<uint64_t>());
 
     (void)RaggedNetworkOutput::Builder().network(network).name("joined").inputTensor(output).build();
-    vector<Event> initDoneEvents;
-    shared_ptr<PlacedNetwork> placed = network.place(static_cast<uint32_t>(batchSize), initDoneEvents, /*inferenceOnly=*/true);
+    shared_ptr<PlacedNetwork> placed = network.place(static_cast<uint32_t>(batchSize), /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event &event : initDoneEvents) event.synchronize();
 
     auto physical = dynamic_pointer_cast<ThorImplementation::RaggedConcatenate>(
         placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(concatenate.getId()));
@@ -646,11 +637,9 @@ TEST(UtilityApiLayers, RaggedConcatenateMaterializesManagedActiveCountWithoutFul
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<PlacedNetwork> placed =
-        network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true);
+        network.place(batchSize, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event &event : initDoneEvents) event.synchronize();
 
     auto& stamp = placed->getStampedNetwork(0);
     EXPECT_EQ(stamp.getManagedPartitionOffsetsInputForTest(input.getRowPartitionId()), nullptr);

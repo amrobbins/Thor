@@ -182,7 +182,7 @@ inline DynamicExpression makeWeightedMeanExpression() {
 
 struct RaggedReductionRuntimeState {
     uint64_t validRowCount = 0;
-    // R10M extrema publish this structural count to the reporting path so an
+    // Ragged extrema publish this structural count to the reporting path so an
     // all-empty batch can be represented as no contribution rather than by an
     // identity sentinel or fake zero.
     Tensor activeScalarCount;

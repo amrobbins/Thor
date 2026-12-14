@@ -125,7 +125,7 @@ enum class ExprOp : uint16_t {
     SEGMENTED_REDUCE_MAX_BACKWARD,
     BROADCAST_TO,
     REDUCE_SUM_SQUARES,
-    // Internal R11A.2 exact-prefix backward boundary. Keep new internal ops at
+    // Internal ragged softmax exact-prefix backward boundary. Keep new internal ops at
     // the end so existing ExprOp numeric values remain archive-compatible.
     RAGGED_SOFTMAX_BACKWARD,
     // LayerNorm VJP routes; appended to keep numeric values of serialized ops stable.

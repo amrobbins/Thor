@@ -214,21 +214,14 @@ ParameterSpecification ParameterSpecification::deserialize(const json &j, std::s
         deserialized.dtype = j.at("dtype").get<DataType>();
     }
 
-    const char *storageFileKey = nullptr;
     if (j.contains("storage_file")) {
-        storageFileKey = "storage_file";
-    } else if (j.contains("parameter_storage")) {
-        // Backward-compatible while the old key is phased out.
-        storageFileKey = "parameter_storage";
-    }
-    if (storageFileKey != nullptr) {
         deserialized.archiveReader = archiveReader;
-        deserialized.storageFile = j.at(storageFileKey).get<std::string>();
+        deserialized.storageFile = j.at("storage_file").get<std::string>();
     }
 
     deserialized.trainable = j.at("trainable").get<bool>();
     if (deserialized.trainable)
-        deserialized.trainingInitiallyEnabled = j.value("training_enabled", true);
+        deserialized.trainingInitiallyEnabled = j.at("training_enabled").get<bool>();
     else
         deserialized.trainingInitiallyEnabled = false;
     if (j.contains("initializer"))
@@ -242,9 +235,7 @@ ParameterSpecification ParameterSpecification::deserialize(const json &j, std::s
         }
     }
     if (j.contains("optimizer_override"))
-        deserialized.optimizer = Optimizer::deserialize(archiveReader, j["optimizer_override"], nullptr);
-    else if (j.contains("optimizer"))
-        deserialized.optimizer = Optimizer::deserialize(archiveReader, j["optimizer"], nullptr);
+        deserialized.optimizer = Optimizer::deserialize(archiveReader, j["optimizer_override"]);
     deserialized.initialized = true;
     deserialized.validateReadyForUse();
     return deserialized;

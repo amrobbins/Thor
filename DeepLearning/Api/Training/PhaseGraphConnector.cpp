@@ -44,7 +44,7 @@ vector<shared_ptr<NetworkInput>> apiNetworkInputs(const Network& networkConst, b
         }
         if (input->getFeatureOutput().has_value() &&
             logicalPartitionTokenIds.count(input->getFeatureOutput()->getOriginalId()) != 0) {
-            // RP7 row-partition tokens are graph topology, not phase-graph
+            // Row-partition tokens are graph topology, not phase-graph
             // external data boundaries. Their remap is installed alongside the
             // owning logical ragged values input below.
             continue;

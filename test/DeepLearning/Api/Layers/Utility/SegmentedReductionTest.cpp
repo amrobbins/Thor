@@ -60,11 +60,6 @@ vector<float> copyFloatToCpu(const Impl::Tensor& tensor, Stream& stream) {
     return vector<float>(ptr, ptr + numel(host));
 }
 
-void synchronizeEvents(vector<Event>& events) {
-    for (Event& event : events) event.synchronize();
-    events.clear();
-}
-
 shared_ptr<Api::NetworkInput> findInput(Api::Network& network, const std::string& name) {
     for (uint32_t i = 0; i < network.getNumLayers(); ++i) {
         auto input = std::dynamic_pointer_cast<Api::NetworkInput>(network.getLayer(i));
@@ -194,9 +189,7 @@ void runForwardBackwardCase(Api::SegmentedReduction::Type type) {
     ASSERT_NE(fixture.valuesInput, nullptr);
     EXPECT_EQ(fixture.reduction.getFeatureOutput()->getDimensions(), (vector<uint64_t>{2}));
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = fixture.network->place(batchSize, initDoneEvents, false);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = fixture.network->place(batchSize, false);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalValues = std::dynamic_pointer_cast<Impl::NetworkInput>(
@@ -361,10 +354,8 @@ TEST(SegmentedReductionApi, LogicalReductionBuildsAndExecutesAtDifferentBatches)
 
         ASSERT_EQ(mean.getFeatureOutput()->getDimensions(), (vector<uint64_t>{1}));
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = network.place(placementBatchSize, initDoneEvents, true);
+        shared_ptr<Api::PlacedNetwork> placed = network.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        synchronizeEvents(initDoneEvents);
 
         Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
         const uint64_t expectedCapacity = static_cast<uint64_t>(placementBatchSize) * maxValuesPerRow;
@@ -429,10 +420,8 @@ TEST(SegmentedReductionApi, LogicalManagedOffsetsCarrierDrivesPhysicalDescriptor
         .dataType(DataType::FP32)
         .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(placementBatchSize, initDoneEvents, true);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(placementBatchSize, true);
     ASSERT_NE(placed, nullptr);
-    synchronizeEvents(initDoneEvents);
 
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(input.getRowPartitionId());
@@ -520,7 +509,7 @@ TEST(SegmentedReductionApi, LogicalReductionSaveLoadReplacesPlacementGeometryPer
             }
         }
         ASSERT_NE(reductionJson, nullptr);
-        EXPECT_EQ(reductionJson->at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(reductionJson->at("version").get<std::string>(), "1.0.0");
         EXPECT_EQ(reductionJson->at("reduction_type").get<std::string>(), "mean");
 
         const nlohmann::json& inputJson = reductionJson->at("ragged_feature_input");
@@ -574,7 +563,7 @@ TEST(SegmentedReductionApi, LogicalReductionSaveLoadReplacesPlacementGeometryPer
             }
         }
         ASSERT_NE(loadedReductionJson, nullptr);
-        EXPECT_EQ(loadedReductionJson->at("version").get<std::string>(), "1.1.0");
+        EXPECT_EQ(loadedReductionJson->at("version").get<std::string>(), "1.0.0");
         EXPECT_EQ(loadedReductionJson->at("ragged_feature_input").at("values").at("id").get<uint64_t>(),
                   loadedInput.getValues().getId());
         EXPECT_EQ(loadedReductionJson->at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(),
@@ -582,10 +571,8 @@ TEST(SegmentedReductionApi, LogicalReductionSaveLoadReplacesPlacementGeometryPer
         EXPECT_FALSE(loadedReductionJson->at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(loadedReductionJson->at("ragged_feature_input").contains("max_total_values"));
 
-        vector<Event> initDoneEvents;
-        shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        synchronizeEvents(initDoneEvents);
 
         Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
         const uint64_t expectedCapacity = static_cast<uint64_t>(placementBatchSize) * maxValuesPerRow;
@@ -631,73 +618,55 @@ TEST(SegmentedReductionApi, LogicalReductionSaveLoadReplacesPlacementGeometryPer
     std::filesystem::remove_all(archive);
 }
 
-TEST(SegmentedReductionApi, HistoricalVersionIgnoresObsoletePhysicalBatchMetadata) {
-    Api::Network network("segmented_reduction_legacy_logical_reconstruction");
+TEST(SegmentedReductionApi, ReadsOnlyItsOneZeroZeroRecordAndLogicalReferences) {
+    Api::Network network("segmented_reduction_record");
     constexpr uint64_t m = 4;
     Api::RaggedTensor input = Api::RaggedNetworkInput::Builder()
                                   .network(network)
-                                  .name("history")
+                                  .name("tokens")
                                   .valuesDataType(DataType::FP32)
                                   .offsetsDataType(DataType::UINT32)
                                   .trailingDimensions({2})
                                   .maxValuesPerRow(m)
                                   .build();
-
-    // A genuine historical reference grammar can carry physical leading
-    // extents. Its source identities, trailing dimensions and dtypes remain
-    // meaningful, but the archived B and total capacity do not.
-    nlohmann::json legacyValues = input.getValues().architectureJson();
-    nlohmann::json legacyOffsets = input.getRowPartitionToken().architectureJson();
-    legacyValues["dimensions"] = std::vector<uint64_t>{15, 2};
-    legacyOffsets["dimensions"] = std::vector<uint64_t>{4};
-    nlohmann::json legacyReference = {
-        {"ragged_rank", 1},
-        {"values", legacyValues},
-        {"offsets", legacyOffsets},
-        {"max_values_per_row", m},
-        {"batch_size", 3},
-        {"max_total_values", 15}
-    };
-    Api::Tensor output(DataType::FP32, {2});
-    nlohmann::json record = {
-        {"factory", "layer"},
-        {"version", "1.0.0"},
-        {"layer_type", "segmented_reduction"},
-        {"reduction_type", "sum"},
-        {"ragged_feature_input", legacyReference},
-        {"feature_output", output.architectureJson()}
-    };
-
+    Api::SegmentedReduction reduction = Api::SegmentedReduction::Builder()
+                                            .network(network)
+                                            .featureInput(input)
+                                            .reductionType(Api::SegmentedReduction::Type::SUM)
+                                            .build();
+    const nlohmann::json record = reduction.architectureJson();
+    EXPECT_EQ(record.at("version").get<std::string>(), "1.0.0");
     ASSERT_NO_THROW(Api::SegmentedReduction::deserialize(record, &network));
-    std::shared_ptr<Api::SegmentedReduction> restored;
-    for (uint32_t i = 0; i < network.getNumLayers(); ++i) {
-        restored = std::dynamic_pointer_cast<Api::SegmentedReduction>(network.getLayer(i));
-        if (restored) break;
-    }
-    ASSERT_NE(restored, nullptr);
-    const Api::RaggedTensor logical = restored->getRaggedFeatureInput();
-    EXPECT_EQ(logical.getMaxValuesPerRow(), m);
-    EXPECT_EQ(logical.getValues().getOriginalId(), input.getValues().getOriginalId());
-    EXPECT_EQ(logical.getRowPartitionToken().getOriginalId(), input.getRowPartitionToken().getOriginalId());
-    EXPECT_EQ(logical.getDescriptorForPlacement(2).getMaxTotalValues(), 2 * m);
-    EXPECT_EQ(logical.getDescriptorForPlacement(7).getMaxTotalValues(), 7 * m);
-    EXPECT_FALSE(restored->architectureJson().at("ragged_feature_input").contains("batch_size"));
-    EXPECT_FALSE(restored->architectureJson().at("ragged_feature_input").contains("max_total_values"));
 
-    // Obsolete metadata must not override semantic identities or M. The
-    // reader still rejects genuine semantic corruption.
     auto assertRejected = [&](const nlohmann::json& invalid) {
         EXPECT_ANY_THROW(Api::SegmentedReduction::deserialize(invalid, &network));
     };
-    nlohmann::json invalidM = record;
-    invalidM["ragged_feature_input"]["max_values_per_row"] = m + 1;
-    assertRejected(invalidM);
-    nlohmann::json invalidDtype = record;
-    invalidDtype["ragged_feature_input"]["values"]["data_type"] = "fp16";
-    assertRejected(invalidDtype);
-    nlohmann::json invalidPartition = record;
-    invalidPartition["ragged_feature_input"]["offsets"]["id"] = 99999999ULL;
-    assertRejected(invalidPartition);
+    nlohmann::json invalid = record;
+    invalid["version"] = "1.1.0";
+    assertRejected(invalid);
+    invalid = record;
+    invalid["extra"] = 1;
+    assertRejected(invalid);
+    // A packed [B*M] / [B+1] reference is not read.
+    invalid = record;
+    invalid["ragged_feature_input"]["values"]["dimensions"] = std::vector<uint64_t>{15, 2};
+    invalid["ragged_feature_input"]["offsets"]["dimensions"] = std::vector<uint64_t>{4};
+    assertRejected(invalid);
+    invalid = record;
+    invalid["ragged_feature_input"].erase("layer_ragged_reference_version");
+    assertRejected(invalid);
+    invalid = record;
+    invalid["ragged_feature_input"]["max_values_per_row"] = m + 1;
+    assertRejected(invalid);
+    invalid = record;
+    invalid["ragged_feature_input"]["values"]["data_type"] = nlohmann::json(DataType::FP16);
+    assertRejected(invalid);
+    invalid = record;
+    invalid["ragged_feature_input"]["offsets"]["id"] = 99999999ULL;
+    assertRejected(invalid);
+    invalid = record;
+    invalid["feature_output"]["extra"] = 1;
+    assertRejected(invalid);
 }
 
 TEST(SegmentedReductionApi, RaggedSliceFeedsBothValuesAndOffsetsIntoSegmentedReduction) {
@@ -722,7 +691,7 @@ TEST(SegmentedReductionApi, RaggedSliceFeedsBothValuesAndOffsetsIntoSegmentedRed
     const vector<Api::Tensor> sliceInputs = channel0.getAllInputTensors();
     ASSERT_EQ(sliceInputs.size(), 2U);
     EXPECT_EQ(sliceInputs[0], history.getValues());
-    EXPECT_EQ(sliceInputs[1], history.getOffsets());
+    EXPECT_EQ(sliceInputs[1], history.getRowPartitionToken());
 
     Api::SegmentedReduction mean = Api::SegmentedReduction::Builder()
                                        .network(network)
@@ -736,9 +705,7 @@ TEST(SegmentedReductionApi, RaggedSliceFeedsBothValuesAndOffsetsIntoSegmentedRed
                                     .dataType(DataType::FP32)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, initDoneEvents, true);
-    synchronizeEvents(initDoneEvents);
+    shared_ptr<Api::PlacedNetwork> placed = network.place(batchSize, true);
     ASSERT_NE(placed, nullptr);
     Impl::StampedNetwork& stamped = placed->getStampedNetwork(0);
     auto physicalSlice = std::dynamic_pointer_cast<Impl::Slice>(
@@ -772,10 +739,8 @@ TEST(SegmentedReductionApi, SingleReductionPlacesForInferenceWithoutFanout) {
                                     .dataType(DataType::FP32)
                                     .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, true));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, true));
     ASSERT_NE(placed, nullptr);
 }
 
@@ -823,10 +788,8 @@ TEST(SegmentedReductionApi, SharedOffsetsFanoutFeedsPortOneOfIndependentReductio
                                              .dataType(DataType::FP32)
                                              .build();
 
-    vector<Event> initDoneEvents;
     shared_ptr<Api::PlacedNetwork> placed;
-    ASSERT_NO_THROW(placed = network.place(batchSize, initDoneEvents, true));
-    synchronizeEvents(initDoneEvents);
+    ASSERT_NO_THROW(placed = network.place(batchSize, true));
     ASSERT_NE(placed, nullptr);
 }
 

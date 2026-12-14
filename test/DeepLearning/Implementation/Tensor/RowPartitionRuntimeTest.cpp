@@ -147,6 +147,23 @@ TEST(RowPartitionRuntime, GenericTensorCopyDoesNotCopyOrInvalidateAuthoritativeH
     EXPECT_EQ(destination.requireHostOffsets(), (std::vector<uint64_t>{0, 2, 4}));
 }
 
+TEST(RowPartitionRuntime, PublishedHostOffsetIsNulloptUnpublishedOrPastThePartition) {
+    constexpr uint64_t batchSize = 3;
+    Tensor offsets(TensorPlacement(TensorPlacement::MemDevices::GPU, 0),
+                   TensorDescriptor(DataType::UINT32, {batchSize + 1}));
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batchSize, 12, DataType::UINT32));
+    EXPECT_FALSE(RowPartitionRuntime::getPublishedHostOffsetIfAvailable(offsets, 1).has_value());
+
+    partition.setHostOffsets({0, 2, 2, 7});
+    EXPECT_EQ(RowPartitionRuntime::getPublishedHostOffsetIfAvailable(offsets, 0), 0u);
+    EXPECT_EQ(RowPartitionRuntime::getPublishedHostOffsetIfAvailable(offsets, 1), 2u);
+    EXPECT_EQ(RowPartitionRuntime::getPublishedHostOffsetIfAvailable(offsets, 3), 7u);
+    EXPECT_FALSE(RowPartitionRuntime::getPublishedHostOffsetIfAvailable(offsets, 4).has_value());
+    EXPECT_FALSE(RowPartitionRuntime::getPublishedHostOffsetIfAvailable(offsets, UINT64_MAX).has_value());
+    // The require form still refuses a row past the partition.
+    EXPECT_THROW((void)partition.requireHostOffset(4), std::out_of_range);
+}
+
 TEST(RowPartitionRuntime, FreshRuntimeIsUnboundUntilAuthoritativeHostOffsetsArePublished) {
     Tensor offsets(TensorPlacement(TensorPlacement::MemDevices::GPU, 0),
                    TensorDescriptor(DataType::UINT32, {3}));

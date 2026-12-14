@@ -153,41 +153,13 @@ float tolerance(DataType dtype, float reference) {
     return relative * std::max(1.0F, std::fabs(reference));
 }
 
-// Dense reference: y[n, co, wo] = act(bias[co] + sum over ci < cg, k < R of
-//   filter[co, ci, k] * x[n, (co / m) * cg + ci, wo * stride - pre + k * dilation]).
-std::vector<float> denseReference(const std::vector<float>& x,
-                                  const std::vector<float>& filter,
-                                  const std::vector<float>& bias,  // empty: none
-                                  uint64_t n,
-                                  uint64_t c_in,
-                                  uint64_t w_in,
-                                  uint64_t c_out,
-                                  uint64_t groups,
-                                  uint64_t r,
-                                  const ConvolutionSpatial1d& spatial,
-                                  const std::function<double(double)>& act) {
-    const uint64_t cg = c_in / groups;
-    const uint64_t m = c_out / groups;
-    const uint64_t w_out = spatial.outputWidth(w_in, r);
-    std::vector<float> y(n * c_out * w_out);
-    for (uint64_t b = 0; b < n; ++b) {
-        for (uint64_t co = 0; co < c_out; ++co) {
-            for (uint64_t wo = 0; wo < w_out; ++wo) {
-                double sum = bias.empty() ? 0.0 : bias[co];
-                for (uint64_t ci = 0; ci < cg; ++ci) {
-                    for (uint64_t k = 0; k < r; ++k) {
-                        const int64_t p = static_cast<int64_t>(wo * spatial.stride) - spatial.pre_padding +
-                                          static_cast<int64_t>(k) * spatial.dilation;
-                        if (p < 0 || p >= static_cast<int64_t>(w_in)) continue;
-                        sum += static_cast<double>(filter[(co * cg + ci) * r + k]) *
-                               x[(b * c_in + (co / m) * cg + ci) * w_in + static_cast<uint64_t>(p)];
-                    }
-                }
-                y[(b * c_out + co) * w_out + wo] = static_cast<float>(act(sum));
-            }
-        }
-    }
-    return y;
+// A dense [N, W, C] tensor is the packed values of N rows of W values: these are the rows' offsets. The dense direct
+// convolution (depthwise, stride 1, a padding that keeps the width) is then the ragged one, so the ragged references
+// below are the dense ones too, with the filter [C, R, 1] read as they read [C, 1, R].
+std::vector<uint64_t> uniformOffsets(uint64_t n, uint64_t w) {
+    std::vector<uint64_t> offsets(n + 1);
+    for (uint64_t row = 0; row <= n; ++row) offsets[row] = row * w;
+    return offsets;
 }
 
 // Ragged depthwise reference: y[t, c] = act(bias[c] + sum over k of filter[c, 0, k] * x[t - pre + k * dilation, c]),
@@ -300,16 +272,17 @@ TEST(DirectConv1dExpression, DenseMatchesTheReference) {
     Stream stream(0);
     std::mt19937 rng(1834);
 
+    // Depthwise, channels last, stride 1, the width kept; 70 taps run on the kernels that read the filter by tap.
     struct Geometry {
         std::string name;
-        uint64_t n, c_in, w_in, c_out, groups, r;
+        uint64_t n, c, w, r;
         ConvolutionSpatial1d spatial;
     };
     const std::vector<Geometry> geometries = {
-        {"depthwise causal", 3, 8, 37, 8, 8, 4, ConvolutionSpatial1d::causal(4)},
-        {"depthwise same dilation 2", 2, 16, 40, 16, 16, 3, ConvolutionSpatial1d::explicitPadding(2, 2, 1, 2)},
-        {"depthwise valid stride 2", 2, 8, 33, 8, 8, 5, ConvolutionSpatial1d::valid(2)},
-        {"grouped cg 2 m 2", 2, 8, 24, 8, 4, 3, ConvolutionSpatial1d::explicitPadding(1, 1)},
+        {"causal", 3, 8, 37, 4, ConvolutionSpatial1d::causal(4)},
+        {"same dilation 2", 2, 16, 40, 3, ConvolutionSpatial1d::explicitPadding(2, 2, 1, 2)},
+        {"same 5 taps odd channels", 2, 5, 33, 5, ConvolutionSpatial1d::explicitPadding(2, 2)},
+        {"causal 70 taps", 2, 8, 96, 70, ConvolutionSpatial1d::causal(70)},
     };
     for (const DataType dtype : {DataType::FP32, DataType::BF16, DataType::FP16}) {
         for (const Geometry& g : geometries) {
@@ -322,9 +295,9 @@ TEST(DirectConv1dExpression, DenseMatchesTheReference) {
                     if (!with_bias && activation.name != "gelu") continue;
                     SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype) + " " + activation.name +
                                  (with_bias ? " bias" : ""));
-                    const std::vector<float> x = randomValues(g.n * g.c_in * g.w_in, rng);
-                    const std::vector<float> filter = randomValues(g.c_out * (g.c_in / g.groups) * g.r, rng);
-                    const std::vector<float> bias = with_bias ? randomValues(g.c_out, rng) : std::vector<float>{};
+                    const std::vector<float> x = randomValues(g.n * g.w * g.c, rng);
+                    const std::vector<float> filter = randomValues(g.c * g.r, rng);
+                    const std::vector<float> bias = with_bias ? randomValues(g.c, rng) : std::vector<float>{};
 
                     const Expression x_expr = Expression::input("x");
                     const Expression w_expr = Expression::input("w");
@@ -332,21 +305,19 @@ TEST(DirectConv1dExpression, DenseMatchesTheReference) {
                     if (with_bias) b_expr = Expression::input("b");
                     std::optional<Expression> epilogue;
                     if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
-                    const Expression y = Expression::directConv1d(x_expr, w_expr, b_expr, g.r, g.spatial, g.groups, epilogue);
+                    const Expression y = Expression::directConv1d(x_expr, w_expr, b_expr, g.r, g.spatial, g.c, epilogue);
                     ASSERT_EQ(plannedKinds(y), std::vector<PhysicalExecutionStage::Kind>{PhysicalExecutionStage::Kind::DirectConv1d});
 
                     std::unordered_map<std::string, Tensor> inputs = {
-                        {"x", toGpu(dtype, {g.n, g.c_in, g.w_in}, x, stream)},
-                        {"w", toGpu(dtype, {g.c_out, g.c_in / g.groups, g.r}, filter, stream)}};
-                    if (with_bias) inputs.emplace("b", toGpu(dtype, {g.c_out}, bias, stream));
+                        {"x", toGpu(dtype, {g.n, g.w, g.c}, x, stream)}, {"w", toGpu(dtype, {g.c, g.r, 1}, filter, stream)}};
+                    if (with_bias) inputs.emplace("b", toGpu(dtype, {g.c}, bias, stream));
                     FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
                     StampedExecutionPlan plan = equation.stamp(inputs, stream);
                     plan.run();
                     stream.synchronize();
                     const Tensor output = plan.output("y");
                     ASSERT_EQ(output.getDataType(), dtype);
-                    const uint64_t w_out = g.spatial.outputWidth(g.w_in, g.r);
-                    ASSERT_EQ(output.getDimensions(), (std::vector<uint64_t>{g.n, g.c_out, w_out}));
+                    ASSERT_EQ(output.getDimensions(), (std::vector<uint64_t>{g.n, g.w, g.c}));
 
                     // The reference reads the values the kernel reads: inputs as stored in dtype.
                     std::vector<float> xs = x, fs = filter, bs = bias;
@@ -354,7 +325,8 @@ TEST(DirectConv1dExpression, DenseMatchesTheReference) {
                     for (float& v : fs) v = stored(dtype, v);
                     for (float& v : bs) v = stored(dtype, v);
                     const std::vector<float> expected =
-                        denseReference(xs, fs, bs, g.n, g.c_in, g.w_in, g.c_out, g.groups, g.r, g.spatial, activation.reference);
+                        raggedReference(xs, fs, bs, uniformOffsets(g.n, g.w), g.c, g.r, static_cast<uint64_t>(g.spatial.dilation),
+                                        static_cast<uint64_t>(g.spatial.pre_padding), activation.reference);
                     const std::vector<float> got = fromGpu(output, stream);
                     ASSERT_EQ(got.size(), expected.size());
                     for (size_t i = 0; i < got.size(); ++i) {
@@ -366,24 +338,151 @@ TEST(DirectConv1dExpression, DenseMatchesTheReference) {
     }
 }
 
+// Which kernel a dense forward takes: the measured rule (the dense one up to its taps, and at every width under a
+// dilation), and the two settings that override it where both kernels can.
+TEST(DirectConv1dExpression, DenseForwardKernelFollowsTheMeasuredRule) {
+    const uint32_t shared = DirectConv1d::kChannelsLastSharedShapeMaxTaps, widest = DirectConv1d::kMaxKernelWidth;
+    ASSERT_LT(shared, widest);
+    setDenseForwardKernelsForTests(DenseKernels::MEASURED);
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(1, 1, true));
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(shared, 1, true));
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(shared + 1, 1, true));
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest, 1, true));
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(shared + 1, 2, true));
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(widest, 8, true));
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest + 1, 8, true));  // the wide kernels
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(widest, 1, false));      // a stride or a width that changes: only the dense kernel
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest + 1, 1, true));
+    setDenseForwardKernelsForTests(DenseKernels::DENSE);
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(widest, 1, true));
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(widest + 1, 1, true));
+    setDenseForwardKernelsForTests(DenseKernels::RAGGED);
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(1, 1, true));
+    EXPECT_FALSE(denseForwardTakesTheDenseKernel(3, 2, true));
+    EXPECT_TRUE(denseForwardTakesTheDenseKernel(3, 1, false));
+    setDenseForwardKernelsForTests(std::nullopt);
+}
+
+// Which kernels a dense backward takes: where both can, the measured rule (the dense ones at every width they have)
+// or what is set; the dense ones alone at a stride or a width that changes, where the stride and the dilation share no
+// factor.
+TEST(DirectConv1dExpression, DenseBackwardKernelFollowsItsRule) {
+    const uint32_t widest = DirectConv1d::kMaxKernelWidth;
+    for (const DenseKernels kernels : {DenseKernels::MEASURED, DenseKernels::DENSE}) {
+        setDenseBackwardKernelsForTests(kernels);
+        EXPECT_TRUE(denseBackwardTakesTheDenseKernel(1, 1, 1, true));
+        EXPECT_TRUE(denseBackwardTakesTheDenseKernel(3, 1, 8, true));
+        EXPECT_TRUE(denseBackwardTakesTheDenseKernel(widest, 1, 1, true));
+        EXPECT_TRUE(denseBackwardTakesTheDenseKernel(widest, 1, 2, true));
+        EXPECT_FALSE(denseBackwardTakesTheDenseKernel(widest + 1, 1, 1, true));  // the wide kernels
+        EXPECT_TRUE(denseBackwardTakesTheDenseKernel(3, 2, 1, false));
+        EXPECT_TRUE(denseBackwardTakesTheDenseKernel(widest, 1, 1, false));  // valid padding
+        EXPECT_FALSE(denseBackwardTakesTheDenseKernel(widest + 1, 1, 1, false));
+        EXPECT_FALSE(denseBackwardTakesTheDenseKernel(3, 2, 2, false));  // a common factor: no direct backward
+    }
+    setDenseBackwardKernelsForTests(DenseKernels::RAGGED);
+    EXPECT_FALSE(denseBackwardTakesTheDenseKernel(3, 1, 1, true));
+    EXPECT_FALSE(denseBackwardTakesTheDenseKernel(3, 1, 8, true));
+    EXPECT_TRUE(denseBackwardTakesTheDenseKernel(3, 2, 1, false));
+    setDenseBackwardKernelsForTests(std::nullopt);
+}
+
+// The environment's grid multiple: nothing set leaves the kernel's own, a number in (0, 1024] is taken, and anything
+// else is refused, so that a mistyped setting is not measured as the default.
+TEST(DirectConv1dExpression, DenseGridMultipleIsANumberInRange) {
+    EXPECT_FALSE(parseDenseGridMultiple(nullptr).has_value());
+    EXPECT_FALSE(parseDenseGridMultiple("").has_value());
+    EXPECT_EQ(parseDenseGridMultiple("0.5").value(), 0.5);
+    EXPECT_EQ(parseDenseGridMultiple("1").value(), 1.0);
+    EXPECT_EQ(parseDenseGridMultiple("1024").value(), 1024.0);
+    EXPECT_EQ(parseDenseGridMultiple("1.25e-1").value(), 0.125);
+    for (const char* text : {"0", "-1", "1025", "half", "0.5x", " ", "nan", "inf"}) {
+        EXPECT_THROW((void)parseDenseGridMultiple(text), std::invalid_argument) << text;
+    }
+}
+
+TEST(DirectConv1dExpression, DensePassStepsIsAPassTheKernelsHave) {
+    EXPECT_FALSE(parseDensePassSteps(nullptr).has_value());
+    EXPECT_FALSE(parseDensePassSteps("").has_value());
+    for (const uint32_t steps : {1U, 2U, 4U, 8U, 16U}) {
+        EXPECT_EQ(parseDensePassSteps(std::to_string(steps).c_str()).value(), steps);
+    }
+    for (const char* text : {"0", "3", "32", "-1", "4.0", "four", " 4", "4 ", "04", "+4"}) {
+        EXPECT_THROW((void)parseDensePassSteps(text), std::invalid_argument) << text;
+    }
+}
+
+// The one rule for which dense depthwise convolutions are the direct kernels' (the layer's and the stage's).
+TEST(DirectConv1dExpression, DenseDepthwiseRule) {
+    const uint32_t wide = DirectConv1d::kMaxWideKernelWidth, unkept = DirectConv1d::kChannelsLastUnkeptMaxTaps;
+    // Stride 1 with the width kept: every width the wide kernels take, any dilation.
+    EXPECT_TRUE(DirectConv1d::denseDepthwiseCovers(1, 1, 1, true));
+    EXPECT_TRUE(DirectConv1d::denseDepthwiseCovers(wide, 1, 8, true));
+    EXPECT_FALSE(DirectConv1d::denseDepthwiseCovers(wide + 1, 1, 1, true));
+    // A stride, or a width that changes: the dense kernels, up to the taps their backward holds.
+    EXPECT_TRUE(DirectConv1d::denseDepthwiseCovers(3, 2, 1, false));
+    EXPECT_TRUE(DirectConv1d::denseDepthwiseCovers(3, 2, 1, true));   // a row of one value keeps its width at any stride
+    EXPECT_TRUE(DirectConv1d::denseDepthwiseCovers(unkept, 1, 1, false));
+    EXPECT_TRUE(DirectConv1d::denseDepthwiseCovers(unkept, 3, 4, false));
+    EXPECT_FALSE(DirectConv1d::denseDepthwiseCovers(unkept + 1, 1, 1, false));
+    EXPECT_FALSE(DirectConv1d::denseDepthwiseCovers(unkept + 1, 2, 1, true));
+    // The dense backward has no geometry where the stride and the dilation share a factor.
+    EXPECT_FALSE(DirectConv1d::denseDepthwiseCovers(3, 2, 2, false));
+    EXPECT_FALSE(DirectConv1d::denseDepthwiseCovers(3, 6, 4, false));
+    EXPECT_FALSE(DirectConv1d::denseDepthwiseCovers(0, 1, 1, true));
+    EXPECT_FALSE(DirectConv1d::denseDepthwiseCovers(3, 0, 1, true));
+    EXPECT_FALSE(DirectConv1d::denseDepthwiseCovers(3, 1, 0, true));
+}
+
+// A dense stage's forward on the dense channels-last kernel and on the ragged kernels with uniform rows: either gives
+// the reference's values.
+TEST(DirectConv1dExpression, DenseForwardMatchesOnEitherKernel) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(18342);
+    const uint64_t n = 3, c = 16, w = 41, r = 5;
+    const std::vector<float> x = randomValues(n * w * c, rng), filter = randomValues(c * r, rng), bias = randomValues(c, rng);
+    const std::vector<float> expected =
+        raggedReference(x, filter, bias, uniformOffsets(n, w), c, r, 1, 2, [](double v) { return std::max(v, 0.0); });
+    for (const DenseKernels kernels : {DenseKernels::DENSE, DenseKernels::RAGGED}) {
+        SCOPED_TRACE(kernels == DenseKernels::RAGGED ? "ragged kernels" : "dense kernel");
+        setDenseForwardKernelsForTests(kernels);
+        EXPECT_EQ(denseForwardKernels(), kernels);
+        const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), Expression::input("b"), r,
+                                                      ConvolutionSpatial1d::explicitPadding(2, 2), c,
+                                                      Expression::input(kDirectConv1dEpilogueInput).max(Expression(0.0)));
+        FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+        StampedExecutionPlan plan = equation.stamp({{"x", toGpu(DataType::FP32, {n, w, c}, x, stream)},
+                                                    {"w", toGpu(DataType::FP32, {c, r, 1}, filter, stream)},
+                                                    {"b", toGpu(DataType::FP32, {c}, bias, stream)}},
+                                                   stream);
+        plan.run();
+        stream.synchronize();
+        const std::vector<float> got = fromGpu(plan.output("y"), stream);
+        ASSERT_EQ(got.size(), expected.size());
+        for (size_t i = 0; i < got.size(); ++i) ASSERT_NEAR(got[i], expected[i], tolerance(DataType::FP32, expected[i])) << "element " << i;
+    }
+    setDenseForwardKernelsForTests(std::nullopt);
+}
+
 TEST(DirectConv1dExpression, DenseConstantBiasIsAddedInTheKernel) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
     std::mt19937 rng(18341);
     const uint64_t n = 2, c = 8, w = 20, r = 3;
-    const std::vector<float> x = randomValues(n * c * w, rng);
+    const std::vector<float> x = randomValues(n * w * c, rng);
     const std::vector<float> filter = randomValues(c * r, rng);
     const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), Expression(0.25), r,
                                                   ConvolutionSpatial1d::causal(r), c);
     EXPECT_EQ(plannedKinds(y), std::vector<PhysicalExecutionStage::Kind>{PhysicalExecutionStage::Kind::DirectConv1d});
     FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
     StampedExecutionPlan plan =
-        equation.stamp({{"x", toGpu(DataType::FP32, {n, c, w}, x, stream)}, {"w", toGpu(DataType::FP32, {c, 1, r}, filter, stream)}},
+        equation.stamp({{"x", toGpu(DataType::FP32, {n, w, c}, x, stream)}, {"w", toGpu(DataType::FP32, {c, r, 1}, filter, stream)}},
                        stream);
     plan.run();
     stream.synchronize();
-    const std::vector<float> expected = denseReference(x, filter, std::vector<float>(c, 0.25F), n, c, w, c, c, r,
-                                                       ConvolutionSpatial1d::causal(r), [](double v) { return v; });
+    const std::vector<float> expected =
+        raggedReference(x, filter, std::vector<float>(c, 0.25F), uniformOffsets(n, w), c, r, 1, r - 1, [](double v) { return v; });
     const std::vector<float> got = fromGpu(plan.output("y"), stream);
     ASSERT_EQ(got.size(), expected.size());
     for (size_t i = 0; i < got.size(); ++i) ASSERT_NEAR(got[i], expected[i], tolerance(DataType::FP32, expected[i]));
@@ -821,54 +920,6 @@ struct Gradients {
     std::vector<float> dx, dw, db;
 };
 
-// Dense: c output channels in groups of m, each group reading cg input channels (depthwise: cg = m = 1).
-// z[n, co, wo] = bias[co] + sum over ci, k of w[co, ci, k] * x[n, (co / m) * cg + ci, wo * stride - pre + k * dilation],
-// dz = dy * act'(z), dX the transposed convolution of dz, dW and dBias its sums.
-Gradients denseBackwardReference(const std::vector<float>& x,
-                                 const std::vector<float>& filter,
-                                 const std::vector<float>& bias,
-                                 const std::vector<float>& dy,
-                                 uint64_t n,
-                                 uint64_t c,
-                                 uint64_t w_in,
-                                 uint64_t r,
-                                 const ConvolutionSpatial1d& spatial,
-                                 const std::function<double(double)>& derivative,
-                                 uint64_t cg = 1,
-                                 uint64_t m = 1) {
-    const uint64_t w_out = spatial.outputWidth(w_in, r);
-    const uint64_t c_in = c / m * cg;
-    std::vector<double> dx(n * c_in * w_in, 0.0), dw(c * cg * r, 0.0), db(c, 0.0);
-    for (uint64_t b = 0; b < n; ++b) {
-        for (uint64_t co = 0; co < c; ++co) {
-            for (uint64_t wo = 0; wo < w_out; ++wo) {
-                const auto position = [&](uint64_t k) {
-                    return static_cast<int64_t>(wo * spatial.stride) - spatial.pre_padding + static_cast<int64_t>(k) * spatial.dilation;
-                };
-                const auto inputRow = [&](uint64_t ci) { return (b * c_in + co / m * cg + ci) * w_in; };
-                double z = bias.empty() ? 0.0 : bias[co];
-                for (uint64_t ci = 0; ci < cg; ++ci) {
-                    for (uint64_t k = 0; k < r; ++k) {
-                        const int64_t p = position(k);
-                        if (p >= 0 && p < static_cast<int64_t>(w_in)) z += static_cast<double>(filter[(co * cg + ci) * r + k]) * x[inputRow(ci) + p];
-                    }
-                }
-                const double dz = dy[(b * c + co) * w_out + wo] * derivative(z);
-                db[co] += dz;
-                for (uint64_t ci = 0; ci < cg; ++ci) {
-                    for (uint64_t k = 0; k < r; ++k) {
-                        const int64_t p = position(k);
-                        if (p < 0 || p >= static_cast<int64_t>(w_in)) continue;
-                        dw[(co * cg + ci) * r + k] += dz * x[inputRow(ci) + p];
-                        dx[inputRow(ci) + p] += dz * filter[(co * cg + ci) * r + k];
-                    }
-                }
-            }
-        }
-    }
-    return {std::vector<float>(dx.begin(), dx.end()), std::vector<float>(dw.begin(), dw.end()), std::vector<float>(db.begin(), db.end())};
-}
-
 // Ragged depthwise, taps inside the value's row only.
 Gradients raggedBackwardReference(const std::vector<float>& x,
                                   const std::vector<float>& filter,
@@ -962,7 +1013,7 @@ TEST(DirectConv1dExpression, GradientsAreOneStageWithEveryRoute) {
                                                   Expression::input(kDirectConv1dEpilogueInput).gelu());
     PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, std::vector<DataType>(forward.expr->numInputs(), DataType::FP32));
-    const std::unordered_map<std::string, std::vector<uint64_t>> dims = {{"x", {2, 8, 20}}, {"w", {8, 1, 4}}, {"b", {8}}};
+    const std::unordered_map<std::string, std::vector<uint64_t>> dims = {{"x", {2, 20, 8}}, {"w", {8, 4, 1}}, {"b", {8}}};
     size_t outputs = 0;
     EXPECT_EQ(countKind(buildBackwardOutputs(forward, {"x", "w", "b"}, std::string("dy"), dims), PhysicalExecutionStage::Kind::DirectConv1dBackward,
                         &outputs),
@@ -973,19 +1024,29 @@ TEST(DirectConv1dExpression, GradientsAreOneStageWithEveryRoute) {
     EXPECT_EQ(outputs, 1U);
 }
 
-TEST(DirectConv1dExpression, DenseGradientsMatchTheReference) {
-    REQUIRE_CUDA_DEVICE();
+// Runs body with a dense backward on the ragged kernels and then on the dense ones (where they can: up to
+// DirectConv1d::kMaxKernelWidth taps).
+static void onEitherDenseBackward(const std::function<void()>& body) {
+    for (const DenseKernels kernels : {DenseKernels::RAGGED, DenseKernels::DENSE}) {
+        SCOPED_TRACE(kernels == DenseKernels::RAGGED ? "ragged backward kernels" : "dense backward kernels");
+        setDenseBackwardKernelsForTests(kernels);
+        body();
+    }
+    setDenseBackwardKernelsForTests(std::nullopt);
+}
+
+static void denseGradientsMatchTheReference() {
     Stream stream(0);
     std::mt19937 rng(1836);
     struct Geometry {
         std::string name;
-        uint64_t n, c, w_in, r;
+        uint64_t n, c, w, r;
         ConvolutionSpatial1d spatial;
     };
     const std::vector<Geometry> geometries = {
         {"causal", 3, 8, 37, 4, ConvolutionSpatial1d::causal(4)},
         {"same dilation 2", 2, 16, 40, 3, ConvolutionSpatial1d::explicitPadding(2, 2, 1, 2)},
-        {"valid stride 2", 2, 8, 33, 5, ConvolutionSpatial1d::valid(2)},
+        {"causal 70 taps", 2, 8, 96, 70, ConvolutionSpatial1d::causal(70)},
     };
     for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
         for (const Geometry& g : geometries) {
@@ -996,11 +1057,10 @@ TEST(DirectConv1dExpression, DenseGradientsMatchTheReference) {
                     if (!with_bias && activation.name != "gelu") continue;
                     SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype) + " " + activation.name +
                                  (with_bias ? " bias" : ""));
-                    const uint64_t w_out = g.spatial.outputWidth(g.w_in, g.r);
-                    const std::vector<float> x = storedAll(dtype, randomValues(g.n * g.c * g.w_in, rng));
+                    const std::vector<float> x = storedAll(dtype, randomValues(g.n * g.w * g.c, rng));
                     const std::vector<float> filter = storedAll(dtype, randomValues(g.c * g.r, rng));
                     const std::vector<float> bias = with_bias ? storedAll(dtype, randomValues(g.c, rng)) : std::vector<float>{};
-                    const std::vector<float> dy = storedAll(dtype, randomValues(g.n * g.c * w_out, rng));
+                    const std::vector<float> dy = storedAll(dtype, randomValues(g.n * g.w * g.c, rng));
 
                     std::optional<Expression> b_expr;
                     if (with_bias) b_expr = Expression::input("b");
@@ -1013,17 +1073,19 @@ TEST(DirectConv1dExpression, DenseGradientsMatchTheReference) {
                     if (with_bias) wrt.push_back("b");
                     FusedEquation backward = forward.compileBackward(wrt, "dy");
 
-                    std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, {g.n, g.c, g.w_in}, x, stream)},
-                                                                      {"w", toGpu(dtype, {g.c, 1, g.r}, filter, stream)},
-                                                                      {"dy", toGpu(dtype, {g.n, g.c, w_out}, dy, stream)}};
+                    std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, {g.n, g.w, g.c}, x, stream)},
+                                                                      {"w", toGpu(dtype, {g.c, g.r, 1}, filter, stream)},
+                                                                      {"dy", toGpu(dtype, {g.n, g.w, g.c}, dy, stream)}};
                     if (with_bias) inputs.emplace("b", toGpu(dtype, {g.c}, bias, stream));
                     StampedExecutionPlan plan = backward.stamp(inputs, stream);
                     plan.run();
                     stream.synchronize();
 
                     const Gradients expected =
-                        denseBackwardReference(x, filter, bias, dy, g.n, g.c, g.w_in, g.r, g.spatial, activation.derivative);
-                    const float scale = static_cast<float>(g.n * w_out) * 0.25F;  // dW / dBias: N * W_out terms of about 0.25
+                        raggedBackwardReference(x, filter, bias, dy, uniformOffsets(g.n, g.w), g.c, g.r,
+                                                static_cast<uint64_t>(g.spatial.dilation), static_cast<uint64_t>(g.spatial.pre_padding),
+                                                activation.derivative);
+                    const float scale = static_cast<float>(g.n * g.w) * 0.25F;  // dW / dBias: N * W terms of about 0.25
                     expectNear(fromGpu(plan.output("x_grad"), stream), expected.dx, dtype, 1.0F, "dX");
                     expectNear(fromGpu(plan.output("w_grad"), stream), expected.dw, dtype, scale, "dW");
                     if (with_bias) expectNear(fromGpu(plan.output("b_grad"), stream), expected.db, dtype, scale, "dBias");
@@ -1033,22 +1095,27 @@ TEST(DirectConv1dExpression, DenseGradientsMatchTheReference) {
     }
 }
 
-TEST(DirectConv1dExpression, OneGradientAloneAndRepeatedRunsAreBitwiseEqual) {
+TEST(DirectConv1dExpression, DenseGradientsMatchTheReference) {
     REQUIRE_CUDA_DEVICE();
+    onEitherDenseBackward(denseGradientsMatchTheReference);
+}
+
+static void oneGradientAloneAndRepeatedRunsAreBitwiseEqual() {
     Stream stream(0);
     std::mt19937 rng(18361);
     const uint64_t n = 4, c = 16, w = 300, r = 4;
     const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::causal(r);
-    const std::vector<float> x = randomValues(n * c * w, rng), filter = randomValues(c * r, rng), bias = randomValues(c, rng),
-                             dy = randomValues(n * c * w, rng);
+    const std::vector<float> x = randomValues(n * w * c, rng), filter = randomValues(c * r, rng), bias = randomValues(c, rng),
+                             dy = randomValues(n * w * c, rng);
     const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), Expression::input("b"), r, spatial, c,
                                                   Expression::input(kDirectConv1dEpilogueInput).gelu());
     FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
-    const std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(DataType::FP32, {n, c, w}, x, stream)},
-                                                            {"w", toGpu(DataType::FP32, {c, 1, r}, filter, stream)},
+    const std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(DataType::FP32, {n, w, c}, x, stream)},
+                                                            {"w", toGpu(DataType::FP32, {c, r, 1}, filter, stream)},
                                                             {"b", toGpu(DataType::FP32, {c}, bias, stream)},
-                                                            {"dy", toGpu(DataType::FP32, {n, c, w}, dy, stream)}};
-    const Gradients expected = denseBackwardReference(x, filter, bias, dy, n, c, w, r, spatial, activations()[2].derivative);
+                                                            {"dy", toGpu(DataType::FP32, {n, w, c}, dy, stream)}};
+    const Gradients expected =
+        raggedBackwardReference(x, filter, bias, dy, uniformOffsets(n, w), c, r, 1, r - 1, activations()[2].derivative);
     for (const std::string& only : {std::string("x"), std::string("w"), std::string("b")}) {
         SCOPED_TRACE(only);
         StampedExecutionPlan plan = forward.compileBackward({only}, "dy").stamp(inputs, stream);
@@ -1062,6 +1129,11 @@ TEST(DirectConv1dExpression, OneGradientAloneAndRepeatedRunsAreBitwiseEqual) {
         ASSERT_EQ(first.size(), second.size());
         EXPECT_EQ(std::memcmp(first.data(), second.data(), first.size() * sizeof(float)), 0) << "not bitwise reproducible";
     }
+}
+
+TEST(DirectConv1dExpression, OneGradientAloneAndRepeatedRunsAreBitwiseEqual) {
+    REQUIRE_CUDA_DEVICE();
+    onEitherDenseBackward(oneGradientAloneAndRepeatedRunsAreBitwiseEqual);
 }
 
 TEST(DirectConv1dExpression, RaggedGradientsMatchTheReferenceAndTouchOnlyActiveValues) {
@@ -1183,11 +1255,11 @@ TEST(DirectConv1dExpression, EqualConvolutionsCompileOnce) {
     };
     // The forward takes x, w and b; the backward takes dy too (a stamp refuses inputs its equation does not read).
     const std::unordered_map<std::string, Tensor> forward_inputs = {
-        {"x", toGpu(DataType::BF16, {n, c, w}, randomValues(n * c * w, rng), stream)},
-        {"w", toGpu(DataType::BF16, {c, 1, r}, randomValues(c * r, rng), stream)},
+        {"x", toGpu(DataType::BF16, {n, w, c}, randomValues(n * w * c, rng), stream)},
+        {"w", toGpu(DataType::BF16, {c, r, 1}, randomValues(c * r, rng), stream)},
         {"b", toGpu(DataType::BF16, {c}, randomValues(c, rng), stream)}};
     std::unordered_map<std::string, Tensor> inputs = forward_inputs;
-    inputs.emplace("dy", toGpu(DataType::BF16, {n, c, w}, randomValues(n * c * w, rng), stream));
+    inputs.emplace("dy", toGpu(DataType::BF16, {n, w, c}, randomValues(n * w * c, rng), stream));
     const uint64_t before = directConv1dModulesCompiled();
     FusedEquation first = compile();
     StampedExecutionPlan first_forward = first.stamp(forward_inputs, stream);
@@ -1209,56 +1281,172 @@ TEST(DirectConv1dExpression, EqualConvolutionsCompileOnce) {
     EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0);
 }
 
-// Groups of several channels: dX takes dZ of the group's output channels from the block's shared memory. Not yet the
-// Convolution1d layer's choice (it sends depthwise convolutions here); the op and its stage take them.
-TEST(DirectConv1dExpression, DenseGroupedGradientsMatchTheReference) {
+namespace {
+
+// The dense depthwise definition, channels last, and its gradients for dy:
+//   y[n, o, c] = act(z), z = bias[c] + sum over k of filter[c, k] * x[n, o * stride - pre + k * dilation, c],
+// a tap outside the row reading zero.
+struct DenseDefinition {
+    std::vector<float> y;
+    Gradients gradients;
+};
+
+DenseDefinition denseDefinition(const std::vector<float>& x,
+                                const std::vector<float>& filter,
+                                const std::vector<float>& bias,
+                                const std::vector<float>& dy,
+                                uint64_t n,
+                                uint64_t w,
+                                uint64_t w_out,
+                                uint64_t c,
+                                uint64_t r,
+                                const ConvolutionSpatial1d& spatial,
+                                const Activation& activation) {
+    DenseDefinition out;
+    out.y.resize(n * w_out * c);
+    std::vector<double> dx(n * w * c, 0.0), dw(c * r, 0.0), db(c, 0.0);
+    for (uint64_t row = 0; row < n; ++row) {
+        for (uint64_t o = 0; o < w_out; ++o) {
+            for (uint64_t ch = 0; ch < c; ++ch) {
+                const auto position = [&](uint64_t k) {
+                    return static_cast<int64_t>(o) * spatial.stride - spatial.pre_padding + static_cast<int64_t>(k) * spatial.dilation;
+                };
+                double z = bias.empty() ? 0.0 : bias[ch];
+                for (uint64_t k = 0; k < r; ++k) {
+                    const int64_t p = position(k);
+                    if (p >= 0 && p < static_cast<int64_t>(w)) z += static_cast<double>(filter[ch * r + k]) * x[(row * w + p) * c + ch];
+                }
+                const uint64_t at = (row * w_out + o) * c + ch;
+                out.y[at] = static_cast<float>(activation.reference(z));
+                const double dz = dy[at] * activation.derivative(z);
+                db[ch] += dz;
+                for (uint64_t k = 0; k < r; ++k) {
+                    const int64_t p = position(k);
+                    if (p < 0 || p >= static_cast<int64_t>(w)) continue;
+                    dw[ch * r + k] += dz * x[(row * w + p) * c + ch];
+                    dx[(row * w + p) * c + ch] += dz * filter[ch * r + k];
+                }
+            }
+        }
+    }
+    out.gradients = {std::vector<float>(dx.begin(), dx.end()), std::vector<float>(dw.begin(), dw.end()),
+                     std::vector<float>(db.begin(), db.end())};
+    return out;
+}
+
+}  // namespace
+
+// A dense stage at a stride or with a padding that changes the width: the dense channels-last kernels alone, forward
+// and backward, against the definition. Positions of x no output reads get a zero gradient.
+TEST(DirectConv1dExpression, DenseStridesAndPaddingsMatchTheDefinition) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
-    std::mt19937 rng(1841);
+    std::mt19937 rng(1867);
     struct Geometry {
         std::string name;
-        uint64_t n, c_out, cg, m, w_in, r;
+        uint64_t n, c, w, r;
         ConvolutionSpatial1d spatial;
     };
     const std::vector<Geometry> geometries = {
-        {"2 in 2 out causal", 3, 8, 2, 2, 40, 3, ConvolutionSpatial1d::causal(3)},
-        {"4 in 4 out same", 2, 16, 4, 4, 48, 3, ConvolutionSpatial1d::explicitPadding(1, 1)},
-        {"4 in 1 out stride 2", 2, 4, 4, 1, 64, 3, ConvolutionSpatial1d::explicitPadding(0, 1, 2)},
-        {"1 in 2 out causal dilation 2", 2, 8, 1, 2, 40, 4, ConvolutionSpatial1d::causal(4, 1, 2)},
+        {"stride 2 same", 3, 8, 37, 4, ConvolutionSpatial1d::sameUpper(37, 4, 2)},
+        {"valid", 2, 16, 40, 5, ConvolutionSpatial1d::valid()},
+        {"stride 3 dilation 2 valid", 2, 5, 45, 3, ConvolutionSpatial1d::valid(3, 2)},
+        {"stride 2 causal 7 taps", 2, 8, 33, 7, ConvolutionSpatial1d::causal(7, 2)},
+        {"stride 5 of 3 taps valid", 2, 12, 43, 3, ConvolutionSpatial1d::valid(5)},  // the stride skips positions
+        {"stride 4 same 17 taps", 2, 6, 70, 17, ConvolutionSpatial1d::sameUpper(70, 17, 4)},
+        {"valid 32 taps", 2, 8, 96, 32, ConvolutionSpatial1d::valid()},
+        {"a value longer", 2, 8, 30, 4, ConvolutionSpatial1d::explicitPadding(3, 1)},
     };
-    const Activation gelu = activations()[2];
+    const std::vector<Activation> all = activations();
+    const Activation& none = all[0];
+    const Activation& gelu = all[2];
+    ASSERT_EQ(none.name, "none");
     ASSERT_EQ(gelu.name, "gelu");
     for (const DataType dtype : {DataType::FP32, DataType::BF16}) {
         for (const Geometry& g : geometries) {
-            SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype));
-            const uint64_t c_in = g.c_out / g.m * g.cg, groups = g.c_out / g.m;
-            const uint64_t w_out = g.spatial.outputWidth(g.w_in, g.r);
-            const std::vector<float> x = storedAll(dtype, randomValues(g.n * c_in * g.w_in, rng));
-            const std::vector<float> filter = storedAll(dtype, randomValues(g.c_out * g.cg * g.r, rng));
-            const std::vector<float> bias = storedAll(dtype, randomValues(g.c_out, rng));
-            const std::vector<float> dy = storedAll(dtype, randomValues(g.n * g.c_out * w_out, rng));
+            for (const bool with_bias : {true, false}) {
+                // GELU with a bias, and no activation without one. Each case compiles a forward and a backward kernel.
+                const Activation& activation = with_bias ? gelu : none;
+                SCOPED_TRACE(g.name + " " + TensorDescriptor::getElementTypeName(dtype) + " " + activation.name + (with_bias ? " bias" : ""));
+                const uint64_t w_out = g.spatial.outputWidth(g.w, g.r);
+                const std::vector<float> x = storedAll(dtype, randomValues(g.n * g.w * g.c, rng));
+                const std::vector<float> filter = storedAll(dtype, randomValues(g.c * g.r, rng));
+                const std::vector<float> bias = with_bias ? storedAll(dtype, randomValues(g.c, rng)) : std::vector<float>{};
+                const std::vector<float> dy = storedAll(dtype, randomValues(g.n * w_out * g.c, rng));
 
-            const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), Expression::input("b"), g.r, g.spatial,
-                                                          groups, gelu.expression(Expression::input(kDirectConv1dEpilogueInput)));
-            FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
-            FusedEquation backward = forward.compileBackward({"x", "w", "b"}, "dy");
-            StampedExecutionPlan plan = backward.stamp({{"x", toGpu(dtype, {g.n, c_in, g.w_in}, x, stream)},
-                                                        {"w", toGpu(dtype, {g.c_out, g.cg, g.r}, filter, stream)},
-                                                        {"b", toGpu(dtype, {g.c_out}, bias, stream)},
-                                                        {"dy", toGpu(dtype, {g.n, g.c_out, w_out}, dy, stream)}},
-                                                       stream);
-            EXPECT_EQ(plan.stageKindNames(), std::vector<std::string>{"DirectConv1dBackward"});
-            plan.run();
-            stream.synchronize();
+                std::optional<Expression> b_expr;
+                if (with_bias) b_expr = Expression::input("b");
+                std::optional<Expression> epilogue;
+                if (activation.expression) epilogue = activation.expression(Expression::input(kDirectConv1dEpilogueInput));
+                const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), b_expr, g.r, g.spatial, g.c, epilogue);
+                ASSERT_EQ(plannedKinds(y), std::vector<PhysicalExecutionStage::Kind>{PhysicalExecutionStage::Kind::DirectConv1d});
+                FusedEquation forward = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
 
-            const Gradients expected =
-                denseBackwardReference(x, filter, bias, dy, g.n, g.c_out, g.w_in, g.r, g.spatial, gelu.derivative, g.cg, g.m);
-            const float scale = static_cast<float>(g.n * w_out) * 0.25F;
-            expectNear(fromGpu(plan.output("x_grad"), stream), expected.dx, dtype, static_cast<float>(g.m), "dX");
-            expectNear(fromGpu(plan.output("w_grad"), stream), expected.dw, dtype, scale, "dW");
-            expectNear(fromGpu(plan.output("b_grad"), stream), expected.db, dtype, scale, "dBias");
+                std::unordered_map<std::string, Tensor> inputs = {{"x", toGpu(dtype, {g.n, g.w, g.c}, x, stream)},
+                                                                  {"w", toGpu(dtype, {g.c, g.r, 1}, filter, stream)}};
+                if (with_bias) inputs.emplace("b", toGpu(dtype, {g.c}, bias, stream));
+                const DenseDefinition expected = denseDefinition(x, filter, bias, dy, g.n, g.w, w_out, g.c, g.r, g.spatial, activation);
+
+                StampedExecutionPlan forward_plan = forward.stamp(inputs, stream);
+                forward_plan.run();
+                stream.synchronize();
+                const Tensor output = forward_plan.output("y");
+                ASSERT_EQ(output.getDataType(), dtype);
+                ASSERT_EQ(output.getDimensions(), (std::vector<uint64_t>{g.n, w_out, g.c}));
+                const std::vector<float> got = fromGpu(output, stream);
+                ASSERT_EQ(got.size(), expected.y.size());
+                for (size_t i = 0; i < got.size(); ++i) ASSERT_NEAR(got[i], expected.y[i], tolerance(dtype, expected.y[i])) << "y element " << i;
+
+                std::vector<std::string> wrt = {"x", "w"};
+                if (with_bias) wrt.push_back("b");
+                FusedEquation backward = forward.compileBackward(wrt, "dy");
+                inputs.emplace("dy", toGpu(dtype, {g.n, w_out, g.c}, dy, stream));
+                StampedExecutionPlan backward_plan = backward.stamp(inputs, stream);
+                backward_plan.run();
+                stream.synchronize();
+                ASSERT_EQ(backward_plan.output("x_grad").getDimensions(), (std::vector<uint64_t>{g.n, g.w, g.c}));
+                const float scale = static_cast<float>(g.n * w_out) * 0.25F;  // dW / dBias: N * W_out terms of about 0.25
+                expectNear(fromGpu(backward_plan.output("x_grad"), stream), expected.gradients.dx, dtype, 1.0F, "dX");
+                expectNear(fromGpu(backward_plan.output("w_grad"), stream), expected.gradients.dw, dtype, scale, "dW");
+                if (with_bias) expectNear(fromGpu(backward_plan.output("b_grad"), stream), expected.gradients.db, dtype, scale, "dBias");
+            }
         }
     }
+}
+
+// The dense direct convolution is the depthwise one within DirectConv1d::denseDepthwiseCovers. Groups of several
+// channels, a stride that shares a factor with the dilation, and a filter the dense backward does not hold at a stride or
+// a width that changes are cuDNN's (Expression::conv1d), and the direct op refuses them.
+TEST(DirectConv1dExpression, DenseTakesDepthwiseWithinItsRule) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    std::mt19937 rng(1841);
+    const uint64_t n = 2, c = 8, w = 160;  // wide enough for the widest strided filter under a dilation
+    const Tensor x = toGpu(DataType::FP32, {n, w, c}, randomValues(n * w * c, rng), stream);
+    const auto stamp = [&](uint64_t r, const ConvolutionSpatial1d& spatial, uint64_t groups, const std::vector<uint64_t>& filter_dims) {
+        uint64_t filter_elements = 1;
+        for (uint64_t d : filter_dims) filter_elements *= d;
+        const Expression y = Expression::directConv1d(Expression::input("x"), Expression::input("w"), std::nullopt, r, spatial, groups);
+        FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+        StampedExecutionPlan plan =
+            equation.stamp({{"x", x}, {"w", toGpu(DataType::FP32, filter_dims, randomValues(filter_elements, rng), stream)}}, stream);
+        plan.run();
+        stream.synchronize();
+        return plan.output("y").getDimensions();
+    };
+    const uint64_t unkept = DirectConv1d::kChannelsLastUnkeptMaxTaps;
+    EXPECT_EQ(stamp(3, ConvolutionSpatial1d::explicitPadding(1, 1), c, {c, 3, 1}), (std::vector<uint64_t>{n, w, c}));
+    EXPECT_EQ(stamp(3, ConvolutionSpatial1d::explicitPadding(1, 1, 2), c, {c, 3, 1}), (std::vector<uint64_t>{n, w / 2, c}));  // stride 2
+    EXPECT_EQ(stamp(3, ConvolutionSpatial1d::valid(), c, {c, 3, 1}), (std::vector<uint64_t>{n, w - 2, c}));                  // the rows shorten
+    EXPECT_EQ(stamp(3, ConvolutionSpatial1d::explicitPadding(2, 2), c, {c, 3, 1}), (std::vector<uint64_t>{n, w + 2, c}));    // and lengthen
+    EXPECT_EQ(stamp(unkept, ConvolutionSpatial1d::valid(3, 2), c, {c, unkept, 1}),
+              (std::vector<uint64_t>{n, (w - 2 * (unkept - 1) - 1) / 3 + 1, c}));
+    EXPECT_EQ(stamp(unkept + 1, ConvolutionSpatial1d::causal(unkept + 1), c, {c, unkept + 1, 1}), (std::vector<uint64_t>{n, w, c}));
+    EXPECT_ANY_THROW(stamp(unkept + 1, ConvolutionSpatial1d::valid(), c, {c, unkept + 1, 1}));      // wider than the dense backward holds
+    EXPECT_ANY_THROW(stamp(3, ConvolutionSpatial1d::explicitPadding(2, 2, 2, 2), c, {c, 3, 1}));   // stride 2, dilation 2
+    EXPECT_ANY_THROW(stamp(3, ConvolutionSpatial1d::explicitPadding(1, 3), c, {c, 3, 1}));         // padding past the filter's reach
+    EXPECT_ANY_THROW(stamp(3, ConvolutionSpatial1d::explicitPadding(1, 1), c / 2, {c, 3, 2}));     // two channels a group
+    EXPECT_ANY_THROW(stamp(3, ConvolutionSpatial1d::explicitPadding(1, 1), c, {c, 1, 3}));         // the filter is not channels last
 }
 
 // A channel-mixing convolution's gradients: the unfold (the fold's backward), then the GEMM's own two.

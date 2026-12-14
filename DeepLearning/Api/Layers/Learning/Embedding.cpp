@@ -19,29 +19,6 @@ using json = nlohmann::json;
 namespace Thor {
 namespace {
 
-void validateCanonicalTensorReference(const json& record, const Tensor& tensor) {
-    if (!record.is_object() || record.size() != 4 ||
-        record.at("version").get<std::string>() != "1.0.0" ||
-        record.at("id").get<uint64_t>() != tensor.getOriginalId() ||
-        record.at("data_type").get<DataType>() != tensor.getDataType() ||
-        record.at("dimensions").get<std::vector<uint64_t>>() != tensor.getDimensions()) {
-        throw std::runtime_error("Embedding canonical tensor reference does not match the live graph tensor.");
-    }
-}
-
-void validateCanonicalRaggedReference(const json& record, const RaggedTensor& tensor) {
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(record) ||
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(record, "Embedding") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        record.at("ragged_rank").get<uint32_t>() != 1 ||
-        record.at("max_values_per_row").get<uint64_t>() != tensor.getMaxValuesPerRow() ||
-        record.contains("batch_size") || record.contains("max_total_values")) {
-        throw std::runtime_error("Embedding canonical ragged geometry is malformed.");
-    }
-    validateCanonicalTensorReference(record.at("values"), tensor.getValues());
-    validateCanonicalTensorReference(record.at("offsets"), tensor.getRowPartitionToken());
-}
-
 uint64_t checkedOutputBytes(const std::vector<Tensor>& outputs, uint32_t batchSize) {
     if (outputs.empty()) throw std::runtime_error("Embedding has no feature outputs.");
     if (batchSize == 0) throw std::overflow_error("Embedding placement batch must be positive.");
@@ -107,7 +84,7 @@ std::vector<Tensor> Embedding::getFeatureInputs() const {
     inputs.reserve(raggedFeatureInputs.size() * 2);
     for (const RaggedTensor& input : raggedFeatureInputs) {
         inputs.push_back(input.getValues());
-        inputs.push_back(input.getOffsets());
+        inputs.push_back(input.getRowPartitionToken());
     }
     return inputs;
 }
@@ -117,7 +94,7 @@ std::vector<uint32_t> Embedding::inputPortIndicesForTensor(Tensor tensor) const 
     if (raggedFeatureInputs.empty()) return ports;
     for (uint32_t i = 0; i < raggedFeatureInputs.size(); ++i) {
         if (tensor.getOriginalId() == raggedFeatureInputs[i].getValues().getOriginalId()) ports.push_back(i * 2);
-        if (tensor.getOriginalId() == raggedFeatureInputs[i].getOffsets().getOriginalId()) ports.push_back(i * 2 + 1);
+        if (tensor.getOriginalId() == raggedFeatureInputs[i].getRowPartitionToken().getOriginalId()) ports.push_back(i * 2 + 1);
     }
     return ports;
 }
@@ -384,145 +361,93 @@ json Embedding::serialize(thor_file::TarWriter& archiveWriter,
 }
 
 void Embedding::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    const std::string serializedVersion = j.at("version").get<std::string>();
-    if (serializedVersion != "1.0.0" && serializedVersion != "1.1.0" && serializedVersion != "1.2.0")
-        throw std::runtime_error("Unsupported version in Embedding::deserialize: " + serializedVersion);
+    const std::string version = j.at("version").get<std::string>();
+    if (version != "1.0.0")
+        throw std::runtime_error("Unsupported version in Embedding::deserialize: " + version);
     if (j.at("layer_type").get<std::string>() != "embedding")
         throw std::runtime_error("Layer type mismatch in Embedding::deserialize: " + j.at("layer_type").get<std::string>());
 
-    const bool useRagged = j.value("use_ragged", false);
-    // The layer version is an input grammar, not a switch between fixed and
-    // placement-independent model geometries. Both historical packed and
-    // canonical logical references reconstruct the same logical tensors.
-    const bool canonicalRagged = useRagged && j.contains("ragged_inputs") &&
-        j.at("ragged_inputs").is_array() && !j.at("ragged_inputs").empty() &&
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(j.at("ragged_inputs").at(0), "Embedding") ==
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL;
-    // Archives actually written as 1.2.0 used the canonical reference grammar.
-    // Continue to recognize those archived records; new writers use 1.1.0.
-    if (serializedVersion == "1.2.0" && !canonicalRagged) {
-        throw std::runtime_error("Embedding 1.2.0 archive requires canonical ragged references.");
-    }
-    if (canonicalRagged && (!j.is_object() || j.size() != (j.contains("padding_index") ? 15 : 14) ||
-                            j.at("factory") != Layer::Factory::Learning.value() || !useRagged)) {
-        throw std::runtime_error("Embedding canonical ragged layer JSON is malformed.");
-    }
+    // use_ragged adds ragged_inputs and ragged_outputs. padding_index is null when absent.
+    const bool useRagged = j.at("use_ragged").get<bool>();
+    if (!j.is_object() || j.size() != (useRagged ? 15U : 13U) || j.at("factory") != Layer::Factory::Learning.value())
+        throw std::runtime_error("Embedding record has unexpected or missing fields.");
+    const json& inputsJson = j.at("inputs");
+    const json& outputsJson = j.at("outputs");
+    if (!inputsJson.is_array() || inputsJson.empty() || !outputsJson.is_array() || outputsJson.size() != inputsJson.size())
+        throw std::runtime_error("Embedding deserialize expected equal, non-zero numbers of inputs and outputs.");
+    if (useRagged && (!j.at("ragged_inputs").is_array() || j.at("ragged_inputs").size() != inputsJson.size() ||
+                      !j.at("ragged_outputs").is_array() || j.at("ragged_outputs").size() != inputsJson.size()))
+        throw std::runtime_error("Embedding serialized ragged metadata does not match its input/output arity.");
 
     Embedding embedding;
     embedding.vocabularySize = j.at("vocabulary_size").get<uint64_t>();
     embedding.embeddingDim = j.at("embedding_dim").get<uint64_t>();
     embedding.weightsDataType = j.at("weights_data_type").get<DataType>();
-    embedding.sparseGradients = j.value("sparse_gradients", true);
-    if (j.contains("padding_index") && !j.at("padding_index").is_null()) {
+    embedding.sparseGradients = j.at("sparse_gradients").get<bool>();
+    if (!j.at("padding_index").is_null()) {
         embedding.paddingIndex = j.at("padding_index").get<uint64_t>();
     }
 
-    for (const json& inputJson : j.at("inputs")) {
-        uint64_t originalTensorId = inputJson.at("id").get<uint64_t>();
-        Tensor input = network->getApiTensorByOriginalId(originalTensorId);
-        if (canonicalRagged) validateCanonicalTensorReference(inputJson, input);
+    for (const json& inputJson : inputsJson) {
+        Tensor input = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(inputJson, input, "Embedding");
         embedding.featureInputs.push_back(input);
     }
-    std::vector<RaggedTensor> logicalInputs;
     if (useRagged) {
-        const auto& records = j.at("ragged_inputs");
-        if (!records.is_array() || records.size() != embedding.featureInputs.size())
-            throw std::runtime_error("Embedding ragged input arity mismatch.");
-        for (uint32_t i = 0; i < embedding.featureInputs.size(); ++i) {
-            if ((SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(records.at(i), "Embedding") ==
-                 SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL) != canonicalRagged ||
-                (SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(j.at("ragged_outputs").at(i), "Embedding") ==
-                 SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL) != canonicalRagged) {
-                throw std::runtime_error("Embedding ragged references use inconsistent historical grammars.");
+        if (!embedding.sparseGradients || embedding.vocabularySize == 0 || embedding.embeddingDim == 0 ||
+            !isSupportedIndexDataType(embedding.featureInputs.front().getDataType()) ||
+            !isSupportedWeightsDataType(embedding.weightsDataType) ||
+            (embedding.paddingIndex.has_value() && embedding.paddingIndex.value() >= embedding.vocabularySize)) {
+            throw std::runtime_error("Embedding ragged layer configuration is invalid.");
+        }
+        // Every application has the same geometry and dtypes; each output embeds its input on the input's partition.
+        for (uint32_t i = 0; i < inputsJson.size(); ++i) {
+            const RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(
+                j.at("ragged_inputs").at(i), network, "Embedding");
+            const Tensor output = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
+                outputsJson.at(i), j.at("ragged_outputs").at(i), raggedInput, "Embedding");
+            const RaggedTensor raggedOutput = raggedInput.withValues(output);
+            auto expectedOutputDimensions = raggedInput.getValuesDimensions();
+            expectedOutputDimensions.push_back(embedding.embeddingDim);
+            if (raggedInput.getValues().getOriginalId() != embedding.featureInputs[i].getOriginalId() ||
+                raggedOutput.getValuesDimensions() != expectedOutputDimensions ||
+                output.getDataType() != embedding.weightsDataType ||
+                output.getOriginalId() == raggedInput.getValues().getOriginalId() ||
+                output.getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
+                raggedInput.getValuesDataType() != embedding.featureInputs.front().getDataType() ||
+                raggedInput.getValuesDimensions() != embedding.featureInputs.front().getDimensions() ||
+                (i > 0 && (raggedInput.getOffsetsDataType() != embedding.raggedFeatureInputs.front().getOffsetsDataType() ||
+                           raggedInput.getMaxValuesPerRow() != embedding.raggedFeatureInputs.front().getMaxValuesPerRow()))) {
+                throw std::runtime_error("Embedding reconstructed tensors are not an embedding of the input.");
             }
-            RaggedTensor logical = SegmentedPrimitiveDetail::reconstructInput(records.at(i), network, "Embedding");
-            if (logical.getValues().getOriginalId() != embedding.featureInputs[i].getOriginalId())
-                throw std::runtime_error("Embedding ragged feature input identity mismatch.");
-            logicalInputs.push_back(std::move(logical));
-        }
-    }
-    for (uint32_t i = 0; i < j.at("outputs").size(); ++i) {
-        const json& outputJson = j.at("outputs").at(i);
-        embedding.featureOutputs.push_back(useRagged
-            ? SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-                  outputJson, j.at("ragged_outputs").at(i), logicalInputs.at(i), "Embedding")
-            : Tensor::deserialize(outputJson, archiveReader.get()));
-    }
-    if (embedding.featureInputs.size() != embedding.featureOutputs.size()) {
-        throw std::runtime_error("Embedding deserialize expected equal numbers of inputs and outputs.");
-    }
-    if (canonicalRagged && (embedding.featureInputs.empty() || !embedding.sparseGradients || embedding.vocabularySize == 0 || embedding.embeddingDim == 0 ||
-                    !isSupportedIndexDataType(embedding.featureInputs.front().getDataType()) ||
-                    !isSupportedWeightsDataType(embedding.weightsDataType) ||
-                    (embedding.paddingIndex.has_value() && embedding.paddingIndex.value() >= embedding.vocabularySize))) {
-        throw std::runtime_error("Embedding canonical layer configuration is invalid.");
-    }
-    if (useRagged) {
-        if (serializedVersion == "1.0.0") {
-            throw std::runtime_error("Embedding 1.0.0 archives cannot contain ragged metadata.");
-        }
-        if (!j.contains("ragged_inputs") || !j.contains("ragged_outputs") ||
-            j.at("ragged_inputs").size() != embedding.featureInputs.size() ||
-            j.at("ragged_outputs").size() != embedding.featureOutputs.size()) {
-            throw std::runtime_error("Embedding serialized ragged metadata does not match its input/output arity.");
-        }
-        for (uint32_t i = 0; i < embedding.featureInputs.size(); ++i) {
-            const json& raggedInputJson = j.at("ragged_inputs").at(i);
-            const RaggedTensor raggedInput = logicalInputs.at(i);
-            if (canonicalRagged) validateCanonicalRaggedReference(raggedInputJson, raggedInput);
-            const json& raggedOutputJson = j.at("ragged_outputs").at(i);
-            const RaggedTensor raggedOutput = raggedInput.withValues(embedding.featureOutputs[i]);
-            SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-                raggedOutputJson, raggedInputJson, raggedInput, "Embedding");
-            if (canonicalRagged) validateCanonicalRaggedReference(raggedOutputJson, raggedOutput);
-            {
-                const auto expectedDimensions = raggedInput.getValuesDimensions();
-                auto actualDimensions = expectedDimensions;
-                actualDimensions.push_back(embedding.embeddingDim);
-                if (raggedOutput.getValuesDimensions() != actualDimensions ||
-                    raggedOutput.getValuesDataType() != embedding.weightsDataType ||
-                    raggedOutput.getValues().getOriginalId() == raggedInput.getValues().getOriginalId() ||
-                    raggedOutput.getValues().getOriginalId() == raggedInput.getOffsets().getOriginalId()) {
-                    throw std::runtime_error("Embedding canonical output identity or shape is not an embedding of the input.");
-                }
-            }
+            embedding.featureOutputs.push_back(output);
             embedding.raggedFeatureInputs.push_back(raggedInput);
             embedding.raggedFeatureOutputs.push_back(raggedOutput);
         }
-    }
-    if (canonicalRagged) {
-        for (uint32_t i = 0; i < embedding.raggedFeatureInputs.size(); ++i) {
-            const RaggedTensor& input = embedding.raggedFeatureInputs[i];
-            if (input.getValuesDataType() != embedding.featureInputs.front().getDataType() ||
-                input.getValuesDimensions() != embedding.featureInputs.front().getDimensions() ||
-                input.getOffsetsDataType() != embedding.raggedFeatureInputs.front().getOffsetsDataType() ||
-                input.getMaxValuesPerRow() != embedding.raggedFeatureInputs.front().getMaxValuesPerRow()) {
-                throw std::runtime_error("Embedding canonical applications require identical semantic geometry and dtypes.");
-            }
-        }
+    } else {
+        for (const json& outputJson : outputsJson)
+            embedding.featureOutputs.push_back(Tensor::deserialize(outputJson, archiveReader.get()));
     }
     for (uint32_t i = 0; i < embedding.featureInputs.size(); ++i) {
         embedding.outputTensorFromInputTensor[embedding.featureInputs[i]] = embedding.featureOutputs[i];
         embedding.inputTensorFromOutputTensor[embedding.featureOutputs[i]] = embedding.featureInputs[i];
     }
 
-    if (j.contains("parameters")) {
-        const json& parametersJson = j.at("parameters");
-        if (!parametersJson.is_object()) {
-            throw std::runtime_error("Embedding parameters must be an object keyed by parameter name.");
-        }
-        for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
-            ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
-            embedding.addParameter(std::make_shared<ParameterSpecification>(std::move(parameter)));
-        }
+    const json& parametersJson = j.at("parameters");
+    if (!parametersJson.is_object()) {
+        throw std::runtime_error("Embedding parameters must be an object keyed by parameter name.");
+    }
+    for (auto it = parametersJson.begin(); it != parametersJson.end(); ++it) {
+        ParameterSpecification parameter = ParameterSpecification::deserialize(it.value(), archiveReader);
+        embedding.addParameter(std::make_shared<ParameterSpecification>(std::move(parameter)));
     }
     if (!embedding.hasParameter("weights")) {
         throw std::runtime_error("Embedding deserialize did not find required weights parameter.");
     }
-    if (canonicalRagged) {
+    if (useRagged) {
         const auto& params = embedding.getParameters();
         if (params.size() != 1 || params.front() == nullptr || params.front()->getName() != "weights") {
-            throw std::runtime_error("Embedding canonical model must have one named weights parameter.");
+            throw std::runtime_error("Embedding ragged model must have one named weights parameter.");
         }
         const json spec = params.front()->architectureJson();
         const bool staticShape = spec.contains("shape") && spec.contains("dtype");
@@ -531,7 +456,7 @@ void Embedding::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         if (shapeJson.get<std::vector<uint64_t>>() !=
                 std::vector<uint64_t>{embedding.vocabularySize, embedding.embeddingDim} ||
             dtypeJson.get<DataType>() != embedding.weightsDataType || !params.front()->isTrainable()) {
-            throw std::runtime_error("Embedding canonical weights specification must match vocabulary and embedding dimensions.");
+            throw std::runtime_error("Embedding ragged weights specification must match vocabulary and embedding dimensions.");
         }
     }
 

@@ -82,15 +82,10 @@ TEST(NetworkMemoryRequirements, ConservativeApiEstimateDoesNotRejectPhysicalPlac
     DeliberatelyOverestimatingStub sink(network, input.getFeatureOutput().value());
     (void)sink;
 
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<PlacedNetwork> placed;
     ASSERT_NO_THROW(placed = network.place(/*batchSize=*/1,
-                                           initDoneEvents,
                                            /*inferenceOnly=*/true));
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
     placed->synchronize();
 }
 

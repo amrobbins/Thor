@@ -144,9 +144,8 @@ ThorImplementation::DynamicExpression makeLaplaceNLLGradientExpression(DataType 
         scaleGradient = scaleGradient * exampleWeights;
     }
 
-    ThorImplementation::Expression lossScale(ThorImplementation::Loss::getLossScalingFactor());
-    locationGradient = (locationGradient * lossScale).withOutputDType(locationDType);
-    scaleGradient = (scaleGradient * lossScale).withOutputDType(scaleDType);
+    locationGradient = locationGradient.withOutputDType(locationDType);
+    scaleGradient = scaleGradient.withOutputDType(scaleDType);
 
     ThorImplementation::ExpressionDefinition definition = ThorImplementation::ExpressionDefinition::fromOutputs(
         ThorImplementation::Expression::outputs({{kLocationGradientName, locationGradient}, {kScaleGradientName, scaleGradient}}));
@@ -190,7 +189,7 @@ void LaplaceNLLLoss::buildSupportLayersAndAddToNetwork() {
         builder.network(*network)
             .predictions(raggedPredictionsTensor.value())
             .labels(raggedLabelsTensor.value())
-            .secondaryInput(raggedScaleTensor.value(), kScaleName, kScaleGradientName)
+            .secondaryInput(raggedScaleTensor.value(), kScaleName)
             .lossExpression(makeLaplaceNLLLossExpression(lossDataType,
                                                          logScale,
                                                          eps,
@@ -209,7 +208,6 @@ void LaplaceNLLLoss::buildSupportLayersAndAddToNetwork() {
             .predictionsName(kLocationName)
             .labelsName(kTargetName)
             .lossName(kLossName)
-            .gradientName(kLocationGradientName)
             .lossDataType(lossDataType)
             .lossWeight(lossWeight.value_or(1.0f));
         if (broadcastWeights.has_value())
@@ -251,9 +249,9 @@ void LaplaceNLLLoss::buildSupportLayersAndAddToNetwork() {
                                                              logScale,
                                                              eps,
                                                              exampleWeightsTensor.has_value()))
-        .input(kLocationName, predictionsTensor, std::string(kLocationGradientName))
+        .input(kLocationName, predictionsTensor)
         .auxiliaryInput(kTargetName, labelsTensor)
-        .input(kScaleName, scaleTensor, std::string(kScaleGradientName))
+        .input(kScaleName, scaleTensor)
         .lossName(kLossName)
         .lossDataType(lossDataType)
         .lossWeight(lossWeight.value_or(1.0f))
@@ -274,10 +272,10 @@ json LaplaceNLLLoss::architectureJson() const {
     j["log_scale"] = logScale;
     j["eps"] = eps;
     if (isRagged()) {
-        j["ragged_predictions"] = raggedPredictionsTensor->architectureJson();
-        j["ragged_labels"] = raggedLabelsTensor->architectureJson();
-        j["ragged_scale"] = raggedScaleTensor->architectureJson();
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = raggedRawLossTensor->architectureJson();
+        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
+        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
+        j["ragged_scale"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedScaleTensor);
+        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
     return j;
 }
@@ -297,8 +295,8 @@ void LaplaceNLLLoss::deserialize(const json& j, Network* network) {
             .location(location)
             .scale(scale)
             .target(target)
-            .logScale(j.value("log_scale", true))
-            .eps(j.value("eps", 1.0e-8f))
+            .logScale(j.at("log_scale").get<bool>())
+            .eps(j.at("eps").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor"))
@@ -325,8 +323,8 @@ void LaplaceNLLLoss::deserialize(const json& j, Network* network) {
     loss.lossShape = j.at("loss_shape").get<LossShape>();
     loss.lossDataType = j.at("loss_data_type").get<DataType>();
     loss.lossWeight = ThorImplementation::lossWeightFromJson(j);
-    loss.logScale = j.value("log_scale", true);
-    loss.eps = j.value("eps", 1.0e-8f);
+    loss.logScale = j.at("log_scale").get<bool>();
+    loss.eps = j.at("eps").get<float>();
     loss.predictionsTensor = location;
     loss.labelsTensor = target;
     loss.scaleTensor = scale;

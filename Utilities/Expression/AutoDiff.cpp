@@ -838,8 +838,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
     // Some expressions legitimately produce the same mathematical gradient value for
     // multiple requested inputs. A residual add is the simplest case: d(lhs + rhs)
     // / d lhs and d rhs are the same upstream tensor. Keep the mathematical graph
-    // shared and communicate only the public output-ownership requirement. M5 makes
-    // require_distinct_storage a stamped output-materialization concern.
+    // shared and communicate only the public output-ownership requirement:
+    // require_distinct_storage is a stamped output-materialization concern.
     std::unordered_set<uint32_t> emittedRawGradientNodes;
 
     for (const std::string& wrt_name : normalized_wrt) {
@@ -932,7 +932,7 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
         }
 
         // Output storage dtype is a physical materialization requirement, not part of
-        // the mathematical backward graph.  M3 lowers this contract compiler-locally,
+        // the mathematical backward graph. The compiler lowers this contract locally,
         // so the named output points directly at the mathematical gradient value.
         const uint32_t terminal_grad = total_grad.value();
 
@@ -1178,7 +1178,7 @@ static PhysicalOutputs assembleConditionalBackwardOutputs(const PhysicalOutputs&
         // A branch-local duplicate gradient is still a root-level ownership requirement:
         // whichever branch executes, this named output must remain distinct from its
         // sibling output. Promote the ownership bit across both branches so the
-        // conditional contract is stable without weakening M1's general requirement
+        // conditional contract is stable without weakening the general requirement
         // that conditional output contracts agree.
         const bool require_distinct_storage = then_materialization.require_distinct_storage ||
                                               else_materialization.require_distinct_storage;

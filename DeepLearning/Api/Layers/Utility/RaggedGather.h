@@ -33,8 +33,8 @@ class RaggedGather : public MultiConnectionLayer {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if ((raggedSourceInput.isInitialized() && inputTensor == raggedSourceInput.getOffsets()) ||
-            (raggedIndicesInput.isInitialized() && inputTensor == raggedIndicesInput.getOffsets()))
+        if ((raggedSourceInput.isInitialized() && inputTensor == raggedSourceInput.getRowPartitionToken()) ||
+            (raggedIndicesInput.isInitialized() && inputTensor == raggedIndicesInput.getRowPartitionToken()))
             return ThorImplementation::kRaggedGatherPartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

@@ -50,36 +50,6 @@ constexpr const char* kAttentionOutputDropoutSeedInputName = "__attention_output
 constexpr const char* kAttentionOutputDropoutSequenceInputName = "__attention_output_dropout_sequence";
 constexpr ThorImplementation::DynamicExpressionVariantId kAttentionEvaluationVariant = 1;
 
-constexpr const char* kCanonicalAttentionSchemaVersion = "2.1.0";
-
-// Canonical references refer to the original graph, never the clone-local Tensor id.
-// Physical offsets, the placed B, and packed B*M dimensions are not model state.
-void validateCanonicalAttentionTensorReference(const json& reference, const Thor::Tensor& live, const char* field) {
-    if (!reference.is_object() || reference.size() != 4 || !reference.contains("version") ||
-        reference.at("version") != "1.0.0" || !reference.contains("id") ||
-        !reference.contains("data_type") || !reference.contains("dimensions") ||
-        reference.at("id").get<uint64_t>() != live.getOriginalId() ||
-        reference.at("data_type").get<DataType>() != live.getDataType() ||
-        reference.at("dimensions").get<std::vector<uint64_t>>() != live.getDimensions()) {
-        throw std::runtime_error(std::string("Attention canonical tensor reference mismatch: ") + field);
-    }
-}
-
-void validateCanonicalAttentionRaggedReference(const json& reference, const Thor::RaggedTensor& live, const char* field) {
-    if (!Thor::SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(reference) ||
-        Thor::SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(reference, "Attention") !=
-            Thor::SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        !live.hasMaxValuesPerRow() || live.getValuesDimensions().front() != live.getMaxValuesPerRow() ||
-        live.getOffsetsDimensions() != std::vector<uint64_t>{1} ||
-        reference.at("ragged_rank").get<uint32_t>() != 1 ||
-        reference.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow()) {
-        throw std::runtime_error(std::string("Attention canonical ragged reference mismatch: ") + field);
-    }
-    validateCanonicalAttentionTensorReference(reference.at("values"), live.getValues(), field);
-    validateCanonicalAttentionTensorReference(reference.at("offsets"), live.getRowPartitionToken(), field);
-}
-
-
 std::string dtypeName(DataType dtype) {
     switch (dtype) {
         case DataType::FP16:
@@ -289,10 +259,10 @@ Thor::CustomLayer::TensorMap publicAttentionInputInterface(const Thor::Tensor& q
         inputInterface[kAttentionKeyValueSequenceLengthsInputName] = keyValueSequenceLengthsInput.value();
     }
     if (raggedQueryInput.has_value()) {
-        inputInterface[kAttentionQueryRowPartitionInputName] = raggedQueryInput->getOffsets();
+        inputInterface[kAttentionQueryRowPartitionInputName] = raggedQueryInput->getRowPartitionToken();
     }
     if (raggedKeyInput.has_value()) {
-        inputInterface[kAttentionKeyValueRowPartitionInputName] = raggedKeyInput->getOffsets();
+        inputInterface[kAttentionKeyValueRowPartitionInputName] = raggedKeyInput->getRowPartitionToken();
     }
     if (queryRopePositionOffsetsInput.has_value()) {
         inputInterface[kAttentionQueryRopePositionOffsetsInputName] = queryRopePositionOffsetsInput.value();
@@ -466,34 +436,31 @@ json ropeOptionsToJson(const ThorImplementation::RotaryPositionEmbeddingOptions&
     return j;
 }
 
+// Every field ropeOptionsToJson writes is required.
 ThorImplementation::RotaryPositionEmbeddingOptions ropeOptionsFromJson(const json& j) {
+    if (!j.is_object() || j.size() != 20) throw std::runtime_error("Attention rope_options has unexpected or missing fields.");
     ThorImplementation::RotaryPositionEmbeddingOptions opts;
-    opts.sequence_axis = j.value("sequence_axis", opts.sequence_axis);
-    opts.head_dim_axis = j.value("head_dim_axis", opts.head_dim_axis);
-    opts.rotary_dim = j.value("rotary_dim", opts.rotary_dim);
-    opts.base = j.value("base", opts.base);
-    opts.position_offset = j.value("position_offset", opts.position_offset);
-    opts.interleaved = j.value("interleaved", opts.interleaved);
-    opts.inverse = j.value("inverse", opts.inverse);
-    opts.scaling_kind = rotaryScalingKindFromString(j.value("scaling_kind", std::string("none")));
-    opts.scaling_factor = j.value("scaling_factor", opts.scaling_factor);
-    opts.original_max_position_embeddings = j.value("original_max_position_embeddings", opts.original_max_position_embeddings);
-    if (j.contains("attention_factor") && !j.at("attention_factor").is_null()) {
-        opts.attention_factor = j.at("attention_factor").get<double>();
-    }
-    opts.yarn_beta_fast = j.value("yarn_beta_fast", opts.yarn_beta_fast);
-    opts.yarn_beta_slow = j.value("yarn_beta_slow", opts.yarn_beta_slow);
-    opts.llama3_low_freq_factor = j.value("llama3_low_freq_factor", opts.llama3_low_freq_factor);
-    opts.llama3_high_freq_factor = j.value("llama3_high_freq_factor", opts.llama3_high_freq_factor);
-    opts.long_rope_short_factors = j.value("long_rope_short_factors", std::vector<double>{});
-    opts.long_rope_long_factors = j.value("long_rope_long_factors", std::vector<double>{});
-    if (j.contains("output_dtype")) {
-        opts.output_dtype = optionalDataTypeFromJson(j.at("output_dtype"));
-    }
-    if (j.contains("compute_dtype")) {
-        opts.compute_dtype = optionalDataTypeFromJson(j.at("compute_dtype"));
-    }
-    opts.allow_in_place_materialization = j.value("allow_in_place_materialization", opts.allow_in_place_materialization);
+    opts.sequence_axis = j.at("sequence_axis").get<decltype(opts.sequence_axis)>();
+    opts.head_dim_axis = j.at("head_dim_axis").get<decltype(opts.head_dim_axis)>();
+    opts.rotary_dim = j.at("rotary_dim").get<decltype(opts.rotary_dim)>();
+    opts.base = j.at("base").get<decltype(opts.base)>();
+    opts.position_offset = j.at("position_offset").get<decltype(opts.position_offset)>();
+    opts.interleaved = j.at("interleaved").get<bool>();
+    opts.inverse = j.at("inverse").get<bool>();
+    opts.scaling_kind = rotaryScalingKindFromString(j.at("scaling_kind").get<std::string>());
+    opts.scaling_factor = j.at("scaling_factor").get<decltype(opts.scaling_factor)>();
+    opts.original_max_position_embeddings =
+        j.at("original_max_position_embeddings").get<decltype(opts.original_max_position_embeddings)>();
+    if (!j.at("attention_factor").is_null()) opts.attention_factor = j.at("attention_factor").get<double>();
+    opts.yarn_beta_fast = j.at("yarn_beta_fast").get<decltype(opts.yarn_beta_fast)>();
+    opts.yarn_beta_slow = j.at("yarn_beta_slow").get<decltype(opts.yarn_beta_slow)>();
+    opts.llama3_low_freq_factor = j.at("llama3_low_freq_factor").get<decltype(opts.llama3_low_freq_factor)>();
+    opts.llama3_high_freq_factor = j.at("llama3_high_freq_factor").get<decltype(opts.llama3_high_freq_factor)>();
+    opts.long_rope_short_factors = j.at("long_rope_short_factors").get<std::vector<double>>();
+    opts.long_rope_long_factors = j.at("long_rope_long_factors").get<std::vector<double>>();
+    opts.output_dtype = optionalDataTypeFromJson(j.at("output_dtype"));
+    opts.compute_dtype = optionalDataTypeFromJson(j.at("compute_dtype"));
+    opts.allow_in_place_materialization = j.at("allow_in_place_materialization").get<bool>();
     return opts;
 }
 
@@ -2076,9 +2043,7 @@ Attention Attention::Builder::build() {
 json Attention::architectureJson() const {
     json j;
     j["factory"] = Layer::Factory::Learning.value();
-    // Retain the established ragged/dense writer grammars, not execution geometry modes.
-    j["version"] = (raggedQueryInput.has_value() || raggedKeyInput.has_value())
-                       ? kCanonicalAttentionSchemaVersion : "2.0.0";
+    j["version"] = getLayerVersion();
     j["layer_type"] = "attention";
     j["layer_name"] = std::string("layer") + std::to_string(getId());
 
@@ -2104,7 +2069,7 @@ json Attention::architectureJson() const {
     j["use_alibi_mask"] = useAlibiMask;
     j["attention_scale"] = attentionScale.has_value() ? json(attentionScale.value()) : json(nullptr);
     j["sdpa_dropout_probability"] = sdpaDropoutProbability;
-    // null: the seed comes from the network's seed (Network::setSeed). Older jsons always hold integers.
+    // null: the seed comes from the network's seed (Network::setSeed).
     const json sdpaSeedJson = dropoutSeed.has_value() ? json(dropoutSeed.value()) : json(nullptr);
     j["sdpa_dropout_seed"] = sdpaSeedJson;
     j["sdpa_dropout_offset"] = dropoutOffset;
@@ -2191,70 +2156,75 @@ json Attention::serialize(thor_file::TarWriter& archiveWriter,
 }
 
 void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader, const json& j, Network* network) {
-    const std::string serializedVersion = j.at("version").get<std::string>();
-    const bool canonicalArchive = serializedVersion == kCanonicalAttentionSchemaVersion;
-    if (serializedVersion != "2.0.0" && !canonicalArchive) {
-        throw std::runtime_error("Unsupported version in Attention::deserialize: " + serializedVersion);
+    const std::string version = j.at("version").get<std::string>();
+    if (version != "1.0.0") {
+        throw std::runtime_error("Unsupported version in Attention::deserialize: " + version);
     }
     if (j.at("layer_type").get<std::string>() != "attention") {
         throw std::runtime_error("Layer type mismatch in Attention::deserialize: " + j.at("layer_type").get<std::string>());
     }
-    // Schema 2 owns raggedness through canonical RaggedTensor metadata. Reject
-    // the removed raw-offset controls rather than silently accepting an archive
-    // whose meaning depends on the pre-canonical interface.
-    static constexpr const char* removedRawRaggedFields[] = {
-        "ragged_offsets_input",
-        "use_separate_ragged_offsets",
-        "use_ragged_offsets",
-        "query_ragged_offsets_input",
-        "key_value_ragged_offsets_input",
+
+    // Each use_* flag (and query_ragged / key_value_ragged) adds its own tensor records; nothing else is optional.
+    const bool useResidual = j.at("use_residual").get<bool>();
+    const bool useScoreBias = j.at("use_score_bias").get<bool>();
+    const bool useSequenceLengths = j.at("use_sequence_lengths").get<bool>();
+    const bool useQueryRopePositionOffsets = j.at("use_query_rope_position_offsets").get<bool>();
+    const bool useKeyRopePositionOffsets = j.at("use_key_rope_position_offsets").get<bool>();
+    const bool queryRagged = j.at("query_ragged").get<bool>();
+    const bool keyValueRagged = j.at("key_value_ragged").get<bool>();
+    if (j.at("use_ragged").get<bool>() != (queryRagged || keyValueRagged)) {
+        throw std::runtime_error("Attention use_ragged must equal query_ragged || key_value_ragged.");
+    }
+    const size_t expectedKeys = 43 + (useResidual ? 1 : 0) + (useScoreBias ? 1 : 0) + (useSequenceLengths ? 2 : 0) +
+                                (useQueryRopePositionOffsets ? 1 : 0) + (useKeyRopePositionOffsets ? 1 : 0) +
+                                (queryRagged ? 2 : 0) + (keyValueRagged ? 2 : 0) + (useResidual && queryRagged ? 1 : 0);
+    if (!j.is_object() || j.size() != expectedKeys || j.at("factory") != Layer::Factory::Learning.value()) {
+        throw std::runtime_error("Attention record has unexpected or missing fields.");
+    }
+
+    auto tensorFromReference = [&](const char* field) -> Tensor {
+        const json& reference = j.at(field);
+        Tensor tensor = network->getApiTensorByOriginalId(reference.at("id").get<uint64_t>());
+        Thor::SegmentedPrimitiveDetail::requireTensorReference(reference, tensor, "Attention");
+        return tensor;
     };
-    for (const char* field : removedRawRaggedFields) {
-        if (j.contains(field)) {
-            throw std::runtime_error(std::string("Attention schema 2.0.0 does not support removed raw ragged metadata field: ") +
-                                     field + ".");
-        }
-    }
-    if (!j.contains("query_input") || !j.contains("key_input") || !j.contains("value_input")) {
-        throw std::runtime_error("Attention schema 2.0.0 requires query_input, key_input, and value_input.");
-    }
+    auto optionalTensor = [&](bool present, const char* field) -> std::optional<Tensor> {
+        if (!present) return std::nullopt;
+        return tensorFromReference(field);
+    };
+    Tensor queryInput = tensorFromReference("query_input");
+    Tensor keyInput = tensorFromReference("key_input");
+    Tensor valueInput = tensorFromReference("value_input");
+    std::optional<Tensor> residualInput = optionalTensor(useResidual, "residual_input");
+    std::optional<Tensor> scoreBiasInput = optionalTensor(useScoreBias, "score_bias_input");
+    std::optional<Tensor> querySequenceLengthsInput = optionalTensor(useSequenceLengths, "query_sequence_lengths_input");
+    std::optional<Tensor> keyValueSequenceLengthsInput =
+        optionalTensor(useSequenceLengths, "key_value_sequence_lengths_input");
+    std::optional<Tensor> queryRopePositionOffsetsInput =
+        optionalTensor(useQueryRopePositionOffsets, "query_rope_position_offsets_input");
+    std::optional<Tensor> keyRopePositionOffsetsInput =
+        optionalTensor(useKeyRopePositionOffsets, "key_rope_position_offsets_input");
 
-    Tensor queryInput = network->getApiTensorByOriginalId(j.at("query_input").at("id").get<uint64_t>());
-    Tensor keyInput = network->getApiTensorByOriginalId(j.at("key_input").at("id").get<uint64_t>());
-    Tensor valueInput = network->getApiTensorByOriginalId(j.at("value_input").at("id").get<uint64_t>());
-
-    std::optional<Tensor> residualInput = std::nullopt;
-    if (j.value("use_residual", false) || j.contains("residual_input")) {
-        if (!j.contains("residual_input")) throw std::runtime_error("Attention deserialize missing residual_input.");
-        residualInput = network->getApiTensorByOriginalId(j.at("residual_input").at("id").get<uint64_t>());
-    }
-    std::optional<Tensor> scoreBiasInput = std::nullopt;
-    if (j.value("use_score_bias", false) || j.contains("score_bias_input")) {
-        if (!j.contains("score_bias_input")) throw std::runtime_error("Attention deserialize missing score_bias_input.");
-        scoreBiasInput = network->getApiTensorByOriginalId(j.at("score_bias_input").at("id").get<uint64_t>());
-    }
-
+    if (!j.at("epilogue_inputs").is_array()) throw std::runtime_error("Attention epilogue_inputs must be an array.");
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
     std::vector<std::string> epilogueAuxInputNames;
-    if (j.contains("epilogue_inputs")) {
-        if (!j.at("epilogue_inputs").is_array()) throw std::runtime_error("Attention epilogue_inputs must be an array.");
-        std::set<std::string> seenNames;
-        for (const json& entry : j.at("epilogue_inputs")) {
-            if (!entry.is_object() || !entry.contains("name") || !entry.contains("tensor")) {
-                throw std::runtime_error("Attention epilogue_inputs entries must contain name and tensor fields.");
-            }
-            const std::string name = entry.at("name").get<std::string>();
-            validateEpilogueAuxInputName(name);
-            if (!seenNames.insert(name).second) {
-                throw std::runtime_error("Attention serialized epilogue input name is duplicated: " + name + ".");
-            }
-            Tensor tensor = network->getApiTensorByOriginalId(entry.at("tensor").at("id").get<uint64_t>());
-            epilogueInputBindings.emplace_back(name, tensor);
-            epilogueAuxInputNames.push_back(name);
+    std::set<std::string> seenNames;
+    for (const json& entry : j.at("epilogue_inputs")) {
+        if (!entry.is_object() || entry.size() != 2) {
+            throw std::runtime_error("Attention epilogue_inputs entries must be exactly {name, tensor}.");
         }
+        const std::string name = entry.at("name").get<std::string>();
+        validateEpilogueAuxInputName(name);
+        if (!seenNames.insert(name).second) {
+            throw std::runtime_error("Attention serialized epilogue input name is duplicated: " + name + ".");
+        }
+        Tensor tensor = network->getApiTensorByOriginalId(entry.at("tensor").at("id").get<uint64_t>());
+        Thor::SegmentedPrimitiveDetail::requireTensorReference(entry.at("tensor"), tensor, "Attention");
+        epilogueInputBindings.emplace_back(name, tensor);
+        epilogueAuxInputNames.push_back(name);
     }
     std::optional<ThorImplementation::Expression> epilogue = std::nullopt;
-    if (j.contains("epilogue") && !j.at("epilogue").is_null()) {
+    if (!j.at("epilogue").is_null()) {
         ThorImplementation::ExpressionDefinition definition =
             ThorImplementation::ExpressionDefinition::deserialize(j.at("epilogue"));
         epilogue = epilogueExpressionFromDefinition(definition, epilogueAuxInputNames);
@@ -2262,150 +2232,37 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         throw std::runtime_error("Attention serialized epilogue_inputs require a non-null epilogue expression.");
     }
 
-    std::optional<Tensor> querySequenceLengthsInput = std::nullopt;
-    std::optional<Tensor> keyValueSequenceLengthsInput = std::nullopt;
-    if (j.value("use_sequence_lengths", false) || j.contains("query_sequence_lengths_input") ||
-        j.contains("key_value_sequence_lengths_input")) {
-        if (!j.contains("query_sequence_lengths_input") || !j.contains("key_value_sequence_lengths_input")) {
-            throw std::runtime_error(
-                "Attention deserialize missing query_sequence_lengths_input/key_value_sequence_lengths_input.");
+    auto raggedFromReference = [&](const char* field, const Tensor& values) -> RaggedTensor {
+        RaggedTensor ragged = Thor::SegmentedPrimitiveDetail::reconstructInput(j.at(field), network, "Attention");
+        if (ragged.getValues() != values) {
+            throw std::runtime_error(std::string("Attention serialized ") + field + " values do not match its tensor record.");
         }
-        querySequenceLengthsInput =
-            network->getApiTensorByOriginalId(j.at("query_sequence_lengths_input").at("id").get<uint64_t>());
-        keyValueSequenceLengthsInput =
-            network->getApiTensorByOriginalId(j.at("key_value_sequence_lengths_input").at("id").get<uint64_t>());
-    }
-
-    std::optional<Tensor> queryRopePositionOffsetsInput = std::nullopt;
-    std::optional<Tensor> keyRopePositionOffsetsInput = std::nullopt;
-    if (j.value("use_query_rope_position_offsets", false) || j.contains("query_rope_position_offsets_input")) {
-        if (!j.contains("query_rope_position_offsets_input")) {
-            throw std::runtime_error("Attention deserialize missing query_rope_position_offsets_input.");
-        }
-        queryRopePositionOffsetsInput =
-            network->getApiTensorByOriginalId(j.at("query_rope_position_offsets_input").at("id").get<uint64_t>());
-    }
-    if (j.value("use_key_rope_position_offsets", false) || j.contains("key_rope_position_offsets_input")) {
-        if (!j.contains("key_rope_position_offsets_input")) {
-            throw std::runtime_error("Attention deserialize missing key_rope_position_offsets_input.");
-        }
-        keyRopePositionOffsetsInput =
-            network->getApiTensorByOriginalId(j.at("key_rope_position_offsets_input").at("id").get<uint64_t>());
-    }
-
-    if (canonicalArchive) {
-        for (const char* forbidden : {"batch_size", "max_total_values", "physical_batch_size", "active_extent",
-                                      "physical_offsets", "execution_plan", "workspace"}) {
-            if (j.contains(forbidden)) {
-                throw std::runtime_error(std::string("Attention canonical artifact contains runtime field: ") + forbidden);
-            }
-        }
-        if (!j.contains("query_ragged") || !j.contains("key_value_ragged") ||
-            !j.contains("use_ragged") ||
-            j.at("use_ragged").get<bool>() !=
-                (j.at("query_ragged").get<bool>() || j.at("key_value_ragged").get<bool>()) ||
-            !j.at("use_ragged").get<bool>()) {
-            throw std::runtime_error("Attention canonical artifact requires consistent explicit ragged domain flags.");
-        }
-    }
-    auto raggedFromNetworkMetadata = [&](const json& raggedJson, const char* fieldName) -> RaggedTensor {
-        // The archived grammar does not determine the model's execution geometry.
-        // U1 restores authoritative logical sources before their consumers load;
-        // discarded legacy B and packed-capacity fields cannot constrain placement.
-        RaggedTensor ragged = Thor::SegmentedPrimitiveDetail::reconstructInput(raggedJson, network, "Attention");
-        if (canonicalArchive) validateCanonicalAttentionRaggedReference(raggedJson, ragged, fieldName);
         return ragged;
     };
-
-    const bool queryRagged = j.value("query_ragged", false);
-    const bool keyValueRagged = j.value("key_value_ragged", false);
     std::optional<RaggedTensor> raggedQueryInput = std::nullopt;
     std::optional<RaggedTensor> raggedKeyInput = std::nullopt;
     std::optional<RaggedTensor> raggedValueInput = std::nullopt;
+    std::optional<RaggedTensor> raggedResidualInput = std::nullopt;
     if (queryRagged) {
-        if (!j.contains("ragged_query_input") || !j.contains("ragged_feature_output")) {
-            throw std::runtime_error(
-                "Attention deserialize ragged query mode requires ragged_query_input and ragged_feature_output.");
-        }
-        raggedQueryInput = raggedFromNetworkMetadata(j.at("ragged_query_input"), "ragged_query_input");
-        if (raggedQueryInput->getValues() != queryInput) {
-            throw std::runtime_error("Attention serialized ragged_query_input values do not match query_input.");
-        }
-    } else if (j.contains("ragged_query_input")) {
-        throw std::runtime_error("Attention serialized ragged_query_input requires query_ragged=true.");
+        raggedQueryInput = raggedFromReference("ragged_query_input", queryInput);
+        if (useResidual) raggedResidualInput = raggedFromReference("ragged_residual_input", residualInput.value());
     }
     if (keyValueRagged) {
-        if (!j.contains("ragged_key_input") || !j.contains("ragged_value_input")) {
-            throw std::runtime_error(
-                "Attention deserialize ragged key/value mode requires ragged_key_input and ragged_value_input.");
-        }
-        raggedKeyInput = raggedFromNetworkMetadata(j.at("ragged_key_input"), "ragged_key_input");
-        raggedValueInput = raggedFromNetworkMetadata(j.at("ragged_value_input"), "ragged_value_input");
-        if (raggedKeyInput->getValues() != keyInput || raggedValueInput->getValues() != valueInput) {
-            throw std::runtime_error("Attention serialized ragged key/value values do not match key_input/value_input.");
-        }
+        raggedKeyInput = raggedFromReference("ragged_key_input", keyInput);
+        raggedValueInput = raggedFromReference("ragged_value_input", valueInput);
         if (!raggedKeyInput->sharesPartitionWith(raggedValueInput.value()) ||
             raggedKeyInput->getMaxValuesPerRow() != raggedValueInput->getMaxValuesPerRow()) {
             throw std::runtime_error(
                 "Attention serialized ragged key and value inputs must use the exact same row partition and capacity.");
         }
-    } else if (j.contains("ragged_key_input") || j.contains("ragged_value_input")) {
-        throw std::runtime_error("Attention serialized ragged key/value metadata requires key_value_ragged=true.");
-    }
-    if (canonicalArchive) {
-        if (queryRagged != j.contains("ragged_query_input") ||
-            keyValueRagged != (j.contains("ragged_key_input") && j.contains("ragged_value_input")) ||
-            (queryRagged && (!raggedQueryInput->hasMaxValuesPerRow() ||
-                             raggedQueryInput->getOffsetsDimensions() != std::vector<uint64_t>{1})) ||
-            (keyValueRagged && (!raggedKeyInput->hasMaxValuesPerRow() ||
-                                raggedKeyInput->getOffsetsDimensions() != std::vector<uint64_t>{1}))) {
-            throw std::runtime_error("Attention canonical artifact ragged geometry does not match domain flags.");
-        }
-        validateCanonicalAttentionTensorReference(j.at("query_input"), queryInput, "query_input");
-        validateCanonicalAttentionTensorReference(j.at("key_input"), keyInput, "key_input");
-        validateCanonicalAttentionTensorReference(j.at("value_input"), valueInput, "value_input");
-        if (queryRagged && j.at("ragged_query_input").at("values").at("id") != j.at("query_input").at("id"))
-            throw std::runtime_error("Attention canonical query values references disagree.");
-        if (keyValueRagged &&
-            (j.at("ragged_key_input").at("values").at("id") != j.at("key_input").at("id") ||
-             j.at("ragged_value_input").at("values").at("id") != j.at("value_input").at("id")))
-            throw std::runtime_error("Attention canonical key/value references disagree.");
-        if (residualInput.has_value())
-            validateCanonicalAttentionTensorReference(j.at("residual_input"), residualInput.value(), "residual_input");
-        if (scoreBiasInput.has_value())
-            validateCanonicalAttentionTensorReference(j.at("score_bias_input"), scoreBiasInput.value(), "score_bias_input");
-        if (querySequenceLengthsInput.has_value()) {
-            validateCanonicalAttentionTensorReference(j.at("query_sequence_lengths_input"), querySequenceLengthsInput.value(), "query_sequence_lengths_input");
-            validateCanonicalAttentionTensorReference(j.at("key_value_sequence_lengths_input"), keyValueSequenceLengthsInput.value(), "key_value_sequence_lengths_input");
-        }
-        if (queryRopePositionOffsetsInput.has_value())
-            validateCanonicalAttentionTensorReference(j.at("query_rope_position_offsets_input"), queryRopePositionOffsetsInput.value(), "query_rope_position_offsets_input");
-        if (keyRopePositionOffsetsInput.has_value())
-            validateCanonicalAttentionTensorReference(j.at("key_rope_position_offsets_input"), keyRopePositionOffsetsInput.value(), "key_rope_position_offsets_input");
-        for (const auto& [name, tensor] : epilogueInputBindings) {
-            for (const auto& entry : j.at("epilogue_inputs")) {
-                if (entry.at("name").get<std::string>() == name) {
-                    validateCanonicalAttentionTensorReference(entry.at("tensor"), tensor, name.c_str());
-                    break;
-                }
-            }
-        }
     }
 
-    std::optional<RaggedTensor> raggedResidualInput = std::nullopt;
-    if (j.contains("ragged_residual_input")) {
-        raggedResidualInput = raggedFromNetworkMetadata(j.at("ragged_residual_input"), "ragged_residual_input");
-        if (!residualInput.has_value() || raggedResidualInput->getValues() != residualInput.value()) {
-            throw std::runtime_error("Attention serialized ragged_residual_input values do not match residual_input.");
-        }
-    }
-
+    // A ragged query's output keeps the query's row partition.
     Tensor featureOutput = queryRagged
                                ? Thor::SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
                                      j.at("feature_output"), j.at("ragged_feature_output"),
                                      raggedQueryInput.value(), "Attention")
                                : Tensor::deserialize(j.at("feature_output"), archiveReader.get());
-    if (canonicalArchive) validateCanonicalAttentionTensorReference(j.at("feature_output"), featureOutput, "feature_output");
 
     requireRank2FeatureInput(queryInput, "query_input");
     requireRank2FeatureInput(keyInput, "key_input");
@@ -2423,34 +2280,30 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
     const uint32_t valueDim = j.at("value_dim").get<uint32_t>();
     const uint32_t outputFeatures = j.at("output_features").get<uint32_t>();
     const bool hasBias = j.at("has_bias").get<bool>();
-    const bool useRope = j.value("use_rope", false);
-    const bool ropeInPlace = j.value("rope_in_place", false);
-    ThorImplementation::RotaryPositionEmbeddingOptions ropeOptions =
-        j.contains("rope_options") ? ropeOptionsFromJson(j.at("rope_options"))
-                                   : ThorImplementation::RotaryPositionEmbeddingOptions{};
-    const int64_t queryRopePositionOffset = j.value("rope_query_position_offset", ropeOptions.position_offset);
-    const int64_t keyRopePositionOffset = j.value("rope_key_position_offset", ropeOptions.position_offset);
+    const bool useRope = j.at("use_rope").get<bool>();
+    const bool ropeInPlace = j.at("rope_in_place").get<bool>();
+    ThorImplementation::RotaryPositionEmbeddingOptions ropeOptions = ropeOptionsFromJson(j.at("rope_options"));
+    const int64_t queryRopePositionOffset = j.at("rope_query_position_offset").get<int64_t>();
+    const int64_t keyRopePositionOffset = j.at("rope_key_position_offset").get<int64_t>();
     const ThorImplementation::AttentionMaskKind maskKind =
-        attentionMaskKindFromString(j.value("mask_kind", std::string("none")));
-    const int64_t diagonalLeftBound = j.value("diagonal_left_bound", int64_t{0});
-    const int64_t diagonalRightBound = j.value("diagonal_right_bound", int64_t{0});
-    const bool useAlibiMask = j.value("use_alibi_mask", false);
+        attentionMaskKindFromString(j.at("mask_kind").get<std::string>());
+    const int64_t diagonalLeftBound = j.at("diagonal_left_bound").get<int64_t>();
+    const int64_t diagonalRightBound = j.at("diagonal_right_bound").get<int64_t>();
+    const bool useAlibiMask = j.at("use_alibi_mask").get<bool>();
     std::optional<double> attentionScale = std::nullopt;
-    if (j.contains("attention_scale") && !j.at("attention_scale").is_null()) {
+    if (!j.at("attention_scale").is_null()) {
         attentionScale = j.at("attention_scale").get<double>();
     }
-    const float sdpaDropoutProbability = j.value("sdpa_dropout_probability", 0.0f);
-    // A missing key is a json from before the seed was saved: what it ran with (0). null: from the network's seed.
+    const float sdpaDropoutProbability = j.at("sdpa_dropout_probability").get<float>();
+    // null: the seed comes from the network's seed.
     auto optionalSeed = [&](const char* key) -> std::optional<int64_t> {
-        if (!j.contains(key))
-            return int64_t{0};
         if (j.at(key).is_null())
             return std::nullopt;
         return j.at(key).get<int64_t>();
     };
     const std::optional<int64_t> dropoutSeed = optionalSeed("sdpa_dropout_seed");
-    const int64_t dropoutOffset = j.value("sdpa_dropout_offset", int64_t{0});
-    const float outputDropoutProbability = j.value("output_dropout_probability", 0.0f);
+    const int64_t dropoutOffset = j.at("sdpa_dropout_offset").get<int64_t>();
+    const float outputDropoutProbability = j.at("output_dropout_probability").get<float>();
     const std::optional<int64_t> outputDropoutSeed = optionalSeed("output_dropout_seed");
     const DataType weightsDataType = j.at("weights_data_type").get<DataType>();
     const DataType computeDataType = j.at("compute_data_type").get<DataType>();
@@ -2549,30 +2402,8 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         error.has_value()) {
         throw std::runtime_error(error.value());
     }
-    if (queryRagged) {
-        const json& raggedOutputJson = j.at("ragged_feature_output");
-        if (raggedOutputJson.at("values").at("id").get<uint64_t>() != featureOutput.getOriginalId() ||
-            raggedOutputJson.at("offsets").at("id").get<uint64_t>() != raggedQueryInput->getOffsets().getOriginalId()) {
-            throw std::runtime_error("Attention serialized ragged_feature_output must use feature_output values and the query row partition.");
-        }
-        Thor::SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            raggedOutputJson, j.at("ragged_query_input"), raggedQueryInput.value(), "Attention");
-        if (canonicalArchive) {
-            RaggedTensor outputReference = raggedQueryInput->withValues(featureOutput);
-            validateCanonicalAttentionRaggedReference(raggedOutputJson, outputReference, "ragged_feature_output");
-        }
-    } else if (j.contains("ragged_feature_output")) {
-        throw std::runtime_error("Attention canonical dense query cannot carry ragged feature output metadata.");
-    }
-    if (canonicalArchive && j.contains("ragged_residual_input") && !raggedResidualInput.has_value()) {
-        throw std::runtime_error("Attention canonical ragged residual metadata requires residualInput.");
-    }
-    if (canonicalArchive && raggedResidualInput.has_value()) {
-        validateCanonicalAttentionRaggedReference(j.at("ragged_residual_input"), raggedResidualInput.value(), "ragged_residual_input");
-    }
-
     std::vector<std::shared_ptr<ParameterSpecification>> parameters;
-    if (!j.contains("parameters") || !j.at("parameters").is_object()) {
+    if (!j.at("parameters").is_object()) {
         throw std::runtime_error("Attention parameters must be an object keyed by parameter name.");
     }
     for (auto it = j.at("parameters").begin(); it != j.at("parameters").end(); ++it) {
@@ -2593,11 +2424,6 @@ void Attention::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         }
         if (!found) throw std::runtime_error("Attention deserialize did not find required parameter '" + requiredName + "'.");
     }
-
-    const bool useScoreBias = scoreBiasInput.has_value();
-    const bool useSequenceLengths = querySequenceLengthsInput.has_value();
-    const bool useQueryRopePositionOffsets = queryRopePositionOffsetsInput.has_value();
-    const bool useKeyRopePositionOffsets = keyRopePositionOffsetsInput.has_value();
 
     auto sdpaDropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();
     auto outputDropoutStampSeeds = std::make_shared<ThorImplementation::StampSeedsByDevice>();

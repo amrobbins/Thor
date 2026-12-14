@@ -112,7 +112,7 @@ def test_stop_gradient_accepts_ragged_tensor_and_preserves_partition():
 
     assert stop.get_use_ragged() is True
     assert isinstance(y, thor.RaggedTensor)
-    assert y.offsets == x.offsets
+    assert y.row_partition_token == x.row_partition_token
     assert y.max_values_per_row == 8
 
     arch = _only_layer_architecture(n, "stop_gradient")

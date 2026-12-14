@@ -54,8 +54,8 @@ def test_ragged_gather_uses_indices_partition_and_source_value_geometry():
     assert gather.get_source_input() == source
     assert gather.get_indices_input() == indices
     assert output.values.get_dimensions() == [3, 2]
-    assert output.offsets == indices.offsets
-    assert output.offsets != source.offsets
+    assert output.row_partition_token == indices.row_partition_token
+    assert output.row_partition_token != source.row_partition_token
     assert output.max_values_per_row == 3
 
     architecture = json.loads(network.get_architecture_json())

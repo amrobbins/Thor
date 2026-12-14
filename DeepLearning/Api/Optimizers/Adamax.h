@@ -20,10 +20,6 @@ class Adamax : public Optimizer {
     ~Adamax() override = default;
 
     std::shared_ptr<ThorImplementation::Optimizer> stamp(std::shared_ptr<ThorImplementation::TrainableLayer> trainableLayer) override;
-    std::vector<Event> initialize(std::shared_ptr<ThorImplementation::Optimizer> physicalOptimizer,
-                                  bool isFirstStamp,
-                                  std::shared_ptr<ThorImplementation::Optimizer> physicalSisterOptimizer,
-                                  std::optional<Event> sisterOptimizerLoadedEvent) override;
 
     virtual void setAlpha(float newAlpha);
     virtual float getAlpha();
@@ -40,8 +36,7 @@ class Adamax : public Optimizer {
                              std::string filenamePrefix,
                              bool saveOptimizerState) const override;
     static std::shared_ptr<Optimizer> deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader,
-                                                  const nlohmann::json& j,
-                                                  Network* network);
+                                                  const nlohmann::json& j);
 
     nlohmann::json architectureJson() const override;
 
@@ -57,9 +52,6 @@ class Adamax : public Optimizer {
     float beta2;
     float epsilon;
 
-    std::shared_ptr<thor_file::TarReader> archiveReader = nullptr;
-    std::optional<std::string> mFile;
-    std::optional<std::string> uFile;
 };
 
 class Adamax::Builder : public OptimizerStateDataTypeOption<Adamax::Builder> {

@@ -101,12 +101,12 @@ void LossMetric::deserialize(const json& j, Network* network) {
 
     Tensor metricTensor = Tensor::deserialize(j.at("metric").get<json>());
     Formula formula = ThorImplementation::LossExpression::formulaFromString(j.at("formula").get<std::string>());
-    float epsilon = j.value("epsilon", 0.0001f);
-    float maxMagnitude = j.value("max_magnitude", 1000.0f);
-    std::string displayName = j.value("display_name", ThorImplementation::LossExpression::displayName(formula));
-    std::string predictionsName = j.value("predictions_name", std::string(kDefaultPredictionsName));
-    std::string labelsName = j.value("labels_name", std::string(kDefaultLabelsName));
-    std::string metricName = j.value("metric_name", std::string(kDefaultMetricName));
+    float epsilon = j.at("epsilon").get<float>();
+    float maxMagnitude = j.at("max_magnitude").get<float>();
+    std::string displayName = j.at("display_name").get<std::string>();
+    std::string predictionsName = j.at("predictions_name").get<std::string>();
+    std::string labelsName = j.at("labels_name").get<std::string>();
+    std::string metricName = j.at("metric_name").get<std::string>();
 
     LossMetric metric;
     metric.initialize(network,

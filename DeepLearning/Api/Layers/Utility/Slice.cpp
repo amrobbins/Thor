@@ -104,7 +104,7 @@ int Slice::getConnectionType(Tensor connectingTensor) const {
     THOR_THROW_IF_FALSE(featureInput.has_value());
     THOR_THROW_IF_FALSE(featureOutput.has_value());
     if (connectingTensor == featureInput.value()) return 0;
-    if (raggedFeatureInput.has_value() && connectingTensor == raggedFeatureInput->getOffsets()) return 1;
+    if (raggedFeatureInput.has_value() && connectingTensor == raggedFeatureInput->getRowPartitionToken()) return 1;
     if (connectingTensor == featureOutput.value()) return 0;
     throw std::runtime_error("Tensor is not connected to this Slice layer.");
 }
@@ -132,7 +132,7 @@ std::shared_ptr<ThorImplementation::Layer> Slice::stamp(ThorImplementation::Tens
     THOR_THROW_IF_FALSE(featureInput.has_value());
     THOR_THROW_IF_FALSE(featureOutput.has_value());
     bool knownInput = connectingApiTensor == featureInput.value();
-    if (raggedFeatureInput.has_value() && connectingApiTensor == raggedFeatureInput->getOffsets()) knownInput = true;
+    if (raggedFeatureInput.has_value() && connectingApiTensor == raggedFeatureInput->getRowPartitionToken()) knownInput = true;
     THOR_THROW_IF_FALSE(knownInput);
 
     if (raggedFeatureInput.has_value()) {
@@ -144,7 +144,7 @@ std::shared_ptr<ThorImplementation::Layer> Slice::stamp(ThorImplementation::Tens
 
         // Stamped from the values or the partition carrier, whichever is connected first; B comes from that
         // already-placed physical driver, never from the logical [M, ...].
-        const bool partitionPort = connectingApiTensor == raggedInput.getOffsets();
+        const bool partitionPort = connectingApiTensor == raggedInput.getRowPartitionToken();
         const ThorImplementation::RaggedTensorDescriptor placed =
             SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(raggedInput, drivingLayer, "Slice");
         const uint64_t runtimeB = placed.getBatchSize();
@@ -190,7 +190,7 @@ uint64_t Slice::getFirstInstanceMemRequirementInBytes(uint32_t batchSize,
         throw std::overflow_error("Slice per-batch memory requirement overflow.");
     const uint64_t perBatchBytes = inputBytes + outputBytes;
     if (raggedFeatureInput.has_value()) {
-        const uint64_t offsetsBytes = raggedFeatureInput->getOffsets().getTotalSizeInBytes();
+        const uint64_t offsetsBytes = raggedFeatureInput->getRowPartitionToken().getTotalSizeInBytes();
         THOR_THROW_IF_FALSE(batchSize > 0);
         if (perBatchBytes > std::numeric_limits<uint64_t>::max() / batchSize)
             throw std::overflow_error("Ragged Slice memory requirement overflow.");
@@ -214,105 +214,50 @@ json Slice::architectureJson() const {
 
     json j{
         {"factory", Layer::Factory::Layer.value()},
-        {"version", raggedFeatureInput.has_value() ? "1.1.0" : getLayerVersion()},
+        {"version", getLayerVersion()},
         {"layer_type", "slice"},
         {"axis", axis},
         {"start", start},
         {"length", length},
-        {"feature_input", featureInput->architectureJson()},
-        {"feature_output", featureOutput->architectureJson()},
     };
-    if (raggedFeatureInput.has_value()) {
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["use_ragged"] = true;
-        j["ragged_feature_input"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        j["ragged_feature_output"] =
-            SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
-    }
+    SegmentedPrimitiveDetail::writeOptionallyRaggedLayerTensors(
+        j, featureInput.value(), featureOutput.value(), raggedFeatureInput, raggedFeatureOutput);
     return j;
 }
 
 void Slice::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw std::runtime_error("Unsupported version in Slice::deserialize: " + version);
     if (j.at("layer_type").get<std::string>() != "slice")
         throw std::runtime_error("Layer type mismatch in Slice::deserialize: " + j.at("layer_type").get<std::string>());
 
     Slice slice;
-    const bool useRagged = j.value("use_ragged", false);
     const uint64_t axis = j.at("axis").get<uint64_t>();
     const int64_t start = j.at("start").get<int64_t>();
     const uint64_t length = j.at("length").get<uint64_t>();
+    const SegmentedPrimitiveDetail::OptionallyRaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readOptionallyRaggedLayerTensors(j, network, "Slice");
 
-    if (useRagged) {
-        const json& inputJson = j.at("ragged_feature_input");
-        RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(inputJson, network, "Slice");
-        const uint64_t featureInputId = j.at("feature_input").at("id").get<uint64_t>();
-        if (featureInputId != inputJson.at("values").at("id").get<uint64_t>()) {
-            throw std::runtime_error("Slice serialized feature_input must match its ragged input values.");
-        }
-        Tensor values = network->getApiTensorByOriginalId(featureInputId);
-        if (values != raggedInput.getValues()) {
-            throw std::runtime_error("Slice reconstructed feature_input must match its ragged input values.");
-        }
-
-        const std::vector<uint64_t> trailingDimensions = raggedInput.getTrailingDimensions();
-        if (axis >= trailingDimensions.size() || length == 0) {
-            throw std::runtime_error("Slice serialized trailing axis/length is invalid for the ragged feature input.");
-        }
-        const uint64_t normalizedStart = Slice::normalizeStart(start, trailingDimensions[axis]);
-        if (length > trailingDimensions[axis] - normalizedStart) {
-            throw std::runtime_error("Slice serialized start + length exceeds the selected ragged trailing axis.");
-        }
-
-        const json& outputJson = j.at("ragged_feature_output");
-        Tensor outputValues = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("feature_output"), outputJson, raggedInput, "Slice");
-        if (outputJson.at("values").at("id").get<uint64_t>() != j.at("feature_output").at("id").get<uint64_t>()) {
-            throw std::runtime_error("Slice serialized ragged output values must match feature_output.");
-        }
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            outputJson, inputJson, raggedInput, "Slice");
-
-        std::vector<uint64_t> expectedOutputDimensions;
-        expectedOutputDimensions.reserve(trailingDimensions.size() + 1);
-        expectedOutputDimensions.push_back(raggedInput.getMaxValuesPerRow());
-        std::vector<uint64_t> expectedTrailing = trailingDimensions;
-        expectedTrailing[axis] = length;
-        expectedOutputDimensions.insert(expectedOutputDimensions.end(), expectedTrailing.begin(), expectedTrailing.end());
-        // The output's data type is its own (Slice converts); its dimensions follow axis / start / length.
-        if (outputValues.getDimensions() != expectedOutputDimensions) {
-            throw std::runtime_error("Slice serialized ragged output descriptor does not match axis/start/length.");
-        }
-
-        slice.raggedFeatureInput = raggedInput;
-        slice.raggedFeatureOutput = raggedInput.withValues(outputValues);
-        slice.featureInput = values;
-        slice.featureOutput = outputValues;
-    } else {
-        if (version != "1.0.0")
-            throw std::runtime_error("Slice version 1.1.0 is reserved for canonical ragged schema.");
-        const uint64_t inputOriginalId = j.at("feature_input").at("id").get<uint64_t>();
-        Tensor input = network->getApiTensorByOriginalId(inputOriginalId);
-        Tensor serializedOutput = Tensor::deserialize(j.at("feature_output"));
-        const std::vector<uint64_t>& inputDimensions = input.getDimensions();
-        if (axis >= inputDimensions.size() || length == 0) {
-            throw std::runtime_error("Slice serialized axis/length is invalid for the feature input.");
-        }
-        const uint64_t normalizedStart = Slice::normalizeStart(start, inputDimensions[axis]);
-        if (length > inputDimensions[axis] - normalizedStart) {
-            throw std::runtime_error("Slice serialized start + length exceeds the selected logical axis.");
-        }
-        std::vector<uint64_t> expectedOutputDimensions = inputDimensions;
-        expectedOutputDimensions[axis] = length;
-        if (serializedOutput.getDimensions() != expectedOutputDimensions) {
-            throw std::runtime_error("Slice serialized output descriptor does not match axis/start/length.");
-        }
-        slice.featureInput = input;
-        slice.featureOutput = serializedOutput;
+    // The axis counts trailing dimensions on a ragged input; the leading dimension M is not sliced.
+    std::vector<uint64_t> expectedOutputDimensions = tensors.input.getDimensions();
+    const uint64_t axisPosition = tensors.raggedInput.has_value() ? axis + 1 : axis;
+    if (axisPosition >= expectedOutputDimensions.size() || length == 0) {
+        throw std::runtime_error("Slice serialized axis/length is invalid for the feature input.");
     }
+    const uint64_t normalizedStart = Slice::normalizeStart(start, expectedOutputDimensions[axisPosition]);
+    if (length > expectedOutputDimensions[axisPosition] - normalizedStart) {
+        throw std::runtime_error("Slice serialized start + length exceeds the selected axis.");
+    }
+    expectedOutputDimensions[axisPosition] = length;
+    // The output's data type is its own (Slice converts); its dimensions follow axis / start / length.
+    if (tensors.output.getDimensions() != expectedOutputDimensions) {
+        throw std::runtime_error("Slice serialized output descriptor does not match axis/start/length.");
+    }
+    slice.featureInput = tensors.input;
+    slice.featureOutput = tensors.output;
+    slice.raggedFeatureInput = tensors.raggedInput;
+    slice.raggedFeatureOutput = tensors.raggedOutput;
 
     slice.axis = axis;
     slice.start = start;

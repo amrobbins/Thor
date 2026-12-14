@@ -264,12 +264,9 @@ def test_adamw_rejects_wrong_arity_and_kwargs():
         thor.optimizers.AdamW(alpha=1e-3, extra=123, network=n)
 
 
-def test_adamw_is_optimizer_subclass_if_exposed():
-    Optimizer = getattr(thor.optimizers, "Optimizer", None)
-    if Optimizer is None:
-        pytest.skip("thor.optimizers.Optimizer not exposed in Python")
+def test_adamw_is_optimizer_subclass():
     n = _net()
-    assert isinstance(thor.optimizers.AdamW(network=n), Optimizer)
+    assert isinstance(thor.optimizers.AdamW(network=n), thor.optimizers.Optimizer)
 
 
 def test_adamw_multiple_optimizers_on_same_network_throws():

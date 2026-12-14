@@ -44,10 +44,8 @@ using DataType = Impl::DataType;
 Impl::TensorPlacement cpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
 
 std::shared_ptr<Api::PlacedNetwork> placeOn(Api::Network& network, uint32_t batchSize, std::vector<int32_t> devices = {0}) {
-    std::vector<Event> initDoneEvents;
     std::shared_ptr<Api::PlacedNetwork> placed =
-        network.place(batchSize, initDoneEvents, /*inferenceOnly=*/true, devices, /*forcedNumStampsPerGpu=*/1);
-    for (Event& event : initDoneEvents) event.synchronize();
+        network.place(batchSize, /*inferenceOnly=*/true, devices, /*forcedNumStampsPerGpu=*/1);
     EXPECT_NE(placed, nullptr);
     return placed;
 }

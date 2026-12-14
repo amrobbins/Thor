@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Utilities/CudaDriver/LoadedCudaModule.h"
+
 #include <cuda.h>
 
 #include <string>
@@ -7,7 +9,7 @@
 namespace ThorImplementation {
 
 struct CompiledEmbeddingSparseGradientCudaKernel {
-    CUmodule module = nullptr;
+    LoadedCudaModule module;
     CUfunction function = nullptr;
 };
 

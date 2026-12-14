@@ -29,10 +29,5 @@ def test_elu_rejects_negative_alpha_includes_value():
         thor.activations.Elu(-2.0)
 
 
-def test_elu_is_activation_subclass_if_exposed():
-    # If you expose Activation in Python, this should hold.
-    # If you don't, this test will be skipped gracefully.
-    Activation = getattr(thor.activations, "Activation", None)
-    if Activation is None:
-        pytest.skip("thor.activations.Activation not exposed in Python")
-    assert isinstance(thor.activations.Elu(), Activation)
+def test_elu_is_activation_subclass():
+    assert isinstance(thor.activations.Elu(), thor.activations.Activation)

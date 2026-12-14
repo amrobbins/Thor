@@ -1,8 +1,10 @@
 // A custom optimizer's fixed-dtype state (CustomOptimizerStateSpec::sameShapeAsWeights, the API Builder's state(name,
 // dtype)) stored narrower than FP32: an Accumulating one (the default) is rounded as Thor's stochastic-rounding setting
 // says for its dtype wherever the update computes its new value in FP32, with the state's seed of that update; a Nearest
-// one, or an Accumulating one whose dtype the setting rounds to nearest, is rounded to nearest. The weights are FP32
-// here, so only the state rounds. Every FP32 value is exact, so the kernel must equal the host's rounding bit for bit.
+// one, or an Accumulating one whose dtype the setting rounds to nearest, is rounded to nearest. An update whose final op
+// asks for 16-bit compute has that op moved to FP32 for the store, for a fixed-dtype state and for one following the
+// state dtype option alike. The weights are FP32 here, so only the state rounds. Every FP32 value is exact, so the kernel
+// must equal the host's rounding bit for bit.
 
 #include "DeepLearning/Api/Optimizers/CustomOptimizer.h"
 #include "DeepLearning/Implementation/Layers/Optimizers/CustomOptimizer.h"
@@ -72,8 +74,14 @@ std::vector<float> gridValues(uint32_t seed, float quantum, int32_t levels) {
 
 float bf16RoundToNearest(float x) { return __bfloat162float(thor::rounding::toBf16(x)); }
 
-// FP32 weights and one fixed-dtype BF16 state: acc' = acc + step * g, w' = w - acc'. acc multiples of 1/16 under 4,
-// step * g multiples of 2^-11 under 1/16: exact in FP32 with up to 11 significant bits, so BF16 (8) must round.
+// FP32 weights and one BF16 state: acc' = acc + step * g, w' = w - acc'. acc multiples of 1/16 under 4, step * g
+// multiples of 2^-11 under 1/16: exact in FP32 with up to 11 significant bits, so BF16 (8) must round. step * g alone
+// has at most 7 significant bits, so it is exact in BF16 too.
+//
+// computeDType: the compute dtype both of the state's ops ask for (FP32 by default, the default anyway). Asked for BF16,
+// the sum is rounded to nearest in BF16 unless the store moves the final add to FP32.
+// followsStateDataType: the state is CustomOptimizerStateSpec::optimizerState (stored in the state dtype option, set to
+// BF16 here, and returned in FP32 as such a state is) instead of a fixed-dtype BF16 state.
 struct AccumulatorOptimizer {
     Stream stream{gpuPlacement};
     Tensor weights{gpuPlacement, TensorDescriptor(DataType::FP32, {kCount})};
@@ -81,18 +89,31 @@ struct AccumulatorOptimizer {
     Tensor accumulator;
     Tensor gradient;
 
-    AccumulatorOptimizer(uint64_t id, CustomOptimizerStateRounding rounding)
+    static CustomOptimizerStateSpec accumulatorSpec(CustomOptimizerStateRounding rounding, bool followsStateDataType) {
+        return followsStateDataType ? CustomOptimizerStateSpec::optimizerState("acc", rounding)
+                                    : CustomOptimizerStateSpec::sameShapeAsWeights("acc", DataType::BF16, rounding);
+    }
+
+    AccumulatorOptimizer(uint64_t id,
+                         CustomOptimizerStateRounding rounding,
+                         DataType computeDType = DataType::FP32,
+                         bool followsStateDataType = false)
         : optimizer(id,
-                    {CustomOptimizerStateSpec::sameShapeAsWeights("acc", DataType::BF16, rounding)},
-                    [](const CustomOptimizerUpdateContext& ctx) {
+                    {accumulatorSpec(rounding, followsStateDataType)},
+                    [computeDType, followsStateDataType](const CustomOptimizerUpdateContext& ctx) {
                         auto step = ctx.runtimeScalar("step", DataType::FP32, DataType::FP32);
                         auto w = ctx.weights(DataType::FP32, DataType::FP32);
                         auto acc = ctx.state("acc", DataType::FP32, DataType::FP32);
-                        auto accNext = acc + step * ctx.gradient();
-                        return CustomOptimizerUpdateExpression{{{"weights", (w - accNext).withOutputDType(DataType::FP32)},
-                                                                {"acc", accNext.withOutputDType(DataType::BF16)}}};
+                        auto accNext = acc + (step * ctx.gradient()).withComputeDType(computeDType);
+                        accNext = accNext.withComputeDType(computeDType);
+                        return CustomOptimizerUpdateExpression{
+                            {{"weights", (w - accNext).withOutputDType(DataType::FP32)},
+                             {"acc", followsStateDataType ? accNext : accNext.withOutputDType(DataType::BF16)}}};
                     },
                     [](uint32_t, const std::string& prefix) { return std::unordered_map<std::string, float>{{prefix + "step", kStep}}; }) {
+        if (followsStateDataType) {
+            optimizer.setStateDataType(DataType::BF16);
+        }
         writeGpu(weights, std::vector<float>(kCount, 0.0f), stream);
         optimizer.compile(weights, stream);
         stream.synchronize();
@@ -154,6 +175,30 @@ TEST(CustomOptimizerStateRounding, AccumulatingFixedDtypeStateRoundsToNearestWhe
     AccumulatorOptimizer f(5300, CustomOptimizerStateRounding::Accumulating);
     runAndCheck(f, [](float exact, float) { return bf16RoundToNearest(exact); });
     EXPECT_EQ(f.optimizer.getStateRoundStep(), 0U);
+}
+
+// The state's ops ask for BF16 compute: step * g stays a BF16 product (exact here), and the final add is moved to FP32
+// for the store, so the state is the stochastic rounding of the exact FP32 sum. Rounded to nearest in BF16 first, as
+// it was before the store moved it, every store would equal round to nearest.
+TEST(CustomOptimizerStateRounding, AccumulatingFixedDtypeStateComputedInBf16IsRoundedFromItsFp32Sum) {
+    AccumulatorOptimizer f(5400, CustomOptimizerStateRounding::Accumulating, DataType::BF16);
+    const uint64_t awayFromNearest = runAndCheck(f, [](float exact, float seed) { return stochasticRoundBf16(exact, seed); });
+    EXPECT_GT(awayFromNearest, 0U) << "the data must tell the FP32 sum's rounding from the BF16 sum's";
+    EXPECT_EQ(f.optimizer.getStateRoundStep(), 4U);
+}
+
+TEST(CustomOptimizerStateRounding, StateFollowingTheStateDtypeComputedInBf16IsRoundedFromItsFp32Sum) {
+    AccumulatorOptimizer f(5500, CustomOptimizerStateRounding::Accumulating, DataType::BF16, /*followsStateDataType=*/true);
+    const uint64_t awayFromNearest = runAndCheck(f, [](float exact, float seed) { return stochasticRoundBf16(exact, seed); });
+    EXPECT_GT(awayFromNearest, 0U) << "the data must tell the FP32 sum's rounding from the BF16 sum's";
+    EXPECT_EQ(f.optimizer.getStateRoundStep(), 4U);
+}
+
+// The same state in FP32 compute, following the state dtype: rounded stochastically from its FP32 value, as before.
+TEST(CustomOptimizerStateRounding, StateFollowingTheStateDtypeIsTheHostsStochasticRounding) {
+    AccumulatorOptimizer f(5600, CustomOptimizerStateRounding::Accumulating, DataType::FP32, /*followsStateDataType=*/true);
+    const uint64_t awayFromNearest = runAndCheck(f, [](float exact, float seed) { return stochasticRoundBf16(exact, seed); });
+    EXPECT_GT(awayFromNearest, 0U) << "the data must tell stochastic rounding from rounding to nearest";
 }
 
 TEST(CustomOptimizerStateRounding, ApiBuilderStatesAreAccumulatingUnlessToldNearest) {

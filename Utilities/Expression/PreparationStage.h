@@ -72,7 +72,7 @@ class StampedDenseCopy final : public StampedStage {
     const StridedSpan source;
     Tensor destination;
     Stream stream;
-    DenseCopyPlan plan;  // 1388: stamped once (StridedCopy.h)
+    DenseCopyPlan plan;  // stamped once (StridedCopy.h)
 };
 
 }  // namespace ThorImplementation

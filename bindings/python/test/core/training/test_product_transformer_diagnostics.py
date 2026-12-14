@@ -516,7 +516,7 @@ def test_product_transformer_dense_query_ragged_kv_decoder_with_fused_residual_d
 def test_product_transformer_ragged_fp32_diagnostic_custom_layer_backpropagates_to_bf16_producer():
     """A promoted diagnostic expression must return dInput in BF16 storage.
 
-    ProductTransformer's F3 diagnostics intentionally inspect BF16 ragged temporal
+    ProductTransformer's diagnostics intentionally inspect BF16 ragged temporal
     values in FP32.  Forward promotion is a logical compute choice; the gradient
     crossing back into the BF16 producer still has to match that producer's
     preallocated graph-level error tensor.

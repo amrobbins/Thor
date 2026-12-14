@@ -52,6 +52,7 @@ class Adafactor final : public Optimizer {
     [[nodiscard]] bool isUsingFactoredPath() const { return selectedOptimizer_ != nullptr && usingFactoredPath_; }
     [[nodiscard]] bool isUsingUnfactoredPath() const { return selectedOptimizer_ != nullptr && !usingFactoredPath_; }
     [[nodiscard]] std::shared_ptr<Optimizer> getSelectedOptimizer() const { return selectedOptimizer_; }
+    Optimizer& stateOptimizer() override { return selectedOptimizer_ != nullptr ? selectedOptimizer_->stateOptimizer() : *this; }
 
     // The state dtype and the rounding step apply to the selected optimizer (the factored or the unfactored path's).
     void setStateDataType(std::optional<DataType> stateDataType) override;

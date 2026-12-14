@@ -599,9 +599,6 @@ def _build_public_attention_layer_case(
 ):
 
     def build(dtype: thor.DataType):
-        if not hasattr(thor.layers, "Attention"):
-            pytest.skip("thor.layers.Attention is not exposed in this build")
-
         effective_rope_rotary_dim = rope_rotary_dim if rope_rotary_dim != 0 else qk_dim
 
         if mask_kind == AttentionMaskKind.none:
@@ -1075,9 +1072,6 @@ elif not ENABLE_LARGE_CASES:
 def test_public_attention_projection_biases_compile_as_gemm_epilogues(dtype: thor.DataType, record_property):
     if not cudnn_frontend_attention_available():
         pytest.skip("Thor was not built with cuDNN Frontend attention support")
-    if not hasattr(thor.layers, "Attention"):
-        pytest.skip("thor.layers.Attention is not exposed in this build")
-
     case = AttentionPerfCase(
         name="public_attention_bias_epilogue_contract",
         builder=_build_public_attention_layer_case(

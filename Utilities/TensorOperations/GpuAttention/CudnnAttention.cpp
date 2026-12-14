@@ -43,40 +43,6 @@ bool ThorImplementation::experimentalCudnnRaggedBiasBackwardProbeEnabled() {
 
 namespace {
 
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-// Only in the explicit G4-C3 diagnostic build. The symbols come from the
-// opt-in LD_PRELOAD probe; a normal production build contains none of this.
-extern "C" {
-void thor_sdpa_host_alloc_enter_cudnn(int phase) __attribute__((weak));
-void thor_sdpa_host_alloc_leave_cudnn(int phase) __attribute__((weak));
-void thor_sdpa_host_alloc_set_cudnn_stage(int phase, int stage) __attribute__((weak));
-}
-class ScopedCudnnSdpaAllocationAudit final {
-   public:
-    explicit ScopedCudnnSdpaAllocationAudit(int phase) noexcept : phase_(phase) {
-        if (thor_sdpa_host_alloc_enter_cudnn)
-            thor_sdpa_host_alloc_enter_cudnn(phase_);
-    }
-    ~ScopedCudnnSdpaAllocationAudit() {
-        if (thor_sdpa_host_alloc_leave_cudnn)
-            thor_sdpa_host_alloc_leave_cudnn(phase_);
-    }
-    ScopedCudnnSdpaAllocationAudit(const ScopedCudnnSdpaAllocationAudit&) = delete;
-    ScopedCudnnSdpaAllocationAudit& operator=(const ScopedCudnnSdpaAllocationAudit&) = delete;
-   private:
-    int phase_;
-};
-#endif
-
-// Stages for opt-in G4-C4 allocation attribution only; normal builds have
-// neither these calls nor any additional execution-path work.
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-void setCudnnAllocationAuditStage(int phase, int stage) noexcept {
-    if (thor_sdpa_host_alloc_set_cudnn_stage)
-        thor_sdpa_host_alloc_set_cudnn_stage(phase, stage);
-}
-#endif
-
 constexpr int64_t UID_Q = 10;
 constexpr int64_t UID_K = 11;
 constexpr int64_t UID_V = 12;
@@ -2110,11 +2076,6 @@ void CudnnScaledDotProductAttention::forward(const CudnnAttentionExecutablePlan&
     requireTensorMatchesSpec(args.v, runtimeDescriptor.v, "v");
     requireTensorMatchesSpec(args.o, runtimeDescriptor.o, "o");
 
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-    // Scope includes per-call pointer binding, ragged metadata conversion and
-    // cuDNN submission, but excludes placement and public API scheduling.
-    ScopedCudnnSdpaAllocationAudit allocationAudit(1);
-#endif
     unordered_map<int64_t, void*> pack;
     insertTensor(pack, UID_Q, args.q);
     insertTensor(pack, UID_K, args.k);
@@ -2132,14 +2093,8 @@ void CudnnScaledDotProductAttention::forward(const CudnnAttentionExecutablePlan&
     }
     const bool ragged = runtimeDescriptor.q.ragged || runtimeDescriptor.k.ragged || runtimeDescriptor.v.ragged || runtimeDescriptor.o.ragged;
     if (ragged) {
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-        setCudnnAllocationAuditStage(1, 2);  // metadata preparation
-#endif
         prepareCanonicalRaggedMetadata(
             runtimeDescriptor, args.q, args.k, args.qRowPartitionOffsets, args.kvRowPartitionOffsets, args.raggedScratch, stream);
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-        setCudnnAllocationAuditStage(1, 1);  // binding and validation
-#endif
     }
     if (runtimeDescriptor.usePaddingMask) {
         if (ragged) {
@@ -2229,13 +2184,7 @@ void CudnnScaledDotProductAttention::forward(const CudnnAttentionExecutablePlan&
 #ifdef THOR_DEBUG
     attentionTestExecutionCounters().forwardCalls += 1;
 #endif
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-    setCudnnAllocationAuditStage(1, 3);  // workspace and executable submission
-#endif
     executeGraph(plan.executable_, pack, workspace, stream, "SDPA forward");
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-    setCudnnAllocationAuditStage(1, 1);  // include pack teardown in binding
-#endif
 }
 
 void CudnnScaledDotProductAttention::backward(const CudnnAttentionExecutablePlan& plan,
@@ -2261,10 +2210,6 @@ void CudnnScaledDotProductAttention::backward(const CudnnAttentionExecutablePlan
     requireGpuTensor(args.dK, "dK", gpuNum);
     requireGpuTensor(args.dV, "dV", gpuNum);
 
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-    // Attribute backward binding and execution to the backward scope (phase 2).
-    ScopedCudnnSdpaAllocationAudit allocationAudit(2);
-#endif
     unordered_map<int64_t, void*> pack;
     insertTensor(pack, UID_Q, args.q);
     insertTensor(pack, UID_K, args.k);
@@ -2286,14 +2231,8 @@ void CudnnScaledDotProductAttention::backward(const CudnnAttentionExecutablePlan
     }
     const bool ragged = runtimeDescriptor.q.ragged || runtimeDescriptor.k.ragged || runtimeDescriptor.v.ragged || runtimeDescriptor.o.ragged;
     if (ragged) {
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-        setCudnnAllocationAuditStage(2, 2);  // metadata preparation
-#endif
         prepareCanonicalRaggedMetadata(
             runtimeDescriptor, args.q, args.k, args.qRowPartitionOffsets, args.kvRowPartitionOffsets, args.raggedScratch, stream);
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-        setCudnnAllocationAuditStage(2, 1);  // binding and validation
-#endif
     }
     if (runtimeDescriptor.usePaddingMask) {
         if (ragged) {
@@ -2394,13 +2333,7 @@ void CudnnScaledDotProductAttention::backward(const CudnnAttentionExecutablePlan
 #ifdef THOR_DEBUG
     attentionTestExecutionCounters().backwardCalls += 1;
 #endif
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-    setCudnnAllocationAuditStage(2, 3);  // workspace and executable submission
-#endif
     executeGraph(plan.executable_, pack, workspace, stream, "SDPA backward");
-#if defined(THOR_SDPA_CUDNN_ALLOC_OWNER_AUDIT)
-    setCudnnAllocationAuditStage(2, 1);  // include pack teardown in binding
-#endif
 }
 
 #ifdef THOR_DEBUG

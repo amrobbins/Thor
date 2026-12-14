@@ -1,8 +1,17 @@
 #include "Utilities/Expression/DirectConv1dStage.h"
 
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
 #include <limits>
+#include <mutex>
+#include <numeric>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
@@ -51,6 +60,26 @@ DirectConv1d::RaggedForwardSpec raggedForwardSpec(const CompiledDirectConv1d& c)
     return spec;
 }
 
+// A dense stage's channels-last spec (outputDims has checked the shapes: x [N, W, C], filter [C, R, 1]).
+DirectConv1d::ChannelsLastForwardSpec channelsLastForwardSpec(const CompiledDirectConv1d& c,
+                                                               const std::vector<uint64_t>& input_dims,
+                                                               const std::vector<uint64_t>& filter_dims,
+                                                               const std::vector<uint64_t>& output_dims) {
+    DirectConv1d::ChannelsLastForwardSpec spec;
+    spec.input_dtype = c.input_dtype;
+    spec.filter_dtype = c.filter_dtype;
+    spec.output_dtype = c.output_dtype;
+    spec.channels = filter_dims[0];
+    spec.input_width = input_dims[1];
+    spec.output_width = output_dims[1];
+    spec.kernel_width = static_cast<uint32_t>(c.kernel_width);
+    spec.stride = static_cast<uint32_t>(c.spatial.stride);
+    spec.dilation = static_cast<uint32_t>(c.spatial.dilation);
+    spec.pre_padding = static_cast<uint32_t>(c.spatial.pre_padding);
+    spec.epilogue = c.epilogue;
+    return spec;
+}
+
 // A mixing stage's convolution for one direction: its chunks' cap is the rule's for that direction on the device.
 RaggedMixConv1dSpec mixConv1dSpec(const CompiledDirectConv1d& c, uint64_t input_channels, bool backward, int device) {
     RaggedMixConv1dSpec spec;
@@ -81,29 +110,168 @@ uint64_t mixInputChannels(const CompiledDirectConv1d& c, const std::vector<uint6
     return input_dims[1];
 }
 
-DirectConv1d::DenseForwardSpec denseForwardSpec(const CompiledDirectConv1d& c,
-                                                const std::vector<uint64_t>& input_dims,
-                                                const std::vector<uint64_t>& filter_dims,
-                                                const std::vector<uint64_t>& output_dims) {
-    DirectConv1d::DenseForwardSpec spec;
-    spec.input_dtype = c.input_dtype;
-    spec.filter_dtype = c.filter_dtype;
-    spec.output_dtype = c.output_dtype;
-    spec.channels = filter_dims[0];
-    spec.channels_per_group = filter_dims[1];
-    spec.outputs_per_group = filter_dims[0] / c.groups;
-    spec.input_width = input_dims[2];
-    spec.output_width = output_dims[2];
-    spec.kernel_width = static_cast<uint32_t>(c.kernel_width);
-    spec.stride = static_cast<uint32_t>(c.spatial.stride);
-    spec.dilation = static_cast<uint32_t>(c.spatial.dilation);
-    spec.pre_padding = static_cast<uint32_t>(c.spatial.pre_padding);
-    spec.epilogue = c.epilogue;
-    return spec;
+// A dense stage's rows: its x [N, W, C] (channels last) is the packed values of N rows of W values each, which the
+// ragged depthwise kernels take with the offsets 0, W, 2 W ... N W. The stage owns those offsets: UINT32 while N * W fits,
+// else UINT64. Written on `stream` when the stage is stamped.
+struct UniformRows {
+    uint64_t rows = 0;
+    uint64_t values = 0;  // N * W
+    Tensor offsets;       // [N + 1], on the stage's GPU
+};
+
+UniformRows uniformRows(const std::vector<uint64_t>& input_dims, const TensorPlacement& placement, const Stream& stream) {
+    if (input_dims.size() != 3 || input_dims[0] == 0 || input_dims[1] == 0) {
+        throw std::runtime_error("Dense direct Conv1D input must be [N, W, C], channels last.");
+    }
+    UniformRows out;
+    out.rows = input_dims[0];
+    const uint64_t width = input_dims[1];
+    out.values = checkedProduct(out.rows, width, "dense direct Conv1D values");
+    const bool narrow = out.values <= std::numeric_limits<uint32_t>::max();
+    const TensorDescriptor descriptor(narrow ? DataType::UINT32 : DataType::UINT64, {out.rows + 1});
+    Tensor host(TensorPlacement(TensorPlacement::MemDevices::CPU), descriptor);
+    for (uint64_t row = 0; row <= out.rows; ++row) {
+        if (narrow) {
+            host.getMemPtr<uint32_t>()[row] = static_cast<uint32_t>(row * width);
+        } else {
+            host.getMemPtr<uint64_t>()[row] = row * width;
+        }
+    }
+    out.offsets = Tensor(placement, descriptor);
+    Stream copy_stream = stream;
+    out.offsets.copyFromAsync(host, copy_stream);
+    copy_stream.synchronize();  // the host copy goes out of scope here
+    return out;
 }
 
 // The width the wide backward starts at as tests set it; 0: the measured one.
 std::atomic<uint32_t> wide_backward_min_taps_for_tests{0};
+
+// A dense stage's kernels as tests set them: 0 the environment's, else 1 + the DenseKernels value.
+std::atomic<uint32_t> dense_forward_kernels_for_tests{0};
+std::atomic<uint32_t> dense_backward_kernels_for_tests{0};
+
+DenseKernels denseKernelsFromEnvironment(const char* variable) {
+    const char* value = std::getenv(variable);
+    if (value != nullptr && std::strcmp(value, "ragged") == 0) return DenseKernels::RAGGED;
+    if (value != nullptr && std::strcmp(value, "dense") == 0) return DenseKernels::DENSE;
+    return DenseKernels::MEASURED;
+}
+
+}  // namespace
+
+void setDenseForwardKernelsForTests(std::optional<DenseKernels> kernels) {
+    dense_forward_kernels_for_tests.store(kernels.has_value() ? 1U + static_cast<uint32_t>(kernels.value()) : 0U);
+}
+
+DenseKernels denseForwardKernels() {
+    const uint32_t set = dense_forward_kernels_for_tests.load();
+    if (set != 0) return static_cast<DenseKernels>(set - 1U);
+    static const DenseKernels from_environment = denseKernelsFromEnvironment("THOR_DIRECT_CONV1D_DENSE_FORWARD");
+    return from_environment;
+}
+
+void setDenseBackwardKernelsForTests(std::optional<DenseKernels> kernels) {
+    dense_backward_kernels_for_tests.store(kernels.has_value() ? 1U + static_cast<uint32_t>(kernels.value()) : 0U);
+}
+
+DenseKernels denseBackwardKernels() {
+    const uint32_t set = dense_backward_kernels_for_tests.load();
+    if (set != 0) return static_cast<DenseKernels>(set - 1U);
+    static const DenseKernels from_environment = denseKernelsFromEnvironment("THOR_DIRECT_CONV1D_DENSE_BACKWARD");
+    return from_environment;
+}
+
+bool denseForwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t dilation, bool ragged_kernels_can) {
+    if (kernel_width > DirectConv1d::kMaxKernelWidth) return false;
+    if (!ragged_kernels_can) return true;
+    switch (denseForwardKernels()) {
+        case DenseKernels::DENSE:
+            return true;
+        case DenseKernels::RAGGED:
+            return false;
+        case DenseKernels::MEASURED:
+            break;
+    }
+    // Under a dilation the ragged kernels gather their taps (DirectConv1d::kChannelsLastSharedShapeMaxTaps).
+    return dilation > 1 || kernel_width <= DirectConv1d::kChannelsLastSharedShapeMaxTaps;
+}
+
+bool denseBackwardTakesTheDenseKernel(uint64_t kernel_width, uint64_t stride, uint64_t dilation, bool ragged_kernels_can) {
+    if (kernel_width > DirectConv1d::kMaxKernelWidth || std::gcd(stride, dilation) != 1) return false;
+    if (!ragged_kernels_can) return true;
+    switch (denseBackwardKernels()) {
+        case DenseKernels::DENSE:
+            return true;
+        case DenseKernels::RAGGED:
+            return false;
+        case DenseKernels::MEASURED:
+            break;
+    }
+    // Every width the dense kernels have: the numbers are beside DirectConv1d::channelsLastBackwardCovers.
+    return true;
+}
+
+std::optional<double> parseDenseGridMultiple(const char* text) {
+    if (text == nullptr || text[0] == '\0') return std::nullopt;
+    char* end = nullptr;
+    const double multiple = std::strtod(text, &end);
+    if (end == text || *end != '\0' || !(multiple > 0.0) || multiple > 1024.0)
+        throw std::invalid_argument(std::string("Direct conv1d: a grid multiple is a number in (0, 1024], not '") + text + "'.");
+    return multiple;
+}
+
+std::optional<double> denseForwardGridMultiple() {
+    static const std::optional<double> from_environment = parseDenseGridMultiple(std::getenv("THOR_DIRECT_CONV1D_DENSE_FORWARD_GRID"));
+    return from_environment;
+}
+
+std::optional<double> denseBackwardGridMultiple() {
+    static const std::optional<double> from_environment = parseDenseGridMultiple(std::getenv("THOR_DIRECT_CONV1D_DENSE_BACKWARD_GRID"));
+    return from_environment;
+}
+
+std::optional<uint32_t> parseDensePassSteps(const char* text) {
+    if (text == nullptr || text[0] == '\0') return std::nullopt;
+    const std::string value(text);
+    for (const uint32_t steps : {1U, 2U, 4U, 8U, 16U}) {
+        if (value == std::to_string(steps)) return steps;
+    }
+    throw std::invalid_argument("Direct conv1d: a pass is 1, 2, 4, 8 or 16 steps, not '" + value + "'.");
+}
+
+std::optional<uint32_t> denseBackwardPassSteps() {
+    static const std::optional<uint32_t> from_environment = parseDensePassSteps(std::getenv("THOR_DIRECT_CONV1D_DENSE_BACKWARD_PASS"));
+    return from_environment;
+}
+
+bool denseLaunchLog() {
+    static const bool from_environment = [] {
+        const char* text = std::getenv("THOR_DIRECT_CONV1D_DENSE_LAUNCH_LOG");
+        return text != nullptr && text[0] != '\0';
+    }();
+    return from_environment;
+}
+
+namespace {
+
+// One line of the launch log, once a process.
+void logDenseLaunch(const std::string& line) {
+    static std::mutex mutex;
+    static auto* printed = new std::unordered_set<std::string>();  // never destroyed
+    const std::lock_guard<std::mutex> lock(mutex);
+    if (!printed->insert(line).second) return;
+    std::printf("%s\n", line.c_str());
+    std::fflush(stdout);
+}
+
+// The shape's part of a launch log line.
+std::string denseLaunchShape(const DirectConv1d::ChannelsLastForwardSpec& spec, uint64_t rows) {
+    return " in=" + TensorDescriptor::getElementTypeName(spec.input_dtype) + " out=" + TensorDescriptor::getElementTypeName(spec.output_dtype) +
+           " rows=" + std::to_string(rows) + " c=" + std::to_string(spec.channels) + " w=" + std::to_string(spec.input_width) +
+           " w_out=" + std::to_string(spec.output_width) + " taps=" + std::to_string(spec.kernel_width) + " stride=" + std::to_string(spec.stride) +
+           " dilation=" + std::to_string(spec.dilation);
+}
 
 }  // namespace
 
@@ -133,29 +301,52 @@ std::vector<uint64_t> inferDirectConv1dOutputDims(const ExprNode& node,
         }
         return {node.ragged_runtime_max_active_values, node.ragged_conv1d_output_channels};
     }
+    const bool ragged = node.ragged_runtime_max_active_values != 0;
+    if (!ragged) {
+        // Dense, channels last: x [N, W, C] and a depthwise filter [C, kernel_width, 1], where
+        // DirectConv1d::denseDepthwiseCovers. At stride 1 with the width kept its tensors are also the packed values of
+        // N rows of W values, which the ragged depthwise kernels take (StampedDirectConv1d). Every other dense
+        // convolution is cuDNN's (Expression::conv1d).
+        if (filter_dims.size() != 3 || filter_dims[0] == 0 || filter_dims[1] != kernel_width || filter_dims[2] != 1 ||
+            groups != filter_dims[0]) {
+            throw std::runtime_error(
+                "Dense direct Conv1D filter must be the depthwise [C, kernel_width, 1] (channels last), with groups = C.");
+        }
+        const uint64_t channels = filter_dims[0];
+        if (input_dims.size() != 3 || input_dims[0] == 0 || input_dims[1] == 0 || input_dims[2] != channels) {
+            throw std::runtime_error("Dense direct Conv1D input must be [N, W, C], channels last, with the filter's C.");
+        }
+        if ((node.ragged_conv1d_input_channels != 0 && node.ragged_conv1d_input_channels != channels) ||
+            (node.ragged_conv1d_output_channels != 0 && node.ragged_conv1d_output_channels != channels)) {
+            throw std::runtime_error("Dense direct Conv1D operands do not match the node's channel counts.");
+        }
+        const ConvolutionSpatial1d& spatial = node.ragged_conv_spatial_1d;
+        const uint64_t output_width = spatial.outputWidth(input_dims[1], kernel_width);
+        if (!DirectConv1d::denseDepthwiseCovers(kernel_width, static_cast<uint64_t>(spatial.stride), static_cast<uint64_t>(spatial.dilation),
+                                                output_width == input_dims[1])) {
+            throw std::runtime_error(
+                "Dense direct Conv1D covers stride 1 with a padding that keeps the width (causal or same), and other strides and "
+                "paddings up to " + std::to_string(DirectConv1d::kChannelsLastUnkeptMaxTaps) +
+                " taps where the stride and the dilation share no factor.");
+        }
+        // The dense kernels read zeros past the row's end: at most one dilated filter's reach of them.
+        if (static_cast<uint64_t>(spatial.post_padding) > static_cast<uint64_t>(spatial.dilation) * (kernel_width - 1)) {
+            throw std::runtime_error("Dense direct Conv1D post padding must be at most dilation * (kernel_width - 1).");
+        }
+        return {input_dims[0], output_width, channels};
+    }
+    // Ragged depthwise: the filter is [C, 1, kernel_width], the same bytes as the dense [C, kernel_width, 1].
     if (filter_dims.size() != 3 || filter_dims[2] != kernel_width || groups == 0 || filter_dims[0] == 0 ||
         filter_dims[0] % groups != 0) {
         throw std::runtime_error("Direct Conv1D filter must be [C_out, C_in / groups, kernel_width] with C_out divisible by groups.");
     }
     const uint64_t output_channels = filter_dims[0];
     const uint64_t input_channels = checkedProduct(filter_dims[1], groups, "input channels");
-    const bool ragged = node.ragged_runtime_max_active_values != 0;
-    if (ragged) {
-        if (input_dims != std::vector<uint64_t>{node.ragged_runtime_max_active_values, node.ragged_conv1d_input_channels} ||
-            input_channels != node.ragged_conv1d_input_channels || output_channels != node.ragged_conv1d_output_channels) {
-            throw std::runtime_error("Ragged direct Conv1D values [A, C_in] or filter do not match the node's metadata.");
-        }
-        return {node.ragged_runtime_max_active_values, output_channels};
+    if (input_dims != std::vector<uint64_t>{node.ragged_runtime_max_active_values, node.ragged_conv1d_input_channels} ||
+        input_channels != node.ragged_conv1d_input_channels || output_channels != node.ragged_conv1d_output_channels) {
+        throw std::runtime_error("Ragged direct Conv1D values [A, C_in] or filter do not match the node's metadata.");
     }
-    if (input_dims.size() != 3 || input_dims[1] != input_channels) {
-        throw std::runtime_error("Dense direct Conv1D input must be [N, C_in, W] with C_in = groups * the filter's dimension 1.");
-    }
-    if ((node.ragged_conv1d_input_channels != 0 && node.ragged_conv1d_input_channels != input_channels) ||
-        (node.ragged_conv1d_output_channels != 0 && node.ragged_conv1d_output_channels != output_channels)) {
-        throw std::runtime_error("Dense direct Conv1D operands do not match the node's channel counts.");
-    }
-    const uint64_t output_width = node.ragged_conv_spatial_1d.outputWidth(input_dims[2], kernel_width);
-    return {input_dims[0], output_channels, output_width};
+    return {node.ragged_runtime_max_active_values, output_channels};
 }
 
 std::vector<uint64_t> CompiledDirectConv1d::outputDims(const std::vector<uint64_t>& input_dims,
@@ -253,11 +444,8 @@ std::shared_ptr<CompiledDirectConv1d> compileDirectConv1dNode(const PhysicalExpr
     compiled->input_channels = node.ragged_conv1d_input_channels;
     compiled->output_channels = node.ragged_conv1d_output_channels;
     // A fold holds no filter taps and takes wider filters than the kernels that do; a mixing stage's taps are folds'. A
-    // ragged depthwise convolution goes as wide on the wide kernels (DirectConv1d::isWide); a dense one does not.
-    const bool ragged_node = node.ragged_runtime_offsets_input_slot != UINT32_MAX;
-    const uint64_t widest = compiled->fold || compiled->mix ? DirectConv1d::kMaxFoldKernelWidth
-                            : ragged_node                    ? DirectConv1d::kMaxWideKernelWidth
-                                                             : DirectConv1d::kMaxKernelWidth;
+    // depthwise convolution, ragged or dense, goes as wide on the wide kernels (DirectConv1d::isWide).
+    const uint64_t widest = compiled->fold || compiled->mix ? DirectConv1d::kMaxFoldKernelWidth : DirectConv1d::kMaxWideKernelWidth;
     if (compiled->kernel_width == 0 || compiled->kernel_width > widest || compiled->groups == 0) {
         throw std::runtime_error("Direct Conv1D kernel width must be 1 ... " + std::to_string(widest) + " and groups positive.");
     }
@@ -392,8 +580,36 @@ StampedDirectConv1d::StampedDirectConv1d(std::shared_ptr<const CompiledDirectCon
             preactivation = Tensor(this->output.getPlacement(), TensorDescriptor(c.output_dtype, output_dims));
         }
         ragged_forward = std::make_shared<RaggedDirectConv1dForward>(raggedForwardSpec(c), device);
-    } else if (c.ragged()) {
+    } else if (!c.ragged() &&
+               denseForwardTakesTheDenseKernel(c.kernel_width, static_cast<uint64_t>(c.spatial.dilation),
+                                               c.spatial.stride == 1 && output_dims[1] == this->input.getDimensions()[1])) {
+        // Dense: the channels-last kernel.
+        const DirectConv1d::ChannelsLastForwardSpec spec =
+            channelsLastForwardSpec(c, this->input.getDimensions(), filter_dims, output_dims);
+        dense_forward = std::make_shared<ChannelsLastDirectConv1dForward>(spec, device);
+        if (const std::optional<double> multiple = denseForwardGridMultiple()) dense_forward->setResidentGridMultiple(multiple.value());
+        if (denseLaunchLog()) {
+            const uint64_t rows = this->input.getDimensions()[0];
+            const ChannelsLastDirectConv1dForward::Launch launch = dense_forward->launchFor(rows);
+            logDenseLaunch("# conv1d_dense_forward" + denseLaunchShape(spec, rows) + " packet=" + std::to_string(dense_forward->packetElements()) +
+                           " pass=" + std::to_string(dense_forward->valuesPerStep()) + " lane_slots=" + std::to_string(dense_forward->laneSlots()) +
+                           " registers=" + std::to_string(dense_forward->registersPerThread()) +
+                           " block=" + std::to_string(dense_forward->threadsPerBlock()) +
+                           " blocks_an_sm=" + std::to_string(dense_forward->blocksPerSm()) + " sms=" + std::to_string(dense_forward->smCount()) +
+                           " lane=" + std::to_string(launch.values_per_lane) + " lanes=" + std::to_string(launch.lanes) +
+                           " blocks=" + std::to_string(launch.grid_blocks));
+        }
+    } else {
         DirectConv1d::RaggedForwardSpec spec = raggedForwardSpec(c);
+        if (!c.ragged()) {
+            // Dense: N uniform rows on the ragged depthwise kernels (outputDims has checked the shapes).
+            UniformRows rows = uniformRows(this->input.getDimensions(), this->output.getPlacement(), stream);
+            uniform_rows = rows.rows;
+            uniform_values = rows.values;
+            uniform_offsets = rows.offsets;
+            spec.channels = filter_dims[0];
+            spec.offsets_dtype = rows.offsets.getDataType();
+        }
         spec.taps = DirectConv1d::preferredTaps(spec);
         // Window taps and a wide filter take several values a pass; gather taps one.
         spec.values_per_step = DirectConv1d::preferredValuesPerStep(spec);
@@ -402,15 +618,12 @@ StampedDirectConv1d::StampedDirectConv1d(std::shared_ptr<const CompiledDirectCon
         if (ragged_forward->scratchBytes() > 0) {
             workspace = StageScratch::privateBuffer(this->output.getPlacement(), ragged_forward->scratchBytes(), "direct_conv1d_wide");
         }
-    } else {
-        dense_forward =
-            std::make_shared<DenseDirectConv1dForward>(denseForwardSpec(c, this->input.getDimensions(), filter_dims, output_dims), device);
     }
 }
 
 const std::string& StampedDirectConv1d::kernelSource() const {
     if (mix_forward) return mix_forward->kernelSource();
-    return ragged_forward ? ragged_forward->source() : dense_forward->source();
+    return dense_forward ? dense_forward->source() : ragged_forward->source();
 }
 
 void StampedDirectConv1d::runOn(Stream& run_stream) const {
@@ -430,28 +643,32 @@ void StampedDirectConv1d::runOn(Stream& run_stream) const {
                          c.ragged_batch_size, run_stream);
         return;
     }
-    if (ragged_forward) {
-        const CompiledDirectConv1d& c = *compiled_stage;
-        const RowPartitionRuntime partition =
-            RowPartitionRuntime::fromHostStateCarrier(offsets.value(), c.ragged_batch_size, c.ragged_max_active_values);
-        const uint64_t active_values = partition.requireHostActiveValueCount();
-        if (preactivation.has_value()) {
-            Tensor z = preactivation.value();
-            ragged_forward->runKeeping(input, offsets.value(), operands, y, z, active_values, c.ragged_batch_size, run_stream);
-            return;
-        }
-        if (ragged_forward->scratchBytes() > 0) {
-            const std::optional<Tensor> scratch = workspace.tensorFor(run_stream, "DirectConv1d wide stage");
-            if (!scratch.has_value() || scratch->getArraySizeInBytes() < ragged_forward->scratchBytes()) {
-                throw std::runtime_error("DirectConv1d wide stage has no scratch for its filter by tap.");
-            }
-            ragged_forward->run(input, offsets.value(), filter, operands, y, active_values, c.ragged_batch_size, run_stream, &scratch.value());
-            return;
-        }
-        ragged_forward->run(input, offsets.value(), filter, operands, y, active_values, c.ragged_batch_size, run_stream);
+    if (dense_forward) {
+        dense_forward->run(input, filter, operands, y, input.getDimensions()[0], run_stream);
         return;
     }
-    dense_forward->run(input, filter, operands, y, input.getDimensions()[0], run_stream);
+    const CompiledDirectConv1d& c = *compiled_stage;
+    // A ragged stage's rows are the batch's, published on its offsets; a dense stage's are its N uniform ones.
+    const Tensor& row_offsets = c.ragged() ? offsets.value() : uniform_offsets.value();
+    const uint64_t rows = c.ragged() ? c.ragged_batch_size : uniform_rows;
+    const uint64_t active_values =
+        c.ragged() ? RowPartitionRuntime::fromHostStateCarrier(offsets.value(), c.ragged_batch_size, c.ragged_max_active_values)
+                         .requireHostActiveValueCount()
+                   : uniform_values;
+    if (preactivation.has_value()) {
+        Tensor z = preactivation.value();
+        ragged_forward->runKeeping(input, row_offsets, operands, y, z, active_values, rows, run_stream);
+        return;
+    }
+    if (ragged_forward->scratchBytes() > 0) {
+        const std::optional<Tensor> scratch = workspace.tensorFor(run_stream, "DirectConv1d wide stage");
+        if (!scratch.has_value() || scratch->getArraySizeInBytes() < ragged_forward->scratchBytes()) {
+            throw std::runtime_error("DirectConv1d wide stage has no scratch for its filter by tap.");
+        }
+        ragged_forward->run(input, row_offsets, filter, operands, y, active_values, rows, run_stream, &scratch.value());
+        return;
+    }
+    ragged_forward->run(input, row_offsets, filter, operands, y, active_values, rows, run_stream);
 }
 
 std::optional<uint64_t> StampedDirectConv1d::publishedActiveValues(uint64_t valid_example_count) const noexcept {
@@ -844,9 +1061,54 @@ StampedDirectConv1dBackward::StampedDirectConv1dBackward(std::shared_ptr<const C
 
     const int device = static_cast<int>(gpuNum());
     uint64_t scratch_elements = 0;
-    if (f.ragged()) {
+    if (!f.ragged() && denseBackwardTakesTheDenseKernel(f.kernel_width, static_cast<uint64_t>(f.spatial.stride),
+                                                        static_cast<uint64_t>(f.spatial.dilation),
+                                                        f.spatial.stride == 1 && output_dims[1] == input_dims[1])) {
+        // Dense: the channels-last kernels. Every batch item is active.
+        DirectConv1d::ChannelsLastBackwardSpec spec;
+        spec.forward = channelsLastForwardSpec(f, input_dims, filter_dims, output_dims);
+        spec.input_gradient = c.input_gradient;
+        spec.filter_gradient = c.filter_gradient || c.bias_gradient;
+        spec.filter_gradient_dtype = c.filter_gradient_dtype;
+        spec.bias_gradient_dtype = c.bias_gradient_dtype;
+        spec.forward.max_packet_elements = DirectConv1d::preferredMaxPacketElements(spec);
+        if (const std::optional<uint32_t> pass = denseBackwardPassSteps()) spec.values_per_pass = pass.value();
+        dense_backward = std::make_shared<ChannelsLastDirectConv1dBackward>(spec, device);
+        if (const std::optional<double> multiple = denseBackwardGridMultiple()) {
+            // The share alone: not the blocks an SM the kernel's own rule means to fill.
+            dense_backward->setResidentGridMultiple(multiple.value());
+            dense_backward->setLaunchBlocksPerSm(0);
+        }
+        uniform_rows = input_dims[0];
+        uniform_values = checkedProduct(input_dims[0], input_dims[1], "dense values");
+        scratch_elements = dense_backward->scratchElements(uniform_rows);
+        if (denseLaunchLog()) {
+            const ChannelsLastDirectConv1dBackward::Launch launch = dense_backward->launchFor(uniform_rows);
+            const uint32_t sum_taps = spec.filter_gradient ? DirectConv1d::preferredSumTapsPerGroup(spec) : 0;
+            const std::string sums = sum_taps != 0 ? "memory_by_" + std::to_string(sum_taps) : std::string("held");
+            logDenseLaunch("# conv1d_dense_backward" + denseLaunchShape(spec.forward, uniform_rows) +
+                           " packet=" + std::to_string(dense_backward->packetElements()) + " pass=" + std::to_string(dense_backward->valuesPerPass()) +
+                           " sums=" + sums +
+                           " warm_up=" + std::to_string(dense_backward->warmUpSteps()) + " lead=" + std::to_string(dense_backward->leadSteps()) + " lane_slots=" + std::to_string(dense_backward->laneSlots()) +
+                           " lanes_a_sum=" + std::to_string(dense_backward->lanesPerSum()) +
+                           " registers=" + std::to_string(dense_backward->registersPerThread()) +
+                           " blocks_an_sm=" + std::to_string(dense_backward->blocksPerSm()) + " sms=" + std::to_string(dense_backward->smCount()) +
+                           " meant_an_sm=" + std::to_string(dense_backward->launchBlocksPerSm()) +
+                           " lane=" + std::to_string(launch.values_per_lane) + " lanes=" + std::to_string(launch.lanes) +
+                           " blocks=" + std::to_string(launch.grid_blocks) + " sets=" + std::to_string(dense_backward->sumSets(uniform_rows)));
+        }
+    } else {
         DirectConv1d::RaggedBackwardSpec spec;
         spec.forward = raggedForwardSpec(f);
+        if (!f.ragged()) {
+            // Dense: N uniform rows on the ragged depthwise kernels (outputDims has checked the shapes).
+            UniformRows rows = uniformRows(input_dims, this->filter.getPlacement(), stream);
+            uniform_rows = rows.rows;
+            uniform_values = rows.values;
+            uniform_offsets = rows.offsets;
+            spec.forward.channels = filter_dims[0];
+            spec.forward.offsets_dtype = rows.offsets.getDataType();
+        }
         spec.input_gradient = c.input_gradient;
         spec.filter_gradient = c.filter_gradient || c.bias_gradient;
         spec.filter_gradient_dtype = c.filter_gradient_dtype;
@@ -860,17 +1122,7 @@ StampedDirectConv1dBackward::StampedDirectConv1dBackward(std::shared_ptr<const C
             spec.forward.taps == DirectConv1d::Taps::WINDOW ? DirectConv1d::preferredValuesPerStep(spec) : 1;
         ragged_backward = std::make_shared<RaggedDirectConv1dBackward>(spec, device);
         // A wide backward's scratch holds dZ: sized by the most values the partition has.
-        scratch_elements = ragged_backward->maxScratchElements(f.ragged_max_active_values);
-    } else {
-        DirectConv1d::DenseBackwardSpec spec;
-        spec.forward = denseForwardSpec(f, input_dims, filter_dims, output_dims);
-        spec.input_gradient = c.input_gradient;
-        spec.filter_gradient = c.filter_gradient || c.bias_gradient;
-        spec.filter_gradient_dtype = c.filter_gradient_dtype;
-        spec.bias_gradient_dtype = c.bias_gradient_dtype;
-        spec.neighbors = DirectConv1d::preferredNeighbors(spec);
-        dense_backward = std::make_shared<DenseDirectConv1dBackward>(spec, device);
-        scratch_elements = dense_backward->maxScratchElements();
+        scratch_elements = ragged_backward->maxScratchElements(f.ragged() ? f.ragged_max_active_values : uniform_values);
     }
     if (scratch_elements > 0) {
         workspace = StageScratch::privateBuffer(this->filter.getPlacement(),
@@ -1000,7 +1252,8 @@ void StampedDirectConv1dBackward::stampMix() {
 const std::string& StampedDirectConv1dBackward::kernelSource() const {
     if (mix_backward) return mix_backward->kernelSource();
     if (ragged_unfold) return ragged_unfold->source();
-    return ragged_backward ? ragged_backward->source() : dense_backward->source();
+    if (dense_backward) return dense_backward->source();
+    return ragged_backward->source();
 }
 
 void StampedDirectConv1dBackward::zeroParameterGradients(Stream& run_stream) const {
@@ -1020,11 +1273,13 @@ void StampedDirectConv1dBackward::runOn(Stream& run_stream) const {
     Tensor dx = input_grad.has_value() ? input_grad.value() : input_grad_unused.value_or(Tensor());
     Tensor dw = filter_grad.has_value() ? filter_grad.value() : filter_grad_unused.value_or(Tensor());
     Tensor dbias = bias_grad.value_or(Tensor());
+    // A ragged stage's rows are the batch's, published on its offsets; a dense stage's are its N uniform ones.
     const uint64_t active = c.ragged() ? RowPartitionRuntime::fromHostStateCarrier(offsets.value(),
                                                                                     c.forward.ragged_batch_size,
                                                                                     c.forward.ragged_max_active_values)
                                              .requireHostActiveValueCount()
-                                       : input.getDimensions()[0];
+                                       : uniform_values;
+    const uint64_t rows = c.ragged() ? c.forward.ragged_batch_size : uniform_rows;
     if (active == 0) {
         zeroParameterGradients(run_stream);
         return;
@@ -1039,9 +1294,9 @@ void StampedDirectConv1dBackward::runOn(Stream& run_stream) const {
                           c.forward.ragged_batch_size, run_stream);
         return;
     }
-    const uint64_t scratch_elements = ragged_unfold     ? ragged_unfold->scratchElements(active)
-                                      : ragged_backward ? ragged_backward->scratchElements(active)
-                                                        : dense_backward->scratchElements(active);
+    const uint64_t scratch_elements = ragged_unfold    ? ragged_unfold->scratchElements(active)
+                                      : dense_backward ? dense_backward->scratchElements(rows)
+                                                       : ragged_backward->scratchElements(active);
     Tensor scratch;
     if (scratch_elements > 0) {
         const std::optional<Tensor> buffer = workspace.tensorFor(run_stream, "DirectConv1d backward");
@@ -1053,11 +1308,11 @@ void StampedDirectConv1dBackward::runOn(Stream& run_stream) const {
     if (ragged_unfold) {
         ragged_unfold->run(input, grad_output, offsets.value(), operands, dx, dbias, scratch, active, c.forward.ragged_batch_size,
                            run_stream);
-    } else if (ragged_backward) {
-        ragged_backward->run(input, grad_output, offsets.value(), filter, operands, dx, dw, dbias, scratch, active,
-                             c.forward.ragged_batch_size, run_stream);
+    } else if (dense_backward) {
+        dense_backward->run(input, grad_output, filter, operands, dx, dw, dbias, scratch, rows, run_stream);
     } else {
-        dense_backward->run(input, grad_output, filter, operands, dx, dw, dbias, scratch, active, run_stream);
+        ragged_backward->run(input, grad_output, c.ragged() ? offsets.value() : uniform_offsets.value(), filter, operands, dx, dw, dbias,
+                             scratch, active, rows, run_stream);
     }
 }
 

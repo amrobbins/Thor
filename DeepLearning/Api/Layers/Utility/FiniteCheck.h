@@ -21,7 +21,6 @@ class FiniteCheck : public Layer {
 
     std::shared_ptr<Layer> clone() const override { return std::make_shared<FiniteCheck>(*this); }
     std::string getLayerType() const override { return "FiniteCheck"; }
-    std::string getLayerVersion() const override { return "1.1.0"; }
 
     nlohmann::json architectureJson() const override;
     static void deserialize(const nlohmann::json &j, Network *network);
@@ -44,7 +43,7 @@ class FiniteCheck : public Layer {
     int getConnectionType(Tensor connectingTensor) const override;
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getOffsets())
+        if (raggedFeatureInput.has_value() && inputTensor == raggedFeatureInput->getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

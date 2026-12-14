@@ -34,7 +34,7 @@ class RaggedCustomLoss : public Loss {
     [[nodiscard]] const std::vector<RaggedTensor>& getRaggedSecondaryInputs() const { return raggedSecondaryInputs; }
 
     std::vector<Tensor> getLossInputTensors() const override {
-        std::vector<Tensor> inputs{raggedPredictions.getValues(), raggedLabels.getValues(), raggedPredictions.getOffsets()};
+        std::vector<Tensor> inputs{raggedPredictions.getValues(), raggedLabels.getValues(), raggedPredictions.getRowPartitionToken()};
         for (const RaggedTensor& secondary : raggedSecondaryInputs)
             inputs.push_back(secondary.getValues());
         if (raggedExampleWeights.has_value())
@@ -44,7 +44,7 @@ class RaggedCustomLoss : public Loss {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (raggedPredictions.isInitialized() && inputTensor == raggedPredictions.getOffsets())
+        if (raggedPredictions.isInitialized() && inputTensor == raggedPredictions.getRowPartitionToken())
             return ThorImplementation::kRaggedCustomLossPartitionRequirement;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }
@@ -69,10 +69,11 @@ class RaggedCustomLoss : public Loss {
 
    private:
     RaggedCustomLoss(ThorImplementation::DynamicExpression lossExpression,
-                     ThorImplementation::DynamicExpression gradientExpression);
+                     std::optional<ThorImplementation::DynamicExpression> gradientExpression);
 
     ThorImplementation::DynamicExpression lossExpression;
-    ThorImplementation::DynamicExpression gradientExpression;
+    // Supplied gradients; nullopt when they are derived by autodiff from the loss expression.
+    std::optional<ThorImplementation::DynamicExpression> gradientExpression;
     RaggedTensor raggedPredictions;
     RaggedTensor raggedLabels;
     RaggedTensor raggedRawLoss;
@@ -81,10 +82,8 @@ class RaggedCustomLoss : public Loss {
     std::string predictionsName = "predictions";
     std::string labelsName = "labels";
     std::string lossName = "loss";
-    std::string gradientName = "predictions_grad";
     std::string exampleWeightsName = "example_weights";
     std::vector<std::string> secondaryInputNames;
-    std::vector<std::string> secondaryGradientNames;
 
     friend class Builder;
 };
@@ -101,6 +100,9 @@ class RaggedCustomLoss::Builder {
         _lossExpression = std::move(expression);
         return *this;
     }
+    // Optional: replaces the gradients autodiff derives from the loss expression. It computes d loss / d input for
+    // predictions and each secondary input as the outputs `<input>_grad`, without the loss weight or loss scaling, which
+    // Thor applies.
     Builder& gradientExpression(ThorImplementation::DynamicExpression expression) {
         THOR_THROW_IF_FALSE(!_gradientExpression.has_value());
         _gradientExpression = std::move(expression);
@@ -116,10 +118,10 @@ class RaggedCustomLoss::Builder {
         _labels = std::move(labels);
         return *this;
     }
-    Builder& secondaryInput(RaggedTensor input, std::string name, std::string gradientName) {
+    // A differentiable input besides predictions, on the same partition: the loss back-propagates `<name>_grad`.
+    Builder& secondaryInput(RaggedTensor input, std::string name) {
         _secondaryInputs.push_back(std::move(input));
         _secondaryInputNames.push_back(std::move(name));
-        _secondaryGradientNames.push_back(std::move(gradientName));
         return *this;
     }
     Builder& exampleWeights(RaggedTensor exampleWeights) {
@@ -137,10 +139,6 @@ class RaggedCustomLoss::Builder {
     }
     Builder& lossName(std::string name) {
         _lossName = std::move(name);
-        return *this;
-    }
-    Builder& gradientName(std::string name) {
-        _gradientName = std::move(name);
         return *this;
     }
     Builder& exampleWeightsName(std::string name) {
@@ -172,10 +170,8 @@ class RaggedCustomLoss::Builder {
     std::string _predictionsName = "predictions";
     std::string _labelsName = "labels";
     std::string _lossName = "loss";
-    std::string _gradientName = "predictions_grad";
     std::string _exampleWeightsName = "example_weights";
     std::vector<std::string> _secondaryInputNames;
-    std::vector<std::string> _secondaryGradientNames;
     std::optional<DataType> _lossDataType;
     std::optional<float> _lossWeight;
 };

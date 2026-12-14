@@ -26,6 +26,7 @@ class TripletLoss : public Loss {
     Tensor getPositive() const { return positiveTensor; }
     Tensor getNegative() const { return negativeTensor; }
     Tensor getPredictions() const override { return anchorTensor; }
+    bool hasLabels() const override { return false; }
     Tensor getLabels() const override { throw std::runtime_error("TripletLoss does not have labels."); }
     std::optional<Tensor> getFeatureInput() const override { return anchorTensor; }
     std::vector<Tensor> getLossInputTensors() const override { return {anchorTensor, positiveTensor, negativeTensor}; }

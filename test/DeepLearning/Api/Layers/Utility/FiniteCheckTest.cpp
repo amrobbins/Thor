@@ -128,7 +128,7 @@ TEST(UtilityApiLayers, RaggedFiniteCheckPreservesExactPartitionAndSerializes) {
     ASSERT_TRUE(finiteCheck.getRaggedFeatureInput().has_value());
     ASSERT_TRUE(finiteCheck.getRaggedFeatureOutput().has_value());
     const RaggedTensor output = finiteCheck.getRaggedFeatureOutput().value();
-    EXPECT_EQ(output.getOffsets(), input.getOffsets());
+    EXPECT_EQ(output.getRowPartitionToken(), input.getRowPartitionToken());
     EXPECT_EQ(output.getValuesDimensions(), input.getValuesDimensions());
     EXPECT_TRUE(output.sharesPartitionWith(input));
     ASSERT_TRUE(output.hasMaxValuesPerRow());
@@ -137,9 +137,7 @@ TEST(UtilityApiLayers, RaggedFiniteCheckPreservesExactPartitionAndSerializes) {
     EXPECT_NE(output.getValues(), values);
 
     const json architecture = finiteCheck.architectureJson();
-    // Canonical ragged FiniteCheck records use 1.2.0; the historical
-    // 1.1.0 input grammar is exercised separately.
-    EXPECT_EQ(architecture.at("version").get<string>(), "1.2.0");
+    EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     EXPECT_EQ(architecture.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(), offsets.getId());
     EXPECT_EQ(architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), offsets.getId());
@@ -148,8 +146,8 @@ TEST(UtilityApiLayers, RaggedFiniteCheckPreservesExactPartitionAndSerializes) {
     ASSERT_NE(cloned, nullptr);
     ASSERT_TRUE(cloned->getRaggedFeatureInput().has_value());
     ASSERT_TRUE(cloned->getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(cloned->getRaggedFeatureInput()->getOffsets(), input.getOffsets());
-    EXPECT_EQ(cloned->getRaggedFeatureOutput()->getOffsets(), input.getOffsets());
+    EXPECT_EQ(cloned->getRaggedFeatureInput()->getRowPartitionToken(), input.getRowPartitionToken());
+    EXPECT_EQ(cloned->getRaggedFeatureOutput()->getRowPartitionToken(), input.getRowPartitionToken());
 }
 
 TEST(UtilityApiLayers, LogicalFiniteCheckSerializesSemanticGeometryAndRejectsMismatches) {
@@ -185,7 +183,7 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSerializesSemanticGeometryAndRejectsMis
               ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT);
 
     const json architecture = finiteCheck.architectureJson();
-    EXPECT_EQ(architecture.at("version").get<string>(), "1.2.0");
+    EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     EXPECT_EQ(architecture.at("tensor_label").get<string>(), "neutral_tokens");
     EXPECT_TRUE(architecture.at("enabled").get<bool>());
@@ -212,13 +210,9 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSerializesSemanticGeometryAndRejectsMis
     EXPECT_EQ(outputJson.at("values").at("id").get<uint64_t>(),
               architecture.at("feature_output").at("id").get<uint64_t>());
 
-    // The older 1.1 layer grammar and its optional archived reference markers
-    // remain loadable. Neither selects a different runtime geometry.
-    json historicalGrammar = architecture;
-    historicalGrammar["version"] = "1.1.0";
-    historicalGrammar["ragged_feature_input"]["geometry_mode"] = "placement_neutral";
-    historicalGrammar["ragged_feature_output"]["geometry_mode"] = "placement_neutral";
-    EXPECT_NO_THROW(FiniteCheck::deserialize(historicalGrammar, &neutralNetwork));
+    json otherVersion = architecture;
+    otherVersion["version"] = "1.1.0";
+    EXPECT_THROW(FiniteCheck::deserialize(otherVersion, &neutralNetwork), runtime_error);
 
     json neutralAsDense = architecture;
     neutralAsDense["use_ragged"] = false;
@@ -232,11 +226,10 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSerializesSemanticGeometryAndRejectsMis
     wrongOutputValues["ragged_feature_output"]["values"]["id"] = input.getValues().getId();
     EXPECT_THROW(FiniteCheck::deserialize(wrongOutputValues, &neutralNetwork), runtime_error);
 
-    // An unrecognized historical marker remains malformed, even though the
-    // accepted marker is ignored for model construction.
-    json invalidArchivedMarker = historicalGrammar;
-    invalidArchivedMarker["ragged_feature_input"]["geometry_mode"] = "fixed";
-    EXPECT_THROW(FiniteCheck::deserialize(invalidArchivedMarker, &neutralNetwork), runtime_error);
+    // Only the 1.0.0 ragged reference is read; the obsolete geometry_mode marker is not.
+    json obsoleteMarker = architecture;
+    obsoleteMarker["ragged_feature_input"]["geometry_mode"] = "placement_neutral";
+    EXPECT_THROW(FiniteCheck::deserialize(obsoleteMarker, &neutralNetwork), runtime_error);
 }
 
 TEST(UtilityApiLayers, LogicalFiniteCheckSaveLoadReplacesRuntimeConfigurationPerBatch) {
@@ -282,7 +275,7 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSaveLoadReplacesRuntimeConfigurationPer
         savedPartitionOriginalId = input.getRowPartitionToken().getOriginalId();
         savedOutputOriginalId = finiteCheck.getFeatureOutput()->getOriginalId();
         const json layerJson = finiteCheck.architectureJson();
-        EXPECT_EQ(layerJson.at("version").get<string>(), "1.2.0");
+        EXPECT_EQ(layerJson.at("version").get<string>(), "1.0.0");
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("batch_size"));
         EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("max_total_values"));
         network.save(archive.string(), true);
@@ -363,10 +356,8 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSaveLoadReplacesRuntimeConfigurationPer
         EXPECT_FALSE(loadedFiniteCheck->outputTensorDimensionsIncludeBatch(loadedFiniteCheck->getFeatureOutput().value()));
 
         const json architectureBeforePlacement = loaded.architectureJson();
-        vector<Event> initDoneEvents;
-        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, initDoneEvents, true);
+        shared_ptr<PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
 
         auto& stamped = placed->getStampedNetwork(0);
         const auto requirements = stamped.getExternalRowPartitionRequirementsForTest(loadedInput.getRowPartitionId());
@@ -419,10 +410,8 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSaveLoadReplacesRuntimeConfigurationPer
         Network failing(networkName);
         ASSERT_NO_THROW(failing.load(archive.string()));
         const RaggedTensor failingInput = failing.getExternalRaggedNetworkInputs().front().raggedTensor;
-        vector<Event> initDoneEvents;
-        shared_ptr<PlacedNetwork> failingPlaced = failing.place(2, initDoneEvents, true);
+        shared_ptr<PlacedNetwork> failingPlaced = failing.place(2, true);
         ASSERT_NE(failingPlaced, nullptr);
-        for (Event& event : initDoneEvents) event.synchronize();
         EXPECT_THROW((void)failingPlaced->inferLogical(makeBatch(failingInput, 2, true)), runtime_error);
     } catch (...) {
         filesystem::remove_all(archive);
@@ -431,7 +420,7 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSaveLoadReplacesRuntimeConfigurationPer
     filesystem::remove_all(archive);
 }
 
-TEST(UtilityApiLayers, FiniteCheckDenseAndHistoricalRaggedGrammarReconstructLogical) {
+TEST(UtilityApiLayers, FiniteCheckDenseAndRaggedSaveLoadReconstructLogical) {
     const auto nonce = chrono::steady_clock::now().time_since_epoch().count();
 
     const string denseName = "finite_check_dense_compatibility";
@@ -458,7 +447,7 @@ TEST(UtilityApiLayers, FiniteCheckDenseAndHistoricalRaggedGrammarReconstructLogi
             .dataType(DataType::FP32)
             .build();
         const json serialized = finiteCheck.architectureJson();
-        EXPECT_EQ(serialized.at("version").get<string>(), "1.1.0");
+        EXPECT_EQ(serialized.at("version").get<string>(), "1.0.0");
         EXPECT_FALSE(serialized.at("use_ragged").get<bool>());
         network.save(denseArchive.string(), true);
     }
@@ -468,9 +457,9 @@ TEST(UtilityApiLayers, FiniteCheckDenseAndHistoricalRaggedGrammarReconstructLogi
     }
     filesystem::remove_all(denseArchive);
 
-    const string raggedName = "finite_check_historical_ragged_compatibility";
+    const string raggedName = "finite_check_ragged_save_load";
     const filesystem::path raggedArchive = filesystem::temp_directory_path() /
-                                           ("thor_finite_check_historical_ragged_" + to_string(nonce));
+                                           ("thor_finite_check_ragged_" + to_string(nonce));
     filesystem::remove_all(raggedArchive);
     Network network(raggedName);
     RaggedTensor input = RaggedNetworkInput::Builder()
@@ -483,41 +472,7 @@ TEST(UtilityApiLayers, FiniteCheckDenseAndHistoricalRaggedGrammarReconstructLogi
     (void)RaggedNetworkOutput::Builder().network(network).name("output")
         .inputTensor(finiteCheck.getRaggedFeatureOutput().value()).build();
 
-    json oldArtifact = network.architectureJson();
-    uint32_t migrated = 0;
-    for (auto& layerJson : oldArtifact.at("layers")) {
-        if (layerJson.at("layer_type") == "finite_check") {
-            layerJson["version"] = "1.1.0";
-            for (const char* key : {"ragged_feature_input", "ragged_feature_output"}) {
-                auto& ref = layerJson.at(key);
-                ref.erase("layer_ragged_reference_version");
-                ref.erase("geometry_mode");
-                ref.erase("max_values_per_row");
-                ref["batch_size"] = 19;
-                ref["max_total_values"] = 912;
-                ref["values"]["dimensions"][0] = 12;
-                ref["offsets"]["dimensions"][0] = 4;
-            }
-            layerJson["feature_input"]["dimensions"][0] = 12;
-            layerJson["feature_output"]["dimensions"][0] = 12;
-            ++migrated;
-        } else if (layerJson.at("layer_type") == "network_input") {
-            const string name = layerJson.at("name").get<string>();
-            if (name != "history.values" && name != "__thor_row_partition.history") continue;
-            const uint64_t leading = name == "history.values" ? 12 : 4;
-            layerJson["dimensions"][0] = leading;
-            for (const char* key : {"feature_input", "feature_output"})
-                layerJson[key]["dimensions"][0] = leading;
-        }
-    }
-    ASSERT_EQ(migrated, 1u);
-    const string encoded = oldArtifact.dump(4);
-    const ThorImplementation::TensorPlacement cpu(ThorImplementation::TensorPlacement::MemDevices::CPU);
-    ThorImplementation::Tensor bytes(cpu, ThorImplementation::TensorDescriptor(DataType::UINT8, {encoded.size()}));
-    std::memcpy(bytes.getMemPtr<void>(), encoded.data(), encoded.size());
-    thor_file::TarWriter writer(raggedName);
-    writer.addArchiveFile(raggedName + ".thor.json", bytes);
-    writer.createArchive(raggedArchive, true);
+    network.save(raggedArchive.string(), true);
 
     for (uint32_t b : {2u, 7u}) {
         Network loaded(raggedName);
@@ -535,11 +490,9 @@ TEST(UtilityApiLayers, FiniteCheckDenseAndHistoricalRaggedGrammarReconstructLogi
         EXPECT_EQ(values.getOffsetsDimensions(), (vector<uint64_t>{1}));
         EXPECT_EQ(values.getDescriptorForPlacement(b).getValuesDimensions(),
                   (vector<uint64_t>{b * 4, 2}));
-        EXPECT_EQ(loadedFiniteCheck->architectureJson().at("version").get<string>(), "1.2.0");
-        vector<Event> events;
-        auto placed = loaded.place(b, events, true);
+        EXPECT_EQ(loadedFiniteCheck->architectureJson().at("version").get<string>(), "1.0.0");
+        auto placed = loaded.place(b, true);
         ASSERT_NE(placed, nullptr);
-        for (Event& event : events) event.synchronize();
     }
     filesystem::remove_all(raggedArchive);
 }

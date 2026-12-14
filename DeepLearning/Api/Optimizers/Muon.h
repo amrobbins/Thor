@@ -51,8 +51,7 @@ class Muon : public Optimizer {
                              std::string filenamePrefix,
                              bool saveOptimizerState) const override;
     static std::shared_ptr<Optimizer> deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader,
-                                                  const nlohmann::json& j,
-                                                  Network* network);
+                                                  const nlohmann::json& j);
 
     nlohmann::json architectureJson() const override;
 
@@ -72,8 +71,8 @@ class Muon : public Optimizer {
     ThorImplementation::NewtonSchulzOrthogonalizationOptions orthogonalizationOptions;
     std::shared_ptr<Optimizer> fallbackOptimizer;
 
-    std::shared_ptr<thor_file::TarReader> archiveReader = nullptr;
-    std::optional<std::string> momentumFile;
+    // Which optimizer's state a loaded Muon was saved with ("muon" or "fallback"), until its first placement checks it.
+    std::optional<std::string> savedSelectedOptimizer;
 };
 
 class Muon::Builder : public OptimizerStateDataTypeOption<Muon::Builder> {

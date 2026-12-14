@@ -270,43 +270,26 @@ class RaggedSplit : public MultiConnectionLayer {
     // The active packed values only: the input and every piece forward, every gradient and the input's backward.
     uint64_t logicalByteCountForward(uint64_t validExampleCount) override {
         const std::optional<uint64_t> activeRows = logicalActiveRows(validExampleCount);
-        if (!activeRows.has_value()) return 0;
-        try {
-            if (!featureInputs[kValuesInput].has_value()) return 0;
-            std::optional<uint64_t> bytes = logicalBytesForActiveRows(featureInputs[kValuesInput].value(), *activeRows);
-            if (!bytes.has_value()) return 0;
-            for (const std::optional<Tensor> &output : featureOutputs) {
-                if (!output.has_value()) return 0;
-                const std::optional<uint64_t> outputBytes = logicalBytesForActiveRows(output.value(), *activeRows);
-                if (!outputBytes.has_value()) return 0;
-                bytes = checkedLogicalByteAdd(*bytes, *outputBytes, "RaggedSplit forward output");
-            }
-            return *bytes;
-        } catch (...) {
-            // Logical-work telemetry is best-effort and must not fail submitted model work.
-            return 0;
+        if (!activeRows.has_value() || !featureInputs[kValuesInput].has_value()) return 0;
+        std::optional<uint64_t> bytes = logicalActiveRowBytes(featureInputs[kValuesInput].value(), *activeRows);
+        for (const std::optional<Tensor> &output : featureOutputs) {
+            if (!output.has_value()) return 0;
+            bytes = logicalSum({bytes, logicalActiveRowBytes(output.value(), *activeRows)});
         }
+        return bytes.value_or(0);
     }
 
     uint64_t logicalByteCountBackward(uint64_t validExampleCount) override {
         const std::optional<uint64_t> activeRows = logicalActiveRows(validExampleCount);
-        if (!activeRows.has_value()) return 0;
-        try {
-            if (!errorOutputs[kValuesInput].has_value()) return 0;
-            std::optional<uint64_t> bytes = logicalBytesForActiveRows(errorOutputs[kValuesInput].value(), *activeRows);
-            if (!bytes.has_value()) return 0;
-            // A piece without a gradient is written as zeros and reads nothing.
-            for (uint32_t i = 0; i < featureOutputs.size(); ++i) {
-                if (!featureOutputs[i].has_value()) return 0;
-                if (!errorInputs[i].has_value()) continue;
-                const std::optional<uint64_t> sourceBytes = logicalBytesForActiveRows(*errorInputs[i], *activeRows);
-                if (!sourceBytes.has_value()) return 0;
-                bytes = checkedLogicalByteAdd(*bytes, *sourceBytes, "RaggedSplit backward input");
-            }
-            return *bytes;
-        } catch (...) {
-            return 0;
+        if (!activeRows.has_value() || !errorOutputs[kValuesInput].has_value()) return 0;
+        std::optional<uint64_t> bytes = logicalActiveRowBytes(errorOutputs[kValuesInput].value(), *activeRows);
+        // A piece without a gradient is written as zeros and reads nothing.
+        for (uint32_t i = 0; i < featureOutputs.size(); ++i) {
+            if (!featureOutputs[i].has_value()) return 0;
+            if (!errorInputs[i].has_value()) continue;
+            bytes = logicalSum({bytes, logicalActiveRowBytes(*errorInputs[i], *activeRows)});
         }
+        return bytes.value_or(0);
     }
 
    private:
@@ -343,46 +326,10 @@ class RaggedSplit : public MultiConnectionLayer {
         return activeRows;
     }
 
-    [[nodiscard]] std::optional<uint64_t> logicalActiveRows(uint64_t validExampleCount) const noexcept {
-        try {
-            if (!featureInputs[kValuesInput].has_value() || !featureInputs[kPartitionInput].has_value()) return std::nullopt;
-            const Tensor &carrier = featureInputs[kPartitionInput].value();
-            const uint64_t capacity = featureInputs[kValuesInput]->getDimensions()[0];
-            std::optional<uint64_t> active;
-            if (validExampleCount == 0) {
-                active = RowPartitionRuntime::getPublishedHostActiveValueCountIfAvailable(carrier);
-            } else {
-                if (validExampleCount > batchSize) return std::nullopt;
-                active = RowPartitionRuntime::getPublishedHostOffsetIfAvailable(carrier, validExampleCount);
-            }
-            if (!active.has_value() || *active > capacity) return std::nullopt;
-            return active;
-        } catch (...) {
-            return std::nullopt;
-        }
-    }
-
-    [[nodiscard]] static std::optional<uint64_t> logicalBytesForActiveRows(const Tensor &tensor, uint64_t activeRows) noexcept {
-        try {
-            return logicalBytesForActiveRows(tensor.getDescriptor(), activeRows);
-        } catch (...) {
-            return std::nullopt;
-        }
-    }
-
-    [[nodiscard]] static std::optional<uint64_t> logicalBytesForActiveRows(const TensorDescriptor &descriptor,
-                                                                           uint64_t activeRows) noexcept {
-        try {
-            const std::vector<uint64_t> dimensions = descriptor.getDimensions();
-            if (dimensions.empty() || dimensions[0] == 0 || activeRows > dimensions[0]) return std::nullopt;
-            const uint64_t totalBytes = descriptor.getArraySizeInBytes();
-            if (totalBytes % dimensions[0] != 0) return std::nullopt;
-            const uint64_t bytesPerRow = totalBytes / dimensions[0];
-            if (bytesPerRow != 0 && activeRows > std::numeric_limits<uint64_t>::max() / bytesPerRow) return std::nullopt;
-            return activeRows * bytesPerRow;
-        } catch (...) {
-            return std::nullopt;
-        }
+    [[nodiscard]] std::optional<uint64_t> logicalActiveRows(uint64_t validExampleCount) const {
+        if (!featureInputs[kValuesInput].has_value() || !featureInputs[kPartitionInput].has_value()) return std::nullopt;
+        return logicalPublishedActiveValues(
+            featureInputs[kPartitionInput].value(), featureInputs[kValuesInput]->getDimensions()[0], validExampleCount);
     }
 
     unsigned int axis;

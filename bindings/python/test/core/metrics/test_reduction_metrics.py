@@ -105,7 +105,7 @@ def test_weighted_mean_rejects_wrong_arity():
         thor.metrics.WeightedMean(net, values, weights, weights)
 
 
-def _r10l_ragged_values(network, name, dtype=thor.DataType.fp32, offsets_dtype=thor.DataType.uint32):
+def _ragged_values(network, name, dtype=thor.DataType.fp32, offsets_dtype=thor.DataType.uint32):
     return thor.layers.RaggedNetworkInput(
         network,
         name,
@@ -118,9 +118,9 @@ def _r10l_ragged_values(network, name, dtype=thor.DataType.fp32, offsets_dtype=t
 
 @pytest.mark.parametrize("metric_type", [thor.metrics.Sum, thor.metrics.Mean])
 @pytest.mark.parametrize("offsets_dtype", [thor.DataType.uint32, thor.DataType.uint64])
-def test_r10l_sum_and_mean_construct_from_ragged_values(metric_type, offsets_dtype):
+def test_sum_and_mean_construct_from_ragged_values(metric_type, offsets_dtype):
     net = thor.Network(f"r10l_{metric_type.__name__}_{offsets_dtype}")
-    values = _r10l_ragged_values(net, "values", thor.DataType.fp16, offsets_dtype)
+    values = _ragged_values(net, "values", thor.DataType.fp16, offsets_dtype)
 
     metric = metric_type(net, values)
 
@@ -138,9 +138,9 @@ def test_r10l_sum_and_mean_construct_from_ragged_values(metric_type, offsets_dty
     (thor.metrics.Max, thor.MetricAggregation.MAX),
 ])
 @pytest.mark.parametrize("offsets_dtype", [thor.DataType.uint32, thor.DataType.uint64])
-def test_r10m_min_and_max_construct_from_ragged_values(metric_type, aggregation, offsets_dtype):
+def test_min_and_max_construct_from_ragged_values(metric_type, aggregation, offsets_dtype):
     net = thor.Network(f"r10m_{metric_type.__name__}_{offsets_dtype}")
-    values = _r10l_ragged_values(net, "values", thor.DataType.fp16, offsets_dtype)
+    values = _ragged_values(net, "values", thor.DataType.fp16, offsets_dtype)
 
     metric = metric_type(net, values)
 
@@ -155,7 +155,7 @@ def test_r10m_min_and_max_construct_from_ragged_values(metric_type, aggregation,
     (thor.DataType.uint32, np.uint32),
     (thor.DataType.uint64, np.uint64),
 ])
-def test_r10l_ragged_sum_and_mean_ignore_inactive_capacity_and_handle_empty_rows(offsets_dtype, np_offsets_dtype):
+def test_ragged_sum_and_mean_ignore_inactive_capacity_and_handle_empty_rows(offsets_dtype, np_offsets_dtype):
     batch_size = 4
     capacity = batch_size * 4
     net = thor.Network(f"r10l_execute_{offsets_dtype}")
@@ -194,10 +194,10 @@ def test_r10l_ragged_sum_and_mean_ignore_inactive_capacity_and_handle_empty_rows
 
 
 @pytest.mark.cuda
-def test_r10l_ragged_sum_and_mean_all_empty_batch_report_zero():
+def test_ragged_sum_and_mean_all_empty_batch_report_zero():
     batch_size = 3
     capacity = batch_size * 4
-    net = thor.Network("r10l_all_empty")
+    net = thor.Network("ragged_all_empty")
     values = thor.layers.RaggedNetworkInput(
         net, "values", thor.DataType.fp32, [3],
         max_values_per_row=4,
@@ -224,7 +224,7 @@ def test_r10l_ragged_sum_and_mean_all_empty_batch_report_zero():
     (thor.DataType.uint32, np.uint32),
     (thor.DataType.uint64, np.uint64),
 ])
-def test_r10m_ragged_min_max_ignore_empty_rows_inactive_capacity_and_partial_tail(offsets_dtype, np_offsets_dtype):
+def test_ragged_min_max_ignore_empty_rows_inactive_capacity_and_partial_tail(offsets_dtype, np_offsets_dtype):
     batch_size = 4
     capacity = batch_size * 4
     net = thor.Network(f"r10m_execute_{offsets_dtype}")
@@ -260,10 +260,10 @@ def test_r10m_ragged_min_max_ignore_empty_rows_inactive_capacity_and_partial_tai
 
 
 @pytest.mark.cuda
-def test_r10m_ragged_min_max_all_empty_have_concrete_graph_output():
+def test_ragged_min_max_all_empty_have_concrete_graph_output():
     batch_size = 3
     capacity = batch_size * 4
-    net = thor.Network("r10m_all_empty")
+    net = thor.Network("ragged_extrema_all_empty")
     values = thor.layers.RaggedNetworkInput(
         net, "values", thor.DataType.fp32, [3],
         max_values_per_row=4,
@@ -281,13 +281,13 @@ def test_r10m_ragged_min_max_all_empty_have_concrete_graph_output():
         max_values_per_row=4,
     )
     outputs = placed.infer({"values": physical})
-    # R10M's aggregation metadata, not this concrete graph scalar, determines
+    # The extrema's aggregation metadata, not this concrete graph scalar, determines
     # whether an extrema batch contributes to an epoch statistic.
     assert float(outputs["minimum"].numpy().reshape(-1)[0]) == pytest.approx(0.0)
     assert float(outputs["maximum"].numpy().reshape(-1)[0]) == pytest.approx(0.0)
 
 
-def _r10n_ragged_weighted_mean_inputs(network, offsets_dtype=thor.DataType.uint32):
+def _ragged_weighted_mean_inputs(network, offsets_dtype=thor.DataType.uint32):
     values = thor.layers.RaggedNetworkInput(
         network,
         "values",
@@ -307,9 +307,9 @@ def _r10n_ragged_weighted_mean_inputs(network, offsets_dtype=thor.DataType.uint3
 
 
 @pytest.mark.parametrize("offsets_dtype", [thor.DataType.uint32, thor.DataType.uint64])
-def test_r10n_weighted_mean_constructs_from_same_partition_ragged_values_and_weights(offsets_dtype):
+def test_weighted_mean_constructs_from_same_partition_ragged_values_and_weights(offsets_dtype):
     net = thor.Network(f"r10n_api_{offsets_dtype}")
-    values, weights = _r10n_ragged_weighted_mean_inputs(net, offsets_dtype)
+    values, weights = _ragged_weighted_mean_inputs(net, offsets_dtype)
 
     metric = thor.metrics.WeightedMean(net, values, weights)
 
@@ -321,9 +321,9 @@ def test_r10n_weighted_mean_constructs_from_same_partition_ragged_values_and_wei
     assert metric.get_metric().get_data_type() == thor.DataType.fp32
 
 
-def test_r10n_weighted_mean_rejects_different_ragged_partitions():
-    net = thor.Network("r10n_partition_reject")
-    values, _ = _r10n_ragged_weighted_mean_inputs(net)
+def test_weighted_mean_rejects_different_ragged_partitions():
+    net = thor.Network("ragged_partition_reject")
+    values, _ = _ragged_weighted_mean_inputs(net)
     different_weights = thor.layers.RaggedNetworkInput(
         net,
         "different_weights",
@@ -341,9 +341,9 @@ def test_r10n_weighted_mean_rejects_different_ragged_partitions():
     (thor.DataType.uint32, np.uint32),
     (thor.DataType.uint64, np.uint64),
 ])
-def test_r10n_ragged_weighted_mean_uses_only_active_values_and_weights(offsets_dtype, np_offsets_dtype):
+def test_ragged_weighted_mean_uses_only_active_values_and_weights(offsets_dtype, np_offsets_dtype):
     net = thor.Network(f"r10n_execute_{offsets_dtype}")
-    values, weights = _r10n_ragged_weighted_mean_inputs(net, offsets_dtype)
+    values, weights = _ragged_weighted_mean_inputs(net, offsets_dtype)
     metric = thor.metrics.WeightedMean(net, values, weights)
     thor.layers.NetworkOutput(net, "weighted_mean", metric.get_metric(), thor.DataType.fp32)
     placed = net.place(4, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
@@ -376,9 +376,9 @@ def test_r10n_ragged_weighted_mean_uses_only_active_values_and_weights(offsets_d
 
 
 @pytest.mark.cuda
-def test_r10n_ragged_weighted_mean_zero_denominator_reports_zero():
-    net = thor.Network("r10n_zero_denominator")
-    values, weights = _r10n_ragged_weighted_mean_inputs(net)
+def test_ragged_weighted_mean_zero_denominator_reports_zero():
+    net = thor.Network("ragged_zero_denominator")
+    values, weights = _ragged_weighted_mean_inputs(net)
     metric = thor.metrics.WeightedMean(net, values, weights)
     thor.layers.NetworkOutput(net, "weighted_mean", metric.get_metric(), thor.DataType.fp32)
     placed = net.place(4, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)

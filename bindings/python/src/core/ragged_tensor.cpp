@@ -48,7 +48,6 @@ buffer: placement determines B, physical ``[B*M, ...]`` capacity and, if require
         )nbdoc");
 
     ragged.def_prop_ro("values", &RaggedTensor::getValues);
-    ragged.def_prop_ro("offsets", &RaggedTensor::getOffsets);  // structural-token compatibility alias
     ragged.def_prop_ro("row_partition_token", &RaggedTensor::getRowPartitionToken);
     ragged.def_prop_ro("row_partition_id", &RaggedTensor::getRowPartitionId);
     ragged.def_prop_ro("values_data_type", &RaggedTensor::getValuesDataType);
@@ -57,7 +56,6 @@ buffer: placement determines B, physical ``[B*M, ...]`` capacity and, if require
     ragged.def_prop_ro("max_values_per_row", &RaggedTensor::getMaxValuesPerRow);
     ragged.def_prop_ro("ragged_rank", &RaggedTensor::getRaggedRank);
     ragged.def("get_values", &RaggedTensor::getValues);
-    ragged.def("get_offsets", &RaggedTensor::getOffsets);
     ragged.def("get_row_partition_token", &RaggedTensor::getRowPartitionToken);
     ragged.def("get_row_partition_id", &RaggedTensor::getRowPartitionId);
     ragged.def("shares_partition_with", &RaggedTensor::sharesPartitionWith, "other"_a);

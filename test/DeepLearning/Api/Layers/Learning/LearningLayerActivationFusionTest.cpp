@@ -129,7 +129,7 @@ TEST(LearningLayerActivationFusion, Convolution1dRefusesAGatedLinearUnitOnEveryE
         // Dense: channel mixing (cuDNN) and depthwise (the direct kernels' geometry).
         for (const uint32_t groups : {1u, 8u}) {
             Api::Network network("conv1d_glu_dense");
-            const Api::Tensor input = denseInput(network, {8, 16});
+            const Api::Tensor input = denseInput(network, {16, 8});  // [W, C]
             expectRefused(
                 [&]() {
                     (void)Api::Convolution1d::Builder()

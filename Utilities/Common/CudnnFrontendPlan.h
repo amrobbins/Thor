@@ -2,6 +2,7 @@
 
 #include "Utilities/Cache/LruCache.h"
 #include "Utilities/Common/AcceleratorBackendCachePolicy.h"
+#include "Utilities/Common/NotifiedWait.h"
 
 #include <cudnn.h>
 
@@ -212,7 +213,7 @@ class CudnnFrontendPlanSelectionCache {
 
         if (!selection_owner) {
             std::unique_lock<std::mutex> flight_lock(flight->mutex);
-            flight->completed.wait(flight_lock, [&]() { return flight->done; });
+            ThorImplementation::waitForNotification(flight->completed, flight_lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&]() { return flight->done; });
             if (flight->error != nullptr) {
                 std::rethrow_exception(flight->error);
             }

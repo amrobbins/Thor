@@ -58,7 +58,6 @@ class Convolution3d : public TrainableLayer {
     DataType getComputeDataType() const { return computeDataType; }
 
     std::string getLayerType() const override { return "Convolution3d"; }
-    std::string getLayerVersion() const override { return "1.0.0"; }
 
     nlohmann::json serialize(thor_file::TarWriter& archiveWriter,
                              Stream stream,

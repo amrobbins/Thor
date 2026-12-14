@@ -28,7 +28,7 @@ class SegmentedBroadcast : public MultiConnectionLayer {
 
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override {
-        if (partitionInput.isInitialized() && inputTensor == partitionInput.getOffsets())
+        if (partitionInput.isInitialized() && inputTensor == partitionInput.getRowPartitionToken())
             return ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
         return Layer::getRaggedPartitionRequirementForInput(inputTensor);
     }

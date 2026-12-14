@@ -228,7 +228,7 @@ TEST(ExpressionBatchedMatmulPlan, PaddedBatchLayoutSplitsOnlyWhereConstantStride
 }
 
 TEST(ExpressionBatchedMatmulPlan, OperandBatchesMayInterleaveInOneStridedBatch) {
-    // An operand is only read, so its batch stride may be under its matrix's span (1764): [b, q, h, d] read as
+    // An operand is only read, so its batch stride may be under its matrix's span: [b, q, h, d] read as
     // [b, h, q, d] (each head a column block of every row) batches h at stride d.
     const auto lhs = layout({2, 3, 4, 5}, {60, 5, 15, 1});
     const auto rhs = denseMatmulTensorLayout({2, 3, 5, 6});

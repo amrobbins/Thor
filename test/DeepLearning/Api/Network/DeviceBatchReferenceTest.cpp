@@ -47,12 +47,6 @@ class CopyTensorDeviceBatchMaterializer : public Api::DeviceBatchMaterializer {
     std::optional<Api::DeviceBatchAccessPolicy> accessPolicy;
 };
 
-void synchronizeEvents(std::vector<Event>& events) {
-    for (Event& event : events) {
-        event.synchronize();
-    }
-}
-
 std::vector<float> readTensor(Impl::Tensor tensor) {
     Impl::TensorPlacement cpuPlacement(Impl::TensorPlacement::MemDevices::CPU);
     Impl::Tensor cpuTensor = tensor.getPlacement() == cpuPlacement ? tensor : tensor.clone(cpuPlacement);
@@ -112,15 +106,12 @@ TEST(DeviceBatchReference, PlacedNetworkDispatchesReferenceBatchThroughNamedInpu
         .dataType(Impl::DataType::FP32)
         .build();
 
-    std::vector<Event> initializationDone;
     std::shared_ptr<Api::PlacedNetwork> placed = network.place(
         batchSize,
-        initializationDone,
         /*inferenceOnly=*/true,
         std::vector<int32_t>{0},
         /*forcedNumStampsPerGpu=*/1);
     ASSERT_NE(placed, nullptr);
-    synchronizeEvents(initializationDone);
 
     const Impl::TensorPlacement gpuPlacement(Impl::TensorPlacement::MemDevices::GPU, 0);
     placed->configureBatchInputSources({
@@ -211,15 +202,12 @@ TEST(DeviceBatchReference, PlacedNetworkRejectsValidExampleCountAbovePhysicalCap
         .dataType(Impl::DataType::FP32)
         .build();
 
-    std::vector<Event> initializationDone;
     std::shared_ptr<Api::PlacedNetwork> placed = network.place(
         batchSize,
-        initializationDone,
         /*inferenceOnly=*/true,
         std::vector<int32_t>{0},
         /*forcedNumStampsPerGpu=*/1);
     ASSERT_NE(placed, nullptr);
-    synchronizeEvents(initializationDone);
 
     const Impl::TensorPlacement gpuPlacement(Impl::TensorPlacement::MemDevices::GPU, 0);
     placed->configureBatchInputSources({

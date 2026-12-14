@@ -27,20 +27,7 @@ class Relu6 : public Activation {
 
     std::string getLayerType() const override { return "Relu6"; }
 
-    static void deserialize(const nlohmann::json &j, Network *network) {
-        if (j.at("version").get<std::string>() != "1.0.0")
-            throw std::runtime_error("Unsupported version in Relu6::deserialize: " + j["version"].get<std::string>());
-        if (j.at("layer_type").get<std::string>() != "relu6")
-            throw std::runtime_error("Layer type mismatch in Relu6::deserialize: " + j.at("layer_type").get<std::string>());
-
-        Relu6 activation;
-        activation.deserializeStandaloneFields(j, network);
-        activation.addToNetwork(network);
-    }
-
    protected:
-    std::optional<std::string> standaloneRaggedSchemaVersion() const override { return "1.1.0"; }
-
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
                                                      std::shared_ptr<ThorImplementation::Layer> drivingLayer,
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,

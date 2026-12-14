@@ -197,7 +197,7 @@ def test_categorical_focal_loss_numerical_forward_matches_reference(reported_los
     np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
-def _r11c_categorical_focal_ragged_pair(network, *, offsets_dtype=thor.DataType.uint32, prefix="r11c_focal"):
+def _categorical_focal_ragged_pair(network, *, offsets_dtype=thor.DataType.uint32, prefix="ragged_focal"):
     predictions = thor.layers.RaggedNetworkInput(
         network,
         f"{prefix}_predictions",
@@ -217,9 +217,9 @@ def _r11c_categorical_focal_ragged_pair(network, *, offsets_dtype=thor.DataType.
 
 
 @pytest.mark.parametrize("offsets_dtype", [thor.DataType.uint32, thor.DataType.uint64])
-def test_categorical_focal_loss_r11c_constructs_ragged_raw_and_preserves_partition(offsets_dtype):
+def test_categorical_focal_loss_constructs_ragged_raw_and_preserves_partition(offsets_dtype):
     n = thor.Network(f"test_categorical_focal_r11c_{offsets_dtype}")
-    predictions, labels = _r11c_categorical_focal_ragged_pair(n, offsets_dtype=offsets_dtype)
+    predictions, labels = _categorical_focal_ragged_pair(n, offsets_dtype=offsets_dtype)
     loss = thor.losses.classification.CategoricalFocalLoss(
         n,
         predictions,
@@ -233,15 +233,15 @@ def test_categorical_focal_loss_r11c_constructs_ragged_raw_and_preserves_partiti
     assert loss.get_labels() == labels
     assert isinstance(loss.get_raw_loss(), thor.RaggedTensor)
     assert isinstance(loss.get_loss(), thor.RaggedTensor)
-    assert loss.get_loss().offsets == predictions.offsets
+    assert loss.get_loss().row_partition_token == predictions.row_partition_token
     assert loss.get_loss().values.get_dimensions() == [4, 3]
     assert loss.gamma == pytest.approx(1.5)
     assert loss.alpha == pytest.approx(0.35)
 
 
-def test_categorical_focal_loss_r11c_rejects_per_output_mixed_inputs_and_different_partition():
-    n = thor.Network("test_categorical_focal_r11c_reject")
-    predictions, labels = _r11c_categorical_focal_ragged_pair(n)
+def test_categorical_focal_loss_rejects_per_output_mixed_inputs_and_different_partition():
+    n = thor.Network("test_categorical_focal_ragged_reject")
+    predictions, labels = _categorical_focal_ragged_pair(n)
     with pytest.raises(ValueError, match=r"per_output.*undefined"):
         thor.losses.classification.CategoricalFocalLoss(
             n, predictions, labels, reported_loss_shape=thor.losses.LossShape.per_output
@@ -249,7 +249,7 @@ def test_categorical_focal_loss_r11c_rejects_per_output_mixed_inputs_and_differe
 
     different = thor.layers.RaggedNetworkInput(
         n,
-        "r11c_focal_different",
+        "ragged_focal_different",
         thor.DataType.fp32,
         [3],
         max_values_per_row=4,

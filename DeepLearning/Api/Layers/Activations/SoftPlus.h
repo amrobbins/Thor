@@ -24,20 +24,7 @@ class SoftPlus : public Activation {
 
     std::string getLayerType() const override { return "SoftPlus"; }
 
-    static void deserialize(const nlohmann::json &j, Network *network) {
-        if (j.at("version").get<std::string>() != "1.0.0")
-            throw std::runtime_error("Unsupported version in SoftPlus::deserialize: " + j["version"].get<std::string>());
-        if (j.at("layer_type").get<std::string>() != "soft_plus")
-            throw std::runtime_error("Layer type mismatch in SoftPlus::deserialize: " + j.at("layer_type").get<std::string>());
-
-        SoftPlus activation;
-        activation.deserializeStandaloneFields(j, network);
-        activation.addToNetwork(network);
-    }
-
    protected:
-    std::optional<std::string> standaloneRaggedSchemaVersion() const override { return "1.1.0"; }
-
     std::shared_ptr<ThorImplementation::Layer> stamp(ThorImplementation::TensorPlacement placement,
                                                      std::shared_ptr<ThorImplementation::Layer> drivingLayer,
                                                      std::shared_ptr<Thor::Layer> drivingApiLayer,

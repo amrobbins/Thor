@@ -19,7 +19,6 @@ struct Sgd::RuntimeState {
     float momentum;
     bool useNesterovMomentum;
     uint64_t currentEpoch;
-    uint64_t currentBatch = 0;
     float currentLearningRate;
 };
 
@@ -38,7 +37,6 @@ shared_ptr<Sgd::RuntimeState> makeRuntimeState(float initialLearningRate,
                                                             momentum,
                                                             useNesterovMomentum,
                                                             startResumeEpoch,
-                                                            0,
                                                             currentLearningRate});
 }
 
@@ -103,6 +101,7 @@ CustomOptimizer::RuntimeScalarBuilder makeRuntimeScalarBuilder(shared_ptr<Sgd::R
 
 CustomOptimizer::HyperParameterUpdateBuilder makeHyperParameterUpdateBuilder(shared_ptr<Sgd::RuntimeState> state) {
     return [state](uint64_t epoch, uint64_t batch, uint64_t batchesPerEpoch) {
+        (void)batch;
         (void)batchesPerEpoch;
         if (state->currentEpoch != epoch) {
             state->currentLearningRate = static_cast<float>(
@@ -110,7 +109,6 @@ CustomOptimizer::HyperParameterUpdateBuilder makeHyperParameterUpdateBuilder(sha
                 std::pow(1.0 - static_cast<double>(state->decay), static_cast<double>(epoch)));
         }
         state->currentEpoch = epoch;
-        state->currentBatch = batch;
         return unordered_map<string, float>{{"currentLearningRate", state->currentLearningRate}};
     };
 }
@@ -135,9 +133,6 @@ CustomOptimizer::HyperParameterRestoreBuilder makeHyperParameterRestoreBuilder(s
         }
         if (auto it = hyperParameters.find("epoch"); it != hyperParameters.end()) {
             state->currentEpoch = static_cast<uint64_t>(it->second);
-        }
-        if (auto it = hyperParameters.find("currentBatch"); it != hyperParameters.end()) {
-            state->currentBatch = static_cast<uint64_t>(it->second);
         }
         if (!restoredLearningRate) {
             state->currentLearningRate = static_cast<float>(

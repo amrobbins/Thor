@@ -264,7 +264,7 @@ void launchWithOffsets(const RaggedLaunch &launch) {
     const uint64_t packetBytes = alignment & (~alignment + 1);
     // Packets of 1 and 2 bytes are the faster way for a batch that the most of them a lane takes keep within
     // kSpreadMaxBlocks blocks. A larger batch of them is bound by its instructions, and where both stores start on a
-    // 16-byte boundary its rows move in 16-byte packets instead (measured on both sides of the bound, patch 1553).
+    // 16-byte boundary its rows move in 16-byte packets instead (measured on both sides of the bound).
     const bool storesStartOnWords = reinterpret_cast<uintptr_t>(launch.values) % sizeof(uint4) == 0 &&
                                     reinterpret_cast<uintptr_t>(launch.destination) % sizeof(uint4) == 0;
     if (packetBytes < sizeof(uint32_t) && storesStartOnWords &&

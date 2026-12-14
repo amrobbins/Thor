@@ -264,9 +264,8 @@ Return the depth this network's next placement tunes its reductions at (regular 
            uint32_t forced_num_stamps_per_gpu,
            bool network_outputs_on_gpu) {
             nb::gil_scoped_release release;
-            std::vector<Event> init_done_events;
             shared_ptr<PlacedNetwork> placedNetwork =
-                self.place(batch_size, init_done_events, inference_only, forced_devices, forced_num_stamps_per_gpu, network_outputs_on_gpu);
+                self.place(batch_size, inference_only, forced_devices, forced_num_stamps_per_gpu, network_outputs_on_gpu);
             return placedNetwork;
         },
         "batch_size"_a,
@@ -282,8 +281,10 @@ Parameters
 batch_size : int
 inference_only : bool, default False
 forced_devices : list[int], default []
-    Device ids to force placement onto. Use Network.CPU for CPU.
+    Device ids to force placement onto. Thor places on one GPU today, so this is
+    [] or [0].
 forced_num_stamps_per_gpu : int, default 0
+    Stamps per GPU; 0 or 1 today.
 network_outputs_on_gpu : bool, default False
     Stamp NetworkOutput layers to GPU instead of CPU. When the producer tensor is
     already on that GPU, NetworkOutput aliases the producer instead of copying, so
@@ -292,6 +293,7 @@ network_outputs_on_gpu : bool, default False
 
 Returns
 -------
-thor.Network.StatusCode
+thor.runtime.PlacedNetwork
+    Its parameters are initialized when this returns.
 )nbdoc");
 }

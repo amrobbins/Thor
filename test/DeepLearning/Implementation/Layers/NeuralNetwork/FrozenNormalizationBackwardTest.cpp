@@ -445,10 +445,7 @@ NormalizationHarness buildHarness(NormalizationKind kind,
                                     .dataType(Api::DataType::FP32)
                                     .build();
 
-    vector<Event> initDoneEvents;
-    harness.placedNetwork = harness.network->place(batchSize, initDoneEvents, /*inferenceOnly=*/false);
-    for (Event& event : initDoneEvents)
-        event.synchronize();
+    harness.placedNetwork = harness.network->place(batchSize, /*inferenceOnly=*/false);
 
     if (harness.placedNetwork == nullptr)
         throw runtime_error("Failed to place normalization regression-test network.");
@@ -941,7 +938,7 @@ class OrderingProbeTrainableLayer final : public Impl::TrainableLayer {
         streams.push_back(dataStream);
         // This white-box fixture bypasses TrainableLayer::compileImpl(), which normally
         // allocates one reusable incoming-error readiness event per data stream. Mirror
-        // that compile-owned state so backward() exercises the production E4 path.
+        // that compile-owned state so backward() exercises the production path.
         errorInputReadyEvents.resize(streams.size());
         previousLayers.emplace_back(&previousLayer);
         nextLayers.emplace_back(nullopt);

@@ -143,7 +143,7 @@ TEST(AttentionApi, SdpaBuildsRaggedAttentionWithFullDenseAdditiveBias) {
     EXPECT_TRUE(attention.getUseRaggedInput());
     ASSERT_TRUE(attention.getQueryRaggedInput().has_value());
     ASSERT_TRUE(attention.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(attention.getRaggedFeatureOutput()->getOffsets(), q.getOffsets());
+    EXPECT_EQ(attention.getRaggedFeatureOutput()->getRowPartitionToken(), q.getRowPartitionToken());
     EXPECT_EQ(attention.getOutput("output").getDimensions(), (std::vector<uint64_t>{6, 2, 32}));
 }
 
@@ -245,11 +245,11 @@ TEST(AttentionApi, SdpaBuildsCanonicalRaggedOffsetsWithoutSequenceLengths) {
     EXPECT_TRUE(attention.getUseRaggedInput());
     EXPECT_FALSE(attention.getUseSequenceLengths());
     ASSERT_TRUE(attention.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(attention.getRaggedFeatureOutput()->getOffsets(), q.getOffsets());
+    EXPECT_EQ(attention.getRaggedFeatureOutput()->getRowPartitionToken(), q.getRowPartitionToken());
     EXPECT_TRUE(attention.getRaggedFeatureOutput()->hasMaxValuesPerRow());
     EXPECT_EQ(attention.getRaggedFeatureOutput()->getMaxValuesPerRow(), 8u);
     EXPECT_EQ(attention.getRaggedFeatureOutput()->getValuesDimensions().front(), 8u);
-    EXPECT_EQ(attention.getRaggedPartitionRequirementForInput(q.getOffsets()),
+    EXPECT_EQ(attention.getRaggedPartitionRequirementForInput(q.getRowPartitionToken()),
               Impl::RaggedPartitionRequirement::DEVICE_OFFSETS);
 }
 
@@ -345,7 +345,7 @@ TEST(AttentionApi, SdpaDenseQueryRaggedKvMixedModeRoundTripsArchitecture) {
               (std::vector<std::string>{"query", "key", "value", "key_value_ragged_offsets"}));
 
     const nlohmann::json arch = attention.architectureJson();
-    EXPECT_EQ(arch.at("version").get<std::string>(), "2.2.0");
+    EXPECT_EQ(arch.at("version").get<std::string>(), "1.0.0");
     EXPECT_TRUE(arch.at("use_ragged_input").get<bool>());
     EXPECT_FALSE(arch.at("query_ragged").get<bool>());
     EXPECT_TRUE(arch.at("key_value_ragged").get<bool>());
@@ -399,7 +399,7 @@ TEST(AttentionApi, SdpaRaggedQueryDenseKvMixedModeRoundTripsArchitecture) {
     EXPECT_FALSE(attention.getKeyValueIsRagged());
     EXPECT_EQ(attention.getTensorLayout(), Impl::AttentionTensorLayout::BSHD);
     ASSERT_TRUE(attention.getRaggedFeatureOutput().has_value());
-    EXPECT_EQ(attention.getRaggedFeatureOutput()->getOffsets(), query.getOffsets());
+    EXPECT_EQ(attention.getRaggedFeatureOutput()->getRowPartitionToken(), query.getRowPartitionToken());
     EXPECT_EQ(attention.getOutput("output").getDimensions(), (std::vector<uint64_t>{3, 4, 16}));
     EXPECT_EQ(attention.getInputNames(),
               (std::vector<std::string>{"query", "key", "value", "query_ragged_offsets"}));
@@ -460,27 +460,3 @@ TEST(AttentionApi, SdpaMixedModeRejectsMismatchedKeyValueDomains) {
                  std::invalid_argument);
 }
 
-TEST(AttentionApi, SdpaLegacyV2AllRaggedArchitectureStillDeserializes) {
-    Api::Network network("attention_api_sdpa_legacy_v2_all_ragged_deserializes");
-    Api::RaggedTensor q = Api::RaggedNetworkInput::Builder()
-                              .network(network)
-                              .name("q")
-                              .valuesDataType(DataType::FP16)
-                              .trailingDimensions({2, 16})
-                              .maxValuesPerRow(3).build();
-    Api::ScaledDotProductAttention attention = Api::ScaledDotProductAttention::Builder().network(network).selfInput(q).build();
-
-    nlohmann::json legacy = attention.architectureJson();
-    legacy["version"] = "2.0.0";
-    legacy.erase("query_ragged");
-    legacy.erase("key_value_ragged");
-
-    const uint32_t beforeRestoreCount = network.getNumTrainableLayers();
-    std::shared_ptr<thor_file::TarReader> archiveReader;
-    Api::ScaledDotProductAttention::deserialize(archiveReader, legacy, &network);
-    auto restored = std::dynamic_pointer_cast<Api::ScaledDotProductAttention>(network.getTrainableLayer(beforeRestoreCount));
-    ASSERT_NE(restored, nullptr);
-    EXPECT_TRUE(restored->getQueryIsRagged());
-    EXPECT_TRUE(restored->getKeyValueIsRagged());
-    ASSERT_TRUE(restored->getRaggedFeatureOutput().has_value());
-}

@@ -1,5 +1,7 @@
 #include "Utilities/Common/HostFunctionCleanupQueue.h"
 
+#include "Utilities/Common/NotifiedWait.h"
+
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/Stream.h"
 
@@ -50,7 +52,7 @@ struct HostFunctionCleanupQueue::State {
             cleanupBatch.reserve(MAX_BATCH_SIZE);
             {
                 unique_lock<mutex> lock(mtx);
-                notEmpty.wait(lock, [&] { return stopping || !pending.empty(); });
+                ThorImplementation::waitForNotification(notEmpty, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&] { return stopping || !pending.empty(); });
 
                 if (pending.empty()) {
                     THOR_THROW_IF_FALSE(stopping);
@@ -129,7 +131,8 @@ void HostFunctionCleanupQueue::push(Stream stream, unique_ptr<HostFunctionArgsBa
     THOR_THROW_IF_FALSE(args != nullptr);
 
     unique_lock<mutex> lock(state->mtx);
-    state->notFull.wait(lock, [&] { return state->stopping || state->pending.size() < QUEUE_CAPACITY; });
+    ThorImplementation::waitForNotification(
+        state->notFull, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&] { return state->stopping || state->pending.size() < QUEUE_CAPACITY; });
     THOR_THROW_IF_FALSE(!state->stopping);
 
     state->pending.emplace_back(std::move(stream), std::move(args));
@@ -139,7 +142,8 @@ void HostFunctionCleanupQueue::push(Stream stream, unique_ptr<HostFunctionArgsBa
 
 void HostFunctionCleanupQueue::waitForEmpty() {
     unique_lock<mutex> lock(state->mtx);
-    state->becameEmpty.wait(lock, [&] { return state->pending.empty() && state->active == 0; });
+    ThorImplementation::waitForNotification(
+        state->becameEmpty, lock, ThorImplementation::kNotificationSafetyRecheckInterval, [&] { return state->pending.empty() && state->active == 0; });
 }
 
 size_t HostFunctionCleanupQueue::getWorkerCount() const { return WORKER_COUNT; }

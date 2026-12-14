@@ -17,8 +17,5 @@ def test_softmax_rejects_unexpected_args():
         thor.activations.Softmax(alpha=1.0)
 
 
-def test_softmax_is_activation_subclass_if_exposed():
-    Activation = getattr(thor.activations, "Activation", None)
-    if Activation is None:
-        pytest.skip("thor.activations.Activation not exposed in Python")
-    assert isinstance(thor.activations.Softmax(), Activation)
+def test_softmax_is_activation_subclass():
+    assert isinstance(thor.activations.Softmax(), thor.activations.Activation)

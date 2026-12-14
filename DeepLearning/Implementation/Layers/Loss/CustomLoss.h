@@ -16,12 +16,14 @@ namespace ThorImplementation {
 
 class CustomLoss : public Loss {
    public:
+    // The gradient is derived by autodiff from the loss expression unless gradientExpression supplies it: d loss /
+    // d predictions, output `<predictionsName>_grad` (lossGradientName). Either way it is scaled by the loss weight and the
+    // loss scaling factor here.
     CustomLoss(DynamicExpression lossExpression,
-               DynamicExpression gradientExpression,
+               std::optional<DynamicExpression> gradientExpression,
                std::string predictionsName = "predictions",
                std::string labelsName = "labels",
                std::string lossName = "loss",
-               std::string gradientName = "predictions_grad",
                DataType lossDataType = DataType::FP32,
                std::optional<float> lossWeight = std::nullopt,
                bool usesBatchValidity = false,
@@ -65,7 +67,7 @@ class CustomLoss : public Loss {
                                                                                 const std::string& what) const;
 
     DynamicExpression lossExpression;
-    DynamicExpression gradientExpression;
+    std::optional<DynamicExpression> gradientExpression;
     std::string predictionsName;
     std::string labelsName;
     std::string lossName;
@@ -78,17 +80,21 @@ class CustomLoss : public Loss {
     BatchValidityMaskWritten batchValidityMaskWritten;
 
     ThorImplementation::DynamicExpression weightedLossExpression() const;
+    // The weighted, scaled gradient, stored in the predictions' dtype: derived from the weighted loss, or the supplied one.
     ThorImplementation::DynamicExpression weightedGradientExpression() const;
     ThorImplementation::DynamicExpression maskedWeightedGradientExpression() const;
+    // The weighted loss and gradient as one build writing `outputs`, or nullopt when a supplied gradient can't share the
+    // loss's graph.
+    std::optional<DynamicExpressionBuild> buildWeightedLossAndGradient(const TensorMap& inputs, const TensorMap& outputs);
     void tryFuseGradientIntoDrivingLayer();
 
     std::shared_ptr<PreparedDynamicExpression> lossPrepared;
     std::shared_ptr<StampedExecutionPlan> lossStamped;
     std::function<void(Stream&)> lossPreRunHook;
 
-    // Used in training passes when the gradient is not fused into the driving layer and the loss and gradient expressions
-    // can be compiled together (same shape, ordinary outputs): one launch reads predictions and labels once and writes
-    // both. Otherwise the gradient plan below runs after the loss plan.
+    // Used in training passes when the gradient is not fused into the driving layer: one plan computes the loss and its
+    // gradient, reading predictions and labels once (one launch when they have the same shape). A supplied gradient that
+    // can't share the loss's graph runs as the gradient plan below, after the loss plan.
     std::shared_ptr<PreparedDynamicExpression> lossAndGradientPrepared;
     std::shared_ptr<StampedExecutionPlan> lossAndGradientStamped;
     std::function<void(Stream&)> lossAndGradientPreRunHook;

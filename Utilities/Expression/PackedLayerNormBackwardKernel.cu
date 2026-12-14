@@ -108,9 +108,9 @@ MainKernel rowSumsKernel(DataType dtype, uint32_t vecWidth) {
 }
 
 // The plan's own configuration for (dtype, hidden): one vector a thread up to 512 threads a row, then more vectors a
-// thread in one pass while 512 threads hold the row (1642 sweep: within 2% of the best everywhere up to there). Rows of
-// 8193-16384 elements read the row twice, 32 columns a thread in 512 threads: FP32 (2,4), FP16 / BF16 (1,4) (1643 /
-// 1645 sweeps; one pass with 32 columns a thread spills 200-500 bytes a thread and ran 0.8-1.3 TB/s, 1645). Wider:
+// thread in one pass while 512 threads hold the row (swept: within 2% of the best everywhere up to there). Rows of
+// 8193-16384 elements read the row twice, 32 columns a thread in 512 threads: FP32 (2,4), FP16 / BF16 (1,4) (swept;
+// one pass with 32 columns a thread spills 200-500 bytes a thread and ran 0.8-1.3 TB/s). Wider:
 // the strip configurations.
 void defaultConfiguration(uint32_t bytes, uint32_t vecWidth, uint64_t hidden, uint32_t& vecs, uint32_t& chunks) {
     if (vecWidth == 1) {

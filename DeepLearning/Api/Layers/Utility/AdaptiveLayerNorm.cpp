@@ -17,29 +17,6 @@ using json = nlohmann::json;
 namespace Thor {
 namespace {
 
-void validateCanonicalTensorReference(const json& serialized, const Tensor& live) {
-    if (!serialized.is_object() || serialized.size() != 4 ||
-        serialized.at("version").get<string>() != "1.0.0" ||
-        serialized.at("id").get<uint64_t>() != live.getOriginalId() ||
-        serialized.at("data_type").get<DataType>() != live.getDataType() ||
-        serialized.at("dimensions").get<vector<uint64_t>>() != live.getDimensions()) {
-        throw runtime_error("AdaptiveLayerNorm canonical schema tensor reference does not match its live graph tensor.");
-    }
-}
-
-void validateCanonicalRaggedReference(const json& serialized, const RaggedTensor& live) {
-    if (!SegmentedPrimitiveDetail::hasCanonicalLayerRaggedReferenceFields(serialized) ||
-        SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(serialized, "AdaptiveLayerNorm") !=
-            SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL ||
-        serialized.at("ragged_rank").get<uint32_t>() != 1 ||
-        serialized.at("max_values_per_row").get<uint64_t>() != live.getMaxValuesPerRow() ||
-        serialized.contains("batch_size") || serialized.contains("max_total_values")) {
-        throw runtime_error("AdaptiveLayerNorm canonical ragged reference has invalid semantic geometry.");
-    }
-    validateCanonicalTensorReference(serialized.at("values"), live.getValues());
-    validateCanonicalTensorReference(serialized.at("offsets"), live.getRowPartitionToken());
-}
-
 } // namespace
 
 bool AdaptiveLayerNorm::isAdaptiveLayerNormInputDataType(DataType dataType) {
@@ -111,7 +88,7 @@ vector<Tensor> AdaptiveLayerNorm::getFeatureInputs() const {
         return featureInputs;
     }
     THOR_THROW_IF_FALSE(featureInputs.size() == NUM_INPUT_PORTS);
-    return {raggedFeatureInput->getValues(), raggedFeatureInput->getOffsets(), featureInputs[SCALE], featureInputs[BIAS]};
+    return {raggedFeatureInput->getValues(), raggedFeatureInput->getRowPartitionToken(), featureInputs[SCALE], featureInputs[BIAS]};
 }
 
 void AdaptiveLayerNorm::resetInputConnectionTracking() { connectedInputOriginalIds.clear(); }
@@ -208,7 +185,7 @@ void AdaptiveLayerNorm::Builder::verifyConfig() const {
         throw invalid_argument("AdaptiveLayerNorm feature_input, scale_input, and bias_input must be distinct tensors.");
     }
     if (_raggedFeatureInput.has_value()) {
-        const uint64_t offsetsOriginalId = _raggedFeatureInput->getOffsets().getOriginalId();
+        const uint64_t offsetsOriginalId = _raggedFeatureInput->getRowPartitionToken().getOriginalId();
         if (originalIds.contains(offsetsOriginalId)) {
             throw invalid_argument("AdaptiveLayerNorm ragged offsets must be distinct from data, scale, and bias tensors.");
         }
@@ -339,7 +316,7 @@ shared_ptr<ThorImplementation::Layer> AdaptiveLayerNorm::stamp(ThorImplementatio
 json AdaptiveLayerNorm::architectureJson() const {
     json j;
     j["factory"] = Layer::Factory::Layer.value();
-    j["version"] = raggedFeatureInput.has_value() ? "1.1.0" : getLayerVersion();
+    j["version"] = getLayerVersion();
     j["layer_type"] = "adaptive_layer_norm";
     j["layer_name"] = string("layer") + to_string(getId());
     j["normalized_shape"] = normalizedShape;
@@ -370,107 +347,84 @@ json AdaptiveLayerNorm::architectureJson() const {
 
 void AdaptiveLayerNorm::deserialize(const json& j, Network* network) {
     const string version = j.at("version").get<string>();
-    if (version != "1.0.0" && version != "1.1.0")
+    if (version != "1.0.0")
         throw runtime_error("Unsupported version in AdaptiveLayerNorm::deserialize: " + version);
-    const bool canonicalRaggedSchema = version == "1.1.0";
-    if (canonicalRaggedSchema && (!j.is_object() || j.size() != 12 ||
-                    j.at("factory") != Layer::Factory::Layer.value() ||
-                    !j.at("use_ragged").get<bool>() || !j.at("inputs").is_array() ||
-                    !j.at("outputs").is_array())) {
-        throw runtime_error("AdaptiveLayerNorm 1.1.0 requires the explicit canonical ragged schema.");
-    }
     if (j.at("layer_type").get<string>() != "adaptive_layer_norm")
         throw runtime_error("Layer type mismatch in AdaptiveLayerNorm::deserialize: " + j.at("layer_type").get<string>());
+    const bool useRagged = j.at("use_ragged").get<bool>();
+    // A ragged record adds ragged_feature_input and ragged_feature_output.
+    if (!j.is_object() || j.size() != (useRagged ? 12U : 10U) || j.at("factory") != Layer::Factory::Layer.value() ||
+        !j.at("inputs").is_array() || !j.at("outputs").is_array()) {
+        throw runtime_error("AdaptiveLayerNorm record has unexpected or missing fields.");
+    }
 
     AdaptiveLayerNorm layer;
     layer.normalizedShape = j.at("normalized_shape").get<vector<uint64_t>>();
     layer.epsilon = j.at("epsilon").get<double>();
     layer.scaleBiasDataType = j.at("scale_bias_data_type").get<DataType>();
-    if (canonicalRaggedSchema && (layer.normalizedShape.size() != 1 ||
-                    checkedFeatureCount(layer.normalizedShape, "normalizedShape") == 0 ||
-                    !(layer.epsilon > 0.0) || layer.scaleBiasDataType != DataType::FP32)) {
-        throw runtime_error("AdaptiveLayerNorm canonical schema normalization configuration is invalid.");
+    if (useRagged && (layer.normalizedShape.size() != 1 ||
+                      checkedFeatureCount(layer.normalizedShape, "normalizedShape") == 0 ||
+                      !(layer.epsilon > 0.0) || layer.scaleBiasDataType != DataType::FP32)) {
+        throw runtime_error("AdaptiveLayerNorm ragged normalization configuration is invalid.");
     }
 
-    const auto inputsJson = j.at("inputs").get<vector<json>>();
+    const json& inputsJson = j.at("inputs");
     if (inputsJson.size() != NUM_INPUT_PORTS) {
         throw runtime_error("AdaptiveLayerNorm deserialize expected exactly three inputs.");
     }
     layer.featureInputs.resize(NUM_INPUT_PORTS);
     for (uint32_t i = 0; i < NUM_INPUT_PORTS; ++i) {
-        const uint64_t originalTensorId = inputsJson[i].at("id").get<uint64_t>();
-        layer.featureInputs[i] = network->getApiTensorByOriginalId(originalTensorId);
-        if (canonicalRaggedSchema) {
-            if (inputsJson[i].at("port").get<string>() != portName(i) || inputsJson[i].size() != 5)
-                throw runtime_error("AdaptiveLayerNorm canonical schema input port metadata is invalid.");
-            json serializedTensor = inputsJson[i];
-            serializedTensor.erase("port");
-            validateCanonicalTensorReference(serializedTensor, layer.featureInputs[i]);
-        }
+        // Each input is its tensor record plus the port it connects to.
+        if (inputsJson[i].at("port").get<string>() != portName(i))
+            throw runtime_error("AdaptiveLayerNorm input port metadata is invalid.");
+        json serializedTensor = inputsJson[i];
+        serializedTensor.erase("port");
+        layer.featureInputs[i] = network->getApiTensorByOriginalId(serializedTensor.at("id").get<uint64_t>());
+        SegmentedPrimitiveDetail::requireTensorReference(serializedTensor, layer.featureInputs[i], "AdaptiveLayerNorm");
     }
 
-    const bool useRagged = j.value("use_ragged", false);
-    std::optional<RaggedTensor> logicalRaggedInput;
-    if (useRagged) {
-        if ((SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(j.at("ragged_feature_input"), "AdaptiveLayerNorm") ==
-             SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL) != canonicalRaggedSchema)
-            throw runtime_error("AdaptiveLayerNorm layer version disagrees with ragged reference grammar.");
-        if ((SegmentedPrimitiveDetail::layerRaggedReferenceGrammar(j.at("ragged_feature_output"), "AdaptiveLayerNorm") ==
-             SegmentedPrimitiveDetail::LayerRaggedReferenceGrammar::CANONICAL_LOGICAL) != canonicalRaggedSchema)
-            throw runtime_error("AdaptiveLayerNorm layer version disagrees with ragged reference grammar.");
-        logicalRaggedInput = SegmentedPrimitiveDetail::reconstructInput(
-            j.at("ragged_feature_input"), network, "AdaptiveLayerNorm");
-        if (logicalRaggedInput->getValues().getOriginalId() != layer.featureInputs[DATA].getOriginalId())
-            throw runtime_error("AdaptiveLayerNorm ragged data input identity mismatch.");
-    }
-    for (const json& outputJson : j.at("outputs")) {
-        layer.featureOutputs.push_back(useRagged
-            ? SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-                  outputJson, j.at("ragged_feature_output"), *logicalRaggedInput, "AdaptiveLayerNorm")
-            : Tensor::deserialize(outputJson));
-    }
-    if (layer.featureOutputs.size() != 1) {
+    const json& outputsJson = j.at("outputs");
+    if (outputsJson.size() != 1) {
         throw runtime_error("AdaptiveLayerNorm deserialize expected exactly one output.");
     }
-    if (canonicalRaggedSchema) validateCanonicalTensorReference(j.at("outputs").at(0), layer.featureOutputs[0]);
+    std::optional<RaggedTensor> raggedInput;
+    if (useRagged) {
+        raggedInput = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "AdaptiveLayerNorm");
+        // The output keeps the data input's row partition and owns its values.
+        layer.featureOutputs = {SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
+            outputsJson.at(0), j.at("ragged_feature_output"), raggedInput.value(), "AdaptiveLayerNorm")};
+    } else {
+        layer.featureOutputs = {Tensor::deserialize(outputsJson.at(0))};
+    }
 
     for (uint32_t i = 0; i < layer.featureInputs.size(); ++i) {
         layer.outputTensorFromInputTensor[layer.featureInputs[i]] = layer.featureOutputs[0];
     }
     layer.inputTensorFromOutputTensor[layer.featureOutputs[0]] = layer.featureInputs[DATA];
     if (useRagged) {
-        const json& raggedInputJson = j.at("ragged_feature_input");
-        const RaggedTensor raggedInput = *logicalRaggedInput;
-        const json& raggedOutputJson = j.at("ragged_feature_output");
-        const RaggedTensor raggedOutput = raggedInput.withValues(layer.featureOutputs[0]);
-        SegmentedPrimitiveDetail::validateSerializedPreservedPartition(
-            raggedOutputJson, raggedInputJson, raggedInput, "AdaptiveLayerNorm");
-        if (canonicalRaggedSchema) {
-            validateCanonicalRaggedReference(raggedInputJson, raggedInput);
-            validateCanonicalRaggedReference(raggedOutputJson, raggedOutput);
-        }
+        const RaggedTensor raggedOutput = raggedInput->withValues(layer.featureOutputs[0]);
         {
-            if (raggedInput.getValues().getOriginalId() != layer.featureInputs[DATA].getOriginalId() ||
-                raggedInput.getValuesDataType() != raggedOutput.getValuesDataType() ||
-                !isAdaptiveLayerNormInputDataType(raggedInput.getValuesDataType()) ||
-                raggedInput.getValuesDimensions() != raggedOutput.getValuesDimensions() ||
-                raggedInput.getTrailingDimensions() != layer.normalizedShape ||
+            if (raggedInput->getValues().getOriginalId() != layer.featureInputs[DATA].getOriginalId() ||
+                raggedInput->getValuesDataType() != raggedOutput.getValuesDataType() ||
+                !isAdaptiveLayerNormInputDataType(raggedInput->getValuesDataType()) ||
+                raggedInput->getValuesDimensions() != raggedOutput.getValuesDimensions() ||
+                raggedInput->getTrailingDimensions() != layer.normalizedShape ||
                 layer.featureInputs[SCALE].getDataType() != layer.scaleBiasDataType ||
                 layer.featureInputs[BIAS].getDataType() != layer.scaleBiasDataType ||
                 layer.featureInputs[SCALE].getDimensions() != layer.normalizedShape ||
                 layer.featureInputs[BIAS].getDimensions() != layer.normalizedShape ||
-                raggedOutput.getValues().getOriginalId() == raggedInput.getValues().getOriginalId() ||
-                raggedOutput.getValues().getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
+                raggedOutput.getValues().getOriginalId() == raggedInput->getValues().getOriginalId() ||
+                raggedOutput.getValues().getOriginalId() == raggedInput->getRowPartitionToken().getOriginalId() ||
                 raggedOutput.getValues().getOriginalId() == layer.featureInputs[SCALE].getOriginalId() ||
                 raggedOutput.getValues().getOriginalId() == layer.featureInputs[BIAS].getOriginalId() ||
                 layer.featureInputs[SCALE].getOriginalId() == layer.featureInputs[BIAS].getOriginalId() ||
                 layer.featureInputs[SCALE].getOriginalId() == layer.featureInputs[DATA].getOriginalId() ||
                 layer.featureInputs[BIAS].getOriginalId() == layer.featureInputs[DATA].getOriginalId()) {
-                throw runtime_error("AdaptiveLayerNorm canonical schema tensor semantics or input identities are invalid.");
+                throw runtime_error("AdaptiveLayerNorm ragged tensor semantics or input identities are invalid.");
             }
         }
         layer.raggedFeatureInput = raggedInput;
-        layer.raggedFeatureOutput = raggedInput.withValues(layer.featureOutputs[0]);
+        layer.raggedFeatureOutput = raggedOutput;
     }
     layer.resetInputConnectionTracking();
 

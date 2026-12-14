@@ -244,8 +244,8 @@ string TarWriter::createArchive(filesystem::path archiveDirectory, bool overwrit
         }
     }
 
-    // global index (same across shards except shard_index in the JSON)
-    // FIXME: changed to vector<EntryInfo>
+    // global index (same across shards except shard_index in the JSON): a path's entries, one per payload fragment of a
+    // file split across shards (TarWriterReaderFileShardingRegression covers that round trip)
     std::unordered_map<std::string, vector<EntryInfo>> archiveIndex;
 
     // Start the thread pool with writer workers, wait for it to finish running.

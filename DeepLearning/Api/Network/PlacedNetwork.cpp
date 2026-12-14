@@ -283,22 +283,14 @@ std::unordered_map<std::string, ArchiveParameterState> archiveParameterStateByKe
         }
 
         for (const auto& [parameterName, parameterJson] : parametersJson.items()) {
-            const char* storageFileKey = nullptr;
-            if (parameterJson.contains("storage_file")) {
-                storageFileKey = "storage_file";
-            } else if (parameterJson.contains("parameter_storage")) {
-                storageFileKey = "parameter_storage";
-            }
-            if (storageFileKey == nullptr) {
+            if (!parameterJson.contains("storage_file")) {
                 continue;
             }
 
             ArchiveParameterState state;
-            state.storageFile = parameterJson.at(storageFileKey).get<std::string>();
+            state.storageFile = parameterJson.at("storage_file").get<std::string>();
             if (parameterJson.contains("optimizer_override")) {
                 state.optimizerJson = parameterJson.at("optimizer_override");
-            } else if (parameterJson.contains("optimizer")) {
-                state.optimizerJson = parameterJson.at("optimizer");
             }
             state.description = "artifact layer " + std::to_string(layerIndex) + " parameter '" + parameterName + "'";
 
@@ -334,24 +326,16 @@ std::unordered_map<std::string, ArchiveParameterState> archiveParameterStateBySa
         }
 
         for (const auto& [parameterName, parameterJson] : parametersJson.items()) {
-            const char* storageFileKey = nullptr;
-            if (parameterJson.contains("storage_file")) {
-                storageFileKey = "storage_file";
-            } else if (parameterJson.contains("parameter_storage")) {
-                storageFileKey = "parameter_storage";
-            }
-            if (storageFileKey == nullptr) {
+            if (!parameterJson.contains("storage_file")) {
                 continue;
             }
 
             const std::string key = sameNetworkStateKeyForSerializedParameter(layerIndex, parameterName);
 
             ArchiveParameterState state;
-            state.storageFile = parameterJson.at(storageFileKey).get<std::string>();
+            state.storageFile = parameterJson.at("storage_file").get<std::string>();
             if (parameterJson.contains("optimizer_override")) {
                 state.optimizerJson = parameterJson.at("optimizer_override");
-            } else if (parameterJson.contains("optimizer")) {
-                state.optimizerJson = parameterJson.at("optimizer");
             }
             state.description = "artifact layer " + std::to_string(layerIndex) + " parameter '" + parameterName + "'";
             if (layerJson.contains("layer_type") && layerJson.at("layer_type").is_string()) {
@@ -421,38 +405,20 @@ std::unordered_map<std::string, float> optimizerHyperParametersFromJson(const js
         return result;
     }
 
-    const auto readNumber = [&](const std::string& key) {
-        if (!optimizerJson.contains(key)) {
-            return;
-        }
-        const json& value = optimizerJson.at(key);
-        if (value.is_number_float() || value.is_number_integer() || value.is_number_unsigned()) {
-            result[key] = value.get<float>();
-        } else if (value.is_boolean()) {
-            result[key] = value.get<bool>() ? 1.0f : 0.0f;
-        }
-    };
-
-    // Only restore true runtime state. Static architecture/config hyperparameters
-    // are captured when the optimizer expression is compiled and must continue to
+    // Only restore true runtime state, under the names the physical optimizers restore it by. Static
+    // architecture/config hyperparameters are captured when the optimizer expression is compiled and must continue to
     // come from the destination API optimizer.
-    readNumber("t");
-    readNumber("state_round_step");
-    readNumber("epoch");
-    readNumber("currentBatch");
-    readNumber("current_batch");
-    readNumber("currentLearningRate");
-    readNumber("current_learning_rate");
-
-    const auto alias = [&](const std::string& serializedName, const std::string& runtimeName) {
-        auto it = result.find(serializedName);
-        if (it != result.end() && result.find(runtimeName) == result.end()) {
-            result[runtimeName] = it->second;
-        }
+    static constexpr std::pair<const char*, const char*> kRuntimeState[] = {
+        {"t", "t"},
+        {"state_round_step", "stateRoundStep"},
+        {"epoch", "epoch"},
+        {"current_learning_rate", "currentLearningRate"},
     };
-    alias("current_learning_rate", "currentLearningRate");
-    alias("current_batch", "currentBatch");
-    alias("state_round_step", "stateRoundStep");
+    for (const auto& [serializedName, runtimeName] : kRuntimeState) {
+        if (optimizerJson.contains(serializedName)) {
+            result[runtimeName] = optimizerJson.at(serializedName).get<float>();
+        }
+    }
 
     for (const std::string& nestedKey : {std::string("fallback_optimizer_state"), std::string("fallback_optimizer")}) {
         if (!optimizerJson.contains(nestedKey)) {
@@ -475,8 +441,8 @@ struct StagedOptimizerStateRead {
     Stream stream;
 };
 
-// The dtype a saved optimizer recorded for a state ("<name>_dtype" beside its "<name>_tensor", written since 1670),
-// found where optimizerStateFileForParameter finds the file (Muon may nest its fallback's state).
+// The dtype a saved optimizer recorded for a state ("<name>_dtype" beside its "<name>_tensor"), found where
+// optimizerStateFileForParameter finds the file (Muon may nest its fallback's state).
 std::optional<ThorImplementation::DataType> recordedOptimizerStateDataType(const json& optimizerJson, const std::string& parameterName) {
     if (!optimizerJson.is_object()) {
         return std::nullopt;
@@ -499,36 +465,20 @@ std::optional<ThorImplementation::DataType> recordedOptimizerStateDataType(const
 
 // The dtype an artifact holds an optimizer state in, when it is not the dtype the destination stores it in (the state
 // is then read into a staged tensor of the artifact's dtype and converted after the reads; to a narrower dtype it is
-// rounded to nearest, once). Recorded in the artifact since 1670. Before that a tensor file had no dtype of its own,
-// and every optimizer's state was FP32 but Adam's, which could be BF16: so without a record the dtype is told by the
-// file's size, FP32 or BF16 when the file is exactly that size of the destination's elements. Otherwise nullopt, and
-// the read meets the size check.
-std::optional<ThorImplementation::DataType> artifactOptimizerStateDataTypeToConvert(thor_file::TarReader& archiveReader,
-                                                                                   const json& sourceOptimizerJson,
+// rounded to nearest, once). Every saved state records its dtype; a state without the record is rejected.
+std::optional<ThorImplementation::DataType> artifactOptimizerStateDataTypeToConvert(const json& sourceOptimizerJson,
                                                                                    const std::string& parameterName,
-                                                                                   const std::string& fileName,
+                                                                                   const std::string& description,
                                                                                    const ThorImplementation::Tensor& destination) {
-    const ThorImplementation::DataType destinationDataType = destination.getDataType();
     const std::optional<ThorImplementation::DataType> recorded = recordedOptimizerStateDataType(sourceOptimizerJson, parameterName);
-    if (recorded.has_value()) {
-        if (recorded.value() == destinationDataType) {
-            return std::nullopt;
-        }
-        return recorded;
+    if (!recorded.has_value()) {
+        throw std::runtime_error("Cannot load " + description + " optimizer parameter '" + parameterName +
+                                 "': the artifact does not record its dtype ('" + parameterName + "_dtype').");
     }
-
-    const uint64_t archiveBytes = archiveReader.getFileSize(fileName);
-    const uint64_t numElements = destination.getTotalNumElements();
-    if (archiveBytes == ThorImplementation::TensorDescriptor::getArraySizeInBytes(numElements, destinationDataType)) {
+    if (recorded.value() == destination.getDataType()) {
         return std::nullopt;
     }
-    for (ThorImplementation::DataType legacy : {ThorImplementation::DataType::FP32, ThorImplementation::DataType::BF16}) {
-        if (legacy != destinationDataType &&
-            archiveBytes == ThorImplementation::TensorDescriptor::getArraySizeInBytes(numElements, legacy)) {
-            return legacy;
-        }
-    }
-    return std::nullopt;
+    return recorded;
 }
 
 void finishStagedOptimizerStateReads(std::vector<StagedOptimizerStateRead>& stagedReads) {
@@ -568,8 +518,8 @@ void registerOptimizerStateReadRequests(thor_file::TarReader& archiveReader,
         }
 
         ThorImplementation::Tensor destinationTensor = destinationOptimizer.getOptimizerParameterTensor(parameterName);
-        const std::optional<ThorImplementation::DataType> artifactDataType = artifactOptimizerStateDataTypeToConvert(
-            archiveReader, sourceOptimizerJson, parameterName, maybeFile.value(), destinationTensor);
+        const std::optional<ThorImplementation::DataType> artifactDataType =
+            artifactOptimizerStateDataTypeToConvert(sourceOptimizerJson, parameterName, description, destinationTensor);
         if (artifactDataType.has_value()) {
             ThorImplementation::Tensor staged(
                 destinationTensor.getPlacement(),
@@ -753,15 +703,6 @@ std::map<std::string, InferenceOutputValue> PlacedNetwork::inferLogical(const Ba
     for (const RaggedNetworkOutputReference& output : raggedOutputs) {
         raggedComponentNames.insert(output.valuesOutputName);
     }
-    // Pre-RP7 archives may still contain the old hidden offsets NetworkOutput.
-    // Keep it out of the logical result without advertising it through the new
-    // public RaggedNetworkOutputReference surface.
-    for (const auto& [name, record] : network.raggedNetworkOutputs) {
-        (void)name;
-        if (record.legacyOffsetsOutputName.has_value()) {
-            raggedComponentNames.insert(record.legacyOffsetsOutputName.value());
-        }
-    }
 
     for (const auto& [name, tensor] : physicalOutputs) {
         if (raggedComponentNames.contains(name)) {
@@ -784,18 +725,7 @@ std::map<std::string, InferenceOutputValue> PlacedNetwork::inferLogical(const Ba
         const auto bindingIt = stampedNetworks.at(stampIndex).raggedOutputByValuesOutputName.find(output.valuesOutputName);
         THOR_THROW_IF_FALSE(bindingIt != stampedNetworks.at(stampIndex).raggedOutputByValuesOutputName.end());
         const ThorImplementation::RowPartitionDescriptor rowDescriptor = bindingIt->second.descriptor;
-        ThorImplementation::Tensor partitionCarrier = valuesIt->second;
-        if (!ThorImplementation::RowPartitionRuntime::hasPublishedHostState(partitionCarrier)) {
-            auto recordIt = network.raggedNetworkOutputs.find(output.name);
-            if (recordIt != network.raggedNetworkOutputs.end() &&
-                recordIt->second.legacyOffsetsOutputName.has_value()) {
-                auto legacyOffsetsIt = physicalOutputs.find(recordIt->second.legacyOffsetsOutputName.value());
-                if (legacyOffsetsIt != physicalOutputs.end() &&
-                    ThorImplementation::RowPartitionRuntime::hasPublishedHostState(legacyOffsetsIt->second)) {
-                    partitionCarrier = legacyOffsetsIt->second;
-                }
-            }
-        }
+        const ThorImplementation::Tensor& partitionCarrier = valuesIt->second;
         if (!ThorImplementation::RowPartitionRuntime::hasPublishedHostState(partitionCarrier)) {
             throw std::runtime_error(
                 "PlacedNetwork::inferLogical ragged output has no authoritative host row partition bound for this batch.");

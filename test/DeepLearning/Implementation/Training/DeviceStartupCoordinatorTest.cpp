@@ -6,6 +6,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
@@ -269,6 +270,27 @@ TEST(DeviceStartupCoordinatorTest, CanRetryAfterEachLoadedModelRelease) {
     }
 
     fourth.complete(DEVICE_STARTUP_SAFETY_RESERVE_BYTES);
+}
+
+TEST(DeviceStartupCoordinatorTest, CancellationEndsTheWaitForAModelRelease) {
+    DeviceStartupGuard first = acquireDeviceStartupGuard(31);
+    std::shared_ptr<DeviceModelResidencyLease> loaded =
+        first.completeAndTrackModel(DEVICE_STARTUP_SAFETY_RESERVE_BYTES);
+
+    DeviceStartupGuard waiting = acquireDeviceStartupGuard(31);
+    std::stop_source cancellation;
+    std::future<void> cancel = std::async(std::launch::async, [&cancellation]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        cancellation.request_stop();
+    });
+
+    // The loaded model is never released: the cancellation itself wakes the wait.
+    EXPECT_FALSE(waiting.waitForModelRelease(cancellation.get_token()));
+    cancel.get();
+    EXPECT_EQ(waiting.getLoadedModelCount(), 1u);
+
+    waiting.complete(DEVICE_STARTUP_SAFETY_RESERVE_BYTES);
+    loaded.reset();
 }
 
 TEST(DeviceStartupCoordinatorTest, ChoosesWaitThenOneCleanEmptyRetryThenFailure) {

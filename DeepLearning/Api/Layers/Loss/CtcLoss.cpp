@@ -38,7 +38,7 @@ json CtcLoss::architectureJson() const {
     j["loss_data_type"] = lossDataType;
     ThorImplementation::addLossWeightToJson(j, lossWeight);
     j["predictions_tensor"] = predictionsTensor.architectureJson();
-    j["labels_ragged_tensor"] = labelsRaggedTensor.architectureJson();
+    j["labels_ragged_tensor"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(labelsRaggedTensor);
     j["input_lengths_tensor"] = inputLengthsTensor.architectureJson();
     j["loss_shaper_input_tensor"] = lossShaperInput.architectureJson();
     j["loss_tensor"] = lossTensor.architectureJson();
@@ -47,7 +47,7 @@ json CtcLoss::architectureJson() const {
 }
 
 void CtcLoss::deserialize(const json& j, Network* network) {
-    if (j.at("version").get<string>() != "2.0.0")
+    if (j.at("version").get<string>() != "1.0.0")
         throw runtime_error("Unsupported version in CtcLoss::deserialize: " + j.at("version").get<string>());
     if (j.at("layer_type").get<string>() != "ctc_loss")
         throw runtime_error("Layer type mismatch in CtcLoss::deserialize: " + j.at("layer_type").get<string>());
@@ -55,22 +55,13 @@ void CtcLoss::deserialize(const json& j, Network* network) {
     THOR_THROW_IF_FALSE(j.at("loss_shape").get<LossShape>() == LossShape::RAW);
 
     const uint64_t predictionsId = j.at("predictions_tensor").at("id").get<uint64_t>();
-    const json& labelsJson = j.at("labels_ragged_tensor");
-    const string labelsVersion = labelsJson.at("version").get<string>();
-    if (labelsVersion != "1.0.0" && labelsVersion != "1.1.0")
-        throw runtime_error("Unsupported RaggedTensor version in CtcLoss::deserialize: " + labelsVersion);
-    if (labelsJson.at("ragged_rank").get<uint32_t>() != 1)
-        throw runtime_error("CtcLoss requires ragged_rank 1 labels.");
     const uint64_t inputLengthsId = j.at("input_lengths_tensor").at("id").get<uint64_t>();
 
     CtcLoss ctcLoss;
     ctcLoss.rawLossAddedToNetwork = true;
     ctcLoss.predictionsTensor = network->getApiTensorByOriginalId(predictionsId);
-    // Resolve historical packed label references against the graph's logical
-    // source owner. Archived B, B*M and [B+1] are only physical hints; even
-    // CTC's mandatory DEVICE_OFFSETS carrier is provisioned at placement.
     ctcLoss.labelsRaggedTensor =
-        SegmentedPrimitiveDetail::reconstructInput(labelsJson, network, "CtcLoss.labels");
+        SegmentedPrimitiveDetail::reconstructInput(j.at("labels_ragged_tensor"), network, "CtcLoss.labels");
     THOR_THROW_IF_FALSE(ctcLoss.predictionsTensor.getDataType() == DataType::FP32);
     THOR_THROW_IF_FALSE(ctcLoss.predictionsTensor.getDimensions().size() == 2);
     THOR_THROW_IF_FALSE(ctcLoss.labelsRaggedTensor.getValuesDataType() == DataType::INT32);

@@ -179,12 +179,8 @@ TEST(NetworkInput, PassThroughSourceIsExcludedFromPlacedExternalInputSignature) 
         .inputTensor(alias.getFeatureOutput().value())
         .build();
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = network.place(/*batchSize=*/2, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = network.place(/*batchSize=*/2, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
 
     std::vector<std::string> inputNames = placed->getNetworkInputNames();
     ASSERT_EQ(inputNames.size(), 1u);
@@ -224,43 +220,12 @@ TEST(NetworkInput, PassThroughSourceSerializationRoundTripPreservesAliasBehavior
     ASSERT_EQ(inputNames.size(), 1u);
     EXPECT_EQ(inputNames[0], "source");
 
-    std::vector<Event> initDoneEvents;
-    std::shared_ptr<PlacedNetwork> placed = loaded.place(/*batchSize=*/2, initDoneEvents, /*inferenceOnly=*/true);
+    std::shared_ptr<PlacedNetwork> placed = loaded.place(/*batchSize=*/2, /*inferenceOnly=*/true);
     ASSERT_NE(placed, nullptr);
-    for (Event& event : initDoneEvents) {
-        event.synchronize();
-    }
 
     std::vector<std::string> placedInputNames = placed->getNetworkInputNames();
     ASSERT_EQ(placedInputNames.size(), 1u);
     EXPECT_EQ(placedInputNames[0], "source");
 
     std::filesystem::remove_all(archiveDir);
-}
-
-TEST(NetworkInput, ApiPassThroughHasNoPhysicalBridgeMethodOrField) {
-#ifndef SOURCE_DIR
-    GTEST_SKIP() << "SOURCE_DIR is not defined for source grep regression test.";
-#else
-    const std::filesystem::path sourceRoot = SOURCE_DIR;
-    const std::vector<std::filesystem::path> files = {
-        sourceRoot / "DeepLearning/Api/Layers/Utility/NetworkInput.h",
-        sourceRoot / "DeepLearning/Api/Layers/Utility/NetworkInput.cpp",
-    };
-
-    std::string contents;
-    for (const std::filesystem::path& file : files) {
-        std::ifstream in(file);
-        ASSERT_TRUE(in.is_open()) << "Unable to open " << file;
-        std::ostringstream buffer;
-        buffer << in.rdbuf();
-        contents += buffer.str();
-        contents.push_back('\n');
-    }
-
-    EXPECT_EQ(contents.find("passThroughPhysicalSource"), std::string::npos);
-    EXPECT_EQ(contents.find("physicalPassThrough"), std::string::npos);
-    EXPECT_EQ(contents.find("std::optional<ThorImplementation::Tensor"), std::string::npos);
-    EXPECT_EQ(contents.find("ThorImplementation::Tensor passThrough"), std::string::npos);
-#endif
 }

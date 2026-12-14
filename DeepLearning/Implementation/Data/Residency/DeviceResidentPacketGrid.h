@@ -195,7 +195,7 @@ __device__ __forceinline__ void storeShiftedPackets(uint4 *__restrict__ destinat
  * then loads and stores it, with the packets' words on their way, and stores its packets. The packets' stores are
  * written on both sides of the piece's test, so their loads have a reader on each side of it and stay ahead of it.
  * With one reader, behind the test, the compiler moved the loads down to it, behind the piece's store, and such a
- * lane waited for memory twice (the SASS of the one-packet-per-lane ragged kernel of patch 1552).
+ * lane waited for memory twice (seen in the SASS of a one-packet-per-lane ragged kernel).
  */
 template <typename LengthT, uint32_t PacketsPerLane>
 __device__ __forceinline__ void copyRowBytes(const uint4 *__restrict__ values,

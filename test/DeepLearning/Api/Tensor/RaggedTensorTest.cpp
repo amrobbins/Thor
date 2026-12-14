@@ -128,7 +128,7 @@ TEST(RaggedTensorApi, ArchitectureJsonRoundTrips) {
     EXPECT_NE(copy.getId(), original.getId());
     EXPECT_EQ(copy.getOriginalId(), original.getId());
     EXPECT_EQ(copy.getValues().getOriginalId(), original.getValues().getId());
-    EXPECT_EQ(copy.getOffsets().getOriginalId(), original.getOffsets().getId());
+    EXPECT_EQ(copy.getRowPartitionToken().getOriginalId(), original.getRowPartitionToken().getId());
     EXPECT_NE(copy.getRowPartitionId(), original.getRowPartitionId());
     EXPECT_FALSE(copy.sharesPartitionWith(original));
     EXPECT_EQ(copy.getMaxValuesPerRow(), 7u);
@@ -183,43 +183,26 @@ TEST(RaggedTensorApi, MaxValuesPerRowIsRequiredStructuralMetadataAndRoundTrips) 
     EXPECT_EQ(loaded.getDescriptorForPlacement(2).getMaxTotalValues(), 14u);
 }
 
-TEST(RaggedTensorApi, LegacyVersionWithoutMaxValuesPerRowFailsExplicitly) {
+TEST(RaggedTensorApi, DeserializeAcceptsOnlyTheCurrentVersionAndLogicalGeometry) {
     RaggedTensor original = RaggedTensor::logical(
         Tensor(DataType::FP32, {7, 8}), Tensor(DataType::UINT64, {1}), 7);
-    json legacy = original.architectureJson();
-    legacy["version"] = "1.0.0";
-    legacy["batch_size"] = 4;
-    legacy["max_total_values"] = 23;
-    legacy["values"]["dimensions"] = json::array({23, 8});
-    legacy["offsets"]["dimensions"] = json::array({5});
-    legacy.erase("max_values_per_row");
+    EXPECT_EQ(original.architectureJson().at("version").get<std::string>(), "1.0.0");
 
-    EXPECT_THROW((RaggedTensor::deserialize(legacy)), runtime_error);
-}
+    json otherVersion = original.architectureJson();
+    otherVersion["version"] = "1.1.0";
+    EXPECT_THROW((RaggedTensor::deserialize(otherVersion)), runtime_error);
 
-TEST(RaggedTensorApi, RecoverableLegacyIgnoresBatchAndCapacityButPreservesSemanticIdentity) {
-    RaggedTensor original = RaggedTensor::logical(
-        Tensor(DataType::FP32, {7, 8}), Tensor(DataType::UINT64, {1}), 7);
-    json legacy = original.architectureJson();
-    legacy["version"] = "1.0.0";
-    legacy["batch_size"] = 900;
-    legacy["max_total_values"] = 2;
-    legacy["values"]["dimensions"] = json::array({23, 8});
-    legacy["offsets"]["dimensions"] = json::array({5});
+    json packedValues = original.architectureJson();
+    packedValues["values"]["dimensions"] = json::array({23, 8});
+    EXPECT_THROW((RaggedTensor::deserialize(packedValues)), runtime_error);
 
-    RaggedTensor loaded = RaggedTensor::deserialize(legacy);
-    EXPECT_EQ(loaded.getOffsetsDimensions(), (vector<uint64_t>{1}));
-    EXPECT_EQ(loaded.getMaxValuesPerRow(), 7u);
-    EXPECT_EQ(loaded.getValuesDimensions(), (vector<uint64_t>{7, 8}));
-    EXPECT_EQ(loaded.getOffsetsDimensions(), (vector<uint64_t>{1}));
-    EXPECT_EQ(loaded.getValues().getOriginalId(), original.getValues().getId());
-    EXPECT_EQ(loaded.getOffsets().getOriginalId(), original.getOffsets().getId());
-    EXPECT_EQ(loaded.getDescriptorForPlacement(2).getMaxTotalValues(), 14u);
-    EXPECT_EQ(loaded.getDescriptorForPlacement(7).getMaxTotalValues(), 49u);
-    RaggedTensor replaced = loaded.withValues(Tensor(DataType::BF16, {7, 9}));
-    EXPECT_EQ(replaced.getOffsetsDimensions(), (vector<uint64_t>{1}));
-    EXPECT_TRUE(replaced.sharesPartitionWith(loaded));
-    EXPECT_EQ(replaced.getDescriptorForPlacement(2).getValuesDimensions(), (vector<uint64_t>{14, 9}));
+    json packedOffsets = original.architectureJson();
+    packedOffsets["offsets"]["dimensions"] = json::array({5});
+    EXPECT_THROW((RaggedTensor::deserialize(packedOffsets)), runtime_error);
+
+    json missingM = original.architectureJson();
+    missingM.erase("max_values_per_row");
+    EXPECT_THROW((RaggedTensor::deserialize(missingM)), std::exception);
 }
 
 TEST(RaggedTensorApi, DeserializeRejectsSemanticMetadataMismatch) {
@@ -227,7 +210,7 @@ TEST(RaggedTensorApi, DeserializeRejectsSemanticMetadataMismatch) {
         Tensor(DataType::FP32, {7, 8}), Tensor(DataType::UINT32, {1}), 7);
     json architecture = original.architectureJson();
     architecture["max_values_per_row"] = 8;
-    EXPECT_THROW((RaggedTensor::deserialize(architecture)), logic_error);
+    EXPECT_THROW((RaggedTensor::deserialize(architecture)), runtime_error);
 
     architecture = original.architectureJson();
     architecture["offsets"]["data_type"] = json(DataType::FP32);

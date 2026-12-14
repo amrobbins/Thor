@@ -76,9 +76,9 @@ def test_type_converter_constructs_with_ragged_input_and_preserves_partition():
     assert isinstance(y, thor.RaggedTensor)
     assert y.values.get_data_type() == thor.DataType.bf16
     assert y.values.get_dimensions() == [4, 3]
-    assert y.offsets.get_dimensions() == [1]
+    assert y.row_partition_token.get_dimensions() == [1]
     assert y.max_values_per_row == 4
-    assert y.offsets == x.offsets
+    assert y.row_partition_token == x.row_partition_token
 
 
 @pytest.mark.cuda

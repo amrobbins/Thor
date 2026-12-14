@@ -60,6 +60,7 @@ class Muon final : public Optimizer {
     [[nodiscard]] bool isUsingMuonMatrixPath() const { return usingMuonMatrixPath_; }
     [[nodiscard]] bool isUsingFallbackPath() const { return selectedOptimizer_ != nullptr && !usingMuonMatrixPath_; }
     [[nodiscard]] std::shared_ptr<Optimizer> getSelectedOptimizer() const { return selectedOptimizer_; }
+    Optimizer& stateOptimizer() override { return selectedOptimizer_ != nullptr ? selectedOptimizer_->stateOptimizer() : *this; }
     [[nodiscard]] std::shared_ptr<Optimizer> getFallbackOptimizer() const { return fallbackOptimizer_; }
 
     // The state dtype and the rounding step apply to the selected optimizer (the matrix path's or the fallback's).
