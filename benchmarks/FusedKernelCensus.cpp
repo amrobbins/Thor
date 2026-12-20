@@ -4,6 +4,7 @@
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/TakeAlongAxisBackwardKernel.h"
+#include "Utilities/TensorOperations/Embedding/EmbeddingKernels.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -108,6 +109,9 @@ struct CensusCase {
     // take_along_axis of "source") for "source", compiled as autodiff builds it (FusedEquation::compileBackward, the
     // upstream gradient bound as "dy"): one TakeAlongAxisBackward stage, its own kernel rather than a fused one.
     std::optional<TakeAlongAxisBackwardCensusShape> take_along_axis_backward;
+    // Set for the embedding_forward family: build_output is an embedding lookup, alone or with an epilogue, which plans
+    // as one EmbeddingLookup stage whose generated kernel the row describes (embeddingForwardRow).
+    bool embedding_forward = false;
 };
 
 // What a row reports about the kernel it timed.
@@ -525,6 +529,31 @@ class L2Evictor {
     return c;
 }
 
+// A compute-bound packed chain: every transcendental the packed (vector2) lane form computes per lane in FP32 (exp,
+// ln, sqrt, exp2, log2, exp10, log10, tanh), each node in the packed compute dtype so the stage takes the vector2 form.
+// Times the cost of computing those in FP32 (expf, logf, ...) rather than with CUDA's half2 approximations.
+[[nodiscard]] CensusCase makeDenseTranscendentalCase(std::string name, DataType dtype, const std::vector<uint64_t>& shape) {
+    CensusCase c;
+    c.family = "dense_transcendental";
+    c.name = std::move(name);
+    c.inputs = {{"x", dtype, shape, std::nullopt, false, std::nullopt}};
+    c.output_dimensions = shape;
+    c.output_dtype = dtype;
+    c.explicit_compute_dtype = dtype;
+    c.expected_elements_per_thread = 8;
+    c.effective_input_dtypes = {dtype};
+    c.build_output = [dtype] {
+        const auto packed = [dtype](const Expression& e) { return e.withComputeDType(dtype); };
+        const Expression x = typedInput("x", dtype);
+        Expression v = packed(packed(packed(x * Expression(0.25)).exp()) + Expression(1.0));  // > 1
+        v = packed(packed(v.ln()).sqrt());                                                    // > 0
+        v = packed(packed(packed(v.exp2()).log2()) * Expression(0.5));                        // > 0
+        v = packed(packed(packed(v.exp10()).log10()).tanh());                                 // (0, 1)
+        return v.withOutputDType(dtype);
+    };
+    return c;
+}
+
 [[nodiscard]] CensusCase makeDenseBinaryCase(std::string name,
                                              DataType lhs_dtype,
                                              DataType rhs_dtype,
@@ -862,6 +891,61 @@ class L2Evictor {
     return c;
 }
 
+// An embedding_forward case. The epilogue, if any:
+// - Positions: lookup * scale + positions, positions [S, D] broadcast over the batch of indices [B, S] (a token embedding
+//   scaled and given its position embedding).
+// - Repeated: lookup + x, the lookup [T, D] repeated over x's leading axis [R, T, D] (an output larger than the lookup).
+enum class EmbeddingCensusEpilogue { None, Positions, Repeated };
+
+[[nodiscard]] CensusCase makeEmbeddingForwardCase(std::string name,
+                                                  DataType dtype,
+                                                  uint64_t vocabulary,
+                                                  uint64_t width,
+                                                  const std::vector<uint64_t>& index_dims,
+                                                  EmbeddingCensusEpilogue epilogue,
+                                                  uint64_t repeats = 1) {
+    const uint64_t tokens = numElements(index_dims);
+    CensusCase c;
+    c.family = "embedding_forward";
+    c.name = std::move(name);
+    c.embedding_forward = true;
+    c.inputs = {
+        {"indices", DataType::UINT32, index_dims, std::nullopt, false, std::nullopt, vocabulary, false},
+        // A lookup reads one row a token, not the table.
+        {"table", dtype, {vocabulary, width}, checkedMultiply(tokens, width, "embedding rows read"), false, std::nullopt, std::nullopt, true},
+    };
+    std::vector<uint64_t> output_dims = index_dims;
+    output_dims.push_back(width);
+    c.effective_input_dtypes = {dtype};
+    if (epilogue == EmbeddingCensusEpilogue::Positions) {
+        c.inputs.push_back({"positions", dtype, {index_dims.back(), width}, std::nullopt, false, std::nullopt, std::nullopt, true});
+        c.effective_input_dtypes.push_back(dtype);
+    } else if (epilogue == EmbeddingCensusEpilogue::Repeated) {
+        std::vector<uint64_t> x_dims = {repeats};
+        x_dims.insert(x_dims.end(), output_dims.begin(), output_dims.end());
+        c.inputs.push_back({"x", dtype, x_dims, std::nullopt, false, std::nullopt, std::nullopt, true});
+        c.effective_input_dtypes.push_back(dtype);
+        output_dims = x_dims;
+    }
+    c.output_dimensions = output_dims;
+    c.output_dtype = dtype;
+    // Inputs in their storage dtype, so the lookup, its epilogue and the table share one dtype and the plan fuses them.
+    c.build_output = [dtype, epilogue, width] {
+        const Expression lookup =
+            Expression::embeddingLookup(Expression::input("indices", DataType::UINT32, DataType::UINT32), Expression::input("table", dtype, dtype));
+        switch (epilogue) {
+            case EmbeddingCensusEpilogue::None:
+                return lookup;
+            case EmbeddingCensusEpilogue::Positions:
+                return lookup * Expression(std::sqrt(static_cast<double>(width))) + Expression::input("positions", dtype, dtype);
+            case EmbeddingCensusEpilogue::Repeated:
+                return lookup + Expression::input("x", dtype, dtype);
+        }
+        throw std::runtime_error("unknown embedding census epilogue");
+    };
+    return c;
+}
+
 [[nodiscard]] CensusCase makeTransposeCase(std::string name,
                                            DataType input_dtype,
                                            DataType output_dtype,
@@ -938,6 +1022,8 @@ class L2Evictor {
         cases.push_back(makeDenseBinaryCase("dense_binary_" + d, dtype, dtype, dtype, dense_shape, false));
         cases.push_back(makeDenseBinaryCase("dense_deep_" + d, dtype, dtype, dtype, dense_shape, true));
     }
+    cases.push_back(makeDenseTranscendentalCase("dense_transcendental_fp16_compute", DataType::FP16, dense_shape));
+    cases.push_back(makeDenseTranscendentalCase("dense_transcendental_bf16_compute", DataType::BF16, dense_shape));
     cases.push_back(makeDenseBinaryCase("dense_tail_bf16", DataType::BF16, DataType::BF16, DataType::BF16, awkward_shape, false));
     cases.push_back(makeDenseBinaryCase("dense_tail_fp32", DataType::FP32, DataType::FP32, DataType::FP32, awkward_shape, false));
 
@@ -1727,6 +1813,30 @@ class L2Evictor {
         }
     }
 
+    {
+        // Embedding lookups: alone (tiny, exact and row-packets widths) and with an epilogue in each row kernel, as
+        // token embeddings scaled and given positions, and as a lookup repeated over a larger output.
+        const DataType bf16 = DataType::BF16;
+        const DataType fp16 = DataType::FP16;
+        const DataType fp32 = DataType::FP32;
+        using E = EmbeddingCensusEpilogue;
+        cases.push_back(makeEmbeddingForwardCase("embedding_fp32_t65536_v1000_d16", fp32, 1000, 16, {65536}, E::None));
+        cases.push_back(makeEmbeddingForwardCase("embedding_bf16_t4096_v32000_d768", bf16, 32000, 768, {4096}, E::None));
+        cases.push_back(makeEmbeddingForwardCase("embedding_bf16_t4096_v32000_d1000", bf16, 32000, 1000, {4096}, E::None));
+        cases.push_back(makeEmbeddingForwardCase("embedding_fp32_t4096_v32000_d1000", fp32, 32000, 1000, {4096}, E::None));
+        cases.push_back(makeEmbeddingForwardCase("embedding_positions_fp32_b64_s512_v1000_d16", fp32, 1000, 16, {64, 512}, E::Positions));
+        for (const auto& [dtype, tag] : {std::pair{bf16, "bf16"}, std::pair{fp16, "fp16"}, std::pair{fp32, "fp32"}}) {
+            for (const uint64_t width : {768ULL, 1000ULL}) {
+                cases.push_back(makeEmbeddingForwardCase(std::string("embedding_positions_") + tag + "_b8_s512_v32000_d" + std::to_string(width),
+                                                         dtype, 32000, width, {8, 512}, E::Positions));
+            }
+        }
+        for (const uint64_t width : {768ULL, 1000ULL}) {
+            cases.push_back(makeEmbeddingForwardCase("embedding_repeated_bf16_r8_t512_v32000_d" + std::to_string(width),
+                                                     bf16, 32000, width, {512}, E::Repeated, 8));
+        }
+    }
+
     return cases;
 }
 
@@ -2024,6 +2134,35 @@ void initializeInput(const InputSpec& spec,
     return row;
 }
 
+// The row for an embedding_forward case: its plan must be the one EmbeddingLookup stage, whose prepared launch the
+// stage describes (describePreparedEmbeddingForward).
+[[nodiscard]] KernelRow embeddingForwardRow(const CensusCase& c, const StampedExecutionPlan& plan) {
+    const std::vector<std::string> stage_names = plan.stageKindNames();
+    if (stage_names.size() != 1 || stage_names.front() != "EmbeddingLookup") {
+        throw std::runtime_error(c.name + " stamped plan is not exactly one EmbeddingLookup stage");
+    }
+    const std::vector<EmbeddingForwardLaunchReport> reports = plan.embeddingLookupLaunchReportsForDiagnostics();
+    if (reports.size() != 1) {
+        throw std::runtime_error(c.name + " has no embedding launch report");
+    }
+    const EmbeddingForwardLaunchReport& report = reports.front();
+    KernelRow row;
+    row.kernel_name = std::string("embedding_lookup<") + dataTypeName(c.output_dtype) + ">" + (report.epilogue ? "_epilogue" : "");
+    row.launch_kind = "embedding_lookup";
+    row.selected_path = report.path;
+    row.elements_per_thread = report.elements_per_lane;
+    row.packet_scalars = report.elements_per_lane;
+    row.output_packet_bytes = report.packet_bytes != 0 ? report.packet_bytes
+                                                       : checkedMultiply(report.elements_per_lane, dataTypeBytes(c.output_dtype), "packet bytes");
+    row.max_packet_bytes = row.output_packet_bytes;
+    row.grid_x = report.grid_x;
+    row.block_x = report.block_x;
+    row.registers_per_thread = report.registers_per_thread;
+    row.local_bytes_per_thread = report.local_bytes_per_thread;
+    row.static_shared_bytes = report.static_shared_bytes;
+    return row;
+}
+
 [[nodiscard]] TimingSummary timePool(const std::vector<PoolSlot>& pool,
                                      Stream& stream,
                                      L2Evictor& evictor,
@@ -2091,7 +2230,7 @@ void initializeInput(const InputSpec& spec,
                 << "Thor fused-kernel census\n\n"
                 << "Options:\n"
                 << "  --device=N                 CUDA device (default 0)\n"
-                << "  --family=NAME              run one family (dense, mixed, broadcast, mixed_broadcast, ragged, ragged_mixed, ragged_fp32_compute, ragged_broadcast, indexed, take_along_axis_backward, transpose, rope, fp8)\n"
+                << "  --family=NAME              run one family (dense, mixed, broadcast, mixed_broadcast, ragged, ragged_mixed, ragged_fp32_compute, ragged_broadcast, indexed, take_along_axis_backward, embedding_forward, transpose, rope, fp8)\n"
                 << "  --case=SUBSTRING           run cases whose names contain SUBSTRING\n"
                 << "  --l2-multiple=N            rotating touched working set target / L2 (default 8)\n"
                 << "  --max-rotation-slots=N     cap stamped allocation rotation (default 64); smaller cases use untimed L2 eviction\n"
@@ -2217,6 +2356,7 @@ void runCase(const CensusCase& c,
     stream.synchronize();
 
     const KernelRow row = c.take_along_axis_backward.has_value() ? takeAlongAxisBackwardRow(c, *pool.front().plan)
+                          : c.embedding_forward                  ? embeddingForwardRow(c, *pool.front().plan)
                                                                  : fusedKernelRow(c, *pool.front().plan);
     if (c.expected_elements_per_thread.has_value() && row.elements_per_thread != c.expected_elements_per_thread.value()) {
         std::ostringstream message;
@@ -2314,6 +2454,7 @@ int main(int argc, char** argv) {
                   << "# runtime_extent_occupancy_grid_blocks is the device-wide resident-block ceiling stamped from the exact compiled kernel at 256 threads/block.\n"
                   << "# each timing sample contains exactly one production fused-kernel launch (take_along_axis_backward: its own kernel, one launch on the Compare and BlockSums paths; on the FiberWalk path two, zero then walk, and a third that stores the sums of a result narrower than FP32); slot rotation/cache eviction occurs outside that event interval.\n"
                   << "# take_along_axis_backward effective_bytes charges J index reads per result element plus the gradient and the result once: the Compare path's K x J work, kept for both paths so their rows compare; compulsory_gb_s is the rate against memory.\n"
+                  << "# embedding_forward rows: one EmbeddingLookup stage; selected_path is its kernel (tiny_g<n>, exact_e<n>, row_packets, row_packets_epilogue_p<bytes>, elementwise_epilogue; _epilogue when it carries one); the table's compulsory bytes are the rows read, one a token.\n"
                   << "# take_along_axis_backward rows fill dy with random values; rows named _compare / _walk / _block force that path on a shape (a forced path that cannot run there falls back: kernel_name says what ran), the rest take the kernel's choice (kernel_name and selected_path say which).\n";
         std::cout << "family,case,input_dtypes,output_dtype,explicit_compute_dtype,expected_elements_per_thread,input_shapes,output_shape,kernel_name,launch_kind,selected_path,elements_per_thread,packet_scalars,input_packet_bytes,output_packet_bytes,max_packet_bytes,grid_x,grid_y,grid_z,block_x,block_y,block_z,registers_per_thread,local_bytes_per_thread,static_shared_bytes,device_runtime_extent,runtime_extent_source,runtime_extent_occupancy_grid_blocks,pool_slots,pool_touched_bytes,pool_over_l2,reuse_distance_bytes,reuse_distance_over_l2,cache_control,effective_bytes,compulsory_bytes,model_logical_bytes,median_ms,best_ms,worst_ms,effective_gb_s,compulsory_gb_s\n";
 

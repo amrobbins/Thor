@@ -18,11 +18,28 @@
 
 namespace ThorImplementation {
 
+// Whether the in-place RoPE kernel can rotate a tensor of these logical dims with this RoPE: dense BSHD (sequence
+// axis 1, head-dim axis 3), an even rotary_dim within head_dim, a pair count and dims within 32 bits, a position
+// offset within 32 bits, and for LongRoPE factor lists covering every pair. The planner asks before choosing the
+// in-place stage, so the kernel's own checks never refuse a planned stage.
+[[nodiscard]] bool inPlaceRopeSupports(const RopeAttributes& rope, const std::vector<uint64_t>& logical_dims);
+
+// The turns table the in-place stage rotates a tensor of these logical dims with, {hi, lo} interleaved per pair: the
+// scaling resolved for the tensor's sequence length exactly as the emitted pair kernel resolves it (emitRopeSinCos
+// with a static sequence length; LongRoPE's long factors past original_max_position_embeddings), so both rotate by
+// the same angles. Requires inPlaceRopeSupports.
+[[nodiscard]] std::vector<float> inPlaceRopeTurnsTable(const RopeAttributes& rope, const std::vector<uint64_t>& logical_dims);
+
 struct CompiledInPlaceRopeTensor {
     uint32_t input_slot = UINT32_MAX;
     std::vector<uint64_t> logical_dims;
-    RotaryPositionEmbeddingOptions options;
+    // The ROPE node's attributes as resolved when it was built (attention_factor included: YaRN and LongRoPE derive it
+    // when it is not given), not the user's RotaryPositionEmbeddingOptions.
+    RopeAttributes rope;
     DataType dtype = DataType::FP32;
+    // Turns per position of each rotation pair, {hi, lo} interleaved (RopeFrequencies.h), with the scaling resolved
+    // for this tensor's sequence length: the same angles the emitted RoPE uses.
+    std::vector<float> turns;
 };
 
 struct CompiledInPlaceRope : public CompiledStagePayload {
@@ -50,12 +67,16 @@ class StampedInPlaceRope final : public StampedStage {
     static constexpr StampedStageKind kStageKind = StampedStageKind::InPlaceRope;
     [[nodiscard]] StampedStageKind kind() const override { return kStageKind; }
 
-    StampedInPlaceRope(std::shared_ptr<CompiledInPlaceRope> compiled, std::vector<Tensor> tensors, const Stream& stream)
-        : compiled(std::move(compiled)), tensors(std::move(tensors)), stream(stream) {
+    // turns_tables[i]: tensors[i]'s turns table on its GPU (FP32 [rotary_dim / 2, 2]), uploaded once while stamping.
+    StampedInPlaceRope(std::shared_ptr<CompiledInPlaceRope> compiled,
+                       std::vector<Tensor> tensors,
+                       std::vector<Tensor> turns_tables,
+                       const Stream& stream)
+        : compiled(std::move(compiled)), tensors(std::move(tensors)), turns_tables(std::move(turns_tables)), stream(stream) {
         if (!this->compiled) {
             throw std::runtime_error("StampedInPlaceRope requires a compiled plan.");
         }
-        if (this->compiled->tensors.size() != this->tensors.size()) {
+        if (this->compiled->tensors.size() != this->tensors.size() || this->turns_tables.size() != this->tensors.size()) {
             throw std::runtime_error("StampedInPlaceRope tensor count mismatch.");
         }
     }
@@ -75,18 +96,15 @@ class StampedInPlaceRope final : public StampedStage {
     }
 
     void runOn(Stream& run_stream) const override {
-        std::vector<RotaryPositionEmbeddingOptions> options;
-        options.reserve(compiled->tensors.size());
-        for (const CompiledInPlaceRopeTensor& tensor : compiled->tensors) {
-            options.push_back(tensor.options);
-        }
+        // compileInPlaceRope requires every tensor of the stage to share one set of attributes.
         std::vector<Tensor> mutable_tensors = tensors;
-        runGroupedInPlaceRotaryPositionEmbedding(mutable_tensors, options, run_stream);
+        runGroupedInPlaceRotaryPositionEmbedding(mutable_tensors, compiled->tensors.front().rope, turns_tables, run_stream);
     }
 
    private:
     std::shared_ptr<CompiledInPlaceRope> compiled;
     std::vector<Tensor> tensors;
+    std::vector<Tensor> turns_tables;
     Stream stream;
 };
 

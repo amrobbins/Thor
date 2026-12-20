@@ -1003,7 +1003,7 @@ def test_python_custom_layer_callable_dict_build_runs_numerically_after_save_loa
     assert expression["schema_version"] == 1
     assert expression["expected_input_names"] == ["feature_input"]
     assert expression["expected_output_names"] == ["feature_output"]
-    assert expression["canonical_hash"].startswith("fnv1a64:")
+    assert expression["content_hash"].startswith("fnv1a64:")
 
     save_dir = tmp_path / "custom_layer_direct_dict_numerical"
     network.save(str(save_dir), overwrite=False)

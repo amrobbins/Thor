@@ -56,7 +56,6 @@ class Adafactor final : public Optimizer {
 
     // The state dtype and the rounding step apply to the selected optimizer (the factored or the unfactored path's).
     void setStateDataType(std::optional<DataType> stateDataType) override;
-    void setStateDataTypeToWeightsDataType() override;
     [[nodiscard]] uint32_t getStateRoundStep() const override;
     void setStateRoundStep(uint32_t step) override;
 

@@ -322,6 +322,13 @@ class Layer {
     }
     // Whether replaceErrorOutput can move this layer's error outputs (the pool asks before it plans).
     virtual bool canReplaceErrorOutput() const { return false; }
+    // `errorTensor` is both an error input and an error output of this layer: the gradient it receives is the one it
+    // sends upstream, in the same tensor (CustomLayer's identity gradients). The pool then treats this layer as it
+    // treats Reshape and Flatten for that tensor: a reader that passes it on, not a second writer.
+    virtual bool passesErrorTensorThrough(const Tensor &errorTensor) const {
+        (void)errorTensor;
+        return false;
+    }
 
     // The backward tensor pool may let an upstream layer's backward write a buffer this layer reads as `errorInput`
     // only if this layer's backward reads `errorInput` for the last time before the point its upstream layers'
@@ -333,6 +340,9 @@ class Layer {
     // The pool shares `errorInput` with other edges: a layer whose guarantee needs extra ordering for shared inputs
     // (TrainableLayer's parameter-gradient work on its gradient-update stream) adds it.
     virtual void errorInputIsPooled(const Tensor &errorInput) { (void)errorInput; }
+    // Another layer reads `errorInput` too (an identity gradient handed upstream in the tensor it arrived in): this
+    // layer must leave it as it is after reading it (no debug poisoning).
+    virtual void errorInputIsReadByOtherLayers(const Tensor &errorInput) { (void)errorInput; }
     // The pool orders backward work by unit: the part of this layer's backward that runs when its own error inputs
     // have arrived. A layer applied more than once (a CustomLayer application, a TrainableLayer connection) runs one
     // backward per application, each ordered only after its own downstream layers. Layers with one backward return 0.

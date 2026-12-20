@@ -87,21 +87,18 @@ TEST(ConcatenateLogicalRagged, TrailingAxesAndCanonicalPartition) {
     EXPECT_EQ(three.getFeatureInputs().size(), 4U); // N values plus one structural carrier
     EXPECT_EQ(three.getRaggedFeatureOutput()->getValuesDimensions(),
               (vector<uint64_t>{4, 2, 9}));
-    EXPECT_EQ(three.architectureJson().at("ragged_inputs").size(), 3U);
+    EXPECT_EQ(three.architectureJson().at("inputs").size(), 3U);
 
     const json j = layer.architectureJson();
     EXPECT_EQ(j.at("version"), "1.0.0");
     EXPECT_EQ(j.at("concatenation_axis"), 1);
-    EXPECT_EQ(j.at("ragged_inputs").size(), 2U);
-    for (const auto& r : j.at("ragged_inputs")) {
-        EXPECT_FALSE(r.contains("geometry_mode"));
-        EXPECT_EQ(r.at("max_values_per_row"), 4);
-        EXPECT_EQ(r.at("offsets").at("dimensions"), (vector<uint64_t>{1}));
-        EXPECT_FALSE(r.contains("batch_size"));
-        EXPECT_FALSE(r.contains("max_total_values"));
-    }
-    EXPECT_EQ(j.at("ragged_output").at("values"), j.at("outputs").at(0));
-    EXPECT_EQ(j.at("ragged_output").at("offsets"), j.at("ragged_inputs").at(0).at("offsets"));
+    // Each tensor once (the inputs' values, not the partition token they share), and the partition once.
+    EXPECT_FALSE(j.contains("ragged_inputs"));
+    EXPECT_FALSE(j.contains("ragged_output"));
+    ASSERT_EQ(j.at("inputs").size(), 2U);
+    EXPECT_EQ(j.at("inputs").at(0), a.getValues().architectureJson());
+    EXPECT_EQ(j.at("inputs").at(1), b.getValues().architectureJson());
+    EXPECT_EQ(j.at("row_partition"), a.getRowPartitionToken().architectureJson());
     EXPECT_NO_THROW(Concatenate::deserialize(j, &n));
 }
 
@@ -176,40 +173,29 @@ TEST(ConcatenateLogicalRagged, StrictReferencesAndDenseRecord) {
     bad["version"] = "1.1.0"; reject(n, bad);
     bad = j; bad["version"] = "8.0.0"; reject(n, bad);
     bad = j; bad["use_ragged"] = false; reject(n, bad);
-    bad = j; bad["ragged_inputs"][1]["values"]["id"] = a.getValues().getOriginalId(); reject(n, bad);
-    bad = j; bad["ragged_inputs"][1]["values"]["dimensions"] = vector<uint64_t>{4, 2, 7}; reject(n, bad);
-    bad = j; bad["ragged_inputs"][1]["values"]["data_type"] = DataType::BF16; reject(n, bad);
-    bad = j; bad["ragged_inputs"][1]["offsets"]["dimensions"] = vector<uint64_t>{2}; reject(n, bad);
-    bad = j; bad["ragged_inputs"][1]["offsets"]["id"] = b.getValues().getOriginalId(); reject(n, bad);
-    bad = j; bad["ragged_inputs"][1]["max_values_per_row"] = 5; reject(n, bad);
-    bad = j; bad["ragged_inputs"][0]["batch_size"] = 2; reject(n, bad);
-    bad = j; bad["ragged_inputs"][0]["max_total_values"] = 8; reject(n, bad);
-    bad = j; bad["ragged_inputs"][0]["geometry_mode"] = "fixed"; reject(n, bad);
-    bad = j; bad["ragged_inputs"][1]["layer_ragged_reference_version"] = "2.0.0"; reject(n, bad);
-    bad = j; bad["ragged_output"]["offsets"]["id"] = b.getValues().getOriginalId(); reject(n, bad);
-    bad = j; bad["ragged_output"]["offsets"]["data_type"] = DataType::UINT64; reject(n, bad);
-    bad = j; bad["ragged_output"]["values"]["id"] = b.getValues().getOriginalId(); reject(n, bad);
-    bad = j; bad["ragged_output"]["values"]["dimensions"] = vector<uint64_t>{4, 2, 9}; reject(n, bad);
-    bad = j; bad["ragged_output"]["max_values_per_row"] = 3; reject(n, bad);
-    bad = j; bad["outputs"][0]["dimensions"] = vector<uint64_t>{4, 2, 9};
-    bad["ragged_output"]["values"]["dimensions"] = vector<uint64_t>{4, 2, 9}; reject(n, bad);
-    bad = j; bad["outputs"][0]["data_type"] = DataType::BF16; reject(n, bad);  // the two output references disagree
+    bad = j; bad["inputs"][1]["id"] = a.getValues().getOriginalId(); reject(n, bad);
+    bad = j; bad["inputs"][1]["dimensions"] = vector<uint64_t>{4, 2, 7}; reject(n, bad);
+    bad = j; bad["inputs"][1]["data_type"] = DataType::BF16; reject(n, bad);
+    bad = j; bad["inputs"][0]["batch_size"] = 2; reject(n, bad);
+    bad = j; bad.erase("row_partition"); reject(n, bad);
+    bad = j; bad["row_partition"]["dimensions"] = vector<uint64_t>{2}; reject(n, bad);
+    bad = j; bad["row_partition"]["id"] = b.getValues().getOriginalId(); reject(n, bad);
+    bad = j; bad["row_partition"]["data_type"] = DataType::UINT64; reject(n, bad);
+    bad = j; bad["outputs"][0]["id"] = b.getValues().getOriginalId(); reject(n, bad);
+    bad = j; bad["outputs"][0]["dimensions"] = vector<uint64_t>{4, 2, 9}; reject(n, bad);
+    bad = j; bad["outputs"][0]["dimensions"] = vector<uint64_t>{3, 2, 8}; reject(n, bad);  // not the inputs' M
     {
         // An output values type of its own is what Builder::outputDataType builds; the artifact carries it.
         json converted = j;
         converted["outputs"][0]["data_type"] = DataType::BF16;
-        converted["ragged_output"]["values"]["data_type"] = DataType::BF16;
         ASSERT_NO_THROW(Concatenate::deserialize(converted, &n));
         auto restored = dynamic_pointer_cast<Concatenate>(n.getLayer(n.getNumLayers() - 1));
         ASSERT_NE(restored, nullptr);
         EXPECT_EQ(restored->getRaggedFeatureOutput()->getValuesDataType(), DataType::BF16);
     }
     bad = j; bad["concatenation_axis"] = 0; reject(n, bad); // other trailing axis cannot sum to output
-    bad = j; bad["ragged_inputs"].push_back(j["ragged_inputs"][0]); reject(n, bad);
+    bad = j; bad["inputs"].push_back(j["inputs"][0]); reject(n, bad);
     bad = j; bad["inputs"] = json::array(); reject(n, bad);
-    bad = j; bad["ragged_output"]["foo"] = 1; reject(n, bad);
-    bad = j; bad["ragged_output"]["geometry_mode"] = "fixed"; reject(n, bad);
-    bad = j; bad["ragged_output"]["batch_size"] = 2; reject(n, bad);
 
     Network denseNetwork("concat_dense_compat");
     auto d1 = NetworkInput::Builder().network(denseNetwork).name("x")
@@ -223,6 +209,7 @@ TEST(ConcatenateLogicalRagged, StrictReferencesAndDenseRecord) {
     EXPECT_EQ(dj.at("version"), "1.0.0");
     EXPECT_NO_THROW(Concatenate::deserialize(dj, &denseNetwork));
     bad = dj; bad["version"] = "1.1.0"; reject(denseNetwork, bad);
+    bad = dj; bad["row_partition"] = dj.at("inputs").at(0); reject(denseNetwork, bad);
 }
 
 TEST(ConcatenateLogicalRagged, MemoryAccountingForTwoAndSeven) {
@@ -295,9 +282,8 @@ TEST(ConcatenateLogicalRagged, SavedArchitectureReconstructsUnplaced) {
         EXPECT_EQ(inputs[2], concat->getRaggedFeatureOutput()->getRowPartitionToken());
         json reconstructed = concat->architectureJson();
         EXPECT_EQ(reconstructed.at("version"), "1.0.0");
-        EXPECT_EQ(reconstructed.at("ragged_inputs").size(), original.at("ragged_inputs").size());
-        EXPECT_EQ(reconstructed.at("ragged_output").at("values").at("dimensions"),
-                  original.at("ragged_output").at("values").at("dimensions"));
+        EXPECT_EQ(reconstructed.at("inputs").size(), original.at("inputs").size());
+        EXPECT_EQ(reconstructed.at("outputs").at(0).at("dimensions"), original.at("outputs").at(0).at("dimensions"));
         // Live IDs intentionally differ from saved original IDs on rehydration.
         EXPECT_NE(reconstructed.at("outputs").at(0).at("id"), original.at("outputs").at(0).at("id"));
     }

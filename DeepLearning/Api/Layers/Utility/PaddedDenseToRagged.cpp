@@ -153,8 +153,10 @@ json PaddedDenseToRagged::architectureJson() const {
                 {"version", "1.0.0"},
                 {"layer_type", "padded_dense_to_ragged"},
                 {"feature_input", denseFeatureInput.architectureJson()},
-                {"partition_input", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(partitionInput)},
-                {"ragged_feature_output", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput)}};
+                // The partition input's values and its row partition, which the output keeps.
+                {"partition_input", partitionInput.getValues().architectureJson()},
+                {"row_partition", partitionInput.getRowPartitionToken().architectureJson()},
+                {"feature_output", raggedFeatureOutput.getValues().architectureJson()}};
 }
 
 void PaddedDenseToRagged::deserialize(const json& j, Network* network) {
@@ -165,24 +167,23 @@ void PaddedDenseToRagged::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "padded_dense_to_ragged") {
         throw std::runtime_error("Layer type mismatch in PaddedDenseToRagged::deserialize.");
     }
-    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+    if (!j.is_object() || j.size() != 7 || j.at("factory") != Layer::Factory::Layer.value()) {
         throw std::runtime_error("PaddedDenseToRagged layer record has unexpected or missing fields.");
     }
-    const json& inputJson = j.at("feature_input");
-    Tensor denseInput = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
-    SegmentedPrimitiveDetail::requireTensorReference(inputJson, denseInput, "PaddedDenseToRagged");
-    RaggedTensor partition = SegmentedPrimitiveDetail::reconstructInput(j.at("partition_input"), network, "PaddedDenseToRagged");
+    const Tensor denseInput = SegmentedPrimitiveDetail::readGraphTensor(j.at("feature_input"), network, "PaddedDenseToRagged");
+    const RaggedTensor partition = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+        j.at("partition_input"), SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "PaddedDenseToRagged"),
+        network, "PaddedDenseToRagged");
     const auto denseDimensions = denseInput.getDimensions();
     if (denseDimensions.empty() || denseDimensions.front() < partition.getMaxValuesPerRow()) {
         throw std::runtime_error("PaddedDenseToRagged dense input is narrower than partition.max_values_per_row.");
     }
 
     // The output keeps the partition input's row partition and owns its values.
-    Tensor outputValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(
-        j.at("ragged_feature_output"), partition, "PaddedDenseToRagged");
-    if (outputValues.getOriginalId() == denseInput.getOriginalId() ||
-        outputValues.getOriginalId() == partition.getValues().getOriginalId() ||
-        outputValues.getOriginalId() == partition.getRowPartitionToken().getOriginalId()) {
+    const RaggedTensor output =
+        SegmentedPrimitiveDetail::readOwnedOutputOnRowPartition(j.at("feature_output"), partition, "PaddedDenseToRagged");
+    const Tensor outputValues = output.getValues();
+    if (outputValues.getOriginalId() == denseInput.getOriginalId()) {
         throw std::runtime_error("PaddedDenseToRagged output must own a distinct values tensor.");
     }
     std::vector<uint64_t> expectedDimensions;
@@ -192,7 +193,6 @@ void PaddedDenseToRagged::deserialize(const json& j, Network* network) {
         outputValues.getDimensions() != expectedDimensions) {
         throw std::runtime_error("PaddedDenseToRagged output values disagree with dense input geometry and partition capacity.");
     }
-    RaggedTensor output = partition.withValues(outputValues);
 
     PaddedDenseToRagged layer;
     layer.denseFeatureInput = denseInput;

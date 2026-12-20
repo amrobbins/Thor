@@ -323,10 +323,10 @@ json AdaptiveLayerNorm::architectureJson() const {
     j["epsilon"] = epsilon;
     j["scale_bias_data_type"] = scaleBiasDataType;
     j["use_ragged"] = raggedFeatureInput.has_value();
+    // Ragged: the data input and the output lie on the data input's row partition; scale and bias are dense.
     if (raggedFeatureInput.has_value()) {
-        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value());
-        j["ragged_feature_input"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedFeatureInput);
-        j["ragged_feature_output"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedFeatureOutput);
+        THOR_THROW_IF_FALSE(raggedFeatureOutput.has_value() && raggedFeatureOutput->sharesPartitionWith(*raggedFeatureInput));
+        SegmentedPrimitiveDetail::writeRowPartition(j, "row_partition", *raggedFeatureInput);
     }
 
     json inputs = json::array();
@@ -352,8 +352,8 @@ void AdaptiveLayerNorm::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<string>() != "adaptive_layer_norm")
         throw runtime_error("Layer type mismatch in AdaptiveLayerNorm::deserialize: " + j.at("layer_type").get<string>());
     const bool useRagged = j.at("use_ragged").get<bool>();
-    // A ragged record adds ragged_feature_input and ragged_feature_output.
-    if (!j.is_object() || j.size() != (useRagged ? 12U : 10U) || j.at("factory") != Layer::Factory::Layer.value() ||
+    // A ragged record adds row_partition.
+    if (!j.is_object() || j.size() != (useRagged ? 11U : 10U) || j.at("factory") != Layer::Factory::Layer.value() ||
         !j.at("inputs").is_array() || !j.at("outputs").is_array()) {
         throw runtime_error("AdaptiveLayerNorm record has unexpected or missing fields.");
     }
@@ -379,8 +379,7 @@ void AdaptiveLayerNorm::deserialize(const json& j, Network* network) {
             throw runtime_error("AdaptiveLayerNorm input port metadata is invalid.");
         json serializedTensor = inputsJson[i];
         serializedTensor.erase("port");
-        layer.featureInputs[i] = network->getApiTensorByOriginalId(serializedTensor.at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(serializedTensor, layer.featureInputs[i], "AdaptiveLayerNorm");
+        layer.featureInputs[i] = SegmentedPrimitiveDetail::readGraphTensor(serializedTensor, network, "AdaptiveLayerNorm");
     }
 
     const json& outputsJson = j.at("outputs");
@@ -388,13 +387,11 @@ void AdaptiveLayerNorm::deserialize(const json& j, Network* network) {
         throw runtime_error("AdaptiveLayerNorm deserialize expected exactly one output.");
     }
     std::optional<RaggedTensor> raggedInput;
+    // A ragged output keeps the data input's row partition and owns its values (the dims check below holds it to M).
+    layer.featureOutputs = {SegmentedPrimitiveDetail::readOwnedTensor(outputsJson.at(0), "AdaptiveLayerNorm")};
     if (useRagged) {
-        raggedInput = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "AdaptiveLayerNorm");
-        // The output keeps the data input's row partition and owns its values.
-        layer.featureOutputs = {SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            outputsJson.at(0), j.at("ragged_feature_output"), raggedInput.value(), "AdaptiveLayerNorm")};
-    } else {
-        layer.featureOutputs = {Tensor::deserialize(outputsJson.at(0))};
+        const Tensor token = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "AdaptiveLayerNorm");
+        raggedInput = SegmentedPrimitiveDetail::onRowPartition(layer.featureInputs[DATA], token, "AdaptiveLayerNorm");
     }
 
     for (uint32_t i = 0; i < layer.featureInputs.size(); ++i) {

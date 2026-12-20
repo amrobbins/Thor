@@ -408,14 +408,8 @@ json LayerNorm::architectureJson() const {
     j["epsilon"] = epsilon;
     j["parameter_data_type"] = parameterDataType;
     j["use_ragged"] = !raggedFeatureInputs.empty();
-    if (!raggedFeatureInputs.empty()) {
-        json raggedInputsJson = json::array();
-        json raggedOutputsJson = json::array();
-        for (const RaggedTensor& input : raggedFeatureInputs) raggedInputsJson.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(input));
-        for (const RaggedTensor& output : raggedFeatureOutputs) raggedOutputsJson.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(output));
-        j["ragged_inputs"] = std::move(raggedInputsJson);
-        j["ragged_outputs"] = std::move(raggedOutputsJson);
-    }
+    // Ragged: every input and output lies on the inputs' one row partition.
+    if (!raggedFeatureInputs.empty()) SegmentedPrimitiveDetail::writeRowPartition(j, "row_partition", raggedFeatureInputs.front());
 
     json inputs = json::array();
     for (uint32_t i = 0; i < featureInputs.size(); ++i)
@@ -447,8 +441,8 @@ void LayerNorm::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, con
     if (j.at("layer_type").get<string>() != "layer_norm")
         throw runtime_error("Layer type mismatch in LayerNorm::deserialize: " + j.at("layer_type").get<string>());
     const bool useRagged = j.at("use_ragged").get<bool>();
-    // A ragged record adds ragged_inputs and ragged_outputs.
-    if (!j.is_object() || j.size() != (useRagged ? 13U : 11U) || j.at("factory") != Layer::Factory::Learning.value()) {
+    // A ragged record adds row_partition.
+    if (!j.is_object() || j.size() != (useRagged ? 12U : 11U) || j.at("factory") != Layer::Factory::Learning.value()) {
         throw runtime_error("LayerNorm record has unexpected or missing fields.");
     }
 
@@ -467,25 +461,15 @@ void LayerNorm::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, con
         outputsJson.size() != inputsJson.size()) {
         throw runtime_error("LayerNorm deserialize expected equal, non-zero numbers of inputs and outputs.");
     }
-    for (const json& inputJson : inputsJson) {
-        Tensor input = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(inputJson, input, "LayerNorm");
-        layer.featureInputs.push_back(input);
-    }
+    for (const json& inputJson : inputsJson)
+        layer.featureInputs.push_back(SegmentedPrimitiveDetail::readGraphTensor(inputJson, network, "LayerNorm"));
 
     if (useRagged) {
-        const json& raggedInputsJson = j.at("ragged_inputs");
-        const json& raggedOutputsJson = j.at("ragged_outputs");
-        if (!raggedInputsJson.is_array() || raggedInputsJson.size() != inputsJson.size() ||
-            !raggedOutputsJson.is_array() || raggedOutputsJson.size() != outputsJson.size()) {
-            throw runtime_error("LayerNorm serialized ragged metadata does not match its input/output arity.");
-        }
+        const Tensor token = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "LayerNorm");
         for (uint32_t i = 0; i < layer.featureInputs.size(); ++i) {
-            const RaggedTensor raggedInput =
-                SegmentedPrimitiveDetail::reconstructInput(raggedInputsJson.at(i), network, "LayerNorm");
-            // Each output keeps its input's row partition and owns its values.
-            const Tensor output = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-                outputsJson.at(i), raggedOutputsJson.at(i), raggedInput, "LayerNorm");
+            const RaggedTensor raggedInput = SegmentedPrimitiveDetail::onRowPartition(layer.featureInputs[i], token, "LayerNorm");
+            // Each output keeps its input's row partition and owns its values (the dims check below holds it to M).
+            const Tensor output = SegmentedPrimitiveDetail::readOwnedTensor(outputsJson.at(i), "LayerNorm");
             const RaggedTensor raggedOutput = raggedInput.withValues(output);
             if (raggedInput.getValues().getOriginalId() != layer.featureInputs[i].getOriginalId() ||
                 output.getOriginalId() == raggedInput.getValues().getOriginalId() ||

@@ -171,7 +171,8 @@ json RaggedToPaddedDense::architectureJson() const {
     return json{{"factory", Layer::Factory::Layer.value()},
                 {"version", "1.0.0"},
                 {"layer_type", "ragged_to_padded_dense"},
-                {"ragged_feature_input", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput)},
+                {"feature_input", raggedFeatureInput.getValues().architectureJson()},
+                {"row_partition", raggedFeatureInput.getRowPartitionToken().architectureJson()},  // the input's
                 {"padding_value", paddingValue},
                 {"feature_output", featureOutputs.front().architectureJson()}};
 }
@@ -184,13 +185,14 @@ void RaggedToPaddedDense::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "ragged_to_padded_dense") {
         throw std::runtime_error("Layer type mismatch in RaggedToPaddedDense::deserialize: " + j.at("layer_type").get<std::string>());
     }
-    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+    if (!j.is_object() || j.size() != 7 || j.at("factory") != Layer::Factory::Layer.value()) {
         throw std::runtime_error("RaggedToPaddedDense layer record has unexpected or missing fields.");
     }
 
-    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "RaggedToPaddedDense");
-    Tensor output = Tensor::deserialize(j.at("feature_output"));
-    SegmentedPrimitiveDetail::requireTensorReference(j.at("feature_output"), output, "RaggedToPaddedDense");
+    const RaggedTensor input = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+        j.at("feature_input"), SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "RaggedToPaddedDense"),
+        network, "RaggedToPaddedDense");
+    const Tensor output = SegmentedPrimitiveDetail::readOwnedTensor(j.at("feature_output"), "RaggedToPaddedDense");
     if (output.getOriginalId() == input.getValues().getOriginalId() ||
         output.getOriginalId() == input.getRowPartitionToken().getOriginalId()) {
         throw std::runtime_error("RaggedToPaddedDense output must have its own values tensor identity.");

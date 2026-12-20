@@ -352,7 +352,9 @@ def test_rms_norm_ragged_epilogue_auxiliary_is_active_prefix_aware_and_round_tri
     arch = _only_layer_architecture(n, "rms_norm")
     assert arch["version"] == "1.0.0"
     assert arch["epilogue_inputs"][0]["name"] == "aux"
-    assert arch["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"] == arch["ragged_inputs"][0]["offsets"]["id"]
+    # The auxiliary is named once, as its values, on the input's row partition.
+    assert set(arch["epilogue_inputs"][0]) == {"name", "tensor"}
+    assert arch["row_partition"]["id"] == x.row_partition_token.get_id()
 
     def run(placed, offsets_values, active_values):
         values = np.full((capacity, features), np.nan, dtype=np.float32)
@@ -404,7 +406,8 @@ def test_rms_norm_ragged_epilogue_auxiliary_is_active_prefix_aware_and_round_tri
     loaded = thor.Network(name)
     loaded.load(str(save_dir))
     loaded_arch = _only_layer_architecture(loaded, "rms_norm")
-    assert loaded_arch["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"] == loaded_arch["ragged_inputs"][0]["offsets"]["id"]
+    assert set(loaded_arch["epilogue_inputs"][0]) == {"name", "tensor"}
+    assert loaded_arch["row_partition"]["dimensions"] == [1]
     loaded_placed = loaded.place(batch_size, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
     loaded_offsets = [0, 3, 3, 7]
     loaded_values = (np.arange(7 * features, dtype=np.float32).reshape(7, features) - 12.0) / 5.0
@@ -436,7 +439,8 @@ def test_rms_norm_accepts_ragged_tensor_and_preserves_partition():
 
     arch = _only_layer_architecture(n, "rms_norm")
     assert arch["use_ragged"] is True
-    assert arch["ragged_inputs"][0]["offsets"]["id"] == arch["ragged_outputs"][0]["offsets"]["id"]
+    assert "ragged_inputs" not in arch and "ragged_outputs" not in arch
+    assert arch["row_partition"]["id"] == x.row_partition_token.get_id()
 
 
 def test_rms_norm_rejects_ragged_normalized_shape_that_includes_packed_row_dimension():

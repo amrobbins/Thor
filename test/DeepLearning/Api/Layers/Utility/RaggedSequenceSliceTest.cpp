@@ -58,8 +58,8 @@ TEST(UtilityApiLayers, RaggedSequenceSliceBuildsNewCanonicalPartitionDescriptor)
     EXPECT_EQ(architecture.at("layer_type").get<string>(), "ragged_sequence_slice");
     EXPECT_EQ(architecture.at("start").get<uint64_t>(), 1u);
     EXPECT_EQ(architecture.at("length").get<uint64_t>(), 2u);
-    EXPECT_NE(architecture.at("ragged_output").at("offsets").at("id").get<uint64_t>(),
-              architecture.at("ragged_input").at("offsets").at("id").get<uint64_t>());
+    EXPECT_EQ(architecture.at("output_row_partition").at("id").get<uint64_t>(), output.getRowPartitionToken().getId());
+    EXPECT_EQ(architecture.at("input_row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 
     shared_ptr<Layer> cloneBase = slice.clone();
     auto* clone = dynamic_cast<RaggedSequenceSlice*>(cloneBase.get());

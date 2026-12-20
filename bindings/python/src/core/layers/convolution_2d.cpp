@@ -367,13 +367,28 @@ void bind_convolution_2d(nb::module_ &m) {
             )nbdoc");
 
     convolution_2d.def("get_compute_data_type", &Convolution2d::getComputeDataType);
+    convolution_2d.def("get_uses_direct_kernel", &Convolution2d::usesDirectKernel);
+    convolution_2d.def("get_contests_direct_kernel", &Convolution2d::contestsDirectKernel);
 
     convolution_2d.attr("__doc__") = R"nbdoc(
         2D convolution layer.
 
-        Builds a trainable 2D convolutional layer with optional activation,
-        dropout, and batch normalization. This layer applies a bank of
+        Builds a trainable 2D convolutional layer with an optional activation
+        and epilogue. This layer applies a bank of
         learnable filters over the spatial dimensions of the input tensor.
+
+        Depthwise convolutions (``groups`` equal to the input and output channels)
+        in fp16, bf16 or fp32 with a pointwise activation and epilogue, whose
+        forward and gradients Thor's direct kernels hold (11 x 11 and larger
+        do), at any stride and dilation with at most the dilated filter's reach
+        of zeros before a row, run on those kernels: one stage per direction, the
+        bias and activation in the forward's launch, and no library plan selection
+        at placement (``get_uses_direct_kernel()``). The other convolutions those
+        kernels hold (groups of a few channels, a dense convolution of a few among
+        them) run each direction on whichever of the kernels and cuDNN is the
+        faster on the layer's own shapes, timed once when the layer is placed
+        (``get_contests_direct_kernel()``): a training layer may run cuDNN's forward
+        with the kernels' backward. Every other convolution runs on cuDNN.
 
         Parameters
         ----------
@@ -406,7 +421,7 @@ void bind_convolution_2d(nb::module_ &m) {
             ``(top, bottom, left, right)`` zero-padding.
         has_bias : bool, default True
             Whether to learn an additive bias per output channel.
-        activation : thor.Activation or None, default thor.activations.Gelu()
+        activation : thor.Activation or None, default thor.activations.Swish()
             Activation to apply after the convolution
             Pass ``None`` to not use any activation and keep the layer
             purely linear.

@@ -10,6 +10,8 @@
 #include <set>
 #include <string_view>
 #include "DeepLearning/Api/Layers/Learning/CustomLayer.h"
+#include <cstdlib>
+#include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Api/Layers/Loss/CustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/MultiInputCustomLoss.h"
 #include "DeepLearning/Api/Layers/Loss/QuantileLoss.h"
@@ -1112,9 +1114,27 @@ Network::StatusCode Network::stampNetwork(uint32_t gpuNum,
         }
 
         // Every edge is connected and the inserted utility layers (TensorFanout) have fused or pruned theirs; the API
-        // layers have not yet compiled against their error tensors. Pool those tensors now.
-        if (!inferenceOnly)
+        // layers have not yet compiled against their error tensors. First a layer whose input's gradient is an output's
+        // incoming gradient hands that tensor upstream in place of one of its own (CustomLayer identity gradients: a
+        // residual add's gradient, an add's operands'); and two inputs whose gradients are one value take one tensor
+        // (CustomLayer equal gradients: the operands of an add a nonlinearity reads); then pool the error tensors.
+        if (!inferenceOnly) {
+            // THOR_IDENTITY_GRADIENT_SHARING=0 turns it off (a reference for tests and for bisecting).
+            const char *identitySharingSetting = std::getenv("THOR_IDENTITY_GRADIENT_SHARING");
+            const bool shareIdentityGradients = identitySharingSetting == nullptr || std::string(identitySharingSetting) != "0";
+            for (const shared_ptr<Layer> &apiLayer : stampedApiLayers) {
+                if (!shareIdentityGradients)
+                    break;
+                auto physicalIt = stampedNetwork.apiLayerToPhysicalLayerShared.find(apiLayer->getId());
+                if (physicalIt == stampedNetwork.apiLayerToPhysicalLayerShared.end() || physicalIt->second == nullptr)
+                    continue;
+                if (auto *customLayer = dynamic_cast<ThorImplementation::CustomLayer *>(physicalIt->second.get())) {
+                    customLayer->shareIdentityGradientsBeforeCompile();
+                    customLayer->shareEqualGradientsBeforeCompile();
+                }
+            }
             stampedNetwork.poolBackwardTensors("network=" + networkName);
+        }
 
         for (const shared_ptr<Layer> &apiLayer : stampedApiLayers) {
             // It is possible for an implementation layer to have no physical layer, for example a stub layer

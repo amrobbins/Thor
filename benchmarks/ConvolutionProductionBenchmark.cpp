@@ -23,12 +23,22 @@
 // Suites (--suite): production (the cases below, from real networks), sweep (one factor at a time around a base shape
 // per rank: channels, odd channel counts, channel ratios, groups from depthwise to dense, filter sizes and shapes,
 // stride, dilation, spatial size, batch, padding), random (--random shapes drawn from --seed, for the corners the other
-// two miss). The path column names the suite.
+// two miss), large (depthwise filters past the sweep's 11 x 11 and 5 x 5 x 5, to and past what the direct kernels take:
+// what a layer costs where it falls to the library). The path column names the suite.
 //
 // Rows (one per layer, layout, case, dtype, activation, lengths):
 //   layer         conv1d, conv2d or conv3d
 //   layout        dense, or ragged (conv1d only: packed [A, C] values, B rows of up to W)
-//   engine        what the layer chose: direct (Thor's direct kernels), gemm_fold (ragged mixing), cudnn
+//   engine        what the layer ran on: direct (Thor's direct kernels), cudnn, and for a ragged mixing layer nd_ragged
+//                 (the N-d family's ragged kernels) or gemm_fold (the GEMMs and folds), read off its stamped plans
+//                 (RaggedMixConv1dDirect.h), forward+backward where the two differ as below. A conv2d or
+//                 conv3d row's, and a dense conv1d row's that is not the 1-d direct kernels' (DirectConv1dStage.h: its
+//                 engine is the N-d kernels or cuDNN, as a conv2d row's), is read off its stamped plans: a training
+//                 layer's is forward+backward where the two
+//                 differ (cudnn+direct: cuDNN's forward, the kernels' backward), and the row's is inference/training
+//                 where those differ (a layer that times both engines when it is placed chooses for each direction:
+//                 the contested column). With --convnd-kernels=rule,direct,cudnn,mixed such a row is run by the
+//                 layers' rule, then by each setting (Impl::setConvNdLayerKernelsForTests), as the rows after it
 //   lengths       ragged rows: full (every row W), uniform (1 ... W), short (1 ... W / 4); dense: -
 //   active        output positions: N x the output's spatial size dense, the active values ragged
 //   fwd_us        the inference forward (an inference-only placement), cold; fwd_warm_us warm
@@ -39,7 +49,8 @@
 //   copy_tbps     a device copy moving the forward's bytes, from the copy curve (ColdTiming::copyCurve); fwd_of_copy and
 //                 bwd_of_copy are fwd_tbps and bwd_tbps over it
 //   instances, rotation_mib, chained, hop_us, launches: how the row was timed
-//   fwd_stages, bwd_stages   the plans' stage kinds
+//   fwd_stages, bwd_stages   the plans' stage kinds, and an OutputCopy for each output the plan copies into its
+//                 destination after its stages
 //   input_gradient  1 when the layer computes dX (a rivet before it, as inside a model); 0 for a network input's layer
 //                 (the stem), whose backward is dW and dBias only
 //   gflop         the convolution's forward GFLOP (2 x output positions x C_out x C_in / groups x taps); the backward
@@ -56,18 +67,75 @@
 //   fwd_stage_us, train_fwd_stage_us, bwd_stage_us   each stage of the plan timed by itself, cold, in the order of the
 //                 stages columns (--no-stages skips them). Stages the plan overlaps on helper lanes are timed alone,
 //                 so the parts can add up to more than the plan
+//   fwd_host_us, train_fwd_host_us, bwd_host_us: the host's time to queue one run of the plan (the median over the cold
+//                 samples); hold_overruns: the cold samples of the three whose queueing took longer than the hold in
+//                 front of them, so the GPU may have waited on the host inside the timed span (0 where the hold held)
+//   fwd_clear_write_us, fwd_clear_copy_us, bwd_clear_write_us, bwd_clear_copy_us (--clear-timing; else -): the first
+//                 instance's inference forward and its backward timed by itself: one run between the events, after
+//                 the cache is emptied and then a hold (the layers' contest's sample through patch 2230,
+//                 ConvNdLayerContest.h); emptied by a write of 2 x L2 (every line the run evicts is one to write back)
+//                 and by a copy of L2 bytes onto L2 others (half of what it leaves is read lines, as a rotation's are)
+//   fwd_hold_copy_us, bwd_hold_copy_us (--clear-timing): the same run after the hold and then the copy, so it follows
+//                 memory traffic at once and not the hold's idle stream: the contest's sample now
+//   fwd_primed_us, bwd_primed_us (--clear-timing; - with one instance): as hold_copy, with the second instance's run
+//                 between the copy and the timed run: the same kernels ran just before, on other operands, as in a
+//                 rotation
+//   fwd_fed_us, bwd_fed_us (--clear-timing): as hold_copy, with the run's upstream operand written between the copy and
+//                 the timed run (the layer's x for the forward, its dY for the backward, copied onto itself from a
+//                 spare): what the layer before it in a network has just written, so it is in the cache as far as it
+//                 fits, and everything else the run reads is not
+//   fwd_as_contest_us, bwd_as_contest_us: the layer's own plan timed as the layers' contest times a plan
+//                 (ConvNdLayerContest.h): by Impl::runTimedContest (two candidates that are both this plan), the cache
+//                 emptied by the copy and then the plan's upstream operand written by a fill kernel before every sample
+//                 (the layer's x for the forward, its dY for the backward: as the layer before it, or after it, leaves
+//                 it in a network). The time of the layer as its network runs it, and what the contest columns are to
+//                 be read against. The fill leaves the operand a constant, so it is the last timing of the instance
+//   train_fwd_as_contest_us: the training layer's forward plan timed the same way (its x written before every
+//                 sample), after every other timing of the row. With bwd_as_contest_us, what the training contest's
+//                 two columns (train_fwd_contest_us, train_bwd_contest_us) are to be read against: the contest's
+//                 time of an engine's forward and backward against the layer's own plans on that engine
+//                 Against fwd_us and bwd_us all of these say what each way of timing one run does to each engine's time
+//   train_fwd_hold_copy_us, train_fwd_primed_us (--clear-timing; - with one instance): the first instance's training
+//                 forward as fwd_hold_copy_us and fwd_primed_us
+//   train_fwd_after_bwd_us, bwd_after_fwd_us (--clear-timing; - with one instance): as primed, with the second
+//                 instance's plan of the other direction in front of the timed run (its backward before the training
+//                 forward, its training forward before the backward): other kernels of the same size ran just
+//                 before, on other operands, as another layer's do in a network. At the primed number, a run by
+//                 itself costs more only after an idle device; at the hold_copy number, after any kernels but its own
+//   kernels       the --convnd-kernels choice the row ran under; a ragged mixing row's --ragged-mix choice (conv1d
+//                 rows neither reaches, the 1-d direct kernels': -)
+//   contested     1 when the layer timed the direct kernels against cuDNN when it was placed (ConvNdLayerContest.h)
+//   infer_contest_us, train_fwd_contest_us, train_bwd_contest_us   what that contest measured, direct|cudnn: the
+//                 forward of the inference layer, and the forward and the backward of the training layer, each by
+//                 itself (- without a contest; inf for an engine that did not run; a screened-out engine's one sample)
 //
-// Usage: thor_conv_production_benchmark [--suite=production[,sweep,random]] [--random=24] [--seed=1]
+// Usage: thor_conv_production_benchmark [--suite=production[,sweep,random,large]] [--random=24] [--seed=1]
 //            [--layers=conv1d,conv2d,conv3d] [--layouts=dense,ragged] [--dtypes=bf16,fp32]
-//            [--activations=gelu,relu[,none]] [--lengths=full,uniform[,short]] [--case=NAME[,NAME...]]
+//            [--activations=gelu,relu[,swish][,none]] [--lengths=full,uniform[,short]] [--case=NAME[,NAME...]]
 //            [--modes=train,infer] [--samples=9] [--interval-us=1000] [--max-instances=64] [--no-stages] [--csv=FILE]
-//            [--depthwise]
+//            [--depthwise] [--clear-timing] [--convnd-kernels=rule[,direct][,cudnn][,mixed]]
+//            [--ragged-mix=rule[,gemm]] [--network-input]
+// A row whose layer timed its engines when it was placed is followed by "# contest" lines: each engine's samples a
+// direction in the order taken (us an execution), the host's queueing of an execution, the executions a sample, the
+// samples taken again, and the stage kinds of the plan the contest timed.
 // --depthwise keeps the depthwise cases only (groups == C_in == C_out); for conv1d those are the direct kernels' rows.
+// --convnd-kernels: what Convolution2d and Convolution3d layers the direct kernels cover run on, and dense
+// Convolution1d layers that are not the 1-d direct kernels' (the default: rule, the layers' own, a depthwise layer
+// the direct kernels and other groups the faster of the two, a direction, by the layer's contest, which at rank 1 a
+// depthwise layer has too; direct: the direct kernels wherever they cover; cudnn: the library, as every other layer;
+// mixed: cuDNN's forward with the kernels' backward for training, cuDNN for inference; any of them together, run in
+// that order). A choice whose answer an earlier one of the row already is does not run again: a row the direct kernels do
+// not take runs once, and a depthwise row once on them and once on cuDNN (not on the mix).
+// --ragged-mix: what a ragged channel-mixing Convolution1d layer's stage runs on (RaggedMixConv1dDirect.h; the default:
+// rule, the N-d family's ragged kernels wherever they take a direction; gemm: the GEMMs and folds; both together, run
+// in that order). gemm does not run again for a row the rule's ran on the GEMMs every way.
+// --network-input: every row as a network's first layer, its input a network input: no dX (input_gradient 0).
 // The output's header names what the environment set for a dense Conv1d's direct kernels (DirectConv1dStage.h): which
 // kernels, and the share of the device's blocks their launches fill (1 where it is not set).
 
 #include "DeepLearning/Api/Layers/Activations/Gelu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
+#include "DeepLearning/Api/Layers/Activations/Swish.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution1d.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
@@ -83,23 +151,30 @@
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/CudnnFrontendPlanContest.h"
 #include "Utilities/Common/Event.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Common/TimingContestHold.h"
+#include "Utilities/Expression/ConvNdLayerContest.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
+#include "Utilities/Expression/RaggedMixConv1dDirect.h"
 #include "Utilities/Expression/StampedEquation.h"
 #include "benchmarks/ColdTiming.h"
+#include "benchmarks/RaggedRowLengths.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -291,33 +366,31 @@ Tensor randomGpuTensor(DataType dtype, const std::vector<uint64_t>& dims, Stream
     return tensor;
 }
 
+// What a conv2d or conv3d layer ran on, by its forward plan's stages.
+std::string engineOfStages(const std::string& stages) { return stages.find("DirectConvNd") != std::string::npos ? "direct" : "cudnn"; }
+
+// A ragged mixing layer's engine, read off a plan: what its mixing stage says it runs on (RaggedMixConv1dDirect.h).
+std::string mixEngineOf(const Impl::StampedExecutionPlan& plan) {
+    for (const Impl::StageIoDiagnostic& io : plan.stageIoDiagnostics()) {
+        if (io.detail == Impl::kRaggedMixOnDirectKernels) return "nd_ragged";
+    }
+    return "gemm_fold";
+}
+
 std::string joinStages(const Impl::StampedExecutionPlan& plan) {
     std::string out;
     for (const std::string& name : plan.stageKindNames()) {
         if (!out.empty()) out += '|';
         out += name;
     }
+    // An output the plan copies into its destination after its stages (no stage could write it there).
+    for (size_t copy = 0; copy < plan.outputCopyCountForDiagnostics(); ++copy) out += "|OutputCopy";
     return out;
 }
 
-// Row lengths for a ragged mix (seeded, so every case and dtype sees the same rows).
-std::vector<uint64_t> rowLengths(const std::string& mix, uint32_t rows, uint64_t max_row) {
-    std::mt19937_64 rng(1813);
-    const auto uniform = [&](uint64_t hi) { return 1 + rng() % std::max<uint64_t>(hi, 1); };
-    std::vector<uint64_t> lengths(rows);
-    for (uint32_t b = 0; b < rows; ++b) {
-        if (mix == "full") {
-            lengths[b] = max_row;
-        } else if (mix == "uniform") {
-            lengths[b] = uniform(max_row);
-        } else if (mix == "short") {
-            lengths[b] = uniform(max_row / 4);
-        } else {
-            throw std::invalid_argument("unknown lengths mix " + mix);
-        }
-    }
-    return lengths;
-}
+// Row lengths for a ragged mix (seeded, so every case and dtype sees the same rows; thor_convnd_kernel_benchmark's
+// --ragged rows are these).
+using ThorImplementation::BenchmarkRows::rowLengths;
 
 std::string format(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 std::string format(const char* fmt, ...) {
@@ -365,8 +438,12 @@ std::vector<Shape> sweepShapes() {
     add2(32, 2048, 7, 7, 512, 1, 1, 1, 1, 1, Padding::VALID);
     add2(32, 3, 112, 112, 32, 3, 3, 2, 1, 1, same);                                                    // a 3-channel stem
     for (uint64_t cg : {2, 4, 8, 16, 32, 64, 128}) add2(32, 256, 28, 28, 256, 3, 3, 1, 1, 256 / cg, same);  // groups
+    for (uint64_t cg : {2, 4, 8, 16}) add2(32, 256, 56, 56, 256, 3, 3, 2, 1, 256 / cg, same);                 // groups at a stride
     for (uint64_t c : {32, 96, 384, 1024}) {                                                           // depthwise
         for (uint32_t k : {3, 5, 7}) add2(32, c, 28, 28, c, k, k, 1, 1, static_cast<uint32_t>(c), same);
+    }
+    for (uint64_t c : {96, 384}) {                                                                     // depthwise, large filters
+        for (uint32_t k : {9, 11}) add2(32, c, 28, 28, c, k, k, 1, 1, static_cast<uint32_t>(c), same);
     }
     add2(32, 96, 56, 56, 96, 3, 3, 2, 1, 96, same);
     add2(32, 384, 28, 28, 384, 3, 3, 1, 2, 384, same);
@@ -392,6 +469,7 @@ std::vector<Shape> sweepShapes() {
     add3(8, 64, {8, 28, 28}, 64, {5, 5, 5}, 1, 64);
     add3(8, 128, {8, 28, 28}, 128, {3, 3, 3}, 1, 32);  // 4 channels a group
     add3(8, 128, {8, 28, 28}, 128, {3, 3, 3}, 1, 8);   // 16 a group
+    add3(8, 128, {8, 28, 28}, 128, {3, 3, 3}, 2, 32);  // 4 a group at a stride
     add3(8, 64, {8, 28, 28}, 64, {1, 1, 1}, 1, 1);
     add3(8, 64, {8, 28, 28}, 64, {5, 5, 5}, 1, 1);
     add3(8, 64, {8, 28, 28}, 64, {3, 1, 1}, 1, 1);     // (2+1)D: temporal only, spatial only
@@ -401,8 +479,10 @@ std::vector<Shape> sweepShapes() {
     add3(4, 64, {16, 56, 56}, 64, {3, 3, 3}, 1, 1);
     add3(1, 64, {8, 28, 28}, 64, {3, 3, 3}, 1, 1);
 
-    // conv1d, base: N 16, 512 channels, 2048 wide, 3 taps. Dense: depthwise is the direct kernels' (at a stride or a
-    // width that changes, up to 32 taps where the stride and the dilation share no factor), every other shape cuDNN's.
+    // conv1d, base: N 16, 512 channels, 2048 wide, 3 taps. Dense: depthwise is the 1-d direct kernels' (at a stride or
+    // a width that changes, up to 32 taps where the stride and the dilation share no factor); groups of up to 16
+    // channels, and what is left of depthwise, the faster of the N-d direct kernels and cuDNN when the layer is placed
+    // (--convnd-kernels); every other shape cuDNN's.
     const auto add1 = [&](uint32_t n, uint64_t c_in, uint64_t w, uint64_t c_out, uint32_t r, uint32_t stride, uint32_t dilation,
                           uint32_t groups, Padding padding) {
         add(1, n, c_in, {w}, c_out, {r}, stride, dilation, groups, padding);
@@ -411,6 +491,13 @@ std::vector<Shape> sweepShapes() {
     for (uint64_t c : {64, 256, 2048}) add1(16, c, 2048, c, 3, 1, 1, static_cast<uint32_t>(c), same);  // depthwise channels
     for (uint64_t c : {64, 256, 1024}) add1(16, c, 2048, c, 3, 1, 1, 1, same);                         // mixing channels
     for (uint64_t cg : {2, 4, 8, 16, 64}) add1(16, 512, 2048, 512, 3, 1, 1, static_cast<uint32_t>(512 / cg), same);
+    for (uint64_t cg : {4, 16}) add1(16, 512, 2048, 512, 3, 2, 1, static_cast<uint32_t>(512 / cg), same);  // groups at a stride
+    for (uint64_t cg : {4, 16}) add1(16, 512, 2048, 512, 7, 1, 1, static_cast<uint32_t>(512 / cg), same);  // groups and taps
+    for (uint32_t r : {15, 31}) {  // filters of several kernels a direction on ragged rows (--ragged-mix)
+        for (uint64_t cg : {4, 16}) add1(16, 512, 2048, 512, r, 1, 1, static_cast<uint32_t>(512 / cg), same);
+    }
+    add1(16, 512, 2048, 512, 3, 1, 8, 128, same);                                                      // groups at a dilation
+    for (uint64_t c : {8, 16}) add1(16, c, 2048, c, 3, 1, 1, 1, same);                                 // few channels, dense
     add1(16, 512, 2048, 512, 3, 1, 1, 1, same);
     for (uint32_t r : {1, 7, 15, 23, 31, 39, 47, 51, 55, 59, 63, 127}) add1(16, 512, 2048, 512, r, 1, 1, 512, same);  // depthwise taps
     for (uint32_t r : {1, 7}) add1(16, 512, 2048, 512, r, 1, 1, 1, same);                              // mixing taps
@@ -428,6 +515,36 @@ std::vector<Shape> sweepShapes() {
     add1(2, 512, 16384, 512, 3, 1, 1, 512, same);
     add1(1, 512, 2048, 512, 3, 1, 1, 512, same);
     add1(16, 512, 2048, 2048, 1, 1, 1, 1, same);
+    return out;
+}
+
+// Depthwise filters past the sweep's, by the sweep's names with lg for sw. The direct kernels take a filter of up to
+// DirectConvNd::kMaxTaps taps (32 x 32) whose rows of taps a window thread holds, in window kernels of its parts; a
+// layer they do not take is the library's, and runs once whatever --convnd-kernels is.
+std::vector<Shape> largeFilterShapes() {
+    std::vector<Shape> out;
+    const auto add = [&](uint32_t n, uint64_t c, std::vector<uint64_t> size, std::vector<uint32_t> filter) {
+        Shape shape{"", static_cast<uint32_t>(size.size()), n, c, std::move(size), c, std::move(filter), 1, 1, static_cast<uint32_t>(c),
+                    Padding::SAME};
+        shape.name = shapeName("lg", shape);
+        out.push_back(std::move(shape));
+    };
+    // The sweep's base (N 32, 384 channels, 28 x 28) on from 11 x 11: three, three, five and seven window kernels a
+    // forward.
+    for (uint32_t k : {13, 15, 17, 21}) add(32, 384, {28, 28}, {k, k});
+    // RepLKNet-31B's four stages: sixteen, fifteen, fourteen and three window kernels a forward. Zip 2160's run
+    // (plans/Thor_Convolution_Performance_Log61), when the kernels stopped at 343 taps: the library took 26.6 and
+    // 31.1 ms a step (BF16 and FP32) on the 31 x 31 row, 10.9 and 13.9 on 29 x 29, 3.8 and 5.5 on 27 x 27.
+    add(32, 128, {56, 56}, {31, 31});
+    add(32, 256, {28, 28}, {29, 29});
+    add(32, 512, {14, 14}, {27, 27});
+    add(32, 1024, {7, 7}, {13, 13});
+    // A row of taps no window thread holds: two window kernels of half of it each (cut on the last axis).
+    add(32, 128, {16, 128}, {1, 71});
+    // conv3d, the sweep's base (N 8, 64 channels, 8 x 28 x 28): 7 x 7 x 7 in seven window kernels a forward; 3 x 9 x 9
+    // has a plane of taps no window thread holds, and is five kernels of taps of its middle axis.
+    add(8, 64, {8, 28, 28}, {7, 7, 7});
+    add(8, 64, {8, 28, 28}, {3, 9, 9});
     return out;
 }
 
@@ -568,6 +685,8 @@ struct Timing {
     double hop_us = 0.0;   // per run, subtracted from cold_us (chained only)
     uint64_t launches = 0; // runs per sample
     bool chained = false;
+    double host_us = 0.0;        // the host's queueing of one run: the median over the cold samples
+    uint64_t hold_overruns = 0;  // cold samples whose queueing outlasted the hold in front of them
 };
 
 // Rotating runs of one plan per instance (see the file comment).
@@ -641,9 +760,11 @@ class RotationTimer {
         timing.launches = launches;
         const uint32_t hold_us = static_cast<uint32_t>(std::clamp(1.3 * host_per_run_us * launches + 100.0, 100.0, 20000.0));
 
-        // Samples: hold, start, `launches` runs round robin, stop.
-        const auto sample = [&](const std::function<void(size_t)>& step) {
+        // Samples: hold, start, `launches` runs round robin, stop. queued_us: the host's time from the hold's launch to
+        // the last run's, which the hold has to outlast for the GPU not to wait on the host inside the timed span.
+        const auto sample = [&](const std::function<void(size_t)>& step, double* queued_us) {
             prev.reset();
+            const auto queue_start = std::chrono::steady_clock::now();
             Impl::holdStreamForTimingContest(bench_, hold_us);
             Event start = bench_.putEvent(true);
             if (timing.chained) prev = start;
@@ -653,17 +774,24 @@ class RotationTimer {
                 next = next + 1 == count ? 0 : next + 1;
             }
             finish();
+            if (queued_us != nullptr) {
+                *queued_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
+            }
             Event stop = bench_.putEvent(true, true);
             const double us = 1000.0 * stop.synchronizeAndReportElapsedTimeInMilliseconds(start) / static_cast<double>(launches);
             syncAll();
             return us;
         };
-        std::vector<double> cold, hops;
+        std::vector<double> cold, hops, host;
         for (int s = 0; s < samples_; ++s) {
-            cold.push_back(sample(run));
-            if (timing.chained) hops.push_back(sample(hop));
+            double queued_us = 0.0;
+            cold.push_back(sample(run, &queued_us));
+            host.push_back(queued_us / static_cast<double>(launches));
+            if (queued_us > static_cast<double>(hold_us)) ++timing.hold_overruns;
+            if (timing.chained) hops.push_back(sample(hop, nullptr));
         }
         timing.cold_us = Cold::median(cold);
+        timing.host_us = Cold::median(host);
         if (timing.chained) {
             timing.hop_us = Cold::median(hops);
             timing.cold_us = std::max(timing.cold_us - timing.hop_us, 0.0);
@@ -684,6 +812,94 @@ class RotationTimer {
         }
         timing.warm_us = Cold::median(warm);
         return timing;
+    }
+
+    // What the stream runs in front of the one timed run of timeAlone (--clear-timing).
+    enum class Lead {
+        CLEAR_HOLD,        // the cache emptied, then the hold: the layers' contest's sample through patch 2230
+        HOLD_CLEAR,        // the hold, then the cache emptied: the contest's sample now
+        HOLD_CLEAR_PRIME,  // the hold, the cache emptied, then another instance's run: the same kernels just ran
+        HOLD_CLEAR_FEED,   // the hold, the cache emptied, then the run's upstream operand written
+    };
+
+    // One instance's plan timed by itself: one run between the events; the median of the samples, us. `clear` queues
+    // what empties the cache on the stream; `primer` (HOLD_CLEAR_PRIME) is another instance of the same layer; `feed`
+    // (HOLD_CLEAR_FEED) queues the write of the operand the layer before would have written. On the plan's own stream
+    // where it has to run there; a primer that has to run on its own stream is handed to and from before the start
+    // event, so the hand-over is not timed.
+    double timeAlone(const InstancePlan& instance,
+                     Lead lead,
+                     const std::function<void(Stream&)>& clear,
+                     const InstancePlan* primer = nullptr,
+                     const std::function<void(Stream&)>& feed = {}) {
+        if (instance.plan == nullptr) throw std::runtime_error("an instance has no stamped plan");
+        const bool prime = lead == Lead::HOLD_CLEAR_PRIME;
+        if (prime && (primer == nullptr || primer->plan == nullptr)) throw std::runtime_error("no other instance to run first");
+        if (lead == Lead::HOLD_CLEAR_FEED && !feed) throw std::runtime_error("nothing writes the upstream operand");
+        Stream stream = instance.plan->runsOnlyOnStampingStream() ? instance.plan->stampingStream() : bench_;
+        const bool primer_bound = prime && primer->plan->runsOnlyOnStampingStream();
+        Stream primer_stream = primer_bound ? primer->plan->stampingStream() : stream;
+        runPlan(instance, stream);
+        stream.synchronize();
+        const auto queue_start = std::chrono::steady_clock::now();
+        runPlan(instance, stream);
+        const double host_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
+        stream.synchronize();
+        // The hold outlasts the queueing of all that follows it: what empties the cache, the primer's run, the run.
+        const uint32_t hold_us = static_cast<uint32_t>(std::clamp((prime ? 4.0 : 2.0) * host_us + 100.0, 100.0, 20000.0));
+        std::vector<double> samples;
+        for (int s = 0; s < std::max(samples_, 15); ++s) {
+            if (lead == Lead::CLEAR_HOLD) clear(stream);
+            Impl::holdStreamForTimingContest(stream, hold_us);
+            if (lead != Lead::CLEAR_HOLD) clear(stream);
+            if (lead == Lead::HOLD_CLEAR_FEED) feed(stream);
+            if (prime && primer_bound) {
+                Event cleared = stream.putEvent();
+                primer_stream.waitEvent(cleared);
+                runPlan(*primer, primer_stream);
+                Event primed = primer_stream.putEvent();
+                stream.waitEvent(primed);
+            } else if (prime) {
+                runPlan(*primer, stream);
+            }
+            Event start = stream.putEvent(true);
+            runPlan(instance, stream);
+            Event stop = stream.putEvent(true, true);
+            samples.push_back(1000.0 * stop.synchronizeAndReportElapsedTimeInMilliseconds(start));
+            stream.synchronize();
+            if (primer_bound) primer_stream.synchronize();
+        }
+        return Cold::median(samples);
+    }
+
+    // The plan timed by the timed contest the layers' contest runs (Impl::runTimedContest): two candidates that are
+    // both this plan, one execution a sample; its prepare is `clear` and then `feed`, which writes the plan's upstream
+    // operand as the contest writes its slots'. The first candidate's score, us: what the layers' contest would read
+    // of the layer's own plan on the layer's own tensors.
+    double timeAsContest(const InstancePlan& instance,
+                         const std::function<void(Stream&)>& clear,
+                         const std::function<void(Stream&)>& feed) {
+        if (instance.plan == nullptr) throw std::runtime_error("an instance has no stamped plan");
+        Stream stream = instance.plan->runsOnlyOnStampingStream() ? instance.plan->stampingStream() : bench_;
+        std::array<Impl::CudnnFrontendContestCandidate, 2> candidates;
+        candidates[0].plan_index = 0;
+        candidates[1].plan_index = 1;
+        Impl::runTimedContest(
+            stream,
+            {&candidates[0], &candidates[1]},
+            [](const Impl::CudnnFrontendContestCandidate&) {},
+            [&](int) { runPlan(instance, stream); },
+            "The layer benchmark's",
+            /*max_launches_per_sample=*/1,
+            [&]() {
+                clear(stream);
+                feed(stream);
+            });
+        stream.synchronize();
+        if (candidates[0].failed || !std::isfinite(candidates[0].score_ms)) {
+            throw std::runtime_error("the timed contest did not time the plan: " + candidates[0].rejection_reason);
+        }
+        return 1000.0 * static_cast<double>(candidates[0].score_ms);
     }
 
    private:
@@ -723,12 +939,17 @@ struct PlacedLayer {
     std::unique_ptr<Api::Network> network;
     std::shared_ptr<Api::PlacedNetwork> placed;
     std::shared_ptr<Impl::CustomLayer> layer;
-    std::string engine;
+    std::string engine;      // a conv1d row's that the layers' setting does not reach; else read off its plans
+    bool contested = false;  // the layer times both engines when it is placed
+    // Whether the layers' setting (--convnd-kernels) reaches the layer: a conv2d or conv3d one, and a dense conv1d one
+    // that is not the 1-d direct kernels' (the N-d kernels or cuDNN). Not a ragged row, nor a DirectConv1d one.
+    bool settable = true;
 };
 
 std::shared_ptr<Api::Activation> activationFor(const std::string& activation) {
     if (activation == "relu") return Api::Relu::Builder().build();
     if (activation == "gelu") return Api::Gelu::Builder().build();
+    if (activation == "swish") return Api::Swish::Builder().build();
     if (activation == "none") return nullptr;
     throw std::invalid_argument("unknown activation " + activation);
 }
@@ -794,6 +1015,8 @@ PlacedLayer placeLayer(const Shape& shape,
         }
         Api::Convolution1d conv = builder.build();
         out.engine = conv.usesDirectKernel() ? "direct" : conv.usesMixingGemm() ? "gemm_fold" : "cudnn";
+        out.settable = !ragged && !conv.usesDirectKernel();
+        out.contested = conv.contestsDirectKernel();
         conv_output = ragged ? conv.getRaggedFeatureOutput()->getValues() : conv.getFeatureOutput().value();
         layer_id = conv.getId();
     } else if (shape.rank == 2) {
@@ -820,7 +1043,7 @@ PlacedLayer placeLayer(const Shape& shape,
             builder.noActivation();
         }
         Api::Convolution2d conv = builder.build();
-        out.engine = "cudnn";
+        out.contested = conv.contestsDirectKernel();
         conv_output = conv.getFeatureOutput().value();
         layer_id = conv.getId();
     } else {
@@ -849,7 +1072,7 @@ PlacedLayer placeLayer(const Shape& shape,
             builder.noActivation();
         }
         Api::Convolution3d conv = builder.build();
-        out.engine = "cudnn";
+        out.contested = conv.contestsDirectKernel();
         conv_output = conv.getFeatureOutput().value();
         layer_id = conv.getId();
     }
@@ -930,8 +1153,12 @@ int main(int argc, char** argv) {
     std::vector<std::string> activations = {"gelu", "relu"};
     std::vector<std::string> length_mixes = {"full", "uniform"};
     std::vector<std::string> modes = {"train", "infer"};
+    bool network_input = false;
     std::vector<std::string> only_cases;
     bool depthwise_only = false;
+    bool clear_timing = false;
+    std::vector<std::string> convnd_kernels = {"rule"};
+    std::vector<std::string> ragged_mix = {"rule"};
     std::vector<std::string> suites = {"production"};
     uint32_t random_count = 24;
     uint64_t seed = 1;
@@ -973,15 +1200,55 @@ int main(int argc, char** argv) {
             max_instances = std::max<uint64_t>(1, std::stoull(value("--max-instances=")));
         } else if (arg.rfind("--csv=", 0) == 0) {
             csv_path = value("--csv=");
+        } else if (arg == "--clear-timing") {
+            clear_timing = true;
         } else if (arg == "--depthwise") {
             depthwise_only = true;
+        } else if (arg.rfind("--convnd-kernels=", 0) == 0) {
+            convnd_kernels = splitList(value("--convnd-kernels="));
+            for (const std::string& kernels : convnd_kernels) {
+                if (kernels != "rule" && kernels != "direct" && kernels != "cudnn" && kernels != "mixed") {
+                    std::fprintf(stderr, "--convnd-kernels takes rule, direct, cudnn and mixed, not %s\n", kernels.c_str());
+                    return 2;
+                }
+            }
+            if (convnd_kernels.empty()) {
+                std::fprintf(stderr, "--convnd-kernels takes rule, direct, cudnn and mixed, one or more\n");
+                return 2;
+            }
+            // In this order, each once: the rule's run and the direct kernels' say whether a later one is the same row.
+            std::vector<std::string> ordered;
+            for (const char* kernels : {"rule", "direct", "cudnn", "mixed"}) {
+                if (std::find(convnd_kernels.begin(), convnd_kernels.end(), kernels) != convnd_kernels.end()) ordered.push_back(kernels);
+            }
+            convnd_kernels = ordered;
+        } else if (arg == "--network-input") {
+            network_input = true;
+        } else if (arg.rfind("--ragged-mix=", 0) == 0) {
+            const std::vector<std::string> asked = splitList(value("--ragged-mix="));
+            for (const std::string& kernels : asked) {
+                if (kernels != "rule" && kernels != "gemm") {
+                    std::fprintf(stderr, "--ragged-mix takes rule and gemm, not %s\n", kernels.c_str());
+                    return 2;
+                }
+            }
+            if (asked.empty()) {
+                std::fprintf(stderr, "--ragged-mix takes rule and gemm, one or both\n");
+                return 2;
+            }
+            // In this order, each once: the rule's run says whether a later one is the same row.
+            ragged_mix.clear();
+            for (const char* kernels : {"rule", "gemm"}) {
+                if (std::find(asked.begin(), asked.end(), kernels) != asked.end()) ragged_mix.push_back(kernels);
+            }
         } else {
             std::fprintf(stderr,
-                         "usage: %s [--suite=production[,sweep,random]] [--random=24] [--seed=1] "
+                         "usage: %s [--suite=production[,sweep,random,large]] [--random=24] [--seed=1] "
                          "[--layers=conv1d,conv2d,conv3d] [--layouts=dense,ragged] [--dtypes=bf16,fp32] "
-                         "[--activations=gelu,relu[,none]] [--lengths=full,uniform[,short]] [--case=NAME[,NAME...]] "
+                         "[--activations=gelu,relu[,swish][,none]] [--lengths=full,uniform[,short]] [--case=NAME[,NAME...]] "
                          "[--modes=train,infer] [--samples=9] [--interval-us=1000] [--max-instances=64] [--no-stages] "
-                         "[--csv=FILE] [--depthwise]\n",
+                         "[--csv=FILE] [--depthwise] [--clear-timing] [--convnd-kernels=rule[,direct][,cudnn][,mixed]] "
+                         "[--ragged-mix=rule[,gemm]]\n",
                          argv[0]);
             return 2;
         }
@@ -1015,6 +1282,51 @@ int main(int argc, char** argv) {
     cudaGetDeviceProperties(&properties, gpu);
     const uint64_t l2_bytes = static_cast<uint64_t>(properties.l2CacheSize);
     RotationTimer timer(samples, interval_us, bench);
+    // --clear-timing: what empties the cache before a run. A write of 2 x L2 (the layers' contest's through patch 2230),
+    // and a copy of L2 bytes onto L2 others, which leaves the cache half read lines and half written ones (the
+    // contest's now).
+    std::optional<Tensor> clear_write, clear_from, clear_to;
+    if (l2_bytes != 0) {
+        const TensorPlacement clear_placement(TensorPlacement::MemDevices::GPU, gpu);
+        if (clear_timing) clear_write.emplace(clear_placement, TensorDescriptor(DataType::UINT8, {2 * l2_bytes}));
+        clear_from.emplace(clear_placement, TensorDescriptor(DataType::UINT8, {l2_bytes}));
+        clear_to.emplace(clear_placement, TensorDescriptor(DataType::UINT8, {l2_bytes}));
+        clear_from->memsetAsync(bench, 1);
+        bench.synchronize();
+    }
+    const auto clearByWrite = [&](Stream& stream) { clear_write->memsetAsync(stream, 0); };
+    const auto clearByCopy = [&](Stream& stream) { clear_to->copyFromAsync(clear_from.value(), stream); };
+    // --clear-timing's timings of one plan by itself, after fwd_clear_write_us and fwd_clear_copy_us (or the
+    // backward's): hold_copy, primed, fed, as_contest (the file comment). operands: the layer's feature inputs for a
+    // forward, its error inputs for a backward (the first is what the layer before it writes).
+    struct AloneTimings {
+        std::string clear_write_us = "-", clear_copy_us = "-", hold_copy_us = "-", primed_us = "-", fed_us = "-", as_contest_us = "-";
+    };
+    const auto timeAlone = [&](const std::vector<InstancePlan>& plans, const std::vector<std::optional<Tensor>>& operands) {
+        AloneTimings alone;
+        const InstancePlan& first = plans.front();
+        if (clear_write.has_value()) {
+            alone.clear_write_us = format("%.2f", timer.timeAlone(first, RotationTimer::Lead::CLEAR_HOLD, clearByWrite));
+            alone.clear_copy_us = format("%.2f", timer.timeAlone(first, RotationTimer::Lead::CLEAR_HOLD, clearByCopy));
+            alone.hold_copy_us = format("%.2f", timer.timeAlone(first, RotationTimer::Lead::HOLD_CLEAR, clearByCopy));
+            if (plans.size() > 1) {
+                alone.primed_us = format("%.2f", timer.timeAlone(first, RotationTimer::Lead::HOLD_CLEAR_PRIME, clearByCopy, &plans[1]));
+            }
+        }
+        if (operands.empty() || !operands.front().has_value()) return alone;
+        Tensor operand = operands.front().value();
+        if (clear_write.has_value()) {
+            Tensor spare(operand.getPlacement(), operand.getDescriptor());
+            spare.copyFromAsync(operand, bench);
+            bench.synchronize();
+            alone.fed_us = format("%.2f", timer.timeAlone(first, RotationTimer::Lead::HOLD_CLEAR_FEED, clearByCopy, nullptr,
+                                                          [&](Stream& stream) { operand.copyFromAsync(spare, stream); }));
+        }
+        // Last: the contest's fill (its operands' value) leaves the operand a constant.
+        alone.as_contest_us =
+            format("%.2f", timer.timeAsContest(first, clearByCopy, [&](Stream& stream) { operand.fill(0.25, stream); }));
+        return alone;
+    };
     const bool train = contains(modes, "train");
     const bool infer = contains(modes, "infer");
     const auto layerName = [](uint32_t rank) { return rank == 1 ? "conv1d" : rank == 2 ? "conv2d" : "conv3d"; };
@@ -1029,11 +1341,16 @@ int main(int argc, char** argv) {
             shapes = sweepShapes();
         } else if (suite == "random") {
             shapes = randomShapes(random_count, seed);
+        } else if (suite == "large") {
+            shapes = largeFilterShapes();
         } else {
             std::fprintf(stderr, "unknown suite %s\n", suite.c_str());
             return 2;
         }
-        for (Shape& shape : shapes) catalog.emplace_back(suite, std::move(shape));
+        for (Shape& shape : shapes) {
+            if (network_input) shape.input_gradient = false;
+            catalog.emplace_back(suite, std::move(shape));
+        }
     }
 
     // The copy curve, over the forward and backward bytes of the selected cases.
@@ -1069,6 +1386,12 @@ int main(int argc, char** argv) {
     }
     std::printf("# l2_bytes=%llu samples=%d interval_us=%.0f max_instances=%llu\n", static_cast<unsigned long long>(l2_bytes), samples,
                 interval_us, static_cast<unsigned long long>(max_instances));
+    // Placement times are a kernel's first compile on a machine only with the driver's compute cache off
+    // (CUDA_CACHE_DISABLE=1 in the environment; plans/Thor_Convolution_Performance_Log70).
+    {
+        const char* const cache_setting = std::getenv("CUDA_CACHE_DISABLE");
+        std::printf("# compile_cache=%s\n", cache_setting != nullptr && std::string(cache_setting) == "1" ? "off" : "on");
+    }
     {
         const auto kernelsName = [](Impl::DenseKernels kernels) {
             return kernels == Impl::DenseKernels::DENSE ? "dense" : kernels == Impl::DenseKernels::RAGGED ? "ragged" : "measured";
@@ -1087,6 +1410,23 @@ int main(int argc, char** argv) {
                     orRule(shareName(Impl::denseForwardGridMultiple())).c_str(), orRule(shareName(Impl::denseBackwardGridMultiple())).c_str(),
                     orRule(stepsName(Impl::denseBackwardPassSteps())).c_str());
     }
+    {
+        std::string kernels;
+        for (const std::string& name : convnd_kernels) kernels += (kernels.empty() ? "" : ",") + name;
+        const Impl::ConvNdLayerKernels environment = Impl::convNdLayerKernels();
+        std::printf("# convnd_layers environment=%s kernels=%s\n",
+                    environment == Impl::ConvNdLayerKernels::CUDNN    ? "cudnn"
+                    : environment == Impl::ConvNdLayerKernels::DIRECT ? "direct"
+                    : environment == Impl::ConvNdLayerKernels::MIXED  ? "mixed"
+                                                                      : "rule",
+                    kernels.c_str());
+        std::string mix;
+        for (const std::string& name : ragged_mix) mix += (mix.empty() ? "" : ",") + name;
+        const Impl::RaggedMixKernels mix_environment = Impl::raggedMixKernels();
+        std::printf("# ragged_mix environment=%s kernels=%s\n",
+                    mix_environment == Impl::RaggedMixKernels::GEMM ? "gemm" : "rule",
+                    mix.c_str());
+    }
     std::unordered_map<int, double> gemm_tflops;
     for (DataType dtype : dtypes) {
         gemm_tflops[static_cast<int>(dtype)] = gemmTflops(dtype, bench);
@@ -1097,7 +1437,11 @@ int main(int argc, char** argv) {
             "fwd_us,fwd_warm_us,train_fwd_us,bwd_us,bwd_warm_us,step_us,fwd_tbps,bwd_tbps,copy_tbps,fwd_of_copy,bwd_of_copy,"
             "instances,rotation_mib,chained,hop_us,launches,fwd_stages,bwd_stages,input_gradient,gflop,fwd_tflops,bwd_tflops,"
             "gemm_tflops,fwd_roof_us,bwd_roof_us,fwd_of_roof,bwd_of_roof,regime,infer_place_ms,train_place_ms,fwd_stage_us,"
-            "train_fwd_stage_us,bwd_stage_us");
+            "train_fwd_stage_us,bwd_stage_us,kernels,contested,infer_contest_us,train_fwd_contest_us,train_bwd_contest_us,"
+            "fwd_host_us,train_fwd_host_us,bwd_host_us,hold_overruns,fwd_clear_write_us,fwd_clear_copy_us,bwd_clear_write_us,"
+            "bwd_clear_copy_us,fwd_hold_copy_us,fwd_primed_us,fwd_fed_us,fwd_as_contest_us,bwd_hold_copy_us,bwd_primed_us,"
+            "bwd_fed_us,bwd_as_contest_us,train_fwd_hold_copy_us,train_fwd_primed_us,train_fwd_after_bwd_us,bwd_after_fwd_us,"
+            "train_fwd_as_contest_us");
     std::vector<std::string> summary;
 
     for (const auto* entry : selected) {
@@ -1145,118 +1489,252 @@ int main(int argc, char** argv) {
                     const uint64_t instances = std::clamp<uint64_t>(1 + Cold::ceilDiv(3 * l2_bytes, footprint), 2, max_instances);
 
                     for (const std::string& activation : activations) {
-                        try {
-                            std::string engine = "-";
-                            std::string fwd_stages = "-", bwd_stages = "-";
-                            std::string fwd_stage_us = "-", train_fwd_stage_us = "-", bwd_stage_us = "-";
-                            double infer_place_ms = 0.0, train_place_ms = 0.0;
-                            const auto placeTimed = [&](bool inference, double& first_ms) {
-                                const auto start = std::chrono::steady_clock::now();
-                                PlacedLayer placed_layer = placeLayer(shape, ragged, dtype, activation, host_offsets, inference, bench);
-                                if (first_ms == 0.0) {
-                                    first_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-                                }
-                                return placed_layer;
-                            };
-                            Timing fwd, train_fwd, bwd;
-                            if (infer) try {
-                                std::vector<PlacedLayer> placed;
-                                std::vector<InstancePlan> plans;
-                                for (uint64_t i = 0; i < instances; ++i) {
-                                    placed.push_back(placeTimed(/*inference=*/true, infer_place_ms));
-                                    const Impl::CustomLayer::StampedPlansForDiagnostics stamped =
-                                        placed.back().layer->stampedPlansForDiagnostics(true);
-                                    if (stamped.forward == nullptr) throw std::runtime_error("the inference forward plan is not stamped");
-                                    plans.push_back({stamped.forward, {}});
-                                }
-                                engine = placed.front().engine;
-                                fwd_stages = joinStages(*plans.front().plan);
-                                fwd = timer.time(plans);
-                                if (stage_times) fwd_stage_us = stageTimes(timer, plans, fwd.cold_us);
-                            } catch (const std::exception& e) {
-                                throw std::runtime_error(std::string("inference: ") + e.what());
+                        // A conv2d or conv3d row runs once a --convnd-kernels choice whose answer is not an earlier one's:
+                        // a run without a contest that was the direct kernels' is theirs by setting too, and one the
+                        // rule or the direct setting left to cuDNN is a row the kernels do not take. The mix is not
+                        // run on a depthwise row (cuDNN's forward is never the faster there) nor on one the kernels do
+                        // not take; that the direct setting ran is no reason to skip it (through patch 2221 it was, so
+                        // no mixed row was ever written). A conv1d row the setting does not reach (a ragged one, or
+                        // the 1-d direct kernels': PlacedLayer::settable) runs once; a dense one it reaches as a conv2d
+                        // row.
+                        const bool depthwise = shape.groups == shape.c_in && shape.c_out == shape.c_in;
+                        // A ragged mixing row (ragged, not depthwise: Convolution1d::usesMixingGemm) runs under each
+                        // --ragged-mix choice in place of those: the rule's first, and then not the GEMMs' where
+                        // the rule's row ran on them every way.
+                        const bool mixing = ragged && !depthwise;
+                        const std::vector<std::string>& choices = mixing ? ragged_mix : convnd_kernels;
+                        bool ran_direct = false, uncovered = false, single = ragged && !mixing;
+                        std::string mix_rule_engine;
+                        for (size_t kernels_index = 0; kernels_index < choices.size(); ++kernels_index) {
+                            const std::string& kernels = choices[kernels_index];
+                            if (single && kernels_index > 0) continue;
+                            bool settable = shape.rank != 1;  // a conv1d row's: its placed layer's
+                            if (mixing) {
+                                if (kernels == "gemm" && mix_rule_engine == "gemm_fold") continue;
+                                Impl::setRaggedMixKernelsForTests(kernels == "gemm" ? Impl::RaggedMixKernels::GEMM : Impl::RaggedMixKernels::RULE);
+                            } else {
+                                if (kernels == "direct" && (ran_direct || uncovered)) continue;
+                                if (kernels == "mixed" && (depthwise || uncovered)) continue;
+                                if (kernels == "cudnn" && uncovered) continue;
+                                Impl::setConvNdLayerKernelsForTests(kernels == "cudnn"    ? Impl::ConvNdLayerKernels::CUDNN
+                                                                    : kernels == "direct" ? Impl::ConvNdLayerKernels::DIRECT
+                                                                    : kernels == "mixed"  ? Impl::ConvNdLayerKernels::MIXED
+                                                                                          : Impl::ConvNdLayerKernels::RULE);
                             }
-                            if (train) try {
-                                std::vector<PlacedLayer> placed;
-                                std::vector<InstancePlan> forwards, backwards;
-                                for (uint64_t i = 0; i < instances; ++i) {
-                                    placed.push_back(placeTimed(/*inference=*/false, train_place_ms));
-                                    const Impl::CustomLayer::StampedPlansForDiagnostics stamped =
-                                        placed.back().layer->stampedPlansForDiagnostics();
-                                    if (stamped.forward == nullptr || stamped.backward == nullptr) {
-                                        throw std::runtime_error("the training plans are not stamped");
+                            try {
+                                std::string infer_engine, train_engine;
+                                bool contested = false;
+                                std::string infer_contest_us = "-", train_fwd_contest_us = "-", train_bwd_contest_us = "-";
+                                AloneTimings fwd_alone, bwd_alone;
+                                std::string train_fwd_hold_copy_us = "-", train_fwd_primed_us = "-", train_fwd_after_bwd_us = "-",
+                                            bwd_after_fwd_us = "-", train_fwd_as_contest_us = "-";
+                                std::vector<std::string> contest_lines;
+                                std::string fwd_stages = "-", bwd_stages = "-";
+                                std::string fwd_stage_us = "-", train_fwd_stage_us = "-", bwd_stage_us = "-";
+                                double infer_place_ms = 0.0, train_place_ms = 0.0;
+                                const auto placeTimed = [&](bool inference, double& first_ms, std::string& fwd_contest_us, std::string* bwd_contest_us) {
+                                    const uint64_t contests_before = Impl::convNdLayerContestsTimed();
+                                    const auto start = std::chrono::steady_clock::now();
+                                    PlacedLayer placed_layer = placeLayer(shape, ragged, dtype, activation, host_offsets, inference, bench);
+                                    if (first_ms == 0.0) {
+                                        first_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                                     }
-                                    forwards.push_back({stamped.forward, {}});
-                                    backwards.push_back({stamped.backward, stamped.backward_runtime_scalars});
+                                    // The contest this placement ran (a later instance's is the kept answer).
+                                    if (Impl::convNdLayerContestsTimed() != contests_before) {
+                                        const std::optional<Impl::ConvNdLayerContestResult> contest = Impl::lastConvNdLayerContest();
+                                        if (contest.has_value()) {
+                                            fwd_contest_us = format("%.2f|%.2f", contest->direct_forward_us, contest->cudnn_forward_us);
+                                            if (bwd_contest_us != nullptr) {
+                                                *bwd_contest_us = format("%.2f|%.2f", contest->direct_backward_us, contest->cudnn_backward_us);
+                                            }
+                                            const auto line = [&](const char* direction, const char* engine, const Impl::ConvNdLayerContestTiming& t) {
+                                                std::string samples_us;
+                                                for (const double us : t.samples_us) samples_us += (samples_us.empty() ? "" : " ") + format("%.1f", us);
+                                                contest_lines.push_back(
+                                                    format("# contest %s %s %s %s %s: us %s; host %.1f us; %u a sample; %u retaken; stages %s",
+                                                           shape.name.c_str(), dtypeName(dtype), inference ? "inference" : "training", direction,
+                                                           engine, samples_us.c_str(), t.host_us, t.launches_per_sample, t.retaken_samples,
+                                                           t.stages.empty() ? "-" : t.stages.c_str()));
+                                            };
+                                            line("forward", "direct", contest->direct_forward_timing);
+                                            line("forward", "cudnn", contest->cudnn_forward_timing);
+                                            if (bwd_contest_us != nullptr) {
+                                                line("backward", "direct", contest->direct_backward_timing);
+                                                line("backward", "cudnn", contest->cudnn_backward_timing);
+                                            }
+                                        }
+                                    }
+                                    return placed_layer;
+                                };
+                                Timing fwd, train_fwd, bwd;
+                                if (infer) try {
+                                    std::vector<PlacedLayer> placed;
+                                    std::vector<InstancePlan> plans;
+                                    for (uint64_t i = 0; i < instances; ++i) {
+                                        placed.push_back(placeTimed(/*inference=*/true, infer_place_ms, infer_contest_us, nullptr));
+                                        const Impl::CustomLayer::StampedPlansForDiagnostics stamped =
+                                            placed.back().layer->stampedPlansForDiagnostics(true);
+                                        if (stamped.forward == nullptr) throw std::runtime_error("the inference forward plan is not stamped");
+                                        plans.push_back({stamped.forward, {}});
+                                    }
+                                    fwd_stages = joinStages(*plans.front().plan);
+                                    settable = placed.front().settable;
+                                    infer_engine = settable ? engineOfStages(fwd_stages)
+                                                   : mixing ? mixEngineOf(*plans.front().plan)
+                                                            : placed.front().engine;
+                                    contested = contested || placed.front().contested;
+                                    fwd = timer.time(plans);
+                                    if (stage_times) fwd_stage_us = stageTimes(timer, plans, fwd.cold_us);
+                                    if (clear_from.has_value()) fwd_alone = timeAlone(plans, placed.front().layer->getFeatureInputs());
+                                } catch (const std::exception& e) {
+                                    throw std::runtime_error(std::string("inference: ") + e.what());
                                 }
-                                engine = placed.front().engine;
-                                train_fwd = timer.time(forwards);
-                                if (stage_times) train_fwd_stage_us = stageTimes(timer, forwards, train_fwd.cold_us);
-                                // The forwards again, so each backward reads values its own forward kept.
-                                for (InstancePlan& plan : forwards) {
-                                    Stream s = plan.plan->stampingStream();
-                                    plan.plan->runOn(s);
-                                    s.synchronize();
-                                }
-                                bwd = timer.time(backwards);
-                                if (stage_times) {
-                                    // Each stage reads values its own forward kept: run the forwards once more.
+                                if (train) try {
+                                    std::vector<PlacedLayer> placed;
+                                    std::vector<InstancePlan> forwards, backwards;
+                                    for (uint64_t i = 0; i < instances; ++i) {
+                                        placed.push_back(placeTimed(/*inference=*/false, train_place_ms, train_fwd_contest_us, &train_bwd_contest_us));
+                                        const Impl::CustomLayer::StampedPlansForDiagnostics stamped =
+                                            placed.back().layer->stampedPlansForDiagnostics();
+                                        if (stamped.forward == nullptr || stamped.backward == nullptr) {
+                                            throw std::runtime_error("the training plans are not stamped");
+                                        }
+                                        forwards.push_back({stamped.forward, {}});
+                                        backwards.push_back({stamped.backward, stamped.backward_runtime_scalars});
+                                    }
+                                    settable = placed.front().settable;
+                                    train_engine = settable ? engineOfStages(joinStages(*forwards.front().plan))
+                                                   : mixing ? mixEngineOf(*forwards.front().plan)
+                                                            : placed.front().engine;
+                                    contested = contested || placed.front().contested;
+                                    train_fwd = timer.time(forwards);
+                                    if (stage_times) train_fwd_stage_us = stageTimes(timer, forwards, train_fwd.cold_us);
+                                    // The forwards again, so each backward reads values its own forward kept.
                                     for (InstancePlan& plan : forwards) {
                                         Stream s = plan.plan->stampingStream();
                                         plan.plan->runOn(s);
                                         s.synchronize();
                                     }
-                                    bwd_stage_us = stageTimes(timer, backwards, bwd.cold_us);
+                                    bwd = timer.time(backwards);
+                                    if (stage_times) {
+                                        // Each stage reads values its own forward kept: run the forwards once more.
+                                        for (InstancePlan& plan : forwards) {
+                                            Stream s = plan.plan->stampingStream();
+                                            plan.plan->runOn(s);
+                                            s.synchronize();
+                                        }
+                                        bwd_stage_us = stageTimes(timer, backwards, bwd.cold_us);
+                                    }
+                                    // A backward reads what its own forward kept: nothing the clearing writes, and
+                                    // its dY's own values where that is fed.
+                                    if (clear_write.has_value() && forwards.size() > 1) {
+                                        // A forward run again leaves what its backward reads as it was.
+                                        const auto after = [&](const InstancePlan& plan, const InstancePlan* primer) {
+                                            return format("%.2f", timer.timeAlone(plan,
+                                                                                  primer == nullptr ? RotationTimer::Lead::HOLD_CLEAR
+                                                                                                    : RotationTimer::Lead::HOLD_CLEAR_PRIME,
+                                                                                  clearByCopy, primer));
+                                        };
+                                        train_fwd_hold_copy_us = after(forwards[0], nullptr);
+                                        train_fwd_primed_us = after(forwards[0], &forwards[1]);
+                                        train_fwd_after_bwd_us = after(forwards[0], &backwards[1]);
+                                        bwd_after_fwd_us = after(backwards[0], &forwards[1]);
+                                    }
+                                    // After those: its last timing leaves the first instance's dY a constant.
+                                    if (clear_from.has_value()) bwd_alone = timeAlone(backwards, placed.front().layer->getErrorInputs());
+                                    // Last of the row: the training forward as the contest times it. Its fill leaves the
+                                    // first instance's x a constant, and nothing after it reads what that forward keeps.
+                                    if (clear_from.has_value()) {
+                                        const std::vector<std::optional<Tensor>> feature_inputs = placed.front().layer->getFeatureInputs();
+                                        if (!feature_inputs.empty() && feature_inputs.front().has_value()) {
+                                            Tensor x = feature_inputs.front().value();
+                                            train_fwd_as_contest_us = format(
+                                                "%.2f", timer.timeAsContest(forwards.front(), clearByCopy, [&](Stream& stream) { x.fill(0.25, stream); }));
+                                        }
+                                    }
+                                    if (fwd_stages == "-") fwd_stages = joinStages(*forwards.front().plan);
+                                    bwd_stages = joinStages(*backwards.front().plan);
+                                    // The backward's engine where it is not the forward's.
+                                    if (settable && engineOfStages(bwd_stages) != train_engine) {
+                                        train_engine += "+" + engineOfStages(bwd_stages);
+                                    } else if (mixing && mixEngineOf(*backwards.front().plan) != train_engine) {
+                                        train_engine += "+" + mixEngineOf(*backwards.front().plan);
+                                    }
+                                } catch (const std::exception& e) {
+                                    throw std::runtime_error(std::string("training: ") + e.what());
                                 }
-                                if (fwd_stages == "-") fwd_stages = joinStages(*forwards.front().plan);
-                                bwd_stages = joinStages(*backwards.front().plan);
-                            } catch (const std::exception& e) {
-                                throw std::runtime_error(std::string("training: ") + e.what());
-                            }
+                                // Inference's and training's where the two differ (a contest's choices, or the mix by setting).
+                                const std::string engine = infer_engine.empty()   ? (train_engine.empty() ? std::string("-") : train_engine)
+                                                           : train_engine.empty() || train_engine == infer_engine ? infer_engine
+                                                                                                                  : infer_engine + "/" + train_engine;
+                                if (!settable && !mixing) single = true;
+                                if (mixing && kernels == "rule") mix_rule_engine = engine;
+                                if (settable && !contested) {
+                                    if (engine == "direct") {
+                                        ran_direct = true;
+                                    } else if (kernels != "cudnn" && kernels != "mixed") {
+                                        uncovered = true;
+                                    }
+                                }
                             const double step_us = train ? train_fwd.cold_us + bwd.cold_us : 0.0;
-                            const double fwd_tbps = fwd.cold_us > 0.0 ? static_cast<double>(fwd_bytes) / (fwd.cold_us * 1e6) : 0.0;
-                            const double bwd_tbps = bwd.cold_us > 0.0 ? static_cast<double>(bwd_bytes) / (bwd.cold_us * 1e6) : 0.0;
-                            const Timing& reported = infer ? fwd : bwd;
-                            const double hop_us = std::max({fwd.hop_us, train_fwd.hop_us, bwd.hop_us});
-                            const bool chained = fwd.chained || train_fwd.chained || bwd.chained;
-                            const double fwd_tflops = fwd.cold_us > 0.0 ? fwd_flop / (fwd.cold_us * 1e6) : 0.0;
-                            const double bwd_tflops = bwd.cold_us > 0.0 ? bwd_flop / (bwd.cold_us * 1e6) : 0.0;
-                            const double fwd_of_roof = fwd.cold_us > 0.0 ? fwd_roof_us / fwd.cold_us : 0.0;
-                            const double bwd_of_roof = bwd.cold_us > 0.0 ? bwd_roof_us / bwd.cold_us : 0.0;
-                            out.row(format("%s,%s,%s,%s,%s,%s,%s,%s,%u,%llu,%s,%llu,%s,%u,%u,%u,%s,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
-                                           "%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.0f,%d,%.3f,%llu,%s,%s,%d,%.4f,%.2f,%.2f,%.1f,%.3f,%.3f,%.3f,%.3f,%s,"
-                                           "%.1f,%.1f,%s,%s,%s",
-                                           suite.c_str(), layerName(shape.rank), layout.c_str(), shape.name.c_str(), dtypeName(dtype), activation.c_str(),
-                                           engine.c_str(), mix.c_str(), shape.n, static_cast<unsigned long long>(shape.c_in),
-                                           joinDims(shape.size).c_str(), static_cast<unsigned long long>(shape.c_out),
-                                           joinDims(shape.filter).c_str(), shape.stride, shape.dilation, shape.groups, paddingName(shape.padding),
-                                           static_cast<unsigned long long>(active), fwd.cold_us, fwd.warm_us, train_fwd.cold_us, bwd.cold_us,
-                                           bwd.warm_us, step_us, fwd_tbps, bwd_tbps, copy_tbps, copy_tbps > 0.0 ? fwd_tbps / copy_tbps : 0.0,
-                                           copy_tbps > 0.0 ? bwd_tbps / copy_tbps : 0.0, static_cast<unsigned long long>(instances),
-                                           static_cast<double>(instances * footprint) / static_cast<double>(Cold::MiB), chained ? 1 : 0, hop_us,
-                                           static_cast<unsigned long long>(reported.launches), fwd_stages.c_str(), bwd_stages.c_str(),
-                                           shape.input_gradient ? 1 : 0, fwd_flop / 1e9, fwd_tflops, bwd_tflops, peak, fwd_roof_us,
-                                           bwd_roof_us, fwd_of_roof, bwd_of_roof, regime, infer_place_ms, train_place_ms,
-                                           fwd_stage_us.c_str(), train_fwd_stage_us.c_str(), bwd_stage_us.c_str()));
-                            summary.push_back(format("%-6s %-6s %-40s %s %-4s %-9s %-7s %-7s: fwd %9.2f us %5.3f TB/s %6.1f TFLOPS "
-                                                     "(%.2f of roof), bwd %9.2f us %5.3f TB/s %6.1f TFLOPS (%.2f), step %9.2f us",
-                                                     layerName(shape.rank), layout.c_str(), shape.name.c_str(), dtypeName(dtype),
-                                                     activation.c_str(), engine.c_str(), mix.c_str(), regime, fwd.cold_us, fwd_tbps,
-                                                     fwd_tflops, fwd_of_roof, bwd.cold_us, bwd_tbps, bwd_tflops, bwd_of_roof, step_us));
-                        } catch (const std::exception& e) {
-                            std::string reason = e.what();
-                            for (char& ch : reason) {
-                                if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
+                                const double fwd_tbps = fwd.cold_us > 0.0 ? static_cast<double>(fwd_bytes) / (fwd.cold_us * 1e6) : 0.0;
+                                const double bwd_tbps = bwd.cold_us > 0.0 ? static_cast<double>(bwd_bytes) / (bwd.cold_us * 1e6) : 0.0;
+                                const Timing& reported = infer ? fwd : bwd;
+                                const double hop_us = std::max({fwd.hop_us, train_fwd.hop_us, bwd.hop_us});
+                                const bool chained = fwd.chained || train_fwd.chained || bwd.chained;
+                                const double fwd_tflops = fwd.cold_us > 0.0 ? fwd_flop / (fwd.cold_us * 1e6) : 0.0;
+                                const double bwd_tflops = bwd.cold_us > 0.0 ? bwd_flop / (bwd.cold_us * 1e6) : 0.0;
+                                const double fwd_of_roof = fwd.cold_us > 0.0 ? fwd_roof_us / fwd.cold_us : 0.0;
+                                const double bwd_of_roof = bwd.cold_us > 0.0 ? bwd_roof_us / bwd.cold_us : 0.0;
+                                out.row(format("%s,%s,%s,%s,%s,%s,%s,%s,%u,%llu,%s,%llu,%s,%u,%u,%u,%s,%llu,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,"
+                                               "%.3f,%.3f,%.3f,%.3f,%.3f,%llu,%.0f,%d,%.3f,%llu,%s,%s,%d,%.4f,%.2f,%.2f,%.1f,%.3f,%.3f,%.3f,%.3f,%s,"
+                                               "%.1f,%.1f,%s,%s,%s,%s,%d,%s,%s,%s,%.1f,%.1f,%.1f,%llu,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s",
+                                               suite.c_str(), layerName(shape.rank), layout.c_str(), shape.name.c_str(), dtypeName(dtype), activation.c_str(),
+                                               engine.c_str(), mix.c_str(), shape.n, static_cast<unsigned long long>(shape.c_in),
+                                               joinDims(shape.size).c_str(), static_cast<unsigned long long>(shape.c_out),
+                                               joinDims(shape.filter).c_str(), shape.stride, shape.dilation, shape.groups, paddingName(shape.padding),
+                                               static_cast<unsigned long long>(active), fwd.cold_us, fwd.warm_us, train_fwd.cold_us, bwd.cold_us,
+                                               bwd.warm_us, step_us, fwd_tbps, bwd_tbps, copy_tbps, copy_tbps > 0.0 ? fwd_tbps / copy_tbps : 0.0,
+                                               copy_tbps > 0.0 ? bwd_tbps / copy_tbps : 0.0, static_cast<unsigned long long>(instances),
+                                               static_cast<double>(instances * footprint) / static_cast<double>(Cold::MiB), chained ? 1 : 0, hop_us,
+                                               static_cast<unsigned long long>(reported.launches), fwd_stages.c_str(), bwd_stages.c_str(),
+                                               shape.input_gradient ? 1 : 0, fwd_flop / 1e9, fwd_tflops, bwd_tflops, peak, fwd_roof_us,
+                                               bwd_roof_us, fwd_of_roof, bwd_of_roof, regime, infer_place_ms, train_place_ms,
+                                               fwd_stage_us.c_str(), train_fwd_stage_us.c_str(), bwd_stage_us.c_str(),
+                                               settable || mixing ? kernels.c_str() : "-", contested ? 1 : 0, infer_contest_us.c_str(),
+                                               train_fwd_contest_us.c_str(), train_bwd_contest_us.c_str(), fwd.host_us, train_fwd.host_us,
+                                               bwd.host_us,
+                                               static_cast<unsigned long long>(fwd.hold_overruns + train_fwd.hold_overruns + bwd.hold_overruns),
+                                               fwd_alone.clear_write_us.c_str(), fwd_alone.clear_copy_us.c_str(),
+                                               bwd_alone.clear_write_us.c_str(), bwd_alone.clear_copy_us.c_str(),
+                                               fwd_alone.hold_copy_us.c_str(), fwd_alone.primed_us.c_str(), fwd_alone.fed_us.c_str(),
+                                               fwd_alone.as_contest_us.c_str(), bwd_alone.hold_copy_us.c_str(), bwd_alone.primed_us.c_str(),
+                                               bwd_alone.fed_us.c_str(), bwd_alone.as_contest_us.c_str(), train_fwd_hold_copy_us.c_str(),
+                                               train_fwd_primed_us.c_str(), train_fwd_after_bwd_us.c_str(), bwd_after_fwd_us.c_str(),
+                                               train_fwd_as_contest_us.c_str()));
+                                for (const std::string& contest_line : contest_lines) std::printf("%s\n", contest_line.c_str());
+                                summary.push_back(format("%-6s %-6s %-40s %s %-4s %-9s %-7s %-7s: fwd %9.2f us %5.3f TB/s %6.1f TFLOPS "
+                                                         "(%.2f of roof), bwd %9.2f us %5.3f TB/s %6.1f TFLOPS (%.2f), step %9.2f us",
+                                                         layerName(shape.rank), layout.c_str(), shape.name.c_str(), dtypeName(dtype),
+                                                         activation.c_str(), engine.c_str(), mix.c_str(), regime, fwd.cold_us, fwd_tbps,
+                                                         fwd_tflops, fwd_of_roof, bwd.cold_us, bwd_tbps, bwd_tflops, bwd_of_roof, step_us));
+                            } catch (const std::exception& e) {
+                                std::string reason = e.what();
+                                for (char& ch : reason) {
+                                    if (ch == ',' || ch == '\n' || ch == '\r') ch = ';';
+                                }
+                                std::printf("# %s %s %s %s %s %s %s: %s\n", suite.c_str(), layerName(shape.rank), layout.c_str(), shape.name.c_str(),
+                                            dtypeName(dtype), activation.c_str(), mix.c_str(), e.what());
+                                out.row(format("%s,%s,%s,%s,%s,%s,error,%s,%u,%llu,%s,%llu,%s,%u,%u,%u,%s,0,,,,,,,,,,,,,,,,,%s,,%d,,,,,,,,,,,,,,,%s,,,,,,,,,,,,,,,,,,,,,,,,,",
+                                               suite.c_str(), layerName(shape.rank), layout.c_str(), shape.name.c_str(), dtypeName(dtype), activation.c_str(),
+                                               mix.c_str(), shape.n, static_cast<unsigned long long>(shape.c_in), joinDims(shape.size).c_str(),
+                                               static_cast<unsigned long long>(shape.c_out), joinDims(shape.filter).c_str(), shape.stride,
+                                               shape.dilation, shape.groups, paddingName(shape.padding), reason.c_str(),
+                                               shape.input_gradient ? 1 : 0, settable || mixing ? kernels.c_str() : "-"));
                             }
-                            std::printf("# %s %s %s %s %s %s %s: %s\n", suite.c_str(), layerName(shape.rank), layout.c_str(), shape.name.c_str(),
-                                        dtypeName(dtype), activation.c_str(), mix.c_str(), e.what());
-                            out.row(format("%s,%s,%s,%s,%s,%s,error,%s,%u,%llu,%s,%llu,%s,%u,%u,%u,%s,0,,,,,,,,,,,,,,,,,%s,,%d,,,,,,,,,,,,,,",
-                                           suite.c_str(), layerName(shape.rank), layout.c_str(), shape.name.c_str(), dtypeName(dtype), activation.c_str(),
-                                           mix.c_str(), shape.n, static_cast<unsigned long long>(shape.c_in), joinDims(shape.size).c_str(),
-                                           static_cast<unsigned long long>(shape.c_out), joinDims(shape.filter).c_str(), shape.stride,
-                                           shape.dilation, shape.groups, paddingName(shape.padding), reason.c_str(),
-                                           shape.input_gradient ? 1 : 0));
                         }
+                        Impl::setConvNdLayerKernelsForTests(std::nullopt);
+                        Impl::setRaggedMixKernelsForTests(std::nullopt);
                     }
                 }
             }

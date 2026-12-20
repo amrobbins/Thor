@@ -5,6 +5,7 @@
 // epilogue's statements. Each returns or writes C++ source text for an NVRTC kernel.
 
 #include "DeepLearning/Implementation/Tensor/DataType.h"
+#include "Utilities/Common/RoundingSource.h"
 #include "Utilities/Expression/DirectConv1dSource.h"
 
 #include <cstdint>
@@ -17,6 +18,9 @@ namespace ThorImplementation::DirectConvText {
 
 // FP32, FP16 or BF16: what a direct kernel's tensors hold.
 [[nodiscard]] bool isValueDType(DataType dtype);
+// FP8 E4M3 or E5M2: what a kernel may store its output as, under a scale and with its amax (thor/Rounding.h, "The
+// scaled store and its amax"; thor::rounding::Fp8StoreText is the kernel text).
+[[nodiscard]] bool isFp8DType(DataType dtype);
 [[nodiscard]] uint32_t elementBytes(DataType dtype);
 [[nodiscard]] std::string storageType(DataType dtype);
 
@@ -52,22 +56,51 @@ void replaceAll(std::string& text, const std::string& from, const std::string& t
 //   void <kernel_name>(const float* scratch, DW* dw, DB* dbias, unsigned int sets)
 // adds a channel's sets in a fixed order and writes dw[channel * taps + tap] and, with bias_gradient, dbias[channel];
 // launched in blocks of 256 threads, gradientSumsFinishThreads of them.
+// With `of` the sums are of `taps` of a filter's taps (TapsOfFilter), and the kernel writes those taps of the whole
+// filter's gradient: dw[channel * filter_taps + the tap's place].
+// Which of a filter's taps a kernel's are: tap k of the kernel is the filter's tap
+//   first_tap + k                              (run 0: adjacent taps)
+//   first_tap + (k / run) * period + k % run   (runs of `run` adjacent taps, `period` taps from a run's first to the
+//                                               next's: every tap of the axes outside a run of an inner axis' taps)
+// With first_tap_at_launch the kernel takes first_tap at its launch and its source does not hold it,
+//   void <kernel_name>(const float* scratch, DW* dw, DB* dbias, unsigned int sets, unsigned int first_tap)
+// so that the finishes of as many taps of a filter are one source.
+// With group_inputs (groups of several channels whose filter is laid by input channel, [C_in, R * m] with m
+// group_outputs: the ragged mixing layer's GEMM layout, DirectConvNd::ForwardSpec::filter_transposed), a channel's
+// taps are group_inputs a tap of the filter, in the filter's order, and place p of channel c is written at
+//   dw[((c / group_outputs) * group_inputs + p % group_inputs) * (R * group_outputs) + (p / group_inputs) * group_outputs
+//      + c % group_outputs]
+// with R the filter's taps (a channel's count of them over group_inputs).
+struct TapsOfFilter {
+    uint32_t filter_taps = 0;  // the whole filter's; 0: the kernel's taps are the filter's
+    uint32_t first_tap = 0;
+    bool first_tap_at_launch = false;
+    uint32_t run = 0;
+    uint32_t period = 0;
+    uint32_t group_inputs = 0;  // 0: dw[channel * taps + place]
+    uint32_t group_outputs = 0;
+};
 [[nodiscard]] std::string gradientSumsFinishSource(const std::string& kernel_name,
                                                    uint64_t channels,
                                                    uint32_t taps,
                                                    bool bias_gradient,
                                                    DataType filter_gradient_dtype,
-                                                   DataType bias_gradient_dtype);
+                                                   DataType bias_gradient_dtype,
+                                                   const TapsOfFilter& of = {});
 [[nodiscard]] uint64_t gradientSumsFinishThreads(uint64_t channels, uint32_t taps, bool bias_gradient);
 
 // From acc_0 ... acc_{P-1} (FP32): the epilogue, then one packet stored at `address` (a pointer to the output dtype).
 // 16-bit outputs are converted two at a time.
+// An FP8 output (isFp8DType) is stored under its scale, and each value goes into the thread's amax first: fp8 is that
+// tensor's store text, whose begin() the kernel has written before and whose publish() it writes after its last store.
+// Null for every other dtype. Throws std::logic_error where the two do not go together.
 void epilogueAndStore(std::ostringstream& ss,
                       const std::string& indent,
                       uint32_t P,
                       const DirectConv1d::Epilogue& epilogue,
                       DataType output_dtype,
-                      const std::string& address);
+                      const std::string& address,
+                      const thor::rounding::Fp8StoreText* fp8 = nullptr);
 
 // One packet of dtype, declared as `name`, from P FP32 values (value(j)). 16-bit elements are converted two at a time.
 void encodePacket(std::ostringstream& ss,
@@ -80,7 +113,7 @@ void encodePacket(std::ostringstream& ss,
 // "<the packet of packet_bytes at address (a pointer to dtype)> = ", to be followed by a packet value.
 [[nodiscard]] std::string storeAt(const std::string& address, uint32_t packet_bytes, DataType dtype);
 
-// The JIT includes for the formats a kernel converts.
+// The JIT includes for the formats a kernel converts, and "thor/Math.h" (an epilogue may call it).
 [[nodiscard]] std::string formatIncludes(const std::vector<DataType>& dtypes);
 
 // The most value operands an epilogue has (Epilogue::value_operands).

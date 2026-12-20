@@ -550,3 +550,39 @@ TEST(RaggedMseAndMeanPowerError, PerRowWeightsPlaceForScalarAndMultiAxisTrailing
         }
     }
 }
+
+// A ragged loss facade's record names each tensor once, in its own *_tensor slot, and the one row partition once;
+// use_ragged is required in both modes.
+TEST(RaggedMseAndMeanPowerError, FacadeRecordNamesEachTensorOnceAndRequiresUseRagged) {
+    Network network("ragged_mse_record");
+    Inputs inputs = makeSharedPartitionInputs(network);
+    MSE loss = MSE::Builder().network(network).predictions(inputs.predictions).labels(inputs.labels)
+                   .reportsBatchLoss().build();
+    const nlohmann::json j = loss.architectureJson();
+    for (const char* key : {"ragged_predictions", "ragged_labels", "ragged_raw_loss"}) EXPECT_FALSE(j.contains(key)) << key;
+    EXPECT_TRUE(j.at("use_ragged").get<bool>());
+    EXPECT_EQ(j.at("predictions_tensor"), inputs.predictions.getValues().architectureJson());
+    EXPECT_EQ(j.at("labels_tensor"), inputs.labels.getValues().architectureJson());
+    EXPECT_EQ(j.at("row_partition"), inputs.predictions.getRowPartitionToken().architectureJson());
+    EXPECT_NO_THROW(MSE::deserialize(j, &network));
+
+    auto rejects = [&](const nlohmann::json& bad) { EXPECT_ANY_THROW(MSE::deserialize(bad, &network)); };
+    nlohmann::json bad = j; bad.erase("use_ragged"); rejects(bad);
+    bad = j; bad.erase("row_partition"); rejects(bad);
+    bad = j; bad["use_ragged"] = false; rejects(bad);  // a dense record naming a row partition
+    bad = j; bad["row_partition"]["id"] = inputs.predictions.getValues().getOriginalId(); rejects(bad);
+    bad = j; bad["labels_tensor"]["dimensions"] = vector<uint64_t>{6, 2}; rejects(bad);
+    bad = j; bad["predictions_tensor"]["batch_size"] = 7; rejects(bad);
+
+    Network denseNetwork("dense_mse_record");
+    const Tensor predictions = NetworkInput::Builder().network(denseNetwork).name("p").dimensions({2})
+                                   .dataType(DataType::FP32).build().getFeatureOutput().value();
+    const Tensor labels = NetworkInput::Builder().network(denseNetwork).name("l").dimensions({2})
+                              .dataType(DataType::FP32).build().getFeatureOutput().value();
+    MSE dense = MSE::Builder().network(denseNetwork).predictions(predictions).labels(labels).reportsBatchLoss().build();
+    const nlohmann::json dj = dense.architectureJson();
+    EXPECT_FALSE(dj.at("use_ragged").get<bool>());
+    EXPECT_FALSE(dj.contains("row_partition"));
+    bad = dj; bad.erase("use_ragged");
+    EXPECT_ANY_THROW(MSE::deserialize(bad, &denseNetwork));
+}

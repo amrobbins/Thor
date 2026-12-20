@@ -11,6 +11,8 @@ namespace ThorImplementation {
 // intentionally geometry-only: semantic padding modes are resolved before the
 // physical expression is built, just as modern Conv2D resolves SAME/VALID to
 // concrete pre/post padding before lowering.
+struct ConvolutionSpatial3d;
+
 struct ConvolutionSpatial1d {
     int32_t stride = 1;
     int32_t dilation = 1;
@@ -18,6 +20,9 @@ struct ConvolutionSpatial1d {
     int32_t post_padding = 0;  // right
 
     bool operator==(const ConvolutionSpatial1d& other) const = default;
+
+    // The same convolution as rank 3 geometry: the width, the depth and height entries at their defaults.
+    [[nodiscard]] ConvolutionSpatial3d asRank3() const;
 
     static ConvolutionSpatial1d valid(int32_t stride = 1, int32_t dilation = 1) {
         validateBase(stride, dilation);
@@ -134,6 +139,15 @@ struct ConvolutionSpatial3d {
     bool operator==(const ConvolutionSpatial3d& other) const = default;
 };
 
+inline ConvolutionSpatial3d ConvolutionSpatial1d::asRank3() const {
+    ConvolutionSpatial3d lifted{};
+    lifted.stride_w = stride;
+    lifted.dilation_w = dilation;
+    lifted.pre_padding_w = pre_padding;
+    lifted.post_padding_w = post_padding;
+    return lifted;
+}
+
 // Canonical spatial metadata for a 2D convolution. Padding is represented
 // explicitly as independent pre/post values in each spatial dimension.
 struct ConvolutionSpatial2d {
@@ -147,6 +161,20 @@ struct ConvolutionSpatial2d {
     int32_t post_padding_w = 0;
 
     bool operator==(const ConvolutionSpatial2d& other) const = default;
+
+    // The same convolution as rank 3 geometry: height and width, the depth entries at their defaults.
+    [[nodiscard]] ConvolutionSpatial3d asRank3() const {
+        ConvolutionSpatial3d lifted{};
+        lifted.stride_h = stride_h;
+        lifted.stride_w = stride_w;
+        lifted.dilation_h = dilation_h;
+        lifted.dilation_w = dilation_w;
+        lifted.pre_padding_h = pre_padding_h;
+        lifted.post_padding_h = post_padding_h;
+        lifted.pre_padding_w = pre_padding_w;
+        lifted.post_padding_w = post_padding_w;
+        return lifted;
+    }
 };
 
 }  // namespace ThorImplementation

@@ -2,6 +2,7 @@
 // Each test pins a rule where one walker disagreed with the others.
 
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Expression.h"
@@ -55,16 +56,17 @@ TEST(ShapeWalker, GemmOptimizationDimsOfAttentionBackwardBiasAreTheDenseScoreBia
 
     ExprNode d_bias{};
     d_bias.op = ExprOp::ATTENTION_BACKWARD_BIAS;
+    d_bias.attention.emplace();
     d_bias.lhs = q;
     d_bias.rhs = k;
     d_bias.aux = v;
     d_bias.alpha_node = d_o;
     d_bias.beta_node = bias;
-    d_bias.attention_q_layout = AttentionTensorLayout::BHSD;
-    d_bias.attention_k_layout = AttentionTensorLayout::BHSD;
-    d_bias.attention_v_layout = AttentionTensorLayout::BHSD;
-    d_bias.attention_o_layout = AttentionTensorLayout::BHSD;
-    d_bias.attention_use_bias = true;
+    d_bias.attention->q_layout = AttentionTensorLayout::BHSD;
+    d_bias.attention->k_layout = AttentionTensorLayout::BHSD;
+    d_bias.attention->v_layout = AttentionTensorLayout::BHSD;
+    d_bias.attention->o_layout = AttentionTensorLayout::BHSD;
+    d_bias.attention->use_bias = true;
     expr->nodes.push_back(d_bias);
     const uint32_t d_bias_idx = static_cast<uint32_t>(expr->nodes.size() - 1);
     expr->output_node = d_bias_idx;
@@ -149,13 +151,14 @@ TEST(ShapeWalker, GemmOptimizationDimsRejectZeroAttentionHeadsWithoutDividingByZ
 
     ExprNode attention{};
     attention.op = ExprOp::ATTENTION;
+    attention.attention.emplace();
     attention.lhs = q;
     attention.rhs = k_idx;
     attention.aux = v_idx;
-    attention.attention_q_layout = AttentionTensorLayout::BHSD;
-    attention.attention_k_layout = AttentionTensorLayout::BHSD;
-    attention.attention_v_layout = AttentionTensorLayout::BHSD;
-    attention.attention_o_layout = AttentionTensorLayout::BHSD;
+    attention.attention->q_layout = AttentionTensorLayout::BHSD;
+    attention.attention->k_layout = AttentionTensorLayout::BHSD;
+    attention.attention->v_layout = AttentionTensorLayout::BHSD;
+    attention.attention->o_layout = AttentionTensorLayout::BHSD;
     expr->nodes.push_back(attention);
     expr->output_node = static_cast<uint32_t>(expr->nodes.size() - 1);
 
@@ -207,7 +210,7 @@ TEST(ShapeWalker, GemmOptimizationReshapeOfAZeroSizedSourceIsAnErrorNotADivision
 // AutoDiff's element count (dynamicDimsNumel) of a zero-sized reshape source divided by the zero dim.
 TEST(ShapeWalker, AutoDiffReshapeOfAZeroSizedSourceIsAnErrorNotADivisionByZero) {
     PhysicalOutputs forward = forwardReshape({2, 0}, {3, 4});
-    EXPECT_THROW((void)buildBackwardOutputs(forward,
+    EXPECT_THROW((void)buildSelfContainedBackwardOutputs(forward,
                                             {"x"},
                                             std::optional<std::string>{"dy"},
                                             std::unordered_map<std::string, std::vector<uint64_t>>{{"x", {2, 3}}}),
@@ -242,7 +245,7 @@ TEST(ShapeWalker, AutoDiffDimsCoverEmbeddingLookup) {
     PhysicalOutputs forward = Expression::outputs({{"y", x + Expression::embeddingLookup(indices, weights)}}).physicalOutputs();
     resolveForwardDTypes(forward, {"indices"});
 
-    EXPECT_NO_THROW((void)buildBackwardOutputs(
+    EXPECT_NO_THROW((void)buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::optional<std::string>{"dy"},
@@ -256,7 +259,7 @@ TEST(ShapeWalker, AutoDiffDimsCoverTakeAlongAxis) {
     PhysicalOutputs forward = Expression::outputs({{"y", x + source.takeAlongAxis(indices)}}).physicalOutputs();
     resolveForwardDTypes(forward, {"indices"});
 
-    EXPECT_NO_THROW((void)buildBackwardOutputs(
+    EXPECT_NO_THROW((void)buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::optional<std::string>{"dy"},
@@ -275,6 +278,7 @@ TEST(ShapeWalker, GemmOptimizationDimsOfAttentionBackwardRequireDOToMatchTheForw
 
     ExprNode d_q{};
     d_q.op = ExprOp::ATTENTION_BACKWARD_Q;
+    d_q.attention.emplace();
     d_q.lhs = q;
     d_q.rhs = k;
     d_q.aux = v;
@@ -317,7 +321,7 @@ TEST(ShapeWalker, AutoDiffDimsTakeUnsqueezeAxesInAnyOrder) {
     ASSERT_TRUE(found_unsqueeze);
     resolveForwardDTypes(forward, {});
 
-    EXPECT_NO_THROW((void)buildBackwardOutputs(forward,
+    EXPECT_NO_THROW((void)buildSelfContainedBackwardOutputs(forward,
                                                {"x"},
                                                std::optional<std::string>{"dy"},
                                                std::unordered_map<std::string, std::vector<uint64_t>>{{"x", {2, 3}}}));
@@ -341,7 +345,7 @@ TEST(ShapeWalker, AutoDiffDimsOfAnUnsqueezedScalarMatchTheGemmLoweringWalker) {
     EXPECT_EQ(autodiff_dims, gemm_dims);
     EXPECT_EQ(autodiff_dims.at(forward.outputs.at(0).node_idx), (std::vector<uint64_t>{1, 3}));
 
-    EXPECT_NO_THROW((void)buildBackwardOutputs(forward,
+    EXPECT_NO_THROW((void)buildSelfContainedBackwardOutputs(forward,
                                                {"x"},
                                                std::optional<std::string>{"dy"},
                                                std::unordered_map<std::string, std::vector<uint64_t>>{{"x", {3}}}));
@@ -371,7 +375,7 @@ TEST(ShapeWalker, AutoDiffGradientOfAFullSqueezeHasTheInputDims) {
 
     PhysicalOutputs backward;
     const std::unordered_map<std::string, std::vector<uint64_t>> input_dims = {{"x", {1, 1}}};
-    ASSERT_NO_THROW(backward = buildBackwardOutputs(forward, {"x"}, std::optional<std::string>{"dy"}, input_dims));
+    ASSERT_NO_THROW(backward = buildSelfContainedBackwardOutputs(forward, {"x"}, std::optional<std::string>{"dy"}, input_dims));
     std::optional<uint32_t> dx;
     for (const NamedOutput& output : backward.outputs) {
         if (output.name == "x_grad") {

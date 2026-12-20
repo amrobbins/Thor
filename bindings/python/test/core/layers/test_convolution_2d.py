@@ -87,7 +87,7 @@ def test_conv2d_constructs_defaults_architecture_parameters_and_output_shape_dty
     assert arch["has_bias"] is True
     assert conv.get_compute_data_type() == thor.DataType.fp32
     assert arch["compute_data_type"] == "fp32"
-    assert arch["activation"]["layer_type"] == "gelu"
+    assert arch["activation"]["layer_type"] == "swish"
     assert arch["epilogue"] is None
     assert len(arch["inputs"]) == 1
     assert len(arch["outputs"]) == 1
@@ -296,12 +296,12 @@ def test_conv2d_has_bias_controls_architecture_and_parameter_set(has_bias: bool)
     else:
         assert "biases" not in arch["parameters"]
 
-def test_conv2d_omitted_activation_defaults_to_gelu_and_none_disables_activation():
+def test_conv2d_omitted_activation_defaults_to_swish_and_none_disables_activation():
     default_net = _net("test_net_conv2d_default_activation")
     default_x = _image_input(default_net, 3, 8, 8, thor.DataType.fp16)
     thor.layers.Convolution2d(default_net, default_x, 4, 3, 3)
     default_arch = _only_layer_architecture(default_net, "convolution_2d")
-    assert default_arch["activation"]["layer_type"] == "gelu"
+    assert default_arch["activation"]["layer_type"] == "swish"
 
     linear_net = thor.Network("test_net_conv2d_linear")
     linear_x = _image_input(linear_net, 3, 8, 8, thor.DataType.fp16)
@@ -543,3 +543,26 @@ def test_conv2d_rejects_invalid_groups(groups):
     x = _image_input(n, 8, 12, 12, thor.DataType.fp16)
     with pytest.raises(ValueError, match="groups"):
         thor.layers.Convolution2d(n, x, 12, 3, 3, groups=groups)
+
+
+# direct: on the direct kernels. contested: on the faster of them and cuDNN, timed when the layer is placed.
+@pytest.mark.parametrize(
+    "num_output_channels, groups, filter_size, kwargs, direct, contested",
+    [
+        (8, 8, 3, {"padding": "same"}, True, False),  # Swish, the default
+        (8, 8, 3, {"padding": "same", "activation": None}, True, False),
+        (8, 8, 3, {"padding": "same", "vertical_stride": 2, "horizontal_stride": 2}, True, False),
+        (8, 8, 9, {"padding": "same"}, True, False),
+        (8, 8, 11, {"padding": "same"}, True, False),  # a filter no one thread holds: in parts
+        (8, 8, 21, {"padding": "same"}, True, False),  # 441 taps, seven kernels a pass
+        (8, 4, 3, {"padding": "same"}, False, True),  # 2 in, 2 out a group
+        (16, 8, 3, {"padding": "same"}, False, True),  # a depth multiplier
+        (8, 1, 3, {"padding": "same"}, False, True),  # channel mixing, 8 to 8
+    ],
+)
+def test_conv2d_depthwise_takes_the_direct_kernel(num_output_channels, groups, filter_size, kwargs, direct, contested):
+    n = _net(f"test_conv2d_direct_{num_output_channels}_{groups}_{filter_size}")
+    x = _image_input(n, 8, 16, 17, thor.DataType.bf16)
+    conv = thor.layers.Convolution2d(n, x, num_output_channels, filter_size, filter_size, groups=groups, **kwargs)
+    assert conv.get_uses_direct_kernel() is direct
+    assert conv.get_contests_direct_kernel() is contested

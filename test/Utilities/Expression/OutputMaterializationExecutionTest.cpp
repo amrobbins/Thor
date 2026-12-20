@@ -1,4 +1,5 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -182,7 +183,7 @@ TEST(ExpressionOutputMaterialization, AutoDiffDuplicateGradientsShareValueButRet
     const Expression rhs = Expression::input("rhs", DataType::FP32, DataType::FP32);
     PhysicalOutputs forward = Expression::outputs({{"y", lhs + rhs}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP32, DataType::FP32});
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::optional<std::string>{"dy"},
@@ -213,15 +214,203 @@ TEST(ExpressionOutputMaterialization, AutoDiffDuplicateGradientsShareValueButRet
     expectInputValues(plan.output("rhs_grad"), stream);
 }
 
-TEST(ExpressionOutputMaterialization, AliasedCallerBuffersRejectDistinctStorageContract) {
+// 2280: two outputs of one value handed one caller allocation are the caller sharing it (an identity gradient sent
+// upstream for two inputs in one tensor), not a broken distinct-storage contract.
+TEST(ExpressionOutputMaterialization, AliasedCallerBuffersShareOneValueDespiteDistinctStorageContract) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
     Tensor input = makeInput(stream);
     Tensor shared_destination(gpuPlacement, TensorDescriptor(DataType::FP32, {4}));
 
     FusedEquation equation = FusedEquation::compile(duplicateInputOutputs(true), 0);
-    EXPECT_THROW(
-        (void)equation.stamp(
-            {{"x", input}}, stream, {}, {{"a", shared_destination}, {"b", shared_destination}}),
-        std::runtime_error);
+    StampedExecutionPlan plan =
+        equation.stamp({{"x", input}}, stream, {}, {{"a", shared_destination}, {"b", shared_destination}});
+    EXPECT_EQ(plan.output("a").getTensorId(), shared_destination.getTensorId());
+    EXPECT_EQ(plan.output("b").getTensorId(), shared_destination.getTensorId());
+    plan.run();
+    stream.synchronize();
+    expectInputValues(shared_destination, stream);
+}
+
+// The CustomLayer form: both outputs handed back in the input's own tensor, so nothing is copied at all.
+TEST(ExpressionOutputMaterialization, OutputsHandedBackInTheirInputsTensorCopyNothing) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor input = makeInput(stream);
+
+    FusedEquation equation = FusedEquation::compile(duplicateInputOutputs(true), 0);
+    StampedExecutionPlan plan = equation.stamp({{"x", input}}, stream, {}, {{"a", input}, {"b", input}});
+    EXPECT_EQ(plan.outputCopyCountForDiagnostics(), 0u);
+    EXPECT_EQ(plan.stageKindNames().size(), 0u);
+    EXPECT_EQ(plan.output("a").getTensorId(), input.getTensorId());
+    EXPECT_EQ(plan.output("b").getTensorId(), input.getTensorId());
+    plan.run();
+    stream.synchronize();
+    expectInputValues(input, stream);
+}
+
+// 2284: an optimizer-style state update. The new state is read by a later stage (a reduction here; Muon's
+// Newton-Schulz iterations) and handed back in the state tensor itself. The flat pointwise kernel that computes it
+// writes the state tensor in place, element by element, instead of a temporary copied in after the stages.
+TEST(ExpressionOutputMaterialization, PointwiseStateUpdateWritesTheStateTensorInPlace) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor state = makeInput(stream);     // {1, -2, 3.5, 7}
+    Tensor gradient = makeInput(stream);  // {1, -2, 3.5, 7}
+
+    const Expression m = Expression::input("m", DataType::FP32, DataType::FP32);
+    const Expression g = Expression::input("g", DataType::FP32, DataType::FP32);
+    const Expression next = Expression::constantScalar(0.5) * m + Expression::constantScalar(0.25) * g;
+    FusedEquation equation =
+        FusedEquation::compile(Expression::outputs({{"m_next", next}, {"total", next.reduce_sum()}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"m", state}, {"g", gradient}}, stream, {}, {{"m_next", state}});
+    EXPECT_EQ(plan.outputCopyCountForDiagnostics(), 0u) << "the new state is copied into the state tensor";
+    EXPECT_EQ(plan.output("m_next").getTensorId(), state.getTensorId());
+
+    plan.run();
+    stream.synchronize();
+    const std::vector<float> updated = copyToCpu(state, stream);
+    const std::vector<float> expected{0.75f, -1.5f, 2.625f, 5.25f};
+    ASSERT_EQ(updated.size(), expected.size());
+    float sum = 0.0f;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(updated[i], expected[i]) << "index " << i;
+        sum += expected[i];
+    }
+    EXPECT_NEAR(copyToCpu(plan.output("total"), stream).at(0), sum, 1e-5f);
+}
+
+// Another stage reads the old state: whether the update then writes in place (ordered after that read) or through a
+// temporary, the other stage sees the old values and the state ends up updated.
+TEST(ExpressionOutputMaterialization, StateUpdateLeavesTheOldValueToAStageThatReadsIt) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor state = makeInput(stream);
+    Tensor gradient = makeInput(stream);
+
+    const Expression m = Expression::input("m", DataType::FP32, DataType::FP32);
+    const Expression g = Expression::input("g", DataType::FP32, DataType::FP32);
+    const Expression next = Expression::constantScalar(0.5) * m + Expression::constantScalar(0.25) * g;
+    FusedEquation equation =
+        FusedEquation::compile(Expression::outputs({{"m_next", next}, {"old_total", m.reduce_sum()}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"m", state}, {"g", gradient}}, stream, {}, {{"m_next", state}});
+
+    plan.run();
+    stream.synchronize();
+    const std::vector<float> updated = copyToCpu(state, stream);
+    const std::vector<float> expected{0.75f, -1.5f, 2.625f, 5.25f};
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(updated[i], expected[i]) << "index " << i;
+    }
+    EXPECT_NEAR(copyToCpu(plan.output("old_total"), stream).at(0), 1.0f - 2.0f + 3.5f + 7.0f, 1e-5f);
+}
+
+// 2285: a value a stage materializes anyway (the new state, read by a reduction) is read by a later fused kernel, not
+// recomputed there from the old state and the gradient (two tensors where one will do). Muon's normalization:
+// x = m_next * f(reduce(m_next)). The old state is then read by the update kernel alone, which writes it in place.
+TEST(ExpressionOutputMaterialization, ConsumerReadsAMaterializedValueInsteadOfRecomputingItFromTwoTensors) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor state = makeInput(stream);     // {1, -2, 3.5, 7}
+    Tensor gradient = makeInput(stream);  // {1, -2, 3.5, 7}
+    const uintptr_t state_address = reinterpret_cast<uintptr_t>(state.getMemPtr<void>());
+    const uintptr_t gradient_address = reinterpret_cast<uintptr_t>(gradient.getMemPtr<void>());
+
+    const Expression m = Expression::input("m", DataType::FP32, DataType::FP32);
+    const Expression g = Expression::input("g", DataType::FP32, DataType::FP32);
+    const Expression next = Expression::constantScalar(0.5) * m + Expression::constantScalar(0.25) * g;
+    const Expression scaled = next * next.reduce_sum();
+    FusedEquation equation =
+        FusedEquation::compile(Expression::outputs({{"m_next", next}, {"scaled", scaled}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"m", state}, {"g", gradient}}, stream, {}, {{"m_next", state}});
+
+    // Every stage but the one that computes the new state reads neither the old state nor the gradient.
+    const std::vector<StageIoDiagnostic> stages = plan.stageIoDiagnostics();
+    size_t readers_of_both = 0;
+    for (const StageIoDiagnostic& stage : stages) {
+        bool reads_state = false;
+        bool reads_gradient = false;
+        for (const StageTensorDiagnostic& read : stage.reads) {
+            reads_state = reads_state || read.address == state_address;
+            reads_gradient = reads_gradient || read.address == gradient_address;
+        }
+        readers_of_both += reads_state && reads_gradient ? 1 : 0;
+    }
+    EXPECT_EQ(readers_of_both, 1u) << "a later kernel recomputes the new state from the old state and the gradient";
+    EXPECT_EQ(plan.outputCopyCountForDiagnostics(), 0u) << "the new state is copied into the state tensor";
+
+    plan.run();
+    stream.synchronize();
+    const std::vector<float> expected{0.75f, -1.5f, 2.625f, 5.25f};
+    const float sum = 0.75f - 1.5f + 2.625f + 5.25f;
+    const std::vector<float> updated = copyToCpu(state, stream);
+    const std::vector<float> scaled_values = copyToCpu(plan.output("scaled"), stream);
+    ASSERT_EQ(scaled_values.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_FLOAT_EQ(updated[i], expected[i]) << "state " << i;
+        EXPECT_NEAR(scaled_values[i], expected[i] * sum, 1e-5f) << "scaled " << i;
+    }
+}
+
+namespace {
+// How many stages read both of two tensors.
+size_t stagesReadingBoth(const StampedExecutionPlan& plan, uintptr_t first, uintptr_t second) {
+    size_t readers = 0;
+    for (const StageIoDiagnostic& stage : plan.stageIoDiagnostics()) {
+        bool reads_first = false;
+        bool reads_second = false;
+        for (const StageTensorDiagnostic& read : stage.reads) {
+            reads_first = reads_first || read.address == first;
+            reads_second = reads_second || read.address == second;
+        }
+        readers += reads_first && reads_second ? 1 : 0;
+    }
+    return readers;
+}
+}  // namespace
+
+// Owner decision (2026-12-19): a BF16 value recomputed from BF16 tensors is read as stored, though the fused recompute
+// would compute it in FP32: the stored value keeps as many significand bits as anything the recompute reads.
+TEST(ExpressionOutputMaterialization, ConsumerReadsABf16MaterializedValueComputedFromBf16Tensors) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor state(gpuPlacement, TensorDescriptor(DataType::BF16, {4}));
+    Tensor gradient(gpuPlacement, TensorDescriptor(DataType::BF16, {4}));
+    const uintptr_t state_address = reinterpret_cast<uintptr_t>(state.getMemPtr<void>());
+    const uintptr_t gradient_address = reinterpret_cast<uintptr_t>(gradient.getMemPtr<void>());
+
+    const Expression m = Expression::input("m", DataType::BF16, DataType::BF16);
+    const Expression g = Expression::input("g", DataType::BF16, DataType::BF16);
+    const Expression next = Expression::constantScalar(0.5) * m + Expression::constantScalar(0.25) * g;
+    const Expression scaled = next * next.reduce_sum();
+    FusedEquation equation =
+        FusedEquation::compile(Expression::outputs({{"m_next", next}, {"scaled", scaled}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"m", state}, {"g", gradient}}, stream, {}, {{"m_next", state}});
+
+    EXPECT_EQ(stagesReadingBoth(plan, state_address, gradient_address), 1u)
+        << "a later kernel recomputes the BF16 state from the old state and the gradient";
+    EXPECT_EQ(plan.outputCopyCountForDiagnostics(), 0u) << "the new state is copied into the state tensor";
+}
+
+// An FP8 copy keeps fewer significand bits than the BF16 tensors it is computed from, so a consumer recomputes the value
+// rather than reading the FP8 copy.
+TEST(ExpressionOutputMaterialization, ConsumerRecomputesAValueWhoseStoredCopyIsLessPreciseThanItsInputs) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor state(gpuPlacement, TensorDescriptor(DataType::BF16, {4}));
+    Tensor gradient(gpuPlacement, TensorDescriptor(DataType::BF16, {4}));
+    const uintptr_t state_address = reinterpret_cast<uintptr_t>(state.getMemPtr<void>());
+    const uintptr_t gradient_address = reinterpret_cast<uintptr_t>(gradient.getMemPtr<void>());
+
+    const Expression m = Expression::input("m", DataType::BF16, DataType::BF16);
+    const Expression g = Expression::input("g", DataType::BF16, DataType::BF16);
+    const Expression next =
+        (Expression::constantScalar(0.5) * m + Expression::constantScalar(0.25) * g).withOutputDType(DataType::FP8_E4M3);
+    const Expression scaled = (next * next.reduce_sum()).withOutputDType(DataType::BF16);
+    FusedEquation equation =
+        FusedEquation::compile(Expression::outputs({{"next_fp8", next}, {"scaled", scaled}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"m", state}, {"g", gradient}}, stream);
+
+    EXPECT_GE(stagesReadingBoth(plan, state_address, gradient_address), 2u)
+        << "a later kernel reads the FP8 copy in place of recomputing the value from its BF16 inputs";
 }

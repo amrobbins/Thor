@@ -103,12 +103,6 @@ std::vector<float> newtonSchulzReference(std::vector<float> x,
                                          uint64_t rows,
                                          uint64_t cols,
                                          const NewtonSchulzOrthogonalizationOptions& options) {
-    bool transposed = options.transposeTallMatrices && rows > cols;
-    if (transposed) {
-        x = transpose(x, rows, cols);
-        std::swap(rows, cols);
-    }
-
     float norm = 0.0f;
     for (float v : x)
         norm += v * v;
@@ -142,8 +136,6 @@ std::vector<float> newtonSchulzReference(std::vector<float> x,
         }
     }
 
-    if (transposed)
-        x = transpose(x, rows, cols);
     return x;
 }
 
@@ -236,4 +228,78 @@ TEST(MuonImplementation, SparseRowsUseFallbackOptimizer) {
     ASSERT_NE(std::dynamic_pointer_cast<AdamW>(muon.getSelectedOptimizer()), nullptr);
     EXPECT_EQ(gradient.embeddingDim, 3u);
     EXPECT_EQ(gradient.vocabularySize, 8u);
+}
+
+TEST(MuonImplementation, UpdateScaleFactorsFollowTheMatrixShape) {
+    EXPECT_FLOAT_EQ(Muon::updateScaleFactor(MuonUpdateScale::None, 2, 3), 1.0f);
+    // [fanIn, fanOut] = [2, 3]: the reference's sqrt(max(1, fanOut / fanIn)).
+    EXPECT_FLOAT_EQ(Muon::updateScaleFactor(MuonUpdateScale::Original, 2, 3), std::sqrt(1.5f));
+    EXPECT_FLOAT_EQ(Muon::updateScaleFactor(MuonUpdateScale::Original, 3, 2), 1.0f);
+    EXPECT_FLOAT_EQ(Muon::updateScaleFactor(MuonUpdateScale::MatchAdamWRms, 2, 3), 0.2f * std::sqrt(3.0f));
+    EXPECT_FLOAT_EQ(Muon::updateScaleFactor(MuonUpdateScale::MatchAdamWRms, 4096, 1024), 0.2f * 64.0f);
+}
+
+TEST(MuonImplementation, MatchAdamWRmsScalesTheOrthogonalizedUpdate) {
+    Stream stream(gpuPlacement);
+
+    constexpr float alpha = 0.01f;
+    constexpr float beta = 0.9f;
+    constexpr float epsilon = 1.0e-7f;
+    constexpr float weightDecay = 0.1f;
+    NewtonSchulzOrthogonalizationOptions options;
+    options.numIterations = 5;
+    options.epsilon = epsilon;
+
+    auto fallback = std::make_shared<AdamW>(123, 0.001f, 0.9f, 0.999f, 1e-7f, 0.01f);
+    Muon muon(7, alpha, beta, epsilon, weightDecay, false, options, fallback, MuonUpdateScale::MatchAdamWRms);
+
+    Tensor weights(gpuPlacement, TensorDescriptor(DataType::FP32, {2, 3}));
+    const std::vector<float> initialWeights{1.0f, -2.0f, 0.5f, 3.0f, -4.0f, 2.0f};
+    copyValuesToGpuFp32Tensor(weights, initialWeights, stream);
+    muon.compile(weights, stream);
+    ASSERT_TRUE(muon.isUsingMuonMatrixPath());
+
+    Tensor gradient = muon.getWeightsGradient().value();
+    const std::vector<float> rawGradient{0.5f, -1.0f, 1.5f, -2.0f, 2.5f, -3.0f};
+    copyValuesToGpuFp32Tensor(gradient, rawGradient, stream);
+    muon.updateWeights(/*batchSize=*/1);
+    stream.synchronize();
+
+    const float invBatchLossScale = 1.0f / Loss::getLossScalingFactor();
+    std::vector<float> momentumNext(rawGradient.size());
+    for (uint64_t i = 0; i < rawGradient.size(); ++i)
+        momentumNext[i] = (1.0f - beta) * rawGradient[i] * invBatchLossScale;
+    const std::vector<float> orthogonalUpdate = newtonSchulzReference(momentumNext, 2, 3, options);
+    const float scale = 0.2f * std::sqrt(3.0f);
+
+    std::vector<float> expectedWeights(initialWeights.size());
+    for (uint64_t i = 0; i < initialWeights.size(); ++i)
+        expectedWeights[i] = initialWeights[i] - alpha * weightDecay * initialWeights[i] - alpha * scale * orthogonalUpdate[i];
+    expectAllClose(copyGpuFp32TensorToValues(weights, stream), expectedWeights, 2e-4f, 2e-4f);
+}
+
+TEST(MuonImplementation, FallbackOnlyUsesFallbackForRankTwoWeights) {
+    Stream stream(gpuPlacement);
+
+    auto fallback = std::make_shared<AdamW>(123, 0.001f, 0.9f, 0.999f, 1e-7f, 0.01f);
+    Muon muon(7, 0.02f, 0.95f, 1e-8f, 0.0f, true, NewtonSchulzOrthogonalizationOptions{}, fallback, MuonUpdateScale::Original,
+              /*fallbackOnly=*/true);
+    EXPECT_TRUE(muon.isFallbackOnly());
+
+    Tensor weights(gpuPlacement, TensorDescriptor(DataType::FP32, {4, 3}));
+    copyValuesToGpuFp32Tensor(weights, std::vector<float>(12, 0.25f), stream);
+    muon.compile(weights, stream);
+    EXPECT_TRUE(muon.isUsingFallbackPath());
+    ASSERT_NE(std::dynamic_pointer_cast<AdamW>(muon.getSelectedOptimizer()), nullptr);
+
+    std::shared_ptr<Muon> copy = std::dynamic_pointer_cast<Muon>(muon.clone());
+    ASSERT_NE(copy, nullptr);
+    EXPECT_TRUE(copy->isFallbackOnly());
+    EXPECT_EQ(copy->getUpdateScale(), MuonUpdateScale::Original);
+}
+
+TEST(MuonImplementation, MatrixPathDoesNotClaimDenseUpdateFusion) {
+    auto fallback = std::make_shared<AdamW>(123, 0.001f, 0.9f, 0.999f, 1e-7f, 0.01f);
+    Muon muon(7, 0.02f, 0.95f, 1e-8f, 0.0f, true, NewtonSchulzOrthogonalizationOptions{}, fallback);
+    EXPECT_FALSE(muon.supportsDenseUpdateFusion());
 }

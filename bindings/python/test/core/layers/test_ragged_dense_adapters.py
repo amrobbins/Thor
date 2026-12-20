@@ -60,7 +60,10 @@ def test_ragged_dense_adapters_build_lossless_partition_reusing_round_trip():
     to_dense = next(layer for layer in architecture["layers"] if layer["layer_type"] == "ragged_to_padded_dense")
     to_ragged = next(layer for layer in architecture["layers"] if layer["layer_type"] == "padded_dense_to_ragged")
     assert to_dense["feature_output"]["dimensions"] == [4, 2]
-    assert to_ragged["ragged_feature_output"]["offsets"]["id"] == to_ragged["partition_input"]["offsets"]["id"]
+    assert "ragged_feature_output" not in to_ragged
+    assert to_ragged["feature_output"]["dimensions"] == [4, 2]
+    assert to_ragged["row_partition"]["dimensions"] == [1]
+    assert to_dense["row_partition"] == to_ragged["row_partition"]
 
 
 def test_ragged_dense_adapters_require_finite_partition_width():

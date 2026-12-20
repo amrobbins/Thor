@@ -305,19 +305,30 @@ static std::vector<cudaGraphNode_t> appendPlanSequentiallyIntoGraph(
         }
 
         if (StampedEquation* const kernel = stage.stageAs<StampedEquation>(); kernel != nullptr) {
-            const std::vector<cudaGraphNode_t> before_nodes = graphNodes(graph);
             const std::unordered_map<std::string, float> placeholders = placeholderRuntimeScalarsForStage(stage);
-            captureIntoExistingGraph(graph, capture_stream, current_dependencies, [&]() {
-                kernel->runOnWithRuntimeScalars(capture_stream, placeholders);
-            });
-            cudaGraphNode_t kernel_node = uniqueNewKernelNode(graph, before_nodes);
-            registerConditionalRuntimeScalarKernelBinding(
-                kernel_node,
-                detail::ConditionalGraphCaptureAccess::fusedKernelArgumentCount(*kernel),
-                detail::ConditionalGraphCaptureAccess::fusedRuntimeScalarArguments(*kernel),
-                /*use_driver_api=*/true,
-                runtime_scalar_bindings);
-            current_dependencies = graphLeafNodes(graph);
+            // A stage launched one broadcast group at a time is one kernel node per group.
+            const std::vector<std::shared_ptr<StampedEquation>> group_launches = kernel->groupLaunches();
+            std::vector<const StampedEquation*> launches;
+            for (const std::shared_ptr<StampedEquation>& launch : group_launches) {
+                launches.push_back(launch.get());
+            }
+            if (launches.empty()) {
+                launches.push_back(kernel);
+            }
+            for (const StampedEquation* launch : launches) {
+                const std::vector<cudaGraphNode_t> before_nodes = graphNodes(graph);
+                captureIntoExistingGraph(graph, capture_stream, current_dependencies, [&]() {
+                    launch->runOnWithRuntimeScalars(capture_stream, placeholders);
+                });
+                cudaGraphNode_t kernel_node = uniqueNewKernelNode(graph, before_nodes);
+                registerConditionalRuntimeScalarKernelBinding(
+                    kernel_node,
+                    detail::ConditionalGraphCaptureAccess::fusedKernelArgumentCount(*launch),
+                    detail::ConditionalGraphCaptureAccess::fusedRuntimeScalarArguments(*launch),
+                    /*use_driver_api=*/true,
+                    runtime_scalar_bindings);
+                current_dependencies = graphLeafNodes(graph);
+            }
             continue;
         }
 

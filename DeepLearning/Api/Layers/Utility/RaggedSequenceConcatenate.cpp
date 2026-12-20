@@ -289,20 +289,22 @@ std::shared_ptr<ThorImplementation::Layer> RaggedSequenceConcatenate::stamp(
 json RaggedSequenceConcatenate::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
     json inputs = json::array();
-    for (const RaggedTensor& input : raggedFeatureInputs)
-        inputs.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(input));
-    return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.0.0"},
-                {"layer_type", "ragged_sequence_concatenate"},
-                {"ragged_inputs", inputs},
-                {"ragged_output", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput)}};
+    for (const RaggedTensor& input : raggedFeatureInputs) inputs.push_back(input.getValues().architectureJson());
+    json j{{"factory", Layer::Factory::Layer.value()},
+           {"version", "1.0.0"},
+           {"layer_type", "ragged_sequence_concatenate"},
+           {"inputs", std::move(inputs)}};
+    // Each input's partition, by index into the row partition table; the output is on a partition the layer creates.
+    SegmentedPrimitiveDetail::writeRowPartitionIndexList(j, "input_row_partitions", raggedFeatureInputs);
+    SegmentedPrimitiveDetail::writeNewRowPartitionOutput(j, raggedFeatureOutput);
+    return j;
 }
 
 void RaggedSequenceConcatenate::deserialize(const json& j, Network* network) {
     const std::string version = j.at("version").get<std::string>();
     if (version != "1.0.0")
         throw std::runtime_error("Unsupported version in RaggedSequenceConcatenate::deserialize: " + version);
-    if (!j.is_object() || j.size() != 5 || j.at("factory") != Layer::Factory::Layer.value())
+    if (!j.is_object() || j.size() != 8 || j.at("factory") != Layer::Factory::Layer.value())
         throw std::runtime_error("RaggedSequenceConcatenate layer record has unexpected or missing fields.");
     if (j.at("layer_type").get<std::string>() != "ragged_sequence_concatenate") {
         throw std::runtime_error("Layer type mismatch in RaggedSequenceConcatenate::deserialize: " +
@@ -310,21 +312,23 @@ void RaggedSequenceConcatenate::deserialize(const json& j, Network* network) {
     }
 
     std::vector<RaggedTensor> inputs;
-    if (!j.at("ragged_inputs").is_array() || j.at("ragged_inputs").size() < 2)
+    const json& inputsJson = j.at("inputs");
+    if (!inputsJson.is_array() || inputsJson.size() < 2)
         throw std::runtime_error("RaggedSequenceConcatenate needs at least two serialized inputs.");
+    const std::vector<Tensor> tokens = SegmentedPrimitiveDetail::readRowPartitionIndexList(
+        j, "input_row_partitions", inputsJson.size(), network, "RaggedSequenceConcatenate");
     uint64_t outputM = 0;
-    for (const json& inputJson : j.at("ragged_inputs")) {
-        RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(
-            inputJson, network, "RaggedSequenceConcatenate");
+    for (size_t i = 0; i < inputsJson.size(); ++i) {
+        RaggedTensor input = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+            inputsJson.at(i), tokens[i], network, "RaggedSequenceConcatenate");
         outputM = checkedAdd(outputM, input.getMaxValuesPerRow(),
                              "RaggedSequenceConcatenate semantic output M overflow.");
         inputs.push_back(input);
     }
 
-    RaggedTensor output = SegmentedPrimitiveDetail::reconstructNewPartitionOutput(
-        j.at("ragged_output"), outputM, inputs.front().getValuesDataType(),
-        inputs.front().getOffsetsDataType(), inputs.front().getTrailingDimensions(),
-        "RaggedSequenceConcatenate");
+    const RaggedTensor output = SegmentedPrimitiveDetail::readNewRowPartitionOutput(
+        j, outputM, inputs.front().getValuesDataType(), inputs.front().getOffsetsDataType(),
+        inputs.front().getTrailingDimensions(), inputs, "RaggedSequenceConcatenate");
     RaggedSequenceConcatenate layer = makeLayer(inputs, output);
     layer.addToNetwork(network);
 }

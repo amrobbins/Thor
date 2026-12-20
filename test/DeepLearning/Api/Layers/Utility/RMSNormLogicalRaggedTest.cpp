@@ -127,23 +127,22 @@ TEST(RMSNormLogicalRagged, SemanticSchemaMemoryAndFixedCompatibility) {
     EXPECT_ANY_THROW((void)rms.getOutputTensorBytes(0));
     const json record=rms.architectureJson();
     EXPECT_EQ(record.at("version"),"1.0.0");
-    for (const char* name : {"ragged_inputs","ragged_outputs"}) {
-        const json& r=record.at(name).at(0);
-        EXPECT_FALSE(r.contains("geometry_mode"));
-        EXPECT_FALSE(r.contains("batch_size"));
-        EXPECT_FALSE(r.contains("max_total_values"));
-        EXPECT_EQ(r.at("offsets").at("dimensions"),(vector<uint64_t>{1}));
-    }
+    // Each tensor once, and the input's row partition once.
+    EXPECT_FALSE(record.contains("ragged_inputs"));
+    EXPECT_FALSE(record.contains("ragged_outputs"));
+    EXPECT_EQ(record.at("row_partition"),input.getRowPartitionToken().architectureJson());
     shared_ptr<thor_file::TarReader> reader;
     auto reject=[&](json broken) { EXPECT_ANY_THROW(RMSNorm::deserialize(reader,broken,&network)); };
     json bad=record; bad["version"]="1.1.0"; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["geometry_mode"] = "placement_neutral"; reject(bad); // Only the 1.0.0 reference is read.
+    bad=record; bad["row_partition"]["dimensions"]=vector<uint64_t>{2}; reject(bad);
     bad=record; bad["batch_size"]=7; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["batch_size"]=7; reject(bad);
-    bad=record; bad["ragged_outputs"][0]["max_total_values"]=28; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["max_values_per_row"]=5; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["values"]["dimensions"]=vector<uint64_t>{7,kHidden}; reject(bad);
-    bad=record; bad["ragged_outputs"][0]["offsets"]["id"]=input.getValues().getOriginalId(); reject(bad);
+    bad=record; bad.erase("row_partition"); reject(bad);
+    bad=record; bad["row_partition"]["batch_size"]=7; reject(bad);
+    bad=record; bad["row_partition"]["id"]=input.getValues().getOriginalId(); reject(bad);
+    bad=record; bad["inputs"][0]["dimensions"]=vector<uint64_t>{7,kHidden}; reject(bad);
+    bad=record; bad["outputs"][0]["dimensions"]=vector<uint64_t>{7,kHidden}; reject(bad); // not the input's M
+    bad=record; bad["outputs"][0]["id"]=input.getValues().getOriginalId(); reject(bad);
+    bad=record; bad["use_ragged"]=false; reject(bad); // a dense record naming a row partition
     bad=record; bad["inputs"][0]["data_type"]=DataType::BF16; reject(bad);
     bad=record; bad["outputs"][0]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow,4}; reject(bad);
     bad=record; bad["parameters"]["weights"]["shape"]=vector<uint64_t>{4}; reject(bad);
@@ -164,7 +163,7 @@ TEST(RMSNormLogicalRagged, TwoApplicationRecordIsRejected) {
     const json record=makeLayer(network,input).architectureJson();
     shared_ptr<thor_file::TarReader> reader;
     json bad=record;
-    for (const char* key : {"inputs","outputs","ragged_inputs","ragged_outputs"})
+    for (const char* key : {"inputs","outputs"})
         bad[key].push_back(record.at(key).at(0));
     EXPECT_THROW(RMSNorm::deserialize(reader,bad,&network),runtime_error);
 }

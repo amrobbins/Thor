@@ -4,6 +4,7 @@
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
+#include "DeepLearning/Implementation/Layers/Utility/Reshape.h"
 
 #include "gtest/gtest.h"
 
@@ -224,6 +225,47 @@ TEST(UtilityApiLayers, TypeConverterPreservesAlreadyPhysicalBatchDimensions) {
     EXPECT_EQ(physicalConverter->getFeatureOutput()->getDimensions(), std::vector<uint64_t>({2, 3}));
 }
 
+// A conversion to the dtype the input already has is stamped as a view of the input: no kernel copies the tensor each
+// forward, and nothing is allocated for its output.
+TEST(UtilityApiLayers, TypeConverterToTheInputsOwnDTypeIsAViewOfTheInput) {
+    for (const bool dimensionsIncludeBatch : {false, true}) {
+        Network network(dimensionsIncludeBatch ? "type_converter_identity_batch_included" : "type_converter_identity");
+        NetworkInput input = NetworkInput::Builder()
+                                 .network(network)
+                                 .name("input")
+                                 .dimensions(dimensionsIncludeBatch ? std::vector<uint64_t>{2, 3} : std::vector<uint64_t>{3})
+                                 .dimensionsIncludeBatch(dimensionsIncludeBatch)
+                                 .dataType(DataType::FP32)
+                                 .build();
+        TypeConverter converter = TypeConverter::Builder()
+                                      .network(network)
+                                      .featureInput(input.getFeatureOutput().value())
+                                      .newDataType(DataType::FP32)
+                                      .build();
+        // Public on Thor::Layer; TypeConverter's override is protected.
+        const Thor::Layer& converterLayer = converter;
+        EXPECT_EQ(converterLayer.getFirstInstanceMemRequirementInBytes(2, ThorImplementation::TensorPlacement()), 0u);
+        NetworkOutput::Builder()
+            .network(network)
+            .name("output")
+            .inputTensor(converter.getFeatureOutput().value())
+            .dataType(DataType::FP32)
+            .build();
+
+        std::shared_ptr<PlacedNetwork> placed = network.place(2);
+        ASSERT_NE(placed, nullptr);
+        ThorImplementation::StampedNetwork stamped = placed->getStampedNetwork(0);
+        EXPECT_EQ(stamped.getNumTrainableLayers(), 0U);
+        std::shared_ptr<ThorImplementation::Layer> physical = stamped.getPhysicalLayerFromApiLayer(converter.getId());
+        ASSERT_NE(dynamic_pointer_cast<ThorImplementation::Reshape>(physical), nullptr);
+        ASSERT_TRUE(physical->getFeatureInput().has_value());
+        ASSERT_TRUE(physical->getFeatureOutput().has_value());
+        EXPECT_EQ(physical->getFeatureOutput()->getMemPtr<void>(), physical->getFeatureInput()->getMemPtr<void>());
+        EXPECT_EQ(physical->getFeatureOutput()->getDescriptor(), physical->getFeatureInput()->getDescriptor());
+        EXPECT_EQ(physical->getFeatureOutput()->getDimensions(), std::vector<uint64_t>({2, 3}));
+    }
+}
+
 TEST(UtilityApiLayers, TypeConverterRaggedBuildsAndPreservesPartition) {
     Network network("ragged_type_converter_build");
     RaggedTensor input = RaggedTensor::logical(
@@ -247,6 +289,5 @@ TEST(UtilityApiLayers, TypeConverterRaggedBuildsAndPreservesPartition) {
 
     const json j = typeConverter.architectureJson();
     EXPECT_TRUE(j.at("use_ragged").get<bool>());
-    EXPECT_EQ(j.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
-    EXPECT_EQ(j.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
+    EXPECT_EQ(j.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 }

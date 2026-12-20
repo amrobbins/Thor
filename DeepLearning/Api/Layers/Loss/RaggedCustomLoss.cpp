@@ -267,23 +267,26 @@ json RaggedCustomLoss::architectureJson() const {
            {"predictions_name", predictionsName},
            {"labels_name", labelsName},
            {"loss_name", lossName},
-           {"ragged_predictions", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedPredictions)},
-           {"ragged_labels", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedLabels)},
-           {"ragged_raw_loss", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedRawLoss)},
+           {"predictions_tensor", raggedPredictions.getValues().architectureJson()},
+           {"labels_tensor", raggedLabels.getValues().architectureJson()},
+           {"loss_tensor", raggedRawLoss.getValues().architectureJson()},
            {"loss_expression", serializedLossDefinition->architectureJson()}};
+    // Always ragged: every tensor (predictions, labels, raw loss, example weights, secondary inputs) lies on the
+    // predictions' row partition.
+    SegmentedPrimitiveDetail::writeRowPartition(j, "row_partition", raggedPredictions);
     // Present exactly when the gradients are supplied rather than derived by autodiff.
     if (gradientExpression.has_value())
         j["gradient_expression"] = serializedGradientDefinition->architectureJson();
     if (raggedExampleWeights.has_value()) {
         j["example_weights_name"] = exampleWeightsName;
-        j["ragged_example_weights"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedExampleWeights.value());
+        j["example_weights_tensor"] = raggedExampleWeights->getValues().architectureJson();
     }
     if (!raggedSecondaryInputs.empty()) {
-        j["ragged_secondary_inputs"] = json::array();
+        j["secondary_inputs"] = json::array();
         for (size_t i = 0; i < raggedSecondaryInputs.size(); ++i) {
-            j["ragged_secondary_inputs"].push_back({
+            j["secondary_inputs"].push_back({
                 {"input_name", secondaryInputNames[i]},
-                {"tensor", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedSecondaryInputs[i])},
+                {"tensor", raggedSecondaryInputs[i].getValues().architectureJson()},
             });
         }
     }
@@ -300,17 +303,20 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
     if (j.at("loss_shape").get<LossShape>() != LossShape::RAW)
         throw runtime_error("Serialized RaggedCustomLoss must report raw loss.");
 
-    RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "RaggedCustomLoss");
-    RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "RaggedCustomLoss");
+    const Tensor partition = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "RaggedCustomLoss");
+    auto onPartition = [&](const json& record) {
+        return SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(record, partition, network, "RaggedCustomLoss");
+    };
+    RaggedTensor predictions = onPartition(j.at("predictions_tensor"));
+    RaggedTensor labels = onPartition(j.at("labels_tensor"));
     requireSamePartitionAndShape(predictions, labels);
     vector<RaggedTensor> secondaryInputs;
     vector<string> secondaryInputNames;
-    if (j.contains("ragged_secondary_inputs")) {
-        if (!j.at("ragged_secondary_inputs").is_array() || j.at("ragged_secondary_inputs").empty())
-            throw runtime_error("Serialized RaggedCustomLoss ragged_secondary_inputs must be a non-empty array.");
-        for (const json& serializedSecondary : j.at("ragged_secondary_inputs")) {
-            RaggedTensor secondary =
-                SegmentedPrimitiveDetail::reconstructInput(serializedSecondary.at("tensor"), network, "RaggedCustomLoss");
+    if (j.contains("secondary_inputs")) {
+        if (!j.at("secondary_inputs").is_array() || j.at("secondary_inputs").empty())
+            throw runtime_error("Serialized RaggedCustomLoss secondary_inputs must be a non-empty array.");
+        for (const json& serializedSecondary : j.at("secondary_inputs")) {
+            RaggedTensor secondary = onPartition(serializedSecondary.at("tensor"));
             requireSecondaryCompatible(predictions, labels, secondary);
             for (const RaggedTensor& existing : secondaryInputs)
                 if (existing.getValues() == secondary.getValues())
@@ -320,8 +326,8 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
         }
     }
     optional<RaggedTensor> exampleWeights;
-    if (j.contains("ragged_example_weights")) {
-        exampleWeights = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_example_weights"), network, "RaggedCustomLoss");
+    if (j.contains("example_weights_tensor")) {
+        exampleWeights = onPartition(j.at("example_weights_tensor"));
         requireExampleWeightsCompatible(predictions, labels, secondaryInputs, exampleWeights.value());
     }
     ThorImplementation::RegressionLossDType::validatePredictionsDType(
@@ -331,9 +337,8 @@ void RaggedCustomLoss::deserialize(const json& j, Network* network) {
     const DataType serializedLossDType = j.at("loss_data_type").get<DataType>();
     ThorImplementation::RegressionLossDType::validateLossDType("RaggedCustomLoss", serializedLossDType);
 
-    // The raw loss keeps the predictions' row partition and owns its values.
-    Tensor rawValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(
-        j.at("ragged_raw_loss"), predictions, "RaggedCustomLoss");
+    // The raw loss keeps the predictions' row partition and owns its values; its shape is checked below.
+    Tensor rawValues = SegmentedPrimitiveDetail::readOwnedTensor(j.at("loss_tensor"), "RaggedCustomLoss");
     const uint64_t rawId = rawValues.getOriginalId();
     if (rawId == predictions.getValues().getOriginalId() ||
         rawId == labels.getValues().getOriginalId() ||

@@ -6,15 +6,19 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/ExpressionInternal.h"
+#include "Utilities/Expression/ExprNodeFields.h"
+#include "Utilities/Expression/ExprTraversal.h"
 #include "Utilities/Expression/LogicalExpression.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <sstream>
 #include <string_view>
+#include <unordered_map>
 #include "DeepLearning/Implementation/ThorError.h"
 
 using DataType = ThorImplementation::DataType;
@@ -29,6 +33,36 @@ static void validateUserInputName(const std::string& name) {
 }
 
 namespace {
+
+// A ragged attention's per-row maximum sequence lengths. A side with a row partition gives its maximum: on packed
+// [T,H,D] storage it is cuDNN's S. A side without one is dense [B,S,H,D], gets a uniform partition from the attention
+// stage, and gives 0 (its S is the tensor's).
+void validateRaggedAttentionMaxima(bool query_partitioned,
+                                   bool key_value_partitioned,
+                                   uint64_t query_max_sequence_length,
+                                   uint64_t key_value_max_sequence_length,
+                                   const char* who) {
+    if (!query_partitioned && !key_value_partitioned) {
+        if (query_max_sequence_length != 0 || key_value_max_sequence_length != 0) {
+            throw std::runtime_error(std::string(who) + " ragged max-sequence lengths are valid only for ragged attention.");
+        }
+        return;
+    }
+    if (query_partitioned && key_value_partitioned) {
+        if (query_max_sequence_length == 0 || key_value_max_sequence_length == 0) {
+            throw std::runtime_error(std::string(who) +
+                                     " ragged attention with two row partitions needs both max-sequence lengths.");
+        }
+        return;
+    }
+    const uint64_t ragged_max = query_partitioned ? query_max_sequence_length : key_value_max_sequence_length;
+    const uint64_t dense_max = query_partitioned ? key_value_max_sequence_length : query_max_sequence_length;
+    if (ragged_max == 0 || dense_max != 0) {
+        throw std::runtime_error(std::string(who) +
+                                 " ragged attention with one dense side needs the ragged side's max-sequence length and none "
+                                 "for the dense side.");
+    }
+}
 
 class HelperStreamPool {
    public:
@@ -98,66 +132,6 @@ NamedInput::Kind namedInputKindFromString(const std::string& kind) {
     throw std::runtime_error("Unknown expression input kind '" + kind + "'.");
 }
 
-std::string scanOpToString(ScanOp op) {
-    switch (op) {
-        case ScanOp::Sum:
-            return "sum";
-        case ScanOp::Min:
-            return "min";
-        case ScanOp::Max:
-            return "max";
-        case ScanOp::Product:
-            return "product";
-        case ScanOp::ArgMin:
-            return "arg_min";
-        case ScanOp::ArgMax:
-            return "arg_max";
-    }
-    throw std::runtime_error("Unknown ScanOp value.");
-}
-
-ScanOp scanOpFromString(const std::string& op) {
-    if (op == "sum") {
-        return ScanOp::Sum;
-    }
-    if (op == "min") {
-        return ScanOp::Min;
-    }
-    if (op == "max") {
-        return ScanOp::Max;
-    }
-    if (op == "product") {
-        return ScanOp::Product;
-    }
-    if (op == "arg_min") {
-        return ScanOp::ArgMin;
-    }
-    if (op == "arg_max") {
-        return ScanOp::ArgMax;
-    }
-    throw std::runtime_error("Unknown scan op '" + op + "'.");
-}
-
-std::string scanModeToString(ScanMode mode) {
-    switch (mode) {
-        case ScanMode::Exclusive:
-            return "exclusive";
-        case ScanMode::Inclusive:
-            return "inclusive";
-    }
-    throw std::runtime_error("Unknown ScanMode value.");
-}
-
-ScanMode scanModeFromString(const std::string& mode) {
-    if (mode == "exclusive") {
-        return ScanMode::Exclusive;
-    }
-    if (mode == "inclusive") {
-        return ScanMode::Inclusive;
-    }
-    throw std::runtime_error("Unknown scan mode '" + mode + "'.");
-}
-
 std::string exprOpExternalName(ExprOp op) {
     const ExprOpInfo* info = findExprOpInfo(op);
     if (info == nullptr) {
@@ -166,35 +140,11 @@ std::string exprOpExternalName(ExprOp op) {
     return info->external_name;
 }
 
-// Names the JSON form accepts besides each op's external name.
-static constexpr std::pair<const char*, ExprOp> kExprOpExternalNameAliases[] = {
-    {"eq", ExprOp::EQUAL},
-    {"ne", ExprOp::NOT_EQUAL},
-    {"less_than", ExprOp::LESS},
-    {"lt", ExprOp::LESS},
-    {"less_than_or_equal", ExprOp::LESS_EQUAL},
-    {"le", ExprOp::LESS_EQUAL},
-    {"greater_than", ExprOp::GREATER},
-    {"gt", ExprOp::GREATER},
-    {"greater_than_or_equal", ExprOp::GREATER_EQUAL},
-    {"ge", ExprOp::GREATER_EQUAL},
-    {"and", ExprOp::LOGICAL_AND},
-    {"or", ExprOp::LOGICAL_OR},
-    {"not", ExprOp::LOGICAL_NOT},
-    {"select", ExprOp::WHERE},
-    {"rotary_position_embedding", ExprOp::ROPE},
-    {"alias_view", ExprOp::STRIDED_VIEW},
-    {"alias_view_backward", ExprOp::STRIDED_VIEW_BACKWARD},
-};
-
 ExprOp exprOpFromExternalName(const std::string& op) {
     static const std::unordered_map<std::string, ExprOp> lookup = [] {
         std::unordered_map<std::string, ExprOp> names;
         for (const ExprOpInfo& info : kExprOpInfo) {
             names.emplace(info.external_name, info.op);
-        }
-        for (const auto& [alias, alias_op] : kExprOpExternalNameAliases) {
-            names.emplace(alias, alias_op);
         }
         return names;
     }();
@@ -204,74 +154,6 @@ ExprOp exprOpFromExternalName(const std::string& op) {
         throw std::runtime_error("Unknown expression op '" + op + "'.");
     }
     return it->second;
-}
-
-json optionalDTypeJson(const std::optional<DataType>& dtype) {
-    if (!dtype.has_value()) {
-        return nullptr;
-    }
-    return json(dtype.value());
-}
-
-std::optional<DataType> optionalDTypeFromJson(const json& value) {
-    if (value.is_null()) {
-        return std::nullopt;
-    }
-    return value.get<DataType>();
-}
-
-void setOptionalDTypeJson(json& dst, const char* key, const std::optional<DataType>& dtype) { dst[key] = optionalDTypeJson(dtype); }
-
-// Always written (null when unset), so required.
-void parseOptionalDTypeField(const json& src, const char* key, std::optional<DataType>& dst) {
-    if (!src.contains(key)) {
-        throw std::runtime_error(std::string("Serialized expression node requires field '") + key + "'.");
-    }
-    dst = optionalDTypeFromJson(src.at(key));
-}
-
-const char* matmulEpilogueName(MatmulEpilogue epilogue) {
-    switch (epilogue) {
-        case MatmulEpilogue::Default:
-            return "default";
-        case MatmulEpilogue::Relu:
-            return "relu";
-        case MatmulEpilogue::Gelu:
-            return "gelu";
-    }
-    throw std::runtime_error("Unknown MatmulEpilogue value.");
-}
-
-MatmulEpilogue matmulEpilogueFromName(const std::string& name) {
-    if (name == "default")
-        return MatmulEpilogue::Default;
-    if (name == "relu")
-        return MatmulEpilogue::Relu;
-    if (name == "gelu")
-        return MatmulEpilogue::Gelu;
-    throw std::runtime_error("Unknown matmul epilogue name in serialized expression: " + name);
-}
-
-const char* matmulBackwardEpilogueName(MatmulBackwardEpilogue epilogue) {
-    switch (epilogue) {
-        case MatmulBackwardEpilogue::Default:
-            return "default";
-        case MatmulBackwardEpilogue::DRelu:
-            return "drelu";
-        case MatmulBackwardEpilogue::DGelu:
-            return "dgelu";
-    }
-    throw std::runtime_error("Unknown MatmulBackwardEpilogue value.");
-}
-
-MatmulBackwardEpilogue matmulBackwardEpilogueFromName(const std::string& name) {
-    if (name == "default")
-        return MatmulBackwardEpilogue::Default;
-    if (name == "drelu")
-        return MatmulBackwardEpilogue::DRelu;
-    if (name == "dgelu")
-        return MatmulBackwardEpilogue::DGelu;
-    throw std::runtime_error("Unknown matmul backward epilogue name in serialized expression: " + name);
 }
 
 uint64_t fnv1a64(const std::string& text) {
@@ -302,398 +184,22 @@ std::string hex64(uint64_t value) {
     return ss.str();
 }
 
+// A node is its op and every field (ExprNodeFields.h): all of them, always, so two builds of a graph that differ only
+// in values have the same keys.
 json exprNodeToJson(const ExprNode& node) {
-    json j;
+    json j = json::object();
     j["op"] = exprOpExternalName(node.op);
-    j["lhs"] = node.lhs;
-    j["rhs"] = node.rhs;
-    j["aux"] = node.aux;
-    j["input_slot"] = node.input_slot;
-    j["scalar_fp"] = node.scalar_fp;
-    j["alpha_fp"] = node.alpha_fp;
-    j["beta_fp"] = node.beta_fp;
-    j["alpha_node"] = node.alpha_node;
-    j["beta_node"] = node.beta_node;
-    j["transpose_lhs"] = node.transpose_lhs;
-    j["transpose_rhs"] = node.transpose_rhs;
-    j["transpose_aux"] = node.transpose_aux;
-    j["matmul_epilogue"] = matmulEpilogueName(node.matmul_epilogue);
-    j["matmul_backward_epilogue"] = matmulBackwardEpilogueName(node.matmul_backward_epilogue);
-    j["matmul_epilogue_aux"] = node.matmul_epilogue_aux;
-    j["matmul_forward_epilogue_aux"] = node.matmul_forward_epilogue_aux;
-    j["matmul_packed_row_binding"] = static_cast<int>(node.matmul_packed_row_binding);
-    j["matmul_packed_row_capacity"] = node.matmul_packed_row_capacity;
-    if (node.matmul_column_groups != 1) j["matmul_column_groups"] = node.matmul_column_groups;
-    j["conv_groups"] = node.conv_groups;
-    j["ragged_conv_stride"] = node.ragged_conv_spatial_1d.stride;
-    j["ragged_conv_dilation"] = node.ragged_conv_spatial_1d.dilation;
-    j["ragged_conv_pre_padding"] = node.ragged_conv_spatial_1d.pre_padding;
-    j["ragged_conv_post_padding"] = node.ragged_conv_spatial_1d.post_padding;
-    j["ragged_conv1d_input_channels"] = node.ragged_conv1d_input_channels;
-    j["ragged_conv1d_output_channels"] = node.ragged_conv1d_output_channels;
-    j["ragged_conv1d_kernel_width"] = node.ragged_conv1d_kernel_width;
-    j["ragged_conv1d_groups"] = node.ragged_conv1d_groups;
-    // The geometry is written only on the convolution nodes that use it.
-    if (isConv2dExpressionOp(node.op)) {
-        j["conv_stride_h"] = node.conv_spatial_2d.stride_h;
-        j["conv_stride_w"] = node.conv_spatial_2d.stride_w;
-        j["conv_pre_padding_h"] = node.conv_spatial_2d.pre_padding_h;
-        j["conv_post_padding_h"] = node.conv_spatial_2d.post_padding_h;
-        j["conv_pre_padding_w"] = node.conv_spatial_2d.pre_padding_w;
-        j["conv_post_padding_w"] = node.conv_spatial_2d.post_padding_w;
-        j["conv_dilation_h"] = node.conv_spatial_2d.dilation_h;
-        j["conv_dilation_w"] = node.conv_spatial_2d.dilation_w;
-    } else if (isConv3dExpressionOp(node.op)) {
-        j["conv_stride_d"] = node.conv_spatial_3d.stride_d;
-        j["conv_stride_h"] = node.conv_spatial_3d.stride_h;
-        j["conv_stride_w"] = node.conv_spatial_3d.stride_w;
-        j["conv_pre_padding_d"] = node.conv_spatial_3d.pre_padding_d;
-        j["conv_post_padding_d"] = node.conv_spatial_3d.post_padding_d;
-        j["conv_pre_padding_h"] = node.conv_spatial_3d.pre_padding_h;
-        j["conv_post_padding_h"] = node.conv_spatial_3d.post_padding_h;
-        j["conv_pre_padding_w"] = node.conv_spatial_3d.pre_padding_w;
-        j["conv_post_padding_w"] = node.conv_spatial_3d.post_padding_w;
-        j["conv_dilation_d"] = node.conv_spatial_3d.dilation_d;
-        j["conv_dilation_h"] = node.conv_spatial_3d.dilation_h;
-        j["conv_dilation_w"] = node.conv_spatial_3d.dilation_w;
-    }
-    j["softmax_algorithm"] = static_cast<int>(node.softmax_algorithm);
-    j["softmax_mode"] = static_cast<int>(node.softmax_mode);
-    j["attention_q_layout"] = static_cast<int>(node.attention_q_layout);
-    j["attention_k_layout"] = static_cast<int>(node.attention_k_layout);
-    j["attention_v_layout"] = static_cast<int>(node.attention_v_layout);
-    j["attention_o_layout"] = static_cast<int>(node.attention_o_layout);
-    j["attention_mask_kind"] = static_cast<int>(node.attention_mask_kind);
-    j["attention_diagonal_left_bound"] = node.attention_diagonal_left_bound;
-    j["attention_diagonal_right_bound"] = node.attention_diagonal_right_bound;
-    j["attention_has_scale"] = node.attention_has_scale;
-    j["attention_scale"] = node.attention_scale;
-    j["attention_use_alibi_mask"] = node.attention_use_alibi_mask;
-    j["attention_use_bias"] = node.attention_use_bias;
-    j["attention_use_padding_mask"] = node.attention_use_padding_mask;
-    j["attention_use_ragged_offsets"] = node.attention_use_ragged_offsets;
-    j["attention_ragged_query_max_sequence_length"] = node.attention_ragged_query_max_sequence_length;
-    j["attention_ragged_kv_max_sequence_length"] = node.attention_ragged_kv_max_sequence_length;
-    j["attention_use_paged_kv_cache"] = node.attention_use_paged_kv_cache;
-    j["attention_paged_kv_max_sequence_length"] = node.attention_paged_kv_max_sequence_length;
-    j["attention_dropout_probability"] = node.attention_dropout_probability;
-    j["attention_use_fp8_forward_scaling"] = node.attention_use_fp8_forward_scaling;
-    j["attention_seq_len_q_node"] = node.attention_seq_len_q_node;
-    j["attention_seq_len_kv_node"] = node.attention_seq_len_kv_node;
-    j["attention_ragged_offset_q_node"] = node.attention_ragged_offset_q_node;
-    j["attention_ragged_offset_kv_node"] = node.attention_ragged_offset_kv_node;
-    j["attention_page_table_k_node"] = node.attention_page_table_k_node;
-    j["attention_page_table_v_node"] = node.attention_page_table_v_node;
-    j["attention_dropout_seed_node"] = node.attention_dropout_seed_node;
-    j["attention_dropout_offset_node"] = node.attention_dropout_offset_node;
-    j["attention_descale_q_node"] = node.attention_descale_q_node;
-    j["attention_descale_k_node"] = node.attention_descale_k_node;
-    j["attention_descale_v_node"] = node.attention_descale_v_node;
-    j["attention_descale_s_node"] = node.attention_descale_s_node;
-    j["attention_scale_s_node"] = node.attention_scale_s_node;
-    j["attention_scale_o_node"] = node.attention_scale_o_node;
-    j["attention_amax_s_node"] = node.attention_amax_s_node;
-    j["attention_amax_o_node"] = node.attention_amax_o_node;
-    j["rope_sequence_axis"] = node.rope_sequence_axis;
-    j["rope_head_dim_axis"] = node.rope_head_dim_axis;
-    j["rope_rotary_dim"] = node.rope_rotary_dim;
-    j["rope_base"] = node.rope_base;
-    j["rope_position_offset"] = node.rope_position_offset;
-    j["rope_interleaved"] = node.rope_interleaved;
-    j["rope_inverse"] = node.rope_inverse;
-    j["rope_scaling_kind"] = static_cast<int>(node.rope_scaling_kind);
-    j["rope_scaling_factor"] = node.rope_scaling_factor;
-    j["rope_original_max_position_embeddings"] = node.rope_original_max_position_embeddings;
-    j["rope_attention_factor"] = node.rope_attention_factor;
-    j["rope_yarn_beta_fast"] = node.rope_yarn_beta_fast;
-    j["rope_yarn_beta_slow"] = node.rope_yarn_beta_slow;
-    j["rope_llama3_low_freq_factor"] = node.rope_llama3_low_freq_factor;
-    j["rope_llama3_high_freq_factor"] = node.rope_llama3_high_freq_factor;
-    j["rope_long_rope_short_factors"] = node.rope_long_rope_short_factors;
-    j["rope_long_rope_long_factors"] = node.rope_long_rope_long_factors;
-    j["rope_effective_sequence_length_node"] = node.rope_effective_sequence_length_node;
-    j["rope_position_ids_node"] = node.rope_position_ids_node;
-    j["rope_allow_in_place_materialization"] = node.rope_allow_in_place_materialization;
-    j["rms_norm_normalized_feature_count"] = node.rms_norm_normalized_feature_count;
-    j["rms_norm_epsilon"] = node.rms_norm_epsilon;
-    j["rms_norm_fused_activation"] = toString(node.rms_norm_fused_activation);
-    j["rms_norm_packed_row_capacity"] = node.rms_norm_packed_row_capacity;
-    j["layer_norm_normalized_feature_count"] = node.layer_norm_normalized_feature_count;
-    j["layer_norm_epsilon"] = node.layer_norm_epsilon;
-    j["layer_norm_packed_row_capacity"] = node.layer_norm_packed_row_capacity;
-    j["embedding_has_padding_index"] = node.embedding_has_padding_index;
-    j["embedding_padding_index"] = node.embedding_padding_index;
-    j["scan_op"] = scanOpToString(node.scan_op);
-    j["scan_mode"] = scanModeToString(node.scan_mode);
-    j["scan_axis"] = node.scan_axis;
-    j["scan_reverse"] = node.scan_reverse;
-    j["ragged_runtime_extent_source"] = static_cast<int>(node.ragged_runtime_extent_source);
-    j["ragged_runtime_batch_size"] = node.ragged_runtime_batch_size;
-    j["ragged_runtime_max_active_values"] = node.ragged_runtime_max_active_values;
-    j["ragged_runtime_max_values_per_row"] = node.ragged_runtime_max_values_per_row;
-    j["ragged_runtime_elements_per_value"] = node.ragged_runtime_elements_per_value;
-    j["segmented_broadcast_normalize_by_length"] = node.segmented_broadcast_normalize_by_length;
-    setOptionalDTypeJson(j, "input_tensor_dtype", node.input_tensor_dtype);
-    setOptionalDTypeJson(j, "output_dtype", node.output_dtype);
-    setOptionalDTypeJson(j, "compute_dtype", node.compute_dtype);
-    setOptionalDTypeJson(j, "backward_output_dtype", node.backward_output_dtype);
-    setOptionalDTypeJson(j, "backward_compute_dtype", node.backward_compute_dtype);
-    j["reduction_axes"] = node.reduction_axes;
-    j["reshape_dims"] = node.reshape_dims;
-    j["view_dims"] = node.view_dims;
-    j["view_strides"] = node.view_strides;
-    j["view_element_offset"] = node.view_element_offset;
-    j["squeeze_axes"] = node.squeeze_axes;
-    j["unsqueeze_axes"] = node.unsqueeze_axes;
-    j["fill_dims"] = node.fill_dims;
-    if (!node.broadcast_dims.empty()) {
-        j["broadcast_dims"] = node.broadcast_dims;
-    }
-    if (node.take_along_axis_source_length != 0) {
-        j["take_along_axis_source_length"] = node.take_along_axis_source_length;
-    }
-    if (!node.direct_conv1d_epilogue.empty()) {
-        j["direct_conv1d_epilogue"] = node.direct_conv1d_epilogue;
-    }
-    if (node.direct_conv1d_fold) {
-        j["direct_conv1d_fold"] = true;
-    }
-    if (node.direct_conv1d_fold_preactivation) {
-        j["direct_conv1d_fold_preactivation"] = true;
-    }
-    if (node.direct_conv1d_mix) {
-        j["direct_conv1d_mix"] = true;
-        if (node.direct_conv1d_mix_gemm_compute_dtype.has_value()) {
-            j["direct_conv1d_mix_gemm_compute_dtype"] = node.direct_conv1d_mix_gemm_compute_dtype.value();
-        }
-    }
-    j["cuda_kernel_spec_index"] = node.cuda_kernel_spec_index;
-    j["cuda_kernel_output_index"] = node.cuda_kernel_output_index;
-    j["cuda_kernel_input_nodes"] = node.cuda_kernel_input_nodes;
+    writeExprNodeFieldsJson(node, j);
     return j;
 }
 
 ExprNode exprNodeFromJson(const json& j) {
-    ExprNode node;
+    ExprNode node{};
+    if (!j.is_object() || !j.contains("op") || !j.at("op").is_string()) {
+        throw std::runtime_error("Serialized expression node requires a string field 'op'.");
+    }
     node.op = exprOpFromExternalName(j.at("op").get<std::string>());
-    node.lhs = requiredNodeField<uint32_t>(j, "lhs", "expression node");
-    node.rhs = requiredNodeField<uint32_t>(j, "rhs", "expression node");
-    node.aux = requiredNodeField<uint32_t>(j, "aux", "expression node");
-    node.input_slot = requiredNodeField<uint32_t>(j, "input_slot", "expression node");
-    node.scalar_fp = requiredNodeField<double>(j, "scalar_fp", "expression node");
-    node.alpha_fp = requiredNodeField<double>(j, "alpha_fp", "expression node");
-    node.beta_fp = requiredNodeField<double>(j, "beta_fp", "expression node");
-    node.alpha_node = requiredNodeField<uint32_t>(j, "alpha_node", "expression node");
-    node.beta_node = requiredNodeField<uint32_t>(j, "beta_node", "expression node");
-    node.transpose_lhs = requiredNodeField<bool>(j, "transpose_lhs", "expression node");
-    node.transpose_rhs = requiredNodeField<bool>(j, "transpose_rhs", "expression node");
-    node.transpose_aux = requiredNodeField<bool>(j, "transpose_aux", "expression node");
-    node.matmul_epilogue = matmulEpilogueFromName(requiredNodeField<std::string>(j, "matmul_epilogue", "expression node"));
-    node.matmul_backward_epilogue = matmulBackwardEpilogueFromName(requiredNodeField<std::string>(j, "matmul_backward_epilogue", "expression node"));
-    node.matmul_epilogue_aux = requiredNodeField<uint32_t>(j, "matmul_epilogue_aux", "expression node");
-    node.matmul_forward_epilogue_aux = requiredNodeField<bool>(j, "matmul_forward_epilogue_aux", "expression node");
-    node.matmul_packed_row_binding = static_cast<MatmulPackedRowBinding>(requiredNodeField<int>(j, "matmul_packed_row_binding", "expression node"));
-    node.matmul_packed_row_capacity = requiredNodeField<uint64_t>(j, "matmul_packed_row_capacity", "expression node");
-    node.matmul_column_groups = j.value("matmul_column_groups", uint32_t{1});
-    node.ragged_conv_spatial_1d.stride = requiredNodeField<int>(j, "ragged_conv_stride", "expression node");
-    node.ragged_conv_spatial_1d.dilation = requiredNodeField<int>(j, "ragged_conv_dilation", "expression node");
-    node.ragged_conv_spatial_1d.pre_padding = requiredNodeField<int>(j, "ragged_conv_pre_padding", "expression node");
-    node.ragged_conv_spatial_1d.post_padding = requiredNodeField<int>(j, "ragged_conv_post_padding", "expression node");
-    node.ragged_conv1d_input_channels = requiredNodeField<uint64_t>(j, "ragged_conv1d_input_channels", "expression node");
-    node.ragged_conv1d_output_channels = requiredNodeField<uint64_t>(j, "ragged_conv1d_output_channels", "expression node");
-    node.ragged_conv1d_kernel_width = requiredNodeField<uint64_t>(j, "ragged_conv1d_kernel_width", "expression node");
-    node.ragged_conv1d_groups = requiredNodeField<uint64_t>(j, "ragged_conv1d_groups", "expression node");
-    node.direct_conv1d_epilogue = j.value("direct_conv1d_epilogue", std::string{});
-    node.direct_conv1d_fold = j.value("direct_conv1d_fold", false);
-    if (node.direct_conv1d_fold && node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
-        node.op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS) {
-        throw std::runtime_error("Serialized direct_conv1d_fold is valid only on direct_conv1d nodes and their input and bias gradients.");
-    }
-    node.direct_conv1d_fold_preactivation = j.value("direct_conv1d_fold_preactivation", false);
-    node.direct_conv1d_mix = j.value("direct_conv1d_mix", false);
-    if (node.direct_conv1d_mix) {
-        if (node.direct_conv1d_fold || (node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
-                                        node.op != ExprOp::DIRECT_CONV1D_BACKWARD_FILTER && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS)) {
-            throw std::runtime_error("Serialized direct_conv1d_mix is valid only on direct_conv1d nodes and their gradients, and is not a fold.");
-        }
-        if (j.contains("direct_conv1d_mix_gemm_compute_dtype")) {
-            node.direct_conv1d_mix_gemm_compute_dtype = j.at("direct_conv1d_mix_gemm_compute_dtype").get<DataType>();
-        }
-    }
-    if (node.direct_conv1d_fold_preactivation && !node.direct_conv1d_fold && !node.direct_conv1d_mix) {
-        throw std::runtime_error("Serialized direct_conv1d_fold_preactivation is valid only on a direct_conv1d fold and its gradients.");
-    }
-    if (!node.direct_conv1d_epilogue.empty() && node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
-        node.op != ExprOp::DIRECT_CONV1D_BACKWARD_FILTER && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS) {
-        throw std::runtime_error("Serialized direct_conv1d_epilogue is valid only on direct_conv1d nodes.");
-    }
-    if (isConv2dExpressionOp(node.op)) {
-        node.conv_groups = requiredNodeField<uint64_t>(j, "conv_groups", "Conv2D expression");
-        if (node.conv_groups == 0) {
-            throw std::runtime_error("Serialized Conv2D expression groups must be positive.");
-        }
-        node.conv_spatial_2d.stride_h = requiredNodeField<int32_t>(j, "conv_stride_h", "Conv2D expression");
-        node.conv_spatial_2d.stride_w = requiredNodeField<int32_t>(j, "conv_stride_w", "Conv2D expression");
-        node.conv_spatial_2d.dilation_h = requiredNodeField<int32_t>(j, "conv_dilation_h", "Conv2D expression");
-        node.conv_spatial_2d.dilation_w = requiredNodeField<int32_t>(j, "conv_dilation_w", "Conv2D expression");
-        node.conv_spatial_2d.pre_padding_h = requiredNodeField<int32_t>(j, "conv_pre_padding_h", "Conv2D expression");
-        node.conv_spatial_2d.post_padding_h = requiredNodeField<int32_t>(j, "conv_post_padding_h", "Conv2D expression");
-        node.conv_spatial_2d.pre_padding_w = requiredNodeField<int32_t>(j, "conv_pre_padding_w", "Conv2D expression");
-        node.conv_spatial_2d.post_padding_w = requiredNodeField<int32_t>(j, "conv_post_padding_w", "Conv2D expression");
-        if (node.conv_spatial_2d.stride_h <= 0 || node.conv_spatial_2d.stride_w <= 0) {
-            throw std::runtime_error("Serialized Conv2D expression stride must be positive.");
-        }
-        if (node.conv_spatial_2d.dilation_h <= 0 || node.conv_spatial_2d.dilation_w <= 0) {
-            throw std::runtime_error("Serialized Conv2D expression dilation must be positive.");
-        }
-        if (node.conv_spatial_2d.pre_padding_h < 0 || node.conv_spatial_2d.post_padding_h < 0 ||
-            node.conv_spatial_2d.pre_padding_w < 0 || node.conv_spatial_2d.post_padding_w < 0) {
-            throw std::runtime_error("Serialized Conv2D expression padding must be non-negative.");
-        }
-    } else if (isConv3dExpressionOp(node.op)) {
-        node.conv_groups = requiredNodeField<uint64_t>(j, "conv_groups", "Conv3D expression");
-        if (node.conv_groups == 0) {
-            throw std::runtime_error("Serialized Conv3D expression groups must be positive.");
-        }
-        node.conv_spatial_3d.stride_d = requiredNodeField<int32_t>(j, "conv_stride_d", "Conv3D expression");
-        node.conv_spatial_3d.stride_h = requiredNodeField<int32_t>(j, "conv_stride_h", "Conv3D expression");
-        node.conv_spatial_3d.stride_w = requiredNodeField<int32_t>(j, "conv_stride_w", "Conv3D expression");
-        node.conv_spatial_3d.dilation_d = requiredNodeField<int32_t>(j, "conv_dilation_d", "Conv3D expression");
-        node.conv_spatial_3d.dilation_h = requiredNodeField<int32_t>(j, "conv_dilation_h", "Conv3D expression");
-        node.conv_spatial_3d.dilation_w = requiredNodeField<int32_t>(j, "conv_dilation_w", "Conv3D expression");
-        node.conv_spatial_3d.pre_padding_d = requiredNodeField<int32_t>(j, "conv_pre_padding_d", "Conv3D expression");
-        node.conv_spatial_3d.post_padding_d = requiredNodeField<int32_t>(j, "conv_post_padding_d", "Conv3D expression");
-        node.conv_spatial_3d.pre_padding_h = requiredNodeField<int32_t>(j, "conv_pre_padding_h", "Conv3D expression");
-        node.conv_spatial_3d.post_padding_h = requiredNodeField<int32_t>(j, "conv_post_padding_h", "Conv3D expression");
-        node.conv_spatial_3d.pre_padding_w = requiredNodeField<int32_t>(j, "conv_pre_padding_w", "Conv3D expression");
-        node.conv_spatial_3d.post_padding_w = requiredNodeField<int32_t>(j, "conv_post_padding_w", "Conv3D expression");
-
-        if (node.conv_spatial_3d.stride_d <= 0 || node.conv_spatial_3d.stride_h <= 0 || node.conv_spatial_3d.stride_w <= 0) {
-            throw std::runtime_error("Serialized Conv3D expression stride must be positive.");
-        }
-        if (node.conv_spatial_3d.dilation_d <= 0 || node.conv_spatial_3d.dilation_h <= 0 || node.conv_spatial_3d.dilation_w <= 0) {
-            throw std::runtime_error("Serialized Conv3D expression dilation must be positive.");
-        }
-        if (node.conv_spatial_3d.pre_padding_d < 0 || node.conv_spatial_3d.post_padding_d < 0 ||
-            node.conv_spatial_3d.pre_padding_h < 0 || node.conv_spatial_3d.post_padding_h < 0 ||
-            node.conv_spatial_3d.pre_padding_w < 0 || node.conv_spatial_3d.post_padding_w < 0) {
-            throw std::runtime_error("Serialized Conv3D expression padding must be non-negative.");
-        }
-    }
-    node.softmax_algorithm = static_cast<cudnnSoftmaxAlgorithm_t>(requiredNodeField<int>(j, "softmax_algorithm", "expression node"));
-    node.softmax_mode = static_cast<cudnnSoftmaxMode_t>(requiredNodeField<int>(j, "softmax_mode", "expression node"));
-    node.attention_q_layout =
-        static_cast<AttentionTensorLayout>(requiredNodeField<int>(j, "attention_q_layout", "expression node"));
-    node.attention_k_layout =
-        static_cast<AttentionTensorLayout>(requiredNodeField<int>(j, "attention_k_layout", "expression node"));
-    node.attention_v_layout =
-        static_cast<AttentionTensorLayout>(requiredNodeField<int>(j, "attention_v_layout", "expression node"));
-    node.attention_o_layout =
-        static_cast<AttentionTensorLayout>(requiredNodeField<int>(j, "attention_o_layout", "expression node"));
-    node.attention_mask_kind = static_cast<AttentionMaskKind>(requiredNodeField<int>(j, "attention_mask_kind", "expression node"));
-    node.attention_diagonal_left_bound = requiredNodeField<int64_t>(j, "attention_diagonal_left_bound", "expression node");
-    node.attention_diagonal_right_bound = requiredNodeField<int64_t>(j, "attention_diagonal_right_bound", "expression node");
-    node.attention_has_scale = requiredNodeField<bool>(j, "attention_has_scale", "expression node");
-    node.attention_scale = requiredNodeField<float>(j, "attention_scale", "expression node");
-    node.attention_use_alibi_mask = requiredNodeField<bool>(j, "attention_use_alibi_mask", "expression node");
-    node.attention_use_bias = requiredNodeField<bool>(j, "attention_use_bias", "expression node");
-    node.attention_use_padding_mask = requiredNodeField<bool>(j, "attention_use_padding_mask", "expression node");
-    node.attention_use_ragged_offsets = requiredNodeField<bool>(j, "attention_use_ragged_offsets", "expression node");
-    node.attention_ragged_query_max_sequence_length =
-        requiredNodeField<uint64_t>(j, "attention_ragged_query_max_sequence_length", "expression node");
-    node.attention_ragged_kv_max_sequence_length =
-        requiredNodeField<uint64_t>(j, "attention_ragged_kv_max_sequence_length", "expression node");
-    node.attention_use_paged_kv_cache = requiredNodeField<bool>(j, "attention_use_paged_kv_cache", "expression node");
-    node.attention_paged_kv_max_sequence_length = requiredNodeField<int64_t>(j, "attention_paged_kv_max_sequence_length", "expression node");
-    node.attention_dropout_probability = requiredNodeField<float>(j, "attention_dropout_probability", "expression node");
-    node.attention_use_fp8_forward_scaling = requiredNodeField<bool>(j, "attention_use_fp8_forward_scaling", "expression node");
-    node.attention_seq_len_q_node = requiredNodeField<uint32_t>(j, "attention_seq_len_q_node", "expression node");
-    node.attention_seq_len_kv_node = requiredNodeField<uint32_t>(j, "attention_seq_len_kv_node", "expression node");
-    node.attention_ragged_offset_q_node = requiredNodeField<uint32_t>(j, "attention_ragged_offset_q_node", "expression node");
-    node.attention_ragged_offset_kv_node = requiredNodeField<uint32_t>(j, "attention_ragged_offset_kv_node", "expression node");
-    node.attention_page_table_k_node = requiredNodeField<uint32_t>(j, "attention_page_table_k_node", "expression node");
-    node.attention_page_table_v_node = requiredNodeField<uint32_t>(j, "attention_page_table_v_node", "expression node");
-    node.attention_dropout_seed_node = requiredNodeField<uint32_t>(j, "attention_dropout_seed_node", "expression node");
-    node.attention_dropout_offset_node = requiredNodeField<uint32_t>(j, "attention_dropout_offset_node", "expression node");
-    node.attention_descale_q_node = requiredNodeField<uint32_t>(j, "attention_descale_q_node", "expression node");
-    node.attention_descale_k_node = requiredNodeField<uint32_t>(j, "attention_descale_k_node", "expression node");
-    node.attention_descale_v_node = requiredNodeField<uint32_t>(j, "attention_descale_v_node", "expression node");
-    node.attention_descale_s_node = requiredNodeField<uint32_t>(j, "attention_descale_s_node", "expression node");
-    node.attention_scale_s_node = requiredNodeField<uint32_t>(j, "attention_scale_s_node", "expression node");
-    node.attention_scale_o_node = requiredNodeField<uint32_t>(j, "attention_scale_o_node", "expression node");
-    node.attention_amax_s_node = requiredNodeField<uint32_t>(j, "attention_amax_s_node", "expression node");
-    node.attention_amax_o_node = requiredNodeField<uint32_t>(j, "attention_amax_o_node", "expression node");
-    node.rope_sequence_axis = requiredNodeField<uint32_t>(j, "rope_sequence_axis", "expression node");
-    node.rope_head_dim_axis = requiredNodeField<uint32_t>(j, "rope_head_dim_axis", "expression node");
-    node.rope_rotary_dim = requiredNodeField<uint64_t>(j, "rope_rotary_dim", "expression node");
-    node.rope_base = requiredNodeField<double>(j, "rope_base", "expression node");
-    node.rope_position_offset = requiredNodeField<int64_t>(j, "rope_position_offset", "expression node");
-    node.rope_interleaved = requiredNodeField<bool>(j, "rope_interleaved", "expression node");
-    node.rope_inverse = requiredNodeField<bool>(j, "rope_inverse", "expression node");
-    node.rope_scaling_kind = static_cast<RotaryScalingKind>(requiredNodeField<int>(j, "rope_scaling_kind", "expression node"));
-    node.rope_scaling_factor = requiredNodeField<double>(j, "rope_scaling_factor", "expression node");
-    node.rope_original_max_position_embeddings = requiredNodeField<uint64_t>(j, "rope_original_max_position_embeddings", "expression node");
-    node.rope_attention_factor = requiredNodeField<double>(j, "rope_attention_factor", "expression node");
-    node.rope_yarn_beta_fast = requiredNodeField<double>(j, "rope_yarn_beta_fast", "expression node");
-    node.rope_yarn_beta_slow = requiredNodeField<double>(j, "rope_yarn_beta_slow", "expression node");
-    node.rope_llama3_low_freq_factor = requiredNodeField<double>(j, "rope_llama3_low_freq_factor", "expression node");
-    node.rope_llama3_high_freq_factor = requiredNodeField<double>(j, "rope_llama3_high_freq_factor", "expression node");
-    node.rope_long_rope_short_factors = requiredNodeField<std::vector<double>>(j, "rope_long_rope_short_factors", "expression node");
-    node.rope_long_rope_long_factors = requiredNodeField<std::vector<double>>(j, "rope_long_rope_long_factors", "expression node");
-    node.rope_effective_sequence_length_node = requiredNodeField<uint32_t>(j, "rope_effective_sequence_length_node", "expression node");
-    node.rope_position_ids_node = requiredNodeField<uint32_t>(j, "rope_position_ids_node", "expression node");
-    node.rope_allow_in_place_materialization = requiredNodeField<bool>(j, "rope_allow_in_place_materialization", "expression node");
-    node.rms_norm_normalized_feature_count = requiredNodeField<uint64_t>(j, "rms_norm_normalized_feature_count", "expression node");
-    node.rms_norm_epsilon = requiredNodeField<double>(j, "rms_norm_epsilon", "expression node");
-    node.rms_norm_fused_activation = cudnnRmsNormFusedActivationFromString(
-        requiredNodeField<std::string>(j, "rms_norm_fused_activation", "expression node"));
-    node.rms_norm_packed_row_capacity = requiredNodeField<uint64_t>(j, "rms_norm_packed_row_capacity", "expression node");
-    node.layer_norm_normalized_feature_count = requiredNodeField<uint64_t>(j, "layer_norm_normalized_feature_count", "expression node");
-    node.layer_norm_epsilon = requiredNodeField<double>(j, "layer_norm_epsilon", "expression node");
-    node.layer_norm_packed_row_capacity = requiredNodeField<uint64_t>(j, "layer_norm_packed_row_capacity", "expression node");
-    node.embedding_has_padding_index = requiredNodeField<bool>(j, "embedding_has_padding_index", "expression node");
-    node.embedding_padding_index = requiredNodeField<uint64_t>(j, "embedding_padding_index", "expression node");
-    node.scan_op = scanOpFromString(requiredNodeField<std::string>(j, "scan_op", "expression node"));
-    node.scan_mode = scanModeFromString(requiredNodeField<std::string>(j, "scan_mode", "expression node"));
-    node.scan_axis = requiredNodeField<uint64_t>(j, "scan_axis", "expression node");
-    node.scan_reverse = requiredNodeField<bool>(j, "scan_reverse", "expression node");
-    {
-        const int source = requiredNodeField<int>(j, "ragged_runtime_extent_source", "expression node");
-        if (source < static_cast<int>(RaggedRuntimeExtentSource::DEVICE_OFFSETS) ||
-            source > static_cast<int>(RaggedRuntimeExtentSource::HOST_EXTENT)) {
-            throw std::runtime_error("Serialized ragged runtime extent has an invalid physical source.");
-        }
-        node.ragged_runtime_extent_source = static_cast<RaggedRuntimeExtentSource>(source);
-    }
-    node.ragged_runtime_batch_size = requiredNodeField<uint64_t>(j, "ragged_runtime_batch_size", "expression node");
-    node.ragged_runtime_max_active_values = requiredNodeField<uint64_t>(j, "ragged_runtime_max_active_values", "expression node");
-    node.ragged_runtime_max_values_per_row = requiredNodeField<uint64_t>(j, "ragged_runtime_max_values_per_row", "expression node");
-    node.ragged_runtime_elements_per_value = requiredNodeField<uint64_t>(j, "ragged_runtime_elements_per_value", "expression node");
-    node.segmented_broadcast_normalize_by_length = requiredNodeField<bool>(j, "segmented_broadcast_normalize_by_length", "expression node");
-    parseOptionalDTypeField(j, "input_tensor_dtype", node.input_tensor_dtype);
-    parseOptionalDTypeField(j, "output_dtype", node.output_dtype);
-    parseOptionalDTypeField(j, "compute_dtype", node.compute_dtype);
-    parseOptionalDTypeField(j, "backward_output_dtype", node.backward_output_dtype);
-    parseOptionalDTypeField(j, "backward_compute_dtype", node.backward_compute_dtype);
-    node.reduction_axes = requiredNodeField<std::vector<uint64_t>>(j, "reduction_axes", "expression node");
-    node.reshape_dims = requiredNodeField<std::vector<uint64_t>>(j, "reshape_dims", "expression node");
-    node.view_dims = requiredNodeField<std::vector<uint64_t>>(j, "view_dims", "expression node");
-    node.view_strides = requiredNodeField<std::vector<uint64_t>>(j, "view_strides", "expression node");
-    node.view_element_offset = requiredNodeField<uint64_t>(j, "view_element_offset", "expression node");
-    node.squeeze_axes = requiredNodeField<std::vector<uint64_t>>(j, "squeeze_axes", "expression node");
-    node.unsqueeze_axes = requiredNodeField<std::vector<uint64_t>>(j, "unsqueeze_axes", "expression node");
-    node.fill_dims = requiredNodeField<std::vector<uint64_t>>(j, "fill_dims", "expression node");
-    node.broadcast_dims = j.value("broadcast_dims", std::vector<uint64_t>{});
-    node.take_along_axis_source_length = j.value("take_along_axis_source_length", uint64_t{0});
-    if (node.take_along_axis_source_length != 0 && node.op != ExprOp::TAKE_ALONG_AXIS_BACKWARD) {
-        throw std::runtime_error("Serialized take_along_axis_source_length is valid only on take_along_axis_backward nodes.");
-    }
-    if (node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD && node.take_along_axis_source_length == 0) {
-        throw std::runtime_error("Serialized take_along_axis_backward requires a non-zero take_along_axis_source_length.");
-    }
-    node.cuda_kernel_spec_index = requiredNodeField<uint32_t>(j, "cuda_kernel_spec_index", "expression node");
-    node.cuda_kernel_output_index = requiredNodeField<uint32_t>(j, "cuda_kernel_output_index", "expression node");
-    node.cuda_kernel_input_nodes = requiredNodeField<std::vector<uint32_t>>(j, "cuda_kernel_input_nodes", "expression node");
+    readExprNodeFieldsJson(j, node, {"op"});
     return node;
 }
 
@@ -764,11 +270,6 @@ std::vector<uint64_t> inferBroadcastToOutputDims(const std::vector<uint64_t>& in
     return target_dims;
 }
 
-std::string formatFloatCanonical(double x) {
-    std::ostringstream ss;
-    ss << std::setprecision(9) << x;
-    return ss.str();
-}
 
 std::string opName(ExprOp op) {
     const ExprOpInfo* info = findExprOpInfo(op);
@@ -776,30 +277,6 @@ std::string opName(ExprOp op) {
         throw std::runtime_error("Unknown ExprOp");
     }
     return info->name;
-}
-
-static std::string formatUIntVectorCanonical(const std::vector<uint64_t>& values) {
-    std::ostringstream ss;
-    ss << "[";
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (i > 0)
-            ss << ",";
-        ss << values[i];
-    }
-    ss << "]";
-    return ss.str();
-}
-
-static std::string formatDoubleVectorCanonical(const std::vector<double>& values) {
-    std::ostringstream ss;
-    ss << "[";
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (i > 0)
-            ss << ",";
-        ss << formatFloatCanonical(values[i]);
-    }
-    ss << "]";
-    return ss.str();
 }
 
 static std::string formatOptionalDTypeCanonical(const std::optional<DataType>& dtype) {
@@ -814,659 +291,109 @@ static void appendOutputMaterializationCanonical(std::ostringstream& ss, const O
        << ";require_distinct_storage=" << (materialization.require_distinct_storage ? "true" : "false") << "}";
 }
 
-static void appendNodeDTypeMetadata(std::string& out, const ExprNode& n) {
-    out += ";input=" + formatOptionalDTypeCanonical(n.input_tensor_dtype);
-    out += ";out=" + formatOptionalDTypeCanonical(n.output_dtype);
-    out += ";compute=" + formatOptionalDTypeCanonical(n.compute_dtype);
-    out += ";bwd_out=" + formatOptionalDTypeCanonical(n.backward_output_dtype);
-    out += ";bwd_compute=" + formatOptionalDTypeCanonical(n.backward_compute_dtype);
-}
+namespace {
+// Writes one graph's canonical form, hash-consed: every distinct subgraph becomes one numbered entry, written after
+// the entries it references, and a reference is written as "#<number>". An entry is its op's name and every field
+// that differs from a default node (ExprNodeFields.h), plus a custom kernel's cache signature; two nodes with equal
+// entries share a number. Numbers are assigned in a canonical order: a node's operands are numbered in the order of a
+// structural digest (which ignores numbering and, for a commutative op, operand order), so equal graphs give equal
+// text. The digest only orders; it never decides equality, so a digest collision can only make equal graphs compare
+// unequal, never the reverse.
+class CanonicalGraphWriter {
+   public:
+    explicit CanonicalGraphWriter(const PhysicalExpression& expr)
+        : expr_(expr), digest_(expr.nodes.size(), 0), digest_ready_(expr.nodes.size(), 0), number_(expr.nodes.size(), UINT32_MAX) {}
 
-static std::string canonicalizeNode(const PhysicalExpression& expr,
-                                    uint32_t nodeIndex,
-                                    std::vector<std::string>& memo,
-                                    std::vector<uint8_t>& memoReady) {
-    if (nodeIndex >= expr.nodes.size()) {
-        throw std::runtime_error("canonicalizeNode nodeIndex out of range.");
+    // "#<number>" of node_idx's entry, writing it (and everything it references) first if needed.
+    std::string reference(uint32_t node_idx) {
+        requireNode(node_idx);
+        if (number_[node_idx] == UINT32_MAX) {
+            std::vector<uint32_t> operands;
+            (void)nodeText(node_idx, [&](uint32_t referenced) {
+                operands.push_back(referenced);
+                return std::string();
+            });
+            std::stable_sort(operands.begin(), operands.end(), [&](uint32_t a, uint32_t b) { return digest(a) < digest(b); });
+            for (uint32_t operand : operands) {
+                (void)reference(operand);
+            }
+            std::string text = nodeText(node_idx, [&](uint32_t referenced) { return numbered(referenced); });
+            auto [it, inserted] = entry_numbers_.try_emplace(std::move(text), static_cast<uint32_t>(entry_numbers_.size()));
+            if (inserted) {
+                entries_ += '#';
+                entries_ += std::to_string(it->second);
+                entries_ += '=';
+                entries_ += std::to_string(it->first.size());
+                entries_ += ':';
+                entries_ += it->first;
+                entries_ += '\n';
+            }
+            number_[node_idx] = it->second;
+        }
+        return numbered(node_idx);
     }
 
-    if (memoReady[nodeIndex]) {
-        return memo[nodeIndex];
+    // Every entry written so far, in number order.
+    [[nodiscard]] const std::string& entries() const { return entries_; }
+
+   private:
+    void requireNode(uint32_t node_idx) const {
+        if (node_idx >= expr_.nodes.size()) {
+            throw std::runtime_error("canonicalize: node reference out of range.");
+        }
     }
 
-    const ExprNode& n = expr.nodes[nodeIndex];
-    std::string out;
+    std::string numbered(uint32_t node_idx) const { return "#" + std::to_string(number_[node_idx]); }
 
-    switch (n.op) {
-        case ExprOp::INPUT:
-            out = "IN" + std::to_string(n.input_slot);
-            break;
-
-        case ExprOp::RUNTIME_SCALAR:
-            out = "RIN" + std::to_string(n.input_slot);
-            break;
-
-        case ExprOp::TENSOR_RUNTIME_SCALAR:
-            out = "TRIN" + std::to_string(n.input_slot);
-            break;
-
-        case ExprOp::SCALAR_FP:
-            out = "F32(" + formatFloatCanonical(n.scalar_fp) + ")";
-            break;
-
-        case ExprOp::FILL:
-            out = "FILL(" + formatFloatCanonical(n.scalar_fp) + ";dims=" + formatUIntVectorCanonical(n.fill_dims) + ")";
-            break;
-
-        case ExprOp::NEG:
-        case ExprOp::ABS:
-        case ExprOp::CEIL:
-        case ExprOp::FLOOR:
-        case ExprOp::ROUND:
-        case ExprOp::TRUNC:
-        case ExprOp::SIN:
-        case ExprOp::COS:
-        case ExprOp::TAN:
-        case ExprOp::ASIN:
-        case ExprOp::ACOS:
-        case ExprOp::ATAN:
-        case ExprOp::SINH:
-        case ExprOp::COSH:
-        case ExprOp::ASINH:
-        case ExprOp::ACOSH:
-        case ExprOp::ATANH:
-        case ExprOp::ERF:
-        case ExprOp::ERFC:
-        case ExprOp::ERFCX:
-        case ExprOp::ERFINV:
-        case ExprOp::ERFCINV:
-        case ExprOp::TGAMMA:
-        case ExprOp::LGAMMA:
-        case ExprOp::DIGAMMA:
-        case ExprOp::EXP:
-        case ExprOp::EXPM1:
-        case ExprOp::EXP2:
-        case ExprOp::EXP10:
-        case ExprOp::LN:
-        case ExprOp::LOG1P:
-        case ExprOp::LOG2:
-        case ExprOp::LOG10:
-        case ExprOp::SQRT:
-        case ExprOp::TANH:
-        case ExprOp::NORMCDF:
-        case ExprOp::LOGICAL_NOT:
-        case ExprOp::TRANSPOSE:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + ")";
-            break;
-        case ExprOp::CAST:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + ";dtype=" +
-                  (n.output_dtype.has_value() ? TensorDescriptor::getElementTypeName(n.output_dtype.value()) : std::string("unset")) + ")";
-            break;
-        case ExprOp::TAKE_ALONG_AXIS:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + "," +
-                  canonicalizeNode(expr, n.rhs, memo, memoReady) + ";axis=" +
-                  (n.reduction_axes.empty() ? std::string("-1") : std::to_string(n.reduction_axes.front())) + ")";
-            break;
-        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + "," +
-                  canonicalizeNode(expr, n.rhs, memo, memoReady) + ";axis=" +
-                  (n.reduction_axes.empty() ? std::string("-1") : std::to_string(n.reduction_axes.front())) +
-                  ";sourceLength=" + std::to_string(n.take_along_axis_source_length) + ")";
-            break;
-        case ExprOp::ROPE:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + ";seqAxis=" + std::to_string(n.rope_sequence_axis) +
-                  ";dimAxis=" + std::to_string(n.rope_head_dim_axis) + ";rotaryDim=" + std::to_string(n.rope_rotary_dim) +
-                  ";base=" + formatFloatCanonical(n.rope_base) + ";offset=" + std::to_string(n.rope_position_offset) +
-                  ";interleaved=" + std::to_string(n.rope_interleaved ? 1 : 0) + ";inverse=" + std::to_string(n.rope_inverse ? 1 : 0) +
-                  ";scaling=" + std::to_string(static_cast<int>(n.rope_scaling_kind)) +
-                  ";factor=" + formatFloatCanonical(n.rope_scaling_factor) +
-                  ";originalMax=" + std::to_string(n.rope_original_max_position_embeddings) +
-                  ";attentionFactor=" + formatFloatCanonical(n.rope_attention_factor) +
-                  ";yarnBetaFast=" + formatFloatCanonical(n.rope_yarn_beta_fast) +
-                  ";yarnBetaSlow=" + formatFloatCanonical(n.rope_yarn_beta_slow) +
-                  ";llama3LowFreqFactor=" + formatFloatCanonical(n.rope_llama3_low_freq_factor) +
-                  ";llama3HighFreqFactor=" + formatFloatCanonical(n.rope_llama3_high_freq_factor) +
-                  ";longRopeShortFactors=" + formatDoubleVectorCanonical(n.rope_long_rope_short_factors) +
-                  ";longRopeLongFactors=" + formatDoubleVectorCanonical(n.rope_long_rope_long_factors) +
-                  (n.rope_effective_sequence_length_node == UINT32_MAX
-                       ? std::string{}
-                       : ";effectiveSeqLen=" + canonicalizeNode(expr, n.rope_effective_sequence_length_node, memo, memoReady)) +
-                  (n.rope_position_ids_node == UINT32_MAX
-                       ? std::string{}
-                       : ";positionIds=" + canonicalizeNode(expr, n.rope_position_ids_node, memo, memoReady)) +
-                  ")";
-            break;
-        case ExprOp::SOFTMAX:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) +
-                  ";algorithm=" + std::to_string(static_cast<int>(n.softmax_algorithm)) +
-                  ";mode=" + std::to_string(static_cast<int>(n.softmax_mode)) + ")";
-            break;
-        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + "," +
-                  canonicalizeNode(expr, n.rhs, memo, memoReady) + "," + canonicalizeNode(expr, n.aux, memo, memoReady) +
-                  ";algorithm=" + std::to_string(static_cast<int>(n.softmax_algorithm)) +
-                  ";mode=" + std::to_string(static_cast<int>(n.softmax_mode)) +
-                  ";batch=" + std::to_string(n.ragged_runtime_batch_size) +
-                  ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values) +
-                  ";elementsPerValue=" + std::to_string(n.ragged_runtime_elements_per_value) + ")";
-            break;
-        case ExprOp::RESHAPE:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) +
-                  ";dims=" + formatUIntVectorCanonical(n.reshape_dims) + ")";
-            break;
-        case ExprOp::BROADCAST_TO:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) +
-                  ";dims=" + formatUIntVectorCanonical(n.broadcast_dims) + ")";
-            break;
-        case ExprOp::STRIDED_VIEW:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + ";dims=" + formatUIntVectorCanonical(n.view_dims) +
-                  ";strides=" + formatUIntVectorCanonical(n.view_strides) + ";offset=" + std::to_string(n.view_element_offset) + ")";
-            break;
-        case ExprOp::STRIDED_VIEW_BACKWARD:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) +
-                  ";sourceDims=" + formatUIntVectorCanonical(n.fill_dims) + ";viewDims=" + formatUIntVectorCanonical(n.view_dims) +
-                  ";viewStrides=" + formatUIntVectorCanonical(n.view_strides) + ";offset=" + std::to_string(n.view_element_offset) + ")";
-            break;
-        case ExprOp::UNSQUEEZE:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) +
-                  ";axes=" + formatUIntVectorCanonical(n.unsqueeze_axes) + ")";
-            break;
-        case ExprOp::SQUEEZE:
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) +
-                  ";axes=" + formatUIntVectorCanonical(n.squeeze_axes) + ")";
-            break;
-
-        case ExprOp::REDUCE_SUM:
-        case ExprOp::REDUCE_PROD:
-        case ExprOp::REDUCE_MIN:
-        case ExprOp::REDUCE_MAX:
-        case ExprOp::REDUCE_ARGMIN:
-        case ExprOp::REDUCE_ARGMAX:
-        case ExprOp::REDUCE_AVG:
-        case ExprOp::REDUCE_NORM1:
-        case ExprOp::REDUCE_NORM2:
-        case ExprOp::REDUCE_SUM_SQUARES: {
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) +
-                  ";axes=" + formatUIntVectorCanonical(n.reduction_axes) + ";squeeze=" + formatUIntVectorCanonical(n.squeeze_axes) + ")";
-            break;
-        }
-
-        case ExprOp::SCAN: {
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) +
-                  ";op=" + scanOpToString(n.scan_op) + ";mode=" + scanModeToString(n.scan_mode) +
-                  ";axis=" + std::to_string(n.scan_axis) + ";reverse=" + (n.scan_reverse ? "1" : "0") + ")";
-            break;
-        }
-
-        case ExprOp::SEGMENTED_SCAN: {
-            std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            out = opName(n.op) + "(" + a + "," + b +
-                  ";op=" + scanOpToString(n.scan_op) + ";mode=" + scanModeToString(n.scan_mode) +
-                  ";reverse=" + (n.scan_reverse ? "1" : "0") + ")";
-            break;
-        }
-
-        case ExprOp::SEGMENTED_REDUCE_SUM:
-        case ExprOp::SEGMENTED_REDUCE_MIN:
-        case ExprOp::SEGMENTED_REDUCE_MAX:
-        case ExprOp::SEGMENTED_REDUCE_MEAN: {
-            std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            out = opName(n.op) + "(" + a + "," + b +
-                  ";batch=" + std::to_string(n.ragged_runtime_batch_size) +
-                  ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values) +
-                  ";elementsPerValue=" + std::to_string(n.ragged_runtime_elements_per_value) + ")";
-            break;
-        }
-
-        case ExprOp::REDUCE_MIN_BACKWARD:
-        case ExprOp::REDUCE_MAX_BACKWARD: {
-            std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            out = opName(n.op) + "(" + a + "," + b + ";axes=" + formatUIntVectorCanonical(n.reduction_axes) +
-                  ";squeeze=" + formatUIntVectorCanonical(n.squeeze_axes) + ")";
-            break;
-        }
-
-        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
-        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD: {
-            std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string c = canonicalizeNode(expr, n.aux, memo, memoReady);
-            out = opName(n.op) + "(" + a + "," + b + "," + c +
-                  ";batch=" + std::to_string(n.ragged_runtime_batch_size) +
-                  ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values) +
-                  ";elementsPerValue=" + std::to_string(n.ragged_runtime_elements_per_value) + ")";
-            break;
-        }
-
-        case ExprOp::SCAN_MIN_BACKWARD:
-        case ExprOp::SCAN_MAX_BACKWARD:
-        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
-        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD: {
-            std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            out = opName(n.op) + "(" + a + "," + b;
-            if (n.op == ExprOp::SEGMENTED_SCAN_MIN_BACKWARD || n.op == ExprOp::SEGMENTED_SCAN_MAX_BACKWARD) {
-                out += "," + canonicalizeNode(expr, n.aux, memo, memoReady);
-            }
-            out += ";mode=" + scanModeToString(n.scan_mode) + ";axis=" + std::to_string(n.scan_axis) +
-                   ";reverse=" + (n.scan_reverse ? "1" : "0") + ")";
-            break;
-        }
-
-        case ExprOp::DIRECT_CONV1D:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
-        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS: {
-            out = opName(n.op) + "(" + canonicalizeNode(expr, n.lhs, memo, memoReady) + "," +
-                  canonicalizeNode(expr, n.rhs, memo, memoReady) + "," + canonicalizeNode(expr, n.aux, memo, memoReady);
-            if (n.op != ExprOp::DIRECT_CONV1D) out += ",bias=" + canonicalizeNode(expr, n.alpha_node, memo, memoReady);
-            out += ";stride=" + std::to_string(n.ragged_conv_spatial_1d.stride) +
-                   ";dilation=" + std::to_string(n.ragged_conv_spatial_1d.dilation) +
-                   ";left=" + std::to_string(n.ragged_conv_spatial_1d.pre_padding) +
-                   ";right=" + std::to_string(n.ragged_conv_spatial_1d.post_padding) +
-                   ";inC=" + std::to_string(n.ragged_conv1d_input_channels) +
-                   ";outC=" + std::to_string(n.ragged_conv1d_output_channels) +
-                   ";kernel=" + std::to_string(n.ragged_conv1d_kernel_width) +
-                   ";groups=" + std::to_string(n.ragged_conv1d_groups) +
-                   ";batch=" + std::to_string(n.ragged_runtime_batch_size) +
-                   ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values) +
-                   ";maxPerRow=" + std::to_string(n.ragged_runtime_max_values_per_row) +
-                   ";epilogue=" + n.direct_conv1d_epilogue + (n.direct_conv1d_fold ? ";fold" : "") +
-                   (n.direct_conv1d_mix ? ";mix" : "") +
-                   (n.direct_conv1d_mix && n.direct_conv1d_mix_gemm_compute_dtype.has_value()
-                        ? ";gemm=" + std::to_string(static_cast<int>(n.direct_conv1d_mix_gemm_compute_dtype.value()))
-                        : std::string()) +
-                   (n.direct_conv1d_mix && n.op != ExprOp::DIRECT_CONV1D && n.beta_node != UINT32_MAX
-                        ? ";at=" + canonicalizeNode(expr, n.beta_node, memo, memoReady)
-                        : std::string()) +
-                   (n.direct_conv1d_fold_preactivation ? ";z" : "") +
-                   (n.direct_conv1d_fold_preactivation_node != UINT32_MAX
-                        ? ";zOf=" + std::to_string(n.direct_conv1d_fold_preactivation_node)
-                        : std::string()) +
-                   ")";
-            break;
-        }
-
-        case ExprOp::ADD:
-        case ExprOp::SUB:
-        case ExprOp::MUL:
-        case ExprOp::DIV:
-        case ExprOp::POW:
-        case ExprOp::EQUAL:
-        case ExprOp::NOT_EQUAL:
-        case ExprOp::LESS:
-        case ExprOp::LESS_EQUAL:
-        case ExprOp::GREATER:
-        case ExprOp::GREATER_EQUAL:
-        case ExprOp::LOGICAL_AND:
-        case ExprOp::LOGICAL_OR:
-        case ExprOp::MIN:
-        case ExprOp::MAX:
-        case ExprOp::MIN_GRAD_LEFT:
-        case ExprOp::MIN_GRAD_RIGHT:
-        case ExprOp::MAX_GRAD_LEFT:
-        case ExprOp::MAX_GRAD_RIGHT:
-        case ExprOp::STOCHASTIC_ROUND_BF16:
-        case ExprOp::STOCHASTIC_ROUND_FP16:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
-        case ExprOp::MATMUL:
-        case ExprOp::RMSNORM:
-        case ExprOp::EMBEDDING_LOOKUP:
-        case ExprOp::RAGGED_VALUEWISE_EXTENT:
-        case ExprOp::SEGMENTED_BROADCAST:
-        case ExprOp::CONV2D:
-        case ExprOp::CONV2D_BACKWARD_DATA:
-        case ExprOp::CONV2D_BACKWARD_FILTER:
-        case ExprOp::CONV3D:
-        case ExprOp::CONV3D_BACKWARD_DATA:
-        case ExprOp::CONV3D_BACKWARD_FILTER: {
-            std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
-
-            if (isCommutativeOp(n.op) && a > b)
-                std::swap(a, b);
-
-            out = opName(n.op) + "(" + a + "," + b;
-            if (n.op == ExprOp::MATMUL) {
-                out += ";tA=" + std::to_string(n.transpose_lhs ? 1 : 0);
-                out += ";tB=" + std::to_string(n.transpose_rhs ? 1 : 0);
-                out += ";epilogue=" + std::string(matmulEpilogueName(n.matmul_epilogue));
-                out += ";backwardEpilogue=" + std::string(matmulBackwardEpilogueName(n.matmul_backward_epilogue));
-                out += ";forwardEpilogueAux=" + std::to_string(n.matmul_forward_epilogue_aux ? 1 : 0);
-                out += ";packedRowsBinding=" + std::to_string(static_cast<int>(n.matmul_packed_row_binding));
-                out += ";packedRowsCapacity=" + std::to_string(n.matmul_packed_row_capacity);
-                if (n.matmul_column_groups != 1) out += ";columnGroups=" + std::to_string(n.matmul_column_groups);
-                if (n.matmul_epilogue_aux != UINT32_MAX) {
-                    out += ";epilogueAux=" + canonicalizeNode(expr, n.matmul_epilogue_aux, memo, memoReady);
-                }
-            } else if (n.op == ExprOp::RMSNORM) {
-                out += ";hidden=" + std::to_string(n.rms_norm_normalized_feature_count);
-                out += ";epsilon=" + formatFloatCanonical(n.rms_norm_epsilon);
-                out += ";fusedActivation=" + std::string(toString(n.rms_norm_fused_activation));
-                out += ";packedRowsCapacity=" + std::to_string(n.rms_norm_packed_row_capacity);
-            } else if (n.op == ExprOp::EMBEDDING_LOOKUP) {
-                out += ";padding=";
-                out += n.embedding_has_padding_index ? std::to_string(n.embedding_padding_index) : std::string("none");
-            } else if (n.op == ExprOp::RAGGED_VALUEWISE_EXTENT) {
-                out += ";source=" + std::to_string(static_cast<int>(n.ragged_runtime_extent_source));
-                out += ";batch=" + std::to_string(n.ragged_runtime_batch_size);
-                out += ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values);
-                out += ";elementsPerValue=" + std::to_string(n.ragged_runtime_elements_per_value);
-            } else if (n.op == ExprOp::SEGMENTED_BROADCAST) {
-                out += ";maxActive=" + std::to_string(n.ragged_runtime_max_active_values);
-                out += ";normalize=" + std::to_string(n.segmented_broadcast_normalize_by_length ? 1 : 0);
-            } else if (n.op == ExprOp::CONV2D || n.op == ExprOp::CONV2D_BACKWARD_DATA || n.op == ExprOp::CONV2D_BACKWARD_FILTER ||
-                       n.op == ExprOp::CONV3D || n.op == ExprOp::CONV3D_BACKWARD_DATA || n.op == ExprOp::CONV3D_BACKWARD_FILTER) {
-                if (n.op == ExprOp::CONV3D || n.op == ExprOp::CONV3D_BACKWARD_DATA || n.op == ExprOp::CONV3D_BACKWARD_FILTER) {
-                    out += ";sD=" + std::to_string(n.conv_spatial_3d.stride_d);
-                    out += ";sH=" + std::to_string(n.conv_spatial_3d.stride_h);
-                    out += ";sW=" + std::to_string(n.conv_spatial_3d.stride_w);
-                    out += ";preD=" + std::to_string(n.conv_spatial_3d.pre_padding_d);
-                    out += ";postD=" + std::to_string(n.conv_spatial_3d.post_padding_d);
-                    out += ";preH=" + std::to_string(n.conv_spatial_3d.pre_padding_h);
-                    out += ";postH=" + std::to_string(n.conv_spatial_3d.post_padding_h);
-                    out += ";preW=" + std::to_string(n.conv_spatial_3d.pre_padding_w);
-                    out += ";postW=" + std::to_string(n.conv_spatial_3d.post_padding_w);
-                    out += ";dD=" + std::to_string(n.conv_spatial_3d.dilation_d);
-                    out += ";dH=" + std::to_string(n.conv_spatial_3d.dilation_h);
-                    out += ";dW=" + std::to_string(n.conv_spatial_3d.dilation_w);
-                } else {
-                    out += ";sH=" + std::to_string(n.conv_spatial_2d.stride_h);
-                    out += ";sW=" + std::to_string(n.conv_spatial_2d.stride_w);
-                    out += ";preH=" + std::to_string(n.conv_spatial_2d.pre_padding_h);
-                    out += ";postH=" + std::to_string(n.conv_spatial_2d.post_padding_h);
-                    out += ";preW=" + std::to_string(n.conv_spatial_2d.pre_padding_w);
-                    out += ";postW=" + std::to_string(n.conv_spatial_2d.post_padding_w);
-                    out += ";dH=" + std::to_string(n.conv_spatial_2d.dilation_h);
-                    out += ";dW=" + std::to_string(n.conv_spatial_2d.dilation_w);
-                }
-                out += ";groups=" + std::to_string(n.conv_groups);
-                if (!n.fill_dims.empty()) {
-                    out += ";shape=";
-                    for (size_t i = 0; i < n.fill_dims.size(); ++i) {
-                        if (i != 0)
-                            out += "x";
-                        out += std::to_string(n.fill_dims[i]);
-                    }
-                }
-            }
-            out += ")";
-            break;
-        }
-
-        case ExprOp::LAYERNORM: {
-            std::string x = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string scale = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string bias = canonicalizeNode(expr, n.aux, memo, memoReady);
-            out = opName(n.op) + "(" + x + "," + scale + "," + bias;
-            out += ";hidden=" + std::to_string(n.layer_norm_normalized_feature_count);
-            out += ";epsilon=" + formatFloatCanonical(n.layer_norm_epsilon);
-            out += ";packedRowsCapacity=" + std::to_string(n.layer_norm_packed_row_capacity);
-            out += ")";
-            break;
-        }
-
-        case ExprOp::LAYERNORM_BACKWARD_X:
-        case ExprOp::LAYERNORM_BACKWARD_SCALE:
-        case ExprOp::LAYERNORM_BACKWARD_BIAS: {
-            std::string x = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string scale = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string dY = canonicalizeNode(expr, n.aux, memo, memoReady);
-            out = opName(n.op) + "(" + x + "," + scale + "," + dY;
-            out += ";hidden=" + std::to_string(n.layer_norm_normalized_feature_count);
-            out += ";epsilon=" + formatFloatCanonical(n.layer_norm_epsilon);
-            out += ";packedRowsCapacity=" + std::to_string(n.layer_norm_packed_row_capacity);
-            out += ")";
-            break;
-        }
-
-        case ExprOp::WHERE: {
-            std::string cond = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string true_value = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string false_value = canonicalizeNode(expr, n.aux, memo, memoReady);
-            out = opName(n.op) + "(" + cond + "," + true_value + "," + false_value + ")";
-            break;
-        }
-
-        case ExprOp::DROPOUT: {
-            std::string value = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string seed = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string sequence = canonicalizeNode(expr, n.aux, memo, memoReady);
-            out = opName(n.op) + "(" + value + "," + seed + "," + sequence + ";p=" + formatFloatCanonical(n.scalar_fp) + ")";
-            break;
-        }
-
-        case ExprOp::RMSNORM_BACKWARD_X:
-        case ExprOp::RMSNORM_BACKWARD_SCALE: {
-            std::string x = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string scale = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string dY = canonicalizeNode(expr, n.aux, memo, memoReady);
-            out = opName(n.op) + "(" + x + "," + scale + "," + dY;
-            out += ";hidden=" + std::to_string(n.rms_norm_normalized_feature_count);
-            out += ";epsilon=" + formatFloatCanonical(n.rms_norm_epsilon);
-            out += ")";
-            break;
-        }
-
-        case ExprOp::ATTENTION:
-        case ExprOp::ATTENTION_BACKWARD_Q:
-        case ExprOp::ATTENTION_BACKWARD_K:
-        case ExprOp::ATTENTION_BACKWARD_V:
-        case ExprOp::ATTENTION_BACKWARD_BIAS: {
-            std::string q = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string k = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string v = canonicalizeNode(expr, n.aux, memo, memoReady);
-            out = opName(n.op) + "(" + q + "," + k + "," + v;
-            if (n.op == ExprOp::ATTENTION && n.alpha_node != UINT32_MAX) {
-                out += ",bias=" + canonicalizeNode(expr, n.alpha_node, memo, memoReady);
-            }
-            if (n.op != ExprOp::ATTENTION && n.alpha_node != UINT32_MAX) {
-                out += ",dO=" + canonicalizeNode(expr, n.alpha_node, memo, memoReady);
-            }
-            if (n.op != ExprOp::ATTENTION && n.beta_node != UINT32_MAX) {
-                out += ",bias=" + canonicalizeNode(expr, n.beta_node, memo, memoReady);
-            }
-            out +=
-                ";qLayout=" + std::to_string(static_cast<int>(n.attention_q_layout)) +
-                ";kLayout=" + std::to_string(static_cast<int>(n.attention_k_layout)) +
-                ";vLayout=" + std::to_string(static_cast<int>(n.attention_v_layout)) +
-                ";oLayout=" + std::to_string(static_cast<int>(n.attention_o_layout)) +
-                ";mask=" + std::to_string(static_cast<int>(n.attention_mask_kind)) +
-                ";left=" + std::to_string(n.attention_diagonal_left_bound) + ";right=" + std::to_string(n.attention_diagonal_right_bound) +
-                ";hasScale=" + std::to_string(n.attention_has_scale ? 1 : 0) + ";scale=" + formatFloatCanonical(n.attention_scale) +
-                ";alibi=" + std::to_string(n.attention_use_alibi_mask ? 1 : 0) + ";bias=" + std::to_string(n.attention_use_bias ? 1 : 0) +
-                ";padding=" + std::to_string(n.attention_use_padding_mask ? 1 : 0) +
-                ";ragged=" + std::to_string(n.attention_use_ragged_offsets ? 1 : 0) +
-                ";raggedQMax=" + std::to_string(n.attention_ragged_query_max_sequence_length) +
-                ";raggedKvMax=" + std::to_string(n.attention_ragged_kv_max_sequence_length) +
-                ";dropout=" + formatFloatCanonical(n.attention_dropout_probability);
-            if (n.attention_use_padding_mask) {
-                if (n.attention_seq_len_q_node != UINT32_MAX) {
-                    out += ",seqQ=" + canonicalizeNode(expr, n.attention_seq_len_q_node, memo, memoReady);
-                }
-                if (n.attention_seq_len_kv_node != UINT32_MAX) {
-                    out += ",seqKV=" + canonicalizeNode(expr, n.attention_seq_len_kv_node, memo, memoReady);
-                }
-            }
-            if (n.attention_use_ragged_offsets) {
-                if (n.attention_ragged_offset_q_node != UINT32_MAX) {
-                    out += ",raggedQ=" + canonicalizeNode(expr, n.attention_ragged_offset_q_node, memo, memoReady);
-                }
-                if (n.attention_ragged_offset_kv_node != UINT32_MAX) {
-                    out += ",raggedKV=" + canonicalizeNode(expr, n.attention_ragged_offset_kv_node, memo, memoReady);
-                }
-            }
-            if (n.attention_dropout_probability > 0.0f) {
-                if (n.attention_dropout_seed_node != UINT32_MAX) {
-                    out += ",dropoutSeed=" + canonicalizeNode(expr, n.attention_dropout_seed_node, memo, memoReady);
-                }
-                if (n.attention_dropout_offset_node != UINT32_MAX) {
-                    out += ",dropoutOffset=" + canonicalizeNode(expr, n.attention_dropout_offset_node, memo, memoReady);
-                }
-            }
-            if (n.attention_use_fp8_forward_scaling) {
-                out += ",descaleQ=" + canonicalizeNode(expr, n.attention_descale_q_node, memo, memoReady);
-                out += ",descaleK=" + canonicalizeNode(expr, n.attention_descale_k_node, memo, memoReady);
-                out += ",descaleV=" + canonicalizeNode(expr, n.attention_descale_v_node, memo, memoReady);
-                out += ",descaleS=" + canonicalizeNode(expr, n.attention_descale_s_node, memo, memoReady);
-                out += ",scaleS=" + canonicalizeNode(expr, n.attention_scale_s_node, memo, memoReady);
-                out += ",scaleO=" + canonicalizeNode(expr, n.attention_scale_o_node, memo, memoReady);
-                out += ",amaxS=" + canonicalizeNode(expr, n.attention_amax_s_node, memo, memoReady);
-                out += ",amaxO=" + canonicalizeNode(expr, n.attention_amax_o_node, memo, memoReady);
-            }
-            out += ")";
-            break;
-        }
-
-        case ExprOp::CUDA_KERNEL_OUTPUT: {
-            if (n.cuda_kernel_spec_index >= expr.cuda_kernel_expressions.size() ||
-                !expr.cuda_kernel_expressions[n.cuda_kernel_spec_index]) {
+    std::string nodeText(uint32_t node_idx, const std::function<std::string(uint32_t)>& referenced_text) const {
+        const ExprNode& n = expr_.nodes[node_idx];
+        std::string out = opName(n.op) + "{";
+        appendExprNodeFieldsCanonical(n, out, [&](uint32_t referenced) {
+            requireNode(referenced);
+            return referenced_text(referenced);
+        });
+        if (n.op == ExprOp::CUDA_KERNEL_OUTPUT) {
+            if (n.cuda_kernel_spec_index >= expr_.cuda_kernel_expressions.size() ||
+                !expr_.cuda_kernel_expressions[n.cuda_kernel_spec_index]) {
                 throw std::runtime_error("CudaKernelExpression node references missing kernel spec while canonicalizing.");
             }
-            out = opName(n.op) + "(" + expr.cuda_kernel_expressions[n.cuda_kernel_spec_index]->cacheSignature() +
-                  ";spec=" + std::to_string(n.cuda_kernel_spec_index) + ";out=" + std::to_string(n.cuda_kernel_output_index) + ";inputs=[";
-            for (size_t i = 0; i < n.cuda_kernel_input_nodes.size(); ++i) {
-                if (i > 0) {
-                    out += ",";
-                }
-                out += canonicalizeNode(expr, n.cuda_kernel_input_nodes[i], memo, memoReady);
-            }
-            out += "])";
-            break;
+            const std::string signature = expr_.cuda_kernel_expressions[n.cuda_kernel_spec_index]->cacheSignature();
+            out += "kernel=" + std::to_string(signature.size()) + ":" + signature + ";";
         }
-
-        case ExprOp::GEMM: {
-            std::string a = canonicalizeNode(expr, n.lhs, memo, memoReady);
-            std::string b = canonicalizeNode(expr, n.rhs, memo, memoReady);
-            std::string c = canonicalizeNode(expr, n.aux, memo, memoReady);
-            auto gemmScaleString = [&](const char* label, uint32_t scale_node, double scale_fp) {
-                if (scale_node != UINT32_MAX) {
-                    return std::string(";") + label + "Node=" + canonicalizeNode(expr, scale_node, memo, memoReady) + ";" + label +
-                           "Scale=" + formatFloatCanonical(scale_fp);
-                }
-                return std::string(";") + label + "=" + formatFloatCanonical(scale_fp);
-            };
-            out = opName(n.op) + "(" + a + "," + b + "," + c + gemmScaleString("alpha", n.alpha_node, n.alpha_fp) +
-                  gemmScaleString("beta", n.beta_node, n.beta_fp) + ";tA=" + std::to_string(n.transpose_lhs ? 1 : 0) +
-                  ";tB=" + std::to_string(n.transpose_rhs ? 1 : 0) + ";tC=" + std::to_string(n.transpose_aux ? 1 : 0) +
-                  ";epilogue=" + std::string(matmulEpilogueName(n.matmul_epilogue)) +
-                  ";backwardEpilogue=" + std::string(matmulBackwardEpilogueName(n.matmul_backward_epilogue)) +
-                  ";forwardEpilogueAux=" + std::to_string(n.matmul_forward_epilogue_aux ? 1 : 0);
-            if (n.matmul_epilogue_aux != UINT32_MAX) {
-                out += ";epilogueAux=" + canonicalizeNode(expr, n.matmul_epilogue_aux, memo, memoReady);
-            }
-            out += ")";
-            break;
-        }
-
-        default:
-            throw std::runtime_error("Unsupported ExprOp in canonicalizeNode: " + std::to_string(static_cast<int>(n.op)));
+        out += "}";
+        return out;
     }
 
-    appendNodeDTypeMetadata(out, n);
-    memo[nodeIndex] = out;
-    memoReady[nodeIndex] = 1;
-    return memo[nodeIndex];
-}
+    uint64_t digest(uint32_t node_idx) {
+        if (!digest_ready_[node_idx]) {
+            const std::string text = nodeText(node_idx, [&](uint32_t referenced) {
+                char hex[17];
+                std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(digest(referenced)));
+                return std::string(hex);
+            });
+            digest_[node_idx] = static_cast<uint64_t>(std::hash<std::string>{}(text));
+            digest_ready_[node_idx] = 1;
+        }
+        return digest_[node_idx];
+    }
+
+    const PhysicalExpression& expr_;
+    std::vector<uint64_t> digest_;
+    std::vector<uint8_t> digest_ready_;
+    std::vector<uint32_t> number_;
+    std::unordered_map<std::string, uint32_t> entry_numbers_;
+    std::string entries_;
+};
+}  // namespace
 
 std::string canonicalize(const PhysicalExpression& expr) {
     if (expr.output_node >= expr.nodes.size()) {
         throw std::runtime_error("canonicalize(PhysicalExpression): output_node out of range.");
     }
 
-    std::vector<std::string> memo(expr.nodes.size());
-    std::vector<uint8_t> memoReady(expr.nodes.size(), 0);
-    return canonicalizeNode(expr, expr.output_node, memo, memoReady);
-}
-
-std::string canonicalize(const PhysicalExecutionStage& stage) {
-    std::ostringstream ss;
-
-    ss << "kind=";
-    switch (stage.kind) {
-        case PhysicalExecutionStage::Kind::FusedKernel:
-            ss << "fused";
-            break;
-        case PhysicalExecutionStage::Kind::Reduction:
-            ss << "reduction";
-            break;
-        case PhysicalExecutionStage::Kind::ArgMinMax:
-            ss << "argminmax";
-            break;
-        case PhysicalExecutionStage::Kind::Scan:
-            ss << "scan";
-            break;
-        case PhysicalExecutionStage::Kind::Softmax:
-            ss << "softmax";
-            break;
-        case PhysicalExecutionStage::Kind::RmsNorm:
-            ss << "rmsnorm";
-            break;
-        case PhysicalExecutionStage::Kind::RmsNormBackward:
-            ss << "rmsnorm_backward";
-            break;
-        case PhysicalExecutionStage::Kind::Matmul:
-            ss << "matmul";
-            break;
-        case PhysicalExecutionStage::Kind::Convolution:
-            ss << "convolution";
-            break;
-        case PhysicalExecutionStage::Kind::ConvolutionBackward:
-            ss << "convolution_backward";
-            break;
-        case PhysicalExecutionStage::Kind::ReduceMinMaxBackward:
-            ss << "reduce_minmax_backward";
-            break;
-        default:
-            throw std::runtime_error("canonicalize(PhysicalExecutionStage): unknown stage kind.");
-    }
-
-    ss << ";inputs=[";
-    for (size_t i = 0; i < stage.input_value_ids.size(); ++i) {
-        if (i > 0)
-            ss << ",";
-        ss << stage.input_value_ids[i];
-    }
-    ss << "]";
-
-    std::vector<std::string> memo(stage.expr.nodes.size());
-    std::vector<uint8_t> memoReady(stage.expr.nodes.size(), 0);
-
-    ss << ";outputs=[";
-    for (size_t i = 0; i < stage.outputs.size(); ++i) {
-        if (i > 0)
-            ss << ",";
-
-        const CompiledStageOutput& out = stage.outputs[i];
-        ss << "{local_node_idx=" << out.local_node_idx << ";expr=";
-
-        if (out.local_node_idx == UINT32_MAX) {
-            ss << "NONE";
-        } else {
-            ss << canonicalizeNode(stage.expr, out.local_node_idx, memo, memoReady);
-        }
-
-        ss << ";layout=";
-        switch (out.materialized_layout) {
-            case MaterializedTensorLayout::RowMajor:
-                ss << "row_major";
-                break;
-            case MaterializedTensorLayout::Transposed:
-                ss << "transposed";
-                break;
-            default:
-                throw std::runtime_error("canonicalize(PhysicalExecutionStage): unknown output materialization layout.");
-        }
-
-        ss << "}";
-    }
-    ss << "]";
-
-    return ss.str();
+    CanonicalGraphWriter writer(expr);
+    const std::string root = writer.reference(expr.output_node);
+    return "nodes=[\n" + writer.entries() + "];root=" + root;
 }
 
 std::string canonicalize(const PhysicalOutputs& outputs) {
@@ -1504,26 +431,86 @@ std::string canonicalize(const PhysicalOutputs& outputs) {
         return ss.str();
     }
 
-    std::vector<std::string> memo(outputs.expr->nodes.size());
-    std::vector<uint8_t> memoReady(outputs.expr->nodes.size(), 0);
-    ss << ";outputs=[";
+    CanonicalGraphWriter writer(*outputs.expr);
+    std::ostringstream output_text;
+    output_text << ";outputs=[";
     for (size_t i = 0; i < outputs.outputs.size(); ++i) {
         if (i > 0)
-            ss << ",";
+            output_text << ",";
         const NamedOutput& output = outputs.outputs[i];
         if (output.node_idx >= outputs.expr->nodes.size()) {
             throw std::runtime_error("canonicalize(PhysicalOutputs): output node index out of range.");
         }
-        ss << "{" << output.name << ":" << canonicalizeNode(*outputs.expr, output.node_idx, memo, memoReady);
-        appendOutputMaterializationCanonical(ss, output.materialization);
-        ss << "}";
+        output_text << "{" << output.name << ":" << writer.reference(output.node_idx);
+        appendOutputMaterializationCanonical(output_text, output.materialization);
+        output_text << "}";
     }
-    ss << "]";
+    output_text << "]";
+    ss << ";nodes=[\n" << writer.entries() << "]" << output_text.str();
 
     return ss.str();
 }
 
-std::string expressionHash(const PhysicalOutputs& outputs) { return "fnv1a64:" + hex64(fnv1a64(canonicalize(outputs))); }
+// A graph's inputs, nodes and outputs as a definition saves them, into j's "inputs", "nodes" and "outputs".
+static void appendGraphJson(json& j, const PhysicalOutputs& outputs) {
+    j["inputs"] = json::array();
+    j["nodes"] = json::array();
+    j["outputs"] = json::array();
+    for (const NamedInput& input : outputs.expr->inputs) {
+        j["inputs"].push_back(json{{"slot", input.slot}, {"name", input.name}, {"kind", namedInputKindToString(input.kind)}});
+    }
+    for (const ExprNode& node : outputs.expr->nodes) {
+        j["nodes"].push_back(exprNodeToJson(node));
+    }
+    for (const NamedOutput& output : outputs.outputs) {
+        json output_json{{"name", output.name}, {"node", output.node_idx}};
+        if (!output.materialization.isDefault()) {
+            json materialization = json::object();
+            if (output.materialization.storage_dtype.has_value()) {
+                materialization["storage_dtype"] = output.materialization.storage_dtype.value();
+            }
+            if (output.materialization.require_distinct_storage) {
+                materialization["require_distinct_storage"] = true;
+            }
+            output_json["materialization"] = std::move(materialization);
+        }
+        j["outputs"].push_back(std::move(output_json));
+    }
+}
+
+// The hash of what a definition saves of its graph: its inputs, nodes and outputs exactly as written, each custom
+// kernel by its cache signature (its saved form may be encrypted), each conditional branch by its own hash. A
+// definition stores it as content_hash and a load recomputes it from what it read, so anything a load loses or
+// changes fails the load. It is not the canonical form: that keys compiled kernels and may change freely.
+std::string expressionHash(const PhysicalOutputs& outputs) {
+    if (!outputs.expr) {
+        throw std::runtime_error("expressionHash: expr is null.");
+    }
+    json content = json::object();
+    content["type"] = "thor.expression";
+    content["schema_version"] = 1;
+    appendGraphJson(content, outputs);
+    if (!outputs.expr->cuda_kernel_expressions.empty()) {
+        content["cuda_kernels"] = json::array();
+        for (const auto& kernel : outputs.expr->cuda_kernel_expressions) {
+            if (!kernel) {
+                throw std::runtime_error("expressionHash encountered a null CudaKernelExpression spec.");
+            }
+            content["cuda_kernels"].push_back(kernel->cacheSignature());
+        }
+    }
+    if (outputs.isConditional()) {
+        if (!outputs.conditional) {
+            throw std::runtime_error("expressionHash: conditional outputs are missing their conditional payload.");
+        }
+        content["conditional"] = json{
+            {"predicate", expressionHash(outputs.conditional->predicate)},
+            {"then_branch", expressionHash(outputs.conditional->then_branch)},
+            {"else_branch", expressionHash(outputs.conditional->else_branch)},
+        };
+    }
+    return "fnv1a64:" + hex64(fnv1a64(content.dump()));
+}
 
 static bool physicalOutputsTreeHasCudaKernelExpressions(const PhysicalOutputs& outputs) {
     if (outputs.expr && !outputs.expr->cuda_kernel_expressions.empty()) {
@@ -1563,7 +550,7 @@ static ExpressionDefinition definitionForPhysicalOutputs(const PhysicalOutputs& 
     definition.outputs = outputs;
     definition.expected_input_names = physicalOutputsInputNames(outputs);
     definition.expected_output_names = physicalOutputsNamedOutputNames(outputs);
-    definition.canonical_hash = expressionHash(outputs);
+    definition.content_hash = expressionHash(outputs);
     return definition;
 }
 
@@ -1741,9 +728,30 @@ void ExpressionDefinition::validate() const {
 
     for (size_t node_idx = 0; node_idx < outputs.expr->nodes.size(); ++node_idx) {
         const ExprNode& node = outputs.expr->nodes[node_idx];
+        // A field its op does not own keeps its default (THOR_EXPR_NODE_FIELDS' owner column).
         const auto node_index_u32 = static_cast<uint32_t>(node_idx);
+        try {
+            requireExprNodeFieldsOwnedByOp(node);
+            // A node references only operands its op reads (exprOperandRole: lhs / rhs / aux past the arity, an alpha
+            // or beta on an op without one, a family reference on another op are refused), each an earlier node.
+            for (size_t kind = 0; kind < kExprNodeReferenceFields.size(); ++kind) {
+                const uint32_t referenced = node.*kExprNodeReferenceFields[kind];
+                if (referenced == UINT32_MAX) {
+                    continue;
+                }
+                if (exprOperandRole(node.op, static_cast<LogicalDependencyKind>(kind)) == ExprOperandRole::None) {
+                    throw std::runtime_error("A " + opName(node.op) + " node sets '" + kExprNodeReferenceFieldNames[kind] +
+                                             "', an operand it does not read.");
+                }
+                if (referenced >= node_index_u32) {
+                    throw std::runtime_error(std::string("'") + kExprNodeReferenceFieldNames[kind] + "' must reference an earlier node.");
+                }
+            }
+        } catch (const std::runtime_error& e) {
+            throw std::runtime_error("ExpressionDefinition node " + std::to_string(node_idx) + ": " + e.what());
+        }
 
-        if (node.op == ExprOp::INPUT || node.op == ExprOp::RUNTIME_SCALAR || node.op == ExprOp::TENSOR_RUNTIME_SCALAR) {
+        if (isInputOp(node.op)) {
             if (node.input_slot == UINT32_MAX || node.input_slot >= outputs.expr->inputs.size()) {
                 throw std::runtime_error("ExpressionDefinition input node has invalid input slot.");
             }
@@ -1764,20 +772,6 @@ void ExpressionDefinition::validate() const {
                     throw std::runtime_error("ExpressionDefinition BROADCAST_TO target dimensions must be concrete and non-zero.");
                 }
             }
-        } else if (!node.broadcast_dims.empty()) {
-            throw std::runtime_error("ExpressionDefinition broadcast_dims metadata is valid only for BROADCAST_TO nodes.");
-        }
-        if (node.op == ExprOp::ROPE && node.rope_effective_sequence_length_node != UINT32_MAX) {
-            validateNodeIndex(node.rope_effective_sequence_length_node, "RoPE effective sequence length");
-            if (node.rope_effective_sequence_length_node >= node_index_u32) {
-                throw std::runtime_error("ExpressionDefinition RoPE effective sequence length must reference an earlier node.");
-            }
-        }
-        if (node.op == ExprOp::ROPE && node.rope_position_ids_node != UINT32_MAX) {
-            validateNodeIndex(node.rope_position_ids_node, "RoPE position ids");
-            if (node.rope_position_ids_node >= node_index_u32) {
-                throw std::runtime_error("ExpressionDefinition RoPE position ids must reference an earlier node.");
-            }
         }
         if (Expression::isBinaryOp(node.op)) {
             validateNodeIndex(node.lhs, "lhs");
@@ -1794,19 +788,33 @@ void ExpressionDefinition::validate() const {
                 throw std::runtime_error("ExpressionDefinition ternary node must reference earlier nodes.");
             }
         }
-        if ((node.op == ExprOp::GEMM) && node.alpha_node != UINT32_MAX && node.alpha_node >= node_index_u32) {
-            throw std::runtime_error("ExpressionDefinition GEMM alpha_node must reference an earlier node.");
-        }
-        if ((node.op == ExprOp::GEMM) && node.beta_node != UINT32_MAX && node.beta_node >= node_index_u32) {
-            throw std::runtime_error("ExpressionDefinition GEMM beta_node must reference an earlier node.");
-        }
         const bool direct_conv1d_backward = node.op == ExprOp::DIRECT_CONV1D_BACKWARD_X ||
                                             node.op == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ||
                                             node.op == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS;
-        if (direct_conv1d_backward) {
-            validateNodeIndex(node.alpha_node, "direct Conv1D backward bias");
+        if (direct_conv1d_backward || isDirectConvNdBackwardOp(node.op)) {
+            validateNodeIndex(node.alpha_node, "direct convolution backward bias");
             if (node.alpha_node >= node_index_u32) {
-                throw std::runtime_error("ExpressionDefinition direct Conv1D backward bias must reference an earlier node.");
+                throw std::runtime_error("ExpressionDefinition direct convolution backward bias must reference an earlier node.");
+            }
+        }
+        if (isAnyDirectConvNdOp(node.op)) {
+            const ConvolutionSpatial3d& g = node.conv_spatial_3d;
+            if (g.stride_d <= 0 || g.stride_h <= 0 || g.stride_w <= 0 || g.dilation_d <= 0 || g.dilation_h <= 0 || g.dilation_w <= 0 ||
+                g.pre_padding_d < 0 || g.post_padding_d < 0 || g.pre_padding_h < 0 || g.post_padding_h < 0 || g.pre_padding_w < 0 ||
+                g.post_padding_w < 0 || node.conv_groups == 0) {
+                throw std::runtime_error("ExpressionDefinition direct convNd geometry is invalid.");
+            }
+            // The sums a forward keeps (ExprNode::direct_conv1d_fold_preactivation): for a node of the forward expression
+            // on the convolution itself, which then is not one whose value is computed another way; on a gradient
+            // route they are its beta.
+            const bool forward_conv = isDirectConvNdForwardOp(node.op);
+            if ((node.direct_conv1d_fold_preactivation_node != UINT32_MAX && (!forward_conv || !node.direct_conv1d_fold_preactivation)) ||
+                (node.direct_conv1d_fold_preactivation &&
+                 (forward_conv ? node.beta_node != UINT32_MAX || node.direct_conv1d_fold_preactivation_node == UINT32_MAX
+                               : node.beta_node == UINT32_MAX))) {
+                throw std::runtime_error(
+                    "ExpressionDefinition direct convNd pre-activation is kept by a convolution whose stage runs, for a node of its "
+                    "forward expression, and read by its gradient routes as their stored value.");
             }
         }
         if (node.op == ExprOp::DIRECT_CONV1D || direct_conv1d_backward) {
@@ -1859,51 +867,26 @@ void ExpressionDefinition::validate() const {
             const bool rows_of_lhs = node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsA && !node.transpose_lhs;
             const bool rows_of_both =
                 node.matmul_packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB && node.transpose_lhs && !node.transpose_rhs;
-            if (node.matmul_column_groups == 0 || node.op != ExprOp::MATMUL || !(rows_of_lhs || rows_of_both) ||
-                node.matmul_epilogue != MatmulEpilogue::Default || node.matmul_backward_epilogue != MatmulBackwardEpilogue::Default ||
-                node.matmul_forward_epilogue_aux) {
+            if (node.matmul_column_groups == 0 || node.op != ExprOp::MATMUL || !(rows_of_lhs || rows_of_both)) {
                 throw std::runtime_error(
                     "ExpressionDefinition matmul column groups require a plain packed-row MATMUL: the rows of lhs, or the rows of "
                     "both with lhs transposed.");
-            }
-        }
-        if ((node.op == ExprOp::MATMUL || node.op == ExprOp::GEMM) && node.matmul_backward_epilogue != MatmulBackwardEpilogue::Default) {
-            validateNodeIndex(node.matmul_epilogue_aux, "matmul backward epilogue aux");
-            if (node.matmul_epilogue_aux >= node_index_u32) {
-                throw std::runtime_error("ExpressionDefinition matmul backward epilogue aux must reference an earlier node.");
-            }
-        }
-        if (node.matmul_forward_epilogue_aux) {
-            if ((node.op != ExprOp::MATMUL && node.op != ExprOp::GEMM) || node.matmul_epilogue != MatmulEpilogue::Gelu ||
-                node.matmul_backward_epilogue != MatmulBackwardEpilogue::Default || node.matmul_epilogue_aux != UINT32_MAX) {
-                throw std::runtime_error(
-                    "ExpressionDefinition forward matmul epilogue auxiliary state requires a forward GELU MATMUL/GEMM with no backward epilogue.");
             }
         }
         const bool is_attention_node =
             node.op == ExprOp::ATTENTION || node.op == ExprOp::ATTENTION_BACKWARD_Q ||
             node.op == ExprOp::ATTENTION_BACKWARD_K || node.op == ExprOp::ATTENTION_BACKWARD_V ||
             node.op == ExprOp::ATTENTION_BACKWARD_BIAS;
-        if (!is_attention_node &&
-            (node.attention_ragged_query_max_sequence_length != 0 ||
-             node.attention_ragged_kv_max_sequence_length != 0)) {
-            throw std::runtime_error(
-                "ExpressionDefinition ragged attention max-sequence metadata is valid only on attention nodes.");
-        }
-        if (is_attention_node && !node.attention_use_ragged_offsets &&
-            (node.attention_ragged_query_max_sequence_length != 0 ||
-             node.attention_ragged_kv_max_sequence_length != 0)) {
-            throw std::runtime_error(
-                "ExpressionDefinition attention max-sequence metadata requires ragged offsets.");
-        }
-        if (is_attention_node && node.attention_use_ragged_offsets &&
-            ((node.attention_ragged_query_max_sequence_length == 0) !=
-             (node.attention_ragged_kv_max_sequence_length == 0))) {
-            throw std::runtime_error(
-                "ExpressionDefinition packed-ragged q/kv max-sequence capacities must either both be specified or both use legacy inference.");
+        if (is_attention_node) {
+            const bool ragged = node.attention->use_ragged_offsets;
+            validateRaggedAttentionMaxima(ragged && node.attention_ragged_offset_q_node != UINT32_MAX,
+                                          ragged && node.attention_ragged_offset_kv_node != UINT32_MAX,
+                                          node.attention->ragged_query_max_sequence_length,
+                                          node.attention->ragged_kv_max_sequence_length,
+                                          "ExpressionDefinition attention");
         }
 
-        if ((node.op == ExprOp::ATTENTION) && node.attention_use_bias) {
+        if ((node.op == ExprOp::ATTENTION) && node.attention->use_bias) {
             validateNodeIndex(node.alpha_node, "attention bias");
             if (node.alpha_node >= node_index_u32) {
                 throw std::runtime_error("ExpressionDefinition ATTENTION bias node must reference an earlier node.");
@@ -1911,7 +894,7 @@ void ExpressionDefinition::validate() const {
         }
         if ((node.op == ExprOp::ATTENTION || node.op == ExprOp::ATTENTION_BACKWARD_Q || node.op == ExprOp::ATTENTION_BACKWARD_K ||
              node.op == ExprOp::ATTENTION_BACKWARD_V || node.op == ExprOp::ATTENTION_BACKWARD_BIAS) &&
-            node.attention_use_padding_mask) {
+            node.attention->use_padding_mask) {
             validateNodeIndex(node.attention_seq_len_q_node, "attention q_seq_len");
             validateNodeIndex(node.attention_seq_len_kv_node, "attention kv_seq_len");
             if (node.attention_seq_len_q_node >= node_index_u32 || node.attention_seq_len_kv_node >= node_index_u32) {
@@ -1920,16 +903,24 @@ void ExpressionDefinition::validate() const {
         }
         if ((node.op == ExprOp::ATTENTION || node.op == ExprOp::ATTENTION_BACKWARD_Q || node.op == ExprOp::ATTENTION_BACKWARD_K ||
              node.op == ExprOp::ATTENTION_BACKWARD_V || node.op == ExprOp::ATTENTION_BACKWARD_BIAS) &&
-            node.attention_use_ragged_offsets) {
-            validateNodeIndex(node.attention_ragged_offset_q_node, "attention q ragged offset");
-            validateNodeIndex(node.attention_ragged_offset_kv_node, "attention kv ragged offset");
-            if (node.attention_ragged_offset_q_node >= node_index_u32 || node.attention_ragged_offset_kv_node >= node_index_u32) {
-                throw std::runtime_error("ExpressionDefinition ATTENTION ragged offset nodes must reference earlier nodes.");
+            node.attention->use_ragged_offsets) {
+            // A side without a row partition is dense; at least one side has one.
+            if (node.attention_ragged_offset_q_node == UINT32_MAX && node.attention_ragged_offset_kv_node == UINT32_MAX) {
+                throw std::runtime_error("ExpressionDefinition ragged ATTENTION needs a q or kv row partition.");
+            }
+            for (const uint32_t offsets_node : {node.attention_ragged_offset_q_node, node.attention_ragged_offset_kv_node}) {
+                if (offsets_node == UINT32_MAX) {
+                    continue;
+                }
+                validateNodeIndex(offsets_node, "attention ragged offset");
+                if (offsets_node >= node_index_u32) {
+                    throw std::runtime_error("ExpressionDefinition ATTENTION ragged offset nodes must reference earlier nodes.");
+                }
             }
         }
         if ((node.op == ExprOp::ATTENTION || node.op == ExprOp::ATTENTION_BACKWARD_Q || node.op == ExprOp::ATTENTION_BACKWARD_K ||
              node.op == ExprOp::ATTENTION_BACKWARD_V || node.op == ExprOp::ATTENTION_BACKWARD_BIAS) &&
-            node.attention_use_paged_kv_cache) {
+            node.attention->use_paged_kv_cache) {
             validateNodeIndex(node.attention_page_table_k_node, "attention page_table_k");
             validateNodeIndex(node.attention_page_table_v_node, "attention page_table_v");
             if (node.attention_page_table_k_node >= node_index_u32 || node.attention_page_table_v_node >= node_index_u32) {
@@ -1938,14 +929,14 @@ void ExpressionDefinition::validate() const {
         }
         if ((node.op == ExprOp::ATTENTION || node.op == ExprOp::ATTENTION_BACKWARD_Q || node.op == ExprOp::ATTENTION_BACKWARD_K ||
              node.op == ExprOp::ATTENTION_BACKWARD_V || node.op == ExprOp::ATTENTION_BACKWARD_BIAS) &&
-            node.attention_dropout_probability > 0.0f) {
+            node.attention->dropout_probability > 0.0f) {
             validateNodeIndex(node.attention_dropout_seed_node, "attention dropout seed");
             validateNodeIndex(node.attention_dropout_offset_node, "attention dropout offset");
             if (node.attention_dropout_seed_node >= node_index_u32 || node.attention_dropout_offset_node >= node_index_u32) {
                 throw std::runtime_error("ExpressionDefinition ATTENTION dropout seed/offset nodes must reference earlier nodes.");
             }
         }
-        if (node.op == ExprOp::ATTENTION && node.attention_use_fp8_forward_scaling) {
+        if (node.op == ExprOp::ATTENTION && node.attention->use_fp8_forward_scaling) {
             validateNodeIndex(node.attention_descale_q_node, "attention descale_q");
             validateNodeIndex(node.attention_descale_k_node, "attention descale_k");
             validateNodeIndex(node.attention_descale_v_node, "attention descale_v");
@@ -1963,7 +954,7 @@ void ExpressionDefinition::validate() const {
         }
         if ((node.op == ExprOp::ATTENTION_BACKWARD_Q || node.op == ExprOp::ATTENTION_BACKWARD_K ||
              node.op == ExprOp::ATTENTION_BACKWARD_V || node.op == ExprOp::ATTENTION_BACKWARD_BIAS) &&
-            node.attention_use_bias) {
+            node.attention->use_bias) {
             validateNodeIndex(node.beta_node, "attention backward bias");
             if (node.beta_node >= node_index_u32) {
                 throw std::runtime_error("ExpressionDefinition ATTENTION_BACKWARD bias node must reference an earlier node.");
@@ -2022,6 +1013,46 @@ void ExpressionDefinition::validate() const {
                 }
             }
         }
+
+        // Which ops may set a field at all is the field list's owner column (above); these are finer rules.
+        if (node.direct_conv1d_fold && node.op != ExprOp::DIRECT_CONV1D && node.op != ExprOp::DIRECT_CONV1D_BACKWARD_X &&
+            node.op != ExprOp::DIRECT_CONV1D_BACKWARD_BIAS) {
+            throw std::runtime_error(
+                "ExpressionDefinition direct_conv1d_fold is valid only on direct_conv1d nodes and their input and bias gradients.");
+        }
+        if (node.direct_conv1d_mix_gemm_compute_dtype.has_value() && !node.direct_conv1d_mix) {
+            throw std::runtime_error("ExpressionDefinition direct_conv1d_mix_gemm_compute_dtype belongs to a direct_conv1d mixing stage node.");
+        }
+        if (isConv2dExpressionOp(node.op)) {
+            const ConvolutionSpatial2d& g = node.conv_spatial_2d;
+            if (g.stride_h <= 0 || g.stride_w <= 0 || g.dilation_h <= 0 || g.dilation_w <= 0 || g.pre_padding_h < 0 ||
+                g.post_padding_h < 0 || g.pre_padding_w < 0 || g.post_padding_w < 0 || node.conv_groups == 0) {
+                throw std::runtime_error(
+                    "ExpressionDefinition Conv2D geometry is invalid: stride and dilation must be positive, padding non-negative, "
+                    "groups positive.");
+            }
+        }
+        if (isConv3dExpressionOp(node.op)) {
+            const ConvolutionSpatial3d& g = node.conv_spatial_3d;
+            if (g.stride_d <= 0 || g.stride_h <= 0 || g.stride_w <= 0 || g.dilation_d <= 0 || g.dilation_h <= 0 || g.dilation_w <= 0 ||
+                g.pre_padding_d < 0 || g.post_padding_d < 0 || g.pre_padding_h < 0 || g.post_padding_h < 0 || g.pre_padding_w < 0 ||
+                g.post_padding_w < 0 || node.conv_groups == 0) {
+                throw std::runtime_error(
+                    "ExpressionDefinition Conv3D geometry is invalid: stride and dilation must be positive, padding non-negative, "
+                    "groups positive.");
+            }
+        }
+        if (node.op == ExprOp::TAKE_ALONG_AXIS_BACKWARD && node.take_along_axis_source_length == 0) {
+            throw std::runtime_error("ExpressionDefinition take_along_axis_backward requires a non-zero take_along_axis_source_length.");
+        }
+
+        // Whatever an op does with them, every reference a node holds names an earlier node.
+        forEachNodeOperandOfKind(node, [&](uint32_t referenced, LogicalDependencyKind) {
+            if (referenced != UINT32_MAX && referenced >= node_index_u32) {
+                throw std::runtime_error("ExpressionDefinition node " + std::to_string(node_idx) + " (" + opName(node.op) +
+                                         ") references node " + std::to_string(referenced) + ", which is not an earlier node.");
+            }
+        });
     }
 
     std::unordered_set<std::string> seen_output_names;
@@ -2079,26 +1110,7 @@ json ExpressionDefinition::architectureJson() const {
         }
     }
 
-    for (const NamedInput& input : outputs.expr->inputs) {
-        j["inputs"].push_back(json{{"slot", input.slot}, {"name", input.name}, {"kind", namedInputKindToString(input.kind)}});
-    }
-    for (const ExprNode& node : outputs.expr->nodes) {
-        j["nodes"].push_back(exprNodeToJson(node));
-    }
-    for (const NamedOutput& output : outputs.outputs) {
-        json output_json{{"name", output.name}, {"node", output.node_idx}};
-        if (!output.materialization.isDefault()) {
-            json materialization = json::object();
-            if (output.materialization.storage_dtype.has_value()) {
-                materialization["storage_dtype"] = output.materialization.storage_dtype.value();
-            }
-            if (output.materialization.require_distinct_storage) {
-                materialization["require_distinct_storage"] = true;
-            }
-            output_json["materialization"] = std::move(materialization);
-        }
-        j["outputs"].push_back(std::move(output_json));
-    }
+    appendGraphJson(j, outputs);
 
     if (outputs.isConditional()) {
         j["conditional"] = json{
@@ -2108,8 +1120,7 @@ json ExpressionDefinition::architectureJson() const {
         };
     }
 
-    const std::string computed_hash = expressionHash(outputs);
-    j["canonical_hash"] = computed_hash;
+    j["content_hash"] = expressionHash(outputs);
     return j;
 }
 
@@ -2227,8 +1238,8 @@ ExpressionDefinition ExpressionDefinition::fromOutputs(const Outputs& outputs) {
     for (const NamedOutput& output : definition.outputs.outputs) {
         definition.expected_output_names.push_back(output.name);
     }
-    definition.canonical_hash = expressionHash(definition.outputs);
     definition.validate();
+    definition.content_hash = expressionHash(definition.outputs);
     return definition;
 }
 
@@ -2354,13 +1365,13 @@ ExpressionDefinition ExpressionDefinition::deserializeGraph(const json& j,
     const std::string computed_hash = expressionHash(definition.outputs);
     if (check_stored_hash) {
         // Read after the graph, so a malformed node reports its own error first.
-        const std::string stored_hash = requiredNodeField<std::string>(expression_json, "canonical_hash", "ExpressionDefinition");
+        const std::string stored_hash = requiredNodeField<std::string>(expression_json, "content_hash", "ExpressionDefinition");
         if (stored_hash != computed_hash) {
-            throw std::runtime_error("ExpressionDefinition canonical_hash mismatch. Expected '" + stored_hash +
+            throw std::runtime_error("ExpressionDefinition content_hash mismatch. Expected '" + stored_hash +
                                      "' but computed '" + computed_hash + "'.");
         }
     }
-    definition.canonical_hash = computed_hash;
+    definition.content_hash = computed_hash;
     return definition;
 }
 
@@ -2596,6 +1607,7 @@ Expression Expression::quaternaryOp(const Expression& lhsExpr,
 namespace {
 
 static bool isTransposePushThroughUnaryOp(ExprOp op) {
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::NEG:
         case ExprOp::ABS:
@@ -2633,14 +1645,115 @@ static bool isTransposePushThroughUnaryOp(ExprOp op) {
         case ExprOp::SQRT:
         case ExprOp::TANH:
         case ExprOp::NORMCDF:
+        case ExprOp::SIGMOID:
         case ExprOp::LOGICAL_NOT:
             return true;
-        default:
+        case ExprOp::INPUT:
+        case ExprOp::RUNTIME_SCALAR:
+        case ExprOp::TENSOR_RUNTIME_SCALAR:
+        case ExprOp::SCALAR_FP:
+        case ExprOp::ADD:
+        case ExprOp::SUB:
+        case ExprOp::MUL:
+        case ExprOp::DIV:
+        case ExprOp::POW:
+        case ExprOp::EQUAL:
+        case ExprOp::NOT_EQUAL:
+        case ExprOp::LESS:
+        case ExprOp::LESS_EQUAL:
+        case ExprOp::GREATER:
+        case ExprOp::GREATER_EQUAL:
+        case ExprOp::LOGICAL_AND:
+        case ExprOp::LOGICAL_OR:
+        case ExprOp::CAST:
+        case ExprOp::WHERE:
+        case ExprOp::ROPE:
+        case ExprOp::SOFTMAX:
+        case ExprOp::FILL:
+        case ExprOp::RESHAPE:
+        case ExprOp::STRIDED_VIEW:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::SQUEEZE:
+        case ExprOp::TRANSPOSE:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::MIN:
+        case ExprOp::MAX:
+        case ExprOp::MIN_GRAD_LEFT:
+        case ExprOp::MIN_GRAD_RIGHT:
+        case ExprOp::MAX_GRAD_LEFT:
+        case ExprOp::MAX_GRAD_RIGHT:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::RAGGED_VALUEWISE_EXTENT:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::BROADCAST_TO:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DROPOUT:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             return false;
     }
+    throwExprOpOutsideEnum(op, "isTransposePushThroughUnaryOp");
 }
 
 static bool isTransposePushThroughBinaryOp(ExprOp op) {
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::ADD:
         case ExprOp::SUB:
@@ -2658,9 +1771,131 @@ static bool isTransposePushThroughBinaryOp(ExprOp op) {
         case ExprOp::MIN:
         case ExprOp::MAX:
             return true;
-        default:
+        case ExprOp::INPUT:
+        case ExprOp::RUNTIME_SCALAR:
+        case ExprOp::TENSOR_RUNTIME_SCALAR:
+        case ExprOp::SCALAR_FP:
+        case ExprOp::LOGICAL_NOT:
+        case ExprOp::CAST:
+        case ExprOp::WHERE:
+        case ExprOp::NEG:
+        case ExprOp::ABS:
+        case ExprOp::CEIL:
+        case ExprOp::FLOOR:
+        case ExprOp::ROUND:
+        case ExprOp::TRUNC:
+        case ExprOp::SIN:
+        case ExprOp::COS:
+        case ExprOp::TAN:
+        case ExprOp::ASIN:
+        case ExprOp::ACOS:
+        case ExprOp::ATAN:
+        case ExprOp::SINH:
+        case ExprOp::COSH:
+        case ExprOp::ASINH:
+        case ExprOp::ACOSH:
+        case ExprOp::ATANH:
+        case ExprOp::ERF:
+        case ExprOp::ERFC:
+        case ExprOp::ERFCX:
+        case ExprOp::ERFINV:
+        case ExprOp::ERFCINV:
+        case ExprOp::TGAMMA:
+        case ExprOp::LGAMMA:
+        case ExprOp::DIGAMMA:
+        case ExprOp::EXP:
+        case ExprOp::EXPM1:
+        case ExprOp::EXP2:
+        case ExprOp::EXP10:
+        case ExprOp::LN:
+        case ExprOp::LOG1P:
+        case ExprOp::LOG2:
+        case ExprOp::LOG10:
+        case ExprOp::SQRT:
+        case ExprOp::TANH:
+        case ExprOp::NORMCDF:
+        case ExprOp::SIGMOID:
+        case ExprOp::ROPE:
+        case ExprOp::SOFTMAX:
+        case ExprOp::FILL:
+        case ExprOp::RESHAPE:
+        case ExprOp::STRIDED_VIEW:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::SQUEEZE:
+        case ExprOp::TRANSPOSE:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::MIN_GRAD_LEFT:
+        case ExprOp::MIN_GRAD_RIGHT:
+        case ExprOp::MAX_GRAD_LEFT:
+        case ExprOp::MAX_GRAD_RIGHT:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::RAGGED_VALUEWISE_EXTENT:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::BROADCAST_TO:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DROPOUT:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             return false;
     }
+    throwExprOpOutsideEnum(op, "isTransposePushThroughBinaryOp");
 }
 
 static bool isScalarLikeTransposeOperand(const LogicalExpression& expression) {
@@ -2671,52 +1906,67 @@ static bool isScalarLikeTransposeOperand(const LogicalExpression& expression) {
     return op == ExprOp::SCALAR_FP || op == ExprOp::RUNTIME_SCALAR || op == ExprOp::TENSOR_RUNTIME_SCALAR;
 }
 
+// Whether moving a transpose into `expression` cancels one: it is a transpose, or a push-through op with an operand
+// that does.
+static bool transposePushThroughCancels(const LogicalExpression& expression,
+                                        std::unordered_map<const LogicalExpressionNode*, bool>& memo) {
+    if (const auto it = memo.find(expression.get()); it != memo.end()) {
+        return it->second;
+    }
+    bool cancels = false;
+    const ExprOp op = expression->op();
+    if (op == ExprOp::TRANSPOSE) {
+        cancels = true;
+    } else if (isTransposePushThroughUnaryOp(op)) {
+        cancels = transposePushThroughCancels(expression->dependency(LogicalDependencyKind::Lhs), memo);
+    } else if (isTransposePushThroughBinaryOp(op)) {
+        cancels = transposePushThroughCancels(expression->dependency(LogicalDependencyKind::Lhs), memo) ||
+                  transposePushThroughCancels(expression->dependency(LogicalDependencyKind::Rhs), memo);
+    }
+    memo.emplace(expression.get(), cancels);
+    return cancels;
+}
+
+// transpose(expression), with the transpose moved down through push-through ops to the transposes it cancels. An
+// operand it cancels nothing in keeps a transpose of its own, one that takes a rank-1 operand as a row: there it
+// broadcasts as a row against the transposed values (ExprNode::transpose_vector_as_row). Scalars need none.
+static LogicalExpression pushTransposeInto(const LogicalExpression& expression,
+                                           std::unordered_map<const LogicalExpressionNode*, bool>& memo) {
+    const ExprOp op = expression->op();
+    if (op == ExprOp::TRANSPOSE) {
+        return expression->dependency(LogicalDependencyKind::Lhs);
+    }
+    if (isScalarLikeTransposeOperand(expression)) {
+        return expression;
+    }
+    if (transposePushThroughCancels(expression, memo)) {
+        if (isTransposePushThroughUnaryOp(op)) {
+            return makeLogicalUnary(op, pushTransposeInto(expression->dependency(LogicalDependencyKind::Lhs), memo),
+                                    expression->semantics());
+        }
+        return makeLogicalBinary(op,
+                                 pushTransposeInto(expression->dependency(LogicalDependencyKind::Lhs), memo),
+                                 pushTransposeInto(expression->dependency(LogicalDependencyKind::Rhs), memo),
+                                 expression->semantics());
+    }
+    ExprNode semantics{};
+    semantics.op = ExprOp::TRANSPOSE;
+    semantics.transpose_vector_as_row = true;
+    return makeLogicalUnary(ExprOp::TRANSPOSE, expression, std::move(semantics));
+}
+
+// transpose(root) without the transposes it cancels: pushed through elementwise ops down to each transpose it meets,
+// so (exp(x^T + y))^T is exp(x + y^T), one tiled read of y instead of a stage and a transposed copy. Null when it
+// cancels none; the transpose then stays where it is.
 static std::optional<LogicalExpression> tryNormalizeLogicalTransposeAtRoot(const LogicalExpression& root) {
     if (!root) {
         throw std::runtime_error("tryNormalizeLogicalTransposeAtRoot requires a non-null logical root.");
     }
-
-    if (root->op() == ExprOp::TRANSPOSE) {
-        return root->dependency(LogicalDependencyKind::Lhs);
+    std::unordered_map<const LogicalExpressionNode*, bool> memo;
+    if (!transposePushThroughCancels(root, memo)) {
+        return std::nullopt;
     }
-
-    if (isTransposePushThroughUnaryOp(root->op())) {
-        const LogicalExpression& child = root->dependency(LogicalDependencyKind::Lhs);
-        if (child->op() != ExprOp::TRANSPOSE) {
-            return std::nullopt;
-        }
-        const LogicalExpression& untransposed = child->dependency(LogicalDependencyKind::Lhs);
-        return makeLogicalUnary(root->op(), untransposed, root->semantics());
-    }
-
-    if (isTransposePushThroughBinaryOp(root->op())) {
-        LogicalExpression lhs = root->dependency(LogicalDependencyKind::Lhs);
-        LogicalExpression rhs = root->dependency(LogicalDependencyKind::Rhs);
-
-        bool consumed_lhs_transpose = false;
-        bool consumed_rhs_transpose = false;
-        if (lhs->op() == ExprOp::TRANSPOSE) {
-            lhs = lhs->dependency(LogicalDependencyKind::Lhs);
-            consumed_lhs_transpose = true;
-        }
-        if (rhs->op() == ExprOp::TRANSPOSE) {
-            rhs = rhs->dependency(LogicalDependencyKind::Lhs);
-            consumed_rhs_transpose = true;
-        }
-        if (!consumed_lhs_transpose && !consumed_rhs_transpose) {
-            return std::nullopt;
-        }
-
-        if (!consumed_lhs_transpose && !isScalarLikeTransposeOperand(lhs)) {
-            lhs = makeLogicalUnary(ExprOp::TRANSPOSE, lhs);
-        }
-        if (!consumed_rhs_transpose && !isScalarLikeTransposeOperand(rhs)) {
-            rhs = makeLogicalUnary(ExprOp::TRANSPOSE, rhs);
-        }
-        return makeLogicalBinary(root->op(), lhs, rhs, root->semantics());
-    }
-
-    return std::nullopt;
+    return pushTransposeInto(root, memo);
 }
 
 }  // namespace
@@ -2846,6 +2096,10 @@ Expression Expression::sqrt() const { return unaryOp(*this, ExprOp::SQRT); }
 Expression Expression::sqrt(const Expression& expr) { return unaryOp(expr, ExprOp::SQRT); }
 Expression Expression::tanh() const { return unaryOp(*this, ExprOp::TANH); }
 Expression Expression::normcdf() const { return unaryOp(*this, ExprOp::NORMCDF); }
+// One op, Thor's own logistic (thor::math::sigmoid in thor/Math.h): one exp and no IEEE division, for every x. Its
+// derivative is written from its value. To zip 2310 it was the stable form in primitive ops, exp(min(x, 0)) over
+// 1 + exp(-|x|): two exps and a division, and a derivative of thirty-odd ops with three divisions.
+Expression Expression::sigmoid() const { return unaryOp(*this, ExprOp::SIGMOID); }
 
 Expression Expression::softmax(cudnnSoftmaxAlgorithm_t algorithm, cudnnSoftmaxMode_t mode) const {
     if (algorithm == CUDNN_SOFTMAX_LOG) {
@@ -3407,9 +2661,15 @@ Expression Expression::layerNorm(const Expression& input,
 
 Expression Expression::mish() const { return *this * this->softplus().tanh(); }
 
-Expression Expression::relu() const { return this->max(Expression(0.0)); }
+// max(x, 0) whose gradient at 0 is 0 (ExprNode::tie_passes_no_gradient); an explicit max(x, 0) splits a tie.
+Expression Expression::relu() const {
+    ExprNode semantics{};
+    semantics.op = ExprOp::MAX;
+    semantics.tie_passes_no_gradient = true;
+    return binaryOp(*this, Expression(0.0), std::move(semantics));
+}
 
-Expression Expression::relu6() const { return this->max(Expression(0.0)).min(Expression(6.0)); }
+Expression Expression::relu6() const { return relu().min(Expression(6.0)); }
 
 Expression Expression::hardTanh(double min_value, double max_value) const {
     if (min_value > max_value) {
@@ -3443,8 +2703,7 @@ LogicalGemmScaleEncodingResult tryEncodeLogicalGemmScale(const LogicalExpression
     if (semantics.op == ExprOp::SCALAR_FP) {
         return LogicalGemmScaleEncodingResult{true, nullptr, semantics.scalar_fp};
     }
-    if (semantics.op == ExprOp::INPUT || semantics.op == ExprOp::RUNTIME_SCALAR ||
-        semantics.op == ExprOp::TENSOR_RUNTIME_SCALAR) {
+    if (isInputOp(semantics.op)) {
         return LogicalGemmScaleEncodingResult{true, scale, 1.0};
     }
     if (semantics.op != ExprOp::MUL) {
@@ -3592,17 +2851,11 @@ ExprNode buildRopeSemantics(const RotaryPositionEmbeddingOptions& options) {
 
     ExprNode semantics{};
     semantics.op = ExprOp::ROPE;
-    semantics.rope_sequence_axis = options.sequence_axis;
-    semantics.rope_head_dim_axis = options.head_dim_axis;
-    semantics.rope_rotary_dim = options.rotary_dim;
-    semantics.rope_base = options.base;
-    semantics.rope_position_offset = options.position_offset;
-    semantics.rope_interleaved = options.interleaved;
-    semantics.rope_inverse = options.inverse;
-    semantics.rope_scaling_kind = options.scaling_kind;
-    semantics.rope_scaling_factor = options.scaling_factor;
-    semantics.rope_original_max_position_embeddings = options.original_max_position_embeddings;
-    semantics.rope_attention_factor = [&]() -> double {
+    semantics.rope.emplace();
+#define THOR_COPY_ROPE_OPTION(type, name, default_value) semantics.rope->name = options.name;
+    THOR_ROPE_OPTION_FIELDS(THOR_COPY_ROPE_OPTION)
+#undef THOR_COPY_ROPE_OPTION
+    semantics.rope->attention_factor = [&]() -> double {
         if (options.attention_factor.has_value()) {
             return options.attention_factor.value();
         }
@@ -3617,13 +2870,6 @@ ExprNode buildRopeSemantics(const RotaryPositionEmbeddingOptions& options) {
         }
         return 1.0;
     }();
-    semantics.rope_yarn_beta_fast = options.yarn_beta_fast;
-    semantics.rope_yarn_beta_slow = options.yarn_beta_slow;
-    semantics.rope_llama3_low_freq_factor = options.llama3_low_freq_factor;
-    semantics.rope_llama3_high_freq_factor = options.llama3_high_freq_factor;
-    semantics.rope_long_rope_short_factors = options.long_rope_short_factors;
-    semantics.rope_long_rope_long_factors = options.long_rope_long_factors;
-    semantics.rope_allow_in_place_materialization = options.allow_in_place_materialization;
     if (options.output_dtype.has_value()) {
         semantics.output_dtype = options.output_dtype.value();
     }
@@ -3715,24 +2961,12 @@ Expression Expression::rotaryPositionEmbeddingWithPositionIdsAndEffectiveSequenc
 
 namespace {
 void applyAttentionOptions(ExprNode& node, const AttentionOptions& options, bool use_bias) {
-    node.attention_q_layout = options.q_layout;
-    node.attention_k_layout = options.k_layout;
-    node.attention_v_layout = options.v_layout;
-    node.attention_o_layout = options.o_layout;
-    node.attention_mask_kind = options.mask_kind;
-    node.attention_diagonal_left_bound = options.diagonal_left_bound;
-    node.attention_diagonal_right_bound = options.diagonal_right_bound;
-    node.attention_has_scale = options.attention_scale.has_value();
-    node.attention_scale = options.attention_scale.value_or(0.0f);
-    node.attention_use_alibi_mask = options.use_alibi_mask;
-    node.attention_use_bias = use_bias;
-    node.attention_use_padding_mask = options.use_padding_mask;
-    node.attention_ragged_query_max_sequence_length = options.ragged_query_max_sequence_length;
-    node.attention_ragged_kv_max_sequence_length = options.ragged_kv_max_sequence_length;
-    node.attention_use_paged_kv_cache = options.use_paged_kv_cache;
-    node.attention_paged_kv_max_sequence_length = options.paged_kv_max_sequence_length;
-    node.attention_dropout_probability = options.dropout_probability;
-    node.attention_use_fp8_forward_scaling = options.use_fp8_forward_scaling;
+#define THOR_COPY_ATTENTION_OPTION(type, name, default_value) node.attention->name = options.name;
+    THOR_ATTENTION_OPTION_FIELDS(THOR_COPY_ATTENTION_OPTION)
+#undef THOR_COPY_ATTENTION_OPTION
+    node.attention->has_scale = options.attention_scale.has_value();
+    node.attention->scale = options.attention_scale.value_or(0.0f);
+    node.attention->use_bias = use_bias;
     if (options.compute_dtype.has_value()) {
         node.compute_dtype = options.compute_dtype.value();
     }
@@ -3741,17 +2975,16 @@ void applyAttentionOptions(ExprNode& node, const AttentionOptions& options, bool
     }
 }
 
-void validateAttentionOptions(const AttentionOptions& options, bool use_bias, bool use_ragged_offsets = false) {
-    if (!use_ragged_offsets &&
-        (options.ragged_query_max_sequence_length != 0 || options.ragged_kv_max_sequence_length != 0)) {
-        throw std::runtime_error(
-            "Attention ragged max-sequence capacities are valid only when canonical ragged offsets are supplied.");
-    }
-    if (use_ragged_offsets &&
-        ((options.ragged_query_max_sequence_length == 0) != (options.ragged_kv_max_sequence_length == 0))) {
-        throw std::runtime_error(
-            "Attention packed-ragged q/kv max-sequence capacities must either both be specified or both use legacy inference.");
-    }
+void validateAttentionOptions(const AttentionOptions& options,
+                              bool use_bias,
+                              bool query_partitioned = false,
+                              bool key_value_partitioned = false) {
+    const bool use_ragged_offsets = query_partitioned || key_value_partitioned;
+    validateRaggedAttentionMaxima(query_partitioned,
+                                  key_value_partitioned,
+                                  options.ragged_query_max_sequence_length,
+                                  options.ragged_kv_max_sequence_length,
+                                  "Attention");
     if (use_ragged_offsets && (options.q_layout != AttentionTensorLayout::BSHD || options.k_layout != AttentionTensorLayout::BSHD ||
                                options.v_layout != AttentionTensorLayout::BSHD || options.o_layout != AttentionTensorLayout::BSHD)) {
         throw std::runtime_error(
@@ -3831,18 +3064,16 @@ Expression Expression::attentionWithOptionalMetadata(const Expression& q,
         (amax_s != nullptr && !amax_s->node) || (amax_o != nullptr && !amax_o->node)) {
         throw std::runtime_error("Cannot build attention from empty expressions.");
     }
+    // A ragged side has its row partition; in ragged attention a side without one is dense [B,S,H,D].
     const bool use_ragged_offsets = q_ragged_offsets != nullptr || kv_ragged_offsets != nullptr;
     const bool use_paged_kv_cache = page_table_k != nullptr || page_table_v != nullptr;
-    if ((q_ragged_offsets == nullptr) != (kv_ragged_offsets == nullptr)) {
-        throw std::runtime_error("q_ragged_offsets and kv_ragged_offsets must be provided together for ragged attention.");
-    }
     if ((page_table_k == nullptr) != (page_table_v == nullptr)) {
         throw std::runtime_error("page_table_k and page_table_v must be provided together for paged KV attention.");
     }
     if (use_paged_kv_cache) {
         options.use_paged_kv_cache = true;
     }
-    validateAttentionOptions(options, bias != nullptr, use_ragged_offsets);
+    validateAttentionOptions(options, bias != nullptr, q_ragged_offsets != nullptr, kv_ragged_offsets != nullptr);
     if (options.use_padding_mask && (q_seq_len == nullptr || kv_seq_len == nullptr)) {
         throw std::runtime_error("AttentionOptions::use_padding_mask requires q_seq_len and kv_seq_len expressions.");
     }
@@ -3886,19 +3117,14 @@ Expression Expression::attentionWithOptionalMetadata(const Expression& q,
         if (page_table_k != nullptr || page_table_v != nullptr || options.use_paged_kv_cache) {
             throw std::runtime_error("FP8 attention forward is not enabled for paged KV on the validated cuDNN support surface.");
         }
-        if (options.use_alibi_mask) {
-            throw std::runtime_error("FP8 attention forward is not enabled for ALiBi on the validated cuDNN support surface.");
-        }
-        if (options.mask_kind == AttentionMaskKind::CausalBottomRight || options.mask_kind == AttentionMaskKind::SlidingWindowTopLeft ||
-            options.mask_kind == AttentionMaskKind::SlidingWindowBottomRight) {
-            throw std::runtime_error("FP8 attention forward is enabled only for no-mask or causal-top-left mask semantics.");
-        }
+        // ALiBi and every diagonal mask are validated in FP8 (CudnnAttentionDescriptor::validateForward).
         options.use_fp8_forward_scaling = true;
     }
 
     ExprNode semantics{};
     semantics.op = ExprOp::ATTENTION;
-    semantics.attention_use_ragged_offsets = use_ragged_offsets;
+    semantics.attention.emplace();
+    semantics.attention->use_ragged_offsets = use_ragged_offsets;
     applyAttentionOptions(semantics, options, bias != nullptr);
 
     std::vector<LogicalDependency> dependencies;
@@ -4079,78 +3305,6 @@ Expression Expression::scaledDotProductAttentionPagedKv(const Expression& q,
         q, k, v, nullptr, &q_seq_len, &kv_seq_len, nullptr, nullptr, &page_table_k, &page_table_v, nullptr, nullptr, std::move(options));
 }
 
-Expression Expression::scaledDotProductAttentionRagged(const Expression& q,
-                                                       const Expression& k,
-                                                       const Expression& v,
-                                                       const Expression& q_offsets,
-                                                       const Expression& kv_offsets,
-                                                       AttentionOptions options) {
-    options.use_padding_mask = false;
-    return attentionWithOptionalMetadata(
-        q, k, v, nullptr, nullptr, nullptr, &q_offsets, &kv_offsets, nullptr, nullptr, nullptr, nullptr, std::move(options));
-}
-
-Expression Expression::scaledDotProductAttentionRagged(const Expression& q,
-                                                       const Expression& k,
-                                                       const Expression& v,
-                                                       const Expression& bias,
-                                                       const Expression& q_offsets,
-                                                       const Expression& kv_offsets,
-                                                       AttentionOptions options) {
-    options.use_padding_mask = false;
-    return attentionWithOptionalMetadata(
-        q, k, v, &bias, nullptr, nullptr, &q_offsets, &kv_offsets, nullptr, nullptr, nullptr, nullptr, std::move(options));
-}
-
-Expression Expression::scaledDotProductAttentionRagged(const Expression& q,
-                                                       const Expression& k,
-                                                       const Expression& v,
-                                                       const Expression& q_offsets,
-                                                       const Expression& kv_offsets,
-                                                       const Expression& dropout_seed,
-                                                       const Expression& dropout_offset,
-                                                       AttentionOptions options) {
-    options.use_padding_mask = false;
-    return attentionWithOptionalMetadata(q,
-                                         k,
-                                         v,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr,
-                                         &q_offsets,
-                                         &kv_offsets,
-                                         nullptr,
-                                         nullptr,
-                                         &dropout_seed,
-                                         &dropout_offset,
-                                         std::move(options));
-}
-
-Expression Expression::scaledDotProductAttentionRagged(const Expression& q,
-                                                       const Expression& k,
-                                                       const Expression& v,
-                                                       const Expression& bias,
-                                                       const Expression& q_offsets,
-                                                       const Expression& kv_offsets,
-                                                       const Expression& dropout_seed,
-                                                       const Expression& dropout_offset,
-                                                       AttentionOptions options) {
-    options.use_padding_mask = false;
-    return attentionWithOptionalMetadata(q,
-                                         k,
-                                         v,
-                                         &bias,
-                                         nullptr,
-                                         nullptr,
-                                         &q_offsets,
-                                         &kv_offsets,
-                                         nullptr,
-                                         nullptr,
-                                         &dropout_seed,
-                                         &dropout_offset,
-                                         std::move(options));
-}
-
 Expression Expression::scaledDotProductAttention(const Expression& q,
                                                  const Expression& k,
                                                  const Expression& v,
@@ -4226,6 +3380,84 @@ Expression Expression::conv1d(const Expression& input,
     const Expression filter2d = filter.reshape({copy_dim, copy_dim, 1, infer_dim});
     const Expression output2d = Expression::conv2d(input2d, filter2d, spatial2d, compute_dtype, output_dtype, groups);
     return output2d.reshape({copy_dim, copy_dim, infer_dim});
+}
+
+Expression Expression::directConvNd(const Expression& input,
+                                    const Expression& filter,
+                                    const std::optional<Expression>& bias,
+                                    const ConvolutionSpatial3d& spatial,
+                                    uint64_t groups,
+                                    const std::optional<Expression>& epilogue,
+                                    std::optional<DataType> output_dtype,
+                                    const std::optional<Expression>& forward,
+                                    const char* name) {
+    if (groups == 0) {
+        throw std::invalid_argument(std::string(name) + " groups must be positive.");
+    }
+    if (spatial.stride_d <= 0 || spatial.stride_h <= 0 || spatial.stride_w <= 0 || spatial.dilation_d <= 0 || spatial.dilation_h <= 0 ||
+        spatial.dilation_w <= 0 || spatial.pre_padding_d < 0 || spatial.post_padding_d < 0 || spatial.pre_padding_h < 0 ||
+        spatial.post_padding_h < 0 || spatial.pre_padding_w < 0 || spatial.post_padding_w < 0) {
+        throw std::invalid_argument(std::string(name) + " stride and dilation must be positive and padding non-negative.");
+    }
+    ExprNode semantics{};
+    semantics.op = ExprOp::DIRECT_CONVND;
+    semantics.conv_spatial_3d = spatial;
+    semantics.conv_groups = groups;
+    if (epilogue.has_value()) {
+        semantics.direct_conv1d_epilogue = directConv1dEpilogueJson(epilogue.value());
+    }
+    semantics.compute_dtype = DataType::FP32;
+    if (output_dtype.has_value()) {
+        semantics.output_dtype = output_dtype.value();
+    }
+    if (!input.node || !filter.node || (bias.has_value() && !bias->node) || (forward.has_value() && !forward->node)) {
+        throw std::runtime_error("Cannot combine empty expressions");
+    }
+    const Expression bias_value = bias.value_or(Expression::constantScalar(0.0));
+    if (!forward.has_value()) {
+        return ternaryOp(input, filter, bias_value, std::move(semantics));
+    }
+    // The value computed another way is the node's beta (ExprOperandRole::ForwardValue).
+    std::vector<LogicalDependency> dependencies{
+        {LogicalDependencyKind::Lhs, 0, input.node},
+        {LogicalDependencyKind::Rhs, 0, filter.node},
+        {LogicalDependencyKind::Aux, 0, bias_value.node},
+        {LogicalDependencyKind::Beta, 0, forward->node},
+    };
+    return Expression(LogicalExpressionNode::create(std::move(semantics), std::move(dependencies)));
+}
+
+Expression Expression::directConv2d(const Expression& input,
+                                    const Expression& filter,
+                                    const std::optional<Expression>& bias,
+                                    ConvolutionSpatial2d spatial,
+                                    uint64_t groups,
+                                    const std::optional<Expression>& epilogue,
+                                    std::optional<DataType> output_dtype,
+                                    const std::optional<Expression>& forward) {
+    return directConvNd(input, filter, bias, spatial.asRank3(), groups, epilogue, output_dtype, forward, "directConv2d");
+}
+
+Expression Expression::directConv3d(const Expression& input,
+                                    const Expression& filter,
+                                    const std::optional<Expression>& bias,
+                                    ConvolutionSpatial3d spatial,
+                                    uint64_t groups,
+                                    const std::optional<Expression>& epilogue,
+                                    std::optional<DataType> output_dtype,
+                                    const std::optional<Expression>& forward) {
+    return directConvNd(input, filter, bias, spatial, groups, epilogue, output_dtype, forward, "directConv3d");
+}
+
+Expression Expression::directConvNd1d(const Expression& input,
+                                      const Expression& filter,
+                                      const std::optional<Expression>& bias,
+                                      ConvolutionSpatial1d spatial,
+                                      uint64_t groups,
+                                      const std::optional<Expression>& epilogue,
+                                      std::optional<DataType> output_dtype,
+                                      const std::optional<Expression>& forward) {
+    return directConvNd(input, filter, bias, spatial.asRank3(), groups, epilogue, output_dtype, forward, "directConvNd1d");
 }
 
 Expression Expression::directConv1d(const Expression& input,

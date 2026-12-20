@@ -564,9 +564,8 @@ TEST(UtilityApiLayers, RaggedConcatenateBuildsPreservesPartitionAndStampsDedicat
 
     const json architecture = concatenate.architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    ASSERT_EQ(architecture.at("ragged_inputs").size(), 2u);
-    EXPECT_EQ(architecture.at("ragged_output").at("offsets").at("id").get<uint64_t>(),
-              architecture.at("ragged_inputs").at(0).at("offsets").at("id").get<uint64_t>());
+    ASSERT_EQ(architecture.at("inputs").size(), 2u);
+    EXPECT_EQ(architecture.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getOriginalId());
 
     (void)RaggedNetworkOutput::Builder().network(network).name("joined").inputTensor(output).build();
     shared_ptr<PlacedNetwork> placed = network.place(static_cast<uint32_t>(batchSize), /*inferenceOnly=*/true);

@@ -148,10 +148,13 @@ TEST(ReductionMetricApi, RaggedSumAndMeanBuildWithDistinctAggregationContracts) 
 
         const json sumJson = sum.architectureJson();
         const json meanJson = mean.architectureJson();
-        EXPECT_TRUE(sumJson.contains("ragged_values"));
-        EXPECT_FALSE(sumJson.contains("values"));
-        EXPECT_TRUE(meanJson.contains("ragged_values"));
-        EXPECT_FALSE(meanJson.contains("values"));
+        // The values once, in their slot, and their row partition once.
+        for (const json* record : {&sumJson, &meanJson}) {
+            EXPECT_FALSE(record->contains("ragged_values"));
+            EXPECT_TRUE(record->at("use_ragged").get<bool>());
+            EXPECT_TRUE(record->contains("values"));
+            EXPECT_EQ(record->at("row_partition").at("dimensions"), json::array({1}));
+        }
         EXPECT_EQ(sumJson.at("aggregation").get<MetricAggregation>(), MetricAggregation::SUM);
         EXPECT_EQ(meanJson.at("aggregation").get<MetricAggregation>(), MetricAggregation::RATIO);
     }
@@ -184,8 +187,9 @@ TEST(ReductionMetricApi, RaggedMinAndMaxBuildWithExtremaAggregationContracts) {
 
         const json minJson = minimum.architectureJson();
         const json maxJson = maximum.architectureJson();
-        EXPECT_TRUE(minJson.contains("ragged_values"));
-        EXPECT_TRUE(maxJson.contains("ragged_values"));
+        EXPECT_TRUE(minJson.at("use_ragged").get<bool>());
+        EXPECT_TRUE(maxJson.at("use_ragged").get<bool>());
+        EXPECT_EQ(minJson.at("row_partition"), maxJson.at("row_partition"));
         EXPECT_EQ(minJson.at("aggregation").get<MetricAggregation>(), MetricAggregation::MIN);
         EXPECT_EQ(maxJson.at("aggregation").get<MetricAggregation>(), MetricAggregation::MAX);
     }
@@ -674,10 +678,12 @@ TEST(ReductionMetricApi, WeightedMeanBuildsFromSamePartitionRaggedValuesAndWeigh
                   static_cast<int>(ThorImplementation::Metric::ConnectionType::STRUCTURAL));
 
         const json serialized = metric.architectureJson();
-        EXPECT_TRUE(serialized.contains("ragged_values"));
-        EXPECT_TRUE(serialized.contains("ragged_weights"));
-        EXPECT_FALSE(serialized.contains("values"));
-        EXPECT_FALSE(serialized.contains("weights"));
+        // The values and the weights once each, in their slots; their one row partition once.
+        EXPECT_FALSE(serialized.contains("ragged_values"));
+        EXPECT_FALSE(serialized.contains("ragged_weights"));
+        EXPECT_TRUE(serialized.at("use_ragged").get<bool>());
+        EXPECT_EQ(serialized.at("values"), values.getValues().architectureJson());
+        EXPECT_EQ(serialized.at("row_partition"), values.getRowPartitionToken().architectureJson());
         EXPECT_EQ(serialized.at("aggregation").get<MetricAggregation>(), MetricAggregation::RATIO);
 
         shared_ptr<Layer> cloneLayer = metric.clone();

@@ -53,7 +53,7 @@ TEST(Activations, ToExpressionDispatchesThroughConcreteActivationOverrides) {
     const Expression one(1.0);
 
     Relu relu;
-    expectActivationExpression(relu, input, input.max(zero));
+    expectActivationExpression(relu, input, input.relu());
 
     Sigmoid sigmoid;
     expectActivationExpression(sigmoid, input, input.sigmoid());
@@ -129,8 +129,7 @@ TEST(Activations, ShapePreservingBuildersInferRaggedFromInputAndPreserveOffsets)
 
     const json j = swish->architectureJson();
     EXPECT_TRUE(j.at("use_ragged").get<bool>());
-    EXPECT_EQ(j.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
-    EXPECT_EQ(j.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
+    EXPECT_EQ(j.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 
     auto gelu = std::dynamic_pointer_cast<Gelu>(Gelu::Builder().network(network).featureInput(input).build());
     ASSERT_NE(gelu, nullptr);

@@ -17,10 +17,9 @@ json UnaryReductionMetric::architectureJson() const {
     j["version"] = getLayerVersion();
     j["layer_type"] = to_snake_case(getLayerType());
     j["aggregation"] = getAggregation();
-    if (raggedValues.has_value())
-        j["ragged_values"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedValues);
-    else
-        j["values"] = getValues().architectureJson();
+    j["values"] = getValues().architectureJson();
+    // Ragged: the values lie on their row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedValues);
     j["metric"] = metricTensor.architectureJson();
     return j;
 }
@@ -33,10 +32,12 @@ void ApiName::deserialize(const json& j, Network* network) {                    
         throw runtime_error("Layer type mismatch in " #ApiName "::deserialize: " + j.at("layer_type").get<std::string>()); \
                                                                                                                       \
     ApiName metric;                                                                                                   \
-    if (j.contains("ragged_values")) {                                                                               \
+    const std::optional<Tensor> partition = SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, #ApiName); \
+    if (partition.has_value()) {                                                                                      \
         if (!(RaggedSupported))                                                                                       \
             throw runtime_error("Serialized " #ApiName " does not support ragged values.");                       \
-        RaggedTensor values = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_values"), network, #ApiName); \
+        RaggedTensor values =                                                                                         \
+            SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("values"), *partition, network, #ApiName);    \
         ThorImplementation::ReductionMetricDType::validateValueDType(                                                 \
             #ApiName, "values", values.getValuesDataType());                                                        \
         metric.raggedValues = values;                                                                                 \
@@ -92,14 +93,11 @@ json WeightedMean::architectureJson() const {
     j["version"] = getLayerVersion();
     j["layer_type"] = "weighted_mean";
     j["aggregation"] = getAggregation();
-    if (getUseRagged()) {
-        THOR_THROW_IF_FALSE(raggedValues.has_value() && raggedWeights.has_value());
-        j["ragged_values"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedValues);
-        j["ragged_weights"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedWeights);
-    } else {
-        j["values"] = getValues().architectureJson();
-        j["weights"] = getWeights().architectureJson();
-    }
+    THOR_THROW_IF_FALSE(!getUseRagged() || (raggedValues.has_value() && raggedWeights.has_value()));
+    j["values"] = getValues().architectureJson();
+    j["weights"] = getWeights().architectureJson();
+    // Ragged: the values and the weights lie on the values' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedValues);
     j["metric"] = metricTensor.architectureJson();
     return j;
 }
@@ -112,17 +110,14 @@ void WeightedMean::deserialize(const json& j, Network* network) {
     if (j.at("aggregation").get<MetricAggregation>() != MetricAggregation::RATIO)
         throw runtime_error("Serialized WeightedMean must use RATIO aggregation.");
 
-    const bool hasRaggedValues = j.contains("ragged_values");
-    const bool hasRaggedWeights = j.contains("ragged_weights");
-    if (hasRaggedValues != hasRaggedWeights)
-        throw runtime_error("Serialized WeightedMean ragged values and weights must both be present.");
-    if (hasRaggedValues && (j.contains("values") || j.contains("weights")))
-        throw runtime_error("Serialized WeightedMean cannot mix dense and ragged inputs.");
+    const std::optional<Tensor> partition = SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "WeightedMean");
 
     WeightedMean metric;
-    if (hasRaggedValues) {
-        RaggedTensor values = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_values"), network, "WeightedMean");
-        RaggedTensor weights = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_weights"), network, "WeightedMean");
+    if (partition.has_value()) {
+        RaggedTensor values =
+            SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("values"), *partition, network, "WeightedMean");
+        RaggedTensor weights =
+            SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("weights"), *partition, network, "WeightedMean");
         ThorImplementation::ReductionMetricDType::validateValueDType(
             "WeightedMean", "values", values.getValuesDataType());
         ThorImplementation::ReductionMetricDType::validateValueDType(

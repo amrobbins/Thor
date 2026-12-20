@@ -225,6 +225,7 @@ void bind_convolution_1d(nb::module_ &m) {
         });
     convolution_1d.def("get_use_ragged", &Convolution1d::getUseRagged);
     convolution_1d.def("get_uses_direct_kernel", &Convolution1d::usesDirectKernel);
+    convolution_1d.def("get_contests_direct_kernel", &Convolution1d::contestsDirectKernel);
     convolution_1d.def("get_uses_mixing_gemm", &Convolution1d::usesMixingGemm);
     convolution_1d.def("get_compute_data_type", &Convolution1d::getComputeDataType);
 
@@ -262,7 +263,13 @@ void bind_convolution_1d(nb::module_ &m) {
         ``[ci, k * num_output_channels + co]``). A dense layer's weights are channels
         last, ``[num_output_channels, filter_width, input_channels / groups]``; a ragged
         depthwise layer's are ``[channels, 1, filter_width]``.
-        Other convolutions run on cuDNN.
+        The other dense convolutions Thor's kernels hold (groups of up to 16 input and
+        16 output channels, a dense convolution of that few among them, and the
+        depthwise ones not named above) run each direction on whichever of those
+        kernels and cuDNN is the faster on the layer's own shapes, timed once when the
+        layer is placed (``get_contests_direct_kernel()``): a training layer may run
+        cuDNN's forward with the kernels' backward. Every other convolution runs on
+        cuDNN.
         ``compute_data_type=thor.DataType.fp32`` requests strict FP32 convolution
         math. ``thor.DataType.tf32`` explicitly permits TensorFloat-32 execution
         for FP32 input, weight, and output storage.

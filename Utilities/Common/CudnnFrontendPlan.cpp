@@ -1,6 +1,6 @@
 #include "Utilities/Common/CudnnFrontendPlan.h"
 
-#include <cudnn_frontend.h>
+#include "Utilities/Common/CudnnFrontendInclude.h"
 
 #include <algorithm>
 #include <sstream>

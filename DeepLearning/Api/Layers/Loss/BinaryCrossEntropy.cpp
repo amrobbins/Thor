@@ -98,9 +98,9 @@ json BinaryCrossEntropy::architectureJson() const {
         json j = Loss::architectureJson();
         j["layer_type"] = "binary_cross_entropy";
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
+        // Ragged: the predictions, the labels and the raw loss (loss_shaper_input_tensor) lie on the predictions'
+        // row partition.
+        SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
         return j;
     }
 
@@ -121,6 +121,7 @@ json BinaryCrossEntropy::architectureJson() const {
     j["loss_tensor"] = lossTensor.architectureJson();
 
     ThorImplementation::addLossWeightToJson(j, lossWeight);
+    j["use_ragged"] = false;
     return j;
 }
 
@@ -130,9 +131,10 @@ void BinaryCrossEntropy::deserialize(const json &j, Network *network) {
     if (j.at("layer_type").get<std::string>() != "binary_cross_entropy")
         throw runtime_error("Layer type mismatch in BinaryCrossEntropy::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "BinaryCrossEntropy");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "BinaryCrossEntropy");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "BinaryCrossEntropy")) {
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "BinaryCrossEntropy");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "BinaryCrossEntropy");
         BinaryCrossEntropy::Builder builder;
         builder.network(*network).predictions(predictions).labels(labels).lossDataType(j.at("loss_data_type").get<DataType>());
         builder.lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));

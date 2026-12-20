@@ -1,4 +1,5 @@
 #include "DeepLearning/Api/Layers/Activations/BilinearGlu.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "DeepLearning/Api/Layers/Activations/Geglu.h"
 #include "DeepLearning/Api/Layers/Activations/Glu.h"
 #include "DeepLearning/Api/Layers/Activations/Reglu.h"
@@ -69,8 +70,7 @@ void expectRaggedGatedActivationBuilds(const string& expectedLayerType) {
 
     const auto json = activation->architectureJson();
     EXPECT_TRUE(json.at("use_ragged").template get<bool>());
-    EXPECT_EQ(json.at("ragged_feature_output").at("offsets").at("id").template get<uint64_t>(),
-              json.at("ragged_feature_input").at("offsets").at("id").template get<uint64_t>());
+    EXPECT_EQ(json.at("row_partition").at("id").template get<uint64_t>(), featureInput.getRowPartitionToken().getId());
 }
 
 template <typename ActivationT>
@@ -131,7 +131,7 @@ TEST(GatedLinearUnits, RaggedSwigluSplitGateAndProductRemainOneExpressionStage) 
     ThorImplementation::resolveOutputsDTypesInPlace(
         physicalOutputs, {DataType::FP32, DataType::UINT32});
     const vector<ThorImplementation::PhysicalExecutionStage> stages =
-        ThorImplementation::EquationCompiler::splitAtReductionBoundaries(physicalOutputs);
+        ThorImplementation::planStagesForTest(physicalOutputs);
     ASSERT_EQ(stages.size(), 1u);
 }
 

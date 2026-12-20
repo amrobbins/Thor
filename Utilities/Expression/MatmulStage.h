@@ -50,16 +50,10 @@ struct CompiledMatmul : public CompiledStagePayload {
     const DataType aux_dtype;
     const DataType output_dtype;
     const DataType compute_dtype;
-    const MatmulEpilogue epilogue;
-    const MatmulBackwardEpilogue backward_epilogue;
-    const uint32_t epilogue_aux_input_slot;
-    const bool forward_epilogue_aux;
     const MatmulPackedRowBinding packed_row_binding;
     const uint64_t packed_row_capacity;
     const uint32_t ragged_offsets_input_slot;
     const uint64_t ragged_batch_size;
-    const std::optional<DataType> epilogue_aux_dtype;
-    const std::optional<DataType> bgrad_output_dtype;
     // ExprNode::matmul_column_groups: 1, or the groups of a packed-row MATMUL by column group.
     const uint32_t column_groups;
 
@@ -84,17 +78,10 @@ struct CompiledMatmul : public CompiledStagePayload {
                    DataType aux_dtype,
                    DataType output_dtype,
                    std::optional<DataType> compute_dtype,
-                   MatmulEpilogue epilogue = MatmulEpilogue::Default,
-                   MatmulBackwardEpilogue backward_epilogue = MatmulBackwardEpilogue::Default,
-                   uint32_t epilogue_aux_input_slot = UINT32_MAX,
                    MatmulPackedRowBinding packed_row_binding = MatmulPackedRowBinding::None,
                    uint64_t packed_row_capacity = 0,
                    uint32_t ragged_offsets_input_slot = UINT32_MAX,
                    uint64_t ragged_batch_size = 0,
-                   std::optional<DataType> epilogue_aux_dtype = std::nullopt,
-                   std::optional<DataType> bgrad_output_dtype = std::nullopt,
-                   // Keep newly-added optional arguments at the end: tests and downstream code use this constructor positionally.
-                   bool forward_epilogue_aux = false,
                    uint32_t column_groups = 1)
         : op(op),
           transpose_lhs(transpose_lhs),
@@ -110,16 +97,10 @@ struct CompiledMatmul : public CompiledStagePayload {
           aux_dtype(aux_dtype),
           output_dtype(output_dtype),
           compute_dtype(compute_dtype.has_value() ? compute_dtype.value() : output_dtype),
-          epilogue(epilogue),
-          backward_epilogue(backward_epilogue),
-          epilogue_aux_input_slot(epilogue_aux_input_slot),
-          forward_epilogue_aux(forward_epilogue_aux),
           packed_row_binding(packed_row_binding),
           packed_row_capacity(packed_row_capacity),
           ragged_offsets_input_slot(ragged_offsets_input_slot),
           ragged_batch_size(ragged_batch_size),
-          epilogue_aux_dtype(epilogue_aux_dtype),
-          bgrad_output_dtype(bgrad_output_dtype),
           column_groups(column_groups) {}
 
     [[nodiscard]] DataType stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const override;
@@ -151,10 +132,6 @@ struct MatmulCacheKey {
     const bool transpose_c;
     const CublasStridedBatchConfig batch_config;
     const bool bias_epilogue;
-    const MatmulEpilogue epilogue;
-    const MatmulBackwardEpilogue backward_epilogue;
-    const bool forward_epilogue_aux;
-    const bool bgrad_epilogue;
     const DataType a_dtype;
     const DataType b_dtype;
     const DataType c_dtype;
@@ -178,10 +155,6 @@ struct MatmulCacheKey {
                    bool transpose_c,
                    CublasStridedBatchConfig batch_config,
                    bool bias_epilogue,
-                   MatmulEpilogue epilogue,
-                   MatmulBackwardEpilogue backward_epilogue,
-                   bool forward_epilogue_aux,
-                   bool bgrad_epilogue,
                    DataType a_dtype,
                    DataType b_dtype,
                    DataType c_dtype,
@@ -202,10 +175,6 @@ struct MatmulCacheKey {
           transpose_c(transpose_c),
           batch_config(batch_config),
           bias_epilogue(bias_epilogue),
-          epilogue(epilogue),
-          backward_epilogue(backward_epilogue),
-          forward_epilogue_aux(forward_epilogue_aux),
-          bgrad_epilogue(bgrad_epilogue),
           a_dtype(a_dtype),
           b_dtype(b_dtype),
           c_dtype(c_dtype),
@@ -247,8 +216,6 @@ class StampedMatmul final : public StampedStage {
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 
     Tensor getOutputTensor() const { return output; }
-    std::optional<Tensor> getEpilogueAuxTensor() const { return epilogue_aux; }
-    std::optional<Tensor> getBiasGradientTensor() const { return bgrad_output; }
 
     // lhs / rhs: whole tensors (which convert) or, for a plain cuBLASLt MATMUL, strided spans of them.
     StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
@@ -265,12 +232,7 @@ class StampedMatmul final : public StampedStage {
                   std::optional<std::string> beta_runtime_name,
                   std::optional<Tensor> alpha_device_scratch,
                   std::optional<Tensor> beta_device_scratch,
-                  std::optional<Tensor> alpha_host_scratch,
-                  std::optional<Tensor> beta_host_scratch,
-                  std::optional<Tensor> epilogue_aux = std::nullopt,
-                  std::optional<Tensor> bgrad_output = std::nullopt,
                   std::optional<Tensor> row_partition_offsets = std::nullopt,
-                  bool packed_tails_prepared_externally = false,
                   const std::optional<MatmulOperands>& group = std::nullopt);
 
     [[nodiscard]] std::optional<std::string> alphaRuntimeName() const { return alpha_runtime_name; }
@@ -295,11 +257,14 @@ class StampedMatmul final : public StampedStage {
 
     [[nodiscard]] StampedMatmulKernelDiagnostic kernelDiagnostic() const;
     [[nodiscard]] std::optional<PackedRowConsumerDiagnostic> packedRowConsumerDiagnostic() const;
+    // The GEMM (shape, transposes, dtypes, the kernel the contest picked) and its operands as cuBLASLt is given them.
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
    private:
     friend struct detail::ConditionalGraphCaptureAccess;
 
     void runOnConditionalGraphCapture(Stream& run_stream) const;
+    void launch(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars, bool conditional_graph_capture) const;
     const std::shared_ptr<CompiledMatmul> compiled_matmul;
     const std::unique_ptr<BuiltMatmul> built_matmul;
     const Tensor lhs;
@@ -313,20 +278,17 @@ class StampedMatmul final : public StampedStage {
     const TensorSpan rhs_operand;
     const TensorSpan output_operand;
     const TensorSpan c_operand;
-    const std::optional<Tensor> epilogue_aux;
-    const std::optional<Tensor> bgrad_output;
     const std::optional<Tensor> row_partition_offsets;
-    const bool packed_tails_prepared_externally;
     Stream stream;
     const StageScratch workspace;
     const std::optional<RuntimeInputValue> alpha_input;
     const std::optional<RuntimeInputValue> beta_input;
     const std::optional<std::string> alpha_runtime_name;
     const std::optional<std::string> beta_runtime_name;
+    // One FP32 device value each, for a GEMM that takes its scales from the device: a scaled or converted tensor scale,
+    // a host value joining a device one, or (in a conditional graph) a host runtime scalar the conditional writes.
     const std::optional<Tensor> alpha_device_scratch;
     const std::optional<Tensor> beta_device_scratch;
-    const std::optional<Tensor> alpha_host_scratch;
-    const std::optional<Tensor> beta_host_scratch;
 };
 
 // A plain MATMUL whose matrices are a row by a column (M = N = 1), stamped as Thor's batched dot product
@@ -382,10 +344,6 @@ struct hash<ThorImplementation::MatmulCacheKey> {
         hashCombine(h, hash<int64_t>{}(k.batch_config.strideC));
         hashCombine(h, hash<int64_t>{}(k.batch_config.strideD));
         hashCombine(h, hash<bool>{}(k.bias_epilogue));
-        hashCombine(h, hash<int>{}(static_cast<int>(k.epilogue)));
-        hashCombine(h, hash<int>{}(static_cast<int>(k.backward_epilogue)));
-        hashCombine(h, hash<bool>{}(k.forward_epilogue_aux));
-        hashCombine(h, hash<bool>{}(k.bgrad_epilogue));
         hashCombine(h, hash<ThorImplementation::DataType>{}(k.a_dtype));
         hashCombine(h, hash<ThorImplementation::DataType>{}(k.b_dtype));
         hashCombine(h, hash<ThorImplementation::DataType>{}(k.c_dtype));

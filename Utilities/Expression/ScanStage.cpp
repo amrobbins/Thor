@@ -369,9 +369,8 @@ void FusedEquation::StampContext::stampScanStage(const CompiledExecutionStage& s
             output_dims = requested_it->second;
         }
 
-        auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-        if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-            return preallocated_it->second;
+        if (const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims); preallocated.has_value()) {
+            return preallocated.value();
         }
         TensorDescriptor outputDescriptor(stage.outputDType(output_idx), output_dims);
         return Tensor(inputTensor.getPlacement(), outputDescriptor);
@@ -448,10 +447,10 @@ void FusedEquation::StampContext::stampScanMinMaxBackwardStage(const CompiledExe
     }
     const CompiledStageOutput& stageOutput = stage.outputs[0];
     const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
+    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
     Tensor outputTensor;
-    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-        outputTensor = preallocated_it->second;
+    if (preallocated.has_value()) {
+        outputTensor = preallocated.value();
     } else {
         TensorDescriptor outputDescriptor(stage.scan_minmax_backward->output_dtype, output_dims);
         outputTensor = Tensor(inputTensor.getPlacement(), outputDescriptor);

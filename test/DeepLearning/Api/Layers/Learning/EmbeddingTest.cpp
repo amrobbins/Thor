@@ -9,6 +9,7 @@
 #include "DeepLearning/Implementation/Layers/NeuralNetwork/Embedding.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Loss/RaggedCustomLoss.h"
+#include "DeepLearning/Api/Optimizers/Muon.h"
 #include "DeepLearning/Api/Optimizers/Sgd.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "Utilities/Expression/Expression.h"
@@ -102,10 +103,10 @@ TEST(EmbeddingApi, RaggedBuildPreservesPartitionAndUsesPackedCapacityMemoryAccou
     const json architecture = embedding.architectureJson();
     EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    ASSERT_EQ(architecture.at("ragged_inputs").size(), 1u);
-    ASSERT_EQ(architecture.at("ragged_outputs").size(), 1u);
-    EXPECT_EQ(architecture.at("ragged_inputs").at(0).at("offsets").at("id").get<uint64_t>(),
-              architecture.at("ragged_outputs").at(0).at("offsets").at("id").get<uint64_t>());
+    EXPECT_FALSE(architecture.contains("ragged_inputs"));
+    EXPECT_FALSE(architecture.contains("ragged_outputs"));
+    EXPECT_EQ(architecture.at("row_partitions"), json::array({input.getRowPartitionToken().architectureJson()}));
+    EXPECT_EQ(architecture.at("application_row_partitions"), json::array({0}));
 }
 
 
@@ -208,6 +209,42 @@ TEST(EmbeddingApi, RaggedMultipleApplicationsPlaceWithIndependentCanonicalPartit
         ASSERT_NO_THROW(placed = network.place(placementB, /*inferenceOnly=*/true));
         ASSERT_NE(placed, nullptr);
     }
+}
+
+// Applications on one partition share its one record; each application names its partition by index.
+TEST(EmbeddingApi, RaggedApplicationRowPartitionsWriteEachPartitionOnce) {
+    Network network("ragged_embedding_application_row_partitions");
+    const RaggedTensor a = RaggedNetworkInput::Builder().network(network).name("a").valuesDataType(DataType::UINT32)
+        .offsetsDataType(DataType::UINT32).trailingDimensions({}).maxValuesPerRow(4).build();
+    const RaggedTensor b = RaggedNetworkInput::Builder().network(network).name("b").valuesDataType(DataType::UINT32)
+        .offsetsDataType(DataType::UINT32).trailingDimensions({}).maxValuesPerRow(4).build();
+    const RaggedTensor c = RaggedNetworkInput::Builder().network(network).name("c").valuesDataType(DataType::UINT32)
+        .trailingDimensions({}).partition(a).build();
+    ASSERT_TRUE(c.sharesPartitionWith(a));
+    ASSERT_FALSE(b.sharesPartitionWith(a));
+    const Embedding embedding = Embedding::Builder().network(network).featureInput(a).featureInput(b).featureInput(c)
+        .vocabularySize(16).embeddingDim(4).weightsDataType(DataType::FP32).build();
+
+    const json record = embedding.architectureJson();
+    EXPECT_EQ(record.at("row_partitions"),
+              json::array({a.getRowPartitionToken().architectureJson(), b.getRowPartitionToken().architectureJson()}));
+    EXPECT_EQ(record.at("application_row_partitions"), json::array({0, 1, 0}));
+
+    std::shared_ptr<thor_file::TarReader> reader;
+    ASSERT_NO_THROW(Embedding::deserialize(reader, record, &network));
+    auto restored = dynamic_pointer_cast<Embedding>(network.getLayer(network.getNumLayers() - 1));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_TRUE(restored->getRaggedFeatureOutput(0)->sharesPartitionWith(a));
+    EXPECT_TRUE(restored->getRaggedFeatureOutput(1)->sharesPartitionWith(b));
+    EXPECT_TRUE(restored->getRaggedFeatureOutput(2)->sharesPartitionWith(a));
+
+    auto rejected = [&](const json& corrupt) { EXPECT_ANY_THROW(Embedding::deserialize(reader, corrupt, &network)); };
+    json bad = record; bad["application_row_partitions"] = json::array({1, 0, 1}); rejected(bad);  // not first-use order
+    bad = record; bad["application_row_partitions"] = json::array({0, 0, 0}); rejected(bad);  // b's partition unused
+    bad = record; bad["application_row_partitions"] = json::array({0, 1, 2}); rejected(bad);  // out of range
+    bad = record; bad["application_row_partitions"] = json::array({0, 1}); rejected(bad);
+    bad = record; bad["application_row_partitions"][2] = -1; rejected(bad);
+    bad = record; bad["row_partitions"][1] = record.at("row_partitions").at(0); rejected(bad);  // listed twice
 }
 
 TEST(EmbeddingApi, RaggedArchitectureSaveLoadPreservesCapacityAndPartitionMetadata) {
@@ -324,31 +361,31 @@ TEST(RaggedEmbedding, SemanticGeometryMemoryAndStrictReferences) {
     EXPECT_ANY_THROW((void)embedding.getOutputTensorBytes(0));
     const json record = embedding.architectureJson();
     EXPECT_EQ(record.at("version"), "1.0.0");
-    for (const char* key : {"ragged_inputs", "ragged_outputs"}) {
-        const json& r = record.at(key).at(0);
-        EXPECT_FALSE(r.contains("geometry_mode"));
-        EXPECT_FALSE(r.contains("batch_size"));
-        EXPECT_FALSE(r.contains("max_total_values"));
-        EXPECT_EQ(r.at("offsets").at("dimensions"), (vector<uint64_t>{1}));
-    }
+    // Each tensor once, and the application's row partition once.
+    EXPECT_FALSE(record.contains("ragged_inputs"));
+    EXPECT_FALSE(record.contains("ragged_outputs"));
+    EXPECT_EQ(record.at("row_partitions"), json::array({input.getRowPartitionToken().architectureJson()}));
+    EXPECT_EQ(record.at("application_row_partitions"), json::array({0}));
     std::shared_ptr<thor_file::TarReader> reader;
     auto rejected = [&](const json& corrupt) { EXPECT_ANY_THROW(Embedding::deserialize(reader, corrupt, &network)); };
     ASSERT_NO_THROW(Embedding::deserialize(reader, record, &network));
     json bad = record; bad["version"] = "1.1.0"; rejected(bad);
-    // Only the 1.0.0 ragged reference is read; the obsolete geometry_mode marker is not.
-    bad = record; bad["ragged_inputs"][0]["geometry_mode"] = "placement_neutral"; rejected(bad);
+    bad = record; bad["row_partitions"][0]["dimensions"] = vector<uint64_t>{2}; rejected(bad);
     bad = record; bad.erase("sparse_gradients"); rejected(bad);
     bad = record; bad.erase("padding_index"); rejected(bad);
     bad = record; bad["max_total_values"] = 28; rejected(bad);
-    bad = record; bad["ragged_inputs"][0]["batch_size"] = 7; rejected(bad);
-    bad = record; bad["ragged_outputs"][0]["max_total_values"] = 28; rejected(bad);
-    bad = record; bad["ragged_inputs"][0]["values"]["data_type"] = DataType::UINT16; rejected(bad);
-    bad = record; bad["ragged_inputs"][0]["values"]["dimensions"] = vector<uint64_t>{7}; rejected(bad);
-    bad = record; bad["ragged_inputs"][0]["offsets"]["id"] = input.getValues().getOriginalId(); rejected(bad);
-    bad = record; bad["ragged_outputs"][0]["offsets"]["id"] = input.getValues().getOriginalId(); rejected(bad);
-    bad = record; bad["ragged_outputs"][0]["values"]["data_type"] = DataType::FP16; rejected(bad);
-    bad = record; bad["ragged_outputs"][0]["values"]["dimensions"] = vector<uint64_t>{4,4}; rejected(bad);
-    bad = record; bad["ragged_outputs"][0]["max_values_per_row"] = 8; rejected(bad);
+    bad = record; bad["row_partitions"][0]["batch_size"] = 7; rejected(bad);
+    bad = record; bad["row_partitions"][0]["id"] = input.getValues().getOriginalId(); rejected(bad);
+    bad = record; bad.erase("row_partitions"); rejected(bad);
+    bad = record; bad["application_row_partitions"] = json::array({1}); rejected(bad);
+    bad = record; bad["application_row_partitions"] = json::array({0, 0}); rejected(bad);
+    bad = record; bad["row_partitions"].push_back(record.at("row_partitions").at(0)); rejected(bad);
+    bad = record; bad["inputs"][0]["data_type"] = DataType::UINT16; rejected(bad);
+    bad = record; bad["inputs"][0]["dimensions"] = vector<uint64_t>{7}; rejected(bad);
+    bad = record; bad["outputs"][0]["data_type"] = DataType::FP16; rejected(bad);
+    bad = record; bad["outputs"][0]["dimensions"] = vector<uint64_t>{8, 3}; rejected(bad);  // not the input's M
+    bad = record; bad["outputs"][0]["id"] = input.getValues().getOriginalId(); rejected(bad);
+    bad = record; bad["use_ragged"] = false; rejected(bad);
     bad = record; bad["outputs"][0]["dimensions"] = vector<uint64_t>{4, 4}; rejected(bad);
     bad = record; bad["inputs"][0]["dimensions"] = vector<uint64_t>{9}; rejected(bad);
     bad = record; bad["parameters"]["weights"]["shape"] = vector<uint64_t>{16, 4}; rejected(bad);
@@ -520,4 +557,35 @@ TEST(RaggedEmbedding, SavedTrainingBackpropagatesSparseWeightsWithoutPaddingOrIn
         EXPECT_EQ(network.architectureJson(), before);
     }
     filesystem::remove_all(archive);
+}
+
+TEST(EmbeddingApi, DefaultMuonGivesTheTableAFallbackOnlyCopy) {
+    Network network("embedding_default_muon");
+    RaggedTensor input = RaggedNetworkInput::Builder()
+                             .network(network)
+                             .name("tokens")
+                             .valuesDataType(DataType::UINT32)
+                             .offsetsDataType(DataType::UINT64)
+                             .trailingDimensions({})
+                             .maxValuesPerRow(7)
+                             .build();
+    (void)Embedding::Builder().network(network).featureInput(input).vocabularySize(32).embeddingDim(5).weightsDataType(DataType::FP32).build();
+
+    shared_ptr<Embedding> embedding = findOnlyLayerOfType<Embedding>(network);
+    ASSERT_NE(embedding, nullptr);
+    shared_ptr<Muon> muon = Muon::Builder().build();
+    embedding->attachDefaultOptimizer(muon);
+
+    uint32_t numWithOptimizer = 0;
+    for (const shared_ptr<ParameterSpecification>& parameter : embedding->getParameters()) {
+        if (parameter == nullptr || !parameter->hasOptimizer())
+            continue;
+        ++numWithOptimizer;
+        shared_ptr<Muon> attached = dynamic_pointer_cast<Muon>(parameter->getOptimizer());
+        ASSERT_NE(attached, nullptr);
+        EXPECT_TRUE(attached->isFallbackOnly());
+    }
+    EXPECT_GT(numWithOptimizer, 0u);
+    // The network's default itself is unchanged.
+    EXPECT_FALSE(muon->isFallbackOnly());
 }

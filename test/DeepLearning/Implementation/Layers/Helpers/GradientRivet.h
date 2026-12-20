@@ -17,7 +17,12 @@ class GradientRivet : public Layer {
         return featureOutput;
     }
 
-    virtual void replaceErrorInput(std::optional<Tensor> oldErrorInput, std::optional<Tensor> newErrorInput) {}
+    // Keeps its gradient path (a prune, to no tensor, is ignored: that is the rivet's purpose), but follows a swap of its
+    // error tensor for another (gradient sharing, the backward tensor pool): it reads whatever its downstream writes.
+    virtual void replaceErrorInput(std::optional<Tensor> oldErrorInput, std::optional<Tensor> newErrorInput) {
+        if (oldErrorInput.has_value() && newErrorInput.has_value() && errorInput.has_value() && errorInput.value() == oldErrorInput.value())
+            errorInput = newErrorInput;
+    }
 
     virtual void connectToNextLayer(Layer *nextLayer, int driverConnectionType = 0, int loaderConnectionType = 0) {
         assert(!compiled);

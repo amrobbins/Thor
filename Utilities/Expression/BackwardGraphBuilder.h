@@ -54,6 +54,7 @@ inline bool isSavedForwardBooleanOutputOp(ExprOp op) {
 // Dropout is recomputable: its mask is a function of the seed and sequence the forward read, which stay as they were
 // until the next forward (DropOutRuntimeState), and its own gradient regenerates the same mask anyway.
 inline bool isRecomputableElementwiseOp(ExprOp op) {
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::DROPOUT:
         case ExprOp::ADD:
@@ -108,12 +109,94 @@ inline bool isRecomputableElementwiseOp(ExprOp op) {
         case ExprOp::SQRT:
         case ExprOp::TANH:
         case ExprOp::NORMCDF:
+        case ExprOp::SIGMOID:
         case ExprOp::MIN:
         case ExprOp::MAX:
             return true;
-        default:
+        case ExprOp::INPUT:
+        case ExprOp::RUNTIME_SCALAR:
+        case ExprOp::TENSOR_RUNTIME_SCALAR:
+        case ExprOp::SCALAR_FP:
+        case ExprOp::ROPE:
+        case ExprOp::SOFTMAX:
+        case ExprOp::FILL:
+        case ExprOp::RESHAPE:
+        case ExprOp::STRIDED_VIEW:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::SQUEEZE:
+        case ExprOp::TRANSPOSE:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::MIN_GRAD_LEFT:
+        case ExprOp::MIN_GRAD_RIGHT:
+        case ExprOp::MAX_GRAD_LEFT:
+        case ExprOp::MAX_GRAD_RIGHT:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::RAGGED_VALUEWISE_EXTENT:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::BROADCAST_TO:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             return false;
     }
+    throwExprOpOutsideEnum(op, "isRecomputableElementwiseOp");
 }
 
 inline bool isNonExecutingAliasOp(ExprOp op) {
@@ -121,9 +204,9 @@ inline bool isNonExecutingAliasOp(ExprOp op) {
            op == ExprOp::SQUEEZE;
 }
 
+// Values backward can have without the forward: inputs and constants (a FILL is a constant too).
 inline bool isFreeForwardRootOp(ExprOp op) {
-    return op == ExprOp::INPUT || op == ExprOp::RUNTIME_SCALAR || op == ExprOp::TENSOR_RUNTIME_SCALAR ||
-           op == ExprOp::SCALAR_FP;
+    return isInputOp(op) || op == ExprOp::SCALAR_FP || op == ExprOp::FILL;
 }
 
 inline std::optional<DataType> savedForwardValueDType(const ExprNode& source) {
@@ -366,28 +449,7 @@ class BackwardGraphBuilder {
                 return;
             }
 
-            auto visit_parent = [&](uint32_t parent) {
-                if (parent != UINT32_MAX) visit(parent);
-            };
-            visit_parent(n.lhs);
-            visit_parent(n.rhs);
-            visit_parent(n.aux);
-            visit_parent(n.alpha_node);
-            visit_parent(n.beta_node);
-            visit_parent(n.matmul_epilogue_aux);
-            visit_parent(n.rope_effective_sequence_length_node);
-            visit_parent(n.rope_position_ids_node);
-            visit_parent(n.attention_seq_len_q_node);
-            visit_parent(n.attention_seq_len_kv_node);
-            visit_parent(n.attention_ragged_offset_q_node);
-            visit_parent(n.attention_ragged_offset_kv_node);
-            visit_parent(n.attention_page_table_k_node);
-            visit_parent(n.attention_page_table_v_node);
-            visit_parent(n.attention_dropout_seed_node);
-            visit_parent(n.attention_dropout_offset_node);
-            if (n.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-                for (uint32_t parent : n.cuda_kernel_input_nodes) visit_parent(parent);
-            }
+            forEachNodeOperand(n, visit);
         };
 
         visit(root);
@@ -400,6 +462,7 @@ class BackwardGraphBuilder {
         }
 
         const ExprNode& n = grad_expr.nodes.at(node_idx);
+        // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
         switch (n.op) {
             case ExprOp::SCALAR_FP:
                 return std::vector<uint64_t>{};
@@ -479,9 +542,126 @@ class BackwardGraphBuilder {
                 }
                 return out_dims;
             }
-            default:
+            case ExprOp::INPUT:
+            case ExprOp::RUNTIME_SCALAR:
+            case ExprOp::TENSOR_RUNTIME_SCALAR:
+            case ExprOp::MUL:
+            case ExprOp::DIV:
+            case ExprOp::POW:
+            case ExprOp::EQUAL:
+            case ExprOp::NOT_EQUAL:
+            case ExprOp::LESS:
+            case ExprOp::LESS_EQUAL:
+            case ExprOp::GREATER:
+            case ExprOp::GREATER_EQUAL:
+            case ExprOp::LOGICAL_AND:
+            case ExprOp::LOGICAL_OR:
+            case ExprOp::LOGICAL_NOT:
+            case ExprOp::WHERE:
+            case ExprOp::ABS:
+            case ExprOp::CEIL:
+            case ExprOp::FLOOR:
+            case ExprOp::ROUND:
+            case ExprOp::TRUNC:
+            case ExprOp::SIN:
+            case ExprOp::COS:
+            case ExprOp::TAN:
+            case ExprOp::ASIN:
+            case ExprOp::ACOS:
+            case ExprOp::ATAN:
+            case ExprOp::SINH:
+            case ExprOp::COSH:
+            case ExprOp::ASINH:
+            case ExprOp::ACOSH:
+            case ExprOp::ATANH:
+            case ExprOp::ERF:
+            case ExprOp::ERFC:
+            case ExprOp::ERFCX:
+            case ExprOp::ERFINV:
+            case ExprOp::ERFCINV:
+            case ExprOp::TGAMMA:
+            case ExprOp::LGAMMA:
+            case ExprOp::DIGAMMA:
+            case ExprOp::EXP:
+            case ExprOp::EXPM1:
+            case ExprOp::EXP2:
+            case ExprOp::EXP10:
+            case ExprOp::LN:
+            case ExprOp::LOG1P:
+            case ExprOp::LOG2:
+            case ExprOp::LOG10:
+            case ExprOp::SQRT:
+            case ExprOp::TANH:
+            case ExprOp::NORMCDF:
+            case ExprOp::SIGMOID:
+            case ExprOp::ROPE:
+            case ExprOp::SOFTMAX:
+            case ExprOp::UNSQUEEZE:
+            case ExprOp::SQUEEZE:
+            case ExprOp::TRANSPOSE:
+            case ExprOp::TAKE_ALONG_AXIS:
+            case ExprOp::MIN:
+            case ExprOp::MAX:
+            case ExprOp::MIN_GRAD_LEFT:
+            case ExprOp::MIN_GRAD_RIGHT:
+            case ExprOp::MAX_GRAD_LEFT:
+            case ExprOp::MAX_GRAD_RIGHT:
+            case ExprOp::MATMUL:
+            case ExprOp::GEMM:
+            case ExprOp::CONV2D:
+            case ExprOp::CONV2D_BACKWARD_DATA:
+            case ExprOp::CONV2D_BACKWARD_FILTER:
+            case ExprOp::CONV3D:
+            case ExprOp::CONV3D_BACKWARD_DATA:
+            case ExprOp::CONV3D_BACKWARD_FILTER:
+            case ExprOp::REDUCE_SUM:
+            case ExprOp::REDUCE_PROD:
+            case ExprOp::REDUCE_MIN:
+            case ExprOp::REDUCE_MAX:
+            case ExprOp::REDUCE_ARGMIN:
+            case ExprOp::REDUCE_ARGMAX:
+            case ExprOp::REDUCE_MIN_BACKWARD:
+            case ExprOp::REDUCE_MAX_BACKWARD:
+            case ExprOp::SCAN_MIN_BACKWARD:
+            case ExprOp::SCAN_MAX_BACKWARD:
+            case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+            case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+            case ExprOp::REDUCE_AVG:
+            case ExprOp::REDUCE_NORM1:
+            case ExprOp::REDUCE_NORM2:
+            case ExprOp::RMSNORM:
+            case ExprOp::LAYERNORM:
+            case ExprOp::RMSNORM_BACKWARD_X:
+            case ExprOp::RMSNORM_BACKWARD_SCALE:
+            case ExprOp::ATTENTION:
+            case ExprOp::ATTENTION_BACKWARD_Q:
+            case ExprOp::ATTENTION_BACKWARD_K:
+            case ExprOp::ATTENTION_BACKWARD_V:
+            case ExprOp::ATTENTION_BACKWARD_BIAS:
+            case ExprOp::EMBEDDING_LOOKUP:
+            case ExprOp::CUDA_KERNEL_OUTPUT:
+            case ExprOp::REDUCE_SUM_SQUARES:
+            case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+            case ExprOp::LAYERNORM_BACKWARD_X:
+            case ExprOp::LAYERNORM_BACKWARD_SCALE:
+            case ExprOp::LAYERNORM_BACKWARD_BIAS:
+            case ExprOp::STOCHASTIC_ROUND_BF16:
+            case ExprOp::STOCHASTIC_ROUND_FP16:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+            case ExprOp::DIRECT_CONV1D:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+            case ExprOp::DROPOUT:
+            case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+            case ExprOp::DIRECT_CONVND:
+            case ExprOp::DIRECT_CONVND_BACKWARD_X:
+            case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
                 return std::nullopt;
         }
+        throwExprOpOutsideEnum(n.op, "tryInferKnownGradientDims");
     }
 
     bool tryGetScalarConstant(uint32_t node_idx, double& value) const {
@@ -501,6 +681,7 @@ class BackwardGraphBuilder {
             throw std::runtime_error("BackwardGraphBuilder constant-like query node index out of range.");
         }
         const ExprNode& node = grad_expr.nodes[node_idx];
+        // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
         switch (node.op) {
             case ExprOp::SCALAR_FP:
                 value = node.scalar_fp;
@@ -515,7 +696,7 @@ class BackwardGraphBuilder {
                 if (!tryGetConstantLike(node.lhs, value, lhs_dims)) {
                     return false;
                 }
-                dims = inferTransposeOutputDims(lhs_dims);
+                dims = inferTransposeOutputDims(lhs_dims, node.transpose_vector_as_row);
                 return true;
             }
             case ExprOp::RESHAPE: {
@@ -782,9 +963,109 @@ class BackwardGraphBuilder {
                         return false;
                 }
             }
-            default:
+            case ExprOp::INPUT:
+            case ExprOp::RUNTIME_SCALAR:
+            case ExprOp::TENSOR_RUNTIME_SCALAR:
+            case ExprOp::POW:
+            case ExprOp::EQUAL:
+            case ExprOp::NOT_EQUAL:
+            case ExprOp::LESS:
+            case ExprOp::LESS_EQUAL:
+            case ExprOp::GREATER:
+            case ExprOp::GREATER_EQUAL:
+            case ExprOp::LOGICAL_AND:
+            case ExprOp::LOGICAL_OR:
+            case ExprOp::LOGICAL_NOT:
+            case ExprOp::CAST:
+            case ExprOp::WHERE:
+            case ExprOp::EXP:
+            case ExprOp::EXPM1:
+            case ExprOp::EXP2:
+            case ExprOp::EXP10:
+            case ExprOp::LN:
+            case ExprOp::LOG1P:
+            case ExprOp::LOG2:
+            case ExprOp::LOG10:
+            case ExprOp::SQRT:
+            case ExprOp::TANH:
+            case ExprOp::NORMCDF:
+            case ExprOp::SIGMOID:
+            case ExprOp::ROPE:
+            case ExprOp::SOFTMAX:
+            case ExprOp::TAKE_ALONG_AXIS:
+            case ExprOp::MIN:
+            case ExprOp::MAX:
+            case ExprOp::MIN_GRAD_LEFT:
+            case ExprOp::MIN_GRAD_RIGHT:
+            case ExprOp::MAX_GRAD_LEFT:
+            case ExprOp::MAX_GRAD_RIGHT:
+            case ExprOp::MATMUL:
+            case ExprOp::GEMM:
+            case ExprOp::CONV2D:
+            case ExprOp::CONV2D_BACKWARD_DATA:
+            case ExprOp::CONV2D_BACKWARD_FILTER:
+            case ExprOp::CONV3D:
+            case ExprOp::CONV3D_BACKWARD_DATA:
+            case ExprOp::CONV3D_BACKWARD_FILTER:
+            case ExprOp::REDUCE_SUM:
+            case ExprOp::REDUCE_PROD:
+            case ExprOp::REDUCE_MIN:
+            case ExprOp::REDUCE_MAX:
+            case ExprOp::REDUCE_ARGMIN:
+            case ExprOp::REDUCE_ARGMAX:
+            case ExprOp::REDUCE_MIN_BACKWARD:
+            case ExprOp::REDUCE_MAX_BACKWARD:
+            case ExprOp::SCAN_MIN_BACKWARD:
+            case ExprOp::SCAN_MAX_BACKWARD:
+            case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+            case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+            case ExprOp::REDUCE_AVG:
+            case ExprOp::REDUCE_NORM1:
+            case ExprOp::REDUCE_NORM2:
+            case ExprOp::SCAN:
+            case ExprOp::RMSNORM:
+            case ExprOp::LAYERNORM:
+            case ExprOp::RMSNORM_BACKWARD_X:
+            case ExprOp::RMSNORM_BACKWARD_SCALE:
+            case ExprOp::ATTENTION:
+            case ExprOp::ATTENTION_BACKWARD_Q:
+            case ExprOp::ATTENTION_BACKWARD_K:
+            case ExprOp::ATTENTION_BACKWARD_V:
+            case ExprOp::ATTENTION_BACKWARD_BIAS:
+            case ExprOp::EMBEDDING_LOOKUP:
+            case ExprOp::CUDA_KERNEL_OUTPUT:
+            case ExprOp::SEGMENTED_SCAN:
+            case ExprOp::SEGMENTED_REDUCE_SUM:
+            case ExprOp::SEGMENTED_REDUCE_MIN:
+            case ExprOp::SEGMENTED_REDUCE_MAX:
+            case ExprOp::RAGGED_VALUEWISE_EXTENT:
+            case ExprOp::SEGMENTED_REDUCE_MEAN:
+            case ExprOp::SEGMENTED_BROADCAST:
+            case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+            case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+            case ExprOp::BROADCAST_TO:
+            case ExprOp::REDUCE_SUM_SQUARES:
+            case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+            case ExprOp::LAYERNORM_BACKWARD_X:
+            case ExprOp::LAYERNORM_BACKWARD_SCALE:
+            case ExprOp::LAYERNORM_BACKWARD_BIAS:
+            case ExprOp::STOCHASTIC_ROUND_BF16:
+            case ExprOp::STOCHASTIC_ROUND_FP16:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+            case ExprOp::DIRECT_CONV1D:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+            case ExprOp::DROPOUT:
+            case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+            case ExprOp::DIRECT_CONVND:
+            case ExprOp::DIRECT_CONVND_BACKWARD_X:
+            case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
                 return false;
         }
+        throwExprOpOutsideEnum(node.op, "tryGetConstantLike");
     }
 
     bool tryGetConstantLikeValue(uint32_t node_idx, double& value) const {
@@ -1000,87 +1281,6 @@ class BackwardGraphBuilder {
 
 
 
-    uint32_t duplicateMatmulWithBackwardEpilogue(uint32_t matmul_idx, uint32_t epilogue_aux, MatmulBackwardEpilogue epilogue) {
-        if (matmul_idx >= grad_expr.nodes.size()) {
-            return UINT32_MAX;
-        }
-        const ExprNode& source = grad_expr.nodes.at(matmul_idx);
-        if (!(source.op == ExprOp::MATMUL || source.op == ExprOp::GEMM) || source.matmul_epilogue != MatmulEpilogue::Default ||
-            source.matmul_backward_epilogue != MatmulBackwardEpilogue::Default ||
-            source.matmul_packed_row_binding != MatmulPackedRowBinding::None) {
-            // Packed-row matmuls are lowered through the bucketed backend.  Keep
-            // their activation derivative in the ordinary expression tail so
-            // it can be fused there rather than converting the matmul to an Lt
-            // backward epilogue that the bucketed backend does not implement.
-            return UINT32_MAX;
-        }
-        ExprNode fused = source;
-        if (fused.transpose_lhs) {
-            fused.lhs = unary(ExprOp::TRANSPOSE, fused.lhs);
-            fused.transpose_lhs = false;
-        }
-        if (fused.transpose_rhs) {
-            fused.rhs = unary(ExprOp::TRANSPOSE, fused.rhs);
-            fused.transpose_rhs = false;
-        }
-        if (fused.transpose_aux) {
-            fused.aux = unary(ExprOp::TRANSPOSE, fused.aux);
-            fused.transpose_aux = false;
-        }
-        fused.matmul_backward_epilogue = epilogue;
-        fused.matmul_epilogue_aux = epilogue_aux;
-        return push(std::move(fused));
-    }
-
-    uint32_t applyForwardMatmulEpilogueBackward(const ExprNode& forward_node, uint32_t grad_like_output) {
-        if (forward_node.matmul_epilogue == MatmulEpilogue::Default) {
-            return grad_like_output;
-        }
-
-        uint32_t preactivation = UINT32_MAX;
-        if (forward_node.matmul_epilogue == MatmulEpilogue::Gelu && forward_node.matmul_forward_epilogue_aux) {
-            preactivation = bindForwardEpilogueAuxInput(forward_node);
-        } else {
-            // AutoDiff never regenerates a swallowed forward value. A fused
-            // activation whose derivative needs a primal must have a real-forward
-            // auxiliary provider. Unsupported training cases remain unfused;
-            // reaching this branch is a forward-retention contract bug, not a
-            // checkpointing request.
-            throw std::runtime_error(
-                "Autodiff matmul activation backward has no retained real-forward prerequisite; "
-                "keep the activation unfused or provide an explicit forward auxiliary state.");
-        }
-        if (forward_node.matmul_epilogue == MatmulEpilogue::Relu) {
-            const uint32_t fused = duplicateMatmulWithBackwardEpilogue(grad_like_output, preactivation, MatmulBackwardEpilogue::DRelu);
-            if (fused != UINT32_MAX) {
-                return fused;
-            }
-            return mul(grad_like_output, binary(ExprOp::MAX_GRAD_LEFT, preactivation, scalar(0.0)));
-        }
-
-        if (forward_node.matmul_epilogue == MatmulEpilogue::Gelu) {
-            // Only use cuBLASLt DGELU when the forward path was explicitly lowered to cuBLASLt's GELU
-            // approximation.  Generic x * normcdf(x) graphs that were not eligible for the forward epilogue
-            // continue to use the exact expression derivative through the normal autodiff rules.
-            const uint32_t fused = duplicateMatmulWithBackwardEpilogue(grad_like_output, preactivation, MatmulBackwardEpilogue::DGelu);
-            if (fused != UINT32_MAX) {
-                return fused;
-            }
-            const uint32_t x2 = mul(preactivation, preactivation);
-            const uint32_t x3 = mul(x2, preactivation);
-            const uint32_t sqrt_two_over_pi = scalar(0.7978845608028654);
-            const uint32_t tanh_arg = mul(sqrt_two_over_pi, add(preactivation, mul(scalar(0.044715), x3)));
-            const uint32_t tanh_value = unary(ExprOp::TANH, tanh_arg);
-            const uint32_t sech2 = sub(scalar(1.0), mul(tanh_value, tanh_value));
-            const uint32_t dt_dx = mul(sqrt_two_over_pi, add(scalar(1.0), mul(scalar(3.0 * 0.044715), x2)));
-            const uint32_t term0 = mul(scalar(0.5), add(scalar(1.0), tanh_value));
-            const uint32_t term1 = mul(mul(scalar(0.5), preactivation), mul(sech2, dt_dx));
-            return mul(grad_like_output, add(term0, term1));
-        }
-
-        throw std::runtime_error("Unsupported matmul epilogue in autodiff.");
-    }
-
     uint32_t conv2dBackwardData(uint32_t filter,
                                 uint32_t grad_output,
                                 ConvolutionSpatial2d spatial,
@@ -1183,26 +1383,12 @@ class BackwardGraphBuilder {
         ExprNode node{};
         node.op = ExprOp::ROPE;
         node.lhs = lhs;
-        node.rope_sequence_axis = forward_rope.rope_sequence_axis;
-        node.rope_head_dim_axis = forward_rope.rope_head_dim_axis;
-        node.rope_rotary_dim = forward_rope.rope_rotary_dim;
-        node.rope_base = forward_rope.rope_base;
-        node.rope_position_offset = forward_rope.rope_position_offset;
-        node.rope_interleaved = forward_rope.rope_interleaved;
-        node.rope_inverse = inverse;
-        node.rope_scaling_kind = forward_rope.rope_scaling_kind;
-        node.rope_scaling_factor = forward_rope.rope_scaling_factor;
-        node.rope_original_max_position_embeddings = forward_rope.rope_original_max_position_embeddings;
-        node.rope_attention_factor = forward_rope.rope_attention_factor;
-        node.rope_yarn_beta_fast = forward_rope.rope_yarn_beta_fast;
-        node.rope_yarn_beta_slow = forward_rope.rope_yarn_beta_slow;
-        node.rope_llama3_low_freq_factor = forward_rope.rope_llama3_low_freq_factor;
-        node.rope_llama3_high_freq_factor = forward_rope.rope_llama3_high_freq_factor;
-        node.rope_long_rope_short_factors = forward_rope.rope_long_rope_short_factors;
-        node.rope_long_rope_long_factors = forward_rope.rope_long_rope_long_factors;
+        // The forward's attributes, run the other way; a backward never rotates in place.
+        node.rope = forward_rope.rope;
+        node.rope->inverse = inverse;
+        node.rope->allow_in_place_materialization = false;
         node.rope_effective_sequence_length_node = effective_sequence_length_node;
         node.rope_position_ids_node = position_ids_node;
-        node.rope_allow_in_place_materialization = false;
         if (output_dtype.has_value()) {
             node.output_dtype = output_dtype.value();
         }
@@ -1307,6 +1493,43 @@ class BackwardGraphBuilder {
         return push(std::move(backward));
     }
 
+    // One gradient route of a DIRECT_CONVND (DIRECT_CONVND_BACKWARD_X / _FILTER / _BIAS). The forward's geometry and
+    // epilogue are copied; bias is the forward's bias value (a tensor or its SCALAR_FP). stored: the forward's value
+    // the epilogue's derivative is taken at (the route's beta_node; directConvNdBackwardReads), which is its own output,
+    // or with at_preactivation the sums it kept (forwardPreactivation); else UINT32_MAX: the routes then recompute the
+    // pre-activation. Every route of one convolution has the same.
+    uint32_t directConvNdBackward(ExprOp op,
+                                  uint32_t x,
+                                  uint32_t filter,
+                                  uint32_t dY,
+                                  uint32_t bias,
+                                  const ExprNode& forward_conv,
+                                  DataType output_dtype,
+                                  uint32_t stored = UINT32_MAX,
+                                  bool at_preactivation = false) {
+        if (!isDirectConvNdForwardOp(forward_conv.op) || !isDirectConvNdBackwardOp(op)) {
+            throw std::runtime_error("directConvNdBackward builder received an unsupported route or forward node.");
+        }
+        if (at_preactivation && stored == UINT32_MAX) {
+            throw std::runtime_error("directConvNdBackward builder: a route at the kept pre-activation is given it.");
+        }
+        ExprNode backward = forward_conv;
+        backward.op = op;
+        backward.lhs = x;
+        backward.rhs = filter;
+        backward.aux = dY;
+        backward.alpha_node = bias;
+        backward.beta_node = stored;
+        // The forward as AutoDiff sees it keeps nothing (a forward equation compiled to retain the sums sets that).
+        backward.direct_conv1d_fold_preactivation = at_preactivation;
+        backward.direct_conv1d_fold_preactivation_node = UINT32_MAX;
+        backward.output_dtype = output_dtype;
+        backward.compute_dtype = DataType::FP32;
+        backward.backward_output_dtype = std::nullopt;
+        backward.backward_compute_dtype = std::nullopt;
+        return push(std::move(backward));
+    }
+
     uint32_t attentionBackward(ExprOp op,
                                uint32_t q,
                                uint32_t k,
@@ -1319,7 +1542,7 @@ class BackwardGraphBuilder {
         if (!isAttentionBackwardOp(op)) {
             throw std::runtime_error("attentionBackward builder called with non-attention-backward op.");
         }
-        if (forward_attention.attention_use_ragged_offsets && forward_attention.attention_use_bias &&
+        if (forward_attention.attention->use_ragged_offsets && forward_attention.attention->use_bias &&
             !experimentalCudnnRaggedBiasBackwardProbeEnabled()) {
             throw std::runtime_error(
                 "cuDNN primary SDPA backward does not support ragged offsets with additive bias; ragged additive bias is forward-only "
@@ -1334,24 +1557,9 @@ class BackwardGraphBuilder {
         node.aux = v;
         node.alpha_node = dO;
         node.beta_node = bias;
-        node.attention_q_layout = forward_attention.attention_q_layout;
-        node.attention_k_layout = forward_attention.attention_k_layout;
-        node.attention_v_layout = forward_attention.attention_v_layout;
-        node.attention_o_layout = forward_attention.attention_o_layout;
-        node.attention_mask_kind = forward_attention.attention_mask_kind;
-        node.attention_diagonal_left_bound = forward_attention.attention_diagonal_left_bound;
-        node.attention_diagonal_right_bound = forward_attention.attention_diagonal_right_bound;
-        node.attention_has_scale = forward_attention.attention_has_scale;
-        node.attention_scale = forward_attention.attention_scale;
-        node.attention_use_alibi_mask = forward_attention.attention_use_alibi_mask;
-        node.attention_use_bias = forward_attention.attention_use_bias;
-        node.attention_use_padding_mask = forward_attention.attention_use_padding_mask;
-        node.attention_use_ragged_offsets = forward_attention.attention_use_ragged_offsets;
-        node.attention_ragged_query_max_sequence_length = forward_attention.attention_ragged_query_max_sequence_length;
-        node.attention_ragged_kv_max_sequence_length = forward_attention.attention_ragged_kv_max_sequence_length;
-        node.attention_use_paged_kv_cache = forward_attention.attention_use_paged_kv_cache;
-        node.attention_paged_kv_max_sequence_length = forward_attention.attention_paged_kv_max_sequence_length;
-        node.attention_dropout_probability = forward_attention.attention_dropout_probability;
+        // The forward's attributes; a backward does not take the FP8 forward scaling.
+        node.attention = forward_attention.attention;
+        node.attention->use_fp8_forward_scaling = false;
         node.attention_seq_len_q_node = forward_attention.attention_seq_len_q_node;
         node.attention_seq_len_kv_node = forward_attention.attention_seq_len_kv_node;
         node.attention_ragged_offset_q_node = forward_attention.attention_ragged_offset_q_node;
@@ -1934,14 +2142,47 @@ class BackwardGraphBuilder {
     // its input tensor).
     uint32_t retainedForwardValue(uint32_t forward_node_index) { return forwardValueImpl(forward_node_index, false); }
 
-    // A direct Conv1D fold's pre-activation z, the sums before its bias and epilogue, as the real forward stored it: a
-    // backward input the forward's fold stage provides when it is stamped to retain it (the requirement is a
-    // MatmulEpilogueAux on the fold's node, as a fused GELU matmul's pre-activation).
-    uint32_t foldPreactivation(uint32_t forward_node_index) {
+    // The pre-activation z of a direct Conv1D fold or of a DIRECT_CONVND whose stage runs, the sums before its bias and
+    // epilogue, as the real forward stored it: a backward input the forward's stage provides when it is stamped to
+    // retain it (a Preactivation requirement on the node). A second value of the node's own operation, in its output
+    // dtype and dimensions.
+    uint32_t forwardPreactivation(uint32_t forward_node_index) {
         if (forward_node_index >= forward_expr.nodes.size()) {
-            throw std::runtime_error("Autodiff foldPreactivation node index out of range.");
+            throw std::runtime_error("Autodiff forwardPreactivation node index out of range.");
         }
-        return bindForwardEpilogueAuxInput(forward_expr.nodes[forward_node_index]);
+        const ExprNode& forward_node = forward_expr.nodes[forward_node_index];
+        const bool fold = forward_node.op == ExprOp::DIRECT_CONV1D && forward_node.direct_conv1d_fold;
+        const bool conv_nd = isDirectConvNdForwardOp(forward_node.op) && forward_node.beta_node == UINT32_MAX;
+        if (!fold && !conv_nd) {
+            throw std::runtime_error(
+                "Autodiff requested a pre-activation from a node that is neither a direct Conv1D fold nor a direct convNd whose stage runs.");
+        }
+        auto existing = forward_preactivation_to_grad_node_map.find(forward_node_index);
+        if (existing != forward_preactivation_to_grad_node_map.end()) {
+            return existing->second;
+        }
+
+        const std::string backward_input_name = makeForwardPreactivationInputName(forward_node_index);
+        ExprNode saved_input{};
+        saved_input.op = ExprOp::INPUT;
+        saved_input.input_slot = grad_expr.getOrCreateInputSlot(backward_input_name);
+        const std::optional<DataType> saved_dtype =
+            forward_node.output_dtype.has_value() ? forward_node.output_dtype : forward_node.input_tensor_dtype;
+        saved_input.input_tensor_dtype = saved_dtype;
+        saved_input.output_dtype = saved_dtype;
+#ifdef THOR_DEBUG
+        saved_input.execution_provenance = ExpressionExecutionProvenance::Forward;
+#endif
+        const uint32_t saved_index = static_cast<uint32_t>(grad_expr.nodes.size());
+        grad_expr.nodes.push_back(std::move(saved_input));
+        forward_preactivation_to_grad_node_map.emplace(forward_node_index, saved_index);
+
+        forward_value_requirements->push_back(ForwardValueRequirement{
+            .forward_node_index = forward_node_index,
+            .backward_input_name = backward_input_name,
+            .kind = ForwardValueRequirementKind::Preactivation,
+        });
+        return saved_index;
     }
 
     uint32_t forwardValueImpl(uint32_t forward_node_index, bool allow_recompute) {
@@ -1978,6 +2219,17 @@ class BackwardGraphBuilder {
             case ExprOp::SCALAR_FP:
                 return appendNonExecutingForwardValue(forward_node_index, std::move(clone));
 
+            case ExprOp::FILL:
+                // A constant: backward makes its own, rather than having the forward materialize and keep it. A stage
+                // that reads the forward's tensor itself (retainedForwardValue, e.g. LayerNorm's gamma) still binds it.
+                if (allow_recompute) {
+                    const uint32_t value = appendNonExecutingForwardValue(forward_node_index, std::move(clone));
+                    // So that a later retained read binds the forward's tensor instead of reusing this copy.
+                    recomputed_forward_nodes.insert(forward_node_index);
+                    return value;
+                }
+                return bindForwardValueInput(forward_node_index, makeForwardValueInputName(forward_node_index));
+
             case ExprOp::RESHAPE:
             case ExprOp::STRIDED_VIEW:
             case ExprOp::TRANSPOSE:
@@ -1992,7 +2244,7 @@ class BackwardGraphBuilder {
                 const bool over_recomputed = recomputed_forward_nodes.contains(source.lhs);
                 const uint32_t value = appendNonExecutingForwardValue(forward_node_index, std::move(clone));
                 if (over_recomputed)
-                    recomputed_forward_nodes.insert(forward_node_index);
+                    recordRecomputedValue(forward_node_index, value);
                 return value;
             }
 
@@ -2006,7 +2258,7 @@ class BackwardGraphBuilder {
                 const bool over_recomputed = recomputed_forward_nodes.contains(source.lhs);
                 const uint32_t value = appendNonExecutingForwardValue(forward_node_index, std::move(clone));
                 if (over_recomputed)
-                    recomputed_forward_nodes.insert(forward_node_index);
+                    recordRecomputedValue(forward_node_index, value);
                 return value;
             }
 
@@ -2021,15 +2273,58 @@ class BackwardGraphBuilder {
                     if (source.aux != UINT32_MAX)
                         clone.aux = forwardValue(source.aux);
                     const uint32_t value = appendNonExecutingForwardValue(forward_node_index, std::move(clone));
-                    recomputed_forward_nodes.insert(forward_node_index);
+                    recordRecomputedValue(forward_node_index, value);
                     return value;
                 }
                 return bindForwardValueInput(forward_node_index, makeForwardValueInputName(forward_node_index));
         }
     }
 
+    // A backward node that recomputes a forward value (or is an alias of such a recompute), and the forward node it
+    // recomputes: what retainedForStageOperand trades for the forward's tensor.
+    void recordRecomputedValue(uint32_t forward_node_index, uint32_t value) {
+        recomputed_forward_nodes.insert(forward_node_index);
+        recomputed_value_forward_node[value] = forward_node_index;
+    }
+
+    // Recompute where it is free, retain where it is not. A recomputed forward value is free inside a fused kernel: the
+    // kernel that reads it computes it from its anchor as part of work it does anyway, and the forward keeps one value
+    // instead of each one derived from it. A stage reads its operands from memory (a matmul, a convolution, a
+    // reduction, a norm, attention, a custom kernel: every stage-boundary op), so there a recompute is a stage of its
+    // own, reading the anchor and writing the value again, a full pass over it, where the forward already wrote it (its
+    // own stage read it there). Such an operand is read retained, as the forward wrote it, through the
+    // value-preserving wrappers between them (casts, views, a ragged extent marker), which are rebuilt over it; a cast
+    // the retained tensor is already stored in is dropped. Any other operand is returned as it is.
+    uint32_t retainedForStageOperand(uint32_t operand) {
+        if (operand == UINT32_MAX || operand >= grad_expr.nodes.size()) {
+            return operand;
+        }
+        if (auto recomputed = recomputed_value_forward_node.find(operand); recomputed != recomputed_value_forward_node.end()) {
+            return retainedForwardValue(recomputed->second);
+        }
+        const ExprOp op = grad_expr.nodes[operand].op;
+        const uint32_t lhs = grad_expr.nodes[operand].lhs;
+        const bool value_preserving_wrapper = op == ExprOp::CAST || op == ExprOp::RESHAPE || op == ExprOp::STRIDED_VIEW ||
+                                              op == ExprOp::TRANSPOSE || op == ExprOp::UNSQUEEZE || op == ExprOp::SQUEEZE ||
+                                              op == ExprOp::RAGGED_VALUEWISE_EXTENT;
+        if (!value_preserving_wrapper || lhs == UINT32_MAX) {
+            return operand;
+        }
+        const uint32_t source = retainedForStageOperand(lhs);
+        if (source == lhs) {
+            return operand;
+        }
+        ExprNode rebuilt = grad_expr.nodes[operand];
+        if (op == ExprOp::CAST && rebuilt.output_dtype.has_value() && isKnownMaterializedAs(source, rebuilt.output_dtype.value())) {
+            return source;
+        }
+        rebuilt.lhs = source;
+        return push(std::move(rebuilt));
+    }
+
     // Elementwise recompute. A forward value backward needs is either retained from the real forward or, when it is a
-    // deterministic elementwise value, recomputed inside backward's own kernels from the values it reads. Recursing
+    // deterministic elementwise value, recomputed inside backward's own kernels from the values it reads (and retained
+    // after all where a stage reads it: retainedForStageOperand). Recursing
     // through elementwise operands ends at "anchors": inputs and constants (free), the forward's public outputs (kept
     // anyway, so free to retain), and values from ops with a physical stage of their own (matmul, convolution,
     // reduction, norm, ...), which are retained. A value is recomputed when it depends on at most one retained anchor,
@@ -2178,49 +2473,8 @@ class BackwardGraphBuilder {
         }
     }
 
-    uint32_t bindForwardEpilogueAuxInput(const ExprNode& forward_node) {
-        // A fused GELU matmul's pre-activation, or a direct Conv1D fold's: both are a second value of the node's own
-        // forward operation, in the node's output dtype and dimensions.
-        const bool gelu_matmul = forward_node.matmul_forward_epilogue_aux && forward_node.matmul_epilogue == MatmulEpilogue::Gelu;
-        const bool fold = forward_node.op == ExprOp::DIRECT_CONV1D && forward_node.direct_conv1d_fold;
-        if (!gelu_matmul && !fold) {
-            throw std::runtime_error("Autodiff requested a forward epilogue auxiliary value from a node that does not provide one.");
-        }
-
-        const uint32_t forward_node_index = static_cast<uint32_t>(&forward_node - forward_expr.nodes.data());
-        if (forward_node_index >= forward_expr.nodes.size()) {
-            throw std::runtime_error("Autodiff could not identify the forward matmul epilogue node.");
-        }
-        auto existing = forward_epilogue_aux_to_grad_node_map.find(forward_node_index);
-        if (existing != forward_epilogue_aux_to_grad_node_map.end()) {
-            return existing->second;
-        }
-
-        const std::string backward_input_name = makeForwardEpilogueAuxInputName(forward_node_index);
-        ExprNode saved_input{};
-        saved_input.op = ExprOp::INPUT;
-        saved_input.input_slot = grad_expr.getOrCreateInputSlot(backward_input_name);
-        const std::optional<DataType> saved_dtype =
-            forward_node.output_dtype.has_value() ? forward_node.output_dtype : forward_node.input_tensor_dtype;
-        saved_input.input_tensor_dtype = saved_dtype;
-        saved_input.output_dtype = saved_dtype;
-#ifdef THOR_DEBUG
-        saved_input.execution_provenance = ExpressionExecutionProvenance::Forward;
-#endif
-        const uint32_t saved_index = static_cast<uint32_t>(grad_expr.nodes.size());
-        grad_expr.nodes.push_back(std::move(saved_input));
-        forward_epilogue_aux_to_grad_node_map.emplace(forward_node_index, saved_index);
-
-        forward_value_requirements->push_back(ForwardValueRequirement{
-            .forward_node_index = forward_node_index,
-            .backward_input_name = backward_input_name,
-            .kind = ForwardValueRequirementKind::MatmulEpilogueAux,
-        });
-        return saved_index;
-    }
-
-    std::string makeForwardEpilogueAuxInputName(uint32_t forward_node_index) const {
-        const std::string base = "__thor_saved_forward_matmul_epilogue_aux_" + saved_forward_input_name_qualifier +
+    std::string makeForwardPreactivationInputName(uint32_t forward_node_index) const {
+        const std::string base = "__thor_saved_forward_preactivation_" + saved_forward_input_name_qualifier +
                                  std::to_string(forward_node_index);
         auto name_is_available = [&](const std::string& candidate) {
             return std::none_of(grad_expr.inputs.begin(), grad_expr.inputs.end(), [&](const NamedInput& input) {
@@ -2292,6 +2546,16 @@ class BackwardGraphBuilder {
     }
 
     uint32_t push(ExprNode node) {
+        // A stage reads its value operands from memory: a recomputed forward value is read retained there
+        // (retainedForStageOperand). Scales, offsets and other metadata operands are left as they are.
+        if (isExpressionCompilerStageBoundaryOp(node.op)) {
+            forEachNodeOperandSlotOfKind(node, [&](uint32_t& operand, LogicalDependencyKind kind) {
+                if (kind == LogicalDependencyKind::Lhs || kind == LogicalDependencyKind::Rhs || kind == LogicalDependencyKind::Aux ||
+                    kind == LogicalDependencyKind::Count) {
+                    operand = retainedForStageOperand(operand);
+                }
+            });
+        }
 #ifdef THOR_DEBUG
         // Nodes constructed by BackwardGraphBuilder are genuine derivative
         // work. Forward producers are never recursively cloned into this graph.
@@ -2316,8 +2580,10 @@ class BackwardGraphBuilder {
     std::unordered_map<uint32_t, RecomputeAnchors> recompute_anchors_by_node;
     // Forward nodes whose memoized backward value is a recompute (or an alias of one), not the forward's tensor.
     std::unordered_set<uint32_t> recomputed_forward_nodes;
+    // Each such backward node, and the forward node it recomputes (recordRecomputedValue).
+    std::unordered_map<uint32_t, uint32_t> recomputed_value_forward_node;
     std::unordered_set<uint32_t> public_forward_output_nodes;
-    std::unordered_map<uint32_t, uint32_t> forward_epilogue_aux_to_grad_node_map;
+    std::unordered_map<uint32_t, uint32_t> forward_preactivation_to_grad_node_map;
 
     // One adjoint slot per physical forward node is the reverse-mode identity
     // contract. addContribution() accumulates every downstream contribution into

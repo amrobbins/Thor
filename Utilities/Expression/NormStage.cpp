@@ -16,6 +16,56 @@ using namespace std;
 
 namespace ThorImplementation {
 
+PackedRowNormBuckets::PackedRowNormBuckets(const char* what,
+                                           uint64_t packed_row_capacity,
+                                           uint64_t ragged_batch_size,
+                                           const Tensor& input,
+                                           const std::optional<Tensor>& row_partition_offsets)
+    : what(what),
+      packed_row_capacity(packed_row_capacity),
+      ragged_batch_size(ragged_batch_size),
+      row_partition_offsets(row_partition_offsets) {
+    if (packed_row_capacity == 0) {
+        throw std::runtime_error(std::string("Packed-row ") + what + " requires a packed row capacity.");
+    }
+    if (!row_partition_offsets.has_value() || ragged_batch_size == 0) {
+        throw std::runtime_error(std::string("Packed-row ") + what + " requires an explicit row-partition runtime binding.");
+    }
+    const std::vector<uint64_t> input_dims = input.getDimensions();
+    if (input_dims.size() != 2 || input_dims[0] % packed_row_capacity != 0) {
+        throw std::runtime_error(std::string("Packed-row ") + what +
+                                 " requires logical [outer, hidden] input whose outer dimension is divisible by packed_row_capacity.");
+    }
+    outer_per_packed_row = input_dims[0] / packed_row_capacity;
+    if (outer_per_packed_row == 0) {
+        throw std::runtime_error(std::string("Packed-row ") + what + " outer samples per packed row must be non-zero.");
+    }
+    capacity_rows = makeRaggedRmsNormCapacityBuckets(packed_row_capacity);
+}
+
+std::vector<uint64_t> PackedRowNormBuckets::outerExtents() const {
+    std::vector<uint64_t> outers;
+    outers.reserve(capacity_rows.size());
+    for (const uint64_t rows : capacity_rows) {
+        outers.push_back(rows * outer_per_packed_row);
+    }
+    return outers;
+}
+
+PackedRowNormBuckets::Selection PackedRowNormBuckets::select() const {
+    if (!packed() || !row_partition_offsets.has_value()) {
+        throw std::runtime_error(std::string("Packed-row ") + what + " is missing its row-partition runtime binding.");
+    }
+    RowPartitionRuntime row_partition =
+        RowPartitionRuntime::fromHostStateCarrier(row_partition_offsets.value(), ragged_batch_size, packed_row_capacity);
+    Selection selection;
+    selection.active_rows = row_partition.requireHostActiveValueCount();
+    selection.selected_rows =
+        selection.active_rows == 0 ? capacity_rows.front() : chooseRaggedMatmulCapacityBucket(selection.active_rows, capacity_rows);
+    selection.selected_outer = selection.selected_rows * outer_per_packed_row;
+    return selection;
+}
+
 // The outer row count a norm descriptor covers: every row, or the first leading_outer of them.
 static uint64_t normDescriptorOuter(uint64_t tensor_outer, std::optional<uint64_t> leading_outer, const char* stage) {
     if (!leading_outer.has_value()) {
@@ -28,37 +78,12 @@ static uint64_t normDescriptorOuter(uint64_t tensor_outer, std::optional<uint64_
     return leading_outer.value();
 }
 
-// Standalone stamped-operation fallback sanitation for bucketed cuDNN RMSNorm.
-// Expression execution inserts an explicit StampedSanitizePackedTail dependency
-// instead, so its read-only RMSNorm stages never hide an in-place write.
 static void ensureRmsNormExecutionWorkspace(StageScratch& workspace,
                                             const TensorPlacement& placement,
                                             uint64_t required_bytes,
                                             std::string_view category,
                                             std::string_view detail) {
     workspace.ensureBytes(placement, required_bytes, category, detail);
-}
-
-static void sanitizePackedRmsNormOverreadRows(Tensor tensor,
-                                                uint64_t active_rows,
-                                                uint64_t selected_rows,
-                                                uint64_t full_capacity_rows,
-                                                uint64_t outer_per_packed_row,
-                                                Stream& stream) {
-    if (selected_rows > full_capacity_rows || active_rows > selected_rows || outer_per_packed_row == 0) {
-        throw std::runtime_error("Packed-row RMSNorm selected extent is incompatible with its logical active extent.");
-    }
-    if (active_rows == selected_rows) {
-        return;
-    }
-    const std::vector<uint64_t> dims = tensor.getDimensions();
-    if (dims.size() != 2 || dims[0] != full_capacity_rows * outer_per_packed_row || dims[1] == 0) {
-        throw std::runtime_error("Packed-row RMSNorm operand must be a contiguous rank-2 full-capacity tensor.");
-    }
-    const uint64_t hidden = dims[1];
-    const uint64_t active_outer = active_rows * outer_per_packed_row;
-    const uint64_t selected_outer = selected_rows * outer_per_packed_row;
-    tensor.memsetElementsAsync(stream, 0, active_outer * hidden, (selected_outer - active_outer) * hidden);
 }
 
 CudnnRmsNormDescriptor CompiledRmsNorm::descriptorFor(const Tensor& inputTensor,
@@ -287,24 +312,10 @@ void StampedRmsNorm::prepareForwardExecutableFamily(bool training) {
         }
     };
 
-    if (compiled_rms_norm->packed_row_capacity == 0) {
+    if (!packed_buckets.packed()) {
         prepare_descriptor(compiled_rms_norm->descriptorFor(input, scale, output));
     } else {
-        if (!row_partition_offsets.has_value() || compiled_rms_norm->ragged_batch_size == 0) {
-            throw std::runtime_error("Packed-row RMSNorm requires an explicit row-partition runtime binding.");
-        }
-        const std::vector<uint64_t> input_dims = input.getDimensions();
-        if (input_dims.size() != 2 || input_dims[0] % compiled_rms_norm->packed_row_capacity != 0) {
-            throw std::runtime_error(
-                "Packed-row RMSNorm requires logical [outer, hidden] input whose outer dimension is divisible by packed_row_capacity.");
-        }
-        const uint64_t outer_per_packed_row = input_dims[0] / compiled_rms_norm->packed_row_capacity;
-        if (outer_per_packed_row == 0) {
-            throw std::runtime_error("Packed-row RMSNorm outer samples per packed row must be non-zero.");
-        }
-
-        for (const uint64_t capacity_rows : makeRaggedRmsNormCapacityBuckets(compiled_rms_norm->packed_row_capacity)) {
-            const uint64_t bucket_outer = capacity_rows * outer_per_packed_row;
+        for (const uint64_t bucket_outer : packed_buckets.outerExtents()) {
             prepare_descriptor(compiled_rms_norm->descriptorFor(input, scale, output, bucket_outer));
         }
     }
@@ -329,18 +340,23 @@ StampedRmsNorm::StampedRmsNorm(std::shared_ptr<CompiledRmsNorm> compiled,
                                const Tensor& output,
                                const Stream& stream,
                                std::optional<Tensor> row_partition_offsets,
-                               std::shared_ptr<RmsNormForwardState> forward_state,
-                               bool packed_tail_prepared_externally)
+                               std::shared_ptr<RmsNormForwardState> forward_state)
     : compiled_rms_norm(std::move(compiled)),
       input(input),
       scale(scale),
       row_partition_offsets(std::move(row_partition_offsets)),
       output(output),
       stream(stream),
-      forward_state(forward_state ? std::move(forward_state) : std::make_shared<RmsNormForwardState>()),
-      packed_tail_prepared_externally(packed_tail_prepared_externally) {
+      forward_state(forward_state ? std::move(forward_state) : std::make_shared<RmsNormForwardState>()) {
     if (!compiled_rms_norm) {
         throw std::runtime_error("StampedRmsNorm requires a compiled RMSNorm payload.");
+    }
+    if (compiled_rms_norm->packed_row_capacity != 0) {
+        packed_buckets = PackedRowNormBuckets("RMSNorm",
+                                              compiled_rms_norm->packed_row_capacity,
+                                              compiled_rms_norm->ragged_batch_size,
+                                              this->input,
+                                              this->row_partition_offsets);
     }
 
     prepareForwardExecutableFamily(this->forward_state->retain_for_backward);
@@ -439,32 +455,10 @@ void StampedRmsNorm::runOn(Stream& run_stream) const {
         return;
     }
 
-    if (!row_partition_offsets.has_value()) {
-        throw std::runtime_error("Packed-row RMSNorm is missing its row-partition runtime binding.");
-    }
-    RowPartitionRuntime row_partition = RowPartitionRuntime::fromHostStateCarrier(
-        row_partition_offsets.value(), compiled_rms_norm->ragged_batch_size, compiled_rms_norm->packed_row_capacity);
-    const uint64_t active_rows = row_partition.requireHostActiveValueCount();
+    const auto [active_rows, selected_rows, selected_outer] = packed_buckets.select();
 
-    const std::vector<uint64_t> input_dims = input.getDimensions();
-    const uint64_t outer_per_packed_row = input_dims[0] / compiled_rms_norm->packed_row_capacity;
-    const std::vector<uint64_t> buckets = makeRaggedRmsNormCapacityBuckets(compiled_rms_norm->packed_row_capacity);
-    const uint64_t selected_rows =
-        active_rows == 0 ? buckets.front() : chooseRaggedMatmulCapacityBucket(active_rows, buckets);
-    const uint64_t selected_outer = selected_rows * outer_per_packed_row;
-
-    // cuDNN deliberately executes the selected physical bucket. Expression plans
-    // satisfy this through an explicit SANITIZE_PACKED_TAIL dependency; direct
-    // StampedRmsNorm users retain the local sanitation path for API compatibility.
-    if (!packed_tail_prepared_externally) {
-        Tensor mutable_input = input;
-        sanitizePackedRmsNormOverreadRows(mutable_input,
-                                          active_rows,
-                                          selected_rows,
-                                          compiled_rms_norm->packed_row_capacity,
-                                          outer_per_packed_row,
-                                          run_stream);
-    }
+    // cuDNN executes the selected physical bucket, so it reads the input's rows between the active ones and the
+    // bucket's. The plan zeroes them first (a SANITIZE_PACKED_TAIL dependency); the stage never writes its input.
 
     // The bucket's plan covers the leading selected_outer rows of the full-capacity tensors.
     const CudnnRmsNormExecutablePlan& plan = forwardExecutableForOuter(selected_outer);
@@ -518,15 +512,8 @@ std::optional<PackedRowConsumerDiagnostic> StampedRmsNorm::packedRowConsumerDiag
     if (compiled_rms_norm->packed_row_capacity == 0) {
         return std::nullopt;
     }
-    if (!row_partition_offsets.has_value()) {
-        throw std::runtime_error("Packed-row RMSNorm diagnostic is missing its row-partition runtime binding.");
-    }
-    RowPartitionRuntime row_partition = RowPartitionRuntime::fromHostStateCarrier(
-        row_partition_offsets.value(), compiled_rms_norm->ragged_batch_size, compiled_rms_norm->packed_row_capacity);
-    const uint64_t active_rows = row_partition.requireHostActiveValueCount();
-    const std::vector<uint64_t> buckets = makeRaggedRmsNormCapacityBuckets(compiled_rms_norm->packed_row_capacity);
-    const uint64_t selected_rows =
-        active_rows == 0 ? buckets.front() : chooseRaggedMatmulCapacityBucket(active_rows, buckets);
+    const auto [active_rows, selected_rows, selected_outer] = packed_buckets.select();
+    (void)selected_outer;
     if (selected_rows < active_rows || selected_rows > compiled_rms_norm->packed_row_capacity) {
         throw std::runtime_error("Packed-row RMSNorm diagnostic selected an invalid physical row extent.");
     }
@@ -535,8 +522,7 @@ std::optional<PackedRowConsumerDiagnostic> StampedRmsNorm::packedRowConsumerDiag
     if (dims.size() != 2 || dims[0] % compiled_rms_norm->packed_row_capacity != 0 || dims[1] == 0) {
         throw std::runtime_error("Packed-row RMSNorm diagnostic requires a contiguous rank-2 full-capacity input.");
     }
-    const uint64_t outer_per_packed_row = dims[0] / compiled_rms_norm->packed_row_capacity;
-    const uint64_t elements_per_packed_row = outer_per_packed_row * dims[1];
+    const uint64_t elements_per_packed_row = packed_buckets.outerPerPackedRow() * dims[1];
     const uint64_t bytes_per_packed_row = input.getDescriptor().getArraySizeInBytes(elements_per_packed_row);
 
     PackedRowConsumerDiagnostic diagnostic;
@@ -622,23 +608,10 @@ void StampedRmsNormBackward::prepareBackwardExecutableFamilies() {
         }
     };
 
-    if (compiled_rms_norm_backward->packed_row_capacity == 0) {
+    if (!packed_buckets.packed()) {
         prepare_descriptor(compiled_rms_norm_backward->descriptorFor(input, scale, dY, dX, dScale));
     } else {
-        if (!row_partition_offsets.has_value() || compiled_rms_norm_backward->ragged_batch_size == 0) {
-            throw std::runtime_error("Packed-row RMSNorm backward requires an explicit row-partition runtime binding.");
-        }
-        const std::vector<uint64_t> input_dims = input.getDimensions();
-        if (input_dims.size() != 2 || input_dims[0] % compiled_rms_norm_backward->packed_row_capacity != 0) {
-            throw std::runtime_error(
-                "Packed-row RMSNorm backward requires [outer, hidden] input divisible by packed row capacity.");
-        }
-        const uint64_t outer_per_packed_row = input_dims[0] / compiled_rms_norm_backward->packed_row_capacity;
-        if (outer_per_packed_row == 0) {
-            throw std::runtime_error("Packed-row RMSNorm backward outer samples per packed row must be non-zero.");
-        }
-        for (const uint64_t capacity_rows : makeRaggedRmsNormCapacityBuckets(compiled_rms_norm_backward->packed_row_capacity)) {
-            const uint64_t bucket_outer = capacity_rows * outer_per_packed_row;
+        for (const uint64_t bucket_outer : packed_buckets.outerExtents()) {
             prepare_descriptor(compiled_rms_norm_backward->descriptorFor(input, scale, dY, dX, dScale, bucket_outer));
         }
     }
@@ -737,8 +710,7 @@ StampedRmsNormBackward::StampedRmsNormBackward(std::shared_ptr<CompiledRmsNormBa
                                                const Tensor& dScale,
                                                const Stream& stream,
                                                std::optional<Tensor> row_partition_offsets,
-                                               std::shared_ptr<RmsNormForwardState> saved_forward_state,
-                                               bool packed_tails_prepared_externally)
+                                               std::shared_ptr<RmsNormForwardState> saved_forward_state)
     : compiled_rms_norm_backward(std::move(compiled)),
       input(input),
       scale(scale),
@@ -748,10 +720,16 @@ StampedRmsNormBackward::StampedRmsNormBackward(std::shared_ptr<CompiledRmsNormBa
       row_partition_offsets(std::move(row_partition_offsets)),
       stream(stream),
       outputs({dX, dScale}),
-      saved_forward_state(std::move(saved_forward_state)),
-      packed_tails_prepared_externally(packed_tails_prepared_externally) {
+      saved_forward_state(std::move(saved_forward_state)) {
     if (!compiled_rms_norm_backward) {
         throw std::runtime_error("StampedRmsNormBackward requires a compiled RMSNorm backward payload.");
+    }
+    if (compiled_rms_norm_backward->packed_row_capacity != 0) {
+        packed_buckets = PackedRowNormBuckets("RMSNorm backward",
+                                              compiled_rms_norm_backward->packed_row_capacity,
+                                              compiled_rms_norm_backward->ragged_batch_size,
+                                              this->input,
+                                              this->row_partition_offsets);
     }
 
     prepareBackwardExecutableFamilies();
@@ -801,31 +779,10 @@ void StampedRmsNormBackward::runOn(Stream& run_stream) const {
         return;
     }
 
-    if (!row_partition_offsets.has_value()) {
-        throw std::runtime_error("Packed-row RMSNorm backward is missing its row-partition runtime binding.");
-    }
-    RowPartitionRuntime row_partition = RowPartitionRuntime::fromHostStateCarrier(
-        row_partition_offsets.value(), compiled_rms_norm_backward->ragged_batch_size, compiled_rms_norm_backward->packed_row_capacity);
-    const uint64_t active_rows = row_partition.requireHostActiveValueCount();
-    const std::vector<uint64_t> input_dims = input.getDimensions();
-    const uint64_t outer_per_packed_row = input_dims[0] / compiled_rms_norm_backward->packed_row_capacity;
-    const std::vector<uint64_t> buckets = makeRaggedRmsNormCapacityBuckets(compiled_rms_norm_backward->packed_row_capacity);
-    const uint64_t selected_rows =
-        active_rows == 0 ? buckets.front() : chooseRaggedMatmulCapacityBucket(active_rows, buckets);
-    const uint64_t selected_outer = selected_rows * outer_per_packed_row;
+    const auto [active_rows, selected_rows, selected_outer] = packed_buckets.select();
 
-    // dY is the backward consumer's newly supplied row-bound operand. Sanitize only
-    // the bucket slack cuDNN will read. x was sanitized by the matching forward
-    // consumer and remains the same retained forward input storage.
-    if (!packed_tails_prepared_externally) {
-        Tensor mutable_dy = dY;
-        sanitizePackedRmsNormOverreadRows(mutable_dy,
-                                          active_rows,
-                                          selected_rows,
-                                          compiled_rms_norm_backward->packed_row_capacity,
-                                          outer_per_packed_row,
-                                          run_stream);
-    }
+    // cuDNN reads x's and dY's rows between the active ones and the selected bucket's (dScale sums over them). The
+    // plan zeroes both first (SANITIZE_PACKED_TAIL dependencies); the stage never writes its inputs.
 
     if (!state->has_valid_state || !state->inv_variance.isInitialized() ||
         state->packed_active_rows != active_rows || state->packed_selected_rows != selected_rows) {
@@ -909,30 +866,12 @@ void StampedLayerNorm::prepareForwardExecutableFamily(bool training) {
         }
     };
 
-    if (compiled_layer_norm->packed_row_capacity == 0) {
+    if (!packed_buckets.packed()) {
         prepare_descriptor(compiled_layer_norm->descriptorFor(input, scale, bias, output));
     } else {
-        if (!row_partition_offsets.has_value() || compiled_layer_norm->ragged_batch_size == 0) {
-            throw std::runtime_error("Packed-row LayerNorm requires an explicit row-partition runtime binding.");
-        }
-        const std::vector<uint64_t> input_dims = input.getDimensions();
-        if (input_dims.size() != 2 || input_dims[0] % compiled_layer_norm->packed_row_capacity != 0) {
-            throw std::runtime_error(
-                "Packed-row LayerNorm requires logical [outer, hidden] input whose outer dimension is divisible by packed_row_capacity.");
-        }
-        packed_outer_per_row = input_dims[0] / compiled_layer_norm->packed_row_capacity;
-        if (packed_outer_per_row == 0) {
-            throw std::runtime_error("Packed-row LayerNorm outer samples per packed row must be non-zero.");
-        }
-
-        // LayerNorm uses the same finite packed-row capacity family as RMSNorm.
-        // It does not require tail sanitation: normalization is independent for
-        // each outer sample, so inactive bucket rows cannot affect active rows.
-        if (packed_capacity_buckets.empty()) {
-            throw std::runtime_error("Packed-row LayerNorm is missing its precomputed finite capacity family.");
-        }
-        for (const uint64_t capacity_rows : packed_capacity_buckets) {
-            const uint64_t bucket_outer = capacity_rows * packed_outer_per_row;
+        // LayerNorm does not require tail sanitation: normalization is independent for each outer sample, so inactive
+        // bucket rows cannot affect active rows.
+        for (const uint64_t bucket_outer : packed_buckets.outerExtents()) {
             prepare_descriptor(compiled_layer_norm->descriptorFor(input, scale, bias, output, bucket_outer));
         }
     }
@@ -976,7 +915,11 @@ StampedLayerNorm::StampedLayerNorm(std::shared_ptr<CompiledLayerNorm> compiled,
         throw std::runtime_error("LayerNorm row-partition binding does not match the compiled packed-row contract.");
     }
     if (packed) {
-        packed_capacity_buckets = makeRaggedRmsNormCapacityBuckets(compiled_layer_norm->packed_row_capacity);
+        packed_buckets = PackedRowNormBuckets("LayerNorm",
+                                              compiled_layer_norm->packed_row_capacity,
+                                              compiled_layer_norm->ragged_batch_size,
+                                              this->input,
+                                              this->row_partition_offsets);
     }
     prepareForwardExecutableFamily(this->forward_state->retain_for_backward);
     if (this->forward_state->retain_for_backward) {
@@ -1121,12 +1064,7 @@ void StampedLayerNorm::runOn(Stream& run_stream) const {
         return;
     }
 
-    if (!row_partition_offsets.has_value()) {
-        throw std::runtime_error("Packed-row LayerNorm is missing its row-partition runtime binding.");
-    }
-    RowPartitionRuntime row_partition = RowPartitionRuntime::fromHostStateCarrier(
-        row_partition_offsets.value(), compiled_layer_norm->ragged_batch_size, compiled_layer_norm->packed_row_capacity);
-    const uint64_t active_rows = row_partition.requireHostActiveValueCount();
+    const auto [active_rows, selected_rows, selected_outer] = packed_buckets.select();
     if (active_rows == 0) {
         // A completed zero-active *training* forward is still a valid state
         // for zero-affine-gradient backward. Statistics are not read for it.
@@ -1136,9 +1074,6 @@ void StampedLayerNorm::runOn(Stream& run_stream) const {
         forward_state->packed_selected_rows = 0;
         return;
     }
-
-    const uint64_t selected_rows = chooseRaggedMatmulCapacityBucket(active_rows, packed_capacity_buckets);
-    const uint64_t selected_outer = selected_rows * packed_outer_per_row;
 
     // LayerNorm is row-local: inactive rows in the selected physical bucket do
     // not contribute to any active row. Deliberately do not sanitize the tail.
@@ -1505,7 +1440,6 @@ void FusedEquation::StampContext::stampRmsNormStage(const CompiledExecutionStage
         }
         rowPartitionOffsets = runtimeInputTensor(stageInputs[stage.rms_norm->ragged_offsets_input_slot]);
     }
-    bool packedTailPreparedExternally = false;
     if (rowPartitionOffsets.has_value()) {
         const uint32_t offsets_value_id =
             stage.input_value_ids.at(stage.rms_norm->ragged_offsets_input_slot);
@@ -1516,7 +1450,6 @@ void FusedEquation::StampContext::stampRmsNormStage(const CompiledExecutionStage
                                   stage.rms_norm->ragged_batch_size,
                                   stage.rms_norm->packed_row_capacity,
                                   dependency_stage_indices);
-        packedTailPreparedExternally = true;
         std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
     }
     const CompiledStageOutput& stageOutput = stage.outputs[0];
@@ -1529,8 +1462,7 @@ void FusedEquation::StampContext::stampRmsNormStage(const CompiledExecutionStage
                      scaleTensor,
                      preallocated,
                      stream,
-                     rowPartitionOffsets,
-                     packedTailPreparedExternally);
+                     rowPartitionOffsets);
     Tensor outputTensor = stampedRmsNorm->getOutputTensor();
 
     values[stageOutput.value_id] = outputTensor;
@@ -1566,7 +1498,6 @@ void FusedEquation::StampContext::stampRmsNormBackwardStage(const CompiledExecut
         rowPartitionOffsets = runtimeInputTensor(stageInputs[3]);
     }
 
-    bool packedTailsPreparedExternally = false;
     if (packedRmsNormBackward) {
         const uint32_t offsets_value_id = stage.input_value_ids.at(3);
         ensurePackedTailSanitized(stage.input_value_ids.at(0),
@@ -1583,7 +1514,6 @@ void FusedEquation::StampContext::stampRmsNormBackwardStage(const CompiledExecut
                                   stage.rms_norm_backward->ragged_batch_size,
                                   stage.rms_norm_backward->packed_row_capacity,
                                   dependency_stage_indices);
-        packedTailsPreparedExternally = true;
         std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
     }
 
@@ -1612,8 +1542,7 @@ void FusedEquation::StampContext::stampRmsNormBackwardStage(const CompiledExecut
         semanticPreallocated,
         stream,
         rowPartitionOffsets,
-        nullptr,
-        packedTailsPreparedExternally);
+        nullptr);
     const std::vector<Tensor>& semanticOutputs = stampedRmsNormBackward->getOutputTensors();
     const uint32_t producer_stage_idx = static_cast<uint32_t>(stampedStages.size());
     for (size_t output_idx = 0; output_idx < stage.outputs.size(); ++output_idx) {
@@ -1738,8 +1667,7 @@ std::shared_ptr<StampedRmsNorm> FusedEquation::stampRmsNorm(const std::shared_pt
                                                                Tensor& scale,
                                                                const std::optional<Tensor>& preallocatedOutput,
                                                                const Stream& stream,
-                                                               const std::optional<Tensor>& rowPartitionOffsets,
-                                                               bool packedTailPreparedExternally) const {
+                                                               const std::optional<Tensor>& rowPartitionOffsets) const {
     if (!compiledStage) {
         throw std::runtime_error("stampRmsNorm requires non-null compiled stage.");
     }
@@ -1781,7 +1709,7 @@ std::shared_ptr<StampedRmsNorm> FusedEquation::stampRmsNorm(const std::shared_pt
     }
 
     return std::make_shared<StampedRmsNorm>(
-        compiledStage, adaptedInput, adaptedScale, output, stream, rowPartitionOffsets, nullptr, packedTailPreparedExternally);
+        compiledStage, adaptedInput, adaptedScale, output, stream, rowPartitionOffsets);
 }
 
 std::shared_ptr<StampedRmsNormBackward> FusedEquation::stampRmsNormBackward(
@@ -1792,8 +1720,7 @@ std::shared_ptr<StampedRmsNormBackward> FusedEquation::stampRmsNormBackward(
     const std::vector<std::optional<Tensor>>& preallocatedOutputs,
     const Stream& stream,
     const std::optional<Tensor>& rowPartitionOffsets,
-    std::shared_ptr<RmsNormForwardState> saved_forward_state,
-    bool packedTailsPreparedExternally) const {
+    std::shared_ptr<RmsNormForwardState> saved_forward_state) const {
     if (!compiledStage) {
         throw std::runtime_error("stampRmsNormBackward requires non-null compiled stage.");
     }
@@ -1846,8 +1773,7 @@ std::shared_ptr<StampedRmsNormBackward> FusedEquation::stampRmsNormBackward(
         dScale,
         stream,
         rowPartitionOffsets,
-        std::move(saved_forward_state),
-        packedTailsPreparedExternally);
+        std::move(saved_forward_state));
 }
 
 std::shared_ptr<StampedLayerNorm> FusedEquation::stampLayerNorm(

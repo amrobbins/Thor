@@ -589,7 +589,7 @@ json signaturePayloadForExpression(const json& expression_json) {
     payload["type"] = "thor.cuda_kernel_expression_manifest";
     payload["expression_type"] = expression_json.at("type");
     payload["expression_schema_version"] = expression_json.at("schema_version");
-    payload["expression_canonical_hash"] = expression_json.value("canonical_hash", std::string{});
+    payload["expression_content_hash"] = expression_json.value("content_hash", std::string{});
     payload["inputs"] = expression_json.at("inputs");
     payload["nodes"] = expression_json.at("nodes");
     payload["outputs"] = expression_json.at("outputs");

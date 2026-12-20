@@ -24,7 +24,9 @@ class TrainableLayer : public MultiConnectionLayer, public Parameterizable {
 
     ~TrainableLayer() override = default;
 
-    void attachDefaultOptimizer(std::shared_ptr<Optimizer> optimizer);
+    // Gives each trainable parameter that has no optimizer of its own this one. A layer can adapt the network default to
+    // its parameters (Embedding gives its table a fallback-only copy of a default Muon).
+    virtual void attachDefaultOptimizer(std::shared_ptr<Optimizer> optimizer);
     std::shared_ptr<Optimizer> getOptimizer() const;
     void removeOptimizer();
 

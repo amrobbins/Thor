@@ -1,12 +1,14 @@
 #pragma once
 
-// FusedEquation's internal types: the ones its stage-kind code shares across files (FusedEquation.cpp now, and the
-// stage families' own sources as they move out of it). Not part of the library's interface.
+// FusedEquation's internal types and helpers: what its own files and the stage families' sources share. Not part of
+// the library's interface.
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -17,7 +19,9 @@
 
 namespace ThorImplementation {
 
-// FusedEquation.cpp's helpers that the stage families' sources call.
+// FusedEquation's helpers that the stage families' sources call. The checked arithmetic, numelFromDims and
+// logicalTensorBytesForShape are in StageCostAccounting.cpp, pickStageOutputPlacement in LayoutResolution.cpp, the
+// rest in FusedEquation.cpp.
 [[nodiscard]] uint64_t checkedMulU64(uint64_t a, uint64_t b, const char* what);
 [[nodiscard]] uint64_t numelFromDims(const std::vector<uint64_t>& dims);
 [[nodiscard]] Tensor runtimeInputTensor(const RuntimeInputValue& value);
@@ -39,17 +43,6 @@ namespace ThorImplementation {
                                                                     size_t output_idx,
                                                                     const std::vector<RuntimeInputValue>& stage_inputs);
 void verifyRequestedOutputLayout(const std::vector<uint64_t>& outputDimensions, const std::vector<uint64_t>& expectedDimensions);
-// The attention shape and FLOP rules (FusedEquation.cpp). They stay there for now: FusedEquation.cpp has its own
-// AttentionTensorLogicalDims / logicalAttentionDims, which clash by name with StampedEquation's that moved into
-// AttentionStage.cpp.
-[[nodiscard]] std::vector<uint64_t> resolveAttentionOutputDimsFromInputs(const CompiledAttention& compiled_stage,
-                                                                         const std::vector<std::vector<uint64_t>>& stage_input_dims);
-[[nodiscard]] std::vector<uint64_t> resolveAttentionBackwardOutputDimsFromInputs(const CompiledAttentionBackward& compiled_stage,
-                                                                                 const std::vector<std::vector<uint64_t>>& stage_input_dims,
-                                                                                 ExprOp output_op);
-[[nodiscard]] uint64_t computeAttentionStageFlops(const CompiledAttention& attention, const std::vector<std::vector<uint64_t>>& stage_input_dims);
-[[nodiscard]] uint64_t computeAttentionBackwardStageFlops(const CompiledAttentionBackward& attention_backward,
-                                                          const std::vector<std::vector<uint64_t>>& stage_input_dims);
 // The convolution shape rules from an expression node (FusedEquation.cpp; the node-dims inference and the
 // convolution payloads both use them).
 [[nodiscard]] std::vector<uint64_t> inferExpressionConvolutionOutputDims(const ExprNode& node,
@@ -63,7 +56,10 @@ void verifyRequestedOutputLayout(const std::vector<uint64_t>& outputDimensions, 
                                                                                        const std::vector<uint64_t>& grad_output_dims);
 // Folds one parameter-fan hint into the per-parameter map (FusedEquation.cpp).
 void mergeParameterFanOverride(FusedEquation::ParameterFanOverrideMap& result, const ParameterFanOverride& hint);
-// The reduction shape and FLOP rules (FusedEquation.cpp), which the fused-kernel and output-copy paths also use.
+// The product of dims past the first: one example's elements, for a parameter's fan.
+[[nodiscard]] uint64_t computeNumelPerExample(const std::vector<uint64_t>& dims);
+// The reduction shape and FLOP rules, which the fused-kernel and output-copy paths also use: the axes, extent and
+// FLOPs in StageCostAccounting.cpp, the rest in FusedEquation.cpp.
 [[nodiscard]] std::vector<uint64_t> resolveReductionAxesForInputRank(const std::vector<uint64_t>& reduction_axes, size_t input_rank);
 [[nodiscard]] bool outputDimensionsMatchIgnoringSingletons(const std::vector<uint64_t>& actual, const std::vector<uint64_t>& expected);
 [[nodiscard]] uint64_t reductionExtent(const std::vector<uint64_t>& input_dims, const std::vector<uint64_t>& reduction_axes);
@@ -178,6 +174,32 @@ struct FusedEquation::StampContext {
 
     [[nodiscard]] StampedExecutionPlan stamp();
 
+    // stamp()'s phases, in order. The setup: compile for the bound root values and record the value aliases; check
+    // each retained pre-activation request names a direct Conv1D fold; send final outputs straight into caller storage where
+    // that is safe; mark the values that share storage with anything the plan hands out (never plan temporaries).
+    void compileAndBindRootValues();
+    void checkRetainedForwardPreactivationRequests();
+    void routeFinalOutputsToPreallocatedStorage();
+    void markPersistentValues();
+    // The stage loop: each compiled stage's inputs, costs and payload stamp, and the reads and writes of caller storage
+    // that aliases a root input, for the anti-dependencies.
+    void stampStages();
+    void stampCompiledStage(const CompiledExecutionStage& stage);
+    void recordStorageHazards(const CompiledExecutionStage& stage,
+                              uint32_t stamped_stage_begin,
+                              uint32_t stamped_stage_end,
+                              const std::vector<uint64_t>& external_read_tensor_ids);
+    // Whether a write into such storage had to wait for a reader; if so the stages are put back in a stable
+    // topological order.
+    [[nodiscard]] bool addStorageAntiDependencies();
+    void reorderStagesTopologically();
+    // The public outputs (copies to caller or distinct destinations, the retained forward values among them), into
+    // the members below. A copy of a root input that a stage overwrites in place becomes a stage of its own, read
+    // before that write (the hazard pass orders it); every other copy runs after the stages.
+    void resolveFinalOutputs();
+    // The retained-value checks and the plan.
+    [[nodiscard]] StampedExecutionPlan finishPlan();
+
     // One compiled stage of each kind, from stamp()'s loop. Each takes the loop's per-stage values it uses.
     void stampFusedKernelStage(const CompiledExecutionStage& stage,
                                std::vector<RuntimeInputValue>& stageInputs,
@@ -231,6 +253,16 @@ struct FusedEquation::StampContext {
                                 std::vector<uint32_t>& dependency_stage_indices,
                                 uint64_t stage_flops,
                                 uint64_t logical_stage_bytes);
+    void stampDirectConvNdStage(const CompiledExecutionStage& stage,
+                                std::vector<RuntimeInputValue>& stageInputs,
+                                std::vector<uint32_t>& dependency_stage_indices,
+                                uint64_t stage_flops,
+                                uint64_t logical_stage_bytes);
+    void stampDirectConvNdBackwardStage(const CompiledExecutionStage& stage,
+                                        std::vector<RuntimeInputValue>& stageInputs,
+                                        std::vector<uint32_t>& dependency_stage_indices,
+                                        uint64_t stage_flops,
+                                        uint64_t logical_stage_bytes);
     void stampDirectConv1dBackwardStage(const CompiledExecutionStage& stage,
                                         std::vector<RuntimeInputValue>& stageInputs,
                                         std::vector<uint32_t>& dependency_stage_indices,
@@ -317,15 +349,21 @@ struct FusedEquation::StampContext {
     std::unordered_map<uint32_t, RuntimeInputValue> values;
     std::unordered_map<std::string, Tensor> preallocated_final_outputs_by_name;
     std::unordered_map<uint32_t, CompiledValueAlias> alias_by_value_id;
-    std::unordered_map<uint32_t, uint32_t> retained_forward_epilogue_aux_node_by_value_id;
-    std::unordered_map<uint32_t, Tensor> retained_forward_epilogue_aux_values;
+    std::unordered_map<uint32_t, Tensor> retained_forward_preactivation_values;
     std::unordered_map<uint32_t, Tensor> direct_preallocated_final_by_value_id;
     std::unordered_map<uint32_t, Tensor> preallocated_outputs_by_source_value_id;
     ScopedPlanTemporaries* plan_temporaries = nullptr;
     std::shared_ptr<PlanTemporaryArena> plan_temporary_arena;
+    // THOR_RAGGED_POISON_TAILS (RaggedTailPoison.h): what the plan fills before each run (setPoisonedBeforeRun).
+    std::vector<Tensor> poisoned_before_run;
+    std::vector<PoisonedRaggedTail> poisoned_tails_before_run;  // THOR_RAGGED_POISON_TAILS=2
     std::unordered_set<uint32_t> persistent_value_ids;
     std::vector<StampedExecutionStage> stampedStages;
     std::unordered_map<uint32_t, uint32_t> producer_stage_by_value_id;
+    // resolveFinalOutputs' results, for finishPlan.
+    std::vector<StampedOutputMaterialization> output_materializations;
+    std::unordered_map<uint32_t, Tensor> resolved_retained_forward_values;
+    std::unordered_map<std::string, Tensor> final_outputs_by_name;
     std::vector<std::vector<uint64_t>> external_read_tensor_ids_by_stage;
     std::vector<std::vector<uint64_t>> preallocated_write_tensor_ids_by_stage;
     std::unordered_set<uint64_t> aliased_preallocated_tensor_ids;
@@ -340,6 +378,22 @@ struct FusedEquation::StampContext {
     };
     std::unordered_map<uint32_t, DenseValue> dense_copy_by_value_id;
     std::unordered_map<uint32_t, std::shared_ptr<AttentionForwardState>> attention_forward_state_by_stage_idx;
+
+    // A ragged attention's dense side has no row partition input; its stage builds the uniform one, [0, S, 2S, ... B*S],
+    // on the dense tensor's device, with host state published. One per device, dtype, B and S, so an attention backward
+    // reads the very partition its forward did, as it must to use the forward's retained state.
+    std::map<std::tuple<int32_t, DataType, uint64_t, uint64_t>, Tensor> stage_built_attention_row_partitions;
+    Tensor stageBuiltAttentionRowPartition(const Tensor& dense_side, AttentionTensorLayout layout, DataType offsets_dtype);
+    // A ragged attention stage's q and kv row partitions: its partition inputs, read from stage_inputs at `next`, and
+    // stage-built ones for a dense side.
+    std::pair<Tensor, Tensor> attentionRowPartitions(const std::vector<RuntimeInputValue>& stage_inputs,
+                                                     size_t& next,
+                                                     bool query_partition_is_input,
+                                                     bool key_value_partition_is_input,
+                                                     const Tensor& q,
+                                                     const Tensor& k,
+                                                     AttentionTensorLayout q_layout,
+                                                     AttentionTensorLayout k_layout);
 
     struct PackedTailSanitizationBinding {
         uint64_t tensor_id = 0;
@@ -356,6 +410,7 @@ struct FusedEquation::StampContext {
     [[nodiscard]] std::optional<uint32_t> ultimateAliasSourceValueId(uint32_t value_id) const;
 
     [[nodiscard]] std::optional<Tensor> preallocatedDestinationForStageOutput(const CompiledStageOutput& stage_output) const;
+    [[nodiscard]] bool valueIsHandedOut(uint32_t value_id) const;
 
     [[nodiscard]] std::optional<Tensor> preallocatedForStageOutput(const CompiledStageOutput& stage_output,
                                                                    const std::vector<uint64_t>& output_dims) const;
@@ -377,6 +432,14 @@ struct FusedEquation::StampContext {
     [[nodiscard]] bool readByPackedRowMatmulsAlone(uint32_t value_id) const;
 
     [[nodiscard]] static std::optional<uint64_t> runtimeInputTensorId(const RuntimeInputValue& value);
+
+    // Whether value_id's producer may write it straight into `destination`, caller storage that is also a root input
+    // (an optimizer's state: the new momentum into the momentum tensor). Only where nothing can see the old contents
+    // overwritten too early: the producer is a flat fused kernel of pointwise ops alone (each element it writes is
+    // computed from the elements at the same position, read by the same thread first); no alias or output reads the
+    // root input the destination holds, and a stage that reads it does not wait for the producer (the storage-hazard
+    // pass orders the write after it).
+    [[nodiscard]] bool producerMayUpdateRootInputInPlace(uint32_t value_id, const Tensor& destination) const;
 
     static void appendUniqueTensorId(std::vector<uint64_t>& tensor_ids, uint64_t tensor_id);
 

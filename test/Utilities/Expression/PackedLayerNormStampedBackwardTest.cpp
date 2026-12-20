@@ -275,3 +275,75 @@ TEST(PackedLayerNormStampedBackward, PackedBiasOnlyDoesNotExposeOtherGradientRou
     EXPECT_THROW((void)backward.output("x_grad"), std::exception);
     EXPECT_THROW((void)backward.output("gamma_grad"), std::exception);
 }
+
+// 2279: a packed matmul's backward reads the forward's retained operand x again (dW = x^T dy) and sanitizes its tail
+// for that; the linked forward already zeroed that tail in place, against the same row partition, and nothing writes x
+// in between, so the backward's sanitize of x runs nothing (StampedExecutionPlan::linkPackedTailSanitizationsFrom).
+TEST(PackedLayerNormStampedBackward, BackwardDoesNotRepeatTheForwardsPackedTailSanitize) {
+    if (!gpuAvailable()) GTEST_SKIP() << "CUDA device required";
+    Stream stream(0);
+    constexpr uint64_t kOut = 8;
+    const uint64_t active = 5;
+    const Case t(active);
+    std::vector<float> w_values(kHidden * kOut);
+    for (uint64_t i = 0; i < w_values.size(); ++i) w_values[i] = 0.01f * static_cast<float>(i % 23) - 0.1f;
+    std::vector<float> dy_values(kCapacity * kOut, std::numeric_limits<float>::quiet_NaN());
+    for (uint64_t i = 0; i < active * kOut; ++i) dy_values[i] = 0.05f * static_cast<float>(i % 13) - 0.3f;
+    Tensor x = toGpu({kCapacity, kHidden}, t.x, stream);
+    Tensor w = toGpu({kHidden, kOut}, w_values, stream);
+    Tensor dy = toGpu({kCapacity, kOut}, dy_values, stream);
+    Tensor carrier = extentCarrier(stream);
+    publishActive(carrier, active);
+
+    const Expression ext = Expression::input("extent", DataType::UINT32, DataType::UINT32);
+    const Expression ex = Expression::input("x", DataType::FP32, DataType::FP32)
+                              .withRaggedRuntimeExtent(ext, kBatch, kCapacity, kHidden, RaggedRuntimeExtentSource::HOST_EXTENT);
+    const Expression ew = Expression::input("w", DataType::FP32, DataType::FP32);
+    const Expression y = Expression::matmul(ex, ew, false, false, DataType::FP32, DataType::FP32, kCapacity);
+    auto compiled = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0).compileBackward({"w"}, "dy");
+    auto [forward, backward] =
+        compiled.stampForwardBackwardPair({{"x", x}, {"w", w}, {"extent", carrier}, {"dy", dy}}, stream);
+
+    const uintptr_t x_address = reinterpret_cast<uintptr_t>(x.getMemPtr<void>());
+    auto describe = [](const StampedExecutionPlan& plan) {
+        std::string listing;
+        const std::vector<std::string> kinds = plan.stageKindNames();
+        const std::vector<StageIoDiagnostic> io = plan.stageIoDiagnostics();
+        for (size_t s = 0; s < kinds.size(); ++s) listing += "  " + kinds[s] + ": " + io[s].detail + "\n";
+        return listing;
+    };
+    auto sanitizesOf = [&](const StampedExecutionPlan& plan, size_t& done_by_forward) {
+        size_t active_sanitizes_of_x = 0;
+        done_by_forward = 0;
+        const std::vector<std::string> kinds = plan.stageKindNames();
+        const std::vector<StageIoDiagnostic> io = plan.stageIoDiagnostics();
+        for (size_t s = 0; s < kinds.size(); ++s) {
+            if (kinds[s] != stampedStageKindName(StampedStageKind::SanitizePackedTail)) continue;
+            if (io[s].detail.find("done by the forward") != std::string::npos) {
+                ++done_by_forward;
+                continue;
+            }
+            for (const StageTensorDiagnostic& write : io[s].writes) active_sanitizes_of_x += write.address == x_address ? 1 : 0;
+        }
+        return active_sanitizes_of_x;
+    };
+    size_t forward_linked = 0;
+    size_t backward_linked = 0;
+    EXPECT_EQ(sanitizesOf(forward, forward_linked), 1u) << "the forward zeroes x's tail once\n" << describe(forward);
+    EXPECT_EQ(forward_linked, 0u);
+    EXPECT_EQ(sanitizesOf(backward, backward_linked), 0u) << "the backward repeats the forward's sanitize of x\n"
+                                                          << describe(backward);
+    EXPECT_GE(backward_linked, 1u) << describe(backward);
+
+    forward.run();
+    backward.run();
+    const std::vector<float> dw = readFloats(backward.output("w_grad"), stream);
+    ASSERT_EQ(dw.size(), kHidden * kOut);
+    for (uint64_t i = 0; i < kHidden; ++i) {
+        for (uint64_t j = 0; j < kOut; ++j) {
+            double reference = 0.0;
+            for (uint64_t r = 0; r < active; ++r) reference += static_cast<double>(t.x[r * kHidden + i]) * dy_values[r * kOut + j];
+            EXPECT_NEAR(dw[i * kOut + j], reference, 2e-3) << "dW " << i << "," << j;
+        }
+    }
+}

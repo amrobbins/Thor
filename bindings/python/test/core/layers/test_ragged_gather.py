@@ -60,8 +60,10 @@ def test_ragged_gather_uses_indices_partition_and_source_value_geometry():
 
     architecture = json.loads(network.get_architecture_json())
     layer = next(layer for layer in architecture["layers"] if layer["layer_type"] == "ragged_gather")
-    assert layer["ragged_output"]["offsets"]["id"] == layer["ragged_indices"]["offsets"]["id"]
-    assert layer["ragged_output"]["values"]["dimensions"] == [3, 2]
+    assert "ragged_output" not in layer and "ragged_indices" not in layer
+    assert len(layer["row_partitions"]) == 2
+    assert (layer["source_row_partition"], layer["indices_row_partition"]) == (0, 1)
+    assert layer["feature_output"]["dimensions"] == [3, 2]
 
     with pytest.raises(ValueError, match="UINT32 or UINT64"):
         bad_indices = thor.layers.RaggedNetworkInput(
@@ -145,7 +147,9 @@ def test_ragged_gather_save_load_preserves_q_alias_and_accepts_new_partitions(tm
     loaded.load(str(save_dir))
     architecture = json.loads(loaded.get_architecture_json())
     layer = next(layer for layer in architecture["layers"] if layer["layer_type"] == "ragged_gather")
-    assert layer["ragged_output"]["offsets"]["id"] == layer["ragged_indices"]["offsets"]["id"]
+    # The output keeps Q, the indices' partition: one Q entry, named by the indices' side.
+    assert len(layer["row_partitions"]) == 2
+    assert layer["indices_row_partition"] == 1
 
     placed = loaded.place(4, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
     source = (3000.0 + np.arange(20, dtype=np.float32)).reshape(10, 2)

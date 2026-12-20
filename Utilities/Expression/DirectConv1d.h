@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -51,6 +53,11 @@ struct DirectConv1dKernel {
     uint32_t sm_count = 0;
     uint32_t threads_per_block = 256;  // the block size resident_blocks was asked for
     uint32_t registers_per_thread = 0;  // what the compiled kernel uses
+    // What it compiled to before a register trim gave it fewer (THOR_DIRECT_CONV_REGISTER_TRIM); 0: not trimmed.
+    uint32_t untrimmed_registers_per_thread = 0;
+    // The local memory the compiled kernel gives a thread: what it holds outside its registers (0 for a kernel whose
+    // values are all in registers, as the window kernels are written to be).
+    uint32_t local_bytes_per_thread = 0;
     double compile_ms = 0.0;  // this kernel's compile, load and occupancy query; a cached module's lookup takes far less
     bool compiled = false;     // false: the module came from the cache
 };
@@ -59,6 +66,88 @@ struct DirectConv1dKernel {
 // using it exists. For tests: equal layers compile once.
 [[nodiscard]] uint64_t directConv1dModulesCompiled();
 
+// The register trim (plans/Thor_Convolution_Performance_Log110 to Log112). The blocks of a kernel an SM holds go down
+// in steps as its registers go up, and a kernel a few registers past a step runs with the blocks of one many registers
+// larger: the FP32 7 tap forward's 3 tap part holds 170 registers and 8 blocks an SM where 168 hold 12, and the forward
+// takes 317 us for 256 (zips 2316 and 2317's runs, RTX 5090).
+// A kernel compiled with the trim (compileDirectKernel's register_trim: the N-d family's kernels on ragged rows, the
+// ones measured) that comes to at most `reach` registers above a step is linked a second time with the step's
+// registers as the most a thread may hold (EquationCompiler::linkToCubin's max_registers), and the second module is
+// the kernel's where directConvRegisterTrimKeeps says so; else the first stays. One more link for each kernel tried,
+// at its compile (30 to 45 ms for a 3 tap forward); a kernel further from a step, or one the registers do not limit,
+// is linked once.
+// THOR_DIRECT_CONV_REGISTER_TRIM=<reach>, 0 ... 16: 0 turns the trim off; not set or empty is the rule's reach, 16.
+// Anything else throws std::invalid_argument.
+inline constexpr uint32_t kDirectConvRegisterTrimMaxReach = 16;
+inline constexpr uint32_t kDirectConvRegisterTrimReach = 16;
+[[nodiscard]] inline uint32_t parseDirectConvRegisterTrim(const char* text) {
+    if (text == nullptr || text[0] == '\0') return kDirectConvRegisterTrimReach;
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    uint32_t reach = kDirectConvRegisterTrimMaxReach + 1;
+    if (digit(text[0]) && text[1] == '\0') reach = static_cast<uint32_t>(text[0] - '0');
+    else if (text[0] == '1' && digit(text[1]) && text[2] == '\0') reach = 10U + static_cast<uint32_t>(text[1] - '0');
+    if (reach > kDirectConvRegisterTrimMaxReach)
+        throw std::invalid_argument(std::string("THOR_DIRECT_CONV_REGISTER_TRIM is 0 ... 16, not \"") + text + "\".");
+    return reach;
+}
+// Whether a second module is the kernel's: the device holds more blocks of it on an SM, and it did not pay for its
+// registers in stack. Of the 17 kernels zip 2317's run trimmed at a reach of 16, 16 took 0 or 8 bytes of stack and ran
+// as fast or faster (the BF16 backward of 8 a group 7 to 10% faster with 8 bytes); the one that took 72 bytes, the
+// FP32 gradient kernel of 110 registers held to 96, ran its backward 11 to 14% slower with a quarter more blocks.
+// The line between 8 and 72 is drawn at 16: two more registers' worth than any kernel that gained.
+inline constexpr uint32_t kDirectConvRegisterTrimStackBytes = 16;
+[[nodiscard]] constexpr bool directConvRegisterTrimKeeps(int blocks_per_sm, int trimmed_blocks_per_sm, uint32_t local_bytes, uint32_t trimmed_local_bytes) {
+    return trimmed_blocks_per_sm > blocks_per_sm && trimmed_local_bytes <= local_bytes + kDirectConvRegisterTrimStackBytes;
+}
+// The environment's (read once), or what a test set (std::nullopt restores the environment's).
+[[nodiscard]] uint32_t directConvRegisterTrim();
+void setDirectConvRegisterTrimForTests(std::optional<uint32_t> reach);
+class ScopedDirectConvRegisterTrimForTests {
+   public:
+    explicit ScopedDirectConvRegisterTrimForTests(uint32_t reach) { setDirectConvRegisterTrimForTests(reach); }
+    ~ScopedDirectConvRegisterTrimForTests() { setDirectConvRegisterTrimForTests(std::nullopt); }
+    ScopedDirectConvRegisterTrimForTests(const ScopedDirectConvRegisterTrimForTests&) = delete;
+    ScopedDirectConvRegisterTrimForTests& operator=(const ScopedDirectConvRegisterTrimForTests&) = delete;
+};
+
+// Where the steps are. An SM's registers (cudaDeviceProp::regsPerMultiprocessor) are in equal parts, a warp takes its
+// registers from one part, in units of 256 (8 a thread), and a block's warps each take theirs: the blocks of a kernel an
+// SM holds by its registers alone. Four parts is the RTX 5090's: with it, and 24 blocks as the most of any kernel, this
+// is the device's answer for each of the 62 direct kernels without shared memory in zip 2316's dump (48 ... 229
+// registers, blocks of 32 threads).
+// A model, so the trim uses it for one thing, which kernels are worth a second link, and only for a kernel the device
+// gives the same blocks as the model: on a device laid out otherwise no kernel is linked twice. Whether a second
+// module stays is the device's to say (directConvRegisterTrimKeeps).
+struct DirectConvRegisterFile {
+    uint32_t registers_per_sm = 0;
+    uint32_t threads_per_warp = 0;
+    uint32_t parts = 4;
+};
+[[nodiscard]] constexpr uint32_t directConvBlocksByRegisters(const DirectConvRegisterFile& file, uint32_t registers, uint32_t threads_per_block) {
+    if (registers == 0 || threads_per_block == 0 || file.threads_per_warp == 0 || file.parts == 0) return 0;
+    const uint64_t warp_registers = (static_cast<uint64_t>(registers) * file.threads_per_warp + 255U) / 256U * 256U;
+    const uint64_t warps_per_block = (static_cast<uint64_t>(threads_per_block) + file.threads_per_warp - 1U) / file.threads_per_warp;
+    return static_cast<uint32_t>(file.registers_per_sm / file.parts / warp_registers * file.parts / warps_per_block);
+}
+// The most registers the second link gives a kernel of `registers` the device holds device_blocks_per_sm blocks of:
+// the most, at most `reach` below its own, that the model holds more blocks of. 0 where there is no second link: reach
+// 0, no such count within reach, a kernel the device and the model differ on (the registers are not what limits it, or
+// the model is not this device's), or one already at block_limit, the most blocks of the size the device holds
+// whatever the registers (cudaDeviceProp::maxBlocksPerMultiProcessor, or what the SM's threads allow; 0: not known).
+[[nodiscard]] constexpr uint32_t directConvRegisterTrimTarget(const DirectConvRegisterFile& file,
+                                                              uint32_t registers,
+                                                              uint32_t threads_per_block,
+                                                              uint32_t device_blocks_per_sm,
+                                                              uint32_t block_limit,
+                                                              uint32_t reach) {
+    const uint32_t modelled = directConvBlocksByRegisters(file, registers, threads_per_block);
+    if (modelled == 0 || modelled != device_blocks_per_sm || (block_limit != 0 && device_blocks_per_sm >= block_limit)) return 0;
+    for (uint32_t cut = 1; cut <= reach && cut < registers; ++cut) {
+        if (directConvBlocksByRegisters(file, registers - cut, threads_per_block) > modelled) return registers - cut;
+    }
+    return 0;
+}
+
 // For the other direct kernel classes (DirectConvNd.cpp): this file's kernel cache, occupancy and tensor checks.
 // A kernel of source for device_num in blocks of threads_per_block threads: its module from the cache, or compiled
 // (NVRTC) and loaded. Throws std::runtime_error where the device holds no block of that size of it.
@@ -66,7 +155,8 @@ struct DirectConv1dKernel {
                                                      const std::string& kernel_name,
                                                      uint32_t tensor_inputs,
                                                      int device_num,
-                                                     uint32_t threads_per_block);
+                                                     uint32_t threads_per_block,
+                                                     bool register_trim = false);
 void releaseDirectKernel(DirectConv1dKernel& kernel);
 // Throws std::invalid_argument unless tensor is of dtype, on device_num's GPU, and at least min_elements long.
 void requireDirectKernelTensor(const Tensor& tensor, int device_num, DataType dtype, uint64_t min_elements, const char* what);

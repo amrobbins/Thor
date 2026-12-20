@@ -48,13 +48,13 @@ CUDA_STACK = CudaStack(
     cuda_version=CUDA_VERSION,
     name=CUDA_STACK_NAME,
     distributions=(
-        CudaDistribution("nvidia-cuda-runtime", "13.5.37"),
-        CudaDistribution("nvidia-cuda-nvrtc", "13.5.37"),
-        CudaDistribution("nvidia-nvjitlink", "13.5.37"),
-        CudaDistribution("nvidia-cublas", "13.10.0.20"),
+        CudaDistribution("nvidia-cuda-runtime", "13.5.76"),
+        CudaDistribution("nvidia-cuda-nvrtc", "13.5.79"),
+        CudaDistribution("nvidia-nvjitlink", "13.5.79"),
+        CudaDistribution("nvidia-cublas", "13.11.0.59"),
         CudaDistribution("nvidia-cuda-cccl", "13.3.5.0.6"),
         CudaDistribution("nvidia-cudnn-cu13", "9.29.0.40"),
-        CudaDistribution("nvidia-cudnn-frontend", "1.34.0"),
+        CudaDistribution("nvidia-cudnn-frontend", "1.35.1"),
     ),
     includes=(
         IncludeSpec("THOR_CUDA_INCLUDE_DIR", "nvidia-cuda-runtime", Path('vector_types.h')),

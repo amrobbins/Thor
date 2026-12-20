@@ -65,13 +65,13 @@ def test_ragged_sequence_concatenate_builds_new_partition_with_summed_capacity()
 
     architecture = json.loads(network.get_architecture_json())
     layer = next(layer for layer in architecture["layers"] if layer["layer_type"] == "ragged_sequence_concatenate")
-    assert len(layer["ragged_inputs"]) == 2
-    assert layer["ragged_output"]["values"]["dimensions"] == [7, 2]
-    assert layer["ragged_output"]["max_values_per_row"] == 7
-    assert layer["ragged_output"]["offsets"]["id"] not in {
-        layer["ragged_inputs"][0]["offsets"]["id"],
-        layer["ragged_inputs"][1]["offsets"]["id"],
-    }
+    assert "ragged_inputs" not in layer and "ragged_output" not in layer
+    assert len(layer["inputs"]) == 2
+    assert len(layer["row_partitions"]) == 2
+    assert layer["input_row_partitions"] == [0, 1]
+    assert layer["feature_output"]["dimensions"] == [7, 2]
+    assert layer["output_row_partition"]["dimensions"] == [1]
+    assert layer["output_row_partition"]["id"] not in {partition["id"] for partition in layer["row_partitions"]}
 
 
 @pytest.mark.cuda

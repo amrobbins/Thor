@@ -20,6 +20,7 @@
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ReduceMinMaxBackwardKernel.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
 #include "Utilities/TensorOperations/Reduction/ArgReducer.h"
 #include "Utilities/TensorOperations/Reduction/Reducer.h"
@@ -285,6 +286,18 @@ class StampedReduction final : public StampedStage {
         result.input_strides_elements = built_reduction->key.input_strides;
         result.reduction_axes = built_reduction->key.reduction_axes;
         return result;
+    }
+
+    // The reduced axes and layout, the input as the reduction reads it, and the output.
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = std::string(arg_reduction ? "arg reduction " : "reduction ") + opName(built_reduction->key.op) + ", layout " +
+                            std::to_string(static_cast<unsigned>(getPath())) + ", axes";
+        for (uint64_t axis : built_reduction->key.reduction_axes)
+            diagnostic.detail += " " + std::to_string(axis);
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+        return diagnostic;
     }
 
     StampedReduction(std::shared_ptr<BuiltReduction> built,

@@ -1,9 +1,12 @@
 #include "Utilities/Expression/StageBuilders.h"
+#include "Utilities/Expression/ExprTraversal.h"
+#include "Utilities/Expression/ExprNodeFields.h"
 
 #include "Utilities/Expression/CudaKernelExpression.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/LogicalExpression.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 #include "Utilities/TensorOperations/Reduction/SegmentedReducer.h"
 #include "Utilities/TensorOperations/Scan/ScanMinMaxBackward.h"
@@ -14,6 +17,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,200 +27,23 @@ using namespace std;
 
 namespace ThorImplementation {
 
+// The fused stage's deduplication key: the whole node, its references already renumbered to the deduplicated nodes.
+// Two nodes are one when their op and every field match (ExprNodeFields.h; a double by its bits).
 struct StageNodeKey {
-    ExprOp op = ExprOp::INPUT;
-    uint32_t lhs = UINT32_MAX;
-    uint32_t rhs = UINT32_MAX;
-    uint32_t aux = UINT32_MAX;
-    uint32_t input_slot = UINT32_MAX;
-    uint64_t scalar_bits = 0;
-    uint64_t alpha_bits = 0;
-    uint64_t beta_bits = 0;
-    uint32_t alpha_node = UINT32_MAX;
-    uint32_t beta_node = UINT32_MAX;
-    bool transpose_lhs = false;
-    bool transpose_rhs = false;
-    bool transpose_aux = false;
-    ConvolutionSpatial2d conv_spatial_2d{};
-    ConvolutionSpatial3d conv_spatial_3d{};
-    uint64_t conv_groups = 1;
-    uint32_t rope_sequence_axis = 2;
-    uint32_t rope_head_dim_axis = 3;
-    uint64_t rope_rotary_dim = 0;
-    uint64_t rope_base_bits = 0;
-    int64_t rope_position_offset = 0;
-    bool rope_interleaved = false;
-    bool rope_inverse = false;
-    int32_t rope_scaling_kind = 0;
-    uint64_t rope_scaling_factor_bits = 0;
-    uint64_t rope_original_max_position_embeddings = 0;
-    uint64_t rope_attention_factor_bits = 0;
-    uint64_t rope_yarn_beta_fast_bits = 0;
-    uint64_t rope_yarn_beta_slow_bits = 0;
-    uint64_t rope_llama3_low_freq_factor_bits = 0;
-    uint64_t rope_llama3_high_freq_factor_bits = 0;
-    std::vector<uint64_t> rope_long_rope_short_factor_bits;
-    std::vector<uint64_t> rope_long_rope_long_factor_bits;
-    uint32_t rope_effective_sequence_length_node = UINT32_MAX;
-    uint32_t rope_position_ids_node = UINT32_MAX;
-    bool rope_allow_in_place_materialization = false;
-    bool attention_use_bias = false;
-    uint64_t attention_dropout_probability_bits = 0;
-    int32_t input_tensor_dtype = -1;
-    int32_t output_dtype = -1;
-    int32_t compute_dtype = -1;
-    int32_t backward_output_dtype = -1;
-    int32_t backward_compute_dtype = -1;
-    std::vector<uint64_t> reduction_axes;
-    std::vector<uint64_t> reshape_dims;
-    std::vector<uint64_t> squeeze_axes;
-    std::vector<uint64_t> unsqueeze_axes;
-    std::vector<uint64_t> fill_dims;
-    std::vector<uint64_t> broadcast_dims;
-    std::vector<uint64_t> view_dims;
-    std::vector<uint64_t> view_strides;
-    uint64_t view_element_offset = 0;
-    uint32_t ragged_runtime_offsets_input_slot = UINT32_MAX;
-    int32_t ragged_runtime_extent_source = static_cast<int32_t>(RaggedRuntimeExtentSource::DEVICE_OFFSETS);
-    uint64_t ragged_runtime_batch_size = 0;
-    uint64_t ragged_runtime_max_active_values = 0;
-    uint64_t ragged_runtime_elements_per_value = 1;
-    bool segmented_broadcast_normalize_by_length = false;
-    uint64_t rms_norm_normalized_feature_count = 0;
-    uint64_t rms_norm_epsilon_bits = 0;
-    int32_t rms_norm_fused_activation = 0;
-    uint64_t rms_norm_packed_row_capacity = 0;
-    uint64_t layer_norm_normalized_feature_count = 0;
-    uint64_t layer_norm_epsilon_bits = 0;
-    uint64_t layer_norm_packed_row_capacity = 0;
+    ExprNode node;
 
-    bool operator==(const StageNodeKey& other) const = default;
+    bool operator==(const StageNodeKey& other) const { return exprNodeFieldsEqual(node, other.node); }
 };
 
 struct StageNodeKeyHash {
-    size_t operator()(const StageNodeKey& k) const noexcept {
-        size_t h = std::hash<int>{}(static_cast<int>(k.op));
-        hashCombine(h, std::hash<uint32_t>{}(k.lhs));
-        hashCombine(h, std::hash<uint32_t>{}(k.rhs));
-        hashCombine(h, std::hash<uint32_t>{}(k.aux));
-        hashCombine(h, std::hash<uint32_t>{}(k.input_slot));
-        hashCombine(h, std::hash<uint64_t>{}(k.scalar_bits));
-        hashCombine(h, std::hash<uint64_t>{}(k.alpha_bits));
-        hashCombine(h, std::hash<uint64_t>{}(k.beta_bits));
-        hashCombine(h, std::hash<uint32_t>{}(k.alpha_node));
-        hashCombine(h, std::hash<uint32_t>{}(k.beta_node));
-        hashCombine(h, std::hash<bool>{}(k.transpose_lhs));
-        hashCombine(h, std::hash<bool>{}(k.transpose_rhs));
-        hashCombine(h, std::hash<bool>{}(k.transpose_aux));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_2d.stride_h));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_2d.stride_w));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_2d.dilation_h));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_2d.dilation_w));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_2d.pre_padding_h));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_2d.post_padding_h));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_2d.pre_padding_w));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_2d.post_padding_w));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.stride_d));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.stride_h));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.stride_w));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.dilation_d));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.dilation_h));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.dilation_w));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.pre_padding_d));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.post_padding_d));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.pre_padding_h));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.post_padding_h));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.pre_padding_w));
-        hashCombine(h, std::hash<int32_t>{}(k.conv_spatial_3d.post_padding_w));
-        hashCombine(h, std::hash<uint64_t>{}(k.conv_groups));
-        hashCombine(h, std::hash<uint32_t>{}(k.rope_sequence_axis));
-        hashCombine(h, std::hash<uint32_t>{}(k.rope_head_dim_axis));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_rotary_dim));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_base_bits));
-        hashCombine(h, std::hash<int64_t>{}(k.rope_position_offset));
-        hashCombine(h, std::hash<bool>{}(k.rope_interleaved));
-        hashCombine(h, std::hash<bool>{}(k.rope_inverse));
-        hashCombine(h, std::hash<int32_t>{}(k.rope_scaling_kind));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_scaling_factor_bits));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_original_max_position_embeddings));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_attention_factor_bits));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_yarn_beta_fast_bits));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_yarn_beta_slow_bits));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_llama3_low_freq_factor_bits));
-        hashCombine(h, std::hash<uint64_t>{}(k.rope_llama3_high_freq_factor_bits));
-        hashCombine(h, std::hash<size_t>{}(k.rope_long_rope_short_factor_bits.size()));
-        for (uint64_t factor_bits : k.rope_long_rope_short_factor_bits)
-            hashCombine(h, std::hash<uint64_t>{}(factor_bits));
-        hashCombine(h, std::hash<size_t>{}(k.rope_long_rope_long_factor_bits.size()));
-        for (uint64_t factor_bits : k.rope_long_rope_long_factor_bits)
-            hashCombine(h, std::hash<uint64_t>{}(factor_bits));
-        hashCombine(h, std::hash<uint32_t>{}(k.rope_effective_sequence_length_node));
-        hashCombine(h, std::hash<uint32_t>{}(k.rope_position_ids_node));
-        hashCombine(h, std::hash<bool>{}(k.rope_allow_in_place_materialization));
-        hashCombine(h, std::hash<bool>{}(k.attention_use_bias));
-        hashCombine(h, std::hash<uint64_t>{}(k.attention_dropout_probability_bits));
-        hashCombine(h, std::hash<int32_t>{}(k.input_tensor_dtype));
-        hashCombine(h, std::hash<int32_t>{}(k.output_dtype));
-        hashCombine(h, std::hash<int32_t>{}(k.compute_dtype));
-        hashCombine(h, std::hash<int32_t>{}(k.backward_output_dtype));
-        hashCombine(h, std::hash<int32_t>{}(k.backward_compute_dtype));
-        hashCombine(h, std::hash<size_t>{}(k.reduction_axes.size()));
-        for (uint64_t axis : k.reduction_axes)
-            hashCombine(h, std::hash<uint64_t>{}(axis));
-        hashCombine(h, std::hash<size_t>{}(k.reshape_dims.size()));
-        for (uint64_t dim : k.reshape_dims)
-            hashCombine(h, std::hash<uint64_t>{}(dim));
-        hashCombine(h, std::hash<size_t>{}(k.squeeze_axes.size()));
-        for (uint64_t axis : k.squeeze_axes)
-            hashCombine(h, std::hash<uint64_t>{}(axis));
-        hashCombine(h, std::hash<size_t>{}(k.unsqueeze_axes.size()));
-        for (uint64_t axis : k.unsqueeze_axes)
-            hashCombine(h, std::hash<uint64_t>{}(axis));
-        hashCombine(h, std::hash<size_t>{}(k.fill_dims.size()));
-        for (uint64_t dim : k.fill_dims)
-            hashCombine(h, std::hash<uint64_t>{}(dim));
-        hashCombine(h, std::hash<size_t>{}(k.broadcast_dims.size()));
-        for (uint64_t dim : k.broadcast_dims)
-            hashCombine(h, std::hash<uint64_t>{}(dim));
-        hashCombine(h, std::hash<size_t>{}(k.view_dims.size()));
-        for (uint64_t dim : k.view_dims)
-            hashCombine(h, std::hash<uint64_t>{}(dim));
-        hashCombine(h, std::hash<size_t>{}(k.view_strides.size()));
-        for (uint64_t stride : k.view_strides)
-            hashCombine(h, std::hash<uint64_t>{}(stride));
-        hashCombine(h, std::hash<uint64_t>{}(k.view_element_offset));
-        hashCombine(h, std::hash<uint32_t>{}(k.ragged_runtime_offsets_input_slot));
-        if (k.op == ExprOp::RAGGED_VALUEWISE_EXTENT) {
-            hashCombine(h, std::hash<int32_t>{}(k.ragged_runtime_extent_source));
-        }
-        if (k.op == ExprOp::RAGGED_VALUEWISE_EXTENT || k.op == ExprOp::SEGMENTED_BROADCAST ||
-            k.op == ExprOp::SEGMENTED_REDUCE_SUM || k.op == ExprOp::SEGMENTED_REDUCE_MIN ||
-            k.op == ExprOp::SEGMENTED_REDUCE_MAX || k.op == ExprOp::SEGMENTED_REDUCE_MEAN ||
-            k.op == ExprOp::MATMUL || k.op == ExprOp::RMSNORM || k.op == ExprOp::LAYERNORM) {
-            hashCombine(h, std::hash<uint64_t>{}(k.ragged_runtime_batch_size));
-            hashCombine(h, std::hash<uint64_t>{}(k.ragged_runtime_max_active_values));
-            hashCombine(h, std::hash<uint64_t>{}(k.ragged_runtime_elements_per_value));
-            hashCombine(h, std::hash<bool>{}(k.segmented_broadcast_normalize_by_length));
-        }
-        if (k.op == ExprOp::RMSNORM) {
-            hashCombine(h, std::hash<uint64_t>{}(k.rms_norm_normalized_feature_count));
-            hashCombine(h, std::hash<uint64_t>{}(k.rms_norm_epsilon_bits));
-            hashCombine(h, std::hash<int32_t>{}(k.rms_norm_fused_activation));
-            hashCombine(h, std::hash<uint64_t>{}(k.rms_norm_packed_row_capacity));
-        } else if (k.op == ExprOp::LAYERNORM) {
-            hashCombine(h, std::hash<uint64_t>{}(k.layer_norm_normalized_feature_count));
-            hashCombine(h, std::hash<uint64_t>{}(k.layer_norm_epsilon_bits));
-            hashCombine(h, std::hash<uint64_t>{}(k.layer_norm_packed_row_capacity));
-        }
-        return h;
-    }
+    size_t operator()(const StageNodeKey& key) const noexcept { return exprNodeFieldsHash(key.node); }
 };
 
-// Stage-local CSE is an implementation optimization, not expression identity.
-// Keep its eligibility explicit: adding a new fusable operation must not silently
-// opt it into structural deduplication before all codegen-relevant semantics are
-// represented by StageNodeKey.
+// Stage-local CSE is an implementation optimization, not expression identity. The key compares every field, so it
+// cannot merge two nodes that differ; the list says which ops may be merged at all, and leaves out the ones whose
+// identity is the point (an extent marker) or whose stage keeps each application (everything not fusable).
 static bool isStageLocalCseEligibleOp(ExprOp op) {
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::INPUT:
         case ExprOp::RUNTIME_SCALAR:
@@ -284,6 +111,7 @@ static bool isStageLocalCseEligibleOp(ExprOp op) {
         case ExprOp::SQRT:
         case ExprOp::TANH:
         case ExprOp::NORMCDF:
+        case ExprOp::SIGMOID:
         case ExprOp::LOGICAL_NOT:
         case ExprOp::CAST:
 
@@ -304,131 +132,68 @@ static bool isStageLocalCseEligibleOp(ExprOp op) {
             // intentionally remains identity-preserving inside a fused stage.
             return false;
 
-        default:
+        case ExprOp::SOFTMAX:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DROPOUT:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             return false;
     }
-}
-
-static uint64_t scalarBits(double x) {
-    uint64_t bits = 0;
-    static_assert(sizeof(bits) == sizeof(x));
-    std::memcpy(&bits, &x, sizeof(bits));
-    return bits;
-}
-
-static int32_t optionalDTypeTag(const std::optional<DataType>& dtype) {
-    return dtype.has_value() ? static_cast<int32_t>(dtype.value()) : -1;
-}
-
-static StageNodeKey makeStageNodeKey(const ExprNode& n) {
-    StageNodeKey key;
-    key.op = n.op;
-    key.input_tensor_dtype = optionalDTypeTag(n.input_tensor_dtype);
-    key.output_dtype = optionalDTypeTag(n.output_dtype);
-    key.compute_dtype = optionalDTypeTag(n.compute_dtype);
-    key.backward_output_dtype = optionalDTypeTag(n.backward_output_dtype);
-    key.backward_compute_dtype = optionalDTypeTag(n.backward_compute_dtype);
-    key.transpose_lhs = n.transpose_lhs;
-    key.transpose_rhs = n.transpose_rhs;
-    key.transpose_aux = n.transpose_aux;
-    key.conv_spatial_2d = n.conv_spatial_2d;
-    key.conv_spatial_3d = n.conv_spatial_3d;
-    key.conv_groups = n.conv_groups;
-    key.alpha_bits = scalarBits(n.alpha_fp);
-    key.beta_bits = scalarBits(n.beta_fp);
-    key.alpha_node = n.alpha_node;
-    key.beta_node = n.beta_node;
-    key.rope_sequence_axis = n.rope_sequence_axis;
-    key.rope_head_dim_axis = n.rope_head_dim_axis;
-    key.rope_rotary_dim = n.rope_rotary_dim;
-    key.rope_base_bits = scalarBits(n.rope_base);
-    key.rope_position_offset = n.rope_position_offset;
-    key.rope_interleaved = n.rope_interleaved;
-    key.rope_inverse = n.rope_inverse;
-    key.rope_scaling_kind = static_cast<int32_t>(n.rope_scaling_kind);
-    key.rope_scaling_factor_bits = scalarBits(n.rope_scaling_factor);
-    key.rope_original_max_position_embeddings = n.rope_original_max_position_embeddings;
-    key.rope_attention_factor_bits = scalarBits(n.rope_attention_factor);
-    key.rope_yarn_beta_fast_bits = scalarBits(n.rope_yarn_beta_fast);
-    key.rope_yarn_beta_slow_bits = scalarBits(n.rope_yarn_beta_slow);
-    key.rope_llama3_low_freq_factor_bits = scalarBits(n.rope_llama3_low_freq_factor);
-    key.rope_llama3_high_freq_factor_bits = scalarBits(n.rope_llama3_high_freq_factor);
-    key.rope_long_rope_short_factor_bits.reserve(n.rope_long_rope_short_factors.size());
-    for (double factor : n.rope_long_rope_short_factors)
-        key.rope_long_rope_short_factor_bits.push_back(scalarBits(factor));
-    key.rope_long_rope_long_factor_bits.reserve(n.rope_long_rope_long_factors.size());
-    for (double factor : n.rope_long_rope_long_factors)
-        key.rope_long_rope_long_factor_bits.push_back(scalarBits(factor));
-    key.rope_effective_sequence_length_node = n.rope_effective_sequence_length_node;
-    key.rope_position_ids_node = n.rope_position_ids_node;
-    key.rope_allow_in_place_materialization = n.rope_allow_in_place_materialization;
-    key.attention_use_bias = n.attention_use_bias;
-    key.attention_dropout_probability_bits = scalarBits(n.attention_dropout_probability);
-    key.ragged_runtime_offsets_input_slot = n.ragged_runtime_offsets_input_slot;
-    key.ragged_runtime_extent_source = static_cast<int32_t>(n.ragged_runtime_extent_source);
-    if (n.op == ExprOp::RAGGED_VALUEWISE_EXTENT || n.op == ExprOp::SEGMENTED_BROADCAST ||
-        n.op == ExprOp::SEGMENTED_REDUCE_SUM || n.op == ExprOp::SEGMENTED_REDUCE_MIN ||
-        n.op == ExprOp::SEGMENTED_REDUCE_MAX || n.op == ExprOp::SEGMENTED_REDUCE_MEAN ||
-        n.op == ExprOp::MATMUL || n.op == ExprOp::RMSNORM || n.op == ExprOp::LAYERNORM) {
-        key.ragged_runtime_batch_size = n.ragged_runtime_batch_size;
-        key.ragged_runtime_max_active_values = n.ragged_runtime_max_active_values;
-        key.ragged_runtime_elements_per_value = n.ragged_runtime_elements_per_value;
-        key.segmented_broadcast_normalize_by_length = n.segmented_broadcast_normalize_by_length;
-    }
-    if (n.op == ExprOp::RMSNORM) {
-        key.rms_norm_normalized_feature_count = n.rms_norm_normalized_feature_count;
-        key.rms_norm_epsilon_bits = scalarBits(n.rms_norm_epsilon);
-        key.rms_norm_fused_activation = static_cast<int32_t>(n.rms_norm_fused_activation);
-        key.rms_norm_packed_row_capacity = n.rms_norm_packed_row_capacity;
-    } else if (n.op == ExprOp::LAYERNORM) {
-        key.layer_norm_normalized_feature_count = n.layer_norm_normalized_feature_count;
-        key.layer_norm_epsilon_bits = scalarBits(n.layer_norm_epsilon);
-        key.layer_norm_packed_row_capacity = n.layer_norm_packed_row_capacity;
-    }
-
-    switch (n.op) {
-        case ExprOp::INPUT:
-        case ExprOp::RUNTIME_SCALAR:
-        case ExprOp::TENSOR_RUNTIME_SCALAR:
-            key.input_slot = n.input_slot;
-            break;
-
-        case ExprOp::SCALAR_FP:
-            key.scalar_bits = scalarBits(n.scalar_fp);
-            break;
-
-        case ExprOp::FILL:
-            key.scalar_bits = scalarBits(n.scalar_fp);
-            key.fill_dims = n.fill_dims;
-            break;
-
-        default:
-            if (!Expression::isLeafOp(n.op)) {
-                key.lhs = n.lhs;
-            }
-            if (Expression::isBinaryOp(n.op)) {
-                key.rhs = n.rhs;
-                if (isCommutativeOp(n.op) && key.lhs > key.rhs) {
-                    std::swap(key.lhs, key.rhs);
-                }
-            }
-            if (Expression::isTernaryOp(n.op)) {
-                key.rhs = n.rhs;
-                key.aux = n.aux;
-            }
-            key.reduction_axes = n.reduction_axes;
-            key.reshape_dims = n.reshape_dims;
-            key.fill_dims = n.fill_dims;
-            key.broadcast_dims = n.broadcast_dims;
-            key.view_dims = n.view_dims;
-            key.view_strides = n.view_strides;
-            key.view_element_offset = n.view_element_offset;
-            key.squeeze_axes = n.squeeze_axes;
-            key.unsqueeze_axes = n.unsqueeze_axes;
-            break;
-    }
-
-    return key;
+    throwExprOpOutsideEnum(op, "isStageLocalCseEligibleOp");
 }
 
 static void deduplicateFusedStageExpr(PhysicalExpression& stage_expr,
@@ -456,37 +221,15 @@ static void deduplicateFusedStageExpr(PhysicalExpression& stage_expr,
         }
 
         ExprNode n = stage_expr.nodes[old_idx];
-
-        if (!Expression::isLeafOp(n.op)) {
-            n.lhs = remapNode(n.lhs);
-        }
-
-        if (Expression::isBinaryOp(n.op)) {
-            n.rhs = remapNode(n.rhs);
-        }
-        if (n.op == ExprOp::ROPE && n.rope_effective_sequence_length_node != UINT32_MAX) {
-            n.rope_effective_sequence_length_node = remapNode(n.rope_effective_sequence_length_node);
-        }
-        if (n.op == ExprOp::ROPE && n.rope_position_ids_node != UINT32_MAX) {
-            n.rope_position_ids_node = remapNode(n.rope_position_ids_node);
-        }
-        if (Expression::isTernaryOp(n.op)) {
-            n.rhs = remapNode(n.rhs);
-            n.aux = remapNode(n.aux);
-            if (n.alpha_node != UINT32_MAX) {
-                n.alpha_node = remapNode(n.alpha_node);
-            }
-            if (n.beta_node != UINT32_MAX) {
-                n.beta_node = remapNode(n.beta_node);
-            }
-        }
+        // buildFusedStage copied only fused-stage operands into the stage (requireFusedStageOperandKind).
+        forEachNodeOperandSlotOfKind(n, [&](uint32_t& operand, LogicalDependencyKind) { operand = remapNode(operand); });
 
         if (isCommutativeOp(n.op) && Expression::isBinaryOp(n.op) && n.lhs > n.rhs) {
             std::swap(n.lhs, n.rhs);
         }
 
         if (isStageLocalCseEligibleOp(n.op)) {
-            StageNodeKey key = makeStageNodeKey(n);
+            StageNodeKey key{n};
             auto it = key_to_new_idx.find(key);
             if (it != key_to_new_idx.end()) {
                 if (logical_node_multiplicities.at(it->second) == std::numeric_limits<uint32_t>::max()) {
@@ -505,8 +248,7 @@ static void deduplicateFusedStageExpr(PhysicalExpression& stage_expr,
             return new_idx;
         }
 
-        // Conservative default: unknown/new operations retain stage-local node
-        // identity until their complete codegen semantics are audited into the key.
+        // An op off the list keeps each of its nodes.
         uint32_t new_idx = static_cast<uint32_t>(dedup_nodes.size());
         dedup_nodes.push_back(std::move(n));
         logical_node_multiplicities.push_back(1);
@@ -529,7 +271,7 @@ static void compactFusedStageInputs(PhysicalExpression& stage_expr, std::vector<
 
     std::vector<uint8_t> slot_used(stage_expr.inputs.size(), 0);
     for (const ExprNode& node : stage_expr.nodes) {
-        if (node.op != ExprOp::INPUT && node.op != ExprOp::RUNTIME_SCALAR && node.op != ExprOp::TENSOR_RUNTIME_SCALAR) {
+        if (!isInputOp(node.op)) {
             continue;
         }
 
@@ -575,7 +317,7 @@ static void compactFusedStageInputs(PhysicalExpression& stage_expr, std::vector<
     }
 
     for (ExprNode& node : stage_expr.nodes) {
-        if (node.op != ExprOp::INPUT && node.op != ExprOp::RUNTIME_SCALAR && node.op != ExprOp::TENSOR_RUNTIME_SCALAR) {
+        if (!isInputOp(node.op)) {
             continue;
         }
 
@@ -629,6 +371,18 @@ std::optional<DirectRaggedRuntimeExtent> directRaggedRuntimeExtent(const Physica
         .max_active_values = marker.ragged_runtime_max_active_values,
         .elements_per_value = marker.ragged_runtime_elements_per_value,
     };
+}
+
+uint32_t attentionOperandSourceNode(const PhysicalExpression& expr, uint32_t node_idx) {
+    const std::optional<DirectRaggedRuntimeExtent> extent = directRaggedRuntimeExtent(expr, node_idx);
+    if (!extent.has_value()) {
+        return node_idx;
+    }
+    const ExprNode& marker = expr.nodes[node_idx];
+    const ExprNode& values = expr.nodes[extent->values_node];
+    const bool same_dtype = !marker.output_dtype.has_value() || !values.output_dtype.has_value() ||
+                            marker.output_dtype.value() == values.output_dtype.value();
+    return same_dtype ? extent->values_node : node_idx;
 }
 
 uint32_t peelExplicitTransposeChain(const PhysicalExpression& expr, uint32_t node_idx, bool& transpose_toggled) {
@@ -691,90 +445,25 @@ void collectFusableRegionStoppingAt(const PhysicalExpression& expr,
         if (source.op == ExprOp::INPUT) {
             return inputRequiresMaterialization(source);
         }
-        return !isStageBoundaryOp(source.op);
+        return !isExpressionCompilerStageBoundaryOp(source.op);
     };
 
-    std::vector<uint32_t> stack{root_idx};
-
-    while (!stack.empty()) {
-        uint32_t node_idx = stack.back();
-        stack.pop_back();
-
-        if (forced_boundary_nodes.count(node_idx)) {
-            continue;
-        }
-
-        if (!region_nodes.insert(node_idx).second) {
-            continue;
-        }
-
-        const ExprNode& node = expr.nodes[node_idx];
-        if (isStageBoundaryOp(node.op) && !canTraverseInternalStridedView(node_idx)) {
-            throw std::runtime_error("collectFusableRegion called on stage-boundary root.");
-        }
-
-        if (Expression::isLeafOp(node.op)) {
-            continue;
-        }
-
-        uint32_t lhs_idx = node.lhs;
-        if (lhs_idx >= expr.nodes.size()) {
-            throw std::runtime_error("Invalid lhs node index in expression.");
-        }
-
-        const ExprNode& lhs = expr.nodes[lhs_idx];
-        if ((!isStageBoundaryOp(lhs.op) || canTraverseInternalStridedView(lhs_idx)) &&
-            !forced_boundary_nodes.count(lhs_idx)) {
-            stack.push_back(lhs_idx);
-        }
-
-        if (node.op == ExprOp::ROPE && node.rope_effective_sequence_length_node != UINT32_MAX) {
-            const uint32_t effective_idx = node.rope_effective_sequence_length_node;
-            if (effective_idx >= expr.nodes.size()) {
-                throw std::runtime_error("Invalid RoPE effective sequence length node index in expression.");
+    // A region grows along a fusable node's operands into every operand that is not a stage boundary (an internal
+    // strided view excepted) or a forced boundary.
+    auto inRegion = [&](uint32_t idx) {
+        return (!isExpressionCompilerStageBoundaryOp(expr.nodes[idx].op) || canTraverseInternalStridedView(idx)) && !forced_boundary_nodes.count(idx);
+    };
+    visitReachable(
+        expr,
+        root_idx,
+        region_nodes,
+        [&](uint32_t node_idx) {
+            if (isExpressionCompilerStageBoundaryOp(expr.nodes[node_idx].op) && !canTraverseInternalStridedView(node_idx)) {
+                throw std::runtime_error("collectFusableRegion called on stage-boundary root.");
             }
-            if ((!isStageBoundaryOp(expr.nodes[effective_idx].op) || canTraverseInternalStridedView(effective_idx)) &&
-                !forced_boundary_nodes.count(effective_idx)) {
-                stack.push_back(effective_idx);
-            }
-        }
-        if (node.op == ExprOp::ROPE && node.rope_position_ids_node != UINT32_MAX) {
-            const uint32_t position_ids_idx = node.rope_position_ids_node;
-            if (position_ids_idx >= expr.nodes.size()) {
-                throw std::runtime_error("Invalid RoPE position ids node index in expression.");
-            }
-            if ((!isStageBoundaryOp(expr.nodes[position_ids_idx].op) || canTraverseInternalStridedView(position_ids_idx)) &&
-                !forced_boundary_nodes.count(position_ids_idx)) {
-                stack.push_back(position_ids_idx);
-            }
-        }
-
-        if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-            uint32_t rhs_idx = node.rhs;
-            if (rhs_idx >= expr.nodes.size()) {
-                throw std::runtime_error("Invalid rhs node index in expression.");
-            }
-
-            const ExprNode& rhs = expr.nodes[rhs_idx];
-            if ((!isStageBoundaryOp(rhs.op) || canTraverseInternalStridedView(rhs_idx)) &&
-                !forced_boundary_nodes.count(rhs_idx)) {
-                stack.push_back(rhs_idx);
-            }
-        }
-
-        if (Expression::isTernaryOp(node.op)) {
-            uint32_t aux_idx = node.aux;
-            if (aux_idx >= expr.nodes.size()) {
-                throw std::runtime_error("Invalid aux node index in expression.");
-            }
-
-            const ExprNode& aux = expr.nodes[aux_idx];
-            if ((!isStageBoundaryOp(aux.op) || canTraverseInternalStridedView(aux_idx)) &&
-                !forced_boundary_nodes.count(aux_idx)) {
-                stack.push_back(aux_idx);
-            }
-        }
-    }
+        },
+        DescendEverywhere{},
+        [&](const ExprNode&, LogicalDependencyKind kind, uint32_t operand) { return isFusableOperandKind(kind) && inRegion(operand); });
 }
 
 void collectFusableRegion(const PhysicalExpression& expr, uint32_t root_idx, std::unordered_set<uint32_t>& region_nodes) {
@@ -782,213 +471,139 @@ void collectFusableRegion(const PhysicalExpression& expr, uint32_t root_idx, std
     collectFusableRegionStoppingAt(expr, root_idx, no_forced_boundaries, region_nodes);
 }
 
-static bool subgraphContainsLogicalTranspose(const PhysicalExpression& expr, uint32_t root_idx) {
-    if (root_idx >= expr.nodes.size()) {
-        throw std::runtime_error("subgraphContainsLogicalTranspose root index out of range.");
-    }
-
-    std::vector<uint32_t> stack{root_idx};
-    std::unordered_set<uint32_t> visited;
-    while (!stack.empty()) {
-        const uint32_t node_idx = stack.back();
-        stack.pop_back();
-        if (!visited.insert(node_idx).second) {
-            continue;
-        }
-
-        const ExprNode& node = expr.nodes[node_idx];
-        if (node.op == ExprOp::TRANSPOSE) {
-            return true;
-        }
-        // CudaKernelExpression outputs are opaque stage boundaries. Their dependencies
-        // are emitted/materialized separately through cuda_kernel_input_nodes rather
-        // than lhs/rhs, so logical-transpose analysis must not descend through them.
-        if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-            continue;
-        }
-        if (Expression::isLeafOp(node.op)) {
-            continue;
-        }
-        if (node.lhs == UINT32_MAX || node.lhs >= expr.nodes.size()) {
-            throw std::runtime_error("Malformed expression while searching for logical transpose.");
-        }
-        stack.push_back(node.lhs);
-        if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-            if (node.rhs == UINT32_MAX || node.rhs >= expr.nodes.size()) {
-                throw std::runtime_error("Malformed rhs expression while searching for logical transpose.");
-            }
-            stack.push_back(node.rhs);
-        }
-        if (Expression::isTernaryOp(node.op)) {
-            if (node.aux == UINT32_MAX || node.aux >= expr.nodes.size()) {
-                throw std::runtime_error("Malformed aux expression while searching for logical transpose.");
-            }
-            stack.push_back(node.aux);
-        }
-    }
-    return false;
+// CudaKernelExpression outputs are opaque stage boundaries. Their dependencies are emitted/materialized separately
+// through cuda_kernel_input_nodes rather than lhs/rhs, so logical-transpose analysis must not descend through them.
+static bool descendForLogicalTranspose(const PhysicalExpression& expr, uint32_t node_idx) {
+    return expr.nodes[node_idx].op != ExprOp::CUDA_KERNEL_OUTPUT;
 }
 
-void collectReachableLogicalTransposeNodes(const PhysicalExpression& expr,
-                                           uint32_t root_idx,
-                                           std::unordered_set<uint32_t>& visited,
-                                           std::vector<uint32_t>& transpose_nodes) {
-    if (root_idx >= expr.nodes.size()) {
-        throw std::runtime_error("collectReachableLogicalTransposeNodes root index out of range.");
-    }
-    if (!visited.insert(root_idx).second) {
-        return;
-    }
-
-    const ExprNode& node = expr.nodes[root_idx];
-    if (node.op == ExprOp::TRANSPOSE) {
-        transpose_nodes.push_back(root_idx);
-    }
-    // CudaKernelExpression outputs are opaque stage boundaries. Their dependencies
-    // are emitted/materialized separately through cuda_kernel_input_nodes rather
-    // than lhs/rhs, so logical-transpose analysis must not descend through them.
-    if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-        return;
-    }
-    if (Expression::isLeafOp(node.op)) {
-        return;
-    }
-    if (node.lhs == UINT32_MAX || node.lhs >= expr.nodes.size()) {
-        throw std::runtime_error("Malformed expression while collecting logical transposes.");
-    }
-    collectReachableLogicalTransposeNodes(expr, node.lhs, visited, transpose_nodes);
-    if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-        if (node.rhs == UINT32_MAX || node.rhs >= expr.nodes.size()) {
-            throw std::runtime_error("Malformed rhs expression while collecting logical transposes.");
-        }
-        collectReachableLogicalTransposeNodes(expr, node.rhs, visited, transpose_nodes);
-    }
-    if (Expression::isTernaryOp(node.op)) {
-        if (node.aux == UINT32_MAX || node.aux >= expr.nodes.size()) {
-            throw std::runtime_error("Malformed aux expression while collecting logical transposes.");
-        }
-        collectReachableLogicalTransposeNodes(expr, node.aux, visited, transpose_nodes);
-    }
+bool subgraphContainsLogicalTranspose(const PhysicalExpression& expr, uint32_t root_idx) {
+    return anyReachable(
+        expr,
+        root_idx,
+        [&](uint32_t node_idx) { return expr.nodes[node_idx].op == ExprOp::TRANSPOSE; },
+        [&](uint32_t node_idx) { return descendForLogicalTranspose(expr, node_idx); },
+        FollowValueOperands{});
 }
 
 std::vector<uint32_t> collectReachableLogicalTransposeNodes(const PhysicalExpression& expr, uint32_t root_idx) {
     std::unordered_set<uint32_t> visited;
     std::vector<uint32_t> transpose_nodes;
-    collectReachableLogicalTransposeNodes(expr, root_idx, visited, transpose_nodes);
+    visitReachable(
+        expr,
+        root_idx,
+        visited,
+        [&](uint32_t node_idx) {
+            if (expr.nodes[node_idx].op == ExprOp::TRANSPOSE) {
+                transpose_nodes.push_back(node_idx);
+            }
+        },
+        [&](uint32_t node_idx) { return descendForLogicalTranspose(expr, node_idx); },
+        FollowValueOperands{});
     return transpose_nodes;
 }
 
-static void collectUnsupportedLogicalTransposeBoundariesImpl(const PhysicalExpression& expr,
-                                                             uint32_t root_idx,
-                                                             std::unordered_set<uint32_t>& visited,
-                                                             std::unordered_set<uint32_t>& forced_boundaries) {
-    if (root_idx >= expr.nodes.size()) {
-        throw std::runtime_error("collectUnsupportedLogicalTransposeBoundaries root index out of range.");
+// An UNSQUEEZE that only prepends axes (0, 1, ..., k - 1): the output's index stays right-aligned onto its operand's.
+static bool unsqueezePrependsAxesOnly(const ExprNode& node) {
+    std::vector<uint64_t> axes = node.unsqueeze_axes;
+    std::sort(axes.begin(), axes.end());
+    axes.erase(std::unique(axes.begin(), axes.end()), axes.end());
+    for (uint64_t i = 0; i < axes.size(); ++i) {
+        if (axes[i] != i) {
+            return false;
+        }
     }
-    if (!visited.insert(root_idx).second) {
-        return;
-    }
+    return true;
+}
 
-    const ExprNode& node = expr.nodes[root_idx];
-    if (node.op == ExprOp::TRANSPOSE) {
-        if (node.lhs == UINT32_MAX || node.lhs >= expr.nodes.size()) {
-            throw std::runtime_error("Malformed transpose while collecting unsupported logical transpose boundaries.");
-        }
-        if (subgraphContainsLogicalTranspose(expr, node.lhs)) {
-            forced_boundaries.insert(root_idx);
-            return;
-        }
-    }
-
-    // CudaKernelExpression outputs are opaque stage boundaries. Their dependencies
-    // are emitted/materialized separately through cuda_kernel_input_nodes rather
-    // than lhs/rhs, so logical-transpose analysis must not descend through them.
-    if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-        return;
-    }
-    if (Expression::isLeafOp(node.op)) {
-        return;
-    }
-    if (node.lhs == UINT32_MAX || node.lhs >= expr.nodes.size()) {
-        throw std::runtime_error("Malformed expression while collecting unsupported logical transpose boundaries.");
-    }
-    collectUnsupportedLogicalTransposeBoundariesImpl(expr, node.lhs, visited, forced_boundaries);
-    if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-        if (node.rhs == UINT32_MAX || node.rhs >= expr.nodes.size()) {
-            throw std::runtime_error("Malformed rhs expression while collecting unsupported logical transpose boundaries.");
-        }
-        collectUnsupportedLogicalTransposeBoundariesImpl(expr, node.rhs, visited, forced_boundaries);
-    }
-    if (Expression::isTernaryOp(node.op)) {
-        if (node.aux == UINT32_MAX || node.aux >= expr.nodes.size()) {
-            throw std::runtime_error("Malformed aux expression while collecting unsupported logical transpose boundaries.");
-        }
-        collectUnsupportedLogicalTransposeBoundariesImpl(expr, node.aux, visited, forced_boundaries);
-    }
+// The ops a stage read through the tiled logical-transpose consumer cannot hold (its emitter has no form for them).
+static bool logicalTransposeConsumerCannotHold(ExprOp op) {
+    return op == ExprOp::ROPE || op == ExprOp::TAKE_ALONG_AXIS || op == ExprOp::STRIDED_VIEW_BACKWARD || op == ExprOp::DROPOUT;
 }
 
 std::unordered_set<uint32_t> collectUnsupportedLogicalTransposeBoundaries(const PhysicalExpression& expr, uint32_t root_idx) {
     std::unordered_set<uint32_t> visited;
     std::unordered_set<uint32_t> forced_boundaries;
-    collectUnsupportedLogicalTransposeBoundariesImpl(expr, root_idx, visited, forced_boundaries);
+    visitReachable(
+        expr,
+        root_idx,
+        visited,
+        [&](uint32_t node_idx) {
+            // A transpose whose source holds another logical transpose becomes a boundary; the walk stops there.
+            const ExprNode& node = expr.nodes[node_idx];
+            if (node.op != ExprOp::TRANSPOSE) {
+                return;
+            }
+            if (node.lhs == UINT32_MAX || node.lhs >= expr.nodes.size()) {
+                throw std::runtime_error("Malformed transpose while collecting unsupported logical transpose boundaries.");
+            }
+            if (subgraphContainsLogicalTranspose(expr, node.lhs)) {
+                forced_boundaries.insert(node_idx);
+            }
+        },
+        [&](uint32_t node_idx) { return !forced_boundaries.contains(node_idx) && descendForLogicalTranspose(expr, node_idx); },
+        FollowValueOperands{});
+
+    // The stage the transposes left in it would be: when it holds an op the consumer cannot emit, every transpose in it
+    // becomes a boundary (materialized transposed, then read as an ordinary input).
+    std::unordered_set<uint32_t> region;
+    collectFusableRegionStoppingAt(expr, root_idx, forced_boundaries, region);
+    const bool consumer_cannot_hold_region = std::any_of(region.begin(), region.end(), [&](uint32_t node_idx) {
+        return logicalTransposeConsumerCannotHold(expr.nodes[node_idx].op);
+    });
+
+    // A transpose reached from the root through a squeeze, a strided view or an unsqueeze that inserts an inner axis is
+    // read at an index the consumer's tiles do not give (it reads a frontier at the output element's own (batch, row,
+    // column)), so it becomes a boundary too. A reshape is left to the stamp, which knows whether it keeps the index.
+    std::set<std::pair<uint32_t, bool>> walked;
+    std::vector<std::pair<uint32_t, bool>> stack{{root_idx, false}};
+    while (!stack.empty()) {
+        const auto [node_idx, index_changed] = stack.back();
+        stack.pop_back();
+        if (!region.contains(node_idx) || !walked.insert({node_idx, index_changed}).second) {
+            continue;
+        }
+        const ExprNode& node = expr.nodes[node_idx];
+        if (node.op == ExprOp::TRANSPOSE) {
+            if (index_changed || consumer_cannot_hold_region) {
+                forced_boundaries.insert(node_idx);
+            }
+            continue;
+        }
+        const bool changes_index = node.op == ExprOp::SQUEEZE || node.op == ExprOp::STRIDED_VIEW ||
+                                   (node.op == ExprOp::UNSQUEEZE && !unsqueezePrependsAxesOnly(node));
+        forEachNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
+            if (FollowValueOperands{}(node, kind, operand)) {
+                stack.push_back({operand, index_changed || changes_index});
+            }
+        });
+    }
     return forced_boundaries;
+}
+
+void requireFusedStageOperandKind(const ExprNode& node, LogicalDependencyKind kind) {
+    if (!isFusableOperandKind(kind)) {
+        throw std::runtime_error(std::string("A fused stage cannot read the ") +
+                                 (kind == LogicalDependencyKind::Count ? "custom kernel input" : logicalDependencyKindName(kind)) +
+                                 " operand of " + opName(node.op) + ".");
+    }
 }
 
 void collectBoundaryDependencies(const PhysicalExpression& expr,
                                  const std::unordered_set<uint32_t>& region_nodes,
                                  std::unordered_set<uint32_t>& boundary_nodes) {
     for (uint32_t node_idx : region_nodes) {
-        const ExprNode& node = expr.nodes[node_idx];
-
-        if (Expression::isLeafOp(node.op)) {
-            continue;
-        }
-
-        uint32_t lhs_idx = node.lhs;
-        if (lhs_idx >= expr.nodes.size()) {
-            throw std::runtime_error("Invalid lhs node index in expression.");
-        }
-        if (!region_nodes.count(lhs_idx) && isStageBoundaryOp(expr.nodes[lhs_idx].op)) {
-            boundary_nodes.insert(lhs_idx);
-        }
-        if (node.op == ExprOp::ROPE && node.rope_effective_sequence_length_node != UINT32_MAX) {
-            const uint32_t effective_idx = node.rope_effective_sequence_length_node;
-            if (effective_idx >= expr.nodes.size()) {
-                throw std::runtime_error("Invalid RoPE effective sequence length node index in expression.");
+        forEachNodeOperandOfKind(expr.nodes[node_idx], [&](uint32_t operand, LogicalDependencyKind kind) {
+            if (!isFusableOperandKind(kind)) {
+                return;
             }
-            if (!region_nodes.count(effective_idx) && isStageBoundaryOp(expr.nodes[effective_idx].op)) {
-                boundary_nodes.insert(effective_idx);
+            if (operand >= expr.nodes.size()) {
+                throw std::runtime_error("Invalid operand node index in expression.");
             }
-        }
-        if (node.op == ExprOp::ROPE && node.rope_position_ids_node != UINT32_MAX) {
-            const uint32_t position_ids_idx = node.rope_position_ids_node;
-            if (position_ids_idx >= expr.nodes.size()) {
-                throw std::runtime_error("Invalid RoPE position ids node index in expression.");
+            if (!region_nodes.count(operand) && isExpressionCompilerStageBoundaryOp(expr.nodes[operand].op)) {
+                boundary_nodes.insert(operand);
             }
-            if (!region_nodes.count(position_ids_idx) && isStageBoundaryOp(expr.nodes[position_ids_idx].op)) {
-                boundary_nodes.insert(position_ids_idx);
-            }
-        }
-
-        if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-            uint32_t rhs_idx = node.rhs;
-            if (rhs_idx >= expr.nodes.size()) {
-                throw std::runtime_error("Invalid rhs node index in expression.");
-            }
-            if (!region_nodes.count(rhs_idx) && isStageBoundaryOp(expr.nodes[rhs_idx].op)) {
-                boundary_nodes.insert(rhs_idx);
-            }
-        }
-
-        if (Expression::isTernaryOp(node.op)) {
-            uint32_t aux_idx = node.aux;
-            if (aux_idx >= expr.nodes.size()) {
-                throw std::runtime_error("Invalid aux node index in expression.");
-            }
-            if (!region_nodes.count(aux_idx) && isStageBoundaryOp(expr.nodes[aux_idx].op)) {
-                boundary_nodes.insert(aux_idx);
-            }
-        }
+        });
     }
 }
 
@@ -1034,7 +649,7 @@ PhysicalExecutionStage buildFusedStage(const PhysicalExpression& expr,
     for (uint32_t old_idx : sorted_nodes) {
         ExprNode new_node = expr.nodes[old_idx];
 
-        if (new_node.op == ExprOp::INPUT || new_node.op == ExprOp::RUNTIME_SCALAR || new_node.op == ExprOp::TENSOR_RUNTIME_SCALAR) {
+        if (isInputOp(new_node.op)) {
             uint32_t value_id = new_node.input_slot;
             const NamedInput& root_input = expr.inputs.at(value_id);
             new_node.input_slot = getOrCreateLocalInputSlot(value_id, root_input.kind, root_input.name);
@@ -1068,24 +683,10 @@ PhysicalExecutionStage buildFusedStage(const PhysicalExpression& expr,
                 return new_input_idx;
             };
 
-            if (!Expression::isLeafOp(new_node.op)) {
-                new_node.lhs = remapParent(new_node.lhs, "lhs");
-            }
-            if (new_node.op == ExprOp::ROPE && new_node.rope_effective_sequence_length_node != UINT32_MAX) {
-                new_node.rope_effective_sequence_length_node =
-                    remapParent(new_node.rope_effective_sequence_length_node, "RoPE effective sequence length");
-            }
-            if (new_node.op == ExprOp::ROPE && new_node.rope_position_ids_node != UINT32_MAX) {
-                new_node.rope_position_ids_node = remapParent(new_node.rope_position_ids_node, "RoPE position ids");
-            }
-
-            if (Expression::isBinaryOp(new_node.op) || Expression::isTernaryOp(new_node.op)) {
-                new_node.rhs = remapParent(new_node.rhs, "rhs");
-            }
-
-            if (Expression::isTernaryOp(new_node.op)) {
-                new_node.aux = remapParent(new_node.aux, "aux");
-            }
+            forEachNodeOperandSlotOfKind(new_node, [&](uint32_t& operand, LogicalDependencyKind kind) {
+                requireFusedStageOperandKind(new_node, kind);
+                operand = remapParent(operand, logicalDependencyKindName(kind));
+            });
         }
 
         uint32_t new_idx = static_cast<uint32_t>(stage_expr.nodes.size());
@@ -1107,6 +708,7 @@ PhysicalExecutionStage buildFusedStage(const PhysicalExpression& expr,
             .local_node_idx = it->second,
             .value_id = requested.value_id,
             .materialized_layout = requested.materialized_layout,
+            .transposed_vector_as_row = requested.transposed_vector_as_row,
         });
     }
 
@@ -1159,7 +761,7 @@ PhysicalExecutionStage buildCudaKernelStage(const PhysicalExpression& expr,
         uint32_t value_id = UINT32_MAX;
         NamedInput::Kind input_kind = NamedInput::Kind::Tensor;
         std::string local_name = "__arg" + std::to_string(stage_input_value_ids.size());
-        if ((parent.op == ExprOp::INPUT || parent.op == ExprOp::RUNTIME_SCALAR || parent.op == ExprOp::TENSOR_RUNTIME_SCALAR) &&
+        if ((isInputOp(parent.op)) &&
             !inputRequiresMaterialization(parent)) {
             value_id = parent.input_slot;
             if (value_id >= expr.inputs.size()) {
@@ -2046,7 +1648,154 @@ PhysicalExecutionStage buildDirectConv1dStage(const PhysicalExpression& expr,
 
 // A fold's routes have no filter input: y or the kept z, where the derivative is taken (0), dY (1), the bias when it is
 // a tensor, then the offsets.
-// One DIRECT_CONV1D_BACKWARD_* route as a stage (mergeDirectConv1dBackwardStages joins a convolution's routes). Local
+namespace {
+
+// A stage's local inputs: each is a tensor the stage reads, by the value id of the node that produces it (or of the
+// root input it is), with a local INPUT node of the producer's dtype in the stage's expression.
+struct StageLocalInputs {
+    const PhysicalExpression& expr;
+    const std::unordered_map<uint32_t, uint32_t>& node_output_value_id;
+    PhysicalExpression& stage_expr;
+    std::vector<uint32_t>& input_value_ids;
+
+    // The local node index of parent_idx as a new local input. what names it in a throw.
+    uint32_t add(uint32_t parent_idx, const char* what) {
+        const ExprNode& parent = expr.nodes.at(parent_idx);
+        const uint32_t local_slot = static_cast<uint32_t>(stage_expr.inputs.size());
+        uint32_t value_id = UINT32_MAX;
+        std::optional<DataType> actual_input_dtype = std::nullopt;
+        auto out_it = node_output_value_id.find(parent_idx);
+        if (out_it != node_output_value_id.end()) {
+            value_id = out_it->second;
+            actual_input_dtype = parent.output_dtype;
+        } else if (parent.op == ExprOp::INPUT) {
+            value_id = parent.input_slot;
+            actual_input_dtype = parent.input_tensor_dtype.has_value() ? parent.input_tensor_dtype : parent.output_dtype;
+        } else {
+            throw std::runtime_error(std::string("Missing value id for ") + what + ".");
+        }
+        if (!actual_input_dtype.has_value()) {
+            throw std::runtime_error(std::string(what) + " parent is missing resolved dtype metadata.");
+        }
+        input_value_ids.push_back(value_id);
+        stage_expr.inputs.push_back(NamedInput{"__arg" + std::to_string(local_slot), local_slot, NamedInput::Kind::Tensor});
+        ExprNode input_node;
+        input_node.op = ExprOp::INPUT;
+        input_node.input_slot = local_slot;
+        input_node.input_tensor_dtype = actual_input_dtype.value();
+        input_node.output_dtype = parent.output_dtype.value_or(actual_input_dtype.value());
+        input_node.compute_dtype = input_node.output_dtype;
+        input_node.backward_output_dtype = input_node.output_dtype;
+        input_node.backward_compute_dtype = input_node.output_dtype;
+        stage_expr.nodes.push_back(std::move(input_node));
+        return local_slot;
+    }
+};
+
+}  // namespace
+
+// One DIRECT_CONVND node as a stage. Local inputs: x (0), the filter (1), and the bias when it is a tensor (2). A
+// constant bias stays a local SCALAR_FP.
+PhysicalExecutionStage buildDirectConvNdStage(const PhysicalExpression& expr,
+                                              uint32_t node_idx,
+                                              uint32_t output_value_id,
+                                              const std::string& output_name,
+                                              const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    const ExprNode& node = expr.nodes.at(node_idx);
+    if (!isDirectConvNdForwardOp(node.op)) {
+        throw std::runtime_error("buildDirectConvNdStage called on a non-direct-convNd node.");
+    }
+    if (node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size() || node.aux >= expr.nodes.size()) {
+        throw std::runtime_error("Direct convNd node is missing its input, filter, or bias.");
+    }
+
+    PhysicalExpression stage_expr;
+    std::vector<uint32_t> input_value_ids;
+    StageLocalInputs local_inputs{expr, node_output_value_id, stage_expr, input_value_ids};
+    ExprNode conv = node;
+    conv.lhs = local_inputs.add(node.lhs, "a direct convNd input");
+    conv.rhs = local_inputs.add(node.rhs, "a direct convNd filter");
+    const ExprNode& bias = expr.nodes[node.aux];
+    if (bias.op == ExprOp::SCALAR_FP) {
+        ExprNode scalar = bias;
+        scalar.lhs = UINT32_MAX;
+        scalar.rhs = UINT32_MAX;
+        scalar.aux = UINT32_MAX;
+        conv.aux = static_cast<uint32_t>(stage_expr.nodes.size());
+        stage_expr.nodes.push_back(std::move(scalar));
+    } else {
+        conv.aux = local_inputs.add(node.aux, "a direct convNd bias");
+    }
+    stage_expr.nodes.push_back(std::move(conv));
+    const uint32_t local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+    stage_expr.output_node = local_node_idx;
+
+    return PhysicalExecutionStage{
+        .kind = PhysicalExecutionStage::Kind::DirectConvNd,
+        .expr = std::move(stage_expr),
+        .input_value_ids = std::move(input_value_ids),
+        .outputs = {CompiledStageOutput{.name = output_name, .local_node_idx = local_node_idx, .value_id = output_value_id}},
+    };
+}
+
+// One DIRECT_CONVND_BACKWARD_* route as a stage (the planner's mergeRouteStages joins a convolution's routes). Local
+// inputs: x (0), the filter (1), dY (2), the bias when it is a tensor (3), and last the forward's stored value where the
+// route has one (its beta_node, the result or the kept sums: the epilogue's derivative is taken there). A constant bias
+// stays a local SCALAR_FP.
+// Every route has all of them, in this order, so the routes of one convolution merge.
+PhysicalExecutionStage buildDirectConvNdBackwardStage(const PhysicalExpression& expr,
+                                                      uint32_t node_idx,
+                                                      uint32_t output_value_id,
+                                                      const std::string& output_name,
+                                                      const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+    const ExprNode& node = expr.nodes.at(node_idx);
+    if (!isDirectConvNdBackwardOp(node.op)) {
+        throw std::runtime_error("buildDirectConvNdBackwardStage called on a node that is not a direct convNd gradient.");
+    }
+    if (node.lhs >= expr.nodes.size() || node.rhs >= expr.nodes.size() || node.aux >= expr.nodes.size() ||
+        node.alpha_node >= expr.nodes.size()) {
+        throw std::runtime_error("Direct convNd gradient is missing x, the filter, dY or the bias.");
+    }
+
+    PhysicalExpression stage_expr;
+    std::vector<uint32_t> input_value_ids;
+    StageLocalInputs local_inputs{expr, node_output_value_id, stage_expr, input_value_ids};
+    ExprNode route = node;
+    route.lhs = local_inputs.add(node.lhs, "a direct convNd gradient's x");
+    route.rhs = local_inputs.add(node.rhs, "a direct convNd gradient's filter");
+    route.aux = local_inputs.add(node.aux, "a direct convNd gradient's dY");
+    // The local inputs first, every one: a local input's node index is its slot (StageLocalInputs::add), so a constant
+    // bias' scalar comes after the last of them.
+    const ExprNode& bias = expr.nodes[node.alpha_node];
+    const bool bias_is_constant = bias.op == ExprOp::SCALAR_FP;
+    if (!bias_is_constant) {
+        route.alpha_node = local_inputs.add(node.alpha_node, "a direct convNd gradient's bias");
+    }
+    if (node.beta_node != UINT32_MAX) {
+        if (node.beta_node >= expr.nodes.size()) throw std::runtime_error("Direct convNd gradient's forward result is not a node.");
+        route.beta_node = local_inputs.add(node.beta_node, "a direct convNd gradient's forward result");
+    }
+    if (bias_is_constant) {
+        ExprNode scalar = bias;
+        scalar.lhs = UINT32_MAX;
+        scalar.rhs = UINT32_MAX;
+        scalar.aux = UINT32_MAX;
+        route.alpha_node = static_cast<uint32_t>(stage_expr.nodes.size());
+        stage_expr.nodes.push_back(std::move(scalar));
+    }
+    stage_expr.nodes.push_back(std::move(route));
+    const uint32_t local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
+    stage_expr.output_node = local_node_idx;
+
+    return PhysicalExecutionStage{
+        .kind = PhysicalExecutionStage::Kind::DirectConvNdBackward,
+        .expr = std::move(stage_expr),
+        .input_value_ids = std::move(input_value_ids),
+        .outputs = {CompiledStageOutput{.name = output_name, .local_node_idx = local_node_idx, .value_id = output_value_id}},
+    };
+}
+
+// One DIRECT_CONV1D_BACKWARD_* route as a stage (the planner's mergeRouteStages joins a convolution's routes). Local
 // inputs: x (0; the values behind a ragged extent marker), the filter (1), dY (2), the bias when it is a tensor (3),
 // then the ragged offsets (structural). A constant bias stays a local SCALAR_FP.
 PhysicalExecutionStage buildDirectConv1dBackwardStage(const PhysicalExpression& expr,
@@ -2215,13 +1964,56 @@ static bool collectEmbeddingRootFusionNodes(const PhysicalExpression& expr,
     return true;
 }
 
+// What buildEmbeddingRootFusedStage, compileEmbeddingLookup and the lookup kernel take, beyond the region's ops: the
+// indices and the table are graph inputs and the epilogue does not read them again; the lookup, the root and the table
+// share one dtype; every other input is fp16, bf16 or fp32 (the epilogue reads each in its own dtype and computes in
+// FP32). Shapes are the stamp's: the epilogue's inputs broadcast to the output, and the output may be larger than the
+// lookup. A dtype not yet resolved is not held against the fusion; compileEmbeddingLookup sees them all.
+static bool embeddingRootFusionOperandsFit(const PhysicalExpression& expr,
+                                           uint32_t root_idx,
+                                           uint32_t embedding_node_idx,
+                                           const std::unordered_set<uint32_t>& region) {
+    const ExprNode& embedding = expr.nodes[embedding_node_idx];
+    if (embedding.lhs >= expr.nodes.size() || embedding.rhs >= expr.nodes.size() || expr.nodes[embedding.lhs].op != ExprOp::INPUT ||
+        expr.nodes[embedding.rhs].op != ExprOp::INPUT) {
+        return false;
+    }
+    const std::optional<DataType> table = expr.nodes[embedding.rhs].input_tensor_dtype;
+    auto agrees = [&](const std::optional<DataType>& dtype) { return !dtype.has_value() || !table.has_value() || dtype == table; };
+    if (!agrees(embedding.output_dtype) || !agrees(expr.nodes[root_idx].output_dtype) ||
+        (embedding.output_dtype.has_value() && expr.nodes[root_idx].output_dtype.has_value() &&
+         embedding.output_dtype != expr.nodes[root_idx].output_dtype)) {
+        return false;
+    }
+    for (uint32_t node_idx : region) {
+        if (node_idx == embedding_node_idx) {
+            continue;
+        }
+        const ExprNode& node = expr.nodes[node_idx];
+        for (uint32_t operand : {node.lhs, node.rhs}) {
+            if (operand == UINT32_MAX || expr.nodes[operand].op != ExprOp::INPUT) {
+                continue;
+            }
+            if (operand == embedding.lhs || operand == embedding.rhs) {
+                return false;
+            }
+            const std::optional<DataType> dtype = expr.nodes[operand].input_tensor_dtype;
+            if (dtype.has_value() && !isEmbeddingEpilogueInputDType(dtype.value())) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool canBuildEmbeddingRootFusedStage(const PhysicalExpression& expr, uint32_t root_idx, uint32_t& embedding_node_idx) {
     embedding_node_idx = UINT32_MAX;
     std::unordered_set<uint32_t> region;
     if (!collectEmbeddingRootFusionNodes(expr, root_idx, embedding_node_idx, region)) {
         return false;
     }
-    return embedding_node_idx != UINT32_MAX && embedding_node_idx != root_idx;
+    return embedding_node_idx != UINT32_MAX && embedding_node_idx != root_idx &&
+           embeddingRootFusionOperandsFit(expr, root_idx, embedding_node_idx, region);
 }
 
 PhysicalExecutionStage buildEmbeddingRootFusedStage(const PhysicalExpression& expr,
@@ -2232,7 +2024,7 @@ PhysicalExecutionStage buildEmbeddingRootFusedStage(const PhysicalExpression& ex
     uint32_t embedding_node_idx = UINT32_MAX;
     std::unordered_set<uint32_t> region;
     if (!collectEmbeddingRootFusionNodes(expr, root_idx, embedding_node_idx, region) || embedding_node_idx == UINT32_MAX ||
-        embedding_node_idx == root_idx) {
+        embedding_node_idx == root_idx || !embeddingRootFusionOperandsFit(expr, root_idx, embedding_node_idx, region)) {
         throw std::runtime_error("buildEmbeddingRootFusedStage called for a non-fusible embedding-root expression.");
     }
 
@@ -2500,7 +2292,8 @@ PhysicalExecutionStage buildInputTransposedMaterializationStage(const PhysicalEx
                                                                 uint32_t parent_idx,
                                                                 uint32_t output_value_id,
                                                                 const std::string& output_name,
-                                                                const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
+                                                                const std::unordered_map<uint32_t, uint32_t>& node_output_value_id,
+                                                                bool transposed_vector_as_row) {
     if (parent_idx >= expr.nodes.size()) {
         throw std::runtime_error("buildInputTransposedMaterializationStage parent index out of range.");
     }
@@ -2557,6 +2350,7 @@ PhysicalExecutionStage buildInputTransposedMaterializationStage(const PhysicalEx
         .local_node_idx = 0,
         .value_id = output_value_id,
         .materialized_layout = MaterializedTensorLayout::Transposed,
+        .transposed_vector_as_row = transposed_vector_as_row,
     }};
 
     return PhysicalExecutionStage{
@@ -2571,8 +2365,7 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
                                         uint32_t node_idx,
                                         uint32_t output_value_id,
                                         const std::string& output_name,
-                                        const std::unordered_map<uint32_t, uint32_t>& node_output_value_id,
-                                        const std::vector<PendingMatmulBgradOutput>& bgrad_outputs) {
+                                        const std::unordered_map<uint32_t, uint32_t>& node_output_value_id) {
     const ExprNode& node = expr.nodes[node_idx];
     if (!isMatmulOp(node.op)) {
         throw std::runtime_error("buildMatmulStage called on non-matmul node.");
@@ -2583,7 +2376,7 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
 
     PhysicalExpression stage_expr;
     std::vector<uint32_t> input_value_ids;
-    input_value_ids.reserve((node.op == ExprOp::MATMUL ? 4u : 5u) + (node.matmul_epilogue_aux != UINT32_MAX ? 1u : 0u));
+    input_value_ids.reserve(node.op == ExprOp::MATMUL ? 4u : 5u);
 
     auto inputNameForSlot = [](uint32_t slot) { return std::string("__arg") + std::to_string(slot); };
 
@@ -2680,12 +2473,8 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
 
     bool absorbed_lhs_transpose = false;
     bool absorbed_rhs_transpose = false;
-    uint32_t effective_lhs_parent = node.lhs;
-    uint32_t effective_rhs_parent = node.rhs;
-    if (node.matmul_backward_epilogue == MatmulBackwardEpilogue::Default) {
-        effective_lhs_parent = peelExplicitTransposeChain(expr, node.lhs, absorbed_lhs_transpose);
-        effective_rhs_parent = peelExplicitTransposeChain(expr, node.rhs, absorbed_rhs_transpose);
-    }
+    const uint32_t effective_lhs_parent = peelExplicitTransposeChain(expr, node.lhs, absorbed_lhs_transpose);
+    const uint32_t effective_rhs_parent = peelExplicitTransposeChain(expr, node.rhs, absorbed_rhs_transpose);
 
     const std::optional<DirectRaggedRuntimeExtent> lhs_ragged_extent =
         directRaggedRuntimeExtent(expr, effective_lhs_parent);
@@ -2723,12 +2512,6 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
         beta_local = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
     }
 
-    uint32_t epilogue_aux_local = UINT32_MAX;
-    if (node.matmul_epilogue_aux != UINT32_MAX) {
-        bind_parent_to_local_tensor_input(node.matmul_epilogue_aux, static_cast<uint32_t>(stage_expr.inputs.size()));
-        epilogue_aux_local = static_cast<uint32_t>(stage_expr.nodes.size() - 1);
-    }
-
     const std::optional<DirectRaggedRuntimeExtent> ragged_extent =
         lhs_ragged_extent.has_value() ? lhs_ragged_extent : rhs_ragged_extent;
     uint32_t ragged_offsets_local_slot = UINT32_MAX;
@@ -2743,7 +2526,6 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
     route.aux = aux_local;
     route.alpha_node = alpha_local;
     route.beta_node = beta_local;
-    route.matmul_epilogue_aux = epilogue_aux_local;
     if (ragged_extent.has_value()) {
         route.ragged_runtime_offsets_input_slot = ragged_offsets_local_slot;
         route.ragged_runtime_batch_size = ragged_extent->batch_size;
@@ -2761,24 +2543,6 @@ PhysicalExecutionStage buildMatmulStage(const PhysicalExpression& expr,
         .local_node_idx = stage_expr.output_node,
         .value_id = output_value_id,
     });
-
-    for (const PendingMatmulBgradOutput& bgrad : bgrad_outputs) {
-        if (bgrad.reduce_node_idx >= expr.nodes.size()) {
-            throw std::runtime_error("Matmul bias-gradient output node index is out of range.");
-        }
-        ExprNode local_bgrad = expr.nodes.at(bgrad.reduce_node_idx);
-        if (local_bgrad.op != ExprOp::REDUCE_SUM || local_bgrad.lhs != node_idx || local_bgrad.reduction_axes.size() != 1 ||
-            local_bgrad.reduction_axes[0] != 0 || local_bgrad.squeeze_axes.size() != 1 || local_bgrad.squeeze_axes[0] != 0) {
-            throw std::runtime_error("Matmul bias-gradient output must be reduce_sum(matmul_output, axis=0).");
-        }
-        local_bgrad.lhs = stage_expr.output_node;
-        stage_expr.nodes.push_back(std::move(local_bgrad));
-        stage_outputs.push_back(CompiledStageOutput{
-            .name = bgrad.name,
-            .local_node_idx = static_cast<uint32_t>(stage_expr.nodes.size() - 1),
-            .value_id = bgrad.value_id,
-        });
-    }
 
     return PhysicalExecutionStage{
         .kind = PhysicalExecutionStage::Kind::Matmul,
@@ -2875,9 +2639,9 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
 
     PhysicalExpression stage_expr;
     std::vector<uint32_t> input_value_ids;
-    input_value_ids.reserve(3 + (node.attention_use_bias ? 1 : 0) + (node.attention_use_padding_mask ? 2 : 0) +
-                            (node.attention_use_ragged_offsets ? 2 : 0) + (node.attention_use_paged_kv_cache ? 2 : 0) +
-                            (node.attention_dropout_probability > 0.0f ? 2 : 0) + (node.attention_use_fp8_forward_scaling ? 8 : 0));
+    input_value_ids.reserve(3 + (node.attention->use_bias ? 1 : 0) + (node.attention->use_padding_mask ? 2 : 0) +
+                            (node.attention->use_ragged_offsets ? 2 : 0) + (node.attention->use_paged_kv_cache ? 2 : 0) +
+                            (node.attention->dropout_probability > 0.0f ? 2 : 0) + (node.attention->use_fp8_forward_scaling ? 8 : 0));
 
     auto inputNameForSlot = [](uint32_t slot) { return std::string("__arg") + std::to_string(slot); };
 
@@ -2928,12 +2692,12 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
         return static_cast<uint32_t>(stage_expr.nodes.size() - 1);
     };
 
-    const uint32_t q_local = bind_parent_to_local_tensor_input(node.lhs, 0);
-    const uint32_t k_local = bind_parent_to_local_tensor_input(node.rhs, 1);
-    const uint32_t v_local = bind_parent_to_local_tensor_input(node.aux, 2);
+    const uint32_t q_local = bind_parent_to_local_tensor_input(attentionOperandSourceNode(expr, node.lhs), 0);
+    const uint32_t k_local = bind_parent_to_local_tensor_input(attentionOperandSourceNode(expr, node.rhs), 1);
+    const uint32_t v_local = bind_parent_to_local_tensor_input(attentionOperandSourceNode(expr, node.aux), 2);
     uint32_t next_local_slot = 3;
     uint32_t bias_local = UINT32_MAX;
-    if (node.attention_use_bias) {
+    if (node.attention->use_bias) {
         if (node.alpha_node == UINT32_MAX) {
             throw std::runtime_error("Attention node marked as using bias but missing bias input.");
         }
@@ -2941,7 +2705,7 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
     }
     uint32_t q_seq_len_local = UINT32_MAX;
     uint32_t kv_seq_len_local = UINT32_MAX;
-    if (node.attention_use_padding_mask) {
+    if (node.attention->use_padding_mask) {
         if (node.attention_seq_len_q_node == UINT32_MAX || node.attention_seq_len_kv_node == UINT32_MAX) {
             throw std::runtime_error("Attention node marked as using padding mask but missing q/kv sequence length inputs.");
         }
@@ -2952,18 +2716,23 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
     }
     uint32_t q_ragged_offset_local = UINT32_MAX;
     uint32_t kv_ragged_offset_local = UINT32_MAX;
-    if (node.attention_use_ragged_offsets) {
-        if (node.attention_ragged_offset_q_node == UINT32_MAX || node.attention_ragged_offset_kv_node == UINT32_MAX) {
-            throw std::runtime_error("Attention node marked as using ragged offsets but missing q/kv ragged offset inputs.");
+    if (node.attention->use_ragged_offsets) {
+        // A side without a row partition is dense; the stage builds its uniform partition when stamped.
+        if (node.attention_ragged_offset_q_node == UINT32_MAX && node.attention_ragged_offset_kv_node == UINT32_MAX) {
+            throw std::runtime_error("Attention node marked as using ragged offsets has no q or kv row partition.");
         }
-        q_ragged_offset_local = bind_parent_to_local_tensor_input(node.attention_ragged_offset_q_node, next_local_slot++);
-        kv_ragged_offset_local = bind_parent_to_local_tensor_input(node.attention_ragged_offset_kv_node, next_local_slot++);
-        forceAttentionCanonicalRowPartitionLocalInputDType(stage_expr, q_ragged_offset_local, "q_ragged_offsets");
-        forceAttentionCanonicalRowPartitionLocalInputDType(stage_expr, kv_ragged_offset_local, "kv_ragged_offsets");
+        if (node.attention_ragged_offset_q_node != UINT32_MAX) {
+            q_ragged_offset_local = bind_parent_to_local_tensor_input(node.attention_ragged_offset_q_node, next_local_slot++);
+            forceAttentionCanonicalRowPartitionLocalInputDType(stage_expr, q_ragged_offset_local, "q_ragged_offsets");
+        }
+        if (node.attention_ragged_offset_kv_node != UINT32_MAX) {
+            kv_ragged_offset_local = bind_parent_to_local_tensor_input(node.attention_ragged_offset_kv_node, next_local_slot++);
+            forceAttentionCanonicalRowPartitionLocalInputDType(stage_expr, kv_ragged_offset_local, "kv_ragged_offsets");
+        }
     }
     uint32_t page_table_k_local = UINT32_MAX;
     uint32_t page_table_v_local = UINT32_MAX;
-    if (node.attention_use_paged_kv_cache) {
+    if (node.attention->use_paged_kv_cache) {
         if (node.attention_page_table_k_node == UINT32_MAX || node.attention_page_table_v_node == UINT32_MAX) {
             throw std::runtime_error("Attention node marked as using paged KV cache but missing page-table inputs.");
         }
@@ -2975,7 +2744,7 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
 
     uint32_t dropout_seed_local = UINT32_MAX;
     uint32_t dropout_offset_local = UINT32_MAX;
-    if (node.attention_dropout_probability > 0.0f) {
+    if (node.attention->dropout_probability > 0.0f) {
         if (node.attention_dropout_seed_node == UINT32_MAX || node.attention_dropout_offset_node == UINT32_MAX) {
             throw std::runtime_error("Attention node marked as using dropout but missing seed/offset inputs.");
         }
@@ -2993,7 +2762,7 @@ PhysicalExecutionStage buildAttentionStage(const PhysicalExpression& expr,
     uint32_t scale_o_local = UINT32_MAX;
     uint32_t amax_s_local = UINT32_MAX;
     uint32_t amax_o_local = UINT32_MAX;
-    if (node.attention_use_fp8_forward_scaling) {
+    if (node.attention->use_fp8_forward_scaling) {
         descale_q_local = bind_parent_to_local_tensor_input(node.attention_descale_q_node, next_local_slot++);
         descale_k_local = bind_parent_to_local_tensor_input(node.attention_descale_k_node, next_local_slot++);
         descale_v_local = bind_parent_to_local_tensor_input(node.attention_descale_v_node, next_local_slot++);
@@ -3231,16 +3000,16 @@ PhysicalExecutionStage buildAttentionBackwardStage(const PhysicalExpression& exp
     if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.aux == UINT32_MAX || node.alpha_node == UINT32_MAX) {
         throw std::runtime_error("Attention-backward node missing q/k/v/dO input(s).");
     }
-    if (node.op == ExprOp::ATTENTION_BACKWARD_BIAS && !node.attention_use_bias) {
+    if (node.op == ExprOp::ATTENTION_BACKWARD_BIAS && !node.attention->use_bias) {
         throw std::runtime_error("Attention-backward dBias output requested for an unbiased attention node.");
     }
-    if (node.attention_use_ragged_offsets && node.attention_use_bias && !experimentalCudnnRaggedBiasBackwardProbeEnabled()) {
+    if (node.attention->use_ragged_offsets && node.attention->use_bias && !experimentalCudnnRaggedBiasBackwardProbeEnabled()) {
         throw std::runtime_error(
             "cuDNN primary SDPA backward does not support ragged offsets with additive bias; ragged additive bias is forward-only "
             "until a supported dBias/backward path is implemented. Set THOR_EXPERIMENTAL_CUDNN_RAGGED_BIAS_BACKWARD=1 "
             "to bypass this guard for cuDNN support-surface probing only.");
     }
-    if (node.attention_use_paged_kv_cache && !experimentalCudnnAttentionSupportSurfaceProbeEnabled()) {
+    if (node.attention->use_paged_kv_cache && !experimentalCudnnAttentionSupportSurfaceProbeEnabled()) {
         throw std::runtime_error(
             "Attention-backward with paged KV cache is not enabled; the paged KV path is inference-only until training semantics are "
             "defined.");
@@ -3248,9 +3017,9 @@ PhysicalExecutionStage buildAttentionBackwardStage(const PhysicalExpression& exp
 
     PhysicalExpression stage_expr;
     std::vector<uint32_t> input_value_ids;
-    input_value_ids.reserve(4 + (node.attention_use_bias ? 1 : 0) + (node.attention_use_padding_mask ? 2 : 0) +
-                            (node.attention_use_ragged_offsets ? 2 : 0) + (node.attention_use_paged_kv_cache ? 2 : 0) +
-                            (node.attention_dropout_probability > 0.0f ? 2 : 0));
+    input_value_ids.reserve(4 + (node.attention->use_bias ? 1 : 0) + (node.attention->use_padding_mask ? 2 : 0) +
+                            (node.attention->use_ragged_offsets ? 2 : 0) + (node.attention->use_paged_kv_cache ? 2 : 0) +
+                            (node.attention->dropout_probability > 0.0f ? 2 : 0));
 
     auto inputNameForSlot = [](uint32_t slot) { return std::string("__arg") + std::to_string(slot); };
 
@@ -3301,13 +3070,13 @@ PhysicalExecutionStage buildAttentionBackwardStage(const PhysicalExpression& exp
         return static_cast<uint32_t>(stage_expr.nodes.size() - 1);
     };
 
-    const uint32_t q_local = bind_parent_to_local_tensor_input(node.lhs, 0);
-    const uint32_t k_local = bind_parent_to_local_tensor_input(node.rhs, 1);
-    const uint32_t v_local = bind_parent_to_local_tensor_input(node.aux, 2);
-    const uint32_t dO_local = bind_parent_to_local_tensor_input(node.alpha_node, 3);
+    const uint32_t q_local = bind_parent_to_local_tensor_input(attentionOperandSourceNode(expr, node.lhs), 0);
+    const uint32_t k_local = bind_parent_to_local_tensor_input(attentionOperandSourceNode(expr, node.rhs), 1);
+    const uint32_t v_local = bind_parent_to_local_tensor_input(attentionOperandSourceNode(expr, node.aux), 2);
+    const uint32_t dO_local = bind_parent_to_local_tensor_input(attentionOperandSourceNode(expr, node.alpha_node), 3);
     uint32_t next_local_slot = 4;
     uint32_t bias_local = UINT32_MAX;
-    if (node.attention_use_bias) {
+    if (node.attention->use_bias) {
         if (node.beta_node == UINT32_MAX) {
             throw std::runtime_error("Attention-backward node marked as using bias but missing bias input.");
         }
@@ -3315,7 +3084,7 @@ PhysicalExecutionStage buildAttentionBackwardStage(const PhysicalExpression& exp
     }
     uint32_t q_seq_len_local = UINT32_MAX;
     uint32_t kv_seq_len_local = UINT32_MAX;
-    if (node.attention_use_padding_mask) {
+    if (node.attention->use_padding_mask) {
         if (node.attention_seq_len_q_node == UINT32_MAX || node.attention_seq_len_kv_node == UINT32_MAX) {
             throw std::runtime_error("Attention-backward node marked as using padding mask but missing q/kv sequence length inputs.");
         }
@@ -3326,19 +3095,24 @@ PhysicalExecutionStage buildAttentionBackwardStage(const PhysicalExpression& exp
     }
     uint32_t q_ragged_offset_local = UINT32_MAX;
     uint32_t kv_ragged_offset_local = UINT32_MAX;
-    if (node.attention_use_ragged_offsets) {
-        if (node.attention_ragged_offset_q_node == UINT32_MAX || node.attention_ragged_offset_kv_node == UINT32_MAX) {
-            throw std::runtime_error("Attention-backward node marked as using ragged offsets but missing q/kv ragged offset inputs.");
+    if (node.attention->use_ragged_offsets) {
+        // A side without a row partition is dense; the stage builds its uniform partition when stamped.
+        if (node.attention_ragged_offset_q_node == UINT32_MAX && node.attention_ragged_offset_kv_node == UINT32_MAX) {
+            throw std::runtime_error("Attention-backward node marked as using ragged offsets has no q or kv row partition.");
         }
-        q_ragged_offset_local = bind_parent_to_local_tensor_input(node.attention_ragged_offset_q_node, next_local_slot++);
-        kv_ragged_offset_local = bind_parent_to_local_tensor_input(node.attention_ragged_offset_kv_node, next_local_slot++);
-        forceAttentionCanonicalRowPartitionLocalInputDType(stage_expr, q_ragged_offset_local, "q_ragged_offsets");
-        forceAttentionCanonicalRowPartitionLocalInputDType(stage_expr, kv_ragged_offset_local, "kv_ragged_offsets");
+        if (node.attention_ragged_offset_q_node != UINT32_MAX) {
+            q_ragged_offset_local = bind_parent_to_local_tensor_input(node.attention_ragged_offset_q_node, next_local_slot++);
+            forceAttentionCanonicalRowPartitionLocalInputDType(stage_expr, q_ragged_offset_local, "q_ragged_offsets");
+        }
+        if (node.attention_ragged_offset_kv_node != UINT32_MAX) {
+            kv_ragged_offset_local = bind_parent_to_local_tensor_input(node.attention_ragged_offset_kv_node, next_local_slot++);
+            forceAttentionCanonicalRowPartitionLocalInputDType(stage_expr, kv_ragged_offset_local, "kv_ragged_offsets");
+        }
     }
 
     uint32_t dropout_seed_local = UINT32_MAX;
     uint32_t dropout_offset_local = UINT32_MAX;
-    if (node.attention_dropout_probability > 0.0f) {
+    if (node.attention->dropout_probability > 0.0f) {
         if (node.attention_dropout_seed_node == UINT32_MAX || node.attention_dropout_offset_node == UINT32_MAX) {
             throw std::runtime_error("Attention-backward node marked as using dropout but missing seed/offset inputs.");
         }

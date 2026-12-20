@@ -1,4 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/CudaSourceEmitter.h"
 #include "Utilities/Expression/EquationCompiler.h"
 
@@ -23,7 +25,7 @@ TEST(EquationCompiler, MatmulExplicitTf32ComputeSurvivesStageSplitAndCompile) {
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::FP32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Matmul);
 
@@ -44,11 +46,20 @@ TEST(EquationCompiler, MatmulRejectsImplicitMixedOperandDtypeFallback) {
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::BF16});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Matmul);
 
     EXPECT_THROW((void)EquationCompiler::compileMatmul(stages[0].expr, stages[0].outputs), std::runtime_error);
+}
+
+// The planner plans dtype-resolved expressions only; an unresolved one is a caller error, not a case with a policy.
+TEST(EquationCompiler, PlannerRejectsAnExpressionWhoseDTypesAreNotResolved) {
+    auto x = Expression::input("x");
+    auto y = Expression::input("y");
+    const PhysicalOutputs unresolved = Expression::outputs({{"sum", x + y}}).physicalOutputs();
+    EXPECT_THROW((void)EquationCompiler::splitAtReductionBoundaries(unresolved), std::runtime_error);
+    EXPECT_EQ(planStagesForTest(unresolved).size(), 1u);
 }
 
 TEST(EquationCompiler, SharedInputsBecomeOneFusedStage) {
@@ -60,7 +71,7 @@ TEST(EquationCompiler, SharedInputsBecomeOneFusedStage) {
         {"prod", x * y},
     });
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(outs.physicalOutputs());
+    auto stages = planStagesForTest(outs.physicalOutputs());
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -78,7 +89,7 @@ TEST(EquationCompiler, DisjointInputsStaySeparateStages) {
         {"right", x * y},
     });
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(outs.physicalOutputs());
+    auto stages = planStagesForTest(outs.physicalOutputs());
 
     ASSERT_EQ(stages.size(), 2);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -96,7 +107,7 @@ TEST(EquationCompiler, TransitiveSharedInputsBecomeOneFusedStage) {
         {"y_shift", y - 1.0},
     });
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(outs.physicalOutputs());
+    auto stages = planStagesForTest(outs.physicalOutputs());
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -112,7 +123,7 @@ TEST(EquationCompiler, OutputStorageContractMatchingDTypeAddsNoCompilerLocalCast
 
     const std::string before = canonicalize(physical);
     const size_t original_node_count = physical.expr->nodes.size();
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    const auto stages = planStagesForTest(physical);
 
     size_t cast_count = 0;
     for (const PhysicalExecutionStage& stage : stages) {
@@ -145,12 +156,12 @@ TEST(EquationCompiler, OutputStorageContractMismatchAddsCompilerLocalCastWithout
         return count;
     };
 
-    const auto first_stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    const auto first_stages = planStagesForTest(physical);
     EXPECT_EQ(count_casts(first_stages), 1u);
     EXPECT_EQ(physical.expr->nodes.size(), original_node_count);
     EXPECT_EQ(canonicalize(physical), before);
 
-    const auto second_stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    const auto second_stages = planStagesForTest(physical);
     EXPECT_EQ(count_casts(second_stages), 1u);
     EXPECT_EQ(physical.expr->nodes.size(), original_node_count);
     EXPECT_EQ(canonicalize(physical), before);
@@ -169,7 +180,7 @@ TEST(EquationCompiler, OutputStorageContractFollowsBackingStorageDTypeThroughAli
     ASSERT_EQ(physical.expr->nodes.at(physical.outputs[0].node_idx).output_dtype.value(), DataType::FP32);
     physical.outputs[0].materialization.storage_dtype = DataType::FP32;
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    const auto stages = planStagesForTest(physical);
     size_t cast_count = 0;
     for (const PhysicalExecutionStage& stage : stages) {
         for (const ExprNode& node : stage.expr.nodes) {
@@ -187,7 +198,7 @@ TEST(AutoDiff, TerminalDTypeMaterializationUsesCompilerLocalCastInsteadOfZeroAdd
     PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -226,7 +237,7 @@ TEST(AutoDiff, TerminalDTypeMaterializationUsesCompilerLocalCastInsteadOfZeroAdd
     ASSERT_TRUE(backward.expr->nodes.at(x_grad.node_idx).output_dtype.has_value());
     EXPECT_EQ(backward.expr->nodes.at(x_grad.node_idx).output_dtype.value(), DataType::FP32);
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const auto stages = planStagesForTest(backward);
     size_t cast_count = 0;
     for (const PhysicalExecutionStage& stage : stages) {
         for (const ExprNode& node : stage.expr.nodes) {
@@ -254,7 +265,7 @@ TEST(AutoDiff, MatchingTerminalDTypeNeedsNeitherZeroAddNorCompilerLocalCast) {
     PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::BF16});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -274,7 +285,7 @@ TEST(AutoDiff, MatchingTerminalDTypeNeedsNeitherZeroAddNorCompilerLocalCast) {
     std::vector<DataType> backward_input_dtypes(backward.expr->inputs.size(), DataType::BF16);
     resolveOutputsDTypesInPlace(backward, backward_input_dtypes);
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const auto stages = planStagesForTest(backward);
     size_t cast_count = 0;
     for (const PhysicalExecutionStage& stage : stages) {
         for (const ExprNode& node : stage.expr.nodes) {
@@ -297,7 +308,7 @@ TEST(AutoDiff, DuplicateNamedGradientsShareMathematicalNodeAndRequestDistinctSto
     PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP32, DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::optional<std::string>{"dy"},
@@ -385,7 +396,7 @@ TEST(AutoDiff, MaterializationPolicyKeepsPhysicalRequirementsOutOfMathematicalGr
     PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::BF16, DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::optional<std::string>{"dy"},
@@ -433,7 +444,7 @@ TEST(AutoDiff, MaterializationPolicyKeepsPhysicalRequirementsOutOfMathematicalGr
     // The compiler lowers the shared storage requirement once, locally. Both
     // named outputs can reference that physical CAST while stamping handles distinct
     // returned storage during stamping.
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const auto stages = planStagesForTest(backward);
     size_t cast_count = 0;
     for (const PhysicalExecutionStage& stage : stages) {
         for (const ExprNode& node : stage.expr.nodes) {
@@ -465,7 +476,7 @@ TEST(AutoDiff, MaterializationPolicyPreservesLegitimateZeroGradient) {
     // A partial explicit upstream map intentionally supplies no gradient for the
     // output that depends on x. The requested dOutput/dx therefore has no
     // contribution at all, and an explicit zero is the mathematical value.
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::unordered_map<std::string, std::string>{{"seeded", "dseeded"}},
@@ -510,7 +521,7 @@ TEST(EquationCompiler, DeferredTerminalProducerIsMaterializedBeforeExactNodeMatm
 
     physical.outputs.insert(physical.outputs.begin(), NamedOutput{"trunk", trunk_idx});
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    const auto stages = planStagesForTest(physical);
     ASSERT_EQ(stages.size(), 2U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     ASSERT_EQ(stages[1].kind, PhysicalExecutionStage::Kind::Matmul);
@@ -535,7 +546,7 @@ TEST(EquationCompiler, DirectInputTerminalOutputReusesRootValueBeforeReductionCo
     }).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    const auto stages = planStagesForTest(physical);
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Reduction);
     ASSERT_EQ(stages[0].input_value_ids.size(), 1U);
@@ -552,7 +563,7 @@ TEST(EquationCompiler, PromotedDirectInputTerminalOutputStillMaterializesBeforeR
     }).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16});
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    const auto stages = planStagesForTest(physical);
     ASSERT_EQ(stages.size(), 2U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     ASSERT_EQ(stages[1].kind, PhysicalExecutionStage::Kind::Reduction);
@@ -572,7 +583,7 @@ TEST(EquationCompiler, BroadcastAddBackwardPassthroughSeedDoesNotShadowBiasReduc
     // This matches the ProductTransformerForecaster broadcast-add CustomLayer.
     // dY passes through unchanged to temporal_scores_grad while the same dY is
     // reduced over the forecast axis to produce series_level_bias_grad.
-    auto backward = buildBackwardOutputs(
+    auto backward = buildSelfContainedBackwardOutputs(
         forward,
         {"temporal_scores", "series_level_bias"},
         std::optional<std::string>{"dy"},
@@ -582,7 +593,7 @@ TEST(EquationCompiler, BroadcastAddBackwardPassthroughSeedDoesNotShadowBiasReduc
         });
     resolveOutputsDTypesInPlace(backward, std::vector<DataType>(backward.expr->inputs.size(), DataType::FP32));
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const auto stages = planStagesForTest(backward);
     ASSERT_FALSE(stages.empty());
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Reduction);
     ASSERT_EQ(stages[0].input_value_ids.size(), 1U);
@@ -609,7 +620,7 @@ TEST(EquationCompiler, LowPrecisionBroadcastBackwardReducesDirectlyIntoRequested
     auto forward = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::BF16});
 
-    auto backward = buildBackwardOutputs(
+    auto backward = buildSelfContainedBackwardOutputs(
         forward,
         {"temporal_scores", "series_level_bias"},
         std::optional<std::string>{"dy"},
@@ -619,7 +630,7 @@ TEST(EquationCompiler, LowPrecisionBroadcastBackwardReducesDirectlyIntoRequested
         });
     resolveOutputsDTypesInPlace(backward, std::vector<DataType>(backward.expr->inputs.size(), DataType::BF16));
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const auto stages = planStagesForTest(backward);
     ASSERT_FALSE(stages.empty());
 
     const PhysicalExecutionStage* reduction_stage = nullptr;
@@ -679,7 +690,7 @@ TEST(EquationCompiler, ReductionBoundaryStillSplitsStages) {
                                     DataType::FP32,
                                 });
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 2);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -703,33 +714,19 @@ TEST(EquationCompiler, ReductionBoundaryCommonSubexpressionDoesNotCreateExtraKer
                                     DataType::FP32,
                                 });
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 2);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     ASSERT_EQ(stages[1].kind, PhysicalExecutionStage::Kind::Reduction);
 
-    // The two separately authored (x + y) roots remain different runtime values,
-    // but common-input execution grouping keeps them in one fused launch. Stage-local
-    // CSE is then free to represent the identical pure ADD implementation once.
-    ASSERT_EQ(stages[0].outputs.size(), 2u);
+    // The two separately authored (x + y) roots are one value (the planner's mergeIdenticalPlanValues): the fused
+    // launch writes it once, as trunk, and the reduction reads that.
+    ASSERT_EQ(stages[0].outputs.size(), 1u);
+    ASSERT_EQ(stages[0].outputs[0].name, "trunk");
     ASSERT_EQ(stages[1].input_value_ids.size(), 1u);
-
-    const auto trunk_output = std::find_if(stages[0].outputs.begin(), stages[0].outputs.end(), [](const CompiledStageOutput& output) {
-        return output.name == "trunk";
-    });
-    ASSERT_NE(trunk_output, stages[0].outputs.end());
-
-    const uint32_t reduction_input_value_id = stages[1].input_value_ids.front();
-    const auto reduction_source_output =
-        std::find_if(stages[0].outputs.begin(), stages[0].outputs.end(), [&](const CompiledStageOutput& output) {
-            return output.value_id == reduction_input_value_id;
-        });
-    ASSERT_NE(reduction_source_output, stages[0].outputs.end());
-    EXPECT_NE(trunk_output->value_id, reduction_source_output->value_id)
-        << "Distinct authored roots must not recover the old structural runtime-value aliasing.";
-    EXPECT_EQ(trunk_output->local_node_idx, reduction_source_output->local_node_idx)
-        << "Stage-local implementation CSE may share the identical pure ADD while runtime values stay distinct.";
+    EXPECT_EQ(stages[1].input_value_ids.front(), stages[0].outputs[0].value_id)
+        << "The reduction reads the trunk it was authored over again, not a second copy of it.";
 
     size_t add_count = 0;
     for (const ExprNode& node : stages[0].expr.nodes) {
@@ -746,7 +743,7 @@ TEST(EquationCompiler, RmsNormIsOwnBoundaryStageAndCompilesDescriptor) {
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP16, DataType::FP32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::RmsNorm);
@@ -774,7 +771,7 @@ TEST(EquationCompiler, LayerNormIsOwnBoundaryStageAndCompilesDescriptor) {
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP16, DataType::FP32, DataType::FP32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::LayerNorm);
@@ -807,7 +804,7 @@ TEST(EquationCompiler, DenseRmsNormAutodiffCompilesOneCudnnBackwardStageForDxAnd
         // Leaving "dy" untyped here would legitimately insert a pointwise CAST
         // materialization before the cuDNN stage and make this a two-stage plan
         // even though dX/dscale still coalesce into one RMSNorm backward.
-        auto backward = buildBackwardOutputs(
+        auto backward = buildSelfContainedBackwardOutputs(
             forward,
             {"x", "scale"},
             std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -836,7 +833,7 @@ TEST(EquationCompiler, DenseRmsNormAutodiffCompilesOneCudnnBackwardStageForDxAnd
         EXPECT_EQ(dx_routes, 1u);
         EXPECT_EQ(dscale_routes, 1u);
 
-        const auto stages = EquationCompiler::splitAtReductionBoundaries(backward);
+        const auto stages = planStagesForTest(backward);
         ASSERT_EQ(stages.size(), 1u);
         ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::RmsNormBackward);
         ASSERT_EQ(stages[0].outputs.size(), 2u);
@@ -860,7 +857,7 @@ TEST(EquationCompiler, SwishHelperDoesNotImplicitlyTurnRmsNormIntoCudnnFusion) {
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::FP32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 2);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::RmsNorm);
@@ -878,7 +875,7 @@ TEST(EquationCompiler, RmsNormConsumesPrecedingPointwiseStageWithoutAbsorbingIt)
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP16, DataType::FP32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 2);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -904,7 +901,7 @@ TEST(ExpressionDTypeResolution, DenseValueReductionHonorsRequestedStorageDtypeWh
         ASSERT_TRUE(reduction.compute_dtype.has_value());
         EXPECT_EQ(reduction.compute_dtype.value(), DataType::FP32);
 
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         ASSERT_EQ(stages.size(), 1);
         ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Reduction);
 
@@ -936,7 +933,7 @@ TEST(EquationCompiler, LowPrecisionReductionStorageDoesNotRequireExplicitCastSta
 
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Reduction);
@@ -1159,7 +1156,7 @@ TEST(ExpressionDTypeResolution, Fp8MatmulAndGemmDefaultToFp32Compute) {
         EXPECT_EQ(matmul_node.output_dtype.value(), DataType::FP16);
 
         if (dtype == DataType::FP8_E4M3) {
-            const auto stages = EquationCompiler::splitAtReductionBoundaries(matmul);
+            const auto stages = planStagesForTest(matmul);
             ASSERT_EQ(stages.size(), 1u);
             ASSERT_EQ(stages.front().kind, PhysicalExecutionStage::Kind::Matmul);
             const auto compiled = EquationCompiler::compileMatmul(stages.front().expr, stages.front().outputs);
@@ -1260,7 +1257,7 @@ TEST(ExpressionDTypeResolution, Fp8PointwiseAutodiffDefaultsToFp32Compute) {
         PhysicalOutputs forward = Expression::outputs({{"y", x * x}}).physicalOutputs();
         resolveOutputsDTypesInPlace(forward, {dtype});
 
-        PhysicalOutputs backward = buildBackwardOutputs(
+        PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
             forward,
             {"x"},
             std::optional<std::string>{"dy"},
@@ -1304,7 +1301,7 @@ TEST(EquationCompiler, Bf16AndFp8ArgReductionsPreserveCompiledInputStorageDtype)
 
         auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {dtype});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
 
         ASSERT_EQ(stages.size(), 1);
         ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::ArgMinMax);
@@ -1343,7 +1340,7 @@ TEST(EquationCompiler, Bf16ReductionPreservesProducerAndReductionInputStorageDty
 
     auto physical = outputs.physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 2);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1411,7 +1408,7 @@ TEST(EquationCompiler, Bf16SoftmaxCompilesWithBf16InputAndOutput) {
 
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::Softmax);
@@ -1428,7 +1425,7 @@ TEST(CudaSourceEmitter, Bf16SpecialFunctionsNeverNarrowThroughFp16) {
 
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1437,7 +1434,8 @@ TEST(CudaSourceEmitter, Bf16SpecialFunctionsNeverNarrowThroughFp16) {
     EXPECT_NE(source.find("expm1f(float("), std::string::npos);
     EXPECT_NE(source.find("log1pf(float("), std::string::npos);
     EXPECT_NE(source.find("tanhf(float("), std::string::npos);
-    EXPECT_NE(source.find("normcdff(float("), std::string::npos);
+    EXPECT_NE(source.find("thor::math::normcdf(float("), std::string::npos);
+    EXPECT_NE(source.find("#include \"thor/Math.h\""), std::string::npos);
     EXPECT_EQ(source.find("float(half(float("), std::string::npos);
     EXPECT_EQ(source.find("thor::rounding::toFp16x2(__bfloat1622float2"), std::string::npos);
 }
@@ -1448,7 +1446,7 @@ TEST(CudaSourceEmitter, Fp8E4M3CastsUseExplicitSatfiniteIntrinsics) {
 
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1464,7 +1462,7 @@ TEST(CudaSourceEmitter, Fp8E5M2CastsUseExplicitSatfiniteIntrinsicsWithoutFp16Sta
 
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1483,7 +1481,7 @@ TEST(CudaSourceEmitter, DenseValuewiseKernelDoesNotUseRaggedRuntimeExtentPath) {
 
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1503,7 +1501,7 @@ TEST(CudaSourceEmitter, WideScalarFlatPreservesAlignedFastPathAndHandlesUnaligne
 
     auto physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1529,7 +1527,7 @@ TEST(CudaSourceEmitter, RaggedValuewiseKernelReadsOffsetsBatchElementOnDevice) {
     const RaggedExpression ragged = RaggedExpression::input("x", descriptor);
     auto physical = Expression::outputs({{"y", ragged.relu().getValues()}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1561,7 +1559,7 @@ TEST(CudaSourceEmitter, RaggedBf16ValuewiseUsesSixteenBytePacketsAndKeepsPartiti
     const RaggedExpression ragged = RaggedExpression::input("x", descriptor);
     auto physical = Expression::outputs({{"y", ragged.relu().getValues()}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1610,7 +1608,7 @@ TEST(CudaSourceEmitter, RaggedLowPrecisionStorageWithFp32ComputeUsesWideScalarPa
 
         auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {storage_dtype, DataType::UINT32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
 
         ASSERT_EQ(stages.size(), 1U);
         ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1639,7 +1637,7 @@ TEST(CudaSourceEmitter, RaggedPhysicalBf16InputPromotedToFp32StillUsesWidePhysic
 
     auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1664,7 +1662,7 @@ TEST(CudaSourceEmitter, RaggedLowPrecisionFp32StorageBoundaryUsesFourScalarPacke
 
     auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1685,7 +1683,7 @@ TEST(CudaSourceEmitter, RaggedMixedValuewiseUsesProvenFourScalarDenseMixedPacket
 
     auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::FP32, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1724,7 +1722,7 @@ TEST(CudaSourceEmitter, RaggedValuewiseKernelReadsManagedActiveCountScalarAndSep
         }
     }
     resolveOutputsDTypesInPlace(activePhysical, inputDTypes);
-    auto stages = EquationCompiler::splitAtReductionBoundaries(activePhysical);
+    auto stages = planStagesForTest(activePhysical);
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 
@@ -1756,7 +1754,7 @@ TEST(CudaSourceEmitter, RaggedHostExtentMarkerNeverReadsCarrierPayloadAsDeviceMe
 
     auto physical = Expression::outputs({{"y", output}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::FP32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 
@@ -1788,7 +1786,7 @@ TEST(AutoDiff, RaggedActiveCountExtentSourceSurvivesBackward) {
     }
     resolveOutputsDTypesInPlace(forward, inputDTypes);
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"values"},
         std::optional<std::string>{"dy"},
@@ -1851,7 +1849,7 @@ TEST(EquationCompiler, RaggedExtentSeparatesMixedDenseAndRaggedTerminalOutputs) 
         {"dense", Expression::input("x.values", DataType::FP32, DataType::FP32) + Expression::constantScalar(1.0)},
     }).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     size_t ragged_output_stage = stages.size();
     size_t dense_output_stage = stages.size();
@@ -1876,7 +1874,7 @@ TEST(EquationCompiler, RaggedExtentRejectsImplicitDenseReductionFallback) {
     const PhysicalOutputs outputs =
         Expression::outputs({{"invalid", ragged.getValues().reduce_sum({0}, {}, DataType::FP32)}}).physicalOutputs();
 
-    EXPECT_THROW((void)EquationCompiler::splitAtReductionBoundaries(outputs), std::runtime_error);
+    EXPECT_THROW((void)planStagesForTest(outputs), std::runtime_error);
 }
 
 TEST(CudaSourceEmitter, MultipleRaggedOutputsSharingOffsetsCanFuseTogether) {
@@ -1887,7 +1885,7 @@ TEST(CudaSourceEmitter, MultipleRaggedOutputsSharingOffsetsCanFuseTogether) {
         {"abs", ragged.abs().getValues()},
     }).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1907,7 +1905,7 @@ TEST(EquationCompiler, RaggedCompositePointwiseCustomLayerMathStaysInOneFusedSta
 
     auto physical = Expression::outputs({{"activity", activity.getValues()}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1934,7 +1932,7 @@ TEST(EquationCompiler, TerminalStridedViewRemainsAStorageAliasWithoutKernelStage
     auto physical = Expression::outputs({{"y", view}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     EXPECT_TRUE(stages.empty());
 }
@@ -1946,7 +1944,7 @@ TEST(EquationCompiler, RaggedTerminalSliceOverRootInputExternalizesStorageAlias)
     auto physical = Expression::outputs({{"half", half.getValues()}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -1976,7 +1974,7 @@ TEST(EquationCompiler, RaggedTerminalOutputsWithDifferentRowWidthsUseSeparateFus
         {"narrow", narrow.getValues()},
     }).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 2U);
     size_t width_four_stages = 0;
@@ -2032,7 +2030,7 @@ TEST(EquationCompiler, RaggedTerminalPointwiseWrappersWithDifferentRowWidthsUseS
     }).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     // The planner is free to materialize the shared producer once before the
     // two incompatible terminal launch domains.  What matters is that the
@@ -2065,7 +2063,7 @@ TEST(EquationCompiler, RaggedTerminalPointwiseWrappersWithSameRowWidthStillShare
     }).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
 
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -2090,7 +2088,7 @@ TEST(EquationCompiler, EmbeddingLookupReadByAnotherStageGetsItsOwnStage) {
     resolveOutputsDTypesInPlace(physical, input_dtypes);
 
     std::vector<PhysicalExecutionStage> stages;
-    ASSERT_NO_THROW(stages = EquationCompiler::splitAtReductionBoundaries(physical));
+    ASSERT_NO_THROW(stages = planStagesForTest(physical));
     ASSERT_EQ(stages.size(), 2U);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::EmbeddingLookup);
     EXPECT_EQ(stages[1].kind, PhysicalExecutionStage::Kind::Reduction);

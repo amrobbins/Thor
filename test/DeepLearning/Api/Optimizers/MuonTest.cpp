@@ -51,6 +51,9 @@ TEST(MuonApi, BuilderDefaultsUseAdamWFallbackAndArchitectureJson) {
     EXPECT_FLOAT_EQ(muon->getWeightDecay(), 0.0f);
     EXPECT_TRUE(muon->getNesterov());
     EXPECT_EQ(muon->getNumIterations(), 5u);
+    EXPECT_EQ(muon->getUpdateScale(), Impl::MuonUpdateScale::Original);
+    EXPECT_EQ(muon->getNewtonSchulzComputeDataType(), DataType::BF16);
+    EXPECT_FALSE(muon->isFallbackOnly());
     ASSERT_NE(muon->getFallbackOptimizer(), nullptr);
     EXPECT_EQ(muon->getFallbackOptimizer()->getType(), "AdamW");
 
@@ -64,6 +67,9 @@ TEST(MuonApi, BuilderDefaultsUseAdamWFallbackAndArchitectureJson) {
     EXPECT_FLOAT_EQ(j.at("weight_decay").get<float>(), 0.0f);
     EXPECT_TRUE(j.at("nesterov").get<bool>());
     EXPECT_EQ(j.at("num_iterations").get<uint32_t>(), 5u);
+    EXPECT_EQ(j.at("update_scale").get<std::string>(), "original");
+    EXPECT_EQ(j.at("newton_schulz_compute_dtype").get<std::string>(), "bf16");
+    EXPECT_FALSE(j.at("fallback_only").get<bool>());
     ASSERT_TRUE(j.contains("fallback_optimizer"));
     EXPECT_EQ(j.at("fallback_optimizer").at("optimizer_type").get<std::string>(), "adamw");
 }
@@ -82,7 +88,6 @@ TEST(MuonApi, BuilderCustomValuesAndFallbackStampCorrectly) {
                                            .coefficientA(3.0f)
                                            .coefficientB(-4.0f)
                                            .coefficientC(2.0f)
-                                           .transposeTallMatrices(false)
                                            .fallbackOptimizer(fallback)
                                            .build();
     ASSERT_NE(muon, nullptr);
@@ -98,7 +103,7 @@ TEST(MuonApi, BuilderCustomValuesAndFallbackStampCorrectly) {
     EXPECT_FLOAT_EQ(j.at("coefficient_a").get<float>(), 3.0f);
     EXPECT_FLOAT_EQ(j.at("coefficient_b").get<float>(), -4.0f);
     EXPECT_FLOAT_EQ(j.at("coefficient_c").get<float>(), 2.0f);
-    EXPECT_FALSE(j.at("transpose_tall_matrices").get<bool>());
+    EXPECT_FALSE(j.contains("transpose_tall_matrices"));
 
     Impl::Tensor matrixWeights(gpuPlacement, Impl::TensorDescriptor(DataType::FP32, {2, 3}));
     std::shared_ptr<Impl::Muon> matrixPhysical = stampCompileMuon(*muon, matrixWeights, stream);
@@ -128,4 +133,59 @@ TEST(MuonApi, PhysicalMatrixHyperParameterSnapshotMatchesBuilder) {
     expectHyperParameter(params, "epsilon", 1e-5f);
     expectHyperParameter(params, "weightDecay", 0.03f);
     expectHyperParameter(params, "nesterov", 1.0f);
+}
+
+TEST(MuonApi, NewOptionsStampAndRoundTripThroughJson) {
+    std::shared_ptr<Api::Muon> muon = Api::Muon::Builder()
+                                           .updateScale(Impl::MuonUpdateScale::MatchAdamWRms)
+                                           .newtonSchulzComputeDataType(DataType::TF32)
+                                           .build();
+    json j = muon->architectureJson();
+    EXPECT_EQ(j.at("update_scale").get<std::string>(), "match_adamw_rms");
+    EXPECT_EQ(j.at("newton_schulz_compute_dtype").get<std::string>(), "tf32");
+
+    std::shared_ptr<Impl::Muon> physical = std::dynamic_pointer_cast<Impl::Muon>(muon->stamp(nullptr));
+    ASSERT_NE(physical, nullptr);
+    EXPECT_EQ(physical->getUpdateScale(), Impl::MuonUpdateScale::MatchAdamWRms);
+    ASSERT_TRUE(physical->getOrthogonalizationOptions().computeDType.has_value());
+    EXPECT_EQ(physical->getOrthogonalizationOptions().computeDType.value(), DataType::TF32);
+    EXPECT_FALSE(physical->isFallbackOnly());
+
+    std::shared_ptr<thor_file::TarReader> noArchive;
+    std::shared_ptr<Api::Muon> restored = std::dynamic_pointer_cast<Api::Muon>(Api::Optimizer::deserialize(noArchive, j));
+    ASSERT_NE(restored, nullptr);
+    EXPECT_EQ(restored->getUpdateScale(), Impl::MuonUpdateScale::MatchAdamWRms);
+    EXPECT_EQ(restored->getNewtonSchulzComputeDataType(), DataType::TF32);
+    EXPECT_FALSE(restored->isFallbackOnly());
+}
+
+TEST(MuonApi, DeserializeRequiresEveryOption) {
+    const json complete = Api::Muon::Builder().build()->architectureJson();
+    std::shared_ptr<thor_file::TarReader> noArchive;
+    for (const char* key : {"update_scale", "newton_schulz_compute_dtype", "fallback_only", "fallback_optimizer"}) {
+        json j = complete;
+        j.erase(key);
+        EXPECT_THROW((void)Api::Optimizer::deserialize(noArchive, j), json::out_of_range) << "Missing key: " << key;
+    }
+}
+
+TEST(MuonApi, RejectsUnsupportedNewtonSchulzComputeDataType) {
+    EXPECT_THROW((void)Api::Muon::Builder().newtonSchulzComputeDataType(DataType::FP16).build(), std::invalid_argument);
+    EXPECT_THROW((void)Api::Muon::updateScaleFromName("bogus"), std::invalid_argument);
+}
+
+TEST(MuonApi, FallbackOnlyCopyUsesFallbackForMatrices) {
+    Stream stream(gpuPlacement);
+    std::shared_ptr<Api::Muon> muon = Api::Muon::Builder().alpha(0.03f).build();
+    std::shared_ptr<Api::Muon> fallbackOnly = muon->asFallbackOnly();
+    ASSERT_NE(fallbackOnly, nullptr);
+    EXPECT_TRUE(fallbackOnly->isFallbackOnly());
+    EXPECT_FALSE(muon->isFallbackOnly());
+    EXPECT_FLOAT_EQ(fallbackOnly->getAlpha(), 0.03f);
+    EXPECT_TRUE(fallbackOnly->architectureJson().at("fallback_only").get<bool>());
+
+    Impl::Tensor matrixWeights(gpuPlacement, Impl::TensorDescriptor(DataType::FP32, {4, 3}));
+    std::shared_ptr<Impl::Muon> physical = stampCompileMuon(*fallbackOnly, matrixWeights, stream);
+    EXPECT_TRUE(physical->isUsingFallbackPath());
+    EXPECT_NE(std::dynamic_pointer_cast<Impl::AdamW>(physical->getSelectedOptimizer()), nullptr);
 }

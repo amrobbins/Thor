@@ -184,10 +184,11 @@ TEST(RaggedLossShaperLogical, SemanticReferencesModesAndMemory) {
                   Impl::RaggedPartitionRequirement::DEVICE_OFFSETS);
         const json record = layer.architectureJson();
         EXPECT_EQ(record.at("version"), "1.0.0");
-        EXPECT_EQ(record.at("ragged_loss_input").at("max_values_per_row"), 4);
-        EXPECT_EQ(record.at("ragged_loss_input").at("offsets").at("dimensions"), (vector<uint64_t>{1}));
-        EXPECT_FALSE(record.at("ragged_loss_input").contains("batch_size"));
-        EXPECT_FALSE(record.at("ragged_loss_input").contains("max_total_values"));
+        // The input once, as its values (M their leading extent), and its row partition once.
+        EXPECT_FALSE(record.contains("ragged_loss_input"));
+        EXPECT_EQ(record.at("loss_input"), input.getValues().architectureJson());
+        EXPECT_EQ(record.at("loss_input").at("dimensions").at(0), 4);
+        EXPECT_EQ(record.at("row_partition"), input.getRowPartitionToken().architectureJson());
         EXPECT_NO_THROW(RaggedLossShaper::deserialize(record, &n));
     }
     for (uint32_t b : {2U, 7U}) {
@@ -208,15 +209,16 @@ TEST(RaggedLossShaperLogical, StrictReferencesAndModes) {
     json bad = j; bad["version"] = "1.1.0"; expectRejected(n, bad);
     bad = j; bad["version"] = "7.0.0"; expectRejected(n, bad);
     bad = j; bad["batch_size"] = 7; expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["max_total_values"] = 28; expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["max_values_per_row"] = 5; expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["values"]["id"] = input.getRowPartitionToken().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["values"]["data_type"] = DataType::FP16; expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["values"]["dimensions"] = vector<uint64_t>{5, 2}; expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["offsets"]["dimensions"] = vector<uint64_t>{3}; expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["geometry_mode"] = "fixed"; expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["offsets"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
-    bad = j; bad["ragged_loss_input"]["extra"] = 42; expectRejected(n, bad);
+    bad = j; bad["row_partition"]["max_total_values"] = 28; expectRejected(n, bad);
+    bad = j; bad["loss_input"]["id"] = input.getRowPartitionToken().getOriginalId(); expectRejected(n, bad);
+    bad = j; bad["loss_input"]["data_type"] = DataType::FP16; expectRejected(n, bad);
+    bad = j; bad["loss_input"]["dimensions"] = vector<uint64_t>{5, 2}; expectRejected(n, bad);
+    bad = j; bad["row_partition"]["dimensions"] = vector<uint64_t>{3}; expectRejected(n, bad);
+    bad = j; bad["row_partition"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
+    bad = j; bad["row_partition"]["id"] = input.getValues().getOriginalId(); expectRejected(n, bad);
+    bad = j; bad.erase("row_partition"); expectRejected(n, bad);
+    bad = j; bad["loss_input"]["extra"] = 42; expectRejected(n, bad);
+    bad = j; bad["ragged_loss_input"] = j.at("loss_input"); expectRejected(n, bad);
     bad = j; bad["loss_output"]["dimensions"] = vector<uint64_t>{2}; expectRejected(n, bad);
     bad = j; bad["loss_output"]["id"] = input.getValues().getOriginalId(); expectRejected(n, bad);
     bad = j; bad["loss_output"]["data_type"] = DataType::FP16; expectRejected(n, bad);

@@ -134,18 +134,13 @@ TEST(RaggedRowLengthsApi, LogicalSerializationIsSemanticAndRejectsVersionGeometr
 
     const nlohmann::json neutralJson = neutralRowLengths.architectureJson();
     EXPECT_EQ(neutralJson.at("version").get<std::string>(), "1.0.0");
-    const nlohmann::json& raggedJson = neutralJson.at("ragged_feature_input");
-    EXPECT_EQ(raggedJson.at("layer_ragged_reference_version").get<std::string>(), "1.0.0");
-    EXPECT_FALSE(raggedJson.contains("geometry_mode"));
-    EXPECT_EQ(raggedJson.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
-    EXPECT_FALSE(raggedJson.contains("batch_size"));
-    EXPECT_FALSE(raggedJson.contains("max_total_values"));
-    EXPECT_EQ(raggedJson.at("values").at("dimensions").get<vector<uint64_t>>(),
+    // The input once, as its values, and its row partition once.
+    for (const char* oldKey : {"ragged_feature_input", "offsets_input"}) EXPECT_FALSE(neutralJson.contains(oldKey));
+    EXPECT_EQ(neutralJson.at("feature_input").at("dimensions").get<vector<uint64_t>>(),
               (vector<uint64_t>{maxValuesPerRow, 2}));
-    EXPECT_EQ(raggedJson.at("offsets").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
-    EXPECT_EQ(neutralJson.at("offsets_input").at("id").get<uint64_t>(),
-              neutralInput.getRowPartitionToken().getId());
-    EXPECT_EQ(neutralJson.at("offsets_input").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
+    EXPECT_EQ(neutralJson.at("feature_input").at("id").get<uint64_t>(), neutralInput.getValues().getId());
+    EXPECT_EQ(neutralJson.at("row_partition").at("id").get<uint64_t>(), neutralInput.getRowPartitionToken().getId());
+    EXPECT_EQ(neutralJson.at("row_partition").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
     EXPECT_EQ(neutralJson.at("feature_output").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
 
     EXPECT_NO_THROW(Api::RaggedRowLengths::deserialize(neutralJson, &neutralNetwork));
@@ -155,16 +150,24 @@ TEST(RaggedRowLengthsApi, LogicalSerializationIsSemanticAndRejectsVersionGeometr
     EXPECT_THROW(Api::RaggedRowLengths::deserialize(otherVersion, &neutralNetwork), std::runtime_error);
 
     nlohmann::json wrongOffsetsIdentity = neutralJson;
-    wrongOffsetsIdentity["offsets_input"]["id"] = neutralInput.getValues().getId();
+    wrongOffsetsIdentity["row_partition"]["id"] = neutralInput.getValues().getId();
     EXPECT_THROW(Api::RaggedRowLengths::deserialize(wrongOffsetsIdentity, &neutralNetwork), std::runtime_error);
 
     nlohmann::json wrongOffsetsShape = neutralJson;
-    wrongOffsetsShape["offsets_input"]["dimensions"] = vector<uint64_t>{2};
+    wrongOffsetsShape["row_partition"]["dimensions"] = vector<uint64_t>{2};
     EXPECT_THROW(Api::RaggedRowLengths::deserialize(wrongOffsetsShape, &neutralNetwork), std::runtime_error);
 
     nlohmann::json wrongOutputShape = neutralJson;
     wrongOutputShape["feature_output"]["dimensions"] = vector<uint64_t>{2};
     EXPECT_THROW(Api::RaggedRowLengths::deserialize(wrongOutputShape, &neutralNetwork), std::runtime_error);
+
+    nlohmann::json wrongInputShape = neutralJson;
+    wrongInputShape["feature_input"]["dimensions"] = vector<uint64_t>{maxValuesPerRow + 1, 2};
+    EXPECT_THROW(Api::RaggedRowLengths::deserialize(wrongInputShape, &neutralNetwork), std::runtime_error);
+
+    nlohmann::json ownedOutputExtra = neutralJson;
+    ownedOutputExtra["feature_output"]["extra"] = 1;
+    EXPECT_THROW(Api::RaggedRowLengths::deserialize(ownedOutputExtra, &neutralNetwork), std::runtime_error);
 }
 
 TEST(RaggedRowLengthsApi, LogicalSaveLoadReplacesPlacementGeometryPerBatchAndExecutesEmptyRows) {
@@ -208,8 +211,8 @@ TEST(RaggedRowLengthsApi, LogicalSaveLoadReplacesPlacementGeometryPerBatchAndExe
 
         const nlohmann::json layerJson = rowLengths.architectureJson();
         EXPECT_EQ(layerJson.at("version").get<std::string>(), "1.0.0");
-        EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("batch_size"));
-        EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("max_total_values"));
+        EXPECT_FALSE(layerJson.at("feature_input").contains("batch_size"));
+        EXPECT_FALSE(layerJson.at("row_partition").contains("batch_size"));
         network.save(archive.string(), true);
     }
 
@@ -321,10 +324,9 @@ TEST(RaggedRowLengthsApi, CanonicalSerializationLoadsIndependentlyOfPlacementBat
 
         const nlohmann::json serialized = rowLengths.architectureJson();
         EXPECT_EQ(serialized.at("version").get<std::string>(), "1.0.0");
-        EXPECT_FALSE(serialized.at("ragged_feature_input").contains("batch_size"));
-        EXPECT_FALSE(serialized.at("ragged_feature_input").contains("max_total_values"));
-        EXPECT_EQ(serialized.at("ragged_feature_input").at("max_values_per_row").get<uint64_t>(), 3U);
-        EXPECT_EQ(serialized.at("offsets_input").at("dimensions").get<vector<uint64_t>>(),
+        EXPECT_FALSE(serialized.at("feature_input").contains("batch_size"));
+        EXPECT_EQ(serialized.at("feature_input").at("dimensions").at(0).get<uint64_t>(), 3U);
+        EXPECT_EQ(serialized.at("row_partition").at("dimensions").get<vector<uint64_t>>(),
                   (vector<uint64_t>{1}));
         network.save(archive.string(), true);
     }

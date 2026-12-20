@@ -90,11 +90,14 @@ TEST(RaggedSequenceConcatenateLogical, SemanticGeometry) {
     EXPECT_EQ(op.getFeatureInputs().size(), 6U);
     auto record = op.architectureJson();
     EXPECT_EQ(record.at("version"), "1.0.0");
-    for (auto& ref : record.at("ragged_inputs")) {
-        EXPECT_FALSE(ref.contains("batch_size"));
-        EXPECT_FALSE(ref.contains("max_total_values"));
-    }
-    EXPECT_FALSE(record.at("ragged_output").contains("batch_size"));
+    // Each input's values once, each distinct input partition once (by index), the output's values and new partition once.
+    for (const char* oldKey : {"ragged_inputs", "ragged_output"}) EXPECT_FALSE(record.contains(oldKey));
+    EXPECT_EQ(record.at("inputs"), json::array({a.getValues().architectureJson(), b.getValues().architectureJson(),
+                                                c.getValues().architectureJson()}));
+    EXPECT_EQ(record.at("row_partitions").size(), 3U);
+    EXPECT_EQ(record.at("input_row_partitions"), json::array({0, 1, 2}));
+    EXPECT_EQ(record.at("feature_output"), out.getValues().architectureJson());
+    EXPECT_EQ(record.at("output_row_partition"), out.getRowPartitionToken().architectureJson());
     EXPECT_NO_THROW(RaggedSequenceConcatenate::deserialize(record, &n));
     Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
     for (uint32_t B : {2U,7U}) {
@@ -106,6 +109,9 @@ TEST(RaggedSequenceConcatenateLogical, SemanticGeometry) {
     auto shared = RaggedSequenceConcatenate::Builder().network(n).featureInput(a)
         .featureInput(a.withValues(Tensor(DataType::FP32,{3,2}))).build();
     EXPECT_EQ(shared.getFeatureInputs().size(), 3U);
+    EXPECT_EQ(shared.architectureJson().at("row_partitions").size(), 1U);
+    EXPECT_EQ(shared.architectureJson().at("input_row_partitions"), json::array({0, 0}));
+    EXPECT_NO_THROW(RaggedSequenceConcatenate::deserialize(shared.architectureJson(), &n));
     EXPECT_EQ(shared.getRaggedFeatureOutput().getMaxValuesPerRow(), 6U);
     EXPECT_THROW((void)RaggedSequenceConcatenate::Builder().network(n)
         .featureInput(a).featureInput(a).build(), invalid_argument);
@@ -124,17 +130,20 @@ TEST(RaggedSequenceConcatenateLogical, StrictReferences) {
     bad = j; bad["version"] = "2.0.0"; expectRejected(n,bad);
     bad = j; bad["version"] = "1.1.0"; expectRejected(n,bad);
     bad = j; bad["batch_size"] = 7; expectRejected(n,bad);
-    bad = j; bad["ragged_inputs"][0]["max_total_values"] = 6; expectRejected(n,bad);
-    bad = j; bad["ragged_inputs"][1]["values"]["id"] = a.getValues().getOriginalId(); expectRejected(n,bad);
-    bad = j; bad["ragged_inputs"][0]["values"]["data_type"] = DataType::FP16; expectRejected(n,bad);
-    bad = j; bad["ragged_inputs"][0]["offsets"]["dimensions"] = vector<uint64_t>{3}; expectRejected(n,bad);
-    bad = j; bad["ragged_output"]["batch_size"] = 2; expectRejected(n,bad);
-    bad = j; bad["ragged_output"]["values"]["dimensions"] = vector<uint64_t>{6,2}; expectRejected(n,bad);
-    bad = j; bad["ragged_output"]["offsets"]["id"] = b.getRowPartitionToken().getOriginalId(); expectRejected(n,bad);
-    bad = j; bad["ragged_output"]["values"]["id"] = a.getValues().getOriginalId(); expectRejected(n,bad);
-    bad = j; bad["ragged_output"]["max_values_per_row"] = 4; expectRejected(n,bad);
-    bad = j; bad["ragged_output"]["extra"] = 9; expectRejected(n,bad);
-    bad = j; bad["ragged_inputs"] = json::array({j["ragged_inputs"][0]}); expectRejected(n,bad);
+    bad = j; bad["inputs"][0]["max_total_values"] = 6; expectRejected(n,bad);
+    bad = j; bad["inputs"][1]["id"] = a.getValues().getOriginalId(); expectRejected(n,bad);
+    bad = j; bad["inputs"][0]["data_type"] = DataType::FP16; expectRejected(n,bad);
+    bad = j; bad["row_partitions"][0]["dimensions"] = vector<uint64_t>{3}; expectRejected(n,bad);
+    bad = j; bad["input_row_partitions"] = json::array({1U, 0U}); expectRejected(n,bad);
+    bad = j; bad["input_row_partitions"] = json::array({0U, 0U}); expectRejected(n,bad);
+    bad = j; bad["input_row_partitions"] = json::array({0U}); expectRejected(n,bad);
+    bad = j; bad["feature_output"]["batch_size"] = 2; expectRejected(n,bad);
+    bad = j; bad["feature_output"]["dimensions"] = vector<uint64_t>{6,2}; expectRejected(n,bad);
+    bad = j; bad["output_row_partition"]["id"] = b.getRowPartitionToken().getOriginalId(); expectRejected(n,bad);
+    bad = j; bad["feature_output"]["id"] = a.getValues().getOriginalId(); expectRejected(n,bad);
+    bad = j; bad["output_row_partition"]["extra"] = 9; expectRejected(n,bad);
+    bad = j; bad["inputs"] = json::array({j["inputs"][0]}); expectRejected(n,bad);
+    bad = j; bad["ragged_output"] = j.at("feature_output"); expectRejected(n,bad);
 }
 
 TEST(RaggedSequenceConcatenateLogical, EachPortCanDriveStamp) {

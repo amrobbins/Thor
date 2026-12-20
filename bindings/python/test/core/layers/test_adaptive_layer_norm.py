@@ -177,7 +177,8 @@ def test_ragged_adaptive_layer_norm_builds_row_conditioned_partition_preserving_
 
     arch = _only_layer_architecture(n, "adaptive_layer_norm")
     assert arch["use_ragged"] is True
-    assert arch["ragged_feature_input"]["offsets"]["id"] == arch["ragged_feature_output"]["offsets"]["id"]
+    assert "ragged_feature_input" not in arch and "ragged_feature_output" not in arch
+    assert arch["row_partition"]["id"] == tokens.row_partition_token.get_id()
 
 
 def test_ragged_adaptive_layer_norm_save_load_preserves_row_conditioning_contract(tmp_path):
@@ -203,8 +204,11 @@ def test_ragged_adaptive_layer_norm_save_load_preserves_row_conditioning_contrac
     loaded.load(str(save_dir))
     arch = _only_layer_architecture(loaded, "adaptive_layer_norm")
     assert arch["use_ragged"] is True
-    assert arch["ragged_feature_input"]["offsets"]["id"] == arch["ragged_feature_output"]["offsets"]["id"]
-    assert arch["ragged_feature_input"]["max_values_per_row"] == 5
+    assert "ragged_feature_input" not in arch and "ragged_feature_output" not in arch
+    assert arch["row_partition"]["dimensions"] == [1]
+    # The data input is the first of the ports, its values M (max_values_per_row) rows long.
+    assert arch["inputs"][0]["port"] == "feature_input"
+    assert arch["inputs"][0]["dimensions"][0] == 5
 
     placed = loaded.place(3, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
     offsets = np.asarray([0, 1, 4, 6], dtype=np.uint32)

@@ -307,16 +307,14 @@ TEST(UtilityApiLayers, RaggedSplitBuildsPiecesThatShareThePartition) {
 
     const json j = split.architectureJson();
     EXPECT_TRUE(j.at("use_ragged").get<bool>());
-    EXPECT_FALSE(j.contains("inputs"));
-    EXPECT_EQ(j.at("ragged_input").at("values").at("id").get<uint64_t>(), input.getValues().getOriginalId());
-    ASSERT_EQ(j.at("ragged_outputs").size(), 2U);
-    for (uint32_t i = 0; i < 2; ++i) {
-        EXPECT_EQ(j.at("ragged_outputs").at(i).at("offsets").at("id"), j.at("ragged_input").at("offsets").at("id"));
-        EXPECT_EQ(j.at("ragged_outputs").at(i).at("values").at("id"), j.at("outputs").at(i).at("id"));
-    }
+    // Each tensor once; the pieces keep the input's row partition, written once.
+    EXPECT_FALSE(j.contains("ragged_input"));
+    EXPECT_FALSE(j.contains("ragged_outputs"));
+    EXPECT_EQ(j.at("inputs").at(0).at("id").get<uint64_t>(), input.getValues().getOriginalId());
+    EXPECT_EQ(j.at("row_partition"), input.getRowPartitionToken().architectureJson());
+    ASSERT_EQ(j.at("outputs").size(), 2U);
     // Logical M, not a placement's capacity.
-    EXPECT_EQ(j.at("ragged_outputs").at(1).at("values").at("dimensions").get<vector<uint64_t>>(),
-              (vector<uint64_t>{4, 6, 2}));
+    EXPECT_EQ(j.at("outputs").at(1).at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{4, 6, 2}));
 
     ASSERT_NO_THROW(Split::deserialize(j, &network));
     auto restored = dynamic_pointer_cast<Split>(network.getLayer(network.getNumLayers() - 1));
@@ -335,25 +333,26 @@ TEST(UtilityApiLayers, RaggedSplitBuildsPiecesThatShareThePartition) {
     json again = restored->architectureJson();
     for (uint32_t i = 0; i < 2; ++i) {
         again["outputs"][i]["id"] = j.at("outputs").at(i).at("id");
-        again["ragged_outputs"][i]["values"]["id"] = j.at("outputs").at(i).at("id");
     }
     EXPECT_EQ(again, j);
 
     json bad = j;
-    bad["ragged_outputs"][1]["offsets"]["id"] = input.getValues().getOriginalId();
+    bad["row_partition"]["id"] = input.getValues().getOriginalId();
+    EXPECT_ANY_THROW(Split::deserialize(bad, &network));
+    bad = j;
+    bad.erase("row_partition");
     EXPECT_ANY_THROW(Split::deserialize(bad, &network));
     bad = j;
     bad["outputs"][1]["dimensions"] = vector<uint64_t>{4, 6, 3};
-    bad["ragged_outputs"][1]["values"]["dimensions"] = vector<uint64_t>{4, 6, 3};
     EXPECT_ANY_THROW(Split::deserialize(bad, &network));
     bad = j;
-    bad["ragged_outputs"].erase(1);
+    bad["outputs"][1]["dimensions"] = vector<uint64_t>{3, 6, 2};  // not the input's M
     EXPECT_ANY_THROW(Split::deserialize(bad, &network));
     bad = j;
-    bad["inputs"] = json::array({input.getValues().architectureJson()});
+    bad["outputs"].erase(1);
     EXPECT_ANY_THROW(Split::deserialize(bad, &network));
     bad = j;
-    bad["ragged_input"].erase("layer_ragged_reference_version");
+    bad["use_ragged"] = false;  // a dense record naming a row partition
     EXPECT_ANY_THROW(Split::deserialize(bad, &network));
 }
 

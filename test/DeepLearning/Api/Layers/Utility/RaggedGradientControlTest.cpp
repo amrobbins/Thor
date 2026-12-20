@@ -32,8 +32,8 @@ TEST(UtilityApiLayers, RaggedStopGradientPreservesCanonicalPartition) {
 
     const json architecture = stop.architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    EXPECT_EQ(architecture.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(),
-              architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>());
+    EXPECT_FALSE(architecture.contains("ragged_feature_output"));  // one row_partition for input and output
+    EXPECT_EQ(architecture.at("row_partition").at("dimensions"), json::array({1}));
 }
 
 TEST(UtilityApiLayers, RaggedScaleGradientPreservesCanonicalPartitionAndScale) {
@@ -62,6 +62,6 @@ TEST(UtilityApiLayers, RaggedScaleGradientPreservesCanonicalPartitionAndScale) {
     const json architecture = scale.architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     EXPECT_FLOAT_EQ(architecture.at("scale").get<float>(), -0.25f);
-    EXPECT_EQ(architecture.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(),
-              architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>());
+    EXPECT_FALSE(architecture.contains("ragged_feature_output"));  // one row_partition for input and output
+    EXPECT_EQ(architecture.at("row_partition").at("dimensions"), json::array({1}));
 }

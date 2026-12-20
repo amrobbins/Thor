@@ -136,20 +136,13 @@ def test_concatenate_ragged_preserves_shared_partition_and_serializes():
     architecture = json.loads(network.get_architecture_json())
     layer = next(item for item in architecture["layers"] if item["layer_type"] == "concatenate")
     assert layer["use_ragged"] is True
-    # Serialized model geometry is semantic M, not the placement B*M capacity.
-    assert [item["values"]["dimensions"] for item in layer["ragged_inputs"]] == [[4, 2], [4, 3]]
-    assert layer["ragged_output"]["values"]["dimensions"] == [4, 5]
-    assert all(item["offsets"]["dimensions"] == [1] for item in layer["ragged_inputs"])
-    assert layer["ragged_output"]["offsets"]["dimensions"] == [1]
-    assert all(item["max_values_per_row"] == 4 for item in layer["ragged_inputs"])
-    assert layer["ragged_output"]["max_values_per_row"] == 4
-    assert all("batch_size" not in item and "max_total_values" not in item for item in layer["ragged_inputs"])
-    assert "batch_size" not in layer["ragged_output"]
-    assert "max_total_values" not in layer["ragged_output"]
-    assert all(
-        item["offsets"]["id"] == layer["ragged_output"]["offsets"]["id"]
-        for item in layer["ragged_inputs"]
-    )
+    # Serialized model geometry is semantic M, not the placement B*M capacity; each tensor is written once and the
+    # inputs' one row partition once.
+    assert "ragged_inputs" not in layer and "ragged_output" not in layer
+    assert [item["dimensions"] for item in layer["inputs"]] == [[4, 2], [4, 3]]
+    assert layer["outputs"][0]["dimensions"] == [4, 5]
+    assert layer["row_partition"]["id"] == history.row_partition_token.get_id()
+    assert all("batch_size" not in item and "max_total_values" not in item for item in layer["inputs"])
 
 
 def test_concatenate_ragged_rejects_distinct_row_partitions():

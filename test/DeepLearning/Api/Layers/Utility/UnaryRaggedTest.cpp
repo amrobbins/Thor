@@ -104,15 +104,13 @@ Batch makeLogicalUnaryBatch(const std::string& inputName,
     return batch;
 }
 
-void expectCanonicalRaggedReference(const nlohmann::json& raggedJson, uint64_t maxValuesPerRow) {
-    EXPECT_EQ(raggedJson.at("layer_ragged_reference_version").get<std::string>(), "1.0.0");
-    EXPECT_FALSE(raggedJson.contains("geometry_mode"));
-    EXPECT_EQ(raggedJson.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
-    EXPECT_FALSE(raggedJson.contains("batch_size"));
-    EXPECT_FALSE(raggedJson.contains("max_total_values"));
-    EXPECT_EQ(raggedJson.at("values").at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
-    EXPECT_EQ(raggedJson.at("offsets").at("dimensions").get<std::vector<uint64_t>>(),
-              (std::vector<uint64_t>{1}));
+// A ragged one-in/one-out layer's record: each tensor once, M its values' leading extent, and one row partition.
+void expectOneRowPartitionRecord(const nlohmann::json& layerJson, uint64_t maxValuesPerRow) {
+    EXPECT_FALSE(layerJson.contains("ragged_feature_input"));
+    EXPECT_FALSE(layerJson.contains("ragged_feature_output"));
+    EXPECT_EQ(layerJson.at("feature_input").at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
+    EXPECT_EQ(layerJson.at("feature_output").at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
+    EXPECT_EQ(layerJson.at("row_partition").at("dimensions").get<std::vector<uint64_t>>(), (std::vector<uint64_t>{1}));
 }
 
 void expectPreservedPartition(const Api::RaggedTensor& tensor, uint64_t partitionTokenOriginalId) {
@@ -200,17 +198,16 @@ TEST(UtilityApiLayers, LogicalUnaryFiveLayerChainSaveLoadReplacesPlacementGeomet
             const nlohmann::json& layerJson = findLayerJson(architecture, layerType);
             EXPECT_EQ(layerJson.at("version").get<std::string>(), "1.0.0") << layerType;
             EXPECT_TRUE(layerJson.at("use_ragged").get<bool>()) << layerType;
-            expectCanonicalRaggedReference(layerJson.at("ragged_feature_input"), maxValuesPerRow);
-            expectCanonicalRaggedReference(layerJson.at("ragged_feature_output"), maxValuesPerRow);
-            EXPECT_EQ(layerJson.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(),
-                      layerJson.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>()) << layerType;
+            expectOneRowPartitionRecord(layerJson, maxValuesPerRow);
+            EXPECT_EQ(layerJson.at("row_partition"), findLayerJson(architecture, "type_converter").at("row_partition"))
+                << layerType;
         }
         EXPECT_FLOAT_EQ(findLayerJson(architecture, "scale_gradient").at("scale").get<float>(), 0.5F);
-        EXPECT_EQ(findLayerJson(architecture, "type_converter").at("ragged_feature_output").at("values").at("data_type").get<std::string>(),
+        EXPECT_EQ(findLayerJson(architecture, "type_converter").at("feature_output").at("data_type").get<std::string>(),
                   "fp16");
-        EXPECT_EQ(findLayerJson(architecture, "flatten").at("ragged_feature_output").at("values").at("dimensions").get<std::vector<uint64_t>>(),
+        EXPECT_EQ(findLayerJson(architecture, "flatten").at("feature_output").at("dimensions").get<std::vector<uint64_t>>(),
                   (std::vector<uint64_t>{4, 6}));
-        EXPECT_EQ(findLayerJson(architecture, "reshape").at("ragged_feature_output").at("values").at("dimensions").get<std::vector<uint64_t>>(),
+        EXPECT_EQ(findLayerJson(architecture, "reshape").at("feature_output").at("dimensions").get<std::vector<uint64_t>>(),
                   (std::vector<uint64_t>{4, 3, 2}));
 
         network.save(archive.string(), true);

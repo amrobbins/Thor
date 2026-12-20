@@ -335,12 +335,12 @@ def test_fully_connected_accepts_ragged_input_and_preserves_partition():
     arch = _only_layer_architecture(n, "fully_connected")
     assert arch["use_ragged"] is True
     assert arch["preserve_input_prefix_dimensions"] is True
-    for reference in (arch["ragged_inputs"][0], arch["ragged_outputs"][0]):
-        assert reference["max_values_per_row"] == 5
-        assert reference["values"]["dimensions"][0] == 5
-        assert reference["offsets"]["dimensions"] == [1]
-        assert "batch_size" not in reference
-        assert "max_total_values" not in reference
+    # Each tensor once, M its values' leading extent; the application's row partition once, named by index.
+    assert "ragged_inputs" not in arch and "ragged_outputs" not in arch
+    assert arch["inputs"][0]["dimensions"][0] == 5
+    assert arch["outputs"][0]["dimensions"][0] == 5
+    assert [p["id"] for p in arch["row_partitions"]] == [x.row_partition_token.get_id()]
+    assert arch["application_row_partitions"] == [0]
 
 
 def test_fully_connected_ragged_uses_regular_default_activation():
@@ -469,7 +469,9 @@ def test_fully_connected_ragged_epilogue_auxiliary_is_active_prefix_aware_and_ro
     arch = _only_layer_architecture(n, "fully_connected")
     assert arch["version"] == "1.0.0"
     assert arch["epilogue_inputs"][0]["name"] == "aux"
-    assert arch["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"] == arch["ragged_inputs"][0]["offsets"]["id"]
+    # The auxiliary is named once, as its values, on its application's row partition.
+    assert set(arch["epilogue_inputs"][0]) == {"name", "tensor"}
+    assert arch["row_partitions"][0]["id"] == x.row_partition_token.get_id()
 
     def run(placed, offsets_values, active_values):
         values = np.full((capacity, features), np.nan, dtype=np.float32)
@@ -517,7 +519,8 @@ def test_fully_connected_ragged_epilogue_auxiliary_is_active_prefix_aware_and_ro
     loaded = thor.Network(f"test_net_fully_connected_ragged_epilogue_auxiliary_{np_offsets_dtype.__name__}")
     loaded.load(str(save_dir))
     loaded_arch = _only_layer_architecture(loaded, "fully_connected")
-    assert loaded_arch["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"] == loaded_arch["ragged_inputs"][0]["offsets"]["id"]
+    assert set(loaded_arch["epilogue_inputs"][0]) == {"name", "tensor"}
+    assert loaded_arch["application_row_partitions"] == [0]
     loaded_placed = loaded.place(batch_size, inference_only=True, forced_devices=[0], forced_num_stamps_per_gpu=1)
     loaded_offsets = [0, 3, 3, 7]
     loaded_values = (np.arange(7 * features, dtype=np.float32).reshape(7, features) - 12.0) / 5.0

@@ -133,28 +133,17 @@ class Optimizer : public Parameterizable {
     // Utilities/Expression/StochasticRound.h, unless the optimizer asks for round to nearest or Thor's stochastic-rounding
     // setting turns BF16's off, Utilities/Common/RoundingSetting.h); or nullopt, by the
     // weights: BF16 for weights of 16 bits or fewer (FP16, BF16, FP8), FP32 otherwise, the default of every optimizer.
-    // Set before compiling. A legacy fourth choice, the weights' own dtype, is what SGD's velocity used before this
-    // option existed; it is kept so that such a saved optimizer loads as it was.
+    // Set before compiling.
     virtual void setStateDataType(std::optional<DataType> stateDataType) {
         THOR_THROW_IF_FALSE(!compiled);
         if (stateDataType.has_value() && stateDataType.value() != DataType::FP32 && stateDataType.value() != DataType::BF16) {
             throw std::invalid_argument("An optimizer's state dtype must be FP32 or BF16 (or unset, to follow the weights).");
         }
         stateDataType_ = stateDataType;
-        stateDataTypeIsWeightsDataType_ = false;
-    }
-    virtual void setStateDataTypeToWeightsDataType() {
-        THOR_THROW_IF_FALSE(!compiled);
-        stateDataType_ = std::nullopt;
-        stateDataTypeIsWeightsDataType_ = true;
     }
     [[nodiscard]] std::optional<DataType> getStateDataType() const { return stateDataType_; }
-    [[nodiscard]] bool isStateDataTypeWeightsDataType() const { return stateDataTypeIsWeightsDataType_; }
     // The dtype a state that follows this option is stored in, for weights of this dtype.
     [[nodiscard]] DataType resolveStateDataType(DataType weightsDataType) const {
-        if (stateDataTypeIsWeightsDataType_) {
-            return weightsDataType;
-        }
         if (stateDataType_.has_value()) {
             return stateDataType_.value();
         }
@@ -250,13 +239,11 @@ class Optimizer : public Parameterizable {
     // For clone(): the state dtype option and the rounding step carry over to the copy.
     void copyStateStorageOptionsTo(Optimizer &other) const {
         other.stateDataType_ = stateDataType_;
-        other.stateDataTypeIsWeightsDataType_ = stateDataTypeIsWeightsDataType_;
         other.stateRoundStep_ = getStateRoundStep();
     }
 
     // By the weights unless chosen.
     std::optional<DataType> stateDataType_ = std::nullopt;
-    bool stateDataTypeIsWeightsDataType_ = false;
     uint32_t stateRoundStep_ = 0;
 
    private:

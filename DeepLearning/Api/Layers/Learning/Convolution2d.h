@@ -4,7 +4,7 @@
 #include "DeepLearning/Api/Initializers/Glorot.h"
 #include "DeepLearning/Api/Initializers/Initializer.h"
 #include "DeepLearning/Api/Layers/Activations/Activation.h"
-#include "DeepLearning/Api/Layers/Activations/Gelu.h"
+#include "DeepLearning/Api/Layers/Activations/Swish.h"
 #include "DeepLearning/Api/Layers/Activations/Tanh.h"
 #include "DeepLearning/Api/Layers/Layer.h"
 #include "DeepLearning/Api/Layers/Learning/LayerEpilogue.h"
@@ -20,6 +20,11 @@
 #include <string>
 #include <utility>
 #include <unordered_map>
+
+namespace ThorImplementation {
+// What a layer the direct kernels cover runs on (Utilities/Expression/DirectConvNdStage.h).
+enum class ConvNdLayerChoice;
+}  // namespace ThorImplementation
 
 namespace Thor {
 
@@ -54,6 +59,23 @@ class Convolution2d : public TrainableLayer {
     virtual uint32_t getPaddingRight() { return static_cast<uint32_t>(spatial.post_padding_w); }
     virtual ConvolutionPaddingMode getPaddingMode() const { return paddingMode; }
     DataType getComputeDataType() const { return computeDataType; }
+    // Whether the layer runs on Thor's direct kernels (DIRECT_CONVND: one stage a direction, the bias and the activation
+    // in the forward's launch) rather than cuDNN. In FP16, BF16 or FP32, with one feature input, an activation and an
+    // epilogue that are pointwise in the convolution's value (no epilogue inputs): depthwise convolutions (groups ==
+    // input channels == output channels) whose forward and every gradient the kernels hold
+    // (ThorImplementation::directConvNdLayerCovers): filters of up to 1024 taps (32 x 32), at any stride and
+    // dilation, with at most a dilated filter's reach of zeros before a row (not a filter whose taps at one position of
+    // its first axis are more than a thread of the gradient kernel holds: about 65).
+    bool usesDirectKernel() const;
+    // Whether the layer runs each direction on whichever of the direct kernels and cuDNN is the faster when it is
+    // placed, timed there (ThorImplementation::convNdLayerContest; which, is not known before): the other convolutions
+    // the kernels cover, groups of up to 16 input channels and 16 output channels (fewer under a large filter), a dense
+    // convolution of that few among them. A training layer is then the kernels' both ways, cuDNN's both ways, or
+    // cuDNN's forward with the kernels' backward. Neither this nor usesDirectKernel: cuDNN.
+    // THOR_DIRECT_CONVND_LAYERS=direct runs every layer the kernels cover on them, =cudnn sends every layer to cuDNN,
+    // and =mixed runs every training layer the kernels cover on cuDNN's forward and their backward, for measuring
+    // (ThorImplementation::convNdLayerKernels).
+    bool contestsDirectKernel() const;
 
     std::string getLayerType() const override { return "Convolution2d"; }
 
@@ -194,6 +216,11 @@ class Convolution2d : public TrainableLayer {
     mutable std::optional<ThorImplementation::ExpressionDefinition> serializableEpilogue;
 
     std::vector<std::string> epilogueAuxInputNames() const;
+    // The direct kernels' epilogue (the activation, then the epilogue) as an expression of the convolution's value "z"
+    // (kDirectConv1dEpilogueInput); z alone when there is neither. std::nullopt when the layer stays on cuDNN. choice:
+    // set to what the layer runs on (ThorImplementation::directConvNdLayerChoice): cuDNN, the kernels, the faster of
+    // the two a direction when the layer is placed, or cuDNN's forward with the kernels' backward.
+    std::optional<ThorImplementation::Expression> directKernelEpilogue(ThorImplementation::ConvNdLayerChoice* choice = nullptr) const;
     std::vector<uint32_t> inputPortIndicesForTensor(Tensor tensor) const;
 
     std::set<uint32_t> connectedInputPortIndices;
@@ -236,8 +263,12 @@ class Convolution2d::Builder {
             _weightsInitializer = Glorot::Builder().build();
         if (_biasesInitializer == nullptr)
             _biasesInitializer = Glorot::Builder().build();
+        // Swish by default (the owner, 18 Dec): smooth, and no unit goes dead, where a ReLU unit that is negative for
+        // every input stops learning. Its derivative is not its result's, so a training layer keeps its pre-activation
+        // or sums it again, as GELU's does (plans/Thor_Convolution_Performance_Log100). The same default as
+        // Convolution1d and Convolution3d.
         if (!_activation && !_activationExplicitlyRemoved)
-            _activation = Gelu::Builder().build();
+            _activation = Swish::Builder().build();
         Activation::requireLearningLayerFusion(_activation, "Convolution2d");
         if (!_dropProportion.has_value())
             _dropProportion = 0.0f;

@@ -166,6 +166,11 @@ __device__ __forceinline__ float convolutionValidationTolerance(float expected,
         return fminf(rounding_bound, 0.5f / 256.0f) + storageAbsoluteTolerance(expected, output_dtype);
     }
 
+    // FP16 compute, and FP32 / TF32 past 2^24 terms. With FP16 accumulation a legitimate engine can round by more
+    // than one product (a transform-based engine rounds in its transforms; a partial sum past 8 rounds each add by a
+    // product or more), so no tolerance both keeps every accurate-enough engine and catches every one-product error.
+    // 5e-3 * max(1, |expected|) keeps fast kernels and catches errors of two products (7.8e-3) or more at outputs
+    // up to 1; the FP16-compute test pins that.
     const float magnitude_scale = fmaxf(1.0f, fabsf(expected));
     const bool fp16_compute = compute_type == DataType::FP16;
     const float arithmetic_tolerance = (fp16_compute ? 5.0e-3f : 5.0e-5f) * magnitude_scale;

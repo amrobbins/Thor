@@ -206,13 +206,16 @@ std::shared_ptr<ThorImplementation::Layer> RaggedSequenceSlice::stamp(
 
 json RaggedSequenceSlice::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
-    return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.0.0"},
-                {"layer_type", "ragged_sequence_slice"},
-                {"start", start},
-                {"length", length},
-                {"ragged_input", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput)},
-                {"ragged_output", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput)}};
+    json j{{"factory", Layer::Factory::Layer.value()},
+           {"version", "1.0.0"},
+           {"layer_type", "ragged_sequence_slice"},
+           {"start", start},
+           {"length", length},
+           {"feature_input", raggedFeatureInput.getValues().architectureJson()},
+           {"input_row_partition", raggedFeatureInput.getRowPartitionToken().architectureJson()}};
+    // The output is on a row partition the layer creates.
+    SegmentedPrimitiveDetail::writeNewRowPartitionOutput(j, raggedFeatureOutput);
+    return j;
 }
 
 void RaggedSequenceSlice::deserialize(const json& j, Network* network) {
@@ -223,17 +226,20 @@ void RaggedSequenceSlice::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "ragged_sequence_slice") {
         throw std::runtime_error("Layer type mismatch in RaggedSequenceSlice::deserialize.");
     }
-    if (!j.is_object() || j.size() != 7 || j.at("factory") != Layer::Factory::Layer.value()) {
+    if (!j.is_object() || j.size() != 9 || j.at("factory") != Layer::Factory::Layer.value()) {
         throw std::runtime_error("RaggedSequenceSlice layer record has unexpected or missing fields.");
     }
-    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_input"), network, "RaggedSequenceSlice");
+    const RaggedTensor input = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+        j.at("feature_input"),
+        SegmentedPrimitiveDetail::readRowPartition(j.at("input_row_partition"), network, "RaggedSequenceSlice"), network,
+        "RaggedSequenceSlice");
     const uint64_t start = j.at("start").get<uint64_t>();
     const uint64_t length = j.at("length").get<uint64_t>();
 
     const uint64_t outputM = deriveOutputM(input, start, length);
-    RaggedTensor output = SegmentedPrimitiveDetail::reconstructNewPartitionOutput(
-        j.at("ragged_output"), outputM, input.getValuesDataType(), input.getOffsetsDataType(),
-        input.getTrailingDimensions(), "RaggedSequenceSlice");
+    const RaggedTensor output = SegmentedPrimitiveDetail::readNewRowPartitionOutput(
+        j, outputM, input.getValuesDataType(), input.getOffsetsDataType(), input.getTrailingDimensions(), {input},
+        "RaggedSequenceSlice");
     RaggedSequenceSlice layer = makeLayer(input, start, length, output);
     layer.addToNetwork(network);
 }

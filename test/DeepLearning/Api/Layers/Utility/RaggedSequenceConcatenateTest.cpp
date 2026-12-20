@@ -70,10 +70,12 @@ TEST(UtilityApiLayers, RaggedSequenceConcatenateBuildsNewCanonicalPartitionDescr
 
     const json architecture = concatenate.architectureJson();
     EXPECT_EQ(architecture.at("layer_type").get<string>(), "ragged_sequence_concatenate");
-    ASSERT_EQ(architecture.at("ragged_inputs").size(), 2u);
-    const uint64_t outputOffsetsId = architecture.at("ragged_output").at("offsets").at("id").get<uint64_t>();
-    EXPECT_NE(outputOffsetsId, architecture.at("ragged_inputs").at(0).at("offsets").at("id").get<uint64_t>());
-    EXPECT_NE(outputOffsetsId, architecture.at("ragged_inputs").at(1).at("offsets").at("id").get<uint64_t>());
+    ASSERT_EQ(architecture.at("inputs").size(), 2u);
+    ASSERT_EQ(architecture.at("row_partitions").size(), 2u);
+    const uint64_t outputOffsetsId = architecture.at("output_row_partition").at("id").get<uint64_t>();
+    EXPECT_EQ(outputOffsetsId, output.getRowPartitionToken().getId());
+    EXPECT_NE(outputOffsetsId, architecture.at("row_partitions").at(0).at("id").get<uint64_t>());
+    EXPECT_NE(outputOffsetsId, architecture.at("row_partitions").at(1).at("id").get<uint64_t>());
 
     shared_ptr<Layer> cloneBase = concatenate.clone();
     auto *clone = dynamic_cast<RaggedSequenceConcatenate *>(cloneBase.get());

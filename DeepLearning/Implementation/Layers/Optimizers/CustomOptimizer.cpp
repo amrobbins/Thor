@@ -280,7 +280,7 @@ void CustomOptimizer::ensureStateParameters(const Tensor& weights) {
             throw std::runtime_error("CustomOptimizer state '" + spec.name + "' storage shape does not match the requested shape.");
         }
         // A state whose dtype is left to the weights keeps whichever of FP32 and BF16 its storage already has.
-        const bool eitherOfTwo = spec.followsStateDataType && !getStateDataType().has_value() && !isStateDataTypeWeightsDataType() &&
+        const bool eitherOfTwo = spec.followsStateDataType && !getStateDataType().has_value() &&
                                  (storage.getDataType() == DataType::FP32 || storage.getDataType() == DataType::BF16);
         if (storage.getDataType() != stateDType && !eitherOfTwo) {
             throw std::runtime_error("CustomOptimizer state '" + spec.name + "' storage dtype does not match the requested dtype.");

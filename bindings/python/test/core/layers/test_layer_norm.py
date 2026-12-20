@@ -224,7 +224,8 @@ def test_layer_norm_accepts_ragged_tensor_and_preserves_partition():
 
     arch = _only_layer_architecture(n, "layer_norm")
     assert arch["use_ragged"] is True
-    assert arch["ragged_inputs"][0]["offsets"]["id"] == arch["ragged_outputs"][0]["offsets"]["id"]
+    assert "ragged_inputs" not in arch and "ragged_outputs" not in arch
+    assert arch["row_partition"]["id"] == x.row_partition_token.get_id()
 
 
 def test_layer_norm_rejects_ragged_geometry_outside_single_channel_contract():
@@ -302,5 +303,6 @@ def test_ragged_layer_norm_save_load_preserves_partition_metadata(tmp_path):
     loaded.load(str(save_dir))
     arch = _only_layer_architecture(loaded, "layer_norm")
     assert arch["use_ragged"] is True
-    assert arch["ragged_inputs"][0]["offsets"]["id"] == arch["ragged_outputs"][0]["offsets"]["id"]
-    assert arch["ragged_inputs"][0]["max_values_per_row"] == 9
+    assert "ragged_inputs" not in arch and "ragged_outputs" not in arch
+    assert arch["row_partition"]["dimensions"] == [1]
+    assert arch["inputs"][0]["dimensions"][0] == 9

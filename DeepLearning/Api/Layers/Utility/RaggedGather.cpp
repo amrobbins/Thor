@@ -217,12 +217,16 @@ std::shared_ptr<ThorImplementation::Layer> RaggedGather::stamp(
 
 json RaggedGather::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
-    return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.0.0"},
-                {"layer_type", "ragged_gather"},
-                {"ragged_source", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedSourceInput)},
-                {"ragged_indices", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedIndicesInput)},
-                {"ragged_output", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput)}};
+    json j{{"factory", Layer::Factory::Layer.value()},
+           {"version", "1.0.0"},
+           {"layer_type", "ragged_gather"},
+           {"source_input", raggedSourceInput.getValues().architectureJson()},
+           {"indices_input", raggedIndicesInput.getValues().architectureJson()},
+           {"feature_output", raggedFeatureOutput.getValues().architectureJson()}};
+    // The source's partition P and the indices' partition Q (which the output keeps); one entry when P is Q.
+    SegmentedPrimitiveDetail::writeSideRowPartitions(
+        j, {{"source_row_partition", raggedSourceInput}, {"indices_row_partition", raggedIndicesInput}});
+    return j;
 }
 
 void RaggedGather::deserialize(const json& j, Network* network) {
@@ -233,15 +237,20 @@ void RaggedGather::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "ragged_gather") {
         throw std::runtime_error("Layer type mismatch in RaggedGather::deserialize.");
     }
-    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+    if (!j.is_object() || j.size() != 9 || j.at("factory") != Layer::Factory::Layer.value()) {
         throw std::runtime_error("RaggedGather layer record has unexpected or missing fields.");
     }
 
-    RaggedTensor source = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_source"), network, "RaggedGather");
-    RaggedTensor indices = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_indices"), network, "RaggedGather");
+    const std::vector<std::optional<Tensor>> tokens = SegmentedPrimitiveDetail::readSideRowPartitions(
+        j, {{"source_row_partition", true}, {"indices_row_partition", true}}, network, "RaggedGather");
+    const RaggedTensor source =
+        SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("source_input"), tokens[0].value(), network, "RaggedGather");
+    const RaggedTensor indices =
+        SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("indices_input"), tokens[1].value(), network, "RaggedGather");
     // The output keeps the indices' row partition and owns its values.
-    Tensor outputValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(
-        j.at("ragged_output"), indices, "RaggedGather");
+    const RaggedTensor output =
+        SegmentedPrimitiveDetail::readOwnedOutputOnRowPartition(j.at("feature_output"), indices, "RaggedGather");
+    const Tensor outputValues = output.getValues();
     // A deserialized Tensor receives a new runtime ID even if its *original* ID aliases an
     // input; the ordinary Tensor equality checks would not catch that.
     if (outputValues.getOriginalId() == source.getValues().getOriginalId() ||
@@ -258,7 +267,6 @@ void RaggedGather::deserialize(const json& j, Network* network) {
         outputValues.getDimensions() != expectedDimensions) {
         throw std::runtime_error("RaggedGather output values disagree with source geometry and Q capacity.");
     }
-    RaggedTensor output = indices.withValues(outputValues);
     RaggedGather layer = makeLayer(source, indices, output);
     layer.addToNetwork(network);
 }

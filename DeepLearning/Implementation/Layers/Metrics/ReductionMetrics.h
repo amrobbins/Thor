@@ -241,7 +241,10 @@ inline DynamicExpression makeRaggedReductionExpression(ExprOp op,
 
             Tensor effectiveOffsets = offsetsTensor.clone();
             Tensor activeScalarCount;
-            if (ratio || extrema) {
+            if (ratio) {
+                activeScalarCount =
+                    metricStatisticTensorForOutput(outputs, Thor::METRIC_AGGREGATION_DENOMINATOR_NAME, valuesTensor.getPlacement());
+            } else if (extrema) {
                 activeScalarCount = Tensor(valuesTensor.getPlacement(), TensorDescriptor(DataType::FP32, {1}));
                 if (extrema)
                     runtimeState->activeScalarCount = activeScalarCount;
@@ -375,8 +378,10 @@ inline DynamicExpression makeRaggedWeightedMeanExpression(
             Tensor partialStatistics(
                 valuesTensor.getPlacement(),
                 raggedWeightedMeanStatisticsWorkspaceDescriptor(maxTotalValues, elementsPerValue));
-            Tensor numeratorStatistic(valuesTensor.getPlacement(), TensorDescriptor(DataType::FP32, {1}));
-            Tensor denominatorStatistic(valuesTensor.getPlacement(), TensorDescriptor(DataType::FP32, {1}));
+            Tensor numeratorStatistic =
+                metricStatisticTensorForOutput(outputs, Thor::METRIC_AGGREGATION_NUMERATOR_NAME, valuesTensor.getPlacement());
+            Tensor denominatorStatistic =
+                metricStatisticTensorForOutput(outputs, Thor::METRIC_AGGREGATION_DENOMINATOR_NAME, valuesTensor.getPlacement());
             const Expression numerator = Expression::input(
                 "__thor_ragged_weighted_mean_numerator", DataType::FP32, DataType::FP32);
             const Expression denominator = Expression::input(

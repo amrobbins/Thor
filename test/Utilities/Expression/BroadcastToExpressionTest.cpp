@@ -1,4 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
@@ -165,7 +167,7 @@ TEST(BroadcastToExpression, CanonicalIdentityAndSerializationIncludeTargetDimens
     const ExpressionDefinition a = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", x.broadcastTo({2, 3})}}));
     const ExpressionDefinition b = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", x.broadcastTo({4, 3})}}));
 
-    EXPECT_NE(a.canonical_hash, b.canonical_hash);
+    EXPECT_NE(a.content_hash, b.content_hash);
 
     const nlohmann::json json = a.architectureJson();
     bool found_broadcast = false;
@@ -179,19 +181,19 @@ TEST(BroadcastToExpression, CanonicalIdentityAndSerializationIncludeTargetDimens
     EXPECT_TRUE(found_broadcast);
 
     const ExpressionDefinition round_trip = ExpressionDefinition::deserialize(json);
-    EXPECT_EQ(round_trip.canonical_hash, a.canonical_hash);
+    EXPECT_EQ(round_trip.content_hash, a.content_hash);
     const ExprNode& round_trip_node = singleOutputNode(round_trip.outputs);
     EXPECT_EQ(round_trip_node.op, ExprOp::BROADCAST_TO);
     EXPECT_EQ(round_trip_node.broadcast_dims, (std::vector<uint64_t>{2, 3}));
 }
 
-TEST(BroadcastToExpression, LegacyNodesDoNotGainSerializedBroadcastMetadata) {
+TEST(BroadcastToExpression, OtherNodesSaveEmptyBroadcastDims) {
     const Expression x = Expression::input("x");
     const ExpressionDefinition definition = ExpressionDefinition::fromOutputs(Expression::outputs({{"y", x + 1.0}}));
     const nlohmann::json json = definition.architectureJson();
 
     for (const auto& node : json.at("nodes")) {
-        EXPECT_FALSE(node.contains("broadcast_dims"));
+        EXPECT_TRUE(node.at("broadcast_dims").empty());
     }
 
     EXPECT_NO_THROW((void)ExpressionDefinition::deserialize(json));
@@ -233,7 +235,7 @@ TEST(BroadcastToExpression, ValidationRejectsBroadcastMetadataOnOtherOps) {
     ASSERT_TRUE(mutated);
     expectRuntimeErrorContaining(
         [&]() { (void)ExpressionDefinition::deserialize(json); },
-        "broadcast_dims metadata is valid only for BROADCAST_TO");
+        "sets 'broadcast_dims'");
 }
 
 TEST(BroadcastToExpression, RaggedRuntimeExtentRequiresSegmentedBroadcast) {
@@ -244,7 +246,7 @@ TEST(BroadcastToExpression, RaggedRuntimeExtentRequiresSegmentedBroadcast) {
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
 
     expectRuntimeErrorContaining(
-        [&]() { (void)EquationCompiler::splitAtReductionBoundaries(physical); },
+        [&]() { (void)planStagesForTest(physical); },
         "use SEGMENTED_BROADCAST for ragged row-wise expansion");
 }
 
@@ -262,7 +264,7 @@ TEST(BroadcastToExpression, UnreachableBroadcastDoesNotBlockPlanningOtherOutputs
     dead_broadcast.compute_dtype = DataType::FP32;
     physical.expr->nodes.push_back(dead_broadcast);
 
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(physical));
+    EXPECT_NO_THROW((void)planStagesForTest(physical));
 }
 
 TEST(BroadcastToExpression, DenseExecutionUsesFusedBroadcastIndexing) {
@@ -313,7 +315,7 @@ TEST(BroadcastToExpression, BackwardGraphUsesExplicitReductionToOriginalShape) {
     PhysicalOutputs forward = Expression::outputs({{"y", x.broadcastTo({2, 3})}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::optional<std::string>{"dy"},
@@ -366,7 +368,7 @@ TEST(BroadcastToExpression, ReductionBackwardUsesExplicitBroadcastToInsteadOfZer
     PhysicalOutputs forward = Expression::outputs({{"y", x.reduce_sum({0}, {})}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::optional<std::string>{"dy"},
@@ -408,7 +410,7 @@ TEST(BroadcastToExpression, AttentionScoreBiasExpansionUsesCastThenBroadcastToIn
     }
     resolveOutputsDTypesInPlace(forward, input_dtypes);
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"bias"},
         std::optional<std::string>{"dy"},

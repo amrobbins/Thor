@@ -1579,32 +1579,23 @@ json FullyConnected::architectureJson() const {
         j["output_dropout_seed"] = nullptr;
     j["use_residual"] = residualInput.has_value();
     if (residualInput.has_value()) {
-        // One residual per application, in application order; a ragged layer also records each one's partition.
+        // One residual per application, in application order.
         json residualValues = json::array();
         if (raggedFeatureInputs.empty()) {
             residualValues.push_back(residualInput->architectureJson());
         } else {
-            json residualRagged = json::array();
             for (uint32_t i = 0; i < raggedFeatureInputs.size(); ++i) {
                 const RaggedTensor residual = getRaggedResidualInput(i).value();
+                THOR_THROW_IF_FALSE(residual.sharesPartitionWith(raggedFeatureInputs[i]));
                 residualValues.push_back(residual.getValues().architectureJson());
-                residualRagged.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(residual));
             }
-            j["ragged_residual_input"] = std::move(residualRagged);
         }
         j["residual_input"] = std::move(residualValues);
     }
     j["use_ragged"] = !raggedFeatureInputs.empty();
-    if (!raggedFeatureInputs.empty()) {
-        json raggedInputsJson = json::array();
-        json raggedOutputsJson = json::array();
-        for (const RaggedTensor& input : raggedFeatureInputs)
-            raggedInputsJson.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(input));
-        for (const RaggedTensor& output : raggedFeatureOutputs)
-            raggedOutputsJson.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(output));
-        j["ragged_inputs"] = std::move(raggedInputsJson);
-        j["ragged_outputs"] = std::move(raggedOutputsJson);
-    }
+    // Ragged: application i's input, output, residual and epilogue auxiliaries all lie on its own row partition.
+    if (!raggedFeatureInputs.empty())
+        SegmentedPrimitiveDetail::writeRowPartitionIndexList(j, "application_row_partitions", raggedFeatureInputs);
 
     if (activation != nullptr) {
         j["activation"] = activation->architectureJson();
@@ -1629,14 +1620,13 @@ json FullyConnected::architectureJson() const {
     json epilogueInputs = json::array();
     for (uint32_t i = 0; i < epilogueInputBindings.size(); ++i) {
         const auto& [name, tensor] = epilogueInputBindings[i];
-        json binding{{"name", name}, {"tensor", tensor.architectureJson()}};
         if (!raggedEpilogueInputBindings.empty()) {
             THOR_THROW_IF_FALSE(i < raggedEpilogueInputBindings.size());
             THOR_THROW_IF_FALSE(raggedEpilogueInputBindings[i].first == name);
-            binding["ragged_tensor"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(
-                raggedEpilogueInputBindings[i].second);
+            const uint32_t application = static_cast<uint32_t>(i / (epilogueInputBindings.size() / raggedFeatureInputs.size()));
+            THOR_THROW_IF_FALSE(raggedEpilogueInputBindings[i].second.sharesPartitionWith(raggedFeatureInputs[application]));
         }
-        epilogueInputs.push_back(std::move(binding));
+        epilogueInputs.push_back(json{{"name", name}, {"tensor", tensor.architectureJson()}});
     }
     j["epilogue_inputs"] = epilogueInputs;
 
@@ -1668,11 +1658,11 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
     if (j.at("layer_type").get<std::string>() != "fully_connected")
         throw runtime_error("Layer type mismatch in FullyConnected::deserialize: " + j.at("layer_type").get<std::string>());
 
-    // The optional parts are keyed: use_ragged adds ragged_inputs and ragged_outputs; use_residual adds residual_input
-    // (one per application) and, when ragged, ragged_residual_input. activation and epilogue are null when absent.
+    // The optional parts are keyed: use_ragged adds row_partitions and application_row_partitions; use_residual adds
+    // residual_input (one per application). activation and epilogue are null when absent.
     const bool useRagged = j.at("use_ragged").get<bool>();
     const bool useResidual = j.at("use_residual").get<bool>();
-    const size_t expectedKeys = 20 + (useRagged ? 2 : 0) + (useResidual ? (useRagged ? 2 : 1) : 0);
+    const size_t expectedKeys = 20 + (useRagged ? 2 : 0) + (useResidual ? 1 : 0);
     if (!j.is_object() || j.size() != expectedKeys || j.at("factory") != Layer::Factory::Learning.value())
         throw runtime_error("FullyConnected record has unexpected or missing fields.");
 
@@ -1681,9 +1671,13 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
     if (!inputsJson.is_array() || inputsJson.empty() || !outputsJson.is_array() || outputsJson.size() != inputsJson.size())
         throw runtime_error("FullyConnected deserialize expected equal, non-zero numbers of inputs and outputs.");
     const uint32_t applications = static_cast<uint32_t>(inputsJson.size());
-    if (useRagged && (!j.at("ragged_inputs").is_array() || j.at("ragged_inputs").size() != applications ||
-                      !j.at("ragged_outputs").is_array() || j.at("ragged_outputs").size() != applications))
-        throw runtime_error("FullyConnected serialized ragged metadata does not match its input/output arity.");
+    // Each application's row partition token.
+    std::vector<Tensor> tokens;
+    if (useRagged)
+        tokens = SegmentedPrimitiveDetail::readRowPartitionIndexList(j, "application_row_partitions", applications, network,
+                                                                "FullyConnected");
+    else
+        SegmentedPrimitiveDetail::requireNoRowPartition(j, {"row_partitions", "application_row_partitions"}, "FullyConnected");
 
     // Epilogue auxiliary inputs. A ragged layer has one group of bindings per application, each naming the same
     // auxiliary inputs in the same order on that application's partition.
@@ -1697,7 +1691,7 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
     std::vector<std::pair<std::string, RaggedTensor>> raggedEpilogueInputBindings;
     for (uint32_t i = 0; i < bindingsJson.size(); ++i) {
         const json& binding = bindingsJson.at(i);
-        if (!binding.is_object() || binding.size() != (useRagged ? 3U : 2U))
+        if (!binding.is_object() || binding.size() != 2U)
             throw runtime_error("FullyConnected epilogue auxiliary binding schema is invalid.");
         const std::string inputName = binding.at("name").get<std::string>();
         validateEpilogueAuxInputName(inputName);
@@ -1708,16 +1702,12 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
         } else if (inputName != auxInputNames[i % auxiliaryCount]) {
             throw runtime_error("FullyConnected epilogue auxiliary binding groups must name the same inputs in order.");
         }
-        const json& tensorJson = binding.at("tensor");
-        Tensor values = network->getApiTensorByOriginalId(tensorJson.at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(tensorJson, values, "FullyConnected");
+        const Tensor values = SegmentedPrimitiveDetail::readGraphTensor(binding.at("tensor"), network, "FullyConnected");
         epilogueInputBindings.emplace_back(inputName, values);
         if (useRagged) {
-            RaggedTensor ragged = SegmentedPrimitiveDetail::reconstructInput(
-                binding.at("ragged_tensor"), network, "FullyConnected epilogue auxiliary");
-            if (ragged.getValues().getOriginalId() != values.getOriginalId())
-                throw runtime_error("FullyConnected epilogue auxiliary values identity does not match the graph.");
-            raggedEpilogueInputBindings.emplace_back(inputName, ragged);
+            raggedEpilogueInputBindings.emplace_back(
+                inputName,
+                SegmentedPrimitiveDetail::onRowPartition(values, tokens[i / auxiliaryCount], "FullyConnected epilogue auxiliary"));
         }
     }
 
@@ -1746,11 +1736,8 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
             throw runtime_error("FullyConnected residual_input must hold one tensor per application.");
         if (!useRagged && applications != 1)
             throw runtime_error("FullyConnected multiple residual applications require ragged inputs.");
-        for (const json& reference : references) {
-            Tensor value = network->getApiTensorByOriginalId(reference.at("id").get<uint64_t>());
-            SegmentedPrimitiveDetail::requireTensorReference(reference, value, "FullyConnected");
-            applicationResidualValues.push_back(value);
-        }
+        for (const json& reference : references)
+            applicationResidualValues.push_back(SegmentedPrimitiveDetail::readGraphTensor(reference, network, "FullyConnected"));
         residualInput = applicationResidualValues.front();
     }
     if (epilogue.has_value() && (residualInput.has_value() || outputDropoutProbability > 0.0f) && !useRagged) {
@@ -1781,21 +1768,21 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
         Activation::requireLearningLayerFusion(fullyConnected.activation, "FullyConnected");
     }
 
-    for (const json& inputJson : inputsJson) {
-        Tensor input = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(inputJson, input, "FullyConnected");
-        fullyConnected.featureInputs.push_back(input);
-    }
+    for (const json& inputJson : inputsJson)
+        fullyConnected.featureInputs.push_back(SegmentedPrimitiveDetail::readGraphTensor(inputJson, network, "FullyConnected"));
     if (useRagged) {
         // Every application shares the projection shape and learned parameters, while its partition stays its own.
         // Each output keeps its input's partition and owns its values.
         std::set<uint64_t> inputValueIds;
         std::set<uint64_t> outputValueIds;
         for (uint32_t i = 0; i < applications; ++i) {
-            const RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(
-                j.at("ragged_inputs").at(i), network, "FullyConnected");
-            const Tensor output = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-                outputsJson.at(i), j.at("ragged_outputs").at(i), raggedInput, "FullyConnected");
+            const RaggedTensor raggedInput =
+                SegmentedPrimitiveDetail::onRowPartition(fullyConnected.featureInputs[i], tokens[i], "FullyConnected");
+            const Tensor output = SegmentedPrimitiveDetail::readOwnedTensor(outputsJson.at(i), "FullyConnected");
+            if (output.getDimensions() !=
+                std::vector<uint64_t>{raggedInput.getMaxValuesPerRow(), fullyConnected.numOutputFeatures}) {
+                throw runtime_error("FullyConnected ragged output must be [M, num_output_features] for its input's M.");
+            }
             const RaggedTensor raggedOutput = raggedInput.withValues(output);
             if (!inputValueIds.insert(raggedInput.getValues().getOriginalId()).second ||
                 !outputValueIds.insert(output.getOriginalId()).second ||
@@ -1805,14 +1792,12 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
                                fullyConnected.raggedFeatureInputs.front().getOffsetsDataType() ||
                            raggedInput.getTrailingDimensions() !=
                                fullyConnected.raggedFeatureInputs.front().getTrailingDimensions())) ||
-                raggedInput.getValues().getOriginalId() != fullyConnected.featureInputs[i].getOriginalId() ||
                 output.getOriginalId() == raggedInput.getValues().getOriginalId() ||
                 output.getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
                 raggedInput.getValues().getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
                 raggedInput.getTrailingDimensions().size() != 1 ||
                 !supportedRaggedFcStorageType(raggedInput.getValuesDataType()) ||
                 !supportedRaggedFcStorageType(output.getDataType()) ||
-                raggedOutput.getTrailingDimensions() != std::vector<uint64_t>{fullyConnected.numOutputFeatures} ||
                 output.getDataType() != fullyConnected.outputDataType ||
                 !fullyConnected.preserveInputPrefixDimensions ||
                 fullyConnected.numOutputFeatures == 0 ||
@@ -1846,17 +1831,13 @@ void FullyConnected::deserialize(shared_ptr<thor_file::TarReader>& archiveReader
     }
     if (useResidual) {
         if (useRagged) {
-            const json& records = j.at("ragged_residual_input");
-            if (!records.is_array() || records.size() != applications)
-                throw runtime_error("FullyConnected ragged_residual_input must hold one reference per application.");
             std::set<uint64_t> residualValueIds;
             for (uint32_t i = 0; i < applications; ++i) {
                 const Tensor& residualValue = applicationResidualValues[i];
                 const RaggedTensor& feature = fullyConnected.raggedFeatureInputs[i];
-                RaggedTensor residual = SegmentedPrimitiveDetail::reconstructInput(
-                    records.at(i), network, "FullyConnected residual application");
-                if (residual.getValues().getOriginalId() != residualValue.getOriginalId() ||
-                    residual.getValues().getDataType() != fullyConnected.outputDataType ||
+                const RaggedTensor residual =
+                    SegmentedPrimitiveDetail::onRowPartition(residualValue, tokens[i], "FullyConnected residual application");
+                if (residual.getValues().getDataType() != fullyConnected.outputDataType ||
                     residual.getValues().getDimensions() != fullyConnected.featureOutputs[i].getDimensions() ||
                     residual.getMaxValuesPerRow() != feature.getMaxValuesPerRow() ||
                     residual.getValues().getOriginalId() == fullyConnected.featureOutputs[i].getOriginalId() ||

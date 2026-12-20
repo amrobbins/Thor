@@ -975,16 +975,9 @@ json RMSNorm::architectureJson() const {
     j["epsilon"] = epsilon;
     j["parameter_data_type"] = parameterDataType;
     j["use_ragged"] = !raggedFeatureInputs.empty();
-    if (!raggedFeatureInputs.empty()) {
-        json raggedInputsJson = json::array();
-        json raggedOutputsJson = json::array();
-        for (const RaggedTensor& input : raggedFeatureInputs)
-            raggedInputsJson.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(input));
-        for (const RaggedTensor& output : raggedFeatureOutputs)
-            raggedOutputsJson.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(output));
-        j["ragged_inputs"] = std::move(raggedInputsJson);
-        j["ragged_outputs"] = std::move(raggedOutputsJson);
-    }
+    // Ragged: the input, the output and every epilogue auxiliary lie on the input's row partition.
+    if (!raggedFeatureInputs.empty())
+        SegmentedPrimitiveDetail::writeRowPartition(j, "row_partition", raggedFeatureInputs.front());
     if (epilogue.has_value()) {
         if (!serializableEpilogue.has_value())
             serializableEpilogue = makeEpilogueDefinition(epilogue.value(), epilogueAuxInputNames());
@@ -1001,14 +994,12 @@ json RMSNorm::architectureJson() const {
     json epilogueInputs = json::array();
     for (uint32_t i = 0; i < epilogueInputBindings.size(); ++i) {
         const auto& [name, tensor] = epilogueInputBindings[i];
-        json binding{{"name", name}, {"tensor", tensor.architectureJson()}};
         if (!raggedEpilogueInputBindings.empty()) {
             THOR_THROW_IF_FALSE(i < raggedEpilogueInputBindings.size());
             THOR_THROW_IF_FALSE(raggedEpilogueInputBindings[i].first == name);
-            const RaggedTensor& auxiliary = raggedEpilogueInputBindings[i].second;
-            binding["ragged_tensor"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(auxiliary);
+            THOR_THROW_IF_FALSE(raggedEpilogueInputBindings[i].second.sharesPartitionWith(raggedFeatureInputs.front()));
         }
-        epilogueInputs.push_back(std::move(binding));
+        epilogueInputs.push_back(json{{"name", name}, {"tensor", tensor.architectureJson()}});
     }
     j["epilogue_inputs"] = epilogueInputs;
 
@@ -1037,22 +1028,22 @@ void RMSNorm::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const
     if (j.at("layer_type").get<string>() != "rms_norm")
         throw runtime_error("Layer type mismatch in RMSNorm::deserialize: " + j.at("layer_type").get<string>());
 
-    // use_ragged adds ragged_inputs and ragged_outputs. epilogue is null when absent.
+    // use_ragged adds row_partition. epilogue is null when absent.
     const bool useRagged = j.at("use_ragged").get<bool>();
-    if (!j.is_object() || j.size() != (useRagged ? 15U : 13U) || j.at("factory") != Layer::Factory::Learning.value())
+    if (!j.is_object() || j.size() != (useRagged ? 14U : 13U) || j.at("factory") != Layer::Factory::Learning.value())
         throw runtime_error("RMSNorm record has unexpected or missing fields.");
     const json& inputsJson = j.at("inputs");
     const json& outputsJson = j.at("outputs");
     if (!inputsJson.is_array() || inputsJson.empty() || !outputsJson.is_array() || outputsJson.size() != inputsJson.size())
         throw runtime_error("RMSNorm deserialize expected equal, non-zero numbers of inputs and outputs.");
-    if (useRagged && (!j.at("ragged_inputs").is_array() || j.at("ragged_inputs").size() != inputsJson.size() ||
-                      !j.at("ragged_outputs").is_array() || j.at("ragged_outputs").size() != inputsJson.size()))
-        throw runtime_error("RMSNorm serialized ragged metadata does not match its input/output arity.");
+    std::optional<Tensor> token;
+    if (useRagged) token = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "RMSNorm");
+    else SegmentedPrimitiveDetail::requireNoRowPartition(j, {"row_partition"}, "RMSNorm");
     // The same limits as Builder::build(): a ragged RMSNorm has one application and at most one epilogue auxiliary.
     if (useRagged && (inputsJson.size() != 1 || j.at("epilogue_inputs").size() > 1))
         throw runtime_error("RMSNorm ragged record requires one application and at most one ragged epilogue auxiliary.");
 
-    // Epilogue auxiliary inputs: {name, tensor}, plus ragged_tensor on the feature's partition when ragged.
+    // Epilogue auxiliary inputs: {name, tensor}; ragged, each lies on the feature's row partition.
     const json& bindingsJson = j.at("epilogue_inputs");
     if (!bindingsJson.is_array())
         throw runtime_error("RMSNorm epilogue_inputs must be an array.");
@@ -1062,23 +1053,18 @@ void RMSNorm::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const
     std::vector<std::pair<std::string, Tensor>> epilogueInputBindings;
     std::vector<std::pair<std::string, RaggedTensor>> raggedEpilogueInputBindings;
     for (const json& binding : bindingsJson) {
-        if (!binding.is_object() || binding.size() != (useRagged ? 3U : 2U))
+        if (!binding.is_object() || binding.size() != 2U)
             throw runtime_error("RMSNorm epilogue auxiliary binding schema is invalid.");
         const std::string inputName = binding.at("name").get<std::string>();
         validateEpilogueAuxInputName(inputName);
         if (std::find(auxInputNames.begin(), auxInputNames.end(), inputName) != auxInputNames.end())
             throw runtime_error("RMSNorm epilogue auxiliary input names must be unique.");
         auxInputNames.push_back(inputName);
-        const json& tensorJson = binding.at("tensor");
-        Tensor values = network->getApiTensorByOriginalId(tensorJson.at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(tensorJson, values, "RMSNorm");
+        const Tensor values = SegmentedPrimitiveDetail::readGraphTensor(binding.at("tensor"), network, "RMSNorm");
         epilogueInputBindings.emplace_back(inputName, values);
         if (useRagged) {
-            RaggedTensor ragged = SegmentedPrimitiveDetail::reconstructInput(
-                binding.at("ragged_tensor"), network, "RMSNorm auxiliary");
-            if (ragged.getValues().getOriginalId() != values.getOriginalId())
-                throw runtime_error("RMSNorm auxiliary values identity does not match the graph.");
-            raggedEpilogueInputBindings.emplace_back(inputName, ragged);
+            raggedEpilogueInputBindings.emplace_back(
+                inputName, SegmentedPrimitiveDetail::onRowPartition(values, token.value(), "RMSNorm auxiliary"));
         }
     }
 
@@ -1100,24 +1086,20 @@ void RMSNorm::deserialize(shared_ptr<thor_file::TarReader>& archiveReader, const
         throw runtime_error("RMSNorm ragged normalization settings are invalid.");
     }
 
-    for (const json& inputJson : inputsJson) {
-        Tensor input = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(inputJson, input, "RMSNorm");
-        layer.featureInputs.push_back(input);
-    }
+    for (const json& inputJson : inputsJson)
+        layer.featureInputs.push_back(SegmentedPrimitiveDetail::readGraphTensor(inputJson, network, "RMSNorm"));
     if (useRagged) {
         for (uint32_t i = 0; i < inputsJson.size(); ++i) {
-            const RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(
-                j.at("ragged_inputs").at(i), network, "RMSNorm");
-            const Tensor output = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-                outputsJson.at(i), j.at("ragged_outputs").at(i), raggedInput, "RMSNorm");
+            const RaggedTensor raggedInput =
+                SegmentedPrimitiveDetail::onRowPartition(layer.featureInputs[i], token.value(), "RMSNorm");
+            const Tensor output = SegmentedPrimitiveDetail::readOwnedTensor(outputsJson.at(i), "RMSNorm");
             const RaggedTensor raggedOutput = raggedInput.withValues(output);
-            if (raggedInput.getValues().getOriginalId() != layer.featureInputs[i].getOriginalId() ||
+            if (output.getDimensions() != raggedInput.getValuesDimensions() ||
                 output.getOriginalId() == raggedInput.getValues().getOriginalId() ||
+                output.getOriginalId() == token->getOriginalId() ||
                 raggedInput.getTrailingDimensions().empty() ||
                 !RMSNorm::isRMSNormInputDataType(raggedInput.getValuesDataType()) ||
                 output.getDataType() != raggedInput.getValuesDataType() ||
-                raggedOutput.getTrailingDimensions() != raggedInput.getTrailingDimensions() ||
                 layer.normalizedShape.size() > raggedInput.getTrailingDimensions().size()) {
                 throw runtime_error("RMSNorm reconstructed tensors violate normalization semantics.");
             }

@@ -4,7 +4,7 @@
 #include "Utilities/Common/TimingContestHold.h"
 #include "Utilities/ComputeTopology/MachineEvaluator.h"
 
-#include <cudnn_frontend.h>
+#include "Utilities/Common/CudnnFrontendInclude.h"
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +35,8 @@ struct ContestTimer {
     Event start;
     Event stop;
     double queue_microseconds_per_launch = kFirstQueueMicrosecondsPerLaunch;
+    // The host's time in the caller's prepare, in the sample before (0 until one has measured it, and without one).
+    double prepare_microseconds = 0.0;
 };
 
 void selectPlan(fe::graph::Graph& graph, const Stream& stream, int64_t plan_index, const char* op_name) {
@@ -45,31 +47,43 @@ void selectPlan(fe::graph::Graph& graph, const Stream& stream, int64_t plan_inde
     }
 }
 
-// Milliseconds per execution of the graph's selected plan. When host_us is given, it receives the host's microseconds
-// to queue one execution in the sample that counted.
-float timeSample(fe::graph::Graph& graph,
-                 const Stream& stream,
-                 const CudnnFrontendContestExecute& execute,
+// Milliseconds per execution of the selected candidate. When host_us is given, it receives the host's microseconds to
+// queue one execution in the sample that counted. prepare (where set) is called in every attempt, after the hold is
+// queued and before the start event: what it queues runs between the hold and the timed executions, and the hold
+// outlasts its queueing too. retaken (where given) says whether the sample was taken again.
+float timeSample(const Stream& stream,
+                 const TimedContestExecute& execute,
+                 const TimedContestPrepare& prepare,
                  ContestTimer& timer,
                  int& iteration,
                  uint32_t launches,
                  double* host_us = nullptr,
-                 bool retake_when_queueing_outlasts_hold = true) {
+                 bool retake_when_queueing_outlasts_hold = true,
+                 bool* retaken = nullptr) {
     launches = std::max(launches, 1u);
     float milliseconds = std::numeric_limits<float>::infinity();
+    if (retaken != nullptr) *retaken = false;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const double hold_microseconds =
-            std::clamp(1.5 * timer.queue_microseconds_per_launch * static_cast<double>(launches) + 20.0, 20.0, kMaxHoldMicroseconds);
+        if (retaken != nullptr && attempt > 0) *retaken = true;
+        const double hold_microseconds = std::clamp(
+            1.5 * (timer.queue_microseconds_per_launch * static_cast<double>(launches) + timer.prepare_microseconds) + 20.0,
+            20.0,
+            kMaxHoldMicroseconds);
         holdStreamForTimingContest(stream, static_cast<uint32_t>(hold_microseconds));
         const auto queue_start = std::chrono::steady_clock::now();
+        if (prepare) prepare();
+        const auto launches_start = std::chrono::steady_clock::now();
         timer.start.record(stream);
         for (uint32_t i = 0; i < launches; ++i) {
-            execute(graph, iteration++);
+            execute(iteration++);
         }
         timer.stop.record(stream);
-        const double queue_microseconds =
-            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
-        timer.queue_microseconds_per_launch = queue_microseconds / static_cast<double>(launches);
+        const auto queue_end = std::chrono::steady_clock::now();
+        // What the hold has to outlast: the prepare's queueing and the executions'.
+        const double queue_microseconds = std::chrono::duration<double, std::micro>(queue_end - queue_start).count();
+        timer.prepare_microseconds = std::chrono::duration<double, std::micro>(launches_start - queue_start).count();
+        timer.queue_microseconds_per_launch =
+            std::chrono::duration<double, std::micro>(queue_end - launches_start).count() / static_cast<double>(launches);
         milliseconds = timer.stop.synchronizeAndReportElapsedTimeInMilliseconds(timer.start) / static_cast<float>(launches);
         if (host_us != nullptr) {
             *host_us = timer.queue_microseconds_per_launch;
@@ -81,13 +95,13 @@ float timeSample(fe::graph::Graph& graph,
     return milliseconds;
 }
 
-uint32_t launchesPerSample(float launch_milliseconds) {
+uint32_t launchesPerSample(float launch_milliseconds, uint32_t max_launches) {
     if (!(launch_milliseconds > 0.0f) || !std::isfinite(launch_milliseconds)) {
         return 1;
     }
     const double launches =
         std::ceil(kCudnnFrontendContestSampleTargetMicroseconds / (1000.0 * static_cast<double>(launch_milliseconds)));
-    return static_cast<uint32_t>(std::clamp(launches, 1.0, static_cast<double>(kCudnnFrontendContestMaxLaunchesPerSample)));
+    return static_cast<uint32_t>(std::clamp(launches, 1.0, static_cast<double>(std::max(max_launches, 1u))));
 }
 
 float scoreSamples(const std::vector<float>& samples_ms) {
@@ -146,6 +160,27 @@ void runCudnnFrontendPlanContest(fe::graph::Graph& graph,
     if (!execute) {
         throw std::invalid_argument(std::string("cuDNN Frontend ") + op_name + " contest requires an execute callback.");
     }
+    runTimedContest(
+        stream,
+        candidates,
+        [&](const CudnnFrontendContestCandidate& candidate) { selectPlan(graph, stream, candidate.plan_index, op_name); },
+        [&](int iteration) { execute(graph, iteration); },
+        op_name);
+}
+
+void runTimedContest(const Stream& stream,
+                     const std::vector<CudnnFrontendContestCandidate*>& candidates,
+                     const TimedContestSelect& select,
+                     const TimedContestExecute& execute,
+                     const char* what,
+                     uint32_t max_launches_per_sample,
+                     const TimedContestPrepare& prepare) {
+    max_launches_per_sample = std::clamp(max_launches_per_sample, 1u, kCudnnFrontendContestMaxLaunchesPerSample);
+    // The two-execution samples (a lone candidate's score, the calibration), within the bound.
+    const uint32_t pair_launches = std::min(2u, max_launches_per_sample);
+    if (!select || !execute) {
+        throw std::invalid_argument(std::string(what) + " contest requires its select and execute callbacks.");
+    }
     if (candidates.empty()) {
         return;
     }
@@ -157,6 +192,7 @@ void runCudnnFrontendPlanContest(fe::graph::Graph& graph,
         candidate->host_samples_us.clear();
         candidate->host_samples_us.reserve(kCudnnFrontendContestTimedRounds);
         candidate->host_us = std::numeric_limits<double>::infinity();
+        candidate->retaken_samples = 0;
         candidate->screened_out = false;
         if (!candidate->failed) {
             live.push_back(candidate);
@@ -170,12 +206,12 @@ void runCudnnFrontendPlanContest(fe::graph::Graph& graph,
         CudnnFrontendContestCandidate& candidate = *live.front();
         ContestTimer timer(stream.getGpuNum());
         try {
-            selectPlan(graph, stream, candidate.plan_index, op_name);
-            execute(graph, iteration++);
+            select(candidate);
+            execute(iteration++);
             Stream check_stream = stream;
             check_stream.synchronize();
             double host_us = std::numeric_limits<double>::infinity();
-            const float milliseconds = timeSample(graph, stream, execute, timer, iteration, 2, &host_us);
+            const float milliseconds = timeSample(stream, execute, prepare, timer, iteration, pair_launches, &host_us);
             if (std::isfinite(milliseconds)) {
                 candidate.samples_ms.push_back(milliseconds);
                 candidate.score_ms = milliseconds;
@@ -199,12 +235,12 @@ void runCudnnFrontendPlanContest(fe::graph::Graph& graph,
             continue;
         }
         try {
-            selectPlan(graph, stream, candidate.plan_index, op_name);
+            select(candidate);
             const auto queue_start = std::chrono::steady_clock::now();
-            execute(graph, iteration++);
+            execute(iteration++);
             warmup_host_us[index] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - queue_start).count();
-            // build_plan_at_index() changes the graph's selected plan; do not switch it while a previously selected
-            // plan may still run. The timed samples end with their stop event's synchronize instead.
+            // A select changes what runs (build_plan_at_index() the graph's selected plan); do not switch it while the
+            // candidate before may still run. The timed samples end with their stop event's synchronize instead.
             Stream warmup_stream = stream;
             warmup_stream.synchronize();
         } catch (const std::exception& e) {
@@ -226,9 +262,9 @@ void runCudnnFrontendPlanContest(fe::graph::Graph& graph,
             continue;
         }
         try {
-            selectPlan(graph, stream, candidate.plan_index, op_name);
+            select(candidate);
             timer.queue_microseconds_per_launch = warmup_host_us[index];
-            screen_ms[index] = timeSample(graph, stream, execute, timer, iteration, 1, &screen_host_us[index],
+            screen_ms[index] = timeSample(stream, execute, prepare, timer, iteration, 1, &screen_host_us[index],
                                           /*retake_when_queueing_outlasts_hold=*/false);
             if (!std::isfinite(screen_ms[index])) {
                 markCudnnFrontendContestCandidateFailed(candidate, stream, "screening produced a non-finite latency");
@@ -254,13 +290,23 @@ void runCudnnFrontendPlanContest(fe::graph::Graph& graph,
         candidate.rejection_reason = reason.str();
     }
 
-    for (CudnnFrontendContestCandidate* candidate : candidates) {
+    // A sample's hold is sized by its own candidate's queueing, in its sample before (the screening's at first): two
+    // candidates may queue in very different times.
+    std::vector<double> queue_us = warmup_host_us;
+    for (size_t index = 0; index < candidates.size(); ++index) {
+        if (std::isfinite(screen_host_us[index])) queue_us[index] = screen_host_us[index];
+    }
+    for (size_t index = 0; index < candidates.size(); ++index) {
+        CudnnFrontendContestCandidate* candidate = candidates[index];
         if (candidate->failed || candidate->screened_out) {
             continue;
         }
         try {
-            selectPlan(graph, stream, candidate->plan_index, op_name);
-            candidate->launches_per_sample = launchesPerSample(timeSample(graph, stream, execute, timer, iteration, 2));
+            select(*candidate);
+            timer.queue_microseconds_per_launch = queue_us[index];
+            candidate->launches_per_sample =
+                launchesPerSample(timeSample(stream, execute, prepare, timer, iteration, pair_launches), max_launches_per_sample);
+            queue_us[index] = timer.queue_microseconds_per_launch;
         } catch (const std::exception& e) {
             markCudnnFrontendContestCandidateFailed(*candidate, stream, std::string("calibration execution failed: ") + e.what());
         }
@@ -268,15 +314,20 @@ void runCudnnFrontendPlanContest(fe::graph::Graph& graph,
 
     for (int round = 0; round < kCudnnFrontendContestTimedRounds; ++round) {
         for (size_t offset = 0; offset < candidates.size(); ++offset) {
-            CudnnFrontendContestCandidate& candidate = *candidates[(offset + static_cast<size_t>(round)) % candidates.size()];
+            const size_t index = (offset + static_cast<size_t>(round)) % candidates.size();
+            CudnnFrontendContestCandidate& candidate = *candidates[index];
             if (candidate.failed || candidate.screened_out) {
                 continue;
             }
             try {
-                selectPlan(graph, stream, candidate.plan_index, op_name);
+                select(candidate);
                 double host_us = std::numeric_limits<double>::infinity();
-                const float milliseconds =
-                    timeSample(graph, stream, execute, timer, iteration, candidate.launches_per_sample, &host_us);
+                bool retaken = false;
+                timer.queue_microseconds_per_launch = queue_us[index];
+                const float milliseconds = timeSample(stream, execute, prepare, timer, iteration, candidate.launches_per_sample, &host_us,
+                                                      /*retake_when_queueing_outlasts_hold=*/true, &retaken);
+                queue_us[index] = timer.queue_microseconds_per_launch;
+                if (retaken) ++candidate.retaken_samples;
                 if (std::isfinite(milliseconds)) {
                     candidate.samples_ms.push_back(milliseconds);
                     recordHostSample(candidate, host_us);

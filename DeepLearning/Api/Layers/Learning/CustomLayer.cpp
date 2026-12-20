@@ -1,6 +1,5 @@
 #include "DeepLearning/Api/Layers/Learning/CustomLayer.h"
 #include "DeepLearning/Implementation/ThorError.h"
-#include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
 #include "Utilities/Expression/Expression.h"
 
 #include <algorithm>
@@ -12,7 +11,6 @@
 
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
-#include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
 
 using namespace std;
 using json = nlohmann::json;
@@ -23,36 +21,6 @@ using PhysicalTensor = ThorImplementation::Tensor;
 using PhysicalTensorMap = std::unordered_map<std::string, PhysicalTensor>;
 
 namespace {
-
-constexpr const char* kRaggedOffsetsInputName = ThorImplementation::RaggedCustomLayer::RAGGED_OFFSETS_INPUT_NAME;
-
-// A ragged interface tensor is written as RaggedTensor::architectureJson(): logical values [M, ...] and a [1]
-// row-partition token. It must describe exactly the tensors the layer's dense interface already names.
-void requireSerializedRaggedReference(const json& tensorJson,
-                                      const Thor::Tensor& values,
-                                      const Thor::Tensor& partition,
-                                      const char* direction,
-                                      uint32_t interfaceIndex,
-                                      const std::string& name) {
-    const std::string context = std::string("Serialized ragged CustomLayer ") + direction + " '" + name + "' (application " +
-                                std::to_string(interfaceIndex) + ")";
-    const std::string version = tensorJson.at("version").get<std::string>();
-    if (version != "1.0.0")
-        throw runtime_error(context + " has an unsupported reference version: " + version);
-    if (tensorJson.at("ragged_rank").get<uint32_t>() != 1)
-        throw runtime_error(context + " must have ragged rank one.");
-    const std::vector<uint64_t> dimensions = values.getDimensions();
-    const json& valuesJson = tensorJson.at("values");
-    const json& offsetsJson = tensorJson.at("offsets");
-    if (dimensions.empty() || partition.getDimensions() != std::vector<uint64_t>{1} ||
-        valuesJson.at("dimensions").get<std::vector<uint64_t>>() != dimensions ||
-        offsetsJson.at("dimensions").get<std::vector<uint64_t>>() != std::vector<uint64_t>{1} ||
-        valuesJson.at("data_type").get<DataType>() != values.getDataType() ||
-        offsetsJson.at("data_type").get<DataType>() != partition.getDataType() ||
-        tensorJson.at("max_values_per_row").get<uint64_t>() != dimensions.front()) {
-        throw runtime_error(context + " does not match its logical tensors.");
-    }
-}
 
 PhysicalTensor makeFakePlacedTensor(const Thor::Tensor& apiTensor, uint64_t batchSize, bool dimensionsIncludeBatch = false) {
     std::vector<uint64_t> fakeDims;
@@ -69,102 +37,6 @@ PhysicalTensor makeFakePlacedTensor(const Thor::Tensor& apiTensor, uint64_t batc
     ThorImplementation::TensorPlacement placement(ThorImplementation::TensorPlacement::MemDevices::CPU, 0);
     ThorImplementation::TensorDescriptor descriptor(apiTensor.getDataType(), fakeDims);
     return PhysicalTensor(placement, descriptor);
-}
-
-uint64_t elementsPerValue(const std::vector<uint64_t>& trailingDimensions) {
-    uint64_t elements = 1;
-    for (uint64_t dimension : trailingDimensions) {
-        if (dimension == 0 || elements > std::numeric_limits<uint64_t>::max() / dimension) {
-            throw std::overflow_error("CustomLayer ragged elements-per-value overflow.");
-        }
-        elements *= dimension;
-    }
-    return elements;
-}
-
-std::set<std::string> nameSet(const std::vector<std::string>& names) {
-    return std::set<std::string>(names.begin(), names.end());
-}
-
-std::vector<Thor::CustomLayer::TensorMap> raggedValuesInterfaces(
-    const std::vector<Thor::CustomLayer::RaggedTensorMap>& interfaces) {
-    std::vector<Thor::CustomLayer::TensorMap> valuesInterfaces;
-    valuesInterfaces.reserve(interfaces.size());
-    for (const auto& interface : interfaces) {
-        Thor::CustomLayer::TensorMap values;
-        for (const auto& [name, ragged] : interface) {
-            if (!ragged.isInitialized()) {
-                throw std::invalid_argument("CustomLayer ragged interface contains an uninitialized tensor for '" + name + "'.");
-            }
-            values.emplace(name, ragged.getValues());
-        }
-        valuesInterfaces.push_back(std::move(values));
-    }
-    return valuesInterfaces;
-}
-
-std::vector<Thor::CustomLayer::TensorMap> raggedInputValuesInterfaces(
-    const std::vector<Thor::CustomLayer::RaggedTensorMap>& interfaces) {
-    // Validate the semantic row bound before the dense-values base constructor
-    // probes the expression. Otherwise incompatible M values surface as a fused
-    // broadcast error instead of an invalid ragged interface.
-    std::optional<uint64_t> semanticM;
-    for (const auto& interface : interfaces) {
-        for (const auto& [name, ragged] : interface) {
-            if (!ragged.isInitialized() || !ragged.hasMaxValuesPerRow() ||
-                ragged.getValuesDimensions().empty() ||
-                ragged.getValuesDimensions().front() != ragged.getMaxValuesPerRow() ||
-                ragged.getOffsetsDimensions() != std::vector<uint64_t>{1}) {
-                throw std::invalid_argument(
-                    "Ragged CustomLayer input '" + name + "' requires logical values [M,...] and a canonical [1] partition token.");
-            }
-            if (semanticM.has_value() && ragged.getMaxValuesPerRow() != semanticM.value()) {
-                throw std::invalid_argument("Ragged CustomLayer inputs must agree on semantic M.");
-            }
-            semanticM = ragged.getMaxValuesPerRow();
-        }
-    }
-    return raggedValuesInterfaces(interfaces);
-}
-
-ThorImplementation::ExpressionDefinition addRaggedRuntimeExtents(
-    const ThorImplementation::ExpressionDefinition& definition,
-    const std::string& offsetsName,
-    uint64_t batchSize,
-    uint64_t maxTotalValues,
-    const std::vector<std::string>& outputNames,
-    const std::vector<uint64_t>& outputElementsPerValue,
-    ThorImplementation::RaggedRuntimeExtentSource runtimeExtentSource) {
-    if (definition.outputs.conditional) {
-        throw std::invalid_argument("Ragged CustomLayer does not yet support conditional expression outputs.");
-    }
-    if (definition.outputs.expr == nullptr || outputNames.size() != outputElementsPerValue.size()) {
-        throw std::invalid_argument("Ragged CustomLayer requires a concrete expression graph and metadata for every output.");
-    }
-
-    ThorImplementation::Outputs logicalDefinitionOutputs =
-        ThorImplementation::Outputs::fromPhysicalOutputs(definition.outputs);
-    const std::vector<std::string> definitionOutputNames = logicalDefinitionOutputs.outputNames();
-
-    ThorImplementation::Expression offsets = ThorImplementation::Expression::input(offsetsName);
-    std::vector<std::pair<std::string, ThorImplementation::Expression>> outputs;
-    outputs.reserve(outputNames.size());
-    for (size_t outputIndex = 0; outputIndex < outputNames.size(); ++outputIndex) {
-        const std::string& outputName = outputNames[outputIndex];
-        if (std::find(definitionOutputNames.begin(), definitionOutputNames.end(), outputName) ==
-            definitionOutputNames.end()) {
-            throw std::invalid_argument("Ragged CustomLayer expression is missing output '" + outputName + "'.");
-        }
-        ThorImplementation::Expression value = logicalDefinitionOutputs.outputExpression(outputName);
-        outputs.emplace_back(outputName,
-                             value.withRaggedRuntimeExtent(
-                                 offsets,
-                                 batchSize,
-                                 maxTotalValues,
-                                 outputElementsPerValue[outputIndex],
-                                 runtimeExtentSource));
-    }
-    return ThorImplementation::ExpressionDefinition::fromOutputs(ThorImplementation::Expression::outputs(outputs));
 }
 
 Thor::Tensor logicalTensorFromFakeOutput(const std::vector<uint64_t>& fakeOutputDims, DataType dtype, uint64_t expectedBatchSize) {
@@ -184,8 +56,7 @@ bool generalizeBatchDependentJson(json& result,
                                   const json& batchOne,
                                   const json& batchTwo,
                                   const std::string& path,
-                                  std::string& rejectionReason,
-                                  uint64_t firstProbeLeadingExtent) {
+                                  std::string& rejectionReason) {
     if (batchOne.type() != batchTwo.type()) {
         rejectionReason = path + " changed JSON type between batch-1 and batch-2 builds.";
         return false;
@@ -201,7 +72,7 @@ bool generalizeBatchDependentJson(json& result,
                 rejectionReason = path + " lost field '" + it.key() + "' in the batch-2 build.";
                 return false;
             }
-            if (it.key() == "canonical_hash") {
+            if (it.key() == "content_hash") {
                 // The generalized graph is a new one; ExpressionDefinition::fromGeneratedJson computes its hash.
                 result.erase(it.key());
                 continue;
@@ -239,13 +110,9 @@ bool generalizeBatchDependentJson(json& result,
                             result[it.key()][changedIndex] = std::numeric_limits<uint64_t>::max();
                             continue;
                         }
-                        if (changedIndex == 0 && oneDimension.get<uint64_t>() == firstProbeLeadingExtent &&
-                            firstProbeLeadingExtent <= std::numeric_limits<uint64_t>::max() / 2 &&
-                            twoDimension.get<uint64_t>() == 2 * firstProbeLeadingExtent) {
-                            // Expression COPY_DIM is the internal symbolic reference to the source dimension at this axis.
-                            // The first probe has B=1: for packed ragged values its leading extent is
-                            // semantic M, whereas an ordinary dense probe uses 1. Both become
-                            // runtime-dependent placement extents, never serialized architecture.
+                        if (changedIndex == 0 && oneDimension.get<uint64_t>() == 1 && twoDimension.get<uint64_t>() == 2) {
+                            // Expression COPY_DIM is the internal symbolic reference to the source dimension at this axis:
+                            // the leading placement-batch extent becomes runtime-dependent, never serialized architecture.
                             result[it.key()][changedIndex] = 0;
                             continue;
                         }
@@ -260,7 +127,7 @@ bool generalizeBatchDependentJson(json& result,
                 return false;
             }
             if (!generalizeBatchDependentJson(result[it.key()], it.value(), batchTwo.at(it.key()), path + "." + it.key(),
-                                              rejectionReason, firstProbeLeadingExtent))
+                                              rejectionReason))
                 return false;
         }
         return true;
@@ -273,7 +140,7 @@ bool generalizeBatchDependentJson(json& result,
         }
         for (size_t i = 0; i < batchOne.size(); ++i) {
             if (!generalizeBatchDependentJson(result[i], batchOne[i], batchTwo[i], path + "[" + std::to_string(i) + "]",
-                                              rejectionReason, firstProbeLeadingExtent))
+                                              rejectionReason))
                 return false;
         }
         return true;
@@ -322,48 +189,6 @@ CustomLayer::CustomLayer(DynamicExpression expr,
                   SerializationContract::REQUIRE_EXPRESSION_DEFINITION,
                   usesBatchValidity,
                   requiresFullBatch) {}
-
-CustomLayer::CustomLayer(DynamicExpression expr,
-                         std::vector<std::string> inputNames,
-                         std::vector<std::string> outputNames,
-                         const std::vector<RaggedTensorMap>& inputInterfaces,
-                         const std::vector<RaggedTensorMap>& outputInterfaces,
-                         std::vector<std::shared_ptr<ParameterSpecification>> parameters,
-                         bool usesBatchValidity,
-                         bool requiresFullBatch)
-    : CustomLayer(std::move(expr),
-                  inputNames,
-                  outputNames,
-                  raggedInputValuesInterfaces(inputInterfaces),
-                  raggedValuesInterfaces(outputInterfaces),
-                  parameters,
-                  SerializationContract::LAYER_PROVIDES_OWN_ARCHITECTURE,
-                  usesBatchValidity,
-                  requiresFullBatch,
-                  nameSet(inputNames),
-                  nameSet(outputNames)) {
-    if (inputInterfaces.empty()) {
-        throw std::invalid_argument("Ragged CustomLayer requires at least one input interface.");
-    }
-    if (usesBatchValidity) {
-        throw std::invalid_argument("Ragged CustomLayer does not yet support usesBatchValidity().");
-    }
-    if (requiresFullBatch) {
-        throw std::invalid_argument("Ragged CustomLayer does not use placement-batch semantics; requiresFullBatch() is unsupported.");
-    }
-    enableRaggedInterfaces(inputInterfaces, outputInterfaces);
-    // The dense-values base constructor cannot check placement polymorphism yet:
-    // the ragged partition/M is registered only by enableRaggedInterfaces().
-    // Probe independently at B=1 and B=2 using physical B*M capacity here.
-    analyzeSerializableExpression(this->inputInterfaces.front());
-    if (serializableExpressionDefinition == nullptr) {
-        throw runtime_error(
-            "Ragged CustomLayer construction rejected because Thor could not derive a verified placement-polymorphic "
-            "ExpressionDefinition: " +
-            (serializationRejectionReason.empty() ? std::string("No serializable expression definition was supplied.")
-                                                  : serializationRejectionReason));
-    }
-}
 
 CustomLayer::CustomLayer(DynamicExpression expr,
                          std::vector<std::string> inputNames,
@@ -511,7 +336,7 @@ std::string CustomLayer::joinNames(const std::set<std::string>& names) {
 }
 
 uint32_t CustomLayer::encodeInputConnection(uint32_t interfaceIndex, uint32_t inputPortIndex) const {
-    return interfaceIndex * physicalInputPortCount() + inputPortIndex;
+    return interfaceIndex * static_cast<uint32_t>(inputNames.size()) + inputPortIndex;
 }
 
 uint32_t CustomLayer::encodeOutputConnection(uint32_t interfaceIndex, uint32_t outputPortIndex) const {
@@ -652,20 +477,7 @@ CustomLayer::SerializationProbe CustomLayer::buildExpressionForBatch(const Tenso
                                                                        const TensorMap* outputInterface) const {
     PhysicalTensorMap fakeFeatureInputs;
     auto fakeTensor = [&](const Tensor& tensor, bool dimensionsIncludeBatch) {
-        if (!raggedInterfacesEnabled) {
-            return makeFakePlacedTensor(tensor, batchSize, dimensionsIncludeBatch);
-        }
-        // Ragged graph values are [M,...], not [B*M,...]. For these disposable
-        // expression probes only, physicalize their leading capacity at B*M.
-        // No batch/capacity is retained in the logical interface or artifact.
-        THOR_THROW_IF_FALSE(dimensionsIncludeBatch);
-        std::vector<uint64_t> dims = tensor.getDimensions();
-        if (batchSize == 0 || dims.empty() || dims.front() > std::numeric_limits<uint64_t>::max() / batchSize) {
-            throw std::overflow_error("Ragged CustomLayer probe physical B*M extent overflow.");
-        }
-        dims.front() *= batchSize;
-        const ThorImplementation::TensorPlacement placement(ThorImplementation::TensorPlacement::MemDevices::CPU, 0);
-        return PhysicalTensor(placement, ThorImplementation::TensorDescriptor(tensor.getDataType(), dims));
+        return makeFakePlacedTensor(tensor, batchSize, dimensionsIncludeBatch);
     };
     for (const auto& [name, apiTensor] : inputInterface) {
         fakeFeatureInputs.emplace(name, fakeTensor(apiTensor, inputDimensionsIncludeBatch.contains(name)));
@@ -835,13 +647,6 @@ void CustomLayer::analyzeSerializableExpression(const SerializationProbe& batchO
             const std::vector<uint64_t>& logicalDimensions = declared->second.getDimensions();
             if (outputDimensionsIncludeBatch.contains(outputName)) {
                 expectedDimensions = logicalDimensions;
-                if (raggedInterfacesEnabled) {
-                    THOR_THROW_IF_FALSE(!expectedDimensions.empty());
-                    if (expectedDimensions.front() > std::numeric_limits<uint64_t>::max() / batchSize) {
-                        throw std::overflow_error("Ragged CustomLayer declared probe extent B*M overflows.");
-                    }
-                    expectedDimensions.front() *= batchSize;
-                }
             } else {
                 expectedDimensions.push_back(batchSize);
                 expectedDimensions.insert(expectedDimensions.end(), logicalDimensions.begin(), logicalDimensions.end());
@@ -911,11 +716,7 @@ void CustomLayer::analyzeSerializableExpression(const SerializationProbe& batchO
 
     json generalized = batchOneJson;
     std::string rejectionReason;
-    const uint64_t firstProbeLeadingExtent = raggedInterfacesEnabled
-        ? inputInterfaces.front().at(inputNames.front()).getDimensions().front()
-        : 1;
-    if (!generalizeBatchDependentJson(generalized, batchOneJson, batchTwoJson, "expression", rejectionReason,
-                                      firstProbeLeadingExtent)) {
+    if (!generalizeBatchDependentJson(generalized, batchOneJson, batchTwoJson, "expression", rejectionReason)) {
         serializationRejectionReason = std::move(rejectionReason);
         return;
     }
@@ -966,116 +767,6 @@ void CustomLayer::assignOutputInterfaces(const std::vector<TensorMap>& outputInt
     }
 }
 
-uint32_t CustomLayer::physicalInputPortCount() const {
-    return static_cast<uint32_t>(inputNames.size() + (raggedInterfacesEnabled ? 1U : 0U));
-}
-
-void CustomLayer::enableRaggedInterfaces(const std::vector<RaggedTensorMap>& raggedInputs,
-                                         const std::vector<RaggedTensorMap>& raggedOutputs) {
-    if (raggedInputs.size() != inputInterfaces.size()) {
-        throw std::invalid_argument("Ragged CustomLayer input interface metadata does not match values interfaces.");
-    }
-    if (!raggedOutputs.empty() && raggedOutputs.size() != outputInterfaces.size()) {
-        throw std::invalid_argument("Ragged CustomLayer output interface metadata does not match values interfaces.");
-    }
-
-    if (std::find(inputNames.begin(), inputNames.end(), std::string(kRaggedOffsetsInputName)) != inputNames.end()) {
-        throw std::invalid_argument("Ragged CustomLayer input name collides with Thor's reserved offsets input name.");
-    }
-
-    raggedInterfacesEnabled = true;
-    raggedInputInterfaces = raggedInputs;
-    raggedOutputInterfaces.clear();
-
-    featureInputs.clear();
-    inputBindingsByTensorOriginalId.clear();
-    connectedInputPortIndicesByInterface.assign(raggedInputs.size(), {});
-    emittedOutputInterface.assign(raggedInputs.size(), false);
-    nextInputBindingConnectionCursorByTensorOriginalId.clear();
-
-    std::optional<uint64_t> referenceM;
-    std::optional<DataType> referenceOffsetsDataType;
-    for (uint32_t interfaceIndex = 0; interfaceIndex < raggedInputs.size(); ++interfaceIndex) {
-        const RaggedTensorMap& inputInterface = raggedInputs[interfaceIndex];
-        if (inputInterface.size() != inputNames.size()) {
-            throw std::invalid_argument("Ragged CustomLayer input interface name count mismatch.");
-        }
-
-        std::optional<RaggedTensor> commonPartition;
-        std::optional<Tensor> commonOffsets;
-        for (uint32_t inputPortIndex = 0; inputPortIndex < inputNames.size(); ++inputPortIndex) {
-            const std::string& name = inputNames[inputPortIndex];
-            auto found = inputInterface.find(name);
-            if (found == inputInterface.end() || !found->second.isInitialized()) {
-                throw std::invalid_argument("Ragged CustomLayer input interface is missing initialized input '" + name + "'.");
-            }
-            const RaggedTensor& ragged = found->second;
-            if (!commonPartition.has_value()) {
-                commonPartition = ragged;
-                commonOffsets = ragged.getRowPartitionToken();
-            } else if (!commonPartition->sharesPartitionWith(ragged)) {
-                throw std::invalid_argument(
-                    "All RaggedTensor inputs in one CustomLayer interface must share the exact same row partition.");
-            }
-
-            const std::vector<uint64_t> valuesDimensions = ragged.getValuesDimensions();
-            if (!ragged.hasMaxValuesPerRow() || valuesDimensions.empty() ||
-                valuesDimensions.front() != ragged.getMaxValuesPerRow() ||
-                ragged.getOffsetsDimensions() != std::vector<uint64_t>{1}) {
-                throw std::invalid_argument(
-                    "Ragged CustomLayer requires logical values [M,...] and a canonical [1] partition token.");
-            }
-            if (!referenceM.has_value()) {
-                referenceM = ragged.getMaxValuesPerRow();
-                referenceOffsetsDataType = ragged.getOffsetsDataType();
-            } else if (ragged.getMaxValuesPerRow() != referenceM.value() ||
-                       ragged.getOffsetsDataType() != referenceOffsetsDataType.value()) {
-                throw std::invalid_argument(
-                    "Ragged CustomLayer applications must agree on semantic M and offsets dtype.");
-            }
-
-            Tensor values = ragged.getValues();
-            featureInputs.push_back(values);
-            inputBindingsByTensorOriginalId[values.getOriginalId()].push_back(
-                InputBinding{interfaceIndex, inputPortIndex, name});
-        }
-
-        THOR_THROW_IF_FALSE(commonOffsets.has_value());
-        const uint32_t offsetsPortIndex = static_cast<uint32_t>(inputNames.size());
-        featureInputs.push_back(commonOffsets.value());
-        inputBindingsByTensorOriginalId[commonOffsets->getOriginalId()].push_back(
-            InputBinding{interfaceIndex, offsetsPortIndex, kRaggedOffsetsInputName});
-    }
-
-    for (uint32_t interfaceIndex = 0; interfaceIndex < outputInterfaces.size(); ++interfaceIndex) {
-        const RaggedTensor& partition = raggedInputs[interfaceIndex].at(inputNames.front());
-        const Tensor offsets = partition.getRowPartitionToken();
-        RaggedTensorMap outputInterface;
-        for (const std::string& outputName : outputNames) {
-            const Tensor& outputValues = outputInterfaces[interfaceIndex].at(outputName);
-            if (outputValues.getDimensions().empty() ||
-                outputValues.getDimensions().front() != referenceM.value()) {
-                throw std::invalid_argument(
-                    "Ragged CustomLayer outputs must preserve semantic M as their leading dimension.");
-            }
-            if (!raggedOutputs.empty()) {
-                auto explicitOutput = raggedOutputs[interfaceIndex].find(outputName);
-                if (explicitOutput == raggedOutputs[interfaceIndex].end() ||
-                    explicitOutput->second.getValues() != outputValues ||
-                    !explicitOutput->second.sharesPartitionWith(partition)) {
-                    throw std::invalid_argument(
-                        "Explicit Ragged CustomLayer outputs must use the inferred values tensor and preserve the input row partition.");
-                }
-                outputInterface.emplace(outputName, explicitOutput->second);
-            } else {
-                outputInterface.emplace(
-                    outputName, raggedInputs[interfaceIndex].at(inputNames.front()).withValues(outputValues));
-            }
-        }
-        raggedOutputInterfaces.push_back(std::move(outputInterface));
-    }
-}
-
 bool CustomLayer::interfaceMatches(const TensorMap& subset, const TensorMap& superset) {
     if (subset.size() != superset.size())
         return false;
@@ -1115,47 +806,38 @@ Tensor CustomLayer::getOutput(const std::string& outputName, uint32_t interfaceI
     return found->second;
 }
 
-CustomLayer::RaggedTensorMap CustomLayer::getRaggedInputInterface(uint32_t interfaceIndex) const {
-    if (!raggedInterfacesEnabled || interfaceIndex >= raggedInputInterfaces.size()) {
-        throw runtime_error("CustomLayer has no ragged input interface at the requested index.");
+CustomLayer::MixedTensorMap CustomLayer::getRaggedExpressionInputInterface(uint32_t interfaceIndex) const {
+    if (!raggedBuildPlan.has_value() || interfaceIndex >= raggedExpressionInputInterfaces.size()) {
+        throw runtime_error("CustomLayer has no ragged-expression input interface at the requested index.");
     }
-    return raggedInputInterfaces[interfaceIndex];
+    return raggedExpressionInputInterfaces[interfaceIndex];
 }
 
 CustomLayer::RaggedTensorMap CustomLayer::getRaggedOutputInterfaceByIndex(uint32_t interfaceIndex) const {
-    if (!raggedInterfacesEnabled || interfaceIndex >= raggedOutputInterfaces.size()) {
+    if (!raggedBuildPlan.has_value() || interfaceIndex >= raggedOutputInterfaces.size()) {
         throw runtime_error("CustomLayer has no ragged output interface at the requested index.");
     }
     return raggedOutputInterfaces[interfaceIndex];
 }
 
-CustomLayer::RaggedTensorMap CustomLayer::getRaggedOutputInterface(const RaggedTensorMap& inputInterface) const {
-    if (!raggedInterfacesEnabled) {
-        throw runtime_error("Cannot query a ragged interface from a dense CustomLayer.");
-    }
-    bool foundMatch = false;
-    uint32_t matchedIndex = 0;
-    for (uint32_t i = 0; i < raggedInputInterfaces.size(); ++i) {
-        if (inputInterface.size() != raggedInputInterfaces[i].size()) continue;
+std::optional<uint32_t> CustomLayer::getRaggedExpressionApplication(const MixedTensorMap& inputInterface) const {
+    std::optional<uint32_t> matched;
+    for (uint32_t i = 0; i < raggedExpressionInputInterfaces.size(); ++i) {
+        const MixedTensorMap& application = raggedExpressionInputInterfaces[i];
+        if (application.size() != inputInterface.size()) continue;
         bool same = true;
-        for (const auto& [name, tensor] : inputInterface) {
-            auto found = raggedInputInterfaces[i].find(name);
-            if (found == raggedInputInterfaces[i].end() || found->second != tensor) {
-                same = false;
-                break;
-            }
+        for (const auto& [name, input] : inputInterface) {
+            const auto found = application.find(name);
+            same = found != application.end() && found->second.index() == input.index() &&
+                   (input.index() == 0 ? std::get<Tensor>(found->second) == std::get<Tensor>(input)
+                                       : std::get<RaggedTensor>(found->second) == std::get<RaggedTensor>(input));
+            if (!same) break;
         }
         if (!same) continue;
-        if (foundMatch) {
-            throw runtime_error("Ragged CustomLayer input interface matches more than one application.");
-        }
-        foundMatch = true;
-        matchedIndex = i;
+        if (matched.has_value()) throw runtime_error("Ragged CustomLayer input interface matches more than one application.");
+        matched = i;
     }
-    if (!foundMatch) {
-        throw runtime_error("Ragged CustomLayer input interface is not connected to this layer.");
-    }
-    return getRaggedOutputInterfaceByIndex(matchedIndex);
+    return matched;
 }
 
 RaggedTensor CustomLayer::getRaggedOutput(const std::string& outputName, uint32_t interfaceIndex) const {
@@ -1247,62 +929,12 @@ CustomLayer::TensorMap CustomLayer::getOutputInterface(const TensorMap& inputInt
 
 ThorImplementation::RaggedPartitionRequirement CustomLayer::getRaggedPartitionRequirementForInput(
     const Tensor& inputTensor) const {
-    if (raggedInterfacesEnabled) {
-        for (const RaggedTensorMap& inputInterface : raggedInputInterfaces) {
-            if (inputInterface.empty()) continue;
-            const RaggedTensor& partition = inputInterface.at(inputNames.front());
-            if (inputTensor == partition.getRowPartitionToken())
-                return ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT;
-        }
-    }
+    // A ragged expression may read every row boundary (attention, segment ops), and its packed ports' rows are read
+    // from the host extent, as Attention's are.
+    if (raggedBuildPlan.has_value() && isRaggedExpressionPartitionToken(inputTensor))
+        return ThorImplementation::RaggedPartitionRequirement::HOST_EXTENT |
+               ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
     return Layer::getRaggedPartitionRequirementForInput(inputTensor);
-}
-
-bool CustomLayer::raggedTrainingMayNeedFullOffsets(bool inferenceOnly) const {
-    if (!raggedInterfacesEnabled || inferenceOnly) {
-        return false;
-    }
-
-    // A trainable parameter may be broadcast across the packed-row dimension.
-    // Its backward gradient must reduce only logical active rows; the current
-    // autodiff implementation does that with SEGMENTED_REDUCE_SUM, which is a
-    // genuine row-boundary consumer. Reserve full offsets for training even if
-    // the parameter starts frozen so a post-placement unfreeze remains valid.
-    return std::any_of(parameters.begin(), parameters.end(), [](const auto& parameter) {
-        return parameter != nullptr && parameter->isTrainable();
-    });
-}
-
-ThorImplementation::RaggedPartitionRequirement CustomLayer::getRaggedPartitionRequirementForPlacement(
-    const Tensor& inputTensor, bool inferenceOnly) const {
-    if (raggedInterfacesEnabled) {
-        for (const RaggedTensorMap& inputInterface : raggedInputInterfaces) {
-            if (inputInterface.empty()) continue;
-            const RaggedTensor& partition = inputInterface.at(inputNames.front());
-            if (inputTensor != partition.getRowPartitionToken()) continue;
-
-            // Preserve stronger declarations made by specialized CustomLayer
-            // subclasses (for example Attention's HOST_EXTENT | DEVICE_OFFSETS).
-            // Generic ragged CustomLayer normally requests only [1], but training
-            // with a trainable parameter strengthens that one device representation
-            // to [B+1] for row-segmented parameter-gradient reductions.
-            ThorImplementation::RaggedPartitionRequirement requirement =
-                getRaggedPartitionRequirementForInput(inputTensor);
-            if (raggedTrainingMayNeedFullOffsets(inferenceOnly) &&
-                ThorImplementation::hasRaggedPartitionRequirement(
-                    requirement, ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT) &&
-                !ThorImplementation::hasRaggedPartitionRequirement(
-                    requirement, ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS)) {
-                const uint8_t withoutActiveCount =
-                    static_cast<uint8_t>(requirement) &
-                    ~static_cast<uint8_t>(ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT);
-                requirement = static_cast<ThorImplementation::RaggedPartitionRequirement>(withoutActiveCount) |
-                              ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS;
-            }
-            return requirement;
-        }
-    }
-    return Layer::getRaggedPartitionRequirementForPlacement(inputTensor, inferenceOnly);
 }
 
 int CustomLayer::getConnectionType(Tensor connectingTensor) const {
@@ -1370,7 +1002,7 @@ std::vector<Tensor> CustomLayer::getOutputsFromInput(Tensor inputTensor) {
         if (emittedOutputInterface[interfaceIndex]) {
             continue;
         }
-        if (connectedInputPortIndicesByInterface[interfaceIndex].size() != physicalInputPortCount()) {
+        if (connectedInputPortIndicesByInterface[interfaceIndex].size() != static_cast<uint32_t>(inputNames.size())) {
             continue;
         }
         if (interfaceIndex >= outputInterfaces.size()) {
@@ -1437,110 +1069,7 @@ std::shared_ptr<ThorImplementation::Layer> CustomLayer::stamp(ThorImplementation
             outputTensor.getDataType(), outputTensor.getDimensions(), outputDimensionsIncludeBatch.contains(outputName)});
     }
 
-    if (raggedInterfacesEnabled) {
-        THOR_THROW_IF_FALSE(!raggedInputInterfaces.empty() && !raggedOutputInterfaces.empty());
-        THOR_THROW_IF_FALSE(serializableExpressionDefinition != nullptr);
-        const RaggedTensor& referenceInput = raggedInputInterfaces.front().at(inputNames.front());
-        // Stamp can be driven by any values or structural partition port, even
-        // in a multi-application layer. Resolve geometry from that *physical*
-        // connection rather than a batch size archived in the API model.
-        const RaggedTensor* drivingRaggedInput = nullptr;
-        bool structuralPort = false;
-        for (const RaggedTensorMap& application : raggedInputInterfaces) {
-            const RaggedTensor& partition = application.at(inputNames.front());
-            if (connectingApiTensor == partition.getRowPartitionToken()) {
-                drivingRaggedInput = &partition;
-                structuralPort = true;
-                break;
-            }
-            for (const std::string& name : inputNames) {
-                const RaggedTensor& candidate = application.at(name);
-                if (connectingApiTensor == candidate.getValues()) {
-                    drivingRaggedInput = &candidate;
-                    break;
-                }
-            }
-            if (drivingRaggedInput != nullptr) break;
-        }
-        if (drivingRaggedInput == nullptr) {
-            throw std::runtime_error("Ragged CustomLayer stamp has no matching logical input.");
-        }
-        const ThorImplementation::RaggedTensorDescriptor physicalDescriptor =
-            SegmentedPrimitivePlacementDetail::physicalRaggedDescriptorForStamp(
-                *drivingRaggedInput, drivingLayer, "Ragged CustomLayer", structuralPort);
-        const uint64_t runtimeBatch = physicalDescriptor.getBatchSize();
-        const uint64_t runtimeCapacity = physicalDescriptor.getMaxTotalValues();
-        // The implementation's declared output dimensions are physical. The
-        // API graph retains [M,...] and must not be mutated by placement.
-        for (auto& declared : declaredOutputDescriptors) {
-            if (declared.featureDimensions.empty() || !declared.dimensionsIncludeBatch) {
-                throw std::runtime_error("Ragged CustomLayer output is not a packed-values tensor.");
-            }
-            declared.featureDimensions.front() = runtimeCapacity;
-        }
-        if (physicalDescriptor.getRowPartition() != referenceInput.getDescriptorForPlacement(runtimeBatch).getRowPartition()) {
-            throw std::runtime_error("Ragged CustomLayer physical partition disagrees with the logical interface.");
-        }
-        std::vector<uint64_t> inputElementsPerValue;
-        std::vector<uint32_t> valuesInputPorts;
-        inputElementsPerValue.reserve(inputNames.size());
-        valuesInputPorts.reserve(inputNames.size());
-        for (uint32_t inputPort = 0; inputPort < inputNames.size(); ++inputPort) {
-            inputElementsPerValue.push_back(
-                elementsPerValue(raggedInputInterfaces.front().at(inputNames[inputPort]).getTrailingDimensions()));
-            valuesInputPorts.push_back(inputPort);
-        }
-
-        std::vector<uint64_t> outputElementsPerValue;
-        outputElementsPerValue.reserve(outputNames.size());
-        for (const std::string& outputName : outputNames) {
-            outputElementsPerValue.push_back(
-                elementsPerValue(raggedOutputInterfaces.front().at(outputName).getTrailingDimensions()));
-        }
-
-        const ThorImplementation::RaggedPartitionRequirement placementRequirement =
-            getRaggedPartitionRequirementForPlacement(referenceInput.getRowPartitionToken(), inferenceOnly);
-        const bool usesDeviceOffsets = ThorImplementation::hasRaggedPartitionRequirement(
-            placementRequirement, ThorImplementation::RaggedPartitionRequirement::DEVICE_OFFSETS);
-        const bool usesDeviceActiveCount = ThorImplementation::hasRaggedPartitionRequirement(
-            placementRequirement, ThorImplementation::RaggedPartitionRequirement::DEVICE_ACTIVE_COUNT);
-        if (usesDeviceOffsets == usesDeviceActiveCount) {
-            throw std::runtime_error(
-                "Ragged CustomLayer placement must select exactly one device runtime-extent representation.");
-        }
-        const ThorImplementation::RaggedRuntimeExtentSource runtimeExtentSource =
-            usesDeviceOffsets ? ThorImplementation::RaggedRuntimeExtentSource::DEVICE_OFFSETS
-                              : ThorImplementation::RaggedRuntimeExtentSource::DEVICE_ACTIVE_COUNT;
-        ThorImplementation::ExpressionDefinition raggedDefinition =
-            addRaggedRuntimeExtents(*serializableExpressionDefinition,
-                                    kRaggedOffsetsInputName,
-                                    runtimeBatch,
-                                    runtimeCapacity,
-                                    outputNames,
-                                    outputElementsPerValue,
-                                    runtimeExtentSource);
-        std::vector<std::string> physicalInputNames = inputNames;
-        physicalInputNames.push_back(kRaggedOffsetsInputName);
-        const uint32_t offsetsInputPort = static_cast<uint32_t>(physicalInputNames.size() - 1);
-
-        auto physicalLayer = std::make_shared<ThorImplementation::RaggedCustomLayer>(
-            ThorImplementation::DynamicExpression::fromExpressionDefinition(raggedDefinition),
-            std::move(physicalInputNames),
-            outputNames,
-            placement,
-            physicalParameters,
-            inferenceOnly,
-            runtimeCapacity,
-            std::move(inputElementsPerValue),
-            std::move(outputElementsPerValue),
-            std::move(valuesInputPorts),
-            offsetsInputPort,
-            Layer::getId(),
-            std::move(declaredOutputDescriptors));
-        physicalLayer->setLayerName(getLayerType());
-        return physicalLayer;
-    }
-
+    if (raggedBuildPlan.has_value()) declareRaggedExpressionGeometry(declaredOutputDescriptors);
     auto physicalLayer = createPhysicalLayer(expr,
                                              inputNames,
                                              outputNames,
@@ -1566,6 +1095,7 @@ std::shared_ptr<ThorImplementation::Layer> CustomLayer::stamp(ThorImplementation
     if (auto customPhysicalLayer = std::dynamic_pointer_cast<ThorImplementation::CustomLayer>(physicalLayer);
         customPhysicalLayer != nullptr) {
         customPhysicalLayer->setLayerName(getLayerType());
+        if (raggedBuildPlan.has_value()) declareRaggedExpressionPackedInputs(*customPhysicalLayer);
     }
     return physicalLayer;
 }
@@ -1598,6 +1128,7 @@ std::shared_ptr<ThorImplementation::TrainableLayer> CustomLayer::createPhysicalL
 }
 
 json CustomLayer::architectureJson() const {
+    if (raggedBuildPlan.has_value()) return raggedExpressionArchitectureJson();
     if (!serializationAnalysisPerformed || serializableExpressionDefinition == nullptr) {
         throw logic_error(
             "CustomLayer serialization invariant violated: generic CustomLayer instances must have a verified symbolic "
@@ -1612,7 +1143,6 @@ json CustomLayer::architectureJson() const {
     j["output_names"] = outputNames;
     j["uses_batch_validity"] = batchValidityMaskEnabled;
     j["requires_full_batch"] = fullBatchRequired;
-    j["use_ragged"] = raggedInterfacesEnabled;
     j["input_interfaces"] = json::array();
     j["output_interfaces"] = json::array();
     j["parameters"] = json::object();
@@ -1633,23 +1163,6 @@ json CustomLayer::architectureJson() const {
         j["output_interfaces"].push_back(interfaceJson);
     }
 
-    if (raggedInterfacesEnabled) {
-        j["ragged_input_interfaces"] = json::array();
-        j["ragged_output_interfaces"] = json::array();
-        for (const RaggedTensorMap& inputInterface : raggedInputInterfaces) {
-            json interfaceJson;
-            for (const std::string& name : inputNames)
-                interfaceJson[name] = inputInterface.at(name).architectureJson();
-            j["ragged_input_interfaces"].push_back(std::move(interfaceJson));
-        }
-        for (const RaggedTensorMap& outputInterface : raggedOutputInterfaces) {
-            json interfaceJson;
-            for (const std::string& name : outputNames)
-                interfaceJson[name] = outputInterface.at(name).architectureJson();
-            j["ragged_output_interfaces"].push_back(std::move(interfaceJson));
-        }
-    }
-
     for (const auto& parameter : parameters) {
         if (parameter != nullptr)
             j["parameters"][parameter->getName()] = parameter->architectureJson();
@@ -1665,6 +1178,10 @@ void CustomLayer::deserialize(std::shared_ptr<thor_file::TarReader>& archiveRead
         throw runtime_error("Unsupported version in CustomLayer::deserialize: " + j["version"].get<std::string>());
     if (j.at("layer_type").get<std::string>() != "custom_layer")
         throw runtime_error("Layer type mismatch in CustomLayer::deserialize: " + j.at("layer_type").get<std::string>());
+    if (j.contains("ragged_expression")) {
+        deserializeRaggedExpression(archiveReader, j, network);
+        return;
+    }
 
     std::vector<std::string> inputNames = j.at("input_names").get<std::vector<std::string>>();
     std::vector<std::string> outputNames = j.at("output_names").get<std::vector<std::string>>();
@@ -1687,7 +1204,10 @@ void CustomLayer::deserialize(std::shared_ptr<thor_file::TarReader>& archiveRead
         inputInterfaces.push_back(std::move(inputInterface));
     }
 
-    const bool useRagged = j.at("use_ragged").get<bool>();
+    if (j.contains("use_ragged") && j.at("use_ragged").get<bool>())
+        throw runtime_error(
+            "This CustomLayer was saved in the removed packed-values ragged form. Build it again with a ragged expression "
+            "(CustomLayer::Builder::raggedExpression) and save it again.");
     std::vector<TensorMap> outputInterfaces;
     for (uint32_t interfaceIndex = 0; interfaceIndex < j.at("output_interfaces").size(); ++interfaceIndex) {
         const json& interfaceJson = j.at("output_interfaces").at(interfaceIndex);
@@ -1709,79 +1229,14 @@ void CustomLayer::deserialize(std::shared_ptr<thor_file::TarReader>& archiveRead
         parameters.push_back(std::make_shared<ParameterSpecification>(std::move(parameter)));
     }
 
-    CustomLayer customLayer = [&]() {
-        if (!useRagged) {
-            return CustomLayer(DynamicExpression::fromExpressionDefinition(expressionDefinition),
-                               inputNames,
-                               outputNames,
-                               inputInterfaces,
-                               outputInterfaces,
-                               std::move(parameters),
-                               usesBatchValidity,
-                               requiresFullBatch);
-        }
-
-        if (usesBatchValidity || requiresFullBatch)
-            throw runtime_error("Serialized ragged CustomLayer cannot use dense placement-batch semantics.");
-        if (!j.contains("ragged_input_interfaces") || !j.contains("ragged_output_interfaces"))
-            throw runtime_error("Serialized ragged CustomLayer is missing ragged interface metadata.");
-        if (j.at("ragged_input_interfaces").size() != inputInterfaces.size() ||
-            j.at("ragged_output_interfaces").size() != outputInterfaces.size())
-            throw runtime_error("Serialized ragged CustomLayer interface metadata does not match its application count.");
-
-        std::vector<RaggedTensorMap> raggedInputs;
-        std::vector<RaggedTensorMap> raggedOutputs;
-        raggedInputs.reserve(inputInterfaces.size());
-        raggedOutputs.reserve(outputInterfaces.size());
-        for (uint32_t interfaceIndex = 0; interfaceIndex < inputInterfaces.size(); ++interfaceIndex) {
-            const json& raggedInputJson = j.at("ragged_input_interfaces").at(interfaceIndex);
-            RaggedTensorMap raggedInputInterface;
-            std::optional<Tensor> commonOffsets;
-            for (const std::string& name : inputNames) {
-                const json& tensorJson = raggedInputJson.at(name);
-                const uint64_t valuesId = tensorJson.at("values").at("id").get<uint64_t>();
-                const uint64_t offsetsId = tensorJson.at("offsets").at("id").get<uint64_t>();
-                if (valuesId != j.at("input_interfaces").at(interfaceIndex).at(name).at("id").get<uint64_t>())
-                    throw runtime_error("Serialized ragged CustomLayer values metadata disagrees with its logical input interface.");
-                Tensor values = network->getApiTensorByOriginalId(valuesId);
-                Tensor offsets = network->getApiTensorByOriginalId(offsetsId);
-                if (commonOffsets.has_value() && commonOffsets.value() != offsets)
-                    throw runtime_error("Serialized ragged CustomLayer inputs in one application do not share offsets.");
-                commonOffsets = offsets;
-                requireSerializedRaggedReference(tensorJson, values, offsets, "input", interfaceIndex, name);
-                raggedInputInterface.emplace(name, RaggedTensor::logical(values, offsets, values.getDimensions().front()));
-            }
-            if (!commonOffsets.has_value())
-                throw runtime_error("Serialized ragged CustomLayer application has no inputs.");
-
-            const json& raggedOutputJson = j.at("ragged_output_interfaces").at(interfaceIndex);
-            RaggedTensorMap raggedOutputInterface;
-            for (const std::string& name : outputNames) {
-                const json& tensorJson = raggedOutputJson.at(name);
-                const uint64_t valuesId = tensorJson.at("values").at("id").get<uint64_t>();
-                const uint64_t offsetsId = tensorJson.at("offsets").at("id").get<uint64_t>();
-                if (valuesId != j.at("output_interfaces").at(interfaceIndex).at(name).at("id").get<uint64_t>())
-                    throw runtime_error("Serialized ragged CustomLayer values metadata disagrees with its logical output interface.");
-                if (offsetsId != commonOffsets->getOriginalId())
-                    throw runtime_error("Serialized ragged CustomLayer output must preserve its application's input offsets.");
-                const Tensor& outputValues = outputInterfaces[interfaceIndex].at(name);
-                requireSerializedRaggedReference(tensorJson, outputValues, commonOffsets.value(), "output", interfaceIndex, name);
-                raggedOutputInterface.emplace(
-                    name, RaggedTensor::logical(outputValues, commonOffsets.value(), outputValues.getDimensions().front()));
-            }
-            raggedInputs.push_back(std::move(raggedInputInterface));
-            raggedOutputs.push_back(std::move(raggedOutputInterface));
-        }
-
-        return CustomLayer(DynamicExpression::fromExpressionDefinition(expressionDefinition),
-                           inputNames,
-                           outputNames,
-                           raggedInputs,
-                           raggedOutputs,
-                           std::move(parameters),
-                           false,
-                           false);
-    }();
+    CustomLayer customLayer(DynamicExpression::fromExpressionDefinition(expressionDefinition),
+                            inputNames,
+                            outputNames,
+                            inputInterfaces,
+                            outputInterfaces,
+                            std::move(parameters),
+                            usesBatchValidity,
+                            requiresFullBatch);
     customLayer.initialized = true;
     customLayer.addToNetwork(network);
 }

@@ -5,6 +5,7 @@
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/Expression.h"
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -43,8 +44,9 @@ vector<CustomOptimizerStateSpec> muonStateSpecs() {
 }
 
 CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<Muon::RuntimeState> state,
-                                                                      NewtonSchulzOrthogonalizationOptions options) {
-    return [state, options](const CustomOptimizerUpdateContext& context) {
+                                                                      NewtonSchulzOrthogonalizationOptions options,
+                                                                      MuonUpdateScale updateScale) {
+    return [state, options, updateScale](const CustomOptimizerUpdateContext& context) {
         const vector<uint64_t> weightDims = context.weightsTensor().getDimensions();
         if (weightDims.size() != 2 || weightDims[0] == 0 || weightDims[1] == 0) {
             throw invalid_argument("Muon matrix update requires a rank-2 non-empty weight tensor.");
@@ -69,7 +71,11 @@ CustomOptimizer::UpdateExpressionBuilder makeUpdateExpressionBuilder(shared_ptr<
         localOptions.outputDType = DataType::FP32;
         Expression orthogonalUpdate = newtonSchulzOrthogonalize(updateSource, weightDims[0], weightDims[1], localOptions);
 
-        Expression wNext = (w - alphaWeightDecay * w - alpha * orthogonalUpdate).withOutputDType(weightsDType);
+        // The shape factor is fixed for these weights, so it is a constant; alpha stays a runtime scalar. Weight decay
+        // is alpha * weightDecay * w, unscaled, as in the reference and Moonshot's Muon.
+        const float scale = Muon::updateScaleFactor(updateScale, weightDims[0], weightDims[1]);
+        Expression scaledUpdate = scale == 1.0f ? orthogonalUpdate : Expression::constantScalar(scale) * orthogonalUpdate;
+        Expression wNext = (w - alphaWeightDecay * w - alpha * scaledUpdate).withOutputDType(weightsDType);
         return CustomOptimizerUpdateExpression{{
             {"weights", wNext},
             {"momentum", momentumNext},
@@ -122,23 +128,53 @@ Muon::Muon(uint64_t id,
            float weightDecay,
            bool nesterov,
            NewtonSchulzOrthogonalizationOptions orthogonalizationOptions,
-           shared_ptr<Optimizer> fallbackOptimizer)
-    : Muon(id, makeRuntimeState(alpha, beta, epsilon, weightDecay, nesterov), orthogonalizationOptions, std::move(fallbackOptimizer)) {}
+           shared_ptr<Optimizer> fallbackOptimizer,
+           MuonUpdateScale updateScale,
+           bool fallbackOnly)
+    : Muon(id,
+           makeRuntimeState(alpha, beta, epsilon, weightDecay, nesterov),
+           orthogonalizationOptions,
+           std::move(fallbackOptimizer),
+           updateScale,
+           fallbackOnly) {}
 
 Muon::Muon(uint64_t id,
            shared_ptr<RuntimeState> runtimeState,
            NewtonSchulzOrthogonalizationOptions orthogonalizationOptions,
-           shared_ptr<Optimizer> fallbackOptimizer)
+           shared_ptr<Optimizer> fallbackOptimizer,
+           MuonUpdateScale updateScale,
+           bool fallbackOnly)
     : Optimizer(id),
       runtimeState_(std::move(runtimeState)),
       orthogonalizationOptions_(std::move(orthogonalizationOptions)),
-      fallbackOptimizer_(std::move(fallbackOptimizer)) {
+      fallbackOptimizer_(std::move(fallbackOptimizer)),
+      updateScale_(updateScale),
+      fallbackOnly_(fallbackOnly) {
     THOR_THROW_IF_FALSE(runtimeState_ != nullptr);
     validateRuntimeState(*runtimeState_);
     THOR_THROW_IF_FALSE(fallbackOptimizer_ != nullptr);
+    THOR_THROW_IF_FALSE(updateScale_ == MuonUpdateScale::None || updateScale_ == MuonUpdateScale::Original ||
+                        updateScale_ == MuonUpdateScale::MatchAdamWRms);
+}
+
+float Muon::updateScaleFactor(MuonUpdateScale updateScale, uint64_t rows, uint64_t cols) {
+    THOR_THROW_IF_FALSE(rows > 0 && cols > 0);
+    switch (updateScale) {
+        case MuonUpdateScale::None:
+            return 1.0f;
+        case MuonUpdateScale::Original:
+            // Rank-2 weights are [fanIn, fanOut]: the reference's max(1, fanOut / fanIn).
+            return static_cast<float>(std::sqrt(std::max(1.0, static_cast<double>(cols) / static_cast<double>(rows))));
+        case MuonUpdateScale::MatchAdamWRms:
+            return static_cast<float>(0.2 * std::sqrt(static_cast<double>(std::max(rows, cols))));
+    }
+    throw invalid_argument("Unknown MuonUpdateScale.");
 }
 
 bool Muon::shouldUseMuonMatrixPath(const Tensor& weights) const {
+    if (fallbackOnly_) {
+        return false;
+    }
     const vector<uint64_t> dims = weights.getDimensions();
     return dims.size() == 2 && dims[0] > 0 && dims[1] > 0;
 }
@@ -146,7 +182,7 @@ bool Muon::shouldUseMuonMatrixPath(const Tensor& weights) const {
 shared_ptr<Optimizer> Muon::makeMuonMatrixOptimizer() const {
     auto matrixOptimizer = make_shared<CustomOptimizer>(getId(),
                                                         muonStateSpecs(),
-                                                        makeUpdateExpressionBuilder(runtimeState_, orthogonalizationOptions_),
+                                                        makeUpdateExpressionBuilder(runtimeState_, orthogonalizationOptions_, updateScale_),
                                                         makeRuntimeScalarBuilder(runtimeState_),
                                                         /*supportsSparseRowGradients=*/false,
                                                         makeHyperParameterUpdateBuilder(runtimeState_),
@@ -217,7 +253,10 @@ bool Muon::supportsSparseRowGradients() const { return fallbackOptimizer_->suppo
 
 bool Muon::supportsSparseRowUpdateFusion() const { return fallbackOptimizer_->supportsSparseRowUpdateFusion(); }
 
-bool Muon::supportsDenseUpdateFusion() const { return fallbackOptimizer_->supportsDenseUpdateFusion(); }
+// Asked before the weights are seen, so before the matrix path or the fallback is chosen. The matrix path's update
+// (a whole-matrix norm and Newton-Schulz GEMMs) is not an elementwise update to fuse into a backward pass, so only a
+// fallback-only Muon reports the fallback's fusion support.
+bool Muon::supportsDenseUpdateFusion() const { return fallbackOnly_ && fallbackOptimizer_->supportsDenseUpdateFusion(); }
 
 DenseOptimizerExpression Muon::toDenseUpdateExpression(const Tensor& weights, const Expression& gradient, const string& namePrefix) {
     selectOptimizerForDenseWeights(weights);
@@ -277,6 +316,8 @@ float Muon::getEpsilon() const { return runtimeState_->epsilon; }
 float Muon::getWeightDecay() const { return runtimeState_->weightDecay; }
 bool Muon::getNesterov() const { return runtimeState_->nesterov; }
 const NewtonSchulzOrthogonalizationOptions& Muon::getOrthogonalizationOptions() const { return orthogonalizationOptions_; }
+MuonUpdateScale Muon::getUpdateScale() const { return updateScale_; }
+bool Muon::isFallbackOnly() const { return fallbackOnly_; }
 
 void Muon::setAlpha(float alpha) {
     runtimeState_->alpha = alpha;
@@ -303,13 +344,6 @@ void Muon::setStateDataType(std::optional<DataType> stateDataType) {
     }
 }
 
-void Muon::setStateDataTypeToWeightsDataType() {
-    Optimizer::setStateDataTypeToWeightsDataType();
-    if (selectedOptimizer_ != nullptr) {
-        selectedOptimizer_->setStateDataTypeToWeightsDataType();
-    }
-}
-
 uint32_t Muon::getStateRoundStep() const {
     return selectedOptimizer_ != nullptr ? selectedOptimizer_->getStateRoundStep() : Optimizer::getStateRoundStep();
 }
@@ -329,7 +363,9 @@ shared_ptr<Optimizer> Muon::clone() const {
                                                     runtimeState_->weightDecay,
                                                     runtimeState_->nesterov),
                                    orthogonalizationOptions_,
-                                   fallbackOptimizer_->clone()));
+                                   fallbackOptimizer_->clone(),
+                                   updateScale_,
+                                   fallbackOnly_));
     copyStateStorageOptionsTo(*copy);
     return copy;
 }

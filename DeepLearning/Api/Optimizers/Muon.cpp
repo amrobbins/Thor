@@ -29,7 +29,9 @@ shared_ptr<ThorImplementation::Optimizer> Muon::stamp(shared_ptr<ThorImplementat
                                                  weightDecay,
                                                  nesterov,
                                                  orthogonalizationOptions,
-                                                 fallbackOptimizer->stamp(nullptr));
+                                                 fallbackOptimizer->stamp(nullptr),
+                                                 updateScale,
+                                                 fallbackOnly);
     applyStateStorageOptions(*physicalOptimizer);
     return physicalOptimizer;
 }
@@ -82,8 +84,64 @@ uint32_t Muon::getNumIterations() const { return orthogonalizationOptions.numIte
 float Muon::getCoefficientA() const { return static_cast<float>(orthogonalizationOptions.coefficientA); }
 float Muon::getCoefficientB() const { return static_cast<float>(orthogonalizationOptions.coefficientB); }
 float Muon::getCoefficientC() const { return static_cast<float>(orthogonalizationOptions.coefficientC); }
-bool Muon::getTransposeTallMatrices() const { return orthogonalizationOptions.transposeTallMatrices; }
+ThorImplementation::MuonUpdateScale Muon::getUpdateScale() const { return updateScale; }
+DataType Muon::getNewtonSchulzComputeDataType() const { return orthogonalizationOptions.computeDType.value_or(DataType::FP32); }
+bool Muon::isFallbackOnly() const { return fallbackOnly; }
 shared_ptr<Optimizer> Muon::getFallbackOptimizer() const { return fallbackOptimizer; }
+
+shared_ptr<Muon> Muon::asFallbackOnly() const {
+    shared_ptr<Muon> copy = dynamic_pointer_cast<Muon>(clone());
+    THOR_THROW_IF_FALSE(copy != nullptr);
+    copy->fallbackOnly = true;
+    return copy;
+}
+
+string Muon::updateScaleName(ThorImplementation::MuonUpdateScale updateScale) {
+    switch (updateScale) {
+        case ThorImplementation::MuonUpdateScale::None:
+            return "none";
+        case ThorImplementation::MuonUpdateScale::Original:
+            return "original";
+        case ThorImplementation::MuonUpdateScale::MatchAdamWRms:
+            return "match_adamw_rms";
+    }
+    throw invalid_argument("Unknown Muon update scale.");
+}
+
+ThorImplementation::MuonUpdateScale Muon::updateScaleFromName(const string& name) {
+    for (ThorImplementation::MuonUpdateScale updateScale : {ThorImplementation::MuonUpdateScale::None,
+                                                            ThorImplementation::MuonUpdateScale::Original,
+                                                            ThorImplementation::MuonUpdateScale::MatchAdamWRms}) {
+        if (name == updateScaleName(updateScale))
+            return updateScale;
+    }
+    throw invalid_argument("Unknown Muon update scale '" + name + "': expected 'none', 'original' or 'match_adamw_rms'.");
+}
+
+namespace {
+
+string newtonSchulzComputeDTypeName(DataType dataType) {
+    switch (dataType) {
+        case DataType::BF16:
+            return "bf16";
+        case DataType::TF32:
+            return "tf32";
+        case DataType::FP32:
+            return "fp32";
+        default:
+            throw runtime_error("A Muon Newton-Schulz compute dtype must be bf16, tf32 or fp32.");
+    }
+}
+
+DataType newtonSchulzComputeDTypeFromName(const string& name) {
+    for (DataType dataType : {DataType::BF16, DataType::TF32, DataType::FP32}) {
+        if (name == newtonSchulzComputeDTypeName(dataType))
+            return dataType;
+    }
+    throw runtime_error("Unsupported Muon Newton-Schulz compute dtype in a json: " + name);
+}
+
+}  // namespace
 
 shared_ptr<Optimizer> Muon::clone() const {
     auto cloned = make_shared<Muon>(*this);
@@ -106,7 +164,9 @@ json Muon::architectureJson() const {
     j["coefficient_a"] = orthogonalizationOptions.coefficientA;
     j["coefficient_b"] = orthogonalizationOptions.coefficientB;
     j["coefficient_c"] = orthogonalizationOptions.coefficientC;
-    j["transpose_tall_matrices"] = orthogonalizationOptions.transposeTallMatrices;
+    j["update_scale"] = updateScaleName(updateScale);
+    j["newton_schulz_compute_dtype"] = newtonSchulzComputeDTypeName(getNewtonSchulzComputeDataType());
+    j["fallback_only"] = fallbackOnly;
     THOR_THROW_IF_FALSE(fallbackOptimizer != nullptr);
     j["fallback_optimizer"] = fallbackOptimizer->architectureJson();
     writeStateStorageOptionsJson(j);
@@ -162,17 +222,14 @@ shared_ptr<Optimizer> Muon::deserialize(shared_ptr<thor_file::TarReader>& archiv
     muon.orthogonalizationOptions.coefficientB = j.at("coefficient_b").get<double>();
     muon.orthogonalizationOptions.coefficientC = j.at("coefficient_c").get<double>();
     muon.orthogonalizationOptions.epsilon = muon.epsilon;
-    muon.orthogonalizationOptions.transposeTallMatrices = j.at("transpose_tall_matrices").get<bool>();
-    muon.orthogonalizationOptions.computeDType = ThorImplementation::DataType::FP32;
+    muon.orthogonalizationOptions.computeDType = newtonSchulzComputeDTypeFromName(j.at("newton_schulz_compute_dtype").get<string>());
     muon.orthogonalizationOptions.outputDType = ThorImplementation::DataType::FP32;
+    muon.updateScale = updateScaleFromName(j.at("update_scale").get<string>());
+    muon.fallbackOnly = j.at("fallback_only").get<bool>();
 
-    if (j.contains("fallback_optimizer_state")) {
-        muon.fallbackOptimizer = Optimizer::deserialize(archiveReader, j.at("fallback_optimizer_state"));
-    } else if (j.contains("fallback_optimizer")) {
-        muon.fallbackOptimizer = Optimizer::deserialize(archiveReader, j.at("fallback_optimizer"));
-    } else {
-        muon.fallbackOptimizer = makeDefaultFallbackOptimizer();
-    }
+    // A save with optimizer state nests the fallback's state (when the fallback was the selected optimizer).
+    muon.fallbackOptimizer = Optimizer::deserialize(
+        archiveReader, j.contains("fallback_optimizer_state") ? j.at("fallback_optimizer_state") : j.at("fallback_optimizer"));
 
     muon.readSavedStateFiles(j, archiveReader);
     if (j.contains("selected_optimizer"))

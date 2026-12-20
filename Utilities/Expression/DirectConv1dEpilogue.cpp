@@ -15,6 +15,7 @@ namespace ThorImplementation {
 namespace {
 
 bool isPointwiseEpilogueOp(ExprOp op) {
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::INPUT:
         case ExprOp::SCALAR_FP:
@@ -69,6 +70,7 @@ bool isPointwiseEpilogueOp(ExprOp op) {
         case ExprOp::SQRT:
         case ExprOp::TANH:
         case ExprOp::NORMCDF:
+        case ExprOp::SIGMOID:
         case ExprOp::MIN:
         case ExprOp::MAX:
         case ExprOp::MIN_GRAD_LEFT:
@@ -76,9 +78,86 @@ bool isPointwiseEpilogueOp(ExprOp op) {
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
             return true;
-        default:
+        case ExprOp::RUNTIME_SCALAR:
+        case ExprOp::TENSOR_RUNTIME_SCALAR:
+        case ExprOp::DIGAMMA:
+        case ExprOp::ROPE:
+        case ExprOp::SOFTMAX:
+        case ExprOp::FILL:
+        case ExprOp::RESHAPE:
+        case ExprOp::STRIDED_VIEW:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::SQUEEZE:
+        case ExprOp::TRANSPOSE:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::RAGGED_VALUEWISE_EXTENT:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::BROADCAST_TO:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DROPOUT:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             return false;
     }
+    throwExprOpOutsideEnum(op, "isPointwiseEpilogueOp");
 }
 
 // The derivative AutoDiff writes for a pointwise epilogue may also hold constants with a shape and shape-only aliases,

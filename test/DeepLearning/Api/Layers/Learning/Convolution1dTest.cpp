@@ -5,6 +5,7 @@
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
 #include "DeepLearning/Api/Optimizers/Sgd.h"
+#include "DeepLearning/Api/Layers/Activations/Gelu.h"
 #include "DeepLearning/Api/Layers/Activations/Relu.h"
 #include "DeepLearning/Api/Layers/Activations/Softmax.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
@@ -14,7 +15,11 @@
 #include "DeepLearning/Implementation/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Implementation/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionDescriptor.h"
+#include "Utilities/Expression/ConvNdLayerContest.h"
 #include "Utilities/Expression/DirectConv1dSource.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
+#include "Utilities/Expression/RaggedMixConv1dDirect.h"
+#include "Utilities/Expression/StampedEquation.h"
 #include "test/DeepLearning/Api/Helpers/GradientRivet.h"
 #include "cuda_runtime.h"
 
@@ -297,6 +302,7 @@ TEST(Convolution1dApi, DefaultsToValidPaddingAndOwnsRankThreeWeights) {
     EXPECT_EQ(arch.at("padding_mode").get<string>(), "valid");
     EXPECT_EQ(arch.at("groups").get<uint32_t>(), 1u);
     EXPECT_EQ(arch.at("compute_data_type").get<DataType>(), DataType::FP32);
+    EXPECT_EQ(arch.at("activation").at("layer_type").get<string>(), "swish");  // the default; noActivation() for none
     EXPECT_EQ(arch.at("parameters").at("weights").at("shape"), json::array({5, 3, 3}));  // [K, R, C / groups]
 }
 
@@ -1243,6 +1249,12 @@ namespace {
 
 double geluValue(double z) { return 0.5 * z * (1.0 + std::erf(z / std::sqrt(2.0))); }
 double geluDerivative(double z) { return 0.5 * (1.0 + std::erf(z / std::sqrt(2.0))) + z * std::exp(-0.5 * z * z) / std::sqrt(2.0 * M_PI); }
+// Swish, the convolution layers' default: z * s(z) with s the logistic function.
+double swishValue(double z) { return z / (1.0 + std::exp(-z)); }
+double swishDerivative(double z) {
+    const double s = 1.0 / (1.0 + std::exp(-z));
+    return s * (1.0 + z * (1.0 - s));
+}
 
 vector<float> rampValues(uint64_t count, float scale, uint64_t period, uint64_t phase) {
     vector<float> values(count);
@@ -1323,8 +1335,9 @@ TEST(Convolution1dApi, RuleTSendsDepthwiseConvolutionsToTheDirectKernel) {
     const uint32_t widest = ThorImplementation::DirectConv1d::kMaxWideKernelWidth;
     const uint32_t unkept = ThorImplementation::DirectConv1d::kChannelsLastUnkeptMaxTaps;
     // Dense: depthwise at stride 1 with a padding that keeps the width, to the wide kernels' limit.
-    EXPECT_TRUE(dense(8, 8, 8, 4, keep));                                                   // GELU, the default
+    EXPECT_TRUE(dense(8, 8, 8, 4, keep));                                                   // Swish, the default
     EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().noActivation(); }));
+    EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().activation(Api::Gelu::Builder().build()); }));
     EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().activation(Api::Relu::Builder().build()); }));
     EXPECT_TRUE(dense(8, 8, 8, 4, [](auto &b) { b.causalPadding().noActivation().epilogue(Api::Convolution1d::epilogueInput().relu()); }));
     EXPECT_TRUE(dense(8, 8, 8, 3, [](auto &b) { b.dilation(3).samePadding(); }));
@@ -1395,7 +1408,8 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernelOrTheLibrary) {
     constexpr uint64_t channels = 8, width = 37, kernelWidth = 4;
     constexpr float learningRate = 0.01f;
     // Stride 1 keeping the width runs on the direct kernels, and so does a stride or a padding that changes the width
-    // where the stride and the dilation share no factor; where they share one, cuDNN (checked to TF32 accuracy).
+    // where the stride and the dilation share no factor; where they share one, the faster of the N-d direct kernels
+    // and cuDNN, timed when the layer is placed (checked to TF32 accuracy, cuDNN's).
     struct Case {
         const char *name;
         uint32_t stride, dilation;
@@ -1424,7 +1438,8 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernelOrTheLibrary) {
             .groups(channels)
             .stride(geometry.stride)
             .dilation(geometry.dilation)
-            .hasBias(true);  // GELU, the default
+            .hasBias(true)
+            .activation(Api::Gelu::Builder().build());  // the references below are GELU's
         if (geometry.mode == Api::Convolution1dPaddingMode::CAUSAL)
             builder.causalPadding();
         else if (geometry.mode == Api::Convolution1dPaddingMode::SAME_UPPER)
@@ -1433,6 +1448,8 @@ TEST(Convolution1dApi, DenseDepthwiseTrainsOnTheDirectKernelOrTheLibrary) {
             builder.validPadding();
         Api::Convolution1d conv = builder.build();
         ASSERT_EQ(conv.usesDirectKernel(), geometry.direct);
+        if (Impl::convNdLayerKernels() == Impl::ConvNdLayerKernels::RULE)
+            EXPECT_EQ(conv.contestsDirectKernel(), !geometry.direct);
         ASSERT_EQ(conv.getWeightsShape(), (vector<uint64_t>{channels, kernelWidth, 1}));
         Api::GradientRivet outputRivet =
             Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
@@ -1629,7 +1646,8 @@ TEST(Convolution1dApi, RaggedDepthwiseCausalAndSameTrainOnTheDirectKernel) {
             .filterWidth(kernelWidth)
             .groups(channels)
             .dilation(dilation)
-            .hasBias(true);  // GELU, the default
+            .hasBias(true)
+            .activation(Api::Gelu::Builder().build());  // the references below are GELU's
         if (same)
             builder.samePadding();
         else
@@ -1747,14 +1765,26 @@ TEST(Convolution1dApi, RaggedSamePaddingIsRecordedInTheArchitecture) {
     EXPECT_TRUE(arch.at("use_ragged").get<bool>());
 }
 
-// Dense convolutions that are not the direct kernels' (groups of several channels, channel mixing, a stride) run on cuDNN
-// through Expression::conv1d, channels last: x [N, W, C], weights [K, R, C / groups], y [N, W_out, K]. Checked to TF32
-// accuracy.
-TEST(Convolution1dApi, DenseGroupedAndMixingTrainOnTheLibrary) {
+namespace {
+
+// Dense convolutions that are not the 1-d direct kernels' (groups of several channels, channel mixing, a stride),
+// channels last: x [N, W, C], weights [K, R, C / groups], y [N, W_out, K]. One step of SGD against the definition, with
+// what the layer ran on read off its plans' stages. Groups of up to 16 input and 16 output channels are the N-d direct
+// kernels' or cuDNN's (DIRECT_CONVND at rank 1 against Expression::conv1d), by the layers' setting:
+//   CUDNN   the library, whatever the kernels cover;
+//   DIRECT  the kernels, forward and backward;
+//   MIXED   cuDNN's forward and the kernels' backward;
+//   RULE    the layer's own: each direction on the faster of the two, timed when the layer is placed.
+// A convolution of more channels a group is cuDNN's under every one of them. Checked to TF32 accuracy, cuDNN's.
+void denseGroupsTrain(Impl::ConvNdLayerKernels kernels) {
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0)
         GTEST_SKIP() << "CUDA device required.";
 
+    const Impl::ScopedConvNdLayerKernelsForTests layerKernels(kernels);
+    const bool byRule = kernels == Impl::ConvNdLayerKernels::RULE;
+    if (byRule)
+        Impl::clearConvNdLayerContestsForTests();
     constexpr uint32_t batchSize = 3;
     constexpr uint64_t width = 40;
     constexpr float learningRate = 0.01f;
@@ -1764,13 +1794,16 @@ TEST(Convolution1dApi, DenseGroupedAndMixingTrainOnTheLibrary) {
         uint32_t stride;
         bool same;
         uint32_t kernelWidth;
+        bool covered = true;  // by the N-d direct kernels
     };
     for (const Case &c : {Case{"2 in 2 out causal", 8, 8, 4, 1, false, 3},
                           Case{"4 in 4 out same", 8, 8, 2, 1, true, 3},
                           Case{"4 in 4 out same, 7 taps", 8, 8, 2, 1, true, 7},
                           Case{"8 in 8 out same", 8, 8, 1, 1, true, 3},
                           Case{"4 in 1 out same stride 2", 8, 2, 2, 2, true, 3},
-                          Case{"1 in 2 out causal", 4, 8, 4, 1, false, 3}}) {
+                          Case{"1 in 2 out causal", 4, 8, 4, 1, false, 3},
+                          Case{"16 in 16 out same", 32, 32, 2, 1, true, 3},
+                          Case{"32 in 32 out same (past the kernels)", 32, 32, 1, 1, true, 3, false}}) {
         SCOPED_TRACE(c.name);
         const uint64_t kernelWidth = c.kernelWidth;
         const uint64_t cg = c.inputChannels / c.groups, m = c.outputChannels / c.groups;
@@ -1790,14 +1823,17 @@ TEST(Convolution1dApi, DenseGroupedAndMixingTrainOnTheLibrary) {
             .filterWidth(c.kernelWidth)
             .groups(c.groups)
             .stride(c.stride)
-            .hasBias(true);  // GELU, the default
+            .hasBias(true)
+            .activation(Api::Gelu::Builder().build());  // the references below are GELU's
         if (c.same)
             builder.samePadding();
         else
             builder.causalPadding();
         Api::Convolution1d conv = builder.build();
         ASSERT_FALSE(conv.usesDirectKernel());
+        ASSERT_EQ(conv.contestsDirectKernel(), byRule && c.covered);
         ASSERT_EQ(conv.getWeightsShape(), (vector<uint64_t>{c.outputChannels, c.kernelWidth, cg}));
+        const uint64_t contestsBefore = Impl::convNdLayerContestsTimed();
         Api::GradientRivet outputRivet =
             Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
         Api::NetworkOutput output = Api::NetworkOutput::Builder()
@@ -1817,6 +1853,37 @@ TEST(Convolution1dApi, DenseGroupedAndMixingTrainOnTheLibrary) {
         ASSERT_NE(physicalInput, nullptr);
         ASSERT_NE(trainable, nullptr);
         ASSERT_NE(physicalOutput, nullptr);
+
+        // The engines of the layer's plans, read off their stages.
+        auto custom = std::dynamic_pointer_cast<Impl::CustomLayer>(stamped.getPhysicalLayerFromApiLayer(conv.getId()));
+        ASSERT_NE(custom, nullptr);
+        const Impl::CustomLayer::StampedPlansForDiagnostics plans = custom->stampedPlansForDiagnostics();
+        ASSERT_NE(plans.forward, nullptr);
+        ASSERT_NE(plans.backward, nullptr);
+        const auto has = [](const vector<string> &kinds, const char *kind) { return std::find(kinds.begin(), kinds.end(), kind) != kinds.end(); };
+        const vector<string> forwardKinds = plans.forward->stageKindNames(), backwardKinds = plans.backward->stageKindNames();
+        const bool forwardOnDirectKernels = has(forwardKinds, "DirectConvNd"), backwardOnDirectKernels = has(backwardKinds, "DirectConvNdBackward");
+        EXPECT_NE(forwardOnDirectKernels, has(forwardKinds, "Convolution"));
+        EXPECT_NE(backwardOnDirectKernels, has(backwardKinds, "ConvolutionBackward"));
+        if (byRule && c.covered) {
+            // Placing the layer timed both engines, its forwards and its backwards, and both ran; its plans are what the
+            // contest chose, a direction.
+            EXPECT_GT(Impl::convNdLayerContestsTimed(), contestsBefore);
+            const std::optional<Impl::ConvNdLayerContestResult> contest = Impl::lastConvNdLayerContest();
+            ASSERT_TRUE(contest.has_value());
+            EXPECT_TRUE(contest->training);
+            EXPECT_TRUE(contest->direct_failure.empty()) << contest->direct_failure;
+            EXPECT_TRUE(contest->cudnn_failure.empty()) << contest->cudnn_failure;
+            EXPECT_TRUE(std::isfinite(contest->direct_forward_us) && std::isfinite(contest->cudnn_forward_us));
+            EXPECT_TRUE(std::isfinite(contest->direct_backward_us) && std::isfinite(contest->cudnn_backward_us));
+            EXPECT_EQ(forwardOnDirectKernels, contest->forward == Impl::ConvNdLayerEngine::DIRECT);
+            EXPECT_EQ(backwardOnDirectKernels, contest->backward == Impl::ConvNdLayerEngine::DIRECT);
+        } else {
+            EXPECT_EQ(Impl::convNdLayerContestsTimed(), contestsBefore);
+            EXPECT_EQ(forwardOnDirectKernels, c.covered && kernels == Impl::ConvNdLayerKernels::DIRECT);
+            EXPECT_EQ(backwardOnDirectKernels,
+                      c.covered && (kernels == Impl::ConvNdLayerKernels::DIRECT || kernels == Impl::ConvNdLayerKernels::MIXED));
+        }
 
         const uint64_t outputWidth = conv.getFeatureOutput().value().getDimensions()[0];
         ASSERT_EQ(conv.getFeatureOutput().value().getDimensions()[1], c.outputChannels);
@@ -1891,6 +1958,13 @@ TEST(Convolution1dApi, DenseGroupedAndMixingTrainOnTheLibrary) {
                       biases, asFloat(db), step, "biases", 4e-3f, 3e-5f);
     }
 }
+
+}  // namespace
+
+TEST(Convolution1dApi, DenseGroupedAndMixingTrainOnTheLibrary) { denseGroupsTrain(Impl::ConvNdLayerKernels::CUDNN); }
+TEST(Convolution1dApi, DenseGroupsTrainOnTheNdDirectKernelsBySetting) { denseGroupsTrain(Impl::ConvNdLayerKernels::DIRECT); }
+TEST(Convolution1dApi, DenseGroupsTrainOnCudnnsForwardAndTheDirectBackward) { denseGroupsTrain(Impl::ConvNdLayerKernels::MIXED); }
+TEST(Convolution1dApi, DenseGroupsTrainOnTheFasterEngine) { denseGroupsTrain(Impl::ConvNdLayerKernels::RULE); }
 
 namespace {
 
@@ -1976,7 +2050,7 @@ TEST(Convolution1dApi, RaggedChannelMixingUsesTheGemmWithItsWeightsInTheGemmsLay
     const auto causal = [](Api::Convolution1d::Builder &b) { b.causalPadding(); };
     for (const DataType dtype : {DataType::FP16, DataType::BF16, DataType::FP32}) {
         Api::Network network("ragged_conv1d_mixing_rule");
-        const Api::Convolution1d mixing = ragged(network, dtype, 8, 12, 1, causal);  // GELU, the default
+        const Api::Convolution1d mixing = ragged(network, dtype, 8, 12, 1, causal);  // Swish, the default
         EXPECT_TRUE(mixing.usesMixingGemm());
         EXPECT_FALSE(mixing.usesDirectKernel());
         // [C_in, R * C_out]
@@ -1987,6 +2061,8 @@ TEST(Convolution1dApi, RaggedChannelMixingUsesTheGemmWithItsWeightsInTheGemmsLay
     {
         Api::Network network("ragged_conv1d_mixing_rule_others");
         EXPECT_TRUE(ragged(network, DataType::FP32, 8, 8, 1, [](auto &b) { b.causalPadding().noActivation(); }).usesMixingGemm());
+        EXPECT_TRUE(ragged(network, DataType::FP32, 8, 8, 1, [](auto &b) { b.causalPadding().activation(Api::Gelu::Builder().build()); })
+                        .usesMixingGemm());
         EXPECT_TRUE(ragged(network, DataType::FP32, 8, 8, 1, [](auto &b) { b.causalPadding().activation(Api::Relu::Builder().build()); })
                         .usesMixingGemm());
         EXPECT_TRUE(ragged(network, DataType::FP32, 1, 8, 1, causal).usesMixingGemm());   // one input channel, several outputs
@@ -2088,7 +2164,10 @@ TEST(Convolution1dApi, RaggedChannelMixingUsesTheGemmWithItsWeightsInTheGemmsLay
     }
 }
 
-TEST(Convolution1dApi, RaggedChannelMixingCausalAndSameTrainOnTheGemmAndFold) {
+// On what the mixing stage runs by the rule (RaggedMixConv1dDirect.h): the N-d family's ragged kernels, whatever the
+// activation's derivative needs (Swish's and GELU's training forward keeps its pre-activation on either engine);
+// and, by setting, on the GEMM and the fold.
+TEST(Convolution1dApi, RaggedChannelMixingCausalAndSameTrainOnTheKernelsAndOnTheGemmAndFold) {
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount == 0)
         GTEST_SKIP() << "CUDA device required.";
@@ -2103,19 +2182,47 @@ TEST(Convolution1dApi, RaggedChannelMixingCausalAndSameTrainOnTheGemmAndFold) {
         const char *name;
         std::function<void(Api::Convolution1d::Builder &)> configure;
         std::function<double(double)> value, derivative;
+        // The mixing stage's engine: the setting the layer is placed under, and what its stamped stages then run on.
+        Impl::RaggedMixKernels kernels;
+        const char *engine;
     };
+    const auto gelu = [](Api::Convolution1d::Builder &b) { b.activation(Api::Gelu::Builder().build()); };
+    const auto relu = [](Api::Convolution1d::Builder &b) { b.activation(Api::Relu::Builder().build()); };
+    const auto byDefault = [](Api::Convolution1d::Builder &) {};  // Swish
+    const auto none = [](Api::Convolution1d::Builder &b) { b.noActivation(); };
+    const auto reluValue = [](double z) { return std::max(z, 0.0); };
+    const auto reluDerivative = [](double z) { return z > 0.0 ? 1.0 : 0.0; };
+    const auto identity = [](double z) { return z; };
+    const auto one = [](double) { return 1.0; };
     const vector<Act> activations = {
-        // GELU, the default: its derivative needs the pre-activation, which the training forward's fold stores.
-        {"gelu", [](Api::Convolution1d::Builder &) {}, geluValue, geluDerivative},
-        // ReLU's is taken from the fold's output.
-        {"relu", [](Api::Convolution1d::Builder &b) { b.activation(Api::Relu::Builder().build()); },
-         [](double z) { return std::max(z, 0.0); }, [](double z) { return z > 0.0 ? 1.0 : 0.0; }},
-        {"none", [](Api::Convolution1d::Builder &b) { b.noActivation(); }, [](double z) { return z; }, [](double) { return 1.0; }},
+        // Swish, the layer's default, and GELU: their derivative needs the pre-activation. The kernels' backward sums it
+        // again and the GEMMs' unfold reads what the forward kept; the layer's plans are linked, so the training
+        // forward stores it only for the unfold.
+        {"default", byDefault, swishValue, swishDerivative, Impl::RaggedMixKernels::RULE, Impl::kRaggedMixOnDirectKernels},
+        {"default_by_setting", byDefault, swishValue, swishDerivative, Impl::RaggedMixKernels::GEMM, Impl::kRaggedMixOnGemms},
+        {"gelu", gelu, geluValue, geluDerivative, Impl::RaggedMixKernels::RULE, Impl::kRaggedMixOnDirectKernels},
+        {"gelu_by_setting", gelu, geluValue, geluDerivative, Impl::RaggedMixKernels::GEMM, Impl::kRaggedMixOnGemms},
+        // ReLU's is its result's (0 at z == 0): the kernels take it of the result they sum again, the GEMMs' unfold
+        // from the fold's output.
+        {"relu", relu, reluValue, reluDerivative, Impl::RaggedMixKernels::RULE, Impl::kRaggedMixOnDirectKernels},
+        {"relu_by_setting", relu, reluValue, reluDerivative, Impl::RaggedMixKernels::GEMM, Impl::kRaggedMixOnGemms},
+        {"none", none, identity, one, Impl::RaggedMixKernels::RULE, Impl::kRaggedMixOnDirectKernels},
+        {"none_by_setting", none, identity, one, Impl::RaggedMixKernels::GEMM, Impl::kRaggedMixOnGemms},
+    };
+    const auto stageDetail = [](const Impl::StampedExecutionPlan &plan, const string &kind) {
+        const vector<string> kinds = plan.stageKindNames();
+        const vector<Impl::StageIoDiagnostic> io = plan.stageIoDiagnostics();
+        for (size_t i = 0; i < kinds.size() && i < io.size(); ++i) {
+            if (kinds[i] == kind)
+                return io[i].detail;
+        }
+        return "no " + kind + " stage";
     };
 
     for (const bool same : {false, true}) {
         for (const Act &activation : activations) {
             SCOPED_TRACE(string(same ? "same " : "causal ") + activation.name);
+            const Impl::ScopedRaggedMixKernelsForTests scopedKernels(activation.kernels);
             Api::Network network(string("ragged_mixing_gemm_") + (same ? "same_" : "causal_") + activation.name);
             Api::RaggedTensor networkInput = Api::RaggedNetworkInput::Builder()
                                                  .network(network)
@@ -2213,6 +2320,27 @@ TEST(Convolution1dApi, RaggedChannelMixingCausalAndSameTrainOnTheGemmAndFold) {
             gradientStream.synchronize();
             stream.synchronize();
 
+            const Impl::CustomLayer::StampedPlansForDiagnostics plans = physicalConv->stampedPlansForDiagnostics();
+            ASSERT_NE(plans.forward, nullptr);
+            ASSERT_NE(plans.backward, nullptr);
+            EXPECT_EQ(stageDetail(*plans.forward, "DirectConv1d"), activation.engine);
+            EXPECT_EQ(stageDetail(*plans.backward, "DirectConv1dBackward"), activation.engine);
+            // The pre-activation is stored where a stage reads it: for Swish and GELU on the GEMMs.
+            const string name = activation.name;
+            const bool derivativeNeedsZ = name.rfind("default", 0) == 0 || name.rfind("gelu", 0) == 0;
+            bool storesPreactivation = false;
+            {
+                const vector<string> kinds = plans.forward->stageKindNames();
+                const vector<Impl::StageIoDiagnostic> io = plans.forward->stageIoDiagnostics();
+                for (size_t i = 0; i < kinds.size() && i < io.size(); ++i) {
+                    if (kinds[i] != "DirectConv1d")
+                        continue;
+                    for (const Impl::StageTensorDiagnostic &written : io[i].writes)
+                        storesPreactivation = storesPreactivation || written.role == "preactivation";
+                }
+            }
+            EXPECT_EQ(storesPreactivation, derivativeNeedsZ && string(activation.engine) == Impl::kRaggedMixOnGemms);
+
             constexpr float tf32 = 2e-3f;  // operands rounded to 10 bits, with room
             const vector<float> dx = readCpuFp32(copyToCpu(physicalConv->getErrorOutputs()[0].value(), stream));
             ASSERT_GE(dx.size(), expected.dx.size());
@@ -2288,7 +2416,7 @@ TEST(Convolution1dApi, EveryEngineInitializesItsFilterWithAConvolutionsFans) {
     const vector<Case> cases = {
         {"dense depthwise, direct kernel", false, 64, 64, 64, 3, true, false},
         {"dense depthwise, wider than 64 taps", false, 64, 64, 64, 70, true, false},
-        {"dense small groups, cuDNN", false, 32, 32, 8, 3, false, false},
+        {"dense small groups, the N-d kernels or cuDNN", false, 32, 32, 8, 3, false, false},
         {"dense channel mixing, cuDNN", false, 32, 48, 1, 3, false, false},
         {"ragged depthwise, direct kernel", true, 64, 64, 64, 3, true, false},
         {"ragged channel mixing, GEMM and fold", true, 32, 48, 1, 3, false, true},

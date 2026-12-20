@@ -23,16 +23,9 @@ json Split::architectureJson() const {
     j["axis"] = axis;
     j["sizes"] = sizes;
     j["use_ragged"] = getUseRagged();
-    if (getUseRagged()) {
-        // The pieces share the input's partition.
-        j["ragged_input"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput.value());
-        json raggedOutputs = json::array();
-        for (const RaggedTensor &output : raggedFeatureOutputs)
-            raggedOutputs.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(output));
-        j["ragged_outputs"] = raggedOutputs;
-    } else {
-        j["inputs"] = json::array({featureInputs[0].architectureJson()});
-    }
+    j["inputs"] = json::array({featureInputs[0].architectureJson()});
+    // Ragged: the input and the pieces lie on the input's row partition.
+    if (getUseRagged()) SegmentedPrimitiveDetail::writeRowPartition(j, "row_partition", raggedFeatureInput.value());
     json outputs = json::array();
     for (const Tensor &output : featureOutputs) outputs.push_back(output.architectureJson());
     j["outputs"] = outputs;
@@ -54,21 +47,15 @@ void Split::deserialize(const json &j, Network *network) {
         throw runtime_error("Split artifact needs one output per size, two or more.");
 
     // A ragged input's values carry the packed values dimension first, so the values axis is one further on.
-    Tensor input;
-    const json *raggedOutputs = nullptr;
+    const json &inputs = j.at("inputs");
+    if (!inputs.is_array() || inputs.size() != 1) throw runtime_error("Split artifact needs one input.");
+    const Tensor input = SegmentedPrimitiveDetail::readGraphTensor(inputs.at(0), network, "Split");
     if (ragged) {
-        raggedOutputs = &j.at("ragged_outputs");
-        if (j.contains("inputs") || !raggedOutputs->is_array() || raggedOutputs->size() != split.sizes.size())
-            throw runtime_error("Split ragged artifact needs a ragged input and one ragged output per size.");
-        split.raggedFeatureInput = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_input"), network, "Split");
-        input = split.raggedFeatureInput->getValues();
-        split.featureInputs = {input, split.raggedFeatureInput->getRowPartitionToken()};
+        const Tensor token = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "Split");
+        split.raggedFeatureInput = SegmentedPrimitiveDetail::onRowPartition(input, token, "Split");
+        split.featureInputs = {input, token};
     } else {
-        const json &inputs = j.at("inputs");
-        if (j.contains("ragged_input") || j.contains("ragged_outputs") || !inputs.is_array() || inputs.size() != 1)
-            throw runtime_error("Split artifact needs one input.");
-        input = network->getApiTensorByOriginalId(inputs.at(0).at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(inputs.at(0), input, "Split");
+        SegmentedPrimitiveDetail::requireNoRowPartition(j, {"row_partition"}, "Split");
         split.featureInputs.push_back(input);
     }
     const vector<uint64_t> dimensions = input.getDimensions();
@@ -78,10 +65,8 @@ void Split::deserialize(const json &j, Network *network) {
     // Each piece is the input's dimensions with its size on the axis; its type is its own.
     uint64_t total = 0;
     for (size_t i = 0; i < split.sizes.size(); ++i) {
-        const Tensor piece =
-            ragged ? SegmentedPrimitiveDetail::reconstructPreservedOutputValues(outputs.at(i), raggedOutputs->at(i),
-                                                                                split.raggedFeatureInput.value(), "Split")
-                   : Tensor::deserialize(outputs.at(i));
+        // A ragged piece keeps the input's partition: the same M, which the dimensions check below holds it to.
+        const Tensor piece = SegmentedPrimitiveDetail::readOwnedTensor(outputs.at(i), "Split");
         vector<uint64_t> expected = dimensions;
         expected[valuesAxis] = split.sizes[i];
         if (split.sizes[i] == 0 || piece.getDimensions() != expected)

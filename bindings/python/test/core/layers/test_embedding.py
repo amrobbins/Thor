@@ -63,7 +63,10 @@ def test_ragged_embedding_preserves_partition_and_architecture_metadata():
     embedding_arch = next(layer for layer in architecture["layers"] if layer["layer_type"] == "embedding")
     assert embedding_arch["version"] == "1.0.0"
     assert embedding_arch["use_ragged"] is True
-    assert embedding_arch["ragged_inputs"][0]["offsets"]["id"] == embedding_arch["ragged_outputs"][0]["offsets"]["id"]
+    # Each tensor once; the application's row partition once, named by index.
+    assert "ragged_inputs" not in embedding_arch and "ragged_outputs" not in embedding_arch
+    assert [p["id"] for p in embedding_arch["row_partitions"]] == [tokens.row_partition_token.get_id()]
+    assert embedding_arch["application_row_partitions"] == [0]
 
 
 @pytest.mark.cuda

@@ -54,20 +54,12 @@ void validateRaggedCategoricalPair(const RaggedTensor& predictions,
 }  // namespace
 
 json CategoricalAccuracy::architectureJson() const {
-    if (!getUseRagged()) {
-        json j = Metric::architectureJson();
-        j["label_type"] = labelType;
-        return j;
-    }
-    THOR_THROW_IF_FALSE(raggedLabels.has_value());
-    return json{{"factory", Layer::Factory::Metric.value()},
-                {"version", getLayerVersion()},
-                {"layer_type", "categorical_accuracy"},
-                {"aggregation", getAggregation()},
-                {"label_type", labelType},
-                {"ragged_predictions", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictions)},
-                {"ragged_labels", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabels)},
-                {"metric", metricTensor.architectureJson()}};
+    // Ragged: the predictions and the labels lie on the predictions' row partition.
+    json j = Metric::architectureJson();
+    j["label_type"] = labelType;
+    THOR_THROW_IF_FALSE(!getUseRagged() || raggedLabels.has_value());
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictions);
+    return j;
 }
 
 void CategoricalAccuracy::deserialize(const json& j, Network* network) {
@@ -79,17 +71,14 @@ void CategoricalAccuracy::deserialize(const json& j, Network* network) {
     const LabelType restoredLabelType = j.at("label_type").get<LabelType>();
     CategoricalAccuracy metric;
     metric.labelType = restoredLabelType;
-    const bool hasRaggedPredictions = j.contains("ragged_predictions");
-    const bool hasRaggedLabels = j.contains("ragged_labels");
-    if (hasRaggedPredictions != hasRaggedLabels)
-        throw runtime_error("Serialized CategoricalAccuracy ragged predictions and labels must both be present.");
+    const std::optional<Tensor> partition =
+        SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "CategoricalAccuracy");
+    const bool hasRaggedPredictions = partition.has_value();
     if (hasRaggedPredictions) {
-        if (j.contains("predictions") || j.contains("labels"))
-            throw runtime_error("Serialized CategoricalAccuracy cannot mix dense and ragged inputs.");
-        RaggedTensor predictions =
-            SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "CategoricalAccuracy");
-        RaggedTensor labels =
-            SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "CategoricalAccuracy");
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+            j.at("predictions"), *partition, network, "CategoricalAccuracy");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+            j.at("labels"), *partition, network, "CategoricalAccuracy");
         validateRaggedCategoricalPair(predictions, labels, restoredLabelType);
         metric.raggedPredictions = predictions;
         metric.raggedLabels = labels;

@@ -43,10 +43,13 @@ def _build_network(name: str) -> thor.Network:
     # Exercise the generic ragged CustomLayer path used by the product forecaster's
     # robust historical GLM statistics. Keeping log1p/negate/expm1/negate in one
     # Expression lets EquationCompiler fuse the complete pointwise transform.
-    def build_activity(context: thor.layers.CustomLayerBuildContext):
-        x = context.input("feature_input")
-        logged = thor.physical.Expression.log1p(x)
-        return {"feature_output": -thor.physical.Expression.expm1(-logged)}
+    def build_activity(context: thor.layers.CustomLayerRaggedBuildContext):
+        x = context.ragged("feature_input")
+        return {
+            "feature_output": x.map_values(
+                lambda values: -thor.physical.Expression.expm1(-thor.physical.Expression.log1p(values))
+            )
+        }
 
     activity = thor.layers.CustomLayer(network=network, inputs=relu, build=build_activity)["feature_output"]
     lengths = thor.layers.RaggedRowLengths(network, history).get_feature_output()

@@ -8,11 +8,13 @@
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+#include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasMatrixMultiply.h"
 #include "Utilities/TensorOperations/Copy/StridedCopy.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
 
-#include <cudnn_frontend.h>
+#include "Utilities/Common/CudnnFrontendInclude.h"
 
 #include <algorithm>
 #ifdef THOR_DEBUG
@@ -224,6 +226,18 @@ uint64_t logicalTensorBytesForActiveElements(uint64_t active_elements, const Ten
 
 void StampedEquation::run() { runOn(stream); }
 
+std::vector<std::shared_ptr<StampedEquation>> StampedEquation::groupLaunches() const {
+    std::vector<std::shared_ptr<StampedEquation>> launches;
+    for (const CompiledEquation::GroupLaunch& launch : compiledEquation->group_launches) {
+        std::vector<Tensor> group_outputs;
+        for (uint32_t output_idx : launch.output_indices) {
+            group_outputs.push_back(outputs.at(output_idx));
+        }
+        launches.push_back(std::make_shared<StampedEquation>(launch.equation, inputNames, inputs, group_outputs, stream));
+    }
+    return launches;
+}
+
 void StampedEquation::runOn(Stream& run_stream) const {
     if (!compiledEquation) {
         throw std::runtime_error("StampedEquation::runOn called with null compiled equation.");
@@ -388,18 +402,18 @@ Tensor StampedExecutionPlan::retainedForwardValue(const std::vector<uint8_t>& co
     throw std::runtime_error("Conditional retained-forward path contains an invalid child selector.");
 }
 
-Tensor StampedExecutionPlan::retainedForwardEpilogueAux(const std::vector<uint8_t>& conditional_branch_path,
+Tensor StampedExecutionPlan::retainedForwardPreactivation(const std::vector<uint8_t>& conditional_branch_path,
                                                         uint32_t logical_node_index) const {
     if (conditional_branch_path.empty()) {
-        return retainedForwardEpilogueAux(logical_node_index);
+        return retainedForwardPreactivation(logical_node_index);
     }
     const StampedConditional& conditional = retainedStateConditional(*this, steps);
     std::vector<uint8_t> remaining(conditional_branch_path.begin() + 1, conditional_branch_path.end());
     if (conditional_branch_path.front() == 0) {
-        return conditional.thenPlan().retainedForwardEpilogueAux(remaining, logical_node_index);
+        return conditional.thenPlan().retainedForwardPreactivation(remaining, logical_node_index);
     }
     if (conditional_branch_path.front() == 1) {
-        return conditional.elsePlan().retainedForwardEpilogueAux(remaining, logical_node_index);
+        return conditional.elsePlan().retainedForwardPreactivation(remaining, logical_node_index);
     }
     throw std::runtime_error("Conditional retained-forward path contains an invalid child selector.");
 }
@@ -535,6 +549,59 @@ void StampedExecutionPlan::linkReduceMinMaxBackwardWinnersFrom(const StampedExec
     }
 }
 
+void StampedExecutionPlan::linkDirectConv1dKeptPreactivationsFrom(const StampedExecutionPlan& forward_plan) {
+    std::vector<StampedDirectConv1d*> keeping;
+    for (const StampedExecutionStage& forward_stage : forward_plan.steps) {
+        StampedDirectConv1d* const forward = forward_stage.stageAs<StampedDirectConv1d>();
+        if (forward != nullptr && forward->getPreactivationTensor().has_value()) {
+            keeping.push_back(forward);
+        }
+    }
+    // Most pairs have none: skip the stage diagnostics then (stamp time).
+    if (keeping.empty()) {
+        return;
+    }
+    const std::vector<StageIoDiagnostic> backward_io = stageIoDiagnostics();
+    for (StampedDirectConv1d* const forward : keeping) {
+        const Tensor kept = forward->getPreactivationTensor().value();
+        const uintptr_t kept_begin = reinterpret_cast<uintptr_t>(kept.getMemPtr<void>());
+        const uintptr_t kept_end = kept_begin + std::max<uint64_t>(kept.getArraySizeInBytes(), 1);
+        bool given = false;
+        bool read = false;
+        for (size_t b = 0; b < steps.size(); ++b) {
+            if (steps[b].stageAs<StampedConditional>() != nullptr) {
+                given = true;
+                read = true;
+                continue;
+            }
+            const StampedDirectConv1dBackward* const backward = steps[b].stageAs<StampedDirectConv1dBackward>();
+            if (backward != nullptr && backward->derivativeAt().has_value() && backward->derivativeAt().value() == kept) {
+                given = true;
+                read = read || backward->readsDerivativeAt();
+                continue;
+            }
+            if (b >= backward_io.size()) {
+                continue;
+            }
+            for (const StageTensorDiagnostic& tensor : backward_io[b].reads) {
+                // A strided read's reach is not its logical bytes: it may be of this tensor.
+                const uintptr_t tensor_end = tensor.address + std::max<uint64_t>(tensor.bytes, 1);
+                if (!tensor.strides_elements.empty() || (tensor.address < kept_end && kept_begin < tensor_end)) {
+                    given = true;
+                    read = true;
+                }
+            }
+        }
+        if (given) {
+            forward->linkPreactivationReaders(read);
+        } else {
+            // This plan says nothing of the tensor: the stage stays as it stands, and its kernels are compiled now,
+            // with the plan's others, not at its first run.
+            forward->prepareKernels();
+        }
+    }
+}
+
 std::vector<std::pair<bool, bool>> StampedExecutionPlan::reduceMinMaxBackwardRoutes() const {
     std::vector<std::pair<bool, bool>> routes;
     for (const StampedExecutionStage& stage : steps) {
@@ -544,6 +611,89 @@ std::vector<std::pair<bool, bool>> StampedExecutionPlan::reduceMinMaxBackwardRou
         }
     }
     return routes;
+}
+
+void StampedExecutionPlan::linkPackedTailSanitizationsFrom(const StampedExecutionPlan& forward_plan) {
+    auto hasSanitize = [](const std::vector<StampedExecutionStage>& stages) {
+        return std::any_of(stages.begin(), stages.end(), [](const StampedExecutionStage& stage) {
+            return stage.stageAs<StampedSanitizePackedTail>() != nullptr;
+        });
+    };
+    // Most pairs have none: skip the stage diagnostics then (stamp time).
+    if (!hasSanitize(steps) || !hasSanitize(forward_plan.steps)) {
+        return;
+    }
+    auto overlaps = [](const StageTensorDiagnostic& written, const StageTensorDiagnostic& tensor) {
+        if (!written.strides_elements.empty()) {
+            return true;  // a strided write's reach is not its logical bytes: assume it may touch the tensor
+        }
+        const uintptr_t written_end = written.address + std::max<uint64_t>(written.bytes, 1);
+        const uintptr_t tensor_end = tensor.address + std::max<uint64_t>(tensor.bytes, 1);
+        return written.address < tensor_end && tensor.address < written_end;
+    };
+    auto writesTo = [&](const StageIoDiagnostic& io, const StageTensorDiagnostic& tensor) {
+        return std::any_of(io.writes.begin(), io.writes.end(), [&](const StageTensorDiagnostic& w) { return overlaps(w, tensor); });
+    };
+    auto sanitizedTensor = [](const StampedSanitizePackedTail& sanitize) -> std::optional<StageTensorDiagnostic> {
+        const StageIoDiagnostic io = sanitize.ioDiagnostic();
+        if (io.writes.empty()) {
+            return std::nullopt;
+        }
+        return io.writes.front();
+    };
+
+    const std::vector<StageIoDiagnostic> forward_io = forward_plan.stageIoDiagnostics();
+    const std::vector<StageIoDiagnostic> forward_copies = forward_plan.outputCopyIoDiagnostics();
+    // The forward's sanitizes whose zeroed tail stands at the forward's end.
+    std::vector<const StampedSanitizePackedTail*> standing;
+    for (size_t f = 0; f < forward_plan.steps.size(); ++f) {
+        const StampedSanitizePackedTail* const forward = forward_plan.steps[f].stageAs<StampedSanitizePackedTail>();
+        if (forward == nullptr || forward->doneByForward()) {
+            continue;
+        }
+        const std::optional<StageTensorDiagnostic> tensor = sanitizedTensor(*forward);
+        if (!tensor.has_value()) {
+            continue;
+        }
+        bool rewritten = false;
+        for (size_t later = f + 1; later < forward_io.size() && !rewritten; ++later) {
+            rewritten = forward_plan.steps[later].stageAs<StampedConditional>() != nullptr || writesTo(forward_io[later], tensor.value());
+        }
+        for (const StageIoDiagnostic& copy : forward_copies) {
+            rewritten = rewritten || writesTo(copy, tensor.value());
+        }
+        if (!rewritten) {
+            standing.push_back(forward);
+        }
+    }
+    if (standing.empty()) {
+        return;
+    }
+
+    const std::vector<StageIoDiagnostic> backward_io = stageIoDiagnostics();
+    for (size_t b = 0; b < steps.size(); ++b) {
+        StampedSanitizePackedTail* const backward = steps[b].stageAs<StampedSanitizePackedTail>();
+        if (backward == nullptr || backward->doneByForward()) {
+            continue;
+        }
+        const bool same_as_forward = std::any_of(standing.begin(), standing.end(), [&](const StampedSanitizePackedTail* forward) {
+            return backward->sanitizesSameAs(*forward);
+        });
+        if (!same_as_forward) {
+            continue;
+        }
+        const std::optional<StageTensorDiagnostic> tensor = sanitizedTensor(*backward);
+        if (!tensor.has_value()) {
+            continue;
+        }
+        bool written_before = false;
+        for (size_t earlier = 0; earlier < b && !written_before; ++earlier) {
+            written_before = steps[earlier].stageAs<StampedConditional>() != nullptr || writesTo(backward_io[earlier], tensor.value());
+        }
+        if (!written_before) {
+            backward->markDoneByForward();
+        }
+    }
 }
 
 void StampedExecutionPlan::linkRmsNormBackwardStatesFrom(const StampedExecutionPlan& forward_plan) {
@@ -603,6 +753,77 @@ std::unordered_set<std::string> StampedExecutionPlan::runtimeScalarNames() const
 void StampedExecutionPlan::materializeOutputsOn(Stream& run_stream) const {
     for (const StampedOutputMaterialization& materialization : output_materializations)
         launchCopyToDense(materialization.plan, materialization.source, materialization.destination, run_stream);
+}
+
+std::vector<StageIoDiagnostic> StampedExecutionPlan::stageIoDiagnostics() const {
+    std::vector<StageIoDiagnostic> out;
+    out.reserve(steps.size());
+    for (const StampedExecutionStage& step : steps)
+        out.push_back(step.stage->ioDiagnostic());
+    return out;
+}
+
+std::vector<StageIoDiagnostic> StampedExecutionPlan::outputCopyIoDiagnostics() const {
+    std::vector<StageIoDiagnostic> out;
+    out.reserve(output_materializations.size());
+    for (const StampedOutputMaterialization& materialization : output_materializations) {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = std::string("output copy") + (materialization.reason[0] != '\0' ? std::string(" (") + materialization.reason + ")" : "");
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("source", materialization.source));
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("destination", materialization.destination));
+        out.push_back(std::move(diagnostic));
+    }
+    return out;
+}
+
+void StampedExecutionPlan::runOutputCopiesForDiagnostics(Stream& run_stream) const {
+    if (uses_stream_plan_temporaries && run_stream != stream) {
+        throw std::runtime_error(
+            "StampedExecutionPlan::runOutputCopiesForDiagnostics: this plan runs only on its stamping stream.");
+    }
+    materializeOutputsOn(run_stream);
+}
+
+StageIoDiagnostic StampedEquation::ioDiagnostic() const {
+    StageIoDiagnostic diagnostic;
+    const CompiledEquation& compiled = *compiledEquation;
+    diagnostic.executable = compiled.kernel != nullptr ? reinterpret_cast<uintptr_t>(compiled.kernel)
+                                                       : reinterpret_cast<uintptr_t>(compiledEquation.get());
+    std::string launch;
+    switch (compiled.launch_kind) {
+        case CompiledEquation::LaunchKind::Flat:
+            launch = "flat";
+            break;
+        case CompiledEquation::LaunchKind::BroadcastSingle:
+            launch = "broadcast";
+            break;
+        case CompiledEquation::LaunchKind::BroadcastGrouped:
+            launch = "broadcast groups " + std::to_string(compiled.num_broadcast_groups);
+            break;
+        case CompiledEquation::LaunchKind::FusedTiledTranspose:
+            launch = "tiled transpose";
+            break;
+    }
+    diagnostic.detail = compiled.kernel_name + " (" + launch + ", " + std::to_string(compiled.elements_per_thread) +
+                        " per thread" +
+                        (compiled.group_launches.empty() ? std::string()
+                                                         : ", " + std::to_string(compiled.group_launches.size()) +
+                                                               " group launches") +
+                        ")";
+    for (size_t input_index = 0; input_index < inputs.size(); ++input_index) {
+        const std::string name = input_index < inputNames.size() ? inputNames[input_index] : "input" + std::to_string(input_index);
+        const RuntimeInputValue& input = inputs[input_index];
+        if (const Tensor* tensor = std::get_if<Tensor>(&input)) {
+            diagnostic.reads.push_back(detail::stageTensorDiagnostic(name, *tensor));
+        } else if (const StridedSpan* span = std::get_if<StridedSpan>(&input)) {
+            diagnostic.reads.push_back(detail::stageTensorDiagnostic(name, *span));
+        } else if (const TensorScalarBinding* binding = std::get_if<TensorScalarBinding>(&input)) {
+            diagnostic.reads.push_back(detail::stageTensorDiagnostic(name, binding->buffer));
+        }
+    }
+    for (size_t output_index = 0; output_index < outputs.size(); ++output_index)
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("output" + std::to_string(output_index), outputs[output_index]));
+    return diagnostic;
 }
 
 detail::StampedExecutionSchedule detail::buildStampedExecutionSchedule(const std::vector<StampedExecutionStage>& steps,
@@ -751,6 +972,31 @@ void StampedExecutionPlan::runOn(Stream& run_stream, const std::unordered_map<st
         throw std::runtime_error(
             "StampedExecutionPlan whose temporaries live in its stamping stream's plan-temporary arena must run on that "
             "stream: plans on other streams could overwrite them while it runs.");
+    }
+    // THOR_RAGGED_POISON_TAILS: before the stages, on the run stream (stages on helper lanes start after the caller
+    // stream's ready event, which is recorded later on it).
+    for (const Tensor& poisoned : poisoned_before_run) {
+        Tensor target = poisoned;
+        target.memsetAsync(run_stream, static_cast<int8_t>(-1));
+    }
+    for (const PoisonedRaggedTail& tail : poisoned_tails_before_run) {
+        std::optional<uint64_t> active_values;
+        try {
+            active_values = RowPartitionRuntime::fromHostStateCarrier(tail.row_partition_offsets, tail.batch_size, tail.max_values)
+                                .getHostActiveValueCountIfAvailable();
+        } catch (const std::exception&) {
+            active_values.reset();  // a checking tool: no published partition, nothing to fill
+        }
+        const uint64_t elements = tail.tensor.getTotalNumElements();
+        if (!active_values.has_value() || active_values.value() >= tail.max_values || elements % tail.max_values != 0) {
+            continue;
+        }
+        const uint64_t elements_per_value = elements / tail.max_values;
+        Tensor target = tail.tensor;
+        target.memsetElementsAsync(run_stream,
+                                   static_cast<int8_t>(-1),
+                                   active_values.value() * elements_per_value,
+                                   (tail.max_values - active_values.value()) * elements_per_value);
     }
     if (steps.empty()) {
         materializeOutputsOn(run_stream);

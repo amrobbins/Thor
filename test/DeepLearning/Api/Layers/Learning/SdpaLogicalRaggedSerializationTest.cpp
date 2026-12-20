@@ -49,19 +49,16 @@ TEST(SdpaLogicalRaggedSerialization, VersionedSemanticQKvReferencesRoundTripWith
     ASSERT_EQ(f.arch.at("version"), "1.0.0");
     EXPECT_FALSE(f.arch.contains("batch_size"));
     EXPECT_FALSE(f.arch.contains("max_total_values"));
-    const auto& qr = f.arch.at("query_ragged_input");
-    const auto& kr = f.arch.at("key_ragged_input");
-    const auto& vr = f.arch.at("value_ragged_input");
-    for (const json* ref : {&qr, &kr, &vr}) {
-        ASSERT_FALSE(ref->contains("geometry_mode"));
-        EXPECT_FALSE(ref->contains("batch_size"));
-        EXPECT_FALSE(ref->contains("max_total_values"));
-        EXPECT_EQ(ref->at("offsets").at("dimensions"), json::array({1}));
-    }
-    EXPECT_EQ(qr.at("max_values_per_row"), 3);
-    EXPECT_EQ(kr.at("max_values_per_row"), 7);
-    EXPECT_EQ(kr.at("offsets").at("id"), vr.at("offsets").at("id"));
-    EXPECT_NE(qr.at("offsets").at("id"), kr.at("offsets").at("id"));
+    // Each tensor once; the query's and the key/value's row partitions once each, named by index. M is each side's
+    // values' leading extent.
+    for (const char* key : {"query_ragged_input", "key_ragged_input", "value_ragged_input"})
+        EXPECT_FALSE(f.arch.contains(key)) << key;
+    EXPECT_EQ(f.arch.at("row_partitions"),
+              json::array({f.q.getRowPartitionToken().architectureJson(), f.kv.getRowPartitionToken().architectureJson()}));
+    EXPECT_EQ(f.arch.at("query_row_partition"), 0);
+    EXPECT_EQ(f.arch.at("key_value_row_partition"), 1);
+    EXPECT_EQ(f.arch.at("query_input").at("dimensions").at(0), 3);
+    EXPECT_EQ(f.arch.at("key_input").at("dimensions").at(0), 7);
 
     auto restored = restore(f.network, f.arch);
     ASSERT_NE(restored, nullptr);
@@ -90,6 +87,12 @@ TEST(SdpaLogicalRaggedSerialization, SelfAttentionAndMixedDenseGeometryRoundTrip
                  .keyInput(kv).valueInput(kv).build()}) {
         const json arch = layer.architectureJson();
         ASSERT_EQ(arch.at("version"), "1.0.0");
+        // Self-attention's one partition is written once; a mixed layer writes its one ragged side's.
+        EXPECT_EQ(arch.at("row_partitions").size(), 1u);
+        if (layer.getQueryIsRagged() && layer.getKeyValueIsRagged()) {
+            EXPECT_EQ(arch.at("query_row_partition"), 0);
+            EXPECT_EQ(arch.at("key_value_row_partition"), 0);
+        }
         auto loaded = restore(network, arch);
         ASSERT_NE(loaded, nullptr);
         EXPECT_EQ(loaded->getOutput("output").getDimensions(), layer.getOutput("output").getDimensions());
@@ -108,10 +111,10 @@ TEST(SdpaLogicalRaggedSerialization, RejectsTamperedTensorIdentityDtypeAndDimens
     bad["query_input"]["dimensions"] = std::vector<uint64_t>{99, 4, 32};
     expectBad(f, bad);
     bad = f.arch;
-    bad["query_ragged_input"]["values"]["data_type"] = DataType::BF16;
+    bad["query_input"]["data_type"] = DataType::BF16;
     expectBad(f, bad);
     bad = f.arch;
-    bad["query_ragged_input"]["offsets"]["id"] = f.kv.getRowPartitionToken().getId();
+    bad["row_partitions"][0]["id"] = f.kv.getRowPartitionToken().getId();
     expectBad(f, bad);
     bad = f.arch;
     bad["output"]["dimensions"] = std::vector<uint64_t>{7, 4, 32};
@@ -124,16 +127,16 @@ TEST(SdpaLogicalRaggedSerialization, RejectsTamperedTensorIdentityDtypeAndDimens
 TEST(SdpaLogicalRaggedSerialization, RejectsMismatchedSemanticAndCanonicalKvMetadata) {
     CrossFixture f;
     auto bad = f.arch;
-    bad["query_ragged_input"]["max_values_per_row"] = 4;
+    bad["output"]["dimensions"] = std::vector<uint64_t>{4, 4, 32};  // not the query's M
     expectBad(f, bad);
     bad = f.arch;
-    bad["value_ragged_input"]["offsets"]["id"] = f.q.getRowPartitionToken().getId();
+    bad["key_value_row_partition"] = 0;  // the key/value partition then goes unused
     expectBad(f, bad);
     bad = f.arch;
-    bad["key_ragged_input"]["offsets"]["dimensions"] = std::vector<uint64_t>{8};
+    bad["row_partitions"][1]["dimensions"] = std::vector<uint64_t>{8};
     expectBad(f, bad);
     bad = f.arch;
-    bad["query_ragged_input"].erase("offsets");
+    bad.erase("query_row_partition");
     expectBad(f, bad);
 }
 
@@ -143,13 +146,13 @@ TEST(SdpaLogicalRaggedSerialization, RejectsCanonicalRuntimeCapacityAndMalformed
     bad["batch_size"] = 7;
     expectBad(f, bad);
     bad = f.arch;
-    bad["query_ragged_input"]["max_total_values"] = 21;
+    bad["row_partitions"][0]["max_total_values"] = 21;
     expectBad(f, bad);
     bad = f.arch;
-    bad["key_ragged_input"]["batch_size"] = 2;
+    bad["row_partitions"][1]["batch_size"] = 2;
     expectBad(f, bad);
     bad = f.arch;
-    bad["query_ragged_input"]["layer_ragged_reference_version"] = "9.9.9";
+    bad["query_row_partition"] = -1;
     expectBad(f, bad);
     bad = f.arch;
     bad["version"] = "2.2.0";

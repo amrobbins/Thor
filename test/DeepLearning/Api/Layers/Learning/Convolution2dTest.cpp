@@ -1,4 +1,8 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
+#include "DeepLearning/Api/Layers/Activations/Gelu.h"
+#include "DeepLearning/Api/Layers/Activations/Relu.h"
+#include "Utilities/Expression/ConvNdLayerContest.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
@@ -15,6 +19,7 @@
 #include "cuda_fp16.h"
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -581,7 +586,7 @@ TEST(Convolution2dApi, PlacedSaveLoadRoundTripRestoresBf16FilterBytesAndExecutio
     filesystem::remove_all(archiveDir);
 }
 
-TEST(Convolution2dApi, DefaultsToNoPaddingGeluActivationAndCanDisableActivation) {
+TEST(Convolution2dApi, DefaultsToNoPaddingSwishActivationAndCanDisableActivation) {
     Api::Network defaultNetwork("conv2dDefaults");
     Api::NetworkInput defaultInput =
         Api::NetworkInput::Builder().network(defaultNetwork).name("input").dimensions({8, 10, 3}).dataType(DataType::FP16).build();
@@ -598,7 +603,7 @@ TEST(Convolution2dApi, DefaultsToNoPaddingGeluActivationAndCanDisableActivation)
     const json defaultJson = defaultConv.architectureJson();
     ASSERT_TRUE(defaultJson.contains("activation"));
     ASSERT_FALSE(defaultJson.at("activation").is_null());
-    EXPECT_EQ(defaultJson.at("activation").at("layer_type").get<string>(), "gelu");
+    EXPECT_EQ(defaultJson.at("activation").at("layer_type").get<string>(), "swish");
     EXPECT_EQ(defaultConv.getPaddingMode(), Api::ConvolutionPaddingMode::VALID);
     EXPECT_EQ(defaultJson.at("padding_mode").get<string>(), "valid");
     EXPECT_EQ(defaultJson.at("padding_top").get<uint32_t>(), 0u);
@@ -1556,4 +1561,359 @@ TEST(Convolution2dApi, SameUpperSaveLoadRoundTripPreservesSemanticModeAndResolve
         throw;
     }
     filesystem::remove_all(archiveDir);
+}
+
+// Rule: depthwise convolutions whose forward and gradients the direct kernels hold run on them; the others they cover
+// (groups of several channels) run on the faster of them and cuDNN, timed when the layer is placed; every other is
+// cuDNN's. By the measuring switch the direct kernels run every layer they cover, or none.
+TEST(Convolution2dApi, DepthwiseConvolutionsTakeTheDirectKernel) {
+    const auto layer = [](DataType dtype, uint32_t channels, uint32_t outputs, uint32_t groups, uint32_t filter, auto configure) {
+        Api::Network network("conv2d_direct_rule");
+        Api::NetworkInput input =
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({16, 17, channels}).dataType(dtype).build();
+        Api::Convolution2d::Builder builder;
+        builder.network(network)
+            .featureInput(input.getFeatureOutput().value())
+            .numOutputChannels(outputs)
+            .filterHeight(filter)
+            .filterWidth(filter)
+            .groups(groups)
+            .hasBias(true);
+        configure(builder);
+        return builder.build();
+    };
+    const auto direct = [&](DataType dtype, uint32_t channels, uint32_t outputs, uint32_t groups, uint32_t filter, auto configure) {
+        return layer(dtype, channels, outputs, groups, filter, configure).usesDirectKernel();
+    };
+    const auto contested = [&](DataType dtype, uint32_t channels, uint32_t outputs, uint32_t groups, uint32_t filter, auto configure) {
+        return layer(dtype, channels, outputs, groups, filter, configure).contestsDirectKernel();
+    };
+    const auto same = [](Api::Convolution2d::Builder& b) { b.samePadding(); };
+    const auto strided = [](Api::Convolution2d::Builder& b) { b.samePadding().verticalStride(2).horizontalStride(2); };
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, same));  // Swish, the default
+    EXPECT_TRUE(direct(DataType::FP16, 8, 8, 8, 3, same));
+    EXPECT_TRUE(direct(DataType::FP32, 8, 8, 8, 3, same));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.samePadding().noActivation(); }));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.samePadding().activation(Api::Gelu::Builder().build()); }));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.samePadding().activation(Api::Relu::Builder().build()); }));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.samePadding().noActivation().epilogue(Api::Convolution2d::epilogueInput().relu()); }));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.samePadding().verticalStride(2).horizontalStride(2); }));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.samePadding().dilation(2); }));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.validPadding(); }));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 5, [](auto& b) { b.samePadding().verticalStride(2).horizontalStride(2); }));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 7, same));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 9, same));
+    EXPECT_TRUE(direct(DataType::BF16, 1, 1, 1, 1, [](auto& b) { b.validPadding(); }));  // one channel: depthwise too
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 11, same));  // in two window kernels, its gradient in parts too
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 11, [](auto& b) { b.samePadding().verticalStride(2).horizontalStride(2); }));
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.padding(3, 1, 1, 1); }));  // zeros past the filter's reach
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 4, 3, same));    // 2 in, 2 out a group
+    EXPECT_FALSE(direct(DataType::BF16, 8, 16, 8, 3, same));   // a depth multiplier: 1 in, 2 out
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 1, 3, same));    // channel mixing
+    // Batch normalization before it: the layer stamped is an inner convolution of the same configuration.
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, [](auto& b) { b.samePadding().batchNormalization(); }));
+
+    // Not depthwise and covered: the faster of the two when the layer is placed. Groups of up to 16 input channels (a
+    // dense convolution of that few among them) and of up to 16 output channels, at any stride: past that the input's
+    // gradient has no kernel.
+    EXPECT_TRUE(contested(DataType::BF16, 8, 8, 4, 3, same));
+    EXPECT_TRUE(contested(DataType::FP32, 8, 8, 4, 3, same));
+    EXPECT_TRUE(contested(DataType::BF16, 8, 16, 8, 3, same));
+    EXPECT_TRUE(contested(DataType::BF16, 8, 8, 1, 3, same));
+    EXPECT_TRUE(contested(DataType::BF16, 32, 32, 2, 3, strided));  // 16 a group
+    EXPECT_TRUE(contested(DataType::BF16, 8, 8, 2, 5, same));       // 5 x 5 at 4 a group
+    EXPECT_FALSE(contested(DataType::BF16, 8, 8, 8, 3, same));      // depthwise: the direct kernels'
+    EXPECT_FALSE(contested(DataType::BF16, 64, 64, 2, 3, same));    // 32 a group: cuDNN's
+    EXPECT_FALSE(direct(DataType::BF16, 64, 64, 2, 3, same));
+    EXPECT_FALSE(contested(DataType::BF16, 3, 32, 1, 3, strided));  // a stem: its input's gradient has no kernel
+    EXPECT_FALSE(contested(DataType::BF16, 3, 32, 1, 3, same));     // at a stride or not
+    EXPECT_TRUE(contested(DataType::BF16, 3, 16, 1, 3, same));      // 16 outputs a group
+    EXPECT_FALSE(contested(DataType::BF16, 8, 8, 4, 3, [](auto& b) { b.padding(3, 1, 1, 1); }));
+
+    // The measuring switch sends every layer to cuDNN (THOR_DIRECT_CONVND_LAYERS=cudnn), and back.
+    Impl::setConvNdLayerKernelsForTests(Impl::ConvNdLayerKernels::CUDNN);
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 8, 3, same));
+    EXPECT_FALSE(contested(DataType::BF16, 8, 8, 4, 3, same));
+    // =direct: the direct kernels wherever they cover, without a contest.
+    Impl::setConvNdLayerKernelsForTests(Impl::ConvNdLayerKernels::DIRECT);
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, same));
+    EXPECT_FALSE(contested(DataType::BF16, 8, 8, 4, 3, same));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 4, 3, same));    // 2 in, 2 out a group
+    EXPECT_TRUE(direct(DataType::FP32, 8, 8, 4, 3, same));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 16, 8, 3, same));   // a depth multiplier: 1 in, 2 out
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 1, 3, same));    // channel mixing, 8 to 8
+    EXPECT_TRUE(direct(DataType::BF16, 32, 32, 2, 3, same));  // 16 a group
+    EXPECT_TRUE(direct(DataType::BF16, 32, 32, 2, 3, strided));
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 2, 5, same));    // 5 x 5 at 4 a group, in parts
+    EXPECT_FALSE(direct(DataType::BF16, 64, 64, 2, 3, same));  // 32 a group
+    EXPECT_FALSE(direct(DataType::BF16, 32, 32, 1, 3, same));  // dense of 32
+    // A stem: its forward is covered, its input's gradient (32 outputs a group) is not.
+    EXPECT_FALSE(direct(DataType::BF16, 3, 32, 1, 3, strided));
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 4, 3, [](auto& b) { b.padding(3, 1, 1, 1); }));
+    // =mixed: cuDNN's forward with the kernels' backward wherever they cover, neither the kernels' layer nor a contest.
+    Impl::setConvNdLayerKernelsForTests(Impl::ConvNdLayerKernels::MIXED);
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 8, 3, same));
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 4, 3, same));
+    EXPECT_FALSE(contested(DataType::BF16, 8, 8, 4, 3, same));
+    // =rule is the default.
+    Impl::setConvNdLayerKernelsForTests(Impl::ConvNdLayerKernels::RULE);
+    EXPECT_TRUE(direct(DataType::BF16, 8, 8, 8, 3, same));
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 4, 3, same));
+    EXPECT_TRUE(contested(DataType::BF16, 8, 8, 4, 3, same));
+    Impl::setConvNdLayerKernelsForTests(std::nullopt);
+    EXPECT_FALSE(direct(DataType::BF16, 8, 8, 4, 3, same));
+    EXPECT_TRUE(contested(DataType::BF16, 8, 8, 4, 3, same));
+    EXPECT_EQ(Impl::parseConvNdLayerKernels(nullptr), Impl::ConvNdLayerKernels::RULE);
+    EXPECT_EQ(Impl::parseConvNdLayerKernels(""), Impl::ConvNdLayerKernels::RULE);
+    EXPECT_EQ(Impl::parseConvNdLayerKernels("rule"), Impl::ConvNdLayerKernels::RULE);
+    EXPECT_EQ(Impl::parseConvNdLayerKernels("direct"), Impl::ConvNdLayerKernels::DIRECT);
+    EXPECT_EQ(Impl::parseConvNdLayerKernels("cudnn"), Impl::ConvNdLayerKernels::CUDNN);
+    EXPECT_EQ(Impl::parseConvNdLayerKernels("mixed"), Impl::ConvNdLayerKernels::MIXED);
+    for (const char* text : {"CUDNN", "library", " direct", "1"}) {
+        SCOPED_TRACE(text);
+        EXPECT_THROW((void)Impl::parseConvNdLayerKernels(text), std::invalid_argument);
+    }
+}
+
+namespace {
+
+struct Grouped2dReference {
+    vector<float> y, dx, dw, db;
+};
+
+// A convolution of x [N, H, W, C] with the filter [K, R, S, C / groups] (depthwise: [C, R, S, 1]), a bias and ReLU, and
+// its gradients from dY, in double: an output channel k reads its group's C / groups input channels, group
+// k / (K / groups). ReLU's gradient at z == 0 is autodiff's 0.5 (the tests' values never make a tie).
+Grouped2dReference grouped2dReference(const vector<float>& x,
+                                      const vector<float>& w,
+                                      const vector<float>& b,
+                                      const vector<float>& dy,
+                                      uint64_t N,
+                                      uint64_t H,
+                                      uint64_t W,
+                                      uint64_t C,
+                                      uint64_t K,
+                                      uint64_t groups,
+                                      uint64_t R,
+                                      uint64_t S,
+                                      uint64_t stride,
+                                      uint64_t pad) {
+    const uint64_t OH = (H + 2 * pad - R) / stride + 1, OW = (W + 2 * pad - S) / stride + 1;
+    const uint64_t groupInputs = C / groups, groupOutputs = K / groups;
+    vector<double> y(N * OH * OW * K), dx(x.size(), 0.0), dw(w.size(), 0.0), db(K, 0.0);
+    for (uint64_t n = 0; n < N; ++n)
+        for (uint64_t oh = 0; oh < OH; ++oh)
+            for (uint64_t ow = 0; ow < OW; ++ow)
+                for (uint64_t k = 0; k < K; ++k) {
+                    const uint64_t firstInput = (k / groupOutputs) * groupInputs;
+                    double z = b[k];
+                    for (uint64_t r = 0; r < R; ++r)
+                        for (uint64_t s = 0; s < S; ++s) {
+                            const int64_t ih = static_cast<int64_t>(oh * stride + r) - static_cast<int64_t>(pad);
+                            const int64_t iw = static_cast<int64_t>(ow * stride + s) - static_cast<int64_t>(pad);
+                            if (ih < 0 || iw < 0 || ih >= static_cast<int64_t>(H) || iw >= static_cast<int64_t>(W))
+                                continue;
+                            for (uint64_t i = 0; i < groupInputs; ++i)
+                                z += static_cast<double>(x[((n * H + ih) * W + iw) * C + firstInput + i]) *
+                                     w[((k * R + r) * S + s) * groupInputs + i];
+                        }
+                    const uint64_t at = ((n * OH + oh) * OW + ow) * K + k;
+                    y[at] = std::max(z, 0.0);
+                    const double dz = dy[at] * (z > 0.0 ? 1.0 : z < 0.0 ? 0.0 : 0.5);
+                    db[k] += dz;
+                    for (uint64_t r = 0; r < R; ++r)
+                        for (uint64_t s = 0; s < S; ++s) {
+                            const int64_t ih = static_cast<int64_t>(oh * stride + r) - static_cast<int64_t>(pad);
+                            const int64_t iw = static_cast<int64_t>(ow * stride + s) - static_cast<int64_t>(pad);
+                            if (ih < 0 || iw < 0 || ih >= static_cast<int64_t>(H) || iw >= static_cast<int64_t>(W))
+                                continue;
+                            for (uint64_t i = 0; i < groupInputs; ++i) {
+                                const uint64_t xi = ((n * H + ih) * W + iw) * C + firstInput + i;
+                                const uint64_t wi = ((k * R + r) * S + s) * groupInputs + i;
+                                dw[wi] += dz * x[xi];
+                                dx[xi] += dz * w[wi];
+                            }
+                        }
+                }
+    const auto toFloat = [](const vector<double>& v) { return vector<float>(v.begin(), v.end()); };
+    return {toFloat(y), toFloat(dx), toFloat(dw), toFloat(db)};
+}
+
+// Values that are not multiples of a small power of two, so a sum is never exactly 0.
+vector<float> irregularValues(uint64_t count, double seed) {
+    vector<float> values(count);
+    for (uint64_t i = 0; i < count; ++i)
+        values[i] = static_cast<float>(0.5 * std::sin(0.731 * static_cast<double>(i) + seed));
+    return values;
+}
+
+// A layer of an R x R filter with a bias and ReLU, C channels to K in `groups` groups, trains on the direct kernels:
+// its output, its error output and its updated weights and biases over two passes of SGD are the definition's. A layer
+// that is not depthwise is the direct kernels' by the layers' setting, which this sets and leaves as it was; or, with
+// contested, it is left to the rule: the layer times the direct kernels against cuDNN when it is placed, a direction,
+// and trains on the faster of what it can run, to the same values (cuDNN's within its algorithms' rounding); or, with
+// mixed, it runs cuDNN's forward and the kernels' backward by setting.
+void trainsOnTheDirectKernel(uint32_t H,
+                             uint32_t W,
+                             uint32_t R,
+                             uint32_t stride,
+                             uint32_t pad,
+                             uint32_t C = 8,
+                             uint32_t K = 8,
+                             uint32_t groups = 8,
+                             bool contested = false,
+                             bool mixed = false) {
+    constexpr uint32_t batchSize = 2;
+    const uint32_t S = R;
+    const float tolerance = contested || mixed ? 2e-3f : 1e-4f;
+    std::optional<Impl::ScopedConvNdLayerKernelsForTests> layerKernels;
+    if (mixed) {
+        layerKernels.emplace(Impl::ConvNdLayerKernels::MIXED);
+    } else if (!contested && (groups != C || K != C)) {
+        layerKernels.emplace(Impl::ConvNdLayerKernels::DIRECT);
+    }
+    if (contested) Impl::clearConvNdLayerContestsForTests();
+    const uint64_t contestsBefore = Impl::convNdLayerContestsTimed();
+    const uint32_t OH = (H + 2 * pad - R) / stride + 1, OW = (W + 2 * pad - S) / stride + 1;
+    constexpr float learningRate = 0.1f;
+    const DataType dataType = DataType::FP32;
+
+    vector<float> currentWeights = irregularValues(K * R * S * (C / groups), 1.0);
+    vector<float> currentBiases = irregularValues(K, 2.0);
+
+    shared_ptr<Api::Sgd> weightsSgd = Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
+    shared_ptr<Api::Sgd> biasesSgd = Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
+    Api::Network network("conv2dDirect" + to_string(R) + "g" + to_string(groups));
+    Api::NetworkInput input = Api::NetworkInput::Builder().network(network).name("input").dimensions({H, W, C}).dataType(dataType).build();
+    Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(input.getFeatureOutput().value()).build();
+    Api::Convolution2d conv = Api::Convolution2d::Builder()
+                                  .network(network)
+                                  .featureInput(inputRivet.getFeatureOutput().value())
+                                  .numOutputChannels(K)
+                                  .filterHeight(R)
+                                  .filterWidth(S)
+                                  .groups(groups)
+                                  .verticalStride(stride)
+                                  .horizontalStride(stride)
+                                  .padding(pad, pad, pad, pad)
+                                  .hasBias(true)
+                                  .weightsOptimizer(weightsSgd)
+                                  .biasesOptimizer(biasesSgd)
+                                  .activation(Api::Relu::Builder().build())
+                                  .build();
+    ASSERT_EQ(conv.usesDirectKernel(), !contested && !mixed);
+    ASSERT_EQ(conv.contestsDirectKernel(), contested);
+    Api::GradientRivet outputRivet = Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
+    Api::NetworkOutput output = Api::NetworkOutput::Builder()
+                                    .network(network)
+                                    .name("output")
+                                    .inputTensor(outputRivet.getFeatureOutput().value())
+                                    .dataType(dataType)
+                                    .build();
+
+    PlacedConvolution2dFixture fixture = placeSingleConvolution2dNetwork(network, input, output, conv, batchSize, false);
+    ASSERT_TRUE(fixture.physicalConvolution->getGradientUpdateStream().has_value());
+    // The engines of the layer's plans, read off their stages.
+    const Impl::CustomLayer::StampedPlansForDiagnostics stamped = fixture.physicalConvolution->stampedPlansForDiagnostics();
+    ASSERT_NE(stamped.forward, nullptr);
+    ASSERT_NE(stamped.backward, nullptr);
+    const auto has = [](const std::vector<std::string>& kinds, const char* kind) { return std::find(kinds.begin(), kinds.end(), kind) != kinds.end(); };
+    const std::vector<std::string> forwardKinds = stamped.forward->stageKindNames(), backwardKinds = stamped.backward->stageKindNames();
+    const bool forwardOnDirectKernels = has(forwardKinds, "DirectConvNd"), backwardOnDirectKernels = has(backwardKinds, "DirectConvNdBackward");
+    EXPECT_NE(forwardOnDirectKernels, has(forwardKinds, "Convolution"));
+    EXPECT_NE(backwardOnDirectKernels, has(backwardKinds, "ConvolutionBackward"));
+    if (contested) {
+        // Placing the layer timed both engines, a training layer's forwards and its backwards, and both ran.
+        EXPECT_GT(Impl::convNdLayerContestsTimed(), contestsBefore);
+        const std::optional<Impl::ConvNdLayerContestResult> contest = Impl::lastConvNdLayerContest();
+        ASSERT_TRUE(contest.has_value());
+        EXPECT_TRUE(contest->training);
+        EXPECT_TRUE(contest->direct_failure.empty()) << contest->direct_failure;
+        EXPECT_TRUE(contest->cudnn_failure.empty()) << contest->cudnn_failure;
+        EXPECT_TRUE(std::isfinite(contest->direct_forward_us) && std::isfinite(contest->cudnn_forward_us));
+        EXPECT_TRUE(std::isfinite(contest->direct_backward_us) && std::isfinite(contest->cudnn_backward_us));
+        // The layer's plans are what the contest chose, a direction.
+        EXPECT_EQ(forwardOnDirectKernels, contest->forward == Impl::ConvNdLayerEngine::DIRECT);
+        EXPECT_EQ(backwardOnDirectKernels, contest->backward == Impl::ConvNdLayerEngine::DIRECT);
+    } else {
+        EXPECT_EQ(Impl::convNdLayerContestsTimed(), contestsBefore);
+        EXPECT_EQ(forwardOnDirectKernels, !mixed);
+        EXPECT_TRUE(backwardOnDirectKernels);
+    }
+    Stream stream = fixture.physicalConvolution->getStreams()[0];
+    Stream gradientStream = fixture.physicalConvolution->getGradientUpdateStream().value();
+    setParameterTensor(fixture.physicalConvolution->getParameter("weights"), currentWeights, stream);
+    setParameterTensor(fixture.physicalConvolution->getParameter("biases"), currentBiases, stream);
+    stream.synchronize();
+
+    Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, H, W, C}));
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const vector<float> x = irregularValues(batchSize * H * W * C, 3.0 + pass);
+        const vector<float> dy = irregularValues(batchSize * OH * OW * K, 7.0 + pass);
+        const Grouped2dReference expected = grouped2dReference(x, currentWeights, currentBiases, dy, batchSize, H, W, C, K, groups, R, S, stride, pad);
+
+        writeCpuTensor(featureInHost, x);
+        const vector<float> actualForward = runForward(*fixture.physicalInput, *fixture.physicalOutput, featureInHost, batchSize);
+        expectAllClose(actualForward, expected.y, tolerance, tolerance, "pass " + to_string(pass) + " feature out");
+
+        Impl::Tensor errorInput = fixture.physicalConvolution->getErrorInputs()[0].value();
+        Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
+        writeCpuTensor(errorInputHost, dy);
+        errorInput.copyFromAsync(errorInputHost, stream);
+        fixture.physicalConvolution->backward(errorInput, batchSize);
+
+        Impl::Tensor errorOutputHost = copyTensorToCpu(fixture.physicalConvolution->getErrorOutputs()[0].value(), stream);
+        Impl::Tensor weightsAfterHost =
+            copyTensorToCpu(fixture.physicalConvolution->getParameter("weights")->getStorage().value(), gradientStream);
+        Impl::Tensor biasesAfterHost =
+            copyTensorToCpu(fixture.physicalConvolution->getParameter("biases")->getStorage().value(), gradientStream);
+        stream.synchronize();
+        gradientStream.synchronize();
+
+        currentWeights = sgdUpdatedReference(currentWeights, expected.dw, batchSize, learningRate);
+        currentBiases = sgdUpdatedReference(currentBiases, expected.db, batchSize, learningRate);
+        expectAllClose(readCpuTensor(errorOutputHost), expected.dx, tolerance, tolerance, "pass " + to_string(pass) + " error out");
+        expectAllClose(readCpuTensor(weightsAfterHost), currentWeights, tolerance, tolerance, "pass " + to_string(pass) + " weights after");
+        expectAllClose(readCpuTensor(biasesAfterHost), currentBiases, tolerance, tolerance, "pass " + to_string(pass) + " biases after");
+    }
+}
+
+}  // namespace
+
+// 3 x 3 at stride 2: the gradient kernel recomputes the pre-activation, and nothing of the forward is kept.
+TEST(Convolution2dApi, DepthwiseTrainsOnTheDirectKernel) { trainsOnTheDirectKernel(9, 10, 3, 2, 1); }
+
+// 9 x 9: the gradient kernel takes ReLU's derivative at the layer's own output, which the backward reads of the forward
+// (directConvNdBackwardReadsResult). No pre-activation of these values is within 1e-4 of zero.
+TEST(Convolution2dApi, DepthwiseTrainsOnTheDirectKernelAtItsResult) { trainsOnTheDirectKernel(12, 13, 9, 1, 4); }
+
+// Groups of several channels, on the direct kernels by the layers' setting (the rule sends them to cuDNN until the layer
+// times both). 2 a group at stride 2: the pre-activation is the gradient kernel's own, and the input's gradient the
+// lattice's kernel. No pre-activation of these values is within 1e-4 of zero.
+TEST(Convolution2dApi, GroupsOfTwoTrainOnTheDirectKernelBySetting) { trainsOnTheDirectKernel(10, 9, 3, 2, 1, 8, 8, 4); }
+
+// 8 a group: the forward is window kernels of the filter's parts, and the backward reads its result for ReLU's derivative.
+TEST(Convolution2dApi, GroupsOfEightTrainOnTheDirectKernelBySetting) { trainsOnTheDirectKernel(9, 10, 3, 1, 1, 16, 16, 2); }
+
+// 2 inputs and 3 outputs a group at stride 2: the lattice's kernel sums a group's three dZ channels.
+TEST(Convolution2dApi, GroupsOfTwoInThreeOutTrainOnTheDirectKernelBySetting) { trainsOnTheDirectKernel(9, 10, 3, 2, 1, 8, 12, 4); }
+
+// By the rule: the layer times the direct kernels against cuDNN when it is placed and trains on the faster. Whichever
+// wins on these small tensors, both ran in the contest, the layer's plan is the winner's, and it trains to the
+// definition's values.
+TEST(Convolution2dApi, GroupsOfTwoTrainOnTheFasterEngine) { trainsOnTheDirectKernel(10, 9, 3, 2, 1, 8, 8, 4, /*contested=*/true); }
+
+TEST(Convolution2dApi, GroupsOfEightTrainOnTheFasterEngine) { trainsOnTheDirectKernel(9, 10, 3, 1, 1, 16, 16, 2, /*contested=*/true); }
+
+// cuDNN's forward with the direct kernels' backward, by the layers' setting (what a contested layer runs where that is
+// the least): the forward plan is cuDNN's convolution and the bias and ReLU after it, the backward the kernels' one
+// stage, and the layer trains to the definition's values. 2 a group at stride 2: the backward recomputes the
+// pre-activation and reads nothing of the forward.
+TEST(Convolution2dApi, GroupsOfTwoTrainOnCudnnsForwardAndTheDirectBackward) {
+    trainsOnTheDirectKernel(10, 9, 3, 2, 1, 8, 8, 4, /*contested=*/false, /*mixed=*/true);
+}
+
+// 8 a group: the backward takes ReLU's derivative at the layer's output, which here cuDNN wrote.
+TEST(Convolution2dApi, GroupsOfEightTrainOnCudnnsForwardAndTheDirectBackwardAtItsResult) {
+    trainsOnTheDirectKernel(9, 10, 3, 1, 1, 16, 16, 2, /*contested=*/false, /*mixed=*/true);
 }

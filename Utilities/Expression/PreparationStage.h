@@ -11,6 +11,7 @@
 #include "DeepLearning/Implementation/Tensor/StridedSpan.h"
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
 #include "Utilities/Common/Stream.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
 #include "Utilities/TensorOperations/Copy/StridedCopy.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
@@ -42,6 +43,29 @@ class StampedSanitizePackedTail final : public StampedStage {
         return RaggedPartitionRequirement::HOST_EXTENT;
     }
 
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        if (done_by_forward) {
+            // Nothing runs: the linked forward zeroes this tail (markDoneByForward).
+            diagnostic.detail = "sanitize packed tail (done by the forward)";
+            return diagnostic;
+        }
+        // Zeroes the rows past the active ones in place (the active extent comes from the offsets carrier's host
+        // state, not its device contents): the tensor is read and written.
+        diagnostic.detail = "sanitize packed tail";
+        detail::addStageTensor(diagnostic.reads, "tensor", tensor);
+        detail::addStageTensor(diagnostic.writes, "tensor", tensor);
+        return diagnostic;
+    }
+
+    // The same work as other's: one tensor (address and size), one row partition (offsets address and size), one batch
+    // size and capacity.
+    [[nodiscard]] bool sanitizesSameAs(const StampedSanitizePackedTail& other) const;
+    // A backward's sanitize whose tail the linked training forward already zeroed (the same work, with nothing writing
+    // the tensor in between: StampedExecutionPlan::linkPackedTailSanitizationsFrom) runs nothing.
+    void markDoneByForward() { done_by_forward = true; }
+    [[nodiscard]] bool doneByForward() const { return done_by_forward; }
+
    private:
     const Tensor tensor;
     const Tensor row_partition_offsets;
@@ -50,6 +74,7 @@ class StampedSanitizePackedTail final : public StampedStage {
     const uint64_t elements_per_packed_row;
     const std::vector<uint64_t> capacity_buckets;
     Stream stream;
+    bool done_by_forward = false;
 };
 
 // Copies a strided span into a dense tensor of its own, for a consumer that reads dense storage (every stage but fused
@@ -67,6 +92,14 @@ class StampedDenseCopy final : public StampedStage {
 
     uint32_t gpuNum() const override { return destination.getPlacement().getDeviceNum(); }
     Tensor getOutputTensor() const { return destination; }
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "dense copy";
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("source", source));
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("destination", destination));
+        return diagnostic;
+    }
 
    private:
     const StridedSpan source;

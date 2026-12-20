@@ -3,6 +3,7 @@
 #include <optional>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -53,18 +54,6 @@ enum class RotaryScalingKind : uint8_t {
     Llama3 = 5,
 };
 
-enum class MatmulEpilogue : uint8_t {
-    Default = 0,
-    Relu = 1,
-    Gelu = 2,
-};
-
-enum class MatmulBackwardEpilogue : uint8_t {
-    Default = 0,
-    DRelu = 1,
-    DGelu = 2,
-};
-
 // Packed-row capacity annotation for expression matmuls. This keeps ragged
 // tokenwise projections in the normal Expression compute path while allowing
 // the physical matmul stage to select a pre-tuned capacity bucket.
@@ -100,31 +89,6 @@ enum class ScanMode : uint8_t {
     Inclusive = 1,
 };
 
-struct RotaryPositionEmbeddingOptions {
-    uint32_t sequence_axis = 2;
-    uint32_t head_dim_axis = 3;
-    uint64_t rotary_dim = 0;  // 0 means use the full head-dimension extent at stamp/codegen time.
-    double base = 10000.0;
-    int64_t position_offset = 0;
-    bool interleaved = false;
-    bool inverse = false;
-    RotaryScalingKind scaling_kind = RotaryScalingKind::None;
-    double scaling_factor = 1.0;
-    uint64_t original_max_position_embeddings = 0;
-    std::optional<double> attention_factor = std::nullopt;
-    double yarn_beta_fast = 32.0;
-    double yarn_beta_slow = 1.0;
-    double llama3_low_freq_factor = 1.0;
-    double llama3_high_freq_factor = 4.0;
-    std::vector<double> long_rope_short_factors;
-    std::vector<double> long_rope_long_factors;
-    std::optional<DataType> output_dtype = std::nullopt;
-    std::optional<DataType> compute_dtype = std::nullopt;
-    // Allows planner/runtime to rotate a private projection output in-place instead of materializing a separate RoPE output.
-    // Defaults to false because out-of-place RoPE has benchmarked faster; set true only when memory pressure matters.
-    bool allow_in_place_materialization = false;
-};
-
 // Validate ordinary dense broadcasting and return the target dimensions.
 // BROADCAST_TO never carries dtype conversion semantics; it only expands the
 // logical index domain using standard trailing-axis broadcasting rules.
@@ -132,255 +96,468 @@ struct RotaryPositionEmbeddingOptions {
     const std::vector<uint64_t>& input_dims,
     const std::vector<uint64_t>& target_dims);
 
+// An attention node's values (ATTENTION and its gradients): ExprNode::attention, present on those ops and only there.
+// X(type, name, default). The node's operands, including the attention_*_node references, stay on ExprNode with every
+// other edge of the graph, where the generic walkers find them.
+//
+// THOR_ATTENTION_OPTION_FIELDS are also AttentionOptions' fields, copied as they are. The rest are set from what the
+// builder is given: has_scale / scale from AttentionOptions::attention_scale, use_bias from a bias operand,
+// use_ragged_offsets from the operands' row partitions.
+#define THOR_ATTENTION_OPTION_FIELDS(X) \
+    X(AttentionTensorLayout, q_layout, AttentionTensorLayout::BHSD) \
+    X(AttentionTensorLayout, k_layout, AttentionTensorLayout::BHSD) \
+    X(AttentionTensorLayout, v_layout, AttentionTensorLayout::BHSD) \
+    X(AttentionTensorLayout, o_layout, AttentionTensorLayout::BHSD) \
+    X(AttentionMaskKind, mask_kind, AttentionMaskKind::None) \
+    X(int64_t, diagonal_left_bound, 0) \
+    X(int64_t, diagonal_right_bound, 0) \
+    X(bool, use_alibi_mask, false) \
+    X(bool, use_padding_mask, false) \
+    /* Per-row sequence maxima of a ragged attention's partitioned sides (cuDNN's S on packed [T,H,D] storage; T = */ \
+    /* B * S_max is the packed capacity). Zero for a dense side, and for non-ragged attention. */ \
+    /* RaggedExpression::scaledDotProductAttention fills them from its operands' max_values_per_row. */ \
+    X(uint64_t, ragged_query_max_sequence_length, 0) \
+    X(uint64_t, ragged_kv_max_sequence_length, 0) \
+    X(bool, use_paged_kv_cache, false) \
+    X(int64_t, paged_kv_max_sequence_length, 0) \
+    X(float, dropout_probability, 0.0f) \
+    X(bool, use_fp8_forward_scaling, false)
+
+#define THOR_ATTENTION_ATTRIBUTE_FIELDS(X) \
+    THOR_ATTENTION_OPTION_FIELDS(X) \
+    X(bool, has_scale, false) \
+    X(float, scale, 0.0f) \
+    X(bool, use_bias, false) \
+    X(bool, use_ragged_offsets, false)
+
+// A ROPE node's values: ExprNode::rope, present on ROPE and only there. X(type, name, default). Its two optional
+// operands (rope_effective_sequence_length_node, rope_position_ids_node) stay on ExprNode.
+//
+// THOR_ROPE_OPTION_FIELDS are also RotaryPositionEmbeddingOptions' fields, copied as they are. attention_factor is
+// resolved from the options' (optional) one and the scaling kind.
+#define THOR_ROPE_OPTION_FIELDS(X) \
+    X(uint32_t, sequence_axis, 2) \
+    X(uint32_t, head_dim_axis, 3) \
+    /* 0: the full head-dimension extent, at stamp / codegen time. */ \
+    X(uint64_t, rotary_dim, 0) \
+    X(double, base, 10000.0) \
+    X(int64_t, position_offset, 0) \
+    X(bool, interleaved, false) \
+    X(bool, inverse, false) \
+    X(RotaryScalingKind, scaling_kind, RotaryScalingKind::None) \
+    X(double, scaling_factor, 1.0) \
+    X(uint64_t, original_max_position_embeddings, 0) \
+    X(double, yarn_beta_fast, 32.0) \
+    X(double, yarn_beta_slow, 1.0) \
+    X(double, llama3_low_freq_factor, 1.0) \
+    X(double, llama3_high_freq_factor, 4.0) \
+    X(std::vector<double>, long_rope_short_factors, {}) \
+    X(std::vector<double>, long_rope_long_factors, {}) \
+    /* Lets the planner rotate a private projection output in place instead of materializing a separate RoPE */ \
+    /* output. Off by default: out-of-place RoPE benchmarked faster; set it only when memory pressure matters. */ \
+    X(bool, allow_in_place_materialization, false)
+
+#define THOR_ROPE_ATTRIBUTE_FIELDS(X) \
+    THOR_ROPE_OPTION_FIELDS(X) \
+    X(double, attention_factor, 1.0)
+
+#define THOR_EXPR_ATTRIBUTE_DECLARE_FIELD(type, name, default_value) type name = default_value;
+struct AttentionAttributes {
+    THOR_ATTENTION_ATTRIBUTE_FIELDS(THOR_EXPR_ATTRIBUTE_DECLARE_FIELD)
+    bool operator==(const AttentionAttributes&) const = default;
+};
+struct RopeAttributes {
+    THOR_ROPE_ATTRIBUTE_FIELDS(THOR_EXPR_ATTRIBUTE_DECLARE_FIELD)
+    bool operator==(const RopeAttributes&) const = default;
+};
+struct RotaryPositionEmbeddingOptions {
+    THOR_ROPE_OPTION_FIELDS(THOR_EXPR_ATTRIBUTE_DECLARE_FIELD)
+    // Unset: 1, or YaRN's / LongRoPE's factor for the scaling (buildRopeSemantics).
+    std::optional<double> attention_factor = std::nullopt;
+    std::optional<DataType> output_dtype = std::nullopt;
+    std::optional<DataType> compute_dtype = std::nullopt;
+};
+#undef THOR_EXPR_ATTRIBUTE_DECLARE_FIELD
+
+// Every field of ExprNode, in declaration order: X(type, name, default, kind, owner), with kind one of Value,
+// NodeReference (names another node of the same expression; UINT32_MAX when unset) and NodeReferenceList, and owner
+// the ops that may set the field (ExprNodeFieldOwner, ExprNodeFields.h): Any, or one family such as Attention. On
+// any other op the field keeps its default, and validate() refuses a node where it does not. This list is the struct:
+// ExprNode declares its members from it, so a field cannot exist without a row. Everything that handles a node's
+// fields generically walks the same list (ExprNodeFields.h): the JSON a definition saves (every field, under its name),
+// the canonical form that keys compiled kernels and plans (every field that differs from its default), the fused
+// stage's deduplication key (every field), and validate()'s reference checks. A new field needs a row here and,
+// for a type no field had before, that type's overloads in ExprNodeFields.cpp; nothing else.
+//
+// Attention's and RoPE's values are one field each, an attribute struct held as a std::optional (attention, rope),
+// declared from its own list above: present on its family's ops and only there. A new attention or RoPE value is a
+// row in that list. Every node reference stays a row here, so the graph's edges are all on ExprNode.
+//
+// Comments in the list are /* */: it is one macro.
+#define THOR_EXPR_NODE_FIELDS(X) \
+    X(uint32_t, lhs, UINT32_MAX, NodeReference, Any) \
+    X(uint32_t, rhs, UINT32_MAX, NodeReference, Any) /* unused for unary/scalar ops */ \
+    X(uint32_t, aux, UINT32_MAX, NodeReference, Any) /* third input for ternary ops like GEMM */ \
+    X(uint32_t, input_slot, UINT32_MAX, Value, Any) \
+    /* MIN / MAX: at a tie neither operand takes the gradient (ReLU's: relu'(0) = 0). Without it a tie splits the */ \
+    /* gradient between the two, which keeps compositions such as softplus's max(x, 0) + log1p(exp(-|x|)) exact. */ \
+    X(bool, tie_passes_no_gradient, false, Value, MinMax) \
+    X(double, scalar_fp, 0.0, Value, Any) \
+    /* GEMM: alpha_fp * alpha * op(A) op(B) + beta_fp * beta * op(C). A MATMUL is the unscaled product; a scaled one */ \
+    /* is a GEMM (Expression::gemm, the GEMM rewrite). */ \
+    X(double, alpha_fp, 1.0, Value, Gemm) \
+    X(double, beta_fp, 0.0, Value, Gemm) \
+    X(uint32_t, alpha_node, UINT32_MAX, NodeReference, Any) \
+    X(uint32_t, beta_node, UINT32_MAX, NodeReference, Any) \
+    X(bool, transpose_lhs, false, Value, Matmul) \
+    X(bool, transpose_rhs, false, Value, Matmul) \
+    X(bool, transpose_aux, false, Value, Matmul) \
+    /* TRANSPOSE: a rank-1 operand is taken as the row [1, K] first, so its transpose is [K, 1]. The transpose */ \
+    /* push-through rewrite (Expression::transpose) sets it on the operands it moves a transpose onto, which broadcast */ \
+    /* as rows against the transposed values; a transpose without it refuses a rank-1 operand. */ \
+    X(bool, transpose_vector_as_row, false, Value, Transpose) \
+    X(MatmulPackedRowBinding, matmul_packed_row_binding, MatmulPackedRowBinding::None, Value, Matmul) \
+    X(uint64_t, matmul_packed_row_capacity, 0, Value, Matmul) \
+    /* A packed-row MATMUL by column group (a grouped convolution's GEMMs): `groups` products in one stage, each on its */ \
+    /* own column block of the packed-row operands, which stay rank-2 [rows, groups * columns] tensors. An operand that */ \
+    /* is not bound to the packed rows is the groups' matrices one after another. With g groups: */ \
+    /* RowsA                        out[:, j n ...] = lhs[:, j k ...] x rhs_j       lhs [A, g k], rhs [g k, n], out [A, g n] */ \
+    /* RowsA, transpose_rhs         out[:, j k ...] = lhs[:, j n ...] x rhs_j^T     lhs [A, g n], rhs [g k, n], out [A, g k] */ \
+    /* RowsAAndRowsB, transpose_lhs out_j = lhs[:, j k ...]^T x rhs[:, j n ...]     lhs [A, g k], rhs [A, g n], out [g k, n] */ \
+    /* The second and third are the first's gradients, so autodiff stays within the three (columnGroupMatmulOutputDims). */ \
+    X(uint32_t, matmul_column_groups, 1, Value, Matmul) \
+    X(ConvolutionSpatial2d, conv_spatial_2d, {}, Value, Convolution) \
+    X(ConvolutionSpatial3d, conv_spatial_3d, {}, Value, Convolution) \
+    X(uint64_t, conv_groups, 1, Value, Convolution) \
+    /* DIRECT_CONV1D and its routes. A dense DIRECT_CONV1D leaves the channel counts 0 (they come from the */ \
+    /* operands' dimensions). */ \
+    X(ConvolutionSpatial1d, ragged_conv_spatial_1d, {}, Value, DirectConv1d) \
+    X(uint64_t, ragged_conv1d_input_channels, 0, Value, DirectConv1d) \
+    X(uint64_t, ragged_conv1d_output_channels, 0, Value, DirectConv1d) \
+    X(uint64_t, ragged_conv1d_kernel_width, 0, Value, DirectConv1d) \
+    X(uint64_t, ragged_conv1d_groups, 1, Value, DirectConv1d) \
+    /* DIRECT_CONV1D and DIRECT_CONVND: the epilogue applied to z = the convolution + the bias, in FP32, as the JSON */ \
+    /* of an ExpressionDefinition with one input "z" and one output (directConv1dEpilogueJson); empty for none. */ \
+    X(std::string, direct_conv1d_epilogue, {}, Value, DirectConvolution) \
+    /* DIRECT_CONV1D on ragged values: the node is a fold (DirectConv1dSource.h). Its input is [A, R * C_out], a plane of */ \
+    /* C_out channels for each tap (the output of the channel-mixing GEMM), its filter operand is a scalar constant that */ \
+    /* is not read, and output[t, c] = epilogue(bias + sum over k of input[t - pre + k * dilation, k * C_out + c]). */ \
+    /* ragged_conv1d_input_channels is R * C_out and ragged_conv1d_groups is 1. */ \
+    /* On a fold's gradient routes (DIRECT_CONV1D_BACKWARD_X: d input, the unfold; DIRECT_CONV1D_BACKWARD_BIAS) the */ \
+    /* input operand is what the epilogue's derivative is taken at, [A, C_out] behind the fold's extent marker: the */ \
+    /* fold's output y, or its pre-activation (direct_conv1d_fold_preactivation). The planes are not read. There is no */ \
+    /* DIRECT_CONV1D_BACKWARD_FILTER route. */ \
+    X(bool, direct_conv1d_fold, false, Value, DirectConv1d) \
+    /* A fold's pre-activation z [A, C_out], the sums before the bias and the epilogue, in the fold's output dtype: what */ \
+    /* an epilogue's derivative is taken at when its result does not give it (Epilogue::result_derivative is empty). */ \
+    /* On a fold's gradient routes: the input operand carries z, not y. */ \
+    /* On a fold: its stage also stores z (one more output of the same kernel). Never set by a builder: a forward */ \
+    /* equation compiled to retain it sets it, with the node of the forward expression the retained value belongs to. */ \
+    /* That node is in another expression, so the field is a Value, not a NodeReference: a renumbering of this */ \
+    /* expression leaves it alone. */ \
+    /* A DIRECT_CONVND has the two as a fold does (DirectConvNdStage.h): its stage stores the sums beside its output */ \
+    /* for the node named, and on its gradient routes beta_node is then those sums and not the forward's result. Not */ \
+    /* on one whose value is computed another way (its beta_node): no stage of it runs. */ \
+    X(bool, direct_conv1d_fold_preactivation, false, Value, DirectConvolution) \
+    X(uint32_t, direct_conv1d_fold_preactivation_node, UINT32_MAX, Value, DirectConvolution) \
+    /* A stage-local DIRECT_CONV1D and its DIRECT_CONV1D_BACKWARD_* routes: a ragged channel-mixing convolution whose */ \
+    /* packed GEMM and fold were joined into one stage when its plan was compiled (EquationCompiler's */ \
+    /* fuseMixConv1dStages; RaggedMixConv1d.h runs it). Never built by a builder and never in an expression that */ \
+    /* AutoDiff sees: those hold the MATMUL and the fold. Its operands are x [A, C_in], the filter in the GEMM's layout */ \
+    /* [C_in, R * C_out / groups] and the bias; ragged_conv1d_input_channels is 0 (it is x's, known when stamped), and */ \
+    /* the pre-activation fields are the fold's. On its routes x, the filter, dY and the bias are where a */ \
+    /* convolution's routes have them, and beta_node is what the epilogue's derivative is taken at (the forward's */ \
+    /* output, or its pre-activation with direct_conv1d_fold_preactivation). */ \
+    X(bool, direct_conv1d_mix, false, Value, DirectConv1d) \
+    /* The GEMMs' compute dtype (the MATMUL's that was joined); std::nullopt: the values' own. */ \
+    X(std::optional<DataType>, direct_conv1d_mix_gemm_compute_dtype, {}, Value, DirectConv1d) \
+    X(cudnnSoftmaxAlgorithm_t, softmax_algorithm, CUDNN_SOFTMAX_ACCURATE, Value, Softmax) \
+    X(cudnnSoftmaxMode_t, softmax_mode, CUDNN_SOFTMAX_MODE_CHANNEL, Value, Softmax) \
+    \
+    /* An attention node's values; its operands (the attention_*_node references below) stay on the node. */ \
+    X(std::optional<AttentionAttributes>, attention, std::nullopt, Value, Attention) \
+    X(uint32_t, attention_seq_len_q_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_seq_len_kv_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_ragged_offset_q_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_ragged_offset_kv_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_page_table_k_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_page_table_v_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_dropout_seed_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_dropout_offset_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_descale_q_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_descale_k_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_descale_v_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_descale_s_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_scale_s_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_scale_o_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_amax_s_node, UINT32_MAX, NodeReference, Attention) \
+    X(uint32_t, attention_amax_o_node, UINT32_MAX, NodeReference, Attention) \
+    \
+    /* A RoPE node's values; its two optional operand references (below) stay on the node. */ \
+    X(std::optional<RopeAttributes>, rope, std::nullopt, Value, Rope) \
+    /* Optional one-element tensor metadata supplying the logical effective sequence length for */ \
+    /* sequence-length-dependent scaling (Dynamic-NTK/LongRoPE). UINT32_MAX means use the */ \
+    /* physical sequence-axis extent. This dependency is structural metadata and is not differentiable. */ \
+    X(uint32_t, rope_effective_sequence_length_node, UINT32_MAX, NodeReference, Rope) \
+    /* Optional rank-1 tensor containing one absolute position per element along the RoPE sequence axis. */ \
+    /* This is structural, non-differentiable metadata. When present, it replaces sequence-coordinate + */ \
+    /* the position offset for angle generation; RopeAttributes::position_offset must be zero. */ \
+    X(uint32_t, rope_position_ids_node, UINT32_MAX, NodeReference, Rope) \
+    \
+    X(uint64_t, rms_norm_normalized_feature_count, 0, Value, RmsNorm) \
+    X(double, rms_norm_epsilon, 1.0e-5, Value, RmsNorm) \
+    X(CudnnRmsNormFusedActivation, rms_norm_fused_activation, CudnnRmsNormFusedActivation::NONE, Value, RmsNorm) \
+    /* Non-zero only for packed ragged values. This is the number of packed */ \
+    /* ragged rows represented by the flattened RMSNorm outer dimension; runtime */ \
+    /* execution selects a cached row-capacity bucket from that domain. */ \
+    X(uint64_t, rms_norm_packed_row_capacity, 0, Value, RmsNorm) \
+    \
+    X(uint64_t, layer_norm_normalized_feature_count, 0, Value, LayerNorm) \
+    X(double, layer_norm_epsilon, 1.0e-5, Value, LayerNorm) \
+    /* Non-zero only for packed ragged values. Like RMSNorm, LayerNorm views */ \
+    /* each logical value as one normalization sample across its channel tail and */ \
+    /* runtime execution selects a finite row-capacity bucket from this domain. */ \
+    X(uint64_t, layer_norm_packed_row_capacity, 0, Value, LayerNorm) \
+    \
+    X(bool, embedding_has_padding_index, false, Value, Embedding) \
+    X(uint64_t, embedding_padding_index, 0, Value, Embedding) \
+    \
+    X(ScanOp, scan_op, ScanOp::Sum, Value, Scan) \
+    X(ScanMode, scan_mode, ScanMode::Exclusive, Value, Scan) \
+    X(uint64_t, scan_axis, UINT64_MAX, Value, Scan) /* UINT64_MAX means final axis. */ \
+    X(bool, scan_reverse, false, Value, Scan) \
+    \
+    /* Ragged runtime-extent metadata. RAGGED_VALUEWISE_EXTENT uses rhs as the */ \
+    /* physical row-partition carrier. The device payload source is explicit so */ \
+    /* fused kernels distinguish full [B+1] offsets from managed [1] active-count */ \
+    /* inputs. Explicit segmented stages still use full offsets. */ \
+    X(RaggedRuntimeExtentSource, ragged_runtime_extent_source, RaggedRuntimeExtentSource::DEVICE_OFFSETS, Value, Any) \
+    /* ragged_runtime_offsets_input_slot is compiler-lowered stage metadata for packed */ \
+    /* MATMUL/RMSNORM/LAYERNORM and is UINT32_MAX on ordinary user-authored expression nodes. */ \
+    X(uint32_t, ragged_runtime_offsets_input_slot, UINT32_MAX, Value, Any) \
+    X(uint64_t, ragged_runtime_batch_size, 0, Value, Any) \
+    X(uint64_t, ragged_runtime_max_active_values, 0, Value, Any) \
+    X(uint64_t, ragged_runtime_max_values_per_row, 0, Value, Any) \
+    X(uint64_t, ragged_runtime_elements_per_value, 1, Value, Any) \
+    X(bool, segmented_broadcast_normalize_by_length, false, Value, SegmentedBroadcast) \
+    \
+    /* For INPUT / RUNTIME_SCALAR nodes only: actual dtype of the bound runtime value. */ \
+    X(std::optional<DataType>, input_tensor_dtype, std::nullopt, Value, Input) \
+    \
+    /* Value semantics for this node. */ \
+    X(std::optional<DataType>, output_dtype, std::nullopt, Value, Any) \
+    X(std::optional<DataType>, compute_dtype, std::nullopt, Value, Any) \
+    X(std::optional<DataType>, backward_output_dtype, std::nullopt, Value, Any) \
+    X(std::optional<DataType>, backward_compute_dtype, std::nullopt, Value, Any) \
+    \
+    /* for shape/reduction nodes only */ \
+    X(std::vector<uint64_t>, reduction_axes, {}, Value, Any) \
+    X(std::vector<uint64_t>, reshape_dims, {}, Value, Reshape) \
+    X(std::vector<uint64_t>, view_dims, {}, Value, StridedView) \
+    X(std::vector<uint64_t>, view_strides, {}, Value, StridedView) \
+    X(uint64_t, view_element_offset, 0, Value, StridedView) \
+    /* TAKE_ALONG_AXIS_BACKWARD: the forward input's length on the gather axis; 0 on every other op. */ \
+    X(uint64_t, take_along_axis_source_length, 0, Value, TakeAlongAxisBackward) \
+    X(std::vector<uint64_t>, squeeze_axes, {}, Value, Squeeze) \
+    X(std::vector<uint64_t>, unsqueeze_axes, {}, Value, Unsqueeze) \
+    X(std::vector<uint64_t>, fill_dims, {}, Value, TargetDims) \
+    /* BROADCAST_TO target dimensions. Keep this distinct from fill_dims: the */ \
+    /* operation preserves input values while changing their logical index domain. */ \
+    X(std::vector<uint64_t>, broadcast_dims, {}, Value, BroadcastTo) \
+    \
+    /* For CUDA_KERNEL_OUTPUT nodes only. All output nodes for one custom CUDA */ \
+    /* kernel application share cuda_kernel_spec_index and differ by */ \
+    /* cuda_kernel_output_index. cuda_kernel_input_nodes contains the graph */ \
+    /* inputs to the kernel in the user-declared ABI order. */ \
+    X(uint32_t, cuda_kernel_spec_index, UINT32_MAX, Value, CudaKernel) \
+    X(uint32_t, cuda_kernel_output_index, UINT32_MAX, Value, CudaKernel) \
+    X(std::vector<uint32_t>, cuda_kernel_input_nodes, {}, NodeReferenceList, CudaKernel)
+
 struct ExprNode {
     ExprOp op;
 #ifdef THOR_DEBUG
+    // Debug-only bookkeeping, not part of a node's meaning: not saved, not in the canonical form or any key.
     ExpressionExecutionProvenance execution_provenance = ExpressionExecutionProvenance::Forward;
 #endif
-    uint32_t lhs = UINT32_MAX;
-    uint32_t rhs = UINT32_MAX;  // unused for unary/scalar ops
-    uint32_t aux = UINT32_MAX;  // third input for ternary ops like GEMM
-    uint32_t input_slot = UINT32_MAX;
-    double scalar_fp = 0.0;
-    double alpha_fp = 1.0;
-    double beta_fp = 0.0;
-    uint32_t alpha_node = UINT32_MAX;
-    uint32_t beta_node = UINT32_MAX;
-    bool transpose_lhs = false;
-    bool transpose_rhs = false;
-    bool transpose_aux = false;
-    MatmulEpilogue matmul_epilogue = MatmulEpilogue::Default;
-    MatmulBackwardEpilogue matmul_backward_epilogue = MatmulBackwardEpilogue::Default;
-    uint32_t matmul_epilogue_aux = UINT32_MAX;
-    // The forward cuBLASLt GELU epilogue owns an auxiliary output containing
-    // the preactivation required by DGELU. This is an output-state contract, not
-    // an additional expression parent.
-    bool matmul_forward_epilogue_aux = false;
-    MatmulPackedRowBinding matmul_packed_row_binding = MatmulPackedRowBinding::None;
-    uint64_t matmul_packed_row_capacity = 0;
-    // A packed-row MATMUL by column group (a grouped convolution's GEMMs): `groups` products in one stage, each on its
-    // own column block of the packed-row operands, which stay rank-2 [rows, groups * columns] tensors. An operand that
-    // is not bound to the packed rows is the groups' matrices one after another. With g groups:
-    //   RowsA                        out[:, j n ...] = lhs[:, j k ...] x rhs_j       lhs [A, g k], rhs [g k, n], out [A, g n]
-    //   RowsA, transpose_rhs         out[:, j k ...] = lhs[:, j n ...] x rhs_j^T     lhs [A, g n], rhs [g k, n], out [A, g k]
-    //   RowsAAndRowsB, transpose_lhs out_j = lhs[:, j k ...]^T x rhs[:, j n ...]     lhs [A, g k], rhs [A, g n], out [g k, n]
-    // The second and third are the first's gradients, so autodiff stays within the three (columnGroupMatmulOutputDims).
-    uint32_t matmul_column_groups = 1;
-    ConvolutionSpatial2d conv_spatial_2d{};
-    ConvolutionSpatial3d conv_spatial_3d{};
-    uint64_t conv_groups = 1;
-    // DIRECT_CONV1D and its routes. A dense DIRECT_CONV1D leaves the channel counts 0 (they come from the
-    // operands' dimensions).
-    ConvolutionSpatial1d ragged_conv_spatial_1d{};
-    uint64_t ragged_conv1d_input_channels = 0;
-    uint64_t ragged_conv1d_output_channels = 0;
-    uint64_t ragged_conv1d_kernel_width = 0;
-    uint64_t ragged_conv1d_groups = 1;
-    // DIRECT_CONV1D: the epilogue applied to z = the convolution + the bias, in FP32, as the JSON
-    // of an ExpressionDefinition with one input "z" and one output (directConv1dEpilogueJson); empty for none.
-    std::string direct_conv1d_epilogue;
-    // DIRECT_CONV1D on ragged values: the node is a fold (DirectConv1dSource.h). Its input is [A, R * C_out], a plane of
-    // C_out channels for each tap (the output of the channel-mixing GEMM), its filter operand is a scalar constant that
-    // is not read, and output[t, c] = epilogue(bias + sum over k of input[t - pre + k * dilation, k * C_out + c]).
-    // ragged_conv1d_input_channels is R * C_out and ragged_conv1d_groups is 1.
-    // On a fold's gradient routes (DIRECT_CONV1D_BACKWARD_X: d input, the unfold; DIRECT_CONV1D_BACKWARD_BIAS) the
-    // input operand is what the epilogue's derivative is taken at, [A, C_out] behind the fold's extent marker: the
-    // fold's output y, or its pre-activation (direct_conv1d_fold_preactivation). The planes are not read. There is no
-    // DIRECT_CONV1D_BACKWARD_FILTER route.
-    bool direct_conv1d_fold = false;
-    // A fold's pre-activation z [A, C_out], the sums before the bias and the epilogue, in the fold's output dtype: what
-    // an epilogue's derivative is taken at when its result does not give it (Epilogue::result_derivative is empty).
-    // On a fold's gradient routes: the input operand carries z, not y.
-    // On a fold: its stage also stores z (one more output of the same kernel). Never set by a builder: a forward
-    // equation compiled to retain it sets it, with the node of the forward expression the retained value belongs to
-    // (not serialized; the compiler may renumber nodes).
-    bool direct_conv1d_fold_preactivation = false;
-    uint32_t direct_conv1d_fold_preactivation_node = UINT32_MAX;
-    // A stage-local DIRECT_CONV1D and its DIRECT_CONV1D_BACKWARD_* routes: a ragged channel-mixing convolution whose
-    // packed GEMM and fold were joined into one stage when its plan was compiled (EquationCompiler's
-    // fuseMixConv1dStages; RaggedMixConv1d.h runs it). Never built by a builder and never in an expression that
-    // AutoDiff sees: those hold the MATMUL and the fold. Its operands are x [A, C_in], the filter in the GEMM's layout
-    // [C_in, R * C_out / groups] and the bias; ragged_conv1d_input_channels is 0 (it is x's, known when stamped), and
-    // the pre-activation fields are the fold's. On its routes x, the filter, dY and the bias are where a
-    // convolution's routes have them, and beta_node is what the epilogue's derivative is taken at (the forward's
-    // output, or its pre-activation with direct_conv1d_fold_preactivation).
-    bool direct_conv1d_mix = false;
-    // The GEMMs' compute dtype (the MATMUL's that was joined); std::nullopt: the values' own.
-    std::optional<DataType> direct_conv1d_mix_gemm_compute_dtype;
-    cudnnSoftmaxAlgorithm_t softmax_algorithm = CUDNN_SOFTMAX_ACCURATE;
-    cudnnSoftmaxMode_t softmax_mode = CUDNN_SOFTMAX_MODE_CHANNEL;
-
-    AttentionTensorLayout attention_q_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout attention_k_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout attention_v_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout attention_o_layout = AttentionTensorLayout::BHSD;
-    AttentionMaskKind attention_mask_kind = AttentionMaskKind::None;
-    int64_t attention_diagonal_left_bound = 0;
-    int64_t attention_diagonal_right_bound = 0;
-    bool attention_has_scale = false;
-    float attention_scale = 0.0f;
-    bool attention_use_alibi_mask = false;
-    bool attention_use_bias = false;
-    bool attention_use_padding_mask = false;
-    bool attention_use_ragged_offsets = false;
-    // Placement-time per-row sequence capacities for packed [T,H,D] ragged
-    // attention. These are semantic S_max values; T remains the physical packed
-    // tensor capacity. Zero preserves the legacy rank-4 ragged contract.
-    uint64_t attention_ragged_query_max_sequence_length = 0;
-    uint64_t attention_ragged_kv_max_sequence_length = 0;
-    bool attention_use_paged_kv_cache = false;
-    int64_t attention_paged_kv_max_sequence_length = 0;
-    float attention_dropout_probability = 0.0f;
-    bool attention_use_fp8_forward_scaling = false;
-    uint32_t attention_seq_len_q_node = UINT32_MAX;
-    uint32_t attention_seq_len_kv_node = UINT32_MAX;
-    uint32_t attention_ragged_offset_q_node = UINT32_MAX;
-    uint32_t attention_ragged_offset_kv_node = UINT32_MAX;
-    uint32_t attention_page_table_k_node = UINT32_MAX;
-    uint32_t attention_page_table_v_node = UINT32_MAX;
-    uint32_t attention_dropout_seed_node = UINT32_MAX;
-    uint32_t attention_dropout_offset_node = UINT32_MAX;
-    uint32_t attention_descale_q_node = UINT32_MAX;
-    uint32_t attention_descale_k_node = UINT32_MAX;
-    uint32_t attention_descale_v_node = UINT32_MAX;
-    uint32_t attention_descale_s_node = UINT32_MAX;
-    uint32_t attention_scale_s_node = UINT32_MAX;
-    uint32_t attention_scale_o_node = UINT32_MAX;
-    uint32_t attention_amax_s_node = UINT32_MAX;
-    uint32_t attention_amax_o_node = UINT32_MAX;
-
-    uint32_t rope_sequence_axis = 2;
-    uint32_t rope_head_dim_axis = 3;
-    uint64_t rope_rotary_dim = 0;
-    double rope_base = 10000.0;
-    int64_t rope_position_offset = 0;
-    bool rope_interleaved = false;
-    bool rope_inverse = false;
-    RotaryScalingKind rope_scaling_kind = RotaryScalingKind::None;
-    double rope_scaling_factor = 1.0;
-    uint64_t rope_original_max_position_embeddings = 0;
-    double rope_attention_factor = 1.0;
-    double rope_yarn_beta_fast = 32.0;
-    double rope_yarn_beta_slow = 1.0;
-    double rope_llama3_low_freq_factor = 1.0;
-    double rope_llama3_high_freq_factor = 4.0;
-    std::vector<double> rope_long_rope_short_factors;
-    std::vector<double> rope_long_rope_long_factors;
-    // Optional one-element tensor metadata supplying the logical effective sequence length for
-    // sequence-length-dependent scaling (Dynamic-NTK/LongRoPE). UINT32_MAX means use the
-    // physical sequence-axis extent. This dependency is structural metadata and is not differentiable.
-    uint32_t rope_effective_sequence_length_node = UINT32_MAX;
-    // Optional rank-1 tensor containing one absolute position per element along rope_sequence_axis.
-    // This is structural, non-differentiable metadata. When present, it replaces sequence-coordinate +
-    // rope_position_offset for angle generation; rope_position_offset must be zero.
-    uint32_t rope_position_ids_node = UINT32_MAX;
-    bool rope_allow_in_place_materialization = false;
-
-    uint64_t rms_norm_normalized_feature_count = 0;
-    double rms_norm_epsilon = 1.0e-5;
-    CudnnRmsNormFusedActivation rms_norm_fused_activation = CudnnRmsNormFusedActivation::NONE;
-    // Non-zero only for packed ragged values. This is the number of packed
-    // ragged rows represented by the flattened RMSNorm outer dimension; runtime
-    // execution selects a cached row-capacity bucket from that domain.
-    uint64_t rms_norm_packed_row_capacity = 0;
-
-    uint64_t layer_norm_normalized_feature_count = 0;
-    double layer_norm_epsilon = 1.0e-5;
-    // Non-zero only for packed ragged values. Like RMSNorm, LayerNorm views
-    // each logical value as one normalization sample across its channel tail and
-    // runtime execution selects a finite row-capacity bucket from this domain.
-    uint64_t layer_norm_packed_row_capacity = 0;
-
-    bool embedding_has_padding_index = false;
-    uint64_t embedding_padding_index = 0;
-
-    ScanOp scan_op = ScanOp::Sum;
-    ScanMode scan_mode = ScanMode::Exclusive;
-    uint64_t scan_axis = UINT64_MAX;  // UINT64_MAX means final axis.
-    bool scan_reverse = false;
-
-    // Ragged runtime-extent metadata. RAGGED_VALUEWISE_EXTENT uses rhs as the
-    // physical row-partition carrier. The device payload source is explicit so
-    // fused kernels distinguish full [B+1] offsets from managed [1] active-count
-    // inputs. Explicit segmented stages still use full offsets.
-    RaggedRuntimeExtentSource ragged_runtime_extent_source = RaggedRuntimeExtentSource::DEVICE_OFFSETS;
-    // ragged_runtime_offsets_input_slot is compiler-lowered stage metadata for packed
-    // MATMUL/RMSNORM/LAYERNORM and is UINT32_MAX on ordinary user-authored expression nodes.
-    uint32_t ragged_runtime_offsets_input_slot = UINT32_MAX;
-    uint64_t ragged_runtime_batch_size = 0;
-    uint64_t ragged_runtime_max_active_values = 0;
-    uint64_t ragged_runtime_max_values_per_row = 0;
-    uint64_t ragged_runtime_elements_per_value = 1;
-    bool segmented_broadcast_normalize_by_length = false;
-
-    // For INPUT / RUNTIME_SCALAR nodes only: actual dtype of the bound runtime value.
-    std::optional<DataType> input_tensor_dtype = std::nullopt;
-
-    // Value semantics for this node.
-    std::optional<DataType> output_dtype = std::nullopt;
-    std::optional<DataType> compute_dtype = std::nullopt;
-    std::optional<DataType> backward_output_dtype = std::nullopt;
-    std::optional<DataType> backward_compute_dtype = std::nullopt;
-
-    // for shape/reduction nodes only
-    std::vector<uint64_t> reduction_axes;
-    std::vector<uint64_t> reshape_dims;
-    std::vector<uint64_t> view_dims;
-    std::vector<uint64_t> view_strides;
-    uint64_t view_element_offset = 0;
-    // TAKE_ALONG_AXIS_BACKWARD: the forward input's length on the gather axis; 0 on every other op.
-    uint64_t take_along_axis_source_length = 0;
-    std::vector<uint64_t> squeeze_axes;
-    std::vector<uint64_t> unsqueeze_axes;
-    std::vector<uint64_t> fill_dims;
-    // BROADCAST_TO target dimensions. Keep this distinct from fill_dims: the
-    // operation preserves input values while changing their logical index domain.
-    std::vector<uint64_t> broadcast_dims;
-
-    // For CUDA_KERNEL_OUTPUT nodes only. All output nodes for one custom CUDA
-    // kernel application share cuda_kernel_spec_index and differ by
-    // cuda_kernel_output_index. cuda_kernel_input_nodes contains the graph
-    // inputs to the kernel in the user-declared ABI order.
-    uint32_t cuda_kernel_spec_index = UINT32_MAX;
-    uint32_t cuda_kernel_output_index = UINT32_MAX;
-    std::vector<uint32_t> cuda_kernel_input_nodes;
+#define THOR_EXPR_NODE_DECLARE_FIELD(type, name, default_value, kind, owner) type name = default_value;
+    THOR_EXPR_NODE_FIELDS(THOR_EXPR_NODE_DECLARE_FIELD)
+#undef THOR_EXPR_NODE_DECLARE_FIELD
 };
 
-// Calls fn(uint32_t&) on every field of node that names another node of the same expression (unset ones included, as
-// UINT32_MAX), for a pass that renumbers nodes. The scalar fields are LogicalExpression's dependency kinds
-// (kScalarDependencyDescriptors); a field added there or here must be added to both. Not
+// Every field of ExprNode that names another node of the same expression, in this order. A custom kernel's inputs
+// (cuda_kernel_input_nodes) name nodes too and follow these. LogicalDependencyKind's order is this array's. Not
 // direct_conv1d_fold_preactivation_node: it names a node of the forward expression a retained value belongs to.
+inline constexpr std::array<uint32_t ExprNode::*, 23> kExprNodeReferenceFields = {{
+    &ExprNode::lhs,
+    &ExprNode::rhs,
+    &ExprNode::aux,
+    &ExprNode::alpha_node,
+    &ExprNode::beta_node,
+    &ExprNode::rope_effective_sequence_length_node,
+    &ExprNode::rope_position_ids_node,
+    &ExprNode::attention_seq_len_q_node,
+    &ExprNode::attention_seq_len_kv_node,
+    &ExprNode::attention_ragged_offset_q_node,
+    &ExprNode::attention_ragged_offset_kv_node,
+    &ExprNode::attention_page_table_k_node,
+    &ExprNode::attention_page_table_v_node,
+    &ExprNode::attention_dropout_seed_node,
+    &ExprNode::attention_dropout_offset_node,
+    &ExprNode::attention_descale_q_node,
+    &ExprNode::attention_descale_k_node,
+    &ExprNode::attention_descale_v_node,
+    &ExprNode::attention_descale_s_node,
+    &ExprNode::attention_scale_s_node,
+    &ExprNode::attention_scale_o_node,
+    &ExprNode::attention_amax_s_node,
+    &ExprNode::attention_amax_o_node,
+}};
+
+// The array above orders the references (it fixes LogicalDependencyKind's order); THOR_EXPR_NODE_FIELDS says which
+// fields are references. They must name the same fields.
+namespace expr_node_fields_detail {
+#define THOR_EXPR_NODE_REFERENCE_Value(name)
+#define THOR_EXPR_NODE_REFERENCE_NodeReferenceList(name)
+#define THOR_EXPR_NODE_REFERENCE_NodeReference(name) &ExprNode::name,
+#define THOR_EXPR_NODE_REFERENCE_ROW(type, name, default_value, kind, owner) THOR_EXPR_NODE_REFERENCE_##kind(name)
+inline constexpr auto kListedReferenceFields =
+    std::to_array<uint32_t ExprNode::*>({THOR_EXPR_NODE_FIELDS(THOR_EXPR_NODE_REFERENCE_ROW)});
+#undef THOR_EXPR_NODE_REFERENCE_NodeReference
+#define THOR_EXPR_NODE_REFERENCE_NodeReference(name) #name,
+inline constexpr auto kListedReferenceFieldNames = std::to_array<const char*>({THOR_EXPR_NODE_FIELDS(THOR_EXPR_NODE_REFERENCE_ROW)});
+#undef THOR_EXPR_NODE_REFERENCE_ROW
+#undef THOR_EXPR_NODE_REFERENCE_NodeReference
+#undef THOR_EXPR_NODE_REFERENCE_NodeReferenceList
+#undef THOR_EXPR_NODE_REFERENCE_Value
+
+constexpr bool referenceArrayNamesTheListedReferences() {
+    if (kListedReferenceFields.size() != kExprNodeReferenceFields.size()) {
+        return false;
+    }
+    for (size_t listed = 0; listed < kListedReferenceFields.size(); ++listed) {
+        bool found = false;
+        for (size_t ordered = 0; ordered < kExprNodeReferenceFields.size(); ++ordered) {
+            found = found || kExprNodeReferenceFields[ordered] == kListedReferenceFields[listed];
+        }
+        if (!found) {
+            return false;
+        }
+    }
+    return true;
+}
+}  // namespace expr_node_fields_detail
+
+static_assert(expr_node_fields_detail::referenceArrayNamesTheListedReferences(),
+              "kExprNodeReferenceFields must name exactly the NodeReference rows of THOR_EXPR_NODE_FIELDS.");
+
+// kExprNodeReferenceFields[i]'s field name, from THOR_EXPR_NODE_FIELDS.
+inline constexpr std::array<const char*, kExprNodeReferenceFields.size()> kExprNodeReferenceFieldNames = [] {
+    std::array<const char*, kExprNodeReferenceFields.size()> names{};
+    for (size_t ordered = 0; ordered < kExprNodeReferenceFields.size(); ++ordered) {
+        for (size_t listed = 0; listed < expr_node_fields_detail::kListedReferenceFields.size(); ++listed) {
+            if (expr_node_fields_detail::kListedReferenceFields[listed] == kExprNodeReferenceFields[ordered]) {
+                names[ordered] = expr_node_fields_detail::kListedReferenceFieldNames[listed];
+            }
+        }
+    }
+    return names;
+}();
+
+// Calls fn(uint32_t&) on every node reference of node (unset ones included, as UINT32_MAX), for a pass that renumbers
+// nodes.
+//
+// These loops index kExprNodeReferenceFields rather than name a member-pointer loop variable: nvcc's front end rewrites
+// such a declaration for the host compiler as `uint32_t (ExprNode::*field)`, which g++ -Werror=parentheses rejects in
+// every .cu file that includes this header.
 template <typename Fn>
 void forEachNodeReference(ExprNode& node, Fn&& fn) {
-    for (uint32_t* field : {&node.lhs,
-                            &node.rhs,
-                            &node.aux,
-                            &node.alpha_node,
-                            &node.beta_node,
-                            &node.matmul_epilogue_aux,
-                            &node.rope_effective_sequence_length_node,
-                            &node.rope_position_ids_node,
-                            &node.attention_seq_len_q_node,
-                            &node.attention_seq_len_kv_node,
-                            &node.attention_ragged_offset_q_node,
-                            &node.attention_ragged_offset_kv_node,
-                            &node.attention_page_table_k_node,
-                            &node.attention_page_table_v_node,
-                            &node.attention_dropout_seed_node,
-                            &node.attention_dropout_offset_node,
-                            &node.attention_descale_q_node,
-                            &node.attention_descale_k_node,
-                            &node.attention_descale_v_node,
-                            &node.attention_descale_s_node,
-                            &node.attention_scale_s_node,
-                            &node.attention_scale_o_node,
-                            &node.attention_amax_s_node,
-                            &node.attention_amax_o_node}) {
-        fn(*field);
+    for (size_t i = 0; i < kExprNodeReferenceFields.size(); ++i) {
+        fn(node.*kExprNodeReferenceFields[i]);
     }
     for (uint32_t& input_node : node.cuda_kernel_input_nodes) {
         fn(input_node);
     }
+}
+
+static_assert(kExprNodeReferenceFields.size() == static_cast<size_t>(LogicalDependencyKind::Count),
+              "One dependency kind per node reference field.");
+
+// A node's operands, each with its kind (kExprNodeReferenceFields[kind]): lhs / rhs / aux as the op's arity takes them
+// (ExprOpInfo::operands), then every other reference that is set, then a custom kernel's inputs, whose kind is
+// LogicalDependencyKind::Count. The logical IR sets lhs / rhs / aux exactly as the arity takes them (validateBasicArity),
+// so the arity decides. An arity operand is passed even when unset (UINT32_MAX), for a walk to refuse.
+// anyNodeOperandOfKind stops at the first operand pred accepts, in that order.
+namespace expr_node_operands_detail {
+// Node is ExprNode or const ExprNode; pred gets the operand as a reference of the same constness.
+template <typename Node, typename Pred>
+bool anyOperand(Node& node, Pred&& pred) {
+    const ExprOpInfo* info = findExprOpInfo(node.op);
+    const ExprOpOperands arity = info != nullptr ? info->operands : ExprOpOperands::Other;
+    const size_t value_operands = arity == ExprOpOperands::Unary    ? 1
+                                  : arity == ExprOpOperands::Binary  ? 2
+                                  : arity == ExprOpOperands::Ternary ? 3
+                                                                     : 0;
+    for (size_t i = 0; i < kExprNodeReferenceFields.size(); ++i) {
+        auto& operand = node.*kExprNodeReferenceFields[i];
+        const bool is_operand = i < 3 ? i < value_operands : operand != UINT32_MAX;
+        if (is_operand && pred(operand, static_cast<LogicalDependencyKind>(i))) {
+            return true;
+        }
+    }
+    for (auto& operand : node.cuda_kernel_input_nodes) {
+        if (pred(operand, LogicalDependencyKind::Count)) {
+            return true;
+        }
+    }
+    return false;
+}
+}  // namespace expr_node_operands_detail
+
+template <typename Pred>
+bool anyNodeOperandOfKind(const ExprNode& node, Pred&& pred) {
+    return expr_node_operands_detail::anyOperand(node, [&](uint32_t operand, LogicalDependencyKind kind) { return pred(operand, kind); });
+}
+
+// The same operands, each passed as the uint32_t& that holds it, for a pass that renumbers a node's operands (a stage
+// builder copying a region, a deduplication) and leaves every other reference as it is.
+template <typename Fn>
+void forEachNodeOperandSlotOfKind(ExprNode& node, Fn&& fn) {
+    expr_node_operands_detail::anyOperand(node, [&](uint32_t& operand, LogicalDependencyKind kind) {
+        fn(operand, kind);
+        return false;
+    });
+}
+
+template <typename Fn>
+void forEachNodeOperandOfKind(const ExprNode& node, Fn&& fn) {
+    anyNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
+        fn(operand, kind);
+        return false;
+    });
+}
+
+// The same operands without their kinds, unset ones skipped. A walker that should not follow every operand says where
+// it stops (ExprTraversal.h); it does not list the fields it follows.
+template <typename Pred>
+bool anyNodeOperand(const ExprNode& node, Pred&& pred) {
+    return anyNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind) {
+        return operand != UINT32_MAX && pred(operand);
+    });
+}
+
+template <typename Fn>
+void forEachNodeOperand(const ExprNode& node, Fn&& fn) {
+    anyNodeOperand(node, [&](uint32_t operand) {
+        fn(operand);
+        return false;
+    });
+}
+
+// The node a direct N-d convolution's value is computed by where it is computed another way (its
+// ExprOperandRole::ForwardValue operand, its beta), else UINT32_MAX: of a convolution that runs its own forward, and of
+// every other node (a gradient route's beta is the forward's result it reads).
+inline uint32_t directConvNdForwardValueNode(const ExprNode& node) {
+    return isDirectConvNdForwardOp(node.op) ? node.beta_node : UINT32_MAX;
 }
 
 struct NamedInput {
@@ -478,42 +655,28 @@ inline bool expressionSubgraphContainsStageBoundary(const PhysicalExpression& ex
         }
 
         visit_state[node_idx] = 1;
-        auto parentHasBoundary = [&](uint32_t parent_idx) { return parent_idx != UINT32_MAX && visit(parent_idx); };
-        bool has_boundary = parentHasBoundary(node.lhs) || parentHasBoundary(node.rhs) || parentHasBoundary(node.aux) ||
-                            parentHasBoundary(node.alpha_node) || parentHasBoundary(node.beta_node) ||
-                            parentHasBoundary(node.matmul_epilogue_aux) ||
-                            parentHasBoundary(node.rope_effective_sequence_length_node) ||
-                            parentHasBoundary(node.rope_position_ids_node) ||
-                            parentHasBoundary(node.attention_seq_len_q_node) ||
-                            parentHasBoundary(node.attention_seq_len_kv_node) ||
-                            parentHasBoundary(node.attention_ragged_offset_q_node) ||
-                            parentHasBoundary(node.attention_ragged_offset_kv_node) ||
-                            parentHasBoundary(node.attention_page_table_k_node) ||
-                            parentHasBoundary(node.attention_page_table_v_node) ||
-                            parentHasBoundary(node.attention_dropout_seed_node) ||
-                            parentHasBoundary(node.attention_dropout_offset_node) ||
-                            parentHasBoundary(node.attention_descale_q_node) ||
-                            parentHasBoundary(node.attention_descale_k_node) ||
-                            parentHasBoundary(node.attention_descale_v_node) ||
-                            parentHasBoundary(node.attention_descale_s_node) ||
-                            parentHasBoundary(node.attention_scale_s_node) ||
-                            parentHasBoundary(node.attention_scale_o_node) ||
-                            parentHasBoundary(node.attention_amax_s_node) ||
-                            parentHasBoundary(node.attention_amax_o_node);
-        if (!has_boundary && node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-            for (uint32_t input_node : node.cuda_kernel_input_nodes) {
-                if (parentHasBoundary(input_node)) {
-                    has_boundary = true;
-                    break;
-                }
-            }
-        }
+        const bool has_boundary = anyNodeOperand(node, visit);
 
         visit_state[node_idx] = has_boundary ? 3 : 2;
         return has_boundary;
     };
 
     return visit(output_node);
+}
+
+// Whether any node of expr is one of ops.
+inline bool expressionHasAnyOp(const PhysicalExpression& expr, std::initializer_list<ExprOp> ops) {
+    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [ops](const ExprNode& node) {
+        return std::find(ops.begin(), ops.end(), node.op) != ops.end();
+    });
+}
+
+// RoPE, logical transpose and take-along-axis read their operands at indices computed from the output's logical
+// coordinates, so a fused stage that holds one launches through the specialized-broadcast path with its runtime output
+// dims. Not STRIDED_VIEW_BACKWARD: it computes its own view-linear index and launches flat. The emitter's
+// expressionHasIndexAwareOps (CudaSourceEmitterInternal.h) is this set plus STRIDED_VIEW_BACKWARD.
+inline bool expressionNeedsOutputCoordinates(const PhysicalExpression& expr) {
+    return expressionHasAnyOp(expr, {ExprOp::ROPE, ExprOp::TRANSPOSE, ExprOp::TAKE_ALONG_AXIS});
 }
 
 #ifdef THOR_DEBUG
@@ -549,7 +712,8 @@ struct ExpressionDefinition {
     PhysicalOutputs outputs;
     std::vector<std::string> expected_input_names;
     std::vector<std::string> expected_output_names;
-    std::string canonical_hash;
+    // expressionHash(outputs): the hash of what the definition saves of its graph. Saved with it, and a load checks it.
+    std::string content_hash;
     mutable nlohmann::json cuda_kernel_manifest_signature;
 
     [[nodiscard]] nlohmann::json architectureJson() const;
@@ -568,7 +732,7 @@ struct ExpressionDefinition {
                                                         const std::string& trusted_ed25519_public_key = "",
                                                         const std::string& trusted_source_decryption_key = "");
     // For a graph Thor generated in this process rather than read from a saved record (CustomLayer's batch
-    // generalization): it has no stored canonical_hash, so the hash is computed, not checked. Everything else is read as
+    // generalization): it has no stored content_hash, so the hash is computed, not checked. Everything else is read as
     // deserialize() reads it.
     [[nodiscard]] static ExpressionDefinition fromGeneratedJson(const nlohmann::json& j);
     void validate() const;
@@ -634,30 +798,15 @@ class Outputs {
     friend class Expression;
 };
 
+#define THOR_EXPR_ATTRIBUTE_DECLARE_FIELD(type, name, default_value) type name = default_value;
 struct AttentionOptions {
-    AttentionTensorLayout q_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout k_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout v_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout o_layout = AttentionTensorLayout::BHSD;
-    AttentionMaskKind mask_kind = AttentionMaskKind::None;
-    int64_t diagonal_left_bound = 0;
-    int64_t diagonal_right_bound = 0;
+    THOR_ATTENTION_OPTION_FIELDS(THOR_EXPR_ATTRIBUTE_DECLARE_FIELD)
+    // Unset: cuDNN's default, 1 / sqrt(head dim).
     std::optional<float> attention_scale = std::nullopt;
-    bool use_alibi_mask = false;
-    bool use_padding_mask = false;
-    // Optional semantic S_max capacities for canonical packed ragged q/o and
-    // k/v. High-level RaggedTensor Attention populates these from
-    // max_values_per_row. Low-level legacy rank-4 ragged expressions may leave
-    // them zero because their rank-4 S dimension already is S_max.
-    uint64_t ragged_query_max_sequence_length = 0;
-    uint64_t ragged_kv_max_sequence_length = 0;
-    float dropout_probability = 0.0f;
-    bool use_fp8_forward_scaling = false;
-    bool use_paged_kv_cache = false;
-    int64_t paged_kv_max_sequence_length = 0;
     std::optional<DataType> compute_dtype = std::nullopt;
     std::optional<DataType> output_dtype = std::nullopt;
 };
+#undef THOR_EXPR_ATTRIBUTE_DECLARE_FIELD
 
 class Expression {
    public:
@@ -870,7 +1019,7 @@ class Expression {
     [[nodiscard]] Expression pow(const Expression& exponent) const;
 
     // Numerically stable activation-shaped expression helpers. These prefer dedicated CUDA special-function
-    // expression ops where available (tanhf, log1pf, expm1f, normcdff).
+    // expression ops where available (tanhf, log1pf, expm1f, and Thor's own normcdf and sigmoid in thor/Math.h).
     [[nodiscard]] Expression relu() const;
     [[nodiscard]] Expression sigmoid() const;
     [[nodiscard]] Expression tanh() const;
@@ -1018,36 +1167,6 @@ class Expression {
                                                                      const Expression& page_table_k,
                                                                      const Expression& page_table_v,
                                                                      AttentionOptions options);
-    [[nodiscard]] static Expression scaledDotProductAttentionRagged(const Expression& q,
-                                                                    const Expression& k,
-                                                                    const Expression& v,
-                                                                    const Expression& q_offsets,
-                                                                    const Expression& kv_offsets,
-                                                                    AttentionOptions options);
-    [[nodiscard]] static Expression scaledDotProductAttentionRagged(const Expression& q,
-                                                                    const Expression& k,
-                                                                    const Expression& v,
-                                                                    const Expression& bias,
-                                                                    const Expression& q_offsets,
-                                                                    const Expression& kv_offsets,
-                                                                    AttentionOptions options);
-    [[nodiscard]] static Expression scaledDotProductAttentionRagged(const Expression& q,
-                                                                    const Expression& k,
-                                                                    const Expression& v,
-                                                                    const Expression& q_offsets,
-                                                                    const Expression& kv_offsets,
-                                                                    const Expression& dropout_seed,
-                                                                    const Expression& dropout_offset,
-                                                                    AttentionOptions options);
-    [[nodiscard]] static Expression scaledDotProductAttentionRagged(const Expression& q,
-                                                                    const Expression& k,
-                                                                    const Expression& v,
-                                                                    const Expression& bias,
-                                                                    const Expression& q_offsets,
-                                                                    const Expression& kv_offsets,
-                                                                    const Expression& dropout_seed,
-                                                                    const Expression& dropout_offset,
-                                                                    AttentionOptions options);
     [[nodiscard]] static Expression scaledDotProductAttention(const Expression& q,
                                                               const Expression& k,
                                                               const Expression& v,
@@ -1122,6 +1241,49 @@ class Expression {
                                                  uint64_t groups = 1,
                                                  const std::optional<Expression>& epilogue = std::nullopt,
                                                  std::optional<DataType> output_dtype = std::nullopt);
+    // Thor's direct convolution of rank 2 and 3 (DIRECT_CONVND; rank 1 is directConvNd1d, below) on dense rows,
+    // channels last: x [N, H, W, C] or [N, D, H, W, C], filter [K, taps..., C / groups] (depthwise: [C, taps..., 1], groups = C), an optional bias [K],
+    // then `epilogue` as directConv1d takes it (a pointwise expression of "z" = convolution + bias, in the same
+    // kernel). Groups of up to 16 input channels; any stride, dilation and padding with at most the filter's reach of
+    // zeros before a row (DirectConvNd::validate). Accumulates in FP32. Its gradients are DIRECT_CONVND_BACKWARD_*,
+    // one stage (the input's: groups of up to 16 output channels too, at any stride). Other convolutions are conv2d's
+    // and conv3d's.
+    // `forward`: the convolution's value computed another way, for a convolution whose forward is the faster on
+    // another engine and whose gradients are the faster on these kernels: an expression of the same x, filter and bias
+    // that is this convolution with its bias and epilogue (cuDNN's: conv2d or conv3d, + the bias, the activation), of
+    // the same dims and output dtype. The node's value is then that expression's and no direct kernel runs forward
+    // (the plan's forward is that expression's stages and nothing more); the node's gradients are still its own, one
+    // DIRECT_CONVND_BACKWARD_* stage that reads x, the filter, the bias, dY and, where it takes the epilogue's
+    // derivative there (directConvNdBackwardReadsResult), this value. No gradient goes into `forward`. That the two
+    // are the same function is the caller's to see to: nothing checks it but the output dtype, when the plan is made.
+    [[nodiscard]] static Expression directConv2d(const Expression& input,
+                                                 const Expression& filter,
+                                                 const std::optional<Expression>& bias,
+                                                 ConvolutionSpatial2d spatial,
+                                                 uint64_t groups,
+                                                 const std::optional<Expression>& epilogue = std::nullopt,
+                                                 std::optional<DataType> output_dtype = std::nullopt,
+                                                 const std::optional<Expression>& forward = std::nullopt);
+    [[nodiscard]] static Expression directConv3d(const Expression& input,
+                                                 const Expression& filter,
+                                                 const std::optional<Expression>& bias,
+                                                 ConvolutionSpatial3d spatial,
+                                                 uint64_t groups,
+                                                 const std::optional<Expression>& epilogue = std::nullopt,
+                                                 std::optional<DataType> output_dtype = std::nullopt,
+                                                 const std::optional<Expression>& forward = std::nullopt);
+    // The same convolution (DIRECT_CONVND) of rank 1: x [N, W, C], filter [K, R, C / groups], y [N, W_out, K], with
+    // directConv2d's groups, epilogue and `forward`. It runs on the rank-2 kernels as a last axis of one position
+    // (DirectConvNdStage.h). Not directConv1d's node (DIRECT_CONV1D), whose kernels are depthwise and take ragged rows:
+    // this one is for a dense convolution along a sequence with groups of several channels.
+    [[nodiscard]] static Expression directConvNd1d(const Expression& input,
+                                                   const Expression& filter,
+                                                   const std::optional<Expression>& bias,
+                                                   ConvolutionSpatial1d spatial,
+                                                   uint64_t groups,
+                                                   const std::optional<Expression>& epilogue = std::nullopt,
+                                                   std::optional<DataType> output_dtype = std::nullopt,
+                                                   const std::optional<Expression>& forward = std::nullopt);
     // cuDNN convolutions (cross-correlation), channels-last: input [N, spatial..., C], filter [K, taps..., C / groups],
     // output [N, spatial_out..., K]; conv2d's spatial is (H, W), conv3d's (D, H, W).
     [[nodiscard]] static Expression conv2d(const Expression& input,
@@ -1251,6 +1413,17 @@ class Expression {
                                                                       uint64_t ragged_batch_size,
                                                                       uint64_t ragged_max_active_values,
                                                                       uint64_t ragged_elements_per_value = 1);
+    // directConv2d's, directConv3d's and directConvNd1d's node: the geometry of rank 3, a rank-2 convolution's depth
+    // entries the defaults and a rank-1 convolution's height entries too.
+    [[nodiscard]] static Expression directConvNd(const Expression& input,
+                                                 const Expression& filter,
+                                                 const std::optional<Expression>& bias,
+                                                 const ConvolutionSpatial3d& spatial,
+                                                 uint64_t groups,
+                                                 const std::optional<Expression>& epilogue,
+                                                 std::optional<DataType> output_dtype,
+                                                 const std::optional<Expression>& forward,
+                                                 const char* name);
     [[nodiscard]] static Expression ternaryOp(const Expression& lhsExpr, const Expression& rhsExpr, const Expression& auxExpr, ExprOp op);
     [[nodiscard]] static Expression ternaryOp(
         const Expression& lhsExpr, const Expression& rhsExpr, const Expression& auxExpr, ExprNode semantics);
@@ -1285,19 +1458,6 @@ class Expression {
     friend class CudaKernelExpression;
 };
 
-inline Expression Expression::sigmoid() const {
-    const Expression zero(0.0);
-    const Expression one(1.0);
-
-    // Stable for both signs:
-    //   x >= 0: 1 / (1 + exp(-x))
-    //   x <  0: exp(x) / (1 + exp(x))
-    const Expression neg = -*this;
-    const Expression numerator = (-neg.max(zero)).exp();
-    const Expression denominator = one + (-this->abs()).exp();
-    return numerator / denominator;
-}
-
 inline Expression Expression::softplus() const {
     const Expression zero(0.0);
 
@@ -1327,12 +1487,14 @@ inline Expression Expression::gelu() const {
     return *this * this->normcdf();
 }
 
-std::string formatFloatCanonical(double x);
 std::string opName(ExprOp op);
-std::string canonicalizeNode(const PhysicalExpression& expr, uint32_t nodeIndex, std::unordered_map<uint32_t, std::string>& memo);
+// The canonical form: equal text for graphs whose nodes have the same op and fields and the same structure (a
+// commutative op's operands in either order). Each distinct subgraph is written once and referenced by number, so the
+// text grows with the number of distinct nodes, not with the number of paths through shared ones. It compares graphs
+// within a process (LayerEpilogue); it is not saved, and compiled kernels are keyed by their emitted source instead.
 std::string canonicalize(const PhysicalExpression& expr);
 std::string canonicalize(const PhysicalOutputs& outputs);
+// The content hash of a definition of outputs (ExpressionDefinition::content_hash).
 std::string expressionHash(const PhysicalOutputs& outputs);
-std::string canonicalize(const PhysicalExecutionStage& stage);
 
 }  // namespace ThorImplementation

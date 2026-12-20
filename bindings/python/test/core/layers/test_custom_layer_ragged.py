@@ -49,9 +49,12 @@ def test_python_custom_layer_ragged_single_input_preserves_partition_and_logical
         seen_specs.append((spec.shape, spec.dtype))
         return {"feature_output": thor.layers.TensorSpec([FEATURES], thor.DataType.fp32)}
 
-    def build(context: thor.layers.CustomLayerBuildContext):
-        x = context.input("feature_input")
-        return {"feature_output": -thor.physical.Expression.expm1(-x)}
+    def build(context: thor.layers.CustomLayerRaggedBuildContext):
+        x = context.ragged("feature_input")
+        assert isinstance(x, thor.physical.RaggedExpression)
+        assert x.trailing_dimensions == [FEATURES]
+        assert x.max_values_per_row == MAX_VALUES_PER_ROW
+        return {"feature_output": x.map_values(lambda v: -thor.physical.Expression.expm1(-v))}
 
     layer = thor.layers.CustomLayer(
         network=network,
@@ -72,17 +75,29 @@ def test_python_custom_layer_ragged_single_input_preserves_partition_and_logical
     assert layer.get_output_interface({"feature_input": history})["feature_output"] == layer["feature_output"]
 
 
-def test_python_custom_layer_rejects_mixed_dense_and_ragged_named_inputs():
-    network = thor.Network("python-custom-layer-ragged-mixed-reject")
+def test_python_custom_layer_ragged_beside_dense_inputs_and_outputs():
+    network = thor.Network("python-custom-layer-ragged-mixed")
     dense = thor.layers.NetworkInput(network, "dense", [FEATURES], thor.DataType.fp32).get_feature_output()
     ragged = _ragged_input(network, "ragged")
 
-    with pytest.raises(TypeError, match="may not mix"):
+    def build(context: thor.layers.CustomLayerRaggedBuildContext):
+        assert context.is_ragged("ragged") and not context.is_ragged("dense")
+        with pytest.raises(ValueError, match="is ragged"):
+            context.input("ragged")
+        return {"ragged_out": context.ragged("ragged") * 2.0, "dense_out": context.input("dense") * 3.0}
+
+    layer = thor.layers.CustomLayer(network=network, inputs={"dense": dense, "ragged": ragged}, build=build)
+
+    assert layer.use_ragged is True
+    assert isinstance(layer["ragged_out"], thor.RaggedTensor)
+    assert layer["ragged_out"].shares_partition_with(ragged)
+    assert isinstance(layer["dense_out"], thor.Tensor)
+    assert layer["dense_out"].get_dimensions() == [FEATURES]
+    assert set(layer.get_input_interface().keys()) == {"dense", "ragged"}
+
+    with pytest.raises(ValueError, match="must name the outputs"):
         thor.layers.CustomLayer(
-            network=network,
-            inputs={"dense": dense, "ragged": ragged},
-            output_names=["feature_output"],
-            build=lambda context: {"feature_output": context.input("dense")},
+            network=network, inputs={"dense": dense, "ragged": ragged}, output_names=["other"], build=build
         )
 
 
@@ -106,16 +121,14 @@ def test_python_custom_layer_ragged_multi_input_multi_output_and_parameter_place
             "narrow": thor.layers.TensorSpec([2], thor.DataType.fp32),
         }
 
-    def build(context: thor.layers.CustomLayerBuildContext):
-        lhs = context.input("lhs")
-        rhs = context.input("rhs")
+    def build(context: thor.layers.CustomLayerRaggedBuildContext):
+        lhs = context.ragged("lhs")
+        rhs = context.ragged("rhs")
         scale_expr = context.param("scale")
         shared = (lhs + rhs) * scale_expr
-        rows, width = context.input_tensor("lhs").get_dimensions()
-        assert width == FEATURES
         return {
             "wide": shared,
-            "narrow": shared.strided_view([rows, 2], [width, 1], 1),
+            "narrow": shared.slice_last_dimension(1, 2),
         }
 
     layer = thor.layers.CustomLayer(
@@ -158,9 +171,9 @@ def test_python_custom_layer_ragged_executes_active_prefix_and_round_trips(tmp_p
     network = thor.Network(network_name)
     history = _ragged_input(network)
 
-    def build(context: thor.layers.CustomLayerBuildContext):
-        x = context.input("feature_input")
-        return {"feature_output": -thor.physical.Expression.expm1(-x)}
+    def build(context: thor.layers.CustomLayerRaggedBuildContext):
+        x = context.ragged("feature_input")
+        return {"feature_output": x.map_values(lambda v: -thor.physical.Expression.expm1(-v))}
 
     layer = thor.layers.CustomLayer(network=network, inputs=history, build=build)
     output = layer["feature_output"]

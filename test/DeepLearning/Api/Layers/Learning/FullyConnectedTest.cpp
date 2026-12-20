@@ -626,11 +626,13 @@ TEST(FullyConnectedApi, RaggedBuilderPreservesRowPartitionAndUsesTokenWiseOutput
 
     const auto architecture = fc.architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    ASSERT_EQ(architecture.at("ragged_inputs").size(), 1u);
-    ASSERT_EQ(architecture.at("ragged_outputs").size(), 1u);
-    EXPECT_EQ(architecture.at("ragged_outputs").at(0).at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
-    EXPECT_EQ(architecture.at("ragged_inputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
-    EXPECT_EQ(architecture.at("ragged_outputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
+    EXPECT_FALSE(architecture.contains("ragged_inputs"));
+    EXPECT_FALSE(architecture.contains("ragged_outputs"));
+    ASSERT_EQ(architecture.at("row_partitions").size(), 1u);
+    EXPECT_EQ(architecture.at("row_partitions").at(0).at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
+    EXPECT_EQ(architecture.at("application_row_partitions"), nlohmann::json::array({0}));
+    EXPECT_EQ(architecture.at("inputs").at(0).at("dimensions").at(0).get<uint64_t>(), 17u);
+    EXPECT_EQ(architecture.at("outputs").at(0).at("dimensions").at(0).get<uint64_t>(), 17u);
 }
 
 TEST(FullyConnectedApi, RaggedMultipleApplicationsExposeIndependentStructuralOffsetsPorts) {
@@ -827,8 +829,9 @@ TEST(FullyConnectedApi, RaggedArchitectureSaveLoadRoundTripPreservesRowPartition
         EXPECT_EQ(loadedFc->getRaggedFeatureOutput()->getRowPartitionToken(), loadedFc->getRaggedFeatureInput()->getRowPartitionToken());
         const auto loadedArchitecture = loadedFc->architectureJson();
         EXPECT_TRUE(loadedArchitecture.at("use_ragged").get<bool>());
-        EXPECT_EQ(loadedArchitecture.at("ragged_inputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
-        EXPECT_EQ(loadedArchitecture.at("ragged_outputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
+        EXPECT_EQ(loadedArchitecture.at("inputs").at(0).at("dimensions").at(0).get<uint64_t>(), 17u);
+        EXPECT_EQ(loadedArchitecture.at("outputs").at(0).at("dimensions").at(0).get<uint64_t>(), 17u);
+        EXPECT_EQ(loadedArchitecture.at("row_partitions").size(), 1u);
     } catch (...) {
         std::filesystem::remove_all(archiveDir);
         throw;
@@ -3389,8 +3392,8 @@ TEST(FullyConnectedApi, RaggedEpilogueAuxiliaryPreservesPartitionAndPlaces) {
     const nlohmann::json architecture = fc.architectureJson();
     ASSERT_EQ(architecture.at("version").get<string>(), "1.0.0");
     ASSERT_EQ(architecture.at("epilogue_inputs").size(), 1u);
-    EXPECT_EQ(architecture.at("epilogue_inputs").at(0).at("ragged_tensor").at("offsets").at("id").get<uint64_t>(),
-              feature.getRowPartitionToken().getOriginalId());
+    EXPECT_FALSE(architecture.at("epilogue_inputs").at(0).contains("ragged_tensor"));
+    EXPECT_EQ(architecture.at("row_partitions").at(0).at("id").get<uint64_t>(), feature.getRowPartitionToken().getOriginalId());
 
     shared_ptr<Api::PlacedNetwork> placed;
     ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/false));

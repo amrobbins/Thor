@@ -1,0 +1,419 @@
+// The block-quantizing epilogue (Utilities/Expression/Fp8BlockStoreSource.h): what its source holds for a spec, and, on
+// a device, that every byte it writes is Thor's rule's (thor/Rounding.h, "Block scales"): the values, each FP8 tensor
+// under its blocks' scales, and every scale of the GEMM's tiles, the padding's included, with nothing else touched.
+// The rule and the tiles against cuBLASLt itself: thor_library_support_probe (--case=vec32_ue8m0).
+
+#include "Utilities/Expression/Fp8BlockStore.h"
+#include "Utilities/Expression/Fp8BlockStoreSource.h"
+
+#include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/Rounding.h"
+#include "Utilities/Common/Stream.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include "gtest/gtest.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace ThorImplementation;
+using DirectConv1d::Epilogue;
+using Fp8BlockStore::Spec;
+
+namespace {
+
+const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU);
+const TensorPlacement gpuPlacement(TensorPlacement::MemDevices::GPU, 0);
+
+#define REQUIRE_CUDA_DEVICE()                                                           \
+    do {                                                                                 \
+        int cuda_device_count_for_test = 0;                                              \
+        if (cudaGetDeviceCount(&cuda_device_count_for_test) != cudaSuccess ||            \
+            cuda_device_count_for_test <= 0) {                                           \
+            GTEST_SKIP() << "A CUDA device is required for the FP8 block store's tests."; \
+        }                                                                                \
+    } while (false)
+
+size_t count(const std::string& text, const std::string& what) {
+    size_t found = 0;
+    for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + what.size())) ++found;
+    return found;
+}
+
+uint64_t bytesOf(DataType dtype) { return dtype == DataType::FP32 ? 4 : (dtype == DataType::FP16 || dtype == DataType::BF16) ? 2 : 1; }
+
+// A tensor on the GPU holding these bytes (a typed pointer is checked against the dtype: the bytes go as they are).
+Tensor gpuOfBytes(DataType dtype, uint64_t elements, const std::vector<uint8_t>& bytes, Stream& stream) {
+    Tensor cpu(cpuPlacement, TensorDescriptor(dtype, {elements}));
+    EXPECT_EQ(elements * bytesOf(dtype), bytes.size());
+    std::memcpy(cpu.getMemPtr<void>(), bytes.data(), bytes.size());
+    Tensor gpu(gpuPlacement, TensorDescriptor(dtype, {elements}));
+    gpu.copyFromAsync(cpu, stream);
+    stream.synchronize();
+    return gpu;
+}
+
+std::vector<uint8_t> bytesFromGpu(const Tensor& gpu, Stream& stream) {
+    Tensor cpu = gpu.clone(cpuPlacement);
+    cpu.copyFromAsync(gpu, stream);
+    stream.synchronize();
+    const uint8_t* const in = static_cast<const uint8_t*>(cpu.getMemPtr<void>());
+    return std::vector<uint8_t>(in, in + cpu.getTotalNumElements() * bytesOf(gpu.getDataType()));
+}
+
+// value as dtype's storage, appended; and what that storage holds, as FP32.
+float append(std::vector<uint8_t>& bytes, DataType dtype, float value) {
+    const auto push = [&](const void* from, size_t size) {
+        const uint8_t* const b = static_cast<const uint8_t*>(from);
+        bytes.insert(bytes.end(), b, b + size);
+    };
+    switch (dtype) {
+        case DataType::FP16: {
+            const __half h = thor::rounding::toFp16(value);
+            push(&h, sizeof(h));
+            return __half2float(h);
+        }
+        case DataType::BF16: {
+            const __nv_bfloat16 b = thor::rounding::toBf16(value);
+            push(&b, sizeof(b));
+            return __bfloat162float(b);
+        }
+        case DataType::FP8_E4M3: {
+            const __nv_fp8_e4m3 e = thor::rounding::toE4m3(value);
+            push(&e, sizeof(e));
+            return 0.0f;
+        }
+        case DataType::FP8_E5M2: {
+            const __nv_fp8_e5m2 e = thor::rounding::toE5m2(value);
+            push(&e, sizeof(e));
+            return 0.0f;
+        }
+        default:
+            push(&value, sizeof(value));
+            return value;
+    }
+}
+
+enum class Activation { NONE, BIAS, BIAS_RELU, BIAS_RELU_PLUS_VALUE };
+
+struct Case {
+    std::string name;
+    DataType input = DataType::BF16;
+    uint64_t rows = 0;
+    uint64_t capacity = 0;  // the tensors' rows: what is past `rows` must be left as it was
+    uint64_t columns = 0;
+    Activation activation = Activation::BIAS_RELU;
+    std::optional<DataType> values;
+    std::optional<DataType> along_rows;
+    std::optional<DataType> along_columns;
+    bool non_finite = false;  // an infinity and a NaN among z
+};
+
+Spec specOf(const Case& c) {
+    Spec spec;
+    spec.input_dtype = c.input;
+    spec.columns = c.columns;
+    switch (c.activation) {
+        case Activation::NONE:
+            break;
+        case Activation::BIAS:
+            spec.epilogue = Epilogue::bias(c.input);
+            break;
+        case Activation::BIAS_RELU:
+            spec.epilogue = Epilogue::biasRelu(c.input);
+            break;
+        case Activation::BIAS_RELU_PLUS_VALUE:
+            spec.epilogue = Epilogue{{c.input}, {}, "(fmaxf({acc} + {e0}, 0.0f) + {v0})"};
+            spec.epilogue.value_operands = {c.input};
+            break;
+    }
+    spec.values = c.values;
+    spec.along_rows = c.along_rows;
+    spec.along_columns = c.along_columns;
+    return spec;
+}
+
+const uint8_t kUntouched = 0xA5;
+
+// One FP8 tensor of the case as Thor's rule has it: blocks of 32 along K (the columns, or the rows), each block's
+// scale from its amax and its elements stored under it; the scales in the GEMM's tiles, 0 where a block has no values.
+struct Expected {
+    std::vector<uint8_t> elements;
+    std::vector<uint8_t> scales;
+};
+Expected expectedFp8(const Case& c, const std::vector<float>& u, DataType dtype, bool along_rows, uint64_t scale_capacity) {
+    const float largest = dtype == DataType::FP8_E5M2 ? thor::rounding::kE5m2Largest : thor::rounding::kE4m3Largest;
+    const uint64_t outers = along_rows ? c.rows : c.columns;
+    const uint64_t k = along_rows ? c.columns : c.rows;
+    Expected expected;
+    expected.elements.assign(c.capacity * c.columns, kUntouched);
+    expected.scales.assign(scale_capacity, kUntouched);
+    std::fill(expected.scales.begin(), expected.scales.begin() + thor::rounding::ue8m0ScaleBytes(outers, k), 0);
+    const uint64_t padded = thor::rounding::ue8m0PaddedBlocks(k);
+    for (uint64_t outer = 0; outer < outers; ++outer) {
+        for (uint64_t block = 0; block * 32 < k; ++block) {
+            const uint64_t end = std::min(k, block * 32 + 32);
+            const auto at = [&](uint64_t l) { return along_rows ? outer * c.columns + l : l * c.columns + outer; };
+            float amax = 0.0f;
+            for (uint64_t l = block * 32; l < end; ++l) amax = thor::rounding::amaxWith(amax, u[at(l)]);
+            const unsigned char scale = thor::rounding::ue8m0ScaleOf(amax, largest);
+            expected.scales[thor::rounding::ue8m0ScaleOffset(outer, block, padded)] = scale;
+            for (uint64_t l = block * 32; l < end; ++l) {
+                const float scaled = u[at(l)] * thor::rounding::ue8m0Reciprocal(scale);
+                expected.elements[at(l)] =
+                    dtype == DataType::FP8_E5M2 ? thor::rounding::toE5m2(scaled).__x : thor::rounding::toE4m3(scaled).__x;
+            }
+        }
+    }
+    return expected;
+}
+
+void expectSameBytes(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want, const std::string& what, uint64_t per_row) {
+    ASSERT_EQ(got.size(), want.size()) << what;
+    uint64_t differing = 0, first = 0;
+    for (uint64_t i = 0; i < got.size(); ++i) {
+        if (got[i] != want[i] && differing++ == 0) first = i;
+    }
+    EXPECT_EQ(differing, 0u) << what << ": " << differing << " bytes differ, the first at byte " << first << " (row " << first / per_row
+                             << "): " << static_cast<int>(got[first]) << " for " << static_cast<int>(want[first]);
+}
+
+void runCase(const Case& c, uint32_t seed) {
+    SCOPED_TRACE(c.name);
+    Stream stream(0);
+    const Spec spec = specOf(c);
+    const Fp8BlockStoreKernel kernel(spec, 0);
+    std::printf("  fp8 block store, %s: %llu of %llu rows by %llu, registers %u, blocks an SM %u\n", c.name.c_str(),
+                static_cast<unsigned long long>(c.rows), static_cast<unsigned long long>(c.capacity),
+                static_cast<unsigned long long>(c.columns), kernel.registersPerThread(), kernel.blocksPerSm());
+
+    // z with a magnitude that changes along both axes, whole blocks of zeros, one large value; a bias; a value operand.
+    std::mt19937 gen(seed);
+    std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
+    const uint64_t elements = c.rows * c.columns;
+    std::vector<uint8_t> z_bytes, bias_bytes, operand_bytes;
+    std::vector<float> z(elements), bias(c.columns), operand(elements);
+    for (uint64_t r = 0; r < c.rows; ++r) {
+        for (uint64_t col = 0; col < c.columns; ++col) {
+            float value = unit(gen) * std::ldexp(1.0f, static_cast<int>((r / 7 + col / 5) % 9) - 4);
+            if ((r / 32 + col / 32) % 5 == 3) value = 0.0f;
+            if (r == 3 % c.rows && col == 5) value = 3.0e4f;
+            if (c.non_finite && r == 1 % c.rows && col == 9) value = std::numeric_limits<float>::infinity();
+            if (c.non_finite && r == 2 % c.rows && col == 40 % c.columns) value = std::numeric_limits<float>::quiet_NaN();
+            z[r * c.columns + col] = append(z_bytes, c.input, value);
+        }
+    }
+    for (uint64_t col = 0; col < c.columns; ++col) bias[col] = append(bias_bytes, c.input, 0.5f * unit(gen));
+    for (uint64_t i = 0; i < elements; ++i) operand[i] = append(operand_bytes, c.input, 2.0f * unit(gen));
+
+    // The epilogue's values, in FP32 as the kernel has them (an addition and a maximum: the same bits on both sides).
+    std::vector<float> u(elements);
+    for (uint64_t r = 0; r < c.rows; ++r) {
+        for (uint64_t col = 0; col < c.columns; ++col) {
+            const uint64_t i = r * c.columns + col;
+            switch (c.activation) {
+                case Activation::NONE:
+                    u[i] = z[i];
+                    break;
+                case Activation::BIAS:
+                    u[i] = z[i] + bias[col];
+                    break;
+                case Activation::BIAS_RELU:
+                    u[i] = std::fmax(z[i] + bias[col], 0.0f);
+                    break;
+                case Activation::BIAS_RELU_PLUS_VALUE:
+                    u[i] = std::fmax(z[i] + bias[col], 0.0f) + operand[i];
+                    break;
+            }
+        }
+    }
+
+    Tensor z_gpu = gpuOfBytes(c.input, elements, z_bytes, stream);  // exactly the launch's rows
+    std::vector<Tensor> channel_operands, value_operands;
+    if (c.activation != Activation::NONE) channel_operands.push_back(gpuOfBytes(c.input, c.columns, bias_bytes, stream));
+    if (c.activation == Activation::BIAS_RELU_PLUS_VALUE) value_operands.push_back(gpuOfBytes(c.input, elements, operand_bytes, stream));
+
+    // Every output holds kUntouched before the launch, and has room past what the launch writes.
+    const uint64_t capacity_elements = c.capacity * c.columns;
+    const auto untouched = [&](DataType dtype, uint64_t count_of) {
+        return gpuOfBytes(dtype, count_of, std::vector<uint8_t>(count_of * bytesOf(dtype), kUntouched), stream);
+    };
+    const uint64_t rows_scale_capacity = Fp8BlockStore::alongRowsScaleBytes(spec, c.rows) + 64;
+    const uint64_t columns_scale_capacity = Fp8BlockStore::alongColumnsScaleBytes(spec, c.rows) + 64;
+    Tensor values = untouched(c.values.value_or(DataType::BF16), capacity_elements);
+    Tensor yr = untouched(c.along_rows.value_or(DataType::FP8_E4M3), capacity_elements);
+    Tensor yc = untouched(c.along_columns.value_or(DataType::FP8_E4M3), capacity_elements);
+    Tensor yr_scales = untouched(DataType::UINT8, rows_scale_capacity);
+    Tensor yc_scales = untouched(DataType::UINT8, columns_scale_capacity);
+    Fp8BlockStoreKernel::Outputs outputs;
+    if (c.values.has_value()) outputs.values = &values;
+    if (c.along_rows.has_value()) {
+        outputs.along_rows = &yr;
+        outputs.along_rows_scales = &yr_scales;
+    }
+    if (c.along_columns.has_value()) {
+        outputs.along_columns = &yc;
+        outputs.along_columns_scales = &yc_scales;
+    }
+    kernel.run(z_gpu, channel_operands, value_operands, outputs, c.rows, stream);
+    stream.synchronize();
+
+    if (c.values.has_value()) {
+        std::vector<uint8_t> want;
+        for (uint64_t i = 0; i < elements; ++i) append(want, c.values.value(), u[i]);
+        want.resize(capacity_elements * bytesOf(c.values.value()), kUntouched);
+        expectSameBytes(bytesFromGpu(values, stream), want, "the values", c.columns * bytesOf(c.values.value()));
+    }
+    if (c.along_rows.has_value()) {
+        const Expected expected = expectedFp8(c, u, c.along_rows.value(), /*along_rows=*/true, rows_scale_capacity);
+        expectSameBytes(bytesFromGpu(yr, stream), expected.elements, "the tensor along rows", c.columns);
+        expectSameBytes(bytesFromGpu(yr_scales, stream), expected.scales, "the scales along rows", 1);
+    }
+    if (c.along_columns.has_value()) {
+        const Expected expected = expectedFp8(c, u, c.along_columns.value(), /*along_rows=*/false, columns_scale_capacity);
+        expectSameBytes(bytesFromGpu(yc, stream), expected.elements, "the tensor along columns", c.columns);
+        expectSameBytes(bytesFromGpu(yc_scales, stream), expected.scales, "the scales along columns", 1);
+    }
+}
+
+Spec bothWays(DataType input, uint64_t columns) {
+    Spec spec;
+    spec.input_dtype = input;
+    spec.columns = columns;
+    spec.epilogue = Epilogue::biasRelu(input);
+    spec.along_rows = DataType::FP8_E4M3;
+    spec.along_columns = DataType::FP8_E4M3;
+    return spec;
+}
+
+}  // namespace
+
+// What the kernel does not run is refused when its source is asked for.
+TEST(Fp8BlockStore, ASpecTheKernelDoesNotRunIsRefused) {
+    EXPECT_NO_THROW(Fp8BlockStore::validate(bothWays(DataType::BF16, 1024)));
+    for (const uint64_t columns : {0ull, 8ull, 24ull, 1000ull}) {
+        EXPECT_THROW(Fp8BlockStore::validate(bothWays(DataType::BF16, columns)), std::invalid_argument) << columns;
+    }
+    Spec spec = bothWays(DataType::BF16, 64);
+    spec.along_rows.reset();
+    spec.along_columns.reset();
+    EXPECT_THROW(Fp8BlockStore::validate(spec), std::invalid_argument);  // nothing to store by the block
+    spec = bothWays(DataType::BF16, 64);
+    spec.along_rows = DataType::BF16;
+    EXPECT_THROW(Fp8BlockStore::validate(spec), std::invalid_argument);
+    spec = bothWays(DataType::BF16, 64);
+    spec.values = DataType::FP8_E4M3;
+    EXPECT_THROW(Fp8BlockStore::validate(spec), std::invalid_argument);
+    spec = bothWays(DataType::FP8_E4M3, 64);
+    EXPECT_THROW((void)Fp8BlockStore::emit(spec), std::invalid_argument);
+}
+
+// The source holds what the spec asks for and no more: a tensor's arguments, its scales' rule and place, the shared
+// memory only where a tensor is stored along columns; and the launch covers every tile of the scales.
+TEST(Fp8BlockStore, TheSourceStoresWhatTheSpecAsksFor) {
+    const std::string both = Fp8BlockStore::emit(bothWays(DataType::BF16, 272)).source;
+    EXPECT_EQ(count(both, "__nv_fp8_e4m3* yr, unsigned char* yr_scales"), 1u);
+    EXPECT_EQ(count(both, "__nv_fp8_e4m3* yc, unsigned char* yc_scales"), 1u);
+    EXPECT_EQ(count(both, "thor::rounding::ue8m0ScaleOf("), 2u);
+    // The scale along rows goes to (row, block of columns); the one along columns to (column, block of rows), whose
+    // padded count is the launch's rows'.
+    EXPECT_EQ(count(both, "yr_scales[thor::rounding::ue8m0ScaleOffset(r, tile_column, 12ull)] = sr;"), 1u);
+    EXPECT_EQ(count(both, "yc_scales[thor::rounding::ue8m0ScaleOffset(c, tile_row, thor::rounding::ue8m0PaddedBlocks(rows))] = sc;"), 1u);
+    EXPECT_EQ(count(both, "__shared__ float tiles[8448];"), 1u);  // 8 warps of 32 rows of 33 floats
+    EXPECT_EQ(count(both, "__syncwarp();"), 1u);
+    EXPECT_EQ(count(both, " y,"), 0u);
+    // 16 bytes a store along rows, a row's two halves; a byte a row along columns.
+    EXPECT_EQ(count(both, "*reinterpret_cast<uint4*>(yr + at + "), 2u);
+    EXPECT_EQ(count(both, "] = thor::rounding::toE4m3(w_"), 32u);
+
+    Spec rows_only = bothWays(DataType::FP32, 64);
+    rows_only.along_columns.reset();
+    rows_only.along_rows = DataType::FP8_E5M2;
+    rows_only.values = DataType::BF16;
+    const std::string along_rows = Fp8BlockStore::emit(rows_only).source;
+    EXPECT_EQ(count(along_rows, "__shared__"), 0u);
+    EXPECT_EQ(count(along_rows, "__syncwarp"), 0u);
+    EXPECT_EQ(count(along_rows, "yc"), 0u);
+    EXPECT_EQ(count(along_rows, "__nv_fp8_e5m2* yr, unsigned char* yr_scales"), 1u);
+    EXPECT_EQ(count(along_rows, "thor::rounding::kE5m2Largest"), 1u);
+    EXPECT_EQ(count(along_rows, "thor::rounding::toE5m2x4("), 8u);
+    EXPECT_EQ(count(along_rows, "__nv_bfloat16* y,"), 1u);
+
+    // Tiles: rows and columns each to the next multiple of 128, in thirty-twos; 8 tiles a block.
+    const Spec spec = bothWays(DataType::BF16, 272);
+    EXPECT_EQ(Fp8BlockStore::tiles(spec, 200), 8u * 12u);
+    EXPECT_EQ(Fp8BlockStore::gridBlocks(spec, 200), 12u);
+    EXPECT_EQ(Fp8BlockStore::tiles(spec, 1), 4u * 12u);
+    EXPECT_EQ(Fp8BlockStore::gridBlocks(bothWays(DataType::BF16, 16), 1), 2u);
+    // And those tiles are the scales' bytes: a byte an (outer, block), outer and blocks both padded.
+    EXPECT_EQ(Fp8BlockStore::alongRowsScaleBytes(spec, 200), 256u * 12u);
+    EXPECT_EQ(Fp8BlockStore::alongColumnsScaleBytes(spec, 200), 384u * 8u);
+    EXPECT_EQ(Fp8BlockStore::alongRowsScaleBytes(spec, 200), Fp8BlockStore::tiles(spec, 200) * 32u);
+    EXPECT_EQ(Fp8BlockStore::alongColumnsScaleBytes(spec, 200), Fp8BlockStore::tiles(spec, 200) * 32u);
+}
+
+// On a device: every byte of every output is the rule's, bit for bit, over rows and columns that are and are not whole
+// tiles or whole blocks, each input type, each set of outputs, both FP8 formats, an infinity and a NaN (in E4M3, which
+// has one NaN a sign); what is past the launch's rows, and past a tensor's scales, is left as it was.
+TEST(Fp8BlockStore, EveryByteItStoresIsTheRules) {
+    REQUIRE_CUDA_DEVICE();
+    const DataType bf16 = DataType::BF16, fp16 = DataType::FP16, fp32 = DataType::FP32, e4m3 = DataType::FP8_E4M3, e5m2 = DataType::FP8_E5M2;
+    const std::vector<Case> cases = {
+        {"bf16 both ways with values, 200 of 210 by 272", bf16, 200, 210, 272, Activation::BIAS_RELU, bf16, e4m3, e4m3},
+        {"bf16 one row by 16", bf16, 1, 1, 16, Activation::NONE, std::nullopt, e4m3, e4m3},
+        {"bf16 along rows, 5 by 64", bf16, 5, 8, 64, Activation::BIAS, std::nullopt, e4m3, std::nullopt},
+        {"bf16 along columns with fp32 values, 129 by 16", bf16, 129, 129, 16, Activation::NONE, fp32, std::nullopt, e4m3},
+        {"fp32 both ways e5m2, 33 by 48", fp32, 33, 40, 48, Activation::BIAS, std::nullopt, e5m2, e5m2},
+        {"fp32 along rows, non-finite, 70 by 96", fp32, 70, 70, 96, Activation::BIAS, std::nullopt, e4m3, std::nullopt, true},
+        {"fp32 both ways with values, 128 by 128", fp32, 128, 128, 128, Activation::BIAS_RELU, fp32, e4m3, e4m3},
+        {"fp16 both ways with values, 64 by 80", fp16, 64, 70, 80, Activation::BIAS_RELU, fp16, e4m3, e5m2},
+        {"bf16 with a value operand, 257 by 160", bf16, 257, 260, 160, Activation::BIAS_RELU_PLUS_VALUE, bf16, e4m3, e4m3},
+        {"bf16 both ways, non-finite, 300 by 144", bf16, 300, 300, 144, Activation::BIAS, std::nullopt, e4m3, e4m3, true},
+    };
+    uint32_t seed = 2326;
+    for (const Case& c : cases) runCase(c, seed++);
+}
+
+// The launch is refused where what it is handed is not what the kernel stores, or is too short for the rows.
+TEST(Fp8BlockStore, ALaunchIsHandedWhatItsKernelStores) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Spec spec = bothWays(DataType::BF16, 64);
+    spec.along_columns.reset();
+    const Fp8BlockStoreKernel kernel(spec, 0);
+    const uint64_t rows = 40;
+    Tensor z(gpuPlacement, TensorDescriptor(DataType::BF16, {rows * 64}));
+    Tensor bias(gpuPlacement, TensorDescriptor(DataType::BF16, {64}));
+    Tensor yr(gpuPlacement, TensorDescriptor(DataType::FP8_E4M3, {rows * 64}));
+    Tensor scales(gpuPlacement, TensorDescriptor(DataType::UINT8, {Fp8BlockStore::alongRowsScaleBytes(spec, rows)}));
+    Tensor short_scales(gpuPlacement, TensorDescriptor(DataType::UINT8, {Fp8BlockStore::alongRowsScaleBytes(spec, rows) - 1}));
+    Fp8BlockStoreKernel::Outputs outputs;
+    outputs.along_rows = &yr;
+    outputs.along_rows_scales = &scales;
+    EXPECT_NO_THROW(kernel.run(z, {bias}, {}, outputs, rows, stream));
+    EXPECT_THROW(kernel.run(z, {}, {}, outputs, rows, stream), std::invalid_argument);       // the epilogue's bias
+    EXPECT_THROW(kernel.run(z, {bias}, {}, outputs, rows + 1, stream), std::invalid_argument);  // z is 40 rows
+    Fp8BlockStoreKernel::Outputs wrong = outputs;
+    wrong.along_rows_scales = &short_scales;
+    EXPECT_THROW(kernel.run(z, {bias}, {}, wrong, rows, stream), std::invalid_argument);
+    wrong = outputs;
+    wrong.along_columns = &yr;  // the kernel stores nothing along columns
+    wrong.along_columns_scales = &scales;
+    EXPECT_THROW(kernel.run(z, {bias}, {}, wrong, rows, stream), std::invalid_argument);
+    wrong = outputs;
+    wrong.values = &z;
+    EXPECT_THROW(kernel.run(z, {bias}, {}, wrong, rows, stream), std::invalid_argument);
+    stream.synchronize();
+}

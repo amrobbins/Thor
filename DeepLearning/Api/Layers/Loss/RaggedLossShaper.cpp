@@ -164,7 +164,8 @@ json RaggedLossShaper::architectureJson() const {
                 {"loss_shape", outputLossType == ThorImplementation::RaggedLossShaper::OutputLossType::BATCH
                                    ? Loss::LossShape::BATCH
                                    : Loss::LossShape::PER_EXAMPLE},
-                {"ragged_loss_input", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedLossInput)},
+                {"loss_input", raggedLossInput.getValues().architectureJson()},
+                {"row_partition", raggedLossInput.getRowPartitionToken().architectureJson()},  // the input's
                 {"loss_output", lossOutput.architectureJson()}};
 }
 
@@ -174,10 +175,12 @@ void RaggedLossShaper::deserialize(const json& j, Network* network) {
         throw runtime_error("Unsupported version in RaggedLossShaper::deserialize: " + version);
     if (j.at("layer_type").get<string>() != "ragged_loss_shaper")
         throw runtime_error("Layer type mismatch in RaggedLossShaper::deserialize.");
-    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Loss.value())
+    if (!j.is_object() || j.size() != 7 || j.at("factory") != Layer::Factory::Loss.value())
         throw runtime_error("RaggedLossShaper layer record has unexpected or missing fields.");
 
-    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_loss_input"), network, "RaggedLossShaper");
+    const Tensor partition = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "RaggedLossShaper");
+    const RaggedTensor input =
+        SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("loss_input"), partition, network, "RaggedLossShaper");
     const Loss::LossShape serializedShape = j.at("loss_shape").get<Loss::LossShape>();
     ThorImplementation::RaggedLossShaper::OutputLossType outputType;
     if (serializedShape == Loss::LossShape::BATCH) {

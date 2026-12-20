@@ -22,11 +22,21 @@ void launchRaggedGather(const Tensor& source_values,
                         uint64_t batch_size,
                         Stream& stream);
 
-// Backward for row-local gather. Each source row is zeroed cooperatively, then
-// its active output gradients scatter-add across the trailing value width. A
-// single-index row writes directly; rows with multiple indices use atomics
-// because row-local indices may repeat. Inactive source-gradient capacity is
-// untouched. Backward supports FP16, BF16, and FP32 gradients.
+// Backward for row-local gather: each active source row's gradient is the sum
+// of the output gradients gathered from it (zero where nothing was). One CTA
+// takes a row. A single-index row is zeroed and its one value copied: an
+// element a lane when it has no more elements than lanes, else 16 bytes a
+// thread where source and destination line up. A row with several indices
+// (row-local indices may repeat) scatter-adds: FP32 with global FP32 atomics;
+// FP16 / BF16 in an FP32 shared-memory accumulator, rounded to nearest once
+// when stored, so a value gathered many times does not round once per add.
+// A row that fits the accumulator is accumulated whole; a longer row with at
+// most 256 indices is zeroed and only its touched values are accumulated (by
+// each index's first occurrence in the row); a longer row with more indices
+// is accumulated in chunks. Row stores and zero fills are 16 bytes a thread
+// where the address allows. The order of the adds is not fixed.
+// Inactive source-gradient capacity is untouched. Backward supports FP16, BF16,
+// and FP32 gradients.
 void launchRaggedGatherBackward(const Tensor& source_offsets,
                                 const Tensor& indices_values,
                                 const Tensor& indices_offsets,
@@ -52,6 +62,7 @@ struct RaggedGatherBackwardBenchmarkLaunchInfo {
     uint32_t lanes_per_token;
     uint32_t tokens_per_block;
     uint64_t elements_per_value;
+    uint32_t accumulator_floats;  // FP16 / BF16: the FP32 accumulator chunk per CTA; FP32: 0
 };
 
 RaggedGatherForwardBenchmarkLaunchInfo raggedGatherForwardLaunchInfoForBenchmark(
@@ -64,7 +75,8 @@ RaggedGatherForwardBenchmarkLaunchInfo raggedGatherForwardLaunchInfoForBenchmark
 RaggedGatherBackwardBenchmarkLaunchInfo raggedGatherBackwardLaunchInfoForBenchmark(
     const Tensor& source_gradient,
     uint64_t batch_size,
-    uint32_t forced_lanes_per_token = 0);
+    uint32_t forced_lanes_per_token = 0,
+    uint32_t forced_accumulator_floats = 0);
 
 void launchRaggedGatherForBenchmark(const Tensor& source_values,
                                     const Tensor& source_offsets,
@@ -83,6 +95,7 @@ void launchRaggedGatherBackwardForBenchmark(const Tensor& source_offsets,
                                             Tensor& source_gradient,
                                             uint64_t batch_size,
                                             uint32_t forced_lanes_per_token,
-                                            Stream& stream);
+                                            Stream& stream,
+                                            uint32_t forced_accumulator_floats = 0);
 
 }  // namespace ThorImplementation

@@ -14,71 +14,10 @@
 namespace ThorImplementation {
 namespace {
 
-bool isInputOp(ExprOp op) {
-    return op == ExprOp::INPUT || op == ExprOp::RUNTIME_SCALAR || op == ExprOp::TENSOR_RUNTIME_SCALAR;
-}
-
-struct ScalarDependencyDescriptor {
-    LogicalDependencyKind kind;
-    uint32_t ExprNode::*member;
-    const char* field_name;
-};
-
-// The same fields as forEachNodeReference (Expression.h); a field added to one must be added to the other.
-constexpr std::array<ScalarDependencyDescriptor, 24> kScalarDependencyDescriptors{{
-    {LogicalDependencyKind::Lhs, &ExprNode::lhs, "lhs"},
-    {LogicalDependencyKind::Rhs, &ExprNode::rhs, "rhs"},
-    {LogicalDependencyKind::Aux, &ExprNode::aux, "aux"},
-    {LogicalDependencyKind::Alpha, &ExprNode::alpha_node, "alpha_node"},
-    {LogicalDependencyKind::Beta, &ExprNode::beta_node, "beta_node"},
-    {LogicalDependencyKind::MatmulEpilogueAux, &ExprNode::matmul_epilogue_aux, "matmul_epilogue_aux"},
-    {LogicalDependencyKind::RopeEffectiveSequenceLength, &ExprNode::rope_effective_sequence_length_node, "rope_effective_sequence_length_node"},
-    {LogicalDependencyKind::RopePositionIds, &ExprNode::rope_position_ids_node, "rope_position_ids_node"},
-    {LogicalDependencyKind::AttentionSeqLenQ, &ExprNode::attention_seq_len_q_node, "attention_seq_len_q_node"},
-    {LogicalDependencyKind::AttentionSeqLenKv, &ExprNode::attention_seq_len_kv_node, "attention_seq_len_kv_node"},
-    {LogicalDependencyKind::AttentionRaggedOffsetQ, &ExprNode::attention_ragged_offset_q_node, "attention_ragged_offset_q_node"},
-    {LogicalDependencyKind::AttentionRaggedOffsetKv, &ExprNode::attention_ragged_offset_kv_node, "attention_ragged_offset_kv_node"},
-    {LogicalDependencyKind::AttentionPageTableK, &ExprNode::attention_page_table_k_node, "attention_page_table_k_node"},
-    {LogicalDependencyKind::AttentionPageTableV, &ExprNode::attention_page_table_v_node, "attention_page_table_v_node"},
-    {LogicalDependencyKind::AttentionDropoutSeed, &ExprNode::attention_dropout_seed_node, "attention_dropout_seed_node"},
-    {LogicalDependencyKind::AttentionDropoutOffset, &ExprNode::attention_dropout_offset_node, "attention_dropout_offset_node"},
-    {LogicalDependencyKind::AttentionDescaleQ, &ExprNode::attention_descale_q_node, "attention_descale_q_node"},
-    {LogicalDependencyKind::AttentionDescaleK, &ExprNode::attention_descale_k_node, "attention_descale_k_node"},
-    {LogicalDependencyKind::AttentionDescaleV, &ExprNode::attention_descale_v_node, "attention_descale_v_node"},
-    {LogicalDependencyKind::AttentionDescaleS, &ExprNode::attention_descale_s_node, "attention_descale_s_node"},
-    {LogicalDependencyKind::AttentionScaleS, &ExprNode::attention_scale_s_node, "attention_scale_s_node"},
-    {LogicalDependencyKind::AttentionScaleO, &ExprNode::attention_scale_o_node, "attention_scale_o_node"},
-    {LogicalDependencyKind::AttentionAmaxS, &ExprNode::attention_amax_s_node, "attention_amax_s_node"},
-    {LogicalDependencyKind::AttentionAmaxO, &ExprNode::attention_amax_o_node, "attention_amax_o_node"},
-}};
-
-consteval bool scalarDependencyKindsAreUniqueAndComplete() {
-    std::array<bool, static_cast<size_t>(LogicalDependencyKind::Count)> seen{};
-    for (const ScalarDependencyDescriptor& descriptor : kScalarDependencyDescriptors) {
-        const size_t index = static_cast<size_t>(descriptor.kind);
-        if (index >= seen.size() || seen[index]) {
-            return false;
-        }
-        seen[index] = true;
-    }
-    return std::all_of(seen.begin(), seen.end(), [](bool value) { return value; });
-}
-
-static_assert(kScalarDependencyDescriptors.size() == static_cast<size_t>(LogicalDependencyKind::Count));
-static_assert(scalarDependencyKindsAreUniqueAndComplete());
-
-const ScalarDependencyDescriptor* scalarDependencyDescriptor(LogicalDependencyKind kind) {
-    const size_t index = static_cast<size_t>(kind);
-    if (index >= kScalarDependencyDescriptors.size() || kScalarDependencyDescriptors[index].kind != kind) {
-        throw std::runtime_error("Logical dependency descriptor table is incomplete or out of order.");
-    }
-    return &kScalarDependencyDescriptors[index];
-}
-
 void requireNoPhysicalReferences(const ExprNode& node) {
-    for (const ScalarDependencyDescriptor& descriptor : kScalarDependencyDescriptors) {
-        if (node.*(descriptor.member) != UINT32_MAX) {
-            throw std::invalid_argument(std::string("LogicalExpressionNode semantic field '") + descriptor.field_name +
+    for (size_t i = 0; i < kExprNodeReferenceFields.size(); ++i) {
+        if (node.*kExprNodeReferenceFields[i] != UINT32_MAX) {
+            throw std::invalid_argument(std::string("LogicalExpressionNode semantic field '") + kExprNodeReferenceFieldNames[i] +
                                         "' must not contain a physical node index.");
         }
     }
@@ -316,8 +255,10 @@ void assignPhysicalDependency(ExprNode& node, LogicalDependencyKind kind, uint32
     if (ordinal != 0) {
         throw std::runtime_error("Logical scalar dependency ordinal must be zero while lowering.");
     }
-    const ScalarDependencyDescriptor* descriptor = scalarDependencyDescriptor(kind);
-    node.*(descriptor->member) = physical_index;
+    if (static_cast<size_t>(kind) >= kExprNodeReferenceFields.size()) {
+        throw std::runtime_error("Logical scalar dependency kind does not name a node reference.");
+    }
+    node.*kExprNodeReferenceFields[static_cast<size_t>(kind)] = physical_index;
 }
 
 struct LogicalLoweringState {
@@ -422,11 +363,11 @@ struct PhysicalDependencyReference {
 
 std::vector<PhysicalDependencyReference> enumeratePhysicalDependencies(const ExprNode& node) {
     std::vector<PhysicalDependencyReference> dependencies;
-    dependencies.reserve(kScalarDependencyDescriptors.size());
-    for (const ScalarDependencyDescriptor& descriptor : kScalarDependencyDescriptors) {
-        const uint32_t node_index = node.*(descriptor.member);
+    dependencies.reserve(kExprNodeReferenceFields.size());
+    for (size_t i = 0; i < kExprNodeReferenceFields.size(); ++i) {
+        const uint32_t node_index = node.*kExprNodeReferenceFields[i];
         if (node_index != UINT32_MAX) {
-            dependencies.push_back({descriptor.kind, 0, node_index});
+            dependencies.push_back({static_cast<LogicalDependencyKind>(i), 0, node_index});
         }
     }
     return dependencies;
@@ -434,8 +375,8 @@ std::vector<PhysicalDependencyReference> enumeratePhysicalDependencies(const Exp
 
 ExprNode semanticSnapshotFromPhysical(const ExprNode& source) {
     ExprNode semantics = source;
-    for (const ScalarDependencyDescriptor& descriptor : kScalarDependencyDescriptors) {
-        semantics.*(descriptor.member) = UINT32_MAX;
+    for (size_t i = 0; i < kExprNodeReferenceFields.size(); ++i) {
+        semantics.*kExprNodeReferenceFields[i] = UINT32_MAX;
     }
     semantics.input_slot = UINT32_MAX;
     semantics.cuda_kernel_spec_index = UINT32_MAX;
@@ -571,8 +512,6 @@ bool dependencyAllowedForOp(ExprOp op, LogicalDependencyKind kind) {
             return op == ExprOp::GEMM || isAnyAttentionOp(op);
         case LogicalDependencyKind::Beta:
             return op == ExprOp::GEMM || isAttentionBackwardOp(op);
-        case LogicalDependencyKind::MatmulEpilogueAux:
-            return op == ExprOp::MATMUL || op == ExprOp::GEMM;
         case LogicalDependencyKind::RopeEffectiveSequenceLength:
         case LogicalDependencyKind::RopePositionIds:
             return op == ExprOp::ROPE;
@@ -625,39 +564,34 @@ void validateLogicalNodeContract(const LogicalExpressionNode& node) {
         }
     }
 
-    if (op == ExprOp::MATMUL || op == ExprOp::GEMM) {
-        const bool needs_epilogue_aux = node.semantics().matmul_backward_epilogue != MatmulBackwardEpilogue::Default;
-        if (needs_epilogue_aux != node.hasDependency(LogicalDependencyKind::MatmulEpilogueAux)) {
-            throw std::runtime_error("Logical matmul backward epilogue auxiliary dependency does not match epilogue semantics.");
-        }
-    }
-
     if (isAnyAttentionOp(op)) {
         const ExprNode& semantics = node.semantics();
         requireDependencyFlag(node,
-                              semantics.attention_use_padding_mask,
+                              semantics.attention->use_padding_mask,
                               LogicalDependencyKind::AttentionSeqLenQ,
                               LogicalDependencyKind::AttentionSeqLenKv,
                               "attention padding-mask");
+        // Ragged attention has a row partition on at least one side; a side without one is dense.
+        const bool has_ragged_offsets = node.hasDependency(LogicalDependencyKind::AttentionRaggedOffsetQ) ||
+                                        node.hasDependency(LogicalDependencyKind::AttentionRaggedOffsetKv);
+        if (semantics.attention->use_ragged_offsets != has_ragged_offsets) {
+            throw std::runtime_error(
+                "Logical attention ragged-offset dependency presence does not match its semantic enable flag.");
+        }
         requireDependencyFlag(node,
-                              semantics.attention_use_ragged_offsets,
-                              LogicalDependencyKind::AttentionRaggedOffsetQ,
-                              LogicalDependencyKind::AttentionRaggedOffsetKv,
-                              "attention ragged-offset");
-        requireDependencyFlag(node,
-                              semantics.attention_use_paged_kv_cache,
+                              semantics.attention->use_paged_kv_cache,
                               LogicalDependencyKind::AttentionPageTableK,
                               LogicalDependencyKind::AttentionPageTableV,
                               "attention paged-KV");
         requireDependencyFlag(node,
-                              semantics.attention_dropout_probability > 0.0f,
+                              semantics.attention->dropout_probability > 0.0f,
                               LogicalDependencyKind::AttentionDropoutSeed,
                               LogicalDependencyKind::AttentionDropoutOffset,
                               "attention dropout");
 
         if (op == ExprOp::ATTENTION) {
-            if (semantics.attention_use_bias != node.hasDependency(LogicalDependencyKind::Alpha)) {
-                throw std::runtime_error("Logical attention bias dependency does not match attention_use_bias.");
+            if (semantics.attention->use_bias != node.hasDependency(LogicalDependencyKind::Alpha)) {
+                throw std::runtime_error("Logical attention bias dependency does not match the attention's use_bias.");
             }
             const std::array<LogicalDependencyKind, 8> fp8_roles = {
                 LogicalDependencyKind::AttentionDescaleQ,
@@ -670,16 +604,16 @@ void validateLogicalNodeContract(const LogicalExpressionNode& node) {
                 LogicalDependencyKind::AttentionAmaxO,
             };
             for (LogicalDependencyKind role : fp8_roles) {
-                if (semantics.attention_use_fp8_forward_scaling != node.hasDependency(role)) {
-                    throw std::runtime_error("Logical attention FP8 dependency presence does not match attention_use_fp8_forward_scaling.");
+                if (semantics.attention->use_fp8_forward_scaling != node.hasDependency(role)) {
+                    throw std::runtime_error("Logical attention FP8 dependency presence does not match the attention's use_fp8_forward_scaling.");
                 }
             }
         } else {
             if (!node.hasDependency(LogicalDependencyKind::Alpha)) {
                 throw std::runtime_error("Logical attention backward node is missing the upstream-gradient dependency.");
             }
-            if (semantics.attention_use_bias != node.hasDependency(LogicalDependencyKind::Beta)) {
-                throw std::runtime_error("Logical attention backward bias dependency does not match attention_use_bias.");
+            if (semantics.attention->use_bias != node.hasDependency(LogicalDependencyKind::Beta)) {
+                throw std::runtime_error("Logical attention backward bias dependency does not match the attention's use_bias.");
             }
         }
     }
@@ -768,34 +702,11 @@ void validateLogicalGraph(const std::vector<LogicalNamedOutput>& outputs) {
 }
 
 const char* logicalDependencyKindName(LogicalDependencyKind kind) {
-    switch (kind) {
-        case LogicalDependencyKind::Lhs: return "lhs";
-        case LogicalDependencyKind::Rhs: return "rhs";
-        case LogicalDependencyKind::Aux: return "aux";
-        case LogicalDependencyKind::Alpha: return "alpha";
-        case LogicalDependencyKind::Beta: return "beta";
-        case LogicalDependencyKind::MatmulEpilogueAux: return "matmul_epilogue_aux";
-        case LogicalDependencyKind::RopeEffectiveSequenceLength: return "rope_effective_sequence_length";
-        case LogicalDependencyKind::RopePositionIds: return "rope_position_ids";
-        case LogicalDependencyKind::AttentionSeqLenQ: return "attention_seq_len_q";
-        case LogicalDependencyKind::AttentionSeqLenKv: return "attention_seq_len_kv";
-        case LogicalDependencyKind::AttentionRaggedOffsetQ: return "attention_ragged_offset_q";
-        case LogicalDependencyKind::AttentionRaggedOffsetKv: return "attention_ragged_offset_kv";
-        case LogicalDependencyKind::AttentionPageTableK: return "attention_page_table_k";
-        case LogicalDependencyKind::AttentionPageTableV: return "attention_page_table_v";
-        case LogicalDependencyKind::AttentionDropoutSeed: return "attention_dropout_seed";
-        case LogicalDependencyKind::AttentionDropoutOffset: return "attention_dropout_offset";
-        case LogicalDependencyKind::AttentionDescaleQ: return "attention_descale_q";
-        case LogicalDependencyKind::AttentionDescaleK: return "attention_descale_k";
-        case LogicalDependencyKind::AttentionDescaleV: return "attention_descale_v";
-        case LogicalDependencyKind::AttentionDescaleS: return "attention_descale_s";
-        case LogicalDependencyKind::AttentionScaleS: return "attention_scale_s";
-        case LogicalDependencyKind::AttentionScaleO: return "attention_scale_o";
-        case LogicalDependencyKind::AttentionAmaxS: return "attention_amax_s";
-        case LogicalDependencyKind::AttentionAmaxO: return "attention_amax_o";
-        case LogicalDependencyKind::Count: return "count";
+    const size_t index = static_cast<size_t>(kind);
+    if (index < kExprNodeReferenceFieldNames.size()) {
+        return kExprNodeReferenceFieldNames[index];
     }
-    return "unknown";
+    return kind == LogicalDependencyKind::Count ? "cuda_kernel_input_nodes" : "unknown";
 }
 
 }  // namespace ThorImplementation

@@ -3,6 +3,7 @@
 
 #include "DeepLearning/Api/BatchValidity.h"
 
+#include "DeepLearning/Api/Layers/Learning/RaggedBuildPlan.h"
 #include "DeepLearning/Api/Layers/Learning/TrainableLayer.h"
 #include "DeepLearning/Api/Parameter/BoundParameter.h"
 #include "DeepLearning/Api/Parameter/ParameterSpecification.h"
@@ -11,12 +12,14 @@
 #include "Utilities/Expression/DynamicExpression.h"
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace Thor {
@@ -24,6 +27,8 @@ class CustomLayer : public TrainableLayer {
    public:
     using TensorMap = std::unordered_map<std::string, Tensor>;
     using RaggedTensorMap = std::unordered_map<std::string, RaggedTensor>;
+    // A ragged expression's inputs: ragged and dense, by name.
+    using MixedTensorMap = std::unordered_map<std::string, std::variant<Tensor, RaggedTensor>>;
 
     class Builder;
 
@@ -44,18 +49,14 @@ class CustomLayer : public TrainableLayer {
                 bool usesBatchValidity = false,
                 bool requiresFullBatch = false);
 
-    // Partition-preserving ragged CustomLayer. The user expression sees only the named
-    // packed-values inputs; row-partition offsets remain structural metadata owned by
-    // CustomLayer and are reattached to every output. Mixed dense/ragged feature
-    // interfaces are intentionally not supported.
-    CustomLayer(ThorImplementation::DynamicExpression expr,
-                std::vector<std::string> inputNames,
-                std::vector<std::string> outputNames,
-                const std::vector<RaggedTensorMap>& inputInterfaces,
-                const std::vector<RaggedTensorMap>& outputInterfaces = {},
-                std::vector<std::shared_ptr<ParameterSpecification>> parameters = {},
-                bool usesBatchValidity = false,
-                bool requiresFullBatch = false);
+    // Ragged expression. `build` sees each ragged input as a RaggedExpression (inputs on one row partition share it;
+    // inputs may sit on different partitions) and each dense input or parameter as an Expression, and returns named
+    // outputs: a RaggedExpression output carries the row partition of the inputs it is on, an Expression output is
+    // dense [B, ...]. The build is probed at construction (RaggedBuildPlan) and what it built is what is saved; one
+    // MixedTensorMap per application.
+    CustomLayer(RaggedBuildFn build,
+                const std::vector<MixedTensorMap>& inputInterfaces,
+                std::vector<std::shared_ptr<ParameterSpecification>> parameters = {});
 
     const std::vector<std::string>& getInputNames() const { return inputNames; }
     const std::vector<std::string>& getOutputNames() const { return outputNames; }
@@ -63,9 +64,12 @@ class CustomLayer : public TrainableLayer {
     TensorMap getOutputInterface(const TensorMap& inputInterface) const;
     TensorMap getOutputInterfaceByIndex(uint32_t interfaceIndex = 0) const;
     Tensor getOutput(const std::string& outputName, uint32_t interfaceIndex = 0) const;
-    [[nodiscard]] bool getUseRagged() const { return raggedInterfacesEnabled; }
-    RaggedTensorMap getRaggedInputInterface(uint32_t interfaceIndex = 0) const;
-    RaggedTensorMap getRaggedOutputInterface(const RaggedTensorMap& inputInterface) const;
+    // The ragged-expression form (constructed from a RaggedBuildFn).
+    [[nodiscard]] bool getUseRagged() const { return raggedBuildPlan.has_value(); }
+    MixedTensorMap getRaggedExpressionInputInterface(uint32_t interfaceIndex = 0) const;
+    // The application whose inputs are exactly `inputInterface`, if any.
+    [[nodiscard]] std::optional<uint32_t> getRaggedExpressionApplication(const MixedTensorMap& inputInterface) const;
+    // An application's ragged outputs (its dense outputs are getOutput's).
     RaggedTensorMap getRaggedOutputInterfaceByIndex(uint32_t interfaceIndex = 0) const;
     RaggedTensor getRaggedOutput(const std::string& outputName, uint32_t interfaceIndex = 0) const;
     const ThorImplementation::DynamicExpression& getExpression() const { return expr; }
@@ -85,8 +89,6 @@ class CustomLayer : public TrainableLayer {
     int getConnectionType(Tensor connectingTensor) const override;
     [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
     getRaggedPartitionRequirementForInput(const Tensor& inputTensor) const override;
-    [[nodiscard]] ThorImplementation::RaggedPartitionRequirement
-    getRaggedPartitionRequirementForPlacement(const Tensor& inputTensor, bool inferenceOnly) const override;
     std::vector<Tensor> getOutputsFromInput(Tensor inputTensor) override;
     bool mustConnectAllInputsToDriveOutput() const override { return true; }
     void informThatInputConnectionMade(Tensor inputTensor) override;
@@ -156,6 +158,33 @@ class CustomLayer : public TrainableLayer {
     uint64_t getFirstInstanceMemRequirementInBytes(uint32_t batchSize, ThorImplementation::TensorPlacement tensorPlacement) const override;
 
    private:
+    // The ragged-expression form, from its plan: by the constructor (outputInterfaces empty: fresh output tensors)
+    // and by deserialize (the saved ones).
+    CustomLayer(RaggedBuildPlan plan,
+                const std::vector<MixedTensorMap>& inputInterfaces,
+                std::vector<std::shared_ptr<ParameterSpecification>> parameters,
+                std::vector<TensorMap> outputInterfaces);
+    static RaggedBuildPlan planRaggedExpression(const RaggedBuildFn& build,
+                                                const std::vector<MixedTensorMap>& inputInterfaces,
+                                                const std::vector<std::shared_ptr<ParameterSpecification>>& parameters);
+    static std::vector<TensorMap> raggedExpressionPhysicalInterfaces(const RaggedBuildPlan& plan,
+                                                                     const std::vector<MixedTensorMap>& inputInterfaces);
+    static std::vector<TensorMap> raggedExpressionOutputInterfaces(const RaggedBuildPlan& plan,
+                                                                   size_t applications,
+                                                                   std::vector<TensorMap> outputInterfaces);
+    static std::set<std::string> raggedExpressionPackedInputNames(const RaggedBuildPlan& plan);
+    static std::set<std::string> raggedExpressionPackedOutputNames(const RaggedBuildPlan& plan);
+    static std::vector<std::string> parameterNames(const std::vector<std::shared_ptr<ParameterSpecification>>& parameters);
+    // The physical layer's view: ragged outputs packed on their partition's offsets port; every ragged input a
+    // packed-rows port.
+    void declareRaggedExpressionGeometry(std::vector<ThorImplementation::CustomLayer::DeclaredOutputDescriptor>& declared) const;
+    void declareRaggedExpressionPackedInputs(ThorImplementation::CustomLayer& physical) const;
+    [[nodiscard]] bool isRaggedExpressionPartitionToken(const Tensor& tensor) const;
+    [[nodiscard]] nlohmann::json raggedExpressionArchitectureJson() const;
+    static void deserializeRaggedExpression(std::shared_ptr<thor_file::TarReader>& archiveReader,
+                                            const nlohmann::json& j,
+                                            Network* network);
+
     struct InputBinding {
         uint32_t interfaceIndex;
         uint32_t inputPortIndex;
@@ -164,9 +193,6 @@ class CustomLayer : public TrainableLayer {
 
     void assignInputInterfaces(const std::vector<TensorMap>& inputInterfaces);
     void assignOutputInterfaces(const std::vector<TensorMap>& outputInterfaces);
-    void enableRaggedInterfaces(const std::vector<RaggedTensorMap>& inputInterfaces,
-                                const std::vector<RaggedTensorMap>& outputInterfaces);
-    [[nodiscard]] uint32_t physicalInputPortCount() const;
     void validateInputInterfacesMatchExpression() const;
     void validateOutputInterfacesMatchExpression() const;
     void validateParameterNames() const;
@@ -192,7 +218,6 @@ class CustomLayer : public TrainableLayer {
     void analyzeSerializableExpression(const SerializationProbe& batchOne, const SerializationProbe& batchTwo) const;
     uint32_t encodeInputConnection(uint32_t interfaceIndex, uint32_t inputPortIndex) const;
     uint32_t encodeOutputConnection(uint32_t interfaceIndex, uint32_t outputPortIndex) const;
-    [[nodiscard]] bool raggedTrainingMayNeedFullOffsets(bool inferenceOnly) const;
 
     ThorImplementation::DynamicExpression expr;
     bool batchValidityMaskEnabled = false;
@@ -205,9 +230,9 @@ class CustomLayer : public TrainableLayer {
 
     std::vector<TensorMap> inputInterfaces;
     std::vector<TensorMap> outputInterfaces;
-    bool raggedInterfacesEnabled = false;
-    std::vector<RaggedTensorMap> raggedInputInterfaces;
-    std::vector<RaggedTensorMap> raggedOutputInterfaces;
+    std::vector<RaggedTensorMap> raggedOutputInterfaces;  // ragged-expression form: its ragged outputs
+    std::optional<RaggedBuildPlan> raggedBuildPlan;
+    std::vector<MixedTensorMap> raggedExpressionInputInterfaces;
 
     // std::vector<std::shared_ptr<ParameterSpecification>> parameters;
 
@@ -234,15 +259,27 @@ class CustomLayer::Builder {
 
     virtual CustomLayer build() {
         THOR_THROW_IF_FALSE(_network.has_value());
-        THOR_THROW_IF_FALSE(_expr != nullptr);
-        THOR_THROW_IF_FALSE(!_inputInterfaces.empty() || !_raggedInputInterfaces.empty());
-        THOR_THROW_IF_FALSE(_inputInterfaces.empty() || _raggedInputInterfaces.empty());
-        THOR_THROW_IF_FALSE(_outputInterfaces.empty() || _raggedOutputInterfaces.empty());
-        if (!_raggedInputInterfaces.empty()) {
-            THOR_THROW_IF_FALSE(_outputInterfaces.empty());
-        } else {
-            THOR_THROW_IF_FALSE(_raggedOutputInterfaces.empty());
+        if (_raggedExpression) {
+            THOR_THROW_IF_FALSE(_expr == nullptr);
+            THOR_THROW_IF_FALSE(!_raggedExpressionInputs.empty());
+            THOR_THROW_IF_FALSE(_inputInterfaces.empty() && _outputInterfaces.empty());
+            THOR_THROW_IF_FALSE(_inputNames.empty());
+            THOR_THROW_IF_FALSE(!_usesBatchValidity && !_requiresFullBatch);
+            CustomLayer customLayer(_raggedExpression, _raggedExpressionInputs, _parameters);
+            // Checked before the layer joins the network, so a refused layer leaves no trace there.
+            if (!_outputNames.empty() &&
+                std::set<std::string>(_outputNames.begin(), _outputNames.end()) !=
+                    std::set<std::string>(customLayer.getOutputNames().begin(), customLayer.getOutputNames().end()))
+                throw std::invalid_argument("Ragged CustomLayer: outputNames must name the outputs the build returns.");
+            if (_raggedExpressionCheck) _raggedExpressionCheck(customLayer);
+            if (_layerOptimizer != nullptr)
+                customLayer.attachDefaultOptimizer(_layerOptimizer);
+            customLayer.addToNetwork(_network.value());
+            return customLayer;
         }
+        THOR_THROW_IF_FALSE(_raggedExpressionInputs.empty());
+        THOR_THROW_IF_FALSE(_expr != nullptr);
+        THOR_THROW_IF_FALSE(!_inputInterfaces.empty());
         if (_inputNames.empty()) {
             _inputNames = _expr->getExpectedInputNames();
             if (_usesBatchValidity) {
@@ -257,23 +294,14 @@ class CustomLayer::Builder {
         THOR_THROW_IF_FALSE(!_outputNames.empty());
 
         THOR_THROW_IF_FALSE(!(_usesBatchValidity && _requiresFullBatch));
-        CustomLayer customLayer = !_raggedInputInterfaces.empty()
-                                      ? CustomLayer(*_expr,
-                                                    _inputNames,
-                                                    _outputNames,
-                                                    _raggedInputInterfaces,
-                                                    _raggedOutputInterfaces,
-                                                    _parameters,
-                                                    _usesBatchValidity,
-                                                    _requiresFullBatch)
-                                      : CustomLayer(*_expr,
-                                                    _inputNames,
-                                                    _outputNames,
-                                                    _inputInterfaces,
-                                                    _outputInterfaces,
-                                                    _parameters,
-                                                    _usesBatchValidity,
-                                                    _requiresFullBatch);
+        CustomLayer customLayer(*_expr,
+                                _inputNames,
+                                _outputNames,
+                                _inputInterfaces,
+                                _outputInterfaces,
+                                _parameters,
+                                _usesBatchValidity,
+                                _requiresFullBatch);
 
         if (_layerOptimizer != nullptr)
             customLayer.attachDefaultOptimizer(_layerOptimizer);
@@ -294,6 +322,26 @@ class CustomLayer::Builder {
         return *this;
     }
 
+    // The ragged-expression form (CustomLayer(RaggedBuildFn, ...)): its build, and one call of
+    // raggedExpressionInputs per application.
+    virtual CustomLayer::Builder& raggedExpression(RaggedBuildFn build) {
+        THOR_THROW_IF_FALSE(!this->_raggedExpression);
+        THOR_THROW_IF_FALSE(build);
+        this->_raggedExpression = std::move(build);
+        return *this;
+    }
+
+    virtual CustomLayer::Builder& raggedExpressionInputs(const MixedTensorMap& inputs) {
+        this->_raggedExpressionInputs.push_back(inputs);
+        return *this;
+    }
+
+    // Runs on the built ragged-expression layer before it joins the network; throw to refuse it.
+    virtual CustomLayer::Builder& raggedExpressionCheck(std::function<void(const CustomLayer&)> check) {
+        this->_raggedExpressionCheck = std::move(check);
+        return *this;
+    }
+
     virtual CustomLayer::Builder& inputNames(std::vector<std::string> inputNames) {
         THOR_THROW_IF_FALSE(this->_inputNames.empty());
         this->_inputNames = std::move(inputNames);
@@ -307,26 +355,12 @@ class CustomLayer::Builder {
     }
 
     virtual CustomLayer::Builder& inputInterface(const TensorMap& inputInterface) {
-        THOR_THROW_IF_FALSE(_raggedInputInterfaces.empty());
         this->_inputInterfaces.push_back(inputInterface);
         return *this;
     }
 
-    virtual CustomLayer::Builder& inputInterface(const RaggedTensorMap& inputInterface) {
-        THOR_THROW_IF_FALSE(_inputInterfaces.empty());
-        this->_raggedInputInterfaces.push_back(inputInterface);
-        return *this;
-    }
-
     virtual CustomLayer::Builder& outputInterface(const TensorMap& outputInterface) {
-        THOR_THROW_IF_FALSE(_raggedOutputInterfaces.empty());
         this->_outputInterfaces.push_back(outputInterface);
-        return *this;
-    }
-
-    virtual CustomLayer::Builder& outputInterface(const RaggedTensorMap& outputInterface) {
-        THOR_THROW_IF_FALSE(_outputInterfaces.empty());
-        this->_raggedOutputInterfaces.push_back(outputInterface);
         return *this;
     }
 
@@ -387,8 +421,9 @@ class CustomLayer::Builder {
     std::vector<std::string> _outputNames;
     std::vector<TensorMap> _inputInterfaces;
     std::vector<TensorMap> _outputInterfaces;
-    std::vector<RaggedTensorMap> _raggedInputInterfaces;
-    std::vector<RaggedTensorMap> _raggedOutputInterfaces;
+    RaggedBuildFn _raggedExpression;
+    std::vector<MixedTensorMap> _raggedExpressionInputs;
+    std::function<void(const CustomLayer&)> _raggedExpressionCheck;
     std::vector<std::shared_ptr<ParameterSpecification>> _parameters;
     std::shared_ptr<Optimizer> _layerOptimizer;
     bool _usesBatchValidity = false;

@@ -79,34 +79,15 @@ void Optimizer::setStateDataTypeOption(std::optional<DataType> stateDataType) {
         throw invalid_argument("An optimizer's state dtype must be FP32 or BF16 (or unset, to follow the weights).");
     }
     stateDataType_ = stateDataType;
-    stateDataTypeIsWeightsDataType_ = false;
-}
-
-void Optimizer::setStateDataTypeOption(StateDataTypeChoice choice) {
-    switch (choice) {
-        case StateDataTypeChoice::ByWeights:
-            setStateDataTypeOption(std::optional<DataType>(std::nullopt));
-            return;
-        case StateDataTypeChoice::WeightsDataType:
-            stateDataType_ = std::nullopt;
-            stateDataTypeIsWeightsDataType_ = true;
-            return;
-    }
 }
 
 void Optimizer::applyStateStorageOptions(ThorImplementation::Optimizer &physicalOptimizer) const {
-    if (stateDataTypeIsWeightsDataType_) {
-        physicalOptimizer.setStateDataTypeToWeightsDataType();
-    } else {
-        physicalOptimizer.setStateDataType(stateDataType_);
-    }
+    physicalOptimizer.setStateDataType(stateDataType_);
     physicalOptimizer.setStateRoundStep(shouldInitializeStateAsNew() ? 0U : stateRoundStep_);
 }
 
 void Optimizer::writeStateStorageOptionsJson(json &j) const {
-    if (stateDataTypeIsWeightsDataType_) {
-        j["state_dtype"] = string("weights");
-    } else if (!stateDataType_.has_value()) {
+    if (!stateDataType_.has_value()) {
         j["state_dtype"] = string("auto");
     } else {
         j["state_dtype"] = stateDataTypeName(stateDataType_.value());
@@ -117,9 +98,7 @@ void Optimizer::writeStateStorageOptionsJson(json &j) const {
 void Optimizer::readStateStorageOptionsJson(const json &j) {
     const string name = j.at("state_dtype").get<string>();
     if (name == "auto") {
-        setStateDataTypeOption(StateDataTypeChoice::ByWeights);
-    } else if (name == "weights") {
-        setStateDataTypeOption(StateDataTypeChoice::WeightsDataType);
+        setStateDataTypeOption(std::nullopt);
     } else if (name == "fp32" || name == "bf16") {
         setStateDataTypeOption(std::optional<DataType>(stateDataTypeFromName(name)));
     } else {

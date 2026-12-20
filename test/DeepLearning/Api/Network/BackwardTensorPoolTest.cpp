@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -55,6 +56,7 @@ struct TopologyBuilder {
     bool reference;
     std::vector<uint64_t> fcIds;    // in build order: the same order in both builds
     std::vector<uint64_t> normIds;  // the norm layers, in build order
+    std::vector<uint64_t> addIds;   // the Add layers, in build order
 
     Thor::Tensor barrier(Thor::Tensor tensor) {
         if (!reference)
@@ -83,7 +85,9 @@ struct TopologyBuilder {
     Thor::Tensor fc(Thor::Tensor input, uint64_t width = kWidth, bool linear = false) { return fc(std::vector<Thor::Tensor>{input}, width, linear)[0]; }
 
     Thor::Tensor add(Thor::Tensor left, Thor::Tensor right) {
-        return Thor::Add::Builder().network(network).left(left).right(right).build().getFeatureOutput().value();
+        Thor::Add layer = Thor::Add::Builder().network(network).left(left).right(right).build();
+        addIds.push_back(layer.getId());
+        return layer.getFeatureOutput().value();
     }
 
     Thor::Tensor layerNorm(Thor::Tensor input) {
@@ -124,6 +128,7 @@ struct TopologyRun {
     std::shared_ptr<Thor::PlacedNetwork> placed;
     std::vector<uint64_t> fcIds;
     std::vector<uint64_t> normIds;
+    std::vector<uint64_t> addIds;
     std::vector<std::vector<float>> weightsAfter;  // every parameter of every FullyConnected, then of every norm
 };
 
@@ -186,6 +191,7 @@ TopologyRun trainTopology(const std::string& name, const Topology& topology, boo
     (void)Thor::Sgd::Builder().network(network).initialLearningRate(1.0e-2f).decay(0.0f).momentum(0.9f).build();
     run.fcIds = builder.fcIds;
     run.normIds = builder.normIds;
+    run.addIds = builder.addIds;
 
     run.placed = network.place(kBatch, false, std::vector<int32_t>{0}, 1);
     Stream stream(0);
@@ -500,4 +506,61 @@ TEST(BackwardTensorPool, AdaptiveLayerNormPoolsItsEdgesAndTrainsAsWithoutThePool
         return;
     EXPECT_TRUE(aNormWritesAPooledBuffer(pooled) || aNormReadsAPooledBuffer(pooled))
         << "the adaptive norm's edges should take part in the pool";
+}
+
+// 2280: an Add hands the gradient it receives upstream as both operands' gradient, in the tensor it arrived in
+// (CustomLayer identity gradients), and trains as a build that copies it (THOR_IDENTITY_GRADIENT_SHARING=0).
+TEST(BackwardTensorPool, AddSharesItsIncomingGradientWithBothOperandsAndTrainsAsACopyingBuild) {
+    if (!gpuAvailable())
+        GTEST_SKIP() << "Backward tensor pool test requires a GPU";
+    const Topology topology = [](TopologyBuilder& b, Thor::Tensor features) {
+        Thor::Tensor a = b.fc(features);
+        Thor::Tensor block = b.fc(b.fc(a));
+        Thor::Tensor sum = b.add(a, block);
+        Thor::Tensor second = b.add(sum, b.fc(sum));
+        return b.fc(second);
+    };
+    const TopologyRun shared = trainTopology("identity_gradient_shared", topology, false);
+    setenv("THOR_IDENTITY_GRADIENT_SHARING", "0", 1);
+    const TopologyRun copying = trainTopology("identity_gradient_copying", topology, false);
+    unsetenv("THOR_IDENTITY_GRADIENT_SHARING");
+    if (::testing::Test::HasFailure())
+        return;
+
+    auto sharesIncomingGradient = [](const TopologyRun& run, uint64_t addId) {
+        auto add = std::dynamic_pointer_cast<Impl::MultiConnectionLayer>(run.placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(addId));
+        EXPECT_NE(add, nullptr);
+        if (add == nullptr)
+            return size_t{0};
+        std::vector<Impl::Tensor> incoming;
+        for (const std::optional<Impl::Tensor>& tensor : add->getErrorInputs())
+            if (tensor.has_value())
+                incoming.push_back(tensor.value());
+        EXPECT_EQ(incoming.size(), 1u);
+        size_t sharing = 0;
+        for (const std::optional<Impl::Tensor>& tensor : add->getErrorOutputs())
+            sharing += tensor.has_value() && incoming.size() == 1 && tensor->getTensorId() == incoming[0].getTensorId() ? 1 : 0;
+        return sharing;
+    };
+    ASSERT_EQ(shared.addIds.size(), 2u);
+    for (uint64_t addId : shared.addIds) {
+        EXPECT_EQ(sharesIncomingGradient(shared, addId), 2u) << "Add " << addId << " copies its incoming gradient";
+    }
+    for (uint64_t addId : copying.addIds) {
+        EXPECT_EQ(sharesIncomingGradient(copying, addId), 0u) << "the copying build shares anyway";
+    }
+
+    ASSERT_EQ(shared.weightsAfter.size(), copying.weightsAfter.size());
+    for (size_t p = 0; p < shared.weightsAfter.size(); ++p) {
+        ASSERT_EQ(shared.weightsAfter[p].size(), copying.weightsAfter[p].size()) << "parameter " << p;
+        size_t mismatches = 0;
+        for (size_t i = 0; i < shared.weightsAfter[p].size() && mismatches < 8; ++i) {
+            const float got = shared.weightsAfter[p][i];
+            const float want = copying.weightsAfter[p][i];
+            if (!std::isfinite(got) || std::fabs(got - want) > 1.0e-5f * (1.0f + std::fabs(want))) {
+                ++mismatches;
+                ADD_FAILURE() << "parameter " << p << " element " << i << ": shared " << got << ", copying " << want;
+            }
+        }
+    }
 }

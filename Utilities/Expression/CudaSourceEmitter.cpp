@@ -27,9 +27,12 @@ using DataType = ThorImplementation::DataType;
 
 namespace ThorImplementation {
 
-static std::string emitFlatImpl(const PhysicalExecutionStage& stage, const std::string& kernel_name, bool use_uint32_index_math);
+static std::string emitFlatImpl(const PhysicalExecutionStage& stage,
+                                const FusedKernelFormSelection& selection,
+                                const std::string& kernel_name);
 static std::string emitSpecializedBroadcastImpl(const CompiledExecutionStage& stage,
                                                 const std::vector<SpecializedBroadcastGroup>& groups,
+                                                const FusedKernelFormSelection& selection,
                                                 const std::string& kernel_name);
 
 template <typename StageT>
@@ -60,21 +63,7 @@ static void validateRaggedExtentStageIsolation(const StageT& stage,
         if (marker_uses_offsets) {
             continue;
         }
-        auto references_offsets = [&](uint32_t parent_idx) { return is_offsets_input_node(parent_idx); };
-        bool offsets_are_value_data = references_offsets(node.lhs) || references_offsets(node.rhs) || references_offsets(node.aux) ||
-                                      references_offsets(node.alpha_node) || references_offsets(node.beta_node) ||
-                                      references_offsets(node.matmul_epilogue_aux) ||
-                                      references_offsets(node.rope_effective_sequence_length_node) ||
-                                      references_offsets(node.rope_position_ids_node) || references_offsets(node.attention_seq_len_q_node) ||
-                                      references_offsets(node.attention_seq_len_kv_node) || references_offsets(node.attention_ragged_offset_q_node) ||
-                                      references_offsets(node.attention_ragged_offset_kv_node) || references_offsets(node.attention_page_table_k_node) ||
-                                      references_offsets(node.attention_page_table_v_node) || references_offsets(node.attention_dropout_seed_node) ||
-                                      references_offsets(node.attention_dropout_offset_node);
-        if (!offsets_are_value_data && node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-            offsets_are_value_data = std::any_of(node.cuda_kernel_input_nodes.begin(),
-                                                 node.cuda_kernel_input_nodes.end(),
-                                                 references_offsets);
-        }
+        const bool offsets_are_value_data = anyNodeOperand(node, is_offsets_input_node);
         if (offsets_are_value_data) {
             throw runtime_error(
                 "ragged runtime extent offsets are launch metadata and cannot also participate in fused value computation.");
@@ -95,34 +84,12 @@ static std::string emitWideScalarFlat(const PhysicalExecutionStage& stage,
 
     // Packet layout per tensor: each thread owns `elements_per_thread` consecutive
     // scalars of every tensor, moved with one chunk-sized access on the fast path.
-    std::vector<std::string> input_chunk_types(input_dtypes.size());
-    std::vector<PacketTensorAccess> packet_inputs;
-    std::vector<PacketTensorAccess> packet_outputs;
-    std::vector<std::pair<std::string, uint64_t>> aligned_pointers;
-    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
-        if (stage.expr.inputs[i].kind != NamedInput::Kind::Tensor || structural_slots.contains(i)) {
-            continue;
-        }
-        const uint32_t chunk_bytes = dataTypeStorageBytes(input_dtypes[i]) * elements_per_thread;
-        input_chunk_types[i] = chunkScalarTypeForBytes(chunk_bytes);
-        packet_inputs.push_back(PacketTensorAccess{.chunk_var = "in" + std::to_string(i) + "_chunk",
-                                                   .chunk_type = input_chunk_types[i],
-                                                   .scalar_type = scalarStorageType(input_dtypes[i]),
-                                                   .pointer_expr = "in" + std::to_string(i),
-                                                   .base_expr = "scalar_base"});
-        aligned_pointers.emplace_back("in" + std::to_string(i), chunk_bytes);
-    }
-    std::vector<std::string> output_chunk_types(output_dtypes.size());
-    for (uint32_t i = 0; i < output_dtypes.size(); ++i) {
-        const uint32_t chunk_bytes = dataTypeStorageBytes(output_dtypes[i]) * elements_per_thread;
-        output_chunk_types[i] = chunkScalarTypeForBytes(chunk_bytes);
-        packet_outputs.push_back(PacketTensorAccess{.chunk_var = "out" + std::to_string(i) + "_chunk",
-                                                    .chunk_type = output_chunk_types[i],
-                                                    .scalar_type = scalarStorageType(output_dtypes[i]),
-                                                    .pointer_expr = "out" + std::to_string(i),
-                                                    .base_expr = "scalar_base"});
-        aligned_pointers.emplace_back("out" + std::to_string(i), chunk_bytes);
-    }
+    const PacketAccesses packets = buildFlatPacketAccesses(stage.expr, input_dtypes, output_dtypes, structural_slots, elements_per_thread);
+    const std::vector<PacketTensorAccess>& packet_inputs = packets.inputs;
+    const std::vector<PacketTensorAccess>& packet_outputs = packets.outputs;
+    const std::vector<std::string>& input_chunk_types = packets.input_chunk_types;
+    const std::vector<std::string>& output_chunk_types = packets.output_chunk_types;
+    const std::vector<std::pair<std::string, uint64_t>>& aligned_pointers = packets.addresses;
     const auto is_fp32_float4 = [](const PacketTensorAccess& t) { return t.chunk_type == "float4" && t.scalar_type == "float"; };
 
     std::ostringstream ss;
@@ -130,43 +97,13 @@ static std::string emitWideScalarFlat(const PhysicalExecutionStage& stage,
 
     // The kernel ABI is scalar-typed: runtime tensors may be storage aliases whose
     // element offset does not preserve chunk alignment. See emitPacketLoadStage.
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-
-    bool first_arg = true;
-    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* in" << i;
-        }
-    }
-
-    for (uint32_t i = 0; i < output_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        ss << scalarStorageType(output_dtypes[i]) << "* out" << i;
-    }
-
-    if (!first_arg) {
-        ss << ", ";
-    }
-    ss << index_type << " numel) {\n";
+    emitKernelSignature(ss, stage.expr, input_dtypes, scalarStorageTypes(output_dtypes), kernel_name, KernelPointerAliasing::MayAlias, index_type + " numel");
 
     std::string indent = "  ";
     ss << "  const bool packets_aligned = " << emitPacketAlignmentPredicate(aligned_pointers) << ";\n";
     if (ragged_extent.has_value()) {
         const RaggedValuewiseExtentEmissionSpec& extent = ragged_extent.value();
-        ss << "  const unsigned long long active_values_raw = static_cast<unsigned long long>(in" << extent.partition_input_slot << "["
-           << raggedActiveValueCountLoadIndex(extent) << "]);\n";
-        ss << "  const unsigned long long active_values = active_values_raw < " << extent.max_active_values
-           << "ULL ? active_values_raw : " << extent.max_active_values << "ULL;\n";
+        emitRaggedActiveValues(ss, extent);
         ss << "  const unsigned long long runtime_numel_u64 = active_values * " << extent.elements_per_value << "ULL;\n";
         ss << "  const " << index_type << " active_numel = static_cast<" << index_type
            << ">(runtime_numel_u64 < static_cast<unsigned long long>(numel) ? runtime_numel_u64 : static_cast<unsigned long long>(numel));\n";
@@ -311,10 +248,7 @@ static void emitWideBroadcastActiveValuesPrologue(std::ostringstream& ss,
                                                   bool use_uint32_index_math) {
     if (ragged_extent.has_value()) {
         const RaggedValuewiseExtentEmissionSpec& extent = ragged_extent.value();
-        ss << "  const unsigned long long active_values_raw = static_cast<unsigned long long>(in" << extent.partition_input_slot << "["
-           << raggedActiveValueCountLoadIndex(extent) << "]);\n";
-        ss << "  const unsigned long long active_values = active_values_raw < " << extent.max_active_values
-           << "ULL ? active_values_raw : " << extent.max_active_values << "ULL;\n";
+        emitRaggedActiveValues(ss, extent);
     }
     ss << "  const " << index_type << " thread_packet = " << emitFlatThreadIndexExpr(use_uint32_index_math) << ";\n";
     ss << "  const " << index_type << " packet_grid_stride = static_cast<" << index_type
@@ -350,9 +284,13 @@ static std::string emitWideSpecializedBroadcast(const CompiledExecutionStage& st
                                                        const std::vector<SpecializedBroadcastGroup>& groups,
                                                        DataType storage_dtype_kind,
                                                        DataType vector_compute_dtype,
+                                                       uint32_t packet_scalars,
                                                        const std::string& kernel_name) {
-    constexpr uint32_t packet_scalars = 8U;
-    constexpr uint32_t packs_per_thread = packet_scalars / 2U;
+    // One 16-byte BF16 / FP16 packet per thread (selectBroadcastForm).
+    if (packet_scalars != 8U) {
+        throw runtime_error("emitWideSpecializedBroadcast takes one 16-byte packet (8 scalars) per thread.");
+    }
+    const uint32_t packs_per_thread = packet_scalars / 2U;
 
     if (storage_dtype_kind != DataType::BF16 && storage_dtype_kind != DataType::FP16) {
         throw runtime_error("emitWideSpecializedBroadcast requires BF16 or FP16 storage.");
@@ -368,6 +306,7 @@ static std::string emitWideSpecializedBroadcast(const CompiledExecutionStage& st
     const bool use_uint32_index_math = groupsSupportUInt32IndexMath(groups);
     const std::string index_type = emittedIndexType(use_uint32_index_math);
     const std::vector<DataType> input_dtypes = collectInputSlotDTypes(stage.expr);
+    const std::vector<DataType> output_dtypes = collectOutputDTypes(stage);
 
     std::string storage_dtype;
     std::string storage_dtype_vector;
@@ -384,27 +323,9 @@ static std::string emitWideSpecializedBroadcast(const CompiledExecutionStage& st
     if (storage_dtype_kind == DataType::BF16 || vector_compute_dtype == DataType::BF16) {
         emitCudaBf16Header(ss);
     }
+    emitDeviceMathIncludeIfUsed(stage.expr, ss);
 
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-    bool first_arg = true;
-    for (uint32_t i = 0; i < stage.expr.numInputs(); ++i) {
-        if (!first_arg) ss << ", ";
-        first_arg = false;
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else if (structural_slots.contains(i)) {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* in" << i;
-        } else {
-            ss << "const " << storage_dtype << "* in" << i;
-        }
-    }
-    for (uint32_t i = 0; i < stage.outputs.size(); ++i) {
-        if (!first_arg) ss << ", ";
-        first_arg = false;
-        ss << storage_dtype << "* out" << i;
-    }
-    ss << ") {\n";
+    emitKernelSignature(ss, stage.expr, input_dtypes, std::vector<std::string>(stage.outputs.size(), storage_dtype), kernel_name, KernelPointerAliasing::MayAlias);
 
     emitWideBroadcastActiveValuesPrologue(ss, ragged_extent, index_type, use_uint32_index_math);
 
@@ -442,37 +363,11 @@ static std::string emitWideSpecializedBroadcast(const CompiledExecutionStage& st
         // multiples), but a native-vector operand or the output can be a storage
         // alias whose packet address is not 16-byte aligned, so the vector access
         // is predicated on the actual addresses of this packet.
-        std::vector<PacketTensorAccess> packet_inputs;
-        std::vector<PacketTensorAccess> packet_outputs;
-        std::vector<std::pair<std::string, uint64_t>> packet_addresses;
-        for (size_t used_i = 0; used_i < group.used_input_slots.size(); ++used_i) {
-            const uint32_t input_slot = group.used_input_slots[used_i];
-            const uint64_t inner_stride = specializedBroadcastInnermostInputStride(group, used_i);
-            const SpecializedInputLoadKind load_kind = group.used_input_load_kinds[used_i];
-            if (load_kind == SpecializedInputLoadKind::NativeVector) {
-                if (inner_stride != 1ULL) {
-                    throw runtime_error("native-vector ragged broadcast input lost unit innermost stride.");
-                }
-                const std::string slot = std::to_string(input_slot);
-                packet_inputs.push_back(PacketTensorAccess{.chunk_var = "in" + slot + "_packet",
-                                                           .chunk_type = "float4",
-                                                           .scalar_type = storage_dtype,
-                                                           .pointer_expr = "in" + slot,
-                                                           .base_expr = "in" + slot + "_offset_base"});
-                packet_addresses.emplace_back("in" + slot + " + in" + slot + "_offset_base", 16ULL);
-            } else if (inner_stride == 0ULL) {
-                ss << "    const " << storage_dtype << " in" << input_slot << "_packet_scalar = in" << input_slot
-                   << "[in" << input_slot << "_offset_base];\n";
-            }
-        }
-        for (uint32_t out_idx : group.output_indices) {
-            packet_outputs.push_back(PacketTensorAccess{.chunk_var = "out" + std::to_string(out_idx) + "_packet",
-                                                        .chunk_type = "float4",
-                                                        .scalar_type = storage_dtype,
-                                                        .pointer_expr = "out" + std::to_string(out_idx),
-                                                        .base_expr = "scalar_base"});
-            packet_addresses.emplace_back("out" + std::to_string(out_idx) + " + scalar_base", 16ULL);
-        }
+        const PacketAccesses packets =
+            buildBroadcastGroupPacketAccesses(ss, group, input_dtypes, output_dtypes, packet_scalars, "    ");
+        const std::vector<PacketTensorAccess>& packet_inputs = packets.inputs;
+        const std::vector<PacketTensorAccess>& packet_outputs = packets.outputs;
+        const std::vector<std::pair<std::string, uint64_t>>& packet_addresses = packets.addresses;
         const auto all_lanes_valid = [](uint32_t) { return std::string{}; };
         ss << "    const bool vector_packet = " << emitPacketAlignmentPredicate(packet_addresses) << ";\n";
         emitPacketLoadStage(ss, "    ", packet_inputs, packet_scalars, "vector_packet", all_lanes_valid);
@@ -568,25 +463,7 @@ static std::string emitWideScalarSpecializedBroadcast(const CompiledExecutionSta
 
     std::ostringstream ss;
     emitRequiredHeaders(stage.expr, ss);
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-
-    bool first_arg = true;
-    for (uint32_t i = 0; i < stage.expr.numInputs(); ++i) {
-        if (!first_arg) ss << ", ";
-        first_arg = false;
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* in" << i;
-        }
-    }
-    for (uint32_t i = 0; i < stage.outputs.size(); ++i) {
-        if (!first_arg) ss << ", ";
-        first_arg = false;
-        ss << scalarStorageType(output_dtypes[i]) << "* out" << i;
-    }
-    ss << ") {\n";
+    emitKernelSignature(ss, stage.expr, input_dtypes, scalarStorageTypes(output_dtypes), kernel_name, KernelPointerAliasing::MayAlias);
 
     emitWideBroadcastActiveValuesPrologue(ss, ragged_extent, index_type, use_uint32_index_math);
 
@@ -617,44 +494,13 @@ static std::string emitWideScalarSpecializedBroadcast(const CompiledExecutionSta
         // multiples), but a native-vector operand or the output can be a storage
         // alias whose packet address is not chunk aligned; predicate the vector
         // access on this packet's actual addresses.
-        std::unordered_map<uint32_t, std::string> input_chunk_types;
-        std::vector<PacketTensorAccess> packet_inputs;
-        std::vector<PacketTensorAccess> packet_outputs;
-        std::vector<std::pair<std::string, uint64_t>> packet_addresses;
-        for (size_t used_i = 0; used_i < group.used_input_slots.size(); ++used_i) {
-            const uint32_t input_slot = group.used_input_slots[used_i];
-            const DataType input_dtype = input_dtypes.at(input_slot);
-            const uint64_t inner_stride = specializedBroadcastInnermostInputStride(group, used_i);
-            if (group.used_input_load_kinds[used_i] == SpecializedInputLoadKind::NativeVector) {
-                const uint32_t chunk_bytes = dataTypeStorageBytes(input_dtype) * packet_scalars;
-                const std::string chunk_type = chunkScalarTypeForBytes(chunk_bytes);
-                const std::string slot = std::to_string(input_slot);
-                input_chunk_types.emplace(input_slot, chunk_type);
-                packet_inputs.push_back(PacketTensorAccess{.chunk_var = "in" + slot + "_packet",
-                                                           .chunk_type = chunk_type,
-                                                           .scalar_type = scalarStorageType(input_dtype),
-                                                           .pointer_expr = "in" + slot,
-                                                           .base_expr = "in" + slot + "_offset_base"});
-                packet_addresses.emplace_back("in" + slot + " + in" + slot + "_offset_base", chunk_bytes);
-            } else if (inner_stride == 0ULL) {
-                ss << "    const " << scalarStorageType(input_dtype) << " in" << input_slot << "_packet_scalar = in" << input_slot
-                   << "[in" << input_slot << "_offset_base];\n";
-            }
-        }
-
-        std::vector<std::string> output_chunk_types(stage.outputs.size());
-        for (uint32_t out_idx : group.output_indices) {
-            const DataType output_dtype = output_dtypes.at(out_idx);
-            const uint32_t chunk_bytes = dataTypeStorageBytes(output_dtype) * packet_scalars;
-            const std::string chunk_type = chunkScalarTypeForBytes(chunk_bytes);
-            output_chunk_types[out_idx] = chunk_type;
-            packet_outputs.push_back(PacketTensorAccess{.chunk_var = "out" + std::to_string(out_idx) + "_packet",
-                                                        .chunk_type = chunk_type,
-                                                        .scalar_type = scalarStorageType(output_dtype),
-                                                        .pointer_expr = "out" + std::to_string(out_idx),
-                                                        .base_expr = "scalar_base"});
-            packet_addresses.emplace_back("out" + std::to_string(out_idx) + " + scalar_base", chunk_bytes);
-        }
+        const PacketAccesses packets =
+            buildBroadcastGroupPacketAccesses(ss, group, input_dtypes, output_dtypes, packet_scalars, "    ");
+        const std::vector<PacketTensorAccess>& packet_inputs = packets.inputs;
+        const std::vector<PacketTensorAccess>& packet_outputs = packets.outputs;
+        const std::vector<std::pair<std::string, uint64_t>>& packet_addresses = packets.addresses;
+        const std::vector<std::string>& input_chunk_types = packets.input_chunk_types;
+        const std::vector<std::string>& output_chunk_types = packets.output_chunk_types;
         const auto all_lanes_valid = [](uint32_t) { return std::string{}; };
         ss << "    const bool vector_packet = " << emitPacketAlignmentPredicate(packet_addresses) << ";\n";
         emitPacketLoadStage(ss, "    ", packet_inputs, packet_scalars, "vector_packet", all_lanes_valid);
@@ -829,31 +675,11 @@ static std::string emitVector2SpecializedBroadcast(const CompiledExecutionStage&
     const bool use_uint32_index_math = groupsSupportUInt32IndexMath(groups);
     const std::string index_type = emittedIndexType(use_uint32_index_math);
     const std::vector<DataType> input_dtypes = collectInputSlotDTypes(stage.expr);
+    emitDeviceMathIncludeIfUsed(stage.expr, ss);
 
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-
-    for (uint32_t i = 0; i < stage.expr.numInputs(); ++i) {
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << storage_dtype << "* in" << i;
-        }
-        ss << ", ";
-    }
-    for (uint32_t i = 0; i < stage.outputs.size(); ++i) {
-        // Keep the output ABI scalar-typed. Runtime storage aliases can begin at
-        // an element-aligned but vector-misaligned offset; the generated store
-        // below uses the packed path only when the actual address is aligned.
-        ss << storage_dtype << "* out" << i;
-        if (i + 1 < stage.outputs.size()) {
-            ss << ", ";
-        }
-    }
+    emitKernelSignature(ss, stage.expr, input_dtypes, std::vector<std::string>(stage.outputs.size(), storage_dtype), kernel_name, KernelPointerAliasing::MayAlias);
 
     const uint32_t storage_vector_alignment = scalarStorageTypeSizeBytes(storage_dtype_kind) * 2u;
-
-    ss << ") {\n";
     ss << "  " << index_type << " idx = " << emitFlatThreadIndexExpr(use_uint32_index_math) << ";\n\n";
 
     for (uint32_t g = 0; g < groups.size(); ++g) {
@@ -905,83 +731,52 @@ static std::string emitVector2SpecializedBroadcast(const CompiledExecutionStage&
             }
         }
 
-        for (uint32_t node_idx : required_nodes) {
-            const auto& n = stage.expr.nodes[node_idx];
-            switch (n.op) {
-                case ExprOp::INPUT: {
-                    const uint32_t slot = n.input_slot;
-                    const auto kind_it = input_load_kind_by_slot.find(slot);
-                    if (kind_it == input_load_kind_by_slot.end()) {
-                        throw std::runtime_error("Missing input load kind for specialized vector broadcast input.");
-                    }
-
-                    if (kind_it->second == SpecializedInputLoadKind::NativeVector) {
-                        const std::string base = "in" + std::to_string(slot);
-                        const std::string offset0 = "in" + std::to_string(slot) + "_offset0";
-                        // A strided storage alias can preserve unit inner stride while
-                        // shifting the visible base by one scalar. Such an address is
-                        // valid for scalar access but can be misaligned for half2 /
-                        // bfloat162 / fp8x2. Preserve the native vector load for the
-                        // ordinary aligned case and fall back to two adjacent scalar
-                        // loads when the runtime address does not meet vector alignment.
-                        ss << "    const bool in" << slot << "_native_aligned = "
-                           << "((reinterpret_cast<unsigned long long>(" << base << " + " << offset0 << ") & "
-                           << (storage_vector_alignment - 1u) << "ULL) == 0ULL);\n";
-                        ss << "    " << compute_dtype_vector << " t" << node_idx << " = in" << slot << "_native_aligned ? "
-                           << emitVector2BroadcastNativeLoad(storage_dtype_vector, base, offset0, vector_compute_dtype) << " : "
-                           << emitVector2BroadcastPackLoad(storage_dtype,
-                                                           base + "[" + offset0 + "]",
-                                                           base + "[" + offset0 + " + 1]",
-                                                           vector_compute_dtype)
-                           << ";\n";
-                    } else {
-                        const std::string var0 = "in" + std::to_string(slot) + "[in" + std::to_string(slot) + "_offset0]";
-                        const std::string var1 = "in" + std::to_string(slot) + "[in" + std::to_string(slot) + "_offset1]";
-                        ss << "    " << compute_dtype_vector << " t" << node_idx << " = "
-                           << emitVector2BroadcastPackLoad(storage_dtype, var0, var1, vector_compute_dtype) << ";\n";
-                    }
-                    break;
+        const std::unordered_set<uint32_t> required_node_set(required_nodes.begin(), required_nodes.end());
+        emitVector2NodeDefinitionsForSuffix(
+            ss,
+            stage.expr,
+            vector_compute_dtype,
+            storage_dtype_vector,
+            "",
+            "    ",
+            {},
+            {},
+            /*input_slot_value_is_compute=*/false,
+            [&](uint32_t node_idx) { return required_node_set.contains(node_idx); },
+            [&](uint32_t node_idx) {
+                const ExprNode& n = stage.expr.nodes[node_idx];
+                const uint32_t slot = n.input_slot;
+                const auto kind_it = input_load_kind_by_slot.find(slot);
+                if (kind_it == input_load_kind_by_slot.end()) {
+                    throw std::runtime_error("Missing input load kind for specialized vector broadcast input.");
                 }
 
-                case ExprOp::RUNTIME_SCALAR:
-                case ExprOp::TENSOR_RUNTIME_SCALAR:
-                    ss << "    " << compute_dtype_vector << " t" << node_idx << " = " << emitVector2RuntimeScalarValue(stage.expr, n, vector_compute_dtype)
+                if (kind_it->second == SpecializedInputLoadKind::NativeVector) {
+                    const std::string base = "in" + std::to_string(slot);
+                    const std::string offset0 = "in" + std::to_string(slot) + "_offset0";
+                    // A strided storage alias can preserve unit inner stride while
+                    // shifting the visible base by one scalar. Such an address is
+                    // valid for scalar access but can be misaligned for half2 /
+                    // bfloat162 / fp8x2. Preserve the native vector load for the
+                    // ordinary aligned case and fall back to two adjacent scalar
+                    // loads when the runtime address does not meet vector alignment.
+                    ss << "    const bool in" << slot << "_native_aligned = "
+                       << "((reinterpret_cast<unsigned long long>(" << base << " + " << offset0 << ") & "
+                       << (storage_vector_alignment - 1u) << "ULL) == 0ULL);\n";
+                    ss << "    " << compute_dtype_vector << " t" << node_idx << " = in" << slot << "_native_aligned ? "
+                       << emitVector2BroadcastNativeLoad(storage_dtype_vector, base, offset0, vector_compute_dtype) << " : "
+                       << emitVector2BroadcastPackLoad(storage_dtype,
+                                                       base + "[" + offset0 + "]",
+                                                       base + "[" + offset0 + " + 1]",
+                                                       vector_compute_dtype)
                        << ";\n";
-                    break;
-                case ExprOp::SCALAR_FP:
-                    ss << "    " << compute_dtype_vector << " t" << node_idx << " = " << emitVector2ScalarLiteral(n.scalar_fp, vector_compute_dtype)
-                       << ";\n";
-                    break;
-                case ExprOp::FILL:
-                    ss << "    " << compute_dtype_vector << " t" << node_idx << " = " << emitVector2ScalarLiteral(n.scalar_fp, vector_compute_dtype)
-                       << ";\n";
-                    break;
-                case ExprOp::BROADCAST_TO:
-                    [[fallthrough]];
-                case ExprOp::CAST:
-                    // getVectorizedStageStorageDTypeImpl only selects this packed
-                    // specialized-broadcast path when every tensor input, node
-                    // output, and materialized output has the same dtype. CAST is
-                    // therefore a same-dtype alias here; real storage conversions
-                    // are emitted by the scalar/mixed-dtype path instead.
-                    [[fallthrough]];
-                case ExprOp::RESHAPE:
-                case ExprOp::UNSQUEEZE:
-                case ExprOp::SQUEEZE:
-                    ss << "    " << compute_dtype_vector << " t" << node_idx << " = " << CudaSourceEmitter::ref(n.lhs) << ";\n";
-                    break;
-                default: {
-                    const std::optional<std::string> value = emitVector2ElementwiseExpr(
-                        n.op, CudaSourceEmitter::ref(n.lhs), CudaSourceEmitter::ref(n.rhs), vector_compute_dtype);
-                    if (!value.has_value()) {
-                        throw std::runtime_error("Unsupported op in specialized vector broadcast emitter.");
-                    }
-                    ss << "    " << compute_dtype_vector << " t" << node_idx << " = " << value.value() << ";\n";
-                    break;
+                } else {
+                    const std::string var0 = "in" + std::to_string(slot) + "[in" + std::to_string(slot) + "_offset0]";
+                    const std::string var1 = "in" + std::to_string(slot) + "[in" + std::to_string(slot) + "_offset1]";
+                    ss << "    " << compute_dtype_vector << " t" << node_idx << " = "
+                       << emitVector2BroadcastPackLoad(storage_dtype, var0, var1, vector_compute_dtype) << ";\n";
                 }
-            }
-        }
-
+            });
         ss << "\n";
         for (uint32_t out_idx : group.output_indices) {
             const CompiledStageOutput& output = stage.outputs[out_idx];
@@ -1084,27 +879,7 @@ static void emitTiledTransposeKernelPrologue(std::ostringstream& ss,
     emitSharedTransposeWordHelpers(ss);
     ss << "#define TILE_DIM 32\n";
     ss << "#define BLOCK_ROWS 8\n\n";
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-
-    bool first_arg = true;
-    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        if (expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* __restrict__ in" << i;
-        }
-    }
-
-    if (!first_arg) {
-        ss << ", ";
-    }
-    ss << output_type << "* __restrict__ out0, " << index_type << " numRows, " << index_type << " numCols, " << index_type
-       << " batchCount) {\n";
+    emitKernelSignature(ss, expr, input_dtypes, {output_type}, kernel_name, KernelPointerAliasing::Restrict, index_type + " numRows, " + index_type + " numCols, " + index_type + " batchCount");
     ss << "  const " << index_type << " rowTiles = (numRows + static_cast<" << index_type << ">(TILE_DIM) - 1) / static_cast<" << index_type
        << ">(TILE_DIM);\n";
     ss << "  const " << index_type << " flatBlockY = static_cast<" << index_type << ">(blockIdx.y)"
@@ -1599,6 +1374,9 @@ static std::string emitTiledTransposeMaterializedFused(const PhysicalExecutionSt
     return ss.str();
 }
 
+
+
+
 std::string CudaSourceEmitter::emitFlat(const PhysicalExpression& expr, const std::string& kernel_name, bool use_uint32_index_math) {
     if (expr.output_node >= expr.nodes.size()) {
         throw runtime_error("CudaSourceEmitter::emitFlat(expr, ...) output_node out of range.");
@@ -1621,16 +1399,31 @@ std::string CudaSourceEmitter::emitFlat(const PhysicalExpression& expr, const st
     return emitFlat(stage, kernel_name, use_uint32_index_math);
 }
 
+
 std::string CudaSourceEmitter::emitFlat(const PhysicalExecutionStage& stage, const std::string& kernel_name, bool use_uint32_index_math) {
+    return emitFlat(stage, selectFlatForm(stage, use_uint32_index_math), kernel_name);
+}
+
+// selection must be selectFlatForm(stage, ...). The strength reductions below rewrite pow nodes as multiplies of the
+// same dtypes, so they leave every input of the selection unchanged.
+std::string CudaSourceEmitter::emitFlat(const PhysicalExecutionStage& stage,
+                                        const FusedKernelFormSelection& selection,
+                                        const std::string& kernel_name) {
+    std::string src;
     if (expressionHasStrengthReductions(stage.expr)) {
         PhysicalExecutionStage reduced = stage;
         applyStrengthReductions(reduced.expr);
-        return emitFlatImpl(reduced, kernel_name, use_uint32_index_math);
+        src = emitFlatImpl(reduced, selection, kernel_name);
+    } else {
+        src = emitFlatImpl(stage, selection, kernel_name);
     }
-    return emitFlatImpl(stage, kernel_name, use_uint32_index_math);
+    return src;
 }
 
-static std::string emitFlatImpl(const PhysicalExecutionStage& stage, const std::string& kernel_name, bool use_uint32_index_math) {
+static std::string emitFlatImpl(const PhysicalExecutionStage& stage,
+                                const FusedKernelFormSelection& selection,
+                                const std::string& kernel_name) {
+    const bool use_uint32_index_math = selection.use_uint32_index_math;
     if (stage.kind != PhysicalExecutionStage::Kind::FusedKernel) {
         throw runtime_error("CudaSourceEmitter::emitFlat(stage, ...) called on non-fused stage.");
     }
@@ -1647,24 +1440,30 @@ static std::string emitFlatImpl(const PhysicalExecutionStage& stage, const std::
         throw runtime_error("ragged runtime extent is not supported with transposed materialized outputs.");
     }
 
-    if (stageHasTransposedMaterializedOutput(stage.outputs)) {
-        return emitTiledTransposeMaterializedFused(stage, kernel_name, use_uint32_index_math);
-    }
-
-    std::optional<DataType> vectorized_dtype = ragged_extent.has_value()
-                                                   ? getRaggedFlatVectorizedStageStorageDType(stage)
-                                                   : CudaSourceEmitter::getVectorizedStageStorageDType(stage);
-    if (vectorized_dtype.has_value()) {
-        const std::optional<DataType> vector_compute_dtype = getVectorizedStageComputeDTypeImpl(stage.expr, vectorized_dtype.value());
-        if (!vector_compute_dtype.has_value()) {
-            throw runtime_error("Vectorized fused stage lost its compute dtype after eligibility selection.");
-        }
-        return emitVector2Flat(stage, vectorized_dtype.value(), vector_compute_dtype.value(), kernel_name, use_uint32_index_math);
-    }
-
-    const uint32_t elements_per_thread = CudaSourceEmitter::flatElementsPerThread(stage);
-    if (elements_per_thread > 1) {
-        return emitWideScalarFlat(stage, kernel_name, use_uint32_index_math, elements_per_thread);
+    switch (selection.form) {
+        case FusedKernelForm::FlatTiledTranspose:
+            return emitTiledTransposeMaterializedFused(stage, kernel_name, use_uint32_index_math);
+        case FusedKernelForm::FlatVector2:
+            return emitVector2Flat(stage,
+                                   selection.vector_storage_dtype,
+                                   selection.vector_compute_dtype,
+                                   selection.elements_per_thread,
+                                   kernel_name,
+                                   use_uint32_index_math);
+        case FusedKernelForm::FlatWideScalar:
+            return emitWideScalarFlat(stage, kernel_name, use_uint32_index_math, selection.elements_per_thread);
+        case FusedKernelForm::FlatScalar:
+            break;
+        case FusedKernelForm::BroadcastScalar:
+        case FusedKernelForm::BroadcastVector2:
+        case FusedKernelForm::BroadcastWideScalar:
+        case FusedKernelForm::BroadcastWideVector:
+        case FusedKernelForm::BroadcastRopePair:
+        case FusedKernelForm::BroadcastIndexMapped:
+        case FusedKernelForm::BroadcastTiledTranspose:
+        case FusedKernelForm::BroadcastTiledLogicalTransposeConsumer:
+        case FusedKernelForm::BroadcastUnsupportedLogicalTranspose:
+            throw runtime_error("CudaSourceEmitter::emitFlat was given a specialized-broadcast kernel form.");
     }
 
     const std::vector<DataType> input_dtypes = collectInputSlotDTypes(stage.expr);
@@ -1673,43 +1472,13 @@ static std::string emitFlatImpl(const PhysicalExecutionStage& stage, const std::
     std::ostringstream ss;
     emitRequiredHeaders(stage.expr, ss);
 
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-
-    bool first_arg = true;
-    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* in" << i;
-        }
-    }
-
-    for (uint32_t i = 0; i < output_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        ss << scalarStorageType(output_dtypes[i]) << "* out" << i;
-    }
-
-    if (!first_arg) {
-        ss << ", ";
-    }
     const std::string index_type = emittedIndexType(use_uint32_index_math);
-    ss << index_type << " numel) {";
+    emitKernelSignature(ss, stage.expr, input_dtypes, scalarStorageTypes(output_dtypes), kernel_name, KernelPointerAliasing::MayAlias, index_type + " numel");
 
     std::string scalar_indent = "  ";
     if (ragged_extent.has_value()) {
         const auto& extent = ragged_extent.value();
-        ss << "  const unsigned long long active_values_raw = static_cast<unsigned long long>(in" << extent.partition_input_slot << "["
-           << raggedActiveValueCountLoadIndex(extent) << "]);\n";
-        ss << "  const unsigned long long active_values = active_values_raw < " << extent.max_active_values
-           << "ULL ? active_values_raw : " << extent.max_active_values << "ULL;\n";
+        emitRaggedActiveValues(ss, extent);
         ss << "  const unsigned long long runtime_numel_u64 = active_values * " << extent.elements_per_value << "ULL;\n";
         ss << "  const " << index_type << " runtime_numel = static_cast<" << index_type
            << ">(runtime_numel_u64 < static_cast<unsigned long long>(numel) ? runtime_numel_u64 : static_cast<unsigned long long>(numel));\n";
@@ -2295,34 +2064,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
     emitSharedTransposeWordHelpers(ss);
     ss << "#define TILE_DIM 32\n";
     ss << "#define BLOCK_ROWS 8\n\n";
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-
-    bool first_arg = true;
-    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* __restrict__ in" << i;
-        }
-    }
-
-    for (uint32_t i = 0; i < output_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        ss << scalarStorageType(output_dtypes[i]) << "* __restrict__ out" << i;
-    }
-
-    if (!first_arg) {
-        ss << ", ";
-    }
-    ss << index_type << " numRows, " << index_type << " numCols, " << index_type << " batchCount) {\n";
+    emitKernelSignature(ss, stage.expr, input_dtypes, scalarStorageTypes(output_dtypes), kernel_name, KernelPointerAliasing::MayAlias, index_type + " numRows, " + index_type + " numCols, " + index_type + " batchCount");
     ss << "  static constexpr unsigned int LOGICAL_TRANSPOSE_SLOT_BYTES = " << logical_transpose_slot_bytes << "U;\n";
     ss << "  static constexpr unsigned int LOGICAL_TRANSPOSE_PACK_SCALARS = " << logical_transpose_pack_scalars << "U;\n";
     ss << "  static constexpr unsigned int LOGICAL_TRANSPOSE_TILE_COL_SCALARS = TILE_DIM * LOGICAL_TRANSPOSE_PACK_SCALARS;\n";
@@ -2373,12 +2115,19 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
             dense_input_load.has_value() && logical_transpose_pack_scalars > 1U &&
             scalarStorageTypeSizeBytes(dense_input_load->input_dtype) <= logical_transpose_slot_bytes;
 
+        // Where this block's matrix starts in the frontier's source: a frontier with fewer batches than the output
+        // (broadcast across them) reads its own.
+        std::ostringstream matrix_offset_code;
+        const std::string frontier_matrix_offset =
+            emitTiledLogicalTransposeFrontierMatrixOffset(matrix_offset_code, group, frontier_idx, "    ", use_uint32_index_math);
+
         auto emit_scalar_lane_loads = [&](const std::string& indent) {
             ss << indent << "for (unsigned int lane = 0; lane < LOGICAL_TRANSPOSE_PACK_SCALARS; ++lane) {\n";
             ss << indent << "  const " << index_type << " logical_col = logical_col_base + static_cast<" << index_type << ">(lane);\n";
             ss << indent << "  if (logical_col < numCols) {\n";
-            ss << indent << "    const " << index_type << " source_idx = matrixOffset + logical_row * numCols + logical_col;\n";
-            uint32_t counter = 0;
+            ss << indent << "    const " << index_type << " source_idx = " << frontier_matrix_offset
+               << " + logical_row * numCols + logical_col;\n";
+            PerIndexValueScope scope;
             const std::string source_value = emitIndexMappedScalarValue(ss,
                                                                         stage.expr,
                                                                         group,
@@ -2388,7 +2137,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
                                                                         indent + "    ",
                                                                         use_uint32_index_math,
                                                                         "_ltf" + std::to_string(frontier_idx),
-                                                                        counter);
+                                                                        scope);
             ss << indent << "    packed_word = thor_set_transpose_pack_lane<LOGICAL_TRANSPOSE_SLOT_BYTES, " << frontier_type << ">"
                << "(packed_word, lane, "
                << castScalarExpr(source_value, emittedScalarNodeValueDType(stage.expr.nodes[frontier_source_idx]), frontier_dtype)
@@ -2398,6 +2147,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
         };
 
         ss << "  {\n";
+        ss << matrix_offset_code.str();
         ss << "    for (unsigned int j = 0; j < TILE_DIM; j += BLOCK_ROWS) {\n";
         ss << "      const " << index_type << " logical_row = y + j;\n";
         ss << "      const " << index_type << " logical_col_base = colStart + static_cast<" << index_type
@@ -2411,7 +2161,8 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
                 throw runtime_error("Tiled logical-transpose dense packed input load expected a 16-bit or 32-bit raw load.");
             }
 
-            ss << "        const " << index_type << " source_idx_base = matrixOffset + logical_row * numCols + logical_col_base;\n";
+            ss << "        const " << index_type << " source_idx_base = " << frontier_matrix_offset
+               << " + logical_row * numCols + logical_col_base;\n";
             ss << "        const bool inputPackedLoadOk = (logical_col_base + static_cast<" << index_type
                << ">(LOGICAL_TRANSPOSE_PACK_SCALARS) <= numCols) &&\n";
             ss << "                                       ((source_idx_base % static_cast<" << index_type
@@ -2505,9 +2256,9 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
             }
 
             {
-                uint32_t counter = 0;
+                PerIndexValueScope scope;
                 const std::string vector_value = emitTiledLogicalTransposeConsumerVectorValue(
-                    ss, stage.expr, output.local_node_idx, frontier_vector_values, "            ", vector_compute_dtype, counter);
+                    ss, stage.expr, output.local_node_idx, frontier_vector_values, "            ", vector_compute_dtype, scope);
                 ss << "            out" << stage_output_idx << "[out_idx0] = "
                    << castScalarExpr(emitLogicalTransposeVector2Lane(vector_value, 0U), vector_compute_dtype, output_dtype) << ";\n";
                 ss << "            out" << stage_output_idx << "[out_idx1] = "
@@ -2525,7 +2276,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
             }
 
             {
-                uint32_t counter = 0;
+                PerIndexValueScope scope;
                 const std::string value = emitTiledLogicalTransposeConsumerScalarValue(ss,
                                                                                        stage.expr,
                                                                                        group,
@@ -2535,7 +2286,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
                                                                                        scalar_tail_frontier_values,
                                                                                        "            ",
                                                                                        use_uint32_index_math,
-                                                                                       counter);
+                                                                                       scope);
                 ss << "            out" << stage_output_idx << "[out_idx] = "
                    << castScalarExpr(value, emittedScalarNodeValueDType(stage.expr.nodes[output.local_node_idx]), output_dtype) << ";\n";
             }
@@ -2555,7 +2306,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
             }
 
             {
-                uint32_t counter = 0;
+                PerIndexValueScope scope;
                 const std::string value = emitTiledLogicalTransposeConsumerScalarValue(ss,
                                                                                        stage.expr,
                                                                                        group,
@@ -2565,7 +2316,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
                                                                                        frontier_values,
                                                                                        "            ",
                                                                                        use_uint32_index_math,
-                                                                                       counter);
+                                                                                       scope);
                 ss << "            out" << stage_output_idx << "[out_idx] = "
                    << castScalarExpr(value, emittedScalarNodeValueDType(stage.expr.nodes[output.local_node_idx]), output_dtype) << ";\n";
             }
@@ -2588,7 +2339,7 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
     if (stage.kind != CompiledExecutionStage::Kind::FusedKernel) {
         throw runtime_error("emitIndexMappedSpecializedBroadcast called on non-fused stage.");
     }
-    if (expressionHasRopeOp(stage.expr)) {
+    if (expressionHasAnyOp(stage.expr, {ExprOp::ROPE})) {
         throw runtime_error("Index-mapped fused transpose emission does not support RoPE in the same fused stage yet.");
     }
 
@@ -2605,37 +2356,10 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
     std::ostringstream ss;
     emitRequiredHeaders(stage.expr, ss);
 
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-
-    bool first_arg = true;
-    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* __restrict__ in" << i;
-        }
-    }
-
-    for (uint32_t i = 0; i < output_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        ss << scalarStorageType(output_dtypes[i]) << "* __restrict__ out" << i;
-    }
-
-    ss << ") {\n";
+    emitKernelSignature(ss, stage.expr, input_dtypes, scalarStorageTypes(output_dtypes), kernel_name, KernelPointerAliasing::MayAlias);
     if (ragged_extent.has_value()) {
         const RaggedValuewiseExtentEmissionSpec& extent = ragged_extent.value();
-        ss << "  const unsigned long long active_values_raw = static_cast<unsigned long long>(in" << extent.partition_input_slot << "["
-           << raggedActiveValueCountLoadIndex(extent) << "]);\n";
-        ss << "  const unsigned long long active_values = active_values_raw < " << extent.max_active_values
-           << "ULL ? active_values_raw : " << extent.max_active_values << "ULL;\n";
+        emitRaggedActiveValues(ss, extent);
         ss << "  const " << index_type << " thread_idx = " << emitFlatThreadIndexExpr(use_uint32_index_math) << ";\n";
         ss << "  const " << index_type << " grid_stride = static_cast<" << index_type
            << ">(blockDim.x) * static_cast<" << index_type << ">(gridDim.x);\n\n";
@@ -2661,6 +2385,11 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
             ss << "  if (idx < " << emitUnsignedLiteral(group.numel, use_uint32_index_math) << ") {\n";
         }
 
+        // Every output is evaluated before any is stored: an output may share storage with a root input (in-place
+        // updates), and a later output read after an earlier store would see the new value. One scope per group
+        // also writes a subexpression the outputs share once.
+        PerIndexValueScope scope;
+        std::vector<std::pair<uint32_t, std::string>> stores;
         for (uint32_t out_idx : group.output_indices) {
             if (out_idx >= stage.outputs.size()) {
                 throw runtime_error("Index-mapped specialized broadcast output index out of range.");
@@ -2670,7 +2399,6 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
                 throw runtime_error("Index-mapped specialized broadcast output local node out of range.");
             }
             const DataType output_dtype = requireNodeOutputDType(stage.expr.nodes[output.local_node_idx]);
-            uint32_t counter = 0;
             const std::string value = emitIndexMappedScalarValue(ss,
                                                                   stage.expr,
                                                                   group,
@@ -2679,11 +2407,13 @@ static std::string emitTiledLogicalTransposeConsumerSpecializedBroadcast(const C
                                                                   group.output_dims,
                                                                   indent,
                                                                   use_uint32_index_math,
-                                                                  "_g" + std::to_string(g) + "_o" + std::to_string(out_idx),
-                                                                  counter);
-            ss << indent << "out" << out_idx
-               << "[idx] = " << castScalarExpr(value, emittedScalarNodeValueDType(stage.expr.nodes[output.local_node_idx]), output_dtype)
-               << ";\n";
+                                                                  "_g" + std::to_string(g),
+                                                                  scope);
+            stores.emplace_back(
+                out_idx, castScalarExpr(value, emittedScalarNodeValueDType(stage.expr.nodes[output.local_node_idx]), output_dtype));
+        }
+        for (const auto& [out_idx, value] : stores) {
+            ss << indent << "out" << out_idx << "[idx] = " << value << ";\n";
         }
         ss << "  }\n\n";
     }
@@ -2730,14 +2460,14 @@ std::optional<uint32_t> ropePairPerThreadNode(const CompiledExecutionStage& stag
     const ExprNode& n = stage.expr.nodes[rope_node.value()];
     const SpecializedBroadcastGroup& group = groups.front();
     const size_t rank = group.output_dims.size();
-    if (n.rope_effective_sequence_length_node != UINT32_MAX || rank < 2 || n.rope_head_dim_axis + 1 != rank ||
-        n.rope_sequence_axis >= rank || group.node_dims.size() != stage.expr.nodes.size() ||
+    if (n.rope_effective_sequence_length_node != UINT32_MAX || rank < 2 || n.rope->head_dim_axis + 1 != rank ||
+        n.rope->sequence_axis >= rank || group.node_dims.size() != stage.expr.nodes.size() ||
         group.node_dims[rope_node.value()] != group.output_dims || group.active_axes.size() != rank ||
         group.active_axes.back().output_stride != 1ULL || group.active_axes.back().dim != group.output_dims.back()) {
         return std::nullopt;
     }
     const uint64_t head_dim = group.output_dims.back();
-    const uint64_t rotary_dim = n.rope_rotary_dim == 0 ? head_dim : n.rope_rotary_dim;
+    const uint64_t rotary_dim = n.rope->rotary_dim == 0 ? head_dim : n.rope->rotary_dim;
     if (head_dim < 2 || head_dim % 2 != 0 || rotary_dim < 2 || rotary_dim % 2 != 0 || rotary_dim > head_dim) {
         return std::nullopt;
     }
@@ -2757,30 +2487,13 @@ static std::string emitRopePairSpecializedBroadcast(const CompiledExecutionStage
     const std::string index_type = emittedIndexType(u32);
     const size_t rank = group.output_dims.size();
     const uint64_t head_dim = group.output_dims.back();
-    const uint64_t rotary_dim = rope.rope_rotary_dim == 0 ? head_dim : rope.rope_rotary_dim;
+    const uint64_t rotary_dim = rope.rope->rotary_dim == 0 ? head_dim : rope.rope->rotary_dim;
     const uint64_t pairs_per_row = head_dim / 2;
     const auto lit = [&](uint64_t v) { return emitUnsignedLiteral(v, u32); };
 
     std::ostringstream ss;
     emitRequiredHeaders(expr, ss);
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-    bool first_arg = true;
-    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
-        ss << (first_arg ? "" : ", ");
-        first_arg = false;
-        if (expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* in" << i;
-        }
-    }
-    for (uint32_t i = 0; i < output_dtypes.size(); ++i) {
-        ss << (first_arg ? "" : ", ");
-        first_arg = false;
-        ss << scalarStorageType(output_dtypes[i]) << "* out" << i;
-    }
-    ss << ") {\n";
+    emitKernelSignature(ss, expr, input_dtypes, scalarStorageTypes(output_dtypes), kernel_name, KernelPointerAliasing::MayAlias);
     const std::string indent = "    ";
     ss << "  const " << index_type << " pair_idx = " << emitFlatThreadIndexExpr(u32) << ";\n";
     ss << "  if (pair_idx < " << lit(group.numel / 2) << ") {\n";
@@ -2795,9 +2508,9 @@ static std::string emitRopePairSpecializedBroadcast(const CompiledExecutionStage
     ss << indent << "const unsigned long long rope_rotary_dim = " << rotary_dim << "ULL;\n";
     ss << indent << "const unsigned long long rope_pair_index = static_cast<unsigned long long>(rope_slot);\n";
     // Lane 0 is the pair's first lane (rotate-half: d, interleaved: 2p); lane 1 its partner.
-    const std::string rotated_d0 = rope.rope_interleaved ? "(rope_slot << 1)" : "rope_slot";
+    const std::string rotated_d0 = rope.rope->interleaved ? "(rope_slot << 1)" : "rope_slot";
     const std::string rotated_d1 =
-        rope.rope_interleaved ? "((rope_slot << 1) + " + lit(1) + ")" : "(rope_slot + " + lit(rotary_dim / 2) + ")";
+        rope.rope->interleaved ? "((rope_slot << 1) + " + lit(1) + ")" : "(rope_slot + " + lit(rotary_dim / 2) + ")";
     if (rotary_dim == head_dim) {
         ss << indent << "const bool rope_rotated = true;\n";
         ss << indent << "const " << index_type << " rope_d0 = " << rotated_d0 << ";\n";
@@ -2858,9 +2571,9 @@ static std::string emitRopePairSpecializedBroadcast(const CompiledExecutionStage
         ss << indent << "float rope_out1 = rope_v1;\n";
         ss << indent << "if (rope_rotated) {\n";
         // emitRopeSinCos writes its lines at indent + 4.
-        emitRopeSinCos(ss, expr, rope_idx, "c_e0_" + std::to_string(rope.rope_sequence_axis),
-                       "static_cast<float>(out_dim_" + std::to_string(rope.rope_sequence_axis) + ")", indent, &group,
-                       group.output_dims.at(rope.rope_sequence_axis));
+        emitRopeSinCos(ss, expr, rope_idx, "c_e0_" + std::to_string(rope.rope->sequence_axis),
+                       "static_cast<float>(out_dim_" + std::to_string(rope.rope->sequence_axis) + ")", indent, &group,
+                       group.output_dims.at(rope.rope->sequence_axis));
         // Same per-lane formulas as the per-element path (first lane: cur*c - peer*s; second: peer*s + cur*c).
         ss << indent << "    rope_out0 = rope_v0 * rope_c - rope_v1 * rope_s;\n";
         ss << indent << "    rope_out1 = rope_v0 * rope_s + rope_v1 * rope_c;\n";
@@ -2886,16 +2599,28 @@ static std::string emitRopePairSpecializedBroadcast(const CompiledExecutionStage
 std::string CudaSourceEmitter::emitSpecializedBroadcast(const CompiledExecutionStage& stage,
                                                         const std::vector<SpecializedBroadcastGroup>& groups,
                                                         const std::string& kernel_name) {
+    return emitSpecializedBroadcast(stage, groups, selectBroadcastForm(stage, groups), kernel_name);
+}
+
+// selection must be selectBroadcastForm(stage, groups); the strength reductions leave its inputs unchanged (emitFlat).
+std::string CudaSourceEmitter::emitSpecializedBroadcast(const CompiledExecutionStage& stage,
+                                                        const std::vector<SpecializedBroadcastGroup>& groups,
+                                                        const FusedKernelFormSelection& selection,
+                                                        const std::string& kernel_name) {
+    std::string src;
     if (stage.kind == CompiledExecutionStage::Kind::FusedKernel && expressionHasStrengthReductions(stage.expr)) {
         CompiledExecutionStage reduced = stage;
         applyStrengthReductions(reduced.expr);
-        return emitSpecializedBroadcastImpl(reduced, groups, kernel_name);
+        src = emitSpecializedBroadcastImpl(reduced, groups, selection, kernel_name);
+    } else {
+        src = emitSpecializedBroadcastImpl(stage, groups, selection, kernel_name);
     }
-    return emitSpecializedBroadcastImpl(stage, groups, kernel_name);
+    return src;
 }
 
 static std::string emitSpecializedBroadcastImpl(const CompiledExecutionStage& stage,
                                                 const std::vector<SpecializedBroadcastGroup>& groups,
+                                                const FusedKernelFormSelection& selection,
                                                 const std::string& kernel_name) {
     if (stage.kind != CompiledExecutionStage::Kind::FusedKernel) {
         throw std::runtime_error("emitSpecializedBroadcast called on non-fused stage.");
@@ -2909,61 +2634,53 @@ static std::string emitSpecializedBroadcastImpl(const CompiledExecutionStage& st
         validateRaggedExtentStageIsolation(stage, ragged_extent.value());
     }
 
-    if (stageHasTransposedMaterializedOutput(stage.outputs)) {
-        if (ragged_extent.has_value()) {
-            throw std::runtime_error("ragged runtime extent is not supported with transposed materialized specialized broadcast outputs.");
-        }
-        if (expressionHasIndexAwareOps(stage.expr)) {
-            throw std::runtime_error("RoPE/index-aware fused stages do not currently support transposed materialized outputs.");
-        }
-        return emitTiledTransposeMaterializedSpecializedBroadcast(stage, groups, kernel_name);
-    }
-
-    if (expressionHasLogicalTransposeOp(stage.expr)) {
-        if (ragged_extent.has_value()) {
-            throw std::runtime_error("ragged runtime extent is not supported with logical-transpose specialized broadcast stages.");
-        }
-        if (CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, groups)) {
+    switch (selection.form) {
+        case FusedKernelForm::BroadcastTiledTranspose:
+            if (ragged_extent.has_value()) {
+                throw std::runtime_error("ragged runtime extent is not supported with transposed materialized specialized broadcast outputs.");
+            }
+            if (expressionHasIndexAwareOps(stage.expr)) {
+                throw std::runtime_error("RoPE/index-aware fused stages do not currently support transposed materialized outputs.");
+            }
+            return emitTiledTransposeMaterializedSpecializedBroadcast(stage, groups, kernel_name);
+        case FusedKernelForm::BroadcastTiledLogicalTransposeConsumer:
+            if (ragged_extent.has_value()) {
+                throw std::runtime_error("ragged runtime extent is not supported with logical-transpose specialized broadcast stages.");
+            }
             return emitTiledLogicalTransposeConsumerSpecializedBroadcast(stage, groups, kernel_name);
-        }
-        throw std::runtime_error(
-            "Logical transpose inside a fused broadcast stage would require dense column-strided global access, "
-            "but this pattern is not currently supported by the auto-swizzle emitter. Materialize the transpose boundary "
-            "or simplify the transpose chain before fusing.");
-    }
-
-    if (specializedBroadcastUsesIndexMappedEmission(stage, groups)) {
-        return emitIndexMappedSpecializedBroadcast(stage, groups, kernel_name);
-    }
-
-    if (const std::optional<uint32_t> rope_node = ropePairPerThreadNode(stage, groups); rope_node.has_value()) {
-        return emitRopePairSpecializedBroadcast(stage, groups.front(), rope_node.value(), kernel_name);
-    }
-
-    const std::optional<DataType> ragged_vectorized_dtype =
-        getWideSpecializedBroadcastVectorizedStageStorageDType(stage, groups);
-    if (ragged_vectorized_dtype.has_value()) {
-        const std::optional<DataType> vector_compute_dtype =
-            getVectorizedStageComputeDTypeImpl(stage.expr, ragged_vectorized_dtype.value());
-        if (!vector_compute_dtype.has_value()) {
-            throw runtime_error("Wide ragged specialized-broadcast stage lost its compute dtype after eligibility selection.");
-        }
-        return emitWideSpecializedBroadcast(
-            stage, groups, ragged_vectorized_dtype.value(), vector_compute_dtype.value(), kernel_name);
-    }
-
-    const uint32_t wide_scalar_elements_per_thread = dispatchedWideScalarSpecializedBroadcastElementsPerThread(stage, groups);
-    if (wide_scalar_elements_per_thread > 1u) {
-        return emitWideScalarSpecializedBroadcast(stage, groups, kernel_name, wide_scalar_elements_per_thread);
-    }
-
-    std::optional<DataType> vectorized_dtype = CudaSourceEmitter::getVectorizedStageStorageDType(stage);
-    if (vectorized_dtype.has_value()) {
-        const std::optional<DataType> vector_compute_dtype = getVectorizedStageComputeDTypeImpl(stage.expr, vectorized_dtype.value());
-        if (!vector_compute_dtype.has_value()) {
-            throw runtime_error("Vectorized specialized-broadcast stage lost its compute dtype after eligibility selection.");
-        }
-        return emitVector2SpecializedBroadcast(stage, groups, vectorized_dtype.value(), vector_compute_dtype.value(), kernel_name);
+        case FusedKernelForm::BroadcastUnsupportedLogicalTranspose:
+            if (ragged_extent.has_value()) {
+                throw std::runtime_error("ragged runtime extent is not supported with logical-transpose specialized broadcast stages.");
+            }
+            // The planner makes a stage boundary of every transpose the consumer cannot read (ExecutionPlanner), and a
+            // stage with outputs of several shapes is launched a group at a time; what is left would need dense
+            // column-strided global reads, which Thor does not emit.
+            throw std::runtime_error(
+                "Internal error: a transpose that moves data in a fused stage is not one the tiled logical-transpose "
+                "consumer can read, and the planner did not make it a stage boundary.");
+        case FusedKernelForm::BroadcastIndexMapped:
+            return emitIndexMappedSpecializedBroadcast(stage, groups, kernel_name);
+        case FusedKernelForm::BroadcastRopePair:
+            return emitRopePairSpecializedBroadcast(stage, groups.front(), selection.rope_node, kernel_name);
+        case FusedKernelForm::BroadcastWideVector:
+            return emitWideSpecializedBroadcast(stage,
+                                                groups,
+                                                selection.vector_storage_dtype,
+                                                selection.vector_compute_dtype,
+                                                selection.elements_per_thread,
+                                                kernel_name);
+        case FusedKernelForm::BroadcastWideScalar:
+            return emitWideScalarSpecializedBroadcast(stage, groups, kernel_name, selection.elements_per_thread);
+        case FusedKernelForm::BroadcastVector2:
+            return emitVector2SpecializedBroadcast(
+                stage, groups, selection.vector_storage_dtype, selection.vector_compute_dtype, kernel_name);
+        case FusedKernelForm::BroadcastScalar:
+            break;
+        case FusedKernelForm::FlatScalar:
+        case FusedKernelForm::FlatWideScalar:
+        case FusedKernelForm::FlatVector2:
+        case FusedKernelForm::FlatTiledTranspose:
+            throw std::runtime_error("emitSpecializedBroadcast was given a flat kernel form.");
     }
 
     const std::vector<DataType> input_dtypes = collectInputSlotDTypes(stage.expr);
@@ -2972,39 +2689,12 @@ static std::string emitSpecializedBroadcastImpl(const CompiledExecutionStage& st
     std::ostringstream ss;
     emitRequiredHeaders(stage.expr, ss);
 
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
-
-    bool first_arg = true;
-    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* in" << i;
-        }
-    }
-    for (uint32_t i = 0; i < output_dtypes.size(); ++i) {
-        if (!first_arg) {
-            ss << ", ";
-        }
-        first_arg = false;
-        ss << scalarStorageType(output_dtypes[i]) << "* out" << i;
-    }
-
     const bool use_uint32_index_math = groupsSupportUInt32IndexMath(groups);
     const std::string index_type = emittedIndexType(use_uint32_index_math);
-
-    ss << ") {\n";
+    emitKernelSignature(ss, stage.expr, input_dtypes, scalarStorageTypes(output_dtypes), kernel_name, KernelPointerAliasing::MayAlias);
     if (ragged_extent.has_value()) {
         const RaggedValuewiseExtentEmissionSpec& extent = ragged_extent.value();
-        ss << "  const unsigned long long active_values_raw = static_cast<unsigned long long>(in" << extent.partition_input_slot << "["
-           << raggedActiveValueCountLoadIndex(extent) << "]);\n";
-        ss << "  const unsigned long long active_values = active_values_raw < " << extent.max_active_values
-           << "ULL ? active_values_raw : " << extent.max_active_values << "ULL;\n";
+        emitRaggedActiveValues(ss, extent);
         ss << "  const " << index_type << " thread_idx = " << emitFlatThreadIndexExpr(use_uint32_index_math) << ";\n";
         ss << "  const " << index_type << " grid_stride = static_cast<" << index_type
            << ">(blockDim.x) * static_cast<" << index_type << ">(gridDim.x);\n\n";

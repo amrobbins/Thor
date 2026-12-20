@@ -1,0 +1,419 @@
+#include "Utilities/Expression/ConvNdLayerContest.h"
+
+#include "Utilities/Common/CudnnFrontendPlanContest.h"
+#include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/StampedEquation.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace ThorImplementation {
+
+namespace {
+
+// dY's name in the contest's backward equations.
+const char* const kUpstreamInput = "contest_dy";
+// The value the rotating operands are filled with: the time of either engine does not depend on the values.
+constexpr double kOperandValue = 0.25;
+constexpr size_t kKeptResults = 1024;
+// The operand slots: enough that a sample of a small layer is several executions, each on a slot of its own (about
+// kSlotBytesTarget of slots, at most kMaxSlots); one for a large layer.
+constexpr uint64_t kSlotBytesTarget = 16ULL * 1024ULL * 1024ULL;
+constexpr int kMaxSlots = 8;
+
+// What the contest moves before every sample so that nothing a run reads is in the cache: the device's L2 in bytes,
+// copied from one buffer of that size onto another (0 where the device does not say).
+uint64_t cacheClearingBytes(int device_num) {
+    cudaDeviceProp properties{};
+    if (cudaGetDeviceProperties(&properties, device_num) != cudaSuccess) {
+        throw std::runtime_error("Convolution layer contest: no properties for the device.");
+    }
+    return properties.l2CacheSize > 0 ? static_cast<uint64_t>(properties.l2CacheSize) : 0;
+}
+
+struct KeptContests {
+    std::mutex mutex;  // held through a contest: two are not timed at once
+    std::map<std::string, ConvNdLayerContestResult> results;
+    std::optional<ConvNdLayerContestResult> last;
+    uint64_t timed = 0;
+};
+
+KeptContests& keptContests() {
+    static KeptContests kept;
+    return kept;
+}
+
+// What a contest's result depends on (ConvNdLayerContest.h).
+std::string contestKey(const PhysicalOutputs& direct,
+                       const std::unordered_map<std::string, Tensor>& inputs,
+                       const std::string& configuration,
+                       bool training,
+                       const Stream& stream) {
+    if (!direct.expr) {
+        throw std::invalid_argument("Convolution layer contest: the direct expression is empty.");
+    }
+    const ExprNode* convolution = nullptr;
+    for (const ExprNode& node : direct.expr->nodes) {
+        if (node.op != ExprOp::DIRECT_CONVND) continue;
+        if (convolution != nullptr) {
+            throw std::invalid_argument("Convolution layer contest: the direct expression has more than one direct convolution.");
+        }
+        convolution = &node;
+    }
+    if (convolution == nullptr) {
+        throw std::invalid_argument("Convolution layer contest: the direct expression has no direct convolution.");
+    }
+    const ConvolutionSpatial3d& spatial = convolution->conv_spatial_3d;
+    std::ostringstream key;
+    key << "gpu=" << stream.getGpuNum() << (training ? "|training" : "|inference") << "|groups=" << convolution->conv_groups << "|stride="
+        << spatial.stride_d << ',' << spatial.stride_h << ',' << spatial.stride_w << "|dilation=" << spatial.dilation_d << ','
+        << spatial.dilation_h << ',' << spatial.dilation_w << "|padding=" << spatial.pre_padding_d << ',' << spatial.post_padding_d << ','
+        << spatial.pre_padding_h << ',' << spatial.post_padding_h << ',' << spatial.pre_padding_w << ',' << spatial.post_padding_w
+        << "|configuration=" << configuration << "|epilogue=" << convolution->direct_conv1d_epilogue;
+    const std::map<std::string, Tensor> ordered(inputs.begin(), inputs.end());
+    for (const auto& [name, tensor] : ordered) {
+        key << '|' << name << '=' << static_cast<int>(tensor.getDataType()) << ':';
+        for (const uint64_t dim : tensor.getDimensions()) key << dim << 'x';
+    }
+    return key.str();
+}
+
+// One engine in the contest: its plans, one a slot (a training contest's forward and the backward that reads it), and
+// its candidate in each direction's contest.
+struct Contestant {
+    CudnnFrontendContestCandidate forward;
+    CudnnFrontendContestCandidate backward;
+    std::vector<StampedExecutionPlan> forwards;
+    std::vector<StampedExecutionPlan> backwards;
+    std::string failure;
+
+    // Out of both directions: a layer does not run an engine one of whose directions does not.
+    void fail(const std::string& reason) {
+        if (failure.empty()) failure = reason;
+        forward.failed = true;
+        backward.failed = true;
+        forwards.clear();
+        backwards.clear();
+    }
+    [[nodiscard]] bool failed() const { return !failure.empty(); }
+};
+
+double microsecondsOf(const CudnnFrontendContestCandidate& candidate) {
+    return candidate.failed || !std::isfinite(candidate.score_ms) ? std::numeric_limits<double>::infinity()
+                                                                  : 1000.0 * static_cast<double>(candidate.score_ms);
+}
+
+// What the timed contest kept of a candidate (an engine in a direction), and the stages of its plans.
+ConvNdLayerContestTiming timingOf(const CudnnFrontendContestCandidate& candidate, const std::vector<StampedExecutionPlan>& plans) {
+    ConvNdLayerContestTiming timing;
+    if (!plans.empty()) {
+        for (const std::string& kind : plans.front().stageKindNames()) timing.stages += (timing.stages.empty() ? "" : "|") + kind;
+        for (size_t copy = 0; copy < plans.front().outputCopyCountForDiagnostics(); ++copy) timing.stages += "|OutputCopy";
+    }
+    timing.samples_us.reserve(candidate.samples_ms.size());
+    for (const float sample_ms : candidate.samples_ms) timing.samples_us.push_back(1000.0 * static_cast<double>(sample_ms));
+    timing.host_us = candidate.host_us;
+    timing.launches_per_sample = candidate.launches_per_sample;
+    timing.retaken_samples = candidate.retaken_samples;
+    return timing;
+}
+
+// Whether a runs of a_us beat b's of b_us: by more than the contests' tie tolerance, or within it and ranked first.
+bool beats(double a_us, int64_t a_rank, double b_us, int64_t b_rank) {
+    if (!std::isfinite(a_us)) return false;
+    if (!std::isfinite(b_us)) return true;
+    return cudnnFrontendContestScoreBeats(static_cast<float>(a_us / 1000.0), a_rank, static_cast<float>(b_us / 1000.0), b_rank);
+}
+
+ConvNdLayerContestResult timeEngines(const PhysicalOutputs& direct,
+                                     const PhysicalOutputs& cudnn,
+                                     const std::unordered_map<std::string, Tensor>& inputs,
+                                     const std::string& rotating_input,
+                                     const std::vector<std::string>& parameters,
+                                     const std::string& output_name,
+                                     bool training,
+                                     Stream& stream) {
+    const Tensor& x = inputs.at(rotating_input);
+    const TensorPlacement placement = x.getPlacement();
+    const int device_num = stream.getGpuNum();
+
+    // contestants[0] is the direct kernels': a tie is the lower plan index's.
+    std::array<Contestant, 2> contestants;
+    const std::array<const PhysicalOutputs*, 2> expressions = {&direct, &cudnn};
+    std::array<std::shared_ptr<FusedEquation>, 2> forward_equations;
+    // The gradients' descriptors, by output name: the same for both engines (either is the layer's backward).
+    std::unordered_map<std::string, TensorDescriptor> gradient_descriptors;
+    // The output's descriptor, from the first engine that stamps on the layer's own operands (nothing runs).
+    std::optional<TensorDescriptor> output_descriptor;
+    for (size_t engine = 0; engine < contestants.size(); ++engine) {
+        contestants[engine].forward.plan_index = static_cast<int64_t>(engine);
+        contestants[engine].backward.plan_index = static_cast<int64_t>(engine);
+        try {
+            forward_equations[engine] = std::make_shared<FusedEquation>(FusedEquation::compile(*expressions[engine], device_num));
+            if (!output_descriptor.has_value()) {
+                const StampedExecutionPlan probe = forward_equations[engine]->stamp(inputs, stream);
+                output_descriptor = probe.output(output_name).getDescriptor();
+            }
+        } catch (const std::exception& e) {
+            contestants[engine].fail(std::string("its forward does not stamp: ") + e.what());
+        }
+    }
+
+    ConvNdLayerContestResult result;
+    result.training = training;
+    if (output_descriptor.has_value()) {
+        // What a slot holds that is the layer's size: x (and dY), and each engine's own y (and dX).
+        const uint64_t x_bytes = x.getArraySizeInBytes(), y_bytes = output_descriptor->getArraySizeInBytes();
+        const uint64_t slot_bytes = std::max<uint64_t>(training ? 3 * (x_bytes + y_bytes) : x_bytes + 2 * y_bytes, 1);
+        const uint64_t clearing_bytes = cacheClearingBytes(device_num);
+        const int wanted_slots = static_cast<int>(std::clamp<uint64_t>((kSlotBytesTarget + slot_bytes - 1) / slot_bytes, 1, kMaxSlots));
+        // Within what the device has free, after the clearing buffer.
+        const int slot_count = std::max(
+            1, std::min(wanted_slots, cudnnFrontendContestRotationSlots(slot_bytes, placement, 2 * clearing_bytes, contestants.size())));
+        std::optional<Tensor> clearing_from, clearing_to;
+        if (clearing_bytes != 0) {
+            try {
+                clearing_from.emplace(placement, TensorDescriptor(DataType::UINT8, {clearing_bytes}));
+                clearing_to.emplace(placement, TensorDescriptor(DataType::UINT8, {clearing_bytes}));
+                clearing_from->memsetAsync(stream, 1);
+            } catch (const std::exception&) {
+                // No room for them: the contest runs on what the slots' rotation leaves cold.
+                clearing_from.reset();
+                clearing_to.reset();
+            }
+        }
+        std::vector<std::unordered_map<std::string, Tensor>> slots;
+        // The gradients in the layer's order, so the backward plans' stages are in the layer's: x, then its parameters.
+        std::vector<std::string> wrt_names = {rotating_input};
+        wrt_names.insert(wrt_names.end(), parameters.begin(), parameters.end());
+        for (int slot = 0; slot < slot_count; ++slot) {
+            std::unordered_map<std::string, Tensor> operands = inputs;
+            Tensor slot_x(placement, x.getDescriptor());
+            slot_x.fill(kOperandValue, stream);
+            operands.insert_or_assign(rotating_input, slot_x);
+            if (training) {
+                Tensor slot_dy(placement, output_descriptor.value());
+                slot_dy.fill(kOperandValue, stream);
+                operands.insert_or_assign(kUpstreamInput, slot_dy);
+            }
+            slots.push_back(std::move(operands));
+        }
+        result.slots = static_cast<uint32_t>(slots.size());
+
+        for (size_t engine = 0; engine < contestants.size(); ++engine) {
+            Contestant& contestant = contestants[engine];
+            if (contestant.failed()) continue;
+            try {
+                if (training) {
+                    const FusedEquation backward = forward_equations[engine]->compileBackward(wrt_names, std::string(kUpstreamInput));
+                    // A layer's backward writes its gradients into tensors the network owns, and a plan no stage of
+                    // which can write one copies it there after its stages, every run. So the contest's plans are given
+                    // gradient tensors of their own too. Their descriptors: one pair stamped without them (nothing runs),
+                    // by the first engine that stamps.
+                    if (gradient_descriptors.empty()) {
+                        const std::pair<StampedExecutionPlan, StampedExecutionPlan> probe =
+                            backward.stampForwardBackwardPair(slots.front(), stream);
+                        for (const std::string& name : wrt_names) {
+                            gradient_descriptors.emplace(name + "_grad", probe.second.output(name + "_grad").getDescriptor());
+                        }
+                    }
+                    for (const std::unordered_map<std::string, Tensor>& operands : slots) {
+                        std::unordered_map<std::string, Tensor> gradients;
+                        for (const auto& [name, descriptor] : gradient_descriptors) gradients.emplace(name, Tensor(placement, descriptor));
+                        std::pair<StampedExecutionPlan, StampedExecutionPlan> pair =
+                            backward.stampForwardBackwardPair(operands, stream, {}, gradients);
+                        contestant.forwards.push_back(std::move(pair.first));
+                        contestant.backwards.push_back(std::move(pair.second));
+                    }
+                } else {
+                    for (const std::unordered_map<std::string, Tensor>& operands : slots) {
+                        contestant.forwards.push_back(forward_equations[engine]->stamp(operands, stream));
+                    }
+                }
+                if (contestant.forwards.front().output(output_name).getDescriptor() != output_descriptor.value()) {
+                    throw std::runtime_error("its output is " + contestant.forwards.front().output(output_name).getDescriptor().toString() +
+                                             ", not the other engine's " + output_descriptor->toString());
+                }
+                // Every plan once before any is timed: no sample is a plan's first run, and every backward has its own
+                // forward's values, which stay what they are (the operands do not change).
+                for (size_t slot = 0; slot < contestant.forwards.size(); ++slot) {
+                    contestant.forwards[slot].run();
+                    if (training) contestant.backwards[slot].run();
+                }
+                stream.synchronize();
+            } catch (const std::exception& e) {
+                const std::string reason = e.what();
+                // What it queued is done before its plans go.
+                try {
+                    stream.synchronize();
+                } catch (const std::exception&) {
+                    // An error a failed run left on the stream is reported by the next work on it.
+                }
+                contestant.fail(std::string(training ? "its forward and backward do not stamp and run: " : "its forward does not stamp and run: ") +
+                                reason);
+            }
+        }
+
+        // A direction's contest. Before a sample's executions the cache is emptied, and then the direction's upstream
+        // operand is written in every slot (x for the forwards, dY for the backwards; the value it had), by a kernel
+        // of the operand's size: what the layer before (or after) this one has just done in a network. The forwards
+        // first: a backward reads what its own forward left, and a forward run again leaves the same.
+        const uint32_t max_launches = static_cast<uint32_t>(std::max<size_t>(slots.size(), 1));
+        const auto timeDirection = [&](bool backward) {
+            Contestant* selected = nullptr;
+            const auto candidateOf = [&](Contestant& contestant) { return backward ? &contestant.backward : &contestant.forward; };
+            runTimedContest(
+                stream,
+                {candidateOf(contestants[0]), candidateOf(contestants[1])},
+                [&](const CudnnFrontendContestCandidate& candidate) { selected = &contestants.at(static_cast<size_t>(candidate.plan_index)); },
+                [&](int iteration) {
+                    std::vector<StampedExecutionPlan>& plans = backward ? selected->backwards : selected->forwards;
+                    plans[static_cast<size_t>(iteration) % plans.size()].run();
+                },
+                backward ? "Convolution layer backward" : "Convolution layer forward",
+                max_launches,
+                // Between every sample's hold and its executions, and one taken again's: the cache emptied, then the
+                // upstream operand written.
+                [&]() {
+                    if (clearing_to.has_value()) clearing_to->copyFromAsync(clearing_from.value(), stream);
+                    for (std::unordered_map<std::string, Tensor>& operands : slots) {
+                        operands.at(backward ? std::string(kUpstreamInput) : rotating_input).fill(kOperandValue, stream);
+                    }
+                });
+            stream.synchronize();
+            // An engine a direction's contest took out is out of the layer.
+            for (Contestant& contestant : contestants) {
+                const CudnnFrontendContestCandidate& candidate = *candidateOf(contestant);
+                if (candidate.failed && !contestant.failed()) {
+                    contestant.fail(std::string(backward ? "its backward: " : "its forward: ") + candidate.rejection_reason);
+                }
+            }
+        };
+        timeDirection(/*backward=*/false);
+        if (training) timeDirection(/*backward=*/true);
+    }
+
+    const Contestant& direct_engine = contestants[0];
+    const Contestant& cudnn_engine = contestants[1];
+    result.direct_failure = direct_engine.failure;
+    result.cudnn_failure = cudnn_engine.failure;
+    if (direct_engine.failed() && cudnn_engine.failed()) {
+        throw std::runtime_error("Convolution layer contest: neither engine ran. The direct kernels: " + result.direct_failure +
+                                 ". cuDNN: " + result.cudnn_failure + ".");
+    }
+    if (!direct_engine.failed()) {
+        result.direct_forward_us = microsecondsOf(direct_engine.forward);
+        if (training) result.direct_backward_us = microsecondsOf(direct_engine.backward);
+    }
+    if (!cudnn_engine.failed()) {
+        result.cudnn_forward_us = microsecondsOf(cudnn_engine.forward);
+        if (training) result.cudnn_backward_us = microsecondsOf(cudnn_engine.backward);
+    }
+    result.direct_forward_timing = timingOf(direct_engine.forward, direct_engine.forwards);
+    result.cudnn_forward_timing = timingOf(cudnn_engine.forward, cudnn_engine.forwards);
+    if (training) {
+        result.direct_backward_timing = timingOf(direct_engine.backward, direct_engine.backwards);
+        result.cudnn_backward_timing = timingOf(cudnn_engine.backward, cudnn_engine.backwards);
+    }
+
+    // What the layer runs (ConvNdLayerContest.h). In a tie's order: the direct kernels both ways, cuDNN's forward
+    // with their backward, cuDNN both ways. An inference layer: the first or the last, by the forwards.
+    struct Choice {
+        ConvNdLayerEngine forward, backward;
+        double us;
+    };
+    const double infinity = std::numeric_limits<double>::infinity();
+    const std::array<Choice, 3> choices = {{
+        {ConvNdLayerEngine::DIRECT, ConvNdLayerEngine::DIRECT, training ? result.direct_forward_us + result.direct_backward_us : result.direct_forward_us},
+        {ConvNdLayerEngine::CUDNN, ConvNdLayerEngine::DIRECT, training ? result.cudnn_forward_us + result.direct_backward_us : infinity},
+        {ConvNdLayerEngine::CUDNN, ConvNdLayerEngine::CUDNN, training ? result.cudnn_forward_us + result.cudnn_backward_us : result.cudnn_forward_us},
+    }};
+    size_t chosen = choices.size();
+    for (size_t i = 0; i < choices.size(); ++i) {
+        if (!std::isfinite(choices[i].us)) continue;
+        if (chosen == choices.size() || beats(choices[i].us, static_cast<int64_t>(i), choices[chosen].us, static_cast<int64_t>(chosen))) chosen = i;
+    }
+    if (chosen == choices.size()) {
+        throw std::runtime_error("Convolution layer contest: no engine has a time. The direct kernels: " + result.direct_failure +
+                                 ". cuDNN: " + result.cudnn_failure + ".");
+    }
+    result.forward = choices[chosen].forward;
+    result.backward = choices[chosen].backward;
+    return result;
+}
+
+}  // namespace
+
+ConvNdLayerContestResult convNdLayerContest(const PhysicalOutputs& direct,
+                                            const PhysicalOutputs& cudnn,
+                                            const std::unordered_map<std::string, Tensor>& inputs,
+                                            const std::string& rotating_input,
+                                            const std::vector<std::string>& parameters,
+                                            const std::string& output_name,
+                                            const std::string& configuration,
+                                            bool training,
+                                            Stream& stream) {
+    if (!inputs.contains(rotating_input)) {
+        throw std::invalid_argument("Convolution layer contest: no input named " + rotating_input + ".");
+    }
+    bool every_other_input_once = parameters.size() + 1 == inputs.size();
+    for (size_t i = 0; i < parameters.size() && every_other_input_once; ++i) {
+        every_other_input_once = parameters[i] != rotating_input && inputs.contains(parameters[i]) &&
+                                 std::find(parameters.begin(), parameters.begin() + static_cast<std::ptrdiff_t>(i), parameters[i]) ==
+                                     parameters.begin() + static_cast<std::ptrdiff_t>(i);
+    }
+    if (!every_other_input_once) {
+        throw std::invalid_argument("Convolution layer contest: the parameters are the inputs other than " + rotating_input +
+                                    ", each once.");
+    }
+    if (inputs.contains(kUpstreamInput)) {
+        throw std::invalid_argument(std::string("Convolution layer contest: an input may not be named ") + kUpstreamInput + ".");
+    }
+    std::string key = contestKey(direct, inputs, configuration, training, stream);
+    for (const std::string& parameter : parameters) key += "|then=" + parameter;
+    KeptContests& kept = keptContests();
+    const std::lock_guard<std::mutex> lock(kept.mutex);
+    if (const auto found = kept.results.find(key); found != kept.results.end()) {
+        ConvNdLayerContestResult result = found->second;
+        result.cached = true;
+        return result;
+    }
+    ConvNdLayerContestResult result = timeEngines(direct, cudnn, inputs, rotating_input, parameters, output_name, training, stream);
+    result.key = key;
+    if (kept.results.size() >= kKeptResults) kept.results.erase(kept.results.begin());
+    kept.results.emplace(key, result);
+    kept.last = result;
+    ++kept.timed;
+    return result;
+}
+
+uint64_t convNdLayerContestsTimed() {
+    KeptContests& kept = keptContests();
+    const std::lock_guard<std::mutex> lock(kept.mutex);
+    return kept.timed;
+}
+
+std::optional<ConvNdLayerContestResult> lastConvNdLayerContest() {
+    KeptContests& kept = keptContests();
+    const std::lock_guard<std::mutex> lock(kept.mutex);
+    return kept.last;
+}
+
+void clearConvNdLayerContestsForTests() {
+    KeptContests& kept = keptContests();
+    const std::lock_guard<std::mutex> lock(kept.mutex);
+    kept.results.clear();
+    kept.last.reset();
+}
+
+}  // namespace ThorImplementation

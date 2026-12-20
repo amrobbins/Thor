@@ -22,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace thor::rounding;
@@ -372,6 +373,80 @@ TEST(Rounding, ArchitecturesWithTheStochasticRoundingInstruction) {
 }
 
 // The text NVRTC compiles is the header's current text (CMake rewrites it when the header changes).
+// A block's scale is the least power of 2 its amax fits under, for both formats, at every binade and on both sides of
+// the format's own significand (1.75); its value and its reciprocal are exact.
+TEST(Rounding, ABlockScaleIsTheLeastPowerOfTwoItsAmaxFitsUnder) {
+    for (const float largest : {kE4m3Largest, kE5m2Largest}) {
+        for (int exponent = -149; exponent <= 127; ++exponent) {
+            for (const float significand : {1.0f, 1.25f, 1.5f, 1.7499999f, 1.75f, 1.7500001f, 1.9999999f}) {
+                const float amax = std::ldexp(significand, exponent);
+                if (!std::isfinite(amax))
+                    continue;
+                const int scale = ue8m0ScaleOf(amax, largest);
+                ASSERT_LE(static_cast<long double>(amax), static_cast<long double>(largest) * std::ldexp(1.0L, scale - 127))
+                    << amax << " does not fit under scale " << scale;
+                if (scale > 0) {
+                    ASSERT_GT(static_cast<long double>(amax), static_cast<long double>(largest) * std::ldexp(1.0L, scale - 128))
+                        << amax << " fits under a smaller scale than " << scale;
+                    // Stored, the block's largest value is in the upper half of the format's range.
+                    ASSERT_GT(amax * ue8m0Reciprocal(static_cast<unsigned char>(scale)), largest / 2.0f);
+                }
+                ASSERT_LE(amax * ue8m0Reciprocal(static_cast<unsigned char>(scale)), largest);
+                ASSERT_EQ(static_cast<int>(ue8m0ScaleOf(-amax, largest)), scale);
+            }
+        }
+        EXPECT_EQ(static_cast<int>(ue8m0ScaleOf(0.0f, largest)), 0);
+        EXPECT_EQ(static_cast<int>(ue8m0ScaleOf(largest, largest)), 127);
+        EXPECT_EQ(static_cast<int>(ue8m0ScaleOf(std::nextafter(largest, std::numeric_limits<float>::max()), largest)), 128);
+        EXPECT_EQ(static_cast<int>(ue8m0ScaleOf(largest / 2.0f, largest)), 126);
+        // An infinite amax takes the scale the largest finite value does.
+        EXPECT_EQ(static_cast<int>(ue8m0ScaleOf(std::numeric_limits<float>::infinity(), largest)),
+                  static_cast<int>(ue8m0ScaleOf(std::numeric_limits<float>::max(), largest)));
+    }
+    for (int scale = 0; scale <= 254; ++scale) {
+        EXPECT_EQ(ue8m0Value(static_cast<unsigned char>(scale)), std::ldexp(1.0f, scale - 127));
+        EXPECT_EQ(ue8m0Reciprocal(static_cast<unsigned char>(scale)), std::ldexp(1.0f, 127 - scale));
+    }
+}
+
+// The scales of a matrix lie in cuBLAS's tiles: a byte each, inside the tiles' bytes, at the places cuBLAS documents
+// (within a tile, outer = ((offset % 16) / 4) * 32 + offset / 16 and block = offset % 4) and the RTX 5090 read them at
+// (thor_library_support_probe --case=vec32_ue8m0).
+TEST(Rounding, BlockScalesLieInTheGemmsTiles) {
+    EXPECT_EQ(ue8m0ScaleOffset(0, 0, 4), 0ull);
+    EXPECT_EQ(ue8m0ScaleOffset(0, 1, 4), 1ull);
+    EXPECT_EQ(ue8m0ScaleOffset(1, 0, 4), 16ull);
+    EXPECT_EQ(ue8m0ScaleOffset(32, 0, 4), 4ull);
+    EXPECT_EQ(ue8m0ScaleOffset(127, 3, 4), 511ull);
+    EXPECT_EQ(ue8m0ScaleOffset(0, 4, 8), 512ull);
+    EXPECT_EQ(ue8m0ScaleOffset(128, 0, 8), 1024ull);
+    EXPECT_EQ(ue8m0PaddedBlocks(1), 4ull);
+    EXPECT_EQ(ue8m0PaddedBlocks(128), 4ull);
+    EXPECT_EQ(ue8m0PaddedBlocks(129), 8ull);
+    EXPECT_EQ(ue8m0PaddedBlocks(320), 12ull);
+    EXPECT_EQ(ue8m0ScaleBytes(64, 64), 512ull);
+    EXPECT_EQ(ue8m0ScaleBytes(160, 320), 3072ull);
+    for (int outer = 0; outer < 128; ++outer) {
+        for (int block = 0; block < 4; ++block) {
+            const unsigned long long offset = ue8m0ScaleOffset(outer, block, 4);
+            ASSERT_EQ(((offset % 16) / 4) * 32 + offset / 16, static_cast<unsigned long long>(outer));
+            ASSERT_EQ(offset % 4, static_cast<unsigned long long>(block));
+        }
+    }
+    for (const auto &[outers, k] : std::vector<std::pair<int, int>>{{64, 64}, {160, 256}, {160, 320}, {300, 400}, {7, 33}, {513, 4096}}) {
+        const unsigned long long padded = ue8m0PaddedBlocks(k);
+        std::vector<bool> taken(ue8m0ScaleBytes(outers, k), false);
+        for (int outer = 0; outer < outers; ++outer) {
+            for (int block = 0; block < (k + kUe8m0BlockElements - 1) / kUe8m0BlockElements; ++block) {
+                const unsigned long long offset = ue8m0ScaleOffset(outer, block, padded);
+                ASSERT_LT(offset, taken.size()) << outers << " x " << k << ": (" << outer << ", " << block << ")";
+                ASSERT_FALSE(taken[offset]) << outers << " x " << k << ": (" << outer << ", " << block << ") shares a byte";
+                taken[offset] = true;
+            }
+        }
+    }
+}
+
 TEST(Rounding, EmbeddedHeaderIsTheHeader) {
     std::string path = __FILE__;
     const std::string suffix = "test/Utilities/Common/RoundingTest.cpp";

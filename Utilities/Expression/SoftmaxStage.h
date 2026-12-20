@@ -19,6 +19,7 @@
 #include "Utilities/Expression/CompiledStagePayload.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnRaggedSoftmax.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
@@ -133,6 +134,20 @@ class StampedSoftmax final : public StampedStage {
                    const Tensor& dx,
                    const Tensor& row_partition_offsets,
                    const Stream& stream);
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        const char* algorithm = compiled_softmax->algorithm == CUDNN_SOFTMAX_LOG    ? "log"
+                                : compiled_softmax->algorithm == CUDNN_SOFTMAX_FAST ? "fast"
+                                                                                     : "accurate";
+        diagnostic.detail = std::string(grad_output.has_value() ? "softmax backward " : "softmax ") + algorithm +
+                            (compiled_softmax->mode == CUDNN_SOFTMAX_MODE_CHANNEL ? ", channel" : ", instance");
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+        if (grad_output.has_value())
+            diagnostic.reads.push_back(detail::stageTensorDiagnostic("grad_output", grad_output.value()));
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+        return diagnostic;
+    }
 
    private:
     const std::shared_ptr<CompiledSoftmax> compiled_softmax;

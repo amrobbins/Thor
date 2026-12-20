@@ -1,4 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/ExpressionTestHooks.h"
@@ -32,7 +34,7 @@ PhysicalOutputs makeBackward(const std::vector<std::string>& targets, bool packe
         if (in.name == "extent") forward_dtypes.at(in.slot) = DataType::UINT32;
     }
     resolveOutputsDTypesInPlace(forward, forward_dtypes);
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward, targets,
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
         std::unordered_map<std::string, DataType>{{"y", DataType::FP32}},
@@ -55,7 +57,7 @@ const PhysicalExecutionStage& layerNormBackwardStage(const detail::EquationCompi
 }  // namespace
 
 TEST(LayerNormBackwardStage, DenseThreeRoutesShareStageButRetainDistinctValues) {
-    const auto plan = detail::planEquationCompilerForTests(makeBackward({"x", "gamma", "beta"}));
+    const auto plan = planForTest(makeBackward({"x", "gamma", "beta"}));
     size_t matched = 0;
     for (const auto& stage : plan.stages) matched += stage.kind == PhysicalExecutionStage::Kind::LayerNormBackward;
     ASSERT_EQ(matched, 1u);
@@ -75,7 +77,7 @@ TEST(LayerNormBackwardStage, DenseThreeRoutesShareStageButRetainDistinctValues) 
 }
 
 TEST(LayerNormBackwardStage, RequestedBiasRouteDoesNotFabricateOtherGradientOutputs) {
-    const auto plan = detail::planEquationCompilerForTests(makeBackward({"beta"}));
+    const auto plan = planForTest(makeBackward({"beta"}));
     const auto& stage = layerNormBackwardStage(plan);
     ASSERT_EQ(stage.outputs.size(), 1u);
     ASSERT_EQ(stage.expr.nodes.at(stage.outputs.front().local_node_idx).op, ExprOp::LAYERNORM_BACKWARD_BIAS);
@@ -86,7 +88,7 @@ TEST(LayerNormBackwardStage, RequestedBiasRouteDoesNotFabricateOtherGradientOutp
 }
 
 TEST(LayerNormBackwardStage, PackedRoutesKeepOneOriginalHostExtentBinding) {
-    const auto plan = detail::planEquationCompilerForTests(makeBackward({"x", "gamma", "beta"}, true));
+    const auto plan = planForTest(makeBackward({"x", "gamma", "beta"}, true));
     const auto& stage = layerNormBackwardStage(plan);
     ASSERT_EQ(stage.input_value_ids.size(), 4u);
     ASSERT_EQ(stage.outputs.size(), 3u);

@@ -210,7 +210,7 @@ TEST(UtilityApiLayers, RaggedReshapePreservesPartitionAndReshapesOnlyTrailingVal
 
     const json architecture = reshape.architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    EXPECT_EQ(architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
+    EXPECT_EQ(architecture.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 }
 
 TEST(UtilityApiLayers, RaggedReshapeRejectsChangingElementsPerPackedValue) {

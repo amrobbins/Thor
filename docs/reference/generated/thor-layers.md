@@ -16,6 +16,8 @@ Public API metadata source: **generated .pyi**.
 
 ::: thor.layers.CustomLayerBuildContext
 
+::: thor.layers.CustomLayerRaggedBuildContext
+
 ::: thor.layers.CustomLayer
 
 ::: thor.layers.Add

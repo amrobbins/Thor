@@ -6,6 +6,7 @@ from . import numpy_dtypes as numpy_dtypes
 import thor
 import thor._thor.physical
 from thor._thor.physical import (
+    RaggedExpression as RaggedExpression,
     ScanOp as ScanOp,
     TensorScalarBinding as TensorScalarBinding,
     cuda_kernel_out_of_band_keys_from_json as cuda_kernel_out_of_band_keys_from_json,
@@ -1002,10 +1003,18 @@ class Expression:
         """Shorthand for ``self.transpose()``."""
 
     @staticmethod
-    def conv2d(x: Expression, w: Expression, stride_h: int = 1, stride_w: int = 1, padding: object = (0, 0, 0, 0), output_dtype: object | None = None, compute_dtype: object | None = None, dilation_h: int = 1, dilation_w: int = 1) -> Expression: ...
+    def conv2d(x: Expression, w: Expression, stride_h: int = 1, stride_w: int = 1, padding: object = (0, 0, 0, 0), output_dtype: object | None = None, compute_dtype: object | None = None, dilation_h: int = 1, dilation_w: int = 1) -> Expression:
+        """
+        2D convolution (cross-correlation) of channels-last tensors: ``x`` is [N, H, W, C], ``w`` is [K, R, S, C] and the
+        result is [N, H_out, W_out, K]. ``padding`` is (top, bottom, left, right).
+        """
 
     @staticmethod
-    def conv3d(x: Expression, w: Expression, stride_d: int = 1, stride_h: int = 1, stride_w: int = 1, pad_d: int = 0, pad_h: int = 0, pad_w: int = 0, output_dtype: object | None = None, compute_dtype: object | None = None, groups: int = 1) -> Expression: ...
+    def conv3d(x: Expression, w: Expression, stride_d: int = 1, stride_h: int = 1, stride_w: int = 1, pad_d: int = 0, pad_h: int = 0, pad_w: int = 0, output_dtype: object | None = None, compute_dtype: object | None = None, groups: int = 1) -> Expression:
+        """
+        3D convolution (cross-correlation) of channels-last tensors: ``x`` is [N, D, H, W, C], ``w`` is [K, T, R, S, C / groups]
+        and the result is [N, D_out, H_out, W_out, K].
+        """
 
     @staticmethod
     def matmul(a: Expression, b: Expression, transpose_a: bool = False, transpose_b: bool = False, output_dtype: object | None = None, compute_dtype: object | None = None) -> Expression: ...
@@ -1037,7 +1046,7 @@ class Expression:
         """Alias for rotary_position_embedding()."""
 
     @staticmethod
-    def scaled_dot_product_attention(q: Expression, k: Expression, v: Expression, q_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, k_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, v_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, o_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, mask_kind: AttentionMaskKind = AttentionMaskKind.none, diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, attention_scale: object | None = None, use_alibi_mask: bool = False, output_dtype: object | None = None, compute_dtype: object | None = None, bias: object | None = None, q_seq_len: object | None = None, kv_seq_len: object | None = None, q_ragged_offsets: object | None = None, kv_ragged_offsets: object | None = None, page_table_k: object | None = None, page_table_v: object | None = None, paged_kv_max_sequence_length: int = 0, dropout_probability: float = 0.0, dropout_seed: object | None = None, dropout_offset: object | None = None) -> Expression:
+    def scaled_dot_product_attention(q: Expression, k: Expression, v: Expression, q_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, k_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, v_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, o_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, mask_kind: AttentionMaskKind = AttentionMaskKind.none, diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, attention_scale: object | None = None, use_alibi_mask: bool = False, output_dtype: object | None = None, compute_dtype: object | None = None, bias: object | None = None, q_seq_len: object | None = None, kv_seq_len: object | None = None, page_table_k: object | None = None, page_table_v: object | None = None, paged_kv_max_sequence_length: int = 0, dropout_probability: float = 0.0, dropout_seed: object | None = None, dropout_offset: object | None = None) -> Expression:
         """
         Create a cuDNN scaled-dot-product attention expression stage.
 
@@ -1056,14 +1065,12 @@ class Expression:
         * ALiBi requires a causal/sliding diagonal mask and ``diagonal_right_bound == 0``.
         * ``bias`` is additive score-space bias in ``[1|B, 1|Hq, 1|Sq, 1|Skv]`` semantic
           order and must use the compute dtype.  Forward supports sequence broadcast.
-          Backward materializes sequence-broadcast bias to dense score space before
-          cuDNN backward, then explicitly reduces dBias back to the requested bias shape.
-        * When ``q_ragged_offsets`` and ``kv_ragged_offsets`` are provided, they must be
-          canonical uint32/uint64 GPU token row partitions with shape ``[B + 1]``.  They
-          are mutually exclusive with ``q_seq_len``/``kv_seq_len``; Thor derives cuDNN's
-          private int32 sequence lengths and independent Q/K/V/O element offsets on-device.
-          Ragged + additive-bias forward is supported, but ragged + additive-bias
-          backward is rejected.
+          A bias with ``Skv`` extent 1 is constant along each softmax row, so it is
+          dropped (it changes nothing; its gradient is zero).  Backward materializes a
+          ``Sq``-broadcast bias to dense score space before cuDNN backward, then
+          explicitly reduces dBias back to the requested bias shape.
+        * Ragged (packed, variable-length) attention is ``thor.physical.RaggedExpression.scaled_dot_product_attention``,
+          on operands that carry their row partitions.
         * When ``dropout_probability > 0``, ``dropout_seed`` and ``dropout_offset`` must
           be int64 GPU scalar expressions with shape ``[1, 1, 1, 1]``.  They are passed
           to cuDNN's Philox attention dropout path.
@@ -1095,7 +1102,7 @@ class Expression:
         """
 
     @staticmethod
-    def attention(q: Expression, k: Expression, v: Expression, q_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, k_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, v_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, o_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, mask_kind: AttentionMaskKind = AttentionMaskKind.none, diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, attention_scale: object | None = None, use_alibi_mask: bool = False, output_dtype: object | None = None, compute_dtype: object | None = None, bias: object | None = None, q_seq_len: object | None = None, kv_seq_len: object | None = None, q_ragged_offsets: object | None = None, kv_ragged_offsets: object | None = None, page_table_k: object | None = None, page_table_v: object | None = None, paged_kv_max_sequence_length: int = 0, dropout_probability: float = 0.0, dropout_seed: object | None = None, dropout_offset: object | None = None) -> Expression:
+    def attention(q: Expression, k: Expression, v: Expression, q_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, k_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, v_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, o_layout: AttentionTensorLayout = AttentionTensorLayout.bhsd, mask_kind: AttentionMaskKind = AttentionMaskKind.none, diagonal_left_bound: int = 0, diagonal_right_bound: int = 0, attention_scale: object | None = None, use_alibi_mask: bool = False, output_dtype: object | None = None, compute_dtype: object | None = None, bias: object | None = None, q_seq_len: object | None = None, kv_seq_len: object | None = None, page_table_k: object | None = None, page_table_v: object | None = None, paged_kv_max_sequence_length: int = 0, dropout_probability: float = 0.0, dropout_seed: object | None = None, dropout_offset: object | None = None) -> Expression:
         """Alias for scaled_dot_product_attention()."""
 
     @staticmethod
@@ -1297,14 +1304,21 @@ class Expression:
         """
         Return the elementwise standard normal CDF of the input expression x.
 
-        This lowers to Thor's NORMCDF expression op, which is emitted with CUDA's built-in normcdf implementation.
+        This lowers to Thor's NORMCDF expression op, which is emitted with Thor's own normal CDF: exact (not an
+        approximation), to within a few FP32 ulps over the whole range, the far negative tail included.
         """
 
     @staticmethod
     def relu(x: Expression) -> Expression: ...
 
     @staticmethod
-    def sigmoid(x: Expression) -> Expression: ...
+    def sigmoid(x: Expression) -> Expression:
+        """
+        Return the elementwise logistic function 1 / (1 + exp(-x)) of the input expression x.
+
+        This lowers to Thor's SIGMOID expression op, which is emitted with Thor's own logistic: one exp and no IEEE division,
+        stable for every x, to within a few FP32 ulps. Its gradient is written from its value, s * (1 - s).
+        """
 
     @staticmethod
     def softplus(x: Expression) -> Expression: ...
@@ -1665,7 +1679,7 @@ class ExpressionDefinition:
     def expected_output_names(self) -> list[str]: ...
 
     @property
-    def canonical_hash(self) -> str: ...
+    def content_hash(self) -> str: ...
 
 class FusedEquation:
     @overload

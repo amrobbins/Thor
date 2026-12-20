@@ -14,6 +14,7 @@
 #include "DeepLearning/Implementation/Layers/Layer.h"
 #include "DeepLearning/Implementation/Layers/LayerSubmitDiagnostics.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/Common/RaggedTailPoison.h"
 #include "Utilities/TensorOperations/Masking/BatchValidity.h"
 
 namespace ThorImplementation {
@@ -393,6 +394,19 @@ class NetworkInput : public Layer {
     }
 
    protected:
+    // THOR_RAGGED_POISON_TAILS (RaggedTailPoison.h): the copied-in batch's values past its active ones are undefined;
+    // fill them with all-ones bytes on this input's stream, after the copy and before any consumer is driven, so a
+    // consumer that reads them without zeroing them first reads NaN rather than an earlier batch's values.
+    void poisonInactiveValues(Tensor values, const RowPartitionDescriptor& descriptor, const std::vector<uint64_t>& hostOffsets) {
+        if (hostOffsets.empty() || !raggedTailPoisonCovers(values.getDataType())) return;
+        const uint64_t capacity = descriptor.getMaxTotalValues();
+        const uint64_t active = hostOffsets.back();
+        const uint64_t elements = values.getTotalNumElements();
+        if (capacity == 0 || active >= capacity || elements % capacity != 0) return;
+        const uint64_t elementsPerValue = elements / capacity;
+        values.memsetElementsAsync(stream, static_cast<int8_t>(-1), active * elementsPerValue, (capacity - active) * elementsPerValue);
+    }
+
     void forwardMaterializedInput(
         std::optional<Tensor> featureInput,
         bool validationPass,
@@ -490,6 +504,7 @@ class NetworkInput : public Layer {
                 throw std::runtime_error(
                     "NetworkInput row-partition execution requires authoritative host offsets for the current batch.");
             }
+            poisonInactiveValues(featureOutput.value(), rowPartitionDescriptor.value(), rowPartitionHostOffsets.value());
             const RowPartitionId rowPartitionId =
                 logicalRowPartitionId.value_or(featureOutput.value().getTensorId());
             RowPartitionRuntime::publishHostState(

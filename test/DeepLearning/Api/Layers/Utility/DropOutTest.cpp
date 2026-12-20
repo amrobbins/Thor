@@ -305,8 +305,8 @@ TEST(UtilityApiLayers, RaggedDropOutPreservesPartitionWithoutReserveSpace) {
 
     const json architecture = dropOut.architectureJson();
     ASSERT_TRUE(architecture.at("use_ragged").get<bool>());
-    EXPECT_EQ(architecture.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(),
-              architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>());
+    EXPECT_FALSE(architecture.contains("ragged_feature_output"));  // one row_partition for input and output
+    EXPECT_EQ(architecture.at("row_partition").at("dimensions"), json::array({1}));
 }
 
 TEST(UtilityApiLayers, RaggedDropOutPlacesForInferenceAndPreservesLogicalOutput) {
@@ -374,27 +374,22 @@ TEST(UtilityApiLayers, LogicalDropOutSerializesSemanticGeometryAndAccountsPlacem
     EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     EXPECT_FALSE(architecture.contains("training_dropout_enabled"));
-    const json& inputJson = architecture.at("ragged_feature_input");
-    const json& outputJson = architecture.at("ragged_feature_output");
-    EXPECT_FALSE(inputJson.contains("geometry_mode"));
-    EXPECT_EQ(inputJson.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
-    EXPECT_FALSE(inputJson.contains("batch_size"));
-    EXPECT_FALSE(inputJson.contains("max_total_values"));
-    EXPECT_FALSE(outputJson.contains("batch_size"));
-    EXPECT_FALSE(outputJson.contains("max_total_values"));
-    EXPECT_EQ(outputJson.at("offsets").at("id").get<uint64_t>(), inputJson.at("offsets").at("id").get<uint64_t>());
-    EXPECT_EQ(outputJson.at("values").at("id").get<uint64_t>(), architecture.at("feature_output").at("id").get<uint64_t>());
+    // Each tensor once, and the input's row partition once.
+    EXPECT_FALSE(architecture.contains("ragged_feature_input"));
+    EXPECT_FALSE(architecture.contains("ragged_feature_output"));
+    EXPECT_EQ(architecture.at("feature_input").at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
+    EXPECT_EQ(architecture.at("row_partition"), input.getRowPartitionToken().architectureJson());
 
     json wrongVersion = architecture;
     wrongVersion["version"] = "1.1.0";
     EXPECT_THROW(DropOut::deserialize(wrongVersion, &network), runtime_error);
 
     json wrongPartition = architecture;
-    wrongPartition["ragged_feature_output"]["offsets"]["id"] = input.getValues().getId();
+    wrongPartition["row_partition"]["id"] = input.getValues().getId();
     EXPECT_THROW(DropOut::deserialize(wrongPartition, &network), runtime_error);
 
     json wrongOutputValues = architecture;
-    wrongOutputValues["ragged_feature_output"]["values"]["id"] = input.getValues().getId();
+    wrongOutputValues["feature_output"]["id"] = input.getValues().getId();
     EXPECT_THROW(DropOut::deserialize(wrongOutputValues, &network), runtime_error);
 
     Network fixedNetwork("second_dropout_network");
@@ -414,12 +409,10 @@ TEST(UtilityApiLayers, LogicalDropOutSerializesSemanticGeometryAndAccountsPlacem
         .build();
     const json fixedJson = fixed.architectureJson();
     EXPECT_EQ(fixedJson.at("version").get<string>(), "1.0.0");
-    EXPECT_EQ(fixedJson.at("ragged_feature_input").at("max_values_per_row").get<uint64_t>(), 4U);
-    EXPECT_FALSE(fixedJson.at("ragged_feature_input").contains("batch_size"));
-    EXPECT_FALSE(fixedJson.at("ragged_feature_input").contains("max_total_values"));
+    EXPECT_FALSE(fixedJson.contains("ragged_feature_input"));
+    EXPECT_EQ(fixedJson.at("feature_input").at("dimensions").at(0).get<uint64_t>(), 4U);
+    EXPECT_EQ(fixedJson.at("row_partition").at("dimensions"), json::array({1}));
     EXPECT_EQ(fixed.getRaggedFeatureOutput()->getDescriptorForPlacement(3).getMaxTotalValues(), 12U);
-    EXPECT_EQ(fixedJson.at("ragged_feature_input").at("offsets").at("dimensions"),
-              (vector<uint64_t>{1}));
 
     const auto nonce = chrono::steady_clock::now().time_since_epoch().count();
     const filesystem::path fixedArchive = filesystem::temp_directory_path() /

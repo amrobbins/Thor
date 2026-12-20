@@ -1,5 +1,8 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/EquationCompiler.h"
+#include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/NewtonSchulzOrthogonalization.h"
@@ -350,7 +353,7 @@ TEST(ExpressionConvenienceOps, ClampWithScalarBoundsLowersToMaxThenMin) {
     EXPECT_DOUBLE_EQ(upperBoundNode.scalar_fp, 2.0);
 
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32});
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -393,7 +396,7 @@ TEST(ExpressionConvenienceOps, DotProductLowersToMultiplyThenReduceSum) {
     EXPECT_EQ(mulNode.op, ExprOp::MUL);
 
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32, DataType::FP32});
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 2);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     EXPECT_EQ(stages[1].kind, PhysicalExecutionStage::Kind::Reduction);
@@ -483,7 +486,7 @@ TEST(ExpressionConvenienceOps, TakeAlongAxisLowersAsIndexAwareBinaryOp) {
     EXPECT_EQ(outputs.expr->nodes.at(takeNode.rhs).op, ExprOp::INPUT);
 
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32, DataType::UINT32});
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -606,6 +609,136 @@ TEST(ExpressionConvenienceOps, OuterProductBackwardProducesExpectedGradients) {
     expectNear(gradients.at("b_grad"), {12.5f, -13.0f});
 }
 
+TEST(ExpressionConvenienceOps, OuterProductGradientsAreWrittenByTheirMatmuls) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor a = makeGpuTensor({3}, {1.0f, -3.0f, 0.5f}, stream);
+    Tensor b = makeGpuTensor({2}, {4.0f, -2.0f}, stream);
+    Tensor dy = makeGpuTensor({3, 2}, {1.0f, 2.0f, -3.0f, 4.0f, 5.0f, -6.0f}, stream);
+
+    FusedEquation forward = FusedEquation::compile(
+        Expression::outputs({{"outer", Expression::input("a").outerProduct(Expression::input("b"))}}).physicalOutputs(), 0);
+    FusedEquation backward = forward.compileBackward({"a", "b"}, "dy");
+    auto [forward_plan, backward_plan] = backward.stampForwardBackwardPair({{"a", a}, {"b", b}, {"dy", dy}}, stream);
+
+    // Each gradient is its matmul's [3, 1] or [1, 2] result squeezed, which moves no bytes: the matmul writes it.
+    EXPECT_EQ(backward_plan.stageKindNames(), (std::vector<std::string>{"Matmul", "Matmul"}));
+    forward_plan.run();
+    backward_plan.run();
+    EXPECT_EQ(backward_plan.output("a_grad").getDimensions(), (std::vector<uint64_t>{3}));
+    EXPECT_EQ(backward_plan.output("b_grad").getDimensions(), (std::vector<uint64_t>{2}));
+    expectNear(copyToCpuValues(backward_plan.output("a_grad"), stream), {0.0f, -20.0f, 32.0f});
+    expectNear(copyToCpuValues(backward_plan.output("b_grad"), stream), {12.5f, -13.0f});
+}
+
+TEST(ExpressionConvenienceOps, SqueezeAndUnsqueezeOutputsAreTheirOperandsStorage) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor x = makeGpuTensor({2, 1, 3}, {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, stream);
+    const std::vector<float> doubled_values{2.0f, 4.0f, 6.0f, 8.0f, 10.0f, 12.0f};
+    const Expression doubled = Expression::input("x") * Expression::constantScalar(2.0);
+
+    const std::vector<std::pair<Expression, std::vector<uint64_t>>> cases = {
+        {doubled.squeeze({1}), {2, 3}},
+        {doubled.unsqueeze({0}), {1, 2, 1, 3}},
+        {doubled.unsqueeze({3}).squeeze({1}), {2, 3, 1}},
+    };
+    for (const auto& [y, dims] : cases) {
+        FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+
+        // The kernel that doubles x writes y: the squeeze or unsqueeze is no stage of its own and no copy.
+        StampedExecutionPlan plan = equation.stamp({{"x", x}}, stream);
+        EXPECT_EQ(plan.stageKindNames(), (std::vector<std::string>{"FusedKernel"}));
+        plan.run();
+        EXPECT_EQ(plan.output("y").getDimensions(), dims);
+        expectNear(copyToCpuValues(plan.output("y"), stream), doubled_values, 0.0f);
+
+        // So it writes a caller's tensor too.
+        Tensor out(gpuPlacement, TensorDescriptor(DataType::FP32, dims));
+        StampedExecutionPlan into_caller = equation.stamp({{"x", x}}, stream, {}, {{"y", out}});
+        EXPECT_EQ(into_caller.stageKindNames(), (std::vector<std::string>{"FusedKernel"}));
+        into_caller.run();
+        EXPECT_EQ(into_caller.output("y").getMemPtr<void>(), out.getMemPtr<void>());
+        expectNear(copyToCpuValues(out, stream), doubled_values, 0.0f);
+
+        // The convenience run writes the caller's tensor as well.
+        Tensor run_out(gpuPlacement, TensorDescriptor(DataType::FP32, dims));
+        equation.run({{"x", x}}, run_out, stream);
+        expectNear(copyToCpuValues(run_out, stream), doubled_values, 0.0f);
+    }
+}
+
+TEST(ExpressionConvenienceOps, SqueezeOutputOfAStridedViewIsTheViewWithoutItsUnitAxis) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor storage = makeGpuTensor({2, 6}, {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f}, stream);
+
+    // Every other column of x, with an extent-one axis between the rows and the columns, then that axis squeezed away.
+    const Expression view = Expression::input("x").stridedView({2, 1, 3}, {6, 1, 2}, 0);
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", view.squeeze({1})}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"x", storage}}, stream);
+    plan.run();
+
+    // A view is never handed out: the caller gets its elements in a dense tensor of its own.
+    const Tensor y = plan.output("y");
+    EXPECT_TRUE(y.isDenseContiguous());
+    EXPECT_NE(y.getTensorId(), storage.getTensorId());
+    EXPECT_EQ(y.getDimensions(), (std::vector<uint64_t>{2, 3}));
+    expectNear(copyToCpuValues(y, stream), {0.0f, 2.0f, 4.0f, 6.0f, 8.0f, 10.0f}, 0.0f);
+
+    // And the unsqueeze of that view, back to [2, 1, 3].
+    FusedEquation unsqueezed = FusedEquation::compile(
+        Expression::outputs({{"y", view.squeeze({1}).unsqueeze({1})}}).physicalOutputs(), 0);
+    StampedExecutionPlan unsqueezed_plan = unsqueezed.stamp({{"x", storage}}, stream);
+    unsqueezed_plan.run();
+    EXPECT_EQ(unsqueezed_plan.output("y").getDimensions(), (std::vector<uint64_t>{2, 1, 3}));
+    expectNear(copyToCpuValues(unsqueezed_plan.output("y"), stream), {0.0f, 2.0f, 4.0f, 6.0f, 8.0f, 10.0f}, 0.0f);
+}
+
+TEST(ExpressionConvenienceOps, TransposeThatMovesNoBytesIsNoStage) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    Tensor column = makeGpuTensor({4, 1}, {1.0f, 2.0f, 3.0f, 4.0f}, stream);
+    Tensor matrix = makeGpuTensor({4, 3}, {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f, 9.0f, 10.0f, 11.0f}, stream);
+
+    // [4, 1] -> [1, 4] keeps every byte where it is: the kernel computing the sum writes the transposed output.
+    const Expression summed = Expression::input("x") + Expression::constantScalar(1.0);
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", summed.transpose()}}).physicalOutputs(), 0);
+    StampedExecutionPlan plan = equation.stamp({{"x", column}}, stream);
+    EXPECT_EQ(plan.stageKindNames(), (std::vector<std::string>{"FusedKernel"}));
+    plan.run();
+    EXPECT_EQ(plan.output("y").getDimensions(), (std::vector<uint64_t>{1, 4}));
+    expectNear(copyToCpuValues(plan.output("y"), stream), {2.0f, 3.0f, 4.0f, 5.0f}, 0.0f);
+
+    Tensor out(gpuPlacement, TensorDescriptor(DataType::FP32, {1, 4}));
+    equation.run({{"x", column}}, out, stream);
+    expectNear(copyToCpuValues(out, stream), {2.0f, 3.0f, 4.0f, 5.0f}, 0.0f);
+
+    // A square matrix's transpose has its operand's dims, and moves bytes all the same.
+    Tensor square = makeGpuTensor({2, 2}, {0.0f, 1.0f, 2.0f, 3.0f}, stream);
+    StampedExecutionPlan square_plan = equation.stamp({{"x", square}}, stream);
+    square_plan.run();
+    EXPECT_EQ(square_plan.output("y").getDimensions(), (std::vector<uint64_t>{2, 2}));
+    expectNear(copyToCpuValues(square_plan.output("y"), stream), {1.0f, 3.0f, 2.0f, 4.0f}, 0.0f);
+
+    // The same equation on a [4, 3] input moves bytes, and transposes them.
+    StampedExecutionPlan wide_plan = equation.stamp({{"x", matrix}}, stream);
+    wide_plan.run();
+    EXPECT_EQ(wide_plan.output("y").getDimensions(), (std::vector<uint64_t>{3, 4}));
+    expectNear(copyToCpuValues(wide_plan.output("y"), stream),
+               {1.0f, 4.0f, 7.0f, 10.0f, 2.0f, 5.0f, 8.0f, 11.0f, 3.0f, 6.0f, 9.0f, 12.0f},
+               0.0f);
+
+    // A transpose of a column of a wider tensor (a view that is not dense) is read through the view.
+    const Expression first_column = Expression::input("x").stridedView({4, 1}, {3, 1}, 0);
+    FusedEquation view_equation =
+        FusedEquation::compile(Expression::outputs({{"y", first_column.transpose()}}).physicalOutputs(), 0);
+    StampedExecutionPlan view_plan = view_equation.stamp({{"x", matrix}}, stream);
+    view_plan.run();
+    EXPECT_EQ(view_plan.output("y").getDimensions(), (std::vector<uint64_t>{1, 4}));
+    expectNear(copyToCpuValues(view_plan.output("y"), stream), {0.0f, 3.0f, 6.0f, 9.0f}, 0.0f);
+}
+
 TEST(ExpressionBooleanComparisonOps, ComparisonsLowerToBinaryExpressionNodes) {
     auto x = Expression::input("x");
     auto y = Expression::input("y");
@@ -680,7 +813,7 @@ TEST(ExpressionBooleanComparisonOps, LogicalOpsComposeBooleanMasksInSingleFusedS
     ASSERT_TRUE(root.compute_dtype.has_value());
     EXPECT_EQ(root.compute_dtype.value(), DataType::BOOLEAN);
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -695,6 +828,41 @@ TEST(ExpressionBooleanComparisonOps, LogicalNotTransposePushThroughNormalizesTra
     ASSERT_EQ(root.op, ExprOp::LOGICAL_NOT);
     ASSERT_NE(root.lhs, UINT32_MAX);
     EXPECT_EQ(outputs.expr->nodes.at(root.lhs).op, ExprOp::GREATER);
+}
+
+// (x^T + b)^T is x + b^T: the transpose moved onto b takes a rank-1 b as a row (transpose_vector_as_row), since b
+// broadcast as a row of x^T. The user's own transposes keep refusing rank 1.
+TEST(ExpressionTransposePushThrough, OperandTransposeTakesAVectorAsARow) {
+    auto x = Expression::input("x");
+    auto b = Expression::input("b");
+    auto outputs = Expression::outputs({{"o", (x.transpose() + b).transpose()}}).physicalOutputs();
+    const ExprNode& root = outputNode(outputs);
+    ASSERT_EQ(root.op, ExprOp::ADD);
+    EXPECT_EQ(outputs.expr->nodes.at(root.lhs).op, ExprOp::INPUT);
+    const ExprNode& moved = outputs.expr->nodes.at(root.rhs);
+    ASSERT_EQ(moved.op, ExprOp::TRANSPOSE);
+    EXPECT_TRUE(moved.transpose_vector_as_row);
+
+    EXPECT_EQ(inferTransposeOutputDims({5}, true), (std::vector<uint64_t>{5, 1}));
+    EXPECT_EQ(inferTransposeOutputDims({3, 5}, true), (std::vector<uint64_t>{5, 3}));
+    EXPECT_THROW((void)inferTransposeOutputDims({5}), std::runtime_error);
+}
+
+// The rewrite reaches a transpose under an elementwise chain: exp(x^T + y)^T is exp(x + y^T).
+TEST(ExpressionTransposePushThrough, ReachesATransposeUnderAnElementwiseChain) {
+    auto x = Expression::input("x");
+    auto y = Expression::input("y");
+    auto outputs = Expression::outputs({{"o", (x.transpose() + y).exp().transpose()}}).physicalOutputs();
+    const ExprNode& root = outputNode(outputs);
+    ASSERT_EQ(root.op, ExprOp::EXP);
+    const ExprNode& sum = outputs.expr->nodes.at(root.lhs);
+    ASSERT_EQ(sum.op, ExprOp::ADD);
+    EXPECT_EQ(outputs.expr->nodes.at(sum.lhs).op, ExprOp::INPUT);
+    EXPECT_EQ(outputs.expr->nodes.at(sum.rhs).op, ExprOp::TRANSPOSE);
+
+    // A transpose that cancels nothing stays where it is.
+    auto plain = Expression::outputs({{"o", (x + y).exp().transpose()}}).physicalOutputs();
+    EXPECT_EQ(outputNode(plain).op, ExprOp::TRANSPOSE);
 }
 
 TEST(ExpressionBooleanComparisonOps, AutodiffRejectsNondifferentiableBooleanOps) {
@@ -715,7 +883,7 @@ TEST(ExpressionBooleanComparisonOps, AutodiffRejectsNondifferentiableBooleanOps)
 
     for (const auto& expr : cases) {
         auto outputs = Expression::outputs({{"y", expr}}).physicalOutputs();
-        EXPECT_THROW((void)buildBackwardOutputs(outputs, {"x"}), std::runtime_error);
+        EXPECT_THROW((void)buildSelfContainedBackwardOutputs(outputs, {"x"}), std::runtime_error);
     }
 }
 
@@ -827,7 +995,7 @@ TEST(ExpressionWhereSelectOps, ComposesWithBooleanMasksInSingleFusedStage) {
     ASSERT_TRUE(root.compute_dtype.has_value());
     EXPECT_EQ(root.compute_dtype.value(), DataType::FP32);
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -905,7 +1073,7 @@ TEST(ExpressionOutputMaterialization, DefaultContractIsOmittedFromSerializationA
     ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
     ASSERT_EQ(loaded.outputs.outputs.size(), 1u);
     EXPECT_TRUE(loaded.outputs.outputs[0].materialization.isDefault());
-    EXPECT_EQ(loaded.canonical_hash, default_hash);
+    EXPECT_EQ(loaded.content_hash, default_hash);
     EXPECT_EQ(loaded.architectureJson(), payload);
 }
 
@@ -916,20 +1084,20 @@ TEST(ExpressionSerialization, AFieldTheWriterAlwaysWritesIsRequired) {
     const nlohmann::json payload = definition.architectureJson();
     (void)ExpressionDefinition::deserialize(payload);
 
-    for (const char* field : {"canonical_hash", "expected_input_names", "expected_output_names"}) {
+    for (const char* field : {"content_hash", "expected_input_names", "expected_output_names"}) {
         nlohmann::json missing = payload;
         missing.erase(field);
         EXPECT_THROW((void)ExpressionDefinition::deserialize(missing), std::runtime_error) << field;
     }
-    for (const char* field : {"lhs", "softmax_mode", "attention_scale", "rope_base", "scan_op", "output_dtype"}) {
+    for (const char* field : {"lhs", "softmax_mode", "attention", "rope", "scan_op", "output_dtype"}) {
         nlohmann::json missing = payload;
         missing.at("nodes").at(0).erase(field);
         EXPECT_THROW((void)ExpressionDefinition::deserialize(missing), std::runtime_error) << field;
     }
     // A graph built in this process has no stored hash; fromGeneratedJson computes it.
     nlohmann::json generated = payload;
-    generated.erase("canonical_hash");
-    EXPECT_EQ(ExpressionDefinition::fromGeneratedJson(generated).canonical_hash, definition.canonical_hash);
+    generated.erase("content_hash");
+    EXPECT_EQ(ExpressionDefinition::fromGeneratedJson(generated).content_hash, definition.content_hash);
 }
 
 TEST(ExpressionOutputMaterialization, NonDefaultContractChangesCanonicalIdentityAndRoundTrips) {
@@ -961,7 +1129,7 @@ TEST(ExpressionOutputMaterialization, NonDefaultContractChangesCanonicalIdentity
     ASSERT_TRUE(loaded.outputs.outputs[0].materialization.storage_dtype.has_value());
     EXPECT_EQ(loaded.outputs.outputs[0].materialization.storage_dtype.value(), DataType::BF16);
     EXPECT_TRUE(loaded.outputs.outputs[0].materialization.require_distinct_storage);
-    EXPECT_EQ(loaded.canonical_hash, definition.canonical_hash);
+    EXPECT_EQ(loaded.content_hash, definition.content_hash);
     EXPECT_EQ(loaded.architectureJson(), payload);
 }
 
@@ -1033,7 +1201,7 @@ TEST(ExpressionGraphConditionalOps, IfElifElseBuildsOrderedNestedElseChainAndRou
 
     ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
     EXPECT_EQ(loaded.architectureJson(), payload);
-    EXPECT_EQ(loaded.canonical_hash, definition.canonical_hash);
+    EXPECT_EQ(loaded.content_hash, definition.content_hash);
 
     EXPECT_THROW(
         (void)Outputs::ifElifElse(
@@ -1112,7 +1280,7 @@ TEST(ExpressionGraphConditionalOps, ExpressionDefinitionRoundTripsConditionalAnd
 
     ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
     EXPECT_TRUE(loaded.outputs.isConditional());
-    EXPECT_EQ(loaded.canonical_hash, definition.canonical_hash);
+    EXPECT_EQ(loaded.content_hash, definition.content_hash);
     EXPECT_EQ(loaded.architectureJson(), payload);
 
     FusedEquation equation = FusedEquation::compile(loaded.outputs, 0);
@@ -2117,7 +2285,7 @@ TEST(ExpressionRoundingOps, StayInSingleFusedStage) {
     auto outputs = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32});
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -2128,7 +2296,7 @@ TEST(ExpressionRoundingOps, AutodiffRejectsNondifferentiableRoundingOps) {
     const std::vector<Expression> cases = {x.ceil(), x.floor(), x.round(), x.trunc()};
     for (const auto& expr : cases) {
         auto outputs = Expression::outputs({{"y", expr}}).physicalOutputs();
-        EXPECT_THROW((void)buildBackwardOutputs(outputs, {"x"}), std::runtime_error);
+        EXPECT_THROW((void)buildSelfContainedBackwardOutputs(outputs, {"x"}), std::runtime_error);
     }
 }
 
@@ -2262,7 +2430,7 @@ TEST(ExpressionTrigOps, CircularTrigOpsStayInSingleFusedStage) {
     auto outputs = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32});
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -2660,7 +2828,7 @@ TEST(ExpressionHyperbolicTrigOps, HyperbolicTrigOpsStayInSingleFusedStage) {
     auto outputs = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32});
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -3004,7 +3172,7 @@ TEST(ExpressionErrorFunctionOps, ErrorFunctionOpsStayInSingleFusedStage) {
     auto outputs = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32});
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -3204,7 +3372,7 @@ TEST(ExpressionAutoDiffShapeSpecialization, RuntimeScalarsDoNotRequireTensorDime
         {"x", {2, 3}},
     };
 
-    EXPECT_NO_THROW((void)buildBackwardOutputs(forward, {"x"}, std::nullopt, forwardInputDims));
+    EXPECT_NO_THROW((void)buildSelfContainedBackwardOutputs(forward, {"x"}, std::nullopt, forwardInputDims));
 }
 
 TEST(ExpressionCastAutoDiff, SameDtypeCastPropagatesIncomingGradientNumerically) {
@@ -3230,7 +3398,7 @@ TEST(ExpressionGammaFunctionOps, GammaFunctionOpsStayInSingleFusedStage) {
     auto outputs = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32});
 
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const auto stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -3295,7 +3463,7 @@ TEST(ExpressionGammaFunctionOps, DigammaAutodiffRejectsUntilTrigammaExists) {
     auto x = Expression::input("x");
     auto outputs = Expression::outputs({{"y", x.digamma()}}).physicalOutputs();
 
-    EXPECT_THROW((void)buildBackwardOutputs(outputs, {"x"}), std::runtime_error);
+    EXPECT_THROW((void)buildSelfContainedBackwardOutputs(outputs, {"x"}), std::runtime_error);
 }
 
 TEST(ExpressionGammaFunctionOps, TgammaProducesExpectedValues) {
@@ -3399,10 +3567,6 @@ std::vector<double> newtonSchulzCpu(const std::vector<float>& input,
                                     uint64_t numCols,
                                     NewtonSchulzOrthogonalizationOptions options) {
     std::vector<double> x(input.begin(), input.end());
-    if (options.transposeTallMatrices && numRows > numCols) {
-        x = transposeCpu(x, numRows, numCols);
-        std::swap(numRows, numCols);
-    }
 
     double sumSquares = 0.0;
     for (double v : x) {
@@ -3442,18 +3606,6 @@ std::vector<double> newtonSchulzCpu(const std::vector<float>& input,
     }
 
     return x;
-}
-
-std::vector<double> newtonSchulzCpuOriginalShape(const std::vector<float>& input,
-                                                 uint64_t numRows,
-                                                 uint64_t numCols,
-                                                 NewtonSchulzOrthogonalizationOptions options) {
-    const bool transposed = options.transposeTallMatrices && numRows > numCols;
-    auto out = newtonSchulzCpu(input, numRows, numCols, options);
-    if (transposed) {
-        out = transposeCpu(out, numCols, numRows);
-    }
-    return out;
 }
 
 std::vector<float> toFloatValues(const std::vector<double>& values) {
@@ -4300,6 +4452,173 @@ TEST(ExpressionConvenienceOps, EachStageRunsAloneForDiagnostics) {
     EXPECT_THROW(plan.runStageForDiagnostics(plan.stageCountForDiagnostics(), stream, {}), std::runtime_error);
 }
 
+// Benchmarks trace a plan's data flow by address (StampedExecutionPlan::stageIoDiagnostics): a reduction, a fused kernel
+// and a matmul each report the tensors they read and write, and every output is written by a stage or an output copy.
+TEST(ExpressionConvenienceOps, EachStageReportsTheTensorsItReadsAndWrites) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    auto addressOf = [](const Tensor& tensor) { return reinterpret_cast<uintptr_t>(tensor.getMemPtr<void>()); };
+    auto readsAddress = [](const StageIoDiagnostic& io, uintptr_t address) {
+        return std::any_of(io.reads.begin(), io.reads.end(), [&](const StageTensorDiagnostic& t) { return t.address == address; });
+    };
+    auto written = [](const StampedExecutionPlan& plan, uintptr_t address) {
+        std::vector<StageIoDiagnostic> all = plan.stageIoDiagnostics();
+        for (const StageIoDiagnostic& io : plan.outputCopyIoDiagnostics())
+            all.push_back(io);
+        return std::any_of(all.begin(), all.end(), [&](const StageIoDiagnostic& io) {
+            return std::any_of(io.writes.begin(), io.writes.end(), [&](const StageTensorDiagnostic& t) { return t.address == address; });
+        });
+    };
+
+    Tensor input = makeGpuTensor({3}, {1.0f, 2.0f, 3.0f}, stream);
+    auto x = Expression::input("x");
+    FusedEquation elementwise = FusedEquation::compile(
+        Expression::outputs({
+                                {"norm", x.reduce_norm2(/*reduction_axes=*/{}, /*squeeze_axes=*/{UINT64_MAX}, DataType::FP32)},
+                                {"doubled", x * Expression::constantScalar(2.0)},
+                            })
+            .physicalOutputs(),
+        0);
+    StampedExecutionPlan plan = elementwise.stamp({{"x", input}}, stream);
+    const std::vector<std::string> kinds = plan.stageKindNames();
+    const std::vector<StageIoDiagnostic> io = plan.stageIoDiagnostics();
+    ASSERT_EQ(io.size(), kinds.size());
+    bool sawReduction = false, sawFusedKernel = false, sawReadOfX = false;
+    for (size_t stage = 0; stage < kinds.size(); ++stage) {
+        if (kinds[stage] != "Reduction" && kinds[stage] != "FusedKernel")
+            continue;
+        sawReduction = sawReduction || kinds[stage] == "Reduction";
+        sawFusedKernel = sawFusedKernel || kinds[stage] == "FusedKernel";
+        sawReadOfX = sawReadOfX || readsAddress(io[stage], addressOf(input));
+        EXPECT_FALSE(io[stage].detail.empty()) << kinds[stage];
+        EXPECT_FALSE(io[stage].reads.empty()) << kinds[stage];
+        ASSERT_FALSE(io[stage].writes.empty()) << kinds[stage];
+        EXPECT_GT(io[stage].writes.front().bytes, 0u);
+    }
+    EXPECT_TRUE(sawReduction);
+    EXPECT_TRUE(sawFusedKernel);
+    EXPECT_TRUE(sawReadOfX);
+    EXPECT_TRUE(written(plan, addressOf(plan.output("norm"))));
+    EXPECT_TRUE(written(plan, addressOf(plan.output("doubled"))));
+
+    Tensor a = Tensor::randoms(TensorPlacement(TensorPlacement::MemDevices::GPU, 0), TensorDescriptor(DataType::FP32, {32, 16}), stream, -1.0, 1.0);
+    Tensor b = Tensor::randoms(TensorPlacement(TensorPlacement::MemDevices::GPU, 0), TensorDescriptor(DataType::FP32, {16, 8}), stream, -1.0, 1.0);
+    FusedEquation product = FusedEquation::compile(
+        Expression::outputs({{"c", Expression::matmul(Expression::input("a"), Expression::input("b"))}}).physicalOutputs(), 0);
+    StampedExecutionPlan matmulPlan = product.stamp({{"a", a}, {"b", b}}, stream);
+    const std::vector<std::string> matmulKinds = matmulPlan.stageKindNames();
+    const std::vector<StageIoDiagnostic> matmulIo = matmulPlan.stageIoDiagnostics();
+    const auto matmul = std::find(matmulKinds.begin(), matmulKinds.end(), "Matmul");
+    ASSERT_NE(matmul, matmulKinds.end());
+    const StageIoDiagnostic& gemm = matmulIo[static_cast<size_t>(matmul - matmulKinds.begin())];
+    ASSERT_GE(gemm.reads.size(), 2u);
+    EXPECT_EQ(gemm.reads[0].role, "lhs");
+    EXPECT_EQ(gemm.reads[0].address, addressOf(a));
+    EXPECT_EQ(gemm.reads[0].dims, (std::vector<uint64_t>{32, 16}));
+    EXPECT_EQ(gemm.reads[1].role, "rhs");
+    EXPECT_EQ(gemm.reads[1].address, addressOf(b));
+    ASSERT_EQ(gemm.writes.size(), 1u);
+    EXPECT_EQ(gemm.writes[0].dims, (std::vector<uint64_t>{32, 8}));
+    EXPECT_NE(gemm.detail.find("m 32 n 8 k 16"), std::string::npos) << gemm.detail;
+    EXPECT_TRUE(written(matmulPlan, addressOf(matmulPlan.output("c"))));
+}
+
+// AutoDiff hands a matmul its upstream gradient through a cast to the operand dtype, and a bias gradient reduces that
+// gradient itself. Where the cast changes nothing (BF16 to BF16) the two are one value: the activation gradient is
+// written once, and the GEMMs and the bias reduction read the same tensor (thor_expression_split_benchmark found it
+// written twice, a full extra pass over the hidden value).
+TEST(ExpressionConvenienceOps, BiasAndMatmulGradientsReadOneActivationGradient) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
+    constexpr DataType bf16 = DataType::BF16;
+    const Expression x = Expression::input("x", bf16, bf16);
+    const Expression w = Expression::input("w", bf16, bf16);
+    const Expression b = Expression::input("b", bf16, bf16);
+    const Expression h = (Expression::matmul(x, w, false, false, DataType::FP32, bf16) + b).gelu();
+    FusedEquation forward = FusedEquation::compile(Expression::outputs({{"h", h}}).physicalOutputs(), 0);
+    FusedEquation backward = forward.compileBackward({"x", "w", "b"}, "dh");
+    auto make = [&](std::vector<uint64_t> dims) { return Tensor::randoms(gpu, TensorDescriptor(bf16, dims), stream, -1.0, 1.0); };
+    auto [forwardPlan, backwardPlan] = backward.stampForwardBackwardPair(
+        {{"x", make({64, 32})}, {"w", make({32, 48})}, {"b", make({48})}, {"dh", make({64, 48})}}, stream);
+    forwardPlan.run();
+    backwardPlan.run();
+    stream.synchronize();
+
+    const std::vector<std::string> kinds = backwardPlan.stageKindNames();
+    const std::vector<StageIoDiagnostic> io = backwardPlan.stageIoDiagnostics();
+    ASSERT_EQ(io.size(), kinds.size());
+    size_t activationGradientWrites = 0;
+    std::vector<uintptr_t> matmulReads;
+    std::optional<uintptr_t> reductionRead;
+    for (size_t stage = 0; stage < kinds.size(); ++stage) {
+        if (kinds[stage] == "FusedKernel") {
+            for (const StageTensorDiagnostic& written : io[stage].writes)
+                activationGradientWrites += written.dims == std::vector<uint64_t>{64, 48} ? 1u : 0u;
+        } else if (kinds[stage] == "Matmul") {
+            for (const StageTensorDiagnostic& read : io[stage].reads)
+                matmulReads.push_back(read.address);
+        } else if (kinds[stage] == "Reduction") {
+            ASSERT_FALSE(io[stage].reads.empty());
+            reductionRead = io[stage].reads.front().address;
+        }
+    }
+    EXPECT_EQ(activationGradientWrites, 1u);
+    ASSERT_TRUE(reductionRead.has_value());
+    EXPECT_NE(std::find(matmulReads.begin(), matmulReads.end(), reductionRead.value()), matmulReads.end())
+        << "the bias reduction should read the tensor the GEMMs read";
+}
+
+// A stage whose output the caller sees through a reshape writes the caller's tensor itself: no copy after the stages.
+// Before 2258 the softmax, reduction, scan, segmented, embedding, attention and CUDA kernel stages looked the caller's
+// tensor up by their own output's name, which a reshaped output does not carry, so they wrote a tensor of their own
+// and the plan copied it into the caller's; before 2259 a strided view with dense strides was not followed either.
+TEST(ExpressionConvenienceOps, AReshapedStageOutputIsWrittenIntoTheCallersTensor) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    auto addressOf = [](const Tensor& tensor) { return reinterpret_cast<uintptr_t>(tensor.getMemPtr<void>()); };
+
+    std::vector<float> values(24);
+    for (size_t i = 0; i < values.size(); ++i)
+        values[i] = 0.25f * static_cast<float>(i % 7) - 0.5f;
+    const Tensor x = makeGpuTensor({4, 6}, values, stream);
+
+    const Expression input = Expression::input("x");
+    const Expression probabilities = input.softmax(CUDNN_SOFTMAX_ACCURATE, CUDNN_SOFTMAX_MODE_INSTANCE);
+    const Expression sums = input.reduce_sum({1}, {1});
+    // A layer's output view of its result (SegmentedReduction's): a strided view with dense strides at offset 0.
+    const Expression maxima = input.reduce_max({1}, {1});
+    FusedEquation reshaped = FusedEquation::compile(Expression::outputs({{"p", probabilities.reshape({2, 2, 6})},
+                                                                         {"s", sums.reshape({2, 2})},
+                                                                         {"m", maxima.stridedView({2, 2}, {2, 1}, 0)}})
+                                                        .physicalOutputs(),
+                                                    0);
+    FusedEquation plain =
+        FusedEquation::compile(Expression::outputs({{"p", probabilities}, {"s", sums}, {"m", maxima}}).physicalOutputs(), 0);
+
+    const TensorPlacement gpu(TensorPlacement::MemDevices::GPU, 0);
+    const Tensor p(gpu, TensorDescriptor(DataType::FP32, {2, 2, 6}));
+    const Tensor s(gpu, TensorDescriptor(DataType::FP32, {2, 2}));
+    const Tensor m(gpu, TensorDescriptor(DataType::FP32, {2, 2}));
+    StampedExecutionPlan plan = reshaped.stamp({{"x", x}}, stream, {}, {{"p", p}, {"s", s}, {"m", m}});
+    StampedExecutionPlan expected = plain.stamp({{"x", x}}, stream);
+    plan.run();
+    expected.run();
+    stream.synchronize();
+
+    EXPECT_EQ(plan.outputCopyCountForDiagnostics(), 0u);
+    std::vector<uintptr_t> written;
+    for (const StageIoDiagnostic& io : plan.stageIoDiagnostics())
+        for (const StageTensorDiagnostic& tensor : io.writes)
+            written.push_back(tensor.address);
+    EXPECT_NE(std::find(written.begin(), written.end(), addressOf(p)), written.end()) << "the softmax should write p";
+    EXPECT_NE(std::find(written.begin(), written.end(), addressOf(s)), written.end()) << "the reduction should write s";
+    EXPECT_NE(std::find(written.begin(), written.end(), addressOf(m)), written.end()) << "the reduction should write m";
+    expectNear(copyToCpuValues(plan.output("p"), stream), copyToCpuValues(expected.output("p"), stream));
+    expectNear(copyToCpuValues(plan.output("s"), stream), copyToCpuValues(expected.output("s"), stream));
+    expectNear(copyToCpuValues(plan.output("m"), stream), copyToCpuValues(expected.output("m"), stream));
+}
+
 TEST(ExpressionConvenienceOps, MaskedLowPrecisionValueReductionDoesNotMaterializeFp32CompatibilityTensor) {
     for (DataType sourceDType : {DataType::FP8_E4M3, DataType::FP8_E5M2, DataType::FP16, DataType::BF16}) {
         Expression values = Expression::input("values", DataType::FP32, sourceDType);
@@ -4366,7 +4685,7 @@ TEST(ExpressionConvenienceOps, SumSquaresReductionRoundTripsExpressionDefinition
     const nlohmann::json payload = definition.architectureJson();
     ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
     EXPECT_EQ(loaded.architectureJson(), payload);
-    EXPECT_EQ(loaded.canonical_hash, definition.canonical_hash);
+    EXPECT_EQ(loaded.content_hash, definition.content_hash);
 }
 
 TEST(ExpressionConvenienceOps, SumSquaresReductionBackwardProducesTwoXTimesUpstream) {
@@ -4433,6 +4752,62 @@ TEST(NewtonSchulzOrthogonalization, RejectsInvalidOptions) {
     options.epsilon = 1.0e-8;
     options.coefficientA = std::numeric_limits<double>::infinity();
     EXPECT_THROW((void)newtonSchulzOrthogonalize(x, 4, 4, options), std::logic_error);
+
+    options.coefficientA = 3.4445;
+    options.computeDType = DataType::INT8;
+    EXPECT_THROW((void)newtonSchulzOrthogonalize(x, 4, 4, options), std::invalid_argument);
+}
+
+TEST(NewtonSchulzOrthogonalization, Bf16ComputeStoresIterateInBf16AndNormalizesInFp32) {
+    NewtonSchulzOrthogonalizationOptions options;
+    options.numIterations = 2;
+    options.computeDType = DataType::BF16;
+    options.outputDType = DataType::FP32;
+    Expression y = newtonSchulzOrthogonalize(Expression::input("x", DataType::FP32, DataType::FP32), 3, 4, options);
+    PhysicalOutputs outputs = Expression::outputs({{"y", y}}).physicalOutputs();
+
+    uint32_t numMatmuls = 0;
+    for (const ExprNode& node : outputs.expr->nodes) {
+        if (isMatmulOp(node.op)) {
+            ++numMatmuls;
+            ASSERT_TRUE(node.compute_dtype.has_value());
+            EXPECT_EQ(node.compute_dtype.value(), DataType::BF16);
+            if (node.output_dtype.has_value()) {
+                EXPECT_EQ(node.output_dtype.value(), DataType::BF16);
+            }
+        }
+        if (node.op == ExprOp::REDUCE_NORM2) {
+            ASSERT_TRUE(node.compute_dtype.has_value());
+            EXPECT_EQ(node.compute_dtype.value(), DataType::FP32);
+        }
+    }
+    EXPECT_GE(numMatmuls, 2u * options.numIterations);
+}
+
+TEST(NewtonSchulzOrthogonalization, Bf16AndTf32ComputeMatchCpuReference) {
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+    constexpr uint64_t rows = 3;
+    constexpr uint64_t cols = 5;
+    const std::vector<float> inputValues = {0.8f, -0.4f, 1.2f, 0.5f, -1.1f, 0.3f, 0.7f, -0.9f, 0.2f, 1.4f, -0.6f, 0.1f, 0.9f, -1.3f, 0.4f};
+    Tensor x = makeGpuTensor({rows, cols}, inputValues, stream);
+
+    for (DataType computeDType : {DataType::BF16, DataType::TF32}) {
+        NewtonSchulzOrthogonalizationOptions options;
+        options.numIterations = 5;
+        options.computeDType = computeDType;
+        options.outputDType = DataType::FP32;
+        auto expressionOutputs = Expression::outputs({{"y", newtonSchulzOrthogonalize(Expression::input("x"), rows, cols, options)}});
+        Tensor y = runExpressionOutput(expressionOutputs, {{"x", x}}, "y", stream);
+
+        NewtonSchulzOrthogonalizationOptions referenceOptions = options;
+        referenceOptions.computeDType = DataType::FP32;
+        // BF16 keeps 8 mantissa bits through 15 GEMMs; TF32 keeps 10 in the multiplies only.
+        const float tolerance = computeDType == DataType::BF16 ? 4.0e-2f : 1.0e-2f;
+        expectNear(copyToCpuValues(y, stream),
+                   toFloatValues(newtonSchulzCpu(inputValues, rows, cols, referenceOptions)),
+                   tolerance);
+    }
 }
 
 TEST(NewtonSchulzOrthogonalization, WideMatrixMatchesCpuReference) {
@@ -4458,10 +4833,37 @@ TEST(NewtonSchulzOrthogonalization, WideMatrixMatchesCpuReference) {
     Tensor y = runExpressionOutput(expressionOutputs, {{"x", x}}, "y", stream);
 
     EXPECT_EQ(y.getDimensions(), (std::vector<uint64_t>{rows, cols}));
-    expectNear(copyToCpuValues(y, stream), toFloatValues(newtonSchulzCpuOriginalShape(inputValues, rows, cols, options)), 2.0e-4f);
+    expectNear(copyToCpuValues(y, stream), toFloatValues(newtonSchulzCpu(inputValues, rows, cols, options)), 2.0e-4f);
 }
 
-TEST(NewtonSchulzOrthogonalization, TallMatrixTransposePathMatchesCpuReference) {
+// A tall matrix iterates on X^T X with the right polynomial, untransposed: transposing it, running the left polynomial
+// and transposing back is the same computation (the same Gram matrices and GEMM sizes) with transpose kernels around it.
+TEST(NewtonSchulzOrthogonalization, TallMatrixIteratesOnItsShortSideWithoutTransposing) {
+    NewtonSchulzOrthogonalizationOptions options;
+    options.numIterations = 3;
+    const PhysicalOutputs outputs =
+        Expression::outputs({{"y", newtonSchulzOrthogonalize(Expression::input("x"), 4, 2, options)}}).physicalOutputs();
+    for (const ExprNode& node : outputs.expr->nodes) {
+        EXPECT_FALSE(isTransposeOp(node.op)) << "node " << opName(node.op);
+    }
+
+    // The two formulations agree (CPU, in double).
+    const std::vector<float> tall = {0.8f, -0.4f, 1.2f, 0.5f, -1.1f, 0.3f, 0.7f, -0.9f};
+    std::vector<float> wide(tall.size());
+    for (uint64_t r = 0; r < 4; ++r) {
+        for (uint64_t c = 0; c < 2; ++c) {
+            wide[c * 4 + r] = tall[r * 2 + c];
+        }
+    }
+    const std::vector<double> direct = newtonSchulzCpu(tall, 4, 2, options);
+    const std::vector<double> viaTranspose = transposeCpu(newtonSchulzCpu(wide, 2, 4, options), 2, 4);
+    ASSERT_EQ(direct.size(), viaTranspose.size());
+    for (size_t i = 0; i < direct.size(); ++i) {
+        EXPECT_NEAR(direct[i], viaTranspose[i], 1.0e-12) << "element " << i;
+    }
+}
+
+TEST(NewtonSchulzOrthogonalization, TallMatrixMatchesCpuReference) {
     REQUIRE_CUDA_DEVICE();
     Stream stream(0);
     constexpr uint64_t rows = 4;
@@ -4480,39 +4882,11 @@ TEST(NewtonSchulzOrthogonalization, TallMatrixTransposePathMatchesCpuReference) 
 
     NewtonSchulzOrthogonalizationOptions options;
     options.numIterations = 3;
-    options.transposeTallMatrices = true;
     auto expressionOutputs = Expression::outputs({{"y", newtonSchulzOrthogonalize(Expression::input("x"), rows, cols, options)}});
     Tensor y = runExpressionOutput(expressionOutputs, {{"x", x}}, "y", stream);
 
     EXPECT_EQ(y.getDimensions(), (std::vector<uint64_t>{rows, cols}));
-    expectNear(copyToCpuValues(y, stream), toFloatValues(newtonSchulzCpuOriginalShape(inputValues, rows, cols, options)), 2.0e-4f);
-}
-
-TEST(NewtonSchulzOrthogonalization, TallMatrixRightPolynomialPathMatchesCpuReference) {
-    REQUIRE_CUDA_DEVICE();
-    Stream stream(0);
-    constexpr uint64_t rows = 4;
-    constexpr uint64_t cols = 2;
-    const std::vector<float> inputValues = {
-        0.8f,
-        -0.4f,
-        1.2f,
-        0.5f,
-        -1.1f,
-        0.3f,
-        0.7f,
-        -0.9f,
-    };
-    Tensor x = makeGpuTensor({rows, cols}, inputValues, stream);
-
-    NewtonSchulzOrthogonalizationOptions options;
-    options.numIterations = 3;
-    options.transposeTallMatrices = false;
-    auto expressionOutputs = Expression::outputs({{"y", newtonSchulzOrthogonalize(Expression::input("x"), rows, cols, options)}});
-    Tensor y = runExpressionOutput(expressionOutputs, {{"x", x}}, "y", stream);
-
-    EXPECT_EQ(y.getDimensions(), (std::vector<uint64_t>{rows, cols}));
-    expectNear(copyToCpuValues(y, stream), toFloatValues(newtonSchulzCpuOriginalShape(inputValues, rows, cols, options)), 2.0e-4f);
+    expectNear(copyToCpuValues(y, stream), toFloatValues(newtonSchulzCpu(inputValues, rows, cols, options)), 2.0e-4f);
 }
 
 TEST(ExpressionConvenienceOps, Uint64RowLengthDifferenceIsExactBeforeFloatingConversion) {
@@ -4716,7 +5090,7 @@ TEST(ExpressionConvenienceOps, RopeExplicitPositionIdsRoundTripExpressionDefinit
     ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
 
     EXPECT_EQ(loaded.architectureJson(), payload);
-    EXPECT_EQ(loaded.canonical_hash, definition.canonical_hash);
+    EXPECT_EQ(loaded.content_hash, definition.content_hash);
     bool foundExplicitPositions = false;
     for (const ExprNode& node : loaded.outputs.expr->nodes) {
         if (node.op == ExprOp::ROPE) {

@@ -63,17 +63,18 @@ TEST(AttentionLogicalRagged, LogicalMIndependentPartitionsCloneAndStrictRoundTri
 
     const json schema = attention.architectureJson();
     ASSERT_EQ(schema.at("version"), "1.0.0");
-    for (const char* field : {"ragged_query_input", "ragged_key_input", "ragged_value_input", "ragged_feature_output"}) {
-        EXPECT_FALSE(schema.at(field).contains("geometry_mode"));
-        EXPECT_FALSE(schema.at(field).contains("batch_size"));
-        EXPECT_FALSE(schema.at(field).contains("max_total_values"));
-    }
-    EXPECT_EQ(schema.at("ragged_query_input").at("max_values_per_row"), 5);
-    EXPECT_EQ(schema.at("ragged_key_input").at("max_values_per_row"), 7);
+    // Each tensor once; each side's row partition once, named by index (the sides' M are their values' leading extents).
+    for (const char* field : {"ragged_query_input", "ragged_key_input", "ragged_value_input", "ragged_feature_output"})
+        EXPECT_FALSE(schema.contains(field)) << field;
+    EXPECT_EQ(schema.at("row_partitions"),
+              json::array({q.getRowPartitionToken().architectureJson(), k.getRowPartitionToken().architectureJson()}));
+    EXPECT_EQ(schema.at("query_row_partition"), 0);
+    EXPECT_EQ(schema.at("key_value_row_partition"), 1);
+    EXPECT_EQ(schema.at("query_input").at("dimensions").at(0), 5);
+    EXPECT_EQ(schema.at("key_input").at("dimensions").at(0), 7);
     EXPECT_FALSE(schema.contains("batch_size"));
-    // Only the 1.0.0 ragged reference is read; the obsolete geometry_mode marker is not.
     json previouslyWritten = schema;
-    previouslyWritten["ragged_key_input"]["geometry_mode"] = "placement_neutral";
+    previouslyWritten["row_partitions"][1]["geometry_mode"] = "placement_neutral";
     {
         std::shared_ptr<thor_file::TarReader> reader;
         EXPECT_THROW(Api::Attention::deserialize(reader, previouslyWritten, &network), std::exception);
@@ -93,6 +94,28 @@ TEST(AttentionLogicalRagged, LogicalMIndependentPartitionsCloneAndStrictRoundTri
     EXPECT_EQ(restored->architectureJson().at("version"), "1.0.0");
 }
 
+// Self-attention: both sides on one row partition, written once; both sides name it.
+TEST(AttentionLogicalRagged, SelfAttentionWritesItsOnePartitionOnce) {
+    Api::Network network("attention_logical_self_attention_record");
+    auto tokens = neutralQuery(network, "tokens", 5);
+    auto attention = Api::Attention::Builder().network(network)
+        .queryInput(tokens).keyInput(tokens).valueInput(tokens).numHeads(4).numKeyValueHeads(2)
+        .headDim(8).valueDim(8).outputFeatures(32).build();
+    const json schema = attention.architectureJson();
+    EXPECT_EQ(schema.at("row_partitions"), json::array({tokens.getRowPartitionToken().architectureJson()}));
+    EXPECT_EQ(schema.at("query_row_partition"), 0);
+    EXPECT_EQ(schema.at("key_value_row_partition"), 0);
+    auto restored = rehydrate(network, schema);
+    ASSERT_NE(restored, nullptr);
+    EXPECT_TRUE(restored->getRaggedQueryInput()->sharesPartitionWith(*restored->getRaggedKeyInput()));
+    EXPECT_TRUE(restored->getRaggedFeatureOutput()->sharesPartitionWith(tokens));
+    json listedTwice = schema;
+    listedTwice["row_partitions"].push_back(schema.at("row_partitions").at(0));
+    listedTwice["key_value_row_partition"] = 1;
+    std::shared_ptr<thor_file::TarReader> reader;
+    EXPECT_THROW(Api::Attention::deserialize(reader, listedTwice, &network), std::exception);
+}
+
 TEST(AttentionLogicalRagged, RejectsCorruptOriginalIdsDtypesShapesPartitionsAndRuntimeGeometry) {
     Api::Network network("attention_logical_bad_metadata");
     auto q = neutralQuery(network, "q");
@@ -110,16 +133,22 @@ TEST(AttentionLogicalRagged, RejectsCorruptOriginalIdsDtypesShapesPartitionsAndR
     invalid["key_input"]["dimensions"] = std::vector<uint64_t>{6, 32};
     rejects(invalid);
     invalid = good;
-    invalid["ragged_query_input"]["offsets"]["id"] = good.at("ragged_key_input").at("offsets").at("id");
+    invalid["key_value_row_partition"] = 0;  // the key/value partition then goes unused
     rejects(invalid);
     invalid = good;
-    invalid["ragged_value_input"]["max_values_per_row"] = 6;
+    invalid["query_row_partition"] = 1;  // not first-use order
     rejects(invalid);
     invalid = good;
-    invalid["ragged_feature_output"]["values"]["id"] = good.at("query_input").at("id");
+    invalid.erase("key_value_row_partition");
     rejects(invalid);
     invalid = good;
-    invalid["ragged_query_input"]["batch_size"] = 2;
+    invalid["feature_output"]["id"] = good.at("query_input").at("id");
+    rejects(invalid);
+    invalid = good;
+    invalid["row_partitions"][0]["batch_size"] = 2;
+    rejects(invalid);
+    invalid = good;
+    invalid["row_partitions"][0]["id"] = good.at("query_input").at("id");
     rejects(invalid);
     invalid = good;
     invalid["batch_size"] = 7;
@@ -225,7 +254,11 @@ TEST(AttentionLogicalRagged, ResidualMustReuseQueryPartition) {
         .numHeads(4).headDim(8).build();
     const json schema = layer.architectureJson();
     EXPECT_EQ(schema.at("version"), "1.0.0");
-    EXPECT_FALSE(schema.at("ragged_residual_input").contains("geometry_mode"));
+    // The residual is named once, as its values, on the query's row partition.
+    EXPECT_FALSE(schema.contains("ragged_residual_input"));
+    EXPECT_EQ(schema.at("residual_input"), residual.getValues().architectureJson());
+    EXPECT_EQ(schema.at("row_partitions").at(schema.at("query_row_partition").get<uint64_t>()),
+              q.getRowPartitionToken().architectureJson());
     EXPECT_TRUE(layer.getRaggedResidualInput()->sharesPartitionWith(q));
     auto restored = rehydrate(network, schema);
     ASSERT_NE(restored, nullptr);

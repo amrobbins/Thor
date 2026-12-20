@@ -274,12 +274,9 @@ json GaussianNLLLoss::architectureJson() const {
     j["log_variance"] = logVariance;
     j["full"] = full;
     j["eps"] = eps;
-    if (isRagged()) {
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        j["ragged_variance"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedVarianceTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
-    }
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -289,10 +286,11 @@ void GaussianNLLLoss::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "gaussian_nll_loss")
         throw runtime_error("Layer type mismatch in GaussianNLLLoss::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor mean = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "GaussianNLLLoss");
-        RaggedTensor target = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "GaussianNLLLoss");
-        RaggedTensor variance = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_variance"), network, "GaussianNLLLoss");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "GaussianNLLLoss")) {
+        RaggedTensor mean = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "GaussianNLLLoss");
+        RaggedTensor target = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "GaussianNLLLoss");
+        RaggedTensor variance = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("variance_tensor"), *partition, network, "GaussianNLLLoss");
         Builder builder;
         builder.network(*network)
             .mean(mean)

@@ -1,4 +1,5 @@
 #include <optional>
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/Loss.h"
 #include "DeepLearning/Implementation/Layers/Loss/CustomLoss.h"
@@ -2019,7 +2020,7 @@ TEST(CustomLayer, CombinedRmsNormBuildOwnsDxAndDscaleInOnePhysicalBackwardStage)
     EXPECT_EQ(dscaleRoutes, 1u);
 
     const std::vector<PhysicalExecutionStage> stages =
-        EquationCompiler::splitAtReductionBoundaries(clear.backwardBuild.outputs);
+        planStagesForTest(clear.backwardBuild.outputs);
     size_t rmsBackwardStages = 0;
     for (const PhysicalExecutionStage& stage : stages) {
         if (stage.kind == PhysicalExecutionStage::Kind::RmsNormBackward) {

@@ -267,13 +267,6 @@ static std::string emitVector2Mul(const std::string& a, const std::string& b) { 
 static std::string emitVector2Div(const std::string& a, const std::string& b) { return "__h2div(" + a + ", " + b + ")"; }
 static std::string emitVector2Neg(const std::string& x, DataType dtype) { return "__hneg2(" + x + ")"; }
 static std::string emitVector2Abs(const std::string& x, DataType dtype) { return "__habs2(" + x + ")"; }
-static std::string emitVector2Exp(const std::string& x, DataType dtype) { return "h2exp(" + x + ")"; }
-static std::string emitVector2Exp2(const std::string& x, DataType dtype) { return "h2exp2(" + x + ")"; }
-static std::string emitVector2Exp10(const std::string& x, DataType dtype) { return "h2exp10(" + x + ")"; }
-static std::string emitVector2Ln(const std::string& x, DataType dtype) { return "h2log(" + x + ")"; }
-static std::string emitVector2Log2(const std::string& x, DataType dtype) { return "h2log2(" + x + ")"; }
-static std::string emitVector2Log10(const std::string& x, DataType dtype) { return "h2log10(" + x + ")"; }
-static std::string emitVector2Sqrt(const std::string& x, DataType dtype) { return "h2sqrt(" + x + ")"; }
 static std::string emitVector2SpecialUnary(const std::string& fn, const std::string& x, DataType dtype) {
     if (dtype == DataType::BF16) {
         return "thor::rounding::toBf16x2(" + fn + "(float(" + x + ".x)), " + fn + "(float(" + x + ".y)))";
@@ -281,13 +274,18 @@ static std::string emitVector2SpecialUnary(const std::string& fn, const std::str
     return "thor::rounding::toFp16x2(" + fn + "(float(half(" + x + ".x))), " + fn + "(float(half(" + x + ".y))))";
 }
 
-static std::string emitVector2Half2Tanh(const std::string& x, DataType dtype) {
-    if (dtype == DataType::BF16) {
-        return "thor::rounding::toBf16x2(tanhf(float(" + x + ".x)), tanhf(float(" + x + ".y)))";
-    }
+// Each lane in FP32 and rounded once, as the scalar emitters compute these ops at FP16 / BF16 compute: the same
+// expression gives the same bits whichever lane form a stage takes. CUDA's half2 functions (h2exp, h2log, h2sqrt, ...)
+// are FP32 approximations per lane too (ex2.approx, lg2.approx, sqrt.approx), so this costs a few FP32 instructions
+// per element (expf's range reduction, a rounded sqrt), not a slower kind of math.
+static std::string emitVector2Exp(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("expf", x, dtype); }
+static std::string emitVector2Exp2(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("exp2f", x, dtype); }
+static std::string emitVector2Exp10(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("exp10f", x, dtype); }
+static std::string emitVector2Ln(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("logf", x, dtype); }
+static std::string emitVector2Log2(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("log2f", x, dtype); }
+static std::string emitVector2Log10(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("log10f", x, dtype); }
+static std::string emitVector2Sqrt(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("sqrtf", x, dtype); }
 
-    return "h2tanh(" + x + ")";
-}
 
 static std::string emitVector2Ceil(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("ceilf", x, dtype); }
 static std::string emitVector2Floor(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("floorf", x, dtype); }
@@ -311,11 +309,12 @@ static std::string emitVector2Erfinv(const std::string& x, DataType dtype) { ret
 static std::string emitVector2Erfcinv(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("erfcinvf", x, dtype); }
 static std::string emitVector2Tgamma(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("tgammaf", x, dtype); }
 static std::string emitVector2Lgamma(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("lgammaf", x, dtype); }
-static std::string emitVector2Digamma(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("thor_digammaf", x, dtype); }
+static std::string emitVector2Digamma(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("thor::math::digamma", x, dtype); }
 static std::string emitVector2Expm1(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("expm1f", x, dtype); }
 static std::string emitVector2Log1p(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("log1pf", x, dtype); }
-static std::string emitVector2Tanh(const std::string& x, DataType dtype) { return emitVector2Half2Tanh(x, dtype); }
-static std::string emitVector2Normcdf(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("normcdff", x, dtype); }
+static std::string emitVector2Tanh(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("tanhf", x, dtype); }
+static std::string emitVector2Normcdf(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("thor::math::normcdf", x, dtype); }
+static std::string emitVector2Sigmoid(const std::string& x, DataType dtype) { return emitVector2SpecialUnary("thor::math::sigmoid", x, dtype); }
 static std::string emitVector2Pow(const std::string& a, const std::string& b, DataType dtype) {
     if (dtype == DataType::BF16)
         return "thor::rounding::toBf16x2( powf(" + a + ".x, " + b + ".x), powf(" + a + ".y, " + b + ".y) )";
@@ -385,6 +384,7 @@ std::optional<std::string> emitVector2ElementwiseExpr(ExprOp op,
                                                       const std::string& lhs,
                                                       const std::string& rhs,
                                                       DataType compute_dtype) {
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::ADD:
             return emitVector2Add(lhs, rhs);
@@ -466,6 +466,8 @@ std::optional<std::string> emitVector2ElementwiseExpr(ExprOp op,
             return emitVector2Tanh(lhs, compute_dtype);
         case ExprOp::NORMCDF:
             return emitVector2Normcdf(lhs, compute_dtype);
+        case ExprOp::SIGMOID:
+            return emitVector2Sigmoid(lhs, compute_dtype);
         case ExprOp::POW:
             return emitVector2Pow(lhs, rhs, compute_dtype);
         case ExprOp::MIN:
@@ -477,9 +479,98 @@ std::optional<std::string> emitVector2ElementwiseExpr(ExprOp op,
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
             return emitVector2MinMaxGradMask(op, lhs, rhs, compute_dtype);
-        default:
+        case ExprOp::INPUT:
+        case ExprOp::RUNTIME_SCALAR:
+        case ExprOp::TENSOR_RUNTIME_SCALAR:
+        case ExprOp::SCALAR_FP:
+        case ExprOp::EQUAL:
+        case ExprOp::NOT_EQUAL:
+        case ExprOp::LESS:
+        case ExprOp::LESS_EQUAL:
+        case ExprOp::GREATER:
+        case ExprOp::GREATER_EQUAL:
+        case ExprOp::LOGICAL_AND:
+        case ExprOp::LOGICAL_OR:
+        case ExprOp::LOGICAL_NOT:
+        case ExprOp::CAST:
+        case ExprOp::WHERE:
+        case ExprOp::ROPE:
+        case ExprOp::SOFTMAX:
+        case ExprOp::FILL:
+        case ExprOp::RESHAPE:
+        case ExprOp::STRIDED_VIEW:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::SQUEEZE:
+        case ExprOp::TRANSPOSE:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::RAGGED_VALUEWISE_EXTENT:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::BROADCAST_TO:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DROPOUT:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             return std::nullopt;
     }
+    throwExprOpOutsideEnum(op, "emitVector2ElementwiseExpr");
 }
 
 void emitVector2NodeDefinitionsForSuffix(std::ostringstream& ss,
@@ -491,7 +582,8 @@ void emitVector2NodeDefinitionsForSuffix(std::ostringstream& ss,
                                          const std::function<std::string(uint32_t)>& input_slot_value,
                                          const std::function<std::string(uint32_t)>& scalar_const_value,
                                          bool input_slot_value_is_compute,
-                                         const std::function<bool(uint32_t)>& should_emit_node) {
+                                         const std::function<bool(uint32_t)>& should_emit_node,
+                                         const std::function<void(uint32_t)>& emit_input_node) {
     std::string compute_dtype_vector;
     if (compute_dtype == DataType::BF16) {
         compute_dtype_vector = "__nv_bfloat162";
@@ -522,6 +614,10 @@ void emitVector2NodeDefinitionsForSuffix(std::ostringstream& ss,
         }
         switch (n.op) {
             case ExprOp::INPUT: {
+                if (emit_input_node) {
+                    emit_input_node(node_idx);
+                    break;
+                }
                 const std::string variable = input_slot_value(n.input_slot);
                 ss << indent << compute_dtype_vector << " " << refWithSuffix(node_idx, suffix) << " = ";
                 if (input_slot_value_is_compute) {
@@ -591,7 +687,7 @@ static bool canVectorizeTiledLogicalTransposeConsumerNode(const PhysicalExpressi
     double folded_constant = 0.0;
     if (frontier_indices.find(node_idx) != frontier_indices.end()) {
         result = true;
-    } else if (n.op != ExprOp::INPUT && n.op != ExprOp::RUNTIME_SCALAR && n.op != ExprOp::TENSOR_RUNTIME_SCALAR &&
+    } else if (!isInputOp(n.op) &&
                tryGetEmitterConstantValue(expr, node_idx, folded_constant)) {
         result = true;
     } else {
@@ -653,7 +749,7 @@ static std::optional<DataType> preferredTiledLogicalTransposeVectorComputeDType(
     }
 
     double folded_constant = 0.0;
-    if (n.op != ExprOp::INPUT && n.op != ExprOp::RUNTIME_SCALAR && n.op != ExprOp::TENSOR_RUNTIME_SCALAR &&
+    if (!isInputOp(n.op) &&
         tryGetEmitterConstantValue(expr, node_idx, folded_constant)) {
         return std::nullopt;
     }
@@ -734,14 +830,14 @@ uint32_t CudaSourceEmitter::tiledLogicalTransposeConsumerVectorizedOutputCount(c
     return count;
 }
 
-std::string emitTiledLogicalTransposeConsumerVectorValue(
+static std::string emitTiledLogicalTransposeConsumerVectorValueUncached(
     std::ostringstream& ss,
     const PhysicalExpression& expr,
     uint32_t node_idx,
     const std::unordered_map<uint32_t, TiledLogicalTransposeFrontierVectorValue>& frontier_values,
     const std::string& indent,
     DataType vector_compute_dtype,
-    uint32_t& counter) {
+    PerIndexValueScope& scope) {
     if (node_idx >= expr.nodes.size()) {
         throw runtime_error("Tiled logical-transpose vector emitter node index out of range.");
     }
@@ -753,7 +849,7 @@ std::string emitTiledLogicalTransposeConsumerVectorValue(
             return frontier_it->second.value_expr;
         }
 
-        const std::string var = "tv_cast" + std::to_string(node_idx) + nextIndexMappedSuffix(node_idx, counter);
+        const std::string var = "tv_cast" + std::to_string(node_idx) + nextIndexMappedSuffix(node_idx, scope.counter);
         const std::string vector_type = logicalTransposeVectorComputeType(vector_compute_dtype);
         const std::string lane0 = castScalarExpr(
             emitLogicalTransposeVector2Lane(frontier_it->second.value_expr, 0U), frontier_it->second.scalar_dtype, vector_compute_dtype);
@@ -771,11 +867,11 @@ std::string emitTiledLogicalTransposeConsumerVectorValue(
     }
 
     const std::string vector_type = logicalTransposeVectorComputeType(vector_compute_dtype);
-    const std::string suffix = nextIndexMappedSuffix(node_idx, counter);
+    const std::string suffix = nextIndexMappedSuffix(node_idx, scope.counter);
     const std::string var = "tv" + std::to_string(node_idx) + suffix;
 
     double folded_constant = 0.0;
-    if (n.op != ExprOp::INPUT && n.op != ExprOp::RUNTIME_SCALAR && n.op != ExprOp::TENSOR_RUNTIME_SCALAR &&
+    if (!isInputOp(n.op) &&
         tryGetEmitterConstantValue(expr, node_idx, folded_constant)) {
         ss << indent << "const " << vector_type << " " << var << " = " << emitVector2ScalarLiteral(folded_constant, vector_compute_dtype)
            << ";\n";
@@ -798,7 +894,7 @@ std::string emitTiledLogicalTransposeConsumerVectorValue(
         case ExprOp::RESHAPE:
         case ExprOp::UNSQUEEZE:
         case ExprOp::SQUEEZE:
-            return emitTiledLogicalTransposeConsumerVectorValue(ss, expr, n.lhs, frontier_values, indent, vector_compute_dtype, counter);
+            return emitTiledLogicalTransposeConsumerVectorValue(ss, expr, n.lhs, frontier_values, indent, vector_compute_dtype, scope);
 
         case ExprOp::INPUT:
         case ExprOp::TRANSPOSE:
@@ -816,7 +912,7 @@ std::string emitTiledLogicalTransposeConsumerVectorValue(
                             to_string(static_cast<int>(n.op)));
     }
     auto emit_child = [&](uint32_t child_idx) -> std::string {
-        return emitTiledLogicalTransposeConsumerVectorValue(ss, expr, child_idx, frontier_values, indent, vector_compute_dtype, counter);
+        return emitTiledLogicalTransposeConsumerVectorValue(ss, expr, child_idx, frontier_values, indent, vector_compute_dtype, scope);
     };
     // The right operand first, as in emitIndexAwareScalarElementwiseExpr. Unary ops read lhs only.
     std::string rhs;
@@ -830,9 +926,28 @@ std::string emitTiledLogicalTransposeConsumerVectorValue(
     return var;
 }
 
+std::string emitTiledLogicalTransposeConsumerVectorValue(
+    std::ostringstream& ss,
+    const PhysicalExpression& expr,
+    uint32_t node_idx,
+    const std::unordered_map<uint32_t, TiledLogicalTransposeFrontierVectorValue>& frontier_values,
+    const std::string& indent,
+    DataType vector_compute_dtype,
+    PerIndexValueScope& scope) {
+    // Every node of one vector consumer is read at the lane pair's own index.
+    if (const std::string* written = scope.find(node_idx, "", {}, indent)) {
+        return *written;
+    }
+    std::string value =
+        emitTiledLogicalTransposeConsumerVectorValueUncached(ss, expr, node_idx, frontier_values, indent, vector_compute_dtype, scope);
+    scope.remember(node_idx, "", {}, indent, value);
+    return value;
+}
+
 // The float2 lane form's value of an elementwise op, from its operands' values (the unary ops do not read rhs), or
 // nullopt for any other op. emitFloat2NodeDefinitionsForSuffix writes it; isFloat2PathOp reads which ops it has.
 std::optional<std::string> emitFloat2ElementwiseExpr(ExprOp op, const std::string& lhs, const std::string& rhs) {
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::ADD:
             return emitFloat2Binary("+", lhs, rhs);
@@ -891,7 +1006,7 @@ std::optional<std::string> emitFloat2ElementwiseExpr(ExprOp op, const std::strin
         case ExprOp::LGAMMA:
             return emitFloat2UnaryCall("lgammaf", lhs);
         case ExprOp::DIGAMMA:
-            return emitFloat2UnaryCall("thor_digammaf", lhs);
+            return emitFloat2UnaryCall("thor::math::digamma", lhs);
         case ExprOp::EXP:
             return emitFloat2UnaryCall("expf", lhs);
         case ExprOp::EXPM1:
@@ -913,7 +1028,9 @@ std::optional<std::string> emitFloat2ElementwiseExpr(ExprOp op, const std::strin
         case ExprOp::TANH:
             return emitFloat2UnaryCall("tanhf", lhs);
         case ExprOp::NORMCDF:
-            return emitFloat2UnaryCall("normcdff", lhs);
+            return emitFloat2UnaryCall("thor::math::normcdf", lhs);
+        case ExprOp::SIGMOID:
+            return emitFloat2UnaryCall("thor::math::sigmoid", lhs);
         case ExprOp::POW:
             return "make_float2(powf(" + lhs + ".x, " + rhs + ".x), powf(" + lhs + ".y, " + rhs + ".y))";
         case ExprOp::MIN:
@@ -925,9 +1042,98 @@ std::optional<std::string> emitFloat2ElementwiseExpr(ExprOp op, const std::strin
         case ExprOp::MAX_GRAD_LEFT:
         case ExprOp::MAX_GRAD_RIGHT:
             return emitFloat2MinMaxGradMask(op, lhs, rhs);
-        default:
+        case ExprOp::INPUT:
+        case ExprOp::RUNTIME_SCALAR:
+        case ExprOp::TENSOR_RUNTIME_SCALAR:
+        case ExprOp::SCALAR_FP:
+        case ExprOp::EQUAL:
+        case ExprOp::NOT_EQUAL:
+        case ExprOp::LESS:
+        case ExprOp::LESS_EQUAL:
+        case ExprOp::GREATER:
+        case ExprOp::GREATER_EQUAL:
+        case ExprOp::LOGICAL_AND:
+        case ExprOp::LOGICAL_OR:
+        case ExprOp::LOGICAL_NOT:
+        case ExprOp::CAST:
+        case ExprOp::WHERE:
+        case ExprOp::ROPE:
+        case ExprOp::SOFTMAX:
+        case ExprOp::FILL:
+        case ExprOp::RESHAPE:
+        case ExprOp::STRIDED_VIEW:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::SQUEEZE:
+        case ExprOp::TRANSPOSE:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::RAGGED_VALUEWISE_EXTENT:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::BROADCAST_TO:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DROPOUT:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             return std::nullopt;
     }
+    throwExprOpOutsideEnum(op, "emitFloat2ElementwiseExpr");
 }
 
 void emitFloat2NodeDefinitionsForSuffix(std::ostringstream& ss,
@@ -990,16 +1196,21 @@ void emitFloat2NodeDefinitionsForSuffix(std::ostringstream& ss,
     }
 }
 
+// packet_scalars: selectFlatForm's elements per thread, one 16-byte packet of the storage dtype.
 std::string emitVector2Flat(const PhysicalExecutionStage& stage,
                             DataType storage_dtype,
                             DataType vector_compute_dtype,
+                            uint32_t packet_scalars,
                             const std::string& kernel_name,
                             bool use_uint32_index_math) {
     std::ostringstream ss;
 
     std::string compute_dtype_vector;
     std::string storage_dtype_vector;
-    uint32_t packs_per_thread = 0;
+    if (packet_scalars == 0U || packet_scalars % 2U != 0U || packet_scalars * dataTypeStorageBytes(storage_dtype) != 16U) {
+        throw runtime_error("emitVector2Flat takes one 16-byte packet of its storage dtype per thread.");
+    }
+    const uint32_t packs_per_thread = packet_scalars / 2U;
 
     if (!supportsVectorizedComputeDTypeForStorage(storage_dtype, vector_compute_dtype)) {
         throw runtime_error("emitVector2Flat called with unsupported storage/compute dtype combination.");
@@ -1015,16 +1226,13 @@ std::string emitVector2Flat(const PhysicalExecutionStage& stage,
 
     if (storage_dtype == DataType::BF16) {
         storage_dtype_vector = "__nv_bfloat162";
-        packs_per_thread = 4;
         emitCudaFp16Header(ss);
         emitCudaBf16Header(ss);
     } else if (storage_dtype == DataType::FP16) {
         storage_dtype_vector = "half2";
-        packs_per_thread = 4;
         emitCudaFp16Header(ss);
     } else if (storage_dtype == DataType::FP8_E4M3) {
         storage_dtype_vector = "__nv_fp8x2_e4m3";
-        packs_per_thread = 8;
         emitCudaFp16Header(ss);
         if (vector_compute_dtype == DataType::BF16) {
             emitCudaBf16Header(ss);
@@ -1033,7 +1241,6 @@ std::string emitVector2Flat(const PhysicalExecutionStage& stage,
         emitFp8E4M3SatfiniteHelpers(ss);
     } else if (storage_dtype == DataType::FP8_E5M2) {
         storage_dtype_vector = "__nv_fp8x2_e5m2";
-        packs_per_thread = 8;
         emitCudaFp16Header(ss);
         if (vector_compute_dtype == DataType::BF16) {
             emitCudaBf16Header(ss);
@@ -1044,14 +1251,12 @@ std::string emitVector2Flat(const PhysicalExecutionStage& stage,
         throw runtime_error("emitVector2Flat called with non-vectorizable storage dtype.");
     }
 
-    const uint32_t num_inputs = stage.expr.numInputs();
     const std::string index_type = emittedIndexType(use_uint32_index_math);
     const std::vector<DataType> input_dtypes = collectInputSlotDTypes(stage.expr);
     const std::optional<RaggedValuewiseExtentEmissionSpec> ragged_extent =
         findRaggedValuewiseExtentSpec(stage.expr);
     const std::unordered_set<uint32_t> structural_partition_slots =
         raggedValuewiseExtentPartitionInputSlots(stage.expr);
-    const uint32_t packet_scalars = packs_per_thread * 2U;
     const std::string storage_scalar_type = scalarStorageType(storage_dtype);
 
     // CUDA vector builtins are available to NVRTC without <vector_types.h>;
@@ -1060,55 +1265,20 @@ std::string emitVector2Flat(const PhysicalExecutionStage& stage,
     // The kernel ABI is scalar-typed. A runtime tensor can be a storage alias whose
     // base is element aligned but not 16-byte aligned, and a view's final packet can
     // extend past the view into live neighbouring storage; see emitPacketLoadStage.
-    ss << "extern \"C\" __global__\n";
-    ss << "void " << kernel_name << "(";
+    emitDeviceMathIncludeIfUsed(stage.expr, ss);
+    emitKernelSignature(ss, stage.expr, input_dtypes, std::vector<std::string>(stage.outputs.size(), storage_scalar_type), kernel_name, KernelPointerAliasing::MayAlias, index_type + " numel");
 
-    for (uint32_t i = 0; i < num_inputs; ++i) {
-        if (stage.expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32) {
-            ss << scalarStorageType(input_dtypes[i]) << " in" << i;
-        } else {
-            ss << "const " << scalarStorageType(input_dtypes[i]) << "* in" << i;
-        }
-        ss << ", ";
-    }
-
-    for (uint32_t i = 0; i < stage.outputs.size(); ++i) {
-        ss << storage_scalar_type << "* out" << i << ", ";
-    }
-
-    ss << index_type << " numel) {\n";
-
-    std::vector<PacketTensorAccess> packet_inputs;
-    std::vector<PacketTensorAccess> packet_outputs;
-    std::vector<std::pair<std::string, uint64_t>> aligned_pointers;
-    for (uint32_t i = 0; i < num_inputs; ++i) {
-        if (stage.expr.inputs[i].kind != NamedInput::Kind::Tensor || structural_partition_slots.contains(i)) {
-            continue;
-        }
-        packet_inputs.push_back(PacketTensorAccess{.chunk_var = "in" + std::to_string(i) + "_chunk",
-                                                   .chunk_type = "float4",
-                                                   .scalar_type = storage_scalar_type,
-                                                   .pointer_expr = "in" + std::to_string(i),
-                                                   .base_expr = "scalar_base"});
-        aligned_pointers.emplace_back("in" + std::to_string(i), 16ULL);
-    }
-    for (uint32_t i = 0; i < stage.outputs.size(); ++i) {
-        packet_outputs.push_back(PacketTensorAccess{.chunk_var = "out" + std::to_string(i) + "_chunk",
-                                                    .chunk_type = "float4",
-                                                    .scalar_type = storage_scalar_type,
-                                                    .pointer_expr = "out" + std::to_string(i),
-                                                    .base_expr = "scalar_base"});
-        aligned_pointers.emplace_back("out" + std::to_string(i), 16ULL);
-    }
+    const PacketAccesses packets =
+        buildFlatPacketAccesses(stage.expr, input_dtypes, collectOutputDTypes(stage), structural_partition_slots, packet_scalars);
+    const std::vector<PacketTensorAccess>& packet_inputs = packets.inputs;
+    const std::vector<PacketTensorAccess>& packet_outputs = packets.outputs;
+    const std::vector<std::pair<std::string, uint64_t>>& aligned_pointers = packets.addresses;
 
     std::string indent = "  ";
     ss << "  const bool packets_aligned = " << emitPacketAlignmentPredicate(aligned_pointers) << ";\n";
     if (ragged_extent.has_value()) {
         const RaggedValuewiseExtentEmissionSpec& extent = ragged_extent.value();
-        ss << "  const unsigned long long active_values_raw = static_cast<unsigned long long>(in"
-           << extent.partition_input_slot << "[" << raggedActiveValueCountLoadIndex(extent) << "]);\n";
-        ss << "  const unsigned long long active_values = active_values_raw < " << extent.max_active_values
-           << "ULL ? active_values_raw : " << extent.max_active_values << "ULL;\n";
+        emitRaggedActiveValues(ss, extent);
         ss << "  const unsigned long long runtime_numel_u64 = active_values * " << extent.elements_per_value << "ULL;\n";
         ss << "  const " << index_type << " active_numel = static_cast<" << index_type
            << ">(runtime_numel_u64 < static_cast<unsigned long long>(numel) ? runtime_numel_u64 : static_cast<unsigned long long>(numel));\n";
@@ -1149,61 +1319,21 @@ std::string emitVector2Flat(const PhysicalExecutionStage& stage,
     for (uint32_t pack = 0; pack < packs_per_thread; ++pack) {
         const std::string suffix = "_p" + std::to_string(pack);
 
-        for (uint32_t node_idx = 0; node_idx < stage.expr.nodes.size(); ++node_idx) {
-            const auto& n = stage.expr.nodes[node_idx];
-            switch (n.op) {
-                case ExprOp::INPUT: {
-                    if (structural_partition_slots.contains(n.input_slot)) {
-                        // Structural partition inputs are consumed only by the
-                        // runtime-extent prologue and do not produce a value lane.
-                        break;
-                    }
-                    const std::string variable = "in" + to_string(n.input_slot) + "_chunk_data[" + std::to_string(pack) + "]";
-                    ss << "  " << compute_dtype_vector << " " << refWithSuffix(node_idx, suffix) << " = "
-                       << vector_compute_conversion(storage_dtype_vector, variable, vector_compute_dtype) << ";\n";
-                    break;
-                }
-                case ExprOp::RAGGED_VALUEWISE_EXTENT:
-                    ss << "  " << compute_dtype_vector << " " << refWithSuffix(node_idx, suffix) << " = "
-                       << refWithSuffix(n.lhs, suffix) << ";\n";
-                    break;
-                case ExprOp::RUNTIME_SCALAR:
-                case ExprOp::TENSOR_RUNTIME_SCALAR:
-                    ss << "  " << compute_dtype_vector << " " << refWithSuffix(node_idx, suffix) << " = "
-                       << emitVector2RuntimeScalarValue(stage.expr, n, vector_compute_dtype) << ";\n";
-                    break;
-                case ExprOp::SCALAR_FP:
-                    ss << "  " << compute_dtype_vector << " " << refWithSuffix(node_idx, suffix) << " = "
-                       << emitVector2ScalarLiteral(n.scalar_fp, vector_compute_dtype) << ";\n";
-                    break;
-                case ExprOp::FILL:
-                    ss << "  " << compute_dtype_vector << " " << refWithSuffix(node_idx, suffix) << " = "
-                       << emitVector2ScalarLiteral(n.scalar_fp, vector_compute_dtype) << ";\n";
-                    break;
-                case ExprOp::BROADCAST_TO:
-                    [[fallthrough]];
-                case ExprOp::CAST:
-                    // getVectorizedStageStorageDTypeImpl only selects this packed path
-                    // when all tensor inputs, node outputs, and materialized outputs
-                    // share dtype.  CAST is therefore a same-dtype no-op here.
-                    [[fallthrough]];
-                case ExprOp::RESHAPE:
-                case ExprOp::UNSQUEEZE:
-                case ExprOp::SQUEEZE:
-                    ss << "  " << compute_dtype_vector << " " << refWithSuffix(node_idx, suffix) << " = " << refWithSuffix(n.lhs, suffix)
-                       << ";\n";
-                    break;
-                default: {
-                    const std::optional<std::string> value = emitVector2ElementwiseExpr(
-                        n.op, refWithSuffix(n.lhs, suffix), refWithSuffix(n.rhs, suffix), vector_compute_dtype);
-                    if (!value.has_value()) {
-                        throw runtime_error("Unsupported op in vectorized fused emitter: " + to_string((int32_t)n.op));
-                    }
-                    ss << "  " << compute_dtype_vector << " " << refWithSuffix(node_idx, suffix) << " = " << value.value() << ";\n";
-                    break;
-                }
-            }
-        }
+        // Structural partition inputs are consumed only by the runtime-extent prologue and do not produce a value lane.
+        emitVector2NodeDefinitionsForSuffix(
+            ss,
+            stage.expr,
+            vector_compute_dtype,
+            storage_dtype_vector,
+            suffix,
+            "  ",
+            [&](uint32_t slot) { return "in" + to_string(slot) + "_chunk_data[" + std::to_string(pack) + "]"; },
+            {},
+            /*input_slot_value_is_compute=*/false,
+            [&](uint32_t node_idx) {
+                const ExprNode& n = stage.expr.nodes[node_idx];
+                return !(n.op == ExprOp::INPUT && structural_partition_slots.contains(n.input_slot));
+            });
 
         ss << "\n";
         for (uint32_t out_idx = 0; out_idx < stage.outputs.size(); ++out_idx) {
@@ -1234,10 +1364,12 @@ static uint32_t resolveEmitterAliasChain(const PhysicalExpression& expr, uint32_
 // The tensor input slot a stage output passes through unchanged (alias ops only: x * 1, x + 0,
 // reshape, ...) when that input is stored in the output's dtype. The scalar emitters copy the stored
 // value for such an output, so paired lanes copy the stored pair as well: decoding and re-encoding is
-// not the identity for FP8 (satfinite turns +-Inf into +-max finite and canonicalises NaN).
+// not the identity for FP8 (satfinite turns +-Inf into +-max finite and canonicalises NaN). "Stored"
+// is the bound tensor's dtype, not the INPUT node's declared value dtype: an input declared FP16 and
+// bound to a BF16 tensor must be converted, not copied bit for bit.
 std::optional<uint32_t> passthroughInputSlotForOutput(const PhysicalExpression& expr, uint32_t output_node_idx) {
     const ExprNode& source = expr.nodes.at(resolveEmitterAliasChain(expr, output_node_idx));
-    if (source.op != ExprOp::INPUT || requireNodeOutputDType(source) != requireNodeOutputDType(expr.nodes.at(output_node_idx))) {
+    if (source.op != ExprOp::INPUT || requireNodeInputTensorDType(source) != requireNodeOutputDType(expr.nodes.at(output_node_idx))) {
         return std::nullopt;
     }
     return source.input_slot;
@@ -1270,12 +1402,11 @@ Fp8LanePairing planFp8LanePairing(const PhysicalExpression& expr,
     if (lanes < 2 || lanes % 2 != 0) {
         return plan;
     }
-    // An output that is an FP8 input passed straight through keeps its byte copy.
+    // An output that is an FP8 input passed straight through, stored in the output's own dtype, keeps its byte copy.
     std::unordered_set<uint32_t> passthrough_slots;
     for (uint32_t out_idx : output_indices) {
-        const ExprNode& source = expr.nodes.at(resolveEmitterAliasChain(expr, outputs.at(out_idx).local_node_idx));
-        if (source.op == ExprOp::INPUT) {
-            passthrough_slots.insert(source.input_slot);
+        if (const std::optional<uint32_t> slot = passthroughInputSlotForOutput(expr, outputs.at(out_idx).local_node_idx)) {
+            passthrough_slots.insert(slot.value());
         }
     }
     for (uint32_t slot : candidate_slots) {

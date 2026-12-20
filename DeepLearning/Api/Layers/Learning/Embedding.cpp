@@ -2,6 +2,7 @@
 
 #include "DeepLearning/Api/Initializers/Glorot.h"
 #include "DeepLearning/Api/Network/Network.h"
+#include "DeepLearning/Api/Optimizers/Muon.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
 #include "DeepLearning/Api/Parameter/ParameterSpecification.h"
@@ -17,6 +18,14 @@
 using json = nlohmann::json;
 
 namespace Thor {
+
+void Embedding::attachDefaultOptimizer(std::shared_ptr<Optimizer> optimizer) {
+    if (std::shared_ptr<Muon> muon = std::dynamic_pointer_cast<Muon>(optimizer); muon != nullptr && !muon->isFallbackOnly()) {
+        optimizer = muon->asFallbackOnly();
+    }
+    TrainableLayer::attachDefaultOptimizer(optimizer);
+}
+
 namespace {
 
 uint64_t checkedOutputBytes(const std::vector<Tensor>& outputs, uint32_t batchSize) {
@@ -335,16 +344,9 @@ json Embedding::architectureJson() const {
         outputs.push_back(output.architectureJson());
     j["outputs"] = outputs;
 
-    if (!raggedFeatureInputs.empty()) {
-        json raggedInputs = json::array();
-        json raggedOutputs = json::array();
-        for (const RaggedTensor& input : raggedFeatureInputs)
-            raggedInputs.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(input));
-        for (const RaggedTensor& output : raggedFeatureOutputs)
-            raggedOutputs.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(output));
-        j["ragged_inputs"] = std::move(raggedInputs);
-        j["ragged_outputs"] = std::move(raggedOutputs);
-    }
+    // Ragged: application i's input and output lie on its own row partition.
+    if (!raggedFeatureInputs.empty())
+        SegmentedPrimitiveDetail::writeRowPartitionIndexList(j, "application_row_partitions", raggedFeatureInputs);
 
     j["parameters"] = getParametersArchitectureJson()["parameters"];
     return j;
@@ -367,7 +369,7 @@ void Embedding::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
     if (j.at("layer_type").get<std::string>() != "embedding")
         throw std::runtime_error("Layer type mismatch in Embedding::deserialize: " + j.at("layer_type").get<std::string>());
 
-    // use_ragged adds ragged_inputs and ragged_outputs. padding_index is null when absent.
+    // use_ragged adds row_partitions and application_row_partitions. padding_index is null when absent.
     const bool useRagged = j.at("use_ragged").get<bool>();
     if (!j.is_object() || j.size() != (useRagged ? 15U : 13U) || j.at("factory") != Layer::Factory::Learning.value())
         throw std::runtime_error("Embedding record has unexpected or missing fields.");
@@ -375,9 +377,6 @@ void Embedding::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
     const json& outputsJson = j.at("outputs");
     if (!inputsJson.is_array() || inputsJson.empty() || !outputsJson.is_array() || outputsJson.size() != inputsJson.size())
         throw std::runtime_error("Embedding deserialize expected equal, non-zero numbers of inputs and outputs.");
-    if (useRagged && (!j.at("ragged_inputs").is_array() || j.at("ragged_inputs").size() != inputsJson.size() ||
-                      !j.at("ragged_outputs").is_array() || j.at("ragged_outputs").size() != inputsJson.size()))
-        throw std::runtime_error("Embedding serialized ragged metadata does not match its input/output arity.");
 
     Embedding embedding;
     embedding.vocabularySize = j.at("vocabulary_size").get<uint64_t>();
@@ -388,11 +387,8 @@ void Embedding::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
         embedding.paddingIndex = j.at("padding_index").get<uint64_t>();
     }
 
-    for (const json& inputJson : inputsJson) {
-        Tensor input = network->getApiTensorByOriginalId(inputJson.at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(inputJson, input, "Embedding");
-        embedding.featureInputs.push_back(input);
-    }
+    for (const json& inputJson : inputsJson)
+        embedding.featureInputs.push_back(SegmentedPrimitiveDetail::readGraphTensor(inputJson, network, "Embedding"));
     if (useRagged) {
         if (!embedding.sparseGradients || embedding.vocabularySize == 0 || embedding.embeddingDim == 0 ||
             !isSupportedIndexDataType(embedding.featureInputs.front().getDataType()) ||
@@ -401,16 +397,17 @@ void Embedding::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
             throw std::runtime_error("Embedding ragged layer configuration is invalid.");
         }
         // Every application has the same geometry and dtypes; each output embeds its input on the input's partition.
+        const std::vector<Tensor> tokens =
+            SegmentedPrimitiveDetail::readRowPartitionIndexList(j, "application_row_partitions", inputsJson.size(), network,
+                                                                "Embedding");
         for (uint32_t i = 0; i < inputsJson.size(); ++i) {
-            const RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(
-                j.at("ragged_inputs").at(i), network, "Embedding");
-            const Tensor output = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-                outputsJson.at(i), j.at("ragged_outputs").at(i), raggedInput, "Embedding");
+            const RaggedTensor raggedInput =
+                SegmentedPrimitiveDetail::onRowPartition(embedding.featureInputs[i], tokens[i], "Embedding");
+            const Tensor output = SegmentedPrimitiveDetail::readOwnedTensor(outputsJson.at(i), "Embedding");
             const RaggedTensor raggedOutput = raggedInput.withValues(output);
             auto expectedOutputDimensions = raggedInput.getValuesDimensions();
             expectedOutputDimensions.push_back(embedding.embeddingDim);
-            if (raggedInput.getValues().getOriginalId() != embedding.featureInputs[i].getOriginalId() ||
-                raggedOutput.getValuesDimensions() != expectedOutputDimensions ||
+            if (raggedOutput.getValuesDimensions() != expectedOutputDimensions ||
                 output.getDataType() != embedding.weightsDataType ||
                 output.getOriginalId() == raggedInput.getValues().getOriginalId() ||
                 output.getOriginalId() == raggedInput.getRowPartitionToken().getOriginalId() ||
@@ -425,6 +422,7 @@ void Embedding::deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader
             embedding.raggedFeatureOutputs.push_back(raggedOutput);
         }
     } else {
+        SegmentedPrimitiveDetail::requireNoRowPartition(j, {"row_partitions", "application_row_partitions"}, "Embedding");
         for (const json& outputJson : outputsJson)
             embedding.featureOutputs.push_back(Tensor::deserialize(outputJson, archiveReader.get()));
     }

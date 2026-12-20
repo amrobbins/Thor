@@ -54,9 +54,9 @@ TEST(UtilityApiLayers, RaggedGatherUsesIndicesPartitionQAndSourceValueGeometry) 
 
     const json architecture = gather.architectureJson();
     EXPECT_EQ(architecture.at("layer_type").get<string>(), "ragged_gather");
-    EXPECT_EQ(architecture.at("ragged_output").at("offsets").at("id").get<uint64_t>(),
-              architecture.at("ragged_indices").at("offsets").at("id").get<uint64_t>());
-    EXPECT_EQ(architecture.at("ragged_output").at("values").at("dimensions").get<vector<uint64_t>>(),
+    EXPECT_EQ(architecture.at("row_partitions").at(architecture.at("indices_row_partition").get<size_t>()).at("id").get<uint64_t>(),
+              indices.getRowPartitionToken().getId());
+    EXPECT_EQ(architecture.at("feature_output").at("dimensions").get<vector<uint64_t>>(),
               (vector<uint64_t>{4, 2, 3}));
 }
 

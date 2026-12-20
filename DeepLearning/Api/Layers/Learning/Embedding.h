@@ -35,6 +35,9 @@ class Embedding : public TrainableLayer {
     static void deserialize(std::shared_ptr<thor_file::TarReader>& archiveReader, const nlohmann::json& j, Network* network);
     nlohmann::json architectureJson() const override;
 
+    // A default Muon's matrix update is not meant for embedding tables: the table gets a fallback-only copy of it.
+    void attachDefaultOptimizer(std::shared_ptr<Optimizer> optimizer) override;
+
     uint64_t getVocabularySize() const { return vocabularySize; }
     uint64_t getEmbeddingDim() const { return embeddingDim; }
     DataType getWeightsDataType() const { return weightsDataType; }

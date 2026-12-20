@@ -272,11 +272,11 @@ TEST(PaddedDenseToRaggedLogical, SemanticShapeAndMemoryAccounting) {
               Impl::RaggedPartitionRequirement::DEVICE_OFFSETS);
     const json j = layer.architectureJson();
     EXPECT_EQ(j.at("version"), "1.0.0");
-    EXPECT_FALSE(j.at("partition_input").contains("geometry_mode"));
-    EXPECT_FALSE(j.at("ragged_feature_output").contains("geometry_mode"));
-    EXPECT_FALSE(j.at("ragged_feature_output").contains("batch_size"));
-    EXPECT_FALSE(j.at("ragged_feature_output").contains("max_total_values"));
-    EXPECT_EQ(j.at("ragged_feature_output").at("offsets"), j.at("partition_input").at("offsets"));
+    // The partition input's values, the output's values and their one row partition, each once.
+    EXPECT_FALSE(j.contains("ragged_feature_output"));
+    EXPECT_EQ(j.at("partition_input"), source.getValues().architectureJson());
+    EXPECT_EQ(j.at("row_partition"), source.getRowPartitionToken().architectureJson());
+    EXPECT_EQ(j.at("feature_output").at("dimensions"), (vector<uint64_t>{4, 2}));
     EXPECT_NO_THROW(PaddedDenseToRagged::deserialize(j, &n));
     Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
     for (uint32_t b : {2U, 7U}) {
@@ -303,21 +303,18 @@ TEST(PaddedDenseToRaggedLogical, RejectsMalformedReferencesAndNarrowDense) {
     bad = j; bad["feature_input"]["dimensions"] = vector<uint64_t>{3, 2}; expectRejected(n, bad);
     bad = j; bad["feature_input"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
     bad = j; bad["feature_input"]["data_type"] = DataType::FP16; expectRejected(n, bad);
-    bad = j; bad["partition_input"]["values"]["id"] = source.getRowPartitionToken().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["partition_input"]["offsets"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["partition_input"]["offsets"]["dimensions"] = vector<uint64_t>{3}; expectRejected(n, bad);
-    bad = j; bad["partition_input"]["max_values_per_row"] = 5; expectRejected(n, bad);
+    bad = j; bad["partition_input"]["id"] = source.getRowPartitionToken().getOriginalId(); expectRejected(n, bad);
+    bad = j; bad["partition_input"]["dimensions"] = vector<uint64_t>{5, 2}; expectRejected(n, bad);
     bad = j; bad["partition_input"]["batch_size"] = 2; expectRejected(n, bad);
-    bad = j; bad["partition_input"]["max_total_values"] = 8; expectRejected(n, bad);
-    bad = j; bad["partition_input"]["extra"] = 8; expectRejected(n, bad);
-    bad = j; bad["ragged_feature_output"]["offsets"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["ragged_feature_output"]["offsets"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
-    bad = j; bad["ragged_feature_output"]["values"]["dimensions"] = vector<uint64_t>{8, 2}; expectRejected(n, bad);
-    bad = j; bad["ragged_feature_output"]["values"]["data_type"] = DataType::BF16; expectRejected(n, bad);
-    bad = j; bad["ragged_feature_output"]["values"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["ragged_feature_output"]["max_values_per_row"] = 3; expectRejected(n, bad);
-    bad = j; bad["ragged_feature_output"]["batch_size"] = 7; expectRejected(n, bad);
-    bad = j; bad["ragged_feature_output"]["extra"] = 3; expectRejected(n, bad);
+    bad = j; bad["row_partition"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
+    bad = j; bad["row_partition"]["dimensions"] = vector<uint64_t>{3}; expectRejected(n, bad);
+    bad = j; bad["row_partition"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
+    bad = j; bad.erase("row_partition"); expectRejected(n, bad);
+    bad = j; bad["feature_output"]["dimensions"] = vector<uint64_t>{8, 2}; expectRejected(n, bad);  // not the partition's M
+    bad = j; bad["feature_output"]["data_type"] = DataType::BF16; expectRejected(n, bad);
+    bad = j; bad["feature_output"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
+    bad = j; bad["feature_output"]["extra"] = 3; expectRejected(n, bad);
+    bad = j; bad["ragged_feature_output"] = j.at("feature_output"); expectRejected(n, bad);
     bad = j; bad["factory"] = "broken"; expectRejected(n, bad);
 }
 

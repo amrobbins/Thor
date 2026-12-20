@@ -28,6 +28,7 @@
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
+#include "Utilities/Expression/RaggedExpression.h"
 #include "Utilities/Expression/ReshapeSinking.h"
 #include "bindings/python/src/core/cast.h"
 
@@ -41,6 +42,8 @@ using DataType = ThorImplementation::DataType;
 using PhysicalTensor = ThorImplementation::Tensor;
 using TensorMap = std::unordered_map<std::string, Tensor>;
 using RaggedTensorMap = std::unordered_map<std::string, RaggedTensor>;
+using MixedTensorMap = CustomLayer::MixedTensorMap;
+using RaggedExpression = ThorImplementation::RaggedExpression;
 using PhysicalTensorMap = std::unordered_map<std::string, PhysicalTensor>;
 using Expression = ThorImplementation::Expression;
 using Outputs = ThorImplementation::Outputs;
@@ -77,9 +80,16 @@ class GilSafePythonObject {
 
 struct OrderedApiInputs {
     std::vector<std::string> names;
-    bool ragged = false;
+    bool ragged = false;  // any input is ragged: the layer is a ragged expression
     TensorMap tensors;
     RaggedTensorMap raggedTensors;
+
+    MixedTensorMap mixed() const {
+        MixedTensorMap result;
+        for (const auto& [name, tensor] : tensors) result.emplace(name, tensor);
+        for (const auto& [name, tensor] : raggedTensors) result.emplace(name, tensor);
+        return result;
+    }
 };
 
 struct CustomLayerTensorSpec {
@@ -94,7 +104,7 @@ class CustomLayerSpecContext {
    public:
     explicit CustomLayerSpecContext(const OrderedApiInputs& inputs) {
         for (const std::string& name : inputs.names) {
-            if (inputs.ragged) {
+            if (inputs.raggedTensors.contains(name)) {
                 const RaggedTensor& tensor = inputs.raggedTensors.at(name);
                 inputSpecs.emplace(name, CustomLayerTensorSpec{tensor.getTrailingDimensions(), tensor.getValuesDataType()});
             } else {
@@ -120,8 +130,6 @@ class CustomLayerSpecContext {
 OrderedApiInputs apiInputsFromPythonDict(nb::dict mapping, const std::string& what) {
     OrderedApiInputs result;
     result.names.reserve(mapping.size());
-    std::optional<bool> raggedKind;
-
     for (auto item : mapping) {
         std::string name = pybind::castOrTypeError<std::string>(item.first, "CustomLayer " + what + " key", "str", false);
         if (std::find(result.names.begin(), result.names.end(), name) != result.names.end()) {
@@ -134,12 +142,6 @@ OrderedApiInputs apiInputsFromPythonDict(nb::dict mapping, const std::string& wh
             pybind::raiseCastTypeError(
                 "CustomLayer " + what + " value", "thor.Tensor or thor.RaggedTensor", item.second);
         }
-        if (!raggedKind.has_value()) {
-            raggedKind = isRagged;
-        } else if (raggedKind.value() != isRagged) {
-            throw nb::type_error("CustomLayer inputs may not mix thor.Tensor and thor.RaggedTensor values in one interface.");
-        }
-
         result.names.push_back(name);
         if (isRagged) {
             result.raggedTensors.emplace(
@@ -153,7 +155,7 @@ OrderedApiInputs apiInputsFromPythonDict(nb::dict mapping, const std::string& wh
     if (result.names.empty()) {
         throw std::runtime_error("CustomLayer requires at least one " + what + ".");
     }
-    result.ragged = raggedKind.value_or(false);
+    result.ragged = !result.raggedTensors.empty();
     return result;
 }
 
@@ -215,16 +217,11 @@ std::vector<std::string> normalizeOutputNames(nb::object outputNamesObj, const O
     return names;
 }
 
-struct DeclaredOutputInterface {
-    std::optional<TensorMap> dense;
-    std::optional<RaggedTensorMap> ragged;
-};
-
-DeclaredOutputInterface outputInterfaceFromSpecs(nb::object specsObj,
-                                                  const OrderedApiInputs& inputs,
-                                                  const std::vector<std::string>& outputNames) {
+// output_specs(context) as a dict, or nullopt when there are none.
+std::optional<std::unordered_map<std::string, CustomLayerTensorSpec>> outputSpecsFromPython(nb::object specsObj,
+                                                                                         const OrderedApiInputs& inputs) {
     if (specsObj.is_none())
-        return {};
+        return std::nullopt;
 
     nb::object resolved = specsObj;
     if (nb::isinstance<nb::callable>(resolved)) {
@@ -232,23 +229,14 @@ DeclaredOutputInterface outputInterfaceFromSpecs(nb::object specsObj,
         resolved = nb::borrow<nb::callable>(resolved)(nb::cast(context));
     }
     if (resolved.is_none())
-        return {};
+        return std::nullopt;
     if (!nb::isinstance<nb::dict>(resolved)) {
         pybind::raiseCastTypeError("CustomLayer output_specs return value", "dict[str, thor.layers.TensorSpec] or None", resolved);
     }
 
     nb::dict mapping = pybind::castOrTypeError<nb::dict>(
         resolved, "CustomLayer output_specs return value", "dict[str, thor.layers.TensorSpec]", false);
-    std::set<std::string> expected(outputNames.begin(), outputNames.end());
-    std::set<std::string> actual;
-    TensorMap denseOutputs;
-    RaggedTensorMap raggedOutputs;
-    std::optional<RaggedTensor> raggedPartition;
-    if (inputs.ragged) {
-        const RaggedTensor& reference = inputs.raggedTensors.at(inputs.names.front());
-        raggedPartition = reference;
-    }
-
+    std::unordered_map<std::string, CustomLayerTensorSpec> specs;
     for (auto item : mapping) {
         std::string name = pybind::castOrTypeError<std::string>(item.first, "CustomLayer output_specs key", "str", false);
         CustomLayerTensorSpec spec = pybind::castOrTypeError<CustomLayerTensorSpec>(
@@ -259,27 +247,28 @@ DeclaredOutputInterface outputInterfaceFromSpecs(nb::object specsObj,
             if (dimension == 0)
                 throw nb::value_error("CustomLayer TensorSpec.shape dimensions must be greater than zero.");
         }
+        specs.emplace(std::move(name), spec);
+    }
+    return specs;
+}
+
+std::optional<TensorMap> outputInterfaceFromSpecs(nb::object specsObj,
+                                                  const OrderedApiInputs& inputs,
+                                                  const std::vector<std::string>& outputNames) {
+    const auto specs = outputSpecsFromPython(std::move(specsObj), inputs);
+    if (!specs.has_value())
+        return std::nullopt;
+    std::set<std::string> expected(outputNames.begin(), outputNames.end());
+    std::set<std::string> actual;
+    TensorMap outputs;
+    for (const auto& [name, spec] : specs.value()) {
         actual.insert(name);
-        if (inputs.ragged) {
-            std::vector<uint64_t> valuesShape;
-            valuesShape.reserve(spec.shape.size() + 1);
-            valuesShape.push_back(raggedPartition->getMaxValuesPerRow());
-            valuesShape.insert(valuesShape.end(), spec.shape.begin(), spec.shape.end());
-            raggedOutputs.emplace(name, raggedPartition->withValues(Tensor(spec.dtype, valuesShape)));
-        } else {
-            denseOutputs.emplace(name, Tensor(spec.dtype, spec.shape));
-        }
+        outputs.emplace(name, Tensor(spec.dtype, spec.shape));
     }
     if (actual != expected) {
         throw std::runtime_error("CustomLayer output_specs names must exactly match output_names.");
     }
-
-    DeclaredOutputInterface result;
-    if (inputs.ragged)
-        result.ragged = std::move(raggedOutputs);
-    else
-        result.dense = std::move(denseOutputs);
-    return result;
+    return outputs;
 }
 
 std::vector<std::shared_ptr<ParameterSpecification>> parametersFromPythonObject(nb::object obj) {
@@ -703,6 +692,101 @@ DynamicExpression makeDynamicExpressionFromSelf(nb::handle selfHandle,
         });
 }
 
+
+// What a ragged CustomLayer's build(context) sees: its ragged inputs as thor.physical.RaggedExpression, its dense inputs
+// and parameters as thor.physical.Expression. The build runs at construction, once per probe (RaggedBuildPlan).
+class CustomLayerRaggedBuildContext {
+   public:
+    explicit CustomLayerRaggedBuildContext(RaggedBuildInputs inputs) : buildInputs(std::move(inputs)) {}
+
+    RaggedExpression ragged(const std::string& name) const { return buildInputs.ragged(name); }
+
+    Expression input(const std::string& name, nb::object outputDTypeObj, nb::object computeDTypeObj) const {
+        if (buildInputs.isParameter(name))
+            throw nb::value_error(("'" + name + "' is a parameter; read it with context.param().").c_str());
+        (void)buildInputs.input(name);
+        return Expression::input(name, optionalDType(computeDTypeObj, "compute_dtype"), optionalDType(outputDTypeObj, "output_dtype"));
+    }
+
+    Expression param(const std::string& name, nb::object outputDTypeObj, nb::object computeDTypeObj) const {
+        if (!buildInputs.isParameter(name))
+            throw nb::value_error(("CustomLayer has no parameter named '" + name + "'.").c_str());
+        const DataType dtype = buildInputs.inputDataType(name);
+        return Expression::input(name,
+                                 optionalDType(computeDTypeObj, "compute_dtype").value_or(dtype),
+                                 optionalDType(outputDTypeObj, "output_dtype").value_or(dtype));
+    }
+
+    bool isRagged(const std::string& name) const { return buildInputs.raggedInputs.contains(name); }
+    bool hasInput(const std::string& name) const {
+        return buildInputs.raggedInputs.contains(name) || (buildInputs.denseInputs.contains(name) && !buildInputs.isParameter(name));
+    }
+    bool hasParameter(const std::string& name) const { return buildInputs.isParameter(name); }
+
+   private:
+    static std::optional<DataType> optionalDType(const nb::object& obj, const char* what) {
+        if (obj.is_none()) return std::nullopt;
+        return pybind::castOrTypeError<DataType>(obj, std::string("CustomLayerRaggedBuildContext argument '") + what + "'",
+                                                 "thor.DataType or None", false);
+    }
+
+    RaggedBuildInputs buildInputs;
+};
+
+RaggedBuildFn raggedBuildFromCallable(nb::callable callable, std::shared_ptr<Activation> activation) {
+    auto callableRef = std::make_shared<GilSafePythonObject>(callable);
+    return [callableRef, activation](const RaggedBuildInputs& inputs) {
+        nb::gil_scoped_acquire gil;
+        nb::object result = nb::borrow<nb::callable>(callableRef->get())(nb::cast(CustomLayerRaggedBuildContext(inputs)));
+        if (!nb::isinstance<nb::dict>(result)) {
+            pybind::raiseCastTypeError("Ragged CustomLayer build(context) return value",
+                                       "dict[str, thor.physical.RaggedExpression | thor.physical.Expression]",
+                                       result);
+        }
+        RaggedBuildOutputs outputs;
+        for (auto item : pybind::castOrTypeError<nb::dict>(result, "Ragged CustomLayer build(context) return value", "dict", false)) {
+            std::string name = pybind::castOrTypeError<std::string>(item.first, "Ragged CustomLayer build(context) return dict key", "str", false);
+            if (nb::isinstance<RaggedExpression>(item.second)) {
+                RaggedExpression ragged = nb::cast<RaggedExpression>(item.second);
+                if (activation != nullptr)
+                    ragged = ragged.mapValues([&](const Expression& values) { return activation->toExpression(values); });
+                outputs.emplace(std::move(name), std::move(ragged));
+            } else {
+                Expression dense = pybind::castOrTypeError<Expression>(
+                    item.second,
+                    "Ragged CustomLayer build(context) return dict value",
+                    "thor.physical.RaggedExpression or thor.physical.Expression",
+                    false);
+                if (activation != nullptr) dense = activation->toExpression(dense);
+                outputs.emplace(std::move(name), std::move(dense));
+            }
+        }
+        return outputs;
+    };
+}
+
+// An application's outputs: ragged ones as thor.RaggedTensor, dense ones as thor.Tensor.
+nb::dict raggedExpressionOutputs(const CustomLayer& layer, uint32_t application) {
+    const RaggedTensorMap ragged = layer.getRaggedOutputInterfaceByIndex(application);
+    nb::dict outputs;
+    for (const std::string& name : layer.getOutputNames()) {
+        const auto found = ragged.find(name);
+        outputs[name.c_str()] = found != ragged.end() ? nb::cast(found->second) : nb::cast(layer.getOutput(name, application));
+    }
+    return outputs;
+}
+
+nb::dict raggedExpressionInputs(const CustomLayer& layer, uint32_t application) {
+    nb::dict inputs;
+    for (const auto& [name, input] : layer.getRaggedExpressionInputInterface(application)) {
+        if (std::holds_alternative<RaggedTensor>(input))
+            inputs[name.c_str()] = nb::cast(std::get<RaggedTensor>(input));
+        else
+            inputs[name.c_str()] = nb::cast(std::get<Tensor>(input));
+    }
+    return inputs;
+}
+
 }  // namespace
 
 void bind_custom_layer(nb::module_& layers) {
@@ -741,6 +825,26 @@ void bind_custom_layer(nb::module_& layers) {
     context.def(
         "param", &CustomLayerBuildContext::param, "name"_a, "output_dtype"_a.none() = nb::none(), "compute_dtype"_a.none() = nb::none());
 
+    auto raggedContext = nb::class_<CustomLayerRaggedBuildContext>(layers, "CustomLayerRaggedBuildContext");
+    raggedContext.attr("__module__") = "thor.layers";
+    raggedContext.def("ragged", &CustomLayerRaggedBuildContext::ragged, "name"_a, "A ragged input, as a thor.physical.RaggedExpression.");
+    raggedContext.def("input",
+                      &CustomLayerRaggedBuildContext::input,
+                      "name"_a,
+                      "output_dtype"_a.none() = nb::none(),
+                      "compute_dtype"_a.none() = nb::none(),
+                      "A dense input ([B, ...]), as a thor.physical.Expression.");
+    raggedContext.def("param",
+                      &CustomLayerRaggedBuildContext::param,
+                      "name"_a,
+                      "output_dtype"_a.none() = nb::none(),
+                      "compute_dtype"_a.none() = nb::none(),
+                      "A parameter, as a thor.physical.Expression (its dtype by default).");
+    raggedContext.def("is_ragged", &CustomLayerRaggedBuildContext::isRagged, "name"_a);
+    raggedContext.def("has_input", &CustomLayerRaggedBuildContext::hasInput, "name"_a);
+    raggedContext.def("has_parameter", &CustomLayerRaggedBuildContext::hasParameter, "name"_a);
+    raggedContext.def("has_param", &CustomLayerRaggedBuildContext::hasParameter, "name"_a);
+
     auto custom_layer = nb::class_<CustomLayer, TrainableLayer>(layers, "CustomLayer", nb::is_weak_referenceable());
     custom_layer.attr("__module__") = "thor.layers";
 
@@ -760,6 +864,58 @@ void bind_custom_layer(nb::module_& layers) {
             OrderedApiInputs inputs = normalizeInputs(inputsObj);
             CustomLayer* self = nb::inst_ptr<CustomLayer>(pySelf.ptr());
 
+            if (inputs.ragged) {
+                // A ragged expression: build(context) runs now, at construction, and sees RaggedExpression inputs.
+                if (usesBatchValidity || requiresFullBatch)
+                    throw nb::value_error("A ragged CustomLayer does not take uses_batch_validity or requires_full_batch.");
+                if (!buildObj.is_none() && !nb::isinstance<nb::callable>(buildObj))
+                    pybind::raiseCastTypeError("Ragged CustomLayer build", "callable(context) -> dict", buildObj);
+                nb::object pySelfObj = nb::borrow<nb::object>(pySelf);
+                nb::object buildCallable = buildObj.is_none() ? pySelfObj.attr("build") : buildObj;
+                std::vector<std::shared_ptr<ParameterSpecification>> parameters =
+                    parametersFromPythonObject(parametersObj.is_none() ? pySelfObj.attr("parameters")() : parametersObj);
+
+                nb::object specsObj = outputSpecsObj.is_none() ? pySelfObj.attr("output_specs")(nb::cast(CustomLayerSpecContext(inputs)))
+                                                               : outputSpecsObj;
+                const auto specs = outputSpecsFromPython(specsObj, inputs);
+
+                CustomLayer::Builder builder;
+                builder.network(network)
+                    .raggedExpression(raggedBuildFromCallable(callableFromPythonObject(buildCallable, "build"), activation))
+                    .raggedExpressionInputs(inputs.mixed())
+                    .parameters(parameters);
+                if (!outputNamesObj.is_none()) builder.outputNames(normalizeOutputNames(outputNamesObj, inputs));
+                if (specs.has_value()) {
+                    // output_specs, when given, must agree with what build returns (a ragged output's shape is its
+                    // trailing dimensions).
+                    builder.raggedExpressionCheck([&specs](const CustomLayer& built) {
+                        const RaggedTensorMap raggedOutputs = built.getRaggedOutputInterfaceByIndex(0);
+                        const std::vector<std::string>& builtNames = built.getOutputNames();
+                        if (specs->size() != builtNames.size())
+                            throw std::invalid_argument("Ragged CustomLayer output_specs must name the outputs build(context) returns.");
+                        for (const std::string& name : builtNames) {
+                            const auto spec = specs->find(name);
+                            if (spec == specs->end())
+                                throw std::invalid_argument("Ragged CustomLayer output_specs must name the outputs build(context) returns.");
+                            const auto ragged = raggedOutputs.find(name);
+                            const bool isRagged = ragged != raggedOutputs.end();
+                            const DataType dtype = isRagged ? ragged->second.getValuesDataType() : built.getOutput(name).getDataType();
+                            const std::vector<uint64_t> shape =
+                                isRagged ? ragged->second.getTrailingDimensions() : built.getOutput(name).getDimensions();
+                            if (spec->second.dtype != dtype || spec->second.shape != shape)
+                                throw std::invalid_argument("Ragged CustomLayer output_specs['" + name +
+                                                            "'] disagrees with what build(context) returns (a ragged output's "
+                                                            "shape is its trailing dimensions).");
+                        }
+                    });
+                }
+                if (optimizer != nullptr) builder.optimizer(std::move(optimizer));
+                CustomLayer built = builder.build();
+                new (self) CustomLayer(std::move(built));
+                nb::inst_mark_ready(pySelf);
+                return;
+            }
+
             std::vector<std::string> outputNames = normalizeOutputNames(outputNamesObj, inputs);
 
             nb::object pySelfObj;
@@ -771,8 +927,7 @@ void bind_custom_layer(nb::module_& layers) {
             if (resolvedOutputSpecs.is_none() && pySelfObj.is_valid()) {
                 resolvedOutputSpecs = pySelfObj.attr("output_specs")(nb::cast(CustomLayerSpecContext(inputs)));
             }
-            DeclaredOutputInterface declaredOutputInterface =
-                outputInterfaceFromSpecs(resolvedOutputSpecs, inputs, outputNames);
+            std::optional<TensorMap> declaredOutputInterface = outputInterfaceFromSpecs(resolvedOutputSpecs, inputs, outputNames);
 
             std::vector<std::shared_ptr<ParameterSpecification>> parameters;
             if (parametersObj.is_none()) {
@@ -828,15 +983,9 @@ void bind_custom_layer(nb::module_& layers) {
                 .inputNames(inputs.names)
                 .outputNames(outputNames)
                 .parameters(parameters);
-            if (inputs.ragged)
-                builder.inputInterface(inputs.raggedTensors);
-            else
-                builder.inputInterface(inputs.tensors);
-
-            if (declaredOutputInterface.ragged.has_value())
-                builder.outputInterface(declaredOutputInterface.ragged.value());
-            else if (declaredOutputInterface.dense.has_value())
-                builder.outputInterface(declaredOutputInterface.dense.value());
+            builder.inputInterface(inputs.tensors);
+            if (declaredOutputInterface.has_value())
+                builder.outputInterface(declaredOutputInterface.value());
 
             if (optimizer != nullptr) {
                 builder.optimizer(std::move(optimizer));
@@ -885,7 +1034,11 @@ strided_view are materialized generically into the layer's dense public output t
 Convenience forms:
 - inputs=<thor.Tensor or thor.RaggedTensor> defaults to {"feature_input": tensor}
 - output_names omitted defaults to ["feature_output"]
-- ragged inputs produce partition-preserving thor.RaggedTensor outputs; all named ragged inputs must share one logical row partition
+- with any thor.RaggedTensor input the layer is a ragged expression: build(context) runs at construction and gets a
+  CustomLayerRaggedBuildContext; context.ragged(name) is a thor.physical.RaggedExpression (inputs may sit on different
+  row partitions), context.input/param are dense. It returns dict[str, RaggedExpression | Expression]: a RaggedExpression
+  output is a thor.RaggedTensor on its inputs' partition, an Expression output a dense thor.Tensor. output_names and
+  output_specs are optional and, when given, must agree with what build returns.
 - activation=<thor.activations.Activation> stitches that activation onto each returned expression before compilation
 - uses_batch_validity=True declares runtime batch-validity use; Thor currently exposes it as
   ``thor.BATCH_VALIDITY_MASK_NAME`` through ``context.input(...)``
@@ -909,7 +1062,7 @@ Convenience forms:
         "get_input_interface",
         [](const CustomLayer& self, uint32_t interfaceIndex) -> nb::object {
             if (self.getUseRagged())
-                return nb::cast(self.getRaggedInputInterface(interfaceIndex));
+                return raggedExpressionInputs(self, interfaceIndex);
             return nb::cast(self.getInputInterface(interfaceIndex));
         },
         "interface_index"_a = 0);
@@ -918,9 +1071,10 @@ Convenience forms:
         [](const CustomLayer& self, nb::object inputsObj) -> nb::object {
             OrderedApiInputs inputs = normalizeInputs(inputsObj);
             if (self.getUseRagged()) {
-                if (!inputs.ragged)
-                    throw nb::type_error("Ragged CustomLayer get_output_interface requires RaggedTensor inputs.");
-                return nb::cast(self.getRaggedOutputInterface(inputs.raggedTensors));
+                const std::optional<uint32_t> application = self.getRaggedExpressionApplication(inputs.mixed());
+                if (!application.has_value())
+                    throw std::runtime_error("Ragged CustomLayer get_output_interface: these inputs are not one of the layer's applications.");
+                return raggedExpressionOutputs(self, application.value());
             }
             if (inputs.ragged)
                 throw nb::type_error("Dense CustomLayer get_output_interface requires Tensor inputs.");
@@ -931,7 +1085,7 @@ Convenience forms:
         "get_output_interface_by_index",
         [](const CustomLayer& self, uint32_t interfaceIndex) -> nb::object {
             if (self.getUseRagged())
-                return nb::cast(self.getRaggedOutputInterfaceByIndex(interfaceIndex));
+                return raggedExpressionOutputs(self, interfaceIndex);
             return nb::cast(self.getOutputInterfaceByIndex(interfaceIndex));
         },
         "interface_index"_a = 0);
@@ -939,7 +1093,7 @@ Convenience forms:
         "get_output",
         [](const CustomLayer& self, const std::string& name, uint32_t interfaceIndex) -> nb::object {
             if (self.getUseRagged())
-                return nb::cast(self.getRaggedOutput(name, interfaceIndex));
+                return raggedExpressionOutputs(self, interfaceIndex)[name.c_str()];
             return nb::cast(self.getOutput(name, interfaceIndex));
         },
         "name"_a,
@@ -948,7 +1102,7 @@ Convenience forms:
         "__getitem__",
         [](const CustomLayer& self, const std::string& name) -> nb::object {
             if (self.getUseRagged())
-                return nb::cast(self.getRaggedOutput(name));
+                return raggedExpressionOutputs(self, 0)[name.c_str()];
             return nb::cast(self.getOutput(name));
         },
         "name"_a);
@@ -956,7 +1110,7 @@ Convenience forms:
         "outputs",
         [](const CustomLayer& self) -> nb::object {
             if (self.getUseRagged())
-                return nb::cast(self.getRaggedOutputInterfaceByIndex(0));
+                return raggedExpressionOutputs(self, 0);
             return nb::cast(self.getOutputInterfaceByIndex(0));
         });
     custom_layer.def("get_input_names", &CustomLayer::getInputNames);

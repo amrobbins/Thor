@@ -90,13 +90,10 @@ class Optimizer {
     // ---- The dtype the optimizer stores its per-weight state in (moments, velocities, accumulators) ----
     //
     // FP32, BF16, or nullopt for "by the weights" (BF16 for weights of 16 bits or fewer: FP16, BF16, FP8; FP32
-    // otherwise), set through each optimizer's Builder::stateDataType. isStateDataTypeWeightsDataType(): SGD's
-    // choice, the weights' own dtype (getStateDataType() is then nullopt). BF16 state is rounded
-    // stochastically (see Utilities/Expression/StochasticRound.h; Thor's stochastic-rounding setting can turn it off,
+    // otherwise), set through each optimizer's Builder::stateDataType. BF16 state is rounded stochastically (see Utilities/Expression/StochasticRound.h; Thor's stochastic-rounding setting can turn it off,
     // Utilities/Common/RoundingSetting.h); the update is computed in FP32 from the state
     // before it is rounded. Saved in the json ("state_dtype", and the next rounding seed's number, "state_round_step").
     [[nodiscard]] std::optional<DataType> getStateDataType() const { return stateDataType_; }
-    [[nodiscard]] bool isStateDataTypeWeightsDataType() const { return stateDataTypeIsWeightsDataType_; }
 
     // How a json names a state dtype ("fp32", "bf16", "fp16", "fp8_e4m3", "fp8_e5m2"), and back (throws for others).
     [[nodiscard]] static std::string stateDataTypeName(DataType dataType);
@@ -107,15 +104,11 @@ class Optimizer {
     Optimizer();
     Optimizer(uint64_t originalId);
 
-    // The state dtype choices that are not a fixed dtype: by the weights, or the weights' own dtype.
-    enum class StateDataTypeChoice { ByWeights, WeightsDataType };
-
     // FP32, BF16 or nullopt (by the weights); anything else throws std::invalid_argument.
     void setStateDataTypeOption(std::optional<DataType> stateDataType);
-    void setStateDataTypeOption(StateDataTypeChoice choice);
     // The option and the saved rounding step onto a stamped optimizer (step 0 when the state is initialized as new).
     void applyStateStorageOptions(ThorImplementation::Optimizer &physicalOptimizer) const;
-    // "state_dtype" ("fp32", "bf16", "auto" for by the weights, "weights" for the weights' own dtype) and
+    // "state_dtype" ("fp32", "bf16", or "auto" for by the weights) and
     // "state_round_step", into an architecture json.
     void writeStateStorageOptionsJson(nlohmann::json &j) const;
     void readStateStorageOptionsJson(const nlohmann::json &j);
@@ -139,7 +132,6 @@ class Optimizer {
 
    private:
     std::optional<DataType> stateDataType_ = std::nullopt;
-    bool stateDataTypeIsWeightsDataType_ = false;
 
     // State name -> archive file, until the first stamp reads them (the archive's files may not last longer).
     std::shared_ptr<thor_file::TarReader> savedStateArchiveReader;

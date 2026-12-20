@@ -1,7 +1,7 @@
 #include "Utilities/Expression/ConvolutionStage.h"
 #include "Utilities/Expression/CudnnFusedConv1dProbe.h"
 
-#include <cudnn_frontend.h>
+#include "Utilities/Common/CudnnFrontendInclude.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -1413,6 +1413,133 @@ static void executeFrontendConvolutionGraph(const BuiltConvolution& built,
     launch.graph->launch(run_stream);
 }
 
+// One convolution pass as a cuDNN Frontend graph: the forward, backward-data and backward-filter builds differ only in
+// which tensors are the graph's two operands and its output, and in the graph node.
+//   forward:          lhs x, rhs w,  out y  (conv_fprop(x, w))
+//   backward-data:    lhs w, rhs dy, out dx (conv_dgrad(dy, w))
+//   backward-filter:  lhs x, rhs dy, out dw (conv_wgrad(dy, x))
+struct FrontendConvolutionPass {
+    ConvolutionKernelValidationKind kind;
+    bool is_3d;
+    uint64_t groups;
+    const ConvolutionSpatial2d& spatial_2d;
+    const ConvolutionSpatial3d& spatial_3d;
+    DataType compute_dtype;
+    DataType output_dtype;
+    const Tensor& lhs;
+    DataType lhs_dtype;
+    const Tensor& rhs;
+    DataType rhs_dtype;
+    const Tensor& out;
+};
+
+static std::shared_ptr<BuiltConvolution> buildFrontendConvolutionPass(const FrontendConvolutionPass& pass, const Stream& stream) {
+    using Kind = ConvolutionKernelValidationKind;
+    const bool is_3d = pass.is_3d;
+    if (is_3d) {
+        validateConv3dSpatial(pass.spatial_3d);
+    }
+    const auto strides = is_3d ? convolutionFrontendStrides(pass.spatial_3d) : convolutionFrontendStrides(pass.spatial_2d);
+    const auto dilations = is_3d ? convolutionFrontendDilations(pass.spatial_3d) : convolutionFrontendDilations(pass.spatial_2d);
+    const auto pre_padding = is_3d ? convolutionFrontendPrePadding(pass.spatial_3d) : convolutionFrontendPrePadding(pass.spatial_2d);
+    const auto post_padding = is_3d ? convolutionFrontendPostPadding(pass.spatial_3d) : convolutionFrontendPostPadding(pass.spatial_2d);
+    const fe::DataType_t compute_dtype = toFrontendDataType(pass.compute_dtype);
+
+    const std::string prefix = is_3d ? "conv3d" : "conv2d";
+    struct PassNames {
+        int64_t lhs_uid, rhs_uid, out_uid;
+        const char *lhs, *rhs, *out, *node, *op;
+    };
+    const PassNames names = [&]() -> PassNames {
+        switch (pass.kind) {
+            case Kind::Forward:
+                return {CUDNN_FRONTEND_CONV_X_UID, CUDNN_FRONTEND_CONV_W_UID, CUDNN_FRONTEND_CONV_Y_UID,
+                        "_x", "_w", "_y", "_fprop", is_3d ? "CONV3D forward" : "CONV2D forward"};
+            case Kind::BackwardData:
+                return {CUDNN_FRONTEND_CONV_W_UID, CUDNN_FRONTEND_CONV_Y_UID, CUDNN_FRONTEND_CONV_X_UID,
+                        "_bwd_data_w", "_bwd_data_dy", "_bwd_data_dx", "_dgrad",
+                        is_3d ? "CONV3D backward-data" : "CONV2D backward-data"};
+            case Kind::BackwardFilter:
+                return {CUDNN_FRONTEND_CONV_X_UID, CUDNN_FRONTEND_CONV_Y_UID, CUDNN_FRONTEND_CONV_W_UID,
+                        "_bwd_filter_x", "_bwd_filter_dy", "_bwd_filter_dw", "_wgrad",
+                        is_3d ? "CONV3D backward-filter" : "CONV2D backward-filter"};
+        }
+        throw std::runtime_error("Unknown convolution pass kind.");
+    }();
+
+    const auto graph_factory = [&]() {
+        auto graph = std::make_shared<fe::graph::Graph>();
+        graph->set_io_data_type(toFrontendDataType(pass.output_dtype))
+            .set_intermediate_data_type(compute_dtype)
+            .set_compute_data_type(compute_dtype);
+
+        auto lhs = createFrontendConvolutionTensor(graph, prefix + names.lhs, names.lhs_uid, pass.lhs.getDimensions(), pass.lhs_dtype);
+        auto rhs = createFrontendConvolutionTensor(graph, prefix + names.rhs, names.rhs_uid, pass.rhs.getDimensions(), pass.rhs_dtype);
+        const auto configure = [&](auto attrs) {
+            attrs.set_name("thor_expr_" + prefix + names.node)
+                .set_stride(strides)
+                .set_dilation(dilations)
+                .set_compute_data_type(compute_dtype)
+                .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
+            attrs.set_pre_padding(pre_padding);
+            attrs.set_post_padding(post_padding);
+            return attrs;
+        };
+        std::shared_ptr<fe::graph::Tensor_attributes> out;
+        switch (pass.kind) {
+            case Kind::Forward:
+                out = graph->conv_fprop(lhs, rhs, configure(fe::graph::Conv_fprop_attributes()));
+                break;
+            case Kind::BackwardData:
+                out = graph->conv_dgrad(rhs, lhs, configure(fe::graph::Conv_dgrad_attributes()));
+                break;
+            case Kind::BackwardFilter:
+                out = graph->conv_wgrad(rhs, lhs, configure(fe::graph::Conv_wgrad_attributes()));
+                break;
+        }
+        setFrontendConvolutionOutputTensor(out, prefix + names.out, names.out_uid, pass.out.getDimensions(), pass.output_dtype);
+        return graph;
+    };
+
+    const std::vector<FrontendConvolutionAutotuneBinding> autotune_bindings = {
+        {names.lhs_uid, pass.lhs, true}, {names.rhs_uid, pass.rhs, true}, {names.out_uid, pass.out, true}};
+
+    FrontendConvolutionCorrectnessValidation correctness_validation;
+    correctness_validation.lhs_uid = names.lhs_uid;
+    correctness_validation.rhs_uid = names.rhs_uid;
+    correctness_validation.output_uid = names.out_uid;
+    ConvolutionKernelValidationSpec& spec = correctness_validation.spec;
+    spec.kind = pass.kind;
+    spec.is_3d = is_3d;
+    spec.groups = pass.groups;
+    spec.stride_d = is_3d ? pass.spatial_3d.stride_d : 1;
+    spec.stride_h = is_3d ? pass.spatial_3d.stride_h : pass.spatial_2d.stride_h;
+    spec.stride_w = is_3d ? pass.spatial_3d.stride_w : pass.spatial_2d.stride_w;
+    spec.pre_padding_d = is_3d ? pass.spatial_3d.pre_padding_d : 0;
+    spec.pre_padding_h = is_3d ? pass.spatial_3d.pre_padding_h : pass.spatial_2d.pre_padding_h;
+    spec.pre_padding_w = is_3d ? pass.spatial_3d.pre_padding_w : pass.spatial_2d.pre_padding_w;
+    spec.dilation_d = is_3d ? pass.spatial_3d.dilation_d : 1;
+    spec.dilation_h = is_3d ? pass.spatial_3d.dilation_h : pass.spatial_2d.dilation_h;
+    spec.dilation_w = is_3d ? pass.spatial_3d.dilation_w : pass.spatial_2d.dilation_w;
+    spec.compute_dtype = pass.compute_dtype;
+
+    const std::string selection_cache_key = frontendConvolutionSelectionCacheKey(
+        stream, pass.kind, is_3d, pass.groups, pass.compute_dtype, strides, dilations, pre_padding, post_padding, autotune_bindings);
+    auto built = std::make_shared<BuiltConvolution>();
+    prepareFrontendConvolutionExecutable(*built,
+                                         stream,
+                                         selection_cache_key,
+                                         autotune_bindings,
+                                         pass.kind == Kind::Forward ? pass.lhs.getPlacement() : pass.out.getPlacement(),
+                                         names.op,
+                                         graph_factory,
+                                         pass.compute_dtype,
+                                         pass.lhs_dtype,
+                                         pass.rhs_dtype,
+                                         correctness_validation);
+    return built;
+}
+
 std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolution(const std::shared_ptr<CompiledConvolution>& compiled_convolution,
                                                                     const Tensor& input,
                                                                     const Tensor& filter,
@@ -1436,95 +1563,19 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolution(const std::s
         throw std::runtime_error("buildConvolution received invalid grouped convolution channel geometry.");
     }
 
-    auto built = std::make_shared<BuiltConvolution>();
-    const char* prefix = is_3d ? "conv3d" : "conv2d";
-    if (is_3d) {
-        validateConv3dSpatial(compiled_convolution->spatial_3d);
-    }
-    const auto strides = is_3d ? convolutionFrontendStrides(compiled_convolution->spatial_3d)
-                               : convolutionFrontendStrides(compiled_convolution->spatial_2d);
-    const auto dilations = is_3d ? convolutionFrontendDilations(compiled_convolution->spatial_3d)
-                                 : convolutionFrontendDilations(compiled_convolution->spatial_2d);
-    const auto pre_padding = is_3d ? convolutionFrontendPrePadding(compiled_convolution->spatial_3d)
-                                   : convolutionFrontendPrePadding(compiled_convolution->spatial_2d);
-    const auto post_padding = is_3d ? convolutionFrontendPostPadding(compiled_convolution->spatial_3d)
-                                    : convolutionFrontendPostPadding(compiled_convolution->spatial_2d);
-
-    const auto graph_factory = [&]() {
-        auto graph = std::make_shared<fe::graph::Graph>();
-        graph->set_io_data_type(toFrontendDataType(compiled_convolution->output_dtype))
-            .set_intermediate_data_type(toFrontendDataType(compiled_convolution->compute_dtype))
-            .set_compute_data_type(toFrontendDataType(compiled_convolution->compute_dtype));
-
-        auto x = createFrontendConvolutionTensor(graph,
-                                                 std::string(prefix) + "_x",
-                                                 CUDNN_FRONTEND_CONV_X_UID,
-                                                 input.getDimensions(),
-                                                 compiled_convolution->input_dtype);
-        auto w = createFrontendConvolutionTensor(graph,
-                                                 std::string(prefix) + "_w",
-                                                 CUDNN_FRONTEND_CONV_W_UID,
-                                                 filter.getDimensions(),
-                                                 compiled_convolution->filter_dtype);
-
-        auto conv_attrs = fe::graph::Conv_fprop_attributes()
-                              .set_name(std::string("thor_expr_") + prefix + "_fprop")
-                              .set_stride(strides)
-                              .set_dilation(dilations)
-                              .set_compute_data_type(toFrontendDataType(compiled_convolution->compute_dtype))
-                              .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
-        conv_attrs.set_pre_padding(pre_padding);
-        conv_attrs.set_post_padding(post_padding);
-
-        auto y = graph->conv_fprop(x, w, conv_attrs);
-        setFrontendConvolutionOutputTensor(
-            y, std::string(prefix) + "_y", CUDNN_FRONTEND_CONV_Y_UID, output.getDimensions(), compiled_convolution->output_dtype);
-        return graph;
-    };
-
-    std::vector<FrontendConvolutionAutotuneBinding> autotune_bindings = {
-        {CUDNN_FRONTEND_CONV_X_UID, input, true}, {CUDNN_FRONTEND_CONV_W_UID, filter, true}, {CUDNN_FRONTEND_CONV_Y_UID, output, true}};
-    FrontendConvolutionCorrectnessValidation correctness_validation;
-    correctness_validation.lhs_uid = CUDNN_FRONTEND_CONV_X_UID;
-    correctness_validation.rhs_uid = CUDNN_FRONTEND_CONV_W_UID;
-    correctness_validation.output_uid = CUDNN_FRONTEND_CONV_Y_UID;
-    correctness_validation.spec.kind = ConvolutionKernelValidationKind::Forward;
-    correctness_validation.spec.is_3d = is_3d;
-    correctness_validation.spec.groups = groups;
-    correctness_validation.spec.stride_d = is_3d ? compiled_convolution->spatial_3d.stride_d : 1;
-    correctness_validation.spec.stride_h = is_3d ? compiled_convolution->spatial_3d.stride_h : compiled_convolution->spatial_2d.stride_h;
-    correctness_validation.spec.stride_w = is_3d ? compiled_convolution->spatial_3d.stride_w : compiled_convolution->spatial_2d.stride_w;
-    correctness_validation.spec.pre_padding_d = is_3d ? compiled_convolution->spatial_3d.pre_padding_d : 0;
-    correctness_validation.spec.pre_padding_h = is_3d ? compiled_convolution->spatial_3d.pre_padding_h : compiled_convolution->spatial_2d.pre_padding_h;
-    correctness_validation.spec.pre_padding_w = is_3d ? compiled_convolution->spatial_3d.pre_padding_w : compiled_convolution->spatial_2d.pre_padding_w;
-    correctness_validation.spec.dilation_d = is_3d ? compiled_convolution->spatial_3d.dilation_d : 1;
-    correctness_validation.spec.dilation_h =
-        is_3d ? compiled_convolution->spatial_3d.dilation_h : compiled_convolution->spatial_2d.dilation_h;
-    correctness_validation.spec.dilation_w =
-        is_3d ? compiled_convolution->spatial_3d.dilation_w : compiled_convolution->spatial_2d.dilation_w;
-    correctness_validation.spec.compute_dtype = compiled_convolution->compute_dtype;
-    const std::string selection_cache_key = frontendConvolutionSelectionCacheKey(stream,
-                                                                                  ConvolutionKernelValidationKind::Forward,
-                                                                                  is_3d,
-                                                                                  groups,
-                                                                                  compiled_convolution->compute_dtype,
-                                                                                  strides,
-                                                                                  dilations,
-                                                                                  pre_padding,
-                                                                                  post_padding,
-                                                                                  autotune_bindings);
-    prepareFrontendConvolutionExecutable(*built,
-                                         stream,
-                                         selection_cache_key,
-                                         autotune_bindings,
-                                         input.getPlacement(),
-                                         is_3d ? "CONV3D forward" : "CONV2D forward",
-                                         graph_factory,
-                                         compiled_convolution->compute_dtype,
-                                         compiled_convolution->input_dtype,
-                                         compiled_convolution->filter_dtype,
-                                         correctness_validation);
-    return built;
+    return buildFrontendConvolutionPass({.kind = ConvolutionKernelValidationKind::Forward,
+                                         .is_3d = is_3d,
+                                         .groups = groups,
+                                         .spatial_2d = compiled_convolution->spatial_2d,
+                                         .spatial_3d = compiled_convolution->spatial_3d,
+                                         .compute_dtype = compiled_convolution->compute_dtype,
+                                         .output_dtype = compiled_convolution->output_dtype,
+                                         .lhs = input,
+                                         .lhs_dtype = compiled_convolution->input_dtype,
+                                         .rhs = filter,
+                                         .rhs_dtype = compiled_convolution->filter_dtype,
+                                         .out = output},
+                                        stream);
 }
 
 std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolutionBackward(
@@ -1569,188 +1620,21 @@ std::shared_ptr<BuiltConvolution> StampedEquation::buildConvolutionBackward(
         throw std::runtime_error("buildConvolutionBackward received invalid grouped wgrad channel geometry.");
     }
 
-    auto built = std::make_shared<BuiltConvolution>();
-    const char* prefix = is_3d ? "conv3d" : "conv2d";
-    if (is_3d) {
-        validateConv3dSpatial(compiled_convolution_backward->spatial_3d);
-    }
-    const auto strides = is_3d ? convolutionFrontendStrides(compiled_convolution_backward->spatial_3d)
-                               : convolutionFrontendStrides(compiled_convolution_backward->spatial_2d);
-    const auto dilations = is_3d ? convolutionFrontendDilations(compiled_convolution_backward->spatial_3d)
-                                 : convolutionFrontendDilations(compiled_convolution_backward->spatial_2d);
-    const auto pre_padding = is_3d ? convolutionFrontendPrePadding(compiled_convolution_backward->spatial_3d)
-                                   : convolutionFrontendPrePadding(compiled_convolution_backward->spatial_2d);
-    const auto post_padding = is_3d ? convolutionFrontendPostPadding(compiled_convolution_backward->spatial_3d)
-                                    : convolutionFrontendPostPadding(compiled_convolution_backward->spatial_2d);
-    const fe::DataType_t compute_dtype = toFrontendDataType(compiled_convolution_backward->compute_dtype);
-
-    if (is_backward_data) {
-        const auto graph_factory = [&]() {
-            auto graph = std::make_shared<fe::graph::Graph>();
-            graph->set_io_data_type(toFrontendDataType(compiled_convolution_backward->output_dtype))
-                .set_intermediate_data_type(toFrontendDataType(compiled_convolution_backward->compute_dtype))
-                .set_compute_data_type(toFrontendDataType(compiled_convolution_backward->compute_dtype));
-
-            auto w = createFrontendConvolutionTensor(graph,
-                                                     std::string(prefix) + "_bwd_data_w",
-                                                     CUDNN_FRONTEND_CONV_W_UID,
-                                                     input.getDimensions(),
-                                                     compiled_convolution_backward->input_dtype);
-            auto dy = createFrontendConvolutionTensor(graph,
-                                                      std::string(prefix) + "_bwd_data_dy",
-                                                      CUDNN_FRONTEND_CONV_Y_UID,
-                                                      grad_output.getDimensions(),
-                                                      compiled_convolution_backward->grad_output_dtype);
-            auto conv_attrs = fe::graph::Conv_dgrad_attributes()
-                                  .set_name(std::string("thor_expr_") + prefix + "_dgrad")
-                                  .set_stride(strides)
-                                  .set_dilation(dilations)
-                                  .set_compute_data_type(compute_dtype)
-                                  .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
-            conv_attrs.set_pre_padding(pre_padding);
-            conv_attrs.set_post_padding(post_padding);
-
-            auto dx = graph->conv_dgrad(dy, w, conv_attrs);
-            setFrontendConvolutionOutputTensor(dx,
-                                               std::string(prefix) + "_bwd_data_dx",
-                                               CUDNN_FRONTEND_CONV_X_UID,
-                                               output.getDimensions(),
-                                               compiled_convolution_backward->output_dtype);
-            return graph;
-        };
-
-        std::vector<FrontendConvolutionAutotuneBinding> autotune_bindings = {{CUDNN_FRONTEND_CONV_W_UID, input, true},
-                                                                             {CUDNN_FRONTEND_CONV_Y_UID, grad_output, true},
-                                                                             {CUDNN_FRONTEND_CONV_X_UID, output, true}};
-        FrontendConvolutionCorrectnessValidation correctness_validation;
-        correctness_validation.lhs_uid = CUDNN_FRONTEND_CONV_W_UID;
-        correctness_validation.rhs_uid = CUDNN_FRONTEND_CONV_Y_UID;
-        correctness_validation.output_uid = CUDNN_FRONTEND_CONV_X_UID;
-        correctness_validation.spec.kind = ConvolutionKernelValidationKind::BackwardData;
-        correctness_validation.spec.is_3d = is_3d;
-        correctness_validation.spec.groups = groups;
-        correctness_validation.spec.stride_d = is_3d ? compiled_convolution_backward->spatial_3d.stride_d : 1;
-        correctness_validation.spec.stride_h =
-            is_3d ? compiled_convolution_backward->spatial_3d.stride_h : compiled_convolution_backward->spatial_2d.stride_h;
-        correctness_validation.spec.stride_w =
-            is_3d ? compiled_convolution_backward->spatial_3d.stride_w : compiled_convolution_backward->spatial_2d.stride_w;
-        correctness_validation.spec.pre_padding_d = is_3d ? compiled_convolution_backward->spatial_3d.pre_padding_d : 0;
-        correctness_validation.spec.pre_padding_h =
-            is_3d ? compiled_convolution_backward->spatial_3d.pre_padding_h : compiled_convolution_backward->spatial_2d.pre_padding_h;
-        correctness_validation.spec.pre_padding_w =
-            is_3d ? compiled_convolution_backward->spatial_3d.pre_padding_w : compiled_convolution_backward->spatial_2d.pre_padding_w;
-        correctness_validation.spec.dilation_d = is_3d ? compiled_convolution_backward->spatial_3d.dilation_d : 1;
-        correctness_validation.spec.dilation_h =
-            is_3d ? compiled_convolution_backward->spatial_3d.dilation_h : compiled_convolution_backward->spatial_2d.dilation_h;
-        correctness_validation.spec.dilation_w =
-            is_3d ? compiled_convolution_backward->spatial_3d.dilation_w : compiled_convolution_backward->spatial_2d.dilation_w;
-        correctness_validation.spec.compute_dtype = compiled_convolution_backward->compute_dtype;
-        const std::string selection_cache_key = frontendConvolutionSelectionCacheKey(stream,
-                                                                                      ConvolutionKernelValidationKind::BackwardData,
-                                                                                      is_3d,
-                                                                                      groups,
-                                                                                      compiled_convolution_backward->compute_dtype,
-                                                                                      strides,
-                                                                                      dilations,
-                                                                                      pre_padding,
-                                                                                      post_padding,
-                                                                                      autotune_bindings);
-        prepareFrontendConvolutionExecutable(*built,
-                                             stream,
-                                             selection_cache_key,
-                                             autotune_bindings,
-                                             output.getPlacement(),
-                                             is_3d ? "CONV3D backward-data" : "CONV2D backward-data",
-                                             graph_factory,
-                                             compiled_convolution_backward->compute_dtype,
-                                             compiled_convolution_backward->input_dtype,
-                                             compiled_convolution_backward->grad_output_dtype,
-                                             correctness_validation);
-        return built;
-    }
-
-    const auto graph_factory = [&]() {
-        auto graph = std::make_shared<fe::graph::Graph>();
-        graph->set_io_data_type(toFrontendDataType(compiled_convolution_backward->output_dtype))
-            .set_intermediate_data_type(toFrontendDataType(compiled_convolution_backward->compute_dtype))
-            .set_compute_data_type(toFrontendDataType(compiled_convolution_backward->compute_dtype));
-
-        auto x = createFrontendConvolutionTensor(graph,
-                                                 std::string(prefix) + "_bwd_filter_x",
-                                                 CUDNN_FRONTEND_CONV_X_UID,
-                                                 input.getDimensions(),
-                                                 compiled_convolution_backward->input_dtype);
-        auto dy = createFrontendConvolutionTensor(graph,
-                                                  std::string(prefix) + "_bwd_filter_dy",
-                                                  CUDNN_FRONTEND_CONV_Y_UID,
-                                                  grad_output.getDimensions(),
-                                                  compiled_convolution_backward->grad_output_dtype);
-        auto conv_attrs = fe::graph::Conv_wgrad_attributes()
-                              .set_name(std::string("thor_expr_") + prefix + "_wgrad")
-                              .set_stride(strides)
-                              .set_dilation(dilations)
-                              .set_compute_data_type(compute_dtype)
-                              .set_convolution_mode(fe::ConvolutionMode_t::CROSS_CORRELATION);
-        conv_attrs.set_pre_padding(pre_padding);
-        conv_attrs.set_post_padding(post_padding);
-
-        auto dw = graph->conv_wgrad(dy, x, conv_attrs);
-        setFrontendConvolutionOutputTensor(dw,
-                                           std::string(prefix) + "_bwd_filter_dw",
-                                           CUDNN_FRONTEND_CONV_W_UID,
-                                           output.getDimensions(),
-                                           compiled_convolution_backward->output_dtype);
-        return graph;
-    };
-
-    std::vector<FrontendConvolutionAutotuneBinding> autotune_bindings = {{CUDNN_FRONTEND_CONV_X_UID, input, true},
-                                                                         {CUDNN_FRONTEND_CONV_Y_UID, grad_output, true},
-                                                                         {CUDNN_FRONTEND_CONV_W_UID, output, true}};
-    FrontendConvolutionCorrectnessValidation correctness_validation;
-    correctness_validation.lhs_uid = CUDNN_FRONTEND_CONV_X_UID;
-    correctness_validation.rhs_uid = CUDNN_FRONTEND_CONV_Y_UID;
-    correctness_validation.output_uid = CUDNN_FRONTEND_CONV_W_UID;
-    correctness_validation.spec.kind = ConvolutionKernelValidationKind::BackwardFilter;
-    correctness_validation.spec.is_3d = is_3d;
-    correctness_validation.spec.groups = groups;
-    correctness_validation.spec.stride_d = is_3d ? compiled_convolution_backward->spatial_3d.stride_d : 1;
-    correctness_validation.spec.stride_h =
-        is_3d ? compiled_convolution_backward->spatial_3d.stride_h : compiled_convolution_backward->spatial_2d.stride_h;
-    correctness_validation.spec.stride_w =
-        is_3d ? compiled_convolution_backward->spatial_3d.stride_w : compiled_convolution_backward->spatial_2d.stride_w;
-    correctness_validation.spec.pre_padding_d = is_3d ? compiled_convolution_backward->spatial_3d.pre_padding_d : 0;
-    correctness_validation.spec.pre_padding_h =
-        is_3d ? compiled_convolution_backward->spatial_3d.pre_padding_h : compiled_convolution_backward->spatial_2d.pre_padding_h;
-    correctness_validation.spec.pre_padding_w =
-        is_3d ? compiled_convolution_backward->spatial_3d.pre_padding_w : compiled_convolution_backward->spatial_2d.pre_padding_w;
-    correctness_validation.spec.dilation_d = is_3d ? compiled_convolution_backward->spatial_3d.dilation_d : 1;
-    correctness_validation.spec.dilation_h =
-        is_3d ? compiled_convolution_backward->spatial_3d.dilation_h : compiled_convolution_backward->spatial_2d.dilation_h;
-    correctness_validation.spec.dilation_w =
-        is_3d ? compiled_convolution_backward->spatial_3d.dilation_w : compiled_convolution_backward->spatial_2d.dilation_w;
-    correctness_validation.spec.compute_dtype = compiled_convolution_backward->compute_dtype;
-    const std::string selection_cache_key = frontendConvolutionSelectionCacheKey(stream,
-                                                                                  ConvolutionKernelValidationKind::BackwardFilter,
-                                                                                  is_3d,
-                                                                                  groups,
-                                                                                  compiled_convolution_backward->compute_dtype,
-                                                                                  strides,
-                                                                                  dilations,
-                                                                                  pre_padding,
-                                                                                  post_padding,
-                                                                                  autotune_bindings);
-    prepareFrontendConvolutionExecutable(*built,
-                                         stream,
-                                         selection_cache_key,
-                                         autotune_bindings,
-                                         output.getPlacement(),
-                                         is_3d ? "CONV3D backward-filter" : "CONV2D backward-filter",
-                                         graph_factory,
-                                         compiled_convolution_backward->compute_dtype,
-                                         compiled_convolution_backward->input_dtype,
-                                         compiled_convolution_backward->grad_output_dtype,
-                                         correctness_validation);
-    return built;
+    const auto& compiled = *compiled_convolution_backward;
+    return buildFrontendConvolutionPass({.kind = is_backward_data ? ConvolutionKernelValidationKind::BackwardData
+                                                                  : ConvolutionKernelValidationKind::BackwardFilter,
+                                         .is_3d = is_3d,
+                                         .groups = groups,
+                                         .spatial_2d = compiled.spatial_2d,
+                                         .spatial_3d = compiled.spatial_3d,
+                                         .compute_dtype = compiled.compute_dtype,
+                                         .output_dtype = compiled.output_dtype,
+                                         .lhs = input,
+                                         .lhs_dtype = compiled.input_dtype,
+                                         .rhs = grad_output,
+                                         .rhs_dtype = compiled.grad_output_dtype,
+                                         .out = output},
+                                        stream);
 }
 
 static std::vector<uint64_t> resolveConvolutionOutputDimsFromInputs(const CompiledConvolution& compiled_stage,
@@ -2064,11 +1948,10 @@ void FusedEquation::StampContext::stampConvolutionStage(const CompiledExecutionS
     Tensor filterTensor = runtimeInputTensor(stageInputs[1]);
     const CompiledStageOutput& stageOutput = stage.outputs[0];
     const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-    std::optional<Tensor> preallocated = std::nullopt;
-    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-        preallocated = preallocated_it->second;
-    }
+    // The destination a caller gave for this output, or for a final output that is a reshape of it (a rank-1
+    // convolution's, of this stage's [N, W, 1, K]): the convolution writes it there, in the stage's dims, and nothing
+    // is copied after the stages.
+    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
     std::shared_ptr<StampedConvolution> stampedConvolution =
         equation.stampConvolution(stage.convolution, inputTensor, filterTensor, preallocated, stream);
     Tensor outputTensor = stampedConvolution->getOutputTensor();
@@ -2106,11 +1989,11 @@ void FusedEquation::StampContext::stampConvolutionBackwardStage(const CompiledEx
     Tensor gradOutputTensor = runtimeInputTensor(stageInputs[1]);
     const CompiledStageOutput& stageOutput = stage.outputs[0];
     const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-    std::optional<Tensor> preallocated = std::nullopt;
-    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-        preallocated = preallocated_it->second;
-    }
+    // As the forward stage: a gradient that is a reshape of this stage's result (a rank-1 convolution's dX and dW)
+    // is written into the tensor the caller gave for it. (Through patch 2238 both stages took a destination only by
+    // their own output's name, so a reshaped one was copied into place after the stages, every run: a tenth of a dense
+    // Convolution1d's backward on cuDNN, plans/Thor_Convolution_Performance_Log89 and Log90.)
+    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
     std::shared_ptr<StampedConvolutionBackward> stampedConvolutionBackward =
         equation.stampConvolutionBackward(stage.convolution_backward, inputTensor, gradOutputTensor, preallocated, stream);
     Tensor outputTensor = stampedConvolutionBackward->getOutputTensor();

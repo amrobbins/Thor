@@ -15,6 +15,8 @@
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/RaggedMixConv1d.h"
+#include "Utilities/Expression/RaggedMixConv1dDirect.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
 
@@ -118,6 +120,8 @@ struct CompiledDirectConv1d : public CompiledStagePayload {
     // GEMM on the filter [C_in, R * C_out / groups] and the fold, over chunks of the taps. Not a fold: its local inputs
     // are a convolution's (x, the filter, the bias when it is a tensor, the offsets). input_channels is 0: C_in is
     // x's, known when the stage is stamped. It keeps its pre-activation as a fold does.
+    // What a stamped stage runs it on is decided when it is stamped (RaggedMixConv1dDirect.h): the N-d family's ragged
+    // kernels where they cover its direction, on the same operands, else those GEMMs and folds.
     bool mix = false;
     std::optional<DataType> mix_gemm_compute_dtype;
     // A mixing stage of a backward that holds dW without dX reads no filter, and one that holds dX without dW no x:
@@ -178,25 +182,64 @@ class StampedDirectConv1d final : public StampedStage {
     [[nodiscard]] uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
     [[nodiscard]] Tensor getOutputTensor() const { return output; }
     // A fold that keeps its pre-activation (compiled().keep_preactivation): z [capacity, C_out] in the output dtype,
-    // written by every run with the output. Of it, as of the output, only the active values are written.
+    // written by every run with the output where it is stored (storesPreactivation). Of it, as of the output, only the
+    // active values are written.
     [[nodiscard]] std::optional<Tensor> getPreactivationTensor() const { return preactivation; }
+    // The kept pre-activation is for the stages that read it, and a backward plan linked to this forward's says whether
+    // any of its stages does (StampedExecutionPlan::linkDirectConv1dKeptPreactivationsFrom). Where the plans linked so
+    // far read none of it (a mixing backward on the kernels that sums Z again, RaggedMixConv1dDirect.h), a mixing
+    // stage on the kernels runs the kernels that store y alone: the tensor stays the plan's and is not written.
+    // A plan that reads it, linked before or after, has it stored again for good. Not linked, the stage stores it. The
+    // GEMMs' fold and a fold stage store it under every link (their backwards read it).
+    // The link is also when such a mixing stage's kernels are compiled (prepareKernels): the one kernel it then runs.
+    void linkPreactivationReaders(bool read);
+    [[nodiscard]] bool storesPreactivation() const { return preactivation.has_value() && !preactivation_unread; }
+    // A mixing stage on the kernels that keeps its pre-activation compiles no kernel when it is stamped: the kernels
+    // that store the sums and those that store y alone are not the same, and which it runs is its links' to say
+    // (RaggedMixConv1dDirect.h). This compiles those of the stage as it stands, where they are not compiled yet: at a
+    // link, for a linked plan's stage the link did not reach, and before a stage is captured into a graph. A stage
+    // none of these reached compiles them at its first run. Nothing to do for every other stage.
+    void prepareKernels() const;
     [[nodiscard]] const CompiledDirectConv1d& compiled() const { return *compiled_stage; }
-    // A mixing stage's scratch (the tap planes of one chunk, the running sum and cuBLASLt's workspace), or a ragged
-    // depthwise stage's past 64 taps (its filter by tap): a private buffer until the plan binds it to its stream's shared
-    // scratch. 0 for the other stages.
+    // A mixing stage's scratch (on the GEMMs the tap planes of one chunk, the running sum and cuBLASLt's workspace; on
+    // the kernels the partial sums of a filter taken in parts, where y is not FP32), or a ragged depthwise stage's past
+    // 64 taps (its filter by tap): a private buffer until the plan binds it to its stream's shared scratch. 0 for the
+    // other stages.
     [[nodiscard]] uint64_t scratchBytes() const { return workspace.bytes(); }
     void bindScratchToStream(const Stream& scratch_stream) const override { workspace.bindToStream(scratch_stream); }
-    void privatizeScratchForGraphCapture() const override { workspace.privatize("direct_conv1d_mix_graph_capture"); }
-    // A mixing stage: how a batch of active_values values cuts its taps.
+    // Also the stage's kernels, which a capture must not compile (called outside capture, before it).
+    void privatizeScratchForGraphCapture() const override {
+        workspace.privatize("direct_conv1d_mix_graph_capture");
+        prepareKernels();
+    }
+    // A mixing stage on the GEMMs: how a batch of active_values values cuts its taps.
     [[nodiscard]] std::optional<RaggedMixConv1dBucket> mixBucketFor(uint64_t active_values) const {
         return mix_forward ? std::optional<RaggedMixConv1dBucket>(mix_forward->bucketFor(active_values)) : std::nullopt;
     }
-    // The generated kernel's source (for tests and diagnostics).
+    // A mixing stage that runs on the N-d family's ragged kernels (RaggedMixConv1dDirect.h).
+    [[nodiscard]] bool mixOnDirectKernels() const { return mix_direct_forward != nullptr; }
+    // The generated kernel's source (for tests and diagnostics): a mixing stage's on the kernels is of the kernels it
+    // runs as it stands (storesPreactivation), which this compiles where they are not yet.
     [[nodiscard]] const std::string& kernelSource() const;
     // Ragged stages: from the active values the host state publishes (the first valid_example_count rows when
     // non-zero); std::nullopt for dense stages or before a batch has published its partition.
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalFlopCount(uint64_t valid_example_count = 0) const noexcept override;
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept override;
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        // A mixing stage's says which of its two engines it runs on (RaggedMixConv1dDirect.h).
+        diagnostic.detail = mix_direct_forward ? kRaggedMixOnDirectKernels : mix_forward ? kRaggedMixOnGemms : "direct conv1d";
+        // On the kernels, which kernel: the one the stage runs as it stands, 0 until it is compiled (prepareKernels).
+        if (mix_direct_forward) diagnostic.executable = mix_direct_forward->kernelFunction(storesPreactivation());
+        detail::addStageTensor(diagnostic.reads, "input", input);
+        detail::addStageTensor(diagnostic.reads, "filter", filter);
+        detail::addStageTensor(diagnostic.reads, "bias", bias);
+        detail::addStageTensor(diagnostic.reads, "offsets", offsets);
+        detail::addStageTensor(diagnostic.writes, "output", output);
+        if (storesPreactivation()) detail::addStageTensor(diagnostic.writes, "preactivation", preactivation);
+        return diagnostic;
+    }
 
    private:
     [[nodiscard]] std::optional<uint64_t> publishedActiveValues(uint64_t valid_example_count) const noexcept;
@@ -208,6 +251,8 @@ class StampedDirectConv1d final : public StampedStage {
     std::optional<Tensor> offsets;
     Tensor output;
     std::optional<Tensor> preactivation;
+    bool preactivation_has_reader = false;  // a linked plan reads it
+    bool preactivation_unread = false;      // linked, and no linked plan reads it: not stored
     Stream stream;
     // A dense stage's kernel where denseForwardTakesTheDenseKernel().
     std::shared_ptr<ChannelsLastDirectConv1dForward> dense_forward;
@@ -217,7 +262,9 @@ class StampedDirectConv1d final : public StampedStage {
     std::optional<Tensor> uniform_offsets;  // dense on the ragged kernels: 0, W ... N W
     uint64_t uniform_rows = 0;              // dense: N
     uint64_t uniform_values = 0;            // dense: N * W
-    std::shared_ptr<RaggedMixConv1dForward> mix_forward;  // a mixing stage's
+    // A mixing stage's: one of the two (RaggedMixConv1dDirect.h's rule).
+    std::shared_ptr<RaggedMixConv1dForward> mix_forward;
+    std::shared_ptr<RaggedMixConv1dDirectForward> mix_direct_forward;
     mutable StageScratch workspace;
 };
 
@@ -322,10 +369,35 @@ class StampedDirectConv1dBackward final : public StampedStage {
     // The generated main kernel's source (for tests and diagnostics).
     [[nodiscard]] const std::string& kernelSource() const;
     [[nodiscard]] uint64_t scratchBytes() const { return workspace.bytes(); }
+    // A mixing stage that runs on the N-d family's ragged kernels (RaggedMixConv1dDirect.h).
+    [[nodiscard]] bool mixOnDirectKernels() const { return mix_direct_backward != nullptr; }
+    // A mixing stage's: what its epilogue's derivative is taken at (the forward's output or its kept pre-activation),
+    // and whether a run reads it. On the kernels it is read where they take the derivative from it as stored, and not
+    // where they sum Z again (RaggedMixConv1dDirectBackward::derivativeFromStored); the GEMMs' backward reads it.
+    [[nodiscard]] const std::optional<Tensor>& derivativeAt() const { return derivative_at; }
+    [[nodiscard]] bool readsDerivativeAt() const {
+        return derivative_at.has_value() && (!mix_direct_backward || mix_direct_backward->derivativeFromStored());
+    }
     void bindScratchToStream(const Stream& scratch_stream) const override { workspace.bindToStream(scratch_stream); }
     void privatizeScratchForGraphCapture() const override { workspace.privatize("direct_conv1d_backward_graph_capture"); }
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalFlopCount(uint64_t valid_example_count = 0) const noexcept override;
     [[nodiscard]] std::optional<uint64_t> runtimeLogicalByteCount(uint64_t valid_example_count = 0) const noexcept override;
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        // A mixing stage's says which of its two engines it runs on (RaggedMixConv1dDirect.h).
+        diagnostic.detail = mix_direct_backward ? kRaggedMixOnDirectKernels : mix_backward ? kRaggedMixOnGemms : "direct conv1d backward";
+        detail::addStageTensor(diagnostic.reads, "input", input);
+        detail::addStageTensor(diagnostic.reads, "filter", filter);
+        detail::addStageTensor(diagnostic.reads, "dY", grad_output);
+        detail::addStageTensor(diagnostic.reads, "bias", bias);
+        detail::addStageTensor(diagnostic.reads, "offsets", offsets);
+        if (readsDerivativeAt()) detail::addStageTensor(diagnostic.reads, "derivative_at", derivative_at);
+        detail::addStageTensor(diagnostic.writes, "dX", input_grad);
+        detail::addStageTensor(diagnostic.writes, "dW", filter_grad);
+        detail::addStageTensor(diagnostic.writes, "dB", bias_grad);
+        return diagnostic;
+    }
 
    private:
     [[nodiscard]] std::optional<uint64_t> publishedActiveValues(uint64_t valid_example_count) const noexcept;
@@ -356,7 +428,9 @@ class StampedDirectConv1dBackward final : public StampedStage {
     uint64_t uniform_values = 0;
     std::shared_ptr<RaggedDirectConv1dUnfold> ragged_unfold;  // a fold's
     std::optional<Tensor> derivative_at;                      // a mixing stage's
-    std::shared_ptr<RaggedMixConv1dBackward> mix_backward;    // a mixing stage's
+    // A mixing stage's: one of the two (RaggedMixConv1dDirect.h's rule).
+    std::shared_ptr<RaggedMixConv1dBackward> mix_backward;
+    std::shared_ptr<RaggedMixConv1dDirectBackward> mix_direct_backward;
     uint64_t mix_input_channels = 0;                          // a mixing stage's C_in
     mutable StageScratch workspace;
 };

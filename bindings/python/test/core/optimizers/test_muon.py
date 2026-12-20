@@ -28,7 +28,13 @@ def test_muon_constructs_defaults_with_adamw_fallback():
     assert arch["weight_decay"] == pytest.approx(0.0)
     assert arch["nesterov"] is True
     assert arch["num_iterations"] == 5
+    assert arch["update_scale"] == "original"
+    assert arch["newton_schulz_compute_dtype"] == "bf16"
+    assert arch["fallback_only"] is False
     assert arch["fallback_optimizer"]["optimizer_type"] == "adamw"
+    assert opt.update_scale == "original"
+    assert opt.newton_schulz_compute_dtype == thor.DataType.bf16
+    assert opt.fallback_only is False
 
 
 def test_muon_constructs_custom_params_and_custom_fallback():
@@ -43,7 +49,6 @@ def test_muon_constructs_custom_params_and_custom_fallback():
         coefficient_a=3.0,
         coefficient_b=-4.0,
         coefficient_c=2.0,
-        transpose_tall_matrices=False,
         fallback_optimizer=fallback,
     )
     assert isinstance(opt, thor.optimizers.Muon)
@@ -71,7 +76,7 @@ def test_muon_constructs_custom_params_and_custom_fallback():
     assert weights_json["coefficient_a"] == pytest.approx(3.0)
     assert weights_json["coefficient_b"] == pytest.approx(-4.0)
     assert weights_json["coefficient_c"] == pytest.approx(2.0)
-    assert weights_json["transpose_tall_matrices"] is False
+    assert "transpose_tall_matrices" not in weights_json
     assert weights_json["fallback_optimizer"]["optimizer_type"] == "sgd"
     assert weights_json["fallback_optimizer"]["initial_learning_rate"] == pytest.approx(0.04)
 
@@ -87,6 +92,10 @@ def test_muon_rejects_invalid_params():
         thor.optimizers.Muon(weight_decay=-1.0)
     with pytest.raises(ValueError, match=r"num_iterations must be > 0"):
         thor.optimizers.Muon(num_iterations=0)
+    with pytest.raises(ValueError, match=r"update scale"):
+        thor.optimizers.Muon(update_scale="bogus")
+    with pytest.raises(ValueError, match=r"newton_schulz_compute_dtype"):
+        thor.optimizers.Muon(newton_schulz_compute_dtype=thor.DataType.fp16)
 
 
 def test_muon_rejects_wrong_types_and_kwargs():
@@ -136,3 +145,32 @@ def test_muon_network_save_load_preserves_parameter_override(tmp_path):
     assert weights_json["beta"] == pytest.approx(0.8)
     assert weights_json["fallback_optimizer"]["optimizer_type"] == "adamw"
     assert weights_json["fallback_optimizer"]["alpha"] == pytest.approx(0.002)
+
+
+def test_muon_update_scale_and_compute_dtype_options():
+    opt = thor.optimizers.Muon(alpha=1e-3, update_scale="match_adamw_rms", newton_schulz_compute_dtype=thor.DataType.tf32)
+    assert opt.update_scale == "match_adamw_rms"
+    assert opt.newton_schulz_compute_dtype == thor.DataType.tf32
+
+    n = thor.Network("test_net_muon_scale")
+    input_layer = thor.layers.NetworkInput(n, "input", [4], thor.DataType.fp32)
+    thor.layers.FullyConnected(n, input_layer.get_feature_output(), 3, True, activation=None, weights_optimizer=opt)
+    weights_json = _only_fully_connected_layer(n)["parameters"]["weights"]["optimizer_override"]
+    assert weights_json["update_scale"] == "match_adamw_rms"
+    assert weights_json["newton_schulz_compute_dtype"] == "tf32"
+
+
+def test_muon_as_fallback_only_for_output_head():
+    opt = thor.optimizers.Muon(alpha=0.03)
+    head_opt = opt.as_fallback_only()
+    assert isinstance(head_opt, thor.optimizers.Muon)
+    assert head_opt.fallback_only is True
+    assert opt.fallback_only is False
+    assert thor.optimizers.Muon(fallback_only=True).fallback_only is True
+
+    n = thor.Network("test_net_muon_head")
+    input_layer = thor.layers.NetworkInput(n, "input", [4], thor.DataType.fp32)
+    thor.layers.FullyConnected(n, input_layer.get_feature_output(), 3, True, activation=None, weights_optimizer=head_opt)
+    weights_json = _only_fully_connected_layer(n)["parameters"]["weights"]["optimizer_override"]
+    assert weights_json["fallback_only"] is True
+    assert weights_json["alpha"] == pytest.approx(0.03)

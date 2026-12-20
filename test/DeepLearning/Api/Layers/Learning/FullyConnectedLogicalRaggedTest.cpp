@@ -122,24 +122,24 @@ TEST(FullyConnectedLogicalRagged, SemanticSchemaMemoryAndFixedCompatibility) {
     EXPECT_ANY_THROW((void)fc.getOutputTensorBytes(0));
     const json record=fc.architectureJson();
     ASSERT_EQ(record.at("version"),"1.0.0");
-    for (const char* name : {"ragged_inputs","ragged_outputs"}) {
-        const json& r=record.at(name).at(0);
-        EXPECT_FALSE(r.contains("geometry_mode"));
-        EXPECT_FALSE(r.contains("batch_size"));
-        EXPECT_FALSE(r.contains("max_total_values"));
-        EXPECT_EQ(r.at("offsets").at("dimensions"),(vector<uint64_t>{1}));
-    }
+    // Each tensor once, and the application's row partition once.
+    EXPECT_FALSE(record.contains("ragged_inputs"));
+    EXPECT_FALSE(record.contains("ragged_outputs"));
+    EXPECT_EQ(record.at("row_partitions"),json::array({input.getRowPartitionToken().architectureJson()}));
+    EXPECT_EQ(record.at("application_row_partitions"),json::array({0}));
     shared_ptr<thor_file::TarReader> reader;
     auto reject=[&](json broken) { EXPECT_ANY_THROW(FullyConnected::deserialize(reader,broken,&network)); };
     json bad=record; bad["version"]="1.1.0"; reject(bad);
     bad=record; bad["batch_size"]=7; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["batch_size"]=7; reject(bad);
-    bad=record; bad["ragged_outputs"][0]["max_total_values"]=28; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["max_values_per_row"]=5; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["values"]["dimensions"]=vector<uint64_t>{7,kInputFeatures}; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["offsets"]["id"]=input.getValues().getOriginalId(); reject(bad);
-    bad=record; bad["ragged_outputs"][0]["offsets"]["id"]=input.getValues().getOriginalId(); reject(bad);
-    bad=record; bad["ragged_outputs"][0]["values"]["data_type"]=DataType::BF16; reject(bad);
+    bad=record; bad["row_partitions"][0]["batch_size"]=7; reject(bad);
+    bad=record; bad["row_partitions"][0]["id"]=input.getValues().getOriginalId(); reject(bad);
+    bad=record; bad.erase("application_row_partitions"); reject(bad);
+    bad=record; bad["application_row_partitions"]=json::array({1}); reject(bad);
+    bad=record; bad["inputs"][0]["dimensions"]=vector<uint64_t>{7,kInputFeatures}; reject(bad);
+    bad=record; bad["outputs"][0]["dimensions"]=vector<uint64_t>{7,kOutputFeatures}; reject(bad); // not the input's M
+    bad=record; bad["outputs"][0]["id"]=input.getValues().getOriginalId(); reject(bad);
+    bad=record; bad["outputs"][0]["data_type"]=DataType::BF16; reject(bad);
+    bad=record; bad["use_ragged"]=false; reject(bad);
     bad=record; bad["outputs"][0]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow,3}; reject(bad);
     bad=record; bad["inputs"][0]["data_type"]=DataType::BF16; reject(bad);
     bad=record; bad["use_residual"]=true; reject(bad);
@@ -155,8 +155,8 @@ TEST(FullyConnectedLogicalRagged, SemanticSchemaMemoryAndFixedCompatibility) {
     const auto secondFc=buildLayer(secondNetwork,second,true);
     const json secondRecord=secondFc.architectureJson();
     EXPECT_EQ(secondRecord.at("version"),"1.0.0");
-    EXPECT_FALSE(secondRecord.at("ragged_inputs").at(0).contains("batch_size"));
-    EXPECT_FALSE(secondRecord.at("ragged_inputs").at(0).contains("max_total_values"));
+    EXPECT_FALSE(secondRecord.contains("ragged_inputs"));
+    EXPECT_EQ(secondRecord.at("inputs").at(0).at("dimensions"),(vector<uint64_t>{4,kInputFeatures}));
     EXPECT_EQ(second.getDescriptorForPlacement(2).getMaxTotalValues(),8u);
     EXPECT_EQ(second.getDescriptorForPlacement(7).getMaxTotalValues(),28u);
 }
@@ -336,9 +336,8 @@ TEST(FullyConnectedLogicalRaggedActivation, ActivationSchemaIsStrict) {
     const json record=fc.architectureJson();
     ASSERT_EQ(record.at("version"),"1.0.0");
     ASSERT_TRUE(record.at("activation").is_object());
-    EXPECT_FALSE(record.at("ragged_inputs").at(0).contains("geometry_mode"));
-    EXPECT_FALSE(record.at("ragged_inputs").at(0).contains("batch_size"));
-    EXPECT_FALSE(record.at("ragged_outputs").at(0).contains("max_total_values"));
+    EXPECT_FALSE(record.contains("ragged_inputs"));
+    EXPECT_EQ(record.at("row_partitions"),json::array({input.getRowPartitionToken().architectureJson()}));
     EXPECT_TRUE(fc.getRaggedFeatureOutput()->sharesPartitionWith(input));
     for (uint32_t b : {2u,7u})
         EXPECT_EQ(fc.getOutputTensorBytes(b),b*kMaxValuesPerRow*kOutputFeatures*sizeof(float));
@@ -347,8 +346,8 @@ TEST(FullyConnectedLogicalRaggedActivation, ActivationSchemaIsStrict) {
     json bad=record; bad["version"]="1.1.0"; reject(bad);
     bad=record; bad["activation"]="sigmoid"; reject(bad);
     bad=record; bad["use_residual"]=true; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["batch_size"]=7; reject(bad);
-    bad=record; bad["ragged_outputs"][0]["offsets"]["id"]=input.getValues().getOriginalId(); reject(bad);
+    bad=record; bad["row_partitions"][0]["batch_size"]=7; reject(bad);
+    bad=record; bad["row_partitions"][0]["id"]=input.getValues().getOriginalId(); reject(bad);
     bad=record; bad["parameters"]["weights"]["shape"]=vector<uint64_t>{kInputFeatures,3}; reject(bad);
 }
 
@@ -549,16 +548,11 @@ TEST(FullyConnectedLogicalRaggedResidual, ResidualSchemaAndCanonicalPartitionAre
     ASSERT_TRUE(fc.getRaggedResidualInput().has_value());
     EXPECT_TRUE(fc.getRaggedResidualInput()->sharesPartitionWith(tokens));
     EXPECT_NE(residual.getValues().getOriginalId(),tokens.getValues().getOriginalId());
+    // The residual is named once, as its values; it lies on its application's row partition.
     ASSERT_EQ(record.at("residual_input").size(),1u);
-    ASSERT_EQ(record.at("ragged_residual_input").size(),1u);
-    const json& rr=record.at("ragged_residual_input").at(0);
-    EXPECT_FALSE(rr.contains("geometry_mode"));
-    EXPECT_EQ(rr.at("max_values_per_row"),kMaxValuesPerRow);
-    EXPECT_FALSE(rr.contains("batch_size"));
-    EXPECT_FALSE(rr.contains("max_total_values"));
-    EXPECT_EQ(rr.at("offsets").at("dimensions"),(vector<uint64_t>{1}));
-    EXPECT_EQ(rr.at("offsets").at("id"),
-              record.at("ragged_inputs").at(0).at("offsets").at("id"));
+    EXPECT_EQ(record.at("residual_input").at(0),residual.getValues().architectureJson());
+    EXPECT_FALSE(record.contains("ragged_residual_input"));
+    EXPECT_EQ(record.at("row_partitions"),json::array({tokens.getRowPartitionToken().architectureJson()}));
     for (uint32_t b : {2u,7u})
         EXPECT_EQ(fc.getOutputTensorBytes(b),b*kMaxValuesPerRow*kOutputFeatures*sizeof(float));
     shared_ptr<thor_file::TarReader> reader;
@@ -566,17 +560,14 @@ TEST(FullyConnectedLogicalRaggedResidual, ResidualSchemaAndCanonicalPartitionAre
     json bad=record; bad["version"]="1.1.0"; reject(bad);
     bad=record; bad["activation"]="sigmoid"; reject(bad);
     bad=record; bad["use_residual"]=false; reject(bad);
-    bad=record; bad.erase("ragged_residual_input"); reject(bad);
     bad=record; bad["residual_input"][0]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow,kInputFeatures}; reject(bad);
     bad=record; bad["residual_input"][0]["data_type"]=DataType::BF16; reject(bad);
     bad=record; bad["residual_input"]=record.at("residual_input").at(0); reject(bad);
-    bad=record; bad["ragged_residual_input"]=record.at("ragged_residual_input").at(0); reject(bad);
-    bad=record; bad["ragged_residual_input"][0]["values"]["id"]=tokens.getValues().getOriginalId(); reject(bad);
-    bad=record; bad["ragged_residual_input"][0]["values"]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow,3}; reject(bad);
-    bad=record; bad["ragged_residual_input"][0]["offsets"]["id"]=tokens.getValues().getOriginalId(); reject(bad);
-    bad=record; bad["ragged_residual_input"][0]["offsets"]["data_type"]=DataType::UINT32; reject(bad);
-    bad=record; bad["ragged_residual_input"][0]["max_values_per_row"]=kMaxValuesPerRow+1; reject(bad);
-    bad=record; bad["ragged_residual_input"][0]["batch_size"]=2; reject(bad);
+    bad=record; bad["ragged_residual_input"]=record.at("residual_input"); reject(bad);
+    bad=record; bad["residual_input"][0]["id"]=tokens.getValues().getOriginalId(); reject(bad);
+    bad=record; bad["residual_input"][0]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow,3}; reject(bad);
+    bad=record; bad["residual_input"][0]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow+1,kOutputFeatures}; reject(bad);
+    bad=record; bad["row_partitions"][0]["data_type"]=DataType::UINT32; reject(bad);
     bad=record; bad["output_dropout_probability"]=1.0f; reject(bad);
     bad=record; bad["parameters"]["weights"]["shape"]=vector<uint64_t>{kOutputFeatures,kOutputFeatures}; reject(bad);
     // A real, but different, row partition must be rejected by the builder.
@@ -594,7 +585,8 @@ TEST(FullyConnectedLogicalRaggedResidual, ResidualSchemaAndCanonicalPartitionAre
         .valuesDataType(DataType::FP32).trailingDimensions({kOutputFeatures}).partition(fixed).build();
     const json additionalRecord = buildResidual(fixedNetwork,fixed,fixedResidual).architectureJson();
     EXPECT_EQ(additionalRecord.at("version"), "1.0.0");
-    EXPECT_FALSE(additionalRecord.at("ragged_residual_input").at(0).contains("batch_size"));
+    EXPECT_FALSE(additionalRecord.contains("ragged_residual_input"));
+    EXPECT_EQ(additionalRecord.at("residual_input").at(0),fixedResidual.getValues().architectureJson());
 }
 
 TEST(FullyConnectedLogicalRaggedResidual, SavedResidualInferenceAtB2AndB7) {
@@ -781,12 +773,9 @@ TEST(FullyConnectedLogicalRaggedDropout, DropoutSchemaIsStrict) {
     EXPECT_TRUE(fc.getRaggedFeatureOutput()->sharesPartitionWith(tokens));
     for (uint32_t b : {2u,7u})
         EXPECT_EQ(fc.getOutputTensorBytes(b),b*kMaxValuesPerRow*kOutputFeatures*sizeof(float));
-    for (const char* field : {"ragged_inputs","ragged_outputs"}) {
-        const auto& ref=record.at(field).at(0);
-        EXPECT_FALSE(ref.contains("geometry_mode"));
-        EXPECT_FALSE(ref.contains("batch_size"));
-        EXPECT_FALSE(ref.contains("max_total_values"));
-    }
+    EXPECT_FALSE(record.contains("ragged_inputs"));
+    EXPECT_FALSE(record.contains("ragged_outputs"));
+    EXPECT_EQ(record.at("row_partitions"),json::array({tokens.getRowPartitionToken().architectureJson()}));
     shared_ptr<thor_file::TarReader> reader;
     auto reject=[&](json broken){ EXPECT_ANY_THROW(FullyConnected::deserialize(reader,broken,&network)); };
     json bad=record; bad["version"]="1.1.0"; reject(bad);
@@ -797,8 +786,8 @@ TEST(FullyConnectedLogicalRaggedDropout, DropoutSchemaIsStrict) {
     // the schema must still reject malformed activation payloads.
     bad=record; bad["activation"]="sigmoid"; reject(bad);
     bad=record; bad["use_residual"]=true; reject(bad);
-    bad=record; bad["ragged_inputs"][0]["batch_size"]=2; reject(bad);
-    bad=record; bad["ragged_outputs"][0]["offsets"]["id"]=tokens.getValues().getOriginalId(); reject(bad);
+    bad=record; bad["row_partitions"][0]["batch_size"]=2; reject(bad);
+    bad=record; bad["row_partitions"][0]["id"]=tokens.getValues().getOriginalId(); reject(bad);
     bad=record; bad["parameters"]["weights"]["shape"]=vector<uint64_t>{4,kOutputFeatures}; reject(bad);
     // The version never encodes which optional parts a projection has.
     EXPECT_EQ(buildLayer(network,tokens,true).architectureJson().at("version"),"1.0.0");
@@ -1023,35 +1012,27 @@ TEST(FullyConnectedLogicalRaggedEpilogue, EpilogueAuxiliarySchemaIsStrict) {
     ASSERT_EQ(record.at("epilogue_inputs").size(),1u);
     const auto& binding=record.at("epilogue_inputs").at(0);
     EXPECT_EQ(binding.at("name"),"aux");
-    const json& auxRef=binding.at("ragged_tensor");
-    EXPECT_FALSE(auxRef.contains("geometry_mode"));
-    EXPECT_EQ(auxRef.size(), 5u);
-    EXPECT_FALSE(auxRef.contains("batch_size"));
-    EXPECT_FALSE(auxRef.contains("max_total_values"));
-    EXPECT_EQ(auxRef.at("max_values_per_row"),kMaxValuesPerRow);
-    EXPECT_EQ(auxRef.at("offsets").at("dimensions"),(vector<uint64_t>{1}));
-    EXPECT_EQ(auxRef.at("offsets").at("id"),record.at("ragged_inputs").at(0).at("offsets").at("id"));
+    // The auxiliary is named once, as its values; it lies on its application's row partition.
+    EXPECT_EQ(binding,(json{{"name","aux"},{"tensor",auxiliary.getValues().architectureJson()}}));
+    EXPECT_EQ(record.at("row_partitions"),json::array({feature.getRowPartitionToken().architectureJson()}));
     for (uint32_t b:{2u,7u})
         EXPECT_EQ(fc.getOutputTensorBytes(b),b*kMaxValuesPerRow*kOutputFeatures*sizeof(float));
     shared_ptr<thor_file::TarReader> reader;
     auto reject=[&](json broken){ EXPECT_ANY_THROW(FullyConnected::deserialize(reader,broken,&network)); };
     json bad=record; bad["version"]="1.1.0"; reject(bad);
-    bad=record; bad["epilogue_inputs"][0].erase("ragged_tensor"); reject(bad);
+    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]=auxiliary.getValues().architectureJson(); reject(bad);
     bad=record; bad["epilogue"]=nullptr; reject(bad);
     bad=record; bad["epilogue_inputs"]=json::array(); reject(bad);
     bad=record; bad["epilogue_inputs"][0]["name"]="__bad"; reject(bad);
     bad=record; bad["epilogue_inputs"][0]["tensor"]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow,3}; reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["values"]["id"]=feature.getValues().getOriginalId(); reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"]=feature.getValues().getOriginalId(); reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["max_values_per_row"]=kMaxValuesPerRow+1; reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["batch_size"]=2; reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["max_total_values"]=8; reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["geometry_mode"]="placement_neutral"; reject(bad);
+    bad=record; bad["epilogue_inputs"][0]["tensor"]["id"]=feature.getValues().getOriginalId(); reject(bad);
+    bad=record; bad["epilogue_inputs"][0]["tensor"]["batch_size"]=2; reject(bad);
     bad=record; bad["output_dropout_probability"]=1.0f; reject(bad);
     bad=record; bad["use_residual"]=true; reject(bad);
     bad=record; bad["activation"]="invalid_activation_object"; reject(bad);
     bad=record; bad["inputs"][0]["data_type"]=DataType::BF16; reject(bad);
-    // Genuine different partition: the builder must not accept it as an auxiliary.
+    // Genuine different partition: the builder must not accept it as an auxiliary. (The record has one partition per
+    // application, so it cannot name another one for an auxiliary.)
     const auto wrong=RaggedNetworkInput::Builder().network(network).name("different_partition")
         .valuesDataType(DataType::FP32).offsetsDataType(DataType::UINT64)
         .trailingDimensions({kOutputFeatures}).maxValuesPerRow(kMaxValuesPerRow).build();
@@ -1065,10 +1046,8 @@ TEST(FullyConnectedLogicalRaggedEpilogue, EpilogueAuxiliarySchemaIsStrict) {
         .valuesDataType(DataType::FP32).trailingDimensions({kOutputFeatures}).partition(fixed).build();
     const auto withObsoleteHints = buildEpilogue(fixedNetwork, fixed, fixedAux).architectureJson();
     EXPECT_EQ(withObsoleteHints.at("version"), "1.0.0");
-    EXPECT_EQ(withObsoleteHints.at("ragged_inputs").at(0).at("values").at("dimensions"),
-              (vector<uint64_t>{4, kInputFeatures}));
-    EXPECT_EQ(withObsoleteHints.at("ragged_inputs").at(0).at("offsets").at("dimensions"),
-              (vector<uint64_t>{1}));
+    EXPECT_EQ(withObsoleteHints.at("inputs").at(0).at("dimensions"), (vector<uint64_t>{4, kInputFeatures}));
+    EXPECT_EQ(withObsoleteHints.at("row_partitions").at(0).at("dimensions"), (vector<uint64_t>{1}));
 }
 
 TEST(FullyConnectedLogicalRaggedEpilogue, SavedEpilogueInferenceB2B7WithEmptyRows) {
@@ -1479,21 +1458,16 @@ TEST(FullyConnectedLogicalRaggedSharedProjection, SavedSharedProjectionRestoresA
         }
         const auto& fcJson = fc.architectureJson();
         ASSERT_EQ(fcJson.at("version"), "1.0.0");
-        ASSERT_EQ(fcJson.at("ragged_inputs").size(), 2u);
-        ASSERT_EQ(fcJson.at("ragged_outputs").size(), 2u);
+        // Two applications on two partitions: each partition once, and each application names its own.
+        EXPECT_FALSE(fcJson.contains("ragged_inputs"));
+        EXPECT_FALSE(fcJson.contains("ragged_outputs"));
+        ASSERT_EQ(fcJson.at("row_partitions").size(), 2u);
+        EXPECT_EQ(fcJson.at("application_row_partitions"), json::array({0, 1}));
         for (uint32_t i = 0; i < 2; ++i) {
-            const auto& input = fcJson.at("ragged_inputs").at(i);
-            const auto& output = fcJson.at("ragged_outputs").at(i);
-            EXPECT_FALSE(input.contains("batch_size"));
-            EXPECT_FALSE(input.contains("max_total_values"));
-            EXPECT_FALSE(output.contains("batch_size"));
-            EXPECT_FALSE(output.contains("max_total_values"));
-            EXPECT_EQ(input.at("max_values_per_row"), i == 0 ? m0 : m1);
-            EXPECT_EQ(output.at("max_values_per_row"), i == 0 ? m0 : m1);
-            EXPECT_EQ(input.at("offsets").at("id"), output.at("offsets").at("id"));
+            EXPECT_EQ(fcJson.at("inputs").at(i).at("dimensions").at(0), i == 0 ? m0 : m1);
+            EXPECT_EQ(fcJson.at("outputs").at(i).at("dimensions").at(0), i == 0 ? m0 : m1);
         }
-        EXPECT_NE(fcJson.at("ragged_inputs").at(0).at("offsets").at("id"),
-                  fcJson.at("ragged_inputs").at(1).at("offsets").at("id"));
+        EXPECT_NE(fcJson.at("row_partitions").at(0).at("id"), fcJson.at("row_partitions").at(1).at("id"));
 
         // The layer reader must reject malformed per-application identities and
         // geometry rather than silently merging independent partitions.
@@ -1502,15 +1476,16 @@ TEST(FullyConnectedLogicalRaggedSharedProjection, SavedSharedProjectionRestoresA
             EXPECT_ANY_THROW(FullyConnected::deserialize(reader, broken, &network));
         };
         json broken = fcJson;
-        broken["ragged_inputs"][1]["max_values_per_row"] = 7;
+        broken["outputs"][1]["dimensions"] = vector<uint64_t>{7, outputFeatures};  // not application 1's M
         reject(broken);
         broken = fcJson;
-        broken["ragged_outputs"][1]["offsets"]["id"] =
-            fcJson.at("ragged_inputs").at(0).at("offsets").at("id");
+        broken["application_row_partitions"] = json::array({0, 0});  // the second partition unused
         reject(broken);
         broken = fcJson;
-        broken["ragged_inputs"][1]["values"]["id"] =
-            fcJson.at("ragged_inputs").at(0).at("values").at("id");
+        broken["row_partitions"].erase(1);
+        reject(broken);
+        broken = fcJson;
+        broken["inputs"][1] = fcJson.at("inputs").at(0);
         reject(broken);
         broken = fcJson;
         broken["outputs"].erase(1);
@@ -1552,8 +1527,8 @@ TEST(FullyConnectedLogicalRaggedSharedProjection, SavedSharedProjectionRestoresA
         ASSERT_NE(loadedFc, nullptr);
         const auto fcJson = loadedFc->architectureJson();
         ASSERT_EQ(fcJson.at("inputs").size(), 2u);
-        ASSERT_EQ(fcJson.at("ragged_inputs").size(), 2u);
-        ASSERT_EQ(fcJson.at("ragged_outputs").size(), 2u);
+        ASSERT_EQ(fcJson.at("outputs").size(), 2u);
+        EXPECT_EQ(fcJson.at("application_row_partitions"), json::array({0, 1}));
         ASSERT_TRUE(loadedFc->getRaggedFeatureInput(0).has_value());
         ASSERT_TRUE(loadedFc->getRaggedFeatureInput(1).has_value());
         ASSERT_TRUE(loadedFc->getRaggedFeatureOutput(0).has_value());
@@ -1668,8 +1643,9 @@ TEST(FullyConnectedLogicalRagged, RmsNormAndProjectionArchiveLoadsLogicalMAtTwoP
                   (vector<uint64_t>{b * kMaxValuesPerRow, kOutputFeatures}));
         auto placed = loaded.place(b, true);
         ASSERT_NE(placed, nullptr);
-        EXPECT_FALSE(loadedNorm->architectureJson().at("ragged_inputs").at(0).contains("batch_size"));
-        EXPECT_FALSE(loadedFc->architectureJson().at("ragged_outputs").at(0).contains("max_total_values"));
+        // The norm and the projection each write the one partition they share.
+        EXPECT_EQ(loadedNorm->architectureJson().at("row_partition"),
+                  loadedFc->architectureJson().at("row_partitions").at(0));
     }
     filesystem::remove_all(archive);
 }
@@ -1815,11 +1791,12 @@ TEST(FullyConnectedLogicalRaggedComposedEpilogue, ComposedEpilogueInferenceOrder
             const json record = fc.architectureJson();
             EXPECT_EQ(record.at("version"), "1.0.0");
             EXPECT_EQ(record.at("use_residual").get<bool>(), configuration.residual);
-            EXPECT_EQ(record.contains("ragged_residual_input"), configuration.residual);
+            EXPECT_EQ(record.contains("residual_input"), configuration.residual);
+            EXPECT_FALSE(record.contains("ragged_residual_input"));
             EXPECT_EQ(record.at("activation").is_object(), configuration.activation);
             EXPECT_FLOAT_EQ(record.at("output_dropout_probability").get<float>(),
                             configuration.dropout ? 0.25f : 0.0f);
-            EXPECT_FALSE(record.at("ragged_inputs").at(0).contains("batch_size"));
+            EXPECT_EQ(record.at("row_partitions"), json::array({feature.getRowPartitionToken().architectureJson()}));
             // The record rejects malformed references and fields instead of silently dropping them.
             shared_ptr<thor_file::TarReader> reader;
             json bad = record;
@@ -1830,10 +1807,10 @@ TEST(FullyConnectedLogicalRaggedComposedEpilogue, ComposedEpilogueInferenceOrder
             EXPECT_ANY_THROW(FullyConnected::deserialize(reader, bad, &network));
             if (configuration.residual) {
                 bad = record;
-                bad.erase("ragged_residual_input");
+                bad.erase("residual_input");
                 EXPECT_ANY_THROW(FullyConnected::deserialize(reader, bad, &network));
                 bad = record;
-                bad["ragged_residual_input"][0]["offsets"]["id"] = feature.getValues().getOriginalId();
+                bad["residual_input"][0]["id"] = feature.getValues().getOriginalId();
                 EXPECT_ANY_THROW(FullyConnected::deserialize(reader, bad, &network));
             }
             (void)RaggedNetworkOutput::Builder().network(network).name("projected")
@@ -2015,7 +1992,8 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationActivation, MultiApplicationActi
             .activation(Sigmoid::Builder().build())
             .outputDropoutProbability(0.25f).outputDropoutSeed(2026).build();
         EXPECT_EQ(fc.architectureJson().at("version"), "1.0.0");
-        EXPECT_EQ(fc.architectureJson().at("ragged_inputs").size(), 2u);
+        EXPECT_EQ(fc.architectureJson().at("inputs").size(), 2u);
+        EXPECT_EQ(fc.architectureJson().at("application_row_partitions").size(), 2u);
         const auto predictions = Impl::Expression::input("predictions", DataType::FP32, DataType::FP32);
         const auto targets = Impl::Expression::input("labels", DataType::FP32, DataType::FP32);
         const auto difference = predictions - targets;
@@ -2061,8 +2039,8 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationActivation, MultiApplicationActi
                 placed->getStampedNetwork(0).getPhysicalLayerFromApiLayer(fc->getId()));
             ASSERT_NE(physical, nullptr);
             EXPECT_EQ(physical->getFeatureOutputs().size(), 2u);
-            EXPECT_EQ(fc->architectureJson().at("ragged_inputs"), authored.at("ragged_inputs"));
-            EXPECT_EQ(fc->architectureJson().at("ragged_outputs"), authored.at("ragged_outputs"));
+            for (const char* key : {"inputs", "outputs", "row_partitions", "application_row_partitions"})
+                EXPECT_EQ(fc->architectureJson().at(key), authored.at(key)) << key;
             EXPECT_EQ(fc->architectureJson().at("version"), authored.at("version"));
 
             const auto weights = downloadFloats(physical->getParameterStorage("weights"));
@@ -2207,9 +2185,11 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationResidual, IndependentResidualsTr
         EXPECT_EQ(authored.at("version"), "1.0.0");
         ASSERT_TRUE(authored.at("residual_input").is_array());
         ASSERT_EQ(authored.at("residual_input").size(), 2u);
-        ASSERT_EQ(authored.at("ragged_residual_input").size(), 2u);
-        EXPECT_NE(authored.at("ragged_residual_input").at(0).at("max_values_per_row"),
-                  authored.at("ragged_residual_input").at(1).at("max_values_per_row"));
+        EXPECT_FALSE(authored.contains("ragged_residual_input"));
+        // Each residual's M is its values' leading extent: its application's M.
+        EXPECT_NE(authored.at("residual_input").at(0).at("dimensions").at(0),
+                  authored.at("residual_input").at(1).at("dimensions").at(0));
+        EXPECT_EQ(authored.at("application_row_partitions"), json::array({0, 1}));
         shared_ptr<thor_file::TarReader> reader;
         auto reject = [&](json broken) {
             EXPECT_ANY_THROW(FullyConnected::deserialize(reader, broken, &network));
@@ -2221,8 +2201,8 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationResidual, IndependentResidualsTr
         broken["residual_input"][1] = broken["residual_input"][0];
         reject(broken); // No two applications may alias a residual values input.
         broken = authored;
-        broken["ragged_residual_input"][1] = broken["ragged_residual_input"][0];
-        reject(broken); // Exact row partition and M belong to each application.
+        broken["application_row_partitions"] = json::array({0, 0});
+        reject(broken); // Each application keeps its own row partition: the second one is no longer used.
         EXPECT_THROW((void)FullyConnected::Builder().network(network)
             .featureInput(first).featureInput(second).numOutputFeatures(outFeatures)
             .hasBias(true).noActivation().residualInput(residual0).build(),
@@ -2260,7 +2240,7 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationResidual, IndependentResidualsTr
             ASSERT_NE(fc, nullptr);
             const json authored = fc->architectureJson();
             EXPECT_EQ(authored.at("version"), "1.0.0");
-            ASSERT_EQ(authored.at("ragged_inputs").size(), 2u);
+            ASSERT_EQ(authored.at("inputs").size(), 2u);
             ASSERT_TRUE(fc->getRaggedResidualInput(0).has_value());
             ASSERT_TRUE(fc->getRaggedResidualInput(1).has_value());
             EXPECT_EQ(fc->getRaggedResidualInput(0)->getMaxValuesPerRow(), m0);
@@ -2356,10 +2336,9 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationResidual, IndependentResidualsTr
                 }
             }
             EXPECT_EQ(fc->architectureJson().at("version"), authored.at("version"));
-            EXPECT_EQ(fc->architectureJson().at("ragged_inputs"), authored.at("ragged_inputs"));
-            EXPECT_EQ(fc->architectureJson().at("ragged_outputs"), authored.at("ragged_outputs"));
+            for (const char* key : {"inputs", "outputs", "row_partitions", "application_row_partitions"})
+                EXPECT_EQ(fc->architectureJson().at(key), authored.at(key)) << key;
             EXPECT_EQ(fc->architectureJson().at("residual_input"), authored.at("residual_input"));
-            EXPECT_EQ(fc->architectureJson().at("ragged_residual_input"), authored.at("ragged_residual_input"));
         }
     }
     filesystem::remove_all(archive);
@@ -2406,8 +2385,10 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationEpilogue, IndependentEpilogueAux
         ASSERT_EQ(authored.at("epilogue_inputs").size(), 2u);
         EXPECT_EQ(authored.at("epilogue_inputs").at(0).at("name"), "aux");
         EXPECT_EQ(authored.at("epilogue_inputs").at(1).at("name"), "aux");
-        EXPECT_EQ(authored.at("epilogue_inputs").at(0).at("ragged_tensor").at("max_values_per_row"), 4u);
-        EXPECT_EQ(authored.at("epilogue_inputs").at(1).at("ragged_tensor").at("max_values_per_row"), 6u);
+        // Each application's auxiliary has its application's M, the leading extent of its values.
+        EXPECT_EQ(authored.at("epilogue_inputs").at(0).at("tensor").at("dimensions").at(0), 4u);
+        EXPECT_EQ(authored.at("epilogue_inputs").at(1).at("tensor").at("dimensions").at(0), 6u);
+        EXPECT_FALSE(authored.at("epilogue_inputs").at(0).contains("ragged_tensor"));
         shared_ptr<thor_file::TarReader> reader;
         auto reject = [&](json broken) { EXPECT_ANY_THROW(FullyConnected::deserialize(reader, broken, &network)); };
         json broken = authored;
@@ -2417,8 +2398,8 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationEpilogue, IndependentEpilogueAux
         broken["epilogue_inputs"][1]["name"] = "unexpected";
         reject(broken); // No accidental cross-application name substitution.
         broken = authored;
-        broken["epilogue_inputs"][1]["ragged_tensor"] = broken["epilogue_inputs"][0]["ragged_tensor"];
-        reject(broken); // No cross-partition auxiliary substitution.
+        broken["epilogue_inputs"][1]["tensor"] = broken["epilogue_inputs"][0]["tensor"];
+        reject(broken); // No cross-application auxiliary substitution: application 0's M is not application 1's.
         EXPECT_THROW((void)FullyConnected::Builder().network(network)
             .featureInput(first).featureInput(second).numOutputFeatures(outFeatures)
             .hasBias(true).noActivation().epilogueInput("aux", aux0)
@@ -2589,16 +2570,16 @@ TEST(FullyConnectedLogicalRaggedMultiApplicationRoundTrip, MultiApplicationEpilo
         ASSERT_EQ(authored.at("version"), "1.0.0");
         ASSERT_TRUE(authored.at("residual_input").is_array());
         ASSERT_EQ(authored.at("residual_input").size(), 2u);
-        ASSERT_EQ(authored.at("ragged_residual_input").size(), 2u);
+        EXPECT_FALSE(authored.contains("ragged_residual_input"));
         ASSERT_EQ(authored.at("epilogue_inputs").size(), 2u);
         EXPECT_TRUE(authored.at("use_residual").get<bool>());
-        EXPECT_FALSE(authored.at("ragged_inputs").at(0).contains("batch_size"));
+        EXPECT_EQ(authored.at("application_row_partitions"), json::array({0, 1}));
         shared_ptr<thor_file::TarReader> reader;
         json broken = authored;
         broken["residual_input"][1] = broken["residual_input"][0];
         EXPECT_ANY_THROW(FullyConnected::deserialize(reader, broken, &network));
         broken = authored;
-        broken["ragged_residual_input"][1] = broken["ragged_residual_input"][0];
+        broken["application_row_partitions"] = json::array({0, 0});
         EXPECT_ANY_THROW(FullyConnected::deserialize(reader, broken, &network));
         for (uint32_t app = 0; app < 2; ++app)
             (void)RaggedNetworkOutput::Builder().network(network)

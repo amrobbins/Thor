@@ -46,7 +46,7 @@ def test_conv1d_defaults_shape_parameters_and_architecture():
     assert arch["has_bias"] is True
     assert conv.get_compute_data_type() == thor.DataType.fp32
     assert arch["compute_data_type"] == "fp32"
-    assert arch["activation"]["layer_type"] == "gelu"
+    assert arch["activation"]["layer_type"] == "swish"
     assert arch["parameters"]["weights"]["shape"] == [5, 3, 3]  # [K, R, C / groups]
     assert arch["parameters"]["biases"]["shape"] == [5]
 
@@ -462,7 +462,7 @@ def test_conv1d_ragged_f2_style_public_layer_chain_preserves_partition_end_to_en
     [
         (8, 8, 8, "__default__", True),  # depthwise, stride 1, the width kept
         (8, 8, 8, None, True),
-        (8, 8, 4, "__default__", False),  # 2 in, 2 out a group: cuDNN's
+        (8, 8, 4, "__default__", False),  # 2 in, 2 out a group: the faster of the N-d kernels and cuDNN, as the rest
         (8, 16, 8, "__default__", False),  # a depth multiplier
         (8, 8, 2, "__default__", False),
         (8, 8, 1, "__default__", False),  # channel mixing
@@ -476,6 +476,15 @@ def test_conv1d_rule_t_sends_dense_depthwise_to_the_direct_kernel(channels, num_
         n, x, num_output_channels=num_output_channels, filter_width=4, groups=groups, padding="causal", **kwargs
     )
     assert conv.get_uses_direct_kernel() is direct
+    # What the 1-d kernels do not take and the N-d kernels hold is timed against cuDNN when the layer is placed.
+    assert conv.get_contests_direct_kernel() is (not direct)
+
+
+def test_conv1d_dense_past_the_direct_kernels_is_cudnns():
+    n = _net("test_conv1d_dense_past_the_direct_kernels")
+    conv = thor.layers.Convolution1d(n, _wc_input(n, 32, 16), num_output_channels=32, filter_width=3, padding="same")
+    assert conv.get_uses_direct_kernel() is False
+    assert conv.get_contests_direct_kernel() is False  # 32 channels a group
 
 
 def test_conv1d_ragged_same_padding_for_depthwise():

@@ -15,6 +15,7 @@
 #include "Utilities/Expression/ConvolutionStage.h"
 #include "Utilities/Expression/CudaKernelStage.h"
 #include "Utilities/Expression/DirectConv1dStage.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
 #include "Utilities/Expression/EmbeddingLookupStage.h"
 #include "Utilities/Expression/EquationRunner.h"
 #include "Utilities/Expression/ExecutionStageKind.h"
@@ -40,6 +41,9 @@ struct CompiledStageOutput {
     uint32_t local_node_idx = UINT32_MAX;
     uint32_t value_id = UINT32_MAX;
     MaterializedTensorLayout materialized_layout = MaterializedTensorLayout::RowMajor;
+    // Transposed only: the output of a transpose that takes a rank-1 operand as a row (ExprNode::transpose_vector_as_row),
+    // so a [K] value is stored as [K, 1].
+    bool transposed_vector_as_row = false;
 };
 
 struct ParameterFanOverride {
@@ -86,6 +90,8 @@ struct CompiledExecutionStage {
     const std::shared_ptr<CompiledScanMinMaxBackward> scan_minmax_backward = nullptr;
     const std::shared_ptr<CompiledDirectConv1d> direct_conv1d = nullptr;
     const std::shared_ptr<CompiledDirectConv1dBackward> direct_conv1d_backward = nullptr;
+    const std::shared_ptr<CompiledDirectConvNd> direct_convnd = nullptr;
+    const std::shared_ptr<CompiledDirectConvNdBackward> direct_convnd_backward = nullptr;
     const std::shared_ptr<CompiledTakeAlongAxisBackward> take_along_axis_backward = nullptr;
     // The one of the pointers above that this stage's kind uses, as its payload: what answers for the kind. Null only
     // where that pointer is (a fused stage built before its kernel is compiled, as the emitter tests build them).
@@ -258,6 +264,32 @@ struct CompiledExecutionStage {
           parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
 
     CompiledExecutionStage(const PhysicalExpression& expr,
+                           const std::shared_ptr<CompiledDirectConvNd>& direct_convnd,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(Kind::DirectConvNd),
+          expr(expr),
+          direct_convnd(direct_convnd),
+          payload(direct_convnd),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
+    CompiledExecutionStage(const PhysicalExpression& expr,
+                           const std::shared_ptr<CompiledDirectConvNdBackward>& direct_convnd_backward,
+                           std::vector<uint32_t> input_value_ids,
+                           std::vector<CompiledStageOutput> outputs,
+                           std::vector<ParameterFanOverride> parameter_fan_overrides = {})
+        : kind(Kind::DirectConvNdBackward),
+          expr(expr),
+          direct_convnd_backward(direct_convnd_backward),
+          payload(direct_convnd_backward),
+          input_value_ids(std::move(input_value_ids)),
+          outputs(std::move(outputs)),
+          parameter_fan_overrides(std::move(parameter_fan_overrides)) {}
+
+    CompiledExecutionStage(const PhysicalExpression& expr,
                            const std::shared_ptr<CompiledDirectConv1dBackward>& direct_conv1d_backward,
                            std::vector<uint32_t> input_value_ids,
                            std::vector<CompiledStageOutput> outputs,
@@ -410,6 +442,11 @@ struct CompiledExecutionStage {
 };
 
 struct CompiledValueAlias {
+    // How the alias's dimensions come from its source's: a reshape or strided view names them (dimensions); a squeeze
+    // or an unsqueeze removes or inserts extent-one axes (axes), which needs the source's dimensions, so it is resolved
+    // where they are known.
+    enum class Kind : uint8_t { Reshape, Squeeze, Unsqueeze };
+
     uint32_t value_id = UINT32_MAX;
     uint32_t source_value_id = UINT32_MAX;
     std::vector<uint64_t> dimensions;
@@ -417,6 +454,9 @@ struct CompiledValueAlias {
     // relative to the alias base pointer, and element_offset is relative to the source tensor view.
     std::vector<uint64_t> strides;
     uint64_t element_offset = 0;
+    Kind kind = Kind::Reshape;
+    // Squeeze / Unsqueeze: the node's axes (squeeze_axes / unsqueeze_axes), normalized against the source's dims.
+    std::vector<uint64_t> axes;
 };
 
 struct CompiledOutputs {
@@ -426,6 +466,10 @@ struct CompiledOutputs {
     std::vector<CompiledExecutionStage> stages;
     std::vector<CompiledStageOutput> final_outputs;
     std::vector<CompiledValueAlias> value_aliases;
+    // Each output's ownership contract, from the outputs this plan was compiled from. A backward's are the
+    // shape-specialized rebuild's (buildShapeSpecializedOutputs), not its template's: the template routes one
+    // placeholder gradient to every child of a shape-deferred rule, so its outputs look like duplicates there.
+    std::unordered_map<std::string, OutputMaterializationContract> output_materialization_by_name;
 
     [[nodiscard]] RaggedPartitionRequirement raggedPartitionRequirement() const {
         RaggedPartitionRequirement requirements = RaggedPartitionRequirement::NONE;
@@ -502,6 +546,10 @@ struct PreparedConvenienceRunPlan {
     std::shared_ptr<CompiledOutputs> compiled_outputs;
     std::vector<PreparedConvenienceRunStage> stages;          // aligned with compiled_outputs->stages
     std::vector<std::string> expected_output_names_in_order;  // stable convenience-run validation order
+    // An output that is another value's storage under other dimensions (a CompiledValueAlias: a reshape, a squeeze, an
+    // unsqueeze, or a transpose that moves no bytes) has no stage that writes it, so no stage here can write the caller's
+    // tensor for it: such a run is a stamped plan's, whose producers write the caller's tensors. stages is then empty.
+    bool runs_through_stamped_plan = false;
 };
 
 using ConditionalBranchPath = std::vector<uint8_t>;
@@ -561,16 +609,12 @@ class FusedEquation {
         const std::unordered_map<std::string, Tensor>& preallocated_outputs = {},
         const std::unordered_map<std::string, std::vector<uint64_t>>& requestedOutputShapes = {}) const;
 
-    // Retains backend-provided forward epilogue auxiliary values separately
-    // from logical node outputs. A MatmulEpilogueAux requirement names the fused
-    // activation output node whose cuBLASLt GELU_AUX producer owns the exact
-    // preactivation needed by DGELU backward.
-    // A direct Conv1D fold (ExprNode::direct_conv1d_fold) is the other provider: its stage stores its pre-activation
-    // beside its output when it is named here, for epilogues whose derivative the output does not give. Unlike the
-    // GELU node, the fold need not be a public output.
+    // Retains pre-activations separately from logical node outputs (ForwardValueRequirementKind::Preactivation): a
+    // direct Conv1D fold (ExprNode::direct_conv1d_fold) or a DIRECT_CONVND named here stores its pre-activation beside
+    // its output, for epilogues whose derivative the output does not give. The node need not be a public output.
     [[nodiscard]] StampedExecutionPlan stampRetainingForwardValues(
         const std::vector<uint32_t>& logical_forward_node_indices,
-        const std::vector<uint32_t>& logical_forward_epilogue_aux_node_indices,
+        const std::vector<uint32_t>& logical_forward_preactivation_node_indices,
         const std::unordered_map<std::string, Tensor>& inputs,
         const Stream& stream,
         const std::unordered_map<std::string, TensorScalarBinding>& tensor_scalar_inputs = {},
@@ -583,7 +627,7 @@ class FusedEquation {
     // use the empty path.
     [[nodiscard]] StampedExecutionPlan stampRetainingForwardValues(
         const ConditionalForwardRetentionMap& logical_forward_node_indices_by_branch_path,
-        const ConditionalForwardRetentionMap& logical_forward_epilogue_aux_node_indices_by_branch_path,
+        const ConditionalForwardRetentionMap& logical_forward_preactivation_node_indices_by_branch_path,
         const std::unordered_map<std::string, Tensor>& inputs,
         const Stream& stream,
         const std::unordered_map<std::string, TensorScalarBinding>& tensor_scalar_inputs = {},
@@ -624,7 +668,10 @@ class FusedEquation {
     // Report whether this compiled backward needs the matching real forward
     // execution. Forward equations and root-only backward VJPs return
     // false. Callers can use this to choose between stamp() and the explicit
-    // stampForwardBackwardPair() path without probing by exception.
+    // stampForwardBackwardPair() path without probing by exception. One need is not known before the shapes are: a
+    // direct N-d convolution's backward reads its forward's result, or the sums its forward kept, where its gradient
+    // takes the derivative there (directConvNdBackwardReadsResult, directConvNdBackwardReadsKeptSums). This is then
+    // false, and stamp() throws for the retained value it is missing.
     [[nodiscard]] bool requiresForwardExecutionForBackward() const {
         return backward_config.has_value() && backward_config->requires_real_forward_execution;
     }
@@ -694,9 +741,9 @@ class FusedEquation {
                            EquationSignature base_signature,
                            std::optional<BackwardEquationConfig> backward_config = std::nullopt,
                            std::vector<uint32_t> retained_forward_value_node_indices = {},
-                           std::vector<uint32_t> retained_forward_epilogue_aux_node_indices = {},
+                           std::vector<uint32_t> retained_forward_preactivation_node_indices = {},
                            ConditionalForwardRetentionMap conditional_retained_forward_value_node_indices = {},
-                           ConditionalForwardRetentionMap conditional_retained_forward_epilogue_aux_node_indices = {})
+                           ConditionalForwardRetentionMap conditional_retained_forward_preactivation_node_indices = {})
         : outputs_template(std::move(outputs_template)),
           root_inputs(this->outputs_template.expr ? this->outputs_template.expr->inputs : std::vector<NamedInput>{}),
           device_num(device_num),
@@ -704,10 +751,10 @@ class FusedEquation {
           base_signature(std::move(base_signature)),
           backward_config(std::move(backward_config)),
           retained_forward_value_node_indices(std::move(retained_forward_value_node_indices)),
-          retained_forward_epilogue_aux_node_indices(std::move(retained_forward_epilogue_aux_node_indices)),
+          retained_forward_preactivation_node_indices(std::move(retained_forward_preactivation_node_indices)),
           conditional_retained_forward_value_node_indices(std::move(conditional_retained_forward_value_node_indices)),
-          conditional_retained_forward_epilogue_aux_node_indices(
-              std::move(conditional_retained_forward_epilogue_aux_node_indices)),
+          conditional_retained_forward_preactivation_node_indices(
+              std::move(conditional_retained_forward_preactivation_node_indices)),
           compiled_outputs_runtime_cache(
               std::make_shared<LruCacheThreadSafe<RuntimeDTypeKey, std::shared_ptr<CompiledOutputs>, RuntimeDTypeKeyHash>>(128)),
           compiled_outputs_shape_cache(
@@ -718,7 +765,7 @@ class FusedEquation {
 
     [[nodiscard]] StampedExecutionPlan stampRetainingForwardValuesImpl(
         const ConditionalForwardRetentionMap& logical_forward_node_indices_by_branch_path,
-        const ConditionalForwardRetentionMap& logical_forward_epilogue_aux_node_indices_by_branch_path,
+        const ConditionalForwardRetentionMap& logical_forward_preactivation_node_indices_by_branch_path,
         const std::unordered_map<std::string, Tensor>& inputs,
         const Stream& stream,
         const std::unordered_map<std::string, TensorScalarBinding>& tensor_scalar_inputs,
@@ -727,7 +774,7 @@ class FusedEquation {
         bool allow_unlinked_backward_for_cross_plan_linking) const;
 
     // The state one stampImpl call shares between its stages, and the helpers that read and extend it
-    // (FusedEquation.cpp).
+    // (FusedEquationStamp.cpp).
     struct StampContext;
     // A stage's payload stamps the stage through the context (CompiledStagePayload::stampStage).
     friend struct StageStampRequest;
@@ -779,8 +826,7 @@ class FusedEquation {
                                                                Tensor& scale,
                                                                const std::optional<Tensor>& preallocatedOutput,
                                                                const Stream& stream,
-                                                               const std::optional<Tensor>& rowPartitionOffsets = std::nullopt,
-                                                               bool packedTailPreparedExternally = false) const;
+                                                               const std::optional<Tensor>& rowPartitionOffsets = std::nullopt) const;
 
     [[nodiscard]] std::shared_ptr<StampedLayerNorm> stampLayerNorm(
         const std::shared_ptr<CompiledLayerNorm>& compiledStage,
@@ -805,23 +851,16 @@ class FusedEquation {
         const std::vector<std::optional<Tensor>>& preallocatedOutputs,
         const Stream& stream,
         const std::optional<Tensor>& rowPartitionOffsets = std::nullopt,
-        std::shared_ptr<RmsNormForwardState> saved_forward_state = nullptr,
-        bool packedTailsPreparedExternally = false) const;
+        std::shared_ptr<RmsNormForwardState> saved_forward_state = nullptr) const;
 
-    // lhs / rhs: whole tensors (which convert) or, for a plain MATMUL, strided spans of them.
+    // A MATMUL (unscaled: no alpha / beta). lhs / rhs: whole tensors (which convert) or, for a plain MATMUL, strided
+    // spans of them.
     [[nodiscard]] std::shared_ptr<StampedMatmul> stampMatmul(const std::shared_ptr<CompiledMatmul>& compiledStage,
                                                              const StridedSpan& lhs,
                                                              const StridedSpan& rhs,
                                                              const std::optional<Tensor>& preallocatedOutput,
                                                              const Stream& stream,
-                                                             const std::optional<RuntimeInputValue>& alpha_input = std::nullopt,
-                                                             const std::optional<RuntimeInputValue>& beta_input = std::nullopt,
-                                                             const std::optional<std::string>& alpha_runtime_name = std::nullopt,
-                                                             const std::optional<std::string>& beta_runtime_name = std::nullopt,
-                                                             const std::optional<Tensor>& epilogue_aux = std::nullopt,
-                                                             const std::optional<Tensor>& preallocatedBgradOutput = std::nullopt,
                                                              const std::optional<Tensor>& rowPartitionOffsets = std::nullopt,
-                                                             bool packedTailsPreparedExternally = false,
                                                              const std::optional<MatmulOperands>& group = std::nullopt) const;
 
     [[nodiscard]] std::shared_ptr<StampedAttention> stampAttention(const std::shared_ptr<CompiledAttention>& compiledStage,
@@ -889,10 +928,7 @@ class FusedEquation {
                                                              const std::optional<RuntimeInputValue>& beta_input = std::nullopt,
                                                              const std::optional<std::string>& alpha_runtime_name = std::nullopt,
                                                              const std::optional<std::string>& beta_runtime_name = std::nullopt,
-                                                             const std::optional<Tensor>& epilogue_aux = std::nullopt,
-                                                             const std::optional<Tensor>& preallocatedBgradOutput = std::nullopt,
-                                                             const std::optional<Tensor>& rowPartitionOffsets = std::nullopt,
-                                                             bool packedTailsPreparedExternally = false) const;
+                                                             const std::optional<Tensor>& rowPartitionOffsets = std::nullopt) const;
 
     [[nodiscard]] std::shared_ptr<StampedReduceMinMaxBackward> stampReduceMinMaxBackward(
         const std::shared_ptr<CompiledReduceMinMaxBackward>& compiledStage,
@@ -931,11 +967,26 @@ class FusedEquation {
         const std::unordered_map<std::string, float>& scalar_inputs = {},
         const std::unordered_map<std::string, TensorScalarBinding>& tensor_scalar_inputs = {},
         const std::unordered_map<std::string, Tensor>* namedOutputs = nullptr) const;
+    // bindRootInputs' work. A backward accumulation output is bound from namedOutputs when given, else skipped when
+    // skip_accumulation_outputs (bindRootInputsForCompilation makes its buffers), else read from namedInputs.
+    [[nodiscard]] std::unordered_map<uint32_t, RuntimeInputValue> bindRootInputValues(
+        const std::unordered_map<std::string, Tensor>& namedInputs,
+        const std::unordered_map<std::string, float>& scalar_inputs,
+        const std::unordered_map<std::string, TensorScalarBinding>& tensor_scalar_inputs,
+        const std::unordered_map<std::string, Tensor>* namedOutputs,
+        bool skip_accumulation_outputs) const;
     [[nodiscard]] std::unordered_map<uint32_t, RuntimeInputValue> bindRootInputsForCompilation(
         const std::unordered_map<std::string, Tensor>& namedInputs,
         const std::unordered_map<std::string, float>& scalar_inputs = {},
         const std::unordered_map<std::string, TensorScalarBinding>& tensor_scalar_inputs = {},
         const std::unordered_map<std::string, std::vector<uint64_t>>& requestedOutputShapes = {}) const;
+
+    // The backward equation of this forward from its built backward outputs: both compileBackward forms end here.
+    [[nodiscard]] FusedEquation backwardEquationFor(
+        PhysicalOutputs backward_outputs,
+        const std::vector<std::string>& wrt_names,
+        const std::optional<std::unordered_map<std::string, std::string>>& upstream_input_names_by_output,
+        bool accumulate_grad_outputs) const;
 
     [[nodiscard]] std::unordered_map<std::string, std::vector<uint64_t>> makeSingleOutputRequestedShapeMap(
         const std::vector<uint64_t>& requestedOutputShape) const;
@@ -947,9 +998,9 @@ class FusedEquation {
     const EquationSignature base_signature;
     const std::optional<BackwardEquationConfig> backward_config;
     const std::vector<uint32_t> retained_forward_value_node_indices;
-    const std::vector<uint32_t> retained_forward_epilogue_aux_node_indices;
+    const std::vector<uint32_t> retained_forward_preactivation_node_indices;
     const ConditionalForwardRetentionMap conditional_retained_forward_value_node_indices;
-    const ConditionalForwardRetentionMap conditional_retained_forward_epilogue_aux_node_indices;
+    const ConditionalForwardRetentionMap conditional_retained_forward_preactivation_node_indices;
 
     // Forward equations compile per runtime dtype only. Shape-specialized backward equations
     // compile against runtime shapes so they use a separate cache.

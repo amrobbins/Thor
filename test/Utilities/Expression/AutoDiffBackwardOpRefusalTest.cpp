@@ -3,6 +3,7 @@
 // the op nor the reason.
 
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -49,7 +50,7 @@ std::string backwardError(const PhysicalOutputs& outputs,
                           const std::vector<std::string>& wrt,
                           const std::optional<Dims>& dims = std::nullopt) {
     try {
-        (void)buildBackwardOutputs(resolved(outputs), wrt, std::optional<std::string>{"upstream"}, dims);
+        (void)buildSelfContainedBackwardOutputs(resolved(outputs), wrt, std::optional<std::string>{"upstream"}, dims);
     } catch (const std::runtime_error& error) {
         return error.what();
     }
@@ -65,7 +66,7 @@ TEST(AutoDiffBackwardOpRefusal, SecondOrderThroughAMinGradientMaskIsRefusedByNam
     const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
     const PhysicalOutputs forward = resolved(Expression::outputs({{"y", x.min(w)}}).physicalOutputs());
     const Dims dims = {{"x", {2, 3}}, {"w", {2, 3}}};
-    const PhysicalOutputs backward = buildBackwardOutputs(forward, {"x"}, std::optional<std::string>{"dy"}, dims);
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"x"}, std::optional<std::string>{"dy"}, dims);
     ASSERT_TRUE(holdsOp(backward, ExprOp::MIN_GRAD_LEFT));
     ASSERT_TRUE(holdsInput(backward, "x"));
 
@@ -80,7 +81,7 @@ TEST(AutoDiffBackwardOpRefusal, SecondOrderThroughConvolutionBackwardIsRefusedBy
     const PhysicalOutputs forward =
         resolved(Expression::outputs({{"y", Expression::conv2d(x, w, ConvolutionSpatial2d{})}}).physicalOutputs());
     const Dims dims = {{"x", {1, 3, 3, 1}}, {"w", {1, 2, 2, 1}}};
-    const PhysicalOutputs backward = buildBackwardOutputs(forward, {"x"}, std::optional<std::string>{"dy"}, dims);
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"x"}, std::optional<std::string>{"dy"}, dims);
     ASSERT_TRUE(holdsOp(backward, ExprOp::CONV2D_BACKWARD_DATA));
 
     const std::string error = backwardError(backward, {"dy"});

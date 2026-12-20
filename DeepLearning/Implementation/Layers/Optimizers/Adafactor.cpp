@@ -350,13 +350,6 @@ void Adafactor::setStateDataType(std::optional<DataType> stateDataType) {
     }
 }
 
-void Adafactor::setStateDataTypeToWeightsDataType() {
-    Optimizer::setStateDataTypeToWeightsDataType();
-    if (selectedOptimizer_ != nullptr) {
-        selectedOptimizer_->setStateDataTypeToWeightsDataType();
-    }
-}
-
 uint32_t Adafactor::getStateRoundStep() const {
     return selectedOptimizer_ != nullptr ? selectedOptimizer_->getStateRoundStep() : Optimizer::getStateRoundStep();
 }

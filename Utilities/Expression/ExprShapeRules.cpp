@@ -321,7 +321,10 @@ static std::vector<uint64_t> inferExpressionMatmulOutputDims(const ExprNode& nod
     return out_dims;
 }
 
-std::vector<uint64_t> inferTransposeOutputDims(const std::vector<uint64_t>& input_dims) {
+std::vector<uint64_t> inferTransposeOutputDims(const std::vector<uint64_t>& input_dims, bool vector_as_row) {
+    if (vector_as_row && input_dims.size() < 2) {
+        return input_dims.empty() ? input_dims : std::vector<uint64_t>{input_dims[0], 1};
+    }
     if (input_dims.size() < 2) {
         throw std::runtime_error("Transpose shape inference requires rank >= 2 tensors.");
     }
@@ -384,11 +387,11 @@ static void validateRopePositionIdsDims(const ExprNode& node,
         throw std::runtime_error("RoPE position ids node index is out of range.");
     }
     const std::vector<uint64_t>& input_dims = node_dims[node.lhs];
-    if (node.rope_sequence_axis >= input_dims.size()) {
+    if (node.rope->sequence_axis >= input_dims.size()) {
         throw std::runtime_error("RoPE sequence axis is out of range while validating position ids.");
     }
     const std::vector<uint64_t>& position_dims = node_dims[node.rope_position_ids_node];
-    if (position_dims != std::vector<uint64_t>{input_dims[node.rope_sequence_axis]}) {
+    if (position_dims != std::vector<uint64_t>{input_dims[node.rope->sequence_axis]}) {
         throw std::runtime_error("RoPE explicit position ids must have shape [sequence_axis_extent].");
     }
 }
@@ -424,7 +427,7 @@ static std::vector<uint64_t> inferAttentionNodeOutputDims(const ExprNode& node,
                                                           const std::vector<uint64_t>& q_dims,
                                                           const std::vector<uint64_t>& k_dims,
                                                           const std::vector<uint64_t>& v_dims) {
-    if (node.attention_use_ragged_offsets) {
+    if (node.attention->use_ragged_offsets) {
         const bool queryRagged = q_dims.size() == 3;
         const bool keyValueRagged = k_dims.size() == 3;
         if ((q_dims.size() != 3 && q_dims.size() != 4) || (k_dims.size() != 3 && k_dims.size() != 4) ||
@@ -432,8 +435,8 @@ static std::vector<uint64_t> inferAttentionNodeOutputDims(const ExprNode& node,
             throw std::runtime_error(
                 "Ragged attention requires Q to be packed rank-3 or dense rank-4 and K/V to share the same rank-3/rank-4 domain.");
         }
-        if (node.attention_q_layout != AttentionTensorLayout::BSHD || node.attention_k_layout != AttentionTensorLayout::BSHD ||
-            node.attention_v_layout != AttentionTensorLayout::BSHD || node.attention_o_layout != AttentionTensorLayout::BSHD) {
+        if (node.attention->q_layout != AttentionTensorLayout::BSHD || node.attention->k_layout != AttentionTensorLayout::BSHD ||
+            node.attention->v_layout != AttentionTensorLayout::BSHD || node.attention->o_layout != AttentionTensorLayout::BSHD) {
             throw std::runtime_error("Ragged or mixed attention requires BSHD layouts.");
         }
 
@@ -468,12 +471,12 @@ static std::vector<uint64_t> inferAttentionNodeOutputDims(const ExprNode& node,
             }
             return {q_dims.at(0), queryHeads, valueDim};
         }
-        return thorAttentionDims(node.attention_o_layout, q_dims.at(0), queryHeads, q_dims.at(1), valueDim);
+        return thorAttentionDims(node.attention->o_layout, q_dims.at(0), queryHeads, q_dims.at(1), valueDim);
     }
 
-    const AttentionTensorLogicalDims q = logicalAttentionDims(q_dims, node.attention_q_layout, "q");
-    const AttentionTensorLogicalDims k = logicalAttentionDims(k_dims, node.attention_k_layout, "k");
-    const AttentionTensorLogicalDims v = logicalAttentionDims(v_dims, node.attention_v_layout, "v");
+    const AttentionTensorLogicalDims q = logicalAttentionDims(q_dims, node.attention->q_layout, "q");
+    const AttentionTensorLogicalDims k = logicalAttentionDims(k_dims, node.attention->k_layout, "k");
+    const AttentionTensorLogicalDims v = logicalAttentionDims(v_dims, node.attention->v_layout, "v");
 
     if (q.batch != k.batch || q.batch != v.batch) {
         throw std::runtime_error("Attention shape inference found mismatched q/k/v batch dimensions.");
@@ -494,17 +497,17 @@ static std::vector<uint64_t> inferAttentionNodeOutputDims(const ExprNode& node,
         throw std::runtime_error("Attention q/k/v dimensions must be non-zero.");
     }
 
-    return thorAttentionDims(node.attention_o_layout, q.batch, q.heads, q.sequence_length, v.head_dim);
+    return thorAttentionDims(node.attention->o_layout, q.batch, q.heads, q.sequence_length, v.head_dim);
 }
 
 std::vector<uint64_t> inferAttentionDenseBiasDims(const ExprNode& node,
                                                   const std::vector<uint64_t>& q_dims,
                                                   const std::vector<uint64_t>& k_dims) {
-    if (node.attention_use_ragged_offsets) {
+    if (node.attention->use_ragged_offsets) {
         throw std::runtime_error("Attention dBias shape inference does not support ragged or mixed attention.");
     }
-    const AttentionTensorLogicalDims q = logicalAttentionDims(q_dims, node.attention_q_layout, "q");
-    const AttentionTensorLogicalDims k = logicalAttentionDims(k_dims, node.attention_k_layout, "k");
+    const AttentionTensorLogicalDims q = logicalAttentionDims(q_dims, node.attention->q_layout, "q");
+    const AttentionTensorLogicalDims k = logicalAttentionDims(k_dims, node.attention->k_layout, "k");
     if (q.batch != k.batch) {
         throw std::runtime_error("Attention dBias shape inference found mismatched q/k batch dimensions.");
     }
@@ -546,6 +549,7 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
         throw std::runtime_error("Shape inference node index is out of range.");
     }
     const ExprNode& node = expr.nodes[node_idx];
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (node.op) {
         case ExprOp::FILL:
             return node.fill_dims;
@@ -698,6 +702,7 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
         case ExprOp::SQRT:
         case ExprOp::TANH:
         case ExprOp::NORMCDF:
+        case ExprOp::SIGMOID:
         case ExprOp::LOGICAL_NOT:
         case ExprOp::CAST:
             return node_dims[node.lhs];
@@ -710,22 +715,22 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
             if (dims.empty()) {
                 throw std::runtime_error("RoPE requires a tensor input.");
             }
-            if (node.rope_sequence_axis >= dims.size() || node.rope_head_dim_axis >= dims.size()) {
+            if (node.rope->sequence_axis >= dims.size() || node.rope->head_dim_axis >= dims.size()) {
                 throw std::runtime_error("RoPE sequence_axis/head_dim_axis are out of range for the input rank.");
             }
-            if (node.rope_head_dim_axis + 1 != dims.size()) {
+            if (node.rope->head_dim_axis + 1 != dims.size()) {
                 throw std::runtime_error(
                     "RoPE currently requires head_dim_axis to be the innermost dimension for coalesced pair rotation.");
             }
-            const uint64_t head_dim = dims[node.rope_head_dim_axis];
-            const uint64_t rotary_dim = node.rope_rotary_dim == 0 ? head_dim : node.rope_rotary_dim;
+            const uint64_t head_dim = dims[node.rope->head_dim_axis];
+            const uint64_t rotary_dim = node.rope->rotary_dim == 0 ? head_dim : node.rope->rotary_dim;
             if (rotary_dim == 0 || (rotary_dim & 1ULL) != 0ULL || rotary_dim > head_dim) {
                 throw std::runtime_error("RoPE rotary_dim must be even, non-zero, and <= the head dimension.");
             }
-            if (node.rope_scaling_kind == RotaryScalingKind::LongRope) {
+            if (node.rope->scaling_kind == RotaryScalingKind::LongRope) {
                 const uint64_t expected = rotary_dim / 2;
-                if (node.rope_long_rope_short_factors.size() != expected ||
-                    node.rope_long_rope_long_factors.size() != expected) {
+                if (node.rope->long_rope_short_factors.size() != expected ||
+                    node.rope->long_rope_long_factors.size() != expected) {
                     throw std::runtime_error("LongRoPE short/long factor lists must have length rotary_dim / 2.");
                 }
             }
@@ -763,7 +768,7 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
         case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
             return inferTakeAlongAxisBackwardOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
         case ExprOp::TRANSPOSE:
-            return inferTransposeOutputDims(node_dims[node.lhs]);
+            return inferTransposeOutputDims(node_dims[node.lhs], node.transpose_vector_as_row);
         case ExprOp::RESHAPE:
             return resolveDynamicAliasDims(node_dims[node.lhs], node.reshape_dims, true, "Expression reshape");
         case ExprOp::STRIDED_VIEW:
@@ -820,11 +825,17 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
             return inferAttentionNodeOutputDims(node, node_dims[node.lhs], node_dims[node.rhs], node_dims[node.aux]);
         case ExprOp::DIRECT_CONV1D:
             return inferDirectConv1dOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
+        case ExprOp::DIRECT_CONVND:
+            return inferDirectConvNdOutputDims(node, node_dims[node.lhs], node_dims[node.rhs]);
         case ExprOp::DIRECT_CONV1D_BACKWARD_X:
             return directConv1dInputGradientDims(node, node_dims[node.lhs]);
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+            return node_dims[node.lhs];
         case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
             return node_dims[node.rhs];
         case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             return node_dims[node.alpha_node];
         case ExprOp::ATTENTION_BACKWARD_Q:
         case ExprOp::ATTENTION_BACKWARD_K:
@@ -834,7 +845,7 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
             if (node.lhs == UINT32_MAX || node.rhs == UINT32_MAX || node.aux == UINT32_MAX || node.alpha_node == UINT32_MAX) {
                 throw std::runtime_error("Attention-backward shape inference found a malformed node.");
             }
-            if (node.op == ExprOp::ATTENTION_BACKWARD_BIAS && (!node.attention_use_bias || node.beta_node == UINT32_MAX)) {
+            if (node.op == ExprOp::ATTENTION_BACKWARD_BIAS && (!node.attention->use_bias || node.beta_node == UINT32_MAX)) {
                 throw std::runtime_error("Attention dBias shape inference requires a bias input.");
             }
             return inferAttentionBackwardNodeOutputDims(
@@ -874,9 +885,9 @@ std::vector<uint64_t> inferNodeOutputDims(const PhysicalExpression& expr,
         case ExprOp::TENSOR_RUNTIME_SCALAR:
         case ExprOp::SCALAR_FP:
             throw std::runtime_error("Shape inference leaves take their dims from the walker, not the shared rule.");
-        default:
-            throw std::runtime_error("Shape inference has no rule for ExprOp " + opName(node.op) + ".");
     }
+    // A value outside the enum (no case matched).
+    throw std::runtime_error("Shape inference has no rule for ExprOp " + opName(node.op) + ".");
 }
 
 std::vector<std::vector<uint64_t>> inferOutputDims(const PhysicalOutputs& outputs,

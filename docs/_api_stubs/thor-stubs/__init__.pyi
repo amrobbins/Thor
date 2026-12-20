@@ -202,7 +202,8 @@ class Network:
 
         Returns
         -------
-        thor.Network.StatusCode
+        thor.runtime.PlacedNetwork
+            Its parameters are initialized when this returns.
         """
 
     load: _NetworkLoadDescriptor = ...

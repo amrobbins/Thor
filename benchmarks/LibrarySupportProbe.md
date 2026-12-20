@@ -55,7 +55,37 @@ With `--baseline`, the cases whose status changed are printed last.
 - epilogues, run and checked (bias, ReLU, GELU, GELU aux, dReLU, dGELU, with bias gradient) for FP32, FP16, BF16 and
   FP8, in TN, and for FP8 in NN too (the layout Thor's epilogue GEMMs run in). Thor runs FP8 epilogues into a BF16 or
   FP16 D, not into an FP8 or FP32 D. The dReLU aux is a bit mask with a leading dimension that is a multiple of 128
-  bits.
+  bits;
+- FP8 under the scale shapes that are not tensorwide (`--case=scales=`), in TN and NN. Thor's FP8 GEMMs are tensorwide
+  today and its direction is 128-element 1-d blocks of K with FP32 scales (`VEC128_32F`), which cuBLAS documents for
+  compute capability 9.0 only, into FP16 / BF16 / FP32 and not into FP8. The cases: `vec128 unit` (does the device's
+  cuBLASLt take the shape at all, into which outputs, with a K that is not whole blocks); `vec128 pow2` and
+  `vec128 fp32` (a scale a block, powers of 2 or not), each as `at[block][outer]` (scale of outer i and block b at
+  i + outers * b, cuBLAS's "M-major") and `at[outer][block]` (at i * blocks + b): the one that reads `ok` is the
+  layout; and, with unit scales, an outer vector and 128 x 128 blocks for one operand. On the RTX 5090 (12.0, cuBLASLt
+  13.1.0) every one of these is rejected;
+- FP8 under MXFP8's shape, 32 elements of K with a UE8M0 scale (`VEC32_UE8M0`, `--case=vec32_ue8m0`), which the RTX
+  5090 takes: unit scales over K (whole tiles of 128, whole blocks, neither), M and N (past one tile, multiples of 4
+  only), the outputs (BF16, FP32, FP16, E4M3) and the inputs (E5M2, mixed); and `pow2` scales in three layouts,
+  `tiled` (cuBLAS's documented tiles: 512 bytes for 128 outer indices by 4 blocks, `tiledScaleOffset` in the source),
+  `at[outer][block]` and `at[block][outer]`: the one that reads `ok` is the layout. On the RTX 5090 that is `tiled`,
+  which Thor has as `thor::rounding::ue8m0ScaleOffset` (`Utilities/Common/Rounding.h`), and the probe now takes it
+  from there. Further: M and N at multiples of 4, 8, 16 and 32 apart; E5M2 x E4M3; `garbage-outside` (0xFF, not the
+  documented zeros, in the tiles' bytes outside the matrix); and `thor-quantized`, data whose magnitude changes by
+  the block, quantized by Thor's rule (`ue8m0ScaleOf` of each block's amax) and read by the GEMM: `D` is against the
+  product of what was stored, `quantization` is how far that is from the product of the values. `garbage=k-padding`
+  and `garbage=outer-padding` put 0xFF in one kind of the tiles' bytes outside the matrix only (the GEMM reads the
+  first kind where K is not whole tiles of 128, and not the second); `predict=` rows were written for the reading that
+  every leading dimension must be a multiple of 16 bytes, which the RTX 5090 corrected: the rule is on each stored
+  matrix's row count (times its element size, a multiple of 16 bytes), and padding the leading dimension does not
+  help; NT and TT run with unit scales and Thor-quantized data (the layouts of a column-wise copy stored as its tensor
+  is), and `k-rule` rows test that K is free in NT.
+
+`--sections=cublaslt_time` (not in the default sections) times GEMMs in TN, at 1024^3, 4096^3 and a layer's shapes
+(1024 features in, 4096 out, 8192 rows: its forward, K the features in, and its weight gradient, K the rows): TF32,
+BF16, FP8 tensorwide into BF16, and FP8 under 32-element UE8M0 scales, quantized by Thor's rule, into BF16. Each row
+gives the fastest of the algorithms the heuristic returned (best of ten runs each), the heuristic's first, and the
+error of 256 elements of D against the CPU's.
 
 **cuDNN attention** (Thor's `CudnnScaledDotProductAttention`, with the support-surface guards bypassed), each guard in
 `CudnnAttentionDescriptor::validateForward` / `validateBackward`, checked against a CPU reference (forward, and dQ /

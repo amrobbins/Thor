@@ -117,7 +117,8 @@ def test_stop_gradient_accepts_ragged_tensor_and_preserves_partition():
 
     arch = _only_layer_architecture(n, "stop_gradient")
     assert arch["use_ragged"] is True
-    assert arch["ragged_feature_input"]["offsets"]["id"] == arch["ragged_feature_output"]["offsets"]["id"]
+    assert "ragged_feature_input" not in arch and "ragged_feature_output" not in arch
+    assert arch["row_partition"]["id"] == x.row_partition_token.get_id()
 
 
 @pytest.mark.cuda
@@ -164,5 +165,6 @@ def test_ragged_stop_gradient_save_load_preserves_partition_metadata(tmp_path):
     loaded.load(str(save_dir))
     arch = _only_layer_architecture(loaded, "stop_gradient")
     assert arch["use_ragged"] is True
-    assert arch["ragged_feature_input"]["offsets"]["id"] == arch["ragged_feature_output"]["offsets"]["id"]
-    assert arch["ragged_feature_input"]["max_values_per_row"] == 8
+    assert "ragged_feature_input" not in arch and "ragged_feature_output" not in arch
+    assert arch["row_partition"]["dimensions"] == [1]
+    assert arch["feature_input"]["dimensions"][0] == 8

@@ -3,6 +3,7 @@
 // TAKE_ALONG_AXIS's gradient (AutoDiffTakeAlongAxisGradientTest.cpp); to reach the op alone, each test here lowers a
 // forward take_along_axis of (grad, indices) and turns its node into the backward.
 #include "Utilities/Expression/EquationCompiler.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/ExprShapeRules.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
@@ -127,7 +128,7 @@ TEST(TakeAlongAxisBackwardOp, RoundTripsThroughJsonWithItsSourceLength) {
             found = true;
             EXPECT_EQ(node.at("take_along_axis_source_length").get<uint64_t>(), 5u);
         } else {
-            EXPECT_FALSE(node.contains("take_along_axis_source_length"));
+            EXPECT_EQ(node.at("take_along_axis_source_length").get<uint64_t>(), 0u);
         }
     }
     EXPECT_TRUE(found);
@@ -148,9 +149,9 @@ TEST(TakeAlongAxisBackwardOp, JsonRefusesTheSourceLengthElsewhereAndItsAbsenceOn
     {
         // Without its source length.
         nlohmann::json mutated = json;
-        mutated.erase("canonical_hash");
+        mutated.erase("content_hash");
         for (auto& node : mutated["nodes"]) {
-            node.erase("take_along_axis_source_length");
+            node["take_along_axis_source_length"] = 0;
         }
         expectRuntimeErrorContaining([&] { (void)ExpressionDefinition::deserialize(mutated); },
                                      "take_along_axis_backward requires a non-zero take_along_axis_source_length");
@@ -158,14 +159,14 @@ TEST(TakeAlongAxisBackwardOp, JsonRefusesTheSourceLengthElsewhereAndItsAbsenceOn
     {
         // On the forward op.
         nlohmann::json mutated = json;
-        mutated.erase("canonical_hash");
+        mutated.erase("content_hash");
         for (auto& node : mutated["nodes"]) {
             if (node.at("op").get<std::string>() == "take_along_axis_backward") {
                 node["op"] = "take_along_axis";
             }
         }
         expectRuntimeErrorContaining([&] { (void)ExpressionDefinition::deserialize(mutated); },
-                                     "take_along_axis_source_length is valid only on take_along_axis_backward nodes");
+                                     "sets 'take_along_axis_source_length'");
     }
 }
 
@@ -174,7 +175,7 @@ TEST(TakeAlongAxisBackwardOp, PlansAsItsOwnStage) {
     PhysicalOutputs outputs = takeAlongAxisBackward(1, 5);
     resolveOutputsDTypesInPlace(outputs, inputDTypes(outputs, DataType::BF16, DataType::UINT64));
 
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1U);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::TakeAlongAxisBackward);
     EXPECT_EQ(stages[0].input_value_ids, (std::vector<uint32_t>{inputSlot(outputs, "grad"), inputSlot(outputs, "indices")}));
@@ -196,7 +197,7 @@ TEST(TakeAlongAxisBackwardOp, PlansAsItsOwnStage) {
     // The last axis, written as -1.
     PhysicalOutputs last = takeAlongAxisBackward(-1, 7);
     resolveOutputsDTypesInPlace(last, inputDTypes(last, DataType::FP32, DataType::UINT32));
-    const std::vector<PhysicalExecutionStage> last_stages = EquationCompiler::splitAtReductionBoundaries(last);
+    const std::vector<PhysicalExecutionStage> last_stages = planStagesForTest(last);
     ASSERT_EQ(last_stages.size(), 1U);
     const TakeAlongAxisBackwardGeometry last_geometry =
         EquationCompiler::compileTakeAlongAxisBackward(last_stages[0].expr)->geometryFor({2, 3, 4});
@@ -209,7 +210,7 @@ TEST(TakeAlongAxisBackwardOp, PlansAsItsOwnStage) {
 TEST(TakeAlongAxisBackwardOp, TheStageRefusesDTypesItsKernelDoesNotTake) {
     PhysicalOutputs outputs = takeAlongAxisBackward(1, 5);
     resolveOutputsDTypesInPlace(outputs, inputDTypes(outputs, DataType::FP32, DataType::UINT32));
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1U);
     // The stage's expression is the gradient input (node 0), the indices input (node 1) and the op (node 2).
     ASSERT_EQ(stages[0].expr.nodes.size(), 3U);

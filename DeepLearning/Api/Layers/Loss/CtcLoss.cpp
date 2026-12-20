@@ -38,7 +38,9 @@ json CtcLoss::architectureJson() const {
     j["loss_data_type"] = lossDataType;
     ThorImplementation::addLossWeightToJson(j, lossWeight);
     j["predictions_tensor"] = predictionsTensor.architectureJson();
-    j["labels_ragged_tensor"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(labelsRaggedTensor);
+    // The labels are ragged: their values, and their row partition once.
+    j["labels_tensor"] = labelsRaggedTensor.getValues().architectureJson();
+    SegmentedPrimitiveDetail::writeRowPartition(j, "row_partition", labelsRaggedTensor);
     j["input_lengths_tensor"] = inputLengthsTensor.architectureJson();
     j["loss_shaper_input_tensor"] = lossShaperInput.architectureJson();
     j["loss_tensor"] = lossTensor.architectureJson();
@@ -54,14 +56,12 @@ void CtcLoss::deserialize(const json& j, Network* network) {
 
     THOR_THROW_IF_FALSE(j.at("loss_shape").get<LossShape>() == LossShape::RAW);
 
-    const uint64_t predictionsId = j.at("predictions_tensor").at("id").get<uint64_t>();
-    const uint64_t inputLengthsId = j.at("input_lengths_tensor").at("id").get<uint64_t>();
-
     CtcLoss ctcLoss;
     ctcLoss.rawLossAddedToNetwork = true;
-    ctcLoss.predictionsTensor = network->getApiTensorByOriginalId(predictionsId);
-    ctcLoss.labelsRaggedTensor =
-        SegmentedPrimitiveDetail::reconstructInput(j.at("labels_ragged_tensor"), network, "CtcLoss.labels");
+    ctcLoss.predictionsTensor = SegmentedPrimitiveDetail::readGraphTensor(j.at("predictions_tensor"), network, "CtcLoss");
+    ctcLoss.labelsRaggedTensor = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+        j.at("labels_tensor"), SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "CtcLoss"),
+        network, "CtcLoss.labels");
     THOR_THROW_IF_FALSE(ctcLoss.predictionsTensor.getDataType() == DataType::FP32);
     THOR_THROW_IF_FALSE(ctcLoss.predictionsTensor.getDimensions().size() == 2);
     THOR_THROW_IF_FALSE(ctcLoss.labelsRaggedTensor.getValuesDataType() == DataType::INT32);
@@ -69,7 +69,7 @@ void CtcLoss::deserialize(const json& j, Network* network) {
     THOR_THROW_IF_FALSE(ThorImplementation::RowPartitionDescriptor::isValidOffsetsDataType(
         ctcLoss.labelsRaggedTensor.getOffsetsDataType()));
     ctcLoss.labelsTensor = ctcLoss.labelsRaggedTensor.getValues();
-    ctcLoss.inputLengthsTensor = network->getApiTensorByOriginalId(inputLengthsId);
+    ctcLoss.inputLengthsTensor = SegmentedPrimitiveDetail::readGraphTensor(j.at("input_lengths_tensor"), network, "CtcLoss");
     THOR_THROW_IF_FALSE(ThorImplementation::isCudnnCtcLengthDataType(ctcLoss.inputLengthsTensor.getDataType()));
     THOR_THROW_IF_FALSE(ctcLoss.inputLengthsTensor.getDimensions() == vector<uint64_t>{1});
     ctcLoss.lossDataType = j.at("loss_data_type").get<DataType>();

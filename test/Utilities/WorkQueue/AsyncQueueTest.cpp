@@ -154,12 +154,18 @@ TEST(AsyncQueue, aPopWaitingAlongsideAPeekIsWokenByThePush) {
         // Both are waiting on the empty queue.
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-        ASSERT_TRUE(queue.push(7));
-        ASSERT_EQ(poppedValue.wait_for(std::chrono::seconds(2)), std::future_status::ready) << "attempt " << attempt;
-        EXPECT_EQ(poppedValue.get(), 7);
+        EXPECT_TRUE(queue.push(7));
+        const bool popReturned = poppedValue.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        EXPECT_TRUE(popReturned) << "attempt " << attempt;
 
+        // A peek that lost the race to the pop waits until the close, so the queue closes before either thread is
+        // joined (joining the peeker first hung whenever the push woke the pop). No ASSERT above: leaving early would
+        // destroy the queue open and the threads joinable.
+        queue.close();
         peeker.join();
         popper.join();
-        queue.close();
+        if (popReturned) {
+            EXPECT_EQ(poppedValue.get(), 7) << "attempt " << attempt;
+        }
     }
 }

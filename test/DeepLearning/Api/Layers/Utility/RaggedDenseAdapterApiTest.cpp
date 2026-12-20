@@ -63,8 +63,7 @@ TEST(UtilityApiLayers, RaggedDenseAdaptersExposeNormalPaddedShapeAndPreserveCano
 
     const json raggedArchitecture = toRagged.architectureJson();
     EXPECT_EQ(raggedArchitecture.at("layer_type").get<string>(), "padded_dense_to_ragged");
-    EXPECT_EQ(raggedArchitecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(),
-              raggedArchitecture.at("partition_input").at("offsets").at("id").get<uint64_t>());
+    EXPECT_EQ(raggedArchitecture.at("row_partition").at("id").get<uint64_t>(), source.getRowPartitionToken().getId());
 }
 
 TEST(UtilityApiLayers, RaggedDenseAdaptersRequireFiniteWidthAndSufficientPadding) {

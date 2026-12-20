@@ -1,9 +1,13 @@
 #include "Utilities/Expression/InPlaceRopeStage.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/FusedEquationInternal.h"
+#include "Utilities/Expression/RopeFrequencies.h"
 
 // The compile functions came from EquationCompiler.cpp, which uses namespace std.
 using namespace std;
@@ -63,7 +67,22 @@ void FusedEquation::StampContext::stampInPlaceRopeStage(const CompiledExecutionS
         ropeTensors.push_back(tensor);
     }
 
-    auto stampedRope = std::make_shared<StampedInPlaceRope>(stage.in_place_rope, ropeTensors, stream);
+    // Each tensor's turns table goes to its GPU once, here; the small copy finishes before its host source goes.
+    std::vector<Tensor> turnsTables;
+    turnsTables.reserve(ropeTensors.size());
+    Stream copy_stream = stream;
+    for (size_t i = 0; i < ropeTensors.size(); ++i) {
+        const std::vector<float>& turns = stage.in_place_rope->tensors[i].turns;
+        const TensorDescriptor descriptor(DataType::FP32, {turns.size() / 2, 2});
+        Tensor host(TensorPlacement(TensorPlacement::MemDevices::CPU), descriptor);
+        std::copy(turns.begin(), turns.end(), host.getMemPtr<float>());
+        Tensor device(ropeTensors[i].getPlacement(), descriptor);
+        device.copyFromAsync(host, copy_stream);
+        turnsTables.push_back(device);
+    }
+    copy_stream.synchronize();
+
+    auto stampedRope = std::make_shared<StampedInPlaceRope>(stage.in_place_rope, ropeTensors, std::move(turnsTables), stream);
     const uint32_t rope_stage_idx = static_cast<uint32_t>(stampedStages.size());
     for (size_t i = 0; i < stage.outputs.size(); ++i) {
         values[stage.outputs[i].value_id] = stampedRope->outputTensor(i);
@@ -78,6 +97,63 @@ void CompiledInPlaceRope::stampStage(StageStampRequest& request) const {
                                           request.dependency_stage_indices,
                                           request.stage_flops,
                                           request.logical_stage_bytes);
+}
+
+bool inPlaceRopeSupports(const RopeAttributes& rope, const std::vector<uint64_t>& logical_dims) {
+    constexpr uint64_t kU32Max = std::numeric_limits<uint32_t>::max();
+    if (logical_dims.size() != 4 || rope.sequence_axis != 1 || rope.head_dim_axis != 3) {
+        return false;
+    }
+    for (const uint64_t dim : logical_dims) {
+        if (dim > kU32Max) {
+            return false;
+        }
+    }
+    const uint64_t head_dim = logical_dims[3];
+    const uint64_t rotary_dim = rope.rotary_dim == 0 ? head_dim : rope.rotary_dim;
+    if (rotary_dim == 0 || rotary_dim % 2 != 0 || rotary_dim > head_dim) {
+        return false;
+    }
+    // B*S*H*(rotary/2) <= 2^32 - 1, built up so no product overflows 64 bits.
+    uint64_t pairs = rotary_dim / 2;
+    for (size_t axis = 0; axis < 3; ++axis) {
+        if (logical_dims[axis] != 0 && pairs > kU32Max / logical_dims[axis]) {
+            return false;
+        }
+        pairs *= logical_dims[axis];
+    }
+    if (rope.position_offset < std::numeric_limits<int32_t>::min() || rope.position_offset > std::numeric_limits<int32_t>::max()) {
+        return false;
+    }
+    if (rope.scaling_kind == RotaryScalingKind::LongRope &&
+        (rope.long_rope_short_factors.size() < rotary_dim / 2 || rope.long_rope_long_factors.size() < rotary_dim / 2)) {
+        return false;
+    }
+    return true;
+}
+
+std::vector<float> inPlaceRopeTurnsTable(const RopeAttributes& rope, const std::vector<uint64_t>& logical_dims) {
+    if (!inPlaceRopeSupports(rope, logical_dims)) {
+        throw std::runtime_error("In-place RoPE stage got a RoPE it does not support (dense BSHD, even rotary_dim <= head_dim).");
+    }
+    const uint64_t sequence_length = logical_dims[rope.sequence_axis];
+    const uint64_t rotary_dim = rope.rotary_dim == 0 ? logical_dims[rope.head_dim_axis] : rope.rotary_dim;
+    RopeAttributes resolved = rope;
+    bool long_factors = false;
+    if (rope.scaling_kind == RotaryScalingKind::DynamicNTK) {
+        resolved = ropeWithDynamicNtkResolved(rope, rotary_dim, sequence_length);
+    } else if (rope.scaling_kind == RotaryScalingKind::LongRope) {
+        const double effective_length =
+            std::max(static_cast<double>(sequence_length) + static_cast<double>(std::max<int64_t>(0, rope.position_offset)), 1.0);
+        long_factors = effective_length > static_cast<double>(rope.original_max_position_embeddings);
+    }
+    std::vector<float> turns;
+    turns.reserve(rotary_dim);
+    for (const auto& [hi, lo] : ropeTurnsPerPosition(resolved, rotary_dim, long_factors)) {
+        turns.push_back(hi);
+        turns.push_back(lo);
+    }
+    return turns;
 }
 
 std::shared_ptr<CompiledInPlaceRope> EquationCompiler::compileInPlaceRope(const PhysicalExpression& expr,
@@ -110,31 +186,15 @@ std::shared_ptr<CompiledInPlaceRope> EquationCompiler::compileInPlaceRope(const 
         if (input.input_tensor_dtype.value() != rope.output_dtype.value()) {
             throw std::runtime_error("In-place RoPE requires input and output dtype to match.");
         }
-        RotaryPositionEmbeddingOptions options;
-        options.sequence_axis = rope.rope_sequence_axis;
-        options.head_dim_axis = rope.rope_head_dim_axis;
-        options.rotary_dim = rope.rope_rotary_dim;
-        options.base = rope.rope_base;
-        options.position_offset = rope.rope_position_offset;
-        options.interleaved = rope.rope_interleaved;
-        options.inverse = rope.rope_inverse;
-        options.scaling_kind = rope.rope_scaling_kind;
-        options.scaling_factor = rope.rope_scaling_factor;
-        options.original_max_position_embeddings = rope.rope_original_max_position_embeddings;
-        options.attention_factor = rope.rope_attention_factor;
-        options.yarn_beta_fast = rope.rope_yarn_beta_fast;
-        options.yarn_beta_slow = rope.rope_yarn_beta_slow;
-        options.llama3_low_freq_factor = rope.rope_llama3_low_freq_factor;
-        options.llama3_high_freq_factor = rope.rope_llama3_high_freq_factor;
-        options.long_rope_short_factors = rope.rope_long_rope_short_factors;
-        options.long_rope_long_factors = rope.rope_long_rope_long_factors;
-        options.output_dtype = rope.output_dtype;
-        options.compute_dtype = rope.compute_dtype;
+        if (!compiled->tensors.empty() && !(compiled->tensors.front().rope == *rope.rope)) {
+            throw std::runtime_error("In-place RoPE stage tensors must share one set of RoPE attributes.");
+        }
         compiled->tensors.push_back(CompiledInPlaceRopeTensor{
             .input_slot = input.input_slot,
             .logical_dims = reshape.reshape_dims,
-            .options = options,
+            .rope = *rope.rope,
             .dtype = rope.output_dtype.value(),
+            .turns = inPlaceRopeTurnsTable(*rope.rope, reshape.reshape_dims),
         });
     }
     return compiled;

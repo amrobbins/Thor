@@ -16,7 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include <cudnn_frontend.h>
+#include "Utilities/Common/CudnnFrontendInclude.h"
 
 using namespace ThorImplementation;
 using namespace std;

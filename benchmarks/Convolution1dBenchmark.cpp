@@ -60,7 +60,7 @@
 // (rule T: depthwise, and dense groups of up to 8 channels in and out with at most 28 taps, channels times kernel width;
 // through Expression::directConv1d / RaggedExpression::directConv1d, bias and activation fused), with the dense and
 // ragged columns below; rows layer_dense and layer_ragged. They should equal the direct paths' rows; stamp_ms is the
-// layer's cold stamp. --epilogues takes bias_gelu (the layer's default activation) too.
+// layer's cold stamp. --epilogues takes bias_gelu too.
 // --paths=ragged_gemm times the GEMMs of channel mixing on packed ragged values done as X x W for every tap at once
 // (the redo plan's engine B1, described where it is timed), with the ragged columns; the mixing cases of the ragged cases.
 // Its rows name the compute type in the path column: ragged_gemm_bf16, ragged_gemm_fp32 and ragged_gemm_tf32; a
@@ -430,7 +430,7 @@ Timed timeInstances(const FusedEquation& equation,
     return timed;
 }
 
-// The activation of an epilogue name: none, bias_relu (bias then ReLU), bias_gelu (bias then GELU, the layer's default).
+// The activation of an epilogue name: none, bias_relu (bias then ReLU), bias_gelu (bias then GELU).
 Expression activated(const Expression& value, const std::string& epilogue) {
     if (epilogue == "bias_relu") return value.relu();
     if (epilogue == "bias_gelu") return value.gelu();

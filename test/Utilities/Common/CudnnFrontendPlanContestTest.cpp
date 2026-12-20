@@ -1,5 +1,6 @@
 #include "Utilities/Common/CudnnFrontendPlanContest.h"
 
+#include "cuda_runtime.h"
 #include "gtest/gtest.h"
 
 #include <cstdint>
@@ -91,4 +92,51 @@ TEST(CudnnFrontendPlanContest, ALoneCandidateGetsOneRotationSlot) {
     EXPECT_EQ(cudnnFrontendContestRotationSlots(1 * MiB, cpu, 0, 1), 1);
     EXPECT_EQ(cudnnFrontendContestRotationSlots(1 * MiB, cpu, 0, 0), 1);
     EXPECT_EQ(cudnnFrontendContestRotationSlots(1 * MiB, cpu, 0, 2), kCudnnFrontendContestMaxRotationSlots);
+}
+
+// The timed contest for any candidates (the layers' contest of Thor's kernels against cuDNN is one): prepare runs in
+// every timed attempt, between its hold and its executions, a sample taken again included, so a caller that empties
+// the cache there has it emptied for every sample that counts; and a retaken sample is counted on its candidate. Here an execution queues
+// nothing, and one execution is a sample: every attempt is then one prepare and one execute, after one warm-up
+// execution a candidate.
+TEST(CudnnFrontendPlanContest, PrepareRunsBeforeEveryTimedAttempt) {
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0) {
+        GTEST_SKIP() << "A CUDA device is required for the timed contest.";
+    }
+    Stream stream(0);
+    std::vector<CudnnFrontendContestCandidate> candidates(2);
+    candidates[0].plan_index = 0;
+    candidates[1].plan_index = 1;
+    uint64_t selects = 0, executes = 0, prepares = 0;
+    bool prepared_since_execute = false, every_execute_prepared = true;
+    runTimedContest(
+        stream,
+        pointers(candidates),
+        [&](const CudnnFrontendContestCandidate&) { ++selects; },
+        [&](int) {
+            // The two warm-up executions are the first, and are not timed.
+            if (executes >= 2 && !prepared_since_execute) every_execute_prepared = false;
+            prepared_since_execute = false;
+            ++executes;
+        },
+        "Test",
+        /*max_launches_per_sample=*/1,
+        [&]() {
+            ++prepares;
+            prepared_since_execute = true;
+        });
+    // A warm-up, a screening, a calibration and ten rounds a candidate, and what was taken again.
+    const uint64_t samples = 2 * (1 + 1 + static_cast<uint64_t>(kCudnnFrontendContestTimedRounds));
+    EXPECT_GE(prepares, samples);
+    EXPECT_EQ(executes, prepares + 2);
+    EXPECT_TRUE(every_execute_prepared);
+    EXPECT_GE(selects, samples + 2);
+    for (const CudnnFrontendContestCandidate& candidate : candidates) {
+        EXPECT_FALSE(candidate.failed) << candidate.rejection_reason;
+        EXPECT_EQ(candidate.samples_ms.size(), static_cast<size_t>(kCudnnFrontendContestTimedRounds));
+        EXPECT_LE(candidate.retaken_samples, static_cast<uint32_t>(kCudnnFrontendContestTimedRounds));
+        EXPECT_EQ(candidate.launches_per_sample, 1U);
+    }
+    EXPECT_LE(candidates[0].retaken_samples + candidates[1].retaken_samples, prepares - samples);
 }

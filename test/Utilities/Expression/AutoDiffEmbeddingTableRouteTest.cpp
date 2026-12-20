@@ -5,6 +5,7 @@
 // a gradient.
 
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -118,7 +119,7 @@ TEST(AutoDiffEmbeddingTableRoute, ALookupWhoseTableIsNotRequestedGetsNoGradient)
         resolved(Expression::outputs({{"y", lookup}, {"z", fp32Input("x") * Expression::constantScalar(2.0)}}).physicalOutputs());
 
     const PhysicalOutputs backward =
-        buildBackwardOutputs(forward, {"x"}, Names{{"y", "dy"}, {"z", "dz"}}, std::optional<Dims>{kLookupAndXDims});
+        buildSelfContainedBackwardOutputs(forward, {"x"}, Names{{"y", "dy"}, {"z", "dz"}}, std::optional<Dims>{kLookupAndXDims});
     EXPECT_TRUE(hasOutput(backward, "x_grad"));
     EXPECT_EQ(backward.outputs.size(), 1u);
 }
@@ -128,7 +129,7 @@ TEST(AutoDiffEmbeddingTableRoute, WithoutTheRouteTheTableIsRefusedByName) {
     const Expression lookup = Expression::embeddingLookup(Expression::input("indices"), fp32Input("weights"));
     const PhysicalOutputs forward = resolved(Expression::outputs({{"y", lookup}}).physicalOutputs());
     try {
-        (void)buildBackwardOutputs(forward, {"weights"}, std::optional<std::string>{"dy"}, kLookupDims);
+        (void)buildSelfContainedBackwardOutputs(forward, {"weights"}, std::optional<std::string>{"dy"}, kLookupDims);
         FAIL() << "a dense table gradient should be refused";
     } catch (const std::runtime_error& e) {
         const std::string error = e.what();

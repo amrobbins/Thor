@@ -1,4 +1,5 @@
 #include "Utilities/Expression/ConvolutionSpatial.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/ConvolutionKernelValidation.h"
 #include "Utilities/Expression/CudnnFusedConv1dProbe.h"
 #include "Utilities/Expression/Expression.h"
@@ -357,7 +358,7 @@ TEST(ExpressionConv1d, LowersToOneWidthOneConv2dAlongTheHeight) {
 
     PhysicalOutputs resolved = outputs;
     resolveOutputsDTypesInPlace(resolved, {DataType::FP32, DataType::FP32});
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(resolved);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(resolved);
     ASSERT_EQ(stages.size(), 1u);  // the reshapes are storage aliases, not stages
     EXPECT_EQ(stages.front().kind, PhysicalExecutionStage::Kind::Convolution);
 }
@@ -417,7 +418,7 @@ TEST(ExpressionConv1d, SingletonHeightConvolutionIsOneConvolutionStage) {
     const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::causal(5, 1, 2);
     PhysicalOutputs outputs = conv1dOutputs(spatial).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32, DataType::FP32});
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1u);
     EXPECT_EQ(stages.front().kind, PhysicalExecutionStage::Kind::Convolution);
 }
@@ -426,7 +427,7 @@ TEST(ExpressionConv1d, ExplicitTf32ComputeSurvivesDTypeResolution) {
     const ConvolutionSpatial1d spatial = ConvolutionSpatial1d::causal(3, 1, 2);
     PhysicalOutputs outputs = conv1dOutputs(spatial, 1, DataType::TF32).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32, DataType::FP32});
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1u);
     ASSERT_EQ(stages.front().kind, PhysicalExecutionStage::Kind::Convolution);
     const ExprNode& root = stages.front().expr.nodes.at(stages.front().expr.output_node);

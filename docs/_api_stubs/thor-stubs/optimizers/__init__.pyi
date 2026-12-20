@@ -886,9 +886,10 @@ class Muon(Optimizer):
     Muon optimizer.
 
     Muon applies momentum to dense rank-2 matrix parameters, orthogonalizes the
-    resulting update with Newton-Schulz iterations, and applies a decoupled weight
-    decay term. Non-matrix parameters and sparse-row updates are routed to a fallback
-    optimizer. The builder default fallback is AdamW.
+    resulting update with Newton-Schulz iterations, scales it for the matrix's shape,
+    and applies a decoupled weight decay term. Non-matrix parameters, sparse-row
+    updates and embedding tables are routed to a fallback optimizer. The builder
+    default fallback is AdamW.
 
     Parameters
     ----------
@@ -904,6 +905,22 @@ class Muon(Optimizer):
         Whether to use a Nesterov-style momentum source before orthogonalization.
     num_iterations : int, default 5
         Number of Newton-Schulz iterations.
+    update_scale : str, default "original"
+        How the orthogonalized update is scaled for each matrix's shape. An orthogonalized
+        m x n update has per-element RMS 1/sqrt(max(m, n)), so without a factor wider layers
+        take smaller steps. ``"original"``: sqrt(max(1, fan_out / fan_in)), Keller Jordan's
+        reference Muon, which ``alpha=0.02`` is tuned for. ``"match_adamw_rms"``:
+        0.2 * sqrt(max(m, n)) (Moonshot), an update RMS like AdamW's, so use an AdamW-like
+        alpha (e.g. 1e-3) and weight decay. ``"none"``: no factor.
+    newton_schulz_compute_dtype : thor.DataType or None, default None
+        The Newton-Schulz GEMMs' compute dtype. ``None`` is bf16, as the reference runs them,
+        on tensor cores. ``thor.DataType.tf32`` or ``thor.DataType.fp32`` are more exact and
+        slower (fp32 GEMMs do not use tensor cores). Momentum and the update are fp32 either way.
+    fallback_only : bool, default False
+        When True the fallback updates every parameter, whatever its shape. Muon's matrix
+        update is not meant for embedding tables or the output head: Embedding layers get a
+        fallback-only copy of a default Muon automatically; for the output head pass
+        ``weights_optimizer=muon.as_fallback_only()``.
     fallback_optimizer : thor.optimizers.Optimizer, default None
         Optimizer used for non-matrix parameters and sparse-row updates. When omitted,
         AdamW is used.
@@ -919,8 +936,29 @@ class Muon(Optimizer):
         ``state_dtype`` is not used).
     """
 
-    def __init__(self, alpha: float = 0.019999999552965164, beta: float = 0.949999988079071, epsilon: float = 9.99999993922529e-09, weight_decay: float = 0.0, nesterov: bool = True, num_iterations: int = 5, coefficient_a: float = 3.444499969482422, coefficient_b: float = -4.775000095367432, coefficient_c: float = 2.0315001010894775, transpose_tall_matrices: bool = True, fallback_optimizer: Optimizer | None = None, network: thor.Network | None = None, state_dtype: thor.DataType | None = None) -> None:
+    def __init__(self, alpha: float = 0.019999999552965164, beta: float = 0.949999988079071, epsilon: float = 9.99999993922529e-09, weight_decay: float = 0.0, nesterov: bool = True, num_iterations: int = 5, coefficient_a: float = 3.444499969482422, coefficient_b: float = -4.775000095367432, coefficient_c: float = 2.0315001010894775, fallback_optimizer: Optimizer | None = None, network: thor.Network | None = None, state_dtype: thor.DataType | None = None, update_scale: str | None = 'original', newton_schulz_compute_dtype: thor.DataType | None = None, fallback_only: bool | None = False) -> None:
         """Construct a Muon optimizer."""
+
+    @property
+    def update_scale(self) -> str:
+        """
+        How the orthogonalized update is scaled for each matrix's shape: 'none', 'original' or 'match_adamw_rms'.
+        """
+
+    @property
+    def newton_schulz_compute_dtype(self) -> thor.DataType:
+        """The Newton-Schulz GEMMs' compute dtype."""
+
+    @property
+    def fallback_only(self) -> bool:
+        """
+        Whether the fallback optimizer updates every parameter, whatever its shape.
+        """
+
+    def as_fallback_only(self) -> Muon:
+        """
+        A copy of this Muon whose fallback updates every parameter it is attached to (for an output head).
+        """
 
     @property
     def state_dtype(self) -> thor.DataType | None:

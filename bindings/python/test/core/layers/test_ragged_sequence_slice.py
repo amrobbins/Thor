@@ -60,9 +60,10 @@ def test_ragged_sequence_slice_builds_new_partition_and_compact_capacity():
     layer = next(layer for layer in architecture["layers"] if layer["layer_type"] == "ragged_sequence_slice")
     assert layer["start"] == 1
     assert layer["length"] == 2
-    assert layer["ragged_output"]["values"]["dimensions"] == [2, 2]
-    assert layer["ragged_output"]["max_values_per_row"] == 2
-    assert layer["ragged_output"]["offsets"]["id"] != layer["ragged_input"]["offsets"]["id"]
+    assert "ragged_input" not in layer and "ragged_output" not in layer
+    assert layer["feature_output"]["dimensions"] == [2, 2]
+    assert layer["output_row_partition"]["dimensions"] == [1]
+    assert layer["output_row_partition"]["id"] != layer["input_row_partition"]["id"]
 
 
 def test_ragged_sequence_slice_rejects_zero_length():

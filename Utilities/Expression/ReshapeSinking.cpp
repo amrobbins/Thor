@@ -14,8 +14,7 @@ namespace {
 
 // A pointwise op with operands (isPointwiseOp, less the leaves): it means the same on any reshape of its operands.
 bool isMovablePointwiseOp(ExprOp op) {
-    return isPointwiseOp(op) && op != ExprOp::INPUT && op != ExprOp::RUNTIME_SCALAR && op != ExprOp::TENSOR_RUNTIME_SCALAR &&
-           op != ExprOp::SCALAR_FP;
+    return isPointwiseOp(op) && !isInputOp(op) && op != ExprOp::SCALAR_FP;
 }
 
 // A reshape with no dtype of its own: its value is its operand's, so an op may read the operand instead.

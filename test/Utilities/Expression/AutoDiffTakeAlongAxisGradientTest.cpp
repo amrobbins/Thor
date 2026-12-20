@@ -3,6 +3,7 @@
 // length on the gather axis; the indices get none. The graph is checked without a GPU; with one, a backward compiled
 // from the forward (FusedEquation::compileBackward) is stamped and run against a CPU reference.
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -154,7 +155,7 @@ TEST(AutoDiffTakeAlongAxisGradient, TheSourcesGradientIsTheBackwardOfTheGradient
         resolveForwardDTypes(forward, {"indices"});
 
         const DimsMap dims = {{"source", test_case.source_dims}, {"indices", test_case.indices_dims}};
-        const PhysicalOutputs backward = buildBackwardOutputs(forward, {"source"}, std::optional<std::string>{"dy"}, dims);
+        const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"source"}, std::optional<std::string>{"dy"}, dims);
         ASSERT_TRUE(hasOutputNamed(backward, "source_grad"));
         const ExprNode& node = onlyTakeAlongAxisBackward(backward);
         EXPECT_EQ(node.reduction_axes, test_case.expected_axes);
@@ -212,11 +213,11 @@ TEST(AutoDiffTakeAlongAxisGradient, ASecondDerivativeIsStillRefused) {
     PhysicalOutputs forward = Expression::outputs({{"y", source.takeAlongAxis(Expression::input("indices"), 1)}}).physicalOutputs();
     resolveForwardDTypes(forward, {"indices"});
     PhysicalOutputs backward =
-        buildBackwardOutputs(forward, {"source"}, std::optional<std::string>{"dy"}, DimsMap{{"source", {4, 8}}, {"indices", {4, 3}}});
+        buildSelfContainedBackwardOutputs(forward, {"source"}, std::optional<std::string>{"dy"}, DimsMap{{"source", {4, 8}}, {"indices", {4, 3}}});
     resolveForwardDTypes(backward, {"indices"});
     try {
         const DimsMap dims = {{"source", {4, 8}}, {"indices", {4, 3}}, {"dy", {4, 3}}};
-        (void)buildBackwardOutputs(backward, {"dy"}, std::optional<std::string>{"ddy"}, dims);
+        (void)buildSelfContainedBackwardOutputs(backward, {"dy"}, std::optional<std::string>{"ddy"}, dims);
         ADD_FAILURE() << "Expected the second derivative to be refused.";
     } catch (const std::runtime_error& e) {
         EXPECT_NE(std::string(e.what()).find("second derivatives through take_along_axis_backward"), std::string::npos) << e.what();

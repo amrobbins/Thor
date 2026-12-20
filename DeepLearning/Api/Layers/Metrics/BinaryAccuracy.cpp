@@ -36,16 +36,11 @@ void validateRaggedBinaryPair(const RaggedTensor& predictions, const RaggedTenso
 }  // namespace
 
 json BinaryAccuracy::architectureJson() const {
-    if (!getUseRagged())
-        return Metric::architectureJson();
-    THOR_THROW_IF_FALSE(raggedLabels.has_value());
-    return json{{"factory", Layer::Factory::Metric.value()},
-                {"version", getLayerVersion()},
-                {"layer_type", "binary_accuracy"},
-                {"aggregation", getAggregation()},
-                {"ragged_predictions", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictions)},
-                {"ragged_labels", SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabels)},
-                {"metric", metricTensor.architectureJson()}};
+    // Ragged: the predictions and the labels lie on the predictions' row partition.
+    json j = Metric::architectureJson();
+    THOR_THROW_IF_FALSE(!getUseRagged() || raggedLabels.has_value());
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictions);
+    return j;
 }
 
 void BinaryAccuracy::deserialize(const json& j, Network* network) {
@@ -55,17 +50,14 @@ void BinaryAccuracy::deserialize(const json& j, Network* network) {
         throw runtime_error("Layer type mismatch in BinaryAccuracy::deserialize: " + j.at("layer_type").get<std::string>());
 
     BinaryAccuracy metric;
-    const bool hasRaggedPredictions = j.contains("ragged_predictions");
-    const bool hasRaggedLabels = j.contains("ragged_labels");
-    if (hasRaggedPredictions != hasRaggedLabels)
-        throw runtime_error("Serialized BinaryAccuracy ragged predictions and labels must both be present.");
+    const std::optional<Tensor> partition =
+        SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "BinaryAccuracy");
+    const bool hasRaggedPredictions = partition.has_value();
     if (hasRaggedPredictions) {
-        if (j.contains("predictions") || j.contains("labels"))
-            throw runtime_error("Serialized BinaryAccuracy cannot mix dense and ragged inputs.");
-        RaggedTensor predictions =
-            SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "BinaryAccuracy");
-        RaggedTensor labels =
-            SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "BinaryAccuracy");
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+            j.at("predictions"), *partition, network, "BinaryAccuracy");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+            j.at("labels"), *partition, network, "BinaryAccuracy");
         validateRaggedBinaryPair(predictions, labels);
         metric.raggedPredictions = predictions;
         metric.raggedLabels = labels;

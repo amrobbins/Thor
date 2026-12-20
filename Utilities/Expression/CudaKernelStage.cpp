@@ -299,11 +299,20 @@ void FusedEquation::StampContext::stampCudaKernelStage(const CompiledExecutionSt
             throw std::runtime_error("CudaKernel stage output spec index out of range.");
         }
         const std::string& output_name = stage.cuda_kernel_expression->outputs()[output_node.cuda_kernel_output_index].name;
+        const DataType output_dtype = stage.cuda_kernel_expression->outputs()[output_node.cuda_kernel_output_index].dtype;
+        // The caller's tensor for this output by its name or its value (not one reached only through an alias of it,
+        // which may hold another element count: the kernel's outputs are dense and sized by its own spec).
+        std::optional<Tensor> destination;
+        if (auto named_it = preallocated_final_outputs_by_name.find(stage_output.name); named_it != preallocated_final_outputs_by_name.end()) {
+            destination = named_it->second;
+        } else if (auto direct_it = direct_preallocated_final_by_value_id.find(stage_output.value_id);
+                   direct_it != direct_preallocated_final_by_value_id.end() && direct_it->second.getDataType() == output_dtype) {
+            destination = direct_it->second;
+        }
+        if (destination.has_value()) {
+            preallocated_outputs.emplace(output_name, destination.value());
+        }
         if (!stage_output.name.empty()) {
-            auto preallocated_it = preallocated_final_outputs_by_name.find(stage_output.name);
-            if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-                preallocated_outputs.emplace(output_name, preallocated_it->second);
-            }
             auto requested_it = effectiveRequestedOutputShapes.find(stage_output.name);
             if (requested_it != effectiveRequestedOutputShapes.end()) {
                 requested_output_shapes.emplace(output_name, requested_it->second);

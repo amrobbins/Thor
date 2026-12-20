@@ -1,5 +1,6 @@
 #include "Utilities/Expression/DirectConv1dSource.h"
 
+#include "Utilities/Common/DeviceMathSource.h"
 #include "Utilities/Common/RoundingSource.h"
 #include "Utilities/Expression/DirectConvSourceText.h"
 
@@ -15,7 +16,9 @@ namespace ThorImplementation::DirectConvText {
 
 bool isValueDType(DataType dtype) { return dtype == DataType::FP32 || dtype == DataType::FP16 || dtype == DataType::BF16; }
 
-uint32_t elementBytes(DataType dtype) { return dtype == DataType::FP32 ? 4U : 2U; }
+bool isFp8DType(DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; }
+
+uint32_t elementBytes(DataType dtype) { return dtype == DataType::FP32 ? 4U : isFp8DType(dtype) ? 1U : 2U; }
 
 std::string storageType(DataType dtype) {
     switch (dtype) {
@@ -25,6 +28,10 @@ std::string storageType(DataType dtype) {
             return "__half";
         case DataType::BF16:
             return "__nv_bfloat16";
+        case DataType::FP8_E4M3:
+            return "__nv_fp8_e4m3";
+        case DataType::FP8_E5M2:
+            return "__nv_fp8_e5m2";
         case DataType::UINT32:
             return "unsigned int";
         case DataType::UINT64:
@@ -58,6 +65,10 @@ std::string encode(const std::string& expr, DataType dtype) {
             return "thor::rounding::toFp16(" + expr + ")";
         case DataType::BF16:
             return "thor::rounding::toBf16(" + expr + ")";
+        case DataType::FP8_E4M3:
+            return "thor::rounding::toE4m3(" + expr + ")";
+        case DataType::FP8_E5M2:
+            return "thor::rounding::toE5m2(" + expr + ")";
         default:
             throw std::invalid_argument("Direct conv1d: unsupported value dtype.");
     }
@@ -96,6 +107,8 @@ std::string packetType(uint32_t packet_bytes, DataType dtype) {
             return "unsigned long long";
         case 4:
             return "unsigned int";
+        case 2:
+            return "unsigned short";
         default:
             throw std::logic_error("Direct conv1d: unsupported packet size.");
     }
@@ -151,14 +164,24 @@ void epilogueAndStore(std::ostringstream& ss,
                       uint32_t P,
                       const DirectConv1d::Epilogue& epilogue,
                       DataType output_dtype,
-                      const std::string& address) {
+                      const std::string& address,
+                      const thor::rounding::Fp8StoreText* fp8) {
+    if (isFp8DType(output_dtype) != (fp8 != nullptr))
+        throw std::logic_error("Direct conv: an FP8 store has its scale and amax, and no other store has them.");
     const size_t operands = epilogue.channel_operands.size();
     const uint32_t out_bytes = P * elementBytes(output_dtype);
     const std::string out_packet = packetType(out_bytes, output_dtype);
     for (uint32_t j = 0; j < P; ++j) {
         const std::string suffix = "_" + std::to_string(j);
         for (const std::string& statement : epilogue.statements) ss << indent << substitute(statement, j, operands) << "\n";
-        ss << indent << "const float r" << suffix << " = " << substitute(epilogue.result, j, operands) << ";\n";
+        if (fp8 == nullptr) {
+            ss << indent << "const float r" << suffix << " = " << substitute(epilogue.result, j, operands) << ";\n";
+        } else {
+            // The value into the thread's amax as it is, then scaled for the store (thor/Rounding.h's contract).
+            ss << indent << "const float u" << suffix << " = " << substitute(epilogue.result, j, operands) << ";\n";
+            ss << indent << fp8->observe("u" + suffix) << "\n";
+            ss << indent << "const float r" << suffix << " = " << fp8->scaled("u" + suffix) << ";\n";
+        }
     }
     ss << indent << out_packet << " y_out;\n";
     if (P >= 2 && elementBytes(output_dtype) == 2) {
@@ -206,18 +229,23 @@ std::string storeAt(const std::string& address, uint32_t packet_bytes, DataType 
     return "*reinterpret_cast<" + packetType(packet_bytes, dtype) + "*>(" + address + ") = ";
 }
 
-// The JIT includes for the formats a kernel converts.
+// The JIT includes for the formats a kernel converts, and "thor/Math.h": an epilogue may call Thor's device math (GELU's
+// normcdf). That header is small and includes nothing, so every direct kernel takes it.
 std::string formatIncludes(const std::vector<DataType>& dtypes) {
     bool fp16 = false;
     bool bf16 = false;
+    bool fp8 = false;
     for (DataType dtype : dtypes) {
         fp16 = fp16 || dtype == DataType::FP16;
         bf16 = bf16 || dtype == DataType::BF16;
+        fp8 = fp8 || isFp8DType(dtype);
     }
     std::string text;
     if (fp16) text += "#include <cuda_fp16.h>\n";
     if (bf16) text += "#include <cuda_bf16.h>\n";
-    text += thor::rounding::jitInclude(fp16, bf16, /*fp8=*/false);
+    // FP8's section includes cuda_fp8.h itself, and brings FP16's.
+    text += thor::rounding::jitInclude(fp16, bf16, fp8);
+    text += thor::math::jitInclude();
     return text;
 }
 
@@ -377,25 +405,15 @@ RaggedForwardSource emitRaggedForward(const RaggedForwardSpec& spec) {
     out.values_per_step = V;
     out.window_slots = spec.taps == Taps::WINDOW ? W : 0;
 
-    bool fp16 = false;
-    bool bf16 = false;
-    const auto note = [&](DataType dtype) {
-        fp16 = fp16 || dtype == DataType::FP16;
-        bf16 = bf16 || dtype == DataType::BF16;
-    };
     const bool wide = isWide(spec);
     const size_t value_operands = spec.epilogue.value_operands.size();
-    note(spec.input_dtype);
-    if (!spec.fold && !wide) note(spec.filter_dtype);
-    note(spec.output_dtype);
-    for (DataType dtype : spec.epilogue.channel_operands) note(dtype);
-    for (DataType dtype : spec.epilogue.value_operands) note(dtype);
+    std::vector<DataType> dtypes = {spec.input_dtype, spec.output_dtype};
+    if (!spec.fold && !wide) dtypes.push_back(spec.filter_dtype);
+    dtypes.insert(dtypes.end(), spec.epilogue.channel_operands.begin(), spec.epilogue.channel_operands.end());
+    dtypes.insert(dtypes.end(), spec.epilogue.value_operands.begin(), spec.epilogue.value_operands.end());
 
     std::ostringstream ss;
-    if (fp16) ss << "#include <cuda_fp16.h>\n";
-    if (bf16) ss << "#include <cuda_bf16.h>\n";
-    ss << thor::rounding::jitInclude(fp16, bf16, /*fp8=*/false);
-    ss << "\n";
+    ss << formatIncludes(dtypes) << "\n";
     ss << "extern \"C\" __global__\n";
     ss << "void " << out.kernel_name << "(const " << in_type << "* x, const " << storageType(spec.offsets_dtype) << "* offsets";
     // A wide filter is read by tap, in FP32.
@@ -1539,21 +1557,55 @@ uint64_t channelsLastFinishThreads(uint64_t channels, uint32_t R, bool bias_grad
     return (R + (bias_gradient ? 1ULL : 0ULL)) * ((channels + 31ULL) / 32ULL) * 32ULL * kChannelsLastFinishRuns;
 }
 
+// With `of` (its filter_taps not 0), the sums are of R of a filter's taps: dw is the whole filter's gradient, and this
+// finish writes those taps of it (the N-d gradient's parts, DirectConvNd::gradientParts; DirectConvText::TapsOfFilter
+// has which taps, and the first of them at the launch).
 std::string channelsLastFinishSource(const std::string& kernel_name,
                                      uint64_t channels,
                                      uint32_t R,
                                      bool bias_gradient,
                                      DataType filter_gradient_dtype,
-                                     DataType bias_gradient_dtype) {
+                                     DataType bias_gradient_dtype,
+                                     const DirectConvText::TapsOfFilter& of = {}) {
     constexpr int kSetsPerPass = 64;
+    const uint32_t filter_taps = of.filter_taps;
+    const uint32_t first_tap = of.first_tap;
+    const bool first_tap_at_launch = of.first_tap_at_launch;
+    const bool some_taps = filter_taps != 0;
+    const bool in_runs = of.run != 0;
+    // The last of its taps' places is within the filter.
+    const uint64_t last_place = R == 0 ? 0 : in_runs ? static_cast<uint64_t>((R - 1) / of.run) * of.period + (R - 1) % of.run : R - 1;
+    if (some_taps && static_cast<uint64_t>(first_tap) + last_place >= filter_taps)
+        throw std::invalid_argument("Direct conv: a finish's taps are within its filter's.");
+    if ((first_tap_at_launch || in_runs) && !some_taps)
+        throw std::invalid_argument("Direct conv: a finish's first tap is a launch's, and its taps in runs, for some of a filter's taps.");
+    if (in_runs && of.period < of.run) throw std::invalid_argument("Direct conv: a finish's runs of taps do not overlap.");
+    // A filter laid by input channel: its taps a channel are whole taps of group_inputs elements.
+    const bool by_input = of.group_inputs != 0;
+    if (by_input && (of.group_outputs == 0 || channels % of.group_outputs != 0 || (some_taps ? filter_taps : R) % of.group_inputs != 0))
+        throw std::invalid_argument("Direct conv: a finish of a filter laid by input channel has whole groups and whole taps.");
     std::ostringstream fs;
     // dbias is in the signature whether or not it is written.
     fs << formatIncludes({filter_gradient_dtype, bias_gradient_dtype}) << "\n";
     fs << "extern \"C\" __global__\n";
     fs << "void " << kernel_name << "(const float* scratch, " << storageType(filter_gradient_dtype) << "* dw, "
-       << storageType(bias_gradient_dtype) << "* dbias, unsigned int sets) {\n";
+       << storageType(bias_gradient_dtype) << "* dbias, unsigned int sets" << (first_tap_at_launch ? ", unsigned int first_tap" : "") << ") {\n";
     fs << "  constexpr unsigned long long CHANNELS = " << channels << "ULL;\n";
     fs << "  constexpr unsigned long long TAPS = " << R << "ULL;\n";
+    if (first_tap_at_launch) {
+        fs << "  constexpr unsigned long long FILTER_TAPS = " << filter_taps << "ULL;  // the filter's taps: TAPS of them from first_tap are this launch's\n";
+    } else if (some_taps) {
+        fs << "  constexpr unsigned long long FILTER_TAPS = " << filter_taps << "ULL, FIRST_TAP = " << first_tap
+           << "ULL;  // the filter's taps, and the first of this kernel's\n";
+    }
+    if (in_runs) {
+        fs << "  constexpr unsigned long long RUN = " << of.run << "ULL, PERIOD = " << of.period
+           << "ULL;  // its taps: runs of RUN, PERIOD of the filter's from one's first to the next's\n";
+    }
+    if (by_input) {
+        fs << "  constexpr unsigned long long GROUP_INPUTS = " << of.group_inputs << "ULL, GROUP_OUTPUTS = " << of.group_outputs
+           << "ULL;  // dw is laid by input channel: [C_in, the filter's taps * GROUP_OUTPUTS]\n";
+    }
     fs << "  constexpr unsigned long long SUMS = " << (R + (bias_gradient ? 1U : 0U)) << "ULL;  // of a set, those with blocks\n";
     fs << "  constexpr unsigned long long GROUPS = " << ((channels + 31ULL) / 32ULL) << "ULL;  // blocks a sum: 32 channels each\n";
     fs << "  constexpr unsigned int RUNS = " << kChannelsLastFinishRuns << "U;  // a block's warps: a channel's sets in as many runs\n";
@@ -1581,7 +1633,20 @@ std::string channelsLastFinishSource(const std::string& kernel_name,
     fs << "  float total = run_sums[threadIdx.x];\n";
     fs << "  for (unsigned int run = 1; run < RUNS; ++run) total += run_sums[threadIdx.x + 32U * run];\n";
     fs << "  if (k < TAPS) {\n";
-    fs << "    dw[c * TAPS + k] = " << encode("total", filter_gradient_dtype) << ";\n";
+    const char* const place = in_runs ? "(k / RUN) * PERIOD + k % RUN" : "k";
+    const std::string dw_index = first_tap_at_launch ? std::string("c * FILTER_TAPS + first_tap + ") + place
+                                 : some_taps         ? std::string("c * FILTER_TAPS + FIRST_TAP + ") + place
+                                                     : std::string("c * TAPS + k");
+    if (by_input) {
+        // The tap's place among the channel's of the whole filter, then the element of the filter that is.
+        fs << "    const unsigned long long place = "
+           << (first_tap_at_launch ? std::string("first_tap + ") + place : some_taps ? std::string("FIRST_TAP + ") + place : std::string("k")) << ";\n";
+        fs << "    dw[((c / GROUP_OUTPUTS) * GROUP_INPUTS + place % GROUP_INPUTS) * (" << (some_taps ? "FILTER_TAPS" : "TAPS")
+           << " / GROUP_INPUTS * GROUP_OUTPUTS) + (place / GROUP_INPUTS) * GROUP_OUTPUTS + c % GROUP_OUTPUTS] = " << encode("total", filter_gradient_dtype)
+           << ";\n";
+    } else {
+        fs << "    dw[" << dw_index << "] = " << encode("total", filter_gradient_dtype) << ";\n";
+    }
     fs << "  }";
     if (bias_gradient) fs << " else {\n    dbias[c] = " << encode("total", bias_gradient_dtype) << ";\n  }";
     fs << "\n}\n";
@@ -1685,8 +1750,9 @@ std::string gradientSumsFinishSource(const std::string& kernel_name,
                                      uint32_t taps,
                                      bool bias_gradient,
                                      DataType filter_gradient_dtype,
-                                     DataType bias_gradient_dtype) {
-    return DirectConv1d::channelsLastFinishSource(kernel_name, channels, taps, bias_gradient, filter_gradient_dtype, bias_gradient_dtype);
+                                     DataType bias_gradient_dtype,
+                                     const TapsOfFilter& of) {
+    return DirectConv1d::channelsLastFinishSource(kernel_name, channels, taps, bias_gradient, filter_gradient_dtype, bias_gradient_dtype, of);
 }
 
 uint64_t gradientSumsFinishThreads(uint64_t channels, uint32_t taps, bool bias_gradient) {

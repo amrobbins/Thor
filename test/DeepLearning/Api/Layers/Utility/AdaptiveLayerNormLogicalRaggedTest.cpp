@@ -211,24 +211,21 @@ TEST(AdaptiveLayerNormLogicalRagged, SemanticSchemaMemoryAndDenseRecord) {
     EXPECT_ANY_THROW((void)fixture.layer.getOutputTensorBytes(0));
     const json j = fixture.layer.architectureJson();
     ASSERT_EQ(j.at("version"), "1.0.0");
-    for (const char* key : {"ragged_feature_input", "ragged_feature_output"}) {
-        const json& record = j.at(key);
-        EXPECT_FALSE(record.contains("geometry_mode"));
-        EXPECT_FALSE(record.contains("batch_size"));
-        EXPECT_FALSE(record.contains("max_total_values"));
-        EXPECT_EQ(record.at("max_values_per_row"), kMaxValuesPerRow);
-    }
+    // Each tensor once, and the data input's row partition once.
+    EXPECT_FALSE(j.contains("ragged_feature_input"));
+    EXPECT_FALSE(j.contains("ragged_feature_output"));
+    EXPECT_EQ(j.at("row_partition"), fixture.tokens.getRowPartitionToken().architectureJson());
+    EXPECT_EQ(j.at("outputs").at(0).at("dimensions").at(0), kMaxValuesPerRow);
     auto reject = [&](json jBad) { EXPECT_ANY_THROW(AdaptiveLayerNorm::deserialize(jBad, &n)); };
     json bad = j; bad["version"] = "1.1.0"; reject(bad);
     bad = j; bad["use_ragged"] = false; reject(bad);
     bad = j; bad["some_placement_field"] = 7; reject(bad);
-    bad = j; bad["ragged_feature_input"]["batch_size"] = 2; reject(bad);
-    bad = j; bad["ragged_feature_output"]["max_total_values"] = 28; reject(bad);
-    bad = j; bad["ragged_feature_input"]["max_values_per_row"] = 5; reject(bad);
-    bad = j; bad["ragged_feature_input"]["offsets"]["id"] = fixture.tokens.getValues().getOriginalId(); reject(bad);
-    bad = j; bad["ragged_feature_input"]["values"]["dimensions"] = vector<uint64_t>{5,kChannels}; reject(bad);
-    bad = j; bad["ragged_feature_output"]["values"]["data_type"] = DataType::BF16; reject(bad);
-    bad = j; bad["ragged_feature_output"]["offsets"]["id"] = fixture.tokens.getValues().getOriginalId(); reject(bad);
+    bad = j; bad.erase("row_partition"); reject(bad);
+    bad = j; bad["row_partition"]["batch_size"] = 2; reject(bad);
+    bad = j; bad["row_partition"]["id"] = fixture.tokens.getValues().getOriginalId(); reject(bad);
+    bad = j; bad["inputs"][0]["dimensions"] = vector<uint64_t>{5,kChannels}; reject(bad);
+    bad = j; bad["outputs"][0]["data_type"] = DataType::BF16; reject(bad);
+    bad = j; bad["outputs"][0]["dimensions"] = vector<uint64_t>{5,kChannels}; reject(bad);  // not the input's M
     bad = j; bad["inputs"][1]["port"] = "bias_input"; reject(bad);
     bad = j; bad["inputs"][2]["dimensions"] = vector<uint64_t>{4}; reject(bad);
     bad = j; bad["normalized_shape"] = vector<uint64_t>{4}; reject(bad);

@@ -1,5 +1,7 @@
 #include "Utilities/TensorOperations/Ragged/RaggedAccuracy.h"
 #include "Utilities/TensorOperations/Ragged/RaggedGather.h"
+
+#include <cuda_bf16.h>
 #include "Utilities/TensorOperations/Ragged/RaggedWeightedReduction.h"
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
@@ -60,6 +62,7 @@ struct Options {
     std::vector<uint32_t> gather_copy_bytes{0};
     std::vector<uint32_t> gather_lanes{0};
     std::vector<std::string> gather_backward_dtypes{"fp32"};
+    std::vector<uint32_t> gather_accumulator_floats{0};
 
     std::vector<uint64_t> active_values{127, 128, 129, 255, 256, 257, 511, 512, 513, 2047, 2048, 2049, 4095, 4096, 4097, 16384};
     std::vector<uint64_t> reduction_elements{1, 4, 16};
@@ -207,6 +210,14 @@ Options parseOptions(int argc, char** argv) {
         else if (arg == "--gather-copy-bytes") options.gather_copy_bytes = parseCopyWidthCsv(requireValue(arg), arg);
         else if (arg == "--gather-lanes") options.gather_lanes = parseAutoPowerOfTwoCsv(requireValue(arg), arg, 32);
         else if (arg == "--gather-backward-dtypes") options.gather_backward_dtypes = parseStringCsv(requireValue(arg), arg);
+        else if (arg == "--gather-accumulator-floats")
+            options.gather_accumulator_floats = parseCsv(requireValue(arg), arg, [&](std::string_view token) -> uint32_t {
+                if (token == "auto") return 0;
+                const uint64_t value = parseUnsigned(token, arg);
+                if (value == 0 || value > 12288)
+                    throw std::invalid_argument("--gather-accumulator-floats values must be auto or in [1, 12288]");
+                return static_cast<uint32_t>(value);
+            });
         else if (arg == "--active-values") options.active_values = parseUnsignedCsv(requireValue(arg), arg);
         else if (arg == "--reduction-elements") options.reduction_elements = parseUnsignedCsv(requireValue(arg), arg);
         else if (arg == "--reduction-dtypes") options.reduction_dtypes = parseStringCsv(requireValue(arg), arg);
@@ -240,6 +251,7 @@ Options parseOptions(int argc, char** argv) {
                 << "  --gather-copy-bytes auto,1,2,4,8,16\n"
                 << "  --gather-lanes auto,1,2,4,8,16,32\n"
                 << "  --gather-backward-dtypes fp16,bf16,fp32\n"
+                << "  --gather-accumulator-floats auto,1024,2048,3072  FP16/BF16 backward FP32 accumulator floats\n"
                 << "  --active-values a,b,c                weighted reduction + binary accuracy active prefix\n"
                 << "  --reduction-elements a,b,c           trailing scalar count per ragged value\n"
                 << "  --reduction-dtypes fp16,bf16,fp32\n"
@@ -343,6 +355,7 @@ template <> DataType dtypeFor<uint8_t>() { return DataType::UINT8; }
 template <> DataType dtypeFor<uint32_t>() { return DataType::UINT32; }
 template <> DataType dtypeFor<uint64_t>() { return DataType::UINT64; }
 template <> DataType dtypeFor<float>() { return DataType::FP32; }
+template <> DataType dtypeFor<__nv_bfloat16>() { return DataType::BF16; }
 
 template <typename T>
 Tensor makeGpuTensor(int gpu, const std::vector<uint64_t>& dimensions, const std::vector<T>& values, Stream& stream) {
@@ -531,6 +544,8 @@ struct Result {
     uint64_t externalReadBytes = 0;
     uint64_t externalWriteBytes = 0;
     uint64_t externalIoBytes = 0;
+    uint32_t autoAccumulatorFloats = 0;
+    uint32_t accumulatorFloats = 0;
     TimingStats timing;
 };
 
@@ -547,7 +562,7 @@ void printHeader() {
            "offset_bytes,index_bytes,prediction_dtype,label_dtype,label_format,selection_mode,blocks,"
            "auto_copy_width,copy_width,auto_lanes_per_token,lanes_per_token,auto_tokens_per_block,tokens_per_block,"
            "copy_items_per_value,auto_partial_blocks,partial_blocks,passes,external_read_bytes,external_write_bytes,"
-           "external_io_bytes,p10_us,median_us,p90_us,external_io_GBps\n";
+           "external_io_bytes,p10_us,median_us,p90_us,external_io_GBps,auto_accumulator_floats,accumulator_floats\n";
 }
 
 void printResult(const Result& r) {
@@ -563,7 +578,8 @@ void printResult(const Result& r) {
               << r.copyItemsPerValue << ',' << r.autoPartialBlocks << ',' << r.partialBlocks << ',' << r.passes << ','
               << r.externalReadBytes << ',' << r.externalWriteBytes << ',' << r.externalIoBytes << ','
               << std::setprecision(3) << r.timing.p10_us << ',' << r.timing.median_us << ',' << r.timing.p90_us << ','
-              << std::setprecision(6) << gbps(r.externalIoBytes, r.timing.median_us) << '\n';
+              << std::setprecision(6) << gbps(r.externalIoBytes, r.timing.median_us) << ','
+              << r.autoAccumulatorFloats << ',' << r.accumulatorFloats << '\n';
 }
 
 struct GatherGeometry {
@@ -799,6 +815,27 @@ void verifyGather(int gpu, Stream& stream) {
     stream.synchronize();
     const std::vector<float> forcedBackward = copyGpuTensor<float>(gradient, stream);
     if (forcedBackward != backward) throw std::runtime_error("RaggedGather forced backward semantics differ from auto");
+
+    // BF16: rows with several indices accumulate in FP32 and are stored rounded once. The sums here are small integers
+    // (exact), so auto and a chunked accumulator (forced to 1 and 5 floats) must all give the FP32 result.
+    std::vector<__nv_bfloat16> upstreamBf16Host(outputCapacity * elements);
+    for (uint64_t i = 0; i < upstreamHost.size(); ++i) upstreamBf16Host[i] = __float2bfloat16_rn(upstreamHost[i]);
+    Tensor upstreamBf16 = makeGpuTensor<__nv_bfloat16>(gpu, {outputCapacity, elements}, upstreamBf16Host, stream);
+    for (uint32_t accumulatorFloats : {0U, 1U, 5U}) {
+        Tensor gradientBf16 = makeGpuTensor<__nv_bfloat16>(
+            gpu, {sourceCapacity, elements},
+            std::vector<__nv_bfloat16>(sourceCapacity * elements, __float2bfloat16_rn(-77.0f)), stream);
+        launchRaggedGatherBackwardForBenchmark(
+            sourceOffsets, indices, indexOffsets, upstreamBf16, gradientBf16, batch, 0, stream, accumulatorFloats);
+        stream.synchronize();
+        const std::vector<__nv_bfloat16> actual = copyGpuTensor<__nv_bfloat16>(gradientBf16, stream);
+        for (uint64_t i = 0; i < actual.size(); ++i) {
+            const float expected = i < 9 * elements ? backward[i] : -77.0f;
+            if (__bfloat162float(actual[i]) != expected)
+                throw std::runtime_error("RaggedGather BF16 backward reference check failed (accumulator floats " +
+                                         std::to_string(accumulatorFloats) + ")");
+        }
+    }
 }
 
 float copyScalar(const Tensor& tensor, Stream& stream) {
@@ -988,8 +1025,13 @@ void runGatherBackwardCase(const Options& options,
                            uint32_t indexBytes,
                            std::string_view dtypeName,
                            uint32_t forcedLanes,
+                           uint32_t forcedAccumulatorFloats,
                            uint64_t& skipped) {
     const DataType dtype = floatingDtype(dtypeName);
+    if (dtype == DataType::FP32 && forcedAccumulatorFloats != 0) {
+        ++skipped;  // FP32 has no accumulator: the auto row already measures it
+        return;
+    }
     const uint64_t elementBytes = dtypeBytes(dtype);
     if (valueBytes % elementBytes != 0) {
         ++skipped;
@@ -1021,14 +1063,16 @@ void runGatherBackwardCase(const Options& options,
     Tensor indices = makeIndexTensor(options.gpu, geometry.indices, outputCapacity, indexBytes, stream);
     stream.synchronize();
 
-    const auto autoInfo = raggedGatherBackwardLaunchInfoForBenchmark(sourceGradient, batchRows, 0);
-    const auto selectedInfo = raggedGatherBackwardLaunchInfoForBenchmark(sourceGradient, batchRows, forcedLanes);
+    const auto autoInfo = raggedGatherBackwardLaunchInfoForBenchmark(sourceGradient, batchRows, 0, 0);
+    const auto selectedInfo =
+        raggedGatherBackwardLaunchInfoForBenchmark(sourceGradient, batchRows, forcedLanes, forcedAccumulatorFloats);
+    const bool forced = forcedLanes != 0 || forcedAccumulatorFloats != 0;
     auto operation = [&] {
-        if (forcedLanes == 0)
+        if (!forced)
             launchRaggedGatherBackward(sourceOffsets, indices, indexOffsets, outputGradient, sourceGradient, batchRows, stream);
         else
             launchRaggedGatherBackwardForBenchmark(sourceOffsets, indices, indexOffsets, outputGradient, sourceGradient,
-                                                   batchRows, forcedLanes, stream);
+                                                   batchRows, forcedLanes, stream, forcedAccumulatorFloats);
     };
 
     Result result;
@@ -1051,8 +1095,10 @@ void runGatherBackwardCase(const Options& options,
     result.offsetBytes = offsetBytes;
     result.indexBytes = indexBytes;
     result.predictionDtype = std::string(dtypeName);
-    result.selectionMode = forcedLanes == 0 ? "auto" : "forced";
+    result.selectionMode = forced ? "forced" : "auto";
     result.blocks = selectedInfo.blocks;
+    result.autoAccumulatorFloats = autoInfo.accumulator_floats;
+    result.accumulatorFloats = selectedInfo.accumulator_floats;
     result.autoLanesPerToken = autoInfo.lanes_per_token;
     result.lanesPerToken = selectedInfo.lanes_per_token;
     result.autoTokensPerBlock = autoInfo.tokens_per_block;
@@ -1107,10 +1153,12 @@ void runGatherBenchmarks(const Options& options, Stream& stream, DramReadEvictor
                                         if (backward) {
                                             for (const std::string& dtype : options.gather_backward_dtypes)
                                                 for (uint32_t lanes : options.gather_lanes)
-                                                    runGatherBackwardCase(options, stream, evictor, batchRows,
-                                                                          sourceValuesPerRow, gatherValuesPerRow,
-                                                                          valueBytes, rowLayout, pattern, rate,
-                                                                          offsetBytes, indexBytes, dtype, lanes, skipped);
+                                                    for (uint32_t accumulator : options.gather_accumulator_floats)
+                                                        runGatherBackwardCase(options, stream, evictor, batchRows,
+                                                                              sourceValuesPerRow, gatherValuesPerRow,
+                                                                              valueBytes, rowLayout, pattern, rate,
+                                                                              offsetBytes, indexBytes, dtype, lanes,
+                                                                              accumulator, skipped);
                                         }
                                     }
                                 }

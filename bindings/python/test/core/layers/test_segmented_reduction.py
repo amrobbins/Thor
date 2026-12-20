@@ -64,7 +64,8 @@ def test_ragged_slice_preserves_partition_and_segmented_reduction_returns_dense_
     architecture = json.loads(network.get_architecture_json())
     slice_json = next(layer for layer in architecture["layers"] if layer["layer_type"] == "slice")
     assert slice_json["use_ragged"] is True
-    assert slice_json["ragged_feature_input"]["offsets"]["id"] == slice_json["ragged_feature_output"]["offsets"]["id"]
+    assert "ragged_feature_input" not in slice_json and "ragged_feature_output" not in slice_json
+    assert slice_json["row_partition"]["dimensions"] == [1]
     assert {layer["reduction_type"] for layer in architecture["layers"] if layer["layer_type"] == "segmented_reduction"} == {
         "sum",
         "mean",

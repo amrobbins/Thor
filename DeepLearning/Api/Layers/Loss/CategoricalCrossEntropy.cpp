@@ -288,11 +288,12 @@ json CategoricalCrossEntropy::architectureJson() const {
         json j = Loss::architectureJson();
         j["layer_type"] = labelType == LabelType::SPARSE ? "sparse_categorical_cross_entropy" : "categorical_cross_entropy";
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        if (raggedMaskTensor.has_value()) j["ragged_mask"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedMaskTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
-        if (raggedProbabilitiesTensor.has_value()) j["ragged_probabilities"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedProbabilitiesTensor);
+        // Ragged: the predictions, the labels, the mask, the raw loss (loss_shaper_input_tensor) and the probabilities
+        // lie on the predictions' row partition.
+        if (raggedMaskTensor.has_value()) j["mask_tensor"] = raggedMaskTensor->getValues().architectureJson();
+        if (raggedProbabilitiesTensor.has_value())
+            j["probabilities_tensor"] = raggedProbabilitiesTensor->getValues().architectureJson();
+        SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
         j["num_classes"] = numClasses;
         j["logits_native"] = logitsNativeLossAddedToNetwork;
         if (ignoreIndex.has_value()) j["ignore_index"] = ignoreIndex.value();
@@ -322,6 +323,7 @@ json CategoricalCrossEntropy::architectureJson() const {
     j["softmax_output_tensor"] = softmaxOutput.architectureJson();
     j["loss_shaper_input_tensor"] = lossShaperInput.architectureJson();
     j["loss_tensor"] = lossTensor.architectureJson();
+    j["use_ragged"] = false;
 
     ThorImplementation::addLossWeightToJson(j, lossWeight);
     return j;
@@ -337,9 +339,12 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
     if (j.at("layer_type").get<std::string>() != expectedLayerType)
         throw runtime_error("Layer type mismatch in CategoricalCrossEntropy::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "CategoricalCrossEntropy");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "CategoricalCrossEntropy");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "CategoricalCrossEntropy")) {
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+            j.at("predictions_tensor"), *partition, network, "CategoricalCrossEntropy");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+            j.at("labels_tensor"), *partition, network, "CategoricalCrossEntropy");
         const LossShape serializedShape = j.at("loss_shape").get<LossShape>();
         if (serializedShape == LossShape::PER_OUTPUT)
             throw runtime_error("Serialized ragged CategoricalCrossEntropy cannot use LossShape::PER_OUTPUT.");
@@ -352,8 +357,8 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
             const DataType serializedLossDType = j.at("loss_data_type").get<DataType>();
             if (serializedLossDType != DataType::FP16 && serializedLossDType != DataType::FP32)
                 throw runtime_error(string("Serialized ragged ") + layerName + " loss dtype must be FP16 or FP32.");
-            const json& rawJson = j.at("ragged_raw_loss");
-            Tensor rawValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(rawJson, predictions, layerName);
+            // The raw loss is the layer's own [M] output on the predictions' partition.
+            Tensor rawValues = SegmentedPrimitiveDetail::readOwnedTensor(j.at("loss_shaper_input_tensor"), layerName);
             if (rawValues.getDimensions() != vector<uint64_t>{predictions.getMaxValuesPerRow()} ||
                 rawValues.getDataType() != serializedLossDType) {
                 throw runtime_error(string("Serialized ragged ") + layerName + " raw loss must have logical scalar shape [M].");
@@ -375,10 +380,11 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
             categoricalCrossEntropy.softmaxOutput = predictions.getValues();
             categoricalCrossEntropy.raggedPredictionsTensor = predictions;
             categoricalCrossEntropy.raggedLabelsTensor = labels;
-            if (j.contains("ragged_mask")) {
+            if (j.contains("mask_tensor")) {
                 if (nativeLabelType != LabelType::SPARSE)
                     throw runtime_error("Serialized ragged CategoricalCrossEntropy (dense labels) has no mask.");
-                RaggedTensor mask = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_mask"), network, layerName);
+                RaggedTensor mask =
+                    SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("mask_tensor"), *partition, network, layerName);
                 if (!CategoricalCrossEntropy::Builder::sparseRaggedValueIsScalar(mask.getTrailingDimensions()) ||
                     !predictions.sharesPartitionWith(mask) || predictions.getMaxValuesPerRow() != mask.getMaxValuesPerRow() ||
                     predictions.getOffsetsDataType() != mask.getOffsetsDataType())
@@ -394,11 +400,13 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
             categoricalCrossEntropy.lossShaperInput = rawValues;
             categoricalCrossEntropy.lossTensor = rawValues;
             categoricalCrossEntropy.raggedRawLossTensor = predictions.withValues(rawValues);
-            if (j.contains("ragged_probabilities")) {
-                const json& probabilitiesJson = j.at("ragged_probabilities");
-                Tensor probabilities = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(probabilitiesJson, predictions, layerName);
+            if (j.contains("probabilities_tensor")) {
+                // The probabilities are the layer's own output on the predictions' partition.
+                Tensor probabilities = SegmentedPrimitiveDetail::readOwnedTensor(j.at("probabilities_tensor"), layerName);
                 if (probabilities.getDimensions() != predictions.getValues().getDimensions() ||
-                    probabilities.getDataType() != predictions.getValuesDataType())
+                    probabilities.getDataType() != predictions.getValuesDataType() ||
+                    probabilities.getOriginalId() == predictions.getValues().getOriginalId() ||
+                    probabilities.getOriginalId() == labels.getValues().getOriginalId())
                     throw runtime_error(string("Serialized ragged ") + layerName +
                                         " probabilities must have the predictions' geometry and type.");
                 categoricalCrossEntropy.probabilitiesTensor = probabilities;
@@ -446,10 +454,9 @@ void CategoricalCrossEntropy::deserializeInto(const json &j,
                 .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
             if (j.contains("ignore_index")) builder.ignoreIndex(j.at("ignore_index").get<uint32_t>());
             builder.labelSmoothing(labelSmoothingFromJson(j));
-            if (j.contains("ragged_mask")) {
-                RaggedTensor mask = SegmentedPrimitiveDetail::reconstructInput(
-                    j.at("ragged_mask"), network, "SparseCategoricalCrossEntropy");
-                builder.mask(mask);
+            if (j.contains("mask_tensor")) {
+                builder.mask(SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+                    j.at("mask_tensor"), *partition, network, "SparseCategoricalCrossEntropy"));
             }
             switch (serializedShape) {
                 case LossShape::NONE: builder.reportsNoLoss(); break;

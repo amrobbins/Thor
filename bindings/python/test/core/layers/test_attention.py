@@ -102,8 +102,10 @@ def test_attention_accepts_and_returns_canonical_ragged_tensor():
 
     arch = _only_layer_architecture(n, "attention")
     assert arch["use_ragged"] is True
-    assert "ragged_query_input" in arch
-    assert "ragged_feature_output" in arch
+    # Self-attention: the one row partition is written once and both sides name it.
+    assert "ragged_query_input" not in arch and "ragged_feature_output" not in arch
+    assert [p["id"] for p in arch["row_partitions"]] == [tokens.row_partition_token.get_id()]
+    assert arch["query_row_partition"] == 0 and arch["key_value_row_partition"] == 0
     assert "query_ragged_offsets_input" not in arch
     assert "key_value_ragged_offsets_input" not in arch
 
@@ -848,11 +850,10 @@ def test_attention_dense_query_ragged_kv_infers_mixed_mode_and_key_rope_origins(
     assert arch["use_ragged"] is True
     assert arch["query_ragged"] is False
     assert arch["key_value_ragged"] is True
-    assert "ragged_query_input" not in arch
-    assert "ragged_feature_output" not in arch
-    assert "ragged_key_input" in arch
-    assert "ragged_value_input" in arch
-    assert arch["ragged_key_input"]["offsets"]["id"] == arch["ragged_value_input"]["offsets"]["id"]
+    assert "query_row_partition" not in arch
+    assert arch["key_value_row_partition"] == 0
+    assert len(arch["row_partitions"]) == 1
+    assert "ragged_key_input" not in arch and "ragged_value_input" not in arch
     assert arch["rope_query_position_offset"] == 371
 
 
@@ -891,8 +892,8 @@ def test_attention_ragged_query_dense_kv_infers_mixed_mode():
     assert arch["use_ragged"] is True
     assert arch["query_ragged"] is True
     assert arch["key_value_ragged"] is False
-    assert "ragged_query_input" in arch
-    assert "ragged_feature_output" in arch
-    assert "ragged_key_input" not in arch
-    assert "ragged_value_input" not in arch
+    assert arch["query_row_partition"] == 0
+    assert "key_value_row_partition" not in arch
+    assert len(arch["row_partitions"]) == 1
+    assert "ragged_query_input" not in arch and "ragged_feature_output" not in arch
     assert arch["rope_key_position_offset"] == 40

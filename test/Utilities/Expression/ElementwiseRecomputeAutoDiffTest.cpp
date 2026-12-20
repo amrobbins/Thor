@@ -33,13 +33,29 @@ ExprOp requiredOp(const PhysicalOutputs& forward, const ForwardValueRequirement&
 
 bool isMatmulLike(ExprOp op) { return op == ExprOp::MATMUL || op == ExprOp::GEMM; }
 
-BackwardBuildResult backwardForX(const PhysicalOutputs& forward,
-                                 const std::unordered_map<std::string, std::vector<uint64_t>>& dims) {
+BackwardBuildResult backwardFor(const PhysicalOutputs& forward,
+                                const std::vector<std::string>& wrt,
+                                const std::unordered_map<std::string, std::vector<uint64_t>>& dims) {
     return buildBackwardOutputsWithForwardValueRequirements(forward,
-                                                            {"x"},
+                                                            wrt,
                                                             std::unordered_map<std::string, std::string>{{"y", "dy"}},
                                                             std::unordered_map<std::string, DataType>{{"y", DataType::FP32}},
                                                             dims);
+}
+
+BackwardBuildResult backwardForX(const PhysicalOutputs& forward,
+                                 const std::unordered_map<std::string, std::vector<uint64_t>>& dims) {
+    return backwardFor(forward, {"x"}, dims);
+}
+
+// The value the forward's second matmul reads as its left operand (the hidden value of y = act(x w1) w2).
+uint32_t secondMatmulLhs(const PhysicalOutputs& forward) {
+    for (const ExprNode& node : forward.expr->nodes) {
+        if (isMatmulLike(node.op) && forward.expr->nodes.at(node.lhs).op != ExprOp::INPUT)
+            return node.lhs;
+    }
+    ADD_FAILURE() << "No matmul reads a computed left operand.";
+    return UINT32_MAX;
 }
 
 Tensor gpuTensor(const std::vector<uint64_t>& dims, const std::vector<float>& values, Stream& stream) {
@@ -203,4 +219,99 @@ TEST(ElementwiseRecomputeAutoDiff, AnInputThatBackwardLinksToByTensorIsRetainedN
 
     ASSERT_EQ(backward.forward_value_requirements.size(), 1u);
     EXPECT_EQ(requiredOp(forward, backward.forward_value_requirements.front()), ExprOp::MUL);
+}
+
+// Recompute only where it is free. dW2 = h^T dy reads h, GELU of a matmul, from memory: recomputing h there would be a
+// stage of its own (read the matmul output, write h again), so backward reads h as the forward wrote it (it was the
+// forward's own matmul operand). GELU's VJP still recomputes normcdf(p) inside its fused kernel.
+TEST(ElementwiseRecomputeAutoDiff, AValueAMatmulReadsInBackwardIsRetained) {
+    const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+    const Expression w1 = Expression::input("w1", DataType::FP32, DataType::FP32);
+    const Expression w2 = Expression::input("w2", DataType::FP32, DataType::FP32);
+    const Expression hidden = Expression::matmul(x, w1, false, false, DataType::FP32, DataType::FP32).gelu();
+    const PhysicalOutputs forward =
+        Expression::outputs({{"y", Expression::matmul(hidden, w2, false, false, DataType::FP32, DataType::FP32)}}).physicalOutputs();
+    const uint32_t hiddenNode = secondMatmulLhs(forward);
+    ASSERT_NE(hiddenNode, UINT32_MAX);
+
+    // Without w2's gradient no stage reads h: it is not retained (GELU's VJP reads only the first matmul's output).
+    const BackwardBuildResult dxOnly = backwardFor(forward, {"x"}, {{"x", {2, 3}}, {"w1", {3, 4}}, {"w2", {4, 5}}});
+    for (const ForwardValueRequirement& requirement : dxOnly.forward_value_requirements)
+        EXPECT_NE(requirement.forward_node_index, hiddenNode) << "h retained though no stage reads it.";
+
+    const BackwardBuildResult withDw2 = backwardFor(forward, {"x", "w2"}, {{"x", {2, 3}}, {"w1", {3, 4}}, {"w2", {4, 5}}});
+    bool retainsHidden = false;
+    for (const ForwardValueRequirement& requirement : withDw2.forward_value_requirements) {
+        const ExprOp op = requiredOp(forward, requirement);
+        if (requirement.forward_node_index == hiddenNode)
+            retainsHidden = true;
+        else
+            EXPECT_TRUE(isMatmulLike(op)) << "Retained an internal " << opName(op) << " value.";
+    }
+    EXPECT_TRUE(retainsHidden) << "dW2's matmul reads h: it should be the forward's tensor, not a recompute.";
+}
+
+TEST(ElementwiseRecomputeAutoDiff, ARetainedMatmulOperandGivesTheExactGradient) {
+    if (!haveCudaDevice())
+        GTEST_SKIP() << "CUDA device is required.";
+    constexpr uint64_t rows = 4, inner = 8, hiddenWidth = 6, columns = 5;
+    Stream stream(0);
+
+    const Expression x_expr = Expression::input("x", DataType::FP32, DataType::FP32);
+    const Expression w1_expr = Expression::input("w1", DataType::FP32, DataType::FP32);
+    const Expression w2_expr = Expression::input("w2", DataType::FP32, DataType::FP32);
+    const Expression p = Expression::matmul(x_expr, w1_expr, false, false, DataType::FP32, DataType::FP32);
+    const PhysicalOutputs forward =
+        Expression::outputs({{"y", Expression::matmul(p.tanh(), w2_expr, false, false, DataType::FP32, DataType::FP32)}})
+            .physicalOutputs();
+    const BackwardBuildResult backward =
+        backwardFor(forward, {"x", "w2"}, {{"x", {rows, inner}}, {"w1", {inner, hiddenWidth}}, {"w2", {hiddenWidth, columns}}});
+
+    std::vector<float> x(rows * inner), w1(inner * hiddenWidth), w2(hiddenWidth * columns), dy(rows * columns);
+    for (size_t i = 0; i < x.size(); ++i)
+        x[i] = 0.1f * static_cast<float>(static_cast<int>(i % 11) - 5);
+    for (size_t i = 0; i < w1.size(); ++i)
+        w1[i] = 0.05f * static_cast<float>(static_cast<int>(i % 7) - 3);
+    for (size_t i = 0; i < w2.size(); ++i)
+        w2[i] = 0.04f * static_cast<float>(static_cast<int>(i % 9) - 4);
+    for (size_t i = 0; i < dy.size(); ++i)
+        dy[i] = 0.25f * static_cast<float>(static_cast<int>(i % 5) - 2);
+    Tensor xGpu = gpuTensor({rows, inner}, x, stream);
+    Tensor w1Gpu = gpuTensor({inner, hiddenWidth}, w1, stream);
+    Tensor w2Gpu = gpuTensor({hiddenWidth, columns}, w2, stream);
+    Tensor dyGpu = gpuTensor({rows, columns}, dy, stream);
+
+    std::vector<uint32_t> retained;
+    for (const ForwardValueRequirement& requirement : backward.forward_value_requirements)
+        retained.push_back(requirement.forward_node_index);
+    StampedExecutionPlan forwardPlan = FusedEquation::compile(forward, 0).stampRetainingForwardValues(
+        retained, {{"x", xGpu}, {"w1", w1Gpu}, {"w2", w2Gpu}}, stream);
+    forwardPlan.run();
+
+    std::unordered_map<std::string, Tensor> backwardInputs{{"x", xGpu}, {"w1", w1Gpu}, {"w2", w2Gpu}, {"dy", dyGpu}};
+    for (const ForwardValueRequirement& requirement : backward.forward_value_requirements)
+        backwardInputs.emplace(requirement.backward_input_name, forwardPlan.retainedForwardValue(requirement.forward_node_index));
+    StampedExecutionPlan backwardPlan = FusedEquation::compile(backward.outputs, 0).stamp(backwardInputs, stream);
+    backwardPlan.run();
+    const std::vector<float> dw2 = hostValues(backwardPlan.output("w2_grad"), stream);
+
+    // Host reference in double: dW2 = tanh(x w1)^T dy.
+    std::vector<double> h(rows * hiddenWidth);
+    for (uint64_t r = 0; r < rows; ++r) {
+        for (uint64_t j = 0; j < hiddenWidth; ++j) {
+            double pv = 0.0;
+            for (uint64_t k = 0; k < inner; ++k)
+                pv += static_cast<double>(x[r * inner + k]) * w1[k * hiddenWidth + j];
+            h[r * hiddenWidth + j] = std::tanh(pv);
+        }
+    }
+    ASSERT_EQ(dw2.size(), hiddenWidth * columns);
+    for (uint64_t j = 0; j < hiddenWidth; ++j) {
+        for (uint64_t c = 0; c < columns; ++c) {
+            double expected = 0.0;
+            for (uint64_t r = 0; r < rows; ++r)
+                expected += h[r * hiddenWidth + j] * dy[r * columns + c];
+            EXPECT_NEAR(dw2[j * columns + c], expected, 1e-4) << "row " << j << " col " << c;
+        }
+    }
 }

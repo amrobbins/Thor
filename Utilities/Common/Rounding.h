@@ -498,6 +498,104 @@ inline __host__ __device__ __nv_fp8x4_e5m2 toE5m2x4(float x0, float x1, float x2
     return result;
 }
 
+// ---- The scaled store and its amax ----
+//
+// A tensor stored in FP8 under a scale holds toE4m3(x * scale) (or toE5m2), satfinite, and whatever stores it leaves the
+// amax of what it stored: the largest |x| of its elements, on the FP32 values before the scale and the rounding, in one
+// FP32 element. That is the contract cuBLASLt's FP8 GEMM has for its output (D = scale_D * (...) with
+// CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, and CUBLASLT_MATMUL_DESC_AMAX_D_POINTER), so a Thor kernel and a GEMM are
+// interchangeable producers of an FP8 tensor and its next scale is (the format's largest value) / amax whichever
+// stored it. A NaN is not counted.
+// One piece for every kernel that stores FP8 (the owner's requirement of 19 Dec: the fused amax is reused in many
+// places). A thread keeps a running amax in a register, amaxWith at each value it stores, and publishes it once, after
+// its last store (publishAmax). The amax element is zero when the launch begins: its launcher writes that on the
+// launch's stream. The kernel text that goes with these, for a JIT emitter: thor::rounding::Fp8StoreText
+// (RoundingSource.h).
+
+// The running amax with one more value.
+inline __host__ __device__ float amaxWith(float running, float x) {
+#ifdef __CUDA_ARCH__
+    return fmaxf(running, fabsf(x));
+#else
+    const float magnitude = x < 0.0f ? -x : x;
+    return magnitude > running ? magnitude : running;
+#endif
+}
+
+// A thread's running amax into the launch's. Non-negative floats order as their bits do, so it is one atomic maximum
+// of an unsigned integer; and only where the thread's is past what is there already (a plain read first: when the
+// launch's amax has settled, a thread publishes nothing). A maximum does not depend on the order it is taken in: the
+// same launch leaves the same bits.
+inline __host__ __device__ void publishAmax(float* amax, float running) {
+#ifdef __CUDA_ARCH__
+    const unsigned int bits = floatBits(running);
+    if (bits > *reinterpret_cast<const volatile unsigned int*>(amax)) atomicMax(reinterpret_cast<unsigned int*>(amax), bits);
+#else
+    if (running > *amax) *amax = running;
+#endif
+}
+
+// ---- Block scales: a power of 2 a block, as a UE8M0 byte ----
+//
+// Under any scale shape but the tensorwide one an FP8 GEMM writes no FP8: its operands are written by the kernels before
+// it, which quantize them. For each block of 32 elements along the GEMM's K (cuBLASLt's
+// CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, MXFP8's shape, the one Blackwell runs; the RTX 5090 takes it and refuses
+// the 128-element FP32 shapes, which are Hopper's): the block's amax on its FP32 values (amaxWith), the block's scale,
+// and the block's elements stored as toE4m3(x * (1 / scale)) (or toE5m2). The scale is the smallest power of 2 under
+// which the amax fits the format, which is cuBLAS's rule (the exponent of amax / largest, rounded up), held as a UE8M0
+// byte: 2^(byte - 127). A power of 2 multiplies exactly, so a block's stored values are its values rounded once.
+// A matrix's scales lie in cuBLAS's tiles (ue8m0ScaleOffset). Rule and layout are checked against cuBLASLt by
+// thor_library_support_probe (--case=vec32_ue8m0; an RTX 5090, cuBLASLt 13.1.0).
+
+inline constexpr float kE4m3Largest = 448.0f;
+inline constexpr float kE5m2Largest = 57344.0f;
+inline constexpr int kUe8m0BlockElements = 32;
+
+// The scale of a block whose largest magnitude is amax, for a format whose largest finite value is `largest`: the
+// least byte with amax <= largest * 2^(byte - 127), no division in it. 0 for a block of zeros (and for an amax under
+// largest * 2^-127). An infinite amax takes the scale the largest finite FP32 value does, and under it the block's
+// infinities saturate as toE4m3 has them.
+inline __host__ __device__ unsigned char ue8m0ScaleOf(float amax, float largest) {
+    const unsigned int a = floatBits(amax) & 0x7FFFFFFFU;
+    const unsigned int l = floatBits(largest);
+    const int byte = static_cast<int>(a >> 23) - static_cast<int>(l >> 23) + 127 + ((a & 0x007FFFFFU) > (l & 0x007FFFFFU) ? 1 : 0);
+    return static_cast<unsigned char>(byte < 0 ? 0 : (byte > 254 ? 254 : byte));
+}
+
+namespace detail {
+// 2^exponent, for an exponent of -127 to 127 (2^-127 is subnormal, and exact).
+inline __host__ __device__ float powerOfTwo(int exponent) {
+    return floatOfBits(exponent >= -126 ? static_cast<unsigned int>(exponent + 127) << 23 : 0x00400000U);
+}
+}  // namespace detail
+
+// A scale's value, 2^(byte - 127): what a GEMM multiplies the block's stored values by.
+inline __host__ __device__ float ue8m0Value(unsigned char scale) { return detail::powerOfTwo(static_cast<int>(scale) - 127); }
+
+// 2^(127 - byte): what a block's values are multiplied by before they are stored.
+inline __host__ __device__ float ue8m0Reciprocal(unsigned char scale) { return detail::powerOfTwo(127 - static_cast<int>(scale)); }
+
+// The blocks of a K, padded to whole tiles (a tile holds 4 blocks of K).
+inline __host__ __device__ unsigned long long ue8m0PaddedBlocks(unsigned long long k) {
+    return ((k + kUe8m0BlockElements - 1) / kUe8m0BlockElements + 3) / 4 * 4;
+}
+
+// The bytes of the scales of a matrix of `outers` by k, K in blocks: whole tiles.
+inline __host__ __device__ unsigned long long ue8m0ScaleBytes(unsigned long long outers, unsigned long long k) {
+    return (outers + 127) / 128 * ue8m0PaddedBlocks(k) * 128;
+}
+
+// Where the scale of (outer index, block of K) lies among a matrix's scales: the outer index is the GEMM's M for its A
+// and its N for its B, whichever way the matrix is stored. Tiles of 512 bytes, each the scales of 128 outer indices
+// by 4 blocks; within a tile 16 bytes for the outer indices o, o + 32, o + 64 and o + 96, 4 blocks each; the tiles
+// row-major, a row of them for 128 outer indices.
+inline __host__ __device__ unsigned long long ue8m0ScaleOffset(unsigned long long outer,
+                                                               unsigned long long block,
+                                                               unsigned long long paddedBlocks) {
+    const unsigned long long inTile = outer % 128;
+    return (block / 4 * 4 + outer / 128 * paddedBlocks) * 128 + inTile % 32 * 16 + inTile / 32 * 4 + block % 4;
+}
+
 namespace detail {
 
 // ---- Stochastic rounding: the software rule ----

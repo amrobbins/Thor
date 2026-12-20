@@ -20,6 +20,7 @@ namespace ThorImplementation::detail {
 struct EquationCompilerPlanForTests {
     std::vector<PhysicalExecutionStage> stages;
     std::vector<CompiledStageOutput> final_outputs;
+    std::vector<CompiledValueAlias> value_aliases;
 };
 
 struct FusedStageFlopCountsForTests {

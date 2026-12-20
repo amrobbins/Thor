@@ -1,4 +1,5 @@
 #include "Utilities/Expression/CudaSourceEmitter.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/EquationCompiler.h"
 
@@ -116,7 +117,7 @@ void expectFp8Bf16VectorSource(const std::string& source, DataType fp8_dtype) {
 
 void expectExplicitBf16Fp8FlatVectorization(DataType fp8_dtype) {
     PhysicalOutputs outputs = makeExplicitBf16Fp8CancellationOutputs(fp8_dtype);
-    auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    auto stages = planStagesForTest(outputs);
 
     ASSERT_EQ(stages.size(), 1u);
     ASSERT_EQ(stages.front().kind, PhysicalExecutionStage::Kind::FusedKernel);
@@ -128,7 +129,7 @@ void expectExplicitBf16Fp8FlatVectorization(DataType fp8_dtype) {
 
 void expectExplicitBf16Fp8ScalarsUseBf16Vectors(DataType fp8_dtype) {
     PhysicalOutputs outputs = makeExplicitBf16Fp8ScalarOutputs(fp8_dtype);
-    auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    auto stages = planStagesForTest(outputs);
 
     ASSERT_EQ(stages.size(), 1u);
     ASSERT_EQ(CudaSourceEmitter::getVectorizedStageStorageDType(stages.front()), fp8_dtype);
@@ -232,7 +233,7 @@ void expectDefaultFp8FlatComputesInFp32WithSixteenScalarPackets(DataType fp8_dty
     const Expression input = Expression::input("input", fp8_dtype, fp8_dtype);
     PhysicalOutputs outputs = Expression::outputs({{"output", input * input}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {fp8_dtype});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    auto stages = planStagesForTest(outputs);
 
     ASSERT_EQ(stages.size(), 1u);
     // FP32 arithmetic (the default for low-precision storage) uses the per-lane
@@ -265,7 +266,7 @@ void expectExplicitFp16Fp8FlatVectorizationRemainsAvailable(DataType fp8_dtype) 
     const Expression output = (input * input).withComputeDType(DataType::FP16);
     PhysicalOutputs outputs = Expression::outputs({{"output", output}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {fp8_dtype});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    auto stages = planStagesForTest(outputs);
 
     ASSERT_EQ(stages.size(), 1u);
     ASSERT_EQ(CudaSourceEmitter::getVectorizedStageStorageDType(stages.front()), fp8_dtype);
@@ -952,7 +953,7 @@ namespace {
 std::string emitSingleOutputFlat(const Expression& output, const std::vector<DataType>& input_dtypes) {
     PhysicalOutputs outputs = Expression::outputs({{"output", output}}).physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, input_dtypes);
-    auto stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    auto stages = planStagesForTest(outputs);
     if (stages.size() != 1u || stages[0].kind != PhysicalExecutionStage::Kind::FusedKernel) {
         throw std::runtime_error("expected one fused stage");
     }

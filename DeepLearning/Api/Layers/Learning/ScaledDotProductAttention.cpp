@@ -1,4 +1,5 @@
 #include "DeepLearning/Api/Layers/Learning/ScaledDotProductAttention.h"
+#include "DeepLearning/Api/Layers/Learning/AttentionCore.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitiveCommon.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
@@ -29,8 +30,6 @@ constexpr const char* kQuerySequenceLengthsInputName = "query_sequence_lengths";
 constexpr const char* kKeyValueSequenceLengthsInputName = "key_value_sequence_lengths";
 constexpr const char* kQueryRaggedOffsetsInputName = "query_ragged_offsets";
 constexpr const char* kKeyValueRaggedOffsetsInputName = "key_value_ragged_offsets";
-constexpr const char* kSyntheticQueryRaggedOffsetsInputName = "__sdpa_uniform_query_ragged_offsets";
-constexpr const char* kSyntheticKeyValueRaggedOffsetsInputName = "__sdpa_uniform_key_value_ragged_offsets";
 constexpr const char* kDropoutSeedInputName = "__sdpa_dropout_seed";
 constexpr const char* kDropoutOffsetInputName = "__sdpa_dropout_offset";
 constexpr const char* kFp8DescaleQInputName = "fp8_descale_q";
@@ -57,19 +56,6 @@ std::string dtypeName(DataType dtype) {
 bool isAttentionStorageDType(DataType dtype) { return dtype == DataType::FP16 || dtype == DataType::BF16; }
 bool isFp8DType(DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; }
 bool isAttentionComputeDType(DataType dtype) { return dtype == DataType::FP32; }
-
-uint64_t checkedMul(uint64_t a, uint64_t b, const char* what) {
-    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) {
-        throw std::invalid_argument(std::string("ScaledDotProductAttention ") + what + " overflows uint64_t.");
-    }
-    return a * b;
-}
-
-uint64_t checkedDropoutOffsetAdvance(uint64_t batch, uint64_t queryHeads, uint64_t querySequence, uint64_t keyValueSequence) {
-    return checkedMul(checkedMul(batch, queryHeads, "dropout offset batch-head count"),
-                      checkedMul(querySequence, keyValueSequence, "dropout offset score count"),
-                      "dropout offset advance");
-}
 
 std::string attentionTensorLayoutToString(ThorImplementation::AttentionTensorLayout value) {
     switch (value) {
@@ -232,41 +218,6 @@ std::vector<uint64_t> outputDims(uint64_t query_heads,
     throw std::invalid_argument("ScaledDotProductAttention API layer only supports BHSD or BSHD tensor layouts.");
 }
 
-ThorImplementation::Tensor makeUniformAttentionRowPartition(ThorImplementation::TensorPlacement placement,
-                                                               DataType dtype,
-                                                               uint64_t batch,
-                                                               uint64_t sequenceLength,
-                                                               Stream& stream) {
-    if (!ThorImplementation::isCanonicalRowPartitionOffsetDataType(dtype)) {
-        throw std::invalid_argument("ScaledDotProductAttention uniform row partition dtype must be UINT32 or UINT64.");
-    }
-    if (batch == 0 || sequenceLength == 0) {
-        throw std::invalid_argument("ScaledDotProductAttention uniform row partition requires non-zero batch and sequence length.");
-    }
-    const uint64_t total = checkedMul(batch, sequenceLength, "uniform row partition capacity");
-    if (dtype == DataType::UINT32 && total > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-        throw std::overflow_error("ScaledDotProductAttention uniform UINT32 row partition exceeds representable capacity.");
-    }
-
-    ThorImplementation::Tensor device(
-        placement, ThorImplementation::TensorDescriptor(dtype, {batch + 1}));
-    ThorImplementation::Tensor host(
-        ThorImplementation::TensorPlacement(ThorImplementation::TensorPlacement::MemDevices::CPU),
-        ThorImplementation::TensorDescriptor(dtype, {batch + 1}));
-    if (dtype == DataType::UINT32) {
-        auto* values = static_cast<uint32_t*>(host.getMemPtr());
-        for (uint64_t i = 0; i <= batch; ++i) values[i] = static_cast<uint32_t>(i * sequenceLength);
-    } else {
-        auto* values = static_cast<uint64_t*>(host.getMemPtr());
-        for (uint64_t i = 0; i <= batch; ++i) values[i] = i * sequenceLength;
-    }
-    device.copyFromAsync(host, stream);
-    // This immutable synthetic partition is created only once while stamping. Complete the
-    // tiny host-to-device copy before the temporary host tensor is released.
-    stream.synchronize();
-    return device;
-}
-
 std::vector<std::string> attentionInputNames(bool useBias,
                                                    bool useSequenceLengths,
                                                    bool queryRagged,
@@ -342,6 +293,17 @@ Thor::CustomLayer::TensorMap attentionInputInterface(const Thor::Tensor& queryIn
     return interface;
 }
 
+// A ragged stamp's shapes: B, and each ragged operand's packed capacity T and its [H, D].
+struct RaggedStampShapes {
+    uint64_t batch = 0;
+    std::vector<uint64_t> query;  // [T_q, H_q, D] when q is ragged, else empty
+    std::vector<uint64_t> key;    // [T_kv, H_kv, D] when k and v are ragged, else empty
+    std::vector<uint64_t> value;  // [T_kv, H_kv, D_v] likewise
+    uint64_t valueHeadDim = 0;    // v's D, ragged or dense
+};
+
+// The layer's attention. A ragged side needs its stamp's shapes (`raggedShapes`), so a ragged expression is built when
+// the layer is stamped; a dense one is built once, as the serialized definition.
 ThorImplementation::Expression makeAttentionOutputExpression(bool useBias,
                                                               bool useSequenceLengths,
                                                               bool queryRagged,
@@ -361,7 +323,8 @@ ThorImplementation::Expression makeAttentionOutputExpression(bool useBias,
                                                               DataType queryRaggedOffsetDType,
                                                               DataType keyValueRaggedOffsetDType,
                                                               DataType computeDType,
-                                                              DataType outputDType) {
+                                                              DataType outputDType,
+                                                              const std::optional<RaggedStampShapes>& raggedShapes) {
     using ThorImplementation::AttentionOptions;
     using ThorImplementation::Expression;
 
@@ -374,8 +337,6 @@ ThorImplementation::Expression makeAttentionOutputExpression(bool useBias,
     options.diagonal_left_bound = diagonalLeftBound;
     options.diagonal_right_bound = diagonalRightBound;
     options.use_alibi_mask = useAlibiMask;
-    options.ragged_query_max_sequence_length = (queryRagged || keyValueRagged) ? queryMaxSequenceLength : 0;
-    options.ragged_kv_max_sequence_length = (queryRagged || keyValueRagged) ? keyValueMaxSequenceLength : 0;
     options.compute_dtype = computeDType;
     options.output_dtype = outputDType;
     options.dropout_probability = dropoutProbability;
@@ -442,104 +403,52 @@ ThorImplementation::Expression makeAttentionOutputExpression(bool useBias,
                                                                     amaxO.value(),
                                                                     options);
         }
+        Thor::AttentionCore::Operands operands;
         if (queryRagged || keyValueRagged) {
-            const char* queryOffsetsName =
-                queryRagged ? kQueryRaggedOffsetsInputName : kSyntheticQueryRaggedOffsetsInputName;
-            const char* keyValueOffsetsName =
-                keyValueRagged ? kKeyValueRaggedOffsetsInputName : kSyntheticKeyValueRaggedOffsetsInputName;
-            Expression qOffsets = Expression::input(queryOffsetsName, queryRaggedOffsetDType, queryRaggedOffsetDType);
-            Expression kvOffsets =
-                Expression::input(keyValueOffsetsName, keyValueRaggedOffsetDType, keyValueRaggedOffsetDType);
-            if (dropoutProbability > 0.0f) {
-                Expression dropoutSeed = Expression::tensorRuntimeScalar(kDropoutSeedInputName, DataType::INT64, DataType::INT64);
-                Expression dropoutOffset = Expression::tensorRuntimeScalar(kDropoutOffsetInputName, DataType::INT64, DataType::INT64);
-                if (bias.has_value()) {
-                    return Expression::scaledDotProductAttentionRagged(
-                        q, k, v, bias.value(), qOffsets, kvOffsets, dropoutSeed, dropoutOffset, options);
-                }
-                return Expression::scaledDotProductAttentionRagged(q, k, v, qOffsets, kvOffsets, dropoutSeed, dropoutOffset, options);
+            if (!raggedShapes.has_value()) {
+                throw std::logic_error("ScaledDotProductAttention builds a ragged attention only when stamped.");
             }
-            if (bias.has_value()) {
-                return Expression::scaledDotProductAttentionRagged(q, k, v, bias.value(), qOffsets, kvOffsets, options);
+            const RaggedStampShapes& shapes = raggedShapes.value();
+            auto partition = [&](uint64_t capacity, uint64_t maxPerRow, DataType offsetsDType) {
+                return ThorImplementation::RowPartitionDescriptor(shapes.batch, capacity, offsetsDType, maxPerRow);
+            };
+            if (queryRagged) {
+                Expression offsets = Expression::input(kQueryRaggedOffsetsInputName, queryRaggedOffsetDType, queryRaggedOffsetDType);
+                operands.query = Thor::AttentionCore::raggedOperand(
+                    q, offsets, partition(shapes.query[0], queryMaxSequenceLength, queryRaggedOffsetDType), qkvDType,
+                    shapes.query[1], shapes.query[2]);
+            } else {
+                operands.query = q;
             }
-            return Expression::scaledDotProductAttentionRagged(q, k, v, qOffsets, kvOffsets, options);
+            if (keyValueRagged) {
+                Expression offsets =
+                    Expression::input(kKeyValueRaggedOffsetsInputName, keyValueRaggedOffsetDType, keyValueRaggedOffsetDType);
+                const auto kvPartition = partition(shapes.key[0], keyValueMaxSequenceLength, keyValueRaggedOffsetDType);
+                operands.key_value = Thor::AttentionCore::RaggedKeyValue{
+                    Thor::AttentionCore::raggedOperand(k, offsets, kvPartition, qkvDType, shapes.key[1], shapes.key[2]),
+                    Thor::AttentionCore::raggedOperand(v, offsets, kvPartition, qkvDType, shapes.value[1], shapes.value[2])};
+            } else {
+                operands.key_value = Thor::AttentionCore::DenseKeyValue{k, v};
+            }
+            operands.value_head_dim = shapes.valueHeadDim;
+        } else {
+            operands.query = q;
+            operands.key_value = Thor::AttentionCore::DenseKeyValue{k, v};
         }
+        operands.score_bias = bias;
         if (useSequenceLengths) {
-            Expression qSeq = Expression::input(kQuerySequenceLengthsInputName, DataType::INT32, DataType::INT32);
-            Expression kvSeq = Expression::input(kKeyValueSequenceLengthsInputName, DataType::INT32, DataType::INT32);
-            if (dropoutProbability > 0.0f) {
-                Expression dropoutSeed = Expression::tensorRuntimeScalar(kDropoutSeedInputName, DataType::INT64, DataType::INT64);
-                Expression dropoutOffset = Expression::tensorRuntimeScalar(kDropoutOffsetInputName, DataType::INT64, DataType::INT64);
-                if (bias.has_value()) {
-                    return Expression::scaledDotProductAttention(q, k, v, bias.value(), qSeq, kvSeq, dropoutSeed, dropoutOffset, options);
-                }
-                return Expression::scaledDotProductAttention(q, k, v, qSeq, kvSeq, dropoutSeed, dropoutOffset, options);
-            }
-            if (bias.has_value()) {
-                return Expression::scaledDotProductAttention(q, k, v, bias.value(), qSeq, kvSeq, options);
-            }
-            return Expression::scaledDotProductAttention(q, k, v, qSeq, kvSeq, options);
+            operands.sequence_lengths = std::make_pair(
+                Expression::input(kQuerySequenceLengthsInputName, DataType::INT32, DataType::INT32),
+                Expression::input(kKeyValueSequenceLengthsInputName, DataType::INT32, DataType::INT32));
         }
         if (dropoutProbability > 0.0f) {
-            Expression dropoutSeed = Expression::tensorRuntimeScalar(kDropoutSeedInputName, DataType::INT64, DataType::INT64);
-            Expression dropoutOffset = Expression::tensorRuntimeScalar(kDropoutOffsetInputName, DataType::INT64, DataType::INT64);
-            if (bias.has_value()) {
-                return Expression::scaledDotProductAttentionWithDropout(q, k, v, bias.value(), dropoutSeed, dropoutOffset, options);
-            }
-            return Expression::scaledDotProductAttentionWithDropout(q, k, v, dropoutSeed, dropoutOffset, options);
+            operands.dropout = std::make_pair(
+                Expression::tensorRuntimeScalar(kDropoutSeedInputName, DataType::INT64, DataType::INT64),
+                Expression::tensorRuntimeScalar(kDropoutOffsetInputName, DataType::INT64, DataType::INT64));
         }
-        if (bias.has_value()) {
-            return Expression::scaledDotProductAttention(q, k, v, bias.value(), options);
-        }
-        return Expression::scaledDotProductAttention(q, k, v, options);
+        return Thor::AttentionCore::scaledDotProductAttention(operands, options);
     }();
     return out.withOutputDType(outputDType);
-}
-
-std::shared_ptr<const ThorImplementation::ExpressionDefinition> makeSerializableAttentionDefinition(bool useBias,
-                                                                                                     bool useSequenceLengths,
-                                                                                                     bool queryRagged,
-                                                                                                     bool keyValueRagged,
-                                                                                                     uint64_t queryMaxSequenceLength,
-                                                                                                     uint64_t keyValueMaxSequenceLength,
-                                                                                                     bool useFp8ForwardScaling,
-                                                                                                     ThorImplementation::AttentionTensorLayout tensorLayout,
-                                                                                                     ThorImplementation::AttentionMaskKind maskKind,
-                                                                                                     int64_t diagonalLeftBound,
-                                                                                                     int64_t diagonalRightBound,
-                                                                                                     bool useAlibiMask,
-                                                                                                     std::optional<double> attentionScale,
-                                                                                                     float dropoutProbability,
-                                                                                                     DataType qkvDType,
-                                                                                                     DataType biasDType,
-                                                                                                     DataType queryRaggedOffsetDType,
-                                                                                                     DataType keyValueRaggedOffsetDType,
-                                                                                                     DataType computeDType,
-                                                                                                     DataType outputDType) {
-    using ThorImplementation::Expression;
-    using ThorImplementation::ExpressionDefinition;
-
-    Expression out = makeAttentionOutputExpression(useBias,
-                                                   useSequenceLengths,
-                                                   queryRagged,
-                                                   keyValueRagged,
-                                                   queryMaxSequenceLength,
-                                                   keyValueMaxSequenceLength,
-                                                   useFp8ForwardScaling,
-                                                   tensorLayout,
-                                                   maskKind,
-                                                   diagonalLeftBound,
-                                                   diagonalRightBound,
-                                                   useAlibiMask,
-                                                   attentionScale,
-                                                   dropoutProbability,
-                                                   qkvDType,
-                                                   biasDType,
-                                                   queryRaggedOffsetDType,
-                                                   keyValueRaggedOffsetDType,
-                                                   computeDType,
-                                                   outputDType);
-    return std::make_shared<ExpressionDefinition>(ExpressionDefinition::fromOutputs(Expression::outputs({{kOutputName, out}})));
 }
 
 ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
@@ -571,26 +480,36 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
     using ThorImplementation::Tensor;
 
     const bool useRaggedOffsets = queryRagged || keyValueRagged;
-    auto serializedDefinition = makeSerializableAttentionDefinition(useBias,
-                                                                    useSequenceLengths,
-                                                                    queryRagged,
-                                                                    keyValueRagged,
-                                                                    queryMaxSequenceLength,
-                                                                    keyValueMaxSequenceLength,
-                                                                    useFp8ForwardScaling,
-                                                                    tensorLayout,
-                                                                    maskKind,
-                                                                    diagonalLeftBound,
-                                                                    diagonalRightBound,
-                                                                    useAlibiMask,
-                                                                    attentionScale,
-                                                                    dropoutProbability,
-                                                                    qkvDType,
-                                                                    biasDType,
-                                                                    queryRaggedOffsetDType,
-                                                                    keyValueRaggedOffsetDType,
-                                                                    computeDType,
-                                                                    outputDType);
+    auto buildOutput = [=](const std::optional<RaggedStampShapes>& raggedShapes) {
+        return makeAttentionOutputExpression(useBias,
+                                             useSequenceLengths,
+                                             queryRagged,
+                                             keyValueRagged,
+                                             queryMaxSequenceLength,
+                                             keyValueMaxSequenceLength,
+                                             useFp8ForwardScaling,
+                                             tensorLayout,
+                                             maskKind,
+                                             diagonalLeftBound,
+                                             diagonalRightBound,
+                                             useAlibiMask,
+                                             attentionScale,
+                                             dropoutProbability,
+                                             qkvDType,
+                                             biasDType,
+                                             queryRaggedOffsetDType,
+                                             keyValueRaggedOffsetDType,
+                                             computeDType,
+                                             outputDType,
+                                             raggedShapes);
+    };
+    // A ragged attention depends on its stamp's batch and capacities, so it is built when stamped and has no
+    // batch-free definition.
+    std::shared_ptr<const ThorImplementation::ExpressionDefinition> serializedDefinition =
+        useRaggedOffsets ? nullptr
+                         : std::make_shared<ThorImplementation::ExpressionDefinition>(
+                               ThorImplementation::ExpressionDefinition::fromOutputs(
+                                   ThorImplementation::Expression::outputs({{kOutputName, buildOutput(std::nullopt)}})));
     std::vector<std::string> expectedInputs =
         attentionInputNames(useBias, useSequenceLengths, queryRagged, keyValueRagged, useFp8ForwardScaling);
 
@@ -598,6 +517,7 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
         expectedInputs,
         {kOutputName},
         [serializedDefinition,
+         buildOutput,
          useSequenceLengths,
          queryRagged,
          keyValueRagged,
@@ -693,19 +613,12 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
                 normalizeSequenceLengths(kQuerySequenceLengthsInputName);
                 normalizeSequenceLengths(kKeyValueSequenceLengthsInputName);
             }
-            if (useRaggedOffsets) {
-                Tensor queryOffsets = queryRagged
-                    ? normalizeRaggedOffsets(kQueryRaggedOffsetsInputName, queryRaggedOffsetDType)
-                    : makeUniformAttentionRowPartition(
-                          query.getPlacement(), queryRaggedOffsetDType, batch, queryLogicalDims.sequence, stream);
-                Tensor keyValueOffsets = keyValueRagged
-                    ? normalizeRaggedOffsets(kKeyValueRaggedOffsetsInputName, keyValueRaggedOffsetDType)
-                    : makeUniformAttentionRowPartition(
-                          query.getPlacement(), keyValueRaggedOffsetDType, batch, keyValueLogicalDims.sequence, stream);
-                stampInputs[queryRagged ? kQueryRaggedOffsetsInputName : kSyntheticQueryRaggedOffsetsInputName] =
-                    std::move(queryOffsets);
-                stampInputs[keyValueRagged ? kKeyValueRaggedOffsetsInputName : kSyntheticKeyValueRaggedOffsetsInputName] =
-                    std::move(keyValueOffsets);
+            // A dense side beside a ragged one needs no partition here: the attention stage builds its uniform one.
+            if (queryRagged) {
+                (void)normalizeRaggedOffsets(kQueryRaggedOffsetsInputName, queryRaggedOffsetDType);
+            }
+            if (keyValueRagged) {
+                (void)normalizeRaggedOffsets(kKeyValueRaggedOffsetsInputName, keyValueRaggedOffsetDType);
             }
 
             std::unordered_map<std::string, ThorImplementation::TensorScalarBinding> tensorScalarInputs;
@@ -716,18 +629,35 @@ ThorImplementation::DynamicExpression makeAttentionExpression(bool useBias,
                                          ? dropoutSeed.value()
                                          : dropoutStampSeeds->get(static_cast<int32_t>(query.getPlacement().getDeviceNum()));
                 auto dropoutState = std::make_shared<ThorImplementation::DropOutRuntimeState>(seed, dropoutOffset, "ScaledDotProductAttention");
-                dropoutState->setSequenceAdvance(checkedDropoutOffsetAdvance(
+                dropoutState->setSequenceAdvance(Thor::AttentionCore::dropoutOffsetAdvance(
                     batch,
                     queryLogicalDims.heads,
                     queryRagged ? queryMaxSequenceLength : queryLogicalDims.sequence,
-                    keyValueRagged ? keyValueMaxSequenceLength : keyValueLogicalDims.sequence));
+                    keyValueRagged ? keyValueMaxSequenceLength : keyValueLogicalDims.sequence,
+                    "ScaledDotProductAttention"));
                 tensorScalarInputs[kDropoutSeedInputName] = dropoutState->seedBinding(query.getPlacement());
                 tensorScalarInputs[kDropoutOffsetInputName] = dropoutState->sequenceBinding(query.getPlacement());
                 preForwardHook = [dropoutState](Stream& runStream) { dropoutState->uploadForForward(runStream); };
             }
 
+            std::shared_ptr<FusedEquation> equation;
+            if (useRaggedOffsets) {
+                RaggedStampShapes shapes;
+                shapes.batch = batch;
+                if (queryRagged) shapes.query = queryDims;
+                if (keyValueRagged) {
+                    shapes.key = keyDims;
+                    shapes.value = valueDims;
+                }
+                shapes.valueHeadDim = valueDims.back();
+                equation = std::make_shared<FusedEquation>(FusedEquation::compile(
+                    ThorImplementation::Expression::outputs({{kOutputName, buildOutput(shapes)}}).physicalOutputs(),
+                    stream.getGpuNum()));
+            } else {
+                equation = std::make_shared<FusedEquation>(FusedEquation::compile(serializedDefinition->outputs, stream.getGpuNum()));
+            }
             return DynamicExpressionBuild{
-                std::make_shared<FusedEquation>(FusedEquation::compile(serializedDefinition->outputs, stream.getGpuNum())),
+                std::move(equation),
                 std::move(stampInputs),
                 std::move(tensorScalarInputs),
                 outputs,
@@ -907,14 +837,6 @@ void ScaledDotProductAttention::Builder::verifyConfig() const {
         }
         if (useRaggedOffsets) {
             throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward does not support canonical RaggedTensor inputs on the validated cuDNN surface.");
-        }
-        if (useAlibi) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward does not support ALiBi on the validated cuDNN surface.");
-        }
-        if (maskKind == ThorImplementation::AttentionMaskKind::CausalBottomRight ||
-            maskKind == ThorImplementation::AttentionMaskKind::SlidingWindowTopLeft ||
-            maskKind == ThorImplementation::AttentionMaskKind::SlidingWindowBottomRight) {
-            throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward supports only no mask or cuDNN's causal mask API.");
         }
         if (qDims.head_dim > 128 || vDims.head_dim > 128 || qDims.head_dim % 16 != 0 || vDims.head_dim % 16 != 0) {
             throw std::invalid_argument("ScaledDotProductAttention experimental FP8 forward requires query/key and value head_dim to be multiples of 16 and <= 128.");
@@ -1177,7 +1099,7 @@ json ScaledDotProductAttention::architectureJson() const {
     j["dropout_offset"] = dropoutOffset;
     j["use_bias"] = getInputInterface().contains(kBiasInputName);
     j["use_sequence_lengths"] = querySequenceLengthsInput.has_value();
-    j["use_ragged_input"] = queryRaggedInput.has_value() || keyRaggedInput.has_value();
+    j["use_ragged"] = queryRaggedInput.has_value() || keyRaggedInput.has_value();
     j["query_ragged"] = queryRaggedInput.has_value();
     j["key_value_ragged"] = keyRaggedInput.has_value();
     j["use_fp8_forward_scaling"] = fp8DescaleQInput.has_value();
@@ -1196,13 +1118,11 @@ json ScaledDotProductAttention::architectureJson() const {
         j["query_sequence_lengths_input"] = querySequenceLengthsInput.value().architectureJson();
         j["key_value_sequence_lengths_input"] = keyValueSequenceLengthsInput.value().architectureJson();
     }
-    if (queryRaggedInput.has_value()) {
-        j["query_ragged_input"] = Thor::SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(queryRaggedInput.value());
-    }
-    if (keyRaggedInput.has_value()) {
-        j["key_ragged_input"] = Thor::SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(keyRaggedInput.value());
-        j["value_ragged_input"] = Thor::SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(valueRaggedInput.value());
-    }
+    // A ragged query side: the query and the output lie on the query's row partition. A ragged key/value side: the
+    // key and the value lie on theirs.
+    if (keyRaggedInput.has_value()) THOR_THROW_IF_FALSE(valueRaggedInput->sharesPartitionWith(keyRaggedInput.value()));
+    Thor::SegmentedPrimitiveDetail::writeSideRowPartitions(
+        j, {{"query_row_partition", queryRaggedInput}, {"key_value_row_partition", keyRaggedInput}});
     if (fp8DescaleQInput.has_value()) {
         j["fp8_descale_q_input"] = fp8DescaleQInput.value().architectureJson();
         j["fp8_descale_k_input"] = fp8DescaleKInput.value().architectureJson();
@@ -1243,11 +1163,12 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
     const bool queryRagged = j.at("query_ragged").get<bool>();
     const bool keyValueRagged = j.at("key_value_ragged").get<bool>();
     const bool useFp8 = j.at("use_fp8_forward_scaling").get<bool>();
-    if (j.at("use_ragged_input").get<bool>() != (queryRagged || keyValueRagged)) {
-        throw std::runtime_error("ScaledDotProductAttention use_ragged_input must equal query_ragged || key_value_ragged.");
+    if (j.at("use_ragged").get<bool>() != (queryRagged || keyValueRagged)) {
+        throw std::runtime_error("ScaledDotProductAttention use_ragged must equal query_ragged || key_value_ragged.");
     }
+    // A ragged side adds its row partition index; either adds the row_partitions table.
     const size_t expectedKeys = 26 + (useBias ? 1 : 0) + (useSequenceLengths ? 2 : 0) + (queryRagged ? 1 : 0) +
-                                (keyValueRagged ? 2 : 0) + (useFp8 ? 8 : 0);
+                                (keyValueRagged ? 1 : 0) + (queryRagged || keyValueRagged ? 1 : 0) + (useFp8 ? 8 : 0);
     if (!j.is_object() || j.size() != expectedKeys || j.at("factory") != Layer::Factory::Learning.value()) {
         throw std::runtime_error("ScaledDotProductAttention record has unexpected or missing fields.");
     }
@@ -1256,22 +1177,11 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
     }
 
     auto tensorFromReference = [&](const char* field) -> Tensor {
-        const json& reference = j.at(field);
-        Tensor tensor = network->getApiTensorByOriginalId(reference.at("id").get<uint64_t>());
-        Thor::SegmentedPrimitiveDetail::requireTensorReference(reference, tensor, "ScaledDotProductAttention");
-        return tensor;
+        return Thor::SegmentedPrimitiveDetail::readGraphTensor(j.at(field), network, "ScaledDotProductAttention");
     };
     auto optionalTensor = [&](bool present, const char* field) -> std::optional<Tensor> {
         if (!present) return std::nullopt;
         return tensorFromReference(field);
-    };
-    auto raggedFromReference = [&](const char* field, const Tensor& values) -> RaggedTensor {
-        RaggedTensor ragged =
-            Thor::SegmentedPrimitiveDetail::reconstructInput(j.at(field), network, "ScaledDotProductAttention");
-        if (ragged.getValues() != values) {
-            throw std::runtime_error(std::string("ScaledDotProductAttention ") + field + " values do not match its tensor record.");
-        }
-        return ragged;
     };
 
     Tensor queryInput = tensorFromReference("query_input");
@@ -1287,18 +1197,25 @@ void ScaledDotProductAttention::deserialize(std::shared_ptr<thor_file::TarReader
     std::optional<RaggedTensor> valueRaggedInput = std::nullopt;
     std::optional<Tensor> queryRaggedOffsetsInput = std::nullopt;
     std::optional<Tensor> keyValueRaggedOffsetsInput = std::nullopt;
+    const std::vector<std::optional<Tensor>> sideTokens = Thor::SegmentedPrimitiveDetail::readSideRowPartitions(
+        j, {{"query_row_partition", queryRagged}, {"key_value_row_partition", keyValueRagged}}, network,
+        "ScaledDotProductAttention");
+    const std::optional<Tensor>& queryToken = sideTokens[0];
+    const std::optional<Tensor>& keyValueToken = sideTokens[1];
     if (queryRagged) {
-        queryRaggedInput = raggedFromReference("query_ragged_input", queryInput);
-        queryRaggedOffsetsInput = queryRaggedInput->getRowPartitionToken();
+        queryRaggedInput =
+            Thor::SegmentedPrimitiveDetail::onRowPartition(queryInput, queryToken.value(), "ScaledDotProductAttention");
+        queryRaggedOffsetsInput = queryToken;
     }
     if (keyValueRagged) {
-        keyRaggedInput = raggedFromReference("key_ragged_input", keyInput);
-        valueRaggedInput = raggedFromReference("value_ragged_input", valueInput);
-        if (!keyRaggedInput->sharesPartitionWith(valueRaggedInput.value()) ||
-            keyRaggedInput->getMaxValuesPerRow() != valueRaggedInput->getMaxValuesPerRow()) {
-            throw std::runtime_error("ScaledDotProductAttention deserialize ragged key/value inputs do not share one logical row partition.");
+        keyRaggedInput =
+            Thor::SegmentedPrimitiveDetail::onRowPartition(keyInput, keyValueToken.value(), "ScaledDotProductAttention");
+        valueRaggedInput =
+            Thor::SegmentedPrimitiveDetail::onRowPartition(valueInput, keyValueToken.value(), "ScaledDotProductAttention");
+        if (keyRaggedInput->getMaxValuesPerRow() != valueRaggedInput->getMaxValuesPerRow()) {
+            throw std::runtime_error("ScaledDotProductAttention deserialize ragged key/value inputs must have the same M.");
         }
-        keyValueRaggedOffsetsInput = keyRaggedInput->getRowPartitionToken();
+        keyValueRaggedOffsetsInput = keyValueToken;
     }
     std::optional<Tensor> fp8DescaleQInput = optionalTensor(useFp8, "fp8_descale_q_input");
     std::optional<Tensor> fp8DescaleKInput = optionalTensor(useFp8, "fp8_descale_k_input");

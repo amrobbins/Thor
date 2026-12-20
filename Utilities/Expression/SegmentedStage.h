@@ -15,6 +15,7 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/CompiledStagePayload.h"
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
 #include "Utilities/TensorOperations/Reduction/ReductionTypes.h"
@@ -132,6 +133,16 @@ class StampedSegmentedReduction final : public StampedStage {
     [[nodiscard]] Tensor retainWinnerIndicesForBackward(DataType index_dtype);
     [[nodiscard]] bool retainsWinnerIndices() const noexcept { return segmented_arg_reduction != nullptr; }
 
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "segmented reduction " + opName(compiled_segmented_reduction->op);
+        detail::addStageTensor(diagnostic.reads, "input", input);
+        detail::addStageTensor(diagnostic.reads, "offsets", segment_offsets);
+        detail::addStageTensor(diagnostic.writes, "output", output);
+        detail::addStageTensor(diagnostic.writes, "winner_indices", winner_indices);
+        return diagnostic;
+    }
+
    private:
     const std::shared_ptr<CompiledSegmentedReduction> compiled_segmented_reduction;
     const Tensor input;
@@ -165,6 +176,15 @@ class StampedSegmentedBroadcast final : public StampedStage {
                               const Tensor& segment_offsets,
                               const Tensor& output,
                               const Stream& stream);
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "segmented broadcast";
+        detail::addStageTensor(diagnostic.reads, "values", per_segment_values);
+        detail::addStageTensor(diagnostic.reads, "offsets", segment_offsets);
+        detail::addStageTensor(diagnostic.writes, "output", output);
+        return diagnostic;
+    }
 
    private:
     const std::shared_ptr<CompiledSegmentedBroadcast> compiled_segmented_broadcast;

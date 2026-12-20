@@ -9,6 +9,7 @@
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace Thor {
@@ -42,8 +43,18 @@ class Muon : public Optimizer {
     float getCoefficientA() const;
     float getCoefficientB() const;
     float getCoefficientC() const;
-    bool getTransposeTallMatrices() const;
+    ThorImplementation::MuonUpdateScale getUpdateScale() const;
+    DataType getNewtonSchulzComputeDataType() const;
+    bool isFallbackOnly() const;
     std::shared_ptr<Optimizer> getFallbackOptimizer() const;
+
+    // A copy of this Muon whose fallback updates every parameter it is attached to, whatever its shape. For the weights
+    // Muon's matrix update is not meant for: embedding tables (Embedding layers get this automatically when Muon is the
+    // network default) and the output head, e.g. FullyConnected::Builder().weightsOptimizer(muon->asFallbackOnly()).
+    std::shared_ptr<Muon> asFallbackOnly() const;
+
+    static std::string updateScaleName(ThorImplementation::MuonUpdateScale updateScale);
+    static ThorImplementation::MuonUpdateScale updateScaleFromName(const std::string& name);
 
     nlohmann::json serialize(thor_file::TarWriter& archiveWriter,
                              Stream stream,
@@ -69,6 +80,8 @@ class Muon : public Optimizer {
     float weightDecay;
     bool nesterov;
     ThorImplementation::NewtonSchulzOrthogonalizationOptions orthogonalizationOptions;
+    ThorImplementation::MuonUpdateScale updateScale = ThorImplementation::MuonUpdateScale::None;
+    bool fallbackOnly = false;
     std::shared_ptr<Optimizer> fallbackOptimizer;
 
     // Which optimizer's state a loaded Muon was saved with ("muon" or "fallback"), until its first placement checks it.
@@ -96,8 +109,12 @@ class Muon::Builder : public OptimizerStateDataTypeOption<Muon::Builder> {
             _coefficientB = -4.775f;
         if (!_coefficientC.has_value())
             _coefficientC = 2.0315f;
-        if (!_transposeTallMatrices.has_value())
-            _transposeTallMatrices = true;
+        if (!_updateScale.has_value())
+            _updateScale = ThorImplementation::MuonUpdateScale::Original;
+        if (!_newtonSchulzComputeDataType.has_value())
+            _newtonSchulzComputeDataType = DataType::BF16;
+        if (!_fallbackOnly.has_value())
+            _fallbackOnly = false;
         if (_fallbackOptimizer == nullptr)
             _fallbackOptimizer = Muon::makeDefaultFallbackOptimizer();
 
@@ -112,9 +129,10 @@ class Muon::Builder : public OptimizerStateDataTypeOption<Muon::Builder> {
         muon.orthogonalizationOptions.coefficientB = _coefficientB.value();
         muon.orthogonalizationOptions.coefficientC = _coefficientC.value();
         muon.orthogonalizationOptions.epsilon = _epsilon.value();
-        muon.orthogonalizationOptions.transposeTallMatrices = _transposeTallMatrices.value();
-        muon.orthogonalizationOptions.computeDType = ThorImplementation::DataType::FP32;
+        muon.orthogonalizationOptions.computeDType = _newtonSchulzComputeDataType.value();
         muon.orthogonalizationOptions.outputDType = ThorImplementation::DataType::FP32;
+        muon.updateScale = _updateScale.value();
+        muon.fallbackOnly = _fallbackOnly.value();
         muon.fallbackOptimizer = _fallbackOptimizer->clone();
 
         THOR_THROW_IF_FALSE(muon.alpha > 0.0f);
@@ -126,6 +144,7 @@ class Muon::Builder : public OptimizerStateDataTypeOption<Muon::Builder> {
         THOR_THROW_IF_FALSE(std::isfinite(muon.orthogonalizationOptions.coefficientB));
         THOR_THROW_IF_FALSE(std::isfinite(muon.orthogonalizationOptions.coefficientC));
         THOR_THROW_IF_FALSE(muon.fallbackOptimizer != nullptr);
+        validateNewtonSchulzComputeDataType(_newtonSchulzComputeDataType.value());
 
         applyStateDataTypeOption(muon);
 
@@ -187,9 +206,26 @@ class Muon::Builder : public OptimizerStateDataTypeOption<Muon::Builder> {
         this->_coefficientC = coefficientC;
         return *this;
     }
-    virtual Muon::Builder& transposeTallMatrices(bool transposeTallMatrices) {
-        THOR_THROW_IF_FALSE(!this->_transposeTallMatrices.has_value());
-        this->_transposeTallMatrices = transposeTallMatrices;
+    // How the orthogonalized update is scaled for each matrix's shape (see ThorImplementation::MuonUpdateScale).
+    // Original (default) matches Keller Jordan's reference Muon and its alpha = 0.02. MatchAdamWRms makes the update's
+    // RMS about 0.2, like AdamW's, so use an AdamW-like alpha (e.g. 1e-3) and weight decay with it.
+    virtual Muon::Builder& updateScale(ThorImplementation::MuonUpdateScale updateScale) {
+        THOR_THROW_IF_FALSE(!this->_updateScale.has_value());
+        this->_updateScale = updateScale;
+        return *this;
+    }
+    // The Newton-Schulz GEMMs' compute dtype: BF16 (default, as the reference runs them, on tensor cores), TF32, or FP32
+    // (exact, but CUDA-core GEMMs). Momentum and the final update are FP32 whichever is chosen.
+    virtual Muon::Builder& newtonSchulzComputeDataType(DataType computeDataType) {
+        THOR_THROW_IF_FALSE(!this->_newtonSchulzComputeDataType.has_value());
+        validateNewtonSchulzComputeDataType(computeDataType);
+        this->_newtonSchulzComputeDataType = computeDataType;
+        return *this;
+    }
+    // When true the fallback updates every parameter, whatever its shape (see Muon::asFallbackOnly).
+    virtual Muon::Builder& fallbackOnly(bool fallbackOnly) {
+        THOR_THROW_IF_FALSE(!this->_fallbackOnly.has_value());
+        this->_fallbackOnly = fallbackOnly;
         return *this;
     }
     // The fallback stores its state in Muon's state dtype (Muon's stateDataType, not the fallback's own).
@@ -198,6 +234,12 @@ class Muon::Builder : public OptimizerStateDataTypeOption<Muon::Builder> {
         THOR_THROW_IF_FALSE(fallbackOptimizer != nullptr);
         this->_fallbackOptimizer = fallbackOptimizer->clone();
         return *this;
+    }
+
+    static void validateNewtonSchulzComputeDataType(DataType computeDataType) {
+        if (computeDataType != DataType::BF16 && computeDataType != DataType::TF32 && computeDataType != DataType::FP32) {
+            throw std::invalid_argument("Muon's Newton-Schulz compute dtype must be BF16, TF32 or FP32.");
+        }
     }
 
    private:
@@ -211,7 +253,9 @@ class Muon::Builder : public OptimizerStateDataTypeOption<Muon::Builder> {
     std::optional<float> _coefficientA;
     std::optional<float> _coefficientB;
     std::optional<float> _coefficientC;
-    std::optional<bool> _transposeTallMatrices;
+    std::optional<ThorImplementation::MuonUpdateScale> _updateScale;
+    std::optional<DataType> _newtonSchulzComputeDataType;
+    std::optional<bool> _fallbackOnly;
     std::shared_ptr<Optimizer> _fallbackOptimizer;
 };
 

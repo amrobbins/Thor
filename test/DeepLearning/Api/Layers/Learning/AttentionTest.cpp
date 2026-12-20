@@ -4103,12 +4103,13 @@ TEST(AttentionApi, ArchitectureJsonAndDeserializePreserveCanonicalRaggedTensorIn
     EXPECT_FALSE(arch.contains("use_ragged_offsets"));
     EXPECT_FALSE(arch.contains("query_ragged_offsets_input"));
     EXPECT_FALSE(arch.contains("key_value_ragged_offsets_input"));
-    ASSERT_TRUE(arch.contains("ragged_query_input"));
-    ASSERT_TRUE(arch.contains("ragged_feature_output"));
-    EXPECT_EQ(arch.at("ragged_query_input").at("offsets").at("data_type").get<DataType>(), DataType::UINT64);
-    EXPECT_FALSE(arch.at("ragged_query_input").contains("max_total_values"));
-    EXPECT_EQ(arch.at("ragged_query_input").at("max_values_per_row").get<uint64_t>(), 8u);
-    EXPECT_EQ(arch.at("ragged_feature_output").at("max_values_per_row").get<uint64_t>(), 8u);
+    EXPECT_FALSE(arch.contains("ragged_query_input"));
+    EXPECT_FALSE(arch.contains("ragged_feature_output"));
+    ASSERT_EQ(arch.at("row_partitions").size(), 1u);
+    EXPECT_EQ(arch.at("query_row_partition"), 0);
+    EXPECT_EQ(arch.at("row_partitions").at(0).at("data_type").get<DataType>(), DataType::UINT64);
+    EXPECT_EQ(arch.at("query_input").at("dimensions").at(0).get<uint64_t>(), 8u);
+    EXPECT_EQ(arch.at("feature_output").at("dimensions").at(0).get<uint64_t>(), 8u);
 
     const uint32_t previousTrainableLayerCount = network.getNumTrainableLayers();
     shared_ptr<thor_file::TarReader> archiveReader;
@@ -4246,9 +4247,9 @@ TEST(AttentionApi, DenseQueryRaggedKvInfersMixedModeAndRoundTripsArchitecture) {
     EXPECT_TRUE(arch.at("use_ragged").get<bool>());
     EXPECT_FALSE(arch.at("query_ragged").get<bool>());
     EXPECT_TRUE(arch.at("key_value_ragged").get<bool>());
-    EXPECT_FALSE(arch.contains("ragged_query_input"));
-    EXPECT_FALSE(arch.contains("ragged_feature_output"));
-    EXPECT_TRUE(arch.contains("ragged_key_input"));
+    EXPECT_FALSE(arch.contains("query_row_partition"));
+    EXPECT_EQ(arch.at("key_value_row_partition"), 0);
+    EXPECT_EQ(arch.at("row_partitions").size(), 1u);
     EXPECT_EQ(arch.at("rope_query_position_offset").get<int64_t>(), 371);
 
     const uint32_t beforeRestoreCount = network.getNumTrainableLayers();
@@ -4310,9 +4311,9 @@ TEST(AttentionApi, RaggedQueryDenseKvInfersMixedModeAndRoundTripsArchitecture) {
     const nlohmann::json arch = attention.architectureJson();
     EXPECT_TRUE(arch.at("query_ragged").get<bool>());
     EXPECT_FALSE(arch.at("key_value_ragged").get<bool>());
-    EXPECT_TRUE(arch.contains("ragged_query_input"));
-    EXPECT_TRUE(arch.contains("ragged_feature_output"));
-    EXPECT_FALSE(arch.contains("ragged_key_input"));
+    EXPECT_EQ(arch.at("query_row_partition"), 0);
+    EXPECT_FALSE(arch.contains("key_value_row_partition"));
+    EXPECT_EQ(arch.at("row_partitions").size(), 1u);
 
     const uint32_t beforeRestoreCount = network.getNumTrainableLayers();
     std::shared_ptr<thor_file::TarReader> archiveReader;

@@ -220,8 +220,8 @@ json SegmentedReduction::architectureJson() const {
                 {"version", "1.0.0"},
                 {"layer_type", "segmented_reduction"},
                 {"reduction_type", typeName(reductionType)},
-                {"ragged_feature_input",
-                 SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput)},
+                {"feature_input", raggedFeatureInput.getValues().architectureJson()},
+                {"row_partition", raggedFeatureInput.getRowPartitionToken().architectureJson()},  // the input's
                 {"feature_output", featureOutputs.front().architectureJson()}};
 }
 
@@ -233,14 +233,15 @@ void SegmentedReduction::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "segmented_reduction") {
         throw std::runtime_error("Layer type mismatch in SegmentedReduction::deserialize: " + j.at("layer_type").get<std::string>());
     }
-    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
+    if (!j.is_object() || j.size() != 7 || j.at("factory") != Layer::Factory::Layer.value()) {
         throw std::runtime_error("SegmentedReduction layer record has unexpected or missing fields.");
     }
 
-    RaggedTensor raggedInput = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "SegmentedReduction");
+    const RaggedTensor raggedInput = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(
+        j.at("feature_input"), SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "SegmentedReduction"),
+        network, "SegmentedReduction");
 
-    Tensor output = Tensor::deserialize(j.at("feature_output"));
-    SegmentedPrimitiveDetail::requireTensorReference(j.at("feature_output"), output, "SegmentedReduction");
+    const Tensor output = SegmentedPrimitiveDetail::readOwnedTensor(j.at("feature_output"), "SegmentedReduction");
     std::vector<uint64_t> expectedDimensions = raggedInput.getTrailingDimensions();
     if (expectedDimensions.empty()) expectedDimensions = {1};
     if (output.getDimensions() != expectedDimensions || output.getDataType() != raggedInput.getValuesDataType()) {

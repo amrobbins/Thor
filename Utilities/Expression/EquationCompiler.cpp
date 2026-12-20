@@ -35,6 +35,7 @@ detail::EquationCompilerPlanForTests detail::planEquationCompilerForTests(const 
     return detail::EquationCompilerPlanForTests{
         .stages = std::move(planned.stages),
         .final_outputs = std::move(planned.final_outputs),
+        .value_aliases = std::move(planned.value_aliases),
     };
 }
 
@@ -147,6 +148,22 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
                     stage.expr, direct_conv1d, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
                 break;
             }
+            case PhysicalExecutionStage::Kind::DirectConvNd: {
+                std::shared_ptr<CompiledDirectConvNd> direct_convnd = compileDirectConvNdStage(stage.expr);
+                if (stage.input_value_ids.size() != (direct_convnd->hasBiasTensor() ? 3u : 2u) || stage.outputs.size() != 1) {
+                    throw std::runtime_error("DirectConvNd compiler stage input or output count does not match its compiled binding.");
+                }
+                compiled->stages.emplace_back(stage.expr, direct_convnd, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
+                break;
+            }
+            case PhysicalExecutionStage::Kind::DirectConvNdBackward: {
+                std::shared_ptr<CompiledDirectConvNdBackward> backward = compileDirectConvNdBackwardStage(stage.expr);
+                if (stage.input_value_ids.size() != backward->stageInputCount() || stage.outputs.empty() || stage.outputs.size() > 3) {
+                    throw std::runtime_error("DirectConvNdBackward compiler stage input or output count does not match its compiled binding.");
+                }
+                compiled->stages.emplace_back(stage.expr, backward, stage.input_value_ids, stage.outputs, stage.parameter_fan_overrides);
+                break;
+            }
             case PhysicalExecutionStage::Kind::DirectConv1dBackward: {
                 std::shared_ptr<CompiledDirectConv1dBackward> backward = compileDirectConv1dBackwardStage(stage.expr);
                 if (stage.input_value_ids.size() != backward->stageInputCount() || stage.outputs.empty() || stage.outputs.size() > 3) {
@@ -238,6 +255,9 @@ std::shared_ptr<CompiledOutputs> EquationCompiler::compile(const PhysicalOutputs
 
     compiled->final_outputs = std::move(planned.final_outputs);
     compiled->value_aliases = std::move(planned.value_aliases);
+    for (const NamedOutput& output : outputs.outputs) {
+        compiled->output_materialization_by_name.emplace(output.name, output.materialization);
+    }
     return compiled;
 }
 

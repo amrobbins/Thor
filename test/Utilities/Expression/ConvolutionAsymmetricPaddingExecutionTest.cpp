@@ -497,7 +497,9 @@ void expectChannelsLastOracleMatchesCpuReference(uint64_t n_count,
                                                  uint64_t filter_h,
                                                  uint64_t filter_w,
                                                  uint64_t groups,
-                                                 const ConvolutionSpatial2d& spatial) {
+                                                 const ConvolutionSpatial2d& spatial,
+                                                 DataType compute_dtype = DataType::FP32,
+                                                 float corruption = 1.0F) {
     Stream stream(0);
     const uint64_t c_per_group = c_count / groups;
     const uint64_t output_h =
@@ -525,7 +527,7 @@ void expectChannelsLastOracleMatchesCpuReference(uint64_t n_count,
     spec.pre_padding_w = spatial.pre_padding_w;
     spec.dilation_h = spatial.dilation_h;
     spec.dilation_w = spatial.dilation_w;
-    spec.compute_dtype = DataType::FP32;
+    spec.compute_dtype = compute_dtype;
 
     auto expectPassesAndCatchesCorruption = [&](ConvolutionKernelValidationKind kind,
                                                 const Tensor& lhs,
@@ -540,9 +542,9 @@ void expectChannelsLastOracleMatchesCpuReference(uint64_t n_count,
         EXPECT_EQ(result.checked_elements, expected.size()) << what;
 
         std::vector<float> corrupt = expected;
-        corrupt.at(corrupt.size() / 2 + 1) += 1.0F;
+        corrupt.at(corrupt.size() / 2 + 1) += corruption;
         result = validateConvolutionKernelOutput(lhs, rhs, makeGpuTensor(output_dims, corrupt, stream), spec, stream);
-        EXPECT_FALSE(result.passed) << what << ": one element off by one must fail";
+        EXPECT_FALSE(result.passed) << what << ": one element off by " << corruption << " must fail";
         EXPECT_EQ(result.bad_elements, 1u) << what;
         EXPECT_EQ(result.first_bad_index, corrupt.size() / 2 + 1) << what;
     };
@@ -597,6 +599,27 @@ TEST(ExpressionConv2dChannelsLast, CooperativeOracleMatchesTheCpuReferenceAndCat
     spatial.pre_padding_w = 1;
     spatial.post_padding_w = 1;
     expectChannelsLastOracleMatchesCpuReference(3, 128, 14, 14, 128, 3, 3, 2, spatial);
+}
+
+// With FP16 compute the oracle accepts rounding up to 5e-3 (a fast FP16 engine can round by more than one product), and
+// still catches an output two products off (+/-1/16 operands, so a product is 1/256), at both oracle kernels' reduction
+// lengths.
+TEST(ExpressionConv2dChannelsLast, Fp16ComputeOracleCatchesTwoWrongProducts) {
+    REQUIRE_CUDA_DEVICE();
+    ConvolutionSpatial2d serial_spatial;
+    serial_spatial.stride_h = 2;
+    serial_spatial.dilation_w = 2;
+    serial_spatial.pre_padding_h = 1;
+    serial_spatial.pre_padding_w = 2;
+    serial_spatial.post_padding_w = 1;
+    expectChannelsLastOracleMatchesCpuReference(2, 6, 7, 5, 9, 3, 2, 3, serial_spatial, DataType::FP16, 2.0F / 256.0F);
+
+    ConvolutionSpatial2d cooperative_spatial;
+    cooperative_spatial.pre_padding_h = 1;
+    cooperative_spatial.post_padding_h = 1;
+    cooperative_spatial.pre_padding_w = 1;
+    cooperative_spatial.post_padding_w = 1;
+    expectChannelsLastOracleMatchesCpuReference(3, 128, 14, 14, 128, 3, 3, 2, cooperative_spatial, DataType::FP16, 2.0F / 256.0F);
 }
 
 // The stage's tensors keep their channels-last shapes end to end: [N, H, W, C] in, [K, R, S, C/groups] filters,

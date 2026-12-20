@@ -8,6 +8,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ThorImplementation {
@@ -22,6 +23,14 @@ struct RaggedExpressionRuntimeExtent {
 
     [[nodiscard]] bool isInitialized() const { return maxActiveValues != 0 && elementsPerValue != 0; }
     [[nodiscard]] uint64_t maxLaunchElements() const;
+};
+
+// An attention's optional runtime operands: an additive score bias (forward only when a side is ragged: cuDNN's ragged
+// backward has no bias gradient), and dropout's Philox seed and offset, INT64 runtime scalars, both or neither.
+struct AttentionExtraOperands {
+    std::optional<Expression> score_bias;
+    std::optional<Expression> dropout_seed;
+    std::optional<Expression> dropout_offset;
 };
 
 class RaggedExpression {
@@ -151,6 +160,34 @@ class RaggedExpression {
                                              std::optional<DataType> output_dtype = std::nullopt,
                                              uint64_t groups = 1) const;
 
+    // Scaled dot-product attention (cuDNN SDPA) by row: row b of q attends to row b of k and v. A ragged operand's values
+    // are packed tokens [T, H, D]; k and v share one row partition, and q's is that one (self attention) or another of
+    // the same batch (cross attention). A dense operand is [B, S, H, D], every row S long (the stage gives it its uniform
+    // partition). q's H is a multiple of k's, q's D is k's, and k's H is v's. The result is on q's side: ragged on q's
+    // partition, [T_q, H_q, D_v], or dense [B, S_q, H_q, D_v].
+    // A ragged side's per-row maximum sequence length (cuDNN's S) is its partition's max_values_per_row, else its
+    // capacity. `options` gives the mask, scale, dropout probability and dtypes; attention is token-major, so its layouts
+    // are not used, and it must leave the ragged max-sequence lengths and padding mask alone. `extra` gives the score bias
+    // and dropout's seed and offset. Requires device offsets.
+    // Ragged q against dense k and v takes v's D (value_head_dim), which the ragged result's values need before the
+    // plan has shapes; a wrong one fails when the plan is compiled with them.
+    [[nodiscard]] static RaggedExpression scaledDotProductAttention(const RaggedExpression& q,
+                                                                    const RaggedExpression& k,
+                                                                    const RaggedExpression& v,
+                                                                    AttentionOptions options = {},
+                                                                    const AttentionExtraOperands& extra = {});
+    [[nodiscard]] static RaggedExpression scaledDotProductAttention(const RaggedExpression& q,
+                                                                    const Expression& k,
+                                                                    const Expression& v,
+                                                                    uint64_t value_head_dim,
+                                                                    AttentionOptions options = {},
+                                                                    const AttentionExtraOperands& extra = {});
+    [[nodiscard]] static Expression scaledDotProductAttention(const Expression& q,
+                                                              const RaggedExpression& k,
+                                                              const RaggedExpression& v,
+                                                              AttentionOptions options = {},
+                                                              const AttentionExtraOperands& extra = {});
+
     [[nodiscard]] RaggedExpression operator+(const RaggedExpression& other) const;
     [[nodiscard]] RaggedExpression operator-(const RaggedExpression& other) const;
     [[nodiscard]] RaggedExpression operator*(const RaggedExpression& other) const;
@@ -210,6 +247,16 @@ class RaggedExpression {
                                                      std::optional<uint64_t> elements_per_value_override = std::nullopt) const;
 
     void validateInitialized(const char* caller) const;
+    // An attention operand's trailing [H, D], and its side's per-row maximum sequence length.
+    [[nodiscard]] std::pair<uint64_t, uint64_t> attentionHeadsAndDim(const char* operand) const;
+    [[nodiscard]] uint64_t attentionMaxSequenceLength() const;
+    static Expression attentionByRow(const Expression& q,
+                                     const Expression& k,
+                                     const Expression& v,
+                                     const RaggedExpression* ragged_q,
+                                     const RaggedExpression* ragged_kv,
+                                     AttentionOptions options,
+                                     const AttentionExtraOperands& extra);
     void requireDeviceOffsets(const char* caller) const;
     static void validateDescriptor(const RaggedTensorDescriptor& descriptor);
     static RaggedExpressionRuntimeExtent makeRuntimeExtent(const Expression& partition_input,

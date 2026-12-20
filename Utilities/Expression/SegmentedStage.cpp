@@ -478,10 +478,10 @@ void FusedEquation::StampContext::stampSegmentedReductionStage(const CompiledExe
         output_dims = requested_it->second;
     }
 
-    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
+    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
     Tensor outputTensor;
-    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-        outputTensor = preallocated_it->second;
+    if (preallocated.has_value()) {
+        outputTensor = preallocated.value();
     } else {
         TensorDescriptor outputDescriptor(stage.segmented_reduction->output_dtype, output_dims);
         outputTensor = Tensor(inputTensor.getPlacement(), outputDescriptor);
@@ -524,10 +524,10 @@ void FusedEquation::StampContext::stampSegmentedBroadcastStage(const CompiledExe
         output_dims = requested_it->second;
     }
 
-    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
+    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
     Tensor outputTensor;
-    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-        outputTensor = preallocated_it->second;
+    if (preallocated.has_value()) {
+        outputTensor = preallocated.value();
     } else {
         TensorDescriptor outputDescriptor(stage.segmented_broadcast->output_dtype, output_dims);
         outputTensor = Tensor(perSegmentValues.getPlacement(), outputDescriptor);

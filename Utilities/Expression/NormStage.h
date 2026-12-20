@@ -20,6 +20,7 @@
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/PackedLayerNormBackwardKernel.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnLayerNorm.h"
 #include "Utilities/TensorOperations/DeepLearning/CudnnRmsNorm.h"
@@ -195,6 +196,43 @@ struct CompiledLayerNormBackward : public CompiledStagePayload {
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 
+// A packed-row norm's finite family of physical row extents, each with its own cuDNN plan (the ragged matmul capacity
+// buckets), and the one a run takes from the row partition's active count. RMSNorm forward and backward and LayerNorm
+// forward share it; a dense norm leaves it empty (packed() is false).
+class PackedRowNormBuckets {
+   public:
+    PackedRowNormBuckets() = default;
+    // what names the stage in errors. Requires the row partition bound and the input [outer, hidden] with outer a
+    // whole, non-zero number of samples per packed row.
+    PackedRowNormBuckets(const char* what,
+                         uint64_t packed_row_capacity,
+                         uint64_t ragged_batch_size,
+                         const Tensor& input,
+                         const std::optional<Tensor>& row_partition_offsets);
+
+    [[nodiscard]] bool packed() const noexcept { return packed_row_capacity != 0; }
+    [[nodiscard]] uint64_t outerPerPackedRow() const noexcept { return outer_per_packed_row; }
+    // Each bucket's outer extent: the plans to prepare.
+    [[nodiscard]] std::vector<uint64_t> outerExtents() const;
+
+    struct Selection {
+        uint64_t active_rows = 0;
+        // The smallest bucket holding the active rows (the smallest bucket when none are active).
+        uint64_t selected_rows = 0;
+        uint64_t selected_outer = 0;
+    };
+    // From the row partition's host active count.
+    [[nodiscard]] Selection select() const;
+
+   private:
+    const char* what = "";
+    uint64_t packed_row_capacity = 0;
+    uint64_t ragged_batch_size = 0;
+    uint64_t outer_per_packed_row = 0;
+    std::vector<uint64_t> capacity_rows;
+    std::optional<Tensor> row_partition_offsets;
+};
+
 struct RmsNormForwardState {
     Tensor inv_variance;
     bool retain_for_backward = false;
@@ -259,8 +297,16 @@ class StampedRmsNorm final : public StampedStage {
                    const Tensor& output,
                    const Stream& stream,
                    std::optional<Tensor> row_partition_offsets = std::nullopt,
-                   std::shared_ptr<RmsNormForwardState> forward_state = nullptr,
-                   bool packed_tail_prepared_externally = false);
+                   std::shared_ptr<RmsNormForwardState> forward_state = nullptr);
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "rms norm";
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("scale", scale));
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+        return diagnostic;
+    }
 
    private:
     const std::shared_ptr<CompiledRmsNorm> compiled_rms_norm;
@@ -270,7 +316,7 @@ class StampedRmsNorm final : public StampedStage {
     Tensor output;
     Stream stream;
     std::shared_ptr<RmsNormForwardState> forward_state;
-    const bool packed_tail_prepared_externally;
+    PackedRowNormBuckets packed_buckets;
     // Dense RMSNorm has one entry. Packed RMSNorm owns the entire finite
     // outer-size family selected by runtime row capacity. Global state contains
     // only immutable selections; every executable here belongs to this stamp.
@@ -320,8 +366,19 @@ class StampedRmsNormBackward final : public StampedStage {
                            const Tensor& dScale,
                            const Stream& stream,
                            std::optional<Tensor> row_partition_offsets = std::nullopt,
-                           std::shared_ptr<RmsNormForwardState> saved_forward_state = nullptr,
-                           bool packed_tails_prepared_externally = false);
+                           std::shared_ptr<RmsNormForwardState> saved_forward_state = nullptr);
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "rms norm backward";
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("scale", scale));
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("dY", dY));
+        for (size_t index = 0; index < outputs.size(); ++index)
+            if (outputs[index].isInitialized())
+                diagnostic.writes.push_back(detail::stageTensorDiagnostic("output" + std::to_string(index), outputs[index]));
+        return diagnostic;
+    }
 
    private:
     const std::shared_ptr<CompiledRmsNormBackward> compiled_rms_norm_backward;
@@ -334,7 +391,7 @@ class StampedRmsNormBackward final : public StampedStage {
     Stream stream;
     std::vector<Tensor> outputs;
     std::shared_ptr<RmsNormForwardState> saved_forward_state;
-    const bool packed_tails_prepared_externally;
+    PackedRowNormBuckets packed_buckets;
     // Dense backward has one plan. Packed backward owns one local executable
     // per finite selected outer size. Backward never owns a private forward
     // executable: the cuDNN invVariance statistic must come from the matching
@@ -387,6 +444,16 @@ class StampedLayerNorm final : public StampedStage {
                      std::optional<Tensor> row_partition_offsets = std::nullopt,
                      std::shared_ptr<LayerNormForwardState> forward_state = nullptr);
 
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "layer norm";
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("scale", scale));
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("bias", bias));
+        diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output));
+        return diagnostic;
+    }
+
    private:
     void prepareForwardExecutableFamily(bool training);
     [[nodiscard]] const CudnnLayerNormExecutablePlan& forwardExecutableForOuter(uint64_t outer) const;
@@ -398,8 +465,7 @@ class StampedLayerNorm final : public StampedStage {
     const std::optional<Tensor> row_partition_offsets;
     Tensor output;
     Stream stream;
-    uint64_t packed_outer_per_row = 0;
-    std::vector<uint64_t> packed_capacity_buckets;
+    PackedRowNormBuckets packed_buckets;
     std::unordered_map<uint64_t, CudnnLayerNormExecutablePlan> forward_executable_plans;
     bool prepared_training_forward = false;
     std::shared_ptr<LayerNormForwardState> forward_state;
@@ -434,6 +500,18 @@ class StampedLayerNormBackward final : public StampedStage {
     [[nodiscard]] size_t backwardExecutablePlanCount() const noexcept { return backward_executable_plans.size(); }
     [[nodiscard]] std::vector<uintptr_t> backwardExecutablePlanIds() const;
     [[nodiscard]] bool tryLinkForwardStateFrom(const std::shared_ptr<StampedLayerNorm>& forward);
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "layer norm backward";
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("input", input));
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("scale", scale));
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("dY", dY));
+        for (size_t index = 0; index < outputs.size(); ++index)
+            if (outputs[index].isInitialized())
+                diagnostic.writes.push_back(detail::stageTensorDiagnostic("output" + std::to_string(index), outputs[index]));
+        return diagnostic;
+    }
 
    private:
     const std::shared_ptr<CompiledLayerNormBackward> compiled;

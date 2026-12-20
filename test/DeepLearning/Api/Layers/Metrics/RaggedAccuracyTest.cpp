@@ -87,10 +87,13 @@ TEST(RaggedAccuracyApi, BinaryBuildsAsTokenRatioAndSerializesPartition) {
 
         const json j = metric.architectureJson();
         EXPECT_EQ(j.at("aggregation").get<MetricAggregation>(), MetricAggregation::RATIO);
-        EXPECT_TRUE(j.contains("ragged_predictions"));
-        EXPECT_TRUE(j.contains("ragged_labels"));
-        EXPECT_FALSE(j.contains("predictions"));
-        EXPECT_FALSE(j.contains("labels"));
+        // The predictions and the labels once each, in their slots; their one row partition once.
+        EXPECT_FALSE(j.contains("ragged_predictions"));
+        EXPECT_FALSE(j.contains("ragged_labels"));
+        EXPECT_TRUE(j.at("use_ragged").get<bool>());
+        EXPECT_EQ(j.at("predictions"), metric.getRaggedPredictions()->getValues().architectureJson());
+        EXPECT_EQ(j.at("labels"), metric.getRaggedLabels()->getValues().architectureJson());
+        EXPECT_EQ(j.at("row_partition"), metric.getRaggedPredictions()->getRowPartitionToken().architectureJson());
 
         shared_ptr<Layer> cloneLayer = metric.clone();
         BinaryAccuracy* clone = dynamic_cast<BinaryAccuracy*>(cloneLayer.get());
@@ -128,8 +131,10 @@ TEST(RaggedAccuracyApi, CategoricalBuildsIndexAndPerClassContracts) {
         EXPECT_EQ(j.at("aggregation").get<MetricAggregation>(), MetricAggregation::RATIO);
         EXPECT_EQ(j.at("label_type").get<CategoricalAccuracy::LabelType>(),
                   indexLabels ? CategoricalAccuracy::LabelType::INDEX : CategoricalAccuracy::LabelType::ONE_HOT);
-        EXPECT_TRUE(j.contains("ragged_predictions"));
-        EXPECT_TRUE(j.contains("ragged_labels"));
+        EXPECT_FALSE(j.contains("ragged_predictions"));
+        EXPECT_TRUE(j.at("use_ragged").get<bool>());
+        EXPECT_EQ(j.at("predictions"), metric.getRaggedPredictions()->getValues().architectureJson());
+        EXPECT_EQ(j.at("row_partition"), metric.getRaggedPredictions()->getRowPartitionToken().architectureJson());
     }
 }
 

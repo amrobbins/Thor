@@ -1,4 +1,5 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
 
@@ -114,7 +115,7 @@ TEST(ExpressionBatchedMatmulAutoDiff, ShapeSpecializationUsesMatmulsAndCentralRe
         {"rhs", {1, 3, 3, 2}},
     };
 
-    PhysicalOutputs backward = buildBackwardOutputs(forward, {"lhs", "rhs"}, std::optional<std::string>{"dy"}, forward_input_dims);
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"lhs", "rhs"}, std::optional<std::string>{"dy"}, forward_input_dims);
     ASSERT_NE(backward.expr, nullptr);
 
     size_t matmul_count = 0;

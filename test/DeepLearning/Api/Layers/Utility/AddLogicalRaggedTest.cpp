@@ -162,18 +162,12 @@ TEST(AddLogicalRagged, SemanticCompatibilityStrictReferencesAndDenseRecord) {
     EXPECT_EQ(inputs[2], p.getRowPartitionToken());
     const json j = a.architectureJson();
     EXPECT_EQ(j.at("version"), "1.0.0");
-    for (const char* key : {"ragged_left", "ragged_right", "ragged_output"}) {
-        const json& r = j.at(key);
-        EXPECT_FALSE(r.contains("geometry_mode"));
-        EXPECT_EQ(r.at("max_values_per_row"), 4);
-        EXPECT_EQ(r.at("values").at("dimensions"), (vector<uint64_t>{4,2}));
-        EXPECT_EQ(r.at("offsets").at("dimensions"), (vector<uint64_t>{1}));
-        EXPECT_FALSE(r.contains("batch_size"));
-        EXPECT_FALSE(r.contains("max_total_values"));
-    }
-    EXPECT_EQ(j.at("ragged_left").at("offsets"), j.at("ragged_right").at("offsets"));
-    EXPECT_EQ(j.at("ragged_left").at("offsets"), j.at("ragged_output").at("offsets"));
-    EXPECT_EQ(j.at("ragged_output").at("values"), j.at("feature_output"));
+    // Each tensor once, in its own slot, and the operands' one row partition once.
+    for (const char* key : {"ragged_left", "ragged_right", "ragged_output"}) EXPECT_FALSE(j.contains(key)) << key;
+    EXPECT_EQ(j.at("left"), inputs[0].architectureJson());
+    EXPECT_EQ(j.at("right"), inputs[1].architectureJson());
+    EXPECT_EQ(j.at("row_partition"), p.getRowPartitionToken().architectureJson());
+    EXPECT_EQ(j.at("feature_output").at("dimensions"), (vector<uint64_t>{4,2}));
     EXPECT_EQ(a.getOutputTensorBytes(2), 2U * 4U * 2U * sizeof(float));
     EXPECT_EQ(a.getOutputTensorBytes(7), 7U * 4U * 2U * sizeof(float));
     Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
@@ -186,21 +180,16 @@ TEST(AddLogicalRagged, SemanticCompatibilityStrictReferencesAndDenseRecord) {
     json bad = j; bad["version"] = "7.0.0"; expectReject(n, bad);
     bad = j; bad["version"] = "1.1.0"; expectReject(n, bad);
     bad = j; bad["use_ragged"] = false; expectReject(n, bad);
-    bad = j; bad["ragged_right"]["max_values_per_row"] = 5; expectReject(n, bad);
-    bad = j; bad["ragged_right"]["values"]["dimensions"] = vector<uint64_t>{4,3}; expectReject(n, bad);
-    bad = j; bad["ragged_right"]["values"]["data_type"] = DataType::BF16; expectReject(n, bad);
-    bad = j; bad["ragged_right"]["offsets"]["id"] = p.getValues().getOriginalId(); expectReject(n, bad);
-    bad = j; bad["ragged_right"]["geometry_mode"] = "fixed"; expectReject(n, bad);
-    bad = j; bad["ragged_left"]["batch_size"] = 7; expectReject(n, bad);
-    bad = j; bad["ragged_output"]["offsets"]["id"] = p.getValues().getOriginalId(); expectReject(n, bad);
-    bad = j; bad["ragged_output"]["values"]["id"] = j.at("ragged_left").at("values").at("id"); expectReject(n, bad);
-    bad = j; bad["ragged_output"]["values"]["dimensions"] = vector<uint64_t>{4,3}; expectReject(n, bad);
-    bad = j; bad["ragged_output"]["offsets"]["dimensions"] = vector<uint64_t>{2}; expectReject(n, bad);
-    bad = j; bad["ragged_output"]["offsets"]["data_type"] = DataType::UINT64; expectReject(n, bad);
-    bad = j; bad["feature_output"]["dimensions"] = vector<uint64_t>{4,3};
-    bad["ragged_output"]["values"]["dimensions"] = vector<uint64_t>{4,3}; expectReject(n, bad);
-    bad = j; bad["feature_output"]["data_type"] = DataType::BF16;
-    bad["ragged_output"]["values"]["data_type"] = DataType::BF16; expectReject(n, bad);
+    bad = j; bad.erase("row_partition"); expectReject(n, bad);
+    bad = j; bad["row_partition"]["id"] = p.getValues().getOriginalId(); expectReject(n, bad);
+    bad = j; bad["row_partition"]["dimensions"] = vector<uint64_t>{2}; expectReject(n, bad);
+    bad = j; bad["row_partition"]["data_type"] = DataType::UINT64; expectReject(n, bad);
+    bad = j; bad["right"]["dimensions"] = vector<uint64_t>{4,3}; expectReject(n, bad);
+    bad = j; bad["right"]["data_type"] = DataType::BF16; expectReject(n, bad);
+    bad = j; bad["right"]["id"] = j.at("left").at("id"); expectReject(n, bad);
+    bad = j; bad["feature_output"]["id"] = j.at("left").at("id"); expectReject(n, bad);
+    bad = j; bad["feature_output"]["dimensions"] = vector<uint64_t>{4,3}; expectReject(n, bad);
+    bad = j; bad["feature_output"]["data_type"] = DataType::BF16; expectReject(n, bad);
 
     RaggedTensor different = input(n, "different");
     EXPECT_THROW((void)Add::Builder().network(n).left(p).right(different).build(), invalid_argument);
@@ -225,6 +214,9 @@ TEST(AddLogicalRagged, SemanticCompatibilityStrictReferencesAndDenseRecord) {
     json wrongVersion = denseJson;
     wrongVersion["version"] = "1.1.0";
     expectReject(dense, wrongVersion);
+    json denseWithPartition = denseJson;
+    denseWithPartition["row_partition"] = denseJson.at("left");
+    expectReject(dense, denseWithPartition);
 }
 
 TEST(AddLogicalRagged, OneSavedArchitectureLoadsAtTwoAndSevenAndExecutesActivePrefix) {

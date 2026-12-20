@@ -1,5 +1,7 @@
 #include <optional>
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
+
+#include "Utilities/Expression/ExprTraversal.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
 #include <stdexcept>
@@ -22,6 +24,18 @@ bool isSupportedFusionFloatingType(DataType dtype) {
 }
 
 bool isFp8Type(DataType dtype) { return dtype == DataType::FP8_E4M3 || dtype == DataType::FP8_E5M2; }
+
+// The operands an op computes with: those whose role is Value (ExprOperandRole). They set its input dtype and receive
+// its compute requirement; scales, indices, conditions, seeds and structural metadata do neither.
+template <typename Visitor>
+static void forEachDTypeValueOperand(const ExprNode& node, Visitor&& visit) {
+    anyNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
+        if (operand != UINT32_MAX && exprOperandRole(node.op, kind) == ExprOperandRole::Value) {
+            visit(operand);
+        }
+        return false;
+    });
+}
 
 static bool isPassthroughInputDType(DataType dtype) {
     switch (dtype) {
@@ -490,7 +504,7 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
                                              const std::vector<ExprNode>& nodes,
                                              const std::vector<DataType>& resolved_output_dtypes,
                                              const std::vector<DataType>& root_input_dtypes) {
-    if (node.op == ExprOp::INPUT || node.op == ExprOp::RUNTIME_SCALAR || node.op == ExprOp::TENSOR_RUNTIME_SCALAR) {
+    if (isInputOp(node.op)) {
         if (node.input_slot >= root_input_dtypes.size()) {
             throw std::runtime_error("Input slot out of range in resolveNodeLogicalInputDType.");
         }
@@ -561,7 +575,7 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         return node.output_dtype.value_or(y_dtype);
     }
 
-    if (isAnyDirectConv1dOp(node.op)) {
+    if (isAnyDirectConv1dOp(node.op) || isAnyDirectConvNdOp(node.op)) {
         // The bias is read per channel into the FP32 sum; it does not set the input dtype.
         if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size()) {
             throw std::runtime_error("direct Conv1D node has parent index out of range in resolveNodeLogicalInputDType.");
@@ -682,24 +696,7 @@ static DataType resolveNodeLogicalInputDType(const ExprNode& node,
         tensor_parent_dtypes.push_back(resolved_output_dtypes[parent_idx]);
     };
 
-    if (!Expression::isLeafOp(node.op)) {
-        add_tensor_parent(node.lhs);
-    }
-    if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-        add_tensor_parent(node.rhs);
-    }
-    if (Expression::isTernaryOp(node.op)) {
-        add_tensor_parent(node.aux);
-    }
-    if (node.op == ExprOp::ATTENTION && node.attention_use_bias) {
-        add_tensor_parent(node.alpha_node);
-    }
-    if (isAttentionBackwardOp(node.op)) {
-        add_tensor_parent(node.alpha_node);
-        if (node.attention_use_bias) {
-            add_tensor_parent(node.beta_node);
-        }
-    }
+    forEachDTypeValueOperand(node, add_tensor_parent);
 
     if (isWhereOp(node.op)) {
         if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size() || node.aux >= resolved_output_dtypes.size()) {
@@ -765,7 +762,7 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
                                        const std::vector<ExprNode>& nodes,
                                        const std::vector<DataType>& resolved_output_dtypes,
                                        const std::vector<DataType>& root_input_dtypes) {
-    if (node.op == ExprOp::INPUT || node.op == ExprOp::RUNTIME_SCALAR || node.op == ExprOp::TENSOR_RUNTIME_SCALAR) {
+    if (isInputOp(node.op)) {
         if (node.input_slot >= root_input_dtypes.size()) {
             throw std::runtime_error("Input slot out of range in resolveNodeOutputDType.");
         }
@@ -850,7 +847,7 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         return node.output_dtype.value_or(y_dtype);
     }
 
-    if (isAnyDirectConv1dOp(node.op)) {
+    if (isAnyDirectConv1dOp(node.op) || isAnyDirectConvNdOp(node.op)) {
         if (node.lhs >= resolved_output_dtypes.size() || node.rhs >= resolved_output_dtypes.size()) {
             throw std::runtime_error("direct Conv1D node has parent index out of range in resolveNodeOutputDType.");
         }
@@ -860,12 +857,15 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         // A gradient has the dtype of what it is the gradient of.
         switch (node.op) {
             case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+            case ExprOp::DIRECT_CONVND_BACKWARD_X:
                 return resolved_output_dtypes[node.lhs];
             case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
                 return resolved_output_dtypes[node.rhs];
             case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+            case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
                 if (node.alpha_node >= resolved_output_dtypes.size()) {
-                    throw std::runtime_error("direct Conv1D bias gradient has its bias out of range in resolveNodeOutputDType.");
+                    throw std::runtime_error("direct convolution bias gradient has its bias out of range in resolveNodeOutputDType.");
                 }
                 return resolved_output_dtypes[node.alpha_node];
             default:
@@ -1018,8 +1018,14 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
     }
 
     if (isReductionOp(node.op)) {
-        if (node.op == ExprOp::REDUCE_ARGMIN || node.op == ExprOp::REDUCE_ARGMAX)
+        if (node.op == ExprOp::REDUCE_ARGMIN || node.op == ExprOp::REDUCE_ARGMAX) {
+            // The arg reductions write UINT32 indices.
+            if (node.output_dtype.has_value() && node.output_dtype.value() != DataType::UINT32) {
+                throw std::runtime_error("argmin / argmax produce UINT32 indices; requested output dtype: " +
+                                         TensorDescriptor::getElementTypeName(node.output_dtype.value()));
+            }
             return DataType::UINT32;
+        }
 
         // Dense value reductions accumulate/finalize in FP32, but the CUB backend
         // converts that FP32 aggregate directly when storing the final result.  Keep
@@ -1047,24 +1053,7 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         tensor_parent_dtypes.push_back(resolved_output_dtypes[parent_idx]);
     };
 
-    if (!Expression::isLeafOp(node.op)) {
-        add_tensor_parent(node.lhs);
-    }
-    if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-        add_tensor_parent(node.rhs);
-    }
-    if (Expression::isTernaryOp(node.op)) {
-        add_tensor_parent(node.aux);
-    }
-    if (node.op == ExprOp::ATTENTION && node.attention_use_bias) {
-        add_tensor_parent(node.alpha_node);
-    }
-    if (isAttentionBackwardOp(node.op)) {
-        add_tensor_parent(node.alpha_node);
-        if (node.attention_use_bias) {
-            add_tensor_parent(node.beta_node);
-        }
-    }
+    forEachDTypeValueOperand(node, add_tensor_parent);
 
     if (node.op == ExprOp::ATTENTION_BACKWARD_BIAS) {
         if (node.lhs >= resolved_output_dtypes.size()) {
@@ -1072,10 +1061,6 @@ static DataType resolveNodeOutputDType(const ExprNode& node,
         }
         const DataType cudnn_dbias_dtype = resolved_output_dtypes[node.lhs];
         return node.output_dtype.has_value() ? node.output_dtype.value() : cudnn_dbias_dtype;
-    }
-
-    if (node.op == ExprOp::REDUCE_ARGMIN || node.op == ExprOp::REDUCE_ARGMAX) {
-        return node.output_dtype.has_value() ? node.output_dtype.value() : DataType::UINT32;
     }
 
     if (isBooleanOutputOp(node.op)) {
@@ -1142,6 +1127,24 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             seedRequiredComputeDType(required_compute_dtype[output_node_idx], output_node.output_dtype.value());
         }
     }
+    // A direct N-d convolution's value computed another way (directConvNdForwardValueNode) is materialized as the
+    // convolution's: its producers are seeded as a plan output's are, so they resolve as they do where that expression
+    // is the plan's output itself. The convolution passes nothing down to it (below).
+    for (const ExprNode& node : expr.nodes) {
+        const uint32_t forward_idx = directConvNdForwardValueNode(node);
+        if (forward_idx == UINT32_MAX) {
+            continue;
+        }
+        if (forward_idx >= expr.nodes.size()) {
+            throw std::runtime_error("A direct convNd's forward value is out of range in propagateMaterializedOutputComputeDTypes.");
+        }
+        const ExprNode& forward_node = expr.nodes[forward_idx];
+        if (forward_node.compute_dtype.has_value()) {
+            seedRequiredComputeDType(required_compute_dtype[forward_idx], forward_node.compute_dtype.value());
+        } else if (forward_node.output_dtype.has_value()) {
+            seedRequiredComputeDType(required_compute_dtype[forward_idx], forward_node.output_dtype.value());
+        }
+    }
 
     for (int64_t node_idx_signed = static_cast<int64_t>(expr.nodes.size()) - 1; node_idx_signed >= 0; --node_idx_signed) {
         const uint32_t node_idx = static_cast<uint32_t>(node_idx_signed);
@@ -1175,15 +1178,11 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             }
         };
 
-        if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-            for (uint32_t input_node : node.cuda_kernel_input_nodes) {
-                propagate_to_parent(input_node);
-            }
-        } else if (node.op == ExprOp::CAST) {
+        if (node.op == ExprOp::CAST) {
             // Cast is an explicit dtype-conversion boundary. Do not force the
             // source expression to compute in the destination dtype.
-        } else if (isReductionOp(node.op)) {
-            // A reduction's FP32 compute policy belongs to the reduction stage only.
+        } else if (isReductionOp(node.op) || isSegmentedReduceOp(node.op)) {
+            // A reduction's FP32 compute policy belongs to the reduction stage only (a segmented reduction's too).
             // The materialized producer still needs to honor its own compute policy:
             // for example, an FP32 trunk assembled from an FP16 and an FP32 branch
             // must evaluate the FP16 branch in FP32 before materialization.  Seed the
@@ -1200,75 +1199,18 @@ static void propagateMaterializedOutputComputeDTypes(PhysicalExpression& expr,
             } else if (producer.output_dtype.has_value()) {
                 seedRequiredComputeDType(required_compute_dtype[node.lhs], producer.output_dtype.value());
             }
-        } else if (node.op == ExprOp::DROPOUT) {
-            // The seed and the sequence are integer control scalars; only the value is a numeric parent.
-            propagate_to_floating_parent(node.lhs);
-        } else if (node.op == ExprOp::WHERE) {
-            // Do not propagate the selected value compute dtype into the boolean condition.
-            // Only floating-value branches should be widened by a materialized where output.
-            propagate_to_floating_parent(node.rhs);
-            propagate_to_floating_parent(node.aux);
-        } else if (node.op == ExprOp::RAGGED_VALUEWISE_EXTENT) {
-            // The offsets operand controls launch extent only. It is structural
-            // metadata and never participates in value dtype propagation.
-            propagate_to_parent(node.lhs);
-        } else if (node.op == ExprOp::RAGGED_SOFTMAX_BACKWARD) {
-            // Canonical offsets are structural metadata. The backward value
-            // compute requirement flows only through Y and dY.
-            propagate_to_parent(node.lhs);
-            propagate_to_parent(node.rhs);
-        } else if (isAnyDirectConv1dOp(node.op)) {
-            // x, the filter, the bias and dY are read into FP32 sums. None of them needs a wider producer.
-        } else if (isSegmentedReduceOp(node.op)) {
-            // Like ordinary CUB reductions, segmented reductions own their FP32
-            // accumulation policy. Do not propagate an FP32 result/accumulator
-            // requirement backward and materialize a low-precision producer as
-            // FP32 merely to feed the reduction. Offsets are structural metadata.
-            if (node.lhs >= expr.nodes.size()) {
-                throw std::runtime_error(
-                    "Segmented-reduction parent node index out of range in propagateMaterializedOutputComputeDTypes.");
-            }
-            const ExprNode& producer = expr.nodes[node.lhs];
-            if (producer.compute_dtype.has_value()) {
-                seedRequiredComputeDType(required_compute_dtype[node.lhs], producer.compute_dtype.value());
-            } else if (producer.output_dtype.has_value()) {
-                seedRequiredComputeDType(required_compute_dtype[node.lhs], producer.output_dtype.value());
-            }
-        } else if (isSegmentedBroadcastOp(node.op)) {
-            // Segment offsets are structural metadata. Numeric dtype requirements
-            // flow only through the per-segment values.
-            propagate_to_parent(node.lhs);
-        } else if (isSegmentedReduceMinMaxBackwardOp(node.op)) {
-            // Row-partition offsets are structural metadata. Gradient compute
-            // requirements flow only through values and the per-row upstream gradient.
-            propagate_to_parent(node.lhs);
-            propagate_to_parent(node.rhs);
-        } else if (node.op == ExprOp::SCAN_MIN_BACKWARD || node.op == ExprOp::SCAN_MAX_BACKWARD ||
-                   node.op == ExprOp::SEGMENTED_SCAN_MIN_BACKWARD || node.op == ExprOp::SEGMENTED_SCAN_MAX_BACKWARD) {
-            // Segmented-scan offsets are index metadata. Propagate the requested
-            // gradient compute dtype only through the value and upstream-gradient
-            // operands, not through the offsets tensor.
-            propagate_to_parent(node.lhs);
-            propagate_to_parent(node.rhs);
+        } else if (node.op == ExprOp::DROPOUT || node.op == ExprOp::WHERE) {
+            // Only floating values are widened: a WHERE's branches may be integers (and its condition, like dropout's
+            // seed and sequence, is not a value).
+            forEachDTypeValueOperand(node, propagate_to_floating_parent);
+        } else if (isAnyDirectConv1dOp(node.op) || isAnyDirectConvNdOp(node.op)) {
+            // x, the filter, the bias and dY (and a route's forward result) are read into FP32 sums. None of them needs a
+            // wider producer. Nor does a convolution's value computed another way: it is that expression's own.
         } else {
-            if (!Expression::isLeafOp(node.op)) {
-                propagate_to_parent(node.lhs);
-            }
-            if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-                propagate_to_parent(node.rhs);
-            }
-            if (Expression::isTernaryOp(node.op)) {
-                propagate_to_parent(node.aux);
-            }
-            if (node.op == ExprOp::ATTENTION && node.attention_use_bias) {
-                propagate_to_parent(node.alpha_node);
-            }
-            if (isAttentionBackwardOp(node.op)) {
-                propagate_to_parent(node.alpha_node);
-                if (node.attention_use_bias) {
-                    propagate_to_parent(node.beta_node);
-                }
-            }
+            // The values the op computes with take its compute requirement. Indices, conditions, seeds, scales and
+            // structural metadata (offsets, sequence lengths, page tables) do not: an integer index computed from
+            // other values keeps its integer compute.
+            forEachDTypeValueOperand(node, propagate_to_parent);
         }
     }
 }
@@ -1320,7 +1262,7 @@ static void resolveExpressionDTypesInPlace(PhysicalExpression& expr,
     for (uint32_t node_idx = 0; node_idx < expr.nodes.size(); ++node_idx) {
         ExprNode& node = expr.nodes[node_idx];
 
-        if (node.op == ExprOp::INPUT || node.op == ExprOp::RUNTIME_SCALAR || node.op == ExprOp::TENSOR_RUNTIME_SCALAR) {
+        if (isInputOp(node.op)) {
             if (node.input_slot >= root_input_dtypes.size()) {
                 throw std::runtime_error("Input slot out of range in resolveExpressionDTypesInPlace.");
             }

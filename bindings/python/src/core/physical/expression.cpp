@@ -1153,8 +1153,6 @@ matching rows are written as zeros without reading the weight table.
                                                                    nb::object bias_obj,
                                                                    nb::object q_seq_len_obj,
                                                                    nb::object kv_seq_len_obj,
-                                                                   nb::object q_ragged_offsets_obj,
-                                                                   nb::object kv_ragged_offsets_obj,
                                                                    nb::object page_table_k_obj,
                                                                    nb::object page_table_v_obj,
                                                                    int64_t paged_kv_max_sequence_length,
@@ -1182,8 +1180,6 @@ matching rows are written as zeros without reading the weight table.
         const bool has_bias = !bias_obj.is_none();
         const bool has_q_seq_len = !q_seq_len_obj.is_none();
         const bool has_kv_seq_len = !kv_seq_len_obj.is_none();
-        const bool has_q_ragged_offsets = !q_ragged_offsets_obj.is_none();
-        const bool has_kv_ragged_offsets = !kv_ragged_offsets_obj.is_none();
         const bool has_page_table_k = !page_table_k_obj.is_none();
         const bool has_page_table_v = !page_table_v_obj.is_none();
         const bool has_dropout_seed = !dropout_seed_obj.is_none();
@@ -1193,14 +1189,8 @@ matching rows are written as zeros without reading the weight table.
         if (has_q_seq_len != has_kv_seq_len) {
             throw nb::value_error("q_seq_len and kv_seq_len must be provided together for padding-mask attention.");
         }
-        if (has_q_ragged_offsets != has_kv_ragged_offsets) {
-            throw nb::value_error("q_ragged_offsets and kv_ragged_offsets must be provided together for ragged attention.");
-        }
         if (has_page_table_k != has_page_table_v) {
             throw nb::value_error("page_table_k and page_table_v must be provided together for paged KV attention.");
-        }
-        if (has_q_ragged_offsets && has_page_table_k) {
-            throw nb::value_error("ragged attention and paged KV cache cannot be combined.");
         }
         if (has_page_table_k && has_bias) {
             throw nb::value_error("paged KV attention cannot currently be combined with additive bias.");
@@ -1213,10 +1203,6 @@ matching rows are written as zeros without reading the weight table.
         }
         if (has_page_table_k && !has_q_seq_len) {
             throw nb::value_error("paged KV attention requires q_seq_len and kv_seq_len.");
-        }
-        if (has_q_ragged_offsets && has_q_seq_len) {
-            throw nb::value_error(
-                "ragged attention row partitions already define sequence lengths; do not also provide q_seq_len/kv_seq_len.");
         }
         if (has_dropout_seed != has_dropout_offset) {
             throw nb::value_error("dropout_seed and dropout_offset must be provided together for attention dropout.");
@@ -1239,33 +1225,6 @@ matching rows are written as zeros without reading the weight table.
             Expression page_table_v = expressionFromPython(page_table_v_obj, "Expression.scaled_dot_product_attention() argument 'page_table_v'");
             return Expression::scaledDotProductAttentionPagedKv(
                 q, k, v, q_seq_len, kv_seq_len, page_table_k, page_table_v, std::move(options));
-        }
-
-        if (has_q_ragged_offsets) {
-            Expression q_offsets = expressionFromPython(q_ragged_offsets_obj, "Expression.scaled_dot_product_attention() argument 'q_ragged_offsets'");
-            Expression kv_offsets = expressionFromPython(kv_ragged_offsets_obj, "Expression.scaled_dot_product_attention() argument 'kv_ragged_offsets'");
-            if (uses_dropout) {
-                Expression dropout_seed = expressionFromPython(dropout_seed_obj, "Expression.scaled_dot_product_attention() argument 'dropout_seed'");
-                Expression dropout_offset = expressionFromPython(dropout_offset_obj, "Expression.scaled_dot_product_attention() argument 'dropout_offset'");
-                if (has_bias) {
-                    return Expression::scaledDotProductAttentionRagged(q,
-                                                                       k,
-                                                                       v,
-                                                                       expressionFromPython(bias_obj, "Expression.scaled_dot_product_attention() argument 'bias'"),
-                                                                       q_offsets,
-                                                                       kv_offsets,
-                                                                       dropout_seed,
-                                                                       dropout_offset,
-                                                                       std::move(options));
-                }
-                return Expression::scaledDotProductAttentionRagged(
-                    q, k, v, q_offsets, kv_offsets, dropout_seed, dropout_offset, std::move(options));
-            }
-            if (has_bias) {
-                return Expression::scaledDotProductAttentionRagged(
-                    q, k, v, expressionFromPython(bias_obj, "Expression.scaled_dot_product_attention() argument 'bias'"), q_offsets, kv_offsets, std::move(options));
-            }
-            return Expression::scaledDotProductAttentionRagged(q, k, v, q_offsets, kv_offsets, std::move(options));
         }
 
         if (uses_dropout) {
@@ -1467,8 +1426,6 @@ which is used by autodiff.
                                            nb::object bias_obj,
                                            nb::object q_seq_len_obj,
                                            nb::object kv_seq_len_obj,
-                                           nb::object q_ragged_offsets_obj,
-                                           nb::object kv_ragged_offsets_obj,
                                            nb::object page_table_k_obj,
                                            nb::object page_table_v_obj,
                                            int64_t paged_kv_max_sequence_length,
@@ -1492,8 +1449,6 @@ which is used by autodiff.
                                                     std::move(bias_obj),
                                                     std::move(q_seq_len_obj),
                                                     std::move(kv_seq_len_obj),
-                                                    std::move(q_ragged_offsets_obj),
-                                                    std::move(kv_ragged_offsets_obj),
                                                     std::move(page_table_k_obj),
                                                     std::move(page_table_v_obj),
                                                     paged_kv_max_sequence_length,
@@ -1518,8 +1473,6 @@ which is used by autodiff.
         "bias"_a.none() = nb::none(),
         "q_seq_len"_a.none() = nb::none(),
         "kv_seq_len"_a.none() = nb::none(),
-        "q_ragged_offsets"_a.none() = nb::none(),
-        "kv_ragged_offsets"_a.none() = nb::none(),
         "page_table_k"_a.none() = nb::none(),
         "page_table_v"_a.none() = nb::none(),
         "paged_kv_max_sequence_length"_a = 0,
@@ -1544,14 +1497,12 @@ FP16/BF16 production support:
 * ALiBi requires a causal/sliding diagonal mask and ``diagonal_right_bound == 0``.
 * ``bias`` is additive score-space bias in ``[1|B, 1|Hq, 1|Sq, 1|Skv]`` semantic
   order and must use the compute dtype.  Forward supports sequence broadcast.
-  Backward materializes sequence-broadcast bias to dense score space before
-  cuDNN backward, then explicitly reduces dBias back to the requested bias shape.
-* When ``q_ragged_offsets`` and ``kv_ragged_offsets`` are provided, they must be
-  canonical uint32/uint64 GPU token row partitions with shape ``[B + 1]``.  They
-  are mutually exclusive with ``q_seq_len``/``kv_seq_len``; Thor derives cuDNN's
-  private int32 sequence lengths and independent Q/K/V/O element offsets on-device.
-  Ragged + additive-bias forward is supported, but ragged + additive-bias
-  backward is rejected.
+  A bias with ``Skv`` extent 1 is constant along each softmax row, so it is
+  dropped (it changes nothing; its gradient is zero).  Backward materializes a
+  ``Sq``-broadcast bias to dense score space before cuDNN backward, then
+  explicitly reduces dBias back to the requested bias shape.
+* Ragged (packed, variable-length) attention is ``thor.physical.RaggedExpression.scaled_dot_product_attention``,
+  on operands that carry their row partitions.
 * When ``dropout_probability > 0``, ``dropout_seed`` and ``dropout_offset`` must
   be int64 GPU scalar expressions with shape ``[1, 1, 1, 1]``.  They are passed
   to cuDNN's Philox attention dropout path.
@@ -1601,8 +1552,6 @@ Important combination rules:
                                            nb::object bias_obj,
                                            nb::object q_seq_len_obj,
                                            nb::object kv_seq_len_obj,
-                                           nb::object q_ragged_offsets_obj,
-                                           nb::object kv_ragged_offsets_obj,
                                            nb::object page_table_k_obj,
                                            nb::object page_table_v_obj,
                                            int64_t paged_kv_max_sequence_length,
@@ -1626,8 +1575,6 @@ Important combination rules:
                                                     std::move(bias_obj),
                                                     std::move(q_seq_len_obj),
                                                     std::move(kv_seq_len_obj),
-                                                    std::move(q_ragged_offsets_obj),
-                                                    std::move(kv_ragged_offsets_obj),
                                                     std::move(page_table_k_obj),
                                                     std::move(page_table_v_obj),
                                                     paged_kv_max_sequence_length,
@@ -1652,8 +1599,6 @@ Important combination rules:
         "bias"_a.none() = nb::none(),
         "q_seq_len"_a.none() = nb::none(),
         "kv_seq_len"_a.none() = nb::none(),
-        "q_ragged_offsets"_a.none() = nb::none(),
-        "kv_ragged_offsets"_a.none() = nb::none(),
         "page_table_k"_a.none() = nb::none(),
         "page_table_v"_a.none() = nb::none(),
         "paged_kv_max_sequence_length"_a = 0,
@@ -1810,11 +1755,21 @@ This lowers to Thor's TANH expression op, which is emitted with CUDA's built-in 
         R"nbdoc(
 Return the elementwise standard normal CDF of the input expression x.
 
-This lowers to Thor's NORMCDF expression op, which is emitted with CUDA's built-in normcdf implementation.
+This lowers to Thor's NORMCDF expression op, which is emitted with Thor's own normal CDF: exact (not an
+approximation), to within a few FP32 ulps over the whole range, the far negative tail included.
 )nbdoc");
 
     expr.def_static("relu", [](const Expression& x) { return x.relu(); }, "x"_a);
-    expr.def_static("sigmoid", [](const Expression& x) { return x.sigmoid(); }, "x"_a);
+    expr.def_static(
+        "sigmoid",
+        [](const Expression& x) { return x.sigmoid(); },
+        "x"_a,
+        R"nbdoc(
+Return the elementwise logistic function 1 / (1 + exp(-x)) of the input expression x.
+
+This lowers to Thor's SIGMOID expression op, which is emitted with Thor's own logistic: one exp and no IEEE division,
+stable for every x, to within a few FP32 ulps. Its gradient is written from its value, s * (1 - s).
+)nbdoc");
     expr.def_static("softplus", [](const Expression& x) { return x.softplus(); }, "x"_a);
     expr.def_static("elu", [](const Expression& x, double alpha) { return x.elu(alpha); }, "x"_a, "alpha"_a = 1.0);
     expr.def_static("selu", [](const Expression& x) { return x.selu(); }, "x"_a);
@@ -2283,7 +2238,7 @@ only the first matching branch executes; all branches must expose identical outp
         .def_prop_ro("has_cuda_kernel_expressions", &ExpressionDefinition::hasCudaKernelExpressions)
         .def_prop_ro("expected_input_names", [](const ExpressionDefinition& self) { return self.expected_input_names; })
         .def_prop_ro("expected_output_names", [](const ExpressionDefinition& self) { return self.expected_output_names; })
-        .def_prop_ro("canonical_hash", [](const ExpressionDefinition& self) { return self.canonical_hash; });
+        .def_prop_ro("content_hash", [](const ExpressionDefinition& self) { return self.content_hash; });
 
     expr.def_static(
         "outputs",
@@ -2638,41 +2593,10 @@ outputs: dict[str, PhysicalTensor]
             for (const auto& stage : compiled->stages) {
                 std::string label = ThorImplementation::executionStageKindName(stage.kind);
                 if (stage.kind == ThorImplementation::CompiledExecutionStage::Kind::Matmul && stage.matmul) {
-                    auto epilogue_name = [](ThorImplementation::MatmulEpilogue epilogue) {
-                        switch (epilogue) {
-                            case ThorImplementation::MatmulEpilogue::Default:
-                                return "default";
-                            case ThorImplementation::MatmulEpilogue::Relu:
-                                return "relu";
-                            case ThorImplementation::MatmulEpilogue::Gelu:
-                                return "gelu";
-                        }
-                        return "unknown";
-                    };
-                    auto backward_epilogue_name = [](ThorImplementation::MatmulBackwardEpilogue epilogue) {
-                        switch (epilogue) {
-                            case ThorImplementation::MatmulBackwardEpilogue::Default:
-                                return "default";
-                            case ThorImplementation::MatmulBackwardEpilogue::DRelu:
-                                return "drelu";
-                            case ThorImplementation::MatmulBackwardEpilogue::DGelu:
-                                return "dgelu";
-                        }
-                        return "unknown";
-                    };
                     std::ostringstream oss;
                     oss << label << "(op=" << ThorImplementation::opName(stage.matmul->op)
                         << ",lhsT=" << (stage.matmul->transpose_lhs ? 1 : 0) << ",rhsT=" << (stage.matmul->transpose_rhs ? 1 : 0)
                         << ",auxT=" << (stage.matmul->transpose_aux ? 1 : 0);
-                    if (stage.matmul->epilogue != ThorImplementation::MatmulEpilogue::Default) {
-                        oss << ",epilogue=" << epilogue_name(stage.matmul->epilogue);
-                    }
-                    if (stage.matmul->backward_epilogue != ThorImplementation::MatmulBackwardEpilogue::Default) {
-                        oss << ",backward_epilogue=" << backward_epilogue_name(stage.matmul->backward_epilogue);
-                    }
-                    if (stage.matmul->bgrad_output_dtype.has_value()) {
-                        oss << ",bgrad=1";
-                    }
                     oss << ")";
                     label = oss.str();
                 }

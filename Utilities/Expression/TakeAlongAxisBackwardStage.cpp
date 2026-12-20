@@ -140,10 +140,10 @@ void FusedEquation::StampContext::stampTakeAlongAxisBackwardStage(const Compiled
         output_dims = requested_it->second;
     }
 
-    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
+    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
     Tensor outputTensor;
-    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-        outputTensor = preallocated_it->second;
+    if (preallocated.has_value()) {
+        outputTensor = preallocated.value();
     } else {
         outputTensor =
             Tensor(gradTensor.getPlacement(), TensorDescriptor(stage.take_along_axis_backward->output_dtype, output_dims));

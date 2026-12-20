@@ -1,4 +1,5 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -84,32 +85,40 @@ size_t countNodesWithProvenance(const PhysicalOutputs& outputs,
 }  // namespace
 
 #ifdef THOR_DEBUG
-TEST(ExpressionForwardReplayInstrumentation, LegacyPhysicalOutputsApiRejectsUndisclosedForwardRequirement) {
+TEST(ExpressionForwardReplayInstrumentation, BackwardDisclosesTheRetainedForwardValueItNeeds) {
     const PhysicalOutputs forward = matmulTanhForward();
-    try {
-        (void)buildBackwardOutputs(
-            forward,
-            {"x"},
-            std::optional<std::string>{"dy"},
-            std::unordered_map<std::string, std::vector<uint64_t>>{
-                {"x", {2, 3}},
-                {"w", {3, 4}},
-            });
-        FAIL() << "Legacy PhysicalOutputs-only AutoDiff must reject a newly discovered retained-forward requirement.";
-    } catch (const std::runtime_error& error) {
-        const std::string message = error.what();
-        EXPECT_NE(message.find("buildBackwardOutputsWithForwardValueRequirements()"), std::string::npos);
-        EXPECT_NE(message.find("retained real-forward"), std::string::npos);
+    const BackwardBuildResult build = buildBackwardOutputsWithForwardValueRequirements(
+        forward,
+        {"x"},
+        std::optional<std::string>{"dy"},
+        std::unordered_map<std::string, std::vector<uint64_t>>{
+            {"x", {2, 3}},
+            {"w", {3, 4}},
+        });
+    ASSERT_FALSE(build.forward_value_requirements.empty())
+        << "tanh(x w)'s backward needs a value from the real forward; AutoDiff must name it rather than replay the matmul.";
+    for (const ForwardValueRequirement& requirement : build.forward_value_requirements) {
+        EXPECT_TRUE(std::any_of(build.outputs.expr->inputs.begin(), build.outputs.expr->inputs.end(), [&](const NamedInput& input) {
+            return input.name == requirement.backward_input_name;
+        })) << "Each requirement is a backward input: " << requirement.backward_input_name;
     }
+    EXPECT_THROW((void)buildSelfContainedBackwardOutputs(forward,
+                                                         {"x"},
+                                                         std::optional<std::string>{"dy"},
+                                                         std::unordered_map<std::string, std::vector<uint64_t>>{
+                                                             {"x", {2, 3}},
+                                                             {"w", {3, 4}},
+                                                         }),
+                 std::runtime_error);
 }
 
-TEST(ExpressionForwardReplayInstrumentation, LegacyPhysicalOutputsApiAcceptsExplicitSavedForwardBinding) {
+TEST(ExpressionForwardReplayInstrumentation, AnExplicitlySavedForwardValueIsBoundNotReplayed) {
     const PhysicalOutputs forward = matmulTanhForward();
     ASSERT_EQ(forward.outputs.size(), 1U);
     const uint32_t tanh_node = forward.outputs.front().node_idx;
     const std::string saved_name = "saved_tanh_output";
 
-    const PhysicalOutputs backward = buildBackwardOutputs(
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -136,12 +145,12 @@ TEST(ExpressionForwardReplayInstrumentation, LegacyPhysicalOutputsApiAcceptsExpl
     }));
 }
 
-TEST(ExpressionForwardReplayInstrumentation, LegacyPhysicalOutputsApiStillSupportsRootOnlyVjp) {
+TEST(ExpressionForwardReplayInstrumentation, ARootOnlyVjpNeedsNoForwardValue) {
     const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
     const PhysicalOutputs forward = Expression::outputs({{"y", x * x}}).physicalOutputs();
 
     EXPECT_NO_THROW({
-        const PhysicalOutputs backward = buildBackwardOutputs(
+        const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
             forward,
             {"x"},
             std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -202,7 +211,7 @@ TEST(ExpressionForwardReplayInstrumentation, RmsNormBackendStateRequiresRealForw
         backward.physicalOutputs().expr->inputs.end(),
         [](const NamedInput& input) {
             return input.name.rfind("__thor_saved_forward_value_", 0) == 0 ||
-                   input.name.rfind("__thor_saved_forward_matmul_epilogue_aux_", 0) == 0 ||
+                   input.name.rfind("__thor_saved_forward_preactivation_", 0) == 0 ||
                    input.name.rfind("__thor_saved_forward_conditional_predicate_", 0) == 0;
         }))
         << "The deferred RMSNorm VJP uses shape placeholders, so the compiler must detect its backend-state dependency "
@@ -442,7 +451,7 @@ TEST(ExpressionForwardReplayInstrumentation, SavedForwardBindingUsesStableInputW
     const SavedForwardValueInputNames saved_forward_values = {
         {forward.outputs.front().node_idx, "saved_y"},
     };
-    const PhysicalOutputs backward = buildBackwardOutputs(
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -653,32 +662,6 @@ TEST(ExpressionForwardReplayInstrumentation, RetainedForwardPlanFeedsBackwardReq
     EXPECT_EQ(counters.matmul.backward_gradient, 1U);
     EXPECT_EQ(counters.matmul.forward, 0U)
         << "A forward-value requirement bound to retained state must not launch a forward MATMUL during backward.";
-}
-
-TEST(ExpressionForwardReplayInstrumentation, SavedForwardAutodiffRefusesFusedActivationWithoutForwardProvider) {
-    const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
-    const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
-    PhysicalOutputs forward =
-        Expression::outputs({{"y", Expression::matmul(x, w, false, false, DataType::FP32, DataType::FP32)}})
-            .physicalOutputs();
-    ASSERT_EQ(forward.outputs.size(), 1U);
-    ExprNode& fused_output = forward.expr->nodes.at(forward.outputs.front().node_idx);
-    ASSERT_EQ(fused_output.op, ExprOp::MATMUL);
-    fused_output.matmul_epilogue = MatmulEpilogue::Relu;
-    fused_output.matmul_forward_epilogue_aux = false;
-
-    EXPECT_THROW(
-        (void)buildBackwardOutputsWithForwardValueRequirements(
-            forward,
-            {"x"},
-            std::unordered_map<std::string, std::string>{{"y", "dy"}},
-            std::unordered_map<std::string, DataType>{{"y", DataType::FP32}},
-            std::unordered_map<std::string, std::vector<uint64_t>>{
-                {"x", {2, 3}},
-                {"w", {3, 4}},
-            }),
-        std::runtime_error)
-        << "Saved-forward autodiff must never silently replay a fused affine preactivation.";
 }
 
 TEST(ExpressionForwardReplayInstrumentation, ExpConsumesRetainedForwardOutputWithoutReplay) {
@@ -1078,8 +1061,6 @@ TEST(ExpressionForwardReplayInstrumentation, IneligibleGeluAuxShapeFallsBackToPl
     const PhysicalOutputs training_forward = forward_equation.physicalOutputsForTrainingBackward(
         {{"x", x}, {"w", w}, {"bias", bias}});
     ASSERT_EQ(training_forward.outputs.size(), 1U);
-    const ExprNode& output_node = training_forward.expr->nodes.at(training_forward.outputs.front().node_idx);
-    EXPECT_FALSE(output_node.matmul_forward_epilogue_aux);
 
     const BackwardBuildResult backward = buildBackwardOutputsWithForwardValueRequirements(
         training_forward,
@@ -1095,7 +1076,7 @@ TEST(ExpressionForwardReplayInstrumentation, IneligibleGeluAuxShapeFallsBackToPl
     EXPECT_TRUE(std::none_of(backward.forward_value_requirements.begin(),
                              backward.forward_value_requirements.end(),
                              [](const ForwardValueRequirement& requirement) {
-                                 return requirement.kind == ForwardValueRequirementKind::MatmulEpilogueAux;
+                                 return requirement.kind == ForwardValueRequirementKind::Preactivation;
                              }));
 
     std::vector<uint32_t> retained_nodes;
@@ -1117,32 +1098,5 @@ TEST(ExpressionForwardReplayInstrumentation, IneligibleGeluAuxShapeFallsBackToPl
     const ExpressionTestExecutionCounters counters = expressionTestExecutionCounters();
     EXPECT_EQ(counters.matmul.forward, 1U);
 }
-
-TEST(ExpressionForwardReplayInstrumentation, OrdinaryAutoDiffRefusesFusedActivationWithoutForwardProvider) {
-    const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
-    const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
-    PhysicalOutputs forward =
-        Expression::outputs({{"y", Expression::matmul(x, w, false, false, DataType::FP32, DataType::FP32)}})
-            .physicalOutputs();
-    ASSERT_EQ(forward.outputs.size(), 1U);
-    ExprNode& fused_output = forward.expr->nodes.at(forward.outputs.front().node_idx);
-    ASSERT_EQ(fused_output.op, ExprOp::MATMUL);
-    fused_output.matmul_epilogue = MatmulEpilogue::Relu;
-    fused_output.matmul_forward_epilogue_aux = false;
-
-    EXPECT_THROW(
-        (void)buildBackwardOutputs(
-            forward,
-            {"x"},
-            std::unordered_map<std::string, std::string>{{"y", "dy"}},
-            std::unordered_map<std::string, DataType>{{"y", DataType::FP32}},
-            std::unordered_map<std::string, std::vector<uint64_t>>{
-                {"x", {2, 3}},
-                {"w", {3, 4}},
-            }),
-        std::runtime_error)
-        << "There is no legacy affine-preamble replay path from every AutoDiff entry point.";
-}
-
 
 #endif

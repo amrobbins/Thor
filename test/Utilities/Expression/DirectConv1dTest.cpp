@@ -1046,6 +1046,148 @@ TEST(DirectConv1dSource, RejectsSpecsTheKernelDoesNotCover) {
     EXPECT_THROW(DirectConv1d::validate(bad), std::invalid_argument);
 }
 
+// The register trim's setting, its model of an SM's register file, the cap it gives a kernel and which second module
+// it keeps (DirectConv1d.h; no device): a reach of 16 registers unless set, 0 turns it off, the second link's cap is
+// the most registers within reach that the model holds more blocks of, for a kernel the device and the model agree
+// on, and the second module stays where the device holds more blocks of it and it took no stack to speak of.
+TEST(DirectConv1d, TheRegisterTrimCapsAKernelWithinReachOfAStepAndKeepsASecondModuleThatDidNotSpill) {
+    EXPECT_EQ(parseDirectConvRegisterTrim(nullptr), kDirectConvRegisterTrimReach);
+    EXPECT_EQ(parseDirectConvRegisterTrim(""), kDirectConvRegisterTrimReach);
+    static_assert(kDirectConvRegisterTrimReach == 16 && kDirectConvRegisterTrimReach <= kDirectConvRegisterTrimMaxReach);
+    EXPECT_EQ(parseDirectConvRegisterTrim("0"), 0U);
+    EXPECT_EQ(parseDirectConvRegisterTrim("2"), 2U);
+    EXPECT_EQ(parseDirectConvRegisterTrim("7"), 7U);
+    EXPECT_EQ(parseDirectConvRegisterTrim("9"), 9U);
+    EXPECT_EQ(parseDirectConvRegisterTrim("10"), 10U);
+    EXPECT_EQ(parseDirectConvRegisterTrim("16"), 16U);
+    for (const char* bad : {"17", "19", "20", "-1", "100", "two", " 2", "2 ", "07", "1 ", "1x", "016"}) {
+        SCOPED_TRACE(bad);
+        EXPECT_THROW((void)parseDirectConvRegisterTrim(bad), std::invalid_argument);
+    }
+
+    // The RTX 5090's register file, and what that device said of zip 2316's kernels in blocks of 32 threads: registers
+    // a thread, blocks an SM. At 80 registers or fewer it held 24 of every kernel, its most, where the registers
+    // allow as many or more.
+    constexpr DirectConvRegisterFile file{65536, 32};
+    constexpr uint32_t kWarp = 32;
+    const std::vector<std::pair<uint32_t, uint32_t>> measured = {
+        {82, 20},  {90, 20},  {94, 20},  {96, 20},  {98, 16},  {100, 16}, {107, 16}, {109, 16}, {110, 16}, {111, 16},
+        {114, 16}, {115, 16}, {150, 12}, {153, 12}, {157, 12}, {159, 12}, {161, 12}, {163, 12}, {165, 12}, {168, 12},
+        {170, 8},  {172, 8},  {174, 8},  {182, 8},  {194, 8},  {198, 8},  {201, 8},  {220, 8},  {226, 8},  {229, 8}};
+    for (const auto& [registers, blocks] : measured)
+        EXPECT_EQ(directConvBlocksByRegisters(file, registers, kWarp), blocks) << registers << " registers";
+    for (uint32_t registers : {48U, 51U, 56U, 60U, 62U, 64U, 67U, 71U, 72U, 76U, 78U, 80U})
+        EXPECT_GE(directConvBlocksByRegisters(file, registers, kWarp), 24U) << registers << " registers";
+    static_assert(directConvBlocksByRegisters(file, 80, kWarp) == 24);
+    static_assert(directConvBlocksByRegisters(file, 81, kWarp) == 20);
+    static_assert(directConvBlocksByRegisters(file, 72, kWarp) == 28);
+    // A block of two warps takes two warps' registers, and one of 33 threads is one of two warps.
+    static_assert(directConvBlocksByRegisters(file, 82, 64) == 10);
+    static_assert(directConvBlocksByRegisters(file, 82, 33) == 10);
+    // Nothing to divide by: no blocks, and no second link from it.
+    static_assert(directConvBlocksByRegisters(file, 0, kWarp) == 0);
+    static_assert(directConvBlocksByRegisters(file, 82, 0) == 0);
+    static_assert(directConvBlocksByRegisters(DirectConvRegisterFile{}, 82, kWarp) == 0);
+    static_assert(directConvRegisterTrimTarget(DirectConvRegisterFile{}, 82, kWarp, 20, 0, 7) == 0);
+    for (uint32_t registers = 1; registers < 255; ++registers)
+        EXPECT_GE(directConvBlocksByRegisters(file, registers, kWarp), directConvBlocksByRegisters(file, registers + 1, kWarp));
+
+    // GELU's BF16 forward of 8 a group, 82 registers and 20 blocks where 80 hold 24: reached from 2.
+    static_assert(directConvRegisterTrimTarget(file, 82, kWarp, 20, 0, 2) == 80);
+    static_assert(directConvRegisterTrimTarget(file, 82, kWarp, 20, 0, 16) == 80);
+    static_assert(directConvRegisterTrimTarget(file, 82, kWarp, 20, 0, 1) == 0);
+    static_assert(directConvRegisterTrimTarget(file, 82, kWarp, 20, 0, 0) == 0);
+    // The FP32 kernels zip 2316's run kept: the forwards of 8 a group at 96, the 7 tap forward's part and gradient at 168.
+    static_assert(directConvRegisterTrimTarget(file, 98, kWarp, 16, 0, 7) == 96);
+    static_assert(directConvRegisterTrimTarget(file, 100, kWarp, 16, 0, 7) == 96);
+    static_assert(directConvRegisterTrimTarget(file, 170, kWarp, 8, 0, 7) == 168);
+    static_assert(directConvRegisterTrimTarget(file, 172, kWarp, 8, 0, 7) == 168);
+    static_assert(directConvRegisterTrimTarget(file, 174, kWarp, 8, 0, 6) == 168);
+    static_assert(directConvRegisterTrimTarget(file, 174, kWarp, 8, 0, 5) == 0);
+    // Further from a step than 7: the FP32 forward of 94 registers (80 is 14 below) and the BF16 7 tap forward's
+    // 4 tap part of 182 (168 is 14 below) take a longer reach, and the 3 tap part of 157 is 29 above 128.
+    static_assert(directConvRegisterTrimTarget(file, 94, kWarp, 20, 0, 7) == 0);
+    static_assert(directConvRegisterTrimTarget(file, 94, kWarp, 20, 0, 13) == 0);
+    static_assert(directConvRegisterTrimTarget(file, 94, kWarp, 20, 0, 14) == 80);
+    static_assert(directConvRegisterTrimTarget(file, 182, kWarp, 8, 0, 7) == 0);
+    static_assert(directConvRegisterTrimTarget(file, 182, kWarp, 8, 0, 16) == 168);
+    static_assert(directConvRegisterTrimTarget(file, 157, kWarp, 12, 0, 16) == 0);
+    // A kernel the registers do not limit is linked once: Swish's forward of 4 a group, 51 registers and 24 blocks
+    // where the registers allow 36.
+    static_assert(directConvRegisterTrimTarget(file, 51, kWarp, 24, 0, 16) == 0);
+    // The gradient's finish, 40 registers in blocks of 256 threads: 6 blocks by its registers and 6 by the SM's 1536
+    // threads, which no fewer registers get past.
+    static_assert(directConvBlocksByRegisters(file, 40, 256) == 6);
+    static_assert(directConvRegisterTrimTarget(file, 40, 256, 6, 0, 16) == 32);
+    static_assert(directConvRegisterTrimTarget(file, 40, 256, 6, 6, 16) == 0);
+    // So is one the device holds more of than the model: the model is not that device's.
+    static_assert(directConvRegisterTrimTarget(file, 82, kWarp, 22, 0, 16) == 0);
+    // 78 registers hold 24 blocks by the model and by the device. Without the device's limit of 24 that looks like a
+    // kernel 72 registers would help; with it, it is one already at the most, and the limit does not stop a kernel
+    // below it.
+    static_assert(directConvRegisterTrimTarget(file, 78, kWarp, 24, 0, 7) == 72);
+    static_assert(directConvRegisterTrimTarget(file, 78, kWarp, 24, 24, 7) == 0);
+    static_assert(directConvRegisterTrimTarget(file, 78, kWarp, 24, 48, 7) == 72);
+    static_assert(directConvRegisterTrimTarget(file, 82, kWarp, 20, 24, 7) == 80);
+
+    // Every count and reach: a cap is below the kernel's registers by no more than the reach, holds more blocks by the
+    // model, and is the most registers that does; no cap means no count within reach holds more.
+    for (uint32_t registers = 1; registers <= 255; ++registers) {
+        const uint32_t now = directConvBlocksByRegisters(file, registers, kWarp);
+        for (uint32_t reach = 0; reach <= kDirectConvRegisterTrimMaxReach; ++reach) {
+            const uint32_t cap = directConvRegisterTrimTarget(file, registers, kWarp, now, 0, reach);
+            const uint32_t lowest = registers > reach ? registers - reach : 1;
+            if (cap == 0) {
+                for (uint32_t fewer = lowest; fewer < registers; ++fewer)
+                    EXPECT_EQ(directConvBlocksByRegisters(file, fewer, kWarp), now) << registers << " registers, reach " << reach;
+                continue;
+            }
+            EXPECT_LT(cap, registers) << registers << " registers, reach " << reach;
+            EXPECT_GE(cap, lowest) << registers << " registers, reach " << reach;
+            EXPECT_GT(directConvBlocksByRegisters(file, cap, kWarp), now) << registers << " registers, reach " << reach;
+            for (uint32_t between = cap + 1; between < registers; ++between)
+                EXPECT_EQ(directConvBlocksByRegisters(file, between, kWarp), now) << registers << " registers, reach " << reach;
+            // The same kernel at the device's limit, or held to other blocks than the model's, is left alone.
+            EXPECT_EQ(directConvRegisterTrimTarget(file, registers, kWarp, now, now, reach), 0U);
+            EXPECT_EQ(directConvRegisterTrimTarget(file, registers, kWarp, now + 1, 0, reach), 0U);
+        }
+    }
+
+    // Which second module stays, on what zip 2317's run made of its 17 at a reach of 16 (blocks an SM before and
+    // after, stack bytes after; none had stack before). More blocks and no stack, or 8 bytes: kept.
+    static_assert(directConvRegisterTrimKeeps(8, 12, 0, 0));    // the 7 tap forwards' parts, 170 ... 182 registers to 161 ... 167
+    static_assert(directConvRegisterTrimKeeps(16, 20, 0, 0));   // the FP32 forwards of 8 a group, 98 and 100 to 90
+    static_assert(directConvRegisterTrimKeeps(20, 24, 0, 8));   // GELU's BF16 forward of 8 a group, 82 to 80
+    static_assert(directConvRegisterTrimKeeps(16, 20, 0, 8));   // the BF16 gradient kernels of 8 a group, 107 ... 111 to 96
+    // The FP32 gradient kernel of 110 registers held to 96: 20 blocks for 16 and 72 bytes of stack, and a backward
+    // 11 to 14% slower. Not kept.
+    static_assert(!directConvRegisterTrimKeeps(16, 20, 0, 72));
+    // The line: 16 bytes more than the first module's, which may have stack of its own.
+    static_assert(directConvRegisterTrimKeeps(16, 20, 0, kDirectConvRegisterTrimStackBytes));
+    static_assert(!directConvRegisterTrimKeeps(16, 20, 0, kDirectConvRegisterTrimStackBytes + 1));
+    static_assert(directConvRegisterTrimKeeps(16, 20, 24, 40));
+    static_assert(!directConvRegisterTrimKeeps(16, 20, 24, 48));
+    // No more blocks, whatever the stack: the first stays (and so where the device holds none of the second).
+    static_assert(!directConvRegisterTrimKeeps(16, 16, 0, 0));
+    static_assert(!directConvRegisterTrimKeeps(16, 12, 8, 0));
+    static_assert(!directConvRegisterTrimKeeps(16, 0, 0, 0));
+
+    // What a test sets is what the kernels read, and the environment's again after.
+    const uint32_t environment = directConvRegisterTrim();
+    {
+        const ScopedDirectConvRegisterTrimForTests scoped(3);
+        EXPECT_EQ(directConvRegisterTrim(), 3U);
+    }
+    EXPECT_EQ(directConvRegisterTrim(), environment);
+    {
+        const ScopedDirectConvRegisterTrimForTests off(0);
+        EXPECT_EQ(directConvRegisterTrim(), 0U);
+    }
+    EXPECT_EQ(directConvRegisterTrim(), environment);
+    EXPECT_THROW(setDirectConvRegisterTrimForTests(17U), std::invalid_argument);
+    EXPECT_EQ(directConvRegisterTrim(), environment);
+}
+
 TEST(DirectConv1d, RaggedForwardMatchesReferenceAcrossDtypesAndGeometries) {
     const DataType F32 = DataType::FP32, B16 = DataType::BF16, F16 = DataType::FP16;
     const DataType U32 = DataType::UINT32, U64 = DataType::UINT64;

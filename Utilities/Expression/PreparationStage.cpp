@@ -46,7 +46,18 @@ StampedSanitizePackedTail::StampedSanitizePackedTail(const Tensor& tensor,
     }
 }
 
+bool StampedSanitizePackedTail::sanitizesSameAs(const StampedSanitizePackedTail& other) const {
+    return tensor.getMemPtr<void>() == other.tensor.getMemPtr<void>() &&
+           tensor.getArraySizeInBytes() == other.tensor.getArraySizeInBytes() &&
+           row_partition_offsets.getMemPtr<void>() == other.row_partition_offsets.getMemPtr<void>() &&
+           row_partition_offsets.getArraySizeInBytes() == other.row_partition_offsets.getArraySizeInBytes() &&
+           ragged_batch_size == other.ragged_batch_size && packed_row_capacity == other.packed_row_capacity;
+}
+
 void StampedSanitizePackedTail::runOn(Stream& run_stream) const {
+    if (done_by_forward) {
+        return;
+    }
     RowPartitionRuntime row_partition = RowPartitionRuntime::fromHostStateCarrier(
         row_partition_offsets, ragged_batch_size, packed_row_capacity);
     const uint64_t active_rows = row_partition.requireHostActiveValueCount();

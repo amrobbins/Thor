@@ -221,34 +221,27 @@ void expectNeutralSemanticJsonAndMalformed(const ActivationCase& activationCase)
     EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
     expectParameters(activationCase.label, architecture);
-    const json& inputJson = architecture.at("ragged_feature_input");
-    const json& outputJson = architecture.at("ragged_feature_output");
-    EXPECT_FALSE(inputJson.contains("geometry_mode"));
-    EXPECT_EQ(inputJson.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
-    EXPECT_FALSE(inputJson.contains("batch_size"));
-    EXPECT_FALSE(inputJson.contains("max_total_values"));
-    EXPECT_FALSE(outputJson.contains("batch_size"));
-    EXPECT_FALSE(outputJson.contains("max_total_values"));
-    EXPECT_EQ(inputJson.at("values").at("dimensions").get<vector<uint64_t>>(),
-              (vector<uint64_t>{maxValuesPerRow, 2}));
-    EXPECT_EQ(inputJson.at("offsets").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
-    EXPECT_EQ(outputJson.at("offsets").at("id").get<uint64_t>(), inputJson.at("offsets").at("id").get<uint64_t>());
-    EXPECT_EQ(outputJson.at("values").at("id").get<uint64_t>(), architecture.at("feature_output").at("id").get<uint64_t>());
+    // Each tensor once, and the input's row partition once.
+    EXPECT_FALSE(architecture.contains("ragged_feature_input"));
+    EXPECT_FALSE(architecture.contains("ragged_feature_output"));
+    EXPECT_EQ(architecture.at("feature_input").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{maxValuesPerRow, 2}));
+    EXPECT_EQ(architecture.at("row_partition"), input.getRowPartitionToken().architectureJson());
+    EXPECT_NE(architecture.at("feature_output").at("id"), architecture.at("feature_input").at("id"));
 
     json wrongVersion = architecture;
     wrongVersion["version"] = "0.0.0";
     EXPECT_THROW(Activation::deserialize(wrongVersion, &network), runtime_error);
 
     json wrongGeometry = architecture;
-    wrongGeometry["ragged_feature_input"]["geometry_mode"] = "fixed";
+    wrongGeometry["row_partition"]["dimensions"] = vector<uint64_t>{2};
     EXPECT_THROW(Activation::deserialize(wrongGeometry, &network), runtime_error);
 
     json wrongPartition = architecture;
-    wrongPartition["ragged_feature_output"]["offsets"]["id"] = input.getValues().getId();
+    wrongPartition["row_partition"]["id"] = input.getValues().getId();
     EXPECT_THROW(Activation::deserialize(wrongPartition, &network), runtime_error);
 
     json wrongOutputValues = architecture;
-    wrongOutputValues["ragged_feature_output"]["values"]["id"] = input.getValues().getId();
+    wrongOutputValues["feature_output"]["id"] = input.getValues().getId();
     EXPECT_THROW(Activation::deserialize(wrongOutputValues, &network), runtime_error);
 }
 
@@ -401,10 +394,9 @@ void expectFixedRaggedCompatibility(const ActivationCase& activationCase) {
             .build();
         savedArchitecture = activation->architectureJson();
         EXPECT_EQ(savedArchitecture.at("version").get<string>(), "1.0.0");
-        EXPECT_EQ(savedArchitecture.at("ragged_feature_input").at("max_values_per_row").get<uint64_t>(), 4U);
-        EXPECT_FALSE(savedArchitecture.at("ragged_feature_input").contains("batch_size"));
-        EXPECT_FALSE(savedArchitecture.at("ragged_feature_input").contains("max_total_values"));
-        EXPECT_EQ(savedArchitecture.at("ragged_feature_input").at("offsets").at("dimensions"), json::array({1}));
+        EXPECT_FALSE(savedArchitecture.contains("ragged_feature_input"));
+        EXPECT_EQ(savedArchitecture.at("feature_input").at("dimensions").at(0).get<uint64_t>(), 4U);
+        EXPECT_EQ(savedArchitecture.at("row_partition").at("dimensions"), json::array({1}));
         expectParameters(activationCase.label, savedArchitecture);
         network.save(archive.string(), true);
     }
@@ -528,16 +520,14 @@ TEST(Activations, DeserializeAcceptsConcretePolymorphicOutput) {
 
     json forged = saved;
     forged["feature_output"]["dimensions"] = vector<uint64_t>{4, 4};
-    forged["ragged_feature_output"]["values"]["dimensions"] = vector<uint64_t>{4, 4};
     G1PolymorphicOutputProbe rejected;
     EXPECT_THROW(rejected.deserializeForTest(forged, &network), runtime_error);
 }
 
-// Both serialized output descriptors are forged together, so their mutual
-// consistency and partition IDs still look valid. The concrete activation's
-// model-derived output contract must be checked independently of either JSON
-// field; ordinary activations are shape preserving.
-TEST(Activations, ConcreteOutputRejectsPairedForgedDescriptors) {
+// The output's record is forged with its id and the row partition left valid. The concrete activation's
+// model-derived output contract must be checked independently of the record; ordinary activations are shape
+// preserving.
+TEST(Activations, ConcreteOutputRejectsForgedOutputRecord) {
     for (const ActivationCase& activationCase : cases) {
         SCOPED_TRACE(activationCase.label);
         Network network("polymorphic_neutral_output_" + activationCase.label);
@@ -553,20 +543,18 @@ TEST(Activations, ConcreteOutputRejectsPairedForgedDescriptors) {
         ASSERT_NE(activation, nullptr);
         const json original = activation->architectureJson();
         const auto outputId = original.at("feature_output").at("id").get<uint64_t>();
-        const auto partitionId = original.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>();
+        const auto partitionId = original.at("row_partition").at("id").get<uint64_t>();
 
         json forgedDtype = original;
         forgedDtype["feature_output"]["data_type"] = DataType::FP16;
-        forgedDtype["ragged_feature_output"]["values"]["data_type"] = DataType::FP16;
         EXPECT_EQ(forgedDtype.at("feature_output").at("id").get<uint64_t>(), outputId);
-        EXPECT_EQ(forgedDtype.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), partitionId);
+        EXPECT_EQ(forgedDtype.at("row_partition").at("id").get<uint64_t>(), partitionId);
         EXPECT_THROW(Activation::deserialize(forgedDtype, &network), std::runtime_error);
 
         json forgedShape = original;
         forgedShape["feature_output"]["dimensions"] = std::vector<uint64_t>{4, 3};
-        forgedShape["ragged_feature_output"]["values"]["dimensions"] = std::vector<uint64_t>{4, 3};
         EXPECT_EQ(forgedShape.at("feature_output").at("id").get<uint64_t>(), outputId);
-        EXPECT_EQ(forgedShape.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), partitionId);
+        EXPECT_EQ(forgedShape.at("row_partition").at("id").get<uint64_t>(), partitionId);
         EXPECT_THROW(Activation::deserialize(forgedShape, &network), std::runtime_error);
     }
 }

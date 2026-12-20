@@ -13,6 +13,7 @@ from thor.physical import (
     Expression as ex,
     PhysicalTensor,
     Placement,
+    RaggedExpression,
     Stream,
     numpy_dtypes,
 )
@@ -44,12 +45,6 @@ def _host_to_gpu(arr: np.ndarray, dtype: thor.DataType, stream: Stream, gpu_num:
     return device
 
 
-def _ragged_element_offsets(lengths: np.ndarray, heads: int, dim: int) -> np.ndarray:
-    element_offsets = np.zeros((len(lengths) + 1,), dtype=np.int32)
-    element_offsets[1:] = np.cumsum(lengths.astype(np.int64) * np.int64(heads) * np.int64(dim)).astype(np.int32)
-    return element_offsets
-
-
 def _canonical_row_offsets(lengths: np.ndarray, dtype=np.uint32) -> np.ndarray:
     offsets = np.zeros((len(lengths) + 1,), dtype=dtype)
     offsets[1:] = np.cumsum(lengths.astype(np.uint64)).astype(dtype)
@@ -63,27 +58,48 @@ def _pack_bshd_dense_storage(logical_bhsd: np.ndarray) -> np.ndarray:
 
 
 def _pack_bshd_ragged_storage(logical_bhsd: np.ndarray, lengths: np.ndarray) -> np.ndarray:
-    # Ragged cuDNN offsets index token-contiguous THD storage.  The Thor tensor
-    # shape is still [B,S,H,D], but valid tokens from all batch items are packed
-    # at the front of the flat buffer according to the supplied offsets.
+    # A ragged attention operand is packed [B * S, H, D] storage: each row's valid tokens follow the previous row's,
+    # as the canonical [B + 1] row offsets describe, and the tail past the last row's tokens is spare capacity.
     batch, heads, sequence_length, head_dim = logical_bhsd.shape
-    packed = np.zeros((batch, sequence_length, heads, head_dim), dtype=logical_bhsd.dtype)
-    flat = packed.reshape(-1)
+    packed = np.zeros((batch * sequence_length, heads, head_dim), dtype=logical_bhsd.dtype)
     cursor = 0
     for b in range(batch):
         valid = int(lengths[b])
-        token_contiguous = logical_bhsd[b, :, :valid, :].transpose(1, 0, 2).reshape(-1)
-        flat[cursor:cursor + token_contiguous.size] = token_contiguous
-        cursor += token_contiguous.size
+        packed[cursor:cursor + valid] = logical_bhsd[b, :, :valid, :].transpose(1, 0, 2)
+        cursor += valid
     return packed
 
 
 def _packed_bshd_ragged_valid_values(storage: np.ndarray, lengths: np.ndarray) -> np.ndarray:
-    batch, _, heads, head_dim = storage.shape
-    offsets = _ragged_element_offsets(lengths, heads, head_dim)
-    flat = storage.reshape(-1)
-    pieces = [flat[int(offsets[b]):int(offsets[b + 1])] for b in range(batch)]
-    return np.concatenate(pieces) if pieces else np.asarray([], dtype=storage.dtype)
+    active_tokens = int(np.sum(lengths.astype(np.int64)))
+    return storage[:active_tokens].reshape(-1)
+
+
+def _ragged_attention(
+    q: ex,
+    k: ex,
+    v: ex,
+    *,
+    q_offsets: ex,
+    kv_offsets: ex,
+    batch: int,
+    query_len: int,
+    kv_len: int,
+    query_heads: int,
+    kv_heads: int,
+    qk_dim: int,
+    v_dim: int,
+    values_dtype: thor.DataType,
+    q_offsets_dtype: thor.DataType = thor.DataType.uint32,
+    kv_offsets_dtype: thor.DataType = thor.DataType.uint32,
+    **attention_options,
+) -> ex:
+    """Ragged q/k/v attention over packed [B * S, H, D] operands; returns the packed output values."""
+    ragged_q = RaggedExpression(q, q_offsets, values_dtype, [query_heads, qk_dim], batch, query_len, q_offsets_dtype)
+    # k and v share one row partition: the same offsets expression object.
+    ragged_k = RaggedExpression(k, kv_offsets, values_dtype, [kv_heads, qk_dim], batch, kv_len, kv_offsets_dtype)
+    ragged_v = RaggedExpression(v, kv_offsets, values_dtype, [kv_heads, v_dim], batch, kv_len, kv_offsets_dtype)
+    return RaggedExpression.scaled_dot_product_attention(ragged_q, ragged_k, ragged_v, **attention_options).values
 
 
 def _assert_packed_bshd_ragged_close(got: np.ndarray, expected: np.ndarray, lengths: np.ndarray):
@@ -1406,8 +1422,6 @@ def test_attention_paged_kv_cache_rejects_unsupported_combinations_early():
     bias = ex.input("bias")
     page_table_k = ex.input("page_table_k")
     page_table_v = ex.input("page_table_v")
-    q_offsets = ex.input("q_offsets")
-    kv_offsets = ex.input("kv_offsets")
     q_seq_len = ex.input("q_seq_len")
     kv_seq_len = ex.input("kv_seq_len")
     dropout_seed = ex.input("dropout_seed")
@@ -1480,23 +1494,7 @@ def test_attention_paged_kv_cache_rejects_unsupported_combinations_early():
             compute_dtype=thor.DataType.fp32,
         )
 
-    with pytest.raises(ValueError, match="ragged attention and paged KV cache cannot be combined"):
-        ex.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            q_ragged_offsets=q_offsets,
-            kv_ragged_offsets=kv_offsets,
-            page_table_k=page_table_k,
-            page_table_v=page_table_v,
-            paged_kv_max_sequence_length=64,
-            q_layout=AttentionTensorLayout.bshd,
-            k_layout=AttentionTensorLayout.bshd,
-            v_layout=AttentionTensorLayout.bshd,
-            o_layout=AttentionTensorLayout.bshd,
-            output_dtype=dtype,
-            compute_dtype=thor.DataType.fp32,
-        )
+
 
 
 def test_attention_paged_kv_cache_backward_rejects_until_training_semantics_are_defined():
@@ -1534,19 +1532,24 @@ def test_attention_forward_ragged_offsets_plans_single_stage_and_validates_shape
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
     scale = 0.61 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -1567,10 +1570,10 @@ def test_attention_forward_ragged_offsets_plans_single_stage_and_validates_shape
         "kv_offsets": _host_to_gpu(kv_offsets_np, thor.DataType.uint64, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 6, 2, 16]
+    assert eq.output_shape(inputs_gpu) == [12, 2, 16]
     assert eq._debug_stage_kinds(inputs_gpu) == ["Attention"]
     stamped = eq.stamp(inputs_gpu, stream)
-    assert list(stamped.output().dimensions) == [2, 6, 2, 16]
+    assert list(stamped.output().dimensions) == [12, 2, 16]
 
 
 @pytest.mark.cuda
@@ -1623,6 +1626,54 @@ def test_attention_reads_strided_view_operands_through_dense_copies():
 
 
 @pytest.mark.cuda
+def test_attention_ragged_offsets_require_canonical_dtype_and_batch_plus_one_shape():
+    dtype = thor.DataType.fp16
+    q_offsets = ex.input("q_offsets")
+    kv_offsets = ex.input("kv_offsets")
+    out = _ragged_attention(
+        ex.input("q"),
+        ex.input("k"),
+        ex.input("v"),
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
+        output_dtype=dtype,
+        compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
+    )
+    eq = ex.compile(out, device_num=0)
+
+    q_np, k_np, v_np = _attention_inputs(batch=2, query_heads=2, kv_heads=2, query_len=6, kv_len=7, dtype=dtype)
+    q_lengths = np.asarray([6, 4], dtype=np.int32)
+    kv_lengths = np.asarray([7, 5], dtype=np.int32)
+    stream = Stream(gpu_num=0)
+    base_inputs = {
+        "q": _host_to_gpu(_pack_bshd_ragged_storage(q_np, q_lengths), dtype, stream),
+        "k": _host_to_gpu(_pack_bshd_ragged_storage(k_np, kv_lengths), dtype, stream),
+        "v": _host_to_gpu(_pack_bshd_ragged_storage(v_np, kv_lengths), dtype, stream),
+        "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
+    }
+
+    bad_dtype = dict(base_inputs)
+    bad_dtype["q_offsets"] = _host_to_gpu(_canonical_row_offsets(q_lengths, np.int32), thor.DataType.int32, stream)
+    with pytest.raises(RuntimeError, match="canonical UINT32 or UINT64"):
+        eq.stamp(bad_dtype, stream)
+
+    bad_shape = dict(base_inputs)
+    bad_shape["q_offsets"] = _host_to_gpu(np.asarray([0, 6], dtype=np.uint32), thor.DataType.uint32, stream)
+    # Both sides are packed, so no operand fixes B: a [B]-shaped q partition is caught against the kv partition.
+    with pytest.raises(RuntimeError, match=r"\[B \+ 1\]|\[batch\+1\]|same batch size"):
+        eq.stamp(bad_shape, stream)
+
+
+@pytest.mark.cuda
 def test_attention_forward_ragged_offsets_bshd_packed_matches_reference():
     dtype = thor.DataType.fp16
     q = ex.input("q")
@@ -1631,19 +1682,24 @@ def test_attention_forward_ragged_offsets_bshd_packed_matches_reference():
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
     scale = 0.58 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -1666,7 +1722,7 @@ def test_attention_forward_ragged_offsets_bshd_packed_matches_reference():
         "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 6, 2, 16]
+    assert eq.output_shape(inputs_gpu) == [12, 2, 16]
     assert eq._debug_stage_kinds(inputs_gpu) == ["Attention"]
 
     stamped = eq.stamp(inputs_gpu, stream)
@@ -1688,20 +1744,25 @@ def test_attention_forward_ragged_offsets_with_additive_bias_broadcast_shapes_ma
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
     scale = 0.57 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
         bias=bias,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -1730,7 +1791,7 @@ def test_attention_forward_ragged_offsets_with_additive_bias_broadcast_shapes_ma
         "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 6, 2, 16]
+    assert eq.output_shape(inputs_gpu) == [12, 2, 16]
     assert eq._debug_stage_kinds(inputs_gpu) == ["Attention"]
 
     stamped = eq.stamp(inputs_gpu, stream)
@@ -1752,22 +1813,27 @@ def test_attention_forward_ragged_offsets_with_dropout_is_deterministic():
     dropout_seed = ex.input("dropout_seed")
     dropout_offset = ex.input("dropout_offset")
     scale = 0.58 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         dropout_probability=0.5,
         dropout_seed=dropout_seed,
         dropout_offset=dropout_offset,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -1785,7 +1851,7 @@ def test_attention_forward_ragged_offsets_with_dropout_is_deterministic():
         "dropout_offset": _dropout_scalar_gpu(5678, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 6, 2, 16]
+    assert eq.output_shape(inputs_gpu) == [12, 2, 16]
     assert eq._debug_stage_kinds(inputs_gpu) == ["Attention"]
 
     stamped1 = eq.stamp(inputs_gpu, stream)
@@ -1820,19 +1886,24 @@ def test_attention_forward_ragged_offsets_gqa_bshd_packed_matches_reference():
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
     scale = 0.61 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=4,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -1855,7 +1926,7 @@ def test_attention_forward_ragged_offsets_gqa_bshd_packed_matches_reference():
         "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 6, 4, 16]
+    assert eq.output_shape(inputs_gpu) == [12, 4, 16]
     assert eq._debug_stage_kinds(inputs_gpu) == ["Attention"]
 
     stamped = eq.stamp(inputs_gpu, stream)
@@ -1873,19 +1944,24 @@ def test_attention_forward_ragged_offsets_mqa_bshd_packed_matches_reference():
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
     scale = 0.64 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=4,
+        kv_heads=1,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -1908,7 +1984,7 @@ def test_attention_forward_ragged_offsets_mqa_bshd_packed_matches_reference():
         "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 6, 4, 16]
+    assert eq.output_shape(inputs_gpu) == [12, 4, 16]
     assert eq._debug_stage_kinds(inputs_gpu) == ["Attention"]
 
     stamped = eq.stamp(inputs_gpu, stream)
@@ -1926,20 +2002,25 @@ def test_attention_forward_ragged_offsets_causal_top_left_bshd_packed_matches_re
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
     scale = 0.61 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         mask_kind=AttentionMaskKind.causal_top_left,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -1970,185 +2051,12 @@ def test_attention_forward_ragged_offsets_causal_top_left_bshd_packed_matches_re
         "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 6, 2, 16]
+    assert eq.output_shape(inputs_gpu) == [12, 2, 16]
     assert eq._debug_stage_kinds(inputs_gpu) == ["Attention"]
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
     got_storage = _copy_to_host(stamped.output(), dtype, stream)
     _assert_packed_bshd_ragged_close(got_storage, expected_storage, q_lengths)
-
-
-@pytest.mark.cuda
-def test_attention_ragged_offsets_require_bshd_physical_layouts():
-    dtype = thor.DataType.fp16
-    q = ex.input("q")
-    k = ex.input("k")
-    v = ex.input("v")
-    q_offsets = ex.input("q_offsets")
-    kv_offsets = ex.input("kv_offsets")
-
-    with pytest.raises(RuntimeError, match="Ragged attention requires BSHD physical layouts"):
-        ex.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            q_ragged_offsets=q_offsets,
-            kv_ragged_offsets=kv_offsets,
-            output_dtype=dtype,
-            compute_dtype=thor.DataType.fp32,
-        )
-
-
-@pytest.mark.cuda
-def test_attention_ragged_offsets_require_canonical_dtype_and_batch_plus_one_shape():
-    dtype = thor.DataType.fp16
-    q = ex.input("q")
-    k = ex.input("k")
-    v = ex.input("v")
-    q_offsets = ex.input("q_offsets")
-    kv_offsets = ex.input("kv_offsets")
-    eq = ex.compile(
-        ex.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            q_ragged_offsets=q_offsets,
-            kv_ragged_offsets=kv_offsets,
-            q_layout=AttentionTensorLayout.bshd,
-            k_layout=AttentionTensorLayout.bshd,
-            v_layout=AttentionTensorLayout.bshd,
-            o_layout=AttentionTensorLayout.bshd,
-            output_dtype=dtype,
-            compute_dtype=thor.DataType.fp32,
-        ),
-        device_num=0,
-    )
-
-    q_np, k_np, v_np = _attention_inputs(batch=2, query_heads=2, kv_heads=2, query_len=6, kv_len=7, dtype=dtype)
-    q_lengths = np.asarray([6, 4], dtype=np.int32)
-    kv_lengths = np.asarray([7, 5], dtype=np.int32)
-    q_storage = _pack_bshd_dense_storage(q_np)
-    k_storage = _pack_bshd_dense_storage(k_np)
-    v_storage = _pack_bshd_dense_storage(v_np)
-    stream = Stream(gpu_num=0)
-    base_inputs = {
-        "q": _host_to_gpu(q_storage, dtype, stream),
-        "k": _host_to_gpu(k_storage, dtype, stream),
-        "v": _host_to_gpu(v_storage, dtype, stream),
-    }
-
-    bad_dtype = dict(base_inputs)
-    bad_dtype["q_offsets"] = _host_to_gpu(_canonical_row_offsets(q_lengths, np.int32), thor.DataType.int32, stream)
-    bad_dtype["kv_offsets"] = _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream)
-    with pytest.raises(RuntimeError, match="canonical UINT32 or UINT64"):
-        eq.stamp(bad_dtype, stream)
-
-    bad_shape = dict(base_inputs)
-    bad_shape["q_offsets"] = _host_to_gpu(np.asarray([0, 6], dtype=np.uint32), thor.DataType.uint32, stream)
-    bad_shape["kv_offsets"] = _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream)
-    with pytest.raises(RuntimeError, match=r"ragged q_offsets shape must be \[B \+ 1\]"):
-        eq.stamp(bad_shape, stream)
-
-
-@pytest.mark.cuda
-def test_attention_ragged_offsets_reject_unsupported_combinations_early():
-    dtype = thor.DataType.fp16
-    q = ex.input("q")
-    k = ex.input("k")
-    v = ex.input("v")
-    bias = ex.input("bias")
-    q_offsets = ex.input("q_offsets")
-    kv_offsets = ex.input("kv_offsets")
-    q_seq_len = ex.input("q_seq_len")
-    kv_seq_len = ex.input("kv_seq_len")
-    dropout_seed = ex.input("dropout_seed")
-    dropout_offset = ex.input("dropout_offset")
-
-    with pytest.raises(ValueError, match="q_ragged_offsets and kv_ragged_offsets"):
-        ex.scaled_dot_product_attention(
-            q, k, v, q_ragged_offsets=q_offsets, output_dtype=dtype, compute_dtype=thor.DataType.fp32)
-
-    # Canonical row partitions are the complete ragged metadata mode.
-    ex.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
-        output_dtype=dtype,
-        compute_dtype=thor.DataType.fp32,
-    )
-
-    with pytest.raises(ValueError, match="already define sequence lengths"):
-        ex.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            q_seq_len=q_seq_len,
-            kv_seq_len=kv_seq_len,
-            q_ragged_offsets=q_offsets,
-            kv_ragged_offsets=kv_offsets,
-            q_layout=AttentionTensorLayout.bshd,
-            k_layout=AttentionTensorLayout.bshd,
-            v_layout=AttentionTensorLayout.bshd,
-            o_layout=AttentionTensorLayout.bshd,
-            output_dtype=dtype,
-            compute_dtype=thor.DataType.fp32,
-        )
-
-    ex.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        bias=bias,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
-        output_dtype=dtype,
-        compute_dtype=thor.DataType.fp32,
-    )
-
-    ex.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
-        dropout_probability=0.25,
-        dropout_seed=dropout_seed,
-        dropout_offset=dropout_offset,
-        output_dtype=dtype,
-        compute_dtype=thor.DataType.fp32,
-    )
-
-    ex.scaled_dot_product_attention(
-        q,
-        k,
-        v,
-        bias=bias,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
-        dropout_probability=0.25,
-        dropout_seed=dropout_seed,
-        dropout_offset=dropout_offset,
-        output_dtype=dtype,
-        compute_dtype=thor.DataType.fp32,
-    )
 
 
 @pytest.mark.cuda
@@ -2159,18 +2067,23 @@ def test_attention_ragged_offsets_feeds_fused_epilogue_and_multi_output_reuses_s
     v = ex.input("v")
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
-    attn = ex.scaled_dot_product_attention(
+    attn = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=6,
+        kv_len=7,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     outputs = ex.outputs({
         "attention": attn,
@@ -2194,8 +2107,8 @@ def test_attention_ragged_offsets_feeds_fused_epilogue_and_multi_output_reuses_s
     }
 
     assert eq.output_shapes(inputs_gpu) == {
-        "attention": [2, 6, 2, 16],
-        "shifted": [2, 6, 2, 16]
+        "attention": [12, 2, 16],
+        "shifted": [12, 2, 16]
     }
     kinds = eq._debug_stage_kinds(inputs_gpu)
     assert kinds.count("Attention") == 1
@@ -2703,19 +2616,24 @@ def test_attention_ragged_offsets_support_distinct_value_head_dim():
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
     scale = 0.63 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=4,
+        kv_len=4,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=32,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -2743,7 +2661,7 @@ def test_attention_ragged_offsets_support_distinct_value_head_dim():
         "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 4, 2, 32]
+    assert eq.output_shape(inputs_gpu) == [8, 2, 32]
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()
     got_storage = _copy_to_host(stamped.output(), dtype, stream)
@@ -2968,19 +2886,24 @@ def test_attention_compile_backward_qkv_with_ragged_offsets_bshd_packed_rejects_
     v = ex.input("v")
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=64,
+        kv_len=64,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=64,
+        v_dim=64,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     fwd_eq = ex.compile(out, device_num=0)
     bwd_eq = fwd_eq.compile_backward(["q", "k", "v"], error_input_name=upstream_name)
@@ -3020,9 +2943,9 @@ def test_attention_compile_backward_qkv_with_ragged_offsets_bshd_packed_rejects_
     }
 
     assert bwd_eq.output_shapes(inputs_gpu) == {
-        "q_grad": [2, 64, 2, 64],
-        "k_grad": [2, 64, 2, 64],
-        "v_grad": [2, 64, 2, 64],
+        "q_grad": [128, 2, 64],
+        "k_grad": [128, 2, 64],
+        "v_grad": [128, 2, 64],
     }
 
     _assert_standalone_attention_backward_stamp_rejected(bwd_eq, inputs_gpu, stream)
@@ -3039,19 +2962,24 @@ def test_attention_compile_backward_qkv_with_ragged_offsets_gqa_bshd_packed_reje
     v = ex.input("v")
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=64,
+        kv_len=64,
+        query_heads=4,
+        kv_heads=2,
+        qk_dim=64,
+        v_dim=64,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     fwd_eq = ex.compile(out, device_num=0)
     bwd_eq = fwd_eq.compile_backward(["q", "k", "v"], error_input_name=upstream_name)
@@ -3091,9 +3019,9 @@ def test_attention_compile_backward_qkv_with_ragged_offsets_gqa_bshd_packed_reje
     }
 
     assert bwd_eq.output_shapes(inputs_gpu) == {
-        "q_grad": [2, 64, 4, 64],
-        "k_grad": [2, 64, 2, 64],
-        "v_grad": [2, 64, 2, 64],
+        "q_grad": [128, 4, 64],
+        "k_grad": [128, 2, 64],
+        "v_grad": [128, 2, 64],
     }
 
     _assert_standalone_attention_backward_stamp_rejected(bwd_eq, inputs_gpu, stream)
@@ -3110,20 +3038,25 @@ def test_attention_compile_backward_qkv_with_ragged_offsets_causal_top_left_bshd
     v = ex.input("v")
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         mask_kind=AttentionMaskKind.causal_top_left,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=64,
+        kv_len=64,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=64,
+        v_dim=64,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     fwd_eq = ex.compile(out, device_num=0)
     bwd_eq = fwd_eq.compile_backward(["q", "k", "v"], error_input_name=upstream_name)
@@ -3164,9 +3097,9 @@ def test_attention_compile_backward_qkv_with_ragged_offsets_causal_top_left_bshd
     }
 
     assert bwd_eq.output_shapes(inputs_gpu) == {
-        "q_grad": [2, 64, 2, 64],
-        "k_grad": [2, 64, 2, 64],
-        "v_grad": [2, 64, 2, 64],
+        "q_grad": [128, 2, 64],
+        "k_grad": [128, 2, 64],
+        "v_grad": [128, 2, 64],
     }
 
     _assert_standalone_attention_backward_stamp_rejected(bwd_eq, inputs_gpu, stream)
@@ -3182,23 +3115,30 @@ def test_attention_backward_with_ragged_offsets_reuses_linked_real_forward_stats
     v = ex.input("v")
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
-    attn = ex.scaled_dot_product_attention(
+    attn = _ragged_attention(
         q,
         k,
         v,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=64,
+        kv_len=64,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=64,
+        v_dim=64,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
-    loss = ex.reduce_sum(attn * attn, axis=[0, 1, 2, 3], squeeze=False)
-    fwd_eq = ex.compile(loss, device_num=0)
-    bwd_eq = fwd_eq.compile_backward(["q", "k", "v"])
+    # The packed output carries its row partition's runtime extent, so a dense reduction over it is refused; the
+    # backward takes the upstream gradient on the packed output directly.
+    upstream_name = "__grad_output"
+    fwd_eq = ex.compile(attn, device_num=0)
+    bwd_eq = fwd_eq.compile_backward(["q", "k", "v"], error_input_name=upstream_name)
 
     q_np, k_np, v_np = _attention_inputs(
         batch=2, query_heads=2, kv_heads=2, query_len=64, kv_len=64, qk_dim=64, v_dim=64, dtype=dtype)
@@ -3207,6 +3147,8 @@ def test_attention_backward_with_ragged_offsets_reuses_linked_real_forward_stats
     q_storage = _pack_bshd_ragged_storage(q_np, q_lengths)
     k_storage = _pack_bshd_ragged_storage(k_np, kv_lengths)
     v_storage = _pack_bshd_ragged_storage(v_np, kv_lengths)
+    rng = np.random.default_rng(9907)
+    dO_np = rng.normal(0.0, 0.25, size=(2, 2, 64, 64)).astype(_numpy_storage_dtype(dtype))
 
     stream = Stream(gpu_num=0)
     inputs_gpu = {
@@ -3215,12 +3157,13 @@ def test_attention_backward_with_ragged_offsets_reuses_linked_real_forward_stats
         "v": _host_to_gpu(v_storage, dtype, stream),
         "q_offsets": _host_to_gpu(_canonical_row_offsets(q_lengths, np.uint32), thor.DataType.uint32, stream),
         "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
+        upstream_name: _host_to_gpu(_pack_bshd_ragged_storage(dO_np, q_lengths), dtype, stream),
     }
 
     assert bwd_eq.output_shapes(inputs_gpu) == {
-        "q_grad": [2, 64, 2, 64],
-        "k_grad": [2, 64, 2, 64],
-        "v_grad": [2, 64, 2, 64],
+        "q_grad": [128, 2, 64],
+        "k_grad": [128, 2, 64],
+        "v_grad": [128, 2, 64],
     }
     forward_stamped, stamped = bwd_eq.stamp_forward_backward_pair(inputs_gpu, stream)
     kinds = forward_stamped._debug_stage_kinds() + stamped._debug_stage_kinds()
@@ -3850,6 +3793,83 @@ def test_attention_backward_reuses_linked_real_forward_stats_when_forward_output
     _assert_close(
         _copy_to_host(got["v_grad"], dtype, stream), _cast_reference_to_storage_dtype(expected_dv, dtype), dtype)
 
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize(
+    "bias_shape",
+    [
+        pytest.param((2, 4, 1, 1), id="bias_b_h_1_1"),
+        pytest.param((2, 4, 6, 1), id="bias_b_h_sq_1"),
+        pytest.param((1, 4, 1, 1), id="bias_1_h_1_1"),
+        pytest.param((1, 1, 1, 1), id="bias_1_1_1_1"),
+    ],
+)
+def test_attention_bias_constant_along_keys_is_dropped_forward_and_backward(bias_shape):
+    # A bias whose last (key) extent is one adds one value to every score of a softmax row: the attention is the
+    # unbiased one, and the bias's gradient is exactly zero. Thor drops such a bias. (cuDNN, given a [B, H, 1, 1] bias,
+    # answers wrongly: thor_cudnn_bias_broadcast_repro.)
+    dtype = thor.DataType.fp16
+    scale = 0.8 / math.sqrt(64.0)
+
+    q = ex.input("q")
+    k = ex.input("k")
+    v = ex.input("v")
+    bias = ex.input("bias")
+    attn = ex.scaled_dot_product_attention(
+        q,
+        k,
+        v,
+        bias=bias,
+        attention_scale=scale,
+        output_dtype=dtype,
+        compute_dtype=thor.DataType.fp32,
+    )
+    forward_eq = ex.compile(attn, device_num=0)
+    loss = ex.reduce_sum(attn * attn, axis=[0, 1, 2, 3], squeeze=False)
+    fwd_eq = ex.compile(loss, device_num=0)
+    bwd_eq = fwd_eq.compile_backward(["q", "k", "v", "bias"])
+
+    q_np, k_np, v_np = _attention_inputs(
+        batch=2, query_heads=4, kv_heads=4, query_len=6, kv_len=9, qk_dim=64, v_dim=64, dtype=dtype)
+    rng = np.random.default_rng(31337 + sum((i + 1) * size for i, size in enumerate(bias_shape)))
+    # Large, so a bias that is read wrongly shows.
+    bias_np = rng.normal(0.0, 2.0, size=bias_shape).astype(np.float32)
+    expected_attn = _attention_reference(q_np, k_np, v_np, scale=scale)
+    np.testing.assert_allclose(_attention_reference(q_np, k_np, v_np, scale=scale, bias=bias_np), expected_attn, atol=1e-5)
+    expected_dq, expected_dk, expected_dv = _attention_backward_reference(
+        q_np, k_np, v_np, np.float32(2.0) * expected_attn, scale=scale)
+
+    stream = Stream(gpu_num=0)
+    inputs_gpu = {
+        "q": _host_to_gpu(q_np, dtype, stream),
+        "k": _host_to_gpu(k_np, dtype, stream),
+        "v": _host_to_gpu(v_np, dtype, stream),
+        "bias": _host_to_gpu(bias_np, thor.DataType.fp32, stream),
+    }
+
+    forward_only = forward_eq.stamp(inputs_gpu, stream)
+    forward_only.run()
+    _assert_close(
+        _copy_to_host(forward_only.output(), dtype, stream), _cast_reference_to_storage_dtype(expected_attn, dtype), dtype)
+
+    forward_stamped, stamped = bwd_eq.stamp_forward_backward_pair(inputs_gpu, stream)
+    kinds = forward_stamped._debug_stage_kinds() + stamped._debug_stage_kinds()
+    assert kinds.count("Attention") == 1
+    assert kinds.count("AttentionBackward") == 1
+
+    forward_stamped.run()
+    stamped.run()
+    got = stamped.outputs()
+    _assert_close(
+        _copy_to_host(got["q_grad"], dtype, stream), _cast_reference_to_storage_dtype(expected_dq, dtype), dtype)
+    _assert_close(
+        _copy_to_host(got["k_grad"], dtype, stream), _cast_reference_to_storage_dtype(expected_dk, dtype), dtype)
+    _assert_close(
+        _copy_to_host(got["v_grad"], dtype, stream), _cast_reference_to_storage_dtype(expected_dv, dtype), dtype)
+    assert list(got["bias_grad"].dimensions) == list(bias_shape)
+    bias_grad = _copy_to_host(got["bias_grad"], got["bias_grad"].dtype, stream)
+    assert np.all(bias_grad == 0.0)
 
 def _rope_reference(
     x: np.ndarray,
@@ -4622,20 +4642,24 @@ def test_attention_compile_backward_ragged_offsets_with_full_dense_additive_bias
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
 
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
         bias=bias,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=64,
+        kv_len=64,
+        query_heads=2,
+        kv_heads=2,
+        qk_dim=64,
+        v_dim=64,
+        values_dtype=thor.DataType.fp16,
     )
     fwd_eq = ex.compile(out, device_num=0)
 
@@ -4692,20 +4716,25 @@ def test_attention_experimental_cudnn_ragged_additive_bias_backward_surface(
     bias = ex.input("bias")
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
         bias=bias,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=batch,
+        query_len=query_len,
+        kv_len=kv_len,
+        query_heads=query_heads,
+        kv_heads=kv_heads,
+        qk_dim=qk_dim,
+        v_dim=v_dim,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     fwd_eq = ex.compile(out, device_num=0)
 
@@ -5328,107 +5357,6 @@ def test_attention_experimental_cudnn_alibi_nonstandard_mask_support_surface(
 
 
 @pytest.mark.cuda
-def test_attention_experimental_cudnn_ragged_paged_kv_forward_support_surface(monkeypatch):
-    _enable_experimental_cudnn_attention_surface_probe_or_skip(monkeypatch)
-
-    dtype = thor.DataType.fp16
-    batch = 2
-    query_heads = 2
-    kv_heads = 2
-    query_len = 1
-    kv_len = 8
-    block_size = 4
-    qk_dim = 16
-    v_dim = 16
-    scale = 0.57 / math.sqrt(float(qk_dim))
-
-    q = ex.input("q")
-    k = ex.input("k")
-    v = ex.input("v")
-    q_offsets = ex.input("q_offsets")
-    kv_offsets = ex.input("kv_offsets")
-    page_table_k = ex.input("page_table_k")
-    page_table_v = ex.input("page_table_v")
-
-    try:
-        eq = ex.compile(
-            ex.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                q_ragged_offsets=q_offsets,
-                kv_ragged_offsets=kv_offsets,
-                page_table_k=page_table_k,
-                page_table_v=page_table_v,
-                paged_kv_max_sequence_length=kv_len,
-                q_layout=AttentionTensorLayout.bshd,
-                k_layout=AttentionTensorLayout.bshd,
-                v_layout=AttentionTensorLayout.bshd,
-                o_layout=AttentionTensorLayout.bshd,
-                attention_scale=scale,
-                output_dtype=dtype,
-                compute_dtype=thor.DataType.fp32,
-            ),
-            device_num=0,
-        )
-    except RuntimeError as exc:
-        pytest.xfail(f"Thor rejected ragged+paged-KV forward probe during expression construction: {exc}")
-
-    q_np, k_ref, v_ref = _attention_inputs(
-        batch=batch,
-        query_heads=query_heads,
-        kv_heads=kv_heads,
-        query_len=query_len,
-        kv_len=kv_len,
-        qk_dim=qk_dim,
-        v_dim=v_dim,
-        dtype=dtype,
-    )
-    q_lengths = np.asarray([1, 1], dtype=np.int32)
-    kv_lengths = np.asarray([8, 5], dtype=np.int32)
-    page_table = _page_table(batch, kv_len, block_size)
-    # The existing paged-KV helpers return semantic BHSD storage [pages,H,block,D].  The ragged path requires BSHD
-    # physical layouts, so transpose the page containers into Thor-side [pages,block,H,D] storage for this probe.
-    k_container_bshd = np.ascontiguousarray(
-        _paged_kv_container_from_page_table(k_ref, block_size, page_table).transpose(0, 2, 1, 3))
-    v_container_bshd = np.ascontiguousarray(
-        _paged_kv_container_from_page_table(v_ref, block_size, page_table).transpose(0, 2, 1, 3))
-    q_storage = _pack_bshd_ragged_storage(q_np, q_lengths)
-    expected = _attention_reference(q_np, k_ref, v_ref, scale=scale, q_seq_len=q_lengths, kv_seq_len=kv_lengths)
-
-    stream = Stream(gpu_num=0)
-    inputs_gpu = {
-        "q": _host_to_gpu(q_storage, dtype, stream),
-        "k": _host_to_gpu(k_container_bshd, dtype, stream),
-        "v": _host_to_gpu(v_container_bshd, dtype, stream),
-        "q_offsets": _host_to_gpu(_canonical_row_offsets(q_lengths, np.uint32), thor.DataType.uint32, stream),
-        # If cuDNN eventually supports this combination, both row partitions remain canonical token offsets while
-        # the page tables identify physical K/V blocks.
-        "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
-        "page_table_k": _host_to_gpu(page_table, thor.DataType.int32, stream),
-        "page_table_v": _host_to_gpu(page_table, thor.DataType.int32, stream),
-    }
-
-    try:
-        output_shape = eq.output_shape(inputs_gpu)
-        stage_kinds = eq._debug_stage_kinds(inputs_gpu)
-        stamped = eq.stamp(inputs_gpu, stream)
-        stamped.run()
-        got_storage = _copy_to_host(stamped.output(), dtype, stream)
-    except RuntimeError as exc:
-        pytest.xfail(f"cuDNN rejected ragged+paged-KV forward support-surface probe: {exc}")
-
-    print(
-        "SUPPORTED cuDNN ragged+paged-KV forward attention surface: "
-        f"output_shape={output_shape}, stage_kinds={stage_kinds}")
-    got_valid = _packed_bshd_ragged_valid_values(got_storage, q_lengths).astype(np.float32)
-    expected_valid = _packed_bshd_ragged_valid_values(
-        _pack_bshd_ragged_storage(_cast_reference_to_storage_dtype(expected, dtype), q_lengths),
-        q_lengths).astype(np.float32)
-    np.testing.assert_allclose(got_valid, expected_valid, rtol=8e-2, atol=8e-2)
-
-
-@pytest.mark.cuda
 @pytest.mark.parametrize(
     "mask_kind,diagonal_left_bound,diagonal_right_bound",
     [
@@ -5917,20 +5845,25 @@ def test_attention_forward_ragged_gqa_cross_attention_with_broadcast_additive_bi
     q_offsets = ex.input("q_offsets")
     kv_offsets = ex.input("kv_offsets")
     scale = 0.51 / math.sqrt(16.0)
-    out = ex.scaled_dot_product_attention(
+    out = _ragged_attention(
         q,
         k,
         v,
         bias=bias,
-        q_ragged_offsets=q_offsets,
-        kv_ragged_offsets=kv_offsets,
-        q_layout=AttentionTensorLayout.bshd,
-        k_layout=AttentionTensorLayout.bshd,
-        v_layout=AttentionTensorLayout.bshd,
-        o_layout=AttentionTensorLayout.bshd,
+        q_offsets=q_offsets,
+        kv_offsets=kv_offsets,
         attention_scale=scale,
         output_dtype=dtype,
         compute_dtype=thor.DataType.fp32,
+        batch=2,
+        query_len=5,
+        kv_len=6,
+        query_heads=4,
+        kv_heads=2,
+        qk_dim=16,
+        v_dim=16,
+        values_dtype=dtype,
+        kv_offsets_dtype=thor.DataType.uint64,
     )
     eq = ex.compile(out, device_num=0)
 
@@ -5974,7 +5907,7 @@ def test_attention_forward_ragged_gqa_cross_attention_with_broadcast_additive_bi
         "kv_offsets": _host_to_gpu(_canonical_row_offsets(kv_lengths, np.uint64), thor.DataType.uint64, stream),
     }
 
-    assert eq.output_shape(inputs_gpu) == [2, 5, 4, 16]
+    assert eq.output_shape(inputs_gpu) == [10, 4, 16]
     assert eq._debug_stage_kinds(inputs_gpu) == ["Attention"]
     stamped = eq.stamp(inputs_gpu, stream)
     stamped.run()

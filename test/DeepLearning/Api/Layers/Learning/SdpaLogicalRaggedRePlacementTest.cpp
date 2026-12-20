@@ -91,12 +91,11 @@ void expectNeutral(const json& arch) {
         EXPECT_EQ(layer.at("version"), "1.0.0");
         EXPECT_FALSE(layer.contains("batch_size"));
         EXPECT_FALSE(layer.contains("max_total_values"));
-        for (const char* key : {"query_ragged_input", "key_ragged_input", "value_ragged_input"}) {
-            if (!layer.contains(key)) continue;
-            EXPECT_FALSE(layer.at(key).contains("geometry_mode"));
-            EXPECT_EQ(layer.at(key).at("offsets").at("dimensions"), json::array({1}));
-            EXPECT_FALSE(layer.at(key).contains("batch_size"));
-            EXPECT_FALSE(layer.at(key).contains("max_total_values"));
+        // Each tensor once; each distinct row partition once, as its token's record.
+        for (const char* key : {"query_ragged_input", "key_ragged_input", "value_ragged_input"})
+            EXPECT_FALSE(layer.contains(key)) << key;
+        if (layer.at("use_ragged").get<bool>()) {
+            for (const json& token : layer.at("row_partitions")) EXPECT_EQ(token.at("dimensions"), json::array({1}));
         }
     }
     EXPECT_EQ(sdpaCount, 1u);

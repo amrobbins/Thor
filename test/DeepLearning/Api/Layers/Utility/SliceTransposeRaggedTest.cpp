@@ -96,15 +96,13 @@ Batch makeSliceTransposeBatch(const std::string& inputName,
     return batch;
 }
 
-void expectCanonicalRaggedReference(const nlohmann::json& raggedJson, uint64_t maxValuesPerRow) {
-    EXPECT_EQ(raggedJson.at("layer_ragged_reference_version").get<std::string>(), "1.0.0");
-    EXPECT_FALSE(raggedJson.contains("geometry_mode"));
-    EXPECT_EQ(raggedJson.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
-    EXPECT_FALSE(raggedJson.contains("batch_size"));
-    EXPECT_FALSE(raggedJson.contains("max_total_values"));
-    EXPECT_EQ(raggedJson.at("values").at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
-    EXPECT_EQ(raggedJson.at("offsets").at("dimensions").get<std::vector<uint64_t>>(),
-              (std::vector<uint64_t>{1}));
+// A ragged one-in/one-out layer's record: each tensor once, M its values' leading extent, and one row partition.
+void expectOneRowPartitionRecord(const nlohmann::json& layerJson, uint64_t maxValuesPerRow) {
+    EXPECT_FALSE(layerJson.contains("ragged_feature_input"));
+    EXPECT_FALSE(layerJson.contains("ragged_feature_output"));
+    EXPECT_EQ(layerJson.at("feature_input").at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
+    EXPECT_EQ(layerJson.at("feature_output").at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
+    EXPECT_EQ(layerJson.at("row_partition").at("dimensions").get<std::vector<uint64_t>>(), (std::vector<uint64_t>{1}));
 }
 
 void expectPreservedPartition(const Api::RaggedTensor& tensor, uint64_t partitionTokenOriginalId) {
@@ -237,18 +235,16 @@ TEST(UtilityApiLayers, LogicalSliceTransposeChainSaveLoadReplacesPlacementGeomet
         for (const nlohmann::json* layerJson : {&sliceJson, &transposeJson}) {
             EXPECT_EQ(layerJson->at("version").get<std::string>(), "1.0.0");
             ASSERT_TRUE(layerJson->at("use_ragged").get<bool>());
-            expectCanonicalRaggedReference(layerJson->at("ragged_feature_input"), maxValuesPerRow);
-            expectCanonicalRaggedReference(layerJson->at("ragged_feature_output"), maxValuesPerRow);
-            EXPECT_EQ(layerJson->at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(),
-                      layerJson->at("ragged_feature_output").at("offsets").at("id").get<uint64_t>());
+            expectOneRowPartitionRecord(*layerJson, maxValuesPerRow);
         }
+        EXPECT_EQ(sliceJson.at("row_partition"), transposeJson.at("row_partition"));
         EXPECT_EQ(sliceJson.at("axis").get<uint64_t>(), 1U);
         EXPECT_EQ(sliceJson.at("start").get<int64_t>(), 1);
         EXPECT_EQ(sliceJson.at("length").get<uint64_t>(), 3U);
-        EXPECT_EQ(sliceJson.at("ragged_feature_output").at("values").at("dimensions").get<std::vector<uint64_t>>(),
+        EXPECT_EQ(sliceJson.at("feature_output").at("dimensions").get<std::vector<uint64_t>>(),
                   (std::vector<uint64_t>{4, 2, 3}));
         EXPECT_TRUE(transposeJson.at("epilogue").is_null());
-        EXPECT_EQ(transposeJson.at("ragged_feature_output").at("values").at("dimensions").get<std::vector<uint64_t>>(),
+        EXPECT_EQ(transposeJson.at("feature_output").at("dimensions").get<std::vector<uint64_t>>(),
                   (std::vector<uint64_t>{4, 3, 2}));
 
         network.save(archive.string(), true);

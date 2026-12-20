@@ -387,12 +387,9 @@ TEST(ConnectedLogicalRaggedLayerNormTraining, GraphUsesOneCanonicalPartitionWith
     EXPECT_TRUE(stack.raw.getRaggedRawLoss().sharesPartitionWith(stack.tokens));
     const auto artifact = stack.norm.architectureJson();
     EXPECT_EQ(artifact.at("version"), "1.0.0");
-    for (const char* key : {"ragged_inputs", "ragged_outputs"}) {
-        const auto& desc = artifact.at(key).at(0);
-        EXPECT_FALSE(desc.contains("geometry_mode"));
-        EXPECT_FALSE(desc.contains("batch_size"));
-        EXPECT_FALSE(desc.contains("max_total_values"));
-    }
+    EXPECT_FALSE(artifact.contains("ragged_inputs"));
+    EXPECT_FALSE(artifact.contains("ragged_outputs"));
+    EXPECT_EQ(artifact.at("row_partition"), stack.tokens.getRowPartitionToken().architectureJson());
     for (uint32_t b : {2U, 7U}) {
         EXPECT_EQ(output->getDescriptorForPlacement(b).getMaxTotalValues(), b * kMaxValuesPerRow);
         EXPECT_EQ(stack.raw.getRaggedRawLoss().getDescriptorForPlacement(b).getMaxTotalValues(), b * kMaxValuesPerRow);

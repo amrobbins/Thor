@@ -4,11 +4,15 @@
 // CudaSourceEmitterInternal.h.
 #include "Utilities/Expression/CudaSourceEmitter.h"
 #include "Utilities/Expression/CudaSourceEmitterInternal.h"
+#include "Utilities/Expression/RopeFrequencies.h"
 #include <optional>
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/DropOutMask.h"
+#include "Utilities/Expression/ExprTraversal.h"
+#include "Utilities/Expression/StageBuilders.h"
 #include "Utilities/Expression/StochasticRound.h"
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/TensorOperations/Ragged/RowPartitionDTypePolicy.h"
 
 #include <algorithm>
@@ -17,6 +21,7 @@
 #include <cctype>
 #include <functional>
 #include <iomanip>
+#include <set>
 #include <limits>
 #include <numeric>
 #include <sstream>
@@ -309,6 +314,7 @@ static std::string toFloatExpr(const std::string& expr, DataType src_dtype) { re
 static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataType compute_dtype) {
     const std::string x_f = toFloatExpr(x, compute_dtype);
 
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::CAST:
         case ExprOp::BROADCAST_TO:
@@ -367,7 +373,7 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
         case ExprOp::LGAMMA:
             return castScalarExpr("lgammaf(" + x_f + ")", DataType::FP32, compute_dtype);
         case ExprOp::DIGAMMA:
-            return castScalarExpr("thor_digammaf(" + x_f + ")", DataType::FP32, compute_dtype);
+            return castScalarExpr("thor::math::digamma(" + x_f + ")", DataType::FP32, compute_dtype);
 
         case ExprOp::EXP:
             return castScalarExpr("expf(" + x_f + ")", DataType::FP32, compute_dtype);
@@ -405,19 +411,28 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
             if (compute_dtype == DataType::FP32) {
                 return "tanhf(" + x + ")";
             }
-            if (compute_dtype == DataType::FP16) {
-                return "htanh(" + x + ")";
-            }
+            // In FP32 and rounded once, as every other transcendental here (FP16's htanh is a half-precision approximation).
             return castScalarExpr("tanhf(" + x_f + ")", DataType::FP32, compute_dtype);
         }
-        case ExprOp::NORMCDF: {
+        case ExprOp::SIGMOID: {
+            // Thor's logistic (thor/Math.h): in FP32 and rounded once, as every transcendental here.
             if (compute_dtype == DataType::FP32) {
-                return "normcdff(" + x + ")";
+                return "thor::math::sigmoid(" + x + ")";
             }
             if (compute_dtype == DataType::FP16) {
-                return "thor::rounding::toFp16(normcdff(float(" + x + ")))";
+                return "thor::rounding::toFp16(thor::math::sigmoid(float(" + x + ")))";
             }
-            return castScalarExpr("normcdff(" + x_f + ")", DataType::FP32, compute_dtype);
+            return castScalarExpr("thor::math::sigmoid(" + x_f + ")", DataType::FP32, compute_dtype);
+        }
+        case ExprOp::NORMCDF: {
+            // Thor's Phi (thor/Math.h), not CUDA's normcdff.
+            if (compute_dtype == DataType::FP32) {
+                return "thor::math::normcdf(" + x + ")";
+            }
+            if (compute_dtype == DataType::FP16) {
+                return "thor::rounding::toFp16(thor::math::normcdf(float(" + x + ")))";
+            }
+            return castScalarExpr("thor::math::normcdf(" + x_f + ")", DataType::FP32, compute_dtype);
         }
         case ExprOp::LOGICAL_NOT:
             if (compute_dtype == DataType::BOOLEAN) {
@@ -431,15 +446,109 @@ static std::string emitUnaryComputeExpr(ExprOp op, const std::string& x, DataTyp
         case ExprOp::SQUEEZE:
             return x;
 
-        default:
+        case ExprOp::INPUT:
+        case ExprOp::RUNTIME_SCALAR:
+        case ExprOp::TENSOR_RUNTIME_SCALAR:
+        case ExprOp::SCALAR_FP:
+        case ExprOp::ADD:
+        case ExprOp::SUB:
+        case ExprOp::MUL:
+        case ExprOp::DIV:
+        case ExprOp::POW:
+        case ExprOp::EQUAL:
+        case ExprOp::NOT_EQUAL:
+        case ExprOp::LESS:
+        case ExprOp::LESS_EQUAL:
+        case ExprOp::GREATER:
+        case ExprOp::GREATER_EQUAL:
+        case ExprOp::LOGICAL_AND:
+        case ExprOp::LOGICAL_OR:
+        case ExprOp::WHERE:
+        case ExprOp::ROPE:
+        case ExprOp::SOFTMAX:
+        case ExprOp::FILL:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::TRANSPOSE:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::MIN:
+        case ExprOp::MAX:
+        case ExprOp::MIN_GRAD_LEFT:
+        case ExprOp::MIN_GRAD_RIGHT:
+        case ExprOp::MAX_GRAD_LEFT:
+        case ExprOp::MAX_GRAD_RIGHT:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::RAGGED_VALUEWISE_EXTENT:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::STOCHASTIC_ROUND_BF16:
+        case ExprOp::STOCHASTIC_ROUND_FP16:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
+        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DROPOUT:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             throw runtime_error("Unsupported unary op in fused stage emitter.");
     }
+    throwExprOpOutsideEnum(op, "emitUnaryComputeExpr");
 }
 
 static std::string emitBinaryComputeExpr(ExprOp op, const std::string& a, const std::string& b, DataType compute_dtype) {
     const std::string a_f = toFloatExpr(a, compute_dtype);
     const std::string b_f = toFloatExpr(b, compute_dtype);
 
+    // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
     switch (op) {
         case ExprOp::ADD:
             if (compute_dtype == DataType::FP32 || compute_dtype == DataType::FP16 || compute_dtype == DataType::BF16) {
@@ -525,9 +634,129 @@ static std::string emitBinaryComputeExpr(ExprOp op, const std::string& a, const 
                                   DataType::FP32,
                                   compute_dtype);
 
-        default:
+        case ExprOp::INPUT:
+        case ExprOp::RUNTIME_SCALAR:
+        case ExprOp::TENSOR_RUNTIME_SCALAR:
+        case ExprOp::SCALAR_FP:
+        case ExprOp::LOGICAL_NOT:
+        case ExprOp::CAST:
+        case ExprOp::WHERE:
+        case ExprOp::NEG:
+        case ExprOp::ABS:
+        case ExprOp::CEIL:
+        case ExprOp::FLOOR:
+        case ExprOp::ROUND:
+        case ExprOp::TRUNC:
+        case ExprOp::SIN:
+        case ExprOp::COS:
+        case ExprOp::TAN:
+        case ExprOp::ASIN:
+        case ExprOp::ACOS:
+        case ExprOp::ATAN:
+        case ExprOp::SINH:
+        case ExprOp::COSH:
+        case ExprOp::ASINH:
+        case ExprOp::ACOSH:
+        case ExprOp::ATANH:
+        case ExprOp::ERF:
+        case ExprOp::ERFC:
+        case ExprOp::ERFCX:
+        case ExprOp::ERFINV:
+        case ExprOp::ERFCINV:
+        case ExprOp::TGAMMA:
+        case ExprOp::LGAMMA:
+        case ExprOp::DIGAMMA:
+        case ExprOp::EXP:
+        case ExprOp::EXPM1:
+        case ExprOp::EXP2:
+        case ExprOp::EXP10:
+        case ExprOp::LN:
+        case ExprOp::LOG1P:
+        case ExprOp::LOG2:
+        case ExprOp::LOG10:
+        case ExprOp::SQRT:
+        case ExprOp::TANH:
+        case ExprOp::NORMCDF:
+        case ExprOp::SIGMOID:
+        case ExprOp::ROPE:
+        case ExprOp::SOFTMAX:
+        case ExprOp::FILL:
+        case ExprOp::RESHAPE:
+        case ExprOp::STRIDED_VIEW:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::SQUEEZE:
+        case ExprOp::TRANSPOSE:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::MATMUL:
+        case ExprOp::GEMM:
+        case ExprOp::CONV2D:
+        case ExprOp::CONV2D_BACKWARD_DATA:
+        case ExprOp::CONV2D_BACKWARD_FILTER:
+        case ExprOp::CONV3D:
+        case ExprOp::CONV3D_BACKWARD_DATA:
+        case ExprOp::CONV3D_BACKWARD_FILTER:
+        case ExprOp::REDUCE_SUM:
+        case ExprOp::REDUCE_PROD:
+        case ExprOp::REDUCE_MIN:
+        case ExprOp::REDUCE_MAX:
+        case ExprOp::REDUCE_ARGMIN:
+        case ExprOp::REDUCE_ARGMAX:
+        case ExprOp::REDUCE_MIN_BACKWARD:
+        case ExprOp::REDUCE_MAX_BACKWARD:
+        case ExprOp::SCAN_MIN_BACKWARD:
+        case ExprOp::SCAN_MAX_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
+        case ExprOp::REDUCE_AVG:
+        case ExprOp::REDUCE_NORM1:
+        case ExprOp::REDUCE_NORM2:
+        case ExprOp::SCAN:
+        case ExprOp::RMSNORM:
+        case ExprOp::LAYERNORM:
+        case ExprOp::RMSNORM_BACKWARD_X:
+        case ExprOp::RMSNORM_BACKWARD_SCALE:
+        case ExprOp::ATTENTION:
+        case ExprOp::ATTENTION_BACKWARD_Q:
+        case ExprOp::ATTENTION_BACKWARD_K:
+        case ExprOp::ATTENTION_BACKWARD_V:
+        case ExprOp::ATTENTION_BACKWARD_BIAS:
+        case ExprOp::EMBEDDING_LOOKUP:
+        case ExprOp::CUDA_KERNEL_OUTPUT:
+        case ExprOp::SEGMENTED_SCAN:
+        case ExprOp::SEGMENTED_REDUCE_SUM:
+        case ExprOp::SEGMENTED_REDUCE_MIN:
+        case ExprOp::SEGMENTED_REDUCE_MAX:
+        case ExprOp::RAGGED_VALUEWISE_EXTENT:
+        case ExprOp::SEGMENTED_REDUCE_MEAN:
+        case ExprOp::SEGMENTED_BROADCAST:
+        case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
+        case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
+        case ExprOp::BROADCAST_TO:
+        case ExprOp::REDUCE_SUM_SQUARES:
+        case ExprOp::RAGGED_SOFTMAX_BACKWARD:
+        case ExprOp::LAYERNORM_BACKWARD_X:
+        case ExprOp::LAYERNORM_BACKWARD_SCALE:
+        case ExprOp::LAYERNORM_BACKWARD_BIAS:
+        case ExprOp::DIRECT_CONV1D:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_X:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+        case ExprOp::DROPOUT:
+        case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
+        case ExprOp::DIRECT_CONVND:
+        case ExprOp::DIRECT_CONVND_BACKWARD_X:
+        case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+        case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             throw runtime_error("Unsupported binary op in fused stage emitter.");
     }
+    throwExprOpOutsideEnum(op, "emitBinaryComputeExpr");
+}
+
+std::string emitFp32UnaryComputeExpr(ExprOp op, const std::string& x) { return emitUnaryComputeExpr(op, x, DataType::FP32); }
+
+std::string emitFp32BinaryComputeExpr(ExprOp op, const std::string& a, const std::string& b) {
+    return emitBinaryComputeExpr(op, a, b, DataType::FP32);
 }
 
 static std::string emitWhereComputeExpr(const std::string& cond, const std::string& true_value, const std::string& false_value) {
@@ -560,57 +789,84 @@ static std::optional<std::string> emitIndexAwareScalarElementwiseExpr(const Expr
     return std::nullopt;
 }
 
-bool tryGetEmitterConstantValue(const PhysicalExpression& expr, uint32_t node_idx, double& value) {
+// The value v takes when held in dtype, by Thor's rounding rules (Rounding.h: through FP32, round to nearest even, FP8
+// satfinite), or nullopt for a dtype constant folding does not go through (integers, booleans, FP64): such a node is left
+// to the device, whose casts and integer arithmetic are not real arithmetic.
+static std::optional<double> constantHeldIn(DataType dtype, double v) {
+    switch (dtype) {
+        case DataType::FP32:
+            return static_cast<double>(thor::rounding::toFp32(v));
+        case DataType::FP16:
+            return static_cast<double>(__half2float(thor::rounding::toFp16(v)));
+        case DataType::BF16:
+            return static_cast<double>(__bfloat162float(thor::rounding::toBf16(v)));
+        case DataType::FP8_E4M3:
+            return static_cast<double>(static_cast<float>(thor::rounding::toE4m3(v)));
+        case DataType::FP8_E5M2:
+            return static_cast<double>(static_cast<float>(thor::rounding::toE5m2(v)));
+        default:
+            return std::nullopt;
+    }
+}
+
+// A constant subexpression's value as the device would compute it: a leaf constant is its literal held in its output
+// dtype; an op rounds each operand to its compute dtype, computes, and holds the result in its compute dtype (the dtype
+// a non-leaf value is emitted in, emittedScalarNodeValueDType). For + - * / of operands of at most 24 significand bits,
+// computing in double and rounding once to the target gives the correctly rounded result, so this is the device's value
+// to the bit (round to nearest; a fold has no stochastic rounding). Before, folding computed in double regardless of
+// dtypes: fill(0.1, BF16) + fill(0.2, BF16) folded to 0.3 where the device computes 0.30029296875, and an INT32 fill of
+// 2.7 reached an FP32 consumer as 2.7.
+static std::optional<double> foldEmitterConstant(const PhysicalExpression& expr, uint32_t node_idx) {
     if (node_idx >= expr.nodes.size()) {
         throw runtime_error("Node index out of range in constant emitter query.");
     }
-
     const ExprNode& n = expr.nodes[node_idx];
+    const std::optional<DataType> held = Expression::isLeafOp(n.op) ? n.output_dtype : n.compute_dtype;
+    if (!held.has_value()) {
+        return std::nullopt;
+    }
+    const auto operand = [&](uint32_t child) -> std::optional<double> {
+        const std::optional<double> value = foldEmitterConstant(expr, child);
+        return value.has_value() ? constantHeldIn(held.value(), value.value()) : std::nullopt;
+    };
     switch (n.op) {
         case ExprOp::SCALAR_FP:
         case ExprOp::FILL:
-            value = n.scalar_fp;
-            return true;
+            return constantHeldIn(held.value(), n.scalar_fp);
         case ExprOp::RESHAPE:
         case ExprOp::STRIDED_VIEW:
         case ExprOp::UNSQUEEZE:
         case ExprOp::SQUEEZE:
-            return tryGetEmitterConstantValue(expr, n.lhs, value);
-        case ExprOp::NEG:
-            if (tryGetEmitterConstantValue(expr, n.lhs, value)) {
-                value = -value;
-                return true;
-            }
-            return false;
+            return operand(n.lhs);
+        case ExprOp::NEG: {
+            const std::optional<double> value = operand(n.lhs);
+            return value.has_value() ? constantHeldIn(held.value(), -value.value()) : std::nullopt;
+        }
         case ExprOp::ADD:
         case ExprOp::SUB:
         case ExprOp::MUL:
         case ExprOp::DIV: {
-            double lhs = 0.0;
-            double rhs = 0.0;
-            if (!tryGetEmitterConstantValue(expr, n.lhs, lhs) || !tryGetEmitterConstantValue(expr, n.rhs, rhs)) {
-                return false;
+            const std::optional<double> lhs = operand(n.lhs);
+            const std::optional<double> rhs = lhs.has_value() ? operand(n.rhs) : std::nullopt;
+            if (!rhs.has_value()) {
+                return std::nullopt;
             }
-            switch (n.op) {
-                case ExprOp::ADD:
-                    value = lhs + rhs;
-                    return true;
-                case ExprOp::SUB:
-                    value = lhs - rhs;
-                    return true;
-                case ExprOp::MUL:
-                    value = lhs * rhs;
-                    return true;
-                case ExprOp::DIV:
-                    value = lhs / rhs;
-                    return true;
-                default:
-                    return false;
-            }
+            const double l = lhs.value();
+            const double r = rhs.value();
+            const double exact = n.op == ExprOp::ADD ? l + r : n.op == ExprOp::SUB ? l - r : n.op == ExprOp::MUL ? l * r : l / r;
+            return constantHeldIn(held.value(), exact);
         }
         default:
-            return false;
+            return std::nullopt;
     }
+}
+
+bool tryGetEmitterConstantValue(const PhysicalExpression& expr, uint32_t node_idx, double& value) {
+    const std::optional<double> folded = foldEmitterConstant(expr, node_idx);
+    if (folded.has_value()) {
+        value = folded.value();
+    }
+    return folded.has_value();
 }
 
 static bool isEmitterConstantZero(const PhysicalExpression& expr, uint32_t node_idx) {
@@ -777,24 +1033,6 @@ std::unordered_set<uint32_t> collectIndexAwareInputNodesToSkipForFlatOutput(cons
         }
     }
     return skip;
-}
-
-bool expressionHasRopeOp(const PhysicalExpression& expr) {
-    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) { return node.op == ExprOp::ROPE; });
-}
-
-bool expressionHasLogicalTransposeOp(const PhysicalExpression& expr) {
-    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) { return node.op == ExprOp::TRANSPOSE; });
-}
-
-bool expressionHasTakeAlongAxisOp(const PhysicalExpression& expr) {
-    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) { return node.op == ExprOp::TAKE_ALONG_AXIS; });
-}
-
-bool expressionHasStridedViewOp(const PhysicalExpression& expr) {
-    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) {
-        return node.op == ExprOp::STRIDED_VIEW || node.op == ExprOp::STRIDED_VIEW_BACKWARD;
-    });
 }
 
 static uint64_t productDims(const std::vector<uint64_t>& dims) {
@@ -1247,7 +1485,7 @@ static std::string emitStridedViewSourceIndex(std::ostringstream& ss,
     return source_idx;
 }
 
-std::string emitIndexMappedScalarValue(std::ostringstream& ss,
+static std::string emitIndexMappedScalarValueUncached(std::ostringstream& ss,
                                        const PhysicalExpression& expr,
                                        const SpecializedBroadcastGroup& group,
                                        uint32_t node_idx,
@@ -1256,7 +1494,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
                                        const std::string& indent,
                                        bool use_uint32_index_math,
                                        const std::string& emission_scope,
-                                       uint32_t& counter) {
+                                       PerIndexValueScope& scope) {
     if (node_idx >= expr.nodes.size() || node_idx >= group.node_dims.size()) {
         throw runtime_error("Index-mapped fused emitter node index out of range.");
     }
@@ -1267,11 +1505,11 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
     // A physical child can be evaluated from multiple index-aware roots in the
     // same generated CUDA scope (for example, sibling strided-view backward
     // scatters). Namespace temporaries by that root as well as by node/counter.
-    const std::string suffix = nextIndexMappedSuffix(node_idx, emission_scope, counter);
+    const std::string suffix = nextIndexMappedSuffix(node_idx, emission_scope, scope.counter);
     const std::string var = "t" + std::to_string(node_idx) + suffix;
 
     double folded_constant = 0.0;
-    if (n.op != ExprOp::INPUT && n.op != ExprOp::RUNTIME_SCALAR && n.op != ExprOp::TENSOR_RUNTIME_SCALAR &&
+    if (!isInputOp(n.op) &&
         tryGetEmitterConstantValue(expr, node_idx, folded_constant)) {
         ss << indent << "const " << output_type << " " << var << " = "
            << castScalarExpr(emitScalarFpLiteral(folded_constant), DataType::FP32, emitted_dtype) << ";\n";
@@ -1328,7 +1566,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
         // dependency is structural metadata; scalar value evaluation is exactly
         // the lhs value in the same logical index domain.
         const std::string value = emitIndexMappedScalarValue(
-            ss, expr, group, n.lhs, idx_expr, domain_dims, indent, use_uint32_index_math, emission_scope, counter);
+            ss, expr, group, n.lhs, idx_expr, domain_dims, indent, use_uint32_index_math, emission_scope, scope);
         return castScalarExpr(value, emittedScalarNodeValueDType(expr.nodes[n.lhs]), emitted_dtype);
     }
 
@@ -1397,7 +1635,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
                                                                    indent,
                                                                    use_uint32_index_math,
                                                                    emission_scope,
-                                                                   counter);
+                                                                   scope);
         const DataType grad_dtype = emittedScalarNodeValueDType(expr.nodes[n.lhs]);
         const std::string cast_grad = castScalarExpr(grad_value, grad_dtype, emitted_dtype);
         const std::string zero = castScalarExpr("0.0f", DataType::FP32, emitted_dtype);
@@ -1407,10 +1645,20 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
     }
 
     if (n.op == ExprOp::TRANSPOSE) {
-        const std::string source_idx = "idx" + suffix;
-        emitTransposeSourceIndexForDomain(ss, domain_dims, idx_expr, source_idx, indent, use_uint32_index_math);
+        // The caller's index collapsed to this node's own (it may be broadcast), then carried to the source: unchanged
+        // for a transpose that moves no data, swapped otherwise.
+        std::string own_idx = idx_expr;
+        if (group.node_dims[node_idx] != domain_dims) {
+            own_idx = "transpose_own_idx" + suffix;
+            emitBroadcastOffsetForDomain(ss, group.node_dims[node_idx], domain_dims, idx_expr, own_idx, indent, use_uint32_index_math);
+        }
+        std::string source_idx = own_idx;
+        if (!transposeMovesNoData(group, n)) {
+            source_idx = "idx" + suffix;
+            emitTransposeSourceIndexForDomain(ss, group.node_dims[node_idx], own_idx, source_idx, indent, use_uint32_index_math);
+        }
         const std::string value =
-            emitIndexMappedScalarValue(ss, expr, group, n.lhs, source_idx, group.node_dims[n.lhs], indent, use_uint32_index_math, emission_scope, counter);
+            emitIndexMappedScalarValue(ss, expr, group, n.lhs, source_idx, group.node_dims[n.lhs], indent, use_uint32_index_math, emission_scope, scope);
         return castScalarExpr(value, emittedScalarNodeValueDType(expr.nodes[n.lhs]), emitted_dtype);
     }
 
@@ -1448,7 +1696,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
         const auto emit_input_load = [&](const ExprNode& input_node, uint32_t input_node_idx, const std::string& storage_idx) {
             const DataType value_dtype = emittedScalarNodeValueDType(input_node);
             const std::string load_var =
-                "t" + std::to_string(input_node_idx) + nextIndexMappedSuffix(input_node_idx, emission_scope, counter);
+                "t" + std::to_string(input_node_idx) + nextIndexMappedSuffix(input_node_idx, emission_scope, scope.counter);
             ss << indent << "const " << scalarStorageType(value_dtype) << " " << load_var << " = "
                << castScalarExpr("in" + std::to_string(input_node.input_slot) + "[" + storage_idx + "]",
                                  requireNodeInputTensorDType(input_node),
@@ -1463,7 +1711,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
                 emit_input_load(indices_node, n.rhs, stridedOffsetExpr(coords, indices_strides.value(), 0, use_uint32_index_math));
         } else {
             selected_value = emitIndexMappedScalarValue(
-                ss, expr, group, n.rhs, take_idx, indices_dims, indent, use_uint32_index_math, emission_scope, counter);
+                ss, expr, group, n.rhs, take_idx, indices_dims, indent, use_uint32_index_math, emission_scope, scope);
         }
         const TakeAlongAxisGatherIndex gather = emitTakeAlongAxisGatherIndex(ss,
                                                                              selected_value,
@@ -1482,7 +1730,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
             source_storage_strides.has_value()
                 ? emit_input_load(source_node, n.lhs, source_idx)
                 : emitIndexMappedScalarValue(
-                      ss, expr, group, n.lhs, source_idx, input_dims, indent, use_uint32_index_math, emission_scope, counter);
+                      ss, expr, group, n.lhs, source_idx, input_dims, indent, use_uint32_index_math, emission_scope, scope);
         const std::string taken = "take_value" + suffix;
         ss << indent << "const " << scalarStorageType(emitted_dtype) << " " << taken << " = " << gather.in_range << " ? "
            << castScalarExpr(value, emittedScalarNodeValueDType(source_node), emitted_dtype) << " : "
@@ -1502,7 +1750,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
         const std::string source_idx =
             emitStridedViewSourceIndex(ss, n, group.node_dims[node_idx], view_idx, suffix, indent, use_uint32_index_math);
         const std::string value = emitIndexMappedScalarValue(
-            ss, expr, group, n.lhs, source_idx, group.node_dims[n.lhs], indent, use_uint32_index_math, emission_scope, counter);
+            ss, expr, group, n.lhs, source_idx, group.node_dims[n.lhs], indent, use_uint32_index_math, emission_scope, scope);
         return castScalarExpr(value, emittedScalarNodeValueDType(expr.nodes[n.lhs]), emitted_dtype);
     }
 
@@ -1520,7 +1768,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
                 ss, group.node_dims[node_idx], domain_dims, idx_expr, alias_idx, indent, use_uint32_index_math);
         }
         const std::string value = emitIndexMappedScalarValue(
-            ss, expr, group, n.lhs, alias_idx, group.node_dims[n.lhs], indent, use_uint32_index_math, emission_scope, counter);
+            ss, expr, group, n.lhs, alias_idx, group.node_dims[n.lhs], indent, use_uint32_index_math, emission_scope, scope);
         return castScalarExpr(value, emittedScalarNodeValueDType(expr.nodes[n.lhs]), emitted_dtype);
     }
 
@@ -1528,7 +1776,7 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
     const std::optional<std::string> elementwise =
         emitIndexAwareScalarElementwiseExpr(n, compute_dtype, [&](uint32_t child_idx, DataType target_dtype) -> std::string {
             const std::string value = emitIndexMappedScalarValue(
-                ss, expr, group, child_idx, idx_expr, domain_dims, indent, use_uint32_index_math, emission_scope, counter);
+                ss, expr, group, child_idx, idx_expr, domain_dims, indent, use_uint32_index_math, emission_scope, scope);
             return castScalarExpr(value, emittedScalarNodeValueDType(expr.nodes[child_idx]), target_dtype);
         });
     if (!elementwise.has_value()) {
@@ -1540,39 +1788,126 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
     return var;
 }
 
-static void collectReachableLogicalTransposeNodes(const PhysicalExpression& expr,
-                                                  uint32_t node_idx,
-                                                  std::unordered_set<uint32_t>& visited,
-                                                  std::vector<uint32_t>& transpose_nodes) {
-    if (node_idx >= expr.nodes.size()) {
-        throw runtime_error("Logical-transpose frontier search node index out of range.");
+std::string emitIndexMappedScalarValue(std::ostringstream& ss,
+                                       const PhysicalExpression& expr,
+                                       const SpecializedBroadcastGroup& group,
+                                       uint32_t node_idx,
+                                       const std::string& idx_expr,
+                                       const std::vector<uint64_t>& domain_dims,
+                                       const std::string& indent,
+                                       bool use_uint32_index_math,
+                                       const std::string& emission_scope,
+                                       PerIndexValueScope& scope) {
+    if (const std::string* written = scope.find(node_idx, idx_expr, domain_dims, indent)) {
+        return *written;
     }
-    if (!visited.insert(node_idx).second) {
-        return;
-    }
-
-    const ExprNode& node = expr.nodes[node_idx];
-    if (node.op == ExprOp::TRANSPOSE) {
-        transpose_nodes.push_back(node_idx);
-    }
-    if (Expression::isLeafOp(node.op)) {
-        return;
-    }
-
-    collectReachableLogicalTransposeNodes(expr, node.lhs, visited, transpose_nodes);
-    if (Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) {
-        collectReachableLogicalTransposeNodes(expr, node.rhs, visited, transpose_nodes);
-    }
-    if (Expression::isTernaryOp(node.op)) {
-        collectReachableLogicalTransposeNodes(expr, node.aux, visited, transpose_nodes);
-    }
+    std::string value = emitIndexMappedScalarValueUncached(
+        ss, expr, group, node_idx, idx_expr, domain_dims, indent, use_uint32_index_math, emission_scope, scope);
+    scope.remember(node_idx, idx_expr, domain_dims, indent, value);
+    return value;
 }
 
-static bool subgraphContainsLogicalTranspose(const PhysicalExpression& expr, uint32_t node_idx) {
-    std::unordered_set<uint32_t> visited;
-    std::vector<uint32_t> transpose_nodes;
-    collectReachableLogicalTransposeNodes(expr, node_idx, visited, transpose_nodes);
-    return !transpose_nodes.empty();
+bool transposeMovesNoData(const SpecializedBroadcastGroup& group, const ExprNode& transpose) {
+    if (transpose.op != ExprOp::TRANSPOSE || transpose.lhs == UINT32_MAX || transpose.lhs >= group.node_dims.size()) {
+        throw runtime_error("transposeMovesNoData needs a transpose with its operand's dims.");
+    }
+    const std::vector<uint64_t>& source = group.node_dims[transpose.lhs];
+    return source.size() < 2 || source[source.size() - 1] == 1 || source[source.size() - 2] == 1;
+}
+
+// The transposes under root that move data (transposeMovesNoData: the others are aliases), as
+// collectReachableLogicalTransposeNodes walks them.
+static std::vector<uint32_t> collectDataMovingTransposes(const PhysicalExpression& expr,
+                                                         const SpecializedBroadcastGroup& group,
+                                                         uint32_t root_idx) {
+    std::vector<uint32_t> moving;
+    for (uint32_t transpose_idx : collectReachableLogicalTransposeNodes(expr, root_idx)) {
+        if (!transposeMovesNoData(group, expr.nodes[transpose_idx])) {
+            moving.push_back(transpose_idx);
+        }
+    }
+    return moving;
+}
+
+bool stageHasDataMovingTranspose(const CompiledExecutionStage& stage, const std::vector<SpecializedBroadcastGroup>& groups) {
+    for (const SpecializedBroadcastGroup& group : groups) {
+        if (group.node_dims.size() != stage.expr.nodes.size()) {
+            // Without the nodes' dims every transpose is taken to move data.
+            if (expressionHasAnyOp(stage.expr, {ExprOp::TRANSPOSE})) {
+                return true;
+            }
+            continue;
+        }
+        for (uint32_t node_idx = 0; node_idx < stage.expr.nodes.size(); ++node_idx) {
+            const ExprNode& node = stage.expr.nodes[node_idx];
+            if (node.op == ExprOp::TRANSPOSE && !group.node_dims[node_idx].empty() && !transposeMovesNoData(group, node)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static std::vector<uint64_t> withoutLeadingOnes(const std::vector<uint64_t>& dims) {
+    size_t first = 0;
+    while (first < dims.size() && dims[first] == 1) {
+        ++first;
+    }
+    return {dims.begin() + static_cast<std::ptrdiff_t>(first), dims.end()};
+}
+
+// Whether every path from node_idx down to the frontier keeps the output's index: the consumer emitter reads a
+// frontier's tile value at the tile's own (batch, row, column), which is the output element's index collapsed onto the
+// frontier's dims. Elementwise ops pass the index on unchanged, and so does a reshape, squeeze or unsqueeze that only
+// adds or drops leading size-1 axes. When the frontier has as many elements as the output (spans_output), nothing on
+// the way broadcasts, and every reshape keeps the row-major index. Any other op on the way (another index map) would
+// change it. `preserved` is whether the path so far keeps it; visited holds (node, preserved) pairs already walked.
+static bool frontierReachedWithOutputIndex(const PhysicalExpression& expr,
+                                           const SpecializedBroadcastGroup& group,
+                                           uint32_t node_idx,
+                                           uint32_t frontier_idx,
+                                           bool spans_output,
+                                           bool preserved,
+                                           std::set<std::pair<uint32_t, bool>>& visited) {
+    if (node_idx == UINT32_MAX || node_idx >= expr.nodes.size() || !visited.insert({node_idx, preserved}).second) {
+        return true;
+    }
+    if (node_idx == frontier_idx) {
+        return preserved;
+    }
+    const ExprNode& node = expr.nodes[node_idx];
+    if (node.op == ExprOp::TRANSPOSE && !transposeMovesNoData(group, node)) {
+        return true;  // another frontier: its source is read in its own domain
+    }
+    if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
+        return true;
+    }
+    bool child_preserved = false;
+    switch (node.op) {
+        case ExprOp::RESHAPE:
+        case ExprOp::UNSQUEEZE:
+        case ExprOp::SQUEEZE:
+            child_preserved = preserved && node.lhs < group.node_dims.size() &&
+                              (spans_output ||
+                               withoutLeadingOnes(group.node_dims[node_idx]) == withoutLeadingOnes(group.node_dims[node.lhs]));
+            break;
+        case ExprOp::TRANSPOSE:  // one that moves no data, an alias of another shape
+        case ExprOp::STRIDED_VIEW:
+        case ExprOp::STRIDED_VIEW_BACKWARD:
+        case ExprOp::TAKE_ALONG_AXIS:
+        case ExprOp::ROPE:
+            break;
+        default:
+            child_preserved = preserved;  // elementwise
+            break;
+    }
+    bool ok = true;
+    forEachNodeOperandOfKind(node, [&](uint32_t child_idx, LogicalDependencyKind kind) {
+        if (FollowValueOperands{}(node, kind, child_idx)) {
+            ok = ok && frontierReachedWithOutputIndex(expr, group, child_idx, frontier_idx, spans_output, child_preserved, visited);
+        }
+    });
+    return ok;
 }
 
 std::optional<std::vector<uint32_t>> tryFindTiledLogicalTransposeConsumerFrontiers(
@@ -1588,7 +1923,7 @@ std::optional<std::vector<uint32_t>> tryFindTiledLogicalTransposeConsumerFrontie
     if (group.node_dims.size() != stage.expr.nodes.size() || group.output_dims.size() < 2) {
         return std::nullopt;
     }
-    if (expressionHasRopeOp(stage.expr)) {
+    if (expressionHasAnyOp(stage.expr, {ExprOp::ROPE})) {
         return std::nullopt;
     }
 
@@ -1616,8 +1951,8 @@ std::optional<std::vector<uint32_t>> tryFindTiledLogicalTransposeConsumerFrontie
             return std::nullopt;
         }
 
-        std::unordered_set<uint32_t> visited;
-        collectReachableLogicalTransposeNodes(stage.expr, output.local_node_idx, visited, transpose_nodes);
+        const std::vector<uint32_t> output_transposes = collectDataMovingTransposes(stage.expr, group, output.local_node_idx);
+        transpose_nodes.insert(transpose_nodes.end(), output_transposes.begin(), output_transposes.end());
     }
     if (transpose_nodes.empty()) {
         return std::nullopt;
@@ -1625,6 +1960,8 @@ std::optional<std::vector<uint32_t>> tryFindTiledLogicalTransposeConsumerFrontie
     std::sort(transpose_nodes.begin(), transpose_nodes.end());
     transpose_nodes.erase(std::unique(transpose_nodes.begin(), transpose_nodes.end()), transpose_nodes.end());
 
+    const std::vector<uint64_t>& out = group.output_dims;
+    const size_t out_rank = out.size();
     for (uint32_t frontier_idx : transpose_nodes) {
         const ExprNode& frontier = stage.expr.nodes[frontier_idx];
         if (frontier.lhs == UINT32_MAX || frontier.lhs >= stage.expr.nodes.size()) {
@@ -1633,39 +1970,60 @@ std::optional<std::vector<uint32_t>> tryFindTiledLogicalTransposeConsumerFrontie
 
         // Auto-swizzle frontiers must be true tile boundaries: the producer side
         // is evaluated in the pre-transpose/source domain and may not itself
-        // require another logical transpose. Nested transpose chains need a
+        // hold another transpose that moves data. Nested transpose chains need a
         // separate simplification/tiled lowering instead of falling through to a
         // silent strided index-mapped kernel.
-        if (subgraphContainsLogicalTranspose(stage.expr, frontier.lhs)) {
+        if (!collectDataMovingTransposes(stage.expr, group, frontier.lhs).empty()) {
             return std::nullopt;
         }
 
-        const std::vector<uint64_t>& source_dims = group.node_dims[frontier.lhs];
-        const std::vector<uint64_t>& transposed_dims = group.node_dims[frontier_idx];
-        if (source_dims.size() < 2 || transposed_dims.size() < 2) {
+        // The frontier is read as whole matrices: its last two axes are the output's, and its leading (batch) axes
+        // broadcast to the output's, each the output's extent or 1 (a weight shared by every batch).
+        const std::vector<uint64_t>& transposed = group.node_dims[frontier_idx];
+        const size_t rank = transposed.size();
+        if (rank < 2 || rank > out_rank || transposed[rank - 1] != out[out_rank - 1] || transposed[rank - 2] != out[out_rank - 2]) {
             return std::nullopt;
         }
-        if (transposed_dims != group.output_dims) {
-            // The auto-swizzle path intentionally only handles transposed full
-            // tensor values consumed in the final output domain. Mixed-domain
-            // transpose chains must be simplified or materialized explicitly.
-            return std::nullopt;
-        }
-        if (source_dims.size() != transposed_dims.size()) {
-            return std::nullopt;
-        }
-        for (size_t axis = 0; axis + 2 < source_dims.size(); ++axis) {
-            if (source_dims[axis] != transposed_dims[axis]) {
+        for (size_t axis = 0; axis + 2 < rank; ++axis) {
+            const uint64_t extent = transposed[axis];
+            if (extent != 1 && extent != out[out_rank - rank + axis]) {
                 return std::nullopt;
             }
         }
-        if (source_dims[source_dims.size() - 2] != transposed_dims[transposed_dims.size() - 1] ||
-            source_dims[source_dims.size() - 1] != transposed_dims[transposed_dims.size() - 2]) {
-            return std::nullopt;
+
+        // And it reaches each output through ops that keep the output's index.
+        const bool spans_output = productDims(transposed) == productDims(out);
+        std::set<std::pair<uint32_t, bool>> visited;
+        for (uint32_t out_idx : group.output_indices) {
+            if (!frontierReachedWithOutputIndex(
+                    stage.expr, group, stage.outputs[out_idx].local_node_idx, frontier_idx, spans_output, true, visited)) {
+                return std::nullopt;
+            }
         }
     }
 
     return transpose_nodes;
+}
+
+std::string emitTiledLogicalTransposeFrontierMatrixOffset(std::ostringstream& ss,
+                                                          const SpecializedBroadcastGroup& group,
+                                                          uint32_t frontier_idx,
+                                                          const std::string& indent,
+                                                          bool use_uint32_index_math) {
+    const std::vector<uint64_t>& transposed = group.node_dims.at(frontier_idx);
+    const std::vector<uint64_t>& out = group.output_dims;
+    const std::vector<uint64_t> frontier_batch(transposed.begin(), transposed.end() - 2);
+    const std::vector<uint64_t> output_batch(out.begin(), out.end() - 2);
+    const std::string index_type = emittedIndexType(use_uint32_index_math);
+    const std::string batch_var = "frontierBatch_" + std::to_string(frontier_idx);
+    const std::string offset_var = "frontierMatrixOffset_" + std::to_string(frontier_idx);
+    if (withoutLeadingOnes(frontier_batch) == withoutLeadingOnes(output_batch)) {
+        ss << indent << "const " << index_type << " " << batch_var << " = batchIdx;\n";
+    } else {
+        emitBroadcastOffsetForDomain(ss, frontier_batch, output_batch, "batchIdx", batch_var, indent, use_uint32_index_math);
+    }
+    ss << indent << "const " << index_type << " " << offset_var << " = " << batch_var << " * numRows * numCols;\n";
+    return offset_var;
 }
 
 uint32_t tiledLogicalTransposeConsumerSlotBytes(const CompiledExecutionStage& stage,
@@ -1844,7 +2202,7 @@ uint32_t CudaSourceEmitter::tiledLogicalTransposeConsumerDensePackedInputLoadCou
     return count;
 }
 
-std::string emitTiledLogicalTransposeConsumerScalarValue(
+static std::string emitTiledLogicalTransposeConsumerScalarValueUncached(
     std::ostringstream& ss,
     const PhysicalExpression& expr,
     const SpecializedBroadcastGroup& group,
@@ -1854,7 +2212,7 @@ std::string emitTiledLogicalTransposeConsumerScalarValue(
     const std::unordered_map<uint32_t, TiledLogicalTransposeFrontierValue>& frontier_values,
     const std::string& indent,
     bool use_uint32_index_math,
-    uint32_t& counter) {
+    PerIndexValueScope& scope) {
     if (node_idx >= expr.nodes.size() || node_idx >= group.node_dims.size()) {
         throw runtime_error("Tiled logical-transpose consumer emitter node index out of range.");
     }
@@ -1867,11 +2225,11 @@ std::string emitTiledLogicalTransposeConsumerScalarValue(
     }
 
     const std::string output_type = scalarStorageType(emitted_dtype);
-    const std::string suffix = nextIndexMappedSuffix(node_idx, counter);
+    const std::string suffix = nextIndexMappedSuffix(node_idx, scope.counter);
     const std::string var = "t" + std::to_string(node_idx) + suffix;
 
     double folded_constant = 0.0;
-    if (n.op != ExprOp::INPUT && n.op != ExprOp::RUNTIME_SCALAR && n.op != ExprOp::TENSOR_RUNTIME_SCALAR &&
+    if (!isInputOp(n.op) &&
         tryGetEmitterConstantValue(expr, node_idx, folded_constant)) {
         ss << indent << "const " << output_type << " " << var << " = "
            << castScalarExpr(emitScalarFpLiteral(folded_constant), DataType::FP32, emitted_dtype) << ";\n";
@@ -1917,14 +2275,15 @@ std::string emitTiledLogicalTransposeConsumerScalarValue(
             break;
     }
 
-    if (n.op == ExprOp::TRANSPOSE) {
-        // All logical transpose nodes in this lowered form must be represented
-        // by shared-memory frontier values. If one is missing here, selecting
-        // the scalar index-mapped fallback would create a dense column read.
+    if (n.op == ExprOp::TRANSPOSE && !transposeMovesNoData(group, n)) {
+        // Every transpose that moves data is a shared-memory frontier value here. One missing would need a dense
+        // column read.
         throw runtime_error("Unsupported logical transpose pattern for auto-swizzled fused emission.");
     }
 
-    if (n.op == ExprOp::RESHAPE || n.op == ExprOp::STRIDED_VIEW || n.op == ExprOp::UNSQUEEZE || n.op == ExprOp::SQUEEZE) {
+    // A transpose that moves no data keeps the row-major order: an alias, like a reshape.
+    if (n.op == ExprOp::RESHAPE || n.op == ExprOp::STRIDED_VIEW || n.op == ExprOp::UNSQUEEZE || n.op == ExprOp::SQUEEZE ||
+        n.op == ExprOp::TRANSPOSE) {
         // Same contract as emitIndexMappedScalarValue: collapse the caller's domain index into
         // this node's own dense index first (the node may be broadcast by its parent), then map
         // it to the child's index: unchanged for shape aliases, through the strides for a view.
@@ -1938,7 +2297,7 @@ std::string emitTiledLogicalTransposeConsumerScalarValue(
                                                                        use_uint32_index_math)
                                           : own_idx;
         const std::string value = emitTiledLogicalTransposeConsumerScalarValue(
-            ss, expr, group, n.lhs, child_idx, group.node_dims[n.lhs], frontier_values, indent, use_uint32_index_math, counter);
+            ss, expr, group, n.lhs, child_idx, group.node_dims[n.lhs], frontier_values, indent, use_uint32_index_math, scope);
         return castScalarExpr(value, emittedScalarNodeValueDType(expr.nodes[n.lhs]), emitted_dtype);
     }
 
@@ -1946,7 +2305,7 @@ std::string emitTiledLogicalTransposeConsumerScalarValue(
     const std::optional<std::string> elementwise =
         emitIndexAwareScalarElementwiseExpr(n, compute_dtype, [&](uint32_t child_idx, DataType target_dtype) -> std::string {
             const std::string value = emitTiledLogicalTransposeConsumerScalarValue(
-                ss, expr, group, child_idx, idx_expr, domain_dims, frontier_values, indent, use_uint32_index_math, counter);
+                ss, expr, group, child_idx, idx_expr, domain_dims, frontier_values, indent, use_uint32_index_math, scope);
             return castScalarExpr(value, emittedScalarNodeValueDType(expr.nodes[child_idx]), target_dtype);
         });
     if (!elementwise.has_value()) {
@@ -1956,6 +2315,26 @@ std::string emitTiledLogicalTransposeConsumerScalarValue(
 
     ss << indent << "const " << output_type << " " << var << " = " << castScalarExpr(compute_expr, compute_dtype, emitted_dtype) << ";\n";
     return var;
+}
+
+std::string emitTiledLogicalTransposeConsumerScalarValue(
+    std::ostringstream& ss,
+    const PhysicalExpression& expr,
+    const SpecializedBroadcastGroup& group,
+    uint32_t node_idx,
+    const std::string& idx_expr,
+    const std::vector<uint64_t>& domain_dims,
+    const std::unordered_map<uint32_t, TiledLogicalTransposeFrontierValue>& frontier_values,
+    const std::string& indent,
+    bool use_uint32_index_math,
+    PerIndexValueScope& scope) {
+    if (const std::string* written = scope.find(node_idx, idx_expr, domain_dims, indent)) {
+        return *written;
+    }
+    std::string value = emitTiledLogicalTransposeConsumerScalarValueUncached(
+        ss, expr, group, node_idx, idx_expr, domain_dims, frontier_values, indent, use_uint32_index_math, scope);
+    scope.remember(node_idx, idx_expr, domain_dims, indent, value);
+    return value;
 }
 
 static std::string stridedViewForwardSourceIndexVar(uint32_t node_idx, const std::string& suffix) {
@@ -2016,7 +2395,7 @@ static std::string emitScalarValueAtIndex(std::ostringstream& ss,
     const std::string output_type = scalarStorageType(emitted_dtype);
 
     double folded_constant = 0.0;
-    if (n.op != ExprOp::INPUT && n.op != ExprOp::RUNTIME_SCALAR && n.op != ExprOp::TENSOR_RUNTIME_SCALAR &&
+    if (!isInputOp(n.op) &&
         tryGetEmitterConstantValue(expr, node_idx, folded_constant)) {
         return castScalarExpr(emitScalarFpLiteral(folded_constant), DataType::FP32, emitted_dtype);
     }
@@ -2310,7 +2689,7 @@ static void emitScalarStridedViewBackwardNode(std::ostringstream& ss,
         if (group->node_dims.size() != expr.nodes.size()) {
             throw runtime_error("strided_view_backward requires per-node dimensions for broadcast-aware child emission.");
         }
-        uint32_t counter = 0;
+        PerIndexValueScope scope;
         grad_value = emitIndexMappedScalarValue(ss,
                                                 expr,
                                                 *group,
@@ -2320,7 +2699,7 @@ static void emitScalarStridedViewBackwardNode(std::ostringstream& ss,
                                                 indent,
                                                 /*use_uint32_index_math=*/false,
                                                 stridedViewBackwardSafeSuffix(node_idx),
-                                                counter);
+                                                scope);
     } else {
         std::unordered_set<std::string> emitted;
         const std::string suffix = stridedViewBackwardSafeSuffix(node_idx);
@@ -2335,78 +2714,13 @@ static void emitScalarStridedViewBackwardNode(std::ostringstream& ss,
        << ";\n";
 }
 
-// RoPE frequency of each rotation pair, in double, for the scaling kinds whose frequencies depend
-// only on emit-time constants (all but DynamicNTK). Mirrors the in-kernel float formulas these
-// replace; Linear's 1/factor is folded in so the position is never divided.
-static std::vector<double> ropeStaticFrequencies(const ExprNode& n, uint64_t rotary_dim, bool long_rope_long_factors) {
-    const double R = static_cast<double>(rotary_dim);
-    const double base = n.rope_base;
-    const double orig = static_cast<double>(n.rope_original_max_position_embeddings);
-    std::vector<double> freq(rotary_dim / 2);
-    for (uint64_t pair = 0; pair < rotary_dim / 2; ++pair) {
-        const double i = static_cast<double>(pair);
-        const double inv_freq = std::pow(base, -2.0 * i / R);
-        double f = inv_freq;
-        switch (n.rope_scaling_kind) {
-            case RotaryScalingKind::None:
-                break;
-            case RotaryScalingKind::Linear:
-                f = inv_freq / n.rope_scaling_factor;
-                break;
-            case RotaryScalingKind::Yarn: {
-                const double two_pi = 6.283185307179586477;
-                const double log_base = std::log(base);
-                double low = std::floor(R * std::log(orig / (n.rope_yarn_beta_fast * two_pi)) / (2.0 * log_base));
-                double high = std::ceil(R * std::log(orig / (n.rope_yarn_beta_slow * two_pi)) / (2.0 * log_base));
-                low = std::max(low, 0.0);
-                high = std::min(high, R - 1.0);
-                if (low == high) {
-                    high += 0.001;
-                }
-                const double ramp = std::min(std::max((i - low) / (high - low), 0.0), 1.0);
-                f = (inv_freq / n.rope_scaling_factor) * ramp + inv_freq * (1.0 - ramp);
-                break;
-            }
-            case RotaryScalingKind::LongRope: {
-                const std::vector<double>& factors = long_rope_long_factors ? n.rope_long_rope_long_factors : n.rope_long_rope_short_factors;
-                if (pair >= factors.size()) {
-                    throw runtime_error("LongRoPE factor list is shorter than rotary_dim / 2.");
-                }
-                f = inv_freq / factors[pair];
-                break;
-            }
-            case RotaryScalingKind::Llama3: {
-                const double wavelen = 6.283185307179586477 / inv_freq;
-                const double low_freq_wavelen = orig / n.rope_llama3_low_freq_factor;
-                const double high_freq_wavelen = orig / n.rope_llama3_high_freq_factor;
-                if (wavelen > low_freq_wavelen) {
-                    f = inv_freq / n.rope_scaling_factor;
-                } else if (wavelen >= high_freq_wavelen) {
-                    const double smooth =
-                        (orig / wavelen - n.rope_llama3_low_freq_factor) / (n.rope_llama3_high_freq_factor - n.rope_llama3_low_freq_factor);
-                    f = (1.0 - smooth) * (inv_freq / n.rope_scaling_factor) + smooth * inv_freq;
-                }
-                break;
-            }
-            case RotaryScalingKind::DynamicNTK:
-                throw runtime_error("DynamicNTK RoPE frequencies depend on the runtime sequence length.");
-        }
-        freq[pair] = f;
-    }
-    return freq;
-}
-
-// Static table of turns per position (freq / 2pi) for each pair, as float2 {hi, lo}: hi is the
-// float nearest to freq / 2pi and lo the float nearest to the remainder, ~48 bits together.
+// Static table of turns per position (freq / 2pi) for each pair, as float2 {hi, lo} (ropeTurnsPerPosition).
 static std::string emitRopeTurnsTable(const ExprNode& n, uint64_t rotary_dim, bool long_rope_long_factors) {
-    const std::vector<double> freq = ropeStaticFrequencies(n, rotary_dim, long_rope_long_factors);
+    const std::vector<std::pair<float, float>> turns = ropeTurnsPerPosition(*n.rope, rotary_dim, long_rope_long_factors);
     std::ostringstream ss;
     ss << "{";
-    for (size_t pair = 0; pair < freq.size(); ++pair) {
-        const long double turns = static_cast<long double>(freq[pair]) / 6.283185307179586476925286766559L;
-        const float hi = static_cast<float>(turns);
-        const float lo = static_cast<float>(turns - static_cast<long double>(hi));
-        ss << (pair == 0 ? "" : ", ") << "{" << emitScalarFpLiteral(hi) << ", " << emitScalarFpLiteral(lo) << "}";
+    for (size_t pair = 0; pair < turns.size(); ++pair) {
+        ss << (pair == 0 ? "" : ", ") << "{" << emitScalarFpLiteral(turns[pair].first) << ", " << emitScalarFpLiteral(turns[pair].second) << "}";
     }
     ss << "}";
     return ss.str();
@@ -2441,7 +2755,7 @@ static void emitRopeDynamicNtkTurns(std::ostringstream& ss,
     const long double R = static_cast<long double>(rotary_dim);
     const long double LN2 = 0.693147180559945309417232121458176568L;
     ExprNode unscaled = n;
-    unscaled.rope_scaling_kind = RotaryScalingKind::None;
+    unscaled.rope->scaling_kind = RotaryScalingKind::None;
     ss << in << "static const float2 rope_turns_table[] = " << emitRopeTurnsTable(unscaled, rotary_dim, false) << ";\n";
     ss << in << "float2 rope_turns = rope_turns_table[rope_pair_index];\n";
     if (rotary_dim <= 2) {
@@ -2478,8 +2792,8 @@ static void emitRopeDynamicNtkTurns(std::ostringstream& ss,
         t << "}";
         ss << in << "static const float2 rope_exp2_table[] = " << t.str() << ";\n";
     }
-    const long double factor = static_cast<long double>(n.rope_scaling_factor);
-    const long double orig = static_cast<long double>(n.rope_original_max_position_embeddings);
+    const long double factor = static_cast<long double>(n.rope->scaling_factor);
+    const long double orig = static_cast<long double>(n.rope->original_max_position_embeddings);
     const auto [a_hi, a_lo] = splitFloatFloat(factor / orig);
     const auto [b_hi, b_lo] = splitFloatFloat(factor - 1.0L);
     const auto [ln2_hi, ln2_lo] = splitFloatFloat(LN2);
@@ -2487,8 +2801,8 @@ static void emitRopeDynamicNtkTurns(std::ostringstream& ss,
     auto f = [](float v) { return emitScalarFpLiteral(v); };
 
     ss << in << "const float rope_seq_len = fmaxf(" << effective_seq_len_expr << " + "
-       << emitScalarFpLiteral(static_cast<double>(std::max<int64_t>(0, n.rope_position_offset))) << ", 1.0f);\n";
-    ss << in << "if (rope_seq_len > " << emitScalarFpLiteral(static_cast<double>(n.rope_original_max_position_embeddings)) << ") {\n";
+       << emitScalarFpLiteral(static_cast<double>(std::max<int64_t>(0, n.rope->position_offset))) << ", 1.0f);\n";
+    ss << in << "if (rope_seq_len > " << emitScalarFpLiteral(static_cast<double>(n.rope->original_max_position_embeddings)) << ") {\n";
     const std::string b = in + "  ";
     // ratio = A*L - B, A = factor/orig, B = factor - 1 (float-float; L is an exact integer).
     ss << b << "const float rope_p_hi = __fmul_rn(" << f(a_hi) << ", rope_seq_len);\n";
@@ -2600,7 +2914,7 @@ void emitRopeSinCos(std::ostringstream& ss,
                << castScalarExpr(position_value, position_dtype, DataType::FP32) << ";\n";
         } else {
             ss << indent << "    float rope_position = static_cast<float>(" << seq_coord << ") + "
-               << emitScalarFpLiteral(static_cast<double>(n.rope_position_offset)) << ";\n";
+               << emitScalarFpLiteral(static_cast<double>(n.rope->position_offset)) << ";\n";
         }
         // The angle is evaluated in turns (theta / 2pi) and reduced exactly, so it is accurate to
         // ~1e-7 rad at any position. A plain float product position * freq is off by up to half
@@ -2611,45 +2925,35 @@ void emitRopeSinCos(std::ostringstream& ss,
         //                       recovered exactly by an FMA
         //   r = (t_hi - rint(t_hi)) + t_lo, where t_hi - rint(t_hi) is exact
         //   sin/cos(2pi r) = sincospif(2r), whose argument reduction is exact and cheap.
-        uint64_t rotary_dim = n.rope_rotary_dim;
-        if (rotary_dim == 0 && group != nullptr && n.rope_head_dim_axis < group->output_dims.size()) {
-            rotary_dim = group->output_dims[n.rope_head_dim_axis];
+        uint64_t rotary_dim = n.rope->rotary_dim;
+        if (rotary_dim == 0 && group != nullptr && n.rope->head_dim_axis < group->output_dims.size()) {
+            rotary_dim = group->output_dims[n.rope->head_dim_axis];
         }
         const bool known_rotary_dim = rotary_dim >= 2 && rotary_dim % 2 == 0 && rotary_dim <= 4096;
-        const bool static_frequencies = n.rope_scaling_kind != RotaryScalingKind::DynamicNTK && known_rotary_dim;
-        if (n.rope_scaling_kind == RotaryScalingKind::DynamicNTK && known_rotary_dim && static_sequence_length.has_value()) {
+        const bool static_frequencies = n.rope->scaling_kind != RotaryScalingKind::DynamicNTK && known_rotary_dim;
+        if (n.rope->scaling_kind == RotaryScalingKind::DynamicNTK && known_rotary_dim && static_sequence_length.has_value()) {
             // The sequence length is an emit-time constant here (the pair kernel has no dynamic
             // effective-length input), so DynamicNTK's scaled base is too: compute it in long double
             // and read the frequencies from a table like the static kinds, at no runtime cost.
-            const long double seq_len = std::max<long double>(
-                static_cast<long double>(*static_sequence_length) + static_cast<long double>(std::max<int64_t>(0, n.rope_position_offset)),
-                1.0L);
-            const long double orig = static_cast<long double>(n.rope_original_max_position_embeddings);
             ExprNode scaled = n;
-            scaled.rope_scaling_kind = RotaryScalingKind::None;
-            if (seq_len > orig && rotary_dim > 2) {
-                const long double factor = static_cast<long double>(n.rope_scaling_factor);
-                const long double ratio = factor * seq_len / orig - (factor - 1.0L);
-                const long double R = static_cast<long double>(rotary_dim);
-                scaled.rope_base = static_cast<double>(static_cast<long double>(n.rope_base) * std::pow(ratio, R / (R - 2.0L)));
-            }
+            scaled.rope = ropeWithDynamicNtkResolved(*n.rope, rotary_dim, *static_sequence_length);
             ss << indent << "    static const float2 rope_turns_table[] = " << emitRopeTurnsTable(scaled, rotary_dim, false) << ";\n";
             ss << indent << "    const float2 rope_turns = rope_turns_table[rope_pair_index];\n";
-        } else if (n.rope_scaling_kind == RotaryScalingKind::DynamicNTK && known_rotary_dim) {
+        } else if (n.rope->scaling_kind == RotaryScalingKind::DynamicNTK && known_rotary_dim) {
             emitRopeDynamicNtkTurns(ss, n, rotary_dim, effective_seq_len_expr, indent);
         } else if (static_frequencies) {
             // Every kind but DynamicNTK has frequencies that depend only on the pair index and
             // emit-time constants: compute them in double (Linear's 1/factor folded in) and split.
-            if (n.rope_scaling_kind == RotaryScalingKind::LongRope) {
-                if (n.rope_long_rope_short_factors.empty() || n.rope_long_rope_long_factors.empty()) {
+            if (n.rope->scaling_kind == RotaryScalingKind::LongRope) {
+                if (n.rope->long_rope_short_factors.empty() || n.rope->long_rope_long_factors.empty()) {
                     throw runtime_error("LongRoPE code generation requires non-empty short/long factor lists.");
                 }
                 ss << indent << "    const float rope_seq_len = fmaxf(" << effective_seq_len_expr << " + "
-                   << emitScalarFpLiteral(static_cast<double>(std::max<int64_t>(0, n.rope_position_offset))) << ", 1.0f);\n";
+                   << emitScalarFpLiteral(static_cast<double>(std::max<int64_t>(0, n.rope->position_offset))) << ", 1.0f);\n";
                 ss << indent << "    static const float2 rope_turns_short[] = " << emitRopeTurnsTable(n, rotary_dim, false) << ";\n";
                 ss << indent << "    static const float2 rope_turns_long[] = " << emitRopeTurnsTable(n, rotary_dim, true) << ";\n";
                 ss << indent << "    const float2 rope_turns = rope_seq_len > "
-                   << emitScalarFpLiteral(static_cast<double>(n.rope_original_max_position_embeddings))
+                   << emitScalarFpLiteral(static_cast<double>(n.rope->original_max_position_embeddings))
                    << " ? rope_turns_long[rope_pair_index] : rope_turns_short[rope_pair_index];\n";
             } else {
                 // static: one copy in device memory, not a per-thread local array.
@@ -2659,19 +2963,19 @@ void emitRopeSinCos(std::ostringstream& ss,
         } else {
             // Runtime float frequency, only when the rotary dim is unknown at emit time. The product
             // and reduction are still exact, but the float frequency itself carries ~1 ulp of error.
-            if (n.rope_scaling_kind == RotaryScalingKind::Linear) {
-                ss << indent << "    rope_position = rope_position / " << emitScalarFpLiteral(n.rope_scaling_factor) << ";\n";
+            if (n.rope->scaling_kind == RotaryScalingKind::Linear) {
+                ss << indent << "    rope_position = rope_position / " << emitScalarFpLiteral(n.rope->scaling_factor) << ";\n";
             }
-            ss << indent << "    float rope_base = " << emitScalarFpLiteral(n.rope_base) << ";\n";
+            ss << indent << "    float rope_base = " << emitScalarFpLiteral(n.rope->base) << ";\n";
             ss << indent << "    float rope_freq = 0.0f;\n";
-            if (n.rope_scaling_kind == RotaryScalingKind::DynamicNTK) {
+            if (n.rope->scaling_kind == RotaryScalingKind::DynamicNTK) {
                 ss << indent << "    const float rope_seq_len = fmaxf(" << effective_seq_len_expr << " + "
-                   << emitScalarFpLiteral(static_cast<double>(std::max<int64_t>(0, n.rope_position_offset))) << ", 1.0f);\n";
+                   << emitScalarFpLiteral(static_cast<double>(std::max<int64_t>(0, n.rope->position_offset))) << ", 1.0f);\n";
                 ss << indent << "    const float rope_original_max = "
-                   << emitScalarFpLiteral(static_cast<double>(n.rope_original_max_position_embeddings)) << ";\n";
+                   << emitScalarFpLiteral(static_cast<double>(n.rope->original_max_position_embeddings)) << ";\n";
                 ss << indent << "    if (rope_seq_len > rope_original_max && rope_rotary_dim > 2ULL) {\n";
-                ss << indent << "      const float rope_ntk_ratio = (" << emitScalarFpLiteral(n.rope_scaling_factor)
-                   << " * rope_seq_len / rope_original_max) - (" << emitScalarFpLiteral(n.rope_scaling_factor) << " - 1.0f);\n";
+                ss << indent << "      const float rope_ntk_ratio = (" << emitScalarFpLiteral(n.rope->scaling_factor)
+                   << " * rope_seq_len / rope_original_max) - (" << emitScalarFpLiteral(n.rope->scaling_factor) << " - 1.0f);\n";
                 ss << indent
                    << "      rope_base = rope_base * powf(rope_ntk_ratio, static_cast<float>(rope_rotary_dim) / "
                       "static_cast<float>(rope_rotary_dim - 2ULL));\n";
@@ -2698,11 +3002,11 @@ void emitRopeSinCos(std::ostringstream& ss,
         ss << indent << "    float rope_s;\n";
         ss << indent << "    float rope_c;\n";
         ss << indent << "    sincospif(2.0f * rope_r, &rope_s, &rope_c);\n";
-        if (n.rope_attention_factor != 1.0) {
-            ss << indent << "    rope_s *= " << emitScalarFpLiteral(n.rope_attention_factor) << ";\n";
-            ss << indent << "    rope_c *= " << emitScalarFpLiteral(n.rope_attention_factor) << ";\n";
+        if (n.rope->attention_factor != 1.0) {
+            ss << indent << "    rope_s *= " << emitScalarFpLiteral(n.rope->attention_factor) << ";\n";
+            ss << indent << "    rope_c *= " << emitScalarFpLiteral(n.rope->attention_factor) << ";\n";
         }
-        if (n.rope_inverse) {
+        if (n.rope->inverse) {
             ss << indent << "    rope_s = -rope_s;\n";
         }
 }
@@ -2817,7 +3121,7 @@ static void emitScalarNodeDefinition(std::ostringstream& ss,
     };
 
     double folded_constant = 0.0;
-    if (n.op != ExprOp::INPUT && n.op != ExprOp::RUNTIME_SCALAR && n.op != ExprOp::TENSOR_RUNTIME_SCALAR &&
+    if (!isInputOp(n.op) &&
         tryGetEmitterConstantValue(expr, node_idx, folded_constant)) {
         const std::string literal = emitScalarFpLiteral(folded_constant);
         ss << indent << "const " << output_type << " " << name << " = " << castScalarExpr(literal, DataType::FP32, emitted_dtype) << ";\n";
@@ -2898,7 +3202,7 @@ static void emitScalarNodeDefinition(std::ostringstream& ss,
         if (values != ScalarNodeValues::OwnBroadcast) {
             throw runtime_error("RoPE fused emission requires specialized index-aware broadcast launch.");
         }
-        if (n.rope_base <= 0.0 || n.rope_scaling_factor <= 0.0) {
+        if (n.rope->base <= 0.0 || n.rope->scaling_factor <= 0.0) {
             throw runtime_error("Invalid RoPE base/scaling factor during code generation.");
         }
         // c_<axis> are output-axis coordinates; they name the RoPE head/sequence axes only when
@@ -2909,15 +3213,36 @@ static void emitScalarNodeDefinition(std::ostringstream& ss,
         }
         (void)requireNodeComputeDType(n);
         const std::string current_value = emitResolvedScalarValueExpr(expr, n.lhs, DataType::FP32);
-        const std::string dim_coord = ropeAxisCoordVar(n.rope_head_dim_axis);
-        const std::string seq_coord = ropeAxisCoordVar(n.rope_sequence_axis);
-        const std::string head_dim_extent = ropeAxisDimVar(n.rope_head_dim_axis);
-        const std::string seq_extent = ropeAxisDimVar(n.rope_sequence_axis);
+        const std::string dim_coord = ropeAxisCoordVar(n.rope->head_dim_axis);
+        std::string seq_coord = ropeAxisCoordVar(n.rope->sequence_axis);
+        const std::string head_dim_extent = ropeAxisDimVar(n.rope->head_dim_axis);
+        std::string seq_extent = ropeAxisDimVar(n.rope->sequence_axis);
+        // A RoPE result broadcast along its sequence axis (sequence dim 1 in a longer output) has one position, 0, and a
+        // sequence length of 1: the output's sequence coordinate would rotate each broadcast copy by a different angle.
+        // Along the head-dim axis a broadcast RoPE result has no meaning.
+        if (group != nullptr && node_idx < group->node_dims.size() && !group->node_dims[node_idx].empty()) {
+            const std::vector<uint64_t>& rope_dims = group->node_dims[node_idx];
+            const uint32_t seq_axis = n.rope->sequence_axis;
+            const uint32_t head_axis = n.rope->head_dim_axis;
+            if (seq_axis >= rope_dims.size() || head_axis >= rope_dims.size()) {
+                throw runtime_error("RoPE fused emission: the sequence or head-dim axis is outside the RoPE result.");
+            }
+            if (rope_dims[head_axis] != group->output_dims[head_axis]) {
+                throw runtime_error("RoPE fused emission: a RoPE result broadcast along its head-dim axis is not supported.");
+            }
+            if (rope_dims[seq_axis] != group->output_dims[seq_axis]) {
+                if (rope_dims[seq_axis] != 1) {
+                    throw runtime_error("RoPE fused emission: the RoPE result's sequence axis does not broadcast to the output.");
+                }
+                seq_coord = "0ULL";
+                seq_extent = "1ULL";
+            }
+        }
         const std::string effective_seq_len_expr =
             n.rope_effective_sequence_length_node == UINT32_MAX
                 ? std::string("static_cast<float>(") + seq_extent + ")"
                 : emitResolvedScalarValueExpr(expr, n.rope_effective_sequence_length_node, DataType::FP32);
-        const std::string rotary_dim_expr = n.rope_rotary_dim == 0 ? head_dim_extent : emitUnsignedLiteral(n.rope_rotary_dim, true);
+        const std::string rotary_dim_expr = n.rope->rotary_dim == 0 ? head_dim_extent : emitUnsignedLiteral(n.rope->rotary_dim, true);
         const std::string peer_suffix = "_rope_peer_" + std::to_string(node_idx);
 
         ss << indent << output_type << " " << name << ";\n";
@@ -2927,7 +3252,7 @@ static void emitScalarNodeDefinition(std::ostringstream& ss,
         ss << indent << "  if (rope_dim_coord >= rope_rotary_dim) {\n";
         ss << indent << "    " << name << " = " << castScalarExpr(current_value, DataType::FP32, emitted_dtype) << ";\n";
         ss << indent << "  } else {\n";
-        ss << indent << "    const bool rope_interleaved = " << (n.rope_interleaved ? "true" : "false") << ";\n";
+        ss << indent << "    const bool rope_interleaved = " << (n.rope->interleaved ? "true" : "false") << ";\n";
         ss << indent << "    const unsigned long long rope_half_dim = rope_rotary_dim / 2ULL;\n";
         ss << indent
            << "    const bool rope_first_lane = rope_interleaved ? ((rope_dim_coord & 1ULL) == 0ULL) : (rope_dim_coord < rope_half_dim);\n";

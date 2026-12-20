@@ -1,4 +1,5 @@
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
+#include "DeepLearning/Api/Layers/Activations/Gelu.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
 #include "DeepLearning/Api/Network/PlacedNetwork.h"
@@ -532,7 +533,7 @@ TEST(Convolution3dApi, PlacedSaveLoadRoundTripRestoresBf16FilterBytesAndExecutio
     filesystem::remove_all(archiveDir);
 }
 
-TEST(Convolution3dApi, DefaultsToGeluAndExplicitNoActivationShape) {
+TEST(Convolution3dApi, DefaultsToSwishAndExplicitNoActivationShape) {
     Api::Network defaultNetwork("conv3dDefaults");
     Api::NetworkInput defaultInput =
         Api::NetworkInput::Builder().network(defaultNetwork).name("input").dimensions({5, 6, 7, 2}).dataType(DataType::FP16).build();
@@ -551,7 +552,7 @@ TEST(Convolution3dApi, DefaultsToGeluAndExplicitNoActivationShape) {
     const json defaultJson = defaultConv.architectureJson();
     ASSERT_TRUE(defaultJson.contains("activation"));
     ASSERT_FALSE(defaultJson.at("activation").is_null());
-    EXPECT_EQ(defaultJson.at("activation").at("layer_type").get<string>(), "gelu");
+    EXPECT_EQ(defaultJson.at("activation").at("layer_type").get<string>(), "swish");
     EXPECT_EQ(defaultConv.getComputeDataType(), DataType::FP32);
     EXPECT_EQ(defaultJson.at("compute_data_type").get<DataType>(), DataType::FP32);
 
@@ -1436,4 +1437,141 @@ TEST(Convolution3dApi, MultiInputEpilogueRunsForwardBackwardResidualAddAndUpdate
                    "conv3d residual epilogue auxiliary residual error out");
     expectAllClose(readCpuTensor(weightsAfterHost), expectedWeightsAfter, 8e-2f, 8e-2f,
                    "conv3d residual epilogue weights after");
+}
+
+// Rule: depthwise convolutions whose forward and gradients the direct kernels hold run on them; the others they cover
+// run on the faster of them and cuDNN, timed when the layer is placed; every other is cuDNN's.
+TEST(Convolution3dApi, DepthwiseConvolutionsTakeTheDirectKernel) {
+    const auto layer = [](DataType dtype, uint32_t channels, uint32_t outputs, uint32_t groups, uint32_t filter, auto configure) {
+        Api::Network network("conv3d_direct_rule");
+        Api::NetworkInput input =
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({8, 9, 10, channels}).dataType(dtype).build();
+        Api::Convolution3d::Builder builder;
+        builder.network(network)
+            .featureInput(input.getFeatureOutput().value())
+            .numOutputChannels(outputs)
+            .filterDepth(filter)
+            .filterHeight(filter)
+            .filterWidth(filter)
+            .groups(groups)
+            .hasBias(true);
+        configure(builder);
+        return builder.build();
+    };
+    const auto direct = [&](DataType dtype, uint32_t channels, uint32_t outputs, uint32_t groups, uint32_t filter, auto configure) {
+        return layer(dtype, channels, outputs, groups, filter, configure).usesDirectKernel();
+    };
+    const auto contested = [&](DataType dtype, uint32_t channels, uint32_t outputs, uint32_t groups, uint32_t filter, auto configure) {
+        return layer(dtype, channels, outputs, groups, filter, configure).contestsDirectKernel();
+    };
+    const auto same = [](Api::Convolution3d::Builder& b) { b.samePadding(); };
+    EXPECT_TRUE(direct(DataType::BF16, 16, 16, 16, 3, same));  // Swish, the default
+    EXPECT_TRUE(direct(DataType::BF16, 16, 16, 16, 3, [](auto& b) { b.samePadding().activation(Api::Gelu::Builder().build()); }));
+    EXPECT_TRUE(direct(DataType::FP16, 16, 16, 16, 3, same));
+    EXPECT_TRUE(direct(DataType::FP32, 16, 16, 16, 3, same));
+    EXPECT_TRUE(direct(DataType::BF16, 16, 16, 16, 3, [](auto& b) { b.samePadding().noActivation(); }));
+    EXPECT_TRUE(direct(DataType::BF16, 16, 16, 16, 3, [](auto& b) { b.samePadding().noActivation().epilogue(Api::Convolution3d::epilogueInput().relu()); }));
+    EXPECT_TRUE(direct(DataType::BF16, 16, 16, 16, 3, [](auto& b) { b.samePadding().depthStride(2).verticalStride(2).horizontalStride(2); }));
+    EXPECT_TRUE(direct(DataType::BF16, 16, 16, 16, 3, [](auto& b) { b.validPadding(); }));
+    EXPECT_TRUE(direct(DataType::BF16, 16, 16, 16, 5, same));  // in parts cut on the middle axis, its gradient too
+    EXPECT_FALSE(direct(DataType::BF16, 16, 16, 8, 3, same));   // 2 in, 2 out a group
+    EXPECT_FALSE(direct(DataType::BF16, 16, 32, 16, 3, same));  // a depth multiplier
+    EXPECT_FALSE(direct(DataType::BF16, 16, 16, 1, 3, same));   // channel mixing
+    // Not depthwise and covered (at rank 3: a few channels a group): the faster of the two when the layer is placed.
+    EXPECT_TRUE(contested(DataType::BF16, 16, 16, 8, 3, same));
+    EXPECT_TRUE(contested(DataType::FP32, 16, 16, 4, 3, same));  // 4 a group
+    EXPECT_TRUE(contested(DataType::BF16, 16, 16, 4, 3, [](auto& b) { b.samePadding().depthStride(2).verticalStride(2).horizontalStride(2); }));
+    EXPECT_FALSE(contested(DataType::BF16, 16, 16, 16, 3, same));  // depthwise: the direct kernels'
+    EXPECT_FALSE(contested(DataType::BF16, 16, 16, 1, 3, same));   // 16 a group at 3 x 3 x 3: cuDNN's
+}
+
+// A depthwise layer with a bias trains on the direct kernels, kept and at stride 2: its output, its error output and its
+// updated weights and biases over three passes of SGD are the definition's (the grouped references with a group a
+// channel).
+TEST(Convolution3dApi, DepthwiseTrainsOnTheDirectKernel) {
+    constexpr uint32_t batchSize = 2, C = 8, D = 4, H = 5, W = 6, Z = 3, R = 3, S = 3, pad = 1;
+    constexpr float learningRate = 0.1f;
+    const DataType dataType = DataType::FP32;
+    for (const uint32_t stride : {1u, 2u}) {
+        SCOPED_TRACE("stride " + to_string(stride));
+        const uint32_t OD = convOutputDim(D, stride, Z, pad), OH = convOutputDim(H, stride, R, pad), OW = convOutputDim(W, stride, S, pad);
+        vector<float> currentWeights = makeDeterministicValues(C * Z * R * S, 3);
+        vector<float> currentBiases = makeDeterministicValues(C, 5);
+        const vector<vector<float>> inputsByPass = makeDeterministicPassValues(batchSize * C * D * H * W, 11, 3);
+        const vector<vector<float>> errorsByPass = makeDeterministicPassValues(batchSize * C * OD * OH * OW, 23, 3);
+
+        shared_ptr<Api::Sgd> weightsSgd = Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
+        shared_ptr<Api::Sgd> biasesSgd = Api::Sgd::Builder().initialLearningRate(learningRate).decay(0.0f).momentum(0.0f).build();
+        Api::Network network("conv3dDepthwiseDirect");
+        Api::NetworkInput input =
+            Api::NetworkInput::Builder().network(network).name("input").dimensions({D, H, W, C}).dataType(dataType).build();
+        Api::GradientRivet inputRivet = Api::GradientRivet::Builder().network(network).tensor(input.getFeatureOutput().value()).build();
+        Api::Convolution3d conv = Api::Convolution3d::Builder()
+                                      .network(network)
+                                      .featureInput(inputRivet.getFeatureOutput().value())
+                                      .numOutputChannels(C)
+                                      .filterDepth(Z)
+                                      .filterHeight(R)
+                                      .filterWidth(S)
+                                      .depthStride(stride)
+                                      .verticalStride(stride)
+                                      .horizontalStride(stride)
+                                      .padding(pad, pad, pad, pad, pad, pad)
+                                      .groups(C)
+                                      .hasBias(true)
+                                      .weightsOptimizer(weightsSgd)
+                                      .biasesOptimizer(biasesSgd)
+                                      .noActivation()
+                                      .build();
+        ASSERT_TRUE(conv.usesDirectKernel());
+        Api::GradientRivet outputRivet = Api::GradientRivet::Builder().network(network).tensor(conv.getFeatureOutput().value()).build();
+        Api::NetworkOutput output = Api::NetworkOutput::Builder()
+                                        .network(network)
+                                        .name("output")
+                                        .inputTensor(outputRivet.getFeatureOutput().value())
+                                        .dataType(dataType)
+                                        .build();
+
+        PlacedConvolution3dFixture fixture = placeSingleConvolution3dNetwork(network, input, output, conv, batchSize, false);
+        ASSERT_TRUE(fixture.physicalConvolution->getGradientUpdateStream().has_value());
+        Stream stream = fixture.physicalConvolution->getStreams()[0];
+        Stream gradientStream = fixture.physicalConvolution->getGradientUpdateStream().value();
+        setParameterTensor(fixture.physicalConvolution->getParameter("weights"), currentWeights, stream);
+        setParameterTensor(fixture.physicalConvolution->getParameter("biases"), currentBiases, stream);
+        stream.synchronize();
+
+        Impl::Tensor featureInHost(cpuPlacement, Impl::TensorDescriptor(dataType, {batchSize, D, H, W, C}));
+        for (uint32_t pass = 0; pass < inputsByPass.size(); ++pass) {
+            writeCpuTensor(featureInHost, inputsByPass[pass]);
+            const vector<float> actualForward = runForward(*fixture.physicalInput, *fixture.physicalOutput, featureInHost, batchSize);
+            const vector<float> expectedForward = conv3dForwardReference(inputsByPass[pass], currentWeights, currentBiases, batchSize, C, D, H, W, C, Z,
+                                                                         R, S, stride, stride, stride, pad, pad, pad, true, C);
+            expectAllClose(actualForward, expectedForward, 1e-4f, 1e-4f, "pass " + to_string(pass) + " feature out");
+
+            Impl::Tensor errorInput = fixture.physicalConvolution->getErrorInputs()[0].value();
+            Impl::Tensor errorInputHost = errorInput.clone(cpuPlacement);
+            writeCpuTensor(errorInputHost, errorsByPass[pass]);
+            errorInput.copyFromAsync(errorInputHost, stream);
+            fixture.physicalConvolution->backward(errorInput, batchSize);
+
+            Impl::Tensor errorOutputHost = copyTensorToCpu(fixture.physicalConvolution->getErrorOutputs()[0].value(), stream);
+            Impl::Tensor weightsAfterHost =
+                copyTensorToCpu(fixture.physicalConvolution->getParameter("weights")->getStorage().value(), gradientStream);
+            Impl::Tensor biasesAfterHost =
+                copyTensorToCpu(fixture.physicalConvolution->getParameter("biases")->getStorage().value(), gradientStream);
+            stream.synchronize();
+            gradientStream.synchronize();
+
+            const vector<float> expectedErrorOut = conv3dErrorReference(
+                errorsByPass[pass], currentWeights, batchSize, C, D, H, W, C, Z, R, S, stride, stride, stride, pad, pad, pad, C);
+            const vector<float> expectedWeightsGrad = conv3dWeightGradReference(
+                inputsByPass[pass], errorsByPass[pass], batchSize, C, D, H, W, C, Z, R, S, stride, stride, stride, pad, pad, pad, C);
+            const vector<float> expectedBiasesGrad = conv3dBiasGradReference(errorsByPass[pass], batchSize, C, OD, OH, OW);
+            currentWeights = sgdUpdatedReference(currentWeights, expectedWeightsGrad, batchSize, learningRate);
+            currentBiases = sgdUpdatedReference(currentBiases, expectedBiasesGrad, batchSize, learningRate);
+            expectAllClose(readCpuTensor(errorOutputHost), expectedErrorOut, 1e-4f, 1e-4f, "pass " + to_string(pass) + " error out");
+            expectAllClose(readCpuTensor(weightsAfterHost), currentWeights, 1e-4f, 1e-4f, "pass " + to_string(pass) + " weights after");
+            expectAllClose(readCpuTensor(biasesAfterHost), currentBiases, 1e-4f, 1e-4f, "pass " + to_string(pass) + " biases after");
+        }
+    }
 }

@@ -443,7 +443,6 @@ TEST(LogicalExpressionRoundTrip, GemmOptionalExpressionOperandsPreserveIdentityA
     const uint32_t b = appendPhysicalInput(*expr, "b");
     const uint32_t c = appendPhysicalInput(*expr, "c");
     const uint32_t scale = appendPhysicalInput(*expr, "scale");
-    const uint32_t epilogue = appendPhysicalInput(*expr, "epilogue");
 
     ExprNode gemm{};
     gemm.op = ExprOp::GEMM;
@@ -452,8 +451,6 @@ TEST(LogicalExpressionRoundTrip, GemmOptionalExpressionOperandsPreserveIdentityA
     gemm.aux = c;
     gemm.alpha_node = scale;
     gemm.beta_node = scale;
-    gemm.matmul_backward_epilogue = MatmulBackwardEpilogue::DGelu;
-    gemm.matmul_epilogue_aux = epilogue;
     gemm.transpose_lhs = true;
     gemm.transpose_aux = true;
     const uint32_t root = static_cast<uint32_t>(expr->nodes.size());
@@ -463,7 +460,6 @@ TEST(LogicalExpressionRoundTrip, GemmOptionalExpressionOperandsPreserveIdentityA
     LogicalExpressionImporter importer(*source.expr);
     const LogicalExpression logical = importer.importOutputs(source.outputs).front().node;
     EXPECT_EQ(logical->dependency(LogicalDependencyKind::Alpha).get(), logical->dependency(LogicalDependencyKind::Beta).get());
-    EXPECT_EQ(logical->semantics().matmul_backward_epilogue, MatmulBackwardEpilogue::DGelu);
     EXPECT_TRUE(logical->semantics().transpose_lhs);
     EXPECT_TRUE(logical->semantics().transpose_aux);
     EXPECT_NO_THROW(validateLogicalGraph({{"y", logical, {}}}));
@@ -471,8 +467,7 @@ TEST(LogicalExpressionRoundTrip, GemmOptionalExpressionOperandsPreserveIdentityA
     const PhysicalOutputs round_trip = LogicalExpressionLowerer::lower({{"y", logical, {}}});
     const ExprNode& result = round_trip.expr->nodes.at(round_trip.outputs.front().node_idx);
     EXPECT_EQ(result.alpha_node, result.beta_node);
-    EXPECT_NE(result.matmul_epilogue_aux, UINT32_MAX);
-    EXPECT_EQ(result.matmul_backward_epilogue, MatmulBackwardEpilogue::DGelu);
+    EXPECT_TRUE(result.transpose_lhs);
 }
 
 TEST(LogicalExpressionRoundTrip, AttentionOptionalMetadataDependenciesRemainSharedAndOrdered) {
@@ -499,24 +494,27 @@ TEST(LogicalExpressionRoundTrip, AttentionOptionalMetadataDependenciesRemainShar
 
     ExprNode attention{};
     attention.op = ExprOp::ATTENTION;
+    attention.attention.emplace();
     attention.lhs = q;
     attention.rhs = k;
     attention.aux = v;
     attention.alpha_node = bias;
-    attention.attention_use_bias = true;
-    attention.attention_use_padding_mask = true;
+    attention.attention->use_bias = true;
+    attention.attention->use_padding_mask = true;
     attention.attention_seq_len_q_node = shared_length;
     attention.attention_seq_len_kv_node = shared_length;
-    attention.attention_use_ragged_offsets = true;
+    attention.attention->use_ragged_offsets = true;
     attention.attention_ragged_offset_q_node = offsets_q;
     attention.attention_ragged_offset_kv_node = offsets_kv;
-    attention.attention_use_paged_kv_cache = true;
+    attention.attention->ragged_query_max_sequence_length = 4;
+    attention.attention->ragged_kv_max_sequence_length = 4;
+    attention.attention->use_paged_kv_cache = true;
     attention.attention_page_table_k_node = page_k;
     attention.attention_page_table_v_node = page_v;
-    attention.attention_dropout_probability = 0.125f;
+    attention.attention->dropout_probability = 0.125f;
     attention.attention_dropout_seed_node = seed;
     attention.attention_dropout_offset_node = dropout_offset;
-    attention.attention_use_fp8_forward_scaling = true;
+    attention.attention->use_fp8_forward_scaling = true;
     attention.attention_descale_q_node = descale_q;
     attention.attention_descale_k_node = descale_k;
     attention.attention_descale_v_node = descale_v;
@@ -532,10 +530,10 @@ TEST(LogicalExpressionRoundTrip, AttentionOptionalMetadataDependenciesRemainShar
     const LogicalExpression logical = importer.importOutputs({{"y", root, {}}}).front().node;
     EXPECT_EQ(logical->dependency(LogicalDependencyKind::AttentionSeqLenQ).get(),
               logical->dependency(LogicalDependencyKind::AttentionSeqLenKv).get());
-    EXPECT_TRUE(logical->semantics().attention_use_padding_mask);
-    EXPECT_TRUE(logical->semantics().attention_use_ragged_offsets);
-    EXPECT_TRUE(logical->semantics().attention_use_paged_kv_cache);
-    EXPECT_TRUE(logical->semantics().attention_use_fp8_forward_scaling);
+    EXPECT_TRUE(logical->semantics().attention->use_padding_mask);
+    EXPECT_TRUE(logical->semantics().attention->use_ragged_offsets);
+    EXPECT_TRUE(logical->semantics().attention->use_paged_kv_cache);
+    EXPECT_TRUE(logical->semantics().attention->use_fp8_forward_scaling);
     EXPECT_NO_THROW(validateLogicalGraph({{"y", logical, {}}}));
 
     const PhysicalOutputs round_trip = LogicalExpressionLowerer::lower({{"y", logical, {}}});
@@ -559,13 +557,14 @@ TEST(LogicalExpressionRoundTrip, AttentionBackwardUpstreamGradientAndBiasDepende
 
     ExprNode backward{};
     backward.op = ExprOp::ATTENTION_BACKWARD_Q;
+    backward.attention.emplace();
     backward.lhs = q;
     backward.rhs = k;
     backward.aux = v;
     backward.alpha_node = dO;
     backward.beta_node = bias;
-    backward.attention_use_bias = true;
-    backward.attention_use_padding_mask = true;
+    backward.attention->use_bias = true;
+    backward.attention->use_padding_mask = true;
     backward.attention_seq_len_q_node = shared_length;
     backward.attention_seq_len_kv_node = shared_length;
     const uint32_t root = static_cast<uint32_t>(expr->nodes.size());
@@ -584,8 +583,8 @@ TEST(LogicalExpressionRoundTrip, AttentionBackwardUpstreamGradientAndBiasDepende
     EXPECT_NE(result.alpha_node, UINT32_MAX);
     EXPECT_NE(result.beta_node, UINT32_MAX);
     EXPECT_EQ(result.attention_seq_len_q_node, result.attention_seq_len_kv_node);
-    EXPECT_TRUE(result.attention_use_bias);
-    EXPECT_TRUE(result.attention_use_padding_mask);
+    EXPECT_TRUE(result.attention->use_bias);
+    EXPECT_TRUE(result.attention->use_padding_mask);
 }
 
 TEST(LogicalExpressionRoundTrip, RopeMetadataAndSemanticVectorsSurvive) {
@@ -595,17 +594,18 @@ TEST(LogicalExpressionRoundTrip, RopeMetadataAndSemanticVectorsSurvive) {
     const uint32_t positions = appendPhysicalInput(*expr, "positions");
     ExprNode rope{};
     rope.op = ExprOp::ROPE;
+    rope.rope.emplace();
     rope.lhs = value;
     rope.rope_effective_sequence_length_node = length;
     rope.rope_position_ids_node = positions;
-    rope.rope_sequence_axis = 1;
-    rope.rope_head_dim_axis = 2;
-    rope.rope_rotary_dim = 64;
-    rope.rope_scaling_kind = RotaryScalingKind::LongRope;
-    rope.rope_scaling_factor = 2.5;
-    rope.rope_original_max_position_embeddings = 8192;
-    rope.rope_long_rope_short_factors = {1.0, 1.25};
-    rope.rope_long_rope_long_factors = {2.0, 3.0};
+    rope.rope->sequence_axis = 1;
+    rope.rope->head_dim_axis = 2;
+    rope.rope->rotary_dim = 64;
+    rope.rope->scaling_kind = RotaryScalingKind::LongRope;
+    rope.rope->scaling_factor = 2.5;
+    rope.rope->original_max_position_embeddings = 8192;
+    rope.rope->long_rope_short_factors = {1.0, 1.25};
+    rope.rope->long_rope_long_factors = {2.0, 3.0};
     const uint32_t root = static_cast<uint32_t>(expr->nodes.size());
     expr->nodes.push_back(rope);
 
@@ -613,16 +613,16 @@ TEST(LogicalExpressionRoundTrip, RopeMetadataAndSemanticVectorsSurvive) {
     const LogicalExpression logical = importer.importOutputs({{"y", root, {}}}).front().node;
     EXPECT_EQ(logical->dependency(LogicalDependencyKind::RopeEffectiveSequenceLength)->inputBinding()->name, "length");
     EXPECT_EQ(logical->dependency(LogicalDependencyKind::RopePositionIds)->inputBinding()->name, "positions");
-    EXPECT_EQ(logical->semantics().rope_long_rope_short_factors, rope.rope_long_rope_short_factors);
-    EXPECT_EQ(logical->semantics().rope_long_rope_long_factors, rope.rope_long_rope_long_factors);
+    EXPECT_EQ(logical->semantics().rope->long_rope_short_factors, rope.rope->long_rope_short_factors);
+    EXPECT_EQ(logical->semantics().rope->long_rope_long_factors, rope.rope->long_rope_long_factors);
     EXPECT_NO_THROW(validateLogicalGraph({{"y", logical, {}}}));
 
     const PhysicalOutputs round_trip = LogicalExpressionLowerer::lower({{"y", logical, {}}});
     const ExprNode& result = round_trip.expr->nodes.at(round_trip.outputs.front().node_idx);
     EXPECT_NE(result.rope_effective_sequence_length_node, UINT32_MAX);
     EXPECT_NE(result.rope_position_ids_node, UINT32_MAX);
-    EXPECT_EQ(result.rope_scaling_kind, RotaryScalingKind::LongRope);
-    EXPECT_EQ(result.rope_long_rope_long_factors, rope.rope_long_rope_long_factors);
+    EXPECT_EQ(result.rope->scaling_kind, RotaryScalingKind::LongRope);
+    EXPECT_EQ(result.rope->long_rope_long_factors, rope.rope->long_rope_long_factors);
 }
 
 TEST(LogicalExpressionRoundTrip, RaggedRuntimeOffsetsSlotBecomesLogicalInputBindingAndRemapsByName) {
@@ -908,7 +908,8 @@ TEST(LogicalExpressionValidation, RejectsAttentionFlagWithoutRequiredMetadataDep
     const LogicalExpression v = makeLogicalInput("v");
     ExprNode semantics{};
     semantics.op = ExprOp::ATTENTION;
-    semantics.attention_use_padding_mask = true;
+    semantics.attention.emplace();
+    semantics.attention->use_padding_mask = true;
     const LogicalExpression malformed = LogicalExpressionNode::create(
         semantics,
         {{LogicalDependencyKind::Lhs, 0, q},

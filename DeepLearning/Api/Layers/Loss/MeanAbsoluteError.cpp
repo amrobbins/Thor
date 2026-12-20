@@ -196,10 +196,10 @@ json MAE::architectureJson() const {
         // Unlike the graph-visible raw support layer, the MAE facade remembers
         // the user-requested reporting shape when serialized directly.
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     }
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -209,9 +209,10 @@ void MAE::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "mae")
         throw runtime_error("Layer type mismatch in MAE::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "MAE");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "MAE");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "MAE")) {
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "MAE");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "MAE");
         MAE::Builder builder;
         builder.network(*network).predictions(predictions).labels(labels);
         if (j.contains("example_weights_tensor")) {

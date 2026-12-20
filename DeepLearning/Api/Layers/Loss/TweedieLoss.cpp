@@ -262,7 +262,9 @@ json TweedieLoss::architectureJson() const {
     j["loss_shape"] = lossShape;
     j["power"] = power;
     j["eps"] = eps;
-    if (isRagged()) { j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor); j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor); if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor); }
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -272,9 +274,10 @@ void TweedieLoss::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "tweedie_loss")
         throw runtime_error("Layer type mismatch in TweedieLoss::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "TweedieLoss");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "TweedieLoss");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "TweedieLoss")) {
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "TweedieLoss");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "TweedieLoss");
         Builder builder; builder.network(*network).predictions(predictions).labels(labels).power(j.at("power").get<float>()).eps(j.at("eps").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>()).lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
         if (j.contains("example_weights_tensor")) builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));

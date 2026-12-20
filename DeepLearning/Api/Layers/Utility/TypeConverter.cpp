@@ -5,6 +5,7 @@
 #include "DeepLearning/Api/Network/Network.h"
 #include "DeepLearning/Implementation/Layers/CustomLayer.h"
 #include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
+#include "DeepLearning/Implementation/Layers/Utility/Reshape.h"
 #include "Utilities/Expression/DynamicExpression.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/RaggedExpression.h"
@@ -132,8 +133,16 @@ uint64_t TypeConverter::getFirstInstanceMemRequirementInBytes(uint32_t batchSize
     for (const Tensor& input : featureInputs) {
         bytes += input.getTotalSizeInBytes();
     }
+    if (isDenseIdentity()) {
+        return 0;  // stamped as a view of its input: nothing is allocated
+    }
     bytes += featureOutputs.front().getTotalSizeInBytes();
     return bytes * batchSize;
+}
+
+bool TypeConverter::isDenseIdentity() const {
+    return !raggedFeatureInput.has_value() && !featureInputs.empty() && !featureOutputs.empty() &&
+           featureInputs.front().getDataType() == featureOutputs.front().getDataType();
 }
 
 shared_ptr<ThorImplementation::Layer> TypeConverter::stamp(ThorImplementation::TensorPlacement placement,
@@ -211,6 +220,19 @@ shared_ptr<ThorImplementation::Layer> TypeConverter::stamp(ThorImplementation::T
         throw runtime_error("TypeConverter input batch-dimension contract changed across stamps.");
     }
     dimensionsIncludeBatch_ = inputDimensionsIncludeBatch;
+
+    // A conversion to the dtype the input already has is the input: stamp it as a metadata-only view (as Reshape is),
+    // so its output shares the input's memory and its gradient passes through, instead of a kernel copying the tensor
+    // each forward and its gradient each backward. A leading 0 takes the physical batch from the connected input.
+    if (inputDataType == outputDataType) {
+        const vector<uint64_t> apiDimensions = featureInputs.front().getDimensions();
+        vector<uint64_t> physicalDimensions{0};
+        physicalDimensions.insert(physicalDimensions.end(),
+                                  apiDimensions.begin() + (inputDimensionsIncludeBatch && !apiDimensions.empty() ? 1 : 0),
+                                  apiDimensions.end());
+        auto view = make_shared<ThorImplementation::Reshape>(physicalDimensions);
+        return view;
+    }
 
     auto physicalLayer = make_shared<ThorImplementation::CustomLayer>(
         DynamicExpression::fromExpressionDefinition(definition),

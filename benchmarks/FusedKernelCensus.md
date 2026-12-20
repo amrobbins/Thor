@@ -27,6 +27,7 @@ Useful focused runs:
 ./build-release/thor_fused_kernel_census --family=mixed
 ./build-release/thor_fused_kernel_census --family=indexed
 ./build-release/thor_fused_kernel_census --family=take_along_axis_backward
+./build-release/thor_fused_kernel_census --family=dense_transcendental
 ./build-release/thor_fused_kernel_census --case=product_bf16
 ./build-release/thor_fused_kernel_census --list-cases
 ```
@@ -128,6 +129,7 @@ Those are observations to verify from the current compiler, not benchmark hard-c
 The default suite covers:
 
 - homogeneous BF16, FP16, and FP32 flat unary, binary, and deeper fused trees;
+- a compute-bound packed (vector2) chain of exp, ln, sqrt, exp2, log2, exp10, log10 and tanh in FP16 and BF16 compute, which the packed lane form computes per lane in FP32 (`--family=dense_transcendental`);
 - aligned and awkward-tail dense shapes;
 - BF16/FP32 mixed storage/output combinations;
 - row, column, outer, and scalar-tensor broadcasts;
@@ -292,6 +294,27 @@ gone again.
   right where the two rows of a pair cross.
 - The `..._random` and `..._one_element` pairs are a BF16 result's repeats: independent draws, every entry naming one
   element, and more indices than source elements. The walk's time should not depend on them.
+
+## Embedding lookups (`embedding_forward`)
+
+One `EmbeddingLookup` stage a row, alone or with its epilogue fused; `selected_path` is the kernel the stage prepared
+(`describePreparedEmbeddingForward`):
+
+| path | kernel |
+|---|---|
+| `tiny_g<n>` | rows of up to 32 elements, `n` lanes a row |
+| `exact_e<n>` | rows a whole number of warp chunks, `n` elements a lane in one 16-byte vector |
+| `row_packets` | any other width, without an epilogue (the packet is chosen at each launch) |
+| `row_packets_epilogue_p<bytes>` | any other width with an epilogue, packets of that many bytes |
+| `elementwise_epilogue` | an output that repeats the lookup within a row (a width-1 table broadcast along the last axis) |
+
+`tiny` and `exact` add `_epilogue` when they carry one. Every epilogue computes in FP32 and rounds once to the output.
+
+- **Compulsory bytes:** the table counts the rows read (one a token), not the whole table.
+- **Rows:**
+  - lookups alone, at widths 16, 768 and 1000;
+  - `positions`: `lookup * sqrt(D) + positions[S, D]` over indices `[B, S]`, in BF16, FP16 and FP32, at 768 and 1000 (an exact and a row-packets width);
+  - `repeated`: `lookup[T, D] + x[R, T, D]`, an output larger than the lookup, where each output row reads its lookup row back (`THOR_EMBEDDING_LOOKUP_TOKEN`).
 
 ## Fused fast-path gate regression invariant
 

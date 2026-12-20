@@ -14,6 +14,19 @@
 
 namespace ThorImplementation {
 
+// A scalar statistic a pre-forward kernel writes and the expression only passes through to an aggregation output: the
+// kernel writes the caller's output tensor itself when the caller allocated one of the statistic's shape, so the
+// expression's output is its input and the stamp copies nothing.
+inline Tensor metricStatisticTensorForOutput(const DynamicExpression::TensorMap& outputs,
+                                       const char* outputName,
+                                       const TensorPlacement& placement) {
+    const TensorDescriptor statisticDescriptor(DataType::FP32, {1});
+    auto it = outputs.find(outputName);
+    if (it != outputs.end() && it->second.getDescriptor() == statisticDescriptor && it->second.getPlacement() == placement)
+        return it->second;
+    return Tensor(placement, statisticDescriptor);
+}
+
 class CustomMetric : public Metric {
    public:
     CustomMetric(DynamicExpression expr,

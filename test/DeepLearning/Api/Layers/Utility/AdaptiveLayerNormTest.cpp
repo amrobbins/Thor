@@ -195,8 +195,7 @@ TEST(UtilityApiLayers, RaggedAdaptiveLayerNormUsesDensePerRowConditioningAndPres
 
     const json arch = layer.architectureJson();
     EXPECT_TRUE(arch.at("use_ragged").get<bool>());
-    EXPECT_EQ(arch.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(),
-              arch.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>());
+    EXPECT_EQ(arch.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getOriginalId());
 }
 
 TEST(UtilityApiLayers, RaggedAdaptiveLayerNormRejectsNonTokenwiseNormalizedGeometry) {

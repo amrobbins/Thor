@@ -5,6 +5,7 @@
 // not), and a second order through them is refused by name, as for the other backward ops.
 
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/Expression.h"
 
@@ -30,7 +31,7 @@ PhysicalOutputs resolvedForward(const Expression& y) {
 // The first-order backward of y with respect to x [2, 3], its upstream gradient named dy.
 PhysicalOutputs firstOrderBackward(const Expression& y) {
     const std::unordered_map<std::string, std::vector<uint64_t>> dims = {{"x", {2, 3}}};
-    return buildBackwardOutputs(resolvedForward(y), {"x"}, std::optional<std::string>{"dy"}, dims);
+    return buildSelfContainedBackwardOutputs(resolvedForward(y), {"x"}, std::optional<std::string>{"dy"}, dims);
 }
 
 bool holdsOp(const PhysicalOutputs& outputs, ExprOp op) {
@@ -46,7 +47,7 @@ bool holdsOp(const PhysicalOutputs& outputs, ExprOp op) {
 std::string secondOrderError(PhysicalOutputs backward) {
     try {
         resolveOutputsDTypesInPlace(backward, std::vector<DataType>(backward.expr->numInputs(), DataType::FP32));
-        (void)buildBackwardOutputs(backward, {"dy"}, std::optional<std::string>{"ddx"});
+        (void)buildSelfContainedBackwardOutputs(backward, {"dy"}, std::optional<std::string>{"ddx"});
     } catch (const std::runtime_error& error) {
         return error.what();
     }

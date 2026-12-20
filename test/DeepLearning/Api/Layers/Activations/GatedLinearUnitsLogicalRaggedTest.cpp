@@ -142,45 +142,35 @@ TEST(GatedLinearUnitsLogicalRagged, FiveVariantsSerializeSemanticShapeAndRejectC
         EXPECT_EQ(j.at("layer_type").get<string>(), variant.name);
         EXPECT_EQ(j.at("feature_input").at("id").get<uint64_t>(), input.getValues().getOriginalId());
         EXPECT_EQ(j.at("feature_output").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{M, 2}));
-        const json& in = j.at("ragged_feature_input");
-        const json& out = j.at("ragged_feature_output");
-        EXPECT_FALSE(in.contains("geometry_mode"));
-        EXPECT_EQ(in.at("max_values_per_row").get<uint64_t>(), M);
-        EXPECT_EQ(in.at("values").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{M, 4}));
-        EXPECT_EQ(in.at("offsets").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
-        EXPECT_EQ(out.at("values").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{M, 2}));
-        EXPECT_EQ(out.at("offsets").at("id").get<uint64_t>(), in.at("offsets").at("id").get<uint64_t>());
-        EXPECT_EQ(out.at("values").at("id").get<uint64_t>(), j.at("feature_output").at("id").get<uint64_t>());
-        EXPECT_FALSE(in.contains("batch_size"));
-        EXPECT_FALSE(in.contains("max_total_values"));
-        EXPECT_FALSE(out.contains("batch_size"));
-        EXPECT_FALSE(out.contains("max_total_values"));
+        // Each tensor once, and the input's row partition once.
+        EXPECT_FALSE(j.contains("ragged_feature_input"));
+        EXPECT_FALSE(j.contains("ragged_feature_output"));
+        EXPECT_EQ(j.at("feature_input").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{M, 4}));
+        EXPECT_EQ(j.at("row_partition"), input.getRowPartitionToken().architectureJson());
 
         json invalid = j;
         invalid["version"] = "9.9.9";
         EXPECT_THROW(Activation::deserialize(invalid, &network), runtime_error);
         invalid = j;
-        invalid["ragged_feature_input"]["geometry_mode"] = "fixed";
+        invalid["row_partition"]["dimensions"] = vector<uint64_t>{2};
         EXPECT_ANY_THROW(Activation::deserialize(invalid, &network));
         invalid = j;
-        invalid["ragged_feature_input"]["max_values_per_row"] = M + 1;
+        invalid["feature_output"]["dimensions"] = vector<uint64_t>{M + 1, 2};  // not the input's M
         EXPECT_ANY_THROW(Activation::deserialize(invalid, &network));
         invalid = j;
-        invalid["ragged_feature_output"]["offsets"]["id"] = input.getValues().getOriginalId();
+        invalid["row_partition"]["id"] = input.getValues().getOriginalId();
         EXPECT_THROW(Activation::deserialize(invalid, &network), runtime_error);
         invalid = j;
-        invalid["ragged_feature_output"]["values"]["id"] = input.getValues().getOriginalId();
+        invalid["feature_output"]["id"] = input.getValues().getOriginalId();
         EXPECT_THROW(Activation::deserialize(invalid, &network), runtime_error);
         invalid = j;
         invalid["feature_input"]["id"] = j.at("feature_output").at("id");
         EXPECT_THROW(Activation::deserialize(invalid, &network), runtime_error);
         invalid = j;
         invalid["feature_output"]["dimensions"] = vector<uint64_t>{M, 3};
-        invalid["ragged_feature_output"]["values"]["dimensions"] = vector<uint64_t>{M, 3};
         EXPECT_THROW(Activation::deserialize(invalid, &network), runtime_error);
         invalid = j;
         invalid["feature_output"]["data_type"] = DataType::FP16;
-        invalid["ragged_feature_output"]["values"]["data_type"] = DataType::FP16;
         EXPECT_THROW(Activation::deserialize(invalid, &network), runtime_error);
 
         Network oddNetwork(string("logical_odd_") + variant.name);
@@ -291,7 +281,7 @@ TEST(GatedLinearUnitsLogicalRagged, AllFiveRoundTripRaggedAndDenseAtVersionOne) 
             (void)RaggedNetworkOutput::Builder().network(network).name("activated")
                 .inputTensor(activation->getRaggedFeatureOutput().value()).build();
             EXPECT_EQ(activation->architectureJson().at("version").get<string>(), "1.0.0");
-            EXPECT_FALSE(activation->architectureJson().at("ragged_feature_input").contains("batch_size"));
+            EXPECT_FALSE(activation->architectureJson().contains("ragged_feature_input"));
             network.save(archive.string(), true);
         }
         {

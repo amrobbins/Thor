@@ -158,14 +158,17 @@ TEST(RaggedCustomLossLogical, SemanticReferencesRejectForgedGeometry) {
     auto loss = makeRawLoss(network, p, labels, secondary, weights);
     const json j = loss.architectureJson();
     EXPECT_EQ(j.at("version").get<string>(), "1.0.0");
-    for (const json* reference : {&j.at("ragged_predictions"), &j.at("ragged_labels"), &j.at("ragged_raw_loss"),
-                                  &j.at("ragged_example_weights"), &j.at("ragged_secondary_inputs").at(0).at("tensor")}) {
-        EXPECT_FALSE(reference->contains("batch_size"));
-        EXPECT_FALSE(reference->contains("max_total_values"));
-        EXPECT_EQ(reference->at("max_values_per_row").get<uint64_t>(), 4U);
-        EXPECT_EQ(reference->at("offsets").at("id"), j.at("ragged_predictions").at("offsets").at("id"));
-    }
-    // One secondary input is written once, in ragged_secondary_inputs.
+    // Each tensor once, as its values (M their leading extent); the one row partition once.
+    for (const char* key : {"ragged_predictions", "ragged_labels", "ragged_raw_loss", "ragged_example_weights",
+                            "ragged_secondary_inputs"})
+        EXPECT_FALSE(j.contains(key)) << key;
+    for (const json* tensor : {&j.at("predictions_tensor"), &j.at("labels_tensor"), &j.at("loss_tensor"),
+                               &j.at("example_weights_tensor"), &j.at("secondary_inputs").at(0).at("tensor")})
+        EXPECT_EQ(tensor->at("dimensions").at(0).get<uint64_t>(), 4U);
+    EXPECT_EQ(j.at("predictions_tensor"), p.getValues().architectureJson());
+    EXPECT_EQ(j.at("secondary_inputs").at(0).at("tensor"), secondary.getValues().architectureJson());
+    EXPECT_EQ(j.at("row_partition"), p.getRowPartitionToken().architectureJson());
+    // One secondary input is written once, in secondary_inputs.
     EXPECT_FALSE(j.contains("ragged_secondary_input"));
     EXPECT_FALSE(j.contains("secondary_input_name"));
     EXPECT_FALSE(j.contains("secondary_gradient_name"));
@@ -182,17 +185,16 @@ TEST(RaggedCustomLossLogical, SemanticReferencesRejectForgedGeometry) {
     json bad = j; bad["version"] = "1.1.0"; rejects(bad);
     bad = j; bad.erase("predictions_name"); rejects(bad);
     bad = j; bad.erase("example_weights_name"); rejects(bad);
-    bad = j; bad["ragged_secondary_inputs"] = json::array(); rejects(bad);
-    bad = j; bad["ragged_labels"]["max_values_per_row"] = 5; rejects(bad);
-    bad = j; bad["ragged_labels"]["offsets"]["id"] = p.getValues().getId(); rejects(bad);
-    bad = j; bad["ragged_predictions"]["values"]["dimensions"] = vector<uint64_t>{4, 2}; rejects(bad);
-    bad = j; bad["ragged_example_weights"]["values"]["id"] = p.getValues().getId(); rejects(bad);
-    bad = j; bad["ragged_secondary_inputs"][0]["tensor"]["values"]["id"] = p.getValues().getId(); rejects(bad);
-    bad = j; bad["ragged_raw_loss"]["values"]["dimensions"] = vector<uint64_t>{8, 1}; rejects(bad);
-    bad = j; bad["ragged_raw_loss"]["offsets"]["id"] = p.getValues().getId(); rejects(bad);
-    bad = j; bad["ragged_raw_loss"]["values"]["id"] = p.getValues().getId(); rejects(bad);
-    bad = j; bad["ragged_labels"]["geometry_mode"] = "fixed"; rejects(bad);
-    bad = j; bad["ragged_predictions"]["batch_size"] = 7; rejects(bad);
+    bad = j; bad["secondary_inputs"] = json::array(); rejects(bad);
+    bad = j; bad.erase("row_partition"); rejects(bad);
+    bad = j; bad["row_partition"]["id"] = p.getValues().getId(); rejects(bad);
+    bad = j; bad["row_partition"]["batch_size"] = 7; rejects(bad);
+    bad = j; bad["labels_tensor"]["dimensions"] = vector<uint64_t>{5, 1}; rejects(bad);
+    bad = j; bad["predictions_tensor"]["dimensions"] = vector<uint64_t>{4, 2}; rejects(bad);
+    bad = j; bad["example_weights_tensor"]["id"] = p.getValues().getId(); rejects(bad);
+    bad = j; bad["secondary_inputs"][0]["tensor"]["id"] = p.getValues().getId(); rejects(bad);
+    bad = j; bad["loss_tensor"]["dimensions"] = vector<uint64_t>{8, 1}; rejects(bad);  // not the predictions' M
+    bad = j; bad["loss_tensor"]["id"] = p.getValues().getId(); rejects(bad);
 
     Network other("raw_neutral_rejections");
     RaggedTensor q = makeInput(other, "predictions");

@@ -1082,3 +1082,126 @@ def test_auto_swizzle_logical_transpose_vectorized_downstream_uses_larger_dtype_
     got = _copy_to_host(stamped.output(), thor.DataType.bf16, stream)
     assert got.shape == expected.shape
     _assert_close(got, expected, thor.DataType.bf16)
+
+
+# Patterns the logical-transpose consumer used to refuse (plans/Thor_Ragged_Duplicates_And_Transpose_Swizzle_Review_2026-12-18.md).
+
+def _ramp(shape, scale: float = 0.01, bias: float = -0.5) -> np.ndarray:
+    return (np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape) * scale + bias).astype(np.float32)
+
+
+def _run_fp32(outputs: dict, arrays: dict[str, np.ndarray]):
+    eq = ex.outputs({name: value.with_output_dtype(thor.DataType.fp32) for name, value in outputs.items()}).compile(device_num=0)
+    stream = Stream(gpu_num=0)
+    inputs_gpu = {name: _host_to_gpu(array, thor.DataType.fp32, stream) for name, array in arrays.items()}
+    kinds = eq._debug_stage_kinds(inputs_gpu)
+    stamped = eq.stamp(inputs_gpu, stream)
+    stamped.run()
+    got = {name: _copy_to_host(stamped.output(name), thor.DataType.fp32, stream) for name in outputs}
+    return eq, inputs_gpu, kinds, got
+
+
+def _assert_fp32_outputs(got: dict[str, np.ndarray], expected: dict[str, np.ndarray]):
+    for name, want in expected.items():
+        assert got[name].shape == want.shape, name
+        _assert_close(got[name], want, thor.DataType.fp32)
+
+
+@pytest.mark.cuda
+def test_logical_transpose_consumer_reads_a_transposed_operand_shared_by_every_batch():
+    # w^T [70, 45] broadcast across a's 3 batches: every block reads its tile from w's one matrix.
+    a = _ramp((3, 70, 45), 0.003)
+    w = _ramp((45, 70), -0.01, 0.1)
+    eq, inputs_gpu, kinds, got = _run_fp32({"o": ex.input("a") * ex.input("w").transpose()}, {"a": a, "w": w})
+    assert kinds == ["FusedKernel"]
+    assert _single_debug_fused_launch(eq, inputs_gpu)["logical_transpose"] == "1"
+    _assert_fp32_outputs(got, {"o": a * w.T})
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("w_shape", [(3, 45, 70), (2, 1, 45, 70), (1, 45, 70)], ids=["missing_axis", "unit_axis", "unit_batch"])
+def test_logical_transpose_consumer_maps_the_output_batch_onto_the_frontier_batch(w_shape):
+    # Output [2, 3, 70, 45]: batch (i, j) reads w's matrix j, (i, 0) or 0, as numpy broadcasting does.
+    a = _ramp((2, 3, 70, 45), 0.002)
+    w = _ramp(w_shape, -0.01, 0.1)
+    eq, inputs_gpu, kinds, got = _run_fp32({"o": ex.input("a") + ex.input("w").transpose() * 2.0}, {"a": a, "w": w})
+    assert kinds == ["FusedKernel"]
+    assert _single_debug_fused_launch(eq, inputs_gpu)["logical_transpose"] == "1"
+    _assert_fp32_outputs(got, {"o": a + np.swapaxes(w, -1, -2) * 2.0})
+
+
+@pytest.mark.cuda
+def test_logical_transpose_consumer_reads_through_a_leading_unsqueeze():
+    x = _ramp((50, 70))
+    c = _ramp((3, 70, 50), 0.002)
+    eq, inputs_gpu, kinds, got = _run_fp32({"o": ex.unsqueeze(ex.input("x").transpose(), 0) + ex.input("c")}, {"x": x, "c": c})
+    assert kinds == ["FusedKernel"]
+    assert _single_debug_fused_launch(eq, inputs_gpu)["logical_transpose"] == "1"
+    _assert_fp32_outputs(got, {"o": x.T[None] + c})
+
+
+@pytest.mark.cuda
+def test_outputs_of_two_shapes_with_a_transpose_launch_one_broadcast_group_at_a_time():
+    # The outputs share x, so they are one stage; exp(x^T) is [70, 50] and x * 2 is [50, 70]. One launch per shape.
+    x = _ramp((50, 70))
+    xi = ex.input("x")
+    _, _, kinds, got = _run_fp32({"t": ex.exp(xi.transpose()), "d": xi * 2.0}, {"x": x})
+    assert kinds == ["FusedKernel"]
+    _assert_fp32_outputs(got, {"t": np.exp(x.T), "d": x * 2.0})
+
+
+@pytest.mark.cuda
+@pytest.mark.parametrize("b_shape", [(50,), (1,), (1, 50)], ids=["vector", "scalar_tensor", "row"])
+def test_transpose_push_through_takes_a_lower_rank_operand_as_a_row(b_shape):
+    # (x^T + b)^T normalizes to x + b^T, where b broadcast as a row of x^T: a vector is the row [1, K] (its transpose
+    # [K, 1] moves no data), so the expression stays valid and is one kernel.
+    x = _ramp((50, 70))
+    b = _ramp(b_shape, 0.1)
+    xi, bi = ex.input("x"), ex.input("b")
+    _, _, kinds, got = _run_fp32({"o": (xi.transpose() + bi).transpose()}, {"x": x, "b": b})
+    assert kinds == ["FusedKernel"]
+    _assert_fp32_outputs(got, {"o": (x.T + b).T})
+
+
+@pytest.mark.cuda
+def test_transpose_push_through_reaches_a_transpose_under_an_elementwise_chain():
+    # exp(x^T + y)^T is exp(x + y^T): one consumer kernel, where it was a consumer kernel and a transposed copy.
+    x = _ramp((50, 70))
+    y = _ramp((70, 50), -0.02, 0.25)
+    eq, inputs_gpu, kinds, got = _run_fp32({"o": ex.exp(ex.input("x").transpose() + ex.input("y")).transpose()}, {"x": x, "y": y})
+    assert kinds == ["FusedKernel"]
+    assert _single_debug_fused_launch(eq, inputs_gpu)["logical_transpose"] == "1"
+    _assert_fp32_outputs(got, {"o": np.exp(x.T + y).T})
+
+
+@pytest.mark.cuda
+def test_transpose_of_a_reshape_is_computed_then_transposed():
+    flat = _ramp((50 * 70,))
+    _, _, _, got = _run_fp32({"o": ex.input("x").reshape([50, 70]).transpose()}, {"x": flat})
+    _assert_fp32_outputs(got, {"o": flat.reshape(50, 70).T})
+
+
+@pytest.mark.cuda
+def test_transpose_push_through_vector_operand_gradient_folds_back_to_the_vector():
+    # d/db of sum((x^T + b)^T * g) is the sum of g over rows; b's gradient comes back as [K], not [K, 1].
+    x_np = _ramp((5, 7))
+    b_np = _ramp((5,), 0.1)
+    g_np = _ramp((5, 7), 0.05, 0.3)
+    upstream = "__grad_output"
+    fwd = ex.compile((ex.input("x").transpose() + ex.input("b")).transpose(), device_num=0)
+    bwd = fwd.compile_backward(["b"], error_input_name=upstream)
+    stream = Stream(gpu_num=0)
+    inputs_gpu = {
+        "x": _host_to_gpu(x_np, thor.DataType.fp32, stream),
+        "b": _host_to_gpu(b_np, thor.DataType.fp32, stream),
+        upstream: _host_to_gpu(g_np, thor.DataType.fp32, stream),
+    }
+    stamped = bwd.stamp(inputs_gpu, stream)
+    # The row sums come back as [5, 1]; their transpose [1, 5] and its squeeze [5] move no bytes, so the reduction
+    # writes b_grad itself, with no transpose or copy after it.
+    assert stamped._debug_stage_kinds() == ["Reduction"]
+    stamped.run()
+    got = _copy_to_host(stamped.output("b_grad"), thor.DataType.fp32, stream)
+    expected = g_np.sum(axis=1)
+    assert got.shape == expected.shape
+    _assert_close(got, expected, thor.DataType.fp32)

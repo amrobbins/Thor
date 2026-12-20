@@ -26,6 +26,9 @@ struct CompiledEmbeddingLookup : public CompiledStagePayload {
     DataType output_dtype = DataType::FP32;
     std::string debug_name = "thor_expr_embedding_lookup";
     EmbeddingForwardEpilogue epilogue;
+    // The stage's expression (the lookup and its epilogue), for its output dims: the lookup broadcast with the
+    // epilogue's inputs (stageOutputDims).
+    PhysicalExpression stage_expr;
 
     [[nodiscard]] DataType stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const override;
     [[nodiscard]] std::vector<uint64_t> stageOutputDims(const CompiledExecutionStage& stage,
@@ -48,6 +51,7 @@ class StampedEmbeddingLookup final : public StampedStage {
     uint32_t gpuNum() const override { return output.getPlacement().getDeviceNum(); }
 
     Tensor getOutputTensor() const { return output; }
+    [[nodiscard]] EmbeddingForwardLaunchReport launchReport() const { return describePreparedEmbeddingForward(*prepared_forward); }
 
     StampedEmbeddingLookup(std::shared_ptr<CompiledEmbeddingLookup> compiled,
                            const Tensor& indices,

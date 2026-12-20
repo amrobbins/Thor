@@ -1,5 +1,7 @@
 #pragma once
 
+#include <limits>
+#include <memory>
 #include <optional>
 
 #include <iostream>
@@ -39,20 +41,12 @@ struct EquationSignature {
     bool operator==(const EquationSignature& other) const = default;
 };
 
-struct EquationCacheKey {
-    EquationCacheKey() = default;
-
-    EquationCacheKey(const std::string& canonical_expr, const EquationSignature& sig, bool use_uint32_flat_index_math = false) {
-        this->canonical_expr = canonical_expr;
-        this->sig = sig;
-        this->sig.device_num = 0;  // Device num is not part of the kernel signature in terms of compiling, instead uses sm_major/minor
-        this->use_uint32_flat_index_math = use_uint32_flat_index_math;
-    }
-    std::string canonical_expr;
-    EquationSignature sig;
-    bool use_uint32_flat_index_math = false;
-
-    bool operator==(const EquationCacheKey& other) const = default;
+// One loaded fused kernel. EquationCompiler caches these by the kernel's emitted CUDA source, the target arch, the
+// device and the compile flags (EquationCompilerNvrtc.cpp), so every stage that emits the same source on the same
+// device shares one module however its graph was built.
+struct FusedKernelBinary {
+    LoadedCudaModule module;
+    CUfunction kernel = nullptr;
 };
 
 struct CompiledEquation : public CompiledStagePayload {
@@ -63,8 +57,8 @@ struct CompiledEquation : public CompiledStagePayload {
         FusedTiledTranspose,
     };
 
-    EquationCacheKey key;
-    LoadedCudaModule module;
+    // Null for a broadcast stage that is compiled at stamp time, when its output dimensions are known.
+    std::shared_ptr<const FusedKernelBinary> binary;
     CUfunction kernel = nullptr;
     std::string kernel_name;
 
@@ -87,6 +81,17 @@ struct CompiledEquation : public CompiledStagePayload {
     // fully occupy the GPU without launching against unused reserved capacity.
     uint32_t device_runtime_extent_occupancy_grid_blocks = 0;
 
+    // A stage whose broadcast groups cannot share one launch: one compiled launch per group, each writing the stage
+    // outputs listed with it, run in order on the same stream (EquationRunner). A transpose that moves data is read
+    // through shared-memory tiles over one grid of one output shape, so a stage with such a transpose and outputs of
+    // several shapes is launched a group at a time. Empty for every other equation; when set, this equation's own
+    // kernel is unused and its inputs and outputs are the whole stage's.
+    struct GroupLaunch {
+        std::shared_ptr<CompiledEquation> equation;
+        std::vector<uint32_t> output_indices;
+    };
+    std::vector<GroupLaunch> group_launches;
+
     // Debug/test metadata for the tiled logical-transpose consumer auto-swizzle path.
     // These are intentionally not consulted by the runtime launcher; they let tests
     // assert that the intended optimized lowering was selected instead of merely
@@ -100,6 +105,19 @@ struct CompiledEquation : public CompiledStagePayload {
     std::vector<NamedInput::Kind> input_kinds;
     std::vector<DataType> input_dtypes;
     std::vector<DataType> output_dtypes;
+
+    // Whether a flat kernel with 32-bit index math (uses_uint32_numel_arg) can run max_numel elements. Its threads
+    // compute packet bases (idx * elements_per_thread) and end tests (base + elements_per_thread <= numel) in 32 bits,
+    // and the launch's threads run past the end: a dense launch by up to one block (256 threads) and the end packet, a
+    // ragged grid-stride loop by one stride (its occupancy grid). Those values must stay below 2^32 too, or a base wraps
+    // to a small index and passes the end test. The 64-bit kernel covers everything closer to 2^32.
+    [[nodiscard]] bool fitsUInt32IndexMath(uint64_t max_numel) const {
+        const uint64_t threads_past_end =
+            257ULL + (uses_device_runtime_extent ? static_cast<uint64_t>(device_runtime_extent_occupancy_grid_blocks) * 256ULL : 0ULL);
+        const uint64_t headroom = threads_past_end * static_cast<uint64_t>(elements_per_thread == 0 ? 1u : elements_per_thread);
+        const uint64_t limit = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+        return max_numel <= limit && headroom <= limit - max_numel;
+    }
 
     uint64_t numInputs() { return input_kinds.size(); }
     uint64_t numInputs() const { return input_kinds.size(); }
@@ -131,33 +149,6 @@ struct CompiledEquation : public CompiledStagePayload {
     void stampStage(StageStampRequest& request) const override;
 };
 
-
 }  // namespace ThorImplementation
 
 inline void hashCombine(std::size_t& seed, std::size_t value) { seed ^= value + 0x9e3779b9 + (seed << 6) + (seed >> 2); }
-
-namespace std {
-template <>
-struct hash<ThorImplementation::EquationSignature> {
-    size_t operator()(const ThorImplementation::EquationSignature& s) const noexcept {
-        size_t h = 0;
-        hashCombine(h, std::hash<uint32_t>{}(s.num_inputs));
-        hashCombine(h, std::hash<int>{}(s.sm_major));
-        hashCombine(h, std::hash<int>{}(s.sm_minor));
-        hashCombine(h, std::hash<int>{}(s.device_num));
-        hashCombine(h, std::hash<unsigned int>{}(s.stochastic_rounding));
-        return h;
-    }
-};
-
-template <>
-struct hash<ThorImplementation::EquationCacheKey> {
-    std::size_t operator()(const ThorImplementation::EquationCacheKey& k) const noexcept {
-        std::size_t h = std::hash<std::string>{}(k.canonical_expr);
-        hashCombine(h, std::hash<ThorImplementation::EquationSignature>{}(k.sig));
-        hashCombine(h, std::hash<bool>{}(k.use_uint32_flat_index_math));
-        return h;
-    }
-};
-
-}  // namespace std

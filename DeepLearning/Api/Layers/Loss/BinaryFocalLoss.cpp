@@ -144,14 +144,12 @@ void BinaryFocalLoss::buildSupportLayersAndAddToNetwork() {
 
 json BinaryFocalLoss::architectureJson() const {
     json j = Loss::architectureJson();
-    if (isRagged()) {
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
-    }
     j["loss_shape"] = lossShape;
     j["gamma"] = gamma;
     j["alpha"] = alpha;
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -161,9 +159,10 @@ void BinaryFocalLoss::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "binary_focal_loss")
         throw runtime_error("Layer type mismatch in BinaryFocalLoss::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "BinaryFocalLoss");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "BinaryFocalLoss");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "BinaryFocalLoss")) {
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "BinaryFocalLoss");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "BinaryFocalLoss");
         BinaryFocalLoss::Builder builder;
         builder.network(*network)
             .predictions(predictions)

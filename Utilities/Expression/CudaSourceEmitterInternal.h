@@ -1,5 +1,9 @@
 #pragma once
 
+#include <tuple>
+
+#include <map>
+
 // What the CUDA source emitter's files share. CudaSourceEmitter.cpp holds the kernel skeletons and the public entry
 // points; CudaSourceEmitterCommon.cpp the utilities; CudaSourceEmitterSelection.cpp which kernel form a stage gets (the
 // fast-path gate side); CudaSourceEmitterNodes.cpp node emission (scalar and index-aware); CudaSourceEmitterLanes.cpp the
@@ -48,12 +52,40 @@ namespace ThorImplementation {
 // aliased output (or keep it in the read-only path), reading the updated value.
 // Same-index aliasing is otherwise race free because each element is read and
 // written by one thread, loads first.
+// The pointer qualifier on a kernel's tensor parameters. MayAlias (plain pointers) for every elementwise, broadcast,
+// index-mapped and logical-transpose-consumer kernel, per the rule above. Restrict only for the materialized tiled
+// transposes: each thread writes elements other threads read, so an output aliasing an input is wrong with or without
+// the qualifier, and the planner gives a transposed output storage of its own.
+enum class KernelPointerAliasing { MayAlias, Restrict };
+
+// A kernel's opening: `extern "C" __global__ void <kernel_name>(` with in<i> for every input slot (a runtime scalar by
+// value in its storage type, any other input as a const pointer to its storage type), out<i> of output_types[i], then
+// trailing_params, and `) {`. Every fused-kernel emitter opens its kernel here.
+void emitKernelSignature(std::ostringstream& ss,
+                         const PhysicalExpression& expr,
+                         const std::vector<DataType>& input_dtypes,
+                         const std::vector<std::string>& output_types,
+                         const std::string& kernel_name,
+                         KernelPointerAliasing aliasing,
+                         const std::string& trailing_params = "");
+std::vector<std::string> scalarStorageTypes(const std::vector<DataType>& dtypes);
+
 struct PacketTensorAccess {
     std::string chunk_var;     // e.g. in0_chunk
     std::string chunk_type;    // float4 / unsigned long long / unsigned int
     std::string scalar_type;   // storage scalar type of one lane
     std::string pointer_expr;  // e.g. in0 (scalar-typed kernel argument)
     std::string base_expr;     // scalar index of lane 0, e.g. scalar_base or in0_offset_base
+};
+
+// A packet kernel's vector accesses: what emitPacketLoadStage / emitPacketStoreStage move, the addresses whose alignment
+// gates the vector path, and each tensor's chunk type (empty for an input slot that is not read as a packet).
+struct PacketAccesses {
+    std::vector<PacketTensorAccess> inputs;
+    std::vector<PacketTensorAccess> outputs;
+    std::vector<std::pair<std::string, uint64_t>> addresses;
+    std::vector<std::string> input_chunk_types;
+    std::vector<std::string> output_chunk_types;
 };
 
 struct RaggedValuewiseExtentEmissionSpec {
@@ -172,6 +204,7 @@ void emitCudaFp8Header(std::ostringstream& ss);
 void emitFp8E4M3SatfiniteHelpers(std::ostringstream& ss);
 void emitFp8E5M2SatfiniteHelpers(std::ostringstream& ss);
 void emitRequiredHeaders(const PhysicalExpression& expr, std::ostringstream& ss);
+void emitDeviceMathIncludeIfUsed(const PhysicalExpression& expr, std::ostringstream& ss);
 void requireNoDropOut(const PhysicalExpression& expr, const char* emitter);
 std::vector<DataType> collectInputSlotDTypes(const PhysicalExpression& expr);
 std::vector<DataType> collectOutputDTypes(const PhysicalExecutionStage& stage);
@@ -180,8 +213,27 @@ bool stageHasTransposedMaterializedOutput(const std::vector<CompiledStageOutput>
 const CompiledStageOutput& requireSingleTransposedMaterializedOutput(const PhysicalExecutionStage& stage);
 const CompiledStageOutput& requireSingleTransposedMaterializedOutput(const CompiledExecutionStage& stage);
 std::string chunkScalarTypeForBytes(uint32_t bytes);
+// A flat packet kernel: in<i> for every tensor input slot outside skipped_slots and out<i> for every output, each
+// `packet_scalars` consecutive scalars from scalar_base. scalar_base is a packet multiple, so the alignment addresses are
+// the base pointers.
+PacketAccesses buildFlatPacketAccesses(const PhysicalExpression& expr,
+                                       const std::vector<DataType>& input_dtypes,
+                                       const std::vector<DataType>& output_dtypes,
+                                       const std::unordered_set<uint32_t>& skipped_slots,
+                                       uint32_t packet_scalars);
+// A broadcast group's packet: each native-vector input at in<slot>_offset_base (it must have unit inner stride) and each
+// output at scalar_base; the alignment addresses are this packet's own. A scalar-broadcast input (inner stride 0) is
+// read once into in<slot>_packet_scalar, written to ss.
+PacketAccesses buildBroadcastGroupPacketAccesses(std::ostringstream& ss,
+                                                 const SpecializedBroadcastGroup& group,
+                                                 const std::vector<DataType>& input_dtypes,
+                                                 const std::vector<DataType>& output_dtypes,
+                                                 uint32_t packet_scalars,
+                                                 const std::string& indent);
 
 // CudaSourceEmitterSelection.cpp
+// expressionNeedsOutputCoordinates (Expression.h) plus STRIDED_VIEW_BACKWARD: a stage that has one of these ops is kept
+// at one element per thread with scalar lanes, and can't write a transposed materialized output.
 bool expressionHasIndexAwareOps(const PhysicalExpression& expr);
 bool supportsVectorizedComputeDTypeForStorage(DataType storage_dtype, DataType compute_dtype);
 std::optional<DataType> getVectorizedStageComputeDTypeImpl(const PhysicalExpression& expr, DataType storage_dtype);
@@ -189,6 +241,9 @@ bool nodeDependsOnRaggedExtent(const PhysicalExpression& expr,
                                uint32_t node_idx,
                                std::vector<int8_t>& memo);
 std::string raggedActiveValueCountLoadIndex(const RaggedValuewiseExtentEmissionSpec& extent);
+// A ragged kernel's prologue: `active_values_raw`, the active-value count the kernel reads from its partition input, and
+// `active_values`, that count clamped to the extent's capacity. Every ragged fused kernel starts with these two lines.
+void emitRaggedActiveValues(std::ostringstream& ss, const RaggedValuewiseExtentEmissionSpec& extent);
 std::unordered_set<uint32_t> raggedValuewiseExtentPartitionInputSlots(const PhysicalExpression& expr);
 std::optional<RaggedValuewiseExtentEmissionSpec> findRaggedValuewiseExtentSpec(const PhysicalExpression& expr);
 uint64_t specializedRaggedGroupElementsPerValue(const RaggedValuewiseExtentEmissionSpec& extent,
@@ -224,15 +279,40 @@ std::string emitResolvedScalarValueExpr(const PhysicalExpression& expr, uint32_t
 bool shouldEmitScalarNodeDefinition(const PhysicalExpression& expr, uint32_t node_idx);
 std::unordered_set<uint32_t> collectIndexAwareInputNodesToSkipForFlatOutput(const PhysicalExpression& expr,
                                                                             const std::vector<CompiledStageOutput>& outputs);
-bool expressionHasRopeOp(const PhysicalExpression& expr);
-bool expressionHasLogicalTransposeOp(const PhysicalExpression& expr);
-bool expressionHasTakeAlongAxisOp(const PhysicalExpression& expr);
-bool expressionHasStridedViewOp(const PhysicalExpression& expr);
 // Whether a specialized-broadcast stage is emitted by emitIndexMappedSpecializedBroadcast, one element per thread: it
 // has take_along_axis or a strided view, or a group's reshape hides a partial broadcast
 // (SpecializedBroadcastGroup::index_mapped_reshape).
 bool specializedBroadcastUsesIndexMappedEmission(const CompiledExecutionStage& stage,
                                                  const std::vector<SpecializedBroadcastGroup>& groups);
+// One C++ scope of the per-index value emitters (index-mapped, tiled logical-transpose consumer scalar and vector):
+// the counter that keeps their temporaries' names unique, and the values already written in that scope. A value is
+// keyed by node, index expression, evaluation domain and indent, so a subexpression shared by several consumers or
+// several outputs is written once instead of once per path to it (which grows exponentially with sharing). Callers
+// make one scope per C++ block they emit into; a value written in a nested block is never reused outside it.
+class PerIndexValueScope {
+   public:
+    uint32_t counter = 0;
+
+    [[nodiscard]] const std::string* find(uint32_t node_idx,
+                                          const std::string& idx_expr,
+                                          const std::vector<uint64_t>& domain_dims,
+                                          const std::string& indent) const {
+        const auto it = values_.find(Key{node_idx, idx_expr, domain_dims, indent});
+        return it == values_.end() ? nullptr : &it->second;
+    }
+    void remember(uint32_t node_idx,
+                  const std::string& idx_expr,
+                  const std::vector<uint64_t>& domain_dims,
+                  const std::string& indent,
+                  std::string value) {
+        values_.emplace(Key{node_idx, idx_expr, domain_dims, indent}, std::move(value));
+    }
+
+   private:
+    using Key = std::tuple<uint32_t, std::string, std::vector<uint64_t>, std::string>;
+    std::map<Key, std::string> values_;
+};
+
 std::string nextIndexMappedSuffix(uint32_t node_idx, const std::string& emission_scope, uint32_t& counter);
 std::string nextIndexMappedSuffix(uint32_t node_idx, uint32_t& counter);
 std::string emitIndexMappedScalarValue(std::ostringstream& ss,
@@ -244,9 +324,25 @@ std::string emitIndexMappedScalarValue(std::ostringstream& ss,
                                        const std::string& indent,
                                        bool use_uint32_index_math,
                                        const std::string& emission_scope,
-                                       uint32_t& counter);
+                                       PerIndexValueScope& scope);
+// A transpose whose operand has a size-1 axis among its last two, or is a vector taken as a row, moves no data: the
+// row-major order is the same before and after, so it is emitted as an alias (a reshape).
+bool transposeMovesNoData(const SpecializedBroadcastGroup& group, const ExprNode& transpose);
+// Whether a group's stage holds a transpose that moves data (the tiled forms' business).
+bool stageHasDataMovingTranspose(const CompiledExecutionStage& stage, const std::vector<SpecializedBroadcastGroup>& groups);
+// The data-moving transposes the logical-transpose consumer reads through shared-memory tiles, or null when the stage
+// is not one it can emit: one broadcast group of rank >= 2; each frontier's last two axes the output's and its leading
+// axes broadcast to the output's; no other data-moving transpose under a frontier; and only ops that keep the output's
+// index between a frontier and the outputs (elementwise, and reshapes that add or drop leading size-1 axes).
 std::optional<std::vector<uint32_t>> tryFindTiledLogicalTransposeConsumerFrontiers(
     const CompiledExecutionStage& stage, const std::vector<SpecializedBroadcastGroup>& groups);
+// Emits `frontierMatrixOffset_<frontier_idx>`, where the block's matrix starts in the frontier's source: its batch is
+// the output's batch (batchIdx) collapsed onto the frontier's own leading axes. Returns the variable's name.
+std::string emitTiledLogicalTransposeFrontierMatrixOffset(std::ostringstream& ss,
+                                                          const SpecializedBroadcastGroup& group,
+                                                          uint32_t frontier_idx,
+                                                          const std::string& indent,
+                                                          bool use_uint32_index_math);
 uint32_t tiledLogicalTransposeConsumerSlotBytes(const CompiledExecutionStage& stage,
                                                 const std::vector<SpecializedBroadcastGroup>& groups);
 bool isLogicalTransposeVectorComputeDType(DataType dtype);
@@ -272,7 +368,7 @@ std::string emitTiledLogicalTransposeConsumerScalarValue(
     const std::unordered_map<uint32_t, TiledLogicalTransposeFrontierValue>& frontier_values,
     const std::string& indent,
     bool use_uint32_index_math,
-    uint32_t& counter);
+    PerIndexValueScope& scope);
 std::string refWithSuffix(uint32_t idx, const std::string& suffix);
 void emitRopeSinCos(std::ostringstream& ss,
                     const PhysicalExpression& expr,
@@ -330,6 +426,11 @@ std::optional<std::string> emitVector2ElementwiseExpr(ExprOp op,
                                                       const std::string& lhs,
                                                       const std::string& rhs,
                                                       DataType compute_dtype);
+// The vector2 lane form's node definitions, one `<compute vec> t<i><suffix> = ...;` per node that should_emit_node
+// accepts (every node when it is empty), in node order. Every vector2 emitter writes its nodes through this one
+// function, so constant folding and alias resolution (x * 1, x + 0, ...) match the scalar emitters on every path. An
+// INPUT node reads input_slot_value(slot) (converted from storage unless input_slot_value_is_compute), or, when
+// emit_input_node is set, emit_input_node writes its whole definition (for loads that need statements of their own).
 void emitVector2NodeDefinitionsForSuffix(std::ostringstream& ss,
                                          const PhysicalExpression& expr,
                                          DataType compute_dtype,
@@ -339,7 +440,8 @@ void emitVector2NodeDefinitionsForSuffix(std::ostringstream& ss,
                                          const std::function<std::string(uint32_t)>& input_slot_value,
                                          const std::function<std::string(uint32_t)>& scalar_const_value = {},
                                          bool input_slot_value_is_compute = false,
-                                         const std::function<bool(uint32_t)>& should_emit_node = {});
+                                         const std::function<bool(uint32_t)>& should_emit_node = {},
+                                         const std::function<void(uint32_t)>& emit_input_node = {});
 std::optional<DataType> tiledLogicalTransposeConsumerVectorComputeDType(const PhysicalExpression& expr,
                                                                         uint32_t output_node_idx,
                                                                         const std::vector<uint32_t>& frontier_indices,
@@ -351,7 +453,7 @@ std::string emitTiledLogicalTransposeConsumerVectorValue(
     const std::unordered_map<uint32_t, TiledLogicalTransposeFrontierVectorValue>& frontier_values,
     const std::string& indent,
     DataType vector_compute_dtype,
-    uint32_t& counter);
+    PerIndexValueScope& scope);
 std::optional<std::string> emitFloat2ElementwiseExpr(ExprOp op, const std::string& lhs, const std::string& rhs);
 void emitFloat2NodeDefinitionsForSuffix(std::ostringstream& ss,
                                         const PhysicalExpression& expr,
@@ -364,6 +466,7 @@ void emitFloat2NodeDefinitionsForSuffix(std::ostringstream& ss,
 std::string emitVector2Flat(const PhysicalExecutionStage& stage,
                             DataType storage_dtype,
                             DataType vector_compute_dtype,
+                            uint32_t packet_scalars,
                             const std::string& kernel_name,
                             bool use_uint32_index_math);
 std::optional<uint32_t> passthroughInputSlotForOutput(const PhysicalExpression& expr, uint32_t output_node_idx);

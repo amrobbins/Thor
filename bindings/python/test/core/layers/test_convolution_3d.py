@@ -90,7 +90,7 @@ def test_conv3d_constructs_defaults_architecture_parameters_and_output_shape_dty
     assert arch["has_bias"] is True
     assert conv.get_compute_data_type() == thor.DataType.fp32
     assert arch["compute_data_type"] == "fp32"
-    assert arch["activation"]["layer_type"] == "gelu"
+    assert arch["activation"]["layer_type"] == "swish"
     assert arch["epilogue"] is None
     assert len(arch["inputs"]) == 1
     assert len(arch["outputs"]) == 1
@@ -402,12 +402,12 @@ def test_conv3d_has_bias_controls_architecture_and_parameter_set(has_bias: bool)
         assert "biases" not in arch["parameters"]
 
 
-def test_conv3d_omitted_activation_defaults_to_gelu_and_none_disables_activation():
+def test_conv3d_omitted_activation_defaults_to_swish_and_none_disables_activation():
     default_net = _net("test_net_conv3d_default_activation")
     default_x = _volume_input(default_net, 3, 4, 8, 8, thor.DataType.fp16)
     thor.layers.Convolution3d(default_net, default_x, 4, 3, 3, 3)
     default_arch = _only_layer_architecture(default_net, "convolution_3d")
-    assert default_arch["activation"]["layer_type"] == "gelu"
+    assert default_arch["activation"]["layer_type"] == "swish"
 
     linear_net = thor.Network("test_net_conv3d_linear")
     linear_x = _volume_input(linear_net, 3, 4, 8, 8, thor.DataType.fp16)
@@ -605,3 +605,23 @@ def test_conv3d_rejects_wrong_epilogue_type():
 
     with pytest.raises(TypeError, match=r"argument 'epilogue'.*thor\.physical\.Expression or None"):
         thor.layers.Convolution3d(n, x, 4, 3, 3, 3, epilogue=123)
+
+
+# direct: on the direct kernels. contested: on the faster of them and cuDNN, timed when the layer is placed.
+@pytest.mark.parametrize(
+    "num_output_channels, groups, filter_size, kwargs, direct, contested",
+    [
+        (16, 16, 3, {"padding": "same"}, True, False),  # Swish, the default
+        (16, 16, 3, {"padding": "same", "activation": None}, True, False),
+        (16, 16, 3, {"padding": "same", "depth_stride": 2, "vertical_stride": 2, "horizontal_stride": 2}, True, False),
+        (16, 16, 5, {"padding": "same"}, True, False),  # a filter no one thread holds: in parts
+        (16, 8, 3, {"padding": "same"}, False, True),  # 2 in, 2 out a group
+        (16, 1, 3, {"padding": "same"}, False, False),  # channel mixing of 16: cuDNN's
+    ],
+)
+def test_conv3d_depthwise_takes_the_direct_kernel(num_output_channels, groups, filter_size, kwargs, direct, contested):
+    n = _net(f"test_conv3d_direct_{num_output_channels}_{groups}_{filter_size}")
+    x = _volume_input(n, 16, 8, 9, 10, thor.DataType.bf16)
+    conv = thor.layers.Convolution3d(n, x, num_output_channels, filter_size, filter_size, filter_size, groups=groups, **kwargs)
+    assert conv.get_uses_direct_kernel() is direct
+    assert conv.get_contests_direct_kernel() is contested

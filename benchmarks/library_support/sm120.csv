@@ -1,4 +1,4 @@
-# gpu="NVIDIA GeForce RTX 5090" sm=120 cuda_runtime=13050 driver=13050 cublasLt=131000 cudnn=92900 cudnn_frontend=13400
+# gpu="NVIDIA GeForce RTX 5090" sm=120 cuda_runtime=13050 driver=13050 cublasLt=131000 cudnn=92900 cudnn_frontend=13501
 section,case,thor,status,error,reason
 cublaslt,f32xf32->f32/f32 32F TN,allowed,ok,2.29119e-07,
 cublaslt,f32xf32->f32/f32 TF32 TN,allowed,ok,0.000243416,
@@ -104,22 +104,38 @@ cublaslt,f16xf16->f16/f16 32F TN epilogue=drelu,allowed,ok,0,D 0; 1 algorithm(s)
 cublaslt,f16xf16->f16/f16 32F TN epilogue=dgelu,allowed,ok,0.000408831,D 0.000408831; 1 algorithm(s)
 cublaslt,f16xf16->f16/f16 32F TN epilogue=drelu_bgrad,allowed,ok,0,D 0; bgrad 0; 3 algorithm(s)
 cublaslt,f16xf16->f16/f16 32F TN epilogue=dgelu_bgrad,allowed,ok,0.000408831,D 0.000408831; bgrad 4.12923e-06; 3 algorithm(s)
-cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=bias,guarded,ok,0,D 0; 8 algorithm(s)
-cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=relu_bias,guarded,ok,0,D 0; 8 algorithm(s)
-cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=gelu_bias,guarded,ok,0.000110035,D 0.000110035; 8 algorithm(s)
-cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=gelu_aux_bias,guarded,ok,0.000110035,D 0.000110035; aux 0; 8 algorithm(s)
-cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=drelu,guarded,ok,0,D 0; 8 algorithm(s)
-cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=dgelu,guarded,ok,0.00324675,D 0.00324675; 8 algorithm(s)
-cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=drelu_bgrad,guarded,ok,0.00178571,D 0; bgrad 0.00178571; 8 algorithm(s)
-cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=dgelu_bgrad,guarded,ok,0.00649351,D 0.00649351; bgrad 0.00421941; 8 algorithm(s)
-cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=bias,guarded,ok,0,D 0; 8 algorithm(s)
-cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=relu_bias,guarded,ok,0,D 0; 8 algorithm(s)
-cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=gelu_bias,guarded,ok,1.37908e-05,D 1.37908e-05; 8 algorithm(s)
-cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=gelu_aux_bias,guarded,ok,1.37908e-05,D 1.37908e-05; aux 0; 8 algorithm(s)
-cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=drelu,guarded,ok,0,D 0; 8 algorithm(s)
-cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=dgelu,guarded,ok,0.000405186,D 0.000405186; 8 algorithm(s)
-cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=drelu_bgrad,guarded,ok,0.000222618,D 0; bgrad 0.000222618; 8 algorithm(s)
-cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=dgelu_bgrad,guarded,ok,0.000810373,D 0.000810373; bgrad 0.000527983; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=relu_bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=gelu_bias,allowed,ok,0.000110035,D 0.000110035; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=gelu_aux_bias,allowed,ok,0.000110035,D 0.000110035; aux 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=drelu,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=dgelu,allowed,ok,0.00324675,D 0.00324675; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=drelu_bgrad,allowed,ok,0.00178571,D 0; bgrad 0.00178571; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F TN epilogue=dgelu_bgrad,allowed,ok,0.00649351,D 0.00649351; bgrad 0.00421941; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN epilogue=bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN epilogue=relu_bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN epilogue=gelu_bias,allowed,ok,5.70255e-05,D 5.70255e-05; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN epilogue=gelu_aux_bias,allowed,ok,5.70255e-05,D 5.70255e-05; aux 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN epilogue=drelu,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN epilogue=dgelu,allowed,ok,0.000899281,D 0.000899281; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN epilogue=drelu_bgrad,allowed,ok,0.00252525,D 0; bgrad 0.00252525; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/bf16 32F NN epilogue=dgelu_bgrad,allowed,ok,0.00387597,D 0.00359712; bgrad 0.00387597; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=relu_bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=gelu_bias,allowed,ok,1.37908e-05,D 1.37908e-05; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=gelu_aux_bias,allowed,ok,1.37908e-05,D 1.37908e-05; aux 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=drelu,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=dgelu,allowed,ok,0.000405186,D 0.000405186; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=drelu_bgrad,allowed,ok,0.000222618,D 0; bgrad 0.000222618; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F TN epilogue=dgelu_bgrad,allowed,ok,0.000810373,D 0.000810373; bgrad 0.000527983; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN epilogue=bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN epilogue=relu_bias,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN epilogue=gelu_bias,allowed,ok,0.000114364,D 0.000114364; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN epilogue=gelu_aux_bias,allowed,ok,0.000114364,D 0.000114364; aux 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN epilogue=drelu,allowed,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN epilogue=dgelu,allowed,ok,0.00045045,D 0.00045045; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN epilogue=drelu_bgrad,allowed,ok,0.000315657,D 0; bgrad 0.000315657; 8 algorithm(s)
+cublaslt,e4m3xe4m3->f16/f16 32F NN epilogue=dgelu_bgrad,allowed,ok,0.000483559,D 0.00045045; bgrad 0.000483559; 8 algorithm(s)
 cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=bias,guarded,ok,0,D 0; 8 algorithm(s)
 cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=relu_bias,guarded,ok,0,D 0; 8 algorithm(s)
 cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=gelu_bias,guarded,ok,0,D 0; 8 algorithm(s)
@@ -128,6 +144,14 @@ cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=drelu,guarded,ok,0,D 0; 8 algorith
 cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=dgelu,guarded,ok,0,D 0; 8 algorithm(s)
 cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=drelu_bgrad,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
 cublaslt,e4m3xe4m3->bf16/e4m3 32F TN epilogue=dgelu_bgrad,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=relu_bias,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=gelu_bias,guarded,ok,0.000434028,D 0.000434028; 1 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=gelu_aux_bias,guarded,ok,0.000434028,D 0.000434028; aux 0; 1 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=drelu,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=dgelu,guarded,ok,0,D 0; 8 algorithm(s)
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=drelu_bgrad,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
+cublaslt,e4m3xe4m3->bf16/e4m3 32F NN epilogue=dgelu_bgrad,guarded,rejected,,cublasLtMatmulAlgoGetHeuristic: CUBLAS_STATUS_NOT_SUPPORTED
 attention,f16 fwd+bwd,allowed,ok,0.0003106,
 attention,bf16 causal fwd+bwd,allowed,ok,0.00390625,
 attention,f16 gqa causal_br fwd+bwd,allowed,ok,0.000346959,
@@ -167,7 +191,8 @@ attention,f16 paged_kv q1 dropout fwd,guarded,ran,,dropout: not checked against 
 attention,f16 paged_kv q1 fwd+bwd,guarded,rejected,,"Failed to build cuDNN Frontend SDPA backward operation graph: detail::finalize(matmul_operation.get_raw_desc()) failed with message: cPort.tensor.getDimA()[bIdx] != cuMax(aPort.tensor.getDimA()[bIdx], bPort.tensor.getDimA()[bIdx]), and code: CUDNN_STATUS_BAD_PARAM"
 attention,e4m3 fwd,allowed,ok,0.03125,
 attention,e4m3 gqa causal fwd,allowed,ok,0.0625,
-attention,e4m3 causal_br fwd,allowed,ok,0.0625,
+attention,e4m3 causal_br kv32 fwd,allowed,ok,0.03125,
+attention,e4m3 sliding_br kv32 fwd,allowed,ok,0.0625,
 attention,e4m3 d128 fwd,allowed,ok,0.03125,
 attention,e4m3 padding fwd,allowed,ok,0.0625,
 attention,e4m3 d256 fwd,guarded,rejected,,"SDPA only supports FP16/BF16 I/O for selected engine config | Embedding dim per head for q,k,v is not less than equal to 128"
@@ -175,14 +200,15 @@ attention,e4m3 qk192 v128 fwd,guarded,rejected,,"SDPA only supports FP16/BF16 I/
 attention,e4m3 q1 kv64 causal fwd,guarded,rejected,,SDPA only supports FP16/BF16 I/O for selected engine config | s_q=1 on SM12x should go into sm80
 attention,e4m3 bias fwd,guarded,rejected,,Failed to validate cuDNN Frontend SDPA forward graph: SDPA FP8 does not support bias
 attention,e4m3 dropout fwd,guarded,rejected,,SDPA only supports FP16/BF16 I/O for selected engine config | Dropout is not supported with sm120 prefill backend
-attention,e4m3 alibi causal fwd,guarded,wrong,0.449219,o 0.449219
-attention,e4m3 sliding_tl fwd,guarded,thor_guard,,Thor: FP8 cuDNN SDPA currently supports no mask or causal mask in this wrapper
+attention,e4m3 alibi causal fwd,allowed,ok,0.0625,
+attention,e4m3 sliding_tl fwd,allowed,ok,0.0625,
 attention,e4m3 paged_kv q1 fwd,guarded,rejected,,"Failed to build cuDNN Frontend SDPA forward operation graph: detail::finalize(unified_sdpa_operation->get_backend_descriptor()) failed with message: K tensor batch dimension must match Q at: kDim[0] != b, and code: CUDNN_STATUS_BAD_PARAM"
 attention,e4m3 fwd+bwd,guarded,rejected,,FP8 Flash Attention is not supported for sm_80 instructions or cuda TK < 12.0
 attention,e4m3 causal fwd+bwd,guarded,rejected,,FP8 Flash Attention is not supported for sm_80 instructions or cuda TK < 12.0
 attention,e5m2 fwd,allowed,ok,0.0625,
 attention,e5m2 gqa causal fwd,allowed,ok,0.125,
-attention,e5m2 causal_br fwd,allowed,ok,0.125,
+attention,e5m2 causal_br kv32 fwd,allowed,ok,0.0625,
+attention,e5m2 sliding_br kv32 fwd,allowed,ok,0.125,
 attention,e5m2 d128 fwd,allowed,ok,0.0625,
 attention,e5m2 padding fwd,allowed,ok,0.125,
 attention,e5m2 d256 fwd,guarded,rejected,,"SDPA only supports FP16/BF16 I/O for selected engine config | Embedding dim per head for q,k,v is not less than equal to 128"
@@ -190,8 +216,8 @@ attention,e5m2 qk192 v128 fwd,guarded,rejected,,"SDPA only supports FP16/BF16 I/
 attention,e5m2 q1 kv64 causal fwd,guarded,rejected,,SDPA only supports FP16/BF16 I/O for selected engine config | s_q=1 on SM12x should go into sm80
 attention,e5m2 bias fwd,guarded,rejected,,Failed to validate cuDNN Frontend SDPA forward graph: SDPA FP8 does not support bias
 attention,e5m2 dropout fwd,guarded,rejected,,SDPA only supports FP16/BF16 I/O for selected engine config | Dropout is not supported with sm120 prefill backend
-attention,e5m2 alibi causal fwd,guarded,wrong,0.414062,o 0.414062
-attention,e5m2 sliding_tl fwd,guarded,thor_guard,,Thor: FP8 cuDNN SDPA currently supports no mask or causal mask in this wrapper
+attention,e5m2 alibi causal fwd,allowed,ok,0.125,
+attention,e5m2 sliding_tl fwd,allowed,ok,0.125,
 attention,e5m2 paged_kv q1 fwd,guarded,rejected,,"Failed to build cuDNN Frontend SDPA forward operation graph: detail::finalize(unified_sdpa_operation->get_backend_descriptor()) failed with message: K tensor batch dimension must match Q at: kDim[0] != b, and code: CUDNN_STATUS_BAD_PARAM"
 attention,e5m2 fwd+bwd,guarded,rejected,,FP8 Flash Attention is not supported for sm_80 instructions or cuda TK < 12.0
 attention,e5m2 causal fwd+bwd,guarded,rejected,,FP8 Flash Attention is not supported for sm_80 instructions or cuda TK < 12.0

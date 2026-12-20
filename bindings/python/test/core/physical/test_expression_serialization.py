@@ -23,12 +23,12 @@ def test_outputs_round_trip_through_expression_definition_json():
     assert payload_json["type"] == "thor.expression"
     assert payload_json["schema_version"] == 1
     assert payload_json["expected_output_names"] == ["sum", "scaled"]
-    assert payload_json["canonical_hash"].startswith("fnv1a64:")
+    assert payload_json["content_hash"].startswith("fnv1a64:")
 
     definition = ExpressionDefinition.from_json(payload)
     assert definition.expected_input_names == ["x", "y", "scale"]
     assert definition.expected_output_names == ["sum", "scaled"]
-    assert definition.canonical_hash.startswith("fnv1a64:")
+    assert definition.content_hash.startswith("fnv1a64:")
 
     restored_outputs = Outputs.from_json(payload)
     assert restored_outputs.output_names() == ["sum", "scaled"]

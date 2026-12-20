@@ -1,4 +1,5 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "Utilities/Common/TensorRequirements.h"
 #include "Utilities/Expression/AutoDiffForwardDims.h"
 #include "Utilities/Expression/AutoDiffVjp.h"
 #include "Utilities/Expression/BackwardGraphBuilder.h"
@@ -8,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <optional>
 #include <limits>
 #include <stdexcept>
@@ -18,6 +20,7 @@
 #include "Utilities/Expression/BatchedMatmulPlan.h"
 #include "Utilities/Expression/CudaKernelExpression.h"
 #include "Utilities/Expression/ExprShapeRules.h"
+#include "Utilities/Expression/ExprTraversal.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/StampedEquation.h"
 
@@ -26,249 +29,6 @@ namespace ThorImplementation {
 using namespace autodiff_detail;
 
 namespace {
-
-std::vector<bool> computeNodeReachesRequestedInputs(const PhysicalExpression& expr, const std::vector<std::string>& wrt_names) {
-    std::unordered_set<uint32_t> wrt_slots;
-    wrt_slots.reserve(wrt_names.size());
-
-    for (const std::string& name : wrt_names) {
-        bool found = false;
-        for (const NamedInput& input : expr.inputs) {
-            if (input.name == name) {
-                wrt_slots.insert(input.slot);
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            throw std::runtime_error("Requested gradient for unknown input while computing reverse relevance: " + name);
-        }
-    }
-
-    std::vector<bool> reaches(expr.nodes.size(), false);
-    for (size_t i = 0; i < expr.nodes.size(); ++i) {
-        const ExprNode& node = expr.nodes[i];
-        switch (node.op) {
-            case ExprOp::INPUT:
-                reaches[i] = wrt_slots.contains(node.input_slot);
-                break;
-            case ExprOp::SCALAR_FP:
-            case ExprOp::FILL:
-                // Compile-time constants never depend on requested input values.
-                reaches[i] = false;
-                break;
-            case ExprOp::RUNTIME_SCALAR:
-            case ExprOp::TENSOR_RUNTIME_SCALAR:
-                reaches[i] = false;
-                break;
-            case ExprOp::ADD:
-            case ExprOp::SUB:
-            case ExprOp::MUL:
-            case ExprOp::DIV:
-            case ExprOp::POW:
-            case ExprOp::EQUAL:
-            case ExprOp::NOT_EQUAL:
-            case ExprOp::LESS:
-            case ExprOp::LESS_EQUAL:
-            case ExprOp::GREATER:
-            case ExprOp::GREATER_EQUAL:
-            case ExprOp::LOGICAL_AND:
-            case ExprOp::LOGICAL_OR:
-            case ExprOp::MIN:
-            case ExprOp::MAX:
-            case ExprOp::MIN_GRAD_LEFT:
-            case ExprOp::MIN_GRAD_RIGHT:
-            case ExprOp::MAX_GRAD_LEFT:
-            case ExprOp::STOCHASTIC_ROUND_BF16:
-            case ExprOp::STOCHASTIC_ROUND_FP16:
-            case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-            case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
-            case ExprOp::MAX_GRAD_RIGHT:
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs);
-                break;
-            case ExprOp::RAGGED_VALUEWISE_EXTENT:
-                // Offsets are structural launch metadata and are never differentiable.
-                reaches[i] = reaches.at(node.lhs);
-                break;
-            case ExprOp::SEGMENTED_BROADCAST:
-                // Offsets are structural metadata; only per-segment values differentiate.
-                reaches[i] = reaches.at(node.lhs);
-                break;
-            case ExprOp::RAGGED_SOFTMAX_BACKWARD:
-                // Offsets are structural. Higher-order differentiation through the
-                // dedicated cuDNN backward primitive is intentionally unsupported.
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs);
-                break;
-            case ExprOp::REDUCE_MIN_BACKWARD:
-            case ExprOp::REDUCE_MAX_BACKWARD:
-            case ExprOp::SCAN_MIN_BACKWARD:
-            case ExprOp::SCAN_MAX_BACKWARD:
-            case ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD:
-            case ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD:
-            case ExprOp::SEGMENTED_SCAN_MIN_BACKWARD:
-            case ExprOp::SEGMENTED_SCAN_MAX_BACKWARD:
-                // The min/max backward ops read the forward input (lhs) and the incoming gradient (rhs); the
-                // segmented ones' offsets (aux) are structural metadata. Second derivatives are rejected
-                // later, but reverse relevance must still ignore the partition.
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs);
-                break;
-            case ExprOp::TAKE_ALONG_AXIS:
-            case ExprOp::TAKE_ALONG_AXIS_BACKWARD:
-                // The indices (rhs) are nondifferentiable.
-                reaches[i] = reaches.at(node.lhs);
-                break;
-            case ExprOp::EMBEDDING_LOOKUP:
-                // The indices are nondifferentiable; only the weights can carry a gradient.
-                reaches[i] = reaches.at(node.rhs);
-                break;
-            case ExprOp::NEG:
-            case ExprOp::ABS:
-            case ExprOp::CEIL:
-            case ExprOp::FLOOR:
-            case ExprOp::ROUND:
-            case ExprOp::TRUNC:
-            case ExprOp::SIN:
-            case ExprOp::COS:
-            case ExprOp::TAN:
-            case ExprOp::ASIN:
-            case ExprOp::ACOS:
-            case ExprOp::ATAN:
-            case ExprOp::SINH:
-            case ExprOp::COSH:
-            case ExprOp::ASINH:
-            case ExprOp::ACOSH:
-            case ExprOp::ATANH:
-            case ExprOp::ERF:
-            case ExprOp::ERFC:
-            case ExprOp::ERFCX:
-            case ExprOp::ERFINV:
-            case ExprOp::ERFCINV:
-            case ExprOp::TGAMMA:
-            case ExprOp::LGAMMA:
-            case ExprOp::DIGAMMA:
-            case ExprOp::EXP:
-            case ExprOp::EXPM1:
-            case ExprOp::EXP2:
-            case ExprOp::EXP10:
-            case ExprOp::LN:
-            case ExprOp::LOG1P:
-            case ExprOp::LOG2:
-            case ExprOp::LOG10:
-            case ExprOp::SQRT:
-            case ExprOp::TANH:
-            case ExprOp::NORMCDF:
-            case ExprOp::LOGICAL_NOT:
-            case ExprOp::CAST:
-            case ExprOp::ROPE:
-            case ExprOp::SOFTMAX:
-            case ExprOp::TRANSPOSE:
-            case ExprOp::RESHAPE:
-            case ExprOp::STRIDED_VIEW:
-            case ExprOp::STRIDED_VIEW_BACKWARD:
-            case ExprOp::UNSQUEEZE:
-            case ExprOp::SQUEEZE:
-            case ExprOp::BROADCAST_TO:
-            case ExprOp::REDUCE_SUM:
-            case ExprOp::REDUCE_PROD:
-            case ExprOp::REDUCE_MIN:
-            case ExprOp::REDUCE_MAX:
-            case ExprOp::REDUCE_ARGMIN:
-            case ExprOp::REDUCE_ARGMAX:
-            case ExprOp::REDUCE_AVG:
-            case ExprOp::REDUCE_NORM1:
-            case ExprOp::REDUCE_NORM2:
-            case ExprOp::REDUCE_SUM_SQUARES:
-            case ExprOp::SCAN:
-            case ExprOp::SEGMENTED_SCAN:
-                reaches[i] = reaches.at(node.lhs);
-                break;
-            case ExprOp::SEGMENTED_REDUCE_SUM:
-            case ExprOp::SEGMENTED_REDUCE_MIN:
-            case ExprOp::SEGMENTED_REDUCE_MAX:
-            case ExprOp::SEGMENTED_REDUCE_MEAN:
-                reaches[i] = reaches.at(node.lhs);
-                break;
-            case ExprOp::RMSNORM_BACKWARD_X:
-            case ExprOp::RMSNORM_BACKWARD_SCALE:
-            case ExprOp::LAYERNORM_BACKWARD_X:
-            case ExprOp::LAYERNORM_BACKWARD_SCALE:
-            case ExprOp::LAYERNORM_BACKWARD_BIAS:
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs) || reaches.at(node.aux);
-                break;
-            case ExprOp::MATMUL:
-            case ExprOp::RMSNORM:
-            case ExprOp::CONV2D:
-            case ExprOp::CONV2D_BACKWARD_DATA:
-            case ExprOp::CONV2D_BACKWARD_FILTER:
-            case ExprOp::CONV3D:
-            case ExprOp::CONV3D_BACKWARD_DATA:
-            case ExprOp::CONV3D_BACKWARD_FILTER:
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs);
-                break;
-            case ExprOp::LAYERNORM:
-            case ExprOp::GEMM:
-            case ExprOp::DIRECT_CONV1D:
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs) || reaches.at(node.aux);
-                break;
-            case ExprOp::DIRECT_CONV1D_BACKWARD_X:
-            case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
-            case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs) || reaches.at(node.aux) || reaches.at(node.alpha_node);
-                break;
-            case ExprOp::WHERE:
-                // The condition is nondifferentiable control data. Only the selected value branches
-                // contribute differentiable reachability.
-                reaches[i] = reaches.at(node.rhs) || reaches.at(node.aux);
-                break;
-            case ExprOp::DROPOUT:
-                // The seed and the sequence are nondifferentiable control scalars.
-                reaches[i] = reaches.at(node.lhs);
-                break;
-            case ExprOp::ATTENTION:
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs) || reaches.at(node.aux) ||
-                             (node.attention_use_bias && node.alpha_node != UINT32_MAX && reaches.at(node.alpha_node)) ||
-                             (node.attention_use_padding_mask && node.attention_seq_len_q_node != UINT32_MAX && reaches.at(node.attention_seq_len_q_node)) ||
-                             (node.attention_use_padding_mask && node.attention_seq_len_kv_node != UINT32_MAX && reaches.at(node.attention_seq_len_kv_node)) ||
-                             (node.attention_use_ragged_offsets && node.attention_ragged_offset_q_node != UINT32_MAX && reaches.at(node.attention_ragged_offset_q_node)) ||
-                             (node.attention_use_ragged_offsets && node.attention_ragged_offset_kv_node != UINT32_MAX && reaches.at(node.attention_ragged_offset_kv_node)) ||
-                             (node.attention_use_paged_kv_cache && node.attention_page_table_k_node != UINT32_MAX && reaches.at(node.attention_page_table_k_node)) ||
-                             (node.attention_use_paged_kv_cache && node.attention_page_table_v_node != UINT32_MAX && reaches.at(node.attention_page_table_v_node)) ||
-                             (node.attention_dropout_probability > 0.0f && node.attention_dropout_seed_node != UINT32_MAX && reaches.at(node.attention_dropout_seed_node)) ||
-                             (node.attention_dropout_probability > 0.0f && node.attention_dropout_offset_node != UINT32_MAX && reaches.at(node.attention_dropout_offset_node));
-                break;
-            case ExprOp::ATTENTION_BACKWARD_Q:
-            case ExprOp::ATTENTION_BACKWARD_K:
-            case ExprOp::ATTENTION_BACKWARD_V:
-            case ExprOp::ATTENTION_BACKWARD_BIAS:
-                reaches[i] = reaches.at(node.lhs) || reaches.at(node.rhs) || reaches.at(node.aux) || reaches.at(node.alpha_node) ||
-                             (node.attention_use_bias && node.beta_node != UINT32_MAX && reaches.at(node.beta_node)) ||
-                             (node.attention_use_padding_mask && node.attention_seq_len_q_node != UINT32_MAX && reaches.at(node.attention_seq_len_q_node)) ||
-                             (node.attention_use_padding_mask && node.attention_seq_len_kv_node != UINT32_MAX && reaches.at(node.attention_seq_len_kv_node)) ||
-                             (node.attention_use_ragged_offsets && node.attention_ragged_offset_q_node != UINT32_MAX && reaches.at(node.attention_ragged_offset_q_node)) ||
-                             (node.attention_use_ragged_offsets && node.attention_ragged_offset_kv_node != UINT32_MAX && reaches.at(node.attention_ragged_offset_kv_node)) ||
-                             (node.attention_use_paged_kv_cache && node.attention_page_table_k_node != UINT32_MAX && reaches.at(node.attention_page_table_k_node)) ||
-                             (node.attention_use_paged_kv_cache && node.attention_page_table_v_node != UINT32_MAX && reaches.at(node.attention_page_table_v_node)) ||
-                             (node.attention_dropout_probability > 0.0f && node.attention_dropout_seed_node != UINT32_MAX && reaches.at(node.attention_dropout_seed_node)) ||
-                             (node.attention_dropout_probability > 0.0f && node.attention_dropout_offset_node != UINT32_MAX && reaches.at(node.attention_dropout_offset_node));
-                break;
-            case ExprOp::CUDA_KERNEL_OUTPUT: {
-                bool any = false;
-                for (uint32_t input_node : node.cuda_kernel_input_nodes) {
-                    if (input_node >= reaches.size()) {
-                        throw std::runtime_error("CudaKernelExpression reverse relevance encountered an invalid input node.");
-                    }
-                    any = any || reaches.at(input_node);
-                }
-                reaches[i] = any;
-                break;
-            }
-            default:
-                throw std::runtime_error("Unsupported op while computing reverse relevance: " + std::to_string((int)node.op));
-        }
-    }
-
-    return reaches;
-}
 
 std::optional<DataType> attentionBackwardBiasOnlyDType(const BackwardGraphBuilder& builder, uint32_t node_idx) {
     const ExprNode& node = builder.node(node_idx);
@@ -298,47 +58,6 @@ std::optional<DataType> attentionBackwardBiasOnlyDType(const BackwardGraphBuilde
     return lhs_dtype.value();
 }
 
-std::vector<std::string> normalizeWrtNames(const PhysicalExpression& forward_expr, const std::vector<std::string>& wrt_names) {
-    if (wrt_names.empty()) {
-        std::vector<std::string> all_names;
-        all_names.reserve(forward_expr.inputs.size());
-        for (const NamedInput& input : forward_expr.inputs) {
-            if (input.kind == NamedInput::Kind::Tensor) {
-                all_names.push_back(input.name);
-            }
-        }
-        return all_names;
-    }
-
-    std::vector<std::string> normalized;
-    normalized.reserve(wrt_names.size());
-    std::unordered_set<std::string> seen;
-    for (const std::string& name : wrt_names) {
-        if (!seen.insert(name).second) {
-            throw std::runtime_error("Duplicate wrt input name passed to compileBackward: " + name);
-        }
-
-        bool found = false;
-        for (const NamedInput& input : forward_expr.inputs) {
-            if (input.name == name) {
-                if (input.kind != NamedInput::Kind::Tensor) {
-                    throw std::runtime_error(
-                        "compileBackward only supports gradients with respect to tensor inputs. Got runtime scalar input: " + name);
-                }
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            throw std::runtime_error("Requested gradient for unknown input: " + name);
-        }
-
-        normalized.push_back(name);
-    }
-
-    return normalized;
-}
-
 struct GradientAccumulationPolicy {
     bool accumulate_all_requested = false;
     GradientAccumulationTargets accumulate_wrt_names;
@@ -348,7 +67,7 @@ struct GradientAccumulationPolicy {
     }
 };
 
-GradientAccumulationPolicy legacyGradientAccumulationPolicy(bool accumulate_grad_outputs) {
+GradientAccumulationPolicy allOrNoneGradientAccumulationPolicy(bool accumulate_grad_outputs) {
     GradientAccumulationPolicy policy;
     policy.accumulate_all_requested = accumulate_grad_outputs;
     return policy;
@@ -432,34 +151,6 @@ std::optional<std::unordered_map<std::string, std::string>> normalizeUpstreamInp
     return upstream_input_names_by_output;
 }
 
-std::optional<std::unordered_map<std::string, uint32_t>> normalizeUpstreamNodeIndicesByOutput(
-    const PhysicalOutputs& forward_outputs, const std::unordered_map<std::string, uint32_t>& upstream_node_indices_by_output) {
-    if (upstream_node_indices_by_output.empty()) {
-        return std::nullopt;
-    }
-    if (!forward_outputs.expr) {
-        throw std::runtime_error("compileBackward upstream-node validation requires non-null forward expr.");
-    }
-
-    const PhysicalExpression& forward_expr = *forward_outputs.expr;
-    std::unordered_set<std::string> valid_output_names;
-    valid_output_names.reserve(forward_outputs.outputs.size());
-    for (const NamedOutput& output : forward_outputs.outputs) {
-        valid_output_names.insert(output.name);
-    }
-
-    for (const auto& [output_name, upstream_node_idx] : upstream_node_indices_by_output) {
-        if (!valid_output_names.contains(output_name)) {
-            throw std::runtime_error("compileBackward explicit upstream node map contains unknown forward output: " + output_name);
-        }
-        if (upstream_node_idx >= forward_expr.nodes.size()) {
-            throw std::runtime_error("compileBackward explicit upstream node index is out of range for output: " + output_name);
-        }
-    }
-
-    return upstream_node_indices_by_output;
-}
-
 }  // namespace
 
 
@@ -467,7 +158,6 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                                          const std::vector<std::string>& wrt_names,
                                          const std::optional<std::unordered_map<std::string, std::string>>& upstream_input_names_by_output,
                                          const std::optional<std::unordered_map<std::string, DataType>>& upstream_input_dtypes_by_output,
-                                         const std::optional<std::unordered_map<std::string, uint32_t>>& upstream_node_indices_by_output,
                                          const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
                                          const GradientAccumulationPolicy& accumulation_policy,
                                          bool allow_shape_deferred_placeholders = false,
@@ -486,57 +176,13 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
         }
     }
 
-    const std::vector<std::string> normalized_wrt = normalizeWrtNames(forward_expr, wrt_names);
-    std::unordered_set<std::string> ragged_metadata_input_names;
-    std::unordered_set<uint32_t> visited_metadata_nodes;
-    std::function<void(uint32_t)> collect_metadata_inputs = [&](uint32_t node_idx) {
-        if (node_idx >= forward_expr.nodes.size()) {
-            throw std::runtime_error("Ragged expression operation has an invalid row-partition metadata node during autodiff.");
-        }
-        if (!visited_metadata_nodes.insert(node_idx).second) {
-            return;
-        }
-
-        const ExprNode& metadata_node = forward_expr.nodes[node_idx];
-        if (metadata_node.op == ExprOp::INPUT) {
-            if (metadata_node.input_slot >= forward_expr.inputs.size()) {
-                throw std::runtime_error("Ragged row-partition metadata input slot is out of range during autodiff.");
-            }
-            ragged_metadata_input_names.insert(forward_expr.inputs[metadata_node.input_slot].name);
-            return;
-        }
-
-        for (uint32_t parent : {metadata_node.lhs, metadata_node.rhs, metadata_node.aux}) {
-            if (parent != UINT32_MAX) {
-                collect_metadata_inputs(parent);
-            }
-        }
-    };
-
-    for (const ExprNode& node : forward_expr.nodes) {
-        const bool uses_row_partition_metadata =
-            node.op == ExprOp::RAGGED_VALUEWISE_EXTENT || node.op == ExprOp::SEGMENTED_SCAN ||
-            node.op == ExprOp::SEGMENTED_REDUCE_SUM || node.op == ExprOp::SEGMENTED_REDUCE_MIN ||
-            node.op == ExprOp::SEGMENTED_REDUCE_MAX || node.op == ExprOp::SEGMENTED_REDUCE_MEAN ||
-            node.op == ExprOp::SEGMENTED_BROADCAST;
-        if (uses_row_partition_metadata) {
-            collect_metadata_inputs(node.rhs);
-        }
-        if (node.op == ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD || node.op == ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD) {
-            collect_metadata_inputs(node.aux);
-        }
-    }
-    for (const std::string& name : normalized_wrt) {
-        if (ragged_metadata_input_names.contains(name)) {
-            throw std::runtime_error("Ragged row-partition offsets are metadata and are not differentiable: " + name);
-        }
-    }
+    const std::vector<std::string> normalized_wrt = normalizeBackwardWrtNames(forward_outputs, wrt_names);
 
     const std::vector<std::vector<uint64_t>> forward_node_dims = inferForwardNodeDims(forward_expr, forward_input_dims);
     const bool has_forward_dims = !forward_node_dims.empty();
-    const std::vector<bool> node_reaches_requested_inputs = computeNodeReachesRequestedInputs(forward_expr, normalized_wrt);
+    const std::vector<bool> node_reaches_requested_inputs = computeGradientReach(forward_expr, normalized_wrt);
 
-    const bool has_explicit_upstream_seeds = upstream_input_names_by_output.has_value() || upstream_node_indices_by_output.has_value();
+    const bool has_explicit_upstream_seeds = upstream_input_names_by_output.has_value();
 
     if (forward_outputs.outputs.size() > 1 && !has_explicit_upstream_seeds) {
         throw std::runtime_error(
@@ -544,20 +190,8 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             "when some outputs have no incoming gradient.");
     }
 
-    if (has_explicit_upstream_seeds &&
-        (!upstream_input_names_by_output.has_value() || upstream_input_names_by_output->empty()) &&
-        (!upstream_node_indices_by_output.has_value() || upstream_node_indices_by_output->empty())) {
+    if (has_explicit_upstream_seeds && upstream_input_names_by_output->empty()) {
         throw std::runtime_error("buildBackwardOutputs explicit upstream seed map must contain at least one forward output.");
-    }
-
-    if (upstream_input_names_by_output.has_value() && upstream_node_indices_by_output.has_value()) {
-        for (const auto& [output_name, upstream_name] : upstream_input_names_by_output.value()) {
-            (void)upstream_name;
-            if (upstream_node_indices_by_output->contains(output_name)) {
-                throw std::runtime_error("buildBackwardOutputs received both an upstream input and an upstream node for output: " +
-                                         output_name);
-            }
-        }
     }
 
     BackwardGraphBuilder builder(
@@ -568,28 +202,19 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
     for (const NamedOutput& forward_output : forward_outputs.outputs) {
         uint32_t output_seed = UINT32_MAX;
         if (has_explicit_upstream_seeds) {
-            if (upstream_node_indices_by_output.has_value()) {
-                auto upstream_node_it = upstream_node_indices_by_output->find(forward_output.name);
-                if (upstream_node_it != upstream_node_indices_by_output->end()) {
-                    output_seed = builder.forwardValue(upstream_node_it->second);
-                }
-            }
-
-            if (output_seed == UINT32_MAX && upstream_input_names_by_output.has_value()) {
-                auto upstream_it = upstream_input_names_by_output->find(forward_output.name);
-                if (upstream_it != upstream_input_names_by_output->end()) {
-                    std::optional<DataType> upstream_dtype;
-                    if (upstream_input_dtypes_by_output.has_value()) {
-                        auto dtype_it = upstream_input_dtypes_by_output->find(forward_output.name);
-                        if (dtype_it == upstream_input_dtypes_by_output->end()) {
-                            throw std::runtime_error(
-                                "buildBackwardOutputs received an upstream gradient input without its runtime dtype for output: " +
-                                forward_output.name);
-                        }
-                        upstream_dtype = dtype_it->second;
+            auto upstream_it = upstream_input_names_by_output->find(forward_output.name);
+            if (upstream_it != upstream_input_names_by_output->end()) {
+                std::optional<DataType> upstream_dtype;
+                if (upstream_input_dtypes_by_output.has_value()) {
+                    auto dtype_it = upstream_input_dtypes_by_output->find(forward_output.name);
+                    if (dtype_it == upstream_input_dtypes_by_output->end()) {
+                        throw std::runtime_error(
+                            "buildBackwardOutputs received an upstream gradient input without its runtime dtype for output: " +
+                            forward_output.name);
                     }
-                    output_seed = builder.input(upstream_it->second, upstream_dtype);
+                    upstream_dtype = dtype_it->second;
                 }
+                output_seed = builder.input(upstream_it->second, upstream_dtype);
             }
 
             if (output_seed == UINT32_MAX) {
@@ -622,7 +247,10 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
     // VJP per downstream consumer.
     for (int64_t node_idx = static_cast<int64_t>(forward_expr.nodes.size()) - 1; node_idx >= 0; --node_idx) {
         const auto& grad_opt = builder.gradOf(static_cast<uint32_t>(node_idx));
-        if (!grad_opt.has_value()) {
+        // A node that reaches no requested input has no gradient to pass on. Its rule must not run: rules read and
+        // retain forward values (and refuse some forms) before asking which operands reach, so a seeded output that
+        // only feeds other inputs' gradients would retain forward tensors nothing reads.
+        if (!grad_opt.has_value() || !node_reaches_requested_inputs.at(static_cast<size_t>(node_idx))) {
             continue;
         }
 
@@ -630,12 +258,12 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
         const ExprNode& node = forward_expr.nodes[static_cast<size_t>(node_idx)];
         const std::vector<uint64_t> node_dims =
             has_forward_dims ? forward_node_dims.at(static_cast<size_t>(node_idx)) : std::vector<uint64_t>{};
-        const bool node_uses_upstream_grad = node.op != ExprOp::INPUT && node.op != ExprOp::RUNTIME_SCALAR &&
-                                             node.op != ExprOp::TENSOR_RUNTIME_SCALAR && node.op != ExprOp::SCALAR_FP;
+        const bool node_uses_upstream_grad = !isInputOp(node.op) && node.op != ExprOp::SCALAR_FP;
         const uint32_t grad = node_uses_upstream_grad
                                   ? ctx.shapeGradLikeNodeOutput(raw_grad, static_cast<uint32_t>(node_idx), node_dims)
                                   : raw_grad;
 
+        // Exhaustive over ExprOp (no default): a new op fails the build here until it is handled.
         switch (node.op) {
             case ExprOp::INPUT:
             case ExprOp::RUNTIME_SCALAR:
@@ -728,6 +356,7 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             case ExprOp::SQRT:
             case ExprOp::TANH:
             case ExprOp::NORMCDF:
+            case ExprOp::SIGMOID:
                 unaryMathVjp(ctx, node_idx, node, grad, node_dims);
                 break;
 
@@ -784,6 +413,10 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
             case ExprOp::DIRECT_CONV1D_BACKWARD_X:
             case ExprOp::DIRECT_CONV1D_BACKWARD_FILTER:
             case ExprOp::DIRECT_CONV1D_BACKWARD_BIAS:
+            case ExprOp::DIRECT_CONVND:
+            case ExprOp::DIRECT_CONVND_BACKWARD_X:
+            case ExprOp::DIRECT_CONVND_BACKWARD_FILTER:
+            case ExprOp::DIRECT_CONVND_BACKWARD_BIAS:
             case ExprOp::CONV2D_BACKWARD_DATA:
             case ExprOp::CONV2D_BACKWARD_FILTER:
             case ExprOp::CONV3D_BACKWARD_DATA:
@@ -799,8 +432,6 @@ static PhysicalOutputs buildFlatBackwardOutputsImpl(const PhysicalOutputs& forwa
                 attentionVjp(ctx, node_idx, node, grad, node_dims);
                 break;
 
-            default:
-                throw std::runtime_error("buildBackwardOutputs encountered unknown ExprOp.");
         }
     }
 
@@ -1085,13 +716,31 @@ static uint32_t appendBackwardTensorInput(PhysicalExpression& expr,
     return node_idx;
 }
 
+// The gradient of an input a branch does not read: zero. With the input's dims known it is a FILL, which neither reads
+// the input nor turns an infinite or NaN input into a NaN gradient. Without them (compileBackward's shape-deferred
+// template, which is rebuilt with dims before it runs) it is input * 0, only to keep the template's interface.
 static uint32_t appendZeroGradientForMissingConditionalInput(PhysicalExpression& expr,
                                                               const std::string& wrt_name,
                                                               std::optional<DataType> grad_dtype,
+                                                              const std::optional<std::vector<uint64_t>>& wrt_dims,
                                                               const GradientAccumulationPolicy& accumulation_policy) {
     const std::string grad_name = wrt_name + "_grad";
     if (accumulation_policy.accumulates(wrt_name)) {
         return appendBackwardTensorInput(expr, grad_name, grad_dtype);
+    }
+
+    if (wrt_dims.has_value()) {
+        ExprNode zero_grad{};
+        zero_grad.op = wrt_dims->empty() ? ExprOp::SCALAR_FP : ExprOp::FILL;
+        zero_grad.scalar_fp = 0.0;
+        zero_grad.fill_dims = wrt_dims.value();
+        if (grad_dtype.has_value()) {
+            zero_grad.output_dtype = grad_dtype.value();
+            zero_grad.backward_output_dtype = grad_dtype.value();
+        }
+        const uint32_t zero_grad_idx = static_cast<uint32_t>(expr.nodes.size());
+        expr.nodes.push_back(std::move(zero_grad));
+        return zero_grad_idx;
     }
 
     const uint32_t input_node = appendBackwardTensorInput(expr, wrt_name, grad_dtype);
@@ -1251,6 +900,7 @@ static PhysicalOutputs buildConditionalTreeBackwardOutputsImpl(
     const GradientAccumulationPolicy& accumulation_policy,
     bool allow_shape_deferred_placeholders,
     const std::unordered_map<std::string, std::optional<DataType>>& grad_dtypes,
+    const std::unordered_map<std::string, std::vector<uint64_t>>& wrt_input_dims,
     const std::vector<uint8_t>& branch_path,
     std::vector<ForwardValueRequirement>* forward_value_requirements) {
     if (!forward_outputs.expr) {
@@ -1295,6 +945,7 @@ static PhysicalOutputs buildConditionalTreeBackwardOutputsImpl(
             accumulation_policy,
             allow_shape_deferred_placeholders,
             grad_dtypes,
+            wrt_input_dims,
             then_path,
             forward_value_requirements);
         PhysicalOutputs else_backward = buildConditionalTreeBackwardOutputsImpl(
@@ -1306,6 +957,7 @@ static PhysicalOutputs buildConditionalTreeBackwardOutputsImpl(
             accumulation_policy,
             allow_shape_deferred_placeholders,
             grad_dtypes,
+            wrt_input_dims,
             else_path,
             forward_value_requirements);
         return assembleConditionalBackwardOutputs(std::move(backward_predicate),
@@ -1336,7 +988,6 @@ static PhysicalOutputs buildConditionalTreeBackwardOutputsImpl(
                                                active_wrt,
                                                upstream_input_names_by_output,
                                                upstream_input_dtypes_by_output,
-                                               std::nullopt,
                                                forward_input_dims,
                                                accumulation_policy,
                                                allow_shape_deferred_placeholders,
@@ -1369,8 +1020,11 @@ static PhysicalOutputs buildConditionalTreeBackwardOutputsImpl(
         }
         auto dtype_it = grad_dtypes.find(wrt_name);
         const std::optional<DataType> grad_dtype = dtype_it == grad_dtypes.end() ? std::nullopt : dtype_it->second;
+        auto dims_it = wrt_input_dims.find(wrt_name);
+        const std::optional<std::vector<uint64_t>> wrt_dims =
+            dims_it == wrt_input_dims.end() ? std::nullopt : std::optional<std::vector<uint64_t>>(dims_it->second);
         const uint32_t zero_node = appendZeroGradientForMissingConditionalInput(
-            *backward.expr, wrt_name, grad_dtype, accumulation_policy);
+            *backward.expr, wrt_name, grad_dtype, wrt_dims, accumulation_policy);
         NamedOutput zero_output{grad_name, zero_node};
         zero_output.materialization.storage_dtype = grad_dtype;
         ordered_outputs.push_back(std::move(zero_output));
@@ -1387,7 +1041,6 @@ static PhysicalOutputs buildBackwardOutputsImpl(
     const std::vector<std::string>& wrt_names,
     const std::optional<std::unordered_map<std::string, std::string>>& upstream_input_names_by_output,
     const std::optional<std::unordered_map<std::string, DataType>>& upstream_input_dtypes_by_output,
-    const std::optional<std::unordered_map<std::string, uint32_t>>& upstream_node_indices_by_output,
     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
     const GradientAccumulationPolicy& accumulation_policy,
     bool allow_shape_deferred_placeholders = false,
@@ -1398,7 +1051,7 @@ static PhysicalOutputs buildBackwardOutputsImpl(
         throw std::runtime_error("buildBackwardOutputs requires non-null forward_outputs.expr.");
     }
 
-    const std::vector<std::string> normalized_wrt = normalizeWrtNames(*forward_outputs.expr, wrt_names);
+    const std::vector<std::string> normalized_wrt = normalizeBackwardWrtNames(forward_outputs, wrt_names);
     validateGradientAccumulationPolicy(normalized_wrt, accumulation_policy);
 
     if (!forward_outputs.isConditional()) {
@@ -1406,7 +1059,6 @@ static PhysicalOutputs buildBackwardOutputsImpl(
                                             normalized_wrt,
                                             upstream_input_names_by_output,
                                             upstream_input_dtypes_by_output,
-                                            upstream_node_indices_by_output,
                                             forward_input_dims,
                                             accumulation_policy,
                                             allow_shape_deferred_placeholders,
@@ -1416,10 +1068,6 @@ static PhysicalOutputs buildBackwardOutputsImpl(
                                             embedding_table_gradient_routes);
     }
     // A conditional's branches take no embedding table gradient route: a table's lookup inside one is refused by name.
-    if (upstream_node_indices_by_output.has_value() && !upstream_node_indices_by_output->empty()) {
-        throw std::runtime_error(
-            "Graph-level conditional autodiff does not support upstream seeds by physical node index; use named upstream inputs.");
-    }
     if (saved_forward_value_input_names != nullptr && !saved_forward_value_input_names->empty()) {
         throw std::runtime_error(
             "Saved forward value bindings are not yet supported for conditional backward trees.");
@@ -1428,6 +1076,18 @@ static PhysicalOutputs buildBackwardOutputsImpl(
     std::unordered_map<std::string, std::optional<DataType>> grad_dtypes;
     for (const std::string& wrt_name : normalized_wrt) {
         grad_dtypes.emplace(wrt_name, findConditionalInputGradDType(forward_outputs, wrt_name));
+    }
+
+    // The root's input dims: a branch's own dims leave out the inputs it does not read, which are the ones whose zero
+    // gradient needs them.
+    std::unordered_map<std::string, std::vector<uint64_t>> wrt_input_dims;
+    if (forward_input_dims.has_value()) {
+        for (const std::string& wrt_name : normalized_wrt) {
+            auto dims_it = forward_input_dims->find(wrt_name);
+            if (dims_it != forward_input_dims->end()) {
+                wrt_input_dims.emplace(wrt_name, dims_it->second);
+            }
+        }
     }
 
     const std::vector<uint8_t> root_branch_path;
@@ -1439,6 +1099,7 @@ static PhysicalOutputs buildBackwardOutputsImpl(
                                                    accumulation_policy,
                                                    allow_shape_deferred_placeholders,
                                                    grad_dtypes,
+                                                   wrt_input_dims,
                                                    root_branch_path,
                                                    forward_value_requirements);
 }
@@ -1448,7 +1109,6 @@ static PhysicalOutputs buildBackwardOutputsImpl(
     const std::vector<std::string>& wrt_names,
     const std::optional<std::unordered_map<std::string, std::string>>& upstream_input_names_by_output,
     const std::optional<std::unordered_map<std::string, DataType>>& upstream_input_dtypes_by_output,
-    const std::optional<std::unordered_map<std::string, uint32_t>>& upstream_node_indices_by_output,
     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
     bool accumulate_grad_outputs,
     bool allow_shape_deferred_placeholders = false,
@@ -1458,9 +1118,8 @@ static PhysicalOutputs buildBackwardOutputsImpl(
                                     wrt_names,
                                     upstream_input_names_by_output,
                                     upstream_input_dtypes_by_output,
-                                    upstream_node_indices_by_output,
                                     forward_input_dims,
-                                    legacyGradientAccumulationPolicy(accumulate_grad_outputs),
+                                    allOrNoneGradientAccumulationPolicy(accumulate_grad_outputs),
                                     allow_shape_deferred_placeholders,
                                     saved_forward_value_input_names,
                                     forward_value_requirements);
@@ -1485,188 +1144,7 @@ void sortForwardValueRequirements(std::vector<ForwardValueRequirement>& requirem
               });
 }
 
-bool isExplicitlySatisfiedLegacyRequirement(
-    const ForwardValueRequirement& requirement,
-    const SavedForwardValueInputNames* saved_forward_value_input_names) {
-    if (saved_forward_value_input_names == nullptr || requirement.kind != ForwardValueRequirementKind::NodeOutput ||
-        !requirement.conditional_branch_path.empty()) {
-        return false;
-    }
-    const auto binding = saved_forward_value_input_names->find(requirement.forward_node_index);
-    return binding != saved_forward_value_input_names->end() && binding->second == requirement.backward_input_name;
-}
-
-[[noreturn]] void throwUnsatisfiedLegacyForwardValueRequirement(const ForwardValueRequirement& requirement) {
-    const char* requirement_kind =
-        requirement.kind == ForwardValueRequirementKind::MatmulEpilogueAux
-            ? "matmul epilogue auxiliary"
-            : requirement.kind == ForwardValueRequirementKind::ConditionalPredicate ? "conditional predicate" : "node output";
-    throw std::runtime_error(
-        "buildBackwardOutputs discovered a retained real-forward " + std::string(requirement_kind) +
-        " requirement for forward node " + std::to_string(requirement.forward_node_index) +
-        " (backward input '" + requirement.backward_input_name +
-        "'), but the PhysicalOutputs-only API cannot expose newly discovered forward-value requirements. "
-        "Use buildBackwardOutputsWithForwardValueRequirements() and bind every returned requirement from the real "
-        "forward execution.");
-}
-
-PhysicalOutputs finishLegacyBackwardBuild(
-    PhysicalOutputs outputs,
-    std::vector<ForwardValueRequirement> requirements,
-    const SavedForwardValueInputNames* saved_forward_value_input_names = nullptr) {
-    sortForwardValueRequirements(requirements);
-    for (const ForwardValueRequirement& requirement : requirements) {
-        if (!isExplicitlySatisfiedLegacyRequirement(requirement, saved_forward_value_input_names)) {
-            throwUnsatisfiedLegacyForwardValueRequirement(requirement);
-        }
-    }
-    return outputs;
-}
-
-bool hasSyntheticSavedForwardInput(const PhysicalOutputs& outputs, std::string* first_name) {
-    auto scan_expr = [&](const PhysicalOutputs& candidate) {
-        if (!candidate.expr) {
-            return false;
-        }
-        for (const NamedInput& input : candidate.expr->inputs) {
-            const bool is_saved = input.name.rfind("__thor_saved_forward_value_", 0) == 0 ||
-                                  input.name.rfind("__thor_saved_forward_matmul_epilogue_aux_", 0) == 0 ||
-                                  input.name.rfind("__thor_saved_forward_conditional_predicate_", 0) == 0;
-            if (is_saved) {
-                if (first_name != nullptr) {
-                    *first_name = input.name;
-                }
-                return true;
-            }
-        }
-        return false;
-    };
-
-    if (scan_expr(outputs)) {
-        return true;
-    }
-    if (!outputs.conditional) {
-        return false;
-    }
-    return hasSyntheticSavedForwardInput(outputs.conditional->predicate, first_name) ||
-           hasSyntheticSavedForwardInput(outputs.conditional->then_branch, first_name) ||
-           hasSyntheticSavedForwardInput(outputs.conditional->else_branch, first_name);
-}
-
-PhysicalOutputs finishLegacyConditionalBackwardBuild(PhysicalOutputs outputs) {
-    std::string saved_input_name;
-    if (hasSyntheticSavedForwardInput(outputs, &saved_input_name)) {
-        throw std::runtime_error(
-            "buildBackwardOutputs discovered retained real-forward state in a conditional backward tree "
-            "(backward input '" + saved_input_name +
-            "'), but the PhysicalOutputs-only API cannot expose branch-local forward-value requirements. "
-            "Use buildBackwardOutputsWithForwardValueRequirements() and bind every returned branch-qualified "
-            "requirement from the real forward execution; backward will not recompute the missing forward value.");
-    }
-    return outputs;
-}
-
 }  // namespace
-
-PhysicalOutputs buildBackwardOutputs(const PhysicalOutputs& forward_outputs,
-                                     const std::vector<std::string>& wrt_names,
-                                     const std::optional<std::string>& upstream_input_name,
-                                     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
-                                     bool accumulate_grad_outputs) {
-    if (forward_outputs.isConditional()) {
-        return finishLegacyConditionalBackwardBuild(buildBackwardOutputsImpl(
-            forward_outputs,
-            wrt_names,
-            normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_name),
-            std::nullopt,
-            std::nullopt,
-            forward_input_dims,
-            accumulate_grad_outputs));
-    }
-
-    std::vector<ForwardValueRequirement> requirements;
-    PhysicalOutputs outputs = buildBackwardOutputsImpl(
-        forward_outputs,
-        wrt_names,
-        normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_name),
-        std::nullopt,
-        std::nullopt,
-        forward_input_dims,
-        accumulate_grad_outputs,
-        false,
-        nullptr,
-        &requirements);
-    return finishLegacyBackwardBuild(std::move(outputs), std::move(requirements));
-}
-
-PhysicalOutputs buildBackwardOutputs(const PhysicalOutputs& forward_outputs,
-                                     const std::vector<std::string>& wrt_names,
-                                     const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-                                     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
-                                     bool accumulate_grad_outputs) {
-    if (forward_outputs.isConditional()) {
-        return finishLegacyConditionalBackwardBuild(buildBackwardOutputsImpl(
-            forward_outputs,
-            wrt_names,
-            normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
-            std::nullopt,
-            std::nullopt,
-            forward_input_dims,
-            accumulate_grad_outputs));
-    }
-
-    std::vector<ForwardValueRequirement> requirements;
-    PhysicalOutputs outputs = buildBackwardOutputsImpl(
-        forward_outputs,
-        wrt_names,
-        normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
-        std::nullopt,
-        std::nullopt,
-        forward_input_dims,
-        accumulate_grad_outputs,
-        false,
-        nullptr,
-        &requirements);
-    return finishLegacyBackwardBuild(std::move(outputs), std::move(requirements));
-}
-
-PhysicalOutputs buildBackwardOutputs(const PhysicalOutputs& forward_outputs,
-                                     const std::vector<std::string>& wrt_names,
-                                     const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-                                     const std::unordered_map<std::string, DataType>& upstream_input_dtypes_by_output,
-                                     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
-                                     bool accumulate_grad_outputs,
-                                     const SavedForwardValueInputNames& saved_forward_value_input_names) {
-    if (forward_outputs.isConditional()) {
-        PhysicalOutputs outputs = buildBackwardOutputsImpl(
-            forward_outputs,
-            wrt_names,
-            normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
-            upstream_input_dtypes_by_output,
-            std::nullopt,
-            forward_input_dims,
-            accumulate_grad_outputs,
-            false,
-            saved_forward_value_input_names.empty() ? nullptr : &saved_forward_value_input_names);
-        return finishLegacyConditionalBackwardBuild(std::move(outputs));
-    }
-
-    std::vector<ForwardValueRequirement> requirements;
-    const SavedForwardValueInputNames* explicit_bindings =
-        saved_forward_value_input_names.empty() ? nullptr : &saved_forward_value_input_names;
-    PhysicalOutputs outputs = buildBackwardOutputsImpl(
-        forward_outputs,
-        wrt_names,
-        normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
-        upstream_input_dtypes_by_output,
-        std::nullopt,
-        forward_input_dims,
-        accumulate_grad_outputs,
-        false,
-        explicit_bindings,
-        &requirements);
-    return finishLegacyBackwardBuild(std::move(outputs), std::move(requirements), explicit_bindings);
-}
 
 BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const PhysicalOutputs& forward_outputs,
@@ -1680,7 +1158,6 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
         forward_outputs,
         wrt_names,
         normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_name),
-        std::nullopt,
         std::nullopt,
         forward_input_dims,
         accumulate_grad_outputs,
@@ -1703,7 +1180,6 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
         forward_outputs,
         wrt_names,
         normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_name),
-        std::nullopt,
         std::nullopt,
         forward_input_dims,
         selectiveGradientAccumulationPolicy(accumulate_wrt_names),
@@ -1718,7 +1194,7 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const PhysicalOutputs& forward_outputs,
     const std::vector<std::string>& wrt_names,
     const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-    const std::unordered_map<std::string, DataType>& upstream_input_dtypes_by_output,
+    const std::optional<std::unordered_map<std::string, DataType>>& upstream_input_dtypes_by_output,
     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
     bool accumulate_grad_outputs,
     const SavedForwardValueInputNames& saved_forward_value_input_names) {
@@ -1728,7 +1204,6 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
         wrt_names,
         normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
         upstream_input_dtypes_by_output,
-        std::nullopt,
         forward_input_dims,
         accumulate_grad_outputs,
         false,
@@ -1742,7 +1217,7 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const PhysicalOutputs& forward_outputs,
     const std::vector<std::string>& wrt_names,
     const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-    const std::unordered_map<std::string, DataType>& upstream_input_dtypes_by_output,
+    const std::optional<std::unordered_map<std::string, DataType>>& upstream_input_dtypes_by_output,
     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
     const GradientAccumulationTargets& accumulate_wrt_names,
     const SavedForwardValueInputNames& saved_forward_value_input_names) {
@@ -1752,7 +1227,6 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
         wrt_names,
         normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
         upstream_input_dtypes_by_output,
-        std::nullopt,
         forward_input_dims,
         selectiveGradientAccumulationPolicy(accumulate_wrt_names),
         false,
@@ -1775,7 +1249,6 @@ BackwardBuildResult buildBackwardOutputsWithEmbeddingTableGradientRoutes(
         wrt_names,
         normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
         upstream_input_dtypes_by_output,
-        std::nullopt,
         forward_input_dims,
         selectiveGradientAccumulationPolicy(accumulate_wrt_names),
         false,
@@ -1786,41 +1259,8 @@ BackwardBuildResult buildBackwardOutputsWithEmbeddingTableGradientRoutes(
     return result;
 }
 
-PhysicalOutputs buildBackwardOutputs(const PhysicalOutputs& forward_outputs,
-                                     const std::vector<std::string>& wrt_names,
-                                     const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-                                     const std::unordered_map<std::string, uint32_t>& upstream_node_indices_by_output,
-                                     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
-                                     bool accumulate_grad_outputs) {
-    if (forward_outputs.isConditional()) {
-        return finishLegacyConditionalBackwardBuild(buildBackwardOutputsImpl(
-            forward_outputs,
-            wrt_names,
-            normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
-            std::nullopt,
-            normalizeUpstreamNodeIndicesByOutput(forward_outputs, upstream_node_indices_by_output),
-            forward_input_dims,
-            accumulate_grad_outputs));
-    }
-
-    std::vector<ForwardValueRequirement> requirements;
-    PhysicalOutputs outputs = buildBackwardOutputsImpl(
-        forward_outputs,
-        wrt_names,
-        normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
-        std::nullopt,
-        normalizeUpstreamNodeIndicesByOutput(forward_outputs, upstream_node_indices_by_output),
-        forward_input_dims,
-        accumulate_grad_outputs,
-        false,
-        nullptr,
-        &requirements);
-    return finishLegacyBackwardBuild(std::move(outputs), std::move(requirements));
-}
-
-// Deferred-shape templates are internal, non-executable scaffolding for FusedEquation.
-// They intentionally remain outside the legacy PhysicalOutputs-only boundary check: the
-// concrete shape-specialized backward is rebuilt later through the requirement-aware path.
+// Deferred-shape templates are internal, non-executable scaffolding for FusedEquation. They report no forward-value
+// requirements: the concrete shape-specialized backward is rebuilt later through the requirement-aware path.
 PhysicalOutputs buildDeferredShapeBackwardOutputsTemplate(const PhysicalOutputs& forward_outputs,
                                                          const std::vector<std::string>& wrt_names,
                                                          const std::optional<std::string>& upstream_input_name,
@@ -1828,7 +1268,6 @@ PhysicalOutputs buildDeferredShapeBackwardOutputsTemplate(const PhysicalOutputs&
     return buildBackwardOutputsImpl(forward_outputs,
                                     wrt_names,
                                     normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_name),
-                                    std::nullopt,
                                     std::nullopt,
                                     std::nullopt,
                                     accumulate_grad_outputs,
@@ -1845,9 +1284,485 @@ PhysicalOutputs buildDeferredShapeBackwardOutputsTemplate(
                                     normalizeUpstreamInputNamesByOutput(forward_outputs, upstream_input_names_by_output),
                                     std::nullopt,
                                     std::nullopt,
-                                    std::nullopt,
                                     accumulate_grad_outputs,
                                     true);
+}
+
+// The tensor inputs whose values reach a Structure operand (ExprOperandRole): row partitions, attention's sequence
+// lengths, ragged offsets and page tables, RoPE's effective length, and whatever they are computed from. They describe
+// the data's layout; nothing is differentiated through them.
+static std::unordered_set<uint32_t> structuralMetadataInputSlots(const PhysicalExpression& expr) {
+    const uint32_t node_count = static_cast<uint32_t>(expr.nodes.size());
+    std::vector<uint32_t> stack;
+    for (const ExprNode& node : expr.nodes) {
+        anyNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
+            if (operand < node_count && exprOperandRole(node.op, kind) == ExprOperandRole::Structure) {
+                stack.push_back(operand);
+            }
+            return false;
+        });
+    }
+    std::unordered_set<uint32_t> slots;
+    std::vector<bool> visited(node_count, false);
+    while (!stack.empty()) {
+        const uint32_t node_idx = stack.back();
+        stack.pop_back();
+        if (visited[node_idx]) {
+            continue;
+        }
+        visited[node_idx] = true;
+        const ExprNode& node = expr.nodes[node_idx];
+        if (node.op == ExprOp::INPUT) {
+            slots.insert(node.input_slot);
+            continue;
+        }
+        anyNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind) {
+            if (operand < node_count) {
+                stack.push_back(operand);
+            }
+            return false;
+        });
+    }
+    return slots;
+}
+
+// The tensor inputs that are read but through which no gradient can reach an output: read only as an index, a
+// condition, a seed (ExprOperandRole other than Value) or by values that are. A default gradient request leaves them out
+// (their gradient would be a meaningless zero); an explicit one still gets that zero. An input nothing reads keeps its
+// zero gradient. Not decided for a conditional forward, whose branches are separate graphs.
+static std::unordered_set<uint32_t> inputSlotsWithoutGradientPath(const PhysicalOutputs& forward_outputs) {
+    if (!forward_outputs.expr || forward_outputs.isConditional()) {
+        return {};
+    }
+    const PhysicalExpression& expr = *forward_outputs.expr;
+    const uint32_t node_count = static_cast<uint32_t>(expr.nodes.size());
+    std::vector<bool> read(node_count, false);
+    std::vector<bool> on_gradient_path(node_count, false);
+    std::vector<uint32_t> stack;
+    for (const NamedOutput& output : forward_outputs.outputs) {
+        if (output.node_idx < node_count) {
+            read[output.node_idx] = true;
+            stack.push_back(output.node_idx);
+        }
+    }
+    for (const ExprNode& node : expr.nodes) {
+        anyNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind) {
+            if (operand < node_count) {
+                read[operand] = true;
+            }
+            return false;
+        });
+    }
+    while (!stack.empty()) {
+        const uint32_t node_idx = stack.back();
+        stack.pop_back();
+        if (on_gradient_path[node_idx]) {
+            continue;
+        }
+        on_gradient_path[node_idx] = true;
+        const ExprNode& node = expr.nodes[node_idx];
+        anyNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
+            if (operand < node_count && isDifferentiableOperandRole(exprOperandRole(node.op, kind))) {
+                stack.push_back(operand);
+            }
+            return false;
+        });
+    }
+    std::unordered_set<uint32_t> read_slots;
+    std::unordered_set<uint32_t> gradient_slots;
+    for (uint32_t i = 0; i < node_count; ++i) {
+        const ExprNode& node = expr.nodes[i];
+        if (node.op != ExprOp::INPUT) {
+            continue;
+        }
+        if (read[i]) {
+            read_slots.insert(node.input_slot);
+        }
+        if (on_gradient_path[i]) {
+            gradient_slots.insert(node.input_slot);
+        }
+    }
+    std::unordered_set<uint32_t> slots;
+    for (const uint32_t slot : read_slots) {
+        if (!gradient_slots.contains(slot)) {
+            slots.insert(slot);
+        }
+    }
+    return slots;
+}
+
+std::vector<std::string> normalizeBackwardWrtNames(const PhysicalOutputs& forward_outputs, const std::vector<std::string>& wrt_names) {
+    if (!forward_outputs.expr) {
+        throw std::runtime_error("compileBackward requires non-null forward expression metadata.");
+    }
+    const PhysicalExpression& forward_expr = *forward_outputs.expr;
+    const std::unordered_set<uint32_t> metadata_slots = structuralMetadataInputSlots(forward_expr);
+    if (wrt_names.empty()) {
+        const std::unordered_set<uint32_t> no_gradient_slots = inputSlotsWithoutGradientPath(forward_outputs);
+        std::vector<std::string> all_names;
+        all_names.reserve(forward_expr.inputs.size());
+        for (const NamedInput& input : forward_expr.inputs) {
+            if (input.kind == NamedInput::Kind::Tensor && !metadata_slots.contains(input.slot) &&
+                !no_gradient_slots.contains(input.slot)) {
+                all_names.push_back(input.name);
+            }
+        }
+        return all_names;
+    }
+
+    std::vector<std::string> normalized;
+    normalized.reserve(wrt_names.size());
+    std::unordered_set<std::string> seen;
+    for (const std::string& name : wrt_names) {
+        if (!seen.insert(name).second) {
+            throw std::runtime_error("Duplicate wrt input name passed to compileBackward: " + name);
+        }
+
+        const NamedInput* found = nullptr;
+        for (const NamedInput& input : forward_expr.inputs) {
+            if (input.name == name) {
+                found = &input;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            throw std::runtime_error("Requested gradient for unknown input: " + name);
+        }
+        if (found->kind != NamedInput::Kind::Tensor) {
+            throw std::runtime_error("compileBackward only supports gradients with respect to tensor inputs. Got runtime scalar input: " +
+                                     name);
+        }
+        if (metadata_slots.contains(found->slot)) {
+            throw std::runtime_error(
+                "Structural metadata (row-partition offsets, sequence lengths, page tables, effective lengths) is not "
+                "differentiable: " +
+                name);
+        }
+        normalized.push_back(name);
+    }
+    return normalized;
+}
+
+std::vector<bool> computeGradientReach(const PhysicalExpression& expr, const std::vector<std::string>& wrt_names) {
+    std::unordered_set<uint32_t> wrt_slots;
+    wrt_slots.reserve(wrt_names.size());
+    for (const std::string& name : wrt_names) {
+        bool found = false;
+        for (const NamedInput& input : expr.inputs) {
+            if (input.name == name) {
+                wrt_slots.insert(input.slot);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            throw std::runtime_error("Requested gradient for unknown input while computing reverse relevance: " + name);
+        }
+    }
+
+    std::vector<bool> reaches(expr.nodes.size(), false);
+    for (size_t i = 0; i < expr.nodes.size(); ++i) {
+        const ExprNode& node = expr.nodes[i];
+        if (node.op == ExprOp::INPUT) {
+            reaches[i] = wrt_slots.contains(node.input_slot);
+            continue;
+        }
+        reaches[i] = anyNodeOperandOfKind(node, [&](uint32_t operand, LogicalDependencyKind kind) {
+            if (!isDifferentiableOperandRole(exprOperandRole(node.op, kind)) || operand == UINT32_MAX) {
+                return false;
+            }
+            if (operand >= i) {
+                throw std::runtime_error("Reverse relevance found an operand that is not an earlier node.");
+            }
+            return static_cast<bool>(reaches[operand]);
+        });
+    }
+    return reaches;
+}
+
+std::map<std::pair<std::string, std::string>, std::string> identityGradientPathRefusals(const PhysicalOutputs& forward) {
+    std::map<std::pair<std::string, std::string>, std::string> verdicts;
+    if (forward.isConditional() || !forward.expr) {
+        return verdicts;
+    }
+    const PhysicalExpression& expr = *forward.expr;
+    const size_t node_count = expr.nodes.size();
+
+    // Every node the outputs reach, and how many times each is read (an output naming a node reads it once).
+    std::vector<uint32_t> reads(node_count, 0);
+    std::vector<bool> reached(node_count, false);
+    std::vector<uint32_t> stack;
+    for (const NamedOutput& output : forward.outputs) {
+        if (output.node_idx >= node_count) {
+            return verdicts;
+        }
+        reads[output.node_idx] += 1;
+        stack.push_back(output.node_idx);
+    }
+    while (!stack.empty()) {
+        const uint32_t at = stack.back();
+        stack.pop_back();
+        if (reached[at]) {
+            continue;
+        }
+        reached[at] = true;
+        const ExprNode& node = expr.nodes[at];
+        auto visit = [&](uint32_t operand) {
+            if (operand == UINT32_MAX) {
+                return;
+            }
+            if (operand >= node_count) {
+                throw std::runtime_error("identityGradientInputOutputPairs: a node reads a node past the expression.");
+            }
+            reads[operand] += 1;
+            stack.push_back(operand);
+        };
+        for (size_t f = 0; f < kExprNodeReferenceFields.size(); ++f) {
+            visit(node.*kExprNodeReferenceFields[f]);
+        }
+        for (uint32_t operand : node.cuda_kernel_input_nodes) {
+            visit(operand);
+        }
+    }
+
+    // The reached INPUT nodes of each tensor input slot, and how many times the slot is read in all.
+    std::unordered_map<uint32_t, std::vector<uint32_t>> nodes_by_slot;
+    std::unordered_map<uint32_t, uint32_t> reads_by_slot;
+    for (uint32_t n = 0; n < node_count; ++n) {
+        if (!reached[n] || expr.nodes[n].op != ExprOp::INPUT) {
+            continue;
+        }
+        nodes_by_slot[expr.nodes[n].input_slot].push_back(n);
+        reads_by_slot[expr.nodes[n].input_slot] += reads[n];
+    }
+
+    auto dtypeName = [](const std::optional<DataType>& dtype) {
+        return dtype.has_value() ? TensorRequirements::dtypeName(dtype.value()) : std::string("unset");
+    };
+    auto passesDType = [](const std::optional<DataType>& dtype, const std::optional<DataType>& input_dtype) {
+        return !dtype.has_value() || dtype.value() == DataType::FP32 ||
+               (input_dtype.has_value() && dtype.value() == input_dtype.value());
+    };
+    for (const NamedInput& input : expr.inputs) {
+        if (input.kind != NamedInput::Kind::Tensor) {
+            continue;
+        }
+        auto slot_reads = reads_by_slot.find(input.slot);
+        if (slot_reads == reads_by_slot.end()) {
+            continue;
+        }
+        const uint32_t input_node = nodes_by_slot.at(input.slot).front();
+        const ExprNode& input_expr_node = expr.nodes[input_node];
+        const std::optional<DataType> input_dtype =
+            input_expr_node.input_tensor_dtype.has_value() ? input_expr_node.input_tensor_dtype : input_expr_node.output_dtype;
+
+        // Which nodes reach the input.
+        std::vector<int8_t> reaches_input(node_count, -1);
+        std::function<bool(uint32_t)> reachesInput = [&](uint32_t n) -> bool {
+            if (n == input_node) {
+                return true;
+            }
+            if (reaches_input[n] >= 0) {
+                return reaches_input[n] == 1;
+            }
+            reaches_input[n] = 0;
+            const ExprNode& node = expr.nodes[n];
+            bool found = false;
+            for (size_t f = 0; f < kExprNodeReferenceFields.size() && !found; ++f) {
+                const uint32_t operand = node.*kExprNodeReferenceFields[f];
+                found = operand != UINT32_MAX && reachesInput(operand);
+            }
+            for (size_t k = 0; k < node.cuda_kernel_input_nodes.size() && !found; ++k) {
+                found = reachesInput(node.cuda_kernel_input_nodes[k]);
+            }
+            reaches_input[n] = found ? 1 : 0;
+            return found;
+        };
+
+        for (const NamedOutput& output : forward.outputs) {
+            if (!reachesInput(output.node_idx)) {
+                continue;
+            }
+            if (slot_reads->second != 1) {
+                verdicts[{input.name, output.name}] = "the input is read " + std::to_string(slot_reads->second) + " times";
+                continue;
+            }
+            // From the output down to the input. Each step passes the gradient on unchanged: ADD (either side), SUB
+            // (left side), a GEMM's added operand C taken once (beta 1, not transposed), a RESHAPE, a ragged extent
+            // marker's values, a CAST to FP32 or to the input's dtype. Every node on the path, the output's own
+            // included, is read once (an output naming it counts): another reader would send the input a gradient
+            // of its own through it.
+            std::string refusal;
+            uint32_t at = output.node_idx;
+            while (true) {
+                const ExprNode& node = expr.nodes[at];
+                if (reads[at] != 1) {
+                    refusal = std::string(opName(node.op)) + " on the path is read " + std::to_string(reads[at]) + " times";
+                    break;
+                }
+                if (at == input_node) {
+                    break;
+                }
+                if (!passesDType(node.output_dtype, input_dtype) || !passesDType(node.compute_dtype, input_dtype) ||
+                    !passesDType(node.backward_output_dtype, input_dtype) ||
+                    !passesDType(node.backward_compute_dtype, input_dtype)) {
+                    refusal = std::string(opName(node.op)) + " on the path computes in dtype " + dtypeName(node.compute_dtype) +
+                              " / outputs " + dtypeName(node.output_dtype) + " (input " + dtypeName(input_dtype) + ")";
+                    break;
+                }
+                const bool via_lhs = node.lhs != UINT32_MAX && reachesInput(node.lhs);
+                const bool via_rhs = node.rhs != UINT32_MAX && reachesInput(node.rhs);
+                const bool via_aux = node.aux != UINT32_MAX && reachesInput(node.aux);
+                std::optional<uint32_t> next;
+                if (node.op == ExprOp::ADD || node.op == ExprOp::SUB) {
+                    if (via_lhs != via_rhs && !via_aux && (node.op == ExprOp::ADD || via_lhs)) {
+                        next = via_lhs ? node.lhs : node.rhs;
+                    }
+                } else if (node.op == ExprOp::GEMM) {
+                    if (via_aux && !via_lhs && !via_rhs && node.beta_fp == 1.0 && node.beta_node == UINT32_MAX && !node.transpose_aux &&
+                        (node.alpha_node == UINT32_MAX || !reachesInput(node.alpha_node))) {
+                        next = node.aux;
+                    }
+                } else if (node.op == ExprOp::RESHAPE || node.op == ExprOp::RAGGED_VALUEWISE_EXTENT || node.op == ExprOp::CAST) {
+                    if (via_lhs && !via_rhs && !via_aux) {
+                        next = node.lhs;
+                    }
+                }
+                if (!next.has_value()) {
+                    refusal = "the path stops at " + std::string(opName(node.op)) +
+                              (via_lhs ? " (via lhs)" : via_rhs ? " (via rhs)" : via_aux ? " (via aux)" : " (via another operand)");
+                    break;
+                }
+                at = next.value();
+            }
+            verdicts[{input.name, output.name}] = refusal;
+        }
+    }
+    return verdicts;
+}
+
+std::vector<std::pair<std::string, std::string>> equalGradientInputPairs(const PhysicalOutputs& forward) {
+    std::vector<std::pair<std::string, std::string>> pairs;
+    if (forward.isConditional() || !forward.expr) {
+        return pairs;
+    }
+    const PhysicalExpression& expr = *forward.expr;
+    const size_t node_count = expr.nodes.size();
+    constexpr uint32_t kReadByAnOutput = UINT32_MAX - 1;
+
+    // Every node the outputs reach, how many times each is read (an output naming a node reads it once), and, for a
+    // node read once, its reader.
+    std::vector<uint32_t> reads(node_count, 0);
+    std::vector<uint32_t> reader(node_count, UINT32_MAX);
+    std::vector<bool> reached(node_count, false);
+    std::vector<uint32_t> stack;
+    for (const NamedOutput& output : forward.outputs) {
+        if (output.node_idx >= node_count) {
+            return pairs;
+        }
+        reads[output.node_idx] += 1;
+        reader[output.node_idx] = kReadByAnOutput;
+        stack.push_back(output.node_idx);
+    }
+    while (!stack.empty()) {
+        const uint32_t at = stack.back();
+        stack.pop_back();
+        if (reached[at]) {
+            continue;
+        }
+        reached[at] = true;
+        const ExprNode& node = expr.nodes[at];
+        auto visit = [&](uint32_t operand) {
+            if (operand == UINT32_MAX) {
+                return;
+            }
+            if (operand >= node_count) {
+                throw std::runtime_error("equalGradientInputPairs: a node reads a node past the expression.");
+            }
+            reads[operand] += 1;
+            reader[operand] = at;
+            stack.push_back(operand);
+        };
+        for (size_t f = 0; f < kExprNodeReferenceFields.size(); ++f) {
+            visit(node.*kExprNodeReferenceFields[f]);
+        }
+        for (uint32_t operand : node.cuda_kernel_input_nodes) {
+            visit(operand);
+        }
+    }
+
+    auto passesDType = [](const std::optional<DataType>& dtype, const std::optional<DataType>& input_dtype) {
+        return !dtype.has_value() || dtype.value() == DataType::FP32 ||
+               (input_dtype.has_value() && dtype.value() == input_dtype.value());
+    };
+    // From each tensor input read once (one INPUT node, read once), up while the gradient comes down unchanged: the
+    // highest such node, whose gradient the input receives as it is.
+    std::vector<std::pair<std::string, uint32_t>> top_by_input;
+    for (const NamedInput& input : expr.inputs) {
+        if (input.kind != NamedInput::Kind::Tensor) {
+            continue;
+        }
+        uint32_t input_node = UINT32_MAX;
+        uint32_t slot_reads = 0;
+        for (uint32_t n = 0; n < node_count; ++n) {
+            if (reached[n] && expr.nodes[n].op == ExprOp::INPUT && expr.nodes[n].input_slot == input.slot) {
+                input_node = n;
+                slot_reads += reads[n];
+            }
+        }
+        if (input_node == UINT32_MAX || slot_reads != 1) {
+            continue;
+        }
+        const ExprNode& input_expr_node = expr.nodes[input_node];
+        const std::optional<DataType> input_dtype =
+            input_expr_node.input_tensor_dtype.has_value() ? input_expr_node.input_tensor_dtype : input_expr_node.output_dtype;
+        uint32_t at = input_node;
+        while (reads[at] == 1 && reader[at] != kReadByAnOutput) {
+            const uint32_t up = reader[at];
+            const ExprNode& node = expr.nodes[up];
+            if (!passesDType(node.output_dtype, input_dtype) || !passesDType(node.compute_dtype, input_dtype) ||
+                !passesDType(node.backward_output_dtype, input_dtype) ||
+                !passesDType(node.backward_compute_dtype, input_dtype)) {
+                break;
+            }
+            // reads[at] == 1: exactly one operand field of `up` names `at`.
+            bool unchanged = false;
+            if (node.op == ExprOp::ADD) {
+                unchanged = node.lhs == at || node.rhs == at;
+            } else if (node.op == ExprOp::SUB) {
+                unchanged = node.lhs == at;
+            } else if (node.op == ExprOp::GEMM) {
+                unchanged = node.aux == at && node.beta_fp == 1.0 && node.beta_node == UINT32_MAX && !node.transpose_aux;
+            } else if (node.op == ExprOp::RAGGED_VALUEWISE_EXTENT || node.op == ExprOp::CAST) {
+                unchanged = node.lhs == at;
+            }
+            if (!unchanged) {
+                break;
+            }
+            at = up;
+        }
+        if (at != input_node) {
+            top_by_input.emplace_back(input.name, at);
+        }
+    }
+    for (size_t i = 0; i < top_by_input.size(); ++i) {
+        for (size_t j = i + 1; j < top_by_input.size(); ++j) {
+            if (top_by_input[i].second == top_by_input[j].second) {
+                pairs.emplace_back(top_by_input[i].first, top_by_input[j].first);
+            }
+        }
+    }
+    return pairs;
+}
+
+std::vector<std::pair<std::string, std::string>> identityGradientInputOutputPairs(const PhysicalOutputs& forward) {
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const auto& [pair, refusal] : identityGradientPathRefusals(forward)) {
+        if (refusal.empty()) {
+            pairs.push_back(pair);
+        }
+    }
+    return pairs;
 }
 
 }  // namespace ThorImplementation

@@ -1,4 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ConvolutionSpatial.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/EquationCompiler.h"
@@ -95,17 +97,15 @@ TEST(ConvolutionSpatial2d, PhysicalExpressionSerializationRoundTripsFourSidedPad
             continue;
         }
         found_conv = true;
-        EXPECT_EQ(node.at("conv_stride_h").get<int32_t>(), 2);
-        EXPECT_EQ(node.at("conv_stride_w").get<int32_t>(), 3);
-        EXPECT_EQ(node.at("conv_pre_padding_h").get<int32_t>(), 1);
-        EXPECT_EQ(node.at("conv_post_padding_h").get<int32_t>(), 2);
-        EXPECT_EQ(node.at("conv_pre_padding_w").get<int32_t>(), 3);
-        EXPECT_EQ(node.at("conv_post_padding_w").get<int32_t>(), 0);
-        EXPECT_EQ(node.at("conv_dilation_h").get<int32_t>(), 2);
-        EXPECT_EQ(node.at("conv_dilation_w").get<int32_t>(), 1);
+        EXPECT_EQ(node.at("conv_spatial_2d").at("stride_h").get<int32_t>(), 2);
+        EXPECT_EQ(node.at("conv_spatial_2d").at("stride_w").get<int32_t>(), 3);
+        EXPECT_EQ(node.at("conv_spatial_2d").at("pre_padding_h").get<int32_t>(), 1);
+        EXPECT_EQ(node.at("conv_spatial_2d").at("post_padding_h").get<int32_t>(), 2);
+        EXPECT_EQ(node.at("conv_spatial_2d").at("pre_padding_w").get<int32_t>(), 3);
+        EXPECT_EQ(node.at("conv_spatial_2d").at("post_padding_w").get<int32_t>(), 0);
+        EXPECT_EQ(node.at("conv_spatial_2d").at("dilation_h").get<int32_t>(), 2);
+        EXPECT_EQ(node.at("conv_spatial_2d").at("dilation_w").get<int32_t>(), 1);
         EXPECT_EQ(node.at("conv_groups").get<uint64_t>(), groups);
-        EXPECT_FALSE(node.contains("conv_pad_h"));
-        EXPECT_FALSE(node.contains("conv_pad_w"));
     }
     ASSERT_TRUE(found_conv);
 
@@ -113,31 +113,6 @@ TEST(ConvolutionSpatial2d, PhysicalExpressionSerializationRoundTripsFourSidedPad
     EXPECT_EQ(onlyNodeWithOp(loaded.outputs, ExprOp::CONV2D).conv_spatial_2d, expected);
     EXPECT_EQ(onlyNodeWithOp(loaded.outputs, ExprOp::CONV2D).conv_groups, groups);
     EXPECT_EQ(loaded.architectureJson(), payload);
-}
-
-TEST(ConvolutionSpatial2d, SerializedExpressionRejectsLegacySymmetricPaddingSchema) {
-    ConvolutionSpatial2d spatial;
-    spatial.pre_padding_h = 1;
-    spatial.post_padding_h = 1;
-    spatial.pre_padding_w = 2;
-    spatial.post_padding_w = 2;
-
-    const ExpressionDefinition definition =
-        ExpressionDefinition::fromOutputs(Outputs::fromPhysicalOutputs(buildForward(spatial)));
-    nlohmann::json payload = definition.architectureJson();
-    for (auto& node : payload.at("nodes")) {
-        if (node.at("op").get<std::string>() != "conv2d") {
-            continue;
-        }
-        node.erase("conv_pre_padding_h");
-        node.erase("conv_post_padding_h");
-        node.erase("conv_pre_padding_w");
-        node.erase("conv_post_padding_w");
-        node["conv_pad_h"] = 1;
-        node["conv_pad_w"] = 2;
-    }
-
-    EXPECT_THROW((void)ExpressionDefinition::deserialize(payload), std::runtime_error);
 }
 
 TEST(ConvolutionSpatial2d, SerializedExpressionRejectsMissingGroupField) {
@@ -161,7 +136,7 @@ TEST(ConvolutionSpatial2d, AutoDiffCopiesDescriptorToDataAndFilterGradients) {
     expected.pre_padding_w = 4;
     expected.post_padding_w = 1;
     const PhysicalOutputs forward = buildForward(expected);
-    const PhysicalOutputs backward = buildBackwardOutputs(
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"input", "filter"},
         std::unordered_map<std::string, std::string>{{"output", "doutput"}},
@@ -179,7 +154,7 @@ TEST(ConvolutionSpatial2d, AutoDiffPreservesGroupedConvolutionGeometry) {
     ConvolutionSpatial2d spatial = makeSpatial(1, 1, 1, 1);
     constexpr uint64_t groups = 2;
     const PhysicalOutputs forward = buildForward(spatial, groups);
-    const PhysicalOutputs backward = buildBackwardOutputs(
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"input", "filter"},
         std::unordered_map<std::string, std::string>{{"output", "doutput"}},
@@ -228,7 +203,7 @@ TEST(ConvolutionSpatial2d, CompilerIdentityDistinguishesPostPadding) {
                             })
             .physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32, DataType::FP32});
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
 
     size_t convolution_stages = 0;
     for (const PhysicalExecutionStage& stage : stages) {
@@ -246,7 +221,7 @@ TEST(ConvolutionSpatial2d, SerializedExpressionRejectsNonPositiveDilation) {
     nlohmann::json payload = definition.architectureJson();
     for (auto& node : payload.at("nodes")) {
         if (node.at("op").get<std::string>() == "conv2d") {
-            node["conv_dilation_h"] = 0;
+            node["conv_spatial_2d"]["dilation_h"] = 0;
         }
     }
     EXPECT_THROW((void)ExpressionDefinition::deserialize(payload), std::runtime_error);

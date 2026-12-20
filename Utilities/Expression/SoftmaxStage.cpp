@@ -380,11 +380,7 @@ void FusedEquation::StampContext::stampSoftmaxStage(const CompiledExecutionStage
         output_dims = requested_it->second;
     }
 
-    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
-    std::optional<Tensor> preallocated = std::nullopt;
-    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-        preallocated = preallocated_it->second;
-    }
+    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
 
     std::shared_ptr<StampedSoftmax> stampedSoftmax =
         equation.stampSoftmax(stage.softmax, softmaxInputs, preallocated, stream, output_dims);

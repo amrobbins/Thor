@@ -6,6 +6,7 @@
 // contributions to the backward graph. Internal to AutoDiff; not part of Thor's API.
 
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <vector>
 
@@ -63,6 +64,42 @@ struct VjpContext {
             }
         }
         builder.addContribution(child_idx, adjusted_contrib);
+    }
+
+    // A dedicated backward stage's route (a norm's, a direct convolution's): it writes `derivative` in the operand's
+    // storage dtype, `operand_value`'s output dtype, and the gradient joins the operand's sum in its preferred gradient
+    // dtype (preferredGradValueDType), cast where the two differ.
+    void addRouteContribution(uint32_t child_idx,
+                              uint32_t derivative,
+                              const ExprNode& operand_value,
+                              const std::vector<uint64_t>& dims) {
+        const std::optional<DataType> preferred_dtype = preferredGradValueDType(operand_value);
+        if (preferred_dtype.has_value() && preferred_dtype != operand_value.output_dtype) {
+            derivative = builder.cast(derivative, preferred_dtype.value());
+        }
+        addContributionToChild(child_idx, derivative, dims);
+    }
+
+    // The rule of a stage whose backward needs shapes, in compileBackward's shape-deferred template (rebuilt with
+    // shapes before it is planned or run). It routes grad to the children that reach a requested input, which keeps
+    // the template's inputs and outputs, and makes the forward reads the real rule makes: forwardValue of
+    // `forward_reads`, retainedForwardValue of `retained_reads`. Those reads are what decide whether the backward is
+    // linked to the real forward (saved-forward inputs), so the template must make them too.
+    void deferredShapePlaceholder(uint32_t grad,
+                                  std::initializer_list<uint32_t> children,
+                                  std::initializer_list<uint32_t> forward_reads,
+                                  std::initializer_list<uint32_t> retained_reads = {}) {
+        for (const uint32_t forward_node : forward_reads) {
+            (void)builder.forwardValue(forward_node);
+        }
+        for (const uint32_t forward_node : retained_reads) {
+            (void)builder.retainedForwardValue(forward_node);
+        }
+        for (const uint32_t child : children) {
+            if (child != UINT32_MAX && node_reaches_requested_inputs.at(child)) {
+                builder.addContribution(child, grad);
+            }
+        }
     }
 
     // Dense gradient shape expansion is a mathematical broadcast, so represent
@@ -155,8 +192,8 @@ void elementwiseVjp(VjpContext& ctx,
                     const std::vector<uint64_t>& node_dims);
 
 // The unary math ops' gradients: trigonometric and hyperbolic, the error functions, the gamma functions, exponentials,
-// logarithms, SQRT, TANH and NORMCDF, each the incoming gradient times the op's derivative. DIGAMMA is refused (its
-// derivative, trigamma, isn't an op).
+// logarithms, SQRT, TANH, NORMCDF and SIGMOID, each the incoming gradient times the op's derivative. DIGAMMA is
+// refused (its derivative, trigamma, isn't an op).
 void unaryMathVjp(VjpContext& ctx,
                   int64_t node_idx,
                   const ExprNode& node,

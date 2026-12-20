@@ -211,12 +211,12 @@ json ExpectileLoss::architectureJson() const {
     j["expectile"] = expectile;
     if (isRagged()) {
         j["loss_shape"] = lossShape;
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
     } else {
         j["loss_shape"] = lossShape;
     }
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -226,9 +226,10 @@ void ExpectileLoss::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "expectile_loss")
         throw runtime_error("Layer type mismatch in ExpectileLoss::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "ExpectileLoss");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "ExpectileLoss");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "ExpectileLoss")) {
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "ExpectileLoss");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "ExpectileLoss");
         ExpectileLoss::Builder builder;
         builder.network(*network).predictions(predictions).labels(labels).expectile(j.at("expectile").get<float>());
         if (j.contains("example_weights_tensor")) {

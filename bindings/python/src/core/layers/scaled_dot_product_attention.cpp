@@ -325,9 +325,10 @@ FP16/BF16 production support:
   Positive right bounds with ALiBi are rejected because cuDNN rejects that graph.
 * ``bias_input`` is score-space additive bias with API shape
   ``[1|Hq, 1|Sq, 1|Skv]`` and dtype equal to ``compute_data_type``.  Forward
-  supports sequence broadcast.  Backward materializes sequence-broadcast bias to
-  dense score space before cuDNN backward and reduces dBias back to the public
-  bias shape.  Ragged + additive-bias backward is rejected.
+  supports sequence broadcast.  A bias with ``Skv`` extent 1 is constant along
+  each softmax row, so it is dropped (it changes nothing; its gradient is zero).
+  Backward materializes a ``Sq``-broadcast bias to dense score space before cuDNN
+  backward and reduces dBias back to the public bias shape.  Ragged + additive-bias backward is rejected.
 * Dense/padded attention may use ``sequence_lengths`` or the explicit
   ``query_sequence_lengths``/``key_value_sequence_lengths`` pair.
 * Query and key/value domains may be dense or ragged independently. Key and value
@@ -349,9 +350,10 @@ Experimental FP8 forward-only support:
 * Q/K/V/O must all be the same FP8 format, either E4M3 or E5M2.  QK and V head
   dimensions must be multiples of 16 and no larger than 128 on the validated
   production surface.
-* FP8 backward is not supported.  FP8 additive bias, dropout, ALiBi, ragged,
-  paged KV, bottom-right/decode masks, sliding-window masks, and decode-style
-  ``Sq=1, Skv>1`` are rejected on the validated public surface.
+* FP8 backward is not supported.  FP8 additive bias, dropout, ragged, paged KV,
+  and decode-style ``Sq=1, Skv>1`` are rejected on the validated public surface.
+  ALiBi and the causal and sliding-window masks (top-left and bottom-right) are
+  supported.
 * FP8 padding masks / sequence lengths are supported for forward; canonical RaggedTensor
   inputs remain disabled for FP8.
 

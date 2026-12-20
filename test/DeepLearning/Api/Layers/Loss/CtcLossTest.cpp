@@ -131,8 +131,10 @@ TEST(CtcLossApiLayer, BuildsRawCudnnCtcLossWithCanonicalRaggedLabels) {
     EXPECT_EQ(ctcJson.at("loss_data_type").get<Api::DataType>(), Api::DataType::FP32);
     EXPECT_FALSE(ctcJson.contains("max_label_length"));
     EXPECT_EQ(ctcJson.at("oob_gradient_mode").get<string>(), "zero");
-    EXPECT_TRUE(ctcJson.contains("labels_ragged_tensor"));
-    EXPECT_FALSE(ctcJson.contains("labels_tensor"));
+    // The ragged labels: their values in labels_tensor and their row partition once.
+    EXPECT_FALSE(ctcJson.contains("labels_ragged_tensor"));
+    EXPECT_EQ(ctcJson.at("labels_tensor").at("dimensions").size(), 1u);
+    EXPECT_EQ(ctcJson.at("row_partition").at("dimensions"), json::array({1}));
     EXPECT_FALSE(ctcJson.contains("label_lengths_tensor"));
     EXPECT_FALSE(ctcJson.contains("loss_weight"));
 }
@@ -168,7 +170,7 @@ TEST(CtcLossApiLayer, ReportsBatchLossThroughLossShaper) {
     ASSERT_TRUE(ctcJson.contains("loss_weight"));
     EXPECT_FLOAT_EQ(ctcJson.at("loss_weight").get<float>(), 2.0f);
     EXPECT_EQ(ctcJson.at("oob_gradient_mode").get<string>(), "skip");
-    EXPECT_EQ(ctcJson.at("labels_ragged_tensor").at("offsets").at("data_type").get<Api::DataType>(), Api::DataType::UINT64);
+    EXPECT_EQ(ctcJson.at("row_partition").at("data_type").get<Api::DataType>(), Api::DataType::UINT64);
 
     const json& shaperJson = findOnlyLayerOfType(architecture, "loss_shaper");
     EXPECT_EQ(shaperJson.at("loss_shape").get<Impl::LossShaper::OutputLossType>(), Impl::LossShaper::OutputLossType::BATCH);
@@ -210,8 +212,8 @@ TEST(CtcLossApiLayer, JsonDeserializerRestoresCanonicalRaggedInputsAndRejectsLeg
     const json originalArchitecture = originalNetwork.architectureJson();
     const json originalCtcJson = originalLoss.architectureJson();
     EXPECT_EQ(originalCtcJson.at("version").get<string>(), "1.0.0");
-    EXPECT_TRUE(originalCtcJson.contains("labels_ragged_tensor"));
-    EXPECT_FALSE(originalCtcJson.contains("labels_tensor"));
+    EXPECT_FALSE(originalCtcJson.contains("labels_ragged_tensor"));
+    EXPECT_TRUE(originalCtcJson.contains("row_partition"));
     EXPECT_FALSE(originalCtcJson.contains("label_lengths_tensor"));
     EXPECT_FALSE(originalCtcJson.contains("max_label_length"));
 
@@ -266,11 +268,11 @@ TEST(CtcLossApiLayer, SavedLabelsLoadAndPlaceAtTwoBatchSizes) {
     Api::NetworkOutput::Builder().network(source).name("loss")
         .inputTensor(loss.getLoss()).dataType(Api::DataType::FP32).build();
 
-    const json labelsJson = loss.architectureJson().at("labels_ragged_tensor");
-    EXPECT_EQ(labelsJson.at("layer_ragged_reference_version").get<string>(), "1.0.0");
-    EXPECT_EQ(labelsJson.at("max_values_per_row").get<uint64_t>(), 3u);
-    EXPECT_FALSE(labelsJson.contains("version"));
-    EXPECT_FALSE(labelsJson.contains("batch_size"));
+    // The labels' values (M their leading extent) and their row partition, each once.
+    const json lossJson = loss.architectureJson();
+    EXPECT_EQ(lossJson.at("labels_tensor"), labels.getValues().architectureJson());
+    EXPECT_EQ(lossJson.at("labels_tensor").at("dimensions").at(0).get<uint64_t>(), 3u);
+    EXPECT_EQ(lossJson.at("row_partition"), labels.getRowPartitionToken().architectureJson());
 
     const json record = source.architectureJson();
     const auto archive = std::filesystem::temp_directory_path() /
@@ -302,7 +304,7 @@ TEST(CtcLossApiLayer, SavedLabelsLoadAndPlaceAtTwoBatchSizes) {
                   (vector<uint64_t>{batchSize + 1}));
         EXPECT_EQ(restored->getRaggedPartitionRequirementForInput(logical.getRowPartitionToken()),
                   Impl::kCtcLossLabelPartitionRequirement);
-        EXPECT_FALSE(restored->architectureJson().at("labels_ragged_tensor").contains("batch_size"));
+        EXPECT_EQ(restored->architectureJson().at("row_partition").at("dimensions"), json::array({1}));
         auto placed = loaded.place(batchSize, /*inferenceOnly=*/true);
         ASSERT_NE(placed, nullptr);
     }
@@ -310,7 +312,7 @@ TEST(CtcLossApiLayer, SavedLabelsLoadAndPlaceAtTwoBatchSizes) {
 
     // The serialized semantic M must agree with the source graph.
     json invalid = loss.architectureJson();
-    invalid["labels_ragged_tensor"]["max_values_per_row"] = 4;
+    invalid["labels_tensor"]["dimensions"] = vector<uint64_t>{4};
     Api::Network invalidNetwork("ctc_invalid_semantic_m");
     for (const json& layer : source.architectureJson().at("layers")) {
         if (layer.at("layer_type") == "network_input")

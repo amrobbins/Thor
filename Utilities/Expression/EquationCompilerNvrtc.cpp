@@ -1,6 +1,7 @@
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 
+#include "Utilities/Common/DeviceMathSource.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 #include "Utilities/Common/Rounding.h"
 #include "Utilities/Common/RoundingSource.h"
@@ -84,37 +85,35 @@ static nvrtcResult nvrtcCompileProgramChecked(
     nvrtcCompileProgramChecked(                         \
         (prog), (num_options), (options), "nvrtcCompileProgram(" #prog ", " #num_options ", " #options ")", __FILE__, __LINE__)
 
-// Structural canonicalization below is an implementation-cache key only. Planner
-// runtime value identity is established separately from PhysicalExpression node ids
-// and must never be inferred from cache-key equality.
-static LruCacheThreadSafe<EquationCacheKey, shared_ptr<CompiledEquation>> compiledEquationCache(10'000);
+// The fused-kernel cache. A kernel is identified by what NVRTC compiles and where it is loaded: its emitted source,
+// the target arch, the compile flags and the device. Nothing about the graph it came from (value ids, node indices,
+// input names) is part of the key, so the same stage in every layer compiles once per device.
+namespace {
+struct FusedKernelCacheKey {
+    std::string cuda_src;
+    int sm_major = 0;
+    int sm_minor = 0;
+    int device_num = 0;
+    bool use_fast_math = false;
+    unsigned int stochastic_rounding = 0;
 
-static shared_ptr<CompiledEquation> cacheLookup(const EquationCacheKey& key) {
-    optional<shared_ptr<CompiledEquation>> hit = compiledEquationCache.get(key);
-    if (hit.has_value()) {
-        return hit.value();
+    bool operator==(const FusedKernelCacheKey& other) const = default;
+};
+
+struct FusedKernelCacheKeyHash {
+    std::size_t operator()(const FusedKernelCacheKey& k) const noexcept {
+        std::size_t h = std::hash<std::string>{}(k.cuda_src);
+        hashCombine(h, std::hash<int>{}(k.sm_major));
+        hashCombine(h, std::hash<int>{}(k.sm_minor));
+        hashCombine(h, std::hash<int>{}(k.device_num));
+        hashCombine(h, std::hash<bool>{}(k.use_fast_math));
+        hashCombine(h, std::hash<unsigned int>{}(k.stochastic_rounding));
+        return h;
     }
-    return nullptr;
-}
+};
+}  // namespace
 
-static void cacheInsert(const EquationCacheKey& key, shared_ptr<CompiledEquation>& compiledEquation) {
-    compiledEquationCache.put(key, compiledEquation);
-}
-
-// static unordered_map<std::string, shared_ptr<CompiledEquation>> specializedBroadcastCache;
-static LruCacheThreadSafe<std::string, shared_ptr<CompiledEquation>> specializedBroadcastCache(10'000);
-
-static std::string makeSpecializedBroadcastCacheKey(const std::string& cuda_src, const EquationSignature& sig) {
-    std::string key;
-    key.reserve(cuda_src.size() + 128);
-    key += "|sm=" + std::to_string(sig.sm_major) + std::to_string(sig.sm_minor);
-    key += "|dev=" + std::to_string(sig.device_num);
-    key += "|fast=" + std::to_string(sig.use_fast_math ? 1 : 0);
-    key += "|sr=" + std::to_string(sig.stochastic_rounding);
-    key += "|src=";
-    key += cuda_src;
-    return key;
-}
+static LruCacheThreadSafe<FusedKernelCacheKey, shared_ptr<const FusedKernelBinary>, FusedKernelCacheKeyHash> fusedKernelCache(10'000);
 
 #ifndef THOR_CUDA_CCCL_INCLUDE_DIR
 #define THOR_CUDA_CCCL_INCLUDE_DIR ""
@@ -207,40 +206,55 @@ void ensureCudaContextCurrent(int device_num) {
     }
 }
 
-static bool expressionHasIndexAwareOps(const PhysicalExpression& expr) {
-    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) {
-        return node.op == ExprOp::ROPE || node.op == ExprOp::TRANSPOSE || node.op == ExprOp::TAKE_ALONG_AXIS;
-    });
+shared_ptr<const FusedKernelBinary> EquationCompiler::loadFusedKernel(const string& cuda_src,
+                                                                     const string& kernel_name,
+                                                                     const EquationSignature& sig) {
+    FusedKernelCacheKey key{cuda_src, sig.sm_major, sig.sm_minor, sig.device_num, sig.use_fast_math, sig.stochastic_rounding};
+    optional<shared_ptr<const FusedKernelBinary>> hit = fusedKernelCache.get(key);
+    if (hit.has_value()) {
+        return hit.value();
+    }
+
+    vector<char> ltoir = compileToLtoIr(cuda_src, kernel_name, sig);
+    vector<char> cubin = linkToCubin(ltoir, sig);
+    auto binary = make_shared<FusedKernelBinary>();
+    {
+        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
+        ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
+        binary->module = LoadedCudaModule::load(cubin, sig.device_num);
+        binary->kernel = binary->module.function(kernel_name.c_str());
+    }
+    shared_ptr<const FusedKernelBinary> loaded = std::move(binary);
+    fusedKernelCache.put(std::move(key), loaded);
+    return loaded;
 }
 
-static bool expressionHasStridedViewOp(const PhysicalExpression& expr) {
-    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) {
-        return node.op == ExprOp::STRIDED_VIEW;
-    });
-}
-
-shared_ptr<CompiledEquation> EquationCompiler::loadCubin(const EquationCacheKey& key,
-                                                         const vector<char>& cubin,
+// A stage's compiled equation: its own launch metadata around a (possibly shared) loaded kernel.
+static shared_ptr<CompiledEquation> makeCompiledEquation(shared_ptr<const FusedKernelBinary> binary,
                                                          const string& kernel_name,
-                                                         const std::vector<NamedInput::Kind>& input_kinds,
+                                                         std::vector<NamedInput::Kind> input_kinds,
                                                          const std::vector<DataType>& input_dtypes,
                                                          const std::vector<DataType>& output_dtypes,
                                                          int device_num) {
     auto out = make_shared<CompiledEquation>();
-    {
-        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
-        ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
-        out->module = LoadedCudaModule::load(cubin, device_num);
-        out->kernel = out->module.function(kernel_name.c_str());
-    }
-    out->key = key;
+    out->kernel = binary->kernel;
+    out->binary = std::move(binary);
     out->kernel_name = kernel_name;
-    out->input_kinds = input_kinds;
+    out->input_kinds = std::move(input_kinds);
     out->input_dtypes = input_dtypes;
     out->output_dtypes = output_dtypes;
     out->deviceNum = device_num;
-
     return out;
+}
+
+// The launch a kernel form needs (CudaSourceEmitter::select*Form), copied onto the stage's compiled equation.
+static void applyKernelFormLaunch(CompiledEquation& compiled, const FusedKernelFormSelection& selection) {
+    compiled.launch_kind = selection.launch_kind;
+    compiled.elements_per_thread = selection.elements_per_thread;
+    compiled.num_broadcast_groups = selection.num_broadcast_groups;
+    compiled.tiled_transpose_pack_scalars = selection.tiled_transpose_pack_scalars;
+    compiled.uses_uint32_numel_arg = selection.uses_uint32_numel_arg;
+    compiled.uses_uint32_tiled_transpose_index_math = selection.uses_uint32_tiled_transpose_index_math;
 }
 
 static std::vector<DataType> collectCompiledInputDTypes(const PhysicalExpression& expr) {
@@ -248,7 +262,7 @@ static std::vector<DataType> collectCompiledInputDTypes(const PhysicalExpression
     std::vector<uint8_t> seen(expr.numInputs(), 0);
 
     for (const ExprNode& node : expr.nodes) {
-        if (node.op != ExprOp::INPUT && node.op != ExprOp::RUNTIME_SCALAR && node.op != ExprOp::TENSOR_RUNTIME_SCALAR) {
+        if (!isInputOp(node.op)) {
             continue;
         }
         if (!node.input_tensor_dtype.has_value()) {
@@ -311,13 +325,16 @@ static string jitArchitecture(const EquationSignature& sig) {
     return arch;
 }
 
-vector<char> EquationCompiler::linkToCubin(const vector<char>& ltoir, const EquationSignature& sig) {
+vector<char> EquationCompiler::linkToCubin(const vector<char>& ltoir, const EquationSignature& sig, uint32_t max_registers) {
     string arch = "-arch=sm_" + jitArchitecture(sig);
+    const string register_cap = "-maxrregcount=" + to_string(max_registers);
 
-    const char* opts[] = {arch.c_str(), "-lto", "-O3"};
+    vector<const char*> opts = {arch.c_str(), "-lto", "-O3"};
+    if (max_registers != 0)
+        opts.push_back(register_cap.c_str());
 
     nvJitLinkHandle handle;
-    NVJITLINK_CHECK(handle, nvJitLinkCreate(&handle, 3, opts));
+    NVJITLINK_CHECK(handle, nvJitLinkCreate(&handle, static_cast<uint32_t>(opts.size()), opts.data()));
 
     NVJITLINK_CHECK(handle, nvJitLinkAddData(handle, NVJITLINK_INPUT_LTOIR, (void*)ltoir.data(), ltoir.size(), "fused.ltoir"));
 
@@ -340,11 +357,12 @@ vector<char> EquationCompiler::compileToLtoIr(const string& src, const string& k
         fflush(stdout);
     }
 
-    // Every JIT program can #include "thor/Rounding.h": the compiled kernels' rounding rules, embedded at build time.
+    // Every JIT program can #include "thor/Rounding.h" and "thor/Math.h": the compiled kernels' rounding rules and
+    // device math functions, embedded at build time.
     nvrtcProgram prog;
-    const char* headerSources[] = {thor::rounding::kHeaderSource};
-    const char* headerNames[] = {thor::rounding::kHeaderIncludeName};
-    NVRTC_CHECK(nvrtcCreateProgram(&prog, src.c_str(), "fused.cu", 1, headerSources, headerNames));
+    const char* headerSources[] = {thor::rounding::kHeaderSource, thor::math::kHeaderSource};
+    const char* headerNames[] = {thor::rounding::kHeaderIncludeName, thor::math::kHeaderIncludeName};
+    NVRTC_CHECK(nvrtcCreateProgram(&prog, src.c_str(), "fused.cu", 2, headerSources, headerNames));
 
     string arch = "--gpu-architecture=compute_" + jitArchitecture(sig);
 
@@ -409,9 +427,8 @@ static void stampDeviceRuntimeExtentOccupancyGrid(const std::shared_ptr<Compiled
         throw std::runtime_error("Ragged fused occupancy query returned no active blocks per multiprocessor.");
     }
 
-    cudaDeviceProp device_properties{};
-    CUDA_CHECK(cudaGetDeviceProperties(&device_properties, compiled->deviceNum));
-    const int multiprocessor_count = device_properties.multiProcessorCount;
+    int multiprocessor_count = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&multiprocessor_count, cudaDevAttrMultiProcessorCount, compiled->deviceNum));
     if (multiprocessor_count <= 0) {
         throw std::runtime_error("CUDA reported no multiprocessors while stamping ragged fused occupancy grid.");
     }
@@ -451,15 +468,8 @@ shared_ptr<CompiledEquation> EquationCompiler::compileFusedStage(const PhysicalE
 
     ensureCudaContextCurrent(sig.device_num);
 
-    const uint32_t selected_flat_elements_per_thread =
-        stageHasTransposedMaterializedOutput(stage.outputs) ? 1u : CudaSourceEmitter::flatElementsPerThread(stage);
-    enforceFusedFastPathGate(
-        "flat", CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), selected_flat_elements_per_thread);
-
-    EquationCacheKey key(canonicalize(stage), sig, use_uint32_index_math);
-    shared_ptr<CompiledEquation> hit = cacheLookup(key);
-    if (hit)
-        return hit;
+    const FusedKernelFormSelection selection = CudaSourceEmitter::selectFlatForm(stage, use_uint32_index_math);
+    enforceFusedFastPathGate("flat", CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), selection.elements_per_thread);
 
     std::vector<NamedInput::Kind> input_kinds;
     input_kinds.reserve(stage.expr.inputs.size());
@@ -479,15 +489,13 @@ shared_ptr<CompiledEquation> EquationCompiler::compileFusedStage(const PhysicalE
     // the general index-aware family, but a STRIDED_VIEW-only shape mapping is safe:
     // emitIndexMappedSpecializedBroadcast applies the view's affine index mapping while
     // the ragged runtime extent limits the launch to the authoritative active prefix.
-    const bool has_general_index_aware_ops = expressionHasIndexAwareOps(stage.expr);
-    const bool has_strided_view = expressionHasStridedViewOp(stage.expr);
-    if (has_general_index_aware_ops || has_strided_view) {
-        if (uses_device_ragged_runtime_extent && has_general_index_aware_ops) {
+    if (selection.compiled_at_stamp) {
+        if (uses_device_ragged_runtime_extent && expressionNeedsOutputCoordinates(stage.expr)) {
             throw std::runtime_error(
                 "ragged runtime extent is not supported with index-aware fused operations other than strided views.");
         }
+        // No kernel yet: the stamp compiles it with the output dimensions (compileSpecializedBroadcastStage).
         auto compiled = std::make_shared<CompiledEquation>();
-        compiled->key = key;
         compiled->kernel_name = "fused_kernel";
         compiled->deviceNum = sig.device_num;
         compiled->input_kinds = std::move(input_kinds);
@@ -499,32 +507,63 @@ shared_ptr<CompiledEquation> EquationCompiler::compileFusedStage(const PhysicalE
         compiled->uses_device_runtime_extent = uses_device_ragged_runtime_extent;
         if (device_ragged_runtime_extent_source.has_value())
             compiled->device_runtime_extent_source = device_ragged_runtime_extent_source.value();
-        cacheInsert(key, compiled);
         return compiled;
     }
 
     string kernel_name = "fused_kernel";
-    const std::string cuda_src = CudaSourceEmitter::emitFlat(stage, kernel_name, use_uint32_index_math);
-
-    vector<char> ltoir = compileToLtoIr(cuda_src, kernel_name, sig);
-    vector<char> cubin = linkToCubin(ltoir, sig);
-    auto compiled = loadCubin(key, cubin, kernel_name, input_kinds, input_dtypes, output_dtypes, sig.device_num);
-    if (stageHasTransposedMaterializedOutput(stage.outputs)) {
-        compiled->launch_kind = CompiledEquation::LaunchKind::FusedTiledTranspose;
-        compiled->elements_per_thread = 1;
-        compiled->tiled_transpose_pack_scalars = CudaSourceEmitter::tiledTransposePackScalars(stage);
-        compiled->uses_uint32_numel_arg = false;
-        compiled->uses_uint32_tiled_transpose_index_math = use_uint32_index_math;
-    } else {
-        compiled->elements_per_thread = selected_flat_elements_per_thread;
-        compiled->uses_uint32_numel_arg = use_uint32_index_math;
-    }
+    const std::string cuda_src = CudaSourceEmitter::emitFlat(stage, selection, kernel_name);
+    auto compiled = makeCompiledEquation(loadFusedKernel(cuda_src, kernel_name, sig),
+                                         kernel_name,
+                                         std::move(input_kinds),
+                                         input_dtypes,
+                                         output_dtypes,
+                                         sig.device_num);
+    applyKernelFormLaunch(*compiled, selection);
     compiled->uses_device_runtime_extent = uses_device_ragged_runtime_extent;
     if (device_ragged_runtime_extent_source.has_value())
         compiled->device_runtime_extent_source = device_ragged_runtime_extent_source.value();
     stampDeviceRuntimeExtentOccupancyGrid(compiled);
+    return compiled;
+}
 
-    cacheInsert(key, compiled);
+// One launch per broadcast group (CompiledEquation::group_launches): each group's outputs compiled as a stage of their
+// own, over the same expression and inputs.
+static shared_ptr<CompiledEquation> compileOneLaunchPerBroadcastGroup(const CompiledExecutionStage& stage,
+                                                                      const EquationSignature& sig,
+                                                                      const std::vector<SpecializedBroadcastGroup>& groups) {
+    auto compiled = std::make_shared<CompiledEquation>();
+    compiled->kernel_name = "fused_kernel_groups";
+    compiled->deviceNum = sig.device_num;
+    for (const NamedInput& input : stage.expr.inputs) {
+        compiled->input_kinds.push_back(input.kind);
+    }
+    compiled->input_dtypes = collectCompiledInputDTypes(stage.expr);
+    for (const CompiledStageOutput& output : stage.outputs) {
+        if (output.local_node_idx >= stage.expr.nodes.size() || !stage.expr.nodes[output.local_node_idx].output_dtype.has_value()) {
+            throw std::runtime_error("A per-group launch's stage output has no resolved output dtype.");
+        }
+        compiled->output_dtypes.push_back(stage.expr.nodes[output.local_node_idx].output_dtype.value());
+    }
+    compiled->launch_kind = CompiledEquation::LaunchKind::BroadcastGrouped;
+    compiled->num_broadcast_groups = static_cast<uint32_t>(groups.size());
+    for (const SpecializedBroadcastGroup& group : groups) {
+        std::vector<CompiledStageOutput> group_outputs;
+        SpecializedBroadcastGroup own_group = group;
+        own_group.output_indices.clear();
+        for (uint32_t output_idx : group.output_indices) {
+            own_group.output_indices.push_back(static_cast<uint32_t>(group_outputs.size()));
+            group_outputs.push_back(stage.outputs.at(output_idx));
+        }
+        CompiledExecutionStage group_stage(stage.expr, std::shared_ptr<CompiledEquation>(), stage.input_value_ids, std::move(group_outputs),
+                                           stage.parameter_fan_overrides, stage.logical_node_multiplicities);
+#ifdef THOR_DEBUG
+        group_stage.execution_provenance = stage.execution_provenance;
+#endif
+        compiled->group_launches.push_back(CompiledEquation::GroupLaunch{
+            .equation = EquationCompiler::compileSpecializedBroadcastStage(group_stage, sig, {own_group}),
+            .output_indices = group.output_indices,
+        });
+    }
     return compiled;
 }
 
@@ -537,6 +576,9 @@ shared_ptr<CompiledEquation> EquationCompiler::compileSpecializedBroadcastStage(
     if (groups.empty()) {
         throw std::runtime_error("compileSpecializedBroadcastStage requires at least one broadcast group.");
     }
+    if (CudaSourceEmitter::broadcastGroupsNeedSeparateLaunches(stage, groups)) {
+        return compileOneLaunchPerBroadcastGroup(stage, sig, groups);
+    }
 
     const std::optional<RaggedRuntimeExtentSource> device_ragged_runtime_extent_source =
         expressionDeviceRaggedRuntimeExtentSource(stage.expr);
@@ -544,21 +586,13 @@ shared_ptr<CompiledEquation> EquationCompiler::compileSpecializedBroadcastStage(
 
     ensureCudaContextCurrent(sig.device_num);
 
-    const uint32_t selected_specialized_elements_per_thread =
-        CudaSourceEmitter::specializedBroadcastElementsPerThread(stage, groups);
-    enforceFusedFastPathGate(
-        "specialized broadcast",
-        CudaSourceEmitter::fusedGateRequiredSpecializedBroadcastElementsPerThread(stage, groups),
-        selected_specialized_elements_per_thread);
+    const FusedKernelFormSelection selection = CudaSourceEmitter::selectBroadcastForm(stage, groups);
+    enforceFusedFastPathGate("specialized broadcast",
+                             CudaSourceEmitter::fusedGateRequiredSpecializedBroadcastElementsPerThread(stage, groups),
+                             selection.elements_per_thread);
 
     const std::string kernel_name = "fused_kernel";
-    const std::string cuda_src = CudaSourceEmitter::emitSpecializedBroadcast(stage, groups, kernel_name);
-
-    const std::string cache_key = makeSpecializedBroadcastCacheKey(cuda_src, sig);
-    optional<shared_ptr<CompiledEquation>> hit = specializedBroadcastCache.get(cache_key);
-    if (hit.has_value()) {
-        return hit.value();
-    }
+    const std::string cuda_src = CudaSourceEmitter::emitSpecializedBroadcast(stage, groups, selection, kernel_name);
 
     std::vector<NamedInput::Kind> input_kinds;
     input_kinds.reserve(stage.expr.inputs.size());
@@ -579,48 +613,27 @@ shared_ptr<CompiledEquation> EquationCompiler::compileSpecializedBroadcastStage(
         output_dtypes.push_back(node.output_dtype.value());
     }
 
-    std::vector<char> ltoir = compileToLtoIr(cuda_src, kernel_name, sig);
-    std::vector<char> cubin = linkToCubin(ltoir, sig);
-
-    shared_ptr<CompiledEquation> compiled = loadCubin(EquationCacheKey(canonicalize(stage.expr), sig),
-                                                      cubin,
-                                                      kernel_name,
-                                                      input_kinds,
-                                                      input_dtypes,
-                                                      output_dtypes,
-                                                      sig.device_num);
-    compiled->uses_uint32_numel_arg = false;
+    shared_ptr<CompiledEquation> compiled = makeCompiledEquation(loadFusedKernel(cuda_src, kernel_name, sig),
+                                                                 kernel_name,
+                                                                 std::move(input_kinds),
+                                                                 input_dtypes,
+                                                                 output_dtypes,
+                                                                 sig.device_num);
+    applyKernelFormLaunch(*compiled, selection);
     compiled->uses_device_runtime_extent = uses_device_ragged_runtime_extent;
     if (device_ragged_runtime_extent_source.has_value())
         compiled->device_runtime_extent_source = device_ragged_runtime_extent_source.value();
-
-    if (stageHasTransposedMaterializedOutput(stage.outputs)) {
-        compiled->launch_kind = CompiledEquation::LaunchKind::FusedTiledTranspose;
-        compiled->elements_per_thread = 1u;
-        compiled->tiled_transpose_pack_scalars = CudaSourceEmitter::tiledTransposePackScalars(stage);
-        compiled->uses_uint32_tiled_transpose_index_math = CudaSourceEmitter::specializedBroadcastUsesUInt32IndexMath(groups);
-    } else if (CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, groups)) {
-        compiled->launch_kind = CompiledEquation::LaunchKind::FusedTiledTranspose;
-        compiled->elements_per_thread = 1u;
-        compiled->tiled_transpose_pack_scalars = CudaSourceEmitter::tiledLogicalTransposeConsumerPackScalars(stage, groups);
-        compiled->uses_uint32_tiled_transpose_index_math = CudaSourceEmitter::specializedBroadcastUsesUInt32IndexMath(groups);
+    if (selection.form == FusedKernelForm::BroadcastTiledLogicalTransposeConsumer) {
+        // Test metadata for the consumer lowering; the launcher does not read it.
         compiled->uses_tiled_logical_transpose_consumer = true;
         compiled->tiled_logical_transpose_slot_bytes = CudaSourceEmitter::tiledLogicalTransposeConsumerSlotBytes(stage, groups);
         compiled->tiled_logical_transpose_dense_packed_input_load_count =
             CudaSourceEmitter::tiledLogicalTransposeConsumerDensePackedInputLoadCount(stage, groups);
         compiled->tiled_logical_transpose_vectorized_output_count =
             CudaSourceEmitter::tiledLogicalTransposeConsumerVectorizedOutputCount(stage, groups);
-    } else {
-        compiled->elements_per_thread = selected_specialized_elements_per_thread;
-
-        if (groups.size() > 1) {
-            compiled->launch_kind = CompiledEquation::LaunchKind::BroadcastGrouped;
-            compiled->num_broadcast_groups = static_cast<uint32_t>(groups.size());
-        }
     }
 
     stampDeviceRuntimeExtentOccupancyGrid(compiled);
-    specializedBroadcastCache.put(cache_key, compiled);
     return compiled;
 }
 

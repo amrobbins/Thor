@@ -285,12 +285,9 @@ json NegativeBinomialNLLLoss::architectureJson() const {
     j["log_mean"] = logMean;
     j["log_dispersion"] = logDispersion;
     j["eps"] = eps;
-    if (isRagged()) {
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        j["ragged_dispersion"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedDispersionTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
-    }
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -300,10 +297,11 @@ void NegativeBinomialNLLLoss::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "negative_binomial_nll_loss")
         throw runtime_error("Layer type mismatch in NegativeBinomialNLLLoss::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor mean = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "NegativeBinomialNLLLoss");
-        RaggedTensor dispersion = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_dispersion"), network, "NegativeBinomialNLLLoss");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "NegativeBinomialNLLLoss");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "NegativeBinomialNLLLoss")) {
+        RaggedTensor mean = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "NegativeBinomialNLLLoss");
+        RaggedTensor dispersion = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("dispersion_tensor"), *partition, network, "NegativeBinomialNLLLoss");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "NegativeBinomialNLLLoss");
         Builder builder;
         builder.network(*network)
             .mean(mean)

@@ -1,5 +1,7 @@
 #include "test/Utilities/TensorOperations/CopyConvertingAcrossPlacements.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/RaggedExpression.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 
 #include "Utilities/Expression/AutoDiff.h"
 #include "Utilities/Common/CudnnFrontendPlan.h"
@@ -11,6 +13,7 @@
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/Common/RaggedTailPoison.h"
 #include "Utilities/TensorOperations/Reduction/Planner/DenseReductionSelectionCache.h"
 
 #include "cuda_runtime.h"
@@ -926,7 +929,7 @@ TEST(RaggedExpression, TrailingSliceAutodiffRewrapsScatterWithSourceRowWidth) {
     const RaggedExpression combined = first_half + second_half;
 
     const PhysicalOutputs forward = Expression::outputs({{"y", combined.getValues()}}).physicalOutputs();
-    PhysicalOutputs backward = buildBackwardOutputs(forward, {"x.values"});
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"x.values"});
     resolveRaggedBackwardTestDTypes(backward, DataType::UINT32);
 
     bool found_source_width_marker = false;
@@ -946,7 +949,7 @@ TEST(RaggedExpression, TrailingSliceAutodiffRewrapsScatterWithSourceRowWidth) {
         EXPECT_EQ(backward.expr->inputs.at(offsets.input_slot).name, "x.offsets");
     }
     EXPECT_TRUE(found_source_width_marker);
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(backward);
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     const std::string source = CudaSourceEmitter::emitFlat(stages[0], "ragged_trailing_slice_backward");
@@ -1082,9 +1085,9 @@ TEST(RaggedExpression, SegmentReductionCanonicalizationSupportsAllOpsAndIncludes
     for (const Expression& reduction :
          {ragged.segment_sum(), ragged.segment_min(), ragged.segment_max(), ragged.segment_mean()}) {
         const std::string canonical = canonicalize(reduction.expression());
-        EXPECT_NE(canonical.find("batch=3"), std::string::npos);
-        EXPECT_NE(canonical.find("maxActive=9"), std::string::npos);
-        EXPECT_NE(canonical.find("elementsPerValue=6"), std::string::npos);
+        EXPECT_NE(canonical.find("ragged_runtime_batch_size=3;"), std::string::npos);
+        EXPECT_NE(canonical.find("ragged_runtime_max_active_values=9;"), std::string::npos);
+        EXPECT_NE(canonical.find("ragged_runtime_elements_per_value=6;"), std::string::npos);
     }
 
     const RaggedExpression larger_capacity =
@@ -1100,9 +1103,9 @@ TEST(RaggedExpression, SegmentedMinMaxBackwardCanonicalizationIncludesRaggedMeta
         const PhysicalOutputs backward =
             buildBackwardOutputsWithForwardValueRequirements(forward, {"x.values"}).outputs;
         const std::string canonical = canonicalize(backward);
-        EXPECT_NE(canonical.find("batch=3"), std::string::npos);
-        EXPECT_NE(canonical.find("maxActive=9"), std::string::npos);
-        EXPECT_NE(canonical.find("elementsPerValue=6"), std::string::npos);
+        EXPECT_NE(canonical.find("ragged_runtime_batch_size=3;"), std::string::npos);
+        EXPECT_NE(canonical.find("ragged_runtime_max_active_values=9;"), std::string::npos);
+        EXPECT_NE(canonical.find("ragged_runtime_elements_per_value=6;"), std::string::npos);
     }
 }
 
@@ -1191,7 +1194,7 @@ TEST(RaggedExpression, OrdinarySoftmaxCompilerConsumesExtentAndAutodiffUsesDedic
             PhysicalOutputs forward = Expression::outputs({{"y", transformed.getValues()}}).physicalOutputs();
             resolveRaggedBackwardTestDTypes(forward, DataType::UINT32, value_dtype);
             const std::vector<PhysicalExecutionStage> forward_stages =
-                EquationCompiler::splitAtReductionBoundaries(forward);
+                planStagesForTest(forward);
             size_t forward_softmax_stages = 0;
             for (const PhysicalExecutionStage& stage : forward_stages) {
                 if (stage.kind != PhysicalExecutionStage::Kind::Softmax) {
@@ -1234,7 +1237,7 @@ TEST(RaggedExpression, OrdinarySoftmaxCompilerConsumesExtentAndAutodiffUsesDedic
             EXPECT_EQ(ragged_backward_ops, 1u);
 
             const std::vector<PhysicalExecutionStage> backward_stages =
-                EquationCompiler::splitAtReductionBoundaries(backward);
+                planStagesForTest(backward);
             size_t backward_softmax_stages = 0;
             for (const PhysicalExecutionStage& stage : backward_stages) {
                 if (stage.kind != PhysicalExecutionStage::Kind::Softmax) {
@@ -1286,7 +1289,7 @@ TEST(RaggedExpression, RequestedSoftmaxBackwardOutputEmitsComputedGradientFirst)
         resolveRaggedBackwardTestDTypes(backward, DataType::UINT32);
 
         std::vector<PhysicalExecutionStage> stages;
-        ASSERT_NO_THROW(stages = EquationCompiler::splitAtReductionBoundaries(backward));
+        ASSERT_NO_THROW(stages = planStagesForTest(backward));
 
         std::set<uint32_t> produced;
         for (uint32_t slot = 0; slot < backward.expr->numInputs(); ++slot) {
@@ -1401,6 +1404,100 @@ TEST(RaggedExpression, DeviceActiveCountCarrierUsesPublishedHostPartition) {
     EXPECT_EQ(plan.logicalByteCount(), 7U * channels * sizeof(float) * 2U);
     EXPECT_EQ(plan.logicalFlopCount(2), 5U * channels);
     EXPECT_EQ(plan.logicalByteCount(2), 5U * channels * sizeof(float) * 2U);
+}
+
+TEST(RaggedExpression, TailPoisonFillsThePlansOwnExtentBoundedOutputPastTheActiveValues) {
+    // THOR_RAGGED_POISON_TAILS: a fused stage bounded by the ragged extent writes the active values of an output the
+    // plan allocated and leaves the rest; under the poison mode the rest is NaN on every run. Off, nothing is filled.
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    constexpr uint64_t batch_size = 3;
+    constexpr uint64_t channels = 2;
+    constexpr uint64_t capacity = 8;
+    const std::vector<uint64_t> host_offsets{0, 2, 5, 7};
+    const RaggedTensorDescriptor descriptor = makeDescriptor(DataType::FP32, {channels}, batch_size, capacity, DataType::UINT32);
+    const RaggedExpression ragged = RaggedExpression::input("x", descriptor);
+    const Expression y = ragged.getValues() + 1.0;
+
+    Tensor values = makeGpuTensor<float>({capacity, channels}, std::vector<float>(capacity * channels, 1.0F), stream);
+    Tensor offsets = makeGpuTensor<uint32_t>({batch_size + 1}, {0U, 2U, 5U, 7U}, stream);
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32));
+    partition.setHostOffsets(host_offsets);
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+
+    {
+        ScopedRaggedTailPoisonForTest poison(RaggedTailPoison::Off);
+        StampedExecutionPlan plan = equation.stamp({{"x.values", values}, {"x.offsets", offsets}}, stream);
+        EXPECT_TRUE(plan.poisonedBeforeRun().empty());
+    }
+
+    ScopedRaggedTailPoisonForTest poison(RaggedTailPoison::FloatingPoint);
+    StampedExecutionPlan plan = equation.stamp({{"x.values", values}, {"x.offsets", offsets}}, stream);
+    ASSERT_FALSE(plan.poisonedBeforeRun().empty());
+    // The output starts as finite values, so a NaN past the active ones can only come from the fill.
+    Tensor output = plan.output("y");
+    output.fill(5.0F, stream);
+    plan.run();
+    stream.synchronize();
+    const std::vector<float> actual = copyToCpuValues(plan.output("y"), stream);
+    ASSERT_EQ(actual.size(), capacity * channels);
+    const uint64_t active_elements = host_offsets.back() * channels;
+    for (uint64_t i = 0; i < actual.size(); ++i) {
+        if (i < active_elements) {
+            EXPECT_EQ(actual[i], 2.0F) << "element " << i;
+        } else {
+            EXPECT_TRUE(std::isnan(actual[i])) << "element " << i << " past the active values: " << actual[i];
+        }
+    }
+}
+
+TEST(RaggedExpression, TailPoisonLevelTwoFillsACallersOutputPastTheActiveValuesOnly) {
+    // THOR_RAGGED_POISON_TAILS=2: a caller-provided output of a stage bounded by the ragged extent is filled past the
+    // partition's active values before each run, and its active values are the stage's. Under "1" its tail is kept.
+    REQUIRE_CUDA_DEVICE();
+    Stream stream(0);
+
+    constexpr uint64_t batch_size = 3;
+    constexpr uint64_t channels = 2;
+    constexpr uint64_t capacity = 8;
+    const std::vector<uint64_t> host_offsets{0, 2, 5, 7};
+    const RaggedTensorDescriptor descriptor = makeDescriptor(DataType::FP32, {channels}, batch_size, capacity, DataType::UINT32);
+    const RaggedExpression ragged = RaggedExpression::input("x", descriptor);
+    const Expression y = ragged.getValues() + 1.0;
+
+    Tensor values = makeGpuTensor<float>({capacity, channels}, std::vector<float>(capacity * channels, 1.0F), stream);
+    Tensor offsets = makeGpuTensor<uint32_t>({batch_size + 1}, {0U, 2U, 5U, 7U}, stream);
+    RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32));
+    partition.setHostOffsets(host_offsets);
+    Tensor output(gpuPlacement, TensorDescriptor(DataType::FP32, {capacity, channels}));
+    FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", y}}).physicalOutputs(), 0);
+    const uint64_t active_elements = host_offsets.back() * channels;
+
+    auto run = [&](RaggedTailPoison mode) {
+        ScopedRaggedTailPoisonForTest poison(mode);
+        StampedExecutionPlan plan = equation.stamp({{"x.values", values}, {"x.offsets", offsets}}, stream, {}, {{"y", output}});
+        output.fill(5.0F, stream);
+        plan.run();
+        stream.synchronize();
+        return std::make_pair(plan.poisonedTailsBeforeRun().size(), copyToCpuValues(output, stream));
+    };
+
+    const auto [kept_records, kept] = run(RaggedTailPoison::FloatingPoint);
+    EXPECT_EQ(kept_records, 0U);
+    ASSERT_EQ(kept.size(), capacity * channels);
+    for (uint64_t i = 0; i < kept.size(); ++i) EXPECT_EQ(kept[i], i < active_elements ? 2.0F : 5.0F) << "element " << i;
+
+    const auto [filled_records, filled] = run(RaggedTailPoison::FloatingPointAndCallerOutputs);
+    EXPECT_EQ(filled_records, 1U);
+    ASSERT_EQ(filled.size(), capacity * channels);
+    for (uint64_t i = 0; i < filled.size(); ++i) {
+        if (i < active_elements) {
+            EXPECT_EQ(filled[i], 2.0F) << "element " << i;
+        } else {
+            EXPECT_TRUE(std::isnan(filled[i])) << "element " << i << " past the active values: " << filled[i];
+        }
+    }
 }
 
 TEST(RaggedExpression, LogicalWorkIsInvariantToUnusedPackedCapacity) {
@@ -1691,6 +1788,138 @@ TEST(RaggedExpression, PackedLayerNormCountsActivePrefixAndFixedAffineOperands) 
     };
 
     EXPECT_EQ(logical_work_for_capacity(9), logical_work_for_capacity(18));
+}
+
+// A packed norm's backward reads x where it is, through its row partition: the plan has no kernel copying x (with
+// its marker) into a tensor nothing reads (plan audit, 2262).
+TEST(RaggedExpression, PackedNormBackwardReadsXWhereItIs) {
+    constexpr uint64_t batch_size = 3;
+    constexpr uint64_t capacity = 9;
+    constexpr uint64_t hidden = 4;
+    for (const bool layer_norm : {false, true}) {
+        SCOPED_TRACE(layer_norm ? "LayerNorm" : "RMSNorm");
+        const Expression x = Expression::input("x", DataType::FP32, DataType::FP32);
+        const Expression scale = Expression::input("scale", DataType::FP32, DataType::FP32);
+        const Expression offsets = Expression::input("offsets", DataType::UINT32, DataType::UINT32);
+        const Expression packed = x.withRaggedRuntimeExtent(offsets, batch_size, capacity, hidden);
+        const Expression y =
+            layer_norm ? Expression::layerNorm(packed, scale, Expression::input("bias", DataType::FP32, DataType::FP32), hidden,
+                                               1.0e-5, DataType::FP32, DataType::FP32, capacity)
+                       : Expression::rmsNorm(packed, scale, hidden, 1.0e-5, DataType::FP32, DataType::FP32, capacity);
+        const PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
+        // The norm VJP needs the forward's shapes.
+        std::unordered_map<std::string, std::vector<uint64_t>> forward_input_dims{
+            {"x", {capacity, hidden}}, {"scale", {hidden}}, {"offsets", {batch_size + 1}}};
+        if (layer_norm)
+            forward_input_dims.emplace("bias", std::vector<uint64_t>{hidden});
+        PhysicalOutputs backward =
+            buildBackwardOutputsWithForwardValueRequirements(forward, {"x", "scale"}, std::string("dy"), forward_input_dims)
+                .outputs;
+        std::vector<DataType> input_dtypes(backward.expr->inputs.size(), DataType::FP32);
+        std::optional<uint32_t> x_slot;
+        for (const NamedInput& input : backward.expr->inputs) {
+            if (input.name.ends_with("offsets"))
+                input_dtypes.at(input.slot) = DataType::UINT32;
+            if (input.name == "x")
+                x_slot = input.slot;
+        }
+        ASSERT_TRUE(x_slot.has_value());
+        resolveOutputsDTypesInPlace(backward, input_dtypes);
+
+        for (const PhysicalExecutionStage& stage : planStagesForTest(backward)) {
+            if (stage.kind != PhysicalExecutionStage::Kind::FusedKernel)
+                continue;
+            EXPECT_EQ(std::count(stage.input_value_ids.begin(), stage.input_value_ids.end(), x_slot.value()), 0)
+                << "a fused kernel reads x: the norm backward reads x itself";
+        }
+    }
+}
+
+// A packed-row projection of a reshaped value, as Attention's output projection reads its heads: merged =
+// marker(reshape(O [rows, H, D]) to [rows, H * D]), y = merged @ W, where O is a ragged value's execution values: O's
+// own marker of the same row partition (RaggedExpression::getValues; ragged attention's output is one). The forward
+// and the weight gradient merged^T @ dy read O where it is, through the row partition: their plans have no fused
+// kernel copying O with its marker first. The ragged attention forwards and backwards had that kernel (plan audit
+// 2259-2273: "FusedKernel reads {offsets, fwd:ret O} writes [rows,H,D]" before the output projection's matmuls).
+// On failure the expression's nodes and stages are printed.
+TEST(RaggedExpression, PackedProjectionOfAReshapedValueReadsItWhereItIs) {
+    constexpr uint64_t batch_size = 2;
+    constexpr uint64_t capacity = 8;
+    constexpr uint64_t heads = 2;
+    constexpr uint64_t head_dim = 4;
+    constexpr uint64_t width = heads * head_dim;
+    constexpr uint64_t out_features = 3;
+    for (const bool retained : {false, true})
+    for (const bool marked : {false, true}) {
+        SCOPED_TRACE(retained ? "O a stage's output the backward retains (softmax, as attention's O)" : "O an input");
+        SCOPED_TRACE(marked ? "O behind its own marker of the same partition" : "O unmarked");
+        const Expression a = Expression::input("a", DataType::FP32, DataType::FP32);
+        const Expression w = Expression::input("w", DataType::FP32, DataType::FP32);
+        const Expression offsets = Expression::input("offsets", DataType::UINT32, DataType::UINT32);
+        const Expression source = retained ? a.softmax() : a;
+        const Expression o = marked ? source.withRaggedRuntimeExtent(offsets, batch_size, capacity, width) : source;
+        const Expression merged = o.reshape({capacity, width}).withRaggedRuntimeExtent(offsets, batch_size, capacity, width);
+        const Expression y = Expression::matmul(merged, w, false, false, DataType::FP32, DataType::FP32, capacity);
+        const PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
+        const std::unordered_map<std::string, std::vector<uint64_t>> forward_input_dims{
+            {"a", {capacity, heads, head_dim}}, {"w", {width, out_features}}, {"offsets", {batch_size + 1}}};
+        PhysicalOutputs backward =
+            buildBackwardOutputsWithForwardValueRequirements(forward, {"w"}, std::string("dy"), forward_input_dims).outputs;
+        std::vector<DataType> input_dtypes(backward.expr->inputs.size(), DataType::FP32);
+        for (const NamedInput& input : backward.expr->inputs) {
+            if (input.name.ends_with("offsets"))
+                input_dtypes.at(input.slot) = DataType::UINT32;
+        }
+        resolveOutputsDTypesInPlace(backward, input_dtypes);
+
+        PhysicalOutputs resolved_forward = forward;
+        std::vector<DataType> forward_dtypes(resolved_forward.expr->inputs.size(), DataType::FP32);
+        for (const NamedInput& input : resolved_forward.expr->inputs) {
+            if (input.name == "offsets")
+                forward_dtypes.at(input.slot) = DataType::UINT32;
+        }
+        resolveOutputsDTypesInPlace(resolved_forward, forward_dtypes);
+        size_t forward_fused = 0;
+        for (const PhysicalExecutionStage& stage : planStagesForTest(resolved_forward))
+            forward_fused += stage.kind == PhysicalExecutionStage::Kind::FusedKernel ? 1u : 0u;
+        EXPECT_EQ(forward_fused, 0u) << "the forward copies O before its matmul";
+
+        std::string listing = "backward nodes:\n";
+        for (uint32_t i = 0; i < backward.expr->nodes.size(); ++i) {
+            const ExprNode& node = backward.expr->nodes[i];
+            const ExprOpInfo* info = findExprOpInfo(node.op);
+            listing += "  " + std::to_string(i) + " " + (info != nullptr ? info->name : "?");
+            if (node.op == ExprOp::INPUT && node.input_slot < backward.expr->inputs.size())
+                listing += " " + backward.expr->inputs[node.input_slot].name;
+            for (const uint32_t operand : {node.lhs, node.rhs, node.aux})
+                if (operand != UINT32_MAX)
+                    listing += " " + std::to_string(operand);
+            if (node.op == ExprOp::RESHAPE) {
+                listing += " to [";
+                for (const uint64_t d : node.reshape_dims)
+                    listing += std::to_string(d) + ",";
+                listing += "]";
+            }
+            if (node.op == ExprOp::RAGGED_VALUEWISE_EXTENT)
+                listing += " per-value " + std::to_string(node.ragged_runtime_elements_per_value) + " capacity " +
+                           std::to_string(node.ragged_runtime_max_active_values);
+            listing += "\n";
+        }
+        const std::vector<PhysicalExecutionStage> stages = planStagesForTest(backward);
+        listing += "stages:";
+        size_t fused = 0;
+        for (const PhysicalExecutionStage& stage : stages) {
+            listing += " " + std::to_string(static_cast<int>(stage.kind));
+            fused += stage.kind == PhysicalExecutionStage::Kind::FusedKernel ? 1u : 0u;
+        }
+        EXPECT_EQ(fused, 0u) << "the weight gradient copies its operand before the matmul\n" << listing;
+        EXPECT_EQ(std::count_if(stages.begin(), stages.end(),
+                                [](const PhysicalExecutionStage& stage) {
+                                    return stage.kind == PhysicalExecutionStage::Kind::Matmul;
+                                }),
+                  1)
+            << listing;
+    }
 }
 
 TEST(RaggedExpression, PackedRmsNormUsesActivePrefixRequestedOutputsAndCapacityInvariantWork) {
@@ -2262,7 +2491,7 @@ TEST(RaggedExpression, SegmentSoftmaxAndLogSoftmaxAutodiffBuildThroughExistingSe
     EXPECT_TRUE(containsOp(softmax_backward, ExprOp::RAGGED_VALUEWISE_EXTENT));
     EXPECT_TRUE(containsOp(softmax_backward, ExprOp::SEGMENTED_SCAN));
     EXPECT_TRUE(containsOp(softmax_backward, ExprOp::SEGMENTED_SCAN_MAX_BACKWARD));
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(softmax_backward));
+    EXPECT_NO_THROW((void)planStagesForTest(softmax_backward));
     for (const ExprNode& node : softmax_backward.expr->nodes) {
         if (node.op == ExprOp::SEGMENTED_SCAN || node.op == ExprOp::SEGMENTED_SCAN_MAX_BACKWARD) {
             EXPECT_EQ(node.ragged_runtime_batch_size, 3ULL);
@@ -2270,7 +2499,7 @@ TEST(RaggedExpression, SegmentSoftmaxAndLogSoftmaxAutodiffBuildThroughExistingSe
             EXPECT_EQ(node.ragged_runtime_elements_per_value, 1ULL);
         }
     }
-    EXPECT_THROW((void)buildBackwardOutputs(softmax_outputs, {"x.offsets"}), std::runtime_error);
+    EXPECT_THROW((void)buildSelfContainedBackwardOutputs(softmax_outputs, {"x.offsets"}), std::runtime_error);
 
     const PhysicalOutputs log_softmax_outputs =
         Expression::outputs({{"y", ragged.segment_log_softmax().getValues()}}).physicalOutputs();
@@ -2291,7 +2520,7 @@ TEST(RaggedExpression, SegmentSoftmaxAndLogSoftmaxAutodiffBuildThroughExistingSe
     EXPECT_TRUE(containsOp(log_softmax_backward, ExprOp::RAGGED_VALUEWISE_EXTENT));
     EXPECT_TRUE(containsOp(log_softmax_backward, ExprOp::SEGMENTED_SCAN));
     EXPECT_TRUE(containsOp(log_softmax_backward, ExprOp::SEGMENTED_SCAN_MAX_BACKWARD));
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(log_softmax_backward));
+    EXPECT_NO_THROW((void)planStagesForTest(log_softmax_backward));
     for (const ExprNode& node : log_softmax_backward.expr->nodes) {
         if (node.op == ExprOp::SEGMENTED_SCAN || node.op == ExprOp::SEGMENTED_SCAN_MAX_BACKWARD) {
             EXPECT_EQ(node.ragged_runtime_batch_size, 3ULL);
@@ -2299,7 +2528,7 @@ TEST(RaggedExpression, SegmentSoftmaxAndLogSoftmaxAutodiffBuildThroughExistingSe
             EXPECT_EQ(node.ragged_runtime_elements_per_value, 1ULL);
         }
     }
-    EXPECT_THROW((void)buildBackwardOutputs(log_softmax_outputs, {"x.offsets"}), std::runtime_error);
+    EXPECT_THROW((void)buildSelfContainedBackwardOutputs(log_softmax_outputs, {"x.offsets"}), std::runtime_error);
 }
 
 TEST(RaggedExpression, SegmentedScanCanCarryReverseFlagForRowLocalBroadcasts) {
@@ -2318,9 +2547,9 @@ TEST(RaggedExpression, ValuewiseAutodiffPreservesRuntimeExtentAndRejectsOffsets)
     const RaggedExpression ragged = RaggedExpression::input("x", makeDescriptor(DataType::FP32, {2}, 3, 6));
     const PhysicalOutputs outputs = Expression::outputs({{"y", ragged.relu().getValues()}}).physicalOutputs();
 
-    const PhysicalOutputs backward = buildBackwardOutputs(outputs, {"x.values"});
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(outputs, {"x.values"});
     EXPECT_TRUE(containsOp(backward, ExprOp::RAGGED_VALUEWISE_EXTENT));
-    EXPECT_THROW((void)buildBackwardOutputs(outputs, {"x.offsets"}), std::runtime_error);
+    EXPECT_THROW((void)buildSelfContainedBackwardOutputs(outputs, {"x.offsets"}), std::runtime_error);
 }
 
 TEST(RaggedExpression, BroadcastParameterGradientReducesOnlyAuthoritativePackedRows) {
@@ -2339,7 +2568,7 @@ TEST(RaggedExpression, BroadcastParameterGradientReducesOnlyAuthoritativePackedR
         {"scale", {width}},
         {"offsets", {batchSize + 1}},
     };
-    PhysicalOutputs backward = buildBackwardOutputs(forward, {"scale"}, std::nullopt, inputDims);
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"scale"}, std::nullopt, inputDims);
 
     std::vector<DataType> backwardInputDTypes(backward.expr->inputs.size(), DataType::FP32);
     for (const NamedInput& input : backward.expr->inputs) {
@@ -2352,7 +2581,7 @@ TEST(RaggedExpression, BroadcastParameterGradientReducesOnlyAuthoritativePackedR
 
     EXPECT_TRUE(containsOp(backward, ExprOp::SEGMENTED_REDUCE_SUM));
     EXPECT_TRUE(containsOp(backward, ExprOp::REDUCE_SUM));
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(backward));
+    EXPECT_NO_THROW((void)planStagesForTest(backward));
 }
 
 TEST(RaggedExpression, AllDifferentiableActiveLocalBroadcastParametersUseSegmentedReduction) {
@@ -2425,7 +2654,7 @@ TEST(RaggedExpression, AllDifferentiableActiveLocalBroadcastParametersUseSegment
         resolveOutputsDTypesInPlace(backward, input_dtypes);
         EXPECT_TRUE(containsOp(backward, ExprOp::SEGMENTED_REDUCE_SUM));
         EXPECT_TRUE(containsOp(backward, ExprOp::REDUCE_SUM));
-        EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(backward));
+        EXPECT_NO_THROW((void)planStagesForTest(backward));
     }
 
     // Scalar-tensor parameters reduce both the authoritative packed axis and
@@ -2437,7 +2666,7 @@ TEST(RaggedExpression, AllDifferentiableActiveLocalBroadcastParametersUseSegment
     const PhysicalOutputs scalar_forward = Expression::outputs(
         {{"y", (x * scalar_parameter).withRaggedRuntimeExtent(offsets, batch_size, max_total_values, width)}})
                                                      .physicalOutputs();
-    PhysicalOutputs scalar_backward = buildBackwardOutputs(
+    PhysicalOutputs scalar_backward = buildSelfContainedBackwardOutputs(
         scalar_forward,
         {"scalar_parameter"},
         std::nullopt,
@@ -2455,14 +2684,14 @@ TEST(RaggedExpression, AllDifferentiableActiveLocalBroadcastParametersUseSegment
     resolveOutputsDTypesInPlace(scalar_backward, scalar_input_dtypes);
     EXPECT_TRUE(containsOp(scalar_backward, ExprOp::SEGMENTED_REDUCE_SUM));
     EXPECT_TRUE(containsOp(scalar_backward, ExprOp::REDUCE_SUM));
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(scalar_backward));
+    EXPECT_NO_THROW((void)planStagesForTest(scalar_backward));
 }
 
 TEST(RaggedExpression, SegmentSumAndMeanAutodiffLowerThroughSegmentedBroadcast) {
     const RaggedExpression ragged = RaggedExpression::input("x", makeDescriptor(DataType::FP32, {}, 3, 7));
 
     const PhysicalOutputs sum_outputs = Expression::outputs({{"y", ragged.segment_sum()}}).physicalOutputs();
-    const PhysicalOutputs sum_backward = buildBackwardOutputs(sum_outputs, {"x.values"});
+    const PhysicalOutputs sum_backward = buildSelfContainedBackwardOutputs(sum_outputs, {"x.values"});
     ASSERT_TRUE(containsOp(sum_backward, ExprOp::SEGMENTED_BROADCAST));
     EXPECT_TRUE(containsOp(sum_backward, ExprOp::RAGGED_VALUEWISE_EXTENT));
 
@@ -2477,7 +2706,7 @@ TEST(RaggedExpression, SegmentSumAndMeanAutodiffLowerThroughSegmentedBroadcast) 
     EXPECT_TRUE(found_sum_broadcast);
 
     const PhysicalOutputs mean_outputs = Expression::outputs({{"y", ragged.segment_mean()}}).physicalOutputs();
-    const PhysicalOutputs mean_backward = buildBackwardOutputs(mean_outputs, {"x.values"});
+    const PhysicalOutputs mean_backward = buildSelfContainedBackwardOutputs(mean_outputs, {"x.values"});
     bool found_mean_broadcast = false;
     for (const ExprNode& node : mean_backward.expr->nodes) {
         if (node.op == ExprOp::SEGMENTED_BROADCAST) {
@@ -2488,8 +2717,8 @@ TEST(RaggedExpression, SegmentSumAndMeanAutodiffLowerThroughSegmentedBroadcast) 
     }
     EXPECT_TRUE(found_mean_broadcast);
 
-    EXPECT_THROW((void)buildBackwardOutputs(sum_outputs, {"x.offsets"}), std::runtime_error);
-    EXPECT_THROW((void)buildBackwardOutputs(mean_outputs, {"x.offsets"}), std::runtime_error);
+    EXPECT_THROW((void)buildSelfContainedBackwardOutputs(sum_outputs, {"x.offsets"}), std::runtime_error);
+    EXPECT_THROW((void)buildSelfContainedBackwardOutputs(mean_outputs, {"x.offsets"}), std::runtime_error);
 }
 
 TEST(RaggedExpression, VectorSegmentSumAndMeanAutodiffCarryGeneralizedBroadcastMetadata) {
@@ -2497,7 +2726,7 @@ TEST(RaggedExpression, VectorSegmentSumAndMeanAutodiffCarryGeneralizedBroadcastM
 
     for (const Expression& forward : {ragged.segment_sum(), ragged.segment_mean()}) {
         const PhysicalOutputs backward =
-            buildBackwardOutputs(Expression::outputs({{"y", forward}}).physicalOutputs(), {"x.values"});
+            buildSelfContainedBackwardOutputs(Expression::outputs({{"y", forward}}).physicalOutputs(), {"x.values"});
         bool found_broadcast = false;
         bool found_extent = false;
         for (const ExprNode& node : backward.expr->nodes) {
@@ -2526,7 +2755,7 @@ TEST(RaggedExpression, SegmentMinMaxAutodiffLowersThroughSegmentedArgReductionBa
     resolveRaggedBackwardTestDTypes(min_backward, DataType::UINT32);
     EXPECT_TRUE(containsOp(min_backward, ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD));
     EXPECT_TRUE(containsOp(min_backward, ExprOp::RAGGED_VALUEWISE_EXTENT));
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(min_backward));
+    EXPECT_NO_THROW((void)planStagesForTest(min_backward));
 
     PhysicalOutputs max_backward =
         buildBackwardOutputsWithForwardValueRequirements(
@@ -2535,13 +2764,13 @@ TEST(RaggedExpression, SegmentMinMaxAutodiffLowersThroughSegmentedArgReductionBa
     resolveRaggedBackwardTestDTypes(max_backward, DataType::UINT64);
     EXPECT_TRUE(containsOp(max_backward, ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD));
     EXPECT_TRUE(containsOp(max_backward, ExprOp::RAGGED_VALUEWISE_EXTENT));
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(max_backward));
+    EXPECT_NO_THROW((void)planStagesForTest(max_backward));
 
     EXPECT_THROW(
-        (void)buildBackwardOutputs(Expression::outputs({{"y", ragged.segment_min()}}).physicalOutputs(), {"x.offsets"}),
+        (void)buildSelfContainedBackwardOutputs(Expression::outputs({{"y", ragged.segment_min()}}).physicalOutputs(), {"x.offsets"}),
         std::runtime_error);
     EXPECT_THROW(
-        (void)buildBackwardOutputs(Expression::outputs({{"y", ragged.segment_max()}}).physicalOutputs(), {"x.offsets"}),
+        (void)buildSelfContainedBackwardOutputs(Expression::outputs({{"y", ragged.segment_max()}}).physicalOutputs(), {"x.offsets"}),
         std::runtime_error);
 }
 
@@ -2554,7 +2783,7 @@ TEST(RaggedExpression, VectorSegmentMinMaxAutodiffLowersThroughGeneralizedWinner
             .outputs;
     resolveRaggedBackwardTestDTypes(min_backward, DataType::UINT32);
     EXPECT_TRUE(containsOp(min_backward, ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD));
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(min_backward));
+    EXPECT_NO_THROW((void)planStagesForTest(min_backward));
     bool found_min = false;
     for (const ExprNode& node : min_backward.expr->nodes) {
         if (node.op == ExprOp::SEGMENTED_REDUCE_MIN_BACKWARD) {
@@ -2570,7 +2799,7 @@ TEST(RaggedExpression, VectorSegmentMinMaxAutodiffLowersThroughGeneralizedWinner
             .outputs;
     resolveRaggedBackwardTestDTypes(max_backward, DataType::UINT64);
     EXPECT_TRUE(containsOp(max_backward, ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD));
-    EXPECT_NO_THROW((void)EquationCompiler::splitAtReductionBoundaries(max_backward));
+    EXPECT_NO_THROW((void)planStagesForTest(max_backward));
     bool found_max = false;
     for (const ExprNode& node : max_backward.expr->nodes) {
         if (node.op == ExprOp::SEGMENTED_REDUCE_MAX_BACKWARD) {
@@ -3818,7 +4047,7 @@ TEST(RaggedExpression, MapValuesWrapsWholePointwiseTailInOneRaggedExtent) {
     EXPECT_EQ(mapped.getDifferentiableInputNames(), (std::set<std::string>{"tokens.values"}));
 
     const PhysicalOutputs outputs = Expression::outputs({{"y", mapped.getValues()}}).physicalOutputs();
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1U);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 }
@@ -3898,7 +4127,7 @@ TEST(RaggedExpression, PackedRmsNormLowersRowPartitionAsStructuralStageInput) {
         }
     }
     resolveOutputsDTypesInPlace(outputs, input_dtypes);
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::RmsNorm);
     ASSERT_EQ(stages[0].input_value_ids.size(), 3U);
@@ -3935,6 +4164,9 @@ TEST(RaggedExpression, PackedRmsNormC6OwnsFiniteExecutableFamiliesAndNeverPrepar
     x_b.fill(0.5, stream_b);
     scale_a.fill(1.0, stream_a);
     scale_b.fill(1.0, stream_b);
+    // The stamped stages read the rows between the active ones and the selected bucket's, which a plan zeroes first
+    // (SANITIZE_PACKED_TAIL); built directly here, nothing does. This test checks plan ownership and reuse, not values,
+    // so every row of x and dY holds a finite fill instead.
 
     auto compiled = std::make_shared<CompiledRmsNorm>();
     compiled->normalized_feature_count = hidden;
@@ -4137,7 +4369,7 @@ TEST(RaggedExpression, PackedRmsNormAutodiffUsesBucketedCudnnBackwardWithStructu
     }
     resolveOutputsDTypesInPlace(forward, forward_input_dtypes);
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x", "scale"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -4166,7 +4398,7 @@ TEST(RaggedExpression, PackedRmsNormAutodiffUsesBucketedCudnnBackwardWithStructu
     EXPECT_EQ(dx_routes, 1u);
     EXPECT_EQ(dscale_routes, 1u);
 
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(backward);
     size_t rms_backward_stage_count = 0;
     for (const PhysicalExecutionStage& stage : stages) {
         if (stage.kind != PhysicalExecutionStage::Kind::RmsNormBackward) {
@@ -4316,13 +4548,16 @@ TEST(RaggedExpression, RaggedAttentionBackwardConsumesMatchingQueryExtentOnUpstr
 
         ExprNode backward;
         backward.op = ExprOp::ATTENTION_BACKWARD_Q;
+        backward.attention.emplace();
         backward.lhs = 0;
         backward.rhs = 1;
         backward.aux = 2;
         backward.alpha_node = 7;
-        backward.attention_use_ragged_offsets = true;
+        backward.attention->use_ragged_offsets = true;
         backward.attention_ragged_offset_q_node = 4;
         backward.attention_ragged_offset_kv_node = 5;
+        backward.attention->ragged_query_max_sequence_length = 6;
+        backward.attention->ragged_kv_max_sequence_length = 6;
         backward.output_dtype = DataType::FP32;
         backward.compute_dtype = DataType::FP32;
         expr->nodes.push_back(std::move(backward));
@@ -4335,16 +4570,16 @@ TEST(RaggedExpression, RaggedAttentionBackwardConsumesMatchingQueryExtentOnUpstr
     };
 
     const PhysicalOutputs matching = build(true);
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(matching);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(matching);
     ASSERT_FALSE(stages.empty());
     EXPECT_EQ(stages.back().kind, PhysicalExecutionStage::Kind::AttentionBackward);
 
     const PhysicalOutputs mismatched = build(false);
     try {
-        (void)EquationCompiler::splitAtReductionBoundaries(mismatched);
+        (void)planStagesForTest(mismatched);
         FAIL() << "Expected ragged Attention backward to reject dO carrying the KV partition.";
     } catch (const std::runtime_error& error) {
-        EXPECT_NE(std::string(error.what()).find("same row partition as the query/output domain"), std::string::npos);
+        EXPECT_NE(std::string(error.what()).find("dO carries a row partition other than its own side's"), std::string::npos);
     }
 }
 
@@ -4358,8 +4593,8 @@ TEST(RaggedExpression, LayerNormCanonicalIdentityAndSerializationPreserveConfigu
 
     const std::string canonical = canonicalize(normalized.getValues().expression());
     EXPECT_NE(canonical.find("LAYERNORM"), std::string::npos);
-    EXPECT_NE(canonical.find("hidden=4"), std::string::npos);
-    EXPECT_NE(canonical.find("packedRowsCapacity=11"), std::string::npos);
+    EXPECT_NE(canonical.find("layer_norm_normalized_feature_count=4;"), std::string::npos);
+    EXPECT_NE(canonical.find("layer_norm_packed_row_capacity=11;"), std::string::npos);
     EXPECT_NE(canonical, canonicalize(different_epsilon.getValues().expression()));
 
     const ExpressionDefinition definition =
@@ -4377,7 +4612,7 @@ TEST(RaggedExpression, LayerNormCanonicalIdentityAndSerializationPreserveConfigu
 
     const ExpressionDefinition loaded = ExpressionDefinition::deserialize(payload);
     EXPECT_EQ(loaded.architectureJson(), payload);
-    EXPECT_EQ(loaded.canonical_hash, definition.canonical_hash);
+    EXPECT_EQ(loaded.content_hash, definition.content_hash);
 }
 
 TEST(RaggedExpression, TrailingTransposePreservesPartitionAndUsesPermutationStrides) {
@@ -4410,7 +4645,7 @@ TEST(RaggedExpression, TrailingTransposeAutodiffScattersPermutationWithinActiveR
     const RaggedExpression transposed = ragged.transposeTrailingDimensions();
 
     const PhysicalOutputs forward = Expression::outputs({{"y", transposed.getValues()}}).physicalOutputs();
-    PhysicalOutputs backward = buildBackwardOutputs(forward, {"x.values"});
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward, {"x.values"});
     resolveRaggedBackwardTestDTypes(backward, DataType::UINT32);
 
     bool found_scatter = false;
@@ -4430,7 +4665,7 @@ TEST(RaggedExpression, TrailingTransposeAutodiffScattersPermutationWithinActiveR
     }
     EXPECT_TRUE(found_scatter);
 
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(backward);
     ASSERT_EQ(stages.size(), 1U);
     ASSERT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
     const std::string source = CudaSourceEmitter::emitFlat(stages[0], "ragged_trailing_transpose_backward");

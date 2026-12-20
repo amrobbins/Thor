@@ -169,10 +169,10 @@ class PreparedDynamicExpression {
         const std::vector<uint32_t>& logical_forward_node_indices,
         const TensorMap& preallocated_outputs_override,
         const ShapeMap& requested_output_shapes_override = {}) const {
-        static const std::vector<uint32_t> no_epilogue_aux_nodes;
+        static const std::vector<uint32_t> no_preactivation_nodes;
         return stampExecutionVariantRetainingForwardValues(variant_id,
                                                            logical_forward_node_indices,
-                                                           no_epilogue_aux_nodes,
+                                                           no_preactivation_nodes,
                                                            preallocated_outputs_override,
                                                            requested_output_shapes_override);
     }
@@ -180,7 +180,7 @@ class PreparedDynamicExpression {
     [[nodiscard]] StampedExecutionPlan stampExecutionVariantRetainingForwardValues(
         DynamicExpressionVariantId variant_id,
         const std::vector<uint32_t>& logical_forward_node_indices,
-        const std::vector<uint32_t>& logical_forward_epilogue_aux_node_indices,
+        const std::vector<uint32_t>& logical_forward_preactivation_node_indices,
         const TensorMap& preallocated_outputs_override,
         const ShapeMap& requested_output_shapes_override = {}) const {
         validateTensorMap(preallocated_outputs_override,
@@ -199,7 +199,7 @@ class PreparedDynamicExpression {
         }
 
         return equationForVariant(variant_id).stampRetainingForwardValues(logical_forward_node_indices,
-                                                                          logical_forward_epilogue_aux_node_indices,
+                                                                          logical_forward_preactivation_node_indices,
                                                                           build_.stamp_inputs,
                                                                           stream_,
                                                                           tensorScalarInputsForVariant(variant_id),
@@ -210,7 +210,7 @@ class PreparedDynamicExpression {
     [[nodiscard]] StampedExecutionPlan stampExecutionVariantRetainingForwardValues(
         DynamicExpressionVariantId variant_id,
         const ConditionalForwardRetentionMap& logical_forward_node_indices_by_branch_path,
-        const ConditionalForwardRetentionMap& logical_forward_epilogue_aux_node_indices_by_branch_path,
+        const ConditionalForwardRetentionMap& logical_forward_preactivation_node_indices_by_branch_path,
         const TensorMap& preallocated_outputs_override,
         const ShapeMap& requested_output_shapes_override = {}) const {
         validateTensorMap(preallocated_outputs_override,
@@ -230,7 +230,7 @@ class PreparedDynamicExpression {
 
         return equationForVariant(variant_id).stampRetainingForwardValues(
             logical_forward_node_indices_by_branch_path,
-            logical_forward_epilogue_aux_node_indices_by_branch_path,
+            logical_forward_preactivation_node_indices_by_branch_path,
             build_.stamp_inputs,
             stream_,
             tensorScalarInputsForVariant(variant_id),

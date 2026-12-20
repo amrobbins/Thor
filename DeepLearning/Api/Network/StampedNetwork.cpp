@@ -560,6 +560,21 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
         }
     }
 
+    // An error tensor that more than one layer reads (an identity gradient a CustomLayer hands upstream in the tensor it
+    // arrived in): each of them must leave it intact. Reshape and Flatten only pass it on.
+    for (const auto& [id, entry] : errorTensors) {
+        std::set<size_t> readerLayers;
+        for (size_t readerUnit : entry.readers)
+            if (dynamic_cast<Reshape*>(layers[unitLayer[readerUnit]]) == nullptr && dynamic_cast<Flatten*>(layers[unitLayer[readerUnit]]) == nullptr)
+                readerLayers.insert(unitLayer[readerUnit]);
+        if (readerLayers.size() < 2)
+            continue;
+        for (size_t reader : readerLayers)
+            for (const Tensor& tensor : views[reader].errorInputs)
+                if (tensor.getTensorId() == id)
+                    layers[reader]->errorInputIsReadByOtherLayers(tensor);
+    }
+
     // Backward ordering between units: a unit's backward starts after the backward of every unit that wrote one of
     // its error inputs has finished reading its own, and that chains. reaches[a][b] when b's backward is ordered
     // before a's (b downstream of a along error edges). Only error edges order backward work: a forward edge that
@@ -594,15 +609,22 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
     for (const auto& [id, entry] : errorTensors)
         errorBytes += entry.bytes;
 
-    auto isPassThrough = [&](size_t i) {
-        return dynamic_cast<Reshape*>(layers[i]) != nullptr || dynamic_cast<Flatten*>(layers[i]) != nullptr;
+    // Reshape and Flatten pass every error tensor on; a layer that hands an error input upstream as its error output
+    // (Layer::passesErrorTensorThrough) passes that one.
+    auto isPassThrough = [&](size_t i, uint64_t id) {
+        if (dynamic_cast<Reshape*>(layers[i]) != nullptr || dynamic_cast<Flatten*>(layers[i]) != nullptr)
+            return true;
+        for (const Tensor& tensor : views[i].errorInputs)
+            if (tensor.getTensorId() == id)
+                return layers[i]->passesErrorTensorThrough(tensor);
+        return false;
     };
     // A reader whose last read of an error input comes before the point its upstream layers' backward is ordered
     // after (Layer::readsErrorInputOnlyBeforeUpstreamBackward): CustomLayer, the TrainableLayer norms (LayerNorm,
     // RMSNorm, InstanceNorm, BatchNormalization) where they pass a gradient upstream, AdaptiveLayerNorm. Reshape and
     // Flatten only pass the tensor on. The rest stay private.
     auto checkedReader = [&](size_t i, const Tensor& errorInput) {
-        return isPassThrough(i) || layers[i]->readsErrorInputOnlyBeforeUpstreamBackward(errorInput);
+        return isPassThrough(i, errorInput.getTensorId()) || layers[i]->readsErrorInputOnlyBeforeUpstreamBackward(errorInput);
     };
 
     // Why each edge stays private, for the report.
@@ -630,7 +652,7 @@ void StampedNetwork::poolBackwardTensors(const std::string& context) {
         for (size_t writerUnit : entry.writers) {
             const size_t writer = unitLayer[writerUnit];
             if (entry.readers.count(writerUnit) != 0) {
-                if (!isPassThrough(writer))
+                if (!isPassThrough(writer, id))
                     reasons.insert("(read and written by " + backwardPoolLayerTypeName(layers[writer]) + ")");
                 continue;
             }

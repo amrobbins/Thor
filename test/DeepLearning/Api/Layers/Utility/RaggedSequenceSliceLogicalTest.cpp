@@ -89,11 +89,13 @@ TEST(RaggedSequenceSliceLogical, BoundsPartitionAndMemory) {
               Impl::RaggedPartitionRequirement::DEVICE_OFFSETS);
     const json j = slice.architectureJson();
     EXPECT_EQ(j.at("version"), "1.0.0");
-    for (const char* field : {"ragged_input", "ragged_output"}) {
-        EXPECT_FALSE(j.at(field).contains("batch_size"));
-        EXPECT_FALSE(j.at(field).contains("max_total_values"));
-        EXPECT_EQ(j.at(field).at("offsets").at("dimensions"), (vector<uint64_t>{1}));
-    }
+    // The input's values and partition, and the output's values and new partition, each once.
+    for (const char* oldKey : {"ragged_input", "ragged_output"}) EXPECT_FALSE(j.contains(oldKey));
+    EXPECT_EQ(j.at("feature_input"), source.getValues().architectureJson());
+    EXPECT_EQ(j.at("input_row_partition"), source.getRowPartitionToken().architectureJson());
+    EXPECT_EQ(j.at("feature_output"), output.getValues().architectureJson());
+    EXPECT_EQ(j.at("output_row_partition"), output.getRowPartitionToken().architectureJson());
+    EXPECT_EQ(j.at("output_row_partition").at("dimensions"), (vector<uint64_t>{1}));
     EXPECT_NO_THROW(RaggedSequenceSlice::deserialize(j, &n));
     Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
     for (uint32_t b : {2U, 7U}) {
@@ -118,19 +120,21 @@ TEST(RaggedSequenceSliceLogical, RejectsCorruptReferencesAndModeSwitch) {
     bad = record; bad["version"] = "1.1.0"; expectRejected(n, bad);
     bad = record; bad["factory"] = "bogus"; expectRejected(n, bad);
     bad = record; bad["batch_size"] = 7; expectRejected(n, bad);
-    bad = record; bad["ragged_input"]["max_total_values"] = 35; expectRejected(n, bad);
-    bad = record; bad["ragged_output"]["batch_size"] = 2; expectRejected(n, bad);
-    bad = record; bad["ragged_input"]["values"]["data_type"] = DataType::FP16; expectRejected(n, bad);
-    bad = record; bad["ragged_input"]["values"]["dimensions"] = vector<uint64_t>{5, 3}; expectRejected(n, bad);
-    bad = record; bad["ragged_input"]["offsets"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
-    bad = record; bad["ragged_output"]["values"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
-    bad = record; bad["ragged_output"]["offsets"]["id"] = source.getRowPartitionToken().getOriginalId(); expectRejected(n, bad);
-    bad = record; bad["ragged_output"]["values"]["dimensions"] = vector<uint64_t>{4, 2}; expectRejected(n, bad);
-    bad = record; bad["ragged_output"]["offsets"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
-    bad = record; bad["ragged_output"]["max_values_per_row"] = 2; expectRejected(n, bad);
+    bad = record; bad["feature_input"]["max_total_values"] = 35; expectRejected(n, bad);
+    bad = record; bad["feature_output"]["batch_size"] = 2; expectRejected(n, bad);
+    bad = record; bad["feature_input"]["data_type"] = DataType::FP16; expectRejected(n, bad);
+    bad = record; bad["feature_input"]["dimensions"] = vector<uint64_t>{5, 3}; expectRejected(n, bad);
+    bad = record; bad["input_row_partition"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
+    bad = record; bad["feature_output"]["id"] = source.getValues().getOriginalId(); expectRejected(n, bad);
+    bad = record; bad["output_row_partition"]["id"] = source.getRowPartitionToken().getOriginalId(); expectRejected(n, bad);
+    bad = record; bad["output_row_partition"]["id"] = record.at("feature_output").at("id"); expectRejected(n, bad);
+    bad = record; bad["feature_output"]["dimensions"] = vector<uint64_t>{4, 2}; expectRejected(n, bad);  // not the length
+    bad = record; bad["output_row_partition"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
+    bad = record; bad["output_row_partition"]["dimensions"] = vector<uint64_t>{3}; expectRejected(n, bad);
+    bad = record; bad["ragged_output"] = record.at("feature_output"); expectRejected(n, bad);
     bad = record; bad["start"] = 5; expectRejected(n, bad);
     bad = record; bad["length"] = 0; expectRejected(n, bad);
-    bad = record; bad["ragged_output"]["extra"] = 17; expectRejected(n, bad);
+    bad = record; bad["feature_output"]["extra"] = 17; expectRejected(n, bad);
 }
 
 TEST(RaggedSequenceSliceLogical, ValuesAndOffsetsBothDriveStamp) {

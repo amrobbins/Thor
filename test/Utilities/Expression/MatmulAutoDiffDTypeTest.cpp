@@ -1,4 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/EquationCompiler.h"
 
@@ -99,7 +101,7 @@ bool dependsOnNode(const PhysicalExpression& expression, uint32_t root, uint32_t
         }
 
         const ExprNode& node = expression.nodes.at(current);
-        const uint32_t children[] = {node.lhs, node.rhs, node.aux, node.alpha_node, node.beta_node, node.matmul_epilogue_aux};
+        const uint32_t children[] = {node.lhs, node.rhs, node.aux, node.alpha_node, node.beta_node};
         for (uint32_t child : children) {
             if (child == UINT32_MAX) {
                 continue;
@@ -128,7 +130,7 @@ PhysicalOutputs buildRegularMatmulBackward(DataType operand_dtype,
     }
 
     const DataType upstream_dtype = backward_output_dtype.value_or(output_dtype);
-    return buildBackwardOutputs(
+    return buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -177,7 +179,7 @@ TEST(MatmulAutoDiffDType, Fp8DefaultComputePropagatesFp32IntoGradientMatmuls) {
         ASSERT_TRUE(forward_matmul.compute_dtype.has_value());
         EXPECT_EQ(forward_matmul.compute_dtype.value(), DataType::FP32);
 
-        PhysicalOutputs backward = buildBackwardOutputs(
+        PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
             forward,
             {"lhs", "rhs"},
             std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -255,7 +257,7 @@ TEST(MatmulAutoDiffDType, Bf16OutputUsesRuntimeFp32SeedDTypeWithoutForwardAnnota
             .physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::BF16});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -285,7 +287,7 @@ TEST(MatmulAutoDiffDType, Fp16OutputUsesRuntimeFp32SeedDTypeWithoutForwardAnnota
             .physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP16, DataType::FP16});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -321,7 +323,7 @@ void expectPromotedLogicalOperandUsesMaterializedLowPrecisionForBackwardCast(Dat
     EXPECT_EQ(resolved_lhs.input_tensor_dtype.value(), operand_dtype);
     EXPECT_EQ(resolved_lhs.output_dtype.value(), DataType::FP32);
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -353,7 +355,7 @@ void expectPromotedLogicalOperandUsesMaterializedLowPrecisionForBackwardCast(Dat
     EXPECT_EQ(shared_gradient_casts, 1u);
     EXPECT_EQ(promoted_operand_casts, 1u);
 
-    for (const PhysicalExecutionStage& stage : EquationCompiler::splitAtReductionBoundaries(backward)) {
+    for (const PhysicalExecutionStage& stage : planStagesForTest(backward)) {
         if (stage.kind == PhysicalExecutionStage::Kind::Matmul) {
             EXPECT_NO_THROW((void)EquationCompiler::compileMatmul(stage.expr, stage.outputs));
         }
@@ -378,7 +380,7 @@ void expectPromotedLogicalGemmOperandUsesMaterializedLowPrecisionForBackwardCast
             .physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {operand_dtype, operand_dtype, DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs", "bias"},
         std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -414,7 +416,7 @@ void expectPromotedLogicalGemmOperandUsesMaterializedLowPrecisionForBackwardCast
         EXPECT_FALSE(dependsOnNode(*backward.expr, bias_grad_idx, cast));
     }
 
-    for (const PhysicalExecutionStage& stage : EquationCompiler::splitAtReductionBoundaries(backward)) {
+    for (const PhysicalExecutionStage& stage : planStagesForTest(backward)) {
         if (stage.kind == PhysicalExecutionStage::Kind::Matmul) {
             EXPECT_NO_THROW((void)EquationCompiler::compileMatmul(stage.expr, stage.outputs));
         }
@@ -440,7 +442,7 @@ TEST(MatmulAutoDiffDType, UntypedBf16OutputSeedIsNormalizedBeforeRuntimeFp32Reso
     // Match the deferred CustomLayer path: the synthetic upstream input has no dtype
     // annotation while autodiff builds the graph.  Its actual FP32 dtype is supplied
     // only when the backward expression is resolved/stamped.
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -471,7 +473,7 @@ TEST(MatmulAutoDiffDType, UntypedFp16OutputSeedIsNormalizedBeforeRuntimeFp32Reso
             .physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP16, DataType::FP16});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -503,7 +505,7 @@ TEST(MatmulAutoDiffDType, RuntimeBf16SeedAvoidsCastDespiteWiderForwardBackwardPr
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::BF16});
     forward.expr->nodes.at(namedOutput(forward, "out").node_idx).backward_output_dtype = DataType::FP32;
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::unordered_map<std::string, std::string>{{"out", "dout"}},
@@ -564,7 +566,7 @@ TEST(MatmulAutoDiffDType, GemmBiasGradientRemainsFp32WhileMatrixGradientsShareBf
             .physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::BF16, DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(forward,
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward,
                                                     {"lhs", "rhs", "bias"},
                                                     std::optional<std::string>{"dout"},
                                                     std::unordered_map<std::string, std::vector<uint64_t>>{
@@ -601,7 +603,7 @@ TEST(MatmulAutoDiffDType, GemmFp32ResidualGradientBypassesBf16MatrixGradientCast
             .physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::BF16, DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(forward,
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward,
                                                     {"lhs", "rhs", "residual"},
                                                     std::optional<std::string>{"dout"},
                                                     std::unordered_map<std::string, std::vector<uint64_t>>{

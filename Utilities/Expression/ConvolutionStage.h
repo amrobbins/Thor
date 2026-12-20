@@ -22,6 +22,7 @@
 #include "Utilities/Expression/ConvolutionSpatial.h"
 #include "Utilities/Expression/ExecutionDiagnostics.h"
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
 
 namespace ThorImplementation {
@@ -233,6 +234,15 @@ class StampedConvolution final : public StampedStage {
     // A captured graph node keeps its workspace address, so it cannot share the stream's scratch.
     void privatizeScratchForGraphCapture() const override { workspace.privatize("convolution_forward_graph_capture"); }
 
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "convolution";
+        detail::addStageTensor(diagnostic.reads, "input", input);
+        detail::addStageTensor(diagnostic.reads, "filter", filter);
+        detail::addStageTensor(diagnostic.writes, "output", output);
+        return diagnostic;
+    }
+
    private:
     const std::shared_ptr<CompiledConvolution> compiled_convolution;
     const std::shared_ptr<BuiltConvolution> built_convolution;
@@ -270,6 +280,15 @@ class StampedConvolutionBackward final : public StampedStage {
                                StageScratch workspace);
 
     void privatizeScratchForGraphCapture() const override { workspace.privatize("convolution_backward_graph_capture"); }
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "convolution backward " + opName(compiled_convolution_backward->op);
+        detail::addStageTensor(diagnostic.reads, "input", input);
+        detail::addStageTensor(diagnostic.reads, "dY", grad_output);
+        detail::addStageTensor(diagnostic.writes, "output", output);
+        return diagnostic;
+    }
 
    private:
     const std::shared_ptr<CompiledConvolutionBackward> compiled_convolution_backward;

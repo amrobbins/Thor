@@ -1,4 +1,5 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 
 #include "gtest/gtest.h"
@@ -45,7 +46,7 @@ PhysicalOutputs buildCastBackward(const Expression& result,
     PhysicalOutputs forward = Expression::outputs({{"y", result}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {sourceDtype});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"x"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -127,7 +128,7 @@ TEST(ExpressionCastAutoDiff, RequiresResolvedSourceValueDtype) {
     const PhysicalOutputs forward = Expression::outputs({{"y", x.cast(DataType::FP32)}}).physicalOutputs();
 
     EXPECT_THROW(
-        (void)buildBackwardOutputs(
+        (void)buildSelfContainedBackwardOutputs(
             forward,
             {"x"},
             std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -144,7 +145,7 @@ TEST(ExpressionCastAutoDiff, StochasticRoundToBf16IsStraightThrough) {
     PhysicalOutputs forward = Expression::outputs({{"y", x.stochasticRound(DataType::BF16, seed)}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, inputDTypes(forward, {{"x", DataType::FP32}, {"seed", DataType::FP32}}));
 
-    PhysicalOutputs backward = buildBackwardOutputs(forward,
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(forward,
                                                     {"x"},
                                                     std::unordered_map<std::string, std::string>{{"y", "dy"}},
                                                     std::unordered_map<std::string, DataType>{{"y", DataType::BF16}},

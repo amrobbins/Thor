@@ -218,7 +218,7 @@ def test_scaled_dot_product_attention_exposes_philox_dropout_and_serializes_publ
     assert arch["dropout_offset"] == 5678
     assert arch["use_bias"] is False
     assert arch["use_sequence_lengths"] is True
-    assert arch["use_ragged_input"] is False
+    assert arch["use_ragged"] is False
     assert arch["query_sequence_lengths_input"]["id"] == seq.get_id()
     assert arch["key_value_sequence_lengths_input"]["id"] == seq.get_id()
     assert arch["output"]["dimensions"] == [4, 8, 32]
@@ -417,12 +417,13 @@ def test_scaled_dot_product_attention_dense_query_ragged_kv_public_surface():
 
     arch = _only_layer_architecture(n, "scaled_dot_product_attention")
     assert arch["version"] == "1.0.0"
-    assert arch["use_ragged_input"] is True
+    assert arch["use_ragged"] is True
     assert arch["query_ragged"] is False
     assert arch["key_value_ragged"] is True
-    assert "query_ragged_input" not in arch
-    assert "key_ragged_input" in arch
-    assert "value_ragged_input" in arch
+    assert "query_row_partition" not in arch
+    assert arch["key_value_row_partition"] == 0
+    assert len(arch["row_partitions"]) == 1
+    assert "key_ragged_input" not in arch and "value_ragged_input" not in arch
 
 
 def test_scaled_dot_product_attention_ragged_query_dense_kv_public_surface():
@@ -452,9 +453,10 @@ def test_scaled_dot_product_attention_ragged_query_dense_kv_public_surface():
     arch = _only_layer_architecture(n, "scaled_dot_product_attention")
     assert arch["query_ragged"] is True
     assert arch["key_value_ragged"] is False
-    assert "query_ragged_input" in arch
-    assert "key_ragged_input" not in arch
-    assert "value_ragged_input" not in arch
+    assert arch["query_row_partition"] == 0
+    assert "key_value_row_partition" not in arch
+    assert len(arch["row_partitions"]) == 1
+    assert "query_ragged_input" not in arch
 
 
 def test_scaled_dot_product_attention_mixed_mode_rejects_mismatched_key_value_domains():

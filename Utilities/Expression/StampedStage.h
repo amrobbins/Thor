@@ -41,7 +41,9 @@ enum class StampedStageKind {
     BatchedDot,
     DirectConv1d,
     DirectConv1dBackward,
-    TakeAlongAxisBackward
+    TakeAlongAxisBackward,
+    DirectConvNd,
+    DirectConvNdBackward
 };
 
 [[nodiscard]] inline std::string stampedStageKindName(const StampedStageKind kind) {
@@ -102,6 +104,10 @@ enum class StampedStageKind {
             return "DirectConv1d";
         case StampedStageKind::DirectConv1dBackward:
             return "DirectConv1dBackward";
+        case StampedStageKind::DirectConvNd:
+            return "DirectConvNd";
+        case StampedStageKind::DirectConvNdBackward:
+            return "DirectConvNdBackward";
         case StampedStageKind::TakeAlongAxisBackward:
             return "TakeAlongAxisBackward";
     }
@@ -155,6 +161,10 @@ class StampedStage {
     // Swap the stage's private workspace for a lease on scratch_stream's shared scratch. Only for a stage that the plan
     // runs on scratch_stream (lane 0).
     virtual void bindScratchToStream(const Stream& scratch_stream) const { (void)scratch_stream; }
+
+    // Diagnostics (benchmarks): what the stage runs and the tensors it reads and writes. Empty for a kind of stage that
+    // does not describe itself.
+    [[nodiscard]] virtual StageIoDiagnostic ioDiagnostic() const { return {}; }
 
     // The debug build's per-kind execution counter (expressionTestExecutionCounters) this stage counts in, if any.
     [[nodiscard]] virtual std::optional<detail::ExpressionPhysicalExecutionKind> testExecutionCounterKind() const {

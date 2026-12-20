@@ -11,6 +11,7 @@
 #include "Utilities/Expression/StampedEquation.h"
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -132,6 +133,22 @@ class CustomLayer : public TrainableLayer {
         THOR_THROW_IF_FALSE(false);
         return 0;
     }
+    // Identity gradients (2280). Before compile and before the backward tensor pool, for a layer with one application:
+    // an input whose gradient is an output's incoming gradient unchanged (identityGradientInputOutputPairs in every
+    // execution variant; the two gradient tensors of one descriptor) is handed that incoming gradient tensor as its error
+    // output, and the upstream layer reads it in place of a tensor of its own. The backward then has nothing to copy
+    // for that input (its output is the input it reads). Returns how many inputs now share. The layer's forward prepare
+    // is kept for compile.
+    uint32_t shareIdentityGradientsBeforeCompile();
+    // Equal gradients (2293). After shareIdentityGradientsBeforeCompile, before the backward tensor pool, for a layer with
+    // one application: two inputs whose gradients are one value (equalGradientInputPairs in every execution variant; two
+    // error tensors of one descriptor, each the layer's own, from two different upstream layers) take one tensor: the
+    // second input's upstream layer reads the first's. The backward then writes the value once instead of copying it.
+    // Returns how many inputs now share.
+    uint32_t shareEqualGradientsBeforeCompile();
+    bool passesErrorTensorThrough(const Tensor& errorTensor) const override;
+    void errorInputIsReadByOtherLayers(const Tensor& errorInput) override;
+
     void initialize() override;
     void cleanup() override;
 
@@ -526,7 +543,9 @@ class CustomLayer : public TrainableLayer {
     PreparedDynamicExpression::TensorMap buildBackwardInputGradOutputs(uint32_t applicationIndex) const;
 
     std::optional<Tensor> inferFeatureOutputTensor(uint32_t applicationIndex, uint32_t outputPortIndex);
-    void validatePreparedExpressionInputs(const PreparedDynamicExpression& prepared);
+    // forwardInputs: the declared inputs' tensors by name, which prepared was built from.
+    void validatePreparedExpressionInputs(const PreparedDynamicExpression& prepared,
+                                          const PreparedDynamicExpression::TensorMap& forwardInputs);
     void validateStampedOutputNames(const StampedExecutionPlan& stamped, const std::vector<std::string>& expectedNames, const char* phase);
     void synchronizeComputeStreamForForwardInputs(uint32_t applicationIndex);
     void computeFeatureOutForPass(uint32_t connectionNumber, bool validationPass);
@@ -582,6 +601,18 @@ class CustomLayer : public TrainableLayer {
     std::vector<std::optional<Tensor>> featureOutputsConnectedForPorts;
     std::vector<std::optional<Tensor>> errorInputsConnectedForPorts;
     std::vector<std::optional<Tensor>> errorOutputsConnectedForPorts;
+
+    // Identity gradients shared by shareIdentityGradientsBeforeCompile: input flat index -> output flat index whose
+    // error input is that input's error output too.
+    std::map<uint32_t, uint32_t> identityGradientOutputFlatByInputFlat;
+    // The forward prepare shareIdentityGradientsBeforeCompile made (application 0), with the tensors it was made from;
+    // compileImpl takes it when they are still the layer's.
+    std::shared_ptr<PreparedDynamicExpression> preparedBeforeCompile;
+    PreparedDynamicExpression::TensorMap preparedBeforeCompileInputs;
+    PreparedDynamicExpression::TensorMap preparedBeforeCompileOutputs;
+    void stopSharingIdentityGradientOfInput(uint32_t inputFlat);
+    // Error inputs (output flat indices) another layer reads too (errorInputIsReadByOtherLayers): never poisoned.
+    std::set<uint32_t> errorInputFlatsReadByOtherLayers;
 };
 
 }  // namespace ThorImplementation

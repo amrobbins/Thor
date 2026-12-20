@@ -122,13 +122,10 @@ json SegmentedLogSoftmax::architectureJson() const {
     THOR_THROW_IF_FALSE(raggedFeatureInput.hasMaxValuesPerRow() &&
                         raggedFeatureOutput.hasMaxValuesPerRow() &&
                         raggedFeatureInput.sharesPartitionWith(raggedFeatureOutput));
-    return json{{"factory", Layer::Factory::Layer.value()},
-                {"version", "1.0.0"},
-                {"layer_type", "segmented_log_softmax"},
-                {"ragged_feature_input",
-                 SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput)},
-                {"ragged_feature_output",
-                 SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput)}};
+    json j{{"factory", Layer::Factory::Layer.value()}, {"version", "1.0.0"}, {"layer_type", "segmented_log_softmax"}};
+    // The output keeps the input's row partition.
+    SegmentedPrimitiveDetail::writeRaggedLayerTensors(j, raggedFeatureInput, raggedFeatureOutput);
+    return j;
 }
 
 void SegmentedLogSoftmax::deserialize(const json& j, Network* network) {
@@ -139,22 +136,19 @@ void SegmentedLogSoftmax::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "segmented_log_softmax") {
         throw std::runtime_error("Layer type mismatch in SegmentedLogSoftmax::deserialize: " + j.at("layer_type").get<std::string>());
     }
-    if (!j.is_object() || j.size() != 5 || j.at("factory") != Layer::Factory::Layer.value()) {
+    if (!j.is_object() || j.size() != 6 || j.at("factory") != Layer::Factory::Layer.value()) {
         throw std::runtime_error("SegmentedLogSoftmax layer record has unexpected or missing fields.");
     }
 
-    RaggedTensor input = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "SegmentedLogSoftmax");
+    const SegmentedPrimitiveDetail::RaggedLayerTensors tensors =
+        SegmentedPrimitiveDetail::readRaggedLayerTensors(j, network, "SegmentedLogSoftmax");
+    const RaggedTensor& input = tensors.input;
+    const RaggedTensor& output = tensors.output;
     SegmentedPrimitiveDetail::requireSupportedValueDataType(input.getValuesDataType(), "SegmentedLogSoftmax");
-    // The output keeps the input's row partition and owns its values.
-    Tensor outputValues = SegmentedPrimitiveDetail::reconstructRaggedOutputValues(
-        j.at("ragged_feature_output"), input, "SegmentedLogSoftmax");
-    if (outputValues.getOriginalId() == input.getValues().getOriginalId()) {
-        throw std::runtime_error("Serialized segmented output must have a distinct values identity.");
-    }
-    if (outputValues.getDataType() != input.getValuesDataType() || outputValues.getDimensions() != input.getValuesDimensions()) {
+    if (output.getValuesDataType() != input.getValuesDataType() ||
+        output.getValuesDimensions() != input.getValuesDimensions()) {
         throw std::runtime_error("SegmentedLogSoftmax serialized output values descriptor does not match its input.");
     }
-    RaggedTensor output = input.withValues(outputValues);
 
     SegmentedLogSoftmax layer;
     layer.raggedFeatureInput = input;

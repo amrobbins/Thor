@@ -287,12 +287,9 @@ json GammaNLLLoss::architectureJson() const {
     if (dispersionTensor.has_value())
         j["dispersion_tensor"] = dispersionTensor.value().architectureJson();
     j["eps"] = eps;
-    if (isRagged()) {
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        if (raggedDispersionTensor.has_value()) j["ragged_dispersion"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedDispersionTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
-    }
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -302,12 +299,13 @@ void GammaNLLLoss::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "gamma_nll_loss")
         throw runtime_error("Layer type mismatch in GammaNLLLoss::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor mean = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "GammaNLLLoss");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "GammaNLLLoss");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "GammaNLLLoss")) {
+        RaggedTensor mean = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "GammaNLLLoss");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "GammaNLLLoss");
         Builder builder; builder.network(*network).mean(mean).labels(labels).logMean(j.at("log_mean").get<bool>()).eps(j.at("eps").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>()).lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
-        if (j.contains("ragged_dispersion")) builder.dispersion(SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_dispersion"), network, "GammaNLLLoss"));
+        if (j.contains("dispersion_tensor")) builder.dispersion(SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("dispersion_tensor"), *partition, network, "GammaNLLLoss"));
         builder.logDispersion(j.at("log_dispersion").get<bool>());
         if (j.contains("example_weights_tensor")) builder.exampleWeights(network->getApiTensorByOriginalId(j["example_weights_tensor"].at("id").get<uint64_t>()));
         switch (j.at("loss_shape").get<LossShape>()) { case LossShape::NONE: builder.reportsNoLoss(); break; case LossShape::RAW: builder.reportsRawLoss(); break; case LossShape::PER_EXAMPLE: builder.reportsPerExampleLoss(); break; case LossShape::BATCH: builder.reportsBatchLoss(); break; case LossShape::PER_OUTPUT: throw runtime_error("GammaNLLLoss serialized ragged PER_OUTPUT is unsupported."); }

@@ -65,6 +65,29 @@ Expression packedHostExtent(const Expression& values,
         host_carrier, 2, capacity, elements_per_value, RaggedRuntimeExtentSource::HOST_EXTENT);
 }
 
+// Packed FP16 [capacity, heads, head_dim] attention operands on one row partition: the first is an input on
+// `offsets_name`, the rest share its partition object (as k and v must).
+std::vector<RaggedExpression> raggedAttentionOperands(const std::vector<std::string>& names,
+                                                      const std::string& offsets_name,
+                                                      uint64_t batch_size,
+                                                      uint64_t capacity,
+                                                      uint64_t heads,
+                                                      uint64_t head_dim) {
+    const RaggedTensorDescriptor descriptor(DataType::FP16, {heads, head_dim}, batch_size, capacity, DataType::UINT32);
+    std::vector<RaggedExpression> operands{RaggedExpression::input(names.front(), offsets_name, descriptor)};
+    for (size_t i = 1; i < names.size(); ++i) {
+        operands.push_back(operands.front().withValues(Expression::input(names[i], std::nullopt, DataType::FP16), descriptor));
+    }
+    return operands;
+}
+
+AttentionOptions fp16AttentionOptions() {
+    AttentionOptions options;
+    options.compute_dtype = DataType::FP32;
+    options.output_dtype = DataType::FP16;
+    return options;
+}
+
 }  // namespace
 
 TEST(RaggedCapacityPerformance, HostExtentTerminalMarkerIsMetadataAliasNotFullCapacityKernel) {
@@ -182,22 +205,12 @@ TEST(RaggedCapacityPerformance, RepresentativeExpressionChainsContainOnlyLogical
         Tensor v(gpuPlacement, TensorDescriptor(DataType::FP16, {capacity, 1, 8}));
         Tensor offsets(gpuPlacement, TensorDescriptor(DataType::UINT32, {3}));
 
-        const Expression q_expr = Expression::input("q", DataType::FP32, DataType::FP16);
-        const Expression k_expr = Expression::input("k", DataType::FP32, DataType::FP16);
-        const Expression v_expr = Expression::input("v", DataType::FP32, DataType::FP16);
-        const Expression offsets_expr = Expression::input("offsets", DataType::UINT32, DataType::UINT32);
-        AttentionOptions options;
-        options.q_layout = AttentionTensorLayout::BSHD;
-        options.k_layout = AttentionTensorLayout::BSHD;
-        options.v_layout = AttentionTensorLayout::BSHD;
-        options.o_layout = AttentionTensorLayout::BSHD;
-        options.compute_dtype = DataType::FP32;
-        options.output_dtype = DataType::FP16;
-
-        const Expression attention =
-            Expression::scaledDotProductAttentionRagged(q_expr, k_expr, v_expr, offsets_expr, offsets_expr, options);
-        const Expression activated = packedExtent(attention, offsets_expr, capacity, 8).swish();
-        FusedEquation equation = FusedEquation::compile(Expression::outputs({{"y", activated}}).physicalOutputs(), 0);
+        const std::vector<RaggedExpression> qkv = raggedAttentionOperands({"q", "k", "v"}, "offsets", 2, capacity, 1, 8);
+        const RaggedExpression attention =
+            RaggedExpression::scaledDotProductAttention(qkv[0], qkv[1], qkv[2], fp16AttentionOptions());
+        const RaggedExpression activated = attention.mapValues([](const Expression& x) { return x.swish(); });
+        FusedEquation equation =
+            FusedEquation::compile(Expression::outputs({{"y", activated.getValues()}}).physicalOutputs(), 0);
         const auto compiled = equation.compileForInputs({{"q", q}, {"k", k}, {"v", v}, {"offsets", offsets}});
         ASSERT_NE(compiled, nullptr);
         EXPECT_EQ(countStages(compiled, CompiledExecutionStage::Kind::Attention), 1u);
@@ -258,24 +271,13 @@ TEST(RaggedCapacityPerformance, RaggedAttentionFlopsUseRuntimeLogicalRowPairs) {
     q_partition.setHostOffsets({0, 2, 5});       // lengths [2, 3]
     kv_partition.setHostOffsets({0, 4, 5});      // lengths [4, 1]
 
-    const Expression q_expr = Expression::input("q", DataType::FP32, DataType::FP16);
-    const Expression k_expr = Expression::input("k", DataType::FP32, DataType::FP16);
-    const Expression v_expr = Expression::input("v", DataType::FP32, DataType::FP16);
-    const Expression q_offsets_expr = Expression::input("q_offsets", DataType::UINT32, DataType::UINT32);
-    const Expression kv_offsets_expr = Expression::input("kv_offsets", DataType::UINT32, DataType::UINT32);
-
-    AttentionOptions options;
-    options.q_layout = AttentionTensorLayout::BSHD;
-    options.k_layout = AttentionTensorLayout::BSHD;
-    options.v_layout = AttentionTensorLayout::BSHD;
-    options.o_layout = AttentionTensorLayout::BSHD;
-    options.compute_dtype = DataType::FP32;
-    options.output_dtype = DataType::FP16;
-
-    const Expression attention = Expression::scaledDotProductAttentionRagged(
-        q_expr, k_expr, v_expr, q_offsets_expr, kv_offsets_expr, options);
+    const RaggedExpression q_expr = raggedAttentionOperands({"q"}, "q_offsets", batch_size, capacity, heads, head_dim)[0];
+    const std::vector<RaggedExpression> kv =
+        raggedAttentionOperands({"k", "v"}, "kv_offsets", batch_size, capacity, heads, head_dim);
+    const RaggedExpression attention =
+        RaggedExpression::scaledDotProductAttention(q_expr, kv[0], kv[1], fp16AttentionOptions());
     FusedEquation equation =
-        FusedEquation::compile(Expression::outputs({{"y", attention}}).physicalOutputs(), 0);
+        FusedEquation::compile(Expression::outputs({{"y", attention.getValues()}}).physicalOutputs(), 0);
     Stream stream(0);
     StampedExecutionPlan plan = equation.stamp({{"q", q},
                                                 {"k", k},
@@ -318,41 +320,21 @@ TEST(RaggedCapacityPerformance, MixedDenseQueryRaggedKvAttentionFlopsUseRuntimeL
     Tensor q(gpuPlacement, TensorDescriptor(DataType::FP16, {batch_size, query_length, heads, head_dim}));
     Tensor k(gpuPlacement, TensorDescriptor(DataType::FP16, {kv_capacity, heads, head_dim}));
     Tensor v(gpuPlacement, TensorDescriptor(DataType::FP16, {kv_capacity, heads, head_dim}));
-    Tensor q_offsets(gpuPlacement, TensorDescriptor(DataType::UINT32, {batch_size + 1}));
     Tensor kv_offsets(gpuPlacement, TensorDescriptor(DataType::UINT32, {batch_size + 1}));
 
-    RowPartitionRuntime q_partition(
-        q_offsets, RowPartitionDescriptor(batch_size, batch_size * query_length, DataType::UINT32));
+    // The dense query has no partition input: the stage builds its [0, 2, 4] and publishes it.
     RowPartitionRuntime kv_partition(
         kv_offsets, RowPartitionDescriptor(batch_size, kv_capacity, DataType::UINT32));
-    q_partition.setHostOffsets({0, 2, 4});       // fixed dense query lengths [2, 2]
     kv_partition.setHostOffsets({0, 4, 5});      // ragged K/V lengths [4, 1]
 
-    const Expression q_expr = Expression::input("q", DataType::FP32, DataType::FP16);
-    const Expression k_expr = Expression::input("k", DataType::FP32, DataType::FP16);
-    const Expression v_expr = Expression::input("v", DataType::FP32, DataType::FP16);
-    const Expression q_offsets_expr = Expression::input("q_offsets", DataType::UINT32, DataType::UINT32);
-    const Expression kv_offsets_expr = Expression::input("kv_offsets", DataType::UINT32, DataType::UINT32);
-
-    AttentionOptions options;
-    options.q_layout = AttentionTensorLayout::BSHD;
-    options.k_layout = AttentionTensorLayout::BSHD;
-    options.v_layout = AttentionTensorLayout::BSHD;
-    options.o_layout = AttentionTensorLayout::BSHD;
-    options.compute_dtype = DataType::FP32;
-    options.output_dtype = DataType::FP16;
-
-    const Expression attention = Expression::scaledDotProductAttentionRagged(
-        q_expr, k_expr, v_expr, q_offsets_expr, kv_offsets_expr, options);
+    const Expression q_expr = Expression::input("q", std::nullopt, DataType::FP16);
+    const std::vector<RaggedExpression> kv =
+        raggedAttentionOperands({"k", "v"}, "kv_offsets", batch_size, kv_capacity, heads, head_dim);
+    const Expression attention = RaggedExpression::scaledDotProductAttention(q_expr, kv[0], kv[1], fp16AttentionOptions());
     FusedEquation equation =
         FusedEquation::compile(Expression::outputs({{"y", attention}}).physicalOutputs(), 0);
     Stream stream(0);
-    StampedExecutionPlan plan = equation.stamp({{"q", q},
-                                                {"k", k},
-                                                {"v", v},
-                                                {"q_offsets", q_offsets},
-                                                {"kv_offsets", kv_offsets}},
-                                               stream);
+    StampedExecutionPlan plan = equation.stamp({{"q", q}, {"k", k}, {"v", v}, {"kv_offsets", kv_offsets}}, stream);
 
     // 2*4 + 2*1 = 10 useful Q/K score pairs. This is the ProductTransformer-style
     // dense-Q / ragged-KV case; K/V packed capacity must not enter the logical
@@ -391,24 +373,14 @@ TEST(RaggedCapacityPerformance, RaggedAttentionForwardLogicalWorkIsPrefixExactAn
         q_partition.setHostOffsets({0, 2, 5});       // lengths [2, 3]
         kv_partition.setHostOffsets({0, 4, 5});      // lengths [4, 1]
 
-        const Expression q_expr = Expression::input("q", DataType::FP32, DataType::FP16);
-        const Expression k_expr = Expression::input("k", DataType::FP32, DataType::FP16);
-        const Expression v_expr = Expression::input("v", DataType::FP32, DataType::FP16);
-        const Expression q_offsets_expr = Expression::input("q_offsets", DataType::UINT32, DataType::UINT32);
-        const Expression kv_offsets_expr = Expression::input("kv_offsets", DataType::UINT32, DataType::UINT32);
-
-        AttentionOptions options;
-        options.q_layout = AttentionTensorLayout::BSHD;
-        options.k_layout = AttentionTensorLayout::BSHD;
-        options.v_layout = AttentionTensorLayout::BSHD;
-        options.o_layout = AttentionTensorLayout::BSHD;
-        options.compute_dtype = DataType::FP32;
-        options.output_dtype = DataType::FP16;
-
-        const Expression attention = Expression::scaledDotProductAttentionRagged(
-            q_expr, k_expr, v_expr, q_offsets_expr, kv_offsets_expr, options);
+        const RaggedExpression q_expr =
+            raggedAttentionOperands({"q"}, "q_offsets", batch_size, capacity, heads, head_dim)[0];
+        const std::vector<RaggedExpression> kv =
+            raggedAttentionOperands({"k", "v"}, "kv_offsets", batch_size, capacity, heads, head_dim);
+        const RaggedExpression attention =
+            RaggedExpression::scaledDotProductAttention(q_expr, kv[0], kv[1], fp16AttentionOptions());
         FusedEquation equation =
-            FusedEquation::compile(Expression::outputs({{"y", attention}}).physicalOutputs(), 0);
+            FusedEquation::compile(Expression::outputs({{"y", attention.getValues()}}).physicalOutputs(), 0);
         Stream stream(0);
         StampedExecutionPlan plan = equation.stamp({{"q", q},
                                                     {"k", k},
@@ -459,22 +431,12 @@ TEST(RaggedCapacityPerformance, SelfAttentionUsesExactPrefixSquaredRowGeometry) 
     RowPartitionRuntime partition(offsets, RowPartitionDescriptor(batch_size, capacity, DataType::UINT32));
     partition.setHostOffsets({0, 2, 2, 5});  // lengths [2, 0, 3], squares sum to 13.
 
-    const Expression q_expr = Expression::input("q", DataType::FP32, DataType::FP16);
-    const Expression k_expr = Expression::input("k", DataType::FP32, DataType::FP16);
-    const Expression v_expr = Expression::input("v", DataType::FP32, DataType::FP16);
-    const Expression offsets_expr = Expression::input("offsets", DataType::UINT32, DataType::UINT32);
-    AttentionOptions options;
-    options.q_layout = AttentionTensorLayout::BSHD;
-    options.k_layout = AttentionTensorLayout::BSHD;
-    options.v_layout = AttentionTensorLayout::BSHD;
-    options.o_layout = AttentionTensorLayout::BSHD;
-    options.compute_dtype = DataType::FP32;
-    options.output_dtype = DataType::FP16;
-
-    const Expression attention = Expression::scaledDotProductAttentionRagged(
-        q_expr, k_expr, v_expr, offsets_expr, offsets_expr, options);
+    const std::vector<RaggedExpression> qkv =
+        raggedAttentionOperands({"q", "k", "v"}, "offsets", batch_size, capacity, heads, head_dim);
+    const RaggedExpression attention =
+        RaggedExpression::scaledDotProductAttention(qkv[0], qkv[1], qkv[2], fp16AttentionOptions());
     FusedEquation equation =
-        FusedEquation::compile(Expression::outputs({{"y", attention}}).physicalOutputs(), 0);
+        FusedEquation::compile(Expression::outputs({{"y", attention.getValues()}}).physicalOutputs(), 0);
     Stream stream(0);
     StampedExecutionPlan plan =
         equation.stamp({{"q", q}, {"k", k}, {"v", v}, {"offsets", offsets}}, stream);
@@ -979,24 +941,14 @@ TEST(RaggedCapacityPerformance, RaggedAttentionBackwardLogicalWorkUsesRequestedR
         q_partition.setHostOffsets({0, 2, 5});   // lengths [2, 3]
         kv_partition.setHostOffsets({0, 4, 5});  // lengths [4, 1]
 
-        const Expression q_expr = Expression::input("q", DataType::FP32, DataType::FP16);
-        const Expression k_expr = Expression::input("k", DataType::FP32, DataType::FP16);
-        const Expression v_expr = Expression::input("v", DataType::FP32, DataType::FP16);
-        const Expression q_offsets_expr = Expression::input("q_offsets", DataType::UINT32, DataType::UINT32);
-        const Expression kv_offsets_expr = Expression::input("kv_offsets", DataType::UINT32, DataType::UINT32);
-
-        AttentionOptions options;
-        options.q_layout = AttentionTensorLayout::BSHD;
-        options.k_layout = AttentionTensorLayout::BSHD;
-        options.v_layout = AttentionTensorLayout::BSHD;
-        options.o_layout = AttentionTensorLayout::BSHD;
-        options.compute_dtype = DataType::FP32;
-        options.output_dtype = DataType::FP16;
-
-        const Expression attention = Expression::scaledDotProductAttentionRagged(
-            q_expr, k_expr, v_expr, q_offsets_expr, kv_offsets_expr, options);
+        const RaggedExpression q_expr =
+            raggedAttentionOperands({"q"}, "q_offsets", batch_size, capacity, heads, head_dim)[0];
+        const std::vector<RaggedExpression> kv =
+            raggedAttentionOperands({"k", "v"}, "kv_offsets", batch_size, capacity, heads, head_dim);
+        const RaggedExpression attention =
+            RaggedExpression::scaledDotProductAttention(q_expr, kv[0], kv[1], fp16AttentionOptions());
         FusedEquation forward =
-            FusedEquation::compile(Expression::outputs({{"y", attention}}).physicalOutputs(), 0);
+            FusedEquation::compile(Expression::outputs({{"y", attention.getValues()}}).physicalOutputs(), 0);
 
         auto backward_work = [&](const std::vector<std::string>& wrt) {
             FusedEquation backward = forward.compileBackward(wrt, "dy");

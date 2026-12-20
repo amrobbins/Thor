@@ -26,7 +26,7 @@
 #include <unordered_map>
 
 #include <cuda_runtime.h>
-#include <cudnn_frontend.h>
+#include "Utilities/Common/CudnnFrontendInclude.h"
 
 using namespace ThorImplementation;
 using namespace std;
@@ -1486,14 +1486,10 @@ class AttentionPlanRepository {
         } else {
             auto attrs = fe::graph::SDPA_fp8_attributes().set_name(descriptor.debugName).set_generate_stats(descriptor.generateStats);
             attrs.set_attn_scale(descriptor.attentionScale.value_or(1.0f / sqrtf(static_cast<float>(descriptor.qkHeadDim()))));
-            if (descriptor.maskKind == AttentionMaskKind::CausalTopLeft || descriptor.maskKind == AttentionMaskKind::CausalBottomRight) {
-                // The FP8 frontend API currently exposes only set_causal_mask(bool), with no diagonal-alignment knob.
-                // Keep bottom-right as a probe label only; it verifies that cuDNN still accepts the causal FP8 API for
-                // uneven decode-like shapes, not that a bottom-right diagonal alignment was encoded.
-                attrs.set_causal_mask(true);
-            } else if (descriptor.maskKind != AttentionMaskKind::None) {
-                throwInvalidAttention("FP8 cuDNN SDPA currently supports no mask or causal mask in this wrapper");
-            }
+            // SDPA_fp8_attributes is SDPA_attributes (cuDNN Frontend 1.34): the FP8 forward takes the same mask options
+            // as the FP16 one, ALiBi and the diagonal's alignment and bounds included. Asking for less than the
+            // descriptor says (as the causal flag alone did) would run attention without them.
+            applyMaskOptions(attrs, descriptor);
             if (descriptor.usePaddingMask) {
                 attrs.set_padding_mask(true)
                     .set_seq_len_q(seqLen(built.graph, "seq_len_q", UID_SEQ_Q, descriptor.batchSize()))
@@ -1599,10 +1595,11 @@ class AttentionPlanRepository {
         if (descriptor.useFp8) {
             auto attrs = fe::graph::SDPA_fp8_backward_attributes().set_name(descriptor.debugName + "_fp8_backward");
             attrs.set_attn_scale(descriptor.attentionScale.value_or(1.0f / sqrtf(static_cast<float>(descriptor.qkHeadDim()))));
-            if (descriptor.maskKind == AttentionMaskKind::CausalTopLeft || descriptor.maskKind == AttentionMaskKind::CausalBottomRight) {
+            // Only the top-left causal mask is wired here (validateBackward refuses the rest): the causal flag is that mask.
+            if (descriptor.maskKind == AttentionMaskKind::CausalTopLeft) {
                 attrs.set_causal_mask(true);
             } else if (descriptor.maskKind != AttentionMaskKind::None) {
-                throwInvalidAttention("FP8 cuDNN SDPA backward currently supports no mask or causal mask in this wrapper");
+                throwInvalidAttention("FP8 cuDNN SDPA backward supports only no mask or the top-left causal mask in this wrapper");
             }
 
             auto [dQ, dK, dV, amaxDQ, amaxDK, amaxDV, amaxDP] =
@@ -1850,14 +1847,9 @@ void CudnnAttentionDescriptor::validateForward() const {
             throwInvalidAttention("FP8 attention head dimensions must be multiples of 16");
         if ((q.dimensions[3] > 128 || v.dimensions[3] > 128) && !experimentalCudnnAttentionSupportSurfaceProbeEnabled())
             throwInvalidAttention("FP8 cuDNN SDPA forward is enabled only for qk/v head dimensions <= 128 on the validated support surface");
-        if ((maskKind == AttentionMaskKind::SlidingWindowTopLeft || maskKind == AttentionMaskKind::SlidingWindowBottomRight) &&
-            !experimentalCudnnAttentionSupportSurfaceProbeEnabled())
-            throwInvalidAttention("FP8 cuDNN SDPA forward is enabled only for no-mask or causal-mask cases on the validated support surface");
-        if (maskKind == AttentionMaskKind::CausalBottomRight && !experimentalCudnnAttentionSupportSurfaceProbeEnabled())
-            throwInvalidAttention(
-                "FP8 cuDNN SDPA exposes only a boolean causal mask in this wrapper; bottom-right/decode diagonal semantics are not enabled");
-        if (useAlibiMask && !experimentalCudnnAttentionSupportSurfaceProbeEnabled())
-            throwInvalidAttention("FP8 cuDNN SDPA ALiBi is not enabled on the validated support surface");
+        // ALiBi and every diagonal mask (causal and sliding window, top-left and bottom-right) run and match the
+        // reference in FP8 on sm_120 with cuDNN 9.29 (thor_library_support_probe, thor_cudnn_fp8_alibi_repro); the
+        // rules for all dtypes below still apply.
         if (useBias && !experimentalCudnnAttentionSupportSurfaceProbeEnabled())
             throwInvalidAttention("cuDNN FP8 SDPA does not support additive score bias on the validated support surface");
         if (dropout.probability != 0.0f && !experimentalCudnnAttentionSupportSurfaceProbeEnabled())
@@ -1958,8 +1950,12 @@ void CudnnAttentionDescriptor::validateBackward() const {
             throwInvalidAttention("FP8 attention backward does not expose padding-mask or ragged sequence-length tensors in the current wrapper");
         if (usePagedKvCache)
             throwInvalidAttention("FP8 attention backward does not support paged KV cache in the current wrapper");
-        if (maskKind != AttentionMaskKind::None && maskKind != AttentionMaskKind::CausalTopLeft && maskKind != AttentionMaskKind::CausalBottomRight)
-            throwInvalidAttention("FP8 attention backward currently supports only no mask or causal mask in the current wrapper");
+        // The FP8 backward is given the causal flag only, which is the top-left mask: a bottom-right mask or ALiBi would
+        // be dropped, so they are refused rather than run without.
+        if (maskKind != AttentionMaskKind::None && maskKind != AttentionMaskKind::CausalTopLeft)
+            throwInvalidAttention("FP8 attention backward supports only no mask or the top-left causal mask in the current wrapper");
+        if (useAlibiMask)
+            throwInvalidAttention("FP8 attention backward does not take ALiBi in the current wrapper");
     }
     if (anyRagged && useBias && !experimentalCudnnRaggedBiasBackwardProbeEnabled())
         throwInvalidAttention(

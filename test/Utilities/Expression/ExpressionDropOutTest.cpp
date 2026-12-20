@@ -3,6 +3,8 @@
 // which the host computes the same way.
 
 #include "Utilities/Expression/DropOutMask.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/DropOutPostOp.h"
 #include "Utilities/Expression/AutoDiff.h"
 
@@ -171,13 +173,13 @@ TEST(ExpressionDropOut, FusesWithItsNeighboursAndItsGradientIsTheSameMask) {
         if (input.kind == NamedInput::Kind::TensorRuntimeScalar) inputDTypes.at(input.slot) = DataType::INT64;
     }
     resolveOutputsDTypesInPlace(forward, inputDTypes);
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(forward);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(forward);
     ASSERT_EQ(stages.size(), 1U);
     EXPECT_EQ(stages[0].kind, PhysicalExecutionStage::Kind::FusedKernel);
 
     const std::unordered_map<std::string, std::vector<uint64_t>> forwardInputDims = {{"x", {4, 6}}, {"b", {6}}, {"r", {4, 6}}};
     const PhysicalOutputs backward =
-        buildBackwardOutputs(Expression::outputs({{"y", y}}).physicalOutputs(), {"x"}, std::nullopt, forwardInputDims);
+        buildSelfContainedBackwardOutputs(Expression::outputs({{"y", y}}).physicalOutputs(), {"x"}, std::nullopt, forwardInputDims);
     uint32_t dropouts = 0;
     for (const ExprNode& node : backward.expr->nodes) {
         if (node.op == ExprOp::DROPOUT) {

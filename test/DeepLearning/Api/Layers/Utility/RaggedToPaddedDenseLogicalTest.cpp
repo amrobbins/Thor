@@ -92,12 +92,11 @@ TEST(RaggedToPaddedDenseLogical, SemanticShapeSchemaAndMemoryAtTwoAndSeven) {
     const json record = layer.architectureJson();
     EXPECT_EQ(record.at("version"), "1.0.0");
     EXPECT_EQ(record.at("padding_value"), -7.5);
-    const json& r = record.at("ragged_feature_input");
-    EXPECT_FALSE(r.contains("geometry_mode"));
-    EXPECT_EQ(r.at("max_values_per_row"), 4);
-    EXPECT_EQ(r.at("offsets").at("dimensions"), (vector<uint64_t>{1}));
-    EXPECT_FALSE(r.contains("batch_size"));
-    EXPECT_FALSE(r.contains("max_total_values"));
+    // The input once, as its values (M their leading extent), and its row partition once.
+    EXPECT_FALSE(record.contains("ragged_feature_input"));
+    EXPECT_EQ(record.at("feature_input"), source.getValues().architectureJson());
+    EXPECT_EQ(record.at("feature_input").at("dimensions").at(0), 4);
+    EXPECT_EQ(record.at("row_partition"), source.getRowPartitionToken().architectureJson());
     EXPECT_NO_THROW(RaggedToPaddedDense::deserialize(record, &network));
 
     Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
@@ -120,17 +119,16 @@ TEST(RaggedToPaddedDenseLogical, RejectsMalformedSemanticReferences) {
     const json j = layer.architectureJson();
     json bad = j; bad["version"] = "2.0.0"; oneOReject(n, bad);
     bad = j; bad["version"] = "1.1.0"; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["values"]["id"] = source.getRowPartitionToken().getOriginalId(); oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["values"]["data_type"] = DataType::BF16; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["values"]["dimensions"] = vector<uint64_t>{4, 3}; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["offsets"]["id"] = source.getValues().getOriginalId(); oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["offsets"]["data_type"] = DataType::UINT64; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["offsets"]["dimensions"] = vector<uint64_t>{3}; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["max_values_per_row"] = 5; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["batch_size"] = 2; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["max_total_values"] = 8; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["geometry_mode"] = "fixed"; oneOReject(n, bad);
-    bad = j; bad["ragged_feature_input"]["extra"] = 1; oneOReject(n, bad);
+    bad = j; bad["feature_input"]["id"] = source.getRowPartitionToken().getOriginalId(); oneOReject(n, bad);
+    bad = j; bad["feature_input"]["data_type"] = DataType::BF16; oneOReject(n, bad);
+    bad = j; bad["feature_input"]["dimensions"] = vector<uint64_t>{4, 3}; oneOReject(n, bad);
+    bad = j; bad["feature_input"]["extra"] = 1; oneOReject(n, bad);
+    bad = j; bad["row_partition"]["id"] = source.getValues().getOriginalId(); oneOReject(n, bad);
+    bad = j; bad["row_partition"]["data_type"] = DataType::UINT64; oneOReject(n, bad);
+    bad = j; bad["row_partition"]["dimensions"] = vector<uint64_t>{3}; oneOReject(n, bad);
+    bad = j; bad["row_partition"]["batch_size"] = 2; oneOReject(n, bad);
+    bad = j; bad.erase("row_partition"); oneOReject(n, bad);
+    bad = j; bad["ragged_feature_input"] = j.at("feature_input"); oneOReject(n, bad);
     bad = j; bad["feature_output"]["dimensions"] = vector<uint64_t>{3, 2}; oneOReject(n, bad);
     bad = j; bad["feature_output"]["data_type"] = DataType::BF16; oneOReject(n, bad);
     bad = j; bad["feature_output"]["id"] = source.getValues().getOriginalId(); oneOReject(n, bad);

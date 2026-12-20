@@ -96,10 +96,9 @@ TEST(UtilityApiLayers, RaggedLayerNormBuildsAndPreservesCanonicalPartition) {
 
     const json arch = layer.architectureJson();
     EXPECT_TRUE(arch.at("use_ragged").get<bool>());
-    ASSERT_EQ(arch.at("ragged_inputs").size(), 1U);
-    ASSERT_EQ(arch.at("ragged_outputs").size(), 1U);
-    EXPECT_EQ(arch.at("ragged_inputs").at(0).at("offsets").at("id").get<uint64_t>(),
-              arch.at("ragged_outputs").at(0).at("offsets").at("id").get<uint64_t>());
+    ASSERT_EQ(arch.at("inputs").size(), 1U);
+    ASSERT_EQ(arch.at("outputs").size(), 1U);
+    EXPECT_EQ(arch.at("row_partition").at("id").get<uint64_t>(), input.getRowPartitionToken().getOriginalId());
 }
 
 TEST(UtilityApiLayers, RaggedLayerNormRejectsGeometryOutsideExpressionContract) {

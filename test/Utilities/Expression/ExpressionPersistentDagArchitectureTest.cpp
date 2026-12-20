@@ -1,4 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/CudaKernelExpression.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/Expression.h"
@@ -9,8 +11,10 @@
 #include "Utilities/Expression/LogicalExpression.h"
 #include "Utilities/Expression/RaggedExpression.h"
 
+#include "DeepLearning/Api/Layers/Activations/Gelu.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution2d.h"
 #include "DeepLearning/Api/Layers/Learning/Convolution3d.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
 #include "DeepLearning/Api/Layers/Learning/FullyConnected.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkInput.h"
 #include "DeepLearning/Api/Layers/Utility/NetworkOutput.h"
@@ -84,7 +88,7 @@ PlannerIdentityObservation observePlannerIdentity(const Expression& a,
                                                    const std::vector<DataType>& input_dtypes) {
     PhysicalOutputs physical = Expression::outputs({{"a", a}, {"b", b}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, input_dtypes);
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     return PlannerIdentityObservation{
         .physical = std::move(physical),
         .stages = std::move(plan.stages),
@@ -111,9 +115,9 @@ size_t countStageOutputsWithValueId(const std::vector<PhysicalExecutionStage>& s
     return count;
 }
 
-void expectDistinctStageBoundaryRootsUseDistinctRuntimeValues(const PlannerIdentityObservation& observation,
-                                                              ExprOp op,
-                                                              PhysicalExecutionStage::Kind stage_kind) {
+void expectIdenticalStageBoundaryRootsRunOnce(const PlannerIdentityObservation& observation,
+                                              ExprOp op,
+                                              PhysicalExecutionStage::Kind stage_kind) {
     ASSERT_TRUE(observation.physical.expr);
     ASSERT_EQ(observation.physical.outputs.size(), 2u);
     const uint32_t a_root = observation.physical.outputs[0].node_idx;
@@ -123,17 +127,16 @@ void expectDistinctStageBoundaryRootsUseDistinctRuntimeValues(const PlannerIdent
     ASSERT_LT(b_root, observation.physical.expr->nodes.size());
     EXPECT_EQ(observation.physical.expr->nodes[a_root].op, op);
     EXPECT_EQ(observation.physical.expr->nodes[b_root].op, op);
-    EXPECT_EQ(countNodesOfKind(observation.physical, op), 2u);
+    EXPECT_EQ(countNodesOfKind(observation.physical, op), 2u)
+        << "The authored expression keeps both nodes; the plan merges them.";
 
     const std::optional<uint32_t> a_value = finalValueIdNamed(observation.final_outputs, "a");
     const std::optional<uint32_t> b_value = finalValueIdNamed(observation.final_outputs, "b");
     ASSERT_TRUE(a_value.has_value());
     ASSERT_TRUE(b_value.has_value());
-    EXPECT_NE(*a_value, *b_value)
-        << "Distinct stage-boundary physical roots must retain distinct runtime value identities.";
-    EXPECT_GE(countStagesOfKind(observation.stages, stage_kind), 1u);
+    EXPECT_EQ(*a_value, *b_value) << "Identical stage-boundary operations are one runtime value.";
+    EXPECT_EQ(countStagesOfKind(observation.stages, stage_kind), 1u) << "Identical work runs once.";
     EXPECT_EQ(countStageOutputsWithValueId(observation.stages, *a_value), 1u);
-    EXPECT_EQ(countStageOutputsWithValueId(observation.stages, *b_value), 1u);
 }
 
 void expectSharedStageBoundaryRootUsesOneRuntimeValue(const PlannerIdentityObservation& observation,
@@ -212,30 +215,10 @@ void expectEquivalentPhysicalTopology(const PhysicalOutputs& lhs, const Physical
         const ExprNode& a = lhs.expr->nodes[i];
         const ExprNode& b = rhs.expr->nodes[i];
         EXPECT_EQ(a.op, b.op) << "node " << i;
-        EXPECT_EQ(a.lhs, b.lhs) << "node " << i;
-        EXPECT_EQ(a.rhs, b.rhs) << "node " << i;
-        EXPECT_EQ(a.aux, b.aux) << "node " << i;
-        EXPECT_EQ(a.alpha_node, b.alpha_node) << "node " << i;
-        EXPECT_EQ(a.beta_node, b.beta_node) << "node " << i;
-        EXPECT_EQ(a.matmul_epilogue_aux, b.matmul_epilogue_aux) << "node " << i;
-        EXPECT_EQ(a.rope_effective_sequence_length_node, b.rope_effective_sequence_length_node) << "node " << i;
-        EXPECT_EQ(a.rope_position_ids_node, b.rope_position_ids_node) << "node " << i;
-        EXPECT_EQ(a.attention_seq_len_q_node, b.attention_seq_len_q_node) << "node " << i;
-        EXPECT_EQ(a.attention_seq_len_kv_node, b.attention_seq_len_kv_node) << "node " << i;
-        EXPECT_EQ(a.attention_ragged_offset_q_node, b.attention_ragged_offset_q_node) << "node " << i;
-        EXPECT_EQ(a.attention_ragged_offset_kv_node, b.attention_ragged_offset_kv_node) << "node " << i;
-        EXPECT_EQ(a.attention_page_table_k_node, b.attention_page_table_k_node) << "node " << i;
-        EXPECT_EQ(a.attention_page_table_v_node, b.attention_page_table_v_node) << "node " << i;
-        EXPECT_EQ(a.attention_dropout_seed_node, b.attention_dropout_seed_node) << "node " << i;
-        EXPECT_EQ(a.attention_dropout_offset_node, b.attention_dropout_offset_node) << "node " << i;
-        EXPECT_EQ(a.attention_descale_q_node, b.attention_descale_q_node) << "node " << i;
-        EXPECT_EQ(a.attention_descale_k_node, b.attention_descale_k_node) << "node " << i;
-        EXPECT_EQ(a.attention_descale_v_node, b.attention_descale_v_node) << "node " << i;
-        EXPECT_EQ(a.attention_descale_s_node, b.attention_descale_s_node) << "node " << i;
-        EXPECT_EQ(a.attention_scale_s_node, b.attention_scale_s_node) << "node " << i;
-        EXPECT_EQ(a.attention_scale_o_node, b.attention_scale_o_node) << "node " << i;
-        EXPECT_EQ(a.attention_amax_s_node, b.attention_amax_s_node) << "node " << i;
-        EXPECT_EQ(a.attention_amax_o_node, b.attention_amax_o_node) << "node " << i;
+        for (size_t field = 0; field < kExprNodeReferenceFields.size(); ++field) {
+            EXPECT_EQ(a.*kExprNodeReferenceFields[field], b.*kExprNodeReferenceFields[field])
+                << "node " << i << " " << kExprNodeReferenceFieldNames[field];
+        }
         EXPECT_EQ(a.cuda_kernel_input_nodes, b.cuda_kernel_input_nodes) << "node " << i;
     }
 
@@ -1087,16 +1070,16 @@ TEST(ExpressionPersistentDagInvariant, AttentionBuilderPreservesRepeatedOperandI
 
     const ExprNode& semantics = ExpressionInternalAccess::rootSemantics(attention);
     EXPECT_EQ(semantics.op, ExprOp::ATTENTION);
-    EXPECT_TRUE(semantics.attention_use_bias);
-    EXPECT_EQ(semantics.attention_q_layout, AttentionTensorLayout::BSHD);
-    EXPECT_EQ(semantics.attention_k_layout, AttentionTensorLayout::BSHD);
-    EXPECT_EQ(semantics.attention_v_layout, AttentionTensorLayout::BSHD);
-    EXPECT_EQ(semantics.attention_o_layout, AttentionTensorLayout::BSHD);
-    EXPECT_EQ(semantics.attention_mask_kind, AttentionMaskKind::CausalTopLeft);
-    EXPECT_EQ(semantics.attention_diagonal_left_bound, 17);
-    EXPECT_TRUE(semantics.attention_has_scale);
-    EXPECT_FLOAT_EQ(semantics.attention_scale, 0.125f);
-    EXPECT_TRUE(semantics.attention_use_alibi_mask);
+    EXPECT_TRUE(semantics.attention->use_bias);
+    EXPECT_EQ(semantics.attention->q_layout, AttentionTensorLayout::BSHD);
+    EXPECT_EQ(semantics.attention->k_layout, AttentionTensorLayout::BSHD);
+    EXPECT_EQ(semantics.attention->v_layout, AttentionTensorLayout::BSHD);
+    EXPECT_EQ(semantics.attention->o_layout, AttentionTensorLayout::BSHD);
+    EXPECT_EQ(semantics.attention->mask_kind, AttentionMaskKind::CausalTopLeft);
+    EXPECT_EQ(semantics.attention->diagonal_left_bound, 17);
+    EXPECT_TRUE(semantics.attention->has_scale);
+    EXPECT_FLOAT_EQ(semantics.attention->scale, 0.125f);
+    EXPECT_TRUE(semantics.attention->use_alibi_mask);
     EXPECT_EQ(semantics.compute_dtype, std::optional<DataType>(DataType::FP32));
     EXPECT_EQ(semantics.output_dtype, std::optional<DataType>(DataType::FP16));
     EXPECT_EQ(semantics.lhs, UINT32_MAX);
@@ -1111,15 +1094,15 @@ TEST(ExpressionPersistentDagInvariant, AttentionBuilderPreservesRepeatedOperandI
     EXPECT_EQ(physical.lhs, physical.rhs);
     EXPECT_EQ(physical.lhs, physical.aux);
     EXPECT_EQ(physical.lhs, physical.alpha_node);
-    EXPECT_EQ(physical.attention_q_layout, semantics.attention_q_layout);
-    EXPECT_EQ(physical.attention_k_layout, semantics.attention_k_layout);
-    EXPECT_EQ(physical.attention_v_layout, semantics.attention_v_layout);
-    EXPECT_EQ(physical.attention_o_layout, semantics.attention_o_layout);
-    EXPECT_EQ(physical.attention_mask_kind, semantics.attention_mask_kind);
-    EXPECT_EQ(physical.attention_diagonal_left_bound, semantics.attention_diagonal_left_bound);
-    EXPECT_EQ(physical.attention_has_scale, semantics.attention_has_scale);
-    EXPECT_FLOAT_EQ(physical.attention_scale, semantics.attention_scale);
-    EXPECT_EQ(physical.attention_use_alibi_mask, semantics.attention_use_alibi_mask);
+    EXPECT_EQ(physical.attention->q_layout, semantics.attention->q_layout);
+    EXPECT_EQ(physical.attention->k_layout, semantics.attention->k_layout);
+    EXPECT_EQ(physical.attention->v_layout, semantics.attention->v_layout);
+    EXPECT_EQ(physical.attention->o_layout, semantics.attention->o_layout);
+    EXPECT_EQ(physical.attention->mask_kind, semantics.attention->mask_kind);
+    EXPECT_EQ(physical.attention->diagonal_left_bound, semantics.attention->diagonal_left_bound);
+    EXPECT_EQ(physical.attention->has_scale, semantics.attention->has_scale);
+    EXPECT_FLOAT_EQ(physical.attention->scale, semantics.attention->scale);
+    EXPECT_EQ(physical.attention->use_alibi_mask, semantics.attention->use_alibi_mask);
     EXPECT_EQ(physical.compute_dtype, semantics.compute_dtype);
     EXPECT_EQ(physical.output_dtype, semantics.output_dtype);
 }
@@ -1149,28 +1132,33 @@ TEST(ExpressionPersistentDagInvariant, AttentionMetadataDependenciesPreserveAuth
 
         const PhysicalOutputs outputs = Expression::outputs({{"y", attention}}).physicalOutputs();
         const ExprNode& physical = outputs.expr->nodes.at(outputs.outputs.front().node_idx);
-        EXPECT_TRUE(physical.attention_use_padding_mask);
+        EXPECT_TRUE(physical.attention->use_padding_mask);
         ASSERT_NE(physical.attention_seq_len_q_node, UINT32_MAX);
         EXPECT_EQ(physical.attention_seq_len_q_node, physical.attention_seq_len_kv_node);
     }
 
     {
-        AttentionOptions options;
-        options.q_layout = AttentionTensorLayout::BSHD;
-        options.k_layout = AttentionTensorLayout::BSHD;
-        options.v_layout = AttentionTensorLayout::BSHD;
-        options.o_layout = AttentionTensorLayout::BSHD;
-        options.ragged_query_max_sequence_length = 819;
-        options.ragged_kv_max_sequence_length = 819;
-        const Expression attention = Expression::scaledDotProductAttentionRagged(q, k, v, shared, shared, options);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionRaggedOffsetQ);
-        expect_shared_dependency(attention, LogicalDependencyKind::AttentionRaggedOffsetKv);
+        // Ragged self attention: q, k and v on one partition, whose offsets both sides reference.
+        const Expression offsets = Expression::input("shared_offsets", DataType::UINT32, DataType::UINT32);
+        const RaggedTensorDescriptor descriptor(DataType::FP32, {2, 4}, 3, 3 * 819, 819, DataType::UINT32);
+        const RaggedExpression raggedQ(q, offsets, descriptor);
+        const RaggedExpression raggedK = raggedQ.withValues(k, descriptor);
+        const RaggedExpression raggedV = raggedQ.withValues(v, descriptor);
+        const RaggedExpression ragged = RaggedExpression::scaledDotProductAttention(raggedQ, raggedK, raggedV);
+        // The attention node under the output's extent marker.
+        const Expression attention = ExpressionInternalAccess::lhsDependency(ragged.getValues()).value();
+        ASSERT_EQ(ExpressionInternalAccess::rootOp(attention), ExprOp::ATTENTION);
+        for (const LogicalDependencyKind kind : {LogicalDependencyKind::AttentionRaggedOffsetQ, LogicalDependencyKind::AttentionRaggedOffsetKv}) {
+            const std::optional<Expression> dependency = ExpressionInternalAccess::logicalDependency(attention, kind);
+            ASSERT_TRUE(dependency.has_value());
+            EXPECT_TRUE(dependency->isSameLogicalNode(offsets));
+        }
 
         const PhysicalOutputs outputs = Expression::outputs({{"y", attention}}).physicalOutputs();
         const ExprNode& physical = outputs.expr->nodes.at(outputs.outputs.front().node_idx);
-        EXPECT_TRUE(physical.attention_use_ragged_offsets);
-        EXPECT_EQ(physical.attention_ragged_query_max_sequence_length, 819u);
-        EXPECT_EQ(physical.attention_ragged_kv_max_sequence_length, 819u);
+        EXPECT_TRUE(physical.attention->use_ragged_offsets);
+        EXPECT_EQ(physical.attention->ragged_query_max_sequence_length, 819u);
+        EXPECT_EQ(physical.attention->ragged_kv_max_sequence_length, 819u);
         ASSERT_NE(physical.attention_ragged_offset_q_node, UINT32_MAX);
         EXPECT_EQ(physical.attention_ragged_offset_q_node, physical.attention_ragged_offset_kv_node);
     }
@@ -1186,8 +1174,8 @@ TEST(ExpressionPersistentDagInvariant, AttentionMetadataDependenciesPreserveAuth
 
         const PhysicalOutputs outputs = Expression::outputs({{"y", attention}}).physicalOutputs();
         const ExprNode& physical = outputs.expr->nodes.at(outputs.outputs.front().node_idx);
-        EXPECT_TRUE(physical.attention_use_padding_mask);
-        EXPECT_TRUE(physical.attention_use_paged_kv_cache);
+        EXPECT_TRUE(physical.attention->use_padding_mask);
+        EXPECT_TRUE(physical.attention->use_paged_kv_cache);
         ASSERT_NE(physical.attention_page_table_k_node, UINT32_MAX);
         EXPECT_EQ(physical.attention_page_table_k_node, physical.attention_page_table_v_node);
     }
@@ -1201,7 +1189,7 @@ TEST(ExpressionPersistentDagInvariant, AttentionMetadataDependenciesPreserveAuth
 
         const PhysicalOutputs outputs = Expression::outputs({{"y", attention}}).physicalOutputs();
         const ExprNode& physical = outputs.expr->nodes.at(outputs.outputs.front().node_idx);
-        EXPECT_FLOAT_EQ(physical.attention_dropout_probability, 0.25f);
+        EXPECT_FLOAT_EQ(physical.attention->dropout_probability, 0.25f);
         ASSERT_NE(physical.attention_dropout_seed_node, UINT32_MAX);
         EXPECT_EQ(physical.attention_dropout_seed_node, physical.attention_dropout_offset_node);
     }
@@ -1221,7 +1209,7 @@ TEST(ExpressionPersistentDagInvariant, AttentionMetadataDependenciesPreserveAuth
 
         const PhysicalOutputs outputs = Expression::outputs({{"y", attention}}).physicalOutputs();
         const ExprNode& physical = outputs.expr->nodes.at(outputs.outputs.front().node_idx);
-        EXPECT_TRUE(physical.attention_use_fp8_forward_scaling);
+        EXPECT_TRUE(physical.attention->use_fp8_forward_scaling);
         const uint32_t shared_node = physical.attention_descale_q_node;
         ASSERT_NE(shared_node, UINT32_MAX);
         EXPECT_EQ(shared_node, physical.attention_descale_k_node);
@@ -1485,66 +1473,6 @@ TEST(ExpressionPersistentDagInvariant, RepeatedForwardValueRequestsWithinOneVjpR
     EXPECT_EQ(countInputNodesNamed(backward.outputs, requirement.backward_input_name), 1u);
 }
 
-// PERSISTENT-DAG / SAVED-FORWARD INVARIANT:
-// A training MATMUL+GELU producer may legitimately expose two different retained
-// artifacts: its post-GELU NodeOutput and its backend preactivation auxiliary.
-// Fan-out must not multiply either requirement, and the two kinds must not be
-// incorrectly collapsed merely because they belong to the same forward node.
-TEST(ExpressionPersistentDagInvariant, FusedGeluFanoutRetainsEachForwardRequirementKindOnce) {
-    const Expression projection = fp32Projection();
-    const Expression y = projection.sin() + projection.cos();
-
-    PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
-    resolveOutputsDTypesInPlace(forward, {DataType::FP32, DataType::FP32});
-    ASSERT_TRUE(forward.expr);
-    const uint32_t projection_node = findSingleNodeOfKind(forward, ExprOp::MATMUL);
-    ASSERT_NE(projection_node, UINT32_MAX);
-    ExprNode& fused_projection = forward.expr->nodes.at(projection_node);
-    fused_projection.matmul_epilogue = MatmulEpilogue::Gelu;
-    fused_projection.matmul_forward_epilogue_aux = true;
-
-    const BackwardBuildResult backward = buildBackwardOutputsWithForwardValueRequirements(
-        forward,
-        {"x", "w"},
-        std::unordered_map<std::string, std::string>{{"y", "dy"}},
-        std::unordered_map<std::string, DataType>{{"y", DataType::FP32}},
-        std::unordered_map<std::string, std::vector<uint64_t>>{
-            {"x", {2, 3}},
-            {"w", {3, 4}},
-        });
-
-    expectUniqueForwardValueRequirementIdentities(backward);
-    ASSERT_EQ(backward.forward_value_requirements.size(), 2u)
-        << "One fused producer may require NodeOutput and MatmulEpilogueAux, but fan-out must not duplicate either kind.";
-    EXPECT_EQ(countForwardValueRequirements(backward, projection_node, ForwardValueRequirementKind::NodeOutput), 1u);
-    EXPECT_EQ(countForwardValueRequirements(backward, projection_node, ForwardValueRequirementKind::MatmulEpilogueAux), 1u);
-
-    const auto node_output_it = std::find_if(
-        backward.forward_value_requirements.begin(),
-        backward.forward_value_requirements.end(),
-        [&](const ForwardValueRequirement& requirement) {
-            return requirement.forward_node_index == projection_node &&
-                   requirement.kind == ForwardValueRequirementKind::NodeOutput;
-        });
-    const auto aux_it = std::find_if(
-        backward.forward_value_requirements.begin(),
-        backward.forward_value_requirements.end(),
-        [&](const ForwardValueRequirement& requirement) {
-            return requirement.forward_node_index == projection_node &&
-                   requirement.kind == ForwardValueRequirementKind::MatmulEpilogueAux;
-        });
-    ASSERT_NE(node_output_it, backward.forward_value_requirements.end());
-    ASSERT_NE(aux_it, backward.forward_value_requirements.end());
-    EXPECT_NE(node_output_it->backward_input_name, aux_it->backward_input_name)
-        << "Different retained artifact kinds for one producer require distinct backward bindings.";
-    EXPECT_EQ(countInputNodesNamed(backward.outputs, node_output_it->backward_input_name), 1u);
-    EXPECT_EQ(countInputNodesNamed(backward.outputs, aux_it->backward_input_name), 1u);
-#ifdef THOR_DEBUG
-    EXPECT_EQ(countNodesWithProvenance(backward.outputs, ExprOp::MATMUL, ExpressionExecutionProvenance::Forward), 0u)
-        << "GELU backward must consume the retained producer artifacts rather than replaying the forward MATMUL.";
-#endif
-}
-
 // PERSISTENT-DAG / AUTODIFF BINDING INVARIANT:
 // External tensor identity is a runtime binding contract, not executing-producer
 // identity. Separately authored INPUT nodes may therefore remain distinct nodes
@@ -1697,17 +1625,15 @@ TEST(ExpressionPersistentDagInvariant, ForwardTopologyAlreadyContainsOneSharedPr
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32, DataType::FP32});
 
     ASSERT_EQ(countLinearBoundaryNodes(outputs), 1u);
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
     EXPECT_EQ(countStagesOfKind(stages, PhysicalExecutionStage::Kind::Matmul), 1u)
         << "One shared physical producer should naturally require one MATMUL runtime stage.";
 }
 
 // PERSISTENT-DAG INVARIANT:
-// Distinct physical terminal roots retain distinct runtime value identities even
-// when their fused-region structure is identical. Dependency-overlap grouping is
-// independent of value identity, so the two outputs may still execute in one fused
-// stage as long as that stage exposes both authored values separately.
-TEST(ExpressionPersistentDagInvariant, FusedRegionDistinctTerminalRootsUseDistinctRuntimeValues) {
+// Two independently authored terminal roots with identical fused-region structure
+// are one runtime value: one stage writes it once, and both names read it.
+TEST(ExpressionPersistentDagInvariant, FusedRegionIdenticalTerminalRootsUseOneRuntimeValue) {
     const Expression x = Expression::input("terminal_x", DataType::FP32, DataType::FP32);
     const Expression a = x.sin().exp();
     const Expression b = x.sin().exp();
@@ -1720,25 +1646,21 @@ TEST(ExpressionPersistentDagInvariant, FusedRegionDistinctTerminalRootsUseDistin
     EXPECT_EQ(countNodesOfKind(physical, ExprOp::SIN), 2u);
     EXPECT_EQ(countNodesOfKind(physical, ExprOp::EXP), 2u);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const std::optional<uint32_t> a_value = finalValueIdNamed(plan.final_outputs, "a");
     const std::optional<uint32_t> b_value = finalValueIdNamed(plan.final_outputs, "b");
     ASSERT_TRUE(a_value.has_value());
     ASSERT_TRUE(b_value.has_value());
-    EXPECT_NE(*a_value, *b_value)
-        << "Distinct terminal physical roots must not alias through structural fused-region equality.";
+    EXPECT_EQ(*a_value, *b_value) << "Identical terminal roots are one runtime value.";
 
-    ASSERT_EQ(countStagesOfKind(plan.stages, PhysicalExecutionStage::Kind::FusedKernel), 1u)
-        << "Dependency-overlap grouping should remain available independently of runtime value identity.";
+    ASSERT_EQ(countStagesOfKind(plan.stages, PhysicalExecutionStage::Kind::FusedKernel), 1u);
     EXPECT_EQ(countStageOutputsWithValueId(plan.stages, *a_value), 1u);
-    EXPECT_EQ(countStageOutputsWithValueId(plan.stages, *b_value), 1u);
 
     const auto fused_stage_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
         return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
     });
     ASSERT_NE(fused_stage_it, plan.stages.end());
-    EXPECT_EQ(fused_stage_it->outputs.size(), 2u)
-        << "One execution group may carry both structurally equal authored terminal values.";
+    EXPECT_EQ(fused_stage_it->outputs.size(), 1u) << "The value is written once.";
 }
 
 // PERSISTENT-DAG INVARIANT:
@@ -1755,7 +1677,7 @@ TEST(ExpressionPersistentDagInvariant, SameTerminalFusedRootReusesOneRuntimeValu
     ASSERT_EQ(physical.outputs.size(), 2u);
     ASSERT_EQ(physical.outputs[0].node_idx, physical.outputs[1].node_idx);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const std::optional<uint32_t> a_value = finalValueIdNamed(plan.final_outputs, "a");
     const std::optional<uint32_t> b_value = finalValueIdNamed(plan.final_outputs, "b");
     ASSERT_TRUE(a_value.has_value());
@@ -1766,10 +1688,10 @@ TEST(ExpressionPersistentDagInvariant, SameTerminalFusedRootReusesOneRuntimeValu
 }
 
 // PERSISTENT-DAG INVARIANT:
-// Pending terminal scheduling uses physical root identity. A consumer of the exact
-// pending root must materialize and consume that pending value, while a different
-// physical root with identical structure must receive and consume a different value.
-TEST(ExpressionPersistentDagInvariant, PendingTerminalLookupUsesPhysicalRootIdentity) {
+// A consumer of the pending terminal root consumes that pending value, and so does a
+// consumer of an independently authored root with identical structure: they are one
+// value, written once.
+TEST(ExpressionPersistentDagInvariant, PendingTerminalLookupUsesStructuralValueIdentity) {
     {
         const Expression x = Expression::input("pending_same_x", DataType::FP32, DataType::FP32);
         const Expression pending = x.sin().exp();
@@ -1777,7 +1699,7 @@ TEST(ExpressionPersistentDagInvariant, PendingTerminalLookupUsesPhysicalRootIden
 
         PhysicalOutputs physical = Expression::outputs({{"pending", pending}, {"consumer", consumer}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::FP32});
-        detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+        detail::EquationCompilerPlanForTests plan = planForTest(physical);
 
         const std::optional<uint32_t> pending_value = finalValueIdNamed(plan.final_outputs, "pending");
         ASSERT_TRUE(pending_value.has_value());
@@ -1803,7 +1725,7 @@ TEST(ExpressionPersistentDagInvariant, PendingTerminalLookupUsesPhysicalRootIden
         ASSERT_EQ(physical.outputs.size(), 2u);
         EXPECT_EQ(countNodesOfKind(physical, ExprOp::EXP), 2u);
 
-        detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+        detail::EquationCompilerPlanForTests plan = planForTest(physical);
         const std::optional<uint32_t> pending_value = finalValueIdNamed(plan.final_outputs, "pending");
         ASSERT_TRUE(pending_value.has_value());
         const auto reduction_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
@@ -1811,19 +1733,17 @@ TEST(ExpressionPersistentDagInvariant, PendingTerminalLookupUsesPhysicalRootIden
         });
         ASSERT_NE(reduction_it, plan.stages.end());
         ASSERT_EQ(reduction_it->input_value_ids.size(), 1u);
-        const uint32_t distinct_value = reduction_it->input_value_ids[0];
-        EXPECT_NE(distinct_value, *pending_value)
-            << "A structurally equal but different pending root must not alias the already-pending terminal value.";
+        EXPECT_EQ(reduction_it->input_value_ids[0], *pending_value)
+            << "A structurally identical root is the pending value, not a second copy of it.";
         EXPECT_EQ(countStageOutputsWithValueId(plan.stages, *pending_value), 1u);
-        EXPECT_EQ(countStageOutputsWithValueId(plan.stages, distinct_value), 1u);
     }
 }
 
 // PERSISTENT-DAG INVARIANT:
-// Independently authored nonterminal fused roots retain distinct runtime value
-// identities even when their region structure is identical. Each downstream stage
-// boundary must consume the runtime value produced for its own physical input root.
-TEST(ExpressionPersistentDagInvariant, FusedRegionDistinctIntermediateRootsUseDistinctRuntimeValues) {
+// Independently authored nonterminal fused roots with identical region structure are
+// one runtime value: written once, read by each downstream stage boundary. The
+// boundaries themselves differ (reduction axes), so they stay two stages.
+TEST(ExpressionPersistentDagInvariant, FusedRegionIdenticalIntermediateRootsUseOneRuntimeValue) {
     const Expression x = Expression::input("intermediate_x", DataType::FP32, DataType::FP32);
     const Expression producer_a = x.sin().exp();
     const Expression producer_b = x.sin().exp();
@@ -1837,7 +1757,7 @@ TEST(ExpressionPersistentDagInvariant, FusedRegionDistinctIntermediateRootsUseDi
     EXPECT_EQ(countNodesOfKind(physical, ExprOp::EXP), 2u);
     EXPECT_EQ(countNodesOfKind(physical, ExprOp::REDUCE_SUM), 2u);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     ASSERT_EQ(countStagesOfKind(plan.stages, PhysicalExecutionStage::Kind::Reduction), 2u)
         << "The different reduction axes keep the downstream stage-boundary roots distinct.";
 
@@ -1852,10 +1772,8 @@ TEST(ExpressionPersistentDagInvariant, FusedRegionDistinctIntermediateRootsUseDi
     ASSERT_EQ(reductions[1]->input_value_ids.size(), 1u);
     const uint32_t producer_a_value = reductions[0]->input_value_ids[0];
     const uint32_t producer_b_value = reductions[1]->input_value_ids[0];
-    EXPECT_NE(producer_a_value, producer_b_value)
-        << "Distinct intermediate physical roots must retain distinct runtime value identities.";
-    EXPECT_EQ(countStageOutputsWithValueId(plan.stages, producer_a_value), 1u);
-    EXPECT_EQ(countStageOutputsWithValueId(plan.stages, producer_b_value), 1u);
+    EXPECT_EQ(producer_a_value, producer_b_value) << "Identical intermediate roots are one runtime value.";
+    EXPECT_EQ(countStageOutputsWithValueId(plan.stages, producer_a_value), 1u) << "It is written once.";
 
     const std::optional<uint32_t> a_value = finalValueIdNamed(plan.final_outputs, "a");
     const std::optional<uint32_t> b_value = finalValueIdNamed(plan.final_outputs, "b");
@@ -1880,7 +1798,7 @@ TEST(ExpressionPersistentDagInvariant, DistinctTerminalRegionsCanShareOneFusedSt
     ASSERT_EQ(physical.outputs.size(), 2u);
     EXPECT_NE(physical.outputs[0].node_idx, physical.outputs[1].node_idx);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const std::optional<uint32_t> a_value = finalValueIdNamed(plan.final_outputs, "a");
     const std::optional<uint32_t> b_value = finalValueIdNamed(plan.final_outputs, "b");
     ASSERT_TRUE(a_value.has_value());
@@ -1921,7 +1839,7 @@ TEST(ExpressionPersistentDagInvariant, StageLocalCsePreservesDistinctRuntimeValu
     EXPECT_EQ(countNodesOfKind(physical, ExprOp::SIN), 2u)
         << "Lowering must preserve the two independently authored internal SIN nodes.";
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const std::optional<uint32_t> a_value = finalValueIdNamed(plan.final_outputs, "a");
     const std::optional<uint32_t> b_value = finalValueIdNamed(plan.final_outputs, "b");
     ASSERT_TRUE(a_value.has_value());
@@ -1984,7 +1902,7 @@ TEST(ExpressionPersistentDagInvariant, LogicalFlopsCountAuthoredOperationsBefore
     ASSERT_TRUE(physical.expr);
     ASSERT_EQ(countNodesOfKind(physical, ExprOp::SIN), 2u);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const auto fused_stage_it =
         std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
             return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
@@ -2025,7 +1943,7 @@ TEST(ExpressionPersistentDagInvariant, LogicalFlopsDoNotDoubleCountSharedAuthore
     ASSERT_TRUE(physical.expr);
     ASSERT_EQ(countNodesOfKind(physical, ExprOp::SIN), 1u);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const auto fused_stage_it =
         std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
             return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
@@ -2058,7 +1976,7 @@ TEST(ExpressionPersistentDagInvariant, LogicalBytesCountAuthoredOperationsBefore
 
     PhysicalOutputs physical = Expression::outputs({{"a", a}, {"b", b}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const auto fused_stage_it =
         std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
             return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
@@ -2093,7 +2011,7 @@ TEST(ExpressionPersistentDagInvariant, LogicalBytesDoNotDoubleCountSharedAuthore
 
     PhysicalOutputs physical = Expression::outputs({{"a", a}, {"b", b}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const auto fused_stage_it =
         std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
             return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
@@ -2114,7 +2032,7 @@ TEST(ExpressionPersistentDagInvariant, PureStructuralViewAddsNoLogicalBytes) {
 
     PhysicalOutputs physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const auto fused_stage_it =
         std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
             return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
@@ -2137,7 +2055,7 @@ TEST(ExpressionPersistentDagInvariant, ExplicitBroadcastAliasMatchesImplicitBroa
 
         PhysicalOutputs physical = Expression::outputs({{"y", y}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::FP32});
-        detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+        detail::EquationCompilerPlanForTests plan = planForTest(physical);
         const auto fused_stage_it =
             std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
                 return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
@@ -2171,7 +2089,7 @@ TEST(ExpressionPersistentDagInvariant, LogicalBytesScaleWithTensorStorageDType) 
         const Expression y = x.sin() + x.cos();
         PhysicalOutputs physical = Expression::outputs({{"y", y}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {dtype});
-        detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+        detail::EquationCompilerPlanForTests plan = planForTest(physical);
         const auto fused_stage_it =
             std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
                 return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
@@ -2196,7 +2114,7 @@ TEST(ExpressionPersistentDagInvariant, ReductionLogicalBytesAreInputReadPlusResu
     PhysicalOutputs physical = Expression::outputs({{"y", x.reduce_sum({1}, {}, DataType::FP32)}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32});
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const auto stage_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
         return stage.kind == PhysicalExecutionStage::Kind::Reduction;
     });
@@ -2220,7 +2138,7 @@ TEST(ExpressionPersistentDagInvariant, MatmulLogicalBytesCountOperandsAndDeclare
             .physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::FP32});
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const auto stage_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
         return stage.kind == PhysicalExecutionStage::Kind::Matmul;
     });
@@ -2245,7 +2163,7 @@ TEST(ExpressionPersistentDagInvariant, ComputeHeavyMatmulHasHigherLogicalArithme
             .physicalOutputs();
     resolveOutputsDTypesInPlace(matmul_physical, {DataType::FP32, DataType::FP32});
 
-    detail::EquationCompilerPlanForTests matmul_plan = detail::planEquationCompilerForTests(matmul_physical);
+    detail::EquationCompilerPlanForTests matmul_plan = planForTest(matmul_physical);
     const auto matmul_stage_it =
         std::find_if(matmul_plan.stages.begin(), matmul_plan.stages.end(), [](const PhysicalExecutionStage& stage) {
             return stage.kind == PhysicalExecutionStage::Kind::Matmul;
@@ -2260,7 +2178,7 @@ TEST(ExpressionPersistentDagInvariant, ComputeHeavyMatmulHasHigherLogicalArithme
     const Expression x = Expression::input("intensity_pointwise_x", DataType::FP32, DataType::FP32);
     PhysicalOutputs pointwise_physical = Expression::outputs({{"y", x + x}}).physicalOutputs();
     resolveOutputsDTypesInPlace(pointwise_physical, {DataType::FP32});
-    detail::EquationCompilerPlanForTests pointwise_plan = detail::planEquationCompilerForTests(pointwise_physical);
+    detail::EquationCompilerPlanForTests pointwise_plan = planForTest(pointwise_physical);
     const auto pointwise_stage_it =
         std::find_if(pointwise_plan.stages.begin(), pointwise_plan.stages.end(), [](const PhysicalExecutionStage& stage) {
             return stage.kind == PhysicalExecutionStage::Kind::FusedKernel;
@@ -2309,7 +2227,7 @@ TEST(ExpressionPersistentDagInvariant, DenseRmsNormExcludesWorkspaceAndRetainedB
             .physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::FP32});
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const auto stage_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
         return stage.kind == PhysicalExecutionStage::Kind::RmsNorm;
     });
@@ -2406,7 +2324,7 @@ TEST(ExpressionPersistentDagInvariant, StageLocalCseRespectsReshapeDimensions) {
     ASSERT_EQ(authored_reshape_dims.size(), 2u);
     EXPECT_NE(authored_reshape_dims[0], authored_reshape_dims[1]);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const std::optional<uint32_t> a_value = finalValueIdNamed(plan.final_outputs, "a");
     const std::optional<uint32_t> b_value = finalValueIdNamed(plan.final_outputs, "b");
     ASSERT_TRUE(a_value.has_value());
@@ -2491,7 +2409,7 @@ TEST(ExpressionPersistentDagInvariant, StageLocalCseRespectsStridedViewBackwardS
     ASSERT_EQ(authored_source_dims.size(), 2u);
     EXPECT_NE(authored_source_dims[0], authored_source_dims[1]);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const std::optional<uint32_t> a_value = finalValueIdNamed(plan.final_outputs, "a");
     const std::optional<uint32_t> b_value = finalValueIdNamed(plan.final_outputs, "b");
     ASSERT_TRUE(a_value.has_value());
@@ -2552,19 +2470,19 @@ TEST(ExpressionPersistentDagInvariant, StageLocalCseRespectsStridedViewBackwardS
 }
 
 // PERSISTENT-DAG INVARIANT:
-// Independently authored stage-boundary operations retain distinct runtime values
-// even when op, inputs, dtype annotations, and all operation attributes are
-// structurally identical. Structural signatures may still drive implementation
-// caching or execution grouping, but physical node identity is authoritative for
-// runtime value identity.
-TEST(ExpressionPersistentDagInvariant, StageBoundaryDistinctAuthoredRootsUseDistinctRuntimeValues) {
+// Independently authored stage-boundary operations that are structurally identical
+// (op, inputs, dtype annotations and every operation attribute) are one runtime
+// value, computed by one stage. Owner (2026-12-18): Thor runs identical work once;
+// physical node identity is not runtime value identity (the planner's
+// mergeIdenticalPlanValues).
+TEST(ExpressionPersistentDagInvariant, StageBoundaryIdenticalAuthoredRootsRunOnce) {
     {
         SCOPED_TRACE("MATMUL stage boundary");
         const Expression x = Expression::input("matmul_x", DataType::FP32, DataType::FP32);
         const Expression w = Expression::input("matmul_w", DataType::FP32, DataType::FP32);
         const Expression a = Expression::matmul(x, w, false, false, DataType::FP32, DataType::FP32);
         const Expression b = Expression::matmul(x, w, false, false, DataType::FP32, DataType::FP32);
-        expectDistinctStageBoundaryRootsUseDistinctRuntimeValues(
+        expectIdenticalStageBoundaryRootsRunOnce(
             observePlannerIdentity(a, b, {DataType::FP32, DataType::FP32}),
             ExprOp::MATMUL,
             PhysicalExecutionStage::Kind::Matmul);
@@ -2575,7 +2493,7 @@ TEST(ExpressionPersistentDagInvariant, StageBoundaryDistinctAuthoredRootsUseDist
         const Expression x = Expression::input("reduce_x", DataType::FP32, DataType::FP32);
         const Expression a = x.reduce_sum({1}, {}, DataType::FP32);
         const Expression b = x.reduce_sum({1}, {}, DataType::FP32);
-        expectDistinctStageBoundaryRootsUseDistinctRuntimeValues(
+        expectIdenticalStageBoundaryRootsRunOnce(
             observePlannerIdentity(a, b, {DataType::FP32}),
             ExprOp::REDUCE_SUM,
             PhysicalExecutionStage::Kind::Reduction);
@@ -2586,7 +2504,7 @@ TEST(ExpressionPersistentDagInvariant, StageBoundaryDistinctAuthoredRootsUseDist
         const Expression x = Expression::input("softmax_x", DataType::FP32, DataType::FP32);
         const Expression a = x.softmax();
         const Expression b = x.softmax();
-        expectDistinctStageBoundaryRootsUseDistinctRuntimeValues(
+        expectIdenticalStageBoundaryRootsRunOnce(
             observePlannerIdentity(a, b, {DataType::FP32}),
             ExprOp::SOFTMAX,
             PhysicalExecutionStage::Kind::Softmax);
@@ -2598,11 +2516,23 @@ TEST(ExpressionPersistentDagInvariant, StageBoundaryDistinctAuthoredRootsUseDist
         const Expression scale = Expression::input("rms_scale", DataType::FP32, DataType::FP32);
         const Expression a = Expression::rmsNorm(x, scale, 4, 1.0e-5, DataType::FP32, DataType::FP32);
         const Expression b = Expression::rmsNorm(x, scale, 4, 1.0e-5, DataType::FP32, DataType::FP32);
-        expectDistinctStageBoundaryRootsUseDistinctRuntimeValues(
+        expectIdenticalStageBoundaryRootsRunOnce(
             observePlannerIdentity(a, b, {DataType::FP32, DataType::FP32}),
             ExprOp::RMSNORM,
             PhysicalExecutionStage::Kind::RmsNorm);
     }
+}
+
+// PERSISTENT-DAG INVARIANT:
+// Structural identity runs through fused operands: two reductions of x * 2, each
+// authored with its own x * 2, are one reduction of one value.
+TEST(ExpressionPersistentDagInvariant, IdenticalStageBoundaryWorkOverIdenticalFusedOperandsRunsOnce) {
+    const Expression x = Expression::input("prologue_x", DataType::FP32, DataType::FP32);
+    const Expression a = (x * Expression::constantScalar(2.0)).reduce_sum({1}, {}, DataType::FP32);
+    const Expression b = (x * Expression::constantScalar(2.0)).reduce_sum({1}, {}, DataType::FP32);
+    const PlannerIdentityObservation observation = observePlannerIdentity(a, b, {DataType::FP32});
+    EXPECT_EQ(countNodesOfKind(observation.physical, ExprOp::MUL), 2u);
+    expectIdenticalStageBoundaryRootsRunOnce(observation, ExprOp::REDUCE_SUM, PhysicalExecutionStage::Kind::Reduction);
 }
 
 // PERSISTENT-DAG INVARIANT:
@@ -2737,7 +2667,7 @@ TEST(ExpressionPersistentDagInvariant, CustomCudaApplicationIdentityAndAbiOrderA
     EXPECT_EQ(physical_first0.cuda_kernel_input_nodes, physical_second0.cuda_kernel_input_nodes);
 
     resolveOutputsDTypesInPlace(lowered, {DataType::FP32, DataType::FP32});
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(lowered);
+    detail::EquationCompilerPlanForTests plan = planForTest(lowered);
     const std::vector<PhysicalExecutionStage>& stages = plan.stages;
     const std::vector<CompiledStageOutput>& final_outputs = plan.final_outputs;
     EXPECT_EQ(countStagesOfKind(stages, PhysicalExecutionStage::Kind::CudaKernel), 2u)
@@ -2776,7 +2706,7 @@ TEST(ExpressionPersistentDagInvariant, CustomCudaMultiOutputApplicationUsesDisti
     EXPECT_EQ(first.cuda_kernel_spec_index, second.cuda_kernel_spec_index);
     EXPECT_NE(first.cuda_kernel_output_index, second.cuda_kernel_output_index);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const std::vector<PhysicalExecutionStage>& stages = plan.stages;
     const std::vector<CompiledStageOutput>& final_outputs = plan.final_outputs;
     ASSERT_EQ(countStagesOfKind(stages, PhysicalExecutionStage::Kind::CudaKernel), 1u);
@@ -2812,7 +2742,7 @@ TEST(ExpressionPersistentDagInvariant, PairedScanOutputsUseDistinctRuntimeValues
     EXPECT_EQ(physical.expr->nodes.at(physical.outputs[0].node_idx).op, ExprOp::SCAN);
     EXPECT_EQ(physical.expr->nodes.at(physical.outputs[1].node_idx).op, ExprOp::SCAN);
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
     const std::vector<PhysicalExecutionStage>& stages = plan.stages;
     const std::vector<CompiledStageOutput>& final_outputs = plan.final_outputs;
     ASSERT_EQ(countStagesOfKind(stages, PhysicalExecutionStage::Kind::Scan), 1u);
@@ -2834,7 +2764,7 @@ TEST(ExpressionPersistentDagInvariant, PairedScanOutputsUseDistinctRuntimeValues
 // PERSISTENT-DAG INVARIANT:
 // Special EquationCompiler post-planning merges may reduce dispatch count without
 // redefining runtime value identity. RMSNorm backward dX/dScale are separate physical
-// outputs and keep separate value_ids even though mergeRmsNormBackwardStages combines
+// outputs and keep separate value_ids even though the planner's mergeRouteStages combines
 // their compatible routes into one backend stage.
 TEST(ExpressionPersistentDagInvariant, RmsNormBackwardMergePreservesDistinctRuntimeValues) {
     const Expression x = Expression::input("rms_bwd_x", DataType::FP32, DataType::FP32);
@@ -2843,7 +2773,7 @@ TEST(ExpressionPersistentDagInvariant, RmsNormBackwardMergePreservesDistinctRunt
 
     PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP32, DataType::FP32});
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"rms_bwd_x", "rms_bwd_scale"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -2854,7 +2784,7 @@ TEST(ExpressionPersistentDagInvariant, RmsNormBackwardMergePreservesDistinctRunt
         });
     resolveOutputsDTypesInPlace(backward, std::vector<DataType>(backward.expr->inputs.size(), DataType::FP32));
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(backward);
+    detail::EquationCompilerPlanForTests plan = planForTest(backward);
     ASSERT_EQ(countStagesOfKind(plan.stages, PhysicalExecutionStage::Kind::RmsNormBackward), 1u);
     const auto stage_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
         return stage.kind == PhysicalExecutionStage::Kind::RmsNormBackward;
@@ -2884,22 +2814,18 @@ TEST(ExpressionPersistentDagInvariant, RaggedAttentionBackwardPreservesSemanticM
     constexpr uint64_t max_sequence_length = 819;
     constexpr uint64_t packed_tokens = batch * max_sequence_length;
 
-    const Expression q = Expression::input("ragged_attn_q", DataType::BF16, DataType::FP32);
-    const Expression k = Expression::input("ragged_attn_k", DataType::BF16, DataType::FP32);
-    const Expression v = Expression::input("ragged_attn_v", DataType::BF16, DataType::FP32);
     const Expression offsets = Expression::input("ragged_attn_offsets", DataType::UINT32, DataType::UINT32);
+    const RaggedTensorDescriptor descriptor(
+        DataType::BF16, {2, 64}, batch, packed_tokens, max_sequence_length, DataType::UINT32);
+    const RaggedExpression q(Expression::input("ragged_attn_q", DataType::BF16, DataType::FP32), offsets, descriptor);
+    const RaggedExpression k = q.withValues(Expression::input("ragged_attn_k", DataType::BF16, DataType::FP32), descriptor);
+    const RaggedExpression v = q.withValues(Expression::input("ragged_attn_v", DataType::BF16, DataType::FP32), descriptor);
 
     AttentionOptions options;
-    options.q_layout = AttentionTensorLayout::BSHD;
-    options.k_layout = AttentionTensorLayout::BSHD;
-    options.v_layout = AttentionTensorLayout::BSHD;
-    options.o_layout = AttentionTensorLayout::BSHD;
     options.compute_dtype = DataType::FP32;
     options.output_dtype = DataType::BF16;
-    options.ragged_query_max_sequence_length = max_sequence_length;
-    options.ragged_kv_max_sequence_length = max_sequence_length;
 
-    const Expression y = Expression::scaledDotProductAttentionRagged(q, k, v, offsets, offsets, options);
+    const Expression y = RaggedExpression::scaledDotProductAttention(q, k, v, options).getValues();
     const PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
 
     const PhysicalOutputs backward = buildDeferredShapeBackwardOutputsTemplate(
@@ -2912,10 +2838,10 @@ TEST(ExpressionPersistentDagInvariant, RaggedAttentionBackwardPreservesSemanticM
             continue;
         }
         ++backward_route_count;
-        EXPECT_TRUE(node.attention_use_ragged_offsets);
-        EXPECT_EQ(node.attention_ragged_query_max_sequence_length, max_sequence_length);
-        EXPECT_EQ(node.attention_ragged_kv_max_sequence_length, max_sequence_length);
-        EXPECT_NE(node.attention_ragged_query_max_sequence_length, packed_tokens)
+        EXPECT_TRUE(node.attention->use_ragged_offsets);
+        EXPECT_EQ(node.attention->ragged_query_max_sequence_length, max_sequence_length);
+        EXPECT_EQ(node.attention->ragged_kv_max_sequence_length, max_sequence_length);
+        EXPECT_NE(node.attention->ragged_query_max_sequence_length, packed_tokens)
             << "Autodiff must not replace per-row S_max with packed T.";
     }
     EXPECT_EQ(backward_route_count, 3u);
@@ -2942,7 +2868,7 @@ TEST(ExpressionPersistentDagInvariant, AttentionBackwardMergePreservesDistinctRu
 
     PhysicalOutputs forward = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP32, DataType::FP32, DataType::FP32});
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"attn_bwd_q", "attn_bwd_k", "attn_bwd_v"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
@@ -2954,7 +2880,7 @@ TEST(ExpressionPersistentDagInvariant, AttentionBackwardMergePreservesDistinctRu
         });
     resolveOutputsDTypesInPlace(backward, std::vector<DataType>(backward.expr->inputs.size(), DataType::FP32));
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(backward);
+    detail::EquationCompilerPlanForTests plan = planForTest(backward);
     ASSERT_EQ(countStagesOfKind(plan.stages, PhysicalExecutionStage::Kind::AttentionBackward), 1u);
     const auto stage_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
         return stage.kind == PhysicalExecutionStage::Kind::AttentionBackward;
@@ -2999,7 +2925,7 @@ TEST(ExpressionPersistentDagInvariant, GroupedRopeMaterializationPreservesDistin
 
     PhysicalOutputs physical = Expression::outputs({{"y", y}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::FP32, DataType::FP32});
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
+    detail::EquationCompilerPlanForTests plan = planForTest(physical);
 
     ASSERT_EQ(countStagesOfKind(plan.stages, PhysicalExecutionStage::Kind::Attention), 1u);
     const auto grouped_rope_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
@@ -3030,55 +2956,42 @@ TEST(ExpressionPersistentDagInvariant, GroupedRopeMaterializationPreservesDistin
                 attention_it->input_value_ids[1] == grouped_rope_it->outputs[1].value_id);
 }
 
-// PERSISTENT-DAG INVARIANT:
-// A cuBLASLt backward-epilogue matmul may expose its axis-0 bias reduction as a
-// secondary output of the same Matmul stage. The paired output is a backend execution
-// optimization only: matrix output and bias-gradient output retain distinct value_ids.
-TEST(ExpressionPersistentDagInvariant, MatmulBiasGradientPairPreservesDistinctRuntimeValues) {
-    const Expression lhs = Expression::input("bgrad_lhs", DataType::FP32, DataType::FP32);
-    const Expression rhs = Expression::input("bgrad_rhs", DataType::FP32, DataType::FP32);
-    PhysicalOutputs physical =
-        Expression::outputs({{"matrix", Expression::matmul(lhs, rhs, false, false, DataType::FP32, DataType::FP32)}})
-            .physicalOutputs();
-    resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::FP32});
+// In-place RoPE rotates a split Q/K projection's MATMUL output where it lies, so the planner may choose it only when the
+// projection's reshape is the MATMUL's one reader and the RoPE the reshape's. Every operand counts as a reader: when V
+// is K's reshape (attention's third operand), K's RoPE must not overwrite what V reads.
+TEST(ExpressionPersistentDagInvariant, InPlaceRopeRequiresTheProjectionsOnlyReader) {
+    auto plan_with = [](bool v_is_k_projection) {
+        const Expression x = Expression::input("in_place_rope_x", DataType::FP32, DataType::FP32);
+        const Expression wq = Expression::input("in_place_rope_wq", DataType::FP32, DataType::FP32);
+        const Expression wk = Expression::input("in_place_rope_wk", DataType::FP32, DataType::FP32);
+        const Expression v_input = Expression::input("in_place_rope_v", DataType::FP32, DataType::FP32);
+        const Expression q = Expression::matmul(x, wq, false, false, DataType::FP32, DataType::FP32).reshape({2, 3, 4, 8});
+        const Expression k = Expression::matmul(x, wk, false, false, DataType::FP32, DataType::FP32).reshape({2, 3, 4, 8});
 
-    ASSERT_TRUE(physical.expr);
-    ASSERT_EQ(physical.outputs.size(), 1u);
-    const uint32_t matmul_idx = physical.outputs.front().node_idx;
-    ASSERT_LT(matmul_idx, physical.expr->nodes.size());
-    ExprNode& matmul = physical.expr->nodes[matmul_idx];
-    ASSERT_EQ(matmul.op, ExprOp::MATMUL);
-    matmul.matmul_backward_epilogue = MatmulBackwardEpilogue::DRelu;
-    matmul.matmul_epilogue_aux = matmul.lhs;
+        RotaryPositionEmbeddingOptions rope_options;
+        rope_options.sequence_axis = 1;  // the in-place kernel rotates dense BSHD
+        rope_options.head_dim_axis = 3;
+        rope_options.rotary_dim = 8;
+        rope_options.compute_dtype = DataType::FP32;
+        rope_options.output_dtype = DataType::FP32;
+        rope_options.allow_in_place_materialization = true;
+        AttentionOptions attention_options;
+        attention_options.compute_dtype = DataType::FP32;
+        attention_options.output_dtype = DataType::FP32;
+        const Expression y = Expression::attention(q.rotaryPositionEmbedding(rope_options),
+                                                   k.rotaryPositionEmbedding(rope_options),
+                                                   v_is_k_projection ? k : v_input,
+                                                   attention_options);
 
-    ExprNode bgrad;
-    bgrad.op = ExprOp::REDUCE_SUM;
-    bgrad.lhs = matmul_idx;
-    bgrad.reduction_axes = {0};
-    bgrad.squeeze_axes = {0};
-    bgrad.compute_dtype = DataType::FP32;
-    bgrad.output_dtype = DataType::FP32;
-    physical.expr->nodes.push_back(std::move(bgrad));
-    const uint32_t bgrad_idx = static_cast<uint32_t>(physical.expr->nodes.size() - 1);
-    physical.outputs.push_back(NamedOutput{.name = "bias_grad", .node_idx = bgrad_idx});
+        PhysicalOutputs physical = Expression::outputs({{"y", y}}).physicalOutputs();
+        resolveOutputsDTypesInPlace(physical, std::vector<DataType>(physical.expr->inputs.size(), DataType::FP32));
+        return planForTest(physical);
+    };
 
-    detail::EquationCompilerPlanForTests plan = detail::planEquationCompilerForTests(physical);
-    ASSERT_EQ(countStagesOfKind(plan.stages, PhysicalExecutionStage::Kind::Matmul), 1u);
-    const auto stage_it = std::find_if(plan.stages.begin(), plan.stages.end(), [](const PhysicalExecutionStage& stage) {
-        return stage.kind == PhysicalExecutionStage::Kind::Matmul;
-    });
-    ASSERT_NE(stage_it, plan.stages.end());
-    ASSERT_EQ(stage_it->outputs.size(), 2u);
-    EXPECT_NE(stage_it->outputs[0].value_id, stage_it->outputs[1].value_id);
-    EXPECT_NE(stage_it->outputs[0].local_node_idx, stage_it->outputs[1].local_node_idx);
-
-    const std::optional<uint32_t> matrix_value = finalValueIdNamed(plan.final_outputs, "matrix");
-    const std::optional<uint32_t> bgrad_value = finalValueIdNamed(plan.final_outputs, "bias_grad");
-    ASSERT_TRUE(matrix_value.has_value());
-    ASSERT_TRUE(bgrad_value.has_value());
-    EXPECT_NE(*matrix_value, *bgrad_value);
-    EXPECT_EQ(countStageOutputsWithValueId(plan.stages, *matrix_value), 1u);
-    EXPECT_EQ(countStageOutputsWithValueId(plan.stages, *bgrad_value), 1u);
+    EXPECT_EQ(countStagesOfKind(plan_with(false).stages, PhysicalExecutionStage::Kind::InPlaceRope), 1u)
+        << "Each projection's reshape has one reader, its RoPE: the grouped RoPE runs in place.";
+    EXPECT_EQ(countStagesOfKind(plan_with(true).stages, PhysicalExecutionStage::Kind::InPlaceRope), 0u)
+        << "V reads K's reshape, so RoPE must not rotate K's projection in place.";
 }
 
 // Runtime-scalar ABI inputs historically had all forward/backward dtype fields
@@ -3486,28 +3399,28 @@ TEST(ExpressionPersistentDagInvariant, RopeCombinedMetadataSharesSourceAndPreser
 
     const ExprNode& semantics = ExpressionInternalAccess::rootSemantics(rope);
     EXPECT_EQ(semantics.op, ExprOp::ROPE);
-    EXPECT_EQ(semantics.rope_sequence_axis, options.sequence_axis);
-    EXPECT_EQ(semantics.rope_head_dim_axis, options.head_dim_axis);
-    EXPECT_EQ(semantics.rope_rotary_dim, options.rotary_dim);
-    EXPECT_DOUBLE_EQ(semantics.rope_base, options.base);
-    EXPECT_EQ(semantics.rope_position_offset, options.position_offset);
-    EXPECT_EQ(semantics.rope_interleaved, options.interleaved);
-    EXPECT_EQ(semantics.rope_inverse, options.inverse);
-    EXPECT_EQ(semantics.rope_scaling_kind, options.scaling_kind);
-    EXPECT_DOUBLE_EQ(semantics.rope_scaling_factor, options.scaling_factor);
-    EXPECT_EQ(semantics.rope_original_max_position_embeddings, options.original_max_position_embeddings);
-    EXPECT_DOUBLE_EQ(semantics.rope_attention_factor, options.attention_factor.value());
-    EXPECT_DOUBLE_EQ(semantics.rope_yarn_beta_fast, options.yarn_beta_fast);
-    EXPECT_DOUBLE_EQ(semantics.rope_yarn_beta_slow, options.yarn_beta_slow);
-    EXPECT_DOUBLE_EQ(semantics.rope_llama3_low_freq_factor, options.llama3_low_freq_factor);
-    EXPECT_DOUBLE_EQ(semantics.rope_llama3_high_freq_factor, options.llama3_high_freq_factor);
-    EXPECT_EQ(semantics.rope_long_rope_short_factors, options.long_rope_short_factors);
-    EXPECT_EQ(semantics.rope_long_rope_long_factors, options.long_rope_long_factors);
+    EXPECT_EQ(semantics.rope->sequence_axis, options.sequence_axis);
+    EXPECT_EQ(semantics.rope->head_dim_axis, options.head_dim_axis);
+    EXPECT_EQ(semantics.rope->rotary_dim, options.rotary_dim);
+    EXPECT_DOUBLE_EQ(semantics.rope->base, options.base);
+    EXPECT_EQ(semantics.rope->position_offset, options.position_offset);
+    EXPECT_EQ(semantics.rope->interleaved, options.interleaved);
+    EXPECT_EQ(semantics.rope->inverse, options.inverse);
+    EXPECT_EQ(semantics.rope->scaling_kind, options.scaling_kind);
+    EXPECT_DOUBLE_EQ(semantics.rope->scaling_factor, options.scaling_factor);
+    EXPECT_EQ(semantics.rope->original_max_position_embeddings, options.original_max_position_embeddings);
+    EXPECT_DOUBLE_EQ(semantics.rope->attention_factor, options.attention_factor.value());
+    EXPECT_DOUBLE_EQ(semantics.rope->yarn_beta_fast, options.yarn_beta_fast);
+    EXPECT_DOUBLE_EQ(semantics.rope->yarn_beta_slow, options.yarn_beta_slow);
+    EXPECT_DOUBLE_EQ(semantics.rope->llama3_low_freq_factor, options.llama3_low_freq_factor);
+    EXPECT_DOUBLE_EQ(semantics.rope->llama3_high_freq_factor, options.llama3_high_freq_factor);
+    EXPECT_EQ(semantics.rope->long_rope_short_factors, options.long_rope_short_factors);
+    EXPECT_EQ(semantics.rope->long_rope_long_factors, options.long_rope_long_factors);
     ASSERT_TRUE(semantics.output_dtype.has_value());
     ASSERT_TRUE(semantics.compute_dtype.has_value());
     EXPECT_EQ(semantics.output_dtype.value(), options.output_dtype.value());
     EXPECT_EQ(semantics.compute_dtype.value(), options.compute_dtype.value());
-    EXPECT_TRUE(semantics.rope_allow_in_place_materialization);
+    EXPECT_TRUE(semantics.rope->allow_in_place_materialization);
 
     const PhysicalOutputs outputs = Expression::outputs({{"y", rope}}).physicalOutputs();
     EXPECT_EQ(countLinearBoundaryNodes(outputs), 1u);
@@ -3531,9 +3444,9 @@ TEST(ExpressionPersistentDagInvariant, RopeCombinedMetadataSharesSourceAndPreser
     EXPECT_EQ(physical_length.op, ExprOp::CAST);
     EXPECT_EQ(physical_positions.lhs, physical_length.lhs)
         << "Both normalized metadata roles must retain one shared authored metadata producer.";
-    EXPECT_EQ(physical_rope->rope_long_rope_short_factors, options.long_rope_short_factors);
-    EXPECT_EQ(physical_rope->rope_long_rope_long_factors, options.long_rope_long_factors);
-    EXPECT_DOUBLE_EQ(physical_rope->rope_attention_factor, options.attention_factor.value());
+    EXPECT_EQ(physical_rope->rope->long_rope_short_factors, options.long_rope_short_factors);
+    EXPECT_EQ(physical_rope->rope->long_rope_long_factors, options.long_rope_long_factors);
+    EXPECT_DOUBLE_EQ(physical_rope->rope->attention_factor, options.attention_factor.value());
 }
 
 #ifdef THOR_DEBUG
@@ -3764,7 +3677,10 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluFullyConnectedUsesOneProducerV
 // One authored CONV2D producer feeding natural GELU emits exactly two physical
 // backward convolutions (dInput and dWeights), executes those two exactly once,
 // never replays the forward convolution, and submits the shared-clear plan once.
-TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution2dUsesOneProducerVjpPairAtPlanAndRuntime) {
+TEST(ExpressionPersistentDagInvariant, GeluConvolution2dUsesOneProducerVjpPairAtPlanAndRuntime) {
+    // Of cuDNN's plan: by the layers' rule this convolution (2 channels to 3) runs on the faster of the direct kernels
+    // and cuDNN, timed when it is placed (ConvNdLayerContest.h), and the direct kernels' is one stage a direction.
+    const Impl::ScopedConvNdLayerKernelsForTests cudnn_layers(Impl::ConvNdLayerKernels::CUDNN);
     constexpr uint32_t batch_size = 2;
     constexpr uint32_t channels = 2;
     constexpr uint32_t height = 5;
@@ -3776,7 +3692,7 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution2dUsesOneProducerVj
     std::shared_ptr<Api::Sgd> biases_sgd =
         Api::Sgd::Builder().initialLearningRate(0.001f).decay(0.0f).momentum(0.0f).build();
 
-    Api::Network network("persistent_dag_conv2d_default_gelu_vjp_cardinality");
+    Api::Network network("persistent_dag_conv2d_gelu_vjp_cardinality");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
@@ -3793,6 +3709,7 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution2dUsesOneProducerVj
                                          .filterWidth(3)
                                          .padding(1, 1, 1, 1)
                                          .hasBias(true)
+                                         .activation(Api::Gelu::Builder().build())  // the layers' default is Swish
                                          .weightsOptimizer(weights_sgd)
                                          .biasesOptimizer(biases_sgd)
                                          .build();
@@ -3838,7 +3755,10 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution2dUsesOneProducerVj
 // One authored CONV3D producer feeding natural GELU emits and executes exactly
 // two backward convolutions (dInput and dWeights), with zero forward replay and
 // exactly one shared-clear plan submission.
-TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution3dUsesOneProducerVjpPairAtPlanAndRuntime) {
+TEST(ExpressionPersistentDagInvariant, GeluConvolution3dUsesOneProducerVjpPairAtPlanAndRuntime) {
+    // Of cuDNN's plan: by the layers' rule this convolution (2 channels to 3) runs on the faster of the direct kernels
+    // and cuDNN, timed when it is placed (ConvNdLayerContest.h), and the direct kernels' is one stage a direction.
+    const Impl::ScopedConvNdLayerKernelsForTests cudnn_layers(Impl::ConvNdLayerKernels::CUDNN);
     constexpr uint32_t batch_size = 1;
     constexpr uint32_t channels = 2;
     constexpr uint32_t depth = 4;
@@ -3851,7 +3771,7 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution3dUsesOneProducerVj
     std::shared_ptr<Api::Sgd> biases_sgd =
         Api::Sgd::Builder().initialLearningRate(0.001f).decay(0.0f).momentum(0.0f).build();
 
-    Api::Network network("persistent_dag_conv3d_default_gelu_vjp_cardinality");
+    Api::Network network("persistent_dag_conv3d_gelu_vjp_cardinality");
     Api::NetworkInput input = Api::NetworkInput::Builder()
                                   .network(network)
                                   .name("input")
@@ -3869,6 +3789,7 @@ TEST(ExpressionPersistentDagInvariant, DefaultGeluConvolution3dUsesOneProducerVj
                                          .filterWidth(3)
                                          .padding(1, 1, 1, 1, 1, 1)
                                          .hasBias(true)
+                                         .activation(Api::Gelu::Builder().build())  // the layers' default is Swish
                                          .weightsOptimizer(weights_sgd)
                                          .biasesOptimizer(biases_sgd)
                                          .build();

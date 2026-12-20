@@ -46,14 +46,14 @@ class EquationCompiler {
    public:
     static std::shared_ptr<CompiledOutputs> compile(const PhysicalOutputs& outputs, const EquationSignature& sig, bool broadcast_support);
     static std::vector<char> compileToLtoIr(const std::string& src, const std::string& kernel_name, const EquationSignature& sig);
-    static std::vector<char> linkToCubin(const std::vector<char>& ltoir, const EquationSignature& sig);
-    static std::shared_ptr<CompiledEquation> loadCubin(const EquationCacheKey& key,
-                                                       const std::vector<char>& cubin,
-                                                       const std::string& kernel_name,
-                                                       const std::vector<NamedInput::Kind>& input_kinds,
-                                                       const std::vector<DataType>& input_dtypes,
-                                                       const std::vector<DataType>& output_dtypes,
-                                                       int device_num);
+    // max_registers: the most registers a thread of the linked code may hold (nvJitLink's -maxrregcount: the compiler
+    // keeps what does not fit elsewhere); 0 sets none. Throws where the link fails.
+    static std::vector<char> linkToCubin(const std::vector<char>& ltoir, const EquationSignature& sig, uint32_t max_registers = 0);
+    // The kernel kernel_name in cuda_src, compiled and loaded on sig's device, from the fused-kernel cache when the
+    // same source was already compiled for the same arch, device and flags.
+    static std::shared_ptr<const FusedKernelBinary> loadFusedKernel(const std::string& cuda_src,
+                                                                    const std::string& kernel_name,
+                                                                    const EquationSignature& sig);
 
     static std::shared_ptr<CompiledEquation> compileFusedStage(const PhysicalExecutionStage& stage,
                                                                const EquationSignature& sig,

@@ -14,12 +14,16 @@
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_set>
+#include <variant>
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Expression/CudaHelpers.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/FusedEquation.h"
 #include "Utilities/Expression/LogicalExpression.h"
+
+#include <functional>
+#include <numeric>
 
 using json = nlohmann::json;
 
@@ -754,14 +758,44 @@ std::string CudaKernelExpression::cacheSignature() const {
         }
         oss << ";";
     }
+    // A scalar's value is part of what the kernel computes: two kernels that differ only in a scalar constant are
+    // different expressions (canonicalize and expressionHash use this signature as the kernel's identity).
     oss << "\nscalars=";
     for (const ScalarParamSpec& scalar : scalars_) {
-        oss << scalar.name << ":" << static_cast<int>(scalar.type) << ";";
+        oss << scalar.name << ":" << static_cast<int>(scalar.type) << "=";
+        std::visit(
+            [&](const auto& value) {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_same_v<T, DimExpr>) {
+                    oss << "dim(" << value.describe() << ")";
+                } else if constexpr (std::is_floating_point_v<T>) {
+                    oss << (std::is_same_v<T, float> ? "f" : "d") << std::hexfloat << value << std::defaultfloat;
+                } else {
+                    oss << (std::is_signed_v<T> ? "i" : "u") << sizeof(T) * 8 << ":" << value;
+                }
+            },
+            scalar.value);
+        oss << ";";
     }
     if (launch_spec_.has_value()) {
         oss << "\nlaunch=" << launch_spec_->architectureJson().dump();
     } else {
         oss << "\nlaunch=<runtime_callback>";
+    }
+    // So is how its gradient is taken.
+    oss << "\nbackward=";
+    for (const BackwardSpec& backward : backward_specs_) {
+        if (!backward.kernel) {
+            throw std::runtime_error("CudaKernelExpression '" + name_ + "' contains a null backward kernel.");
+        }
+        std::vector<std::pair<std::string, std::string>> gradients(backward.input_gradients.begin(), backward.input_gradients.end());
+        std::sort(gradients.begin(), gradients.end());
+        const std::string kernel_signature = backward.kernel->cacheSignature();
+        oss << "{output=" << backward.forward_output_name << ";upstream=" << backward.upstream_gradient_input_name << ";gradients=";
+        for (const auto& [backward_output, forward_input] : gradients) {
+            oss << backward_output << "->" << forward_input << ",";
+        }
+        oss << ";kernel=" << kernel_signature.size() << ":" << kernel_signature << "}";
     }
     return oss.str();
 }
@@ -1087,7 +1121,14 @@ std::unordered_map<std::string, Tensor> CudaKernelExpression::allocateAndValidat
                                          dtypeName(output.getDataType()) + ", expected " + dtypeName(spec.dtype) + ".");
             }
             if (output.getDimensions() != dims) {
-                throw std::runtime_error("CudaKernelExpression output '" + spec.name + "' shape mismatch.");
+                // A destination reached through a reshape alias holds the same dense elements in another shape.
+                const auto count = [](const std::vector<uint64_t>& d) {
+                    return std::accumulate(d.begin(), d.end(), uint64_t{1}, std::multiplies<uint64_t>());
+                };
+                if (count(output.getDimensions()) != count(dims)) {
+                    throw std::runtime_error("CudaKernelExpression output '" + spec.name + "' shape mismatch.");
+                }
+                output.reshape(dims);
             }
         } else {
             output = Tensor(placement, TensorDescriptor(spec.dtype, dims));

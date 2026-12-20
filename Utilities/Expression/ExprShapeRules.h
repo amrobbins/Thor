@@ -1,7 +1,7 @@
 #pragma once
 
-// Shape rules shared by the expression shape walkers: the GEMM-lowering pass's and the fused stage's
-// (FusedEquation.cpp), AutoDiff's forward dims pass, and the stages' own output dims. One rule per op, so the walkers
+// Shape rules shared by the expression shape walkers: the GEMM-lowering pass's (GemmPatternRewrite.cpp) and the fused
+// stage's (StageCostAccounting.cpp), AutoDiff's forward dims pass, and the stages' own output dims. One rule per op, so the walkers
 // agree.
 
 #include <cstdint>
@@ -48,7 +48,7 @@ namespace ThorImplementation {
 // STRIDED_VIEW_BACKWARD: the source dims the view's gradient is scattered back into (fill_dims).
 [[nodiscard]] std::vector<uint64_t> inferStridedViewBackwardOutputDims(const ExprNode& node);
 
-// Helpers of the shared rule that FusedEquation.cpp's and AutoDiff.cpp's other code also call.
+// Helpers of the shared rule that FusedEquation's files and AutoDiff.cpp also call.
 
 // The element count of resolved dims; throws if a dynamic marker (copy or infer) is left or the count overflows.
 [[nodiscard]] uint64_t dimsNumelForRuntimeAlias(const std::vector<uint64_t>& dims, const std::string& what);
@@ -81,7 +81,9 @@ struct AttentionTensorLogicalDims {
                                                       uint64_t head_dim);
 
 // TRANSPOSE: the last two dims swapped; rank >= 2.
-[[nodiscard]] std::vector<uint64_t> inferTransposeOutputDims(const std::vector<uint64_t>& input_dims);
+// Swaps the last two axes. With vector_as_row (ExprNode::transpose_vector_as_row) a rank-1 operand [K] is the row
+// [1, K] first, so it gives [K, 1], and a rank-0 one stays as it is; otherwise rank < 2 is refused.
+[[nodiscard]] std::vector<uint64_t> inferTransposeOutputDims(const std::vector<uint64_t>& input_dims, bool vector_as_row = false);
 
 // The dense score-bias gradient's dims [B, H, Sq, Sk] for an attention node's q and k; dense attention only.
 [[nodiscard]] std::vector<uint64_t> inferAttentionDenseBiasDims(const ExprNode& node,

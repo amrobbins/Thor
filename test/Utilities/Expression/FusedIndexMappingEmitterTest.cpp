@@ -103,10 +103,11 @@ SpecializedBroadcastGroup makeGroup(const std::vector<uint64_t>& output_dims,
 uint32_t ropeOf(StageBuilder& b, uint32_t lhs, bool interleaved) {
     ExprNode n{};
     n.op = ExprOp::ROPE;
+    n.rope.emplace();
     n.lhs = lhs;
     n.compute_dtype = DataType::FP32;
     n.output_dtype = DataType::BF16;
-    n.rope_interleaved = interleaved;
+    n.rope->interleaved = interleaved;
     return b.push(n);
 }
 
@@ -171,12 +172,13 @@ namespace {
 uint32_t dynamicNtkRopeOf(StageBuilder& b, uint32_t lhs) {
     ExprNode n{};
     n.op = ExprOp::ROPE;
+    n.rope.emplace();
     n.lhs = lhs;
     n.compute_dtype = DataType::FP32;
     n.output_dtype = DataType::BF16;
-    n.rope_scaling_kind = RotaryScalingKind::DynamicNTK;
-    n.rope_scaling_factor = 2.0;
-    n.rope_original_max_position_embeddings = 8;  // the sequence extent (16) exceeds it, so the base is scaled
+    n.rope->scaling_kind = RotaryScalingKind::DynamicNTK;
+    n.rope->scaling_factor = 2.0;
+    n.rope->original_max_position_embeddings = 8;  // the sequence extent (16) exceeds it, so the base is scaled
     return b.push(n);
 }
 }  // namespace
@@ -377,6 +379,49 @@ TEST(FusedIndexMappingEmitter, LogicalTransposeConsumerCollapsesUnsqueezedOperan
     // b is read at the output row (out_idx / 4), never at the [6,4] output index itself.
     EXPECT_NE(source.find("alias_idx"), std::string::npos) << source;
     EXPECT_NE(source.find("((out_idx >> 2) % 6U)"), std::string::npos) << source;
+    // A broadcast kernel's output may alias an input (in-place updates), so its pointers are never __restrict__.
+    EXPECT_EQ(source.find("__restrict__"), std::string::npos) << source;
+}
+
+TEST(FusedIndexMappingEmitter, LogicalTransposeConsumerReadsAFrontierSharedByEveryBatch) {
+    // a[3,70,45] * w[45,70]^T: w^T [70,45] broadcasts across a's batches. Every block reads its tile from w's one
+    // matrix: the frontier's batch is the output's collapsed onto its own (none), not batchIdx.
+    StageBuilder b;
+    const uint32_t a = b.input("a", DataType::FP32);
+    const uint32_t w = b.input("w", DataType::FP32);
+    const uint32_t t = b.unary(ExprOp::TRANSPOSE, w, DataType::FP32, DataType::FP32);
+    const uint32_t product = b.binary(ExprOp::MUL, a, t, DataType::FP32, DataType::FP32);
+    const CompiledExecutionStage stage = b.compiled(product);
+    const SpecializedBroadcastGroup group = makeGroup(
+        {3, 70, 45}, {{0, {3150, 45, 1}, {3, 70, 45}, {3150, 45, 1}}, {1, {0, 0, 0}, {45, 70}, {70, 1}}},
+        {{3, 70, 45}, {45, 70}, {70, 45}, {3, 70, 45}});
+    ASSERT_TRUE(CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, {group}));
+    const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "shared_frontier_kernel");
+    EXPECT_NE(source.find("frontierMatrixOffset_" + std::to_string(t)), std::string::npos) << source;
+    EXPECT_EQ(source.find("frontierBatch_" + std::to_string(t) + " = batchIdx;"), std::string::npos) << source;
+}
+
+TEST(FusedIndexMappingEmitter, TransposeOfAUnitAxisIsAnAliasNotATile) {
+    // x[5,7] + b[5]^T with b taken as a row: b^T is [5,1], which moves no data. No tile; the index-mapped form reads b
+    // at the output row.
+    StageBuilder b;
+    const uint32_t x = b.input("x", DataType::FP32);
+    const uint32_t bias = b.input("b", DataType::FP32);
+    ExprNode transpose{};
+    transpose.op = ExprOp::TRANSPOSE;
+    transpose.lhs = bias;
+    transpose.compute_dtype = DataType::FP32;
+    transpose.output_dtype = DataType::FP32;
+    transpose.transpose_vector_as_row = true;
+    const uint32_t t = b.push(transpose);
+    const uint32_t sum = b.binary(ExprOp::ADD, x, t, DataType::FP32, DataType::FP32);
+    const CompiledExecutionStage stage = b.compiled(sum);
+    const SpecializedBroadcastGroup group =
+        makeGroup({5, 7}, {{0, {7, 1}, {5, 7}, {7, 1}}, {1, {1, 0}, {5}, {1}}}, {{5, 7}, {5}, {5, 1}, {5, 7}});
+    EXPECT_FALSE(CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, {group}));
+    EXPECT_EQ(CudaSourceEmitter::selectBroadcastForm(stage, {group}).form, FusedKernelForm::BroadcastIndexMapped);
+    const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "unit_transpose_kernel");
+    EXPECT_EQ(source.find("TILE_DIM"), std::string::npos) << source;
 }
 
 TEST(FusedIndexMappingEmitter, SourceSideSpansBeyond32BitsDisableUInt32IndexMath) {
@@ -455,8 +500,8 @@ TEST(FusedIndexMappingEmitter, RankThreeGatherDecodesOutputCoordinatesOnce) {
     EXPECT_EQ(countOccurrences(source, " / "), 2u) << source;
     EXPECT_EQ(source.find("unsigned long long"), std::string::npos) << source;
     EXPECT_EQ(source.find("input_residual"), std::string::npos) << source;
-    EXPECT_NE(source.find("in1[take_g0_o0_im2_0_q1 + take_g0_o0_im2_0_c1 * 6U + take_g0_o0_im2_0_c2 * 18U]"), std::string::npos) << source;
-    EXPECT_NE(source.find("take_g0_o0_im2_0_q1 * 160U + (take_gather_idx_g0_o0_im2_0 << 4) + (take_g0_o0_im2_0_c2 << 1)"),
+    EXPECT_NE(source.find("in1[take_g0_im2_0_q1 + take_g0_im2_0_c1 * 6U + take_g0_im2_0_c2 * 18U]"), std::string::npos) << source;
+    EXPECT_NE(source.find("take_g0_im2_0_q1 * 160U + (take_gather_idx_g0_im2_0 << 4) + (take_g0_im2_0_c2 << 1)"),
               std::string::npos)
         << source;
 }
@@ -490,14 +535,16 @@ TEST(FusedIndexMappingEmitter, OutOfRangeGatherIndexReadsZeroAndStaysInsideTheSo
     // embedding row does. Its gather coordinate is 0, so the load stays inside the source. With
     // UINT32 indices and 32-bit index math the bound check is one 32-bit compare.
     const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(gatherStage(DataType::UINT32), {gatherGroup()}, "take_kernel");
-    EXPECT_NE(source.find("const bool take_in_range_g0_o0_im2_0 = take_gather_idx_g0_o0_im2_0_raw < 10U;"), std::string::npos)
+    EXPECT_NE(source.find("const bool take_in_range_g0_im2_0 = take_gather_idx_g0_im2_0_raw < 10U;"), std::string::npos)
         << source;
-    EXPECT_NE(source.find("take_gather_idx_g0_o0_im2_0 = take_in_range_g0_o0_im2_0 ? take_gather_idx_g0_o0_im2_0_raw : 0U;"),
+    EXPECT_NE(source.find("take_gather_idx_g0_im2_0 = take_in_range_g0_im2_0 ? take_gather_idx_g0_im2_0_raw : 0U;"),
               std::string::npos)
         << source;
-    EXPECT_NE(source.find("= take_in_range_g0_o0_im2_0 ? t0_"), std::string::npos) << source;
+    EXPECT_NE(source.find("= take_in_range_g0_im2_0 ? t0_"), std::string::npos) << source;
     EXPECT_NE(source.find(" : 0.0f;"), std::string::npos) << source;
     EXPECT_EQ(source.find("unsigned long long"), std::string::npos) << source;
+    // Index-mapped kernels follow the broadcast rule: no __restrict__ pointers.
+    EXPECT_EQ(source.find("__restrict__"), std::string::npos) << source;
 }
 
 TEST(FusedIndexMappingEmitter, Uint64GatherIndexIsBoundsCheckedBeforeNarrowing) {
@@ -505,9 +552,9 @@ TEST(FusedIndexMappingEmitter, Uint64GatherIndexIsBoundsCheckedBeforeNarrowing) 
     // would wrap to 3, an in-range element, so the bound is checked on the full 64-bit value.
     const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(gatherStage(DataType::UINT64), {gatherGroup()}, "take_kernel");
     ASSERT_TRUE(CudaSourceEmitter::specializedBroadcastUsesUInt32IndexMath({gatherGroup()}));
-    EXPECT_NE(source.find("const unsigned long long take_gather_idx_g0_o0_im2_0_raw = "), std::string::npos) << source;
-    EXPECT_NE(source.find("take_gather_idx_g0_o0_im2_0_raw < 10ULL;"), std::string::npos) << source;
-    EXPECT_NE(source.find("? static_cast<unsigned int>(take_gather_idx_g0_o0_im2_0_raw) : 0U;"), std::string::npos) << source;
+    EXPECT_NE(source.find("const unsigned long long take_gather_idx_g0_im2_0_raw = "), std::string::npos) << source;
+    EXPECT_NE(source.find("take_gather_idx_g0_im2_0_raw < 10ULL;"), std::string::npos) << source;
+    EXPECT_NE(source.find("? static_cast<unsigned int>(take_gather_idx_g0_im2_0_raw) : 0U;"), std::string::npos) << source;
 }
 
 TEST(FusedIndexMappingEmitter, LogicalTransposeConsumerVectorizesLaneMathOnlyForHalfPrecisionCompute) {
@@ -697,8 +744,8 @@ TEST(FusedIndexMappingEmitter, OperandsAreEmittedLastOperandFirst) {
                       {{6, 10}, {6, 10}, {6, 4}, {6, 10}, {6, 10}, {6, 10}, {6, 4}});
         group.used_input_broadcast_offset_required = {false, false, false};
         const std::string source = CudaSourceEmitter::emitSpecializedBroadcast(stage, {group}, "order_kernel");
-        const size_t lhs = declarationOf(source, "t" + std::to_string(neg) + "_g0_o0_im" + std::to_string(neg) + "_");
-        const size_t rhs = declarationOf(source, "t" + std::to_string(abs) + "_g0_o0_im" + std::to_string(abs) + "_");
+        const size_t lhs = declarationOf(source, "t" + std::to_string(neg) + "_g0_im" + std::to_string(neg) + "_");
+        const size_t rhs = declarationOf(source, "t" + std::to_string(abs) + "_g0_im" + std::to_string(abs) + "_");
         ASSERT_NE(lhs, std::string::npos) << source;
         ASSERT_NE(rhs, std::string::npos) << source;
         EXPECT_LT(rhs, lhs) << source;

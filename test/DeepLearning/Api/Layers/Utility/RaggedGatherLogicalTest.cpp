@@ -258,13 +258,18 @@ TEST(RaggedGatherLogical, TwoPartitionsAndMemory) {
     EXPECT_EQ(g.getRaggedPartitionRequirementForInput(ids.getRowPartitionToken()),
               Impl::RaggedPartitionRequirement::DEVICE_OFFSETS);
     EXPECT_EQ(g.architectureJson().at("version"), "1.0.0");
-    EXPECT_EQ(g.architectureJson().at("ragged_source").at("max_values_per_row"), 4);
-    EXPECT_EQ(g.architectureJson().at("ragged_indices").at("max_values_per_row"), 3);
-    for (const auto& ref : {g.architectureJson().at("ragged_source"),
-                            g.architectureJson().at("ragged_indices"), g.architectureJson().at("ragged_output")}) {
-        EXPECT_FALSE(ref.contains("batch_size"));
-        EXPECT_FALSE(ref.contains("max_total_values"));
-    }
+    // Each tensor once, as its values; P and Q once each in the table, each side by index (Q in first-use order after P).
+    const json gj = g.architectureJson();
+    for (const char* oldKey : {"ragged_source", "ragged_indices", "ragged_output"}) EXPECT_FALSE(gj.contains(oldKey));
+    EXPECT_EQ(gj.at("source_input"), src.getValues().architectureJson());
+    EXPECT_EQ(gj.at("source_input").at("dimensions").at(0), 4);
+    EXPECT_EQ(gj.at("indices_input"), ids.getValues().architectureJson());
+    EXPECT_EQ(gj.at("indices_input").at("dimensions").at(0), 3);
+    EXPECT_EQ(gj.at("feature_output").at("dimensions"), (vector<uint64_t>{3, 2, 2}));
+    EXPECT_EQ(gj.at("row_partitions"), json::array({src.getRowPartitionToken().architectureJson(),
+                                                    ids.getRowPartitionToken().architectureJson()}));
+    EXPECT_EQ(gj.at("source_row_partition"), 0);
+    EXPECT_EQ(gj.at("indices_row_partition"), 1);
     Impl::TensorPlacement cpu(Impl::TensorPlacement::MemDevices::CPU);
     for (uint32_t b : {2U, 7U}) {
         EXPECT_EQ(g.getOutputTensorBytes(b), 3ULL * 4 * sizeof(float) * b);
@@ -278,6 +283,8 @@ TEST(RaggedGatherLogical, TwoPartitionsAndMemory) {
     EXPECT_EQ(h.getFeatureInputs().size(), 3U);
     EXPECT_TRUE(h.getRaggedFeatureOutput().sharesPartitionWith(src));
     EXPECT_EQ(h.getRaggedFeatureOutput().getValuesDimensions(), (vector<uint64_t>{4, 2, 2}));
+    EXPECT_EQ(h.architectureJson().at("row_partitions").size(), 1U);
+    EXPECT_EQ(h.architectureJson().at("indices_row_partition"), 0);
     EXPECT_NO_THROW(RaggedGather::deserialize(h.architectureJson(), &n));
 }
 
@@ -291,20 +298,21 @@ TEST(RaggedGatherLogical, StrictReferences) {
     bad["version"] = "2.0.0"; expectRejected(n, bad);
     bad = j; bad["version"] = "1.1.0"; expectRejected(n, bad);
     bad = j; bad["batch_size"] = 2; expectRejected(n, bad);
-    bad = j; bad["ragged_source"]["max_total_values"] = 8; expectRejected(n, bad);
-    bad = j; bad["ragged_source"]["values"]["dimensions"] = vector<uint64_t>{3, 2, 2}; expectRejected(n, bad);
-    bad = j; bad["ragged_source"]["offsets"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
-    bad = j; bad["ragged_source"]["values"]["id"] = ids.getValues().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["ragged_indices"]["values"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
-    bad = j; bad["ragged_indices"]["offsets"]["id"] = src.getRowPartitionToken().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["ragged_indices"]["max_values_per_row"] = 4; expectRejected(n, bad);
-    bad = j; bad["ragged_indices"]["geometry_mode"] = "fixed"; expectRejected(n, bad);
-    bad = j; bad["ragged_output"]["offsets"]["id"] = src.getRowPartitionToken().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["ragged_output"]["offsets"]["dimensions"] = vector<uint64_t>{4}; expectRejected(n, bad);
-    bad = j; bad["ragged_output"]["values"]["dimensions"] = vector<uint64_t>{4, 2, 2}; expectRejected(n, bad);
-    bad = j; bad["ragged_output"]["values"]["id"] = src.getValues().getOriginalId(); expectRejected(n, bad);
-    bad = j; bad["ragged_output"]["max_values_per_row"] = 4; expectRejected(n, bad);
-    bad = j; bad["ragged_output"]["extra"] = 1; expectRejected(n, bad);
+    bad = j; bad["source_input"]["max_total_values"] = 8; expectRejected(n, bad);
+    bad = j; bad["source_input"]["dimensions"] = vector<uint64_t>{3, 2, 2}; expectRejected(n, bad);
+    bad = j; bad["source_input"]["id"] = ids.getValues().getOriginalId(); expectRejected(n, bad);
+    bad = j; bad["indices_input"]["data_type"] = DataType::UINT64; expectRejected(n, bad);
+    bad = j; bad["row_partitions"][0]["data_type"] = DataType::UINT64; expectRejected(n, bad);
+    bad = j; bad["row_partitions"][1] = src.getRowPartitionToken().architectureJson(); expectRejected(n, bad);
+    bad = j; bad["indices_row_partition"] = 0U; expectRejected(n, bad);  // Q unused, and the indices on P
+    bad = j; bad["source_row_partition"] = 1U; expectRejected(n, bad);   // first-use order
+    bad = j; bad["indices_row_partition"] = 2U; expectRejected(n, bad);
+    bad = j; bad["indices_row_partition"] = "1"; expectRejected(n, bad);
+    bad = j; bad["feature_output"]["dimensions"] = vector<uint64_t>{4, 2, 2}; expectRejected(n, bad);
+    bad = j; bad["feature_output"]["id"] = src.getValues().getOriginalId(); expectRejected(n, bad);
+    bad = j; bad["feature_output"]["id"] = ids.getValues().getOriginalId(); expectRejected(n, bad);
+    bad = j; bad["feature_output"]["extra"] = 1; expectRejected(n, bad);
+    bad = j; bad["ragged_output"] = j.at("feature_output"); expectRejected(n, bad);
     bad = j; bad["factory"] = "broken"; expectRejected(n, bad);
 
     Network other("gather_logical_second_network");

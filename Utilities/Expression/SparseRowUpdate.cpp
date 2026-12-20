@@ -1,10 +1,12 @@
 #include "Utilities/Expression/SparseRowUpdate.h"
+#include "Utilities/Common/DeviceMathSource.h"
 #include "Utilities/Common/GpuMemoryDiagnostics.h"
 
 #include "DeepLearning/Implementation/ThorError.h"
 #include "Utilities/Common/ScopedGpu.h"
 #include "Utilities/CudaDriver/CudaGraphDynamicGrid.h"
 #include "Utilities/Expression/CudaHelpers.h"
+#include "Utilities/Expression/CudaSourceEmitter.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/FusedEquation.h"
@@ -99,83 +101,6 @@ std::string emitScalarFpLiteral(double x) {
 
 std::string ref(uint32_t nodeIdx) { return "t" + std::to_string(nodeIdx); }
 
-std::string unaryFunctionName(ExprOp op) {
-    switch (op) {
-        case ExprOp::ABS:
-            return "fabsf";
-        case ExprOp::CEIL:
-            return "ceilf";
-        case ExprOp::FLOOR:
-            return "floorf";
-        case ExprOp::ROUND:
-            return "roundf";
-        case ExprOp::TRUNC:
-            return "truncf";
-        case ExprOp::SIN:
-            return "sinf";
-        case ExprOp::COS:
-            return "cosf";
-        case ExprOp::TAN:
-            return "tanf";
-        case ExprOp::ASIN:
-            return "asinf";
-        case ExprOp::ACOS:
-            return "acosf";
-        case ExprOp::ATAN:
-            return "atanf";
-        case ExprOp::SINH:
-            return "sinhf";
-        case ExprOp::COSH:
-            return "coshf";
-        case ExprOp::ASINH:
-            return "asinhf";
-        case ExprOp::ACOSH:
-            return "acoshf";
-        case ExprOp::ATANH:
-            return "atanhf";
-        case ExprOp::ERF:
-            return "erff";
-        case ExprOp::ERFC:
-            return "erfcf";
-        case ExprOp::ERFCX:
-            return "erfcxf";
-        case ExprOp::ERFINV:
-            return "erfinvf";
-        case ExprOp::ERFCINV:
-            return "erfcinvf";
-        case ExprOp::TGAMMA:
-            return "tgammaf";
-        case ExprOp::LGAMMA:
-            return "lgammaf";
-        case ExprOp::DIGAMMA:
-            return "thor_digammaf";
-        case ExprOp::EXP:
-            return "expf";
-        case ExprOp::EXPM1:
-            return "expm1f";
-        case ExprOp::EXP2:
-            return "exp2f";
-        case ExprOp::EXP10:
-            return "exp10f";
-        case ExprOp::LN:
-            return "logf";
-        case ExprOp::LOG1P:
-            return "log1pf";
-        case ExprOp::LOG2:
-            return "log2f";
-        case ExprOp::LOG10:
-            return "log10f";
-        case ExprOp::SQRT:
-            return "sqrtf";
-        case ExprOp::TANH:
-            return "tanhf";
-        case ExprOp::NORMCDF:
-            return "normcdff";
-        default:
-            throw std::runtime_error("Unsupported sparse row unary expression op.");
-    }
-}
-
 bool isUnaryOpSupported(ExprOp op) {
     switch (op) {
         case ExprOp::NEG:
@@ -214,6 +139,7 @@ bool isUnaryOpSupported(ExprOp op) {
         case ExprOp::SQRT:
         case ExprOp::TANH:
         case ExprOp::NORMCDF:
+        case ExprOp::SIGMOID:
             return true;
         default:
             return false;
@@ -236,33 +162,6 @@ bool isBinaryOpSupported(ExprOp op) {
             return true;
         default:
             return false;
-    }
-}
-
-std::string binaryExpr(ExprOp op, const std::string& lhs, const std::string& rhs) {
-    switch (op) {
-        case ExprOp::ADD:
-            return "(" + lhs + " + " + rhs + ")";
-        case ExprOp::SUB:
-            return "(" + lhs + " - " + rhs + ")";
-        case ExprOp::MUL:
-            return "(" + lhs + " * " + rhs + ")";
-        case ExprOp::DIV:
-            return "(" + lhs + " / " + rhs + ")";
-        case ExprOp::POW:
-            return "powf(" + lhs + ", " + rhs + ")";
-        case ExprOp::MIN:
-            return "fminf(" + lhs + ", " + rhs + ")";
-        case ExprOp::MAX:
-            return "fmaxf(" + lhs + ", " + rhs + ")";
-        case ExprOp::STOCHASTIC_ROUND_BF16:
-        case ExprOp::STOCHASTIC_ROUND_FP16:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2:
-            // Values here are FP32 whatever the node's output dtype; the store converts, exactly for this one.
-            return std::string(stochasticRoundDeviceFunction(Expression::stochasticRoundTarget(op))) + "(" + lhs + ", " + rhs + ")";
-        default:
-            throw std::runtime_error("Unsupported sparse row binary expression op.");
     }
 }
 
@@ -294,126 +193,23 @@ std::string splatFloat4(const std::string& valueExpr) {
     return "make_float4(" + valueExpr + ", " + valueExpr + ", " + valueExpr + ", " + valueExpr + ")";
 }
 
-std::string unaryVectorFunctionName(ExprOp op) {
-    switch (op) {
-        case ExprOp::ABS:
-            return "fabsf";
-        case ExprOp::CEIL:
-            return "ceilf";
-        case ExprOp::FLOOR:
-            return "floorf";
-        case ExprOp::ROUND:
-            return "roundf";
-        case ExprOp::TRUNC:
-            return "truncf";
-        case ExprOp::SIN:
-            return "sinf";
-        case ExprOp::COS:
-            return "cosf";
-        case ExprOp::TAN:
-            return "tanf";
-        case ExprOp::ASIN:
-            return "asinf";
-        case ExprOp::ACOS:
-            return "acosf";
-        case ExprOp::ATAN:
-            return "atanf";
-        case ExprOp::SINH:
-            return "sinhf";
-        case ExprOp::COSH:
-            return "coshf";
-        case ExprOp::ASINH:
-            return "asinhf";
-        case ExprOp::ACOSH:
-            return "acoshf";
-        case ExprOp::ATANH:
-            return "atanhf";
-        case ExprOp::ERF:
-            return "erff";
-        case ExprOp::ERFC:
-            return "erfcf";
-        case ExprOp::ERFCX:
-            return "erfcxf";
-        case ExprOp::ERFINV:
-            return "erfinvf";
-        case ExprOp::ERFCINV:
-            return "erfcinvf";
-        case ExprOp::TGAMMA:
-            return "tgammaf";
-        case ExprOp::LGAMMA:
-            return "lgammaf";
-        case ExprOp::DIGAMMA:
-            return "thor_digammaf";
-        case ExprOp::EXP:
-            return "expf";
-        case ExprOp::EXPM1:
-            return "expm1f";
-        case ExprOp::EXP2:
-            return "exp2f";
-        case ExprOp::EXP10:
-            return "exp10f";
-        case ExprOp::LN:
-            return "logf";
-        case ExprOp::LOG1P:
-            return "log1pf";
-        case ExprOp::LOG2:
-            return "log2f";
-        case ExprOp::LOG10:
-            return "log10f";
-        case ExprOp::SQRT:
-            return "sqrtf";
-        case ExprOp::TANH:
-            return "tanhf";
-        case ExprOp::NORMCDF:
-            return "normcdff";
-        default:
-            throw std::runtime_error("Unsupported sparse row vector unary expression op.");
-    }
+// The op's math is the fused emitter's FP32 scalar form (emitFp32UnaryComputeExpr / emitFp32BinaryComputeExpr), so a
+// sparse update computes each op exactly as a dense fused kernel does; a float4 applies it to each lane.
+std::string unaryExpr(ExprOp op, const std::string& value) { return emitFp32UnaryComputeExpr(op, value); }
+
+std::string binaryExpr(ExprOp op, const std::string& lhs, const std::string& rhs) { return emitFp32BinaryComputeExpr(op, lhs, rhs); }
+
+template <typename LaneExpr>
+std::string float4OfLanes(LaneExpr laneExpr) {
+    return "make_float4(" + laneExpr(".x") + ", " + laneExpr(".y") + ", " + laneExpr(".z") + ", " + laneExpr(".w") + ")";
 }
 
 std::string vectorUnaryExpr(ExprOp op, const std::string& value) {
-    if (op == ExprOp::NEG) {
-        return "make_float4(-" + value + ".x, -" + value + ".y, -" + value + ".z, -" + value + ".w)";
-    }
-    const std::string fn = unaryVectorFunctionName(op);
-    return "make_float4(" + fn + "(" + value + ".x), " + fn + "(" + value + ".y), " + fn + "(" + value + ".z), " + fn + "(" + value +
-           ".w))";
+    return float4OfLanes([&](const char* lane) { return unaryExpr(op, value + lane); });
 }
 
 std::string vectorBinaryExpr(ExprOp op, const std::string& lhs, const std::string& rhs) {
-    auto componentwise = [&](const char* symbol) {
-        return std::string("make_float4((") + lhs + ".x " + symbol + " " + rhs + ".x), (" + lhs + ".y " + symbol + " " + rhs + ".y), (" +
-               lhs + ".z " + symbol + " " + rhs + ".z), (" + lhs + ".w " + symbol + " " + rhs + ".w))";
-    };
-    switch (op) {
-        case ExprOp::ADD:
-            return componentwise("+");
-        case ExprOp::SUB:
-            return componentwise("-");
-        case ExprOp::MUL:
-            return componentwise("*");
-        case ExprOp::DIV:
-            return componentwise("/");
-        case ExprOp::POW:
-            return "make_float4(powf(" + lhs + ".x, " + rhs + ".x), powf(" + lhs + ".y, " + rhs + ".y), powf(" + lhs + ".z, " + rhs +
-                   ".z), powf(" + lhs + ".w, " + rhs + ".w))";
-        case ExprOp::MIN:
-            return "make_float4(fminf(" + lhs + ".x, " + rhs + ".x), fminf(" + lhs + ".y, " + rhs + ".y), fminf(" + lhs + ".z, " + rhs +
-                   ".z), fminf(" + lhs + ".w, " + rhs + ".w))";
-        case ExprOp::MAX:
-            return "make_float4(fmaxf(" + lhs + ".x, " + rhs + ".x), fmaxf(" + lhs + ".y, " + rhs + ".y), fmaxf(" + lhs + ".z, " + rhs +
-                   ".z), fmaxf(" + lhs + ".w, " + rhs + ".w))";
-        case ExprOp::STOCHASTIC_ROUND_BF16:
-        case ExprOp::STOCHASTIC_ROUND_FP16:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E4M3:
-        case ExprOp::STOCHASTIC_ROUND_FP8_E5M2: {
-            const std::string f = stochasticRoundDeviceFunction(Expression::stochasticRoundTarget(op));
-            return "make_float4(" + f + "(" + lhs + ".x, " + rhs + ".x), " + f + "(" + lhs + ".y, " + rhs + ".y), " + f + "(" + lhs +
-                   ".z, " + rhs + ".z), " + f + "(" + lhs + ".w, " + rhs + ".w))";
-        }
-        default:
-            throw std::runtime_error("Unsupported sparse row vector binary expression op.");
-    }
+    return float4OfLanes([&](const char* lane) { return binaryExpr(op, lhs + lane, rhs + lane); });
 }
 
 void validateDenseContiguous(const Tensor& tensor, const std::string& label) {
@@ -579,39 +375,9 @@ std::string emitVector4KernelSource(const PhysicalOutputs& outputs,
     ss << "#include <cuda_fp16.h>\n";
     ss << "#include <cuda_bf16.h>\n";
     ss << thor::rounding::jitInclude(/*fp16=*/true, /*bf16=*/true, /*fp8=*/false);  // rows are FP32, FP16 or BF16
+    ss << thor::math::jitInclude();  // Thor's device math (NORMCDF, SIGMOID, DIGAMMA)
     ss << "\n";
     ss << sparseStochasticRoundSource(outputs);
-    ss << R"(__device__ __forceinline__ float thor_digammaf(float x) {
-  constexpr float pi = 3.14159265358979323846264338327950288f;
-  if (isnan(x)) return x;
-  if (isinf(x)) return x > 0.0f ? x : nanf("");
-  float result = 0.0f;
-  if (x <= 0.0f) {
-    const float floored = floorf(x);
-    if (x == floored) return nanf("");
-    result -= pi / tanf(pi * x);
-    x = 1.0f - x;
-  }
-  while (x < 8.0f) {
-    result -= 1.0f / x;
-    x += 1.0f;
-  }
-  const float inv = 1.0f / x;
-  const float inv2 = inv * inv;
-  const float inv4 = inv2 * inv2;
-  const float inv6 = inv4 * inv2;
-  const float inv8 = inv4 * inv4;
-  const float inv10 = inv8 * inv2;
-  result += logf(x) - 0.5f * inv;
-  result -= inv2 * (1.0f / 12.0f);
-  result += inv4 * (1.0f / 120.0f);
-  result -= inv6 * (1.0f / 252.0f);
-  result += inv8 * (1.0f / 240.0f);
-  result -= inv10 * (1.0f / 132.0f);
-  return result;
-}
-
-)";
     ss << "__device__ __forceinline__ float4 thor_sparse_load_float4(const float* p, unsigned long long i) { return "
           "*reinterpret_cast<const float4*>(p + i); }\n";
     ss << "__device__ __forceinline__ float4 thor_sparse_load_float4_full(const float* p, unsigned long long i) {\n";
@@ -725,9 +491,6 @@ std::string emitVector4KernelSource(const PhysicalOutputs& outputs,
             case ExprOp::SCALAR_FP:
                 ss << "  const float4 " << ref(nodeIdx) << " = " << splatFloat4(emitScalarFpLiteral(node.scalar_fp)) << ";\n";
                 break;
-            case ExprOp::NEG:
-                ss << "  const float4 " << ref(nodeIdx) << " = " << vectorUnaryExpr(node.op, ref(node.lhs)) << ";\n";
-                break;
             default:
                 if (isUnaryOpSupported(node.op)) {
                     ss << "  const float4 " << ref(nodeIdx) << " = " << vectorUnaryExpr(node.op, ref(node.lhs)) << ";\n";
@@ -789,6 +552,7 @@ std::string emitKernelSource(const PhysicalOutputs& outputs,
     ss << "#include <cuda_fp16.h>\n";
     ss << "#include <cuda_bf16.h>\n";
     ss << thor::rounding::jitInclude(/*fp16=*/true, /*bf16=*/true, /*fp8=*/false);  // rows are FP32, FP16 or BF16
+    ss << thor::math::jitInclude();  // Thor's device math (NORMCDF, SIGMOID, DIGAMMA)
     ss << "\n";
     ss << sparseStochasticRoundSource(outputs);
     ss << "__device__ __forceinline__ float thor_sparse_load_float(const float* p, unsigned long long i) { return p[i]; }\n";
@@ -867,12 +631,9 @@ std::string emitKernelSource(const PhysicalOutputs& outputs,
             case ExprOp::SCALAR_FP:
                 ss << "  const float " << ref(nodeIdx) << " = " << emitScalarFpLiteral(node.scalar_fp) << ";\n";
                 break;
-            case ExprOp::NEG:
-                ss << "  const float " << ref(nodeIdx) << " = -" << ref(node.lhs) << ";\n";
-                break;
             default:
                 if (isUnaryOpSupported(node.op)) {
-                    ss << "  const float " << ref(nodeIdx) << " = " << unaryFunctionName(node.op) << "(" << ref(node.lhs) << ");\n";
+                    ss << "  const float " << ref(nodeIdx) << " = " << unaryExpr(node.op, ref(node.lhs)) << ";\n";
                 } else if (isBinaryOpSupported(node.op)) {
                     ss << "  const float " << ref(nodeIdx) << " = " << binaryExpr(node.op, ref(node.lhs), ref(node.rhs)) << ";\n";
                 } else {
@@ -1175,6 +936,7 @@ std::string emitSparseRowUpdateFusionHelperSource(const PhysicalOutputs& outputs
     // even when row starts are not 16-byte aligned; only the final tail is scalar-masked.
     std::ostringstream ss;
     ss << thor::rounding::jitInclude(/*fp16=*/true, /*bf16=*/true, /*fp8=*/false);  // the two-byte helpers' conversions
+    ss << thor::math::jitInclude();  // Thor's device math (NORMCDF, SIGMOID, DIGAMMA)
     ss << "__device__ __forceinline__ float4 thor_sparse_load_float4(const float* p, unsigned long long i) { return "
           "*reinterpret_cast<const float4*>(p + i); }\n";
     ss << "__device__ __forceinline__ float4 thor_sparse_load_float4_full(const float* p, unsigned long long i) {\n";
@@ -1308,9 +1070,6 @@ SparseRowUpdateFusionSource emitVector4SparseRowUpdateFusionSource(
             }
             case ExprOp::SCALAR_FP:
                 body << "  const float4 " << ref(nodeIdx) << " = " << splatFloat4(emitScalarFpLiteral(node.scalar_fp)) << ";\n";
-                break;
-            case ExprOp::NEG:
-                body << "  const float4 " << ref(nodeIdx) << " = " << vectorUnaryExpr(node.op, ref(node.lhs)) << ";\n";
                 break;
             default:
                 if (isUnaryOpSupported(node.op)) {

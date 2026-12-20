@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "Utilities/Expression/Expression.h"
@@ -73,6 +74,27 @@ struct StampedMatmulStageDiagnostic {
     uint32_t lane_index = 0;
     uint32_t dependency_count = 0;
     StampedMatmulKernelDiagnostic kernel;
+};
+
+// Diagnostics (benchmarks): one tensor a stamped stage reads or writes. The address is its first element, so a plan's
+// data flow can be traced from stage to stage: which buffer each stage writes and which later stage reads it.
+struct StageTensorDiagnostic {
+    std::string role;  // the operand: a fused kernel's input name, "lhs", "rhs", "c", "output", "source", ...
+    std::vector<uint64_t> dims;
+    std::vector<uint64_t> strides_elements;  // empty when dense
+    DataType dtype = DataType::FP32;
+    uintptr_t address = 0;
+    uint64_t bytes = 0;  // the logical elements' bytes
+};
+
+// Diagnostics (benchmarks): what one stamped stage runs and the tensors it reads and writes (StampedStage::ioDiagnostic).
+struct StageIoDiagnostic {
+    std::string detail;
+    // What runs, where the detail does not say it all: a fused kernel's compiled function, and that of a mixing
+    // convolution's forward on the N-d ragged kernels, which is 0 until its kernel is compiled (0 for other kinds).
+    uintptr_t executable = 0;
+    std::vector<StageTensorDiagnostic> reads;
+    std::vector<StageTensorDiagnostic> writes;
 };
 
 // Read-only stamp-time diagnostics for an Expression reduction stage.  The

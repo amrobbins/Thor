@@ -139,8 +139,7 @@ TEST(UtilityApiLayers, RaggedFiniteCheckPreservesExactPartitionAndSerializes) {
     const json architecture = finiteCheck.architectureJson();
     EXPECT_EQ(architecture.at("version").get<string>(), "1.0.0");
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    EXPECT_EQ(architecture.at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(), offsets.getId());
-    EXPECT_EQ(architecture.at("ragged_feature_output").at("offsets").at("id").get<uint64_t>(), offsets.getId());
+    EXPECT_EQ(architecture.at("row_partition").at("id").get<uint64_t>(), offsets.getId());
 
     auto cloned = dynamic_pointer_cast<FiniteCheck>(finiteCheck.clone());
     ASSERT_NE(cloned, nullptr);
@@ -192,23 +191,12 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSerializesSemanticGeometryAndRejectsMis
     EXPECT_TRUE(architecture.at("fail_on_non_finite").get<bool>());
     EXPECT_EQ(architecture.at("max_reported_indices").get<uint32_t>(), 3U);
 
-    const json& inputJson = architecture.at("ragged_feature_input");
-    const json& outputJson = architecture.at("ragged_feature_output");
-    EXPECT_EQ(inputJson.at("layer_ragged_reference_version").get<string>(), "1.0.0");
-    EXPECT_FALSE(inputJson.contains("geometry_mode"));
-    EXPECT_EQ(inputJson.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
-    EXPECT_FALSE(inputJson.contains("batch_size"));
-    EXPECT_FALSE(inputJson.contains("max_total_values"));
-    EXPECT_FALSE(outputJson.contains("batch_size"));
-    EXPECT_FALSE(outputJson.contains("max_total_values"));
-    EXPECT_EQ(inputJson.at("values").at("dimensions").get<vector<uint64_t>>(),
-              (vector<uint64_t>{maxValuesPerRow, 2}));
-    EXPECT_EQ(inputJson.at("offsets").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
-    EXPECT_EQ(outputJson.at("values").at("dimensions").get<vector<uint64_t>>(),
-              (vector<uint64_t>{maxValuesPerRow, 2}));
-    EXPECT_EQ(outputJson.at("offsets").at("id").get<uint64_t>(), inputJson.at("offsets").at("id").get<uint64_t>());
-    EXPECT_EQ(outputJson.at("values").at("id").get<uint64_t>(),
-              architecture.at("feature_output").at("id").get<uint64_t>());
+    // Each tensor once, and the input's row partition once.
+    EXPECT_FALSE(architecture.contains("ragged_feature_input"));
+    EXPECT_FALSE(architecture.contains("ragged_feature_output"));
+    EXPECT_EQ(architecture.at("feature_input").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{maxValuesPerRow, 2}));
+    EXPECT_EQ(architecture.at("row_partition").at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
+    EXPECT_NE(architecture.at("feature_output").at("id"), architecture.at("feature_input").at("id"));
 
     json otherVersion = architecture;
     otherVersion["version"] = "1.1.0";
@@ -219,17 +207,17 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSerializesSemanticGeometryAndRejectsMis
     EXPECT_THROW(FiniteCheck::deserialize(neutralAsDense, &neutralNetwork), runtime_error);
 
     json wrongPartition = architecture;
-    wrongPartition["ragged_feature_output"]["offsets"]["id"] = input.getValues().getId();
+    wrongPartition["row_partition"]["id"] = input.getValues().getId();
     EXPECT_THROW(FiniteCheck::deserialize(wrongPartition, &neutralNetwork), runtime_error);
 
     json wrongOutputValues = architecture;
-    wrongOutputValues["ragged_feature_output"]["values"]["id"] = input.getValues().getId();
+    wrongOutputValues["feature_output"]["id"] = input.getValues().getId();
     EXPECT_THROW(FiniteCheck::deserialize(wrongOutputValues, &neutralNetwork), runtime_error);
 
-    // Only the 1.0.0 ragged reference is read; the obsolete geometry_mode marker is not.
-    json obsoleteMarker = architecture;
-    obsoleteMarker["ragged_feature_input"]["geometry_mode"] = "placement_neutral";
-    EXPECT_THROW(FiniteCheck::deserialize(obsoleteMarker, &neutralNetwork), runtime_error);
+    // The row partition must be the input's token as the graph holds it.
+    json wrongToken = architecture;
+    wrongToken["row_partition"]["dimensions"] = vector<uint64_t>{2};
+    EXPECT_THROW(FiniteCheck::deserialize(wrongToken, &neutralNetwork), runtime_error);
 }
 
 TEST(UtilityApiLayers, LogicalFiniteCheckSaveLoadReplacesRuntimeConfigurationPerBatch) {
@@ -276,8 +264,8 @@ TEST(UtilityApiLayers, LogicalFiniteCheckSaveLoadReplacesRuntimeConfigurationPer
         savedOutputOriginalId = finiteCheck.getFeatureOutput()->getOriginalId();
         const json layerJson = finiteCheck.architectureJson();
         EXPECT_EQ(layerJson.at("version").get<string>(), "1.0.0");
-        EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("batch_size"));
-        EXPECT_FALSE(layerJson.at("ragged_feature_input").contains("max_total_values"));
+        EXPECT_FALSE(layerJson.contains("ragged_feature_input"));
+        EXPECT_EQ(layerJson.at("row_partition").at("dimensions"), json::array({1}));
         network.save(archive.string(), true);
     }
 

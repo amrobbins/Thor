@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "DeepLearning/Implementation/Tensor/RowPartitionRuntime.h"
+#include "Utilities/Expression/FusedEquationInternal.h"
 
 namespace ThorImplementation {
 namespace {
@@ -567,13 +568,24 @@ StampedDirectConv1d::StampedDirectConv1d(std::shared_ptr<const CompiledDirectCon
     }
 
     if (c.mix) {
-        // The GEMMs and the folds of every row bucket, in chunks of the taps where the planes are large.
         if (c.keep_preactivation) {
             preactivation = Tensor(this->output.getPlacement(), TensorDescriptor(c.output_dtype, output_dims));
         }
         const uint64_t input_channels = mixInputChannels(c, this->input.getDimensions(), filter_dims);
-        mix_forward = std::make_shared<RaggedMixConv1dForward>(mixConv1dSpec(c, input_channels, false, device), c.keep_preactivation, device);
-        workspace = StageScratch::privateBuffer(this->output.getPlacement(), mix_forward->scratchBytes(), "direct_conv1d_mix");
+        const RaggedMixConv1dSpec mix_spec = mixConv1dSpec(c, input_channels, false, device);
+        if (raggedMixConv1dForwardOnDirectKernels(mix_spec, c.keep_preactivation)) {
+            // The N-d family's ragged kernels: one launch, or one a part of the filter. They store the pre-activation
+            // beside y where the plan keeps it and a plan reads it, as the fold does; a stage that keeps it compiles
+            // them when its plans are linked (prepareKernels).
+            mix_direct_forward = std::make_shared<RaggedMixConv1dDirectForward>(mix_spec, c.keep_preactivation, device);
+            if (mix_direct_forward->scratchBytes() > 0) {
+                workspace = StageScratch::privateBuffer(this->output.getPlacement(), mix_direct_forward->scratchBytes(), "direct_conv1d_mix");
+            }
+        } else {
+            // The GEMMs and the folds of every row bucket, in chunks of the taps where the planes are large.
+            mix_forward = std::make_shared<RaggedMixConv1dForward>(mix_spec, c.keep_preactivation, device);
+            workspace = StageScratch::privateBuffer(this->output.getPlacement(), mix_forward->scratchBytes(), "direct_conv1d_mix");
+        }
     } else if (c.fold) {
         // The fold's kernel: gather taps, whole packets.
         if (c.keep_preactivation) {
@@ -622,19 +634,40 @@ StampedDirectConv1d::StampedDirectConv1d(std::shared_ptr<const CompiledDirectCon
 }
 
 const std::string& StampedDirectConv1d::kernelSource() const {
+    if (mix_direct_forward) return mix_direct_forward->kernelSource(storesPreactivation());
     if (mix_forward) return mix_forward->kernelSource();
     return dense_forward ? dense_forward->source() : ragged_forward->source();
+}
+
+void StampedDirectConv1d::linkPreactivationReaders(bool read) {
+    if (!preactivation.has_value()) return;
+    preactivation_has_reader = preactivation_has_reader || read;
+    // The kernels' forward alone has a backward that does not read it: it then runs the kernels that store y alone.
+    preactivation_unread = !preactivation_has_reader && mix_direct_forward != nullptr;
+    prepareKernels();
+}
+
+void StampedDirectConv1d::prepareKernels() const {
+    if (mix_direct_forward) mix_direct_forward->prepare(storesPreactivation());
 }
 
 void StampedDirectConv1d::runOn(Stream& run_stream) const {
     const std::vector<Tensor> operands = bias.has_value() ? std::vector<Tensor>{bias.value()} : std::vector<Tensor>{};
     Tensor y = output;
-    if (mix_forward) {
+    if (mix_forward || mix_direct_forward) {
         const CompiledDirectConv1d& c = *compiled_stage;
         const RowPartitionRuntime partition =
             RowPartitionRuntime::fromHostStateCarrier(offsets.value(), c.ragged_batch_size, c.ragged_max_active_values);
         const uint64_t active_values = partition.requireHostActiveValueCount();
         const std::optional<Tensor> scratch = workspace.tensorFor(run_stream, "DirectConv1d mixing stage");
+        if (mix_direct_forward) {
+            // The pre-activation with y where it is stored; else y alone, by the kernels that store no more.
+            const bool keeps = storesPreactivation();
+            Tensor kept = keeps ? preactivation.value() : Tensor();
+            mix_direct_forward->run(input, offsets.value(), filter, operands, y, keeps ? &kept : nullptr,
+                                    scratch.has_value() ? &scratch.value() : nullptr, active_values, c.ragged_batch_size, run_stream);
+            return;
+        }
         if (!scratch.has_value()) {
             throw std::runtime_error("DirectConv1d mixing stage has no scratch.");
         }
@@ -712,7 +745,7 @@ std::optional<uint64_t> StampedDirectConv1d::runtimeLogicalByteCount(uint64_t va
         const uint64_t value_bytes =
             input_channels * static_cast<uint64_t>(TensorDescriptor::getElementSizeInBytes(c.input_dtype)) +
             c.output_channels * static_cast<uint64_t>(TensorDescriptor::getElementSizeInBytes(c.output_dtype)) *
-                (c.keep_preactivation ? 2u : 1u);
+                (storesPreactivation() ? 2u : 1u);
         uint64_t bytes = checkedProduct(active.value(), value_bytes, "bytes");
         if (!c.fold) {
             bytes += filter.getArraySizeInBytes();
@@ -1241,8 +1274,21 @@ void StampedDirectConv1dBackward::stampMix() {
     gradients.bias_dtype = c.bias_gradient_dtype;
     gradients.derivative_from =
         c.derivative_at_preactivation ? DirectConv1d::DerivativeFrom::PREACTIVATION : DirectConv1d::DerivativeFrom::RESULT;
-    mix_backward = std::make_shared<RaggedMixConv1dBackward>(mixConv1dSpec(f, mixInputChannels(f, input_dims, filter_dims), true, device), gradients,
-                                                             device);
+    const RaggedMixConv1dSpec mix_spec = mixConv1dSpec(f, mixInputChannels(f, input_dims, filter_dims), true, device);
+    // The N-d family's ragged kernels where the stage has x, which they walk, and they cover its gradients with what it
+    // holds: without the filter (dW alone, a first layer's) those that take the derivative from what the stage is
+    // given as stored and read no filter. Else the GEMMs and unfolds.
+    if (f.mix_has_input && raggedMixConv1dBackwardOnDirectKernels(mix_spec, gradients, f.mix_has_filter)) {
+        mix_direct_backward = std::make_shared<RaggedMixConv1dDirectBackward>(mix_spec, gradients, f.mix_has_filter, device);
+        if (mix_direct_backward->biasGradient() != c.bias_gradient) {
+            throw std::runtime_error("StampedDirectConv1dBackward: the mixing stage's bias gradient does not match the compiled stage.");
+        }
+        if (mix_direct_backward->scratchBytes() > 0) {
+            workspace = StageScratch::privateBuffer(placement, mix_direct_backward->scratchBytes(), "direct_conv1d_mix_backward");
+        }
+        return;
+    }
+    mix_backward = std::make_shared<RaggedMixConv1dBackward>(mix_spec, gradients, device);
     if (mix_backward->biasGradient() != c.bias_gradient) {
         throw std::runtime_error("StampedDirectConv1dBackward: the mixing stage's bias gradient does not match the compiled stage.");
     }
@@ -1250,6 +1296,7 @@ void StampedDirectConv1dBackward::stampMix() {
 }
 
 const std::string& StampedDirectConv1dBackward::kernelSource() const {
+    if (mix_direct_backward) return mix_direct_backward->kernelSource();
     if (mix_backward) return mix_backward->kernelSource();
     if (ragged_unfold) return ragged_unfold->source();
     if (dense_backward) return dense_backward->source();
@@ -1282,6 +1329,13 @@ void StampedDirectConv1dBackward::runOn(Stream& run_stream) const {
     const uint64_t rows = c.ragged() ? c.forward.ragged_batch_size : uniform_rows;
     if (active == 0) {
         zeroParameterGradients(run_stream);
+        return;
+    }
+    if (mix_direct_backward) {
+        const std::optional<Tensor> buffer = workspace.tensorFor(run_stream, "DirectConv1d mixing backward");
+        mix_direct_backward->run(derivative_at.value(), grad_output, input, offsets.value(), filter, operands, c.input_gradient ? &dx : nullptr,
+                                 c.filter_gradient ? &dw : nullptr, bias_grad.has_value() ? &dbias : nullptr,
+                                 buffer.has_value() ? &buffer.value() : nullptr, active, c.forward.ragged_batch_size, run_stream);
         return;
     }
     if (mix_backward) {
@@ -1386,6 +1440,341 @@ std::optional<uint64_t> StampedDirectConv1dBackward::runtimeLogicalByteCount(uin
     } catch (...) {
         return std::nullopt;
     }
+}
+
+// The payloads' answers to the plan (output dtype and dims, FLOPs, logical bytes, arity, parameter fans) and their
+// StampContext stamp functions.
+
+// A direct Conv1D stage's filter and bias, with a convolution's fans (as addConvolutionParameterFanOverrides gives a
+// cuDNN convolution's): filter [C_out, C_in / groups, R] has fan_in (C_in / groups) * R and fan_out (C_out / groups) *
+// R. A fold has no filter: its convolution's filter is the rhs [C_in, R * C_out] of the GEMM that made its planes, to
+// which that GEMM alone would give a dense layer's fans (C_in, R * C_out); a convolution's are C_in * R and C_out * R.
+// The bias gets what a bias added by a fused kernel gets: fan_in 1 and the output elements per example over its own.
+static void addDirectConv1dParameterFanOverrides(const CompiledExecutionStage& stage,
+                                                 const std::vector<std::vector<uint64_t>>& stage_input_dims,
+                                                 const std::unordered_map<uint32_t, std::string>& root_input_name_by_slot,
+                                                 const std::unordered_set<std::string>& parameter_names,
+                                                 const std::unordered_map<uint32_t, FoldPlanesGemm>& gemm_by_output_value,
+                                                 FusedEquation::ParameterFanOverrideMap& result) {
+    if (stage.kind != CompiledExecutionStage::Kind::DirectConv1d || !stage.direct_conv1d) {
+        return;
+    }
+    const CompiledDirectConv1d& conv = *stage.direct_conv1d;
+    const size_t filter_inputs = conv.fold ? 0u : 1u;
+    const size_t expected_inputs = 1u + filter_inputs + (conv.hasBiasTensor() ? 1u : 0u) + (conv.ragged() ? 1u : 0u);
+    if (stage_input_dims.size() != expected_inputs || stage.input_value_ids.size() != expected_inputs) {
+        throw std::runtime_error("Direct Conv1D parameter fan override inference stage input count mismatch.");
+    }
+    auto maybe_add = [&](uint32_t value_id, uint64_t fan_in, uint64_t fan_out) {
+        auto name_it = root_input_name_by_slot.find(value_id);
+        if (name_it == root_input_name_by_slot.end() || !parameter_names.contains(name_it->second)) {
+            return;
+        }
+        mergeParameterFanOverride(result,
+                                  ParameterFanOverride{
+                                      .input_name = name_it->second,
+                                      .fan_in = std::max<uint64_t>(1, fan_in),
+                                      .fan_out = std::max<uint64_t>(1, fan_out),
+                                  });
+    };
+
+    const uint64_t taps = std::max<uint64_t>(1, conv.kernel_width);
+    std::vector<uint64_t> filter_dims;
+    if (conv.fold) {
+        const auto gemm_it = gemm_by_output_value.find(stage.input_value_ids[0]);
+        // With groups the GEMM is by column group: its filter [C_in, R * C_out / groups] has a group's fans.
+        const uint64_t groups = std::max<uint64_t>(1, conv.groups);
+        if (gemm_it != gemm_by_output_value.end() && gemm_it->second.tap_columns * groups == taps * conv.output_channels) {
+            maybe_add(gemm_it->second.filter_value_id, gemm_it->second.input_channels / groups * taps, conv.output_channels / groups * taps);
+        }
+    } else if (conv.mix) {
+        // The filter in the GEMM's layout, [C_in, R * C_out / groups], with a convolution's fans.
+        filter_dims = stage_input_dims[1];
+        if (filter_dims.size() != 2 || conv.groups == 0) {
+            throw std::runtime_error("Direct Conv1D parameter fan override inference expects a mixing stage's rank-2 filter.");
+        }
+        maybe_add(stage.input_value_ids[1], filter_dims[0] / conv.groups * taps, conv.output_channels / conv.groups * taps);
+    } else {
+        filter_dims = stage_input_dims[1];
+        if (filter_dims.size() != 3 || conv.groups == 0) {
+            throw std::runtime_error("Direct Conv1D parameter fan override inference expects a rank-3 filter.");
+        }
+        // [C_out, C_in / groups, R] (ragged) or [C, R, 1] (dense, channels last): R * C_in / groups in, R * C_out / groups out.
+        maybe_add(stage.input_value_ids[1], filter_dims[1] * filter_dims[2], (filter_dims[0] / conv.groups) * taps);
+    }
+    if (conv.hasBiasTensor()) {
+        const size_t bias_input = 1u + filter_inputs;
+        const uint64_t bias_numel = numelFromDims(stage_input_dims[bias_input]);
+        const uint64_t output_numel_per_example = computeNumelPerExample(conv.outputDims(stage_input_dims[0], filter_dims));
+        maybe_add(stage.input_value_ids[bias_input], 1, bias_numel == 0 ? 1 : output_numel_per_example / bias_numel);
+    }
+}
+
+DataType CompiledDirectConv1d::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
+    (void)stage;
+    (void)output_idx;
+    return output_dtype;
+}
+
+DataType CompiledDirectConv1dBackward::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
+    if (stage.outputs.at(output_idx).local_node_idx >= stage.expr.nodes.size()) {
+        throw std::runtime_error("CompiledExecutionStage::outputDType missing direct Conv1D backward route.");
+    }
+    return outputDTypeFor(stage.expr.nodes.at(stage.outputs.at(output_idx).local_node_idx).op);
+}
+
+uint64_t CompiledDirectConv1d::stageFlops(const CompiledExecutionStage& stage,
+                                          const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    (void)stage;
+    // Full capacity; a ragged stage reports its active values' FLOPs at run time.
+    if (stage_input_dims.size() < 2) {
+        throw std::runtime_error("DirectConv1d stage missing payload/input dims while computing FLOPs.");
+    }
+    const std::vector<uint64_t> output_dims = outputDims(stage_input_dims[0], stage_input_dims[1]);
+    return checkedMulU64(numelFromDims(output_dims),
+                         flopsPerOutputElement(stage_input_dims[1]),
+                         "computeDirectConv1dStageFlops");
+}
+
+uint64_t CompiledDirectConv1dBackward::stageFlops(const CompiledExecutionStage& stage,
+                                                  const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    (void)stage;
+    // Full capacity; a ragged stage reports its active values' FLOPs at run time.
+    if (stage_input_dims.size() < 3) {
+        throw std::runtime_error("DirectConv1dBackward stage missing payload/input dims while computing FLOPs.");
+    }
+    return checkedMulU64(numelFromDims(stage_input_dims.at(gradOutputInput())),
+                         flopsPerOutputElement(filterDimsFrom(stage_input_dims)),
+                         "computeDirectConv1dBackwardStageFlops");
+}
+
+uint64_t CompiledDirectConv1d::stageLogicalBytes(StageLogicalByteTally& tally) const {
+    if (ragged()) {
+        // Runtime-active extent is supplied by the stamped stage's accounting.
+        return 0;
+    }
+    // x + filter (+ bias) -> y.
+    tally.addInput(0);
+    tally.addInput(1);
+    if (hasBiasTensor()) {
+        tally.addInput(2);
+    }
+    tally.addAllOutputs();
+    return tally.total;
+}
+
+uint64_t CompiledDirectConv1dBackward::stageLogicalBytes(StageLogicalByteTally& tally) const {
+    if (ragged()) {
+        // Runtime-active extent is supplied by the stamped stage's accounting.
+        return 0;
+    }
+    // x, filter, dY (and the bias) -> the gradients asked for.
+    for (size_t input_idx = 0; input_idx < 3u + (forward.hasBiasTensor() ? 1u : 0u); ++input_idx) {
+        tally.addInput(input_idx);
+    }
+    tally.addAllOutputs();
+    return tally.total;
+}
+
+std::vector<uint64_t> CompiledDirectConv1d::stageOutputDims(const CompiledExecutionStage& stage,
+                                                            size_t output_idx,
+                                                            const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    (void)stage;
+    (void)output_idx;
+    if (stage_input_dims.size() < 2) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput DirectConv1d stage missing payload or inputs.");
+    }
+    return outputDims(stage_input_dims[0], stage_input_dims[1]);
+}
+
+std::vector<uint64_t> CompiledDirectConv1dBackward::stageOutputDims(const CompiledExecutionStage& stage,
+                                                                    size_t output_idx,
+                                                                    const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
+    if (stage.outputs[output_idx].local_node_idx >= stage.expr.nodes.size()) {
+        throw std::runtime_error("resolveOutputDimsForStageOutput DirectConv1dBackward route missing.");
+    }
+    return outputDimsFor(stage.expr.nodes[stage.outputs[output_idx].local_node_idx].op, stage_input_dims);
+}
+
+// CompiledStagePayload::checkStageArity: the input and output counts each kind's compiled stage must have.
+
+void CompiledDirectConv1d::checkStageArity(const CompiledExecutionStage& stage) const {
+    if (stage.input_value_ids.size() < 2 || stage.outputs.size() != 1) {
+        throw std::runtime_error("DirectConv1d stage expected input, filter and one output.");
+    }
+}
+
+void CompiledDirectConv1dBackward::checkStageArity(const CompiledExecutionStage& stage) const {
+    if (stage.outputs.empty()) {
+        throw std::runtime_error("DirectConv1dBackward stage expected its inputs and at least one output.");
+    }
+}
+
+void FusedEquation::StampContext::stampDirectConv1dStage(const CompiledExecutionStage& stage,
+                                                         std::vector<RuntimeInputValue>& stageInputs,
+                                                         std::vector<uint32_t>& dependency_stage_indices,
+                                                         uint64_t stage_flops,
+                                                         uint64_t logical_stage_bytes) {
+    if (!stage.direct_conv1d) {
+        throw std::runtime_error("DirectConv1d stage missing compiled payload.");
+    }
+    const CompiledDirectConv1d& conv = *stage.direct_conv1d;
+    // A fold has no filter input: its bias, when a tensor, is local input 1.
+    const size_t filterInputs = conv.fold ? 0u : 1u;
+    const size_t expectedInputs = 1u + filterInputs + (conv.hasBiasTensor() ? 1u : 0u) + (conv.ragged() ? 1u : 0u);
+    if (stageInputs.size() != expectedInputs || stage.outputs.size() != 1) {
+        throw std::runtime_error("DirectConv1d stage input count does not match its compiled binding.");
+    }
+    Tensor inputTensor = runtimeInputTensor(stageInputs[0]);
+    Tensor filterTensor = conv.fold ? Tensor() : runtimeInputTensor(stageInputs[1]);
+    std::optional<Tensor> biasTensor;
+    if (conv.hasBiasTensor()) {
+        biasTensor = runtimeInputTensor(stageInputs[1 + filterInputs]);
+    }
+    std::optional<Tensor> rowPartitionOffsets;
+    if (conv.ragged()) {
+        if (conv.ragged_offsets_input_slot >= stageInputs.size()) {
+            throw std::runtime_error("DirectConv1d row-partition runtime input slot is out of range.");
+        }
+        rowPartitionOffsets = runtimeInputTensor(stageInputs[conv.ragged_offsets_input_slot]);
+    }
+    const CompiledStageOutput& stageOutput = stage.outputs[0];
+    const std::vector<uint64_t> output_dims =
+        conv.outputDims(inputTensor.getDimensions(), conv.fold ? std::vector<uint64_t>{} : filterTensor.getDimensions());
+    std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
+    Tensor outputTensor = preallocated.has_value()
+                              ? preallocated.value()
+                              : Tensor(inputTensor.getPlacement(), TensorDescriptor(conv.output_dtype, output_dims));
+    std::shared_ptr<StampedDirectConv1d> stampedConv = std::make_shared<StampedDirectConv1d>(
+        stage.direct_conv1d, inputTensor, filterTensor, biasTensor, rowPartitionOffsets, outputTensor, stream);
+    if (conv.keep_preactivation) {
+        // The fold's pre-activation, retained for its backward: the stage's own tensor, which the plan
+        // hands out for the node the forward was compiled to keep it for.
+        const std::optional<Tensor> preactivationTensor = stampedConv->getPreactivationTensor();
+        const bool requested =
+            std::find(equation.retained_forward_preactivation_node_indices.begin(),
+                      equation.retained_forward_preactivation_node_indices.end(),
+                      conv.preactivation_node) != equation.retained_forward_preactivation_node_indices.end();
+        if (!preactivationTensor.has_value() || !requested) {
+            throw std::runtime_error(
+                "A direct Conv1D fold keeps its pre-activation for a node this forward was not asked to retain it for.");
+        }
+        auto [existing_it, inserted] =
+            retained_forward_preactivation_values.emplace(conv.preactivation_node, preactivationTensor.value());
+        if (!inserted && !(existing_it->second == preactivationTensor.value())) {
+            throw std::runtime_error("One retained direct Conv1D fold pre-activation resolved to multiple physical tensors.");
+        }
+    }
+    values[stageOutput.value_id] = outputTensor;
+    producer_stage_by_value_id[stageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
+    stampedStages.emplace_back(stampedConv, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledDirectConv1d::stampStage(StageStampRequest& request) const {
+    request.context.stampDirectConv1dStage(request.stage,
+                                           request.stage_inputs,
+                                           request.dependency_stage_indices,
+                                           request.stage_flops,
+                                           request.logical_stage_bytes);
+}
+
+void FusedEquation::StampContext::stampDirectConv1dBackwardStage(const CompiledExecutionStage& stage,
+                                                                 std::vector<RuntimeInputValue>& stageInputs,
+                                                                 std::vector<uint32_t>& dependency_stage_indices,
+                                                                 uint64_t stage_flops,
+                                                                 uint64_t logical_stage_bytes) {
+    if (!stage.direct_conv1d_backward) {
+        throw std::runtime_error("DirectConv1dBackward stage missing compiled payload.");
+    }
+    const CompiledDirectConv1dBackward& conv = *stage.direct_conv1d_backward;
+    if (stageInputs.size() != conv.stageInputCount() || stage.outputs.empty() || stage.outputs.size() > 3) {
+        throw std::runtime_error("DirectConv1dBackward stage input or output count does not match its compiled binding.");
+    }
+    // A fold's routes have no filter input: y, dY, the bias. A mixing stage has x where it holds dW and the
+    // filter where it holds dX, in that order.
+    const bool fold = conv.forward.fold;
+    const size_t gradOutputInput = conv.gradOutputInput();
+    const bool hasInput = !conv.forward.mix || conv.forward.mix_has_input;
+    const bool hasFilter = !fold && (!conv.forward.mix || conv.forward.mix_has_filter);
+    Tensor inputTensor = hasInput ? runtimeInputTensor(stageInputs[0]) : Tensor();
+    Tensor filterTensor = hasFilter ? runtimeInputTensor(stageInputs[hasInput ? 1 : 0]) : Tensor();
+    Tensor gradOutputTensor = runtimeInputTensor(stageInputs[gradOutputInput]);
+    std::optional<Tensor> biasTensor;
+    if (conv.forward.hasBiasTensor()) {
+        biasTensor = runtimeInputTensor(stageInputs[gradOutputInput + 1]);
+    }
+    std::optional<Tensor> rowPartitionOffsets;
+    if (conv.ragged()) {
+        if (conv.forward.ragged_offsets_input_slot >= stageInputs.size()) {
+            throw std::runtime_error("DirectConv1dBackward row-partition runtime input slot is out of range.");
+        }
+        rowPartitionOffsets = runtimeInputTensor(stageInputs[conv.forward.ragged_offsets_input_slot]);
+    }
+    std::array<std::optional<Tensor>, 3> gradients;  // dX, dW, dBias
+    for (size_t i = 0; i < stage.outputs.size(); ++i) {
+        const CompiledStageOutput& output = stage.outputs[i];
+        if (output.local_node_idx >= stage.expr.nodes.size()) {
+            throw std::runtime_error("DirectConv1dBackward output route index out of range.");
+        }
+        const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
+        const size_t slot = route == ExprOp::DIRECT_CONV1D_BACKWARD_X        ? 0u
+                            : route == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ? 1u
+                            : route == ExprOp::DIRECT_CONV1D_BACKWARD_BIAS   ? 2u
+                                                                             : 3u;
+        if (slot == 3u || gradients[slot].has_value()) {
+            throw std::runtime_error("DirectConv1dBackward stage contains a duplicate or invalid output route.");
+        }
+        const std::vector<uint64_t> dims = resolveOutputDimsForStageOutput(stage, i, stageInputs);
+        std::optional<Tensor> preallocated = preallocatedForStageOutput(output, dims);
+        // A fold's plane gradient between the unfold and the GEMMs that read it: the unfold writes its
+        // active values, and those GEMMs take packed rows with their tails sanitized.
+        if (!preallocated.has_value() && fold && slot == 0u && readByPackedRowMatmulsAlone(output.value_id)) {
+            preallocated = planTemporaryForStageOutput(output, conv.outputDTypeFor(route), dims, gradOutputTensor.getPlacement());
+        }
+        gradients[slot] = preallocated.has_value()
+                              ? preallocated.value()
+                              : Tensor(gradOutputTensor.getPlacement(), TensorDescriptor(conv.outputDTypeFor(route), dims));
+    }
+    std::shared_ptr<StampedDirectConv1dBackward> stampedBackward =
+        std::make_shared<StampedDirectConv1dBackward>(stage.direct_conv1d_backward,
+                                                      inputTensor,
+                                                      filterTensor,
+                                                      gradOutputTensor,
+                                                      biasTensor,
+                                                      rowPartitionOffsets,
+                                                      gradients[0],
+                                                      gradients[1],
+                                                      gradients[2],
+                                                      stream,
+                                                      // A mixing stage's: what its derivative is taken at.
+                                                      conv.forward.mix
+                                                          ? std::optional<Tensor>(runtimeInputTensor(
+                                                                stageInputs.at(conv.mix_derivative_input_slot)))
+                                                          : std::nullopt);
+    for (const CompiledStageOutput& output : stage.outputs) {
+        const ExprOp route = stage.expr.nodes[output.local_node_idx].op;
+        const size_t slot = route == ExprOp::DIRECT_CONV1D_BACKWARD_X ? 0u : route == ExprOp::DIRECT_CONV1D_BACKWARD_FILTER ? 1u : 2u;
+        values[output.value_id] = gradients[slot].value();
+        producer_stage_by_value_id[output.value_id] = static_cast<uint32_t>(stampedStages.size());
+    }
+    stampedStages.emplace_back(stampedBackward, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
+}
+
+void CompiledDirectConv1dBackward::stampStage(StageStampRequest& request) const {
+    request.context.stampDirectConv1dBackwardStage(request.stage,
+                                                   request.stage_inputs,
+                                                   request.dependency_stage_indices,
+                                                   request.stage_flops,
+                                                   request.logical_stage_bytes);
+}
+
+void CompiledDirectConv1d::addStageParameterFans(StageParameterFanContext& context) const {
+    addDirectConv1dParameterFanOverrides(context.stage,
+                                         context.stage_input_dims,
+                                         context.root_input_name_by_slot,
+                                         context.parameter_names,
+                                         context.gemm_by_output_value,
+                                         context.result);
 }
 
 }  // namespace ThorImplementation

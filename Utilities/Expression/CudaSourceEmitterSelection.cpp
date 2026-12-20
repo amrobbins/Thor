@@ -30,10 +30,7 @@ using DataType = ThorImplementation::DataType;
 
 namespace ThorImplementation {
 bool expressionHasIndexAwareOps(const PhysicalExpression& expr) {
-    return std::any_of(expr.nodes.begin(), expr.nodes.end(), [](const ExprNode& node) {
-        return node.op == ExprOp::ROPE || node.op == ExprOp::STRIDED_VIEW_BACKWARD || node.op == ExprOp::TRANSPOSE ||
-               node.op == ExprOp::TAKE_ALONG_AXIS;
-    });
+    return expressionNeedsOutputCoordinates(expr) || expressionHasAnyOp(expr, {ExprOp::STRIDED_VIEW_BACKWARD});
 }
 
 bool supportsVectorizedComputeDTypeForStorage(DataType storage_dtype, DataType compute_dtype) {
@@ -169,25 +166,8 @@ bool nodeDependsOnRaggedExtent(const PhysicalExpression& expr,
         return true;
     }
 
-    auto parent_depends = [&](uint32_t parent_idx) {
-        return parent_idx != UINT32_MAX && nodeDependsOnRaggedExtent(expr, parent_idx, memo);
-    };
-    bool depends = parent_depends(node.lhs) || parent_depends(node.rhs) || parent_depends(node.aux) ||
-                   parent_depends(node.alpha_node) || parent_depends(node.beta_node) ||
-                   parent_depends(node.matmul_epilogue_aux) || parent_depends(node.rope_effective_sequence_length_node) ||
-                   parent_depends(node.rope_position_ids_node) || parent_depends(node.attention_seq_len_q_node) ||
-                   parent_depends(node.attention_seq_len_kv_node) || parent_depends(node.attention_ragged_offset_q_node) ||
-                   parent_depends(node.attention_ragged_offset_kv_node) || parent_depends(node.attention_page_table_k_node) ||
-                   parent_depends(node.attention_page_table_v_node) || parent_depends(node.attention_dropout_seed_node) ||
-                   parent_depends(node.attention_dropout_offset_node);
-    if (!depends && node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-        for (uint32_t input_node : node.cuda_kernel_input_nodes) {
-            depends = parent_depends(input_node);
-            if (depends) {
-                break;
-            }
-        }
-    }
+    const bool depends =
+        anyNodeOperand(node, [&](uint32_t parent_idx) { return nodeDependsOnRaggedExtent(expr, parent_idx, memo); });
     memo[node_idx] = depends ? 1 : 0;
     return depends;
 }
@@ -202,6 +182,13 @@ std::string raggedActiveValueCountLoadIndex(const RaggedValuewiseExtentEmissionS
             break;
     }
     throw runtime_error("ragged valuewise extent has no device active-count source.");
+}
+
+void emitRaggedActiveValues(std::ostringstream& ss, const RaggedValuewiseExtentEmissionSpec& extent) {
+    ss << "  const unsigned long long active_values_raw = static_cast<unsigned long long>(in" << extent.partition_input_slot << "["
+       << raggedActiveValueCountLoadIndex(extent) << "]);\n";
+    ss << "  const unsigned long long active_values = active_values_raw < " << extent.max_active_values
+       << "ULL ? active_values_raw : " << extent.max_active_values << "ULL;\n";
 }
 
 static bool hasAnyRaggedValuewiseExtentMarker(const PhysicalExpression& expr) {
@@ -303,16 +290,7 @@ std::optional<RaggedValuewiseExtentEmissionSpec> findRaggedValuewiseExtentSpec(c
             }
         };
         for (uint32_t node_idx = 0; node_idx < expr.nodes.size(); ++node_idx) {
-            const ExprNode& node = expr.nodes[node_idx];
-            add_consumer(node.lhs, node_idx);
-            add_consumer(node.rhs, node_idx);
-            add_consumer(node.aux, node_idx);
-            add_consumer(node.alpha_node, node_idx);
-            add_consumer(node.beta_node, node_idx);
-            add_consumer(node.matmul_epilogue_aux, node_idx);
-            if (node.op == ExprOp::CUDA_KERNEL_OUTPUT) {
-                for (uint32_t parent : node.cuda_kernel_input_nodes) add_consumer(parent, node_idx);
-            }
+            forEachNodeOperand(expr.nodes[node_idx], [&](uint32_t parent) { add_consumer(parent, node_idx); });
         }
 
         auto marker_width = [&](uint32_t node_idx) -> std::optional<uint64_t> {
@@ -895,8 +873,7 @@ std::optional<uint32_t> CudaSourceEmitter::fusedGateRequiredFlatElementsPerThrea
     const PhysicalExecutionStage& stage) {
     if (stage.kind != PhysicalExecutionStage::Kind::FusedKernel ||
         stageHasTransposedMaterializedOutput(stage.outputs) || expressionHasIndexAwareOps(stage.expr) ||
-        expressionHasStridedViewOp(stage.expr) || expressionHasTakeAlongAxisOp(stage.expr) ||
-        expressionHasLogicalTransposeOp(stage.expr)) {
+        expressionHasAnyOp(stage.expr, {ExprOp::STRIDED_VIEW})) {
         return std::nullopt;
     }
 
@@ -955,7 +932,9 @@ std::optional<uint32_t> CudaSourceEmitter::fusedGateRequiredFlatElementsPerThrea
     return std::nullopt;
 }
 
-uint32_t CudaSourceEmitter::flatElementsPerThread(const PhysicalExecutionStage& stage) {
+// The packet width of the flat wide-scalar and scalar forms (selectFlatForm). It classifies a stage as ragged by any
+// RAGGED_VALUEWISE_EXTENT marker, and so may return a packed width for a stage the vector form does not take.
+static uint32_t flatPacketElementsPerThread(const PhysicalExecutionStage& stage) {
     if (stage.kind != PhysicalExecutionStage::Kind::FusedKernel) {
         return 1;
     }
@@ -968,7 +947,7 @@ uint32_t CudaSourceEmitter::flatElementsPerThread(const PhysicalExecutionStage& 
 
     const std::optional<DataType> vectorized_dtype = hasAnyRaggedValuewiseExtentMarker(stage.expr)
                                                         ? getRaggedFlatVectorizedStageStorageDType(stage)
-                                                        : getVectorizedStageStorageDType(stage);
+                                                        : CudaSourceEmitter::getVectorizedStageStorageDType(stage);
     if (vectorized_dtype.has_value()) {
         switch (vectorized_dtype.value()) {
             case DataType::FP16:
@@ -1000,6 +979,66 @@ uint32_t CudaSourceEmitter::flatElementsPerThread(const PhysicalExecutionStage& 
         }
     }
     return flatScalarElementsPerThreadImpl(tensor_input_dtypes, collectOutputDTypes(stage));
+}
+
+// Scalars per thread of the packed vector2 flat form: four packed pairs (one 16-byte packet) of BF16 / FP16, eight
+// pairs of FP8 (one 16-byte packet).
+static uint32_t vector2FlatPacketScalars(DataType storage_dtype) {
+    switch (storage_dtype) {
+        case DataType::FP16:
+        case DataType::BF16:
+            return 8;
+        case DataType::FP8_E4M3:
+        case DataType::FP8_E5M2:
+            return 16;
+        default:
+            throw runtime_error("vector2 flat form selected for a non-vectorizable storage dtype.");
+    }
+}
+
+FusedKernelFormSelection CudaSourceEmitter::selectFlatForm(const PhysicalExecutionStage& stage, bool use_uint32_index_math) {
+    FusedKernelFormSelection selection;
+    selection.use_uint32_index_math = use_uint32_index_math;
+    selection.compiled_at_stamp =
+        expressionNeedsOutputCoordinates(stage.expr) || expressionHasAnyOp(stage.expr, {ExprOp::STRIDED_VIEW});
+
+    if (stage.kind == PhysicalExecutionStage::Kind::FusedKernel && stageHasTransposedMaterializedOutput(stage.outputs)) {
+        selection.form = FusedKernelForm::FlatTiledTranspose;
+        selection.elements_per_thread = 1;
+        selection.launch_kind = CompiledEquation::LaunchKind::FusedTiledTranspose;
+        selection.tiled_transpose_pack_scalars = tiledTransposePackScalars(stage);
+        selection.uses_uint32_numel_arg = false;
+        selection.uses_uint32_tiled_transpose_index_math = use_uint32_index_math;
+        return selection;
+    }
+
+    selection.launch_kind = CompiledEquation::LaunchKind::Flat;
+    selection.uses_uint32_numel_arg = use_uint32_index_math;
+    if (stage.kind == PhysicalExecutionStage::Kind::FusedKernel) {
+        // The vector form classifies a stage as ragged by a device runtime extent (the kernel's grid-stride loop).
+        const std::optional<DataType> vectorized_dtype = findRaggedValuewiseExtentSpec(stage.expr).has_value()
+                                                             ? getRaggedFlatVectorizedStageStorageDType(stage)
+                                                             : getVectorizedStageStorageDType(stage);
+        if (vectorized_dtype.has_value()) {
+            const std::optional<DataType> compute_dtype = getVectorizedStageComputeDTypeImpl(stage.expr, vectorized_dtype.value());
+            if (!compute_dtype.has_value()) {
+                throw runtime_error("Vectorized fused stage lost its compute dtype after eligibility selection.");
+            }
+            selection.form = FusedKernelForm::FlatVector2;
+            selection.vector_storage_dtype = vectorized_dtype.value();
+            selection.vector_compute_dtype = compute_dtype.value();
+            selection.elements_per_thread = vector2FlatPacketScalars(vectorized_dtype.value());
+            return selection;
+        }
+    }
+
+    selection.elements_per_thread = flatPacketElementsPerThread(stage);
+    selection.form = selection.elements_per_thread > 1 ? FusedKernelForm::FlatWideScalar : FusedKernelForm::FlatScalar;
+    return selection;
+}
+
+uint32_t CudaSourceEmitter::flatElementsPerThread(const PhysicalExecutionStage& stage) {
+    return selectFlatForm(stage).elements_per_thread;
 }
 
 uint32_t CudaSourceEmitter::tiledTransposePackScalars(const PhysicalExecutionStage& stage) {
@@ -1037,13 +1076,20 @@ bool CudaSourceEmitter::specializedBroadcastUsesTiledLogicalTransposeConsumerLau
     return tryFindTiledLogicalTransposeConsumerFrontiers(stage, groups).has_value();
 }
 
+bool CudaSourceEmitter::broadcastGroupsNeedSeparateLaunches(const CompiledExecutionStage& stage,
+                                                           const std::vector<SpecializedBroadcastGroup>& groups) {
+    return stage.kind == CompiledExecutionStage::Kind::FusedKernel && groups.size() > 1 &&
+           !stageHasTransposedMaterializedOutput(stage.outputs) && !findRaggedValuewiseExtentSpec(stage.expr).has_value() &&
+           stageHasDataMovingTranspose(stage, groups);
+}
+
 
 std::optional<uint32_t> CudaSourceEmitter::fusedGateRequiredSpecializedBroadcastElementsPerThread(
     const CompiledExecutionStage& stage,
     const std::vector<SpecializedBroadcastGroup>& groups) {
     if (stage.kind != CompiledExecutionStage::Kind::FusedKernel || groups.empty() ||
-        stageHasTransposedMaterializedOutput(stage.outputs) || expressionHasIndexAwareOps(stage.expr) ||
-        specializedBroadcastUsesIndexMappedEmission(stage, groups) || expressionHasLogicalTransposeOp(stage.expr)) {
+        stageHasTransposedMaterializedOutput(stage.outputs) || expressionHasAnyOp(stage.expr, {ExprOp::TRANSPOSE}) ||
+        expressionHasIndexAwareOps(stage.expr) || specializedBroadcastUsesIndexMappedEmission(stage, groups)) {
         return std::nullopt;
     }
 
@@ -1141,30 +1187,92 @@ uint32_t dispatchedWideScalarSpecializedBroadcastElementsPerThread(const Compile
 
 bool specializedBroadcastUsesIndexMappedEmission(const CompiledExecutionStage& stage,
                                                  const std::vector<SpecializedBroadcastGroup>& groups) {
-    return expressionHasTakeAlongAxisOp(stage.expr) || expressionHasStridedViewOp(stage.expr) ||
+    // A transpose here moves no data (a data-moving one takes a tiled form): an alias the index-mapped form follows.
+    return expressionHasAnyOp(stage.expr,
+                              {ExprOp::TAKE_ALONG_AXIS, ExprOp::STRIDED_VIEW, ExprOp::STRIDED_VIEW_BACKWARD, ExprOp::TRANSPOSE}) ||
            std::any_of(groups.begin(), groups.end(), [](const SpecializedBroadcastGroup& group) { return group.index_mapped_reshape; });
 }
 
-uint32_t CudaSourceEmitter::specializedBroadcastElementsPerThread(
-    const CompiledExecutionStage& stage,
-    const std::vector<SpecializedBroadcastGroup>& groups) {
+FusedKernelFormSelection CudaSourceEmitter::selectBroadcastForm(const CompiledExecutionStage& stage,
+                                                                const std::vector<SpecializedBroadcastGroup>& groups) {
+    FusedKernelFormSelection selection;
+    selection.uses_uint32_numel_arg = false;
+    selection.use_uint32_index_math = specializedBroadcastUsesUInt32IndexMath(groups);
+
+    // The tiled forms: a transposed materialized output, or a logical transpose inside the stage that moves data.
+    const bool transposed_output = stageHasTransposedMaterializedOutput(stage.outputs);
+    if (transposed_output || stageHasDataMovingTranspose(stage, groups)) {
+        selection.elements_per_thread = 1;
+        selection.launch_kind = CompiledEquation::LaunchKind::FusedTiledTranspose;
+        selection.uses_uint32_tiled_transpose_index_math = specializedBroadcastUsesUInt32IndexMath(groups);
+        if (transposed_output) {
+            selection.form = FusedKernelForm::BroadcastTiledTranspose;
+            selection.tiled_transpose_pack_scalars = tiledTransposePackScalars(stage);
+        } else if (specializedBroadcastUsesTiledLogicalTransposeConsumerLaunch(stage, groups)) {
+            selection.form = FusedKernelForm::BroadcastTiledLogicalTransposeConsumer;
+            selection.tiled_transpose_pack_scalars = tiledLogicalTransposeConsumerPackScalars(stage, groups);
+        } else {
+            selection.form = FusedKernelForm::BroadcastUnsupportedLogicalTranspose;
+        }
+        return selection;
+    }
+
+    if (groups.size() > 1) {
+        selection.launch_kind = CompiledEquation::LaunchKind::BroadcastGrouped;
+        selection.num_broadcast_groups = static_cast<uint32_t>(groups.size());
+    } else {
+        selection.launch_kind = CompiledEquation::LaunchKind::Flat;
+    }
+
     if (specializedBroadcastUsesIndexMappedEmission(stage, groups)) {
-        return 1u;  // emitIndexMappedSpecializedBroadcast writes one element per thread
+        selection.form = FusedKernelForm::BroadcastIndexMapped;  // one element per thread
+        selection.elements_per_thread = 1;
+        return selection;
     }
-    if (ropePairPerThreadNode(stage, groups).has_value()) {
-        return 2u;  // one thread per RoPE pair; see emitRopePairSpecializedBroadcast
+    if (const std::optional<uint32_t> rope_node = ropePairPerThreadNode(stage, groups); rope_node.has_value()) {
+        selection.form = FusedKernelForm::BroadcastRopePair;  // one thread per RoPE pair
+        selection.elements_per_thread = 2;
+        selection.rope_node = rope_node.value();
+        return selection;
     }
-    if (getWideSpecializedBroadcastVectorizedStageStorageDType(stage, groups).has_value()) {
-        return 8u;
+    if (const std::optional<DataType> wide_dtype = getWideSpecializedBroadcastVectorizedStageStorageDType(stage, groups);
+        wide_dtype.has_value()) {
+        const std::optional<DataType> compute_dtype = getVectorizedStageComputeDTypeImpl(stage.expr, wide_dtype.value());
+        if (!compute_dtype.has_value()) {
+            throw runtime_error("Wide ragged specialized-broadcast stage lost its compute dtype after eligibility selection.");
+        }
+        selection.form = FusedKernelForm::BroadcastWideVector;  // one 16-byte BF16 / FP16 packet
+        selection.elements_per_thread = 8;
+        selection.vector_storage_dtype = wide_dtype.value();
+        selection.vector_compute_dtype = compute_dtype.value();
+        return selection;
     }
-    const uint32_t wide_scalar_elements_per_thread = dispatchedWideScalarSpecializedBroadcastElementsPerThread(stage, groups);
-    if (wide_scalar_elements_per_thread > 1u) {
-        return wide_scalar_elements_per_thread;
+    if (const uint32_t wide_scalar = dispatchedWideScalarSpecializedBroadcastElementsPerThread(stage, groups); wide_scalar > 1u) {
+        selection.form = FusedKernelForm::BroadcastWideScalar;
+        selection.elements_per_thread = wide_scalar;
+        return selection;
     }
-    // Shapes the 16-byte packet family cannot own (row width not a packet
-    // multiple, strided broadcast operands, FP8 storage) keep the vector2 /
-    // scalar broadcast emitters.
-    return getVectorizedStageStorageDType(stage).has_value() ? 2u : 1u;
+    // Shapes the 16-byte packet family cannot own (row width not a packet multiple, strided broadcast operands, FP8
+    // storage) keep the vector2 / scalar broadcast forms.
+    if (const std::optional<DataType> vector_dtype = getVectorizedStageStorageDType(stage); vector_dtype.has_value()) {
+        const std::optional<DataType> compute_dtype = getVectorizedStageComputeDTypeImpl(stage.expr, vector_dtype.value());
+        if (!compute_dtype.has_value()) {
+            throw runtime_error("Vectorized specialized-broadcast stage lost its compute dtype after eligibility selection.");
+        }
+        selection.form = FusedKernelForm::BroadcastVector2;  // one packed pair per thread
+        selection.elements_per_thread = 2;
+        selection.vector_storage_dtype = vector_dtype.value();
+        selection.vector_compute_dtype = compute_dtype.value();
+        return selection;
+    }
+    selection.form = FusedKernelForm::BroadcastScalar;
+    selection.elements_per_thread = 1;
+    return selection;
+}
+
+uint32_t CudaSourceEmitter::specializedBroadcastElementsPerThread(const CompiledExecutionStage& stage,
+                                                                  const std::vector<SpecializedBroadcastGroup>& groups) {
+    return selectBroadcastForm(stage, groups).elements_per_thread;
 }
 
 }  // namespace ThorImplementation

@@ -194,7 +194,7 @@ TEST(AttentionApi, SdpaBuildsPhiloxDropoutAndSerializesPublicSurface) {
     EXPECT_EQ(arch.at("dropout_offset").get<int64_t>(), 5678);
     EXPECT_FALSE(arch.at("use_bias").get<bool>());
     EXPECT_TRUE(arch.at("use_sequence_lengths").get<bool>());
-    EXPECT_FALSE(arch.at("use_ragged_input").get<bool>());
+    EXPECT_FALSE(arch.at("use_ragged").get<bool>());
     EXPECT_EQ(arch.at("query_sequence_lengths_input").at("id").get<uint64_t>(), seq.getFeatureOutput().value().getId());
     EXPECT_EQ(arch.at("key_value_sequence_lengths_input").at("id").get<uint64_t>(), seq.getFeatureOutput().value().getId());
     std::vector<uint64_t> outputDims = arch.at("output").at("dimensions").get<std::vector<uint64_t>>();
@@ -346,12 +346,13 @@ TEST(AttentionApi, SdpaDenseQueryRaggedKvMixedModeRoundTripsArchitecture) {
 
     const nlohmann::json arch = attention.architectureJson();
     EXPECT_EQ(arch.at("version").get<std::string>(), "1.0.0");
-    EXPECT_TRUE(arch.at("use_ragged_input").get<bool>());
+    EXPECT_TRUE(arch.at("use_ragged").get<bool>());
     EXPECT_FALSE(arch.at("query_ragged").get<bool>());
     EXPECT_TRUE(arch.at("key_value_ragged").get<bool>());
-    EXPECT_FALSE(arch.contains("query_ragged_input"));
-    EXPECT_TRUE(arch.contains("key_ragged_input"));
-    EXPECT_TRUE(arch.contains("value_ragged_input"));
+    EXPECT_FALSE(arch.contains("key_ragged_input"));
+    EXPECT_FALSE(arch.contains("query_row_partition"));
+    EXPECT_EQ(arch.at("key_value_row_partition"), 0);
+    EXPECT_EQ(arch.at("row_partitions").size(), 1u);
 
     auto cloned = std::dynamic_pointer_cast<Api::ScaledDotProductAttention>(attention.clone());
     ASSERT_NE(cloned, nullptr);
@@ -405,12 +406,13 @@ TEST(AttentionApi, SdpaRaggedQueryDenseKvMixedModeRoundTripsArchitecture) {
               (std::vector<std::string>{"query", "key", "value", "query_ragged_offsets"}));
 
     const nlohmann::json arch = attention.architectureJson();
-    EXPECT_TRUE(arch.at("use_ragged_input").get<bool>());
+    EXPECT_TRUE(arch.at("use_ragged").get<bool>());
     EXPECT_TRUE(arch.at("query_ragged").get<bool>());
     EXPECT_FALSE(arch.at("key_value_ragged").get<bool>());
-    EXPECT_TRUE(arch.contains("query_ragged_input"));
-    EXPECT_FALSE(arch.contains("key_ragged_input"));
-    EXPECT_FALSE(arch.contains("value_ragged_input"));
+    EXPECT_FALSE(arch.contains("query_ragged_input"));
+    EXPECT_EQ(arch.at("query_row_partition"), 0);
+    EXPECT_FALSE(arch.contains("key_value_row_partition"));
+    EXPECT_EQ(arch.at("row_partitions").size(), 1u);
 
     const uint32_t beforeRestoreCount = network.getNumTrainableLayers();
     std::shared_ptr<thor_file::TarReader> archiveReader;

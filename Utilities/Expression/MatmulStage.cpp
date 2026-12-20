@@ -1,6 +1,5 @@
 #include "Utilities/Expression/MatmulStage.h"
 
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -13,6 +12,7 @@
 #include "Utilities/Expression/FusedEquationInternal.h"
 #include "Utilities/Expression/MatmulScalarKernel.h"
 #include "Utilities/Expression/StampedEquationInternal.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 
 // The compile functions came from EquationCompiler.cpp, which uses namespace std.
 using namespace std;
@@ -43,30 +43,6 @@ static const char* matmulExprOpName(ExprOp op) {
     }
 }
 
-static const char* matmulEpilogueName(MatmulEpilogue epilogue) {
-    switch (epilogue) {
-        case MatmulEpilogue::Default:
-            return "Default";
-        case MatmulEpilogue::Relu:
-            return "Relu";
-        case MatmulEpilogue::Gelu:
-            return "Gelu";
-    }
-    return "Unknown";
-}
-
-static const char* matmulBackwardEpilogueName(MatmulBackwardEpilogue epilogue) {
-    switch (epilogue) {
-        case MatmulBackwardEpilogue::Default:
-            return "Default";
-        case MatmulBackwardEpilogue::DRelu:
-            return "DRelu";
-        case MatmulBackwardEpilogue::DGelu:
-            return "DGelu";
-    }
-    return "Unknown";
-}
-
 static bool shouldPrintStampedMatmulDiagnosticOnce(const std::string& key) {
     static std::mutex mutex;
     static std::unordered_set<std::string> printed;
@@ -90,12 +66,7 @@ StampedMatmul::StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
                              std::optional<std::string> beta_runtime_name,
                              std::optional<Tensor> alpha_device_scratch,
                              std::optional<Tensor> beta_device_scratch,
-                             std::optional<Tensor> alpha_host_scratch,
-                             std::optional<Tensor> beta_host_scratch,
-                             std::optional<Tensor> epilogue_aux,
-                             std::optional<Tensor> bgrad_output,
                              std::optional<Tensor> row_partition_offsets,
-                             bool packed_tails_prepared_externally,
                              const std::optional<MatmulOperands>& group)
     : compiled_matmul(std::move(compiled)),
       built_matmul(std::move(built)),
@@ -107,10 +78,7 @@ StampedMatmul::StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
       rhs_operand(group.has_value() ? group->rhs.getStorage() : rhs.getStorage()),
       output_operand(group.has_value() ? group->output.getStorage() : TensorSpan(output)),
       c_operand(addend.has_value() && addend.value().getDimensions().size() != 1 ? TensorSpan(addend.value()) : output_operand),
-      epilogue_aux(epilogue_aux),
-      bgrad_output(bgrad_output),
       row_partition_offsets(std::move(row_partition_offsets)),
-      packed_tails_prepared_externally(packed_tails_prepared_externally),
       stream(stream),
       workspace(std::move(workspace)),
       alpha_input(alpha_input),
@@ -118,29 +86,19 @@ StampedMatmul::StampedMatmul(std::shared_ptr<CompiledMatmul> compiled,
       alpha_runtime_name(std::move(alpha_runtime_name)),
       beta_runtime_name(std::move(beta_runtime_name)),
       alpha_device_scratch(alpha_device_scratch),
-      beta_device_scratch(beta_device_scratch),
-      alpha_host_scratch(alpha_host_scratch),
-      beta_host_scratch(beta_host_scratch) {
+      beta_device_scratch(beta_device_scratch) {
     if (!compiled_matmul) {
         throw std::runtime_error("StampedMatmul requires non-null compiled payload.");
     }
     if (!built_matmul) {
         throw std::runtime_error("StampedMatmul requires non-null built matmul payload.");
     }
-    if (compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default && !epilogue_aux.has_value()) {
-        throw std::runtime_error("StampedMatmul backward cuBLASLt epilogue requires epilogue_aux.");
-    }
-    if (compiled_matmul->forward_epilogue_aux && !epilogue_aux.has_value()) {
-        throw std::runtime_error("StampedMatmul forward cuBLASLt GELU epilogue requires an auxiliary output tensor.");
-    }
-    if (compiled_matmul->forward_epilogue_aux && compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default) {
-        throw std::runtime_error("StampedMatmul cannot use forward and backward epilogue auxiliary contracts in one stage.");
-    }
-    if (compiled_matmul->bgrad_output_dtype.has_value() && !bgrad_output.has_value()) {
-        throw std::runtime_error("StampedMatmul backward cuBLASLt bgrad epilogue requires bgrad_output.");
-    }
-    if (bgrad_output.has_value() && !compiled_matmul->bgrad_output_dtype.has_value()) {
-        throw std::runtime_error("StampedMatmul received bgrad_output but the compiled matmul does not declare a bgrad output.");
+    // A MATMUL is the unscaled product: alpha 1, beta 0, nothing bound for either (a scaled product is a GEMM).
+    if (compiled_matmul->op == ExprOp::MATMUL &&
+        (compiled_matmul->alpha != 1.0 || compiled_matmul->beta != 0.0 || compiled_matmul->alpha_input_slot != UINT32_MAX ||
+         compiled_matmul->beta_input_slot != UINT32_MAX || this->alpha_input.has_value() || this->beta_input.has_value() ||
+         this->alpha_runtime_name.has_value() || this->beta_runtime_name.has_value())) {
+        throw std::runtime_error("A stamped MATMUL takes no alpha or beta; a scaled matmul is a GEMM.");
     }
     if (compiled_matmul->packed_row_binding != MatmulPackedRowBinding::None) {
         if (!this->row_partition_offsets.has_value() || compiled_matmul->ragged_batch_size == 0) {
@@ -407,6 +365,40 @@ StampedMatmulKernelDiagnostic StampedMatmul::kernelDiagnostic() const {
     return diagnostic;
 }
 
+StageIoDiagnostic StampedMatmul::ioDiagnostic() const {
+    const MatmulCacheKey& key = built_matmul->key;
+    const StampedMatmulKernelDiagnostic kernel = kernelDiagnostic();
+    auto typeName = [](DataType dtype) { return TensorDescriptor::getElementTypeName(dtype); };
+    StageIoDiagnostic diagnostic;
+    diagnostic.detail = opName(key.op) + " m " + std::to_string(kernel.m) + " n " + std::to_string(kernel.n) + " k " +
+                        std::to_string(kernel.k) + (kernel.batch_count > 1 ? " batch " + std::to_string(kernel.batch_count) : "") +
+                        (key.transpose_a ? " lhs^T" : "") + (key.transpose_b ? " rhs^T" : "") +
+                        (key.bias_epilogue ? " bias epilogue" : "") + ", " + typeName(key.a_dtype) + " x " +
+                        typeName(key.b_dtype) + " -> " + typeName(key.d_dtype) + " (C " + typeName(key.c_dtype) +
+                        ", compute " + typeName(key.compute_dtype) + "), algo " + std::to_string(kernel.algorithm_id) +
+                        (kernel.has_measured_kernel ? ", contest " + std::to_string(kernel.picker_runtime_ms * 1000.0) + " us"
+                                                    : std::string());
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("lhs", lhs_operand));
+    diagnostic.reads.push_back(detail::stageTensorDiagnostic("rhs", rhs_operand));
+    if (addend.has_value() && addend.value().getDimensions().size() == 1)
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("bias", addend.value()));
+    else if (addend.has_value())
+        diagnostic.reads.push_back(detail::stageTensorDiagnostic("c", c_operand));
+    // Scales read from the device.
+    auto readScale = [&](const char* role, const std::optional<RuntimeInputValue>& scale) {
+        if (!scale.has_value())
+            return;
+        if (const Tensor* tensor = std::get_if<Tensor>(&scale.value()))
+            diagnostic.reads.push_back(detail::stageTensorDiagnostic(role, *tensor));
+        else if (const TensorScalarBinding* binding = std::get_if<TensorScalarBinding>(&scale.value()))
+            diagnostic.reads.push_back(detail::stageTensorDiagnostic(role, binding->buffer));
+    };
+    readScale("alpha", alpha_input);
+    readScale("beta", beta_input);
+    diagnostic.writes.push_back(detail::stageTensorDiagnostic("output", output_operand));
+    return diagnostic;
+}
+
 std::optional<PackedRowConsumerDiagnostic> StampedMatmul::packedRowConsumerDiagnostic() const {
     if (!built_matmul->bucketed_cublas_gemm.has_value()) {
         return std::nullopt;
@@ -455,89 +447,13 @@ std::optional<PackedRowConsumerDiagnostic> StampedMatmul::packedRowConsumerDiagn
     return diagnostic;
 }
 
+// A GEMM alpha or beta as cuBLASLt takes it: a host value, or a device pointer to the value. The pointer for host mode
+// is taken at the launch (scalePointer), so the struct holds no pointer into itself and copies freely.
 struct ResolvedMatmulScale {
     float host_value = 1.0f;
-    const float* ptr = nullptr;
-    bool is_device_pointer = false;
-    std::optional<Tensor> device_scratch = std::nullopt;
-    std::optional<Tensor> host_scratch = std::nullopt;
+    const float* device_ptr = nullptr;
 
-    explicit ResolvedMatmulScale(std::optional<Tensor> device_scratch = std::nullopt, std::optional<Tensor> host_scratch = std::nullopt)
-        : ptr(&host_value), device_scratch(device_scratch), host_scratch(host_scratch) {}
-
-    void refreshHostPointer() {
-        if (!is_device_pointer) {
-            ptr = &host_value;
-        }
-    }
-
-    void setDevicePointer(const float* device_ptr) {
-        ptr = device_ptr;
-        is_device_pointer = true;
-    }
-
-    void copyHostValueToDevice(Stream& run_stream) {
-        if (!device_scratch.has_value()) {
-            throw std::runtime_error("Missing preallocated GEMM device scalar scratch tensor.");
-        }
-        if (host_scratch.has_value()) {
-            std::memcpy(host_scratch.value().getMemPtr(), &host_value, sizeof(float));
-            device_scratch.value().copyFromAsync(host_scratch.value(), run_stream);
-        } else {
-            CUDA_CHECK(cudaMemcpyAsync(device_scratch.value().getMemPtr(), &host_value, sizeof(float), cudaMemcpyHostToDevice, run_stream));
-        }
-        ptr = reinterpret_cast<const float*>(device_scratch.value().getMemPtr());
-        is_device_pointer = true;
-    }
-
-    void scaleTensorDeviceValueIntoScratch(const TensorScalarBinding& binding, Stream& run_stream) {
-        if (!device_scratch.has_value()) {
-            throw std::runtime_error("Missing preallocated GEMM device scalar scratch tensor.");
-        }
-        if (binding.sourceDType != DataType::FP32) {
-            throw std::runtime_error("Dynamic GEMM tensor-backed alpha/beta currently require FP32 source dtype.");
-        }
-        const char* device_ptr = static_cast<const char*>(binding.buffer.getMemPtr());
-        const float* source_ptr = reinterpret_cast<const float*>(device_ptr + binding.byteOffset);
-        launchScaleFp32DeviceScalar(source_ptr, static_cast<float*>(device_scratch.value().getMemPtr()), host_value, run_stream);
-        ptr = reinterpret_cast<const float*>(device_scratch.value().getMemPtr());
-        is_device_pointer = true;
-    }
-
-    void copyTensorValueToScratch(const Tensor& tensor, Stream& run_stream) {
-        if (!device_scratch.has_value()) {
-            throw std::runtime_error("Missing preallocated GEMM device scalar scratch tensor.");
-        }
-        device_scratch.value().copyFromAsync(tensor, run_stream);
-        ptr = reinterpret_cast<const float*>(device_scratch.value().getMemPtr());
-        is_device_pointer = true;
-    }
-
-    void scaleTensorValueIntoScratch(const Tensor& tensor, Stream& run_stream) {
-        if (!device_scratch.has_value()) {
-            throw std::runtime_error("Missing preallocated GEMM device scalar scratch tensor.");
-        }
-        if (tensor.getDataType() == DataType::FP32) {
-            launchScaleFp32DeviceScalar(static_cast<const float*>(tensor.getMemPtr()),
-                                        static_cast<float*>(device_scratch.value().getMemPtr()),
-                                        host_value,
-                                        run_stream);
-        } else {
-            device_scratch.value().copyFromAsync(tensor, run_stream);
-            launchScaleFp32DeviceScalar(static_cast<const float*>(device_scratch.value().getMemPtr()),
-                                        static_cast<float*>(device_scratch.value().getMemPtr()),
-                                        host_value,
-                                        run_stream);
-        }
-        ptr = reinterpret_cast<const float*>(device_scratch.value().getMemPtr());
-        is_device_pointer = true;
-    }
-};
-
-struct ResolvedMatmulScales {
-    ResolvedMatmulScale alpha;
-    ResolvedMatmulScale beta;
-    CublasScalarPointerMode pointer_mode = CublasScalarPointerMode::Host;
+    [[nodiscard]] bool onDevice() const { return device_ptr != nullptr; }
 };
 
 static const float* getTensorRuntimeScalarDevicePtr(const TensorScalarBinding& binding) {
@@ -556,16 +472,42 @@ static bool tensorResolvesToSingleElement(const Tensor& tensor) {
     return numel == 1;
 }
 
-static ResolvedMatmulScale resolveMatmulRuntimeScale(const std::optional<RuntimeInputValue>& bound_input,
-                                                     const std::optional<std::string>& runtime_name,
-                                                     double base_scale,
-                                                     const std::unordered_map<std::string, float>& runtime_scalars,
-                                                     const std::optional<Tensor>& device_scratch,
-                                                     const std::optional<Tensor>& host_scratch,
-                                                     Stream& run_stream) {
-    ResolvedMatmulScale resolved(device_scratch, host_scratch);
+static bool packedMatmulBindsRowsLhs(MatmulPackedRowBinding binding) {
+    return binding == MatmulPackedRowBinding::RowsA || binding == MatmulPackedRowBinding::RowsAAndRowsB;
+}
+
+static bool packedMatmulBindsRowsRhs(MatmulPackedRowBinding binding) {
+    return binding == MatmulPackedRowBinding::RowsB || binding == MatmulPackedRowBinding::RowsAAndRowsB;
+}
+
+// The device scalar scratch a scale is written into, required wherever one is needed.
+static Tensor requireScaleScratchTensor(const std::optional<Tensor>& device_scratch) {
+    if (!device_scratch.has_value()) {
+        throw std::runtime_error("Missing preallocated GEMM device scalar scratch tensor.");
+    }
+    return device_scratch.value();
+}
+
+static float* requireScaleScratch(const std::optional<Tensor>& device_scratch) {
+    return static_cast<float*>(requireScaleScratchTensor(device_scratch).getMemPtr());
+}
+
+// alpha_fp (or beta_fp) times its bound runtime value. A host value stays on the host; a device value is used in place
+// when unscaled FP32, otherwise scaled (and converted) into the scratch on the stream. Under conditional-graph capture a
+// host runtime scalar is the scratch itself: the conditional writes base * value there before each replay.
+static ResolvedMatmulScale resolveMatmulScale(const std::optional<RuntimeInputValue>& bound_input,
+                                              const std::optional<std::string>& runtime_name,
+                                              double base_scale,
+                                              const std::unordered_map<std::string, float>& runtime_scalars,
+                                              bool conditional_graph_capture,
+                                              const std::optional<Tensor>& device_scratch,
+                                              Stream& run_stream) {
+    ResolvedMatmulScale resolved;
     resolved.host_value = static_cast<float>(base_scale);
-    resolved.ptr = &resolved.host_value;
+    if (conditional_graph_capture && runtime_name.has_value()) {
+        resolved.device_ptr = requireScaleScratch(device_scratch);
+        return resolved;
+    }
 
     bool used_runtime_override = false;
     if (runtime_name.has_value()) {
@@ -592,207 +534,99 @@ static ResolvedMatmulScale resolveMatmulRuntimeScale(const std::optional<Runtime
             throw std::runtime_error("Dynamic GEMM alpha/beta expression must resolve to a single element.");
         }
         if (tensor.getDataType() == DataType::FP32 && resolved.host_value == 1.0f) {
-            resolved.setDevicePointer(static_cast<const float*>(tensor.getMemPtr()));
+            resolved.device_ptr = static_cast<const float*>(tensor.getMemPtr());
             return resolved;
         }
-        if (resolved.host_value == 1.0f) {
-            resolved.copyTensorValueToScratch(tensor, run_stream);
-            return resolved;
+        Tensor scratch_tensor = requireScaleScratchTensor(device_scratch);
+        float* scratch = static_cast<float*>(scratch_tensor.getMemPtr());
+        const float* source = static_cast<const float*>(tensor.getMemPtr());
+        if (tensor.getDataType() != DataType::FP32) {
+            scratch_tensor.copyFromAsync(tensor, run_stream);
+            source = scratch;
         }
-        resolved.scaleTensorValueIntoScratch(tensor, run_stream);
+        if (resolved.host_value != 1.0f) {
+            launchScaleFp32DeviceScalar(source, scratch, resolved.host_value, run_stream);
+        }
+        resolved.device_ptr = scratch;
         return resolved;
     }
     if (std::holds_alternative<TensorScalarBinding>(value)) {
-        const TensorScalarBinding& binding = std::get<TensorScalarBinding>(value);
+        const float* source = getTensorRuntimeScalarDevicePtr(std::get<TensorScalarBinding>(value));
         if (resolved.host_value == 1.0f) {
-            resolved.setDevicePointer(getTensorRuntimeScalarDevicePtr(binding));
+            resolved.device_ptr = source;
             return resolved;
         }
-        resolved.scaleTensorDeviceValueIntoScratch(binding, run_stream);
+        float* scratch = requireScaleScratch(device_scratch);
+        launchScaleFp32DeviceScalar(source, scratch, resolved.host_value, run_stream);
+        resolved.device_ptr = scratch;
         return resolved;
     }
     throw std::runtime_error(
         "Dynamic GEMM scale currently requires fp32 runtime scalar, tensor-backed runtime scalar, or single-element tensor bindings.");
 }
 
-static ResolvedMatmulScales resolveMatmulRuntimeScales(const std::optional<RuntimeInputValue>& alpha_input,
-                                                       const std::optional<RuntimeInputValue>& beta_input,
-                                                       const std::optional<std::string>& alpha_runtime_name,
-                                                       const std::optional<std::string>& beta_runtime_name,
-                                                       double alpha_base_scale,
-                                                       double beta_base_scale,
-                                                       const std::unordered_map<std::string, float>& runtime_scalars,
-                                                       const std::optional<Tensor>& alpha_device_scratch,
-                                                       const std::optional<Tensor>& beta_device_scratch,
-                                                       const std::optional<Tensor>& alpha_host_scratch,
-                                                       const std::optional<Tensor>& beta_host_scratch,
-                                                       Stream& run_stream) {
-    ResolvedMatmulScales resolved;
-    resolved.alpha = resolveMatmulRuntimeScale(
-        alpha_input, alpha_runtime_name, alpha_base_scale, runtime_scalars, alpha_device_scratch, alpha_host_scratch, run_stream);
-    resolved.beta = resolveMatmulRuntimeScale(
-        beta_input, beta_runtime_name, beta_base_scale, runtime_scalars, beta_device_scratch, beta_host_scratch, run_stream);
-    resolved.alpha.refreshHostPointer();
-    resolved.beta.refreshHostPointer();
-
-    if (resolved.alpha.is_device_pointer || resolved.beta.is_device_pointer) {
-        resolved.pointer_mode = CublasScalarPointerMode::Device;
-        if (!resolved.alpha.is_device_pointer) {
-            resolved.alpha.copyHostValueToDevice(run_stream);
-        }
-        if (!resolved.beta.is_device_pointer) {
-            resolved.beta.copyHostValueToDevice(run_stream);
-        }
-    }
-
-    return resolved;
-}
-
-static CublasMatrixMultiply::EpilogueFusion toCublasEpilogueFusion(MatmulEpilogue epilogue);
-
-static CublasMatrixMultiply::BackwardEpilogueFusion toCublasBackwardEpilogueFusion(MatmulBackwardEpilogue epilogue);
-
-static bool packedMatmulBindsRowsLhs(MatmulPackedRowBinding binding) {
-    return binding == MatmulPackedRowBinding::RowsA || binding == MatmulPackedRowBinding::RowsAAndRowsB;
-}
-
-static bool packedMatmulBindsRowsRhs(MatmulPackedRowBinding binding) {
-    return binding == MatmulPackedRowBinding::RowsB || binding == MatmulPackedRowBinding::RowsAAndRowsB;
-}
-
-// Standalone stamped-operation fallback sanitation for bucketed cuBLASLt MATMUL.
-// Expression execution inserts explicit StampedSanitizePackedTail dependencies;
-// direct StampedMatmul users retain this local path for API compatibility.
-static void sanitizePackedMatmulOverreadRows(Tensor tensor,
-                                             uint64_t active_rows,
-                                             uint64_t selected_rows,
-                                             uint64_t full_capacity_rows,
-                                             Stream& stream) {
-    if (selected_rows > full_capacity_rows || active_rows > selected_rows) {
-        throw std::runtime_error("Packed-row MATMUL selected extent is incompatible with its logical active extent.");
-    }
-    if (active_rows == selected_rows) {
-        return;
-    }
-
-    const std::vector<uint64_t> dims = tensor.getDimensions();
-    if (dims.size() != 2 || dims[0] != full_capacity_rows || dims[1] == 0) {
-        throw std::runtime_error("Packed-row MATMUL row-bound operand must be a contiguous rank-2 full-capacity tensor.");
-    }
-
-    const uint64_t row_width = dims[1];
-    tensor.memsetElementsAsync(stream, 0, active_rows * row_width, (selected_rows - active_rows) * row_width);
-}
-
 void StampedMatmul::run() { runOn(stream); }
 
-void StampedMatmul::runOn(Stream& run_stream) const { runOnWithRuntimeScalars(run_stream, {}); }
+void StampedMatmul::runOn(Stream& run_stream) const { launch(run_stream, {}, false); }
 
 void StampedMatmul::runOnWithRuntimeScalars(Stream& run_stream, const std::unordered_map<std::string, float>& runtime_scalars) const {
+    launch(run_stream, runtime_scalars, false);
+}
+
+void StampedMatmul::runOnConditionalGraphCapture(Stream& run_stream) const { launch(run_stream, {}, true); }
+
+// The one launch of a stamped MATMUL / GEMM, for a run and for a conditional graph's capture alike; they differ only in
+// where a host runtime scalar's alpha / beta comes from (resolveMatmulScale).
+void StampedMatmul::launch(Stream& run_stream,
+                           const std::unordered_map<std::string, float>& runtime_scalars,
+                           bool conditional_graph_capture) const {
     // Read at each launch: the stream's shared scratch, or this stage's private buffer on another stream.
     std::optional<Tensor> workspace = this->workspace.tensorFor(run_stream, "MATMUL");
     if (compiled_matmul->op == ExprOp::MATMUL) {
-        if (compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default) {
-            if (compiled_matmul->epilogue != MatmulEpilogue::Default) {
-                throw std::runtime_error("Stamped MATMUL cannot combine forward and backward cuBLASLt epilogues in one stage.");
+        if (built_matmul->bucketed_cublas_gemm.has_value()) {
+            if (!row_partition_offsets.has_value()) {
+                throw std::runtime_error("Packed-row expression MATMUL is missing its row-partition runtime binding.");
             }
-            if (!epilogue_aux.has_value()) {
-                throw std::runtime_error("Stamped MATMUL backward epilogue requires epilogue_aux.");
-            }
-            if (compiled_matmul->transpose_lhs || compiled_matmul->transpose_rhs) {
-                throw std::runtime_error(
-                    "cuBLASLt MATMUL backward epilogue fusion currently supports only non-transposed row-major stages.");
-            }
+            RowPartitionRuntime row_partition = RowPartitionRuntime::fromHostStateCarrier(
+                row_partition_offsets.value(),
+                compiled_matmul->ragged_batch_size,
+                compiled_matmul->packed_row_capacity);
+            const uint64_t active_rows = row_partition.requireHostActiveValueCount();
+            // cuBLASLt executes a pre-tuned row bucket rather than an arbitrary logical row count, so it reads
+            // the row-bound operands' rows between the active ones and the bucket's. The plan zeroes them first
+            // (SANITIZE_PACKED_TAIL dependencies); the stage never writes its inputs.
             const float alphaOne = 1.0f;
             const float betaZero = 0.0f;
-            if (!built_matmul->epilogue_plan) {
-                throw std::runtime_error("Stamped MATMUL backward epilogue runtime missing compile-time cuBLASLt plan.");
-            }
-            built_matmul->epilogue_plan->runGemmWithBackwardEpilogue(
-                lhs, rhs, std::nullopt, output, &alphaOne, &betaZero, run_stream, CublasScalarPointerMode::Host, workspace);
+            CHECK_CUBLAS(built_matmul->bucketed_cublas_gemm->launchUncheckedPrevalidated(active_rows,
+                                                                                          lhs,
+                                                                                          rhs,
+                                                                                          output,
+                                                                                          output,
+                                                                                          workspace,
+                                                                                          &alphaOne,
+                                                                                          &betaZero,
+                                                                                          run_stream,
+                                                                                          CublasScalarPointerMode::Host));
+            // The selected bucket's output slack and all rows beyond it are outside
+            // the logical ragged tensor. Do not canonicalize either region after the
+            // consumer finishes; a later over-reading consumer must depend on tail
+            // preparation for its own selected over-read before use.
             return;
         }
-
-        if (compiled_matmul->epilogue == MatmulEpilogue::Default) {
-            if (built_matmul->bucketed_cublas_gemm.has_value()) {
-                if (!row_partition_offsets.has_value()) {
-                    throw std::runtime_error("Packed-row expression MATMUL is missing its row-partition runtime binding.");
-                }
-                RowPartitionRuntime row_partition = RowPartitionRuntime::fromHostStateCarrier(
-                    row_partition_offsets.value(),
-                    compiled_matmul->ragged_batch_size,
-                    compiled_matmul->packed_row_capacity);
-                const uint64_t active_rows = row_partition.requireHostActiveValueCount();
-                // cuBLASLt executes a pre-tuned row bucket rather than an arbitrary logical
-                // row count. Expression plans prepare the bucket slack through an explicit
-                // SANITIZE_PACKED_TAIL dependency; direct StampedMatmul users fall back to
-                // local sanitation below. An all-empty batch selects the smallest cached
-                // bucket rather than full capacity.
-                const uint64_t selected_rows = built_matmul->bucketed_cublas_gemm->getSelectedCapacityRows(active_rows);
-                if (!packed_tails_prepared_externally) {
-                    if (packedMatmulBindsRowsLhs(compiled_matmul->packed_row_binding)) {
-                        sanitizePackedMatmulOverreadRows(
-                            lhs, active_rows, selected_rows, compiled_matmul->packed_row_capacity, run_stream);
-                    }
-                    if (packedMatmulBindsRowsRhs(compiled_matmul->packed_row_binding)) {
-                        sanitizePackedMatmulOverreadRows(
-                            rhs, active_rows, selected_rows, compiled_matmul->packed_row_capacity, run_stream);
-                    }
-                }
-                const float alphaOne = 1.0f;
-                const float betaZero = 0.0f;
-                CHECK_CUBLAS(built_matmul->bucketed_cublas_gemm->launchUncheckedPrevalidated(active_rows,
-                                                                                              lhs,
-                                                                                              rhs,
-                                                                                              output,
-                                                                                              output,
-                                                                                              workspace,
-                                                                                              &alphaOne,
-                                                                                              &betaZero,
-                                                                                              run_stream,
-                                                                                              CublasScalarPointerMode::Host));
-                // The selected bucket's output slack and all rows beyond it are outside
-                // the logical ragged tensor. Do not canonicalize either region after the
-                // consumer finishes; a later over-reading consumer must depend on tail
-                // preparation for its own selected over-read before use.
-                return;
-            }
-            if (!built_matmul->cublas_kernel.has_value()) {
-                throw std::runtime_error("Stamped MATMUL runtime missing compile-time cuBLAS kernel artifact.");
-            }
-            const float alphaOne = 1.0f;
-            const float betaZero = 0.0f;
-            CHECK_CUBLAS(built_matmul->cublas_kernel->launchUncheckedPrevalidated(lhs_operand,
-                                                                        rhs_operand,
-                                                                        output_operand,
-                                                                        output_operand,
-                                                                        workspace,
-                                                                        &alphaOne,
-                                                                        &betaZero,
-                                                                        run_stream,
-                                                                        CublasScalarPointerMode::Host));
-            return;
-        }
-
-        if (compiled_matmul->transpose_lhs || compiled_matmul->transpose_rhs) {
-            throw std::runtime_error("cuBLASLt MATMUL activation epilogue fusion currently supports only non-transposed row-major stages.");
+        if (!built_matmul->cublas_kernel.has_value()) {
+            throw std::runtime_error("Stamped MATMUL runtime missing compile-time cuBLAS kernel artifact.");
         }
         const float alphaOne = 1.0f;
         const float betaZero = 0.0f;
-        if (!built_matmul->epilogue_plan) {
-            throw std::runtime_error("Stamped MATMUL epilogue runtime missing compile-time cuBLASLt plan.");
-        }
-        built_matmul->epilogue_plan->runGemmWithEpilogue(lhs,
-                                                         rhs,
-                                                         std::nullopt,
-                                                         output,
-                                                         &alphaOne,
-                                                         &betaZero,
-                                                         run_stream,
-                                                         CublasScalarPointerMode::Host,
-                                                         workspace,
-                                                         false,
-                                                         compiled_matmul->forward_epilogue_aux ? epilogue_aux : std::nullopt);
+        CHECK_CUBLAS(built_matmul->cublas_kernel->launchUncheckedPrevalidated(lhs_operand,
+                                                                    rhs_operand,
+                                                                    output_operand,
+                                                                    output_operand,
+                                                                    workspace,
+                                                                    &alphaOne,
+                                                                    &betaZero,
+                                                                    run_stream,
+                                                                    CublasScalarPointerMode::Host));
         return;
     }
 
@@ -807,258 +641,57 @@ void StampedMatmul::runOnWithRuntimeScalars(Stream& run_stream, const std::unord
         throw std::runtime_error("Stamped GEMM currently supports rank-2 addend tensors or rank-1 bias epilogue vectors.");
     }
 
-    ResolvedMatmulScales resolved_scales = resolveMatmulRuntimeScales(alpha_input,
-                                                                      beta_input,
-                                                                      alpha_runtime_name,
-                                                                      beta_runtime_name,
-                                                                      compiled_matmul->alpha,
-                                                                      compiled_matmul->beta,
-                                                                      runtime_scalars,
-                                                                      alpha_device_scratch,
-                                                                      beta_device_scratch,
-                                                                      alpha_host_scratch,
-                                                                      beta_host_scratch,
-                                                                      run_stream);
+    ResolvedMatmulScale alpha = resolveMatmulScale(
+        alpha_input, alpha_runtime_name, compiled_matmul->alpha, runtime_scalars, conditional_graph_capture, alpha_device_scratch, run_stream);
+    ResolvedMatmulScale beta = resolveMatmulScale(
+        beta_input, beta_runtime_name, compiled_matmul->beta, runtime_scalars, conditional_graph_capture, beta_device_scratch, run_stream);
+    // Read before beta may be moved to the device below: the bias epilogue needs the addend unscaled, whatever alpha is.
+    const bool beta_is_host_one = !beta.onDevice() && beta.host_value == 1.0f;
 
-    const bool use_backward_epilogue = compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default;
-    if (use_backward_epilogue) {
-        if (compiled_matmul->epilogue != MatmulEpilogue::Default) {
-            throw std::runtime_error("Stamped GEMM cannot combine forward and backward cuBLASLt epilogues in one stage.");
+    // cuBLASLt takes both scales from the host or both from the device. A host value joins a device one through a
+    // kernel argument (launchWriteFp32DeviceScalar): nothing on the host is read after the launch, and a captured
+    // graph replays the value.
+    CublasScalarPointerMode pointer_mode = CublasScalarPointerMode::Host;
+    if (alpha.onDevice() || beta.onDevice()) {
+        pointer_mode = CublasScalarPointerMode::Device;
+        for (auto [scale, scratch] : {std::pair{&alpha, &alpha_device_scratch}, std::pair{&beta, &beta_device_scratch}}) {
+            if (!scale->onDevice()) {
+                float* device_value = requireScaleScratch(*scratch);
+                launchWriteFp32DeviceScalar(device_value, scale->host_value, run_stream);
+                scale->device_ptr = device_value;
+            }
         }
-        if (use_bias_epilogue) {
-            throw std::runtime_error(
-                "Stamped GEMM backward epilogue requires a rank-2 addend or no addend; rank-1 bias addends are forward epilogues.");
-        }
-        if (compiled_matmul->transpose_aux) {
-            throw std::runtime_error("GEMM cuBLASLt backward epilogue fusion does not support transpose_aux.");
-        }
-        if (compiled_matmul->transpose_lhs || compiled_matmul->transpose_rhs) {
-            throw std::runtime_error("GEMM cuBLASLt backward epilogue fusion currently supports only non-transposed row-major stages.");
-        }
-        if (!built_matmul->epilogue_plan) {
-            throw std::runtime_error("Stamped GEMM backward epilogue runtime missing compile-time cuBLASLt plan.");
-        }
-        built_matmul->epilogue_plan->runGemmWithBackwardEpilogue(lhs,
-                                                                 rhs,
-                                                                 addend,
-                                                                 output,
-                                                                 resolved_scales.alpha.ptr,
-                                                                 resolved_scales.beta.ptr,
-                                                                 run_stream,
-                                                                 resolved_scales.pointer_mode,
-                                                                 workspace);
-        return;
     }
+    const float* alpha_ptr = alpha.onDevice() ? alpha.device_ptr : &alpha.host_value;
+    const float* beta_ptr = beta.onDevice() ? beta.device_ptr : &beta.host_value;
 
-    const bool use_cublaslt_epilogue_wrapper =
-        use_bias_epilogue || compiled_matmul->epilogue != MatmulEpilogue::Default || use_backward_epilogue;
-    if (use_cublaslt_epilogue_wrapper) {
+    // A rank-1 addend is cuBLASLt's bias epilogue (the only one Thor uses).
+    if (use_bias_epilogue) {
         if (compiled_matmul->transpose_aux) {
             throw std::runtime_error("GEMM cuBLASLt epilogue fusion does not support transpose_aux.");
         }
         if (compiled_matmul->transpose_lhs || compiled_matmul->transpose_rhs) {
             throw std::runtime_error("GEMM cuBLASLt epilogue fusion currently supports only non-transposed row-major stages.");
         }
-        if (use_bias_epilogue) {
-            if (addend.value().getDescriptor().getDataType() != output.getDescriptor().getDataType()) {
-                throw std::runtime_error("GEMM bias epilogue requires the bias dtype to match the output dtype.");
-            }
-            if (resolved_scales.beta.is_device_pointer || resolved_scales.beta.host_value != 1.0f) {
-                throw std::runtime_error("GEMM bias epilogue currently requires an unscaled +bias addend.");
-            }
+        if (addend.value().getDescriptor().getDataType() != output.getDescriptor().getDataType()) {
+            throw std::runtime_error("GEMM bias epilogue requires the bias dtype to match the output dtype.");
+        }
+        if (!beta_is_host_one) {
+            throw std::runtime_error("GEMM bias epilogue currently requires an unscaled +bias addend.");
         }
         if (!built_matmul->epilogue_plan) {
             throw std::runtime_error("Stamped GEMM epilogue runtime missing compile-time cuBLASLt plan.");
         }
-        built_matmul->epilogue_plan->runGemmWithEpilogue(lhs,
-                                                         rhs,
-                                                         addend.value(),
-                                                         output,
-                                                         resolved_scales.alpha.ptr,
-                                                         resolved_scales.beta.ptr,
-                                                         run_stream,
-                                                         resolved_scales.pointer_mode,
-                                                         workspace,
-                                                         use_bias_epilogue,
-                                                         compiled_matmul->forward_epilogue_aux ? epilogue_aux : std::nullopt);
+        built_matmul->epilogue_plan->runGemmWithEpilogue(
+            lhs, rhs, addend.value(), output, alpha_ptr, beta_ptr, run_stream, pointer_mode, workspace, use_bias_epilogue);
         return;
     }
 
     if (!built_matmul->cublas_kernel.has_value()) {
         throw std::runtime_error("Stamped GEMM runtime missing compile-time cuBLAS kernel artifact.");
     }
-    CHECK_CUBLAS(built_matmul->cublas_kernel->launchUncheckedPrevalidated(lhs_operand,
-                                                                rhs_operand,
-                                                                c_operand,
-                                                                output_operand,
-                                                                workspace,
-                                                                resolved_scales.alpha.ptr,
-                                                                resolved_scales.beta.ptr,
-                                                                run_stream,
-                                                                resolved_scales.pointer_mode));
-}
-
-void StampedMatmul::runOnConditionalGraphCapture(Stream& run_stream) const {
-    if (!alpha_runtime_name.has_value() && !beta_runtime_name.has_value()) {
-        runOn(run_stream);
-        return;
-    }
-    std::optional<Tensor> workspace = this->workspace.tensorFor(run_stream, "MATMUL");
-    if (compiled_matmul->op != ExprOp::GEMM) {
-        throw std::runtime_error("Conditional graph host runtime scalar capture is only expected for GEMM scale inputs.");
-    }
-    if (lhs.getDimensions().size() != 2 || rhs.getDimensions().size() != 2 || output.getDimensions().size() != 2) {
-        throw std::runtime_error("Stamped GEMM currently requires rank-2 matrix tensors.");
-    }
-    if (!addend.has_value()) {
-        throw std::runtime_error("Stamped GEMM requires an addend tensor.");
-    }
-
-    auto resolve_scale = [&](const std::optional<RuntimeInputValue>& bound_input,
-                             const std::optional<std::string>& runtime_name,
-                             double base_scale,
-                             const std::optional<Tensor>& device_scratch,
-                             const std::optional<Tensor>& host_scratch) {
-        if (runtime_name.has_value()) {
-            if (!device_scratch.has_value()) {
-                throw std::runtime_error("Conditional graph dynamic GEMM scale is missing device scalar scratch.");
-            }
-            ResolvedMatmulScale resolved(device_scratch, host_scratch);
-            resolved.host_value = static_cast<float>(base_scale);
-            resolved.setDevicePointer(static_cast<const float*>(device_scratch->getMemPtr()));
-            return resolved;
-        }
-        return resolveMatmulRuntimeScale(
-            bound_input, runtime_name, base_scale, {}, device_scratch, host_scratch, run_stream);
-    };
-
-    ResolvedMatmulScales resolved_scales;
-    resolved_scales.alpha = resolve_scale(alpha_input,
-                                          alpha_runtime_name,
-                                          compiled_matmul->alpha,
-                                          alpha_device_scratch,
-                                          alpha_host_scratch);
-    resolved_scales.beta = resolve_scale(beta_input,
-                                         beta_runtime_name,
-                                         compiled_matmul->beta,
-                                         beta_device_scratch,
-                                         beta_host_scratch);
-    resolved_scales.alpha.refreshHostPointer();
-    resolved_scales.beta.refreshHostPointer();
-    if (resolved_scales.alpha.is_device_pointer || resolved_scales.beta.is_device_pointer) {
-        resolved_scales.pointer_mode = CublasScalarPointerMode::Device;
-        if (!resolved_scales.alpha.is_device_pointer) {
-            resolved_scales.alpha.copyHostValueToDevice(run_stream);
-        }
-        if (!resolved_scales.beta.is_device_pointer) {
-            resolved_scales.beta.copyHostValueToDevice(run_stream);
-        }
-    }
-
-    const bool use_bias_epilogue = addend.value().getDimensions().size() == 1;
-    if (!use_bias_epilogue && addend.value().getDimensions().size() != 2) {
-        throw std::runtime_error("Stamped GEMM currently supports rank-2 addend tensors or rank-1 bias epilogue vectors.");
-    }
-    const bool use_backward_epilogue = compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default;
-    if (use_backward_epilogue) {
-        if (compiled_matmul->epilogue != MatmulEpilogue::Default) {
-            throw std::runtime_error("Stamped GEMM cannot combine forward and backward cuBLASLt epilogues in one stage.");
-        }
-        if (use_bias_epilogue) {
-            throw std::runtime_error(
-                "Stamped GEMM backward epilogue requires a rank-2 addend or no addend; rank-1 bias addends are forward epilogues.");
-        }
-        if (compiled_matmul->transpose_aux) {
-            throw std::runtime_error("GEMM cuBLASLt backward epilogue fusion does not support transpose_aux.");
-        }
-        if (compiled_matmul->transpose_lhs || compiled_matmul->transpose_rhs) {
-            throw std::runtime_error("GEMM cuBLASLt backward epilogue fusion currently supports only non-transposed row-major stages.");
-        }
-        if (!built_matmul->epilogue_plan) {
-            throw std::runtime_error("Stamped GEMM backward epilogue runtime missing compile-time cuBLASLt plan.");
-        }
-        built_matmul->epilogue_plan->runGemmWithBackwardEpilogue(lhs,
-                                                                 rhs,
-                                                                 addend,
-                                                                 output,
-                                                                 resolved_scales.alpha.ptr,
-                                                                 resolved_scales.beta.ptr,
-                                                                 run_stream,
-                                                                 resolved_scales.pointer_mode,
-                                                                 workspace);
-        return;
-    }
-
-    const bool use_cublaslt_epilogue_wrapper =
-        use_bias_epilogue || compiled_matmul->epilogue != MatmulEpilogue::Default || use_backward_epilogue;
-    if (use_cublaslt_epilogue_wrapper) {
-        if (compiled_matmul->transpose_aux) {
-            throw std::runtime_error("GEMM cuBLASLt epilogue fusion does not support transpose_aux.");
-        }
-        if (compiled_matmul->transpose_lhs || compiled_matmul->transpose_rhs) {
-            throw std::runtime_error("GEMM cuBLASLt epilogue fusion currently supports only non-transposed row-major stages.");
-        }
-        if (use_bias_epilogue) {
-            if (addend.value().getDescriptor().getDataType() != output.getDescriptor().getDataType()) {
-                throw std::runtime_error("GEMM bias epilogue requires the bias dtype to match the output dtype.");
-            }
-            if (beta_runtime_name.has_value() || resolved_scales.beta.host_value != 1.0f) {
-                throw std::runtime_error("GEMM bias epilogue currently requires an unscaled +bias addend.");
-            }
-        }
-        if (!built_matmul->epilogue_plan) {
-            throw std::runtime_error("Stamped GEMM epilogue runtime missing compile-time cuBLASLt plan.");
-        }
-        built_matmul->epilogue_plan->runGemmWithEpilogue(lhs,
-                                                         rhs,
-                                                         addend.value(),
-                                                         output,
-                                                         resolved_scales.alpha.ptr,
-                                                         resolved_scales.beta.ptr,
-                                                         run_stream,
-                                                         resolved_scales.pointer_mode,
-                                                         workspace,
-                                                         use_bias_epilogue,
-                                                         compiled_matmul->forward_epilogue_aux ? epilogue_aux : std::nullopt);
-        return;
-    }
-
-    if (!built_matmul->cublas_kernel.has_value()) {
-        throw std::runtime_error("Stamped GEMM runtime missing compile-time cuBLAS kernel artifact.");
-    }
-    CHECK_CUBLAS(built_matmul->cublas_kernel->launchUncheckedPrevalidated(lhs_operand,
-                                                                          rhs_operand,
-                                                                          c_operand,
-                                                                          output_operand,
-                                                                          workspace,
-                                                                          resolved_scales.alpha.ptr,
-                                                                          resolved_scales.beta.ptr,
-                                                                          run_stream,
-                                                                          resolved_scales.pointer_mode));
-}
-
-static CublasMatrixMultiply::EpilogueFusion toCublasEpilogueFusion(MatmulEpilogue epilogue) {
-    switch (epilogue) {
-        case MatmulEpilogue::Default:
-            return CublasMatrixMultiply::EpilogueFusion::Default;
-        case MatmulEpilogue::Relu:
-            return CublasMatrixMultiply::EpilogueFusion::Relu;
-        case MatmulEpilogue::Gelu:
-            return CublasMatrixMultiply::EpilogueFusion::Gelu;
-    }
-    throw std::runtime_error("Unknown MatmulEpilogue value.");
-}
-
-static CublasMatrixMultiply::BackwardEpilogueFusion toCublasBackwardEpilogueFusion(MatmulBackwardEpilogue epilogue) {
-    switch (epilogue) {
-        case MatmulBackwardEpilogue::DRelu:
-            return CublasMatrixMultiply::BackwardEpilogueFusion::DRelu;
-        case MatmulBackwardEpilogue::DGelu:
-            return CublasMatrixMultiply::BackwardEpilogueFusion::DGelu;
-        case MatmulBackwardEpilogue::Default:
-            break;
-    }
-    throw std::runtime_error("Default or unknown MatmulBackwardEpilogue cannot be lowered to a cuBLASLt backward epilogue.");
+    CHECK_CUBLAS(built_matmul->cublas_kernel->launchUncheckedPrevalidated(
+        lhs_operand, rhs_operand, c_operand, output_operand, workspace, alpha_ptr, beta_ptr, run_stream, pointer_mode));
 }
 
 static int32_t leadingDimensionForStoredMatrix(const Tensor& matrix) {
@@ -1099,16 +732,12 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                                                           const std::optional<Tensor>& addend,
                                                           const Tensor& output,
                                                           int device_num,
-                                                          const std::optional<Tensor>& epilogue_aux,
-                                                          const std::optional<Tensor>& bgrad_output,
                                                           const std::optional<MatmulOperands>& group) {
     if (!compiled_matmul) {
         throw std::runtime_error("buildMatmul requires non-null compiled payload.");
     }
 
-    const bool plain_matmul = compiled_matmul->op == ExprOp::MATMUL && compiled_matmul->epilogue == MatmulEpilogue::Default &&
-                              compiled_matmul->backward_epilogue == MatmulBackwardEpilogue::Default &&
-                              !compiled_matmul->bgrad_output_dtype.has_value();
+    const bool plain_matmul = compiled_matmul->op == ExprOp::MATMUL;
     const bool bucketed_packed_rows = compiled_matmul->packed_row_binding != MatmulPackedRowBinding::None;
     if (bucketed_packed_rows && (!plain_matmul || compiled_matmul->packed_row_capacity == 0)) {
         throw std::runtime_error("Packed-row bucketed expression matmul currently requires a plain MATMUL with non-zero capacity.");
@@ -1121,20 +750,7 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
             throw std::runtime_error("buildMatmul requires rank >= 2 tensors for MATMUL.");
         }
     } else if (lhs.getDimensions().size() != 2 || rhs.getDimensions().size() != 2 || output.getDimensions().size() != 2) {
-        throw std::runtime_error("GEMM and fused MATMUL epilogues currently require rank-2 tensors.");
-    }
-
-    if (compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default && !epilogue_aux.has_value()) {
-        throw std::runtime_error("buildMatmul backward cuBLASLt epilogue requires epilogue_aux.");
-    }
-    if (compiled_matmul->bgrad_output_dtype.has_value() && !bgrad_output.has_value()) {
-        throw std::runtime_error("buildMatmul backward cuBLASLt bgrad epilogue requires bgrad_output.");
-    }
-    if (bgrad_output.has_value() && !compiled_matmul->bgrad_output_dtype.has_value()) {
-        throw std::runtime_error("buildMatmul received bgrad_output but the compiled matmul does not declare one.");
-    }
-    if (compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default && compiled_matmul->epilogue != MatmulEpilogue::Default) {
-        throw std::runtime_error("buildMatmul cannot combine forward and backward cuBLASLt epilogues in one stage.");
+        throw std::runtime_error("GEMM currently requires rank-2 tensors.");
     }
 
     bool use_bias_epilogue = false;
@@ -1291,45 +907,15 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
     if (use_bias_epilogue && addend.value().getDescriptor().getDataType() != output.getDescriptor().getDataType()) {
         throw std::runtime_error("GEMM bias epilogue requires the bias dtype to match the output dtype.");
     }
-    const bool use_backward_epilogue = compiled_matmul->backward_epilogue != MatmulBackwardEpilogue::Default;
-    if ((compiled_matmul->epilogue != MatmulEpilogue::Default || use_bias_epilogue || use_backward_epilogue) &&
+    if (use_bias_epilogue &&
         (compiled_matmul->transpose_lhs || compiled_matmul->transpose_rhs || compiled_matmul->transpose_aux)) {
         throw std::runtime_error("cuBLASLt GEMM epilogue fusion currently supports only non-transposed row-major matmul/gemm stages.");
-    }
-    if (use_backward_epilogue && epilogue_aux.has_value() && compiled_matmul->epilogue_aux_dtype.has_value() &&
-        epilogue_aux.value().getDescriptor().getDataType() != compiled_matmul->epilogue_aux_dtype.value()) {
-        throw std::runtime_error("buildMatmul epilogue_aux dtype does not match the compiled matmul dtype plan.");
-    }
-    if (compiled_matmul->forward_epilogue_aux) {
-        if (use_backward_epilogue || compiled_matmul->epilogue != MatmulEpilogue::Gelu) {
-            throw std::runtime_error("buildMatmul forward epilogue aux is valid only for a forward GELU epilogue.");
-        }
-        if (!epilogue_aux.has_value()) {
-            throw std::runtime_error("buildMatmul forward GELU epilogue requires an auxiliary output tensor.");
-        }
-        if (epilogue_aux.value().getDescriptor() != output.getDescriptor()) {
-            throw std::runtime_error("buildMatmul forward GELU epilogue aux descriptor must match the output descriptor.");
-        }
-        if (output.getDimensions().size() != 2 || (output.getDimensions()[1] % 8U) != 0U) {
-            throw std::runtime_error("buildMatmul forward GELU epilogue aux requires output columns divisible by 8.");
-        }
-    }
-    if (bgrad_output.has_value()) {
-        if (bgrad_output.value().getDimensions().size() != 1 || bgrad_output.value().getDimensions()[0] != output.getDimensions()[1]) {
-            throw std::runtime_error("buildMatmul bgrad_output must be a rank-1 tensor with one element per output column.");
-        }
-        if (bgrad_output.value().getDescriptor().getDataType() != compiled_matmul->bgrad_output_dtype.value()) {
-            throw std::runtime_error("buildMatmul bgrad_output dtype does not match the compiled matmul dtype plan.");
-        }
     }
     if (dataTypes.A != compiled_matmul->lhs_dtype || dataTypes.B != compiled_matmul->rhs_dtype ||
         dataTypes.C != (compiled_matmul->op == ExprOp::GEMM ? compiled_matmul->aux_dtype : compiled_matmul->output_dtype) ||
         dataTypes.D != compiled_matmul->output_dtype) {
         throw std::runtime_error("buildMatmul tensor dtypes do not match the compiled matmul dtype plan.");
     }
-
-    const bool use_cublaslt_epilogue_wrapper =
-        use_bias_epilogue || compiled_matmul->epilogue != MatmulEpilogue::Default || use_backward_epilogue;
 
     MatmulCacheKey key(compiled_matmul->op,
                        a_rows,
@@ -1345,10 +931,6 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                        backend_transpose_c,
                        batch_config,
                        use_bias_epilogue,
-                       compiled_matmul->epilogue,
-                       compiled_matmul->backward_epilogue,
-                       compiled_matmul->forward_epilogue_aux,
-                       bgrad_output.has_value(),
                        dataTypes.A,
                        dataTypes.B,
                        dataTypes.C,
@@ -1383,7 +965,7 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
         built->workspace_bytes = built->bucketed_cublas_gemm->getWorkspaceSizeInBytes();
         kernelWillRunOnGpu = true;
         diagnostic_path = "packed-row-bucketed-matmul";
-    } else if (compiled_matmul->op == ExprOp::MATMUL && !use_cublaslt_epilogue_wrapper) {
+    } else if (compiled_matmul->op == ExprOp::MATMUL) {
         if (batch_config.isBatched()) {
             if (dataTypes.A == DataType::FP8_E4M3 || dataTypes.A == DataType::FP8_E5M2 || dataTypes.B == DataType::FP8_E4M3 ||
                 dataTypes.B == DataType::FP8_E5M2) {
@@ -1442,63 +1024,31 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                                                                                     alignment);
         built->workspace_bytes = built->cublas_kernel->getWorkspaceSizeInBytes(device_num);
         kernelWillRunOnGpu = true;
-    } else if (use_cublaslt_epilogue_wrapper) {
+    } else if (use_bias_epilogue) {
         diagnostic_path = "epilogue-workspace-wrapper";
-        if (use_backward_epilogue) {
-            if (!epilogue_aux.has_value()) {
-                throw std::runtime_error("buildMatmul backward cuBLASLt epilogue requires epilogue_aux.");
-            }
-            built->epilogue_plan = CublasMatrixMultiply::instance().buildGemmWithBackwardEpiloguePlan(
-                device_num,
-                a_rows,
-                a_cols,
-                b_rows,
-                b_cols,
-                ld_a,
-                ld_b,
-                ld_c,
-                ld_d,
-                compiled_matmul->transpose_lhs,
-                compiled_matmul->transpose_rhs,
-                dataTypes,
-                toCublasBackwardEpilogueFusion(compiled_matmul->backward_epilogue),
-                addend.has_value(),
-                epilogue_aux.value(),
-                bgrad_output,
-                std::nullopt,
-                std::nullopt,
-                alignment);
-            kernelWillRunOnGpu = static_cast<bool>(built->epilogue_plan);
-            if (kernelWillRunOnGpu) {
-                built->epilogue_algorithm = built->epilogue_plan->algorithm;
-                built->workspace_bytes = built->epilogue_plan->algorithm.workspace_size_in_bytes;
-            }
-        } else {
-            built->epilogue_plan =
-                CublasMatrixMultiply::instance().buildGemmWithEpiloguePlan(device_num,
-                                                                           a_rows,
-                                                                           a_cols,
-                                                                           b_rows,
-                                                                           b_cols,
-                                                                           ld_a,
-                                                                           ld_b,
-                                                                           ld_c,
-                                                                           ld_d,
-                                                                           compiled_matmul->transpose_lhs,
-                                                                           compiled_matmul->transpose_rhs,
-                                                                           dataTypes,
-                                                                           toCublasEpilogueFusion(compiled_matmul->epilogue),
-                                                                           addend,
-                                                                           use_bias_epilogue,
-                                                                           std::nullopt,
-                                                                           std::nullopt,
-                                                                           compiled_matmul->forward_epilogue_aux ? epilogue_aux : std::nullopt,
-                                                                           alignment);
-            kernelWillRunOnGpu = static_cast<bool>(built->epilogue_plan);
-            if (kernelWillRunOnGpu) {
-                built->epilogue_algorithm = built->epilogue_plan->algorithm;
-                built->workspace_bytes = built->epilogue_plan->algorithm.workspace_size_in_bytes;
-            }
+        built->epilogue_plan = CublasMatrixMultiply::instance().buildGemmWithEpiloguePlan(device_num,
+                                                                                         a_rows,
+                                                                                         a_cols,
+                                                                                         b_rows,
+                                                                                         b_cols,
+                                                                                         ld_a,
+                                                                                         ld_b,
+                                                                                         ld_c,
+                                                                                         ld_d,
+                                                                                         compiled_matmul->transpose_lhs,
+                                                                                         compiled_matmul->transpose_rhs,
+                                                                                         dataTypes,
+                                                                                         CublasMatrixMultiply::EpilogueFusion::Default,
+                                                                                         addend,
+                                                                                         use_bias_epilogue,
+                                                                                         std::nullopt,
+                                                                                         std::nullopt,
+                                                                                         std::nullopt,
+                                                                                         alignment);
+        kernelWillRunOnGpu = static_cast<bool>(built->epilogue_plan);
+        if (kernelWillRunOnGpu) {
+            built->epilogue_algorithm = built->epilogue_plan->algorithm;
+            built->workspace_bytes = built->epilogue_plan->algorithm.workspace_size_in_bytes;
         }
     } else {
         CublasMatrixMultiply::instance().chooseOptimalGemmKernel(device_num,
@@ -1547,9 +1097,6 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                        << 'x' << a_cols << ':' << b_rows << 'x' << b_cols << ":ld=" << ld_a << ',' << ld_b << ',' << ld_c << ',' << ld_d
                        << ":trans=" << static_cast<int>(compiled_matmul->transpose_lhs) << static_cast<int>(compiled_matmul->transpose_rhs)
                        << static_cast<int>(compiled_matmul->transpose_aux) << ":bias=" << static_cast<int>(use_bias_epilogue)
-                       << ":epilogue=" << matmulEpilogueName(compiled_matmul->epilogue)
-                       << ":backward_epilogue=" << matmulBackwardEpilogueName(compiled_matmul->backward_epilogue)
-                       << ":bgrad=" << static_cast<int>(bgrad_output.has_value())
                        << ":dtypes=" << TensorDescriptor::getElementTypeName(dataTypes.A) << ','
                        << TensorDescriptor::getElementTypeName(dataTypes.B) << ',' << TensorDescriptor::getElementTypeName(dataTypes.C)
                        << ',' << TensorDescriptor::getElementTypeName(dataTypes.D) << ','
@@ -1566,7 +1113,7 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
         if (shouldPrintStampedMatmulDiagnosticOnce(diagnostic_key.str())) {
             std::fprintf(stderr,
                          "THOR_MATMUL_DIAGNOSTIC build path=%s op=%s gpu=%d A=%dx%d B=%dx%d ld=%d,%d,%d,%d "
-                         "transpose=%d,%d,%d bias_epilogue=%d epilogue=%s backward_epilogue=%s bgrad_epilogue=%d "
+                         "transpose=%d,%d,%d bias_epilogue=%d "
                          "workspace_bytes=%zu dtypes=%s,%s,%s,%s compute=%s\n",
                          diagnostic_path,
                          matmulExprOpName(compiled_matmul->op),
@@ -1583,9 +1130,6 @@ std::unique_ptr<BuiltMatmul> StampedEquation::buildMatmul(const std::shared_ptr<
                          static_cast<int>(compiled_matmul->transpose_rhs),
                          static_cast<int>(compiled_matmul->transpose_aux),
                          static_cast<int>(use_bias_epilogue),
-                         matmulEpilogueName(compiled_matmul->epilogue),
-                         matmulBackwardEpilogueName(compiled_matmul->backward_epilogue),
-                         static_cast<int>(bgrad_output.has_value()),
                          built->workspace_bytes,
                          TensorDescriptor::getElementTypeName(dataTypes.A).c_str(),
                          TensorDescriptor::getElementTypeName(dataTypes.B).c_str(),
@@ -1698,14 +1242,6 @@ static std::vector<uint64_t> resolveMatmulOutputDimsFromInputs(const CompiledMat
 
     validate_scalar_input_dims(compiled_stage.alpha_input_slot, "alpha");
     validate_scalar_input_dims(compiled_stage.beta_input_slot, "beta");
-    if (compiled_stage.backward_epilogue != MatmulBackwardEpilogue::Default) {
-        if (compiled_stage.epilogue_aux_input_slot == UINT32_MAX || compiled_stage.epilogue_aux_input_slot >= stage_input_dims.size()) {
-            throw std::runtime_error("Matmul/gemm backward epilogue aux input slot is out of range.");
-        }
-        if (stage_input_dims[compiled_stage.epilogue_aux_input_slot] != out_dims) {
-            throw std::runtime_error("Matmul/gemm backward epilogue aux dimensions must match the matrix output dimensions.");
-        }
-    }
     return out_dims;
 }
 
@@ -1831,13 +1367,10 @@ static uint64_t computeMatmulStageFlops(const CompiledMatmul& matmul, const std:
 
 DataType CompiledMatmul::stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const {
     (void)stage;
-    if (output_idx == 0) {
-        return output_dtype;
+    if (output_idx != 0) {
+        throw std::runtime_error("Matmul stage has one output.");
     }
-    if (bgrad_output_dtype.has_value()) {
-        return bgrad_output_dtype.value();
-    }
-    throw std::runtime_error("Matmul stage secondary output requested but no bias-gradient output dtype is available.");
+    return output_dtype;
 }
 
 uint64_t CompiledMatmul::stageFlops(const CompiledExecutionStage& stage,
@@ -1852,9 +1385,6 @@ bool CompiledMatmul::stageInputTakesStridedSpan(const CompiledExecutionStage& st
                                                 const StridedSpan& span) const {
     (void)span;
     return input_idx < 2 && stage.matmul && stage.matmul->op == ExprOp::MATMUL &&
-           stage.matmul->epilogue == MatmulEpilogue::Default &&
-           stage.matmul->backward_epilogue == MatmulBackwardEpilogue::Default &&
-           !stage.matmul->bgrad_output_dtype.has_value() &&
            stage.matmul->packed_row_binding == MatmulPackedRowBinding::None;
 }
 
@@ -1862,25 +1392,15 @@ std::vector<uint64_t> CompiledMatmul::stageOutputDims(const CompiledExecutionSta
                                                       size_t output_idx,
                                                       const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
     (void)stage;
-    const std::vector<uint64_t> matrix_dims = resolveMatmulOutputDimsFromInputs(*this, stage_input_dims);
-    if (output_idx == 0) {
-        return matrix_dims;
+    if (output_idx != 0) {
+        throw std::runtime_error("Matmul stage has one output.");
     }
-    if (bgrad_output_dtype.has_value()) {
-        if (matrix_dims.size() != 2) {
-            throw std::runtime_error("Matmul bias-gradient output requires a rank-2 matrix output.");
-        }
-        return std::vector<uint64_t>{matrix_dims[1]};
-    }
-    throw std::runtime_error("Matmul stage requested secondary output but has no bias-gradient epilogue.");
+    return resolveMatmulOutputDimsFromInputs(*this, stage_input_dims);
 }
 
 void CompiledMatmul::checkStageArity(const CompiledExecutionStage& stage) const {
-    if (stage.outputs.empty() || stage.outputs.size() > 2) {
-        throw std::runtime_error("Matmul/gemm stage expected one matrix output and at most one bias-gradient output.");
-    }
-    if (stage.outputs.size() > 1 && !bgrad_output_dtype.has_value()) {
-        throw std::runtime_error("Matmul/gemm stage has a secondary output but no compiled bias-gradient output dtype.");
+    if (stage.outputs.size() != 1) {
+        throw std::runtime_error("Matmul/gemm stage expected one matrix output.");
     }
 }
 
@@ -1889,14 +1409,7 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
                                                           const StridedSpan& rhs,
                                                           const std::optional<Tensor>& preallocatedOutput,
                                                           const Stream& stream,
-                                                          const std::optional<RuntimeInputValue>& alpha_input,
-                                                          const std::optional<RuntimeInputValue>& beta_input,
-                                                          const std::optional<std::string>& alpha_runtime_name,
-                                                          const std::optional<std::string>& beta_runtime_name,
-                                                          const std::optional<Tensor>& epilogue_aux,
-                                                          const std::optional<Tensor>& preallocatedBgradOutput,
                                                           const std::optional<Tensor>& rowPartitionOffsets,
-                                                          bool packedTailsPreparedExternally,
                                                           const std::optional<MatmulOperands>& group) const {
     if (!compiledStage) {
         throw std::runtime_error("stampMatmul requires non-null compiled stage.");
@@ -1919,36 +1432,8 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
             "Thor will not implicitly convert matmul operands or parameter storage during stamping.");
     }
 
-    std::vector<std::vector<uint64_t>> stage_input_dims(2);
-    stage_input_dims[0] = lhs.getDimensions();
-    stage_input_dims[1] = rhs.getDimensions();
-
-    auto assign_scale_dims = [&](uint32_t slot, const std::optional<RuntimeInputValue>& input, const char* label) {
-        if (slot == UINT32_MAX) {
-            return;
-        }
-        if (!input.has_value()) {
-            throw std::runtime_error(std::string("Matmul stage missing bound ") + label + " scale input.");
-        }
-        if (stage_input_dims.size() <= slot) {
-            stage_input_dims.resize(slot + 1);
-        }
-        stage_input_dims[slot] = runtimeInputDims(input.value());
-    };
-
-    assign_scale_dims(compiledStage->alpha_input_slot, alpha_input, "alpha");
-    assign_scale_dims(compiledStage->beta_input_slot, beta_input, "beta");
-    if (compiledStage->epilogue_aux_input_slot != UINT32_MAX) {
-        if (!epilogue_aux.has_value()) {
-            throw std::runtime_error("Matmul stage missing backward epilogue aux tensor.");
-        }
-        if (stage_input_dims.size() <= compiledStage->epilogue_aux_input_slot) {
-            stage_input_dims.resize(compiledStage->epilogue_aux_input_slot + 1);
-        }
-        stage_input_dims[compiledStage->epilogue_aux_input_slot] = epilogue_aux->getDimensions();
-    }
-
-    const std::vector<uint64_t> output_dims = resolveMatmulOutputDimsFromInputs(*compiledStage, stage_input_dims);
+    const std::vector<uint64_t> output_dims =
+        resolveMatmulOutputDimsFromInputs(*compiledStage, {lhs.getDimensions(), rhs.getDimensions()});
 
     Tensor output;
     if (preallocatedOutput.has_value()) {
@@ -1967,47 +1452,12 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
         output = Tensor(lhs.getPlacement(), outputDescriptor);
     }
 
-    std::optional<Tensor> effective_epilogue_aux = epilogue_aux;
-    if (compiledStage->forward_epilogue_aux) {
-        if (epilogue_aux.has_value()) {
-            throw std::runtime_error("Forward MATMUL GELU auxiliary output cannot alias a backward epilogue auxiliary input.");
-        }
-        if (output_dims.size() != 2 || (output_dims[1] % 8U) != 0U) {
-            throw std::runtime_error("Forward MATMUL GELU auxiliary output requires output columns divisible by 8.");
-        }
-        effective_epilogue_aux = Tensor(lhs.getPlacement(), TensorDescriptor(compiledStage->output_dtype, output_dims));
-    }
-
-    std::optional<Tensor> bgrad_output = std::nullopt;
-    if (compiledStage->bgrad_output_dtype.has_value()) {
-        if (output_dims.size() != 2) {
-            throw std::runtime_error("Matmul bias-gradient epilogue requires a rank-2 output matrix.");
-        }
-        const std::vector<uint64_t> bgrad_dims{output_dims[1]};
-        if (preallocatedBgradOutput.has_value()) {
-            bgrad_output = preallocatedBgradOutput.value();
-            if (bgrad_output->getPlacement() != lhs.getPlacement()) {
-                throw std::runtime_error("Preallocated matmul bias-gradient output tensor placement does not match the input placement.");
-            }
-            if (bgrad_output->getDescriptor().getDataType() != compiledStage->bgrad_output_dtype.value()) {
-                throw std::runtime_error("Preallocated matmul bias-gradient output tensor dtype does not match the compiled dtype.");
-            }
-            if (bgrad_output->getDimensions() != bgrad_dims) {
-                throw std::runtime_error("Preallocated matmul bias-gradient output tensor dimensions are incompatible with the output shape.");
-            }
-        } else {
-            bgrad_output = Tensor(lhs.getPlacement(), TensorDescriptor(compiledStage->bgrad_output_dtype.value(), bgrad_dims));
-        }
-    }
-
     std::unique_ptr<BuiltMatmul> built = StampedEquation::buildMatmul(compiledStage,
                                                                       lhs,
                                                                       rhs,
                                                                       std::nullopt,
                                                                       output,
                                                                       lhs.getPlacement().getDeviceNum(),
-                                                                      effective_epilogue_aux,
-                                                                      bgrad_output,
                                                                       group);
 
     StageScratch workspace = allocateExpressionWorkspace(
@@ -2025,18 +1475,13 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
                                       output,
                                       stream,
                                       workspace,
-                                      alpha_input,
-                                      beta_input,
-                                      alpha_runtime_name,
-                                      beta_runtime_name,
                                       std::nullopt,
                                       std::nullopt,
                                       std::nullopt,
                                       std::nullopt,
-                                      effective_epilogue_aux,
-                                      bgrad_output,
+                                      std::nullopt,
+                                      std::nullopt,
                                       rowPartitionOffsets,
-                                      packedTailsPreparedExternally,
                                       group);
 }
 
@@ -2050,10 +1495,7 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
                                                           const std::optional<RuntimeInputValue>& beta_input,
                                                           const std::optional<std::string>& alpha_runtime_name,
                                                           const std::optional<std::string>& beta_runtime_name,
-                                                          const std::optional<Tensor>& epilogue_aux,
-                                                          const std::optional<Tensor>& preallocatedBgradOutput,
-                                                          const std::optional<Tensor>& rowPartitionOffsets,
-                                                          bool packedTailsPreparedExternally) const {
+                                                          const std::optional<Tensor>& rowPartitionOffsets) const {
     if (!compiledStage) {
         throw std::runtime_error("stampMatmul requires non-null compiled stage.");
     }
@@ -2102,16 +1544,6 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
 
     assign_scale_dims(compiledStage->alpha_input_slot, alpha_input, "alpha");
     assign_scale_dims(compiledStage->beta_input_slot, beta_input, "beta");
-    if (compiledStage->epilogue_aux_input_slot != UINT32_MAX) {
-        if (!epilogue_aux.has_value()) {
-            throw std::runtime_error("Matmul stage missing backward epilogue aux tensor.");
-        }
-        if (stage_input_dims.size() <= compiledStage->epilogue_aux_input_slot) {
-            stage_input_dims.resize(compiledStage->epilogue_aux_input_slot + 1);
-        }
-        stage_input_dims[compiledStage->epilogue_aux_input_slot] = epilogue_aux->getDimensions();
-    }
-
     const std::vector<uint64_t> output_dims = resolveMatmulOutputDimsFromInputs(*compiledStage, stage_input_dims);
 
     Tensor output;
@@ -2131,47 +1563,12 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
         output = Tensor(lhs.getPlacement(), outputDescriptor);
     }
 
-    std::optional<Tensor> effective_epilogue_aux = epilogue_aux;
-    if (compiledStage->forward_epilogue_aux) {
-        if (epilogue_aux.has_value()) {
-            throw std::runtime_error("Forward MATMUL GELU auxiliary output cannot alias a backward epilogue auxiliary input.");
-        }
-        if (output_dims.size() != 2 || (output_dims[1] % 8U) != 0U) {
-            throw std::runtime_error("Forward MATMUL GELU auxiliary output requires output columns divisible by 8.");
-        }
-        effective_epilogue_aux = Tensor(lhs.getPlacement(), TensorDescriptor(compiledStage->output_dtype, output_dims));
-    }
-
-    std::optional<Tensor> bgrad_output = std::nullopt;
-    if (compiledStage->bgrad_output_dtype.has_value()) {
-        if (output_dims.size() != 2) {
-            throw std::runtime_error("GEMM bias-gradient epilogue requires a rank-2 output matrix.");
-        }
-        const std::vector<uint64_t> bgrad_dims{output_dims[1]};
-        if (preallocatedBgradOutput.has_value()) {
-            bgrad_output = preallocatedBgradOutput.value();
-            if (bgrad_output->getPlacement() != lhs.getPlacement()) {
-                throw std::runtime_error("Preallocated GEMM bias-gradient output tensor placement does not match the input placement.");
-            }
-            if (bgrad_output->getDescriptor().getDataType() != compiledStage->bgrad_output_dtype.value()) {
-                throw std::runtime_error("Preallocated GEMM bias-gradient output tensor dtype does not match the compiled dtype.");
-            }
-            if (bgrad_output->getDimensions() != bgrad_dims) {
-                throw std::runtime_error("Preallocated GEMM bias-gradient output tensor dimensions are incompatible with the output shape.");
-            }
-        } else {
-            bgrad_output = Tensor(lhs.getPlacement(), TensorDescriptor(compiledStage->bgrad_output_dtype.value(), bgrad_dims));
-        }
-    }
-
     std::unique_ptr<BuiltMatmul> built = StampedEquation::buildMatmul(compiledStage,
                                                                       lhs,
                                                                       rhs,
                                                                       std::optional<Tensor>(addend),
                                                                       output,
-                                                                      lhs.getPlacement().getDeviceNum(),
-                                                                      effective_epilogue_aux,
-                                                                      bgrad_output);
+                                                                      lhs.getPlacement().getDeviceNum());
 
     StageScratch workspace = allocateExpressionWorkspace(
         lhs.getPlacement(),
@@ -2182,8 +1579,6 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
 
     std::optional<Tensor> alpha_device_scratch = std::nullopt;
     std::optional<Tensor> beta_device_scratch = std::nullopt;
-    std::optional<Tensor> alpha_host_scratch = std::nullopt;
-    std::optional<Tensor> beta_host_scratch = std::nullopt;
     const bool any_device_scale_scratch_required = optionalRuntimeInputIsTensorLike(alpha_input) ||
                                                   optionalRuntimeInputIsTensorLike(beta_input) ||
                                                   alpha_runtime_name.has_value() || beta_runtime_name.has_value();
@@ -2191,9 +1586,6 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
         TensorDescriptor scalarDescriptor(DataType::FP32, {1});
         alpha_device_scratch = Tensor(lhs.getPlacement(), scalarDescriptor);
         beta_device_scratch = Tensor(lhs.getPlacement(), scalarDescriptor);
-        const TensorPlacement cpuPlacement(TensorPlacement::MemDevices::CPU, 0);
-        alpha_host_scratch = Tensor(cpuPlacement, scalarDescriptor);
-        beta_host_scratch = Tensor(cpuPlacement, scalarDescriptor);
     }
 
     return make_shared<StampedMatmul>(compiledStage,
@@ -2210,12 +1602,7 @@ std::shared_ptr<StampedMatmul> FusedEquation::stampMatmul(const std::shared_ptr<
                                       beta_runtime_name,
                                       alpha_device_scratch,
                                       beta_device_scratch,
-                                      alpha_host_scratch,
-                                      beta_host_scratch,
-                                      effective_epilogue_aux,
-                                      bgrad_output,
-                                      rowPartitionOffsets,
-                                      packedTailsPreparedExternally);
+                                      rowPartitionOffsets);
 }
 
 void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage& stage,
@@ -2226,38 +1613,22 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
     if (!stage.matmul) {
         throw std::runtime_error("Matmul/gemm stage missing compiled payload.");
     }
-    if (stage.outputs.empty() || stage.outputs.size() > 2) {
-        throw std::runtime_error("Matmul/gemm stage expects one matrix output and at most one bias-gradient output.");
+    if (stage.outputs.size() != 1) {
+        throw std::runtime_error("Matmul/gemm stage expects one matrix output.");
     }
     const CompiledStageOutput& matrixStageOutput = stage.outputs[0];
     const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
     std::optional<Tensor> preallocated = preallocatedForStageOutput(matrixStageOutput, output_dims);
-    // A dense matmul writes its whole output on every run, unless it accumulates into it (beta on a MATMUL).
-    // A packed-row one writes its bucket's rows: a temporary where only active rows are read (a
-    // channel-mixing convolution's tap planes, between its GEMM and its fold).
+    // A dense matmul writes its whole output on every run. A packed-row one writes its bucket's rows: a temporary
+    // where only active rows are read (a channel-mixing convolution's tap planes, between its GEMM and its fold).
     const bool dense_matmul = stage.matmul->ragged_offsets_input_slot == UINT32_MAX &&
                               stage.matmul->packed_row_binding == MatmulPackedRowBinding::None;
-    if (!preallocated.has_value() && (dense_matmul || readByActiveRowsAlone(matrixStageOutput.value_id)) &&
-        (stage.matmul->op != ExprOp::MATMUL ||
-         (stage.matmul->beta == 0.0 && stage.matmul->beta_input_slot == UINT32_MAX))) {
+    if (!preallocated.has_value() && (dense_matmul || readByActiveRowsAlone(matrixStageOutput.value_id))) {
         preallocated = planTemporaryForStageOutput(
             matrixStageOutput, stage.matmul->output_dtype, output_dims, pickStageOutputPlacement(stageInputs, values));
     }
-    std::optional<Tensor> preallocated_bgrad = std::nullopt;
-    std::vector<uint64_t> bgrad_output_dims;
-    if (stage.outputs.size() > 1) {
-        bgrad_output_dims = resolveOutputDimsForStageOutput(stage, 1, stageInputs);
-        preallocated_bgrad = preallocatedForStageOutput(stage.outputs[1], bgrad_output_dims);
-    }
-
     std::shared_ptr<StampedMatmul> stampedMatmul;
-    std::optional<RuntimeInputValue> alpha_input = std::nullopt;
-    std::optional<RuntimeInputValue> beta_input = std::nullopt;
-    std::optional<std::string> alpha_runtime_name = std::nullopt;
-    std::optional<std::string> beta_runtime_name = std::nullopt;
-    std::optional<Tensor> epilogue_aux = std::nullopt;
     std::optional<Tensor> rowPartitionOffsets = std::nullopt;
-    bool packedTailsPreparedExternally = false;
     if (stage.matmul->ragged_offsets_input_slot != UINT32_MAX) {
         if (stage.matmul->ragged_offsets_input_slot >= stageInputs.size()) {
             throw std::runtime_error("Matmul row-partition runtime input slot is out of range.");
@@ -2271,11 +1642,7 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
         }
         const uint32_t offsets_value_id =
             stage.input_value_ids.at(stage.matmul->ragged_offsets_input_slot);
-        const bool binds_lhs = stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsA ||
-                               stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB;
-        const bool binds_rhs = stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsB ||
-                               stage.matmul->packed_row_binding == MatmulPackedRowBinding::RowsAAndRowsB;
-        if (binds_lhs) {
+        if (packedMatmulBindsRowsLhs(stage.matmul->packed_row_binding)) {
             ensurePackedTailSanitized(stage.input_value_ids.at(0),
                                       offsets_value_id,
                                       lhsTensor,
@@ -2284,7 +1651,7 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
                                       stage.matmul->packed_row_capacity,
                                       dependency_stage_indices);
         }
-        if (binds_rhs) {
+        if (packedMatmulBindsRowsRhs(stage.matmul->packed_row_binding)) {
             ensurePackedTailSanitized(stage.input_value_ids.at(1),
                                       offsets_value_id,
                                       rhsTensor,
@@ -2293,53 +1660,8 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
                                       stage.matmul->packed_row_capacity,
                                       dependency_stage_indices);
         }
-        packedTailsPreparedExternally = true;
         std::sort(dependency_stage_indices.begin(), dependency_stage_indices.end());
     };
-
-    auto runtimeScalarNameForStageLocalSlot = [&](uint32_t local_slot) -> std::optional<std::string> {
-        if (local_slot == UINT32_MAX) {
-            return std::nullopt;
-        }
-        if (local_slot >= stage.input_value_ids.size()) {
-            throw std::runtime_error("Matmul stage runtime scalar local slot is out of range.");
-        }
-
-        const uint32_t root_value_id = stage.input_value_ids[local_slot];
-        if (root_value_id >= equation.root_inputs.size()) {
-            return std::nullopt;
-        }
-
-        const NamedInput& root_input = equation.root_inputs[root_value_id];
-        if (root_input.kind != NamedInput::Kind::RuntimeScalarFp32) {
-            return std::nullopt;
-        }
-
-        return root_input.name;
-    };
-
-    if (stage.matmul->alpha_input_slot != UINT32_MAX) {
-        if (stage.matmul->alpha_input_slot >= stageInputs.size()) {
-            throw std::runtime_error("Matmul stage alpha runtime scalar slot is out of range.");
-        }
-        alpha_input = stageInputs[stage.matmul->alpha_input_slot];
-        alpha_runtime_name = runtimeScalarNameForStageLocalSlot(stage.matmul->alpha_input_slot);
-    }
-
-    if (stage.matmul->beta_input_slot != UINT32_MAX) {
-        if (stage.matmul->beta_input_slot >= stageInputs.size()) {
-            throw std::runtime_error("Matmul stage beta runtime scalar slot is out of range.");
-        }
-        beta_input = stageInputs[stage.matmul->beta_input_slot];
-        beta_runtime_name = runtimeScalarNameForStageLocalSlot(stage.matmul->beta_input_slot);
-    }
-
-    if (stage.matmul->epilogue_aux_input_slot != UINT32_MAX) {
-        if (stage.matmul->epilogue_aux_input_slot >= stageInputs.size()) {
-            throw std::runtime_error("Matmul stage backward epilogue aux input slot is out of range.");
-        }
-        epilogue_aux = runtimeInputTensor(stageInputs[stage.matmul->epilogue_aux_input_slot]);
-    }
 
     if (stage.matmul->op == ExprOp::MATMUL) {
         if (stageInputs.size() < 2) {
@@ -2355,10 +1677,7 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
 
         // A MATMUL by column group is not a batched layout to plan: its operands are rank-2, and its one
         // stage takes its shape and its batch from its groups (StampedEquation::buildMatmul).
-        const bool plain_groupable_matmul =
-            stage.matmul->epilogue == MatmulEpilogue::Default &&
-            stage.matmul->backward_epilogue == MatmulBackwardEpilogue::Default &&
-            !stage.matmul->bgrad_output_dtype.has_value() && stage.matmul->column_groups == 1;
+        const bool plain_groupable_matmul = stage.matmul->column_groups == 1;
         if (plain_groupable_matmul) {
             Tensor fullOutput;
             if (preallocated.has_value()) {
@@ -2394,12 +1713,11 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
 
             // A row by a column (M = N = 1) is one dot product per batch entry: Thor's kernel
             // (BatchedDot.h) reads the operands at the device's rate, where cuBLASLt does not. Few dots stay
-            // on cuBLASLt, as do scaled-by-runtime-scalar, accumulating and packed-row matmuls.
-            if (!alpha_input.has_value() && !beta_input.has_value() && stage.matmul->beta == 0.0 &&
-                stage.matmul->packed_row_binding == MatmulPackedRowBinding::None &&
+            // on cuBLASLt, as do packed-row matmuls.
+            if (stage.matmul->packed_row_binding == MatmulPackedRowBinding::None &&
                 !rowPartitionOffsets.has_value() && stage.matmul->compute_dtype == DataType::FP32) {
                 if (const std::optional<BatchedDotPlan> dotPlan =
-                        planBatchedDot(layoutPlan, lhsOperand, rhsOperand, fullOutput, stage.matmul->alpha)) {
+                        planBatchedDot(layoutPlan, lhsOperand, rhsOperand, fullOutput, 1.0)) {
                     auto stampedDot = std::make_shared<StampedBatchedDot>(
                         *dotPlan, lhsOperand, rhsOperand, fullOutput, stream);
                     values[matrixStageOutput.value_id] = fullOutput;
@@ -2432,14 +1750,7 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
                                     rhsOperand,
                                     std::optional<Tensor>(fullOutput),
                                     stream,
-                                    alpha_input,
-                                    beta_input,
-                                    alpha_runtime_name,
-                                    beta_runtime_name,
-                                    epilogue_aux,
-                                    std::nullopt,
                                     rowPartitionOffsets,
-                                    packedTailsPreparedExternally,
                                     matmulGroupOperands(lhsOperand, rhsOperand, fullOutput, group));
                     if (!(groupMatmul->getOutputTensor() == fullOutput)) {
                         throw std::runtime_error("Grouped MATMUL group did not write into the planned output tensor.");
@@ -2467,18 +1778,52 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
                                     rhsOperand,
                                     preallocated,
                                     stream,
-                                    alpha_input,
-                                    beta_input,
-                                    alpha_runtime_name,
-                                    beta_runtime_name,
-                                    epilogue_aux,
-                                    preallocated_bgrad,
-                                    rowPartitionOffsets,
-                                    packedTailsPreparedExternally);
+                                    rowPartitionOffsets);
     } else {
         if (stageInputs.size() < 3) {
             throw std::runtime_error("GEMM stage expects at least three inputs.");
         }
+        auto runtimeScalarNameForStageLocalSlot = [&](uint32_t local_slot) -> std::optional<std::string> {
+            if (local_slot == UINT32_MAX) {
+                return std::nullopt;
+            }
+            if (local_slot >= stage.input_value_ids.size()) {
+                throw std::runtime_error("Matmul stage runtime scalar local slot is out of range.");
+            }
+
+            const uint32_t root_value_id = stage.input_value_ids[local_slot];
+            if (root_value_id >= equation.root_inputs.size()) {
+                return std::nullopt;
+            }
+
+            const NamedInput& root_input = equation.root_inputs[root_value_id];
+            if (root_input.kind != NamedInput::Kind::RuntimeScalarFp32) {
+                return std::nullopt;
+            }
+
+            return root_input.name;
+        };
+
+        std::optional<RuntimeInputValue> alpha_input = std::nullopt;
+        std::optional<RuntimeInputValue> beta_input = std::nullopt;
+        std::optional<std::string> alpha_runtime_name = std::nullopt;
+        std::optional<std::string> beta_runtime_name = std::nullopt;
+        if (stage.matmul->alpha_input_slot != UINT32_MAX) {
+            if (stage.matmul->alpha_input_slot >= stageInputs.size()) {
+                throw std::runtime_error("Matmul stage alpha runtime scalar slot is out of range.");
+            }
+            alpha_input = stageInputs[stage.matmul->alpha_input_slot];
+            alpha_runtime_name = runtimeScalarNameForStageLocalSlot(stage.matmul->alpha_input_slot);
+        }
+
+        if (stage.matmul->beta_input_slot != UINT32_MAX) {
+            if (stage.matmul->beta_input_slot >= stageInputs.size()) {
+                throw std::runtime_error("Matmul stage beta runtime scalar slot is out of range.");
+            }
+            beta_input = stageInputs[stage.matmul->beta_input_slot];
+            beta_runtime_name = runtimeScalarNameForStageLocalSlot(stage.matmul->beta_input_slot);
+        }
+
         Tensor lhsTensor = runtimeInputTensor(stageInputs[0]);
         Tensor rhsTensor = runtimeInputTensor(stageInputs[1]);
         Tensor addendTensor = runtimeInputTensor(stageInputs[2]);
@@ -2493,10 +1838,7 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
                                     beta_input,
                                     alpha_runtime_name,
                                     beta_runtime_name,
-                                    epilogue_aux,
-                                    preallocated_bgrad,
-                                    rowPartitionOffsets,
-                                    packedTailsPreparedExternally);
+                                    rowPartitionOffsets);
     }
     Tensor outputTensor = stampedMatmul->getOutputTensor();
     if (outputTensor.getDimensions() != output_dims) {
@@ -2504,34 +1846,6 @@ void FusedEquation::StampContext::stampMatmulStage(const CompiledExecutionStage&
     }
     values[matrixStageOutput.value_id] = outputTensor;
     producer_stage_by_value_id[matrixStageOutput.value_id] = static_cast<uint32_t>(stampedStages.size());
-
-    auto retained_aux_it = retained_forward_epilogue_aux_node_by_value_id.find(matrixStageOutput.value_id);
-    if (retained_aux_it != retained_forward_epilogue_aux_node_by_value_id.end()) {
-        std::optional<Tensor> auxTensor = stampedMatmul->getEpilogueAuxTensor();
-        if (!auxTensor.has_value() || !stage.matmul->forward_epilogue_aux ||
-            stage.matmul->epilogue != MatmulEpilogue::Gelu) {
-            throw std::runtime_error(
-                "Expected a fused forward GELU matmul auxiliary tensor, but the stamped producer did not provide one.");
-        }
-        auto [existing_it, inserted] =
-            retained_forward_epilogue_aux_values.emplace(retained_aux_it->second, auxTensor.value());
-        if (!inserted && !(existing_it->second == auxTensor.value())) {
-            throw std::runtime_error(
-                "One retained forward GELU auxiliary node resolved to multiple physical tensors.");
-        }
-    }
-
-    if (stage.outputs.size() > 1) {
-        std::optional<Tensor> bgradTensor = stampedMatmul->getBiasGradientTensor();
-        if (!bgradTensor.has_value()) {
-            throw std::runtime_error("Matmul stage expected a fused bias-gradient output but none was stamped.");
-        }
-        if (bgradTensor->getDimensions() != bgrad_output_dims) {
-            throw std::runtime_error("Stamped matmul/gemm bias-gradient tensor dimensions are incompatible with the staged output shape.");
-        }
-        values[stage.outputs[1].value_id] = bgradTensor.value();
-        producer_stage_by_value_id[stage.outputs[1].value_id] = static_cast<uint32_t>(stampedStages.size());
-    }
 
     stampedStages.emplace_back(stampedMatmul, std::move(dependency_stage_indices), stage_flops, logical_stage_bytes);
 }
@@ -2600,7 +1914,7 @@ shared_ptr<CompiledMatmul> EquationCompiler::compileMatmul(const PhysicalExpress
             scale_fp *= scale_node.scalar_fp;
             return UINT32_MAX;
         }
-        if (scale_node.op != ExprOp::INPUT && scale_node.op != ExprOp::RUNTIME_SCALAR && scale_node.op != ExprOp::TENSOR_RUNTIME_SCALAR) {
+        if (!isInputOp(scale_node.op)) {
             throw std::runtime_error(std::string("Matmul stage ") + label +
                                      " dynamic scale must be a local INPUT, RUNTIME_SCALAR, TENSOR_RUNTIME_SCALAR, or SCALAR_FP node.");
         }
@@ -2621,41 +1935,10 @@ shared_ptr<CompiledMatmul> EquationCompiler::compileMatmul(const PhysicalExpress
         aux_input = &validate_local_input(node.aux, "aux");
     }
 
-    uint32_t epilogue_aux_input_slot = UINT32_MAX;
-    std::optional<DataType> epilogue_aux_dtype = std::nullopt;
-    if (node.matmul_backward_epilogue != MatmulBackwardEpilogue::Default) {
-        if (node.matmul_epilogue_aux == UINT32_MAX) {
-            throw std::runtime_error("Matmul backward epilogue requires an aux input node.");
-        }
-        const ExprNode& epilogue_aux_input = validate_local_input(node.matmul_epilogue_aux, "backward epilogue aux");
-        epilogue_aux_input_slot = epilogue_aux_input.input_slot;
-        epilogue_aux_dtype = epilogue_aux_input.input_tensor_dtype.value();
-    }
-
-    std::optional<DataType> bgrad_output_dtype = std::nullopt;
     for (const CompiledStageOutput& output : outputs) {
-        if (output.local_node_idx == UINT32_MAX || output.local_node_idx == expr.output_node) {
-            continue;
+        if (output.local_node_idx != UINT32_MAX && output.local_node_idx != expr.output_node) {
+            throw std::runtime_error("Matmul stage has one output: the matrix product.");
         }
-        if (output.local_node_idx >= expr.nodes.size()) {
-            throw std::runtime_error("Matmul stage output local node index is out of range.");
-        }
-        const ExprNode& output_node = expr.nodes.at(output.local_node_idx);
-        if (output_node.op != ExprOp::REDUCE_SUM || output_node.lhs != expr.output_node || output_node.reduction_axes.size() != 1 ||
-            output_node.reduction_axes[0] != 0 || output_node.squeeze_axes.size() != 1 || output_node.squeeze_axes[0] != 0) {
-            throw std::runtime_error("Matmul stage secondary output must be a reduce_sum(axis=0) bias-gradient output.");
-        }
-        if (!output_node.output_dtype.has_value()) {
-            throw std::runtime_error("Matmul stage bias-gradient output missing resolved output_dtype.");
-        }
-        if (bgrad_output_dtype.has_value() && bgrad_output_dtype.value() != output_node.output_dtype.value()) {
-            throw std::runtime_error("Matmul stage has incompatible bias-gradient output dtypes.");
-        }
-        bgrad_output_dtype = output_node.output_dtype.value();
-    }
-
-    if (bgrad_output_dtype.has_value() && node.matmul_backward_epilogue == MatmulBackwardEpilogue::Default) {
-        throw std::runtime_error("Matmul stage bias-gradient output requires a backward epilogue matmul plan.");
     }
 
     if (!node.output_dtype.has_value()) {
@@ -2760,6 +2043,10 @@ shared_ptr<CompiledMatmul> EquationCompiler::compileMatmul(const PhysicalExpress
             std::string(node.transpose_rhs ? "true" : "false") + ".");
     }
 
+    if (node.op == ExprOp::MATMUL &&
+        (node.alpha_fp != 1.0 || node.beta_fp != 0.0 || node.alpha_node != UINT32_MAX || node.beta_node != UINT32_MAX)) {
+        throw std::runtime_error("A MATMUL node is the unscaled product (alpha 1, beta 0); a scaled matmul is a GEMM.");
+    }
     double alpha_scale = node.alpha_fp;
     double beta_scale = node.beta_fp;
     const uint32_t alpha_input_slot = resolve_dynamic_scale_input_slot(node.alpha_node, "alpha", alpha_scale);
@@ -2804,16 +2091,10 @@ shared_ptr<CompiledMatmul> EquationCompiler::compileMatmul(const PhysicalExpress
                                        compiled_aux_dtype,
                                        node.output_dtype.value(),
                                        node.compute_dtype,
-                                       node.matmul_epilogue,
-                                       node.matmul_backward_epilogue,
-                                       epilogue_aux_input_slot,
                                        node.matmul_packed_row_binding,
                                        node.matmul_packed_row_capacity,
                                        node.ragged_runtime_offsets_input_slot,
                                        node.ragged_runtime_batch_size,
-                                       epilogue_aux_dtype,
-                                       bgrad_output_dtype,
-                                       node.matmul_forward_epilogue_aux,
                                        node.matmul_column_groups);
 }
 

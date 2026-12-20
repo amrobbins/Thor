@@ -52,6 +52,8 @@ class TypeConverter : public MultiConnectionLayer {
     }
 
     [[nodiscard]] uint64_t getOutputTensorBytes(uint32_t batchSize) const override;
+    // A dense conversion to the dtype its input already has: stamped as a view of the input.
+    [[nodiscard]] bool isDenseIdentity() const;
 
     nlohmann::json architectureJson() const override;
     static void deserialize(const nlohmann::json &j, Network *network);

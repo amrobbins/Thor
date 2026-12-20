@@ -230,38 +230,29 @@ TEST(OptimizerStateDataType, StateIsStoredInTheChosenDataTypeAndDefaultsFollowTh
                 // A clone keeps the choice.
                 std::shared_ptr<Optimizer> clone = optimizer->clone();
                 EXPECT_EQ(clone->getStateDataType(), optimizer->getStateDataType()) << label;
-                EXPECT_EQ(clone->isStateDataTypeWeightsDataType(), optimizer->isStateDataTypeWeightsDataType()) << label;
             }
         }
         EXPECT_THROW(c.make(id++)->setStateDataType(DataType::FP16), std::invalid_argument);
     }
 }
 
-// FP16 weights, where following the weights (BF16 state, the default) and the legacy choice of the weights' own dtype
-// (FP16 state: SGD's earlier velocity dtype, kept for saved networks that recorded it) differ.
-TEST(OptimizerStateDataType, Fp16WeightsGetBf16StateByDefaultAndFp16StateByTheLegacyWeightsDataTypeChoice) {
+// FP16 weights: following the weights by default gives BF16 state (never FP16, the weights' own dtype).
+TEST(OptimizerStateDataType, Fp16WeightsGetBf16StateByDefault) {
     Stream stream(gpuPlacement);
     uint64_t id = 1500;
     for (const OptimizerCase& c : everyOptimizer()) {
-        for (bool legacyWeightsDataType : {false, true}) {
-            const std::string label = c.name + (legacyWeightsDataType ? " weights' dtype" : " default");
-            std::shared_ptr<Optimizer> optimizer = c.make(id++);
-            if (legacyWeightsDataType)
-                optimizer->setStateDataTypeToWeightsDataType();
-            EXPECT_EQ(optimizer->isStateDataTypeWeightsDataType(), legacyWeightsDataType) << label;
-            EXPECT_FALSE(optimizer->getStateDataType().has_value()) << label;
+        const std::string label = c.name;
+        std::shared_ptr<Optimizer> optimizer = c.make(id++);
+        EXPECT_FALSE(optimizer->getStateDataType().has_value()) << label;
 
-            Tensor weights(gpuPlacement, TensorDescriptor(DataType::FP16, {8, 16}));
-            optimizer->compile(weights, stream);
-            stream.synchronize();
+        Tensor weights(gpuPlacement, TensorDescriptor(DataType::FP16, {8, 16}));
+        optimizer->compile(weights, stream);
+        stream.synchronize();
 
-            const std::vector<std::string> names = stateNames(optimizer);
-            EXPECT_FALSE(names.empty()) << label;
-            for (const std::string& name : names) {
-                EXPECT_EQ(stateOwner(optimizer).getOptimizerParameterTensor(name).getDataType(),
-                          legacyWeightsDataType ? DataType::FP16 : DataType::BF16)
-                    << label << " " << name;
-            }
+        const std::vector<std::string> names = stateNames(optimizer);
+        EXPECT_FALSE(names.empty()) << label;
+        for (const std::string& name : names) {
+            EXPECT_EQ(stateOwner(optimizer).getOptimizerParameterTensor(name).getDataType(), DataType::BF16) << label << " " << name;
         }
     }
 }

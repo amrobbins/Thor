@@ -494,7 +494,8 @@ TEST(RaggedCategoricalCrossEntropy, DenseLabelsBuildTheFusedLossWithProbabilitie
             EXPECT_EQ(fused->getProbabilitiesOutput().value(), probabilities.getValues());
             const nlohmann::json j = fused->architectureJson();
             EXPECT_TRUE(j.at("logits_native").get<bool>());
-            EXPECT_TRUE(j.contains("ragged_probabilities"));
+            EXPECT_EQ(j.at("probabilities_tensor"), probabilities.getValues().architectureJson());
+            EXPECT_EQ(j.at("row_partition"), inputs.predictions.getRowPartitionToken().architectureJson());
         }
     }
 

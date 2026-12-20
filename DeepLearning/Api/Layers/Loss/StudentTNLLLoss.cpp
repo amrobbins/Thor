@@ -249,14 +249,9 @@ json StudentTNLLLoss::architectureJson() const {
         j["log_degrees_of_freedom_tensor"] = logDegreesOfFreedomTensor.value().architectureJson();
     else
         j["degrees_of_freedom"] = degreesOfFreedom;
-    if (isRagged()) {
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        j["ragged_log_scale"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLogScaleTensor);
-        if (raggedLogDegreesOfFreedomTensor.has_value())
-            j["ragged_log_degrees_of_freedom"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLogDegreesOfFreedomTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
-    }
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -266,10 +261,11 @@ void StudentTNLLLoss::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "student_t_nll_loss")
         throw runtime_error("Layer type mismatch in StudentTNLLLoss::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor location = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "StudentTNLLLoss");
-        RaggedTensor target = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "StudentTNLLLoss");
-        RaggedTensor logScale = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_log_scale"), network, "StudentTNLLLoss");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "StudentTNLLLoss")) {
+        RaggedTensor location = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "StudentTNLLLoss");
+        RaggedTensor target = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "StudentTNLLLoss");
+        RaggedTensor logScale = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("log_scale_tensor"), *partition, network, "StudentTNLLLoss");
         Builder builder;
         builder.network(*network)
             .location(location)
@@ -278,9 +274,8 @@ void StudentTNLLLoss::deserialize(const json& j, Network* network) {
             .minimumDegreesOfFreedom(j.at("minimum_degrees_of_freedom").get<float>())
             .lossDataType(j.at("loss_data_type").get<DataType>())
             .lossWeight(ThorImplementation::lossWeightFromJson(j).value_or(1.0f));
-        if (j.contains("ragged_log_degrees_of_freedom")) {
-            builder.logDegreesOfFreedom(SegmentedPrimitiveDetail::reconstructInput(
-                j.at("ragged_log_degrees_of_freedom"), network, "StudentTNLLLoss"));
+        if (j.contains("log_degrees_of_freedom_tensor")) {
+            builder.logDegreesOfFreedom(SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("log_degrees_of_freedom_tensor"), *partition, network, "StudentTNLLLoss"));
         } else {
             builder.degreesOfFreedom(j.at("degrees_of_freedom").get<float>());
         }

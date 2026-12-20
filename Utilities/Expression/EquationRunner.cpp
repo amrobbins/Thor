@@ -56,6 +56,18 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
         throw std::runtime_error("Wrong number of outputs passed to EquationRunner::run.");
     }
 
+    if (!compiledEquation->group_launches.empty()) {
+        for (const CompiledEquation::GroupLaunch& launch : compiledEquation->group_launches) {
+            std::vector<Tensor> group_outputs;
+            group_outputs.reserve(launch.output_indices.size());
+            for (uint32_t output_idx : launch.output_indices) {
+                group_outputs.push_back(outputs.at(output_idx));
+            }
+            run(launch.equation, inputs, group_outputs, stream, runtimeScalarValues);
+        }
+        return;
+    }
+
     const bool is_fused_tiled_transpose_launch = compiledEquation->launch_kind == CompiledEquation::LaunchKind::FusedTiledTranspose;
 
     uint64_t max_numel = 0;
@@ -293,8 +305,8 @@ void EquationRunner::run(const std::shared_ptr<CompiledEquation>& compiledEquati
 
     uint32_t max_numel_u32 = 0;
     if (compiledEquation->uses_uint32_numel_arg) {
-        if (max_numel > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-            throw std::runtime_error("Flat kernel compiled for uint32_t numel was launched with numel exceeding uint32_t.");
+        if (!compiledEquation->fitsUInt32IndexMath(max_numel)) {
+            throw std::runtime_error("Flat kernel compiled for 32-bit index math was launched with a numel its packet indexes would wrap at.");
         }
         max_numel_u32 = static_cast<uint32_t>(max_numel);
         args.push_back((void*)&max_numel_u32);

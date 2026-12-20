@@ -667,8 +667,8 @@ TEST(UtilityApiLayers, RaggedRMSNormEpilogueAuxiliaryPreservesPartitionAndPlaces
     const nlohmann::json architecture = rmsNorm.architectureJson();
     ASSERT_EQ(architecture.at("version").get<string>(), "1.0.0");
     ASSERT_EQ(architecture.at("epilogue_inputs").size(), 1u);
-    EXPECT_EQ(architecture.at("epilogue_inputs").at(0).at("ragged_tensor").at("offsets").at("id").get<uint64_t>(),
-              feature.getRowPartitionToken().getOriginalId());
+    EXPECT_FALSE(architecture.at("epilogue_inputs").at(0).contains("ragged_tensor"));
+    EXPECT_EQ(architecture.at("row_partition").at("id").get<uint64_t>(), feature.getRowPartitionToken().getOriginalId());
 
     shared_ptr<Api::PlacedNetwork> placed;
     ASSERT_NO_THROW(placed = network.place(batchSize, /*inferenceOnly=*/false));
@@ -766,12 +766,11 @@ TEST(UtilityApiLayers, RMSNormAcceptsRaggedTensorPreservesPartitionAndUsesPacked
 
     const json architecture = layer.architectureJson();
     EXPECT_TRUE(architecture.at("use_ragged").get<bool>());
-    ASSERT_EQ(architecture.at("ragged_inputs").size(), 1u);
-    ASSERT_EQ(architecture.at("ragged_outputs").size(), 1u);
-    EXPECT_EQ(architecture.at("ragged_inputs").at(0).at("offsets").at("id").get<uint64_t>(),
-              architecture.at("ragged_outputs").at(0).at("offsets").at("id").get<uint64_t>());
-    EXPECT_EQ(architecture.at("ragged_inputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
-    EXPECT_EQ(architecture.at("ragged_outputs").at(0).at("max_values_per_row").get<uint64_t>(), 17u);
+    EXPECT_FALSE(architecture.contains("ragged_inputs"));
+    EXPECT_FALSE(architecture.contains("ragged_outputs"));
+    EXPECT_EQ(architecture.at("row_partition"), input.getRowPartitionToken().architectureJson());
+    EXPECT_EQ(architecture.at("inputs").at(0).at("dimensions").at(0).get<uint64_t>(), 17u);
+    EXPECT_EQ(architecture.at("outputs").at(0).at("dimensions").at(0).get<uint64_t>(), 17u);
 
     Network badNetwork("rms_norm_ragged_reject_packed_row_normalization");
     RaggedTensor badInput = RaggedNetworkInput::Builder()
@@ -835,10 +834,9 @@ TEST(UtilityApiLayers, RaggedRMSNormArchitectureSaveLoadPreservesCapacityContrac
         ASSERT_TRUE(loadedRmsNorm->getRaggedFeatureOutput()->hasMaxValuesPerRow());
         EXPECT_EQ(loadedRmsNorm->getRaggedFeatureOutput()->getMaxValuesPerRow(), maxValuesPerRow);
         const json loadedArchitecture = loadedRmsNorm->architectureJson();
-        EXPECT_EQ(loadedArchitecture.at("ragged_inputs").at(0).at("max_values_per_row").get<uint64_t>(),
-                  maxValuesPerRow);
-        EXPECT_EQ(loadedArchitecture.at("ragged_outputs").at(0).at("max_values_per_row").get<uint64_t>(),
-                  maxValuesPerRow);
+        EXPECT_EQ(loadedArchitecture.at("inputs").at(0).at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
+        EXPECT_EQ(loadedArchitecture.at("outputs").at(0).at("dimensions").at(0).get<uint64_t>(), maxValuesPerRow);
+        EXPECT_EQ(loadedArchitecture.at("row_partition").at("dimensions"), json::array({1}));
     } catch (...) {
         std::filesystem::remove_all(archiveDir);
         throw;

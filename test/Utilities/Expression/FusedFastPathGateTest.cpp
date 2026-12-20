@@ -1,4 +1,5 @@
 #include "Utilities/Expression/CudaSourceEmitter.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 #include "Utilities/Expression/RaggedExpression.h"
@@ -76,7 +77,7 @@ TEST(FusedFastPathGate, DenseFlatOrdainedWidthsAreIndependentOfDispatchSelection
         const Expression y = Expression::input("y", DataType::BF16, DataType::BF16);
         auto physical = Expression::outputs({{"out", x + y}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::BF16});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(8u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 8u);
@@ -86,7 +87,7 @@ TEST(FusedFastPathGate, DenseFlatOrdainedWidthsAreIndependentOfDispatchSelection
         const Expression y = Expression::input("y", DataType::FP32, DataType::FP32);
         auto physical = Expression::outputs({{"out", x + y}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::FP32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(4u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 4u);
@@ -97,7 +98,7 @@ TEST(FusedFastPathGate, DenseFlatOrdainedWidthsAreIndependentOfDispatchSelection
         const Expression out = (x + y).withOutputDType(DataType::FP32);
         auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::FP32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(4u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 4u);
@@ -110,7 +111,7 @@ TEST(FusedFastPathGate, RaggedFlatOrdainedWidthsCoverLowPrecisionFp32AndMixed) {
         const RaggedExpression ragged = RaggedExpression::input("x", descriptor);
         auto physical = Expression::outputs({{"out", ragged.relu().getValues()}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(8u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 8u);
@@ -120,7 +121,7 @@ TEST(FusedFastPathGate, RaggedFlatOrdainedWidthsCoverLowPrecisionFp32AndMixed) {
         const RaggedExpression ragged = RaggedExpression::input("x", descriptor);
         auto physical = Expression::outputs({{"out", ragged.relu().getValues()}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(4u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 4u);
@@ -133,7 +134,7 @@ TEST(FusedFastPathGate, RaggedFlatOrdainedWidthsCoverLowPrecisionFp32AndMixed) {
             active_count, 4, 12, 8, RaggedRuntimeExtentSource::DEVICE_ACTIVE_COUNT);
         auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::FP32, DataType::UINT32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(4u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 4u);
@@ -151,7 +152,7 @@ TEST(FusedFastPathGate, RaggedFlatLowPrecisionStorageKeepsWidePacketsWithFp32Com
                                        active_count, 4, 12, 5, RaggedRuntimeExtentSource::DEVICE_ACTIVE_COUNT);
         auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {storage_dtype, DataType::UINT32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(8u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 8u);
@@ -171,7 +172,7 @@ TEST(FusedFastPathGate, RaggedPhysicalLowPrecisionInputPromotedToFp32UsesFourSca
                                    active_count, 4, 12, 5, RaggedRuntimeExtentSource::DEVICE_ACTIVE_COUNT);
     auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
     const PhysicalExecutionStage& stage = onlyFusedStage(stages);
     ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(4u));
     EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 4u);
@@ -188,7 +189,7 @@ TEST(FusedFastPathGate, RaggedFlatFp32StorageBoundaryUsesFourScalarOwnershipWith
                                        active_count, 4, 12, 5, RaggedRuntimeExtentSource::DEVICE_ACTIVE_COUNT);
         auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(4u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 4u);
@@ -203,7 +204,7 @@ TEST(FusedFastPathGate, RaggedFlatFp32StorageBoundaryUsesFourScalarOwnershipWith
                                        active_count, 4, 12, 5, RaggedRuntimeExtentSource::DEVICE_ACTIVE_COUNT);
         auto physical = Expression::outputs({{"out", out}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::FP32, DataType::UINT32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         ASSERT_EQ(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage), std::optional<uint32_t>(4u));
         EXPECT_EQ(CudaSourceEmitter::flatElementsPerThread(stage), 4u);
@@ -304,7 +305,7 @@ TEST(FusedFastPathGate, AwkwardBroadcastAndTrueGatherRemainIntentionalExceptions
         const Expression indices = Expression::input("indices", DataType::UINT32, DataType::UINT32);
         auto physical = Expression::outputs({{"out", values.takeAlongAxis(indices, 1)}}).physicalOutputs();
         resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
-        auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+        auto stages = planStagesForTest(physical);
         const PhysicalExecutionStage& stage = onlyFusedStage(stages);
         EXPECT_FALSE(CudaSourceEmitter::fusedGateRequiredFlatElementsPerThread(stage).has_value());
     }
@@ -361,7 +362,7 @@ TEST(FusedFastPathGate, RaggedTerminalSliceAliasCannotRegressBackIntoScalarIndex
     auto physical = Expression::outputs({{"half", half.getValues()}}).physicalOutputs();
     resolveOutputsDTypesInPlace(physical, {DataType::BF16, DataType::UINT32});
 
-    auto stages = EquationCompiler::splitAtReductionBoundaries(physical);
+    auto stages = planStagesForTest(physical);
     const PhysicalExecutionStage& stage = onlyFusedStage(stages);
     for (const ExprNode& node : stage.expr.nodes) {
         EXPECT_NE(node.op, ExprOp::STRIDED_VIEW);

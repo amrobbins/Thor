@@ -1,4 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
@@ -71,7 +73,7 @@ TEST(MaterializationBroadcastProductionGate, DenseAndRaggedShapeTransformsRemain
     const Expression dense = Expression::input("dense", DataType::FP32, DataType::FP32);
     PhysicalOutputs dense_forward = Expression::outputs({{"y", dense.reduce_sum({0}, {})}}).physicalOutputs();
     resolveOutputsDTypesInPlace(dense_forward, {DataType::FP32});
-    const PhysicalOutputs dense_backward = buildBackwardOutputs(
+    const PhysicalOutputs dense_backward = buildSelfContainedBackwardOutputs(
         dense_forward,
         {"dense"},
         std::optional<std::string>{"dy"},
@@ -90,7 +92,7 @@ TEST(MaterializationBroadcastProductionGate, DenseAndRaggedShapeTransformsRemain
     const RaggedExpression ragged = RaggedExpression::input("ragged", raggedDescriptor());
     const PhysicalOutputs segment_sum_forward =
         Expression::outputs({{"segment_sum", ragged.segment_sum()}}).physicalOutputs();
-    const PhysicalOutputs segment_sum_backward = buildBackwardOutputs(segment_sum_forward, {"ragged.values"});
+    const PhysicalOutputs segment_sum_backward = buildSelfContainedBackwardOutputs(segment_sum_forward, {"ragged.values"});
     EXPECT_TRUE(containsOp(segment_sum_backward, ExprOp::SEGMENTED_BROADCAST));
     EXPECT_FALSE(containsOp(segment_sum_backward, ExprOp::BROADCAST_TO));
     EXPECT_FALSE(containsZeroAddBroadcast(segment_sum_backward));
@@ -106,7 +108,7 @@ TEST(MaterializationBroadcastProductionGate, DenseAndRaggedShapeTransformsRemain
     const Expression scaled =
         (values * scale).withRaggedRuntimeExtent(offsets, batch_size, max_total_values, width);
     const PhysicalOutputs ragged_forward = Expression::outputs({{"scaled", scaled}}).physicalOutputs();
-    PhysicalOutputs scale_backward = buildBackwardOutputs(
+    PhysicalOutputs scale_backward = buildSelfContainedBackwardOutputs(
         ragged_forward,
         {"scale"},
         std::nullopt,
@@ -133,7 +135,7 @@ TEST(MaterializationBroadcastProductionGate, OutputStorageDtypeAndOwnershipStayO
     PhysicalOutputs forward = Expression::outputs({{"y", (lhs + rhs) * scale}}).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::BF16, DataType::BF16, DataType::FP32});
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"lhs", "rhs"},
         std::optional<std::string>{"dy"},
@@ -176,7 +178,7 @@ TEST(MaterializationBroadcastProductionGate, OutputStorageDtypeAndOwnershipStayO
     // The requested BF16 storage conversion appears exactly once, in the
     // compiler-local view. Distinct-output allocation remains an output-layer
     // concern and therefore needs no second mathematical terminal node.
-    const auto stages = EquationCompiler::splitAtReductionBoundaries(backward);
+    const auto stages = planStagesForTest(backward);
     size_t compiler_local_cast_count = 0;
     for (const PhysicalExecutionStage& stage : stages) {
         for (const ExprNode& node : stage.expr.nodes) {

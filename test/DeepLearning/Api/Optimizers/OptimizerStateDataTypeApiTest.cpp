@@ -49,7 +49,7 @@ std::shared_ptr<Api::Optimizer> buildWith(Builder builder, const Option& option)
     return builder.build();
 }
 
-enum class Default { FP32, ByWeights, WeightsDataType };
+enum class Default { FP32, ByWeights };
 
 struct OptimizerCase {
     std::string name;
@@ -84,11 +84,7 @@ std::optional<DataType> expectedDataType(Default byDefault, const Option& option
     return std::nullopt;
 }
 
-bool expectedWeightsDataType(Default byDefault, const Option& option) { return !option.has_value() && byDefault == Default::WeightsDataType; }
-
 std::string expectedJsonName(Default byDefault, const Option& option) {
-    if (expectedWeightsDataType(byDefault, option))
-        return "weights";
     const std::optional<DataType> dataType = expectedDataType(byDefault, option);
     if (!dataType.has_value())
         return "auto";
@@ -132,7 +128,6 @@ TEST(OptimizerStateDataTypeApi, EveryBuilderTakesTheStateDataTypeAndTheJsonRecor
             std::shared_ptr<Api::Optimizer> optimizer = c.build(option);
             ASSERT_NE(optimizer, nullptr) << label;
             EXPECT_EQ(optimizer->getStateDataType(), expectedDataType(c.byDefault, option)) << label;
-            EXPECT_EQ(optimizer->isStateDataTypeWeightsDataType(), expectedWeightsDataType(c.byDefault, option)) << label;
 
             const json j = optimizer->architectureJson();
             ASSERT_TRUE(j.contains("state_dtype")) << label;
@@ -142,7 +137,6 @@ TEST(OptimizerStateDataTypeApi, EveryBuilderTakesTheStateDataTypeAndTheJsonRecor
             std::shared_ptr<Api::Optimizer> loaded = deserialized(j);
             ASSERT_NE(loaded, nullptr) << label;
             EXPECT_EQ(loaded->getStateDataType(), optimizer->getStateDataType()) << label;
-            EXPECT_EQ(loaded->isStateDataTypeWeightsDataType(), optimizer->isStateDataTypeWeightsDataType()) << label;
             EXPECT_EQ(loaded->architectureJson().at("state_dtype"), j.at("state_dtype")) << label;
 
             // The json must record the state dtype.
@@ -153,10 +147,11 @@ TEST(OptimizerStateDataTypeApi, EveryBuilderTakesTheStateDataTypeAndTheJsonRecor
                 EXPECT_THROW((void)deserialized(withoutStateDataType), std::exception);
             }
 
-            json unsupported = j;
-            unsupported["state_dtype"] = "fp16";
-            {
-                SCOPED_TRACE(label);
+            // Neither a narrower dtype nor the removed "weights" choice (state in the weights' own dtype) loads.
+            for (const char* unsupportedName : {"fp16", "weights"}) {
+                json unsupported = j;
+                unsupported["state_dtype"] = unsupportedName;
+                SCOPED_TRACE(label + ", " + unsupportedName);
                 EXPECT_THROW((void)deserialized(unsupported), std::runtime_error);
             }
         }
@@ -174,7 +169,6 @@ TEST(OptimizerStateDataTypeApi, StampCarriesTheOptionAndTheSavedRoundStep) {
             std::shared_ptr<Impl::Optimizer> physical = optimizer->stamp(nullptr);
             ASSERT_NE(physical, nullptr) << label;
             EXPECT_EQ(physical->getStateDataType(), optimizer->getStateDataType()) << label;
-            EXPECT_EQ(physical->isStateDataTypeWeightsDataType(), optimizer->isStateDataTypeWeightsDataType()) << label;
             EXPECT_EQ(physical->getStateRoundStep(), 0u) << label;
 
             json j = optimizer->architectureJson();

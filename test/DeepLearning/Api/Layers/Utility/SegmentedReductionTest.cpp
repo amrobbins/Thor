@@ -512,18 +512,14 @@ TEST(SegmentedReductionApi, LogicalReductionSaveLoadReplacesPlacementGeometryPer
         EXPECT_EQ(reductionJson->at("version").get<std::string>(), "1.0.0");
         EXPECT_EQ(reductionJson->at("reduction_type").get<std::string>(), "mean");
 
-        const nlohmann::json& inputJson = reductionJson->at("ragged_feature_input");
-        EXPECT_EQ(inputJson.at("layer_ragged_reference_version").get<std::string>(), "1.0.0");
-        EXPECT_FALSE(inputJson.contains("geometry_mode"));
-        EXPECT_EQ(inputJson.at("max_values_per_row").get<uint64_t>(), maxValuesPerRow);
-        EXPECT_FALSE(inputJson.contains("batch_size"));
-        EXPECT_FALSE(inputJson.contains("max_total_values"));
-        EXPECT_EQ(inputJson.at("values").at("dimensions").get<vector<uint64_t>>(),
-                  (vector<uint64_t>{maxValuesPerRow, 1}));
-        EXPECT_EQ(inputJson.at("offsets").at("dimensions").get<vector<uint64_t>>(),
-                  (vector<uint64_t>{1}));
-        EXPECT_EQ(inputJson.at("values").at("id").get<uint64_t>(), input.getValues().getId());
-        EXPECT_EQ(inputJson.at("offsets").at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
+        // The input once, as its values, and its row partition once.
+        EXPECT_FALSE(reductionJson->contains("ragged_feature_input"));
+        const nlohmann::json& inputJson = reductionJson->at("feature_input");
+        EXPECT_EQ(inputJson.at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{maxValuesPerRow, 1}));
+        EXPECT_EQ(inputJson.at("id").get<uint64_t>(), input.getValues().getId());
+        const nlohmann::json& partitionJson = reductionJson->at("row_partition");
+        EXPECT_EQ(partitionJson.at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
+        EXPECT_EQ(partitionJson.at("id").get<uint64_t>(), input.getRowPartitionToken().getId());
 
         const nlohmann::json& outputJson = reductionJson->at("feature_output");
         EXPECT_EQ(outputJson.at("dimensions").get<vector<uint64_t>>(), (vector<uint64_t>{1}));
@@ -564,12 +560,10 @@ TEST(SegmentedReductionApi, LogicalReductionSaveLoadReplacesPlacementGeometryPer
         }
         ASSERT_NE(loadedReductionJson, nullptr);
         EXPECT_EQ(loadedReductionJson->at("version").get<std::string>(), "1.0.0");
-        EXPECT_EQ(loadedReductionJson->at("ragged_feature_input").at("values").at("id").get<uint64_t>(),
-                  loadedInput.getValues().getId());
-        EXPECT_EQ(loadedReductionJson->at("ragged_feature_input").at("offsets").at("id").get<uint64_t>(),
+        EXPECT_EQ(loadedReductionJson->at("feature_input").at("id").get<uint64_t>(), loadedInput.getValues().getId());
+        EXPECT_EQ(loadedReductionJson->at("row_partition").at("id").get<uint64_t>(),
                   loadedInput.getRowPartitionToken().getId());
-        EXPECT_FALSE(loadedReductionJson->at("ragged_feature_input").contains("batch_size"));
-        EXPECT_FALSE(loadedReductionJson->at("ragged_feature_input").contains("max_total_values"));
+        EXPECT_FALSE(loadedReductionJson->at("feature_input").contains("batch_size"));
 
         shared_ptr<Api::PlacedNetwork> placed = loaded.place(placementBatchSize, true);
         ASSERT_NE(placed, nullptr);
@@ -649,20 +643,23 @@ TEST(SegmentedReductionApi, ReadsOnlyItsOneZeroZeroRecordAndLogicalReferences) {
     assertRejected(invalid);
     // A packed [B*M] / [B+1] reference is not read.
     invalid = record;
-    invalid["ragged_feature_input"]["values"]["dimensions"] = std::vector<uint64_t>{15, 2};
-    invalid["ragged_feature_input"]["offsets"]["dimensions"] = std::vector<uint64_t>{4};
+    invalid["feature_input"]["dimensions"] = std::vector<uint64_t>{15, 2};
+    invalid["row_partition"]["dimensions"] = std::vector<uint64_t>{4};
     assertRejected(invalid);
     invalid = record;
-    invalid["ragged_feature_input"].erase("layer_ragged_reference_version");
+    invalid["feature_input"]["dimensions"] = std::vector<uint64_t>{m + 1, 2};
     assertRejected(invalid);
     invalid = record;
-    invalid["ragged_feature_input"]["max_values_per_row"] = m + 1;
+    invalid["feature_input"]["data_type"] = nlohmann::json(DataType::FP16);
     assertRejected(invalid);
     invalid = record;
-    invalid["ragged_feature_input"]["values"]["data_type"] = nlohmann::json(DataType::FP16);
+    invalid["row_partition"]["id"] = 99999999ULL;
     assertRejected(invalid);
     invalid = record;
-    invalid["ragged_feature_input"]["offsets"]["id"] = 99999999ULL;
+    invalid.erase("row_partition");
+    assertRejected(invalid);
+    invalid = record;
+    invalid["ragged_feature_input"] = record.at("feature_input");
     assertRejected(invalid);
     invalid = record;
     invalid["feature_output"]["extra"] = 1;

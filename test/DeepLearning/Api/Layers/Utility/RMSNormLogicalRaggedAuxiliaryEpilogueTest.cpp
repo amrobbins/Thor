@@ -143,37 +143,28 @@ TEST(RMSNormLogicalRaggedAuxiliaryEpilogue, StrictAuxiliaryReferencesAndPartitio
     EXPECT_EQ(record.at("epilogue_inputs").size(), 1u);
     const json& binding = record.at("epilogue_inputs").at(0);
     EXPECT_EQ(binding.at("name"), "auxiliary");
-    const json& ragged = binding.at("ragged_tensor");
-    EXPECT_FALSE(ragged.contains("geometry_mode"));
-    EXPECT_FALSE(ragged.contains("batch_size"));
-    EXPECT_FALSE(ragged.contains("max_total_values"));
-    EXPECT_EQ(ragged.at("max_values_per_row"), kMaxValuesPerRow);
-    EXPECT_EQ(ragged.at("offsets").at("dimensions"), (vector<uint64_t>{1}));
-    EXPECT_EQ(ragged.at("offsets").at("id"), record.at("ragged_inputs").at(0).at("offsets").at("id"));
+    // The auxiliary is named once, as its values; it lies on the feature's row partition, written once.
+    EXPECT_EQ(binding, (json{{"name", "auxiliary"}, {"tensor", aux.getValues().architectureJson()}}));
+    EXPECT_EQ(record.at("row_partition"), feature.getRowPartitionToken().architectureJson());
     for (uint32_t b : {2u,7u})
         EXPECT_EQ(rms.getOutputTensorBytes(b), b*kMaxValuesPerRow*kHidden*sizeof(float));
     shared_ptr<thor_file::TarReader> reader;
     auto reject = [&](json bad) { EXPECT_ANY_THROW(RMSNorm::deserialize(reader,bad,&network)); };
     json bad = record; bad["version"] = "1.1.0"; reject(bad);
-    bad=record; bad["epilogue_inputs"][0].erase("ragged_tensor"); reject(bad);
+    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]=aux.getValues().architectureJson(); reject(bad);
     bad=record; bad["epilogue"] = nullptr; reject(bad);
     bad=record; bad["epilogue_inputs"] = json::array(); reject(bad);
     bad=record; bad["epilogue_inputs"][0]["name"]="__internal"; reject(bad);
     bad=record; bad["epilogue_inputs"][0]["tensor"]["data_type"]=DataType::BF16; reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["values"]["id"]=feature.getValues().getOriginalId(); reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"]=feature.getValues().getOriginalId(); reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["max_values_per_row"]=kMaxValuesPerRow+1; reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["batch_size"]=2; reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["max_total_values"]=8; reject(bad);
-    bad=record; bad["epilogue_inputs"][0]["ragged_tensor"]["values"]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow,4}; reject(bad);
-    bad=record; bad["ragged_outputs"][0]["offsets"]["id"]=aux.getValues().getOriginalId(); reject(bad);
+    bad=record; bad["epilogue_inputs"][0]["tensor"]["id"]=999999999ULL; reject(bad);  // not a graph tensor
+    bad=record; bad["epilogue_inputs"][0]["tensor"]["dimensions"]=vector<uint64_t>{kMaxValuesPerRow,4}; reject(bad);
+    bad=record; bad["row_partition"]["id"]=aux.getValues().getOriginalId(); reject(bad);
     const auto different = RaggedNetworkInput::Builder().network(network).name("different_partition")
         .valuesDataType(DataType::FP32).offsetsDataType(DataType::UINT64)
         .trailingDimensions({kHidden}).maxValuesPerRow(kMaxValuesPerRow).build();
+    // The builder refuses an auxiliary on another partition; the record has one row partition for the layer and its
+    // auxiliaries, so it has no way to name one.
     EXPECT_ANY_THROW((void)makeLayer(network,feature,different));
-    bad=record;
-    bad["epilogue_inputs"][0]["ragged_tensor"]["offsets"]["id"] = different.getRowPartitionToken().getOriginalId();
-    reject(bad);
     // Builder batch hints do not change the record.
     Network fixedNetwork("rms_aux_epilogue_fixed");
     const auto fixed = RaggedNetworkInput::Builder().network(fixedNetwork).name("fixed")

@@ -848,7 +848,7 @@ TEST(RaggedSparseCategoricalCrossEntropy, PredictionsAreTheLossProbabilitiesOnTh
         ASSERT_NE(internal, nullptr);
         ASSERT_TRUE(internal->getProbabilitiesOutput().has_value());
         EXPECT_EQ(internal->getProbabilitiesOutput().value(), probabilities.getValues());
-        EXPECT_TRUE(internal->architectureJson().contains("ragged_probabilities"));
+        EXPECT_EQ(internal->architectureJson().at("probabilities_tensor"), probabilities.getValues().architectureJson());
     }
 }
 

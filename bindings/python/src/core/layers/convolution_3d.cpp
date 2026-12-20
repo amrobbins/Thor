@@ -367,12 +367,14 @@ void bind_convolution_3d(nb::module_ &m) {
             )nbdoc");
 
     convolution_3d.def("get_compute_data_type", &Convolution3d::getComputeDataType);
+    convolution_3d.def("get_uses_direct_kernel", &Convolution3d::usesDirectKernel);
+    convolution_3d.def("get_contests_direct_kernel", &Convolution3d::contestsDirectKernel);
 
     convolution_3d.attr("__doc__") = R"nbdoc(
         3D convolution layer.
 
         Builds a trainable 3D convolutional layer with optional activation.
-        Omitted activation defaults to ``thor.activations.Gelu()``; pass
+        Omitted activation defaults to ``thor.activations.Swish()``; pass
         ``None`` to keep the layer linear.
         The layout is channels-last: the feature input is [D, H, W, C] per
         example ([N, D, H, W, C] once placed), the output [D_out, H_out, W_out,
@@ -388,5 +390,18 @@ void bind_convolution_3d(nb::module_ &m) {
         ``compute_data_type=thor.DataType.fp32`` requests strict FP32 convolution
         math. ``thor.DataType.tf32`` explicitly permits TensorFloat-32 execution
         for FP32 input, weight, and output storage.
+
+        Depthwise convolutions (``groups`` equal to the input and output channels)
+        in fp16, bf16 or fp32 with a pointwise activation and epilogue, whose
+        forward and gradients Thor's direct kernels hold (3 x 3 x 3 and 5 x 5 x 5
+        do), at any stride and dilation with at most the dilated filter's reach
+        of zeros before a row, run on those kernels: one stage per direction, the
+        bias and activation in the forward's launch, and no library plan selection
+        at placement (``get_uses_direct_kernel()``). The other convolutions those
+        kernels hold (groups of a few channels, a dense convolution of a few among
+        them) run each direction on whichever of the kernels and cuDNN is the
+        faster on the layer's own shapes, timed once when the layer is placed
+        (``get_contests_direct_kernel()``): a training layer may run cuDNN's forward
+        with the kernels' backward. Every other convolution runs on cuDNN.
         )nbdoc";
 }

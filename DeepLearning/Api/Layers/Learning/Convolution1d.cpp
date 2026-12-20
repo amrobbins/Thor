@@ -4,8 +4,10 @@
 #include "DeepLearning/Implementation/Layers/RaggedCustomLayer.h"
 #include "DeepLearning/Api/Layers/Utility/SegmentedPrimitivePlacement.h"
 #include "DeepLearning/Implementation/ThorError.h"
+#include "Utilities/Expression/ConvNdLayerContest.h"
 #include "Utilities/Expression/DirectConv1dEpilogue.h"
 #include "Utilities/Expression/DirectConv1dSource.h"
+#include "Utilities/Expression/DirectConvNdStage.h"
 #include "Utilities/Expression/RaggedExpression.h"
 
 #include <map>
@@ -82,7 +84,10 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
     shared_ptr<Thor::Activation> activation,
     optional<ThorImplementation::Expression> epilogue,
     vector<string> epilogueAuxInputNames,
-    optional<ThorImplementation::Expression> directEpilogue) {
+    optional<ThorImplementation::Expression> directEpilogue,
+    optional<ThorImplementation::Expression> directNdEpilogue,
+    ThorImplementation::ConvNdLayerChoice directNdChoice,
+    bool inferenceOnly) {
     using ImplDataType = ThorImplementation::DataType;
     using ThorImplementation::DynamicExpression;
     using ThorImplementation::DynamicExpressionBuild;
@@ -106,12 +111,13 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
                               activation = std::move(activation),
                               epilogue,
                               epilogueAuxInputNames = std::move(epilogueAuxInputNames),
-                              directEpilogue = std::move(directEpilogue)](
+                              directEpilogue = std::move(directEpilogue),
+                              directNdEpilogue = std::move(directNdEpilogue),
+                              directNdChoice,
+                              inferenceOnly](
                                  const DynamicExpression::TensorMap &inputs,
                                  const DynamicExpression::TensorMap &outputs,
                                  Stream &stream) -> DynamicExpressionBuild {
-        (void)stream;
-
         const Tensor &featureInputTensor = inputs.at("feature_input");
         const Tensor &wTensor = inputs.at("weights");
         // Channels last: feature_input [N, W, C], weights [K, R, C / groups], feature_output [N, W_out, K].
@@ -157,19 +163,34 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
             b = Expression::input("biases", biasDType, biasDType);
         }
 
-        if (directEpilogue.has_value()) {
-            // Depthwise within the direct kernels' rule: one direct launch per direction, the bias and the epilogue in
-            // it (no auxiliary inputs here).
-            Expression fout = Expression::directConv1d(
-                fin, w, b, wTensor.getDimensions()[1], spatial, groups, directEpilogue.value(), featureOutputDType);
-            auto expressionOutputs = Expression::outputs({{"feature_output", fout}});
+        const auto built = [&](const ThorImplementation::PhysicalOutputs &layerOutputs) {
             return DynamicExpressionBuild{
-                make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
+                make_shared<FusedEquation>(FusedEquation::compile(layerOutputs, placement.getDeviceNum())),
                 inputs,
                 {},
                 outputs,
                 {},
             };
+        };
+        if (directEpilogue.has_value()) {
+            // Depthwise within the direct kernels' rule: one direct launch per direction, the bias and the epilogue in
+            // it (no auxiliary inputs here).
+            Expression fout = Expression::directConv1d(
+                fin, w, b, wTensor.getDimensions()[1], spatial, groups, directEpilogue.value(), featureOutputDType);
+            return built(Expression::outputs({{"feature_output", fout}}).physicalOutputs());
+        }
+
+        // The N-d direct kernels' expression, where they are the layer's engine or a candidate for it (groups of several
+        // channels; DIRECT_CONVND at rank 1): one stage a direction, the bias and the epilogue in the forward's launch.
+        using ThorImplementation::ConvNdLayerChoice;
+        using ThorImplementation::ConvNdLayerEngine;
+        optional<ThorImplementation::PhysicalOutputs> directNdOutputs;
+        if (directNdEpilogue.has_value()) {
+            const Expression direct =
+                Expression::directConvNd1d(fin, w, b, spatial, groups, directNdEpilogue.value(), featureOutputDType);
+            directNdOutputs = Expression::outputs({{"feature_output", direct}}).physicalOutputs();
+            if (directNdChoice == ConvNdLayerChoice::DIRECT)
+                return built(directNdOutputs.value());
         }
 
         Expression fout = Expression::conv1d(fin, w, spatial, computeDataType, featureOutputDType, groups);
@@ -199,13 +220,37 @@ ThorImplementation::DynamicExpression buildConvolution1dExpression(
             fout = fout.withOutputDType(featureOutputDType.value());
 
         auto expressionOutputs = Expression::outputs({{"feature_output", fout}});
-        return DynamicExpressionBuild{
-            make_shared<FusedEquation>(FusedEquation::compile(expressionOutputs.physicalOutputs(), placement.getDeviceNum())),
-            inputs,
-            {},
-            outputs,
-            {},
-        };
+
+        if (directNdOutputs.has_value()) {
+            // As Convolution2d's layer: each direction on whichever of the two is the faster on these operands, timed
+            // once a configuration (an inference layer its forward, a training layer its backward too:
+            // ConvNdLayerContest.h), or cuDNN's forward with the kernels' backward by setting.
+            ConvNdLayerEngine forwardEngine = ConvNdLayerEngine::CUDNN, backwardEngine = ConvNdLayerEngine::DIRECT;
+            if (directNdChoice != ConvNdLayerChoice::MIXED) {
+                const string configuration =
+                    "compute=" + to_string(static_cast<int>(computeDataType)) + ",output=" +
+                    (featureOutputDType.has_value() ? to_string(static_cast<int>(featureOutputDType.value())) : string("-"));
+                // The layer's backward is the gradient of its input, then of its parameters in their order.
+                std::vector<std::string> parameterOrder = {"weights"};
+                if (inputs.contains("biases")) parameterOrder.push_back("biases");
+                const ThorImplementation::ConvNdLayerContestResult contest = ThorImplementation::convNdLayerContest(
+                    directNdOutputs.value(), expressionOutputs.physicalOutputs(), inputs, "feature_input", parameterOrder, "feature_output",
+                    configuration, !inferenceOnly, stream);
+                forwardEngine = contest.forward;
+                backwardEngine = contest.backward;
+            }
+            if (forwardEngine == ConvNdLayerEngine::DIRECT)
+                return built(directNdOutputs.value());
+            // cuDNN's forward with the direct kernels' backward: the direct convolution, its value the library's
+            // expression above. An inference layer has no backward: cuDNN's forward is the library's expression.
+            if (!inferenceOnly && backwardEngine == ConvNdLayerEngine::DIRECT) {
+                const Expression convolution =
+                    Expression::directConvNd1d(fin, w, b, spatial, groups, directNdEpilogue.value(), featureOutputDType, fout);
+                return built(Expression::outputs({{"feature_output", convolution}}).physicalOutputs());
+            }
+        }
+
+        return built(expressionOutputs.physicalOutputs());
     });
 }
 
@@ -299,7 +344,11 @@ Convolution1d Convolution1d::Builder::build() {
     if (_activation != nullptr)
         convolution1d.activation = _activation;
     else if (!_activationExplicitlyRemoved)
-        convolution1d.activation = Gelu::Builder().build();
+        // Swish by default (the owner, 18 Dec): smooth, and no unit goes dead, where a ReLU unit that is negative for
+        // every input stops learning. Its derivative is not its result's, so a training layer keeps its pre-activation
+        // or sums it again, as GELU's does (plans/Thor_Convolution_Performance_Log100). The same default as
+        // Convolution2d and Convolution3d.
+        convolution1d.activation = Swish::Builder().build();
     convolution1d.weightsOptimizer = _weightsOptimizer;
     convolution1d.biasesOptimizer = _biasesOptimizer;
 
@@ -461,6 +510,39 @@ optional<ThorImplementation::Expression> Convolution1d::directKernelEpilogue() c
     } catch (const exception &) {
         return nullopt;  // not pointwise in z alone (a reduction or shape-changing activation, say)
     }
+    return result;
+}
+
+bool Convolution1d::contestsDirectKernel() const {
+    ThorImplementation::ConvNdLayerChoice choice = ThorImplementation::ConvNdLayerChoice::CUDNN;
+    return directConvNdEpilogue(&choice).has_value() && choice == ThorImplementation::ConvNdLayerChoice::CONTEST;
+}
+
+optional<ThorImplementation::Expression> Convolution1d::directConvNdEpilogue(ThorImplementation::ConvNdLayerChoice *choice) const {
+    using ThorImplementation::ConvNdLayerChoice;
+    using ThorImplementation::Expression;
+    if (choice != nullptr)
+        *choice = ConvNdLayerChoice::CUDNN;
+    // Dense, and not DirectConv1d's: those kernels come first (depthwise within their rule).
+    if (raggedFeatureInput.has_value() || featureInputs.size() != 1 || !epilogueInputBindings.empty() || usesDirectKernel())
+        return nullopt;
+    if (activation != nullptr && !activation->supportsLearningLayerFusion())
+        return nullopt;  // validate() refuses it
+    const Tensor &input = featureInputs.front();
+    if (input.getDimensions().size() != 2 || filterWidth == 0)
+        return nullopt;
+    const Expression z = Expression::input(ThorImplementation::kDirectConv1dEpilogueInput);
+    Expression result = activation != nullptr ? activation->toExpression(z) : z;
+    if (epilogue.has_value())
+        result = applyEpilogue(result, epilogue.value());
+    // Where the N-d kernels cover the layer's forward and every gradient, by the layers' setting: by the rule the
+    // faster of the two, a direction, when the layer is placed.
+    const ConvNdLayerChoice chosen = ThorImplementation::directConvNdLayerChoice(
+        input.getDimensions(), {filterWidth}, spatial.asRank3(), groups, numOutputChannels, input.getDataType(), hasBias, result);
+    if (choice != nullptr)
+        *choice = chosen;
+    if (chosen == ConvNdLayerChoice::CUDNN)
+        return nullopt;
     return result;
 }
 
@@ -741,9 +823,21 @@ shared_ptr<ThorImplementation::Layer> Convolution1d::stamp(ThorImplementation::T
         return physicalConvolution1d;
     }
 
+    ThorImplementation::ConvNdLayerChoice directNdChoice = ThorImplementation::ConvNdLayerChoice::CUDNN;
+    optional<ThorImplementation::Expression> directNdEpilogue = directConvNdEpilogue(&directNdChoice);
     auto physicalConvolution1d = make_shared<ThorImplementation::CustomLayer>(
-        buildConvolution1dExpression(
-            hasBias, groups, spatial, computeDataType, placement, activation, epilogue, epilogueAuxInputNames(), directKernelEpilogue()),
+        buildConvolution1dExpression(hasBias,
+                                     groups,
+                                     spatial,
+                                     computeDataType,
+                                     placement,
+                                     activation,
+                                     epilogue,
+                                     epilogueAuxInputNames(),
+                                     directKernelEpilogue(),
+                                     std::move(directNdEpilogue),
+                                     directNdChoice,
+                                     inferenceOnly),
         [&]() {
             vector<string> inputNames = {"feature_input"};
             const vector<string> auxNames = epilogueAuxInputNames();

@@ -546,8 +546,8 @@ def test_product_transformer_ragged_fp32_diagnostic_custom_layer_backpropagates_
         biases_optimizer=optimizer,
     ).get_feature_output()
 
-    def square_fp32(context: thor.layers.CustomLayerBuildContext) -> dict[str, thor.physical.Expression]:
-        x = context.input("values", output_dtype=thor.DataType.fp32, compute_dtype=thor.DataType.fp32)
+    def square_fp32(context: thor.layers.CustomLayerRaggedBuildContext) -> dict[str, thor.physical.RaggedExpression]:
+        x = context.ragged("values").cast(thor.DataType.fp32)
         return {"square": x * x}
 
     square = thor.layers.CustomLayer(

@@ -31,6 +31,7 @@
 #include "Utilities/Expression/ConditionalStage.h"
 #include "Utilities/Expression/CudaKernelStage.h"
 #include "Utilities/Expression/MatmulStage.h"
+#include "Utilities/Expression/PlanAudit.h"
 #include "Utilities/Expression/ReductionStage.h"
 #include "Utilities/Expression/SoftmaxStage.h"
 #include "Utilities/Expression/ConvolutionStage.h"
@@ -43,6 +44,7 @@
 #include "Utilities/TensorOperations/GpuMatrixMultiply/BucketedCublasGemm.h"
 
 namespace ThorImplementation {
+struct EmbeddingForwardLaunchReport;
 
 class StampedExecutionPlan;
 
@@ -110,6 +112,11 @@ class StampedEquation final : public StampedStage {
 
     const std::vector<Tensor>& getOutputTensors() const { return outputs; }
 
+    // A stage launched one broadcast group at a time (CompiledEquation::group_launches): one stamped launch per group,
+    // over this stamp's inputs and that group's outputs, in launch order. Empty for every other stamp. A conditional
+    // branch captures each as its own kernel node.
+    [[nodiscard]] std::vector<std::shared_ptr<StampedEquation>> groupLaunches() const;
+
     [[nodiscard]] RaggedPartitionRequirement raggedPartitionRequirement() const noexcept {
         return compiledEquation->raggedPartitionRequirement();
     }
@@ -120,6 +127,9 @@ class StampedEquation final : public StampedStage {
     [[nodiscard]] const std::shared_ptr<CompiledEquation>& compiledEquationForDiagnostics() const noexcept {
         return compiledEquation;
     }
+
+    // The kernel, its launch, and its tensor inputs (by binding name) and outputs.
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override;
 
     static std::vector<uint64_t> computeReductionOutputDims(const std::vector<uint64_t>& input_dims,
                                                             const std::vector<uint64_t>& reduction_axes,
@@ -150,8 +160,6 @@ class StampedEquation final : public StampedStage {
                                                     const std::optional<Tensor>& addend,
                                                     const Tensor& output,
                                                     int device_num,
-                                                    const std::optional<Tensor>& epilogue_aux = std::nullopt,
-                                                    const std::optional<Tensor>& bgrad_output = std::nullopt,
                                                     const std::optional<MatmulOperands>& group = std::nullopt);
 
     // The cuDNN graph and its autotune buffers use each operand's dims; the autotuner's real-memory run uses its storage.
@@ -179,6 +187,16 @@ class StampedEquation final : public StampedStage {
     std::vector<RuntimeInputValue> inputs;
     std::vector<Tensor> outputs;
     Stream stream;
+};
+
+// THOR_RAGGED_POISON_TAILS=2 (RaggedTailPoison.h): a caller-provided output of a stage bounded by a ragged runtime
+// extent. Before the stages, StampedExecutionPlan::runOn fills its values past the partition's active ones (read from the
+// offsets carrier's host state; skipped when that is not published).
+struct PoisonedRaggedTail {
+    Tensor tensor;
+    Tensor row_partition_offsets;
+    uint64_t batch_size = 0;
+    uint64_t max_values = 0;
 };
 
 struct RuntimeRaggedFusedFlopAccounting {
@@ -262,7 +280,7 @@ struct StampedExecutionStage {
           logical_byte_count(logical_byte_count),
           stage(fused) {}
 
-    // The accounting is a copy stage's own when it stands in for a fused copy kernel (FusedEquation.cpp's
+    // The accounting is a copy stage's own when it stands in for a fused copy kernel (FusedEquationStamp.cpp's
     // denseCopySourceForFusedStage); a copy Expression inserts for a dense-storage consumer counts none.
     explicit StampedExecutionStage(const std::shared_ptr<StampedDenseCopy>& dense_copy,
                                    std::vector<uint32_t> dependency_stage_indices = {},
@@ -413,6 +431,8 @@ struct StampedOutputMaterialization {
     StridedSpan source;
     Tensor destination;
     DenseCopyPlan plan = {};  // stamped by StampedExecutionPlan (StridedCopy.h)
+    // Why the value is copied (diagnostics): a strided view handed out, into the caller's tensor, distinct storage.
+    const char* reason = "";
 };
 
 class StampedExecutionPlan {
@@ -422,14 +442,14 @@ class StampedExecutionPlan {
                          const Stream& stream,
                          std::vector<StampedOutputMaterialization> output_materializations = {},
                          std::unordered_map<uint32_t, Tensor> retained_forward_values = {},
-                         std::unordered_map<uint32_t, Tensor> retained_forward_epilogue_aux_values = {},
+                         std::unordered_map<uint32_t, Tensor> retained_forward_preactivation_values = {},
                          bool uses_stream_plan_temporaries = false)
         : steps(std::move(steps)),
           final_outputs(std::move(final_outputs)),
           stream(stream),
           output_materializations(std::move(output_materializations)),
           retained_forward_values(std::move(retained_forward_values)),
-          retained_forward_epilogue_aux_values(std::move(retained_forward_epilogue_aux_values)),
+          retained_forward_preactivation_values(std::move(retained_forward_preactivation_values)),
           uses_stream_plan_temporaries(uses_stream_plan_temporaries),
           execution_schedule(
               detail::buildStampedExecutionSchedule(this->steps, static_cast<uint32_t>(stream.getGpuNum()))) {
@@ -443,6 +463,7 @@ class StampedExecutionPlan {
                 this->steps[stage_index].bindScratchToStream(stream);
             }
         }
+        detail::auditStampedPlanIfEnabled(*this);  // THOR_EXPRESSION_PLAN_AUDIT (PlanAudit.h)
     }
 
     void run();
@@ -453,6 +474,15 @@ class StampedExecutionPlan {
     // The plan's temporaries live in its stamping stream's PlanTemporaryArena, which the stream's other plans reuse,
     // so it runs only on that stream.
     [[nodiscard]] bool usesStreamPlanTemporaries() const { return uses_stream_plan_temporaries; }
+
+    // THOR_RAGGED_POISON_TAILS (RaggedTailPoison.h): tensors runOn fills with all-ones bytes on the run stream before
+    // any stage runs. The stamp sets them: the plan's temporaries in its stream's arena, and the outputs it allocated
+    // for fused stages bounded by a ragged runtime extent. Empty when the mode is off.
+    void setPoisonedBeforeRun(std::vector<Tensor> tensors) { poisoned_before_run = std::move(tensors); }
+    [[nodiscard]] const std::vector<Tensor>& poisonedBeforeRun() const { return poisoned_before_run; }
+    // THOR_RAGGED_POISON_TAILS=2: caller-provided outputs whose values past the active ones runOn fills.
+    void setPoisonedTailsBeforeRun(std::vector<PoisonedRaggedTail> tails) { poisoned_tails_before_run = std::move(tails); }
+    [[nodiscard]] const std::vector<PoisonedRaggedTail>& poisonedTailsBeforeRun() const { return poisoned_tails_before_run; }
 
     [[nodiscard]] bool requiresRuntimeScalars() const;
     [[nodiscard]] std::unordered_set<std::string> runtimeScalarNames() const;
@@ -465,6 +495,22 @@ class StampedExecutionPlan {
     // then keeps them (StampedReduction / StampedSegmentedReduction::retainWinnerIndicesForBackward). A stage with no
     // matching forward reduction stays as stamped and reduces its input itself. Call after the links above.
     void linkReduceMinMaxBackwardWinnersFrom(const StampedExecutionPlan& forward_plan);
+    // A sanitize of a packed tail that the linked training forward already does (the same tensor, row partition and
+    // capacity: a retained forward value both plans read through one row partition, as the output projection's matmuls
+    // read attention's O) runs nothing here, when no forward stage after the forward's sanitize and no backward stage
+    // before this one writes the tensor. Top-level stages only. Call with the links above.
+    void linkPackedTailSanitizationsFrom(const StampedExecutionPlan& forward_plan);
+    // Tells each of the linked training forward's direct Conv1D stages that keeps a pre-activation whether a stage of
+    // this plan reads it, so that one nothing reads is not stored (StampedDirectConv1d::linkPreactivationReaders: a
+    // mixing convolution on the kernels whose backward sums Z again, where the store is as much memory traffic as the
+    // output's). Read: by a direct Conv1D backward stage that takes its derivative there as stored
+    // (StampedDirectConv1dBackward::readsDerivativeAt), by any other stage that names the tensor among its reads, or,
+    // not looked into, by a conditional. A forward stage whose tensor no stage of this plan is given is told nothing.
+    // Either way the stage's kernels are compiled here where it waited for this (StampedDirectConv1d::prepareKernels:
+    // a mixing stage on the kernels that keeps its pre-activation compiles the one kernel it runs at its first link).
+    // Every plan that reads a kept pre-activation is linked, as for the states above. Top-level stages only. Call with
+    // the links above.
+    void linkDirectConv1dKeptPreactivationsFrom(const StampedExecutionPlan& forward_plan);
     // The min / max backward stages (dense and segmented), in order: {reads the forward's winners, writes the gradient
     // in one pass}.
     [[nodiscard]] std::vector<std::pair<bool, bool>> reduceMinMaxBackwardRoutes() const;
@@ -582,6 +628,9 @@ class StampedExecutionPlan {
                                 Stream& run_stream,
                                 const std::unordered_map<std::string, float>& runtime_scalars) const;
 
+    // Each EmbeddingLookup stage's launch, in stage order (the fused-kernel census). Defined in EmbeddingLookupStage.cpp.
+    [[nodiscard]] std::vector<EmbeddingForwardLaunchReport> embeddingLookupLaunchReportsForDiagnostics() const;
+
     [[nodiscard]] std::vector<std::string> stageKindNames() const {
         std::vector<std::string> out;
         out.reserve(steps.size());
@@ -590,6 +639,17 @@ class StampedExecutionPlan {
         }
         return out;
     }
+    // Diagnostics: the outputs the plan copies into their destinations after its stages, because no stage could write
+    // the destination itself (StampedOutputMaterialization). Each is a copy of the output every run.
+    [[nodiscard]] size_t outputCopyCountForDiagnostics() const { return output_materializations.size(); }
+
+    // Diagnostics (benchmarks): each stage's StampedStage::ioDiagnostic, in stage order (stageKindNames,
+    // stageLaneIndices and stageDependencyIndices give the rest); and each output copy's, in the order the plan runs them
+    // after its stages. runOutputCopiesForDiagnostics runs the copies alone, on
+    // run_stream (the plan's stream when it uses stream plan temporaries).
+    [[nodiscard]] std::vector<StageIoDiagnostic> stageIoDiagnostics() const;
+    [[nodiscard]] std::vector<StageIoDiagnostic> outputCopyIoDiagnostics() const;
+    void runOutputCopiesForDiagnostics(Stream& run_stream) const;
 
     [[nodiscard]] std::vector<std::shared_ptr<CompiledEquation>> fusedKernelCompiledEquationsForDiagnostics() const {
         std::vector<std::shared_ptr<CompiledEquation>> out;
@@ -737,25 +797,25 @@ class StampedExecutionPlan {
     [[nodiscard]] Tensor retainedForwardValue(const std::vector<uint8_t>& conditional_branch_path,
                                               uint32_t logical_node_index) const;
 
-    [[nodiscard]] bool hasRetainedForwardEpilogueAux(uint32_t logical_node_index) const {
-        return retained_forward_epilogue_aux_values.contains(logical_node_index);
+    [[nodiscard]] bool hasRetainedForwardPreactivation(uint32_t logical_node_index) const {
+        return retained_forward_preactivation_values.contains(logical_node_index);
     }
 
-    [[nodiscard]] Tensor retainedForwardEpilogueAux(uint32_t logical_node_index) const {
-        auto it = retained_forward_epilogue_aux_values.find(logical_node_index);
-        if (it == retained_forward_epilogue_aux_values.end()) {
+    [[nodiscard]] Tensor retainedForwardPreactivation(uint32_t logical_node_index) const {
+        auto it = retained_forward_preactivation_values.find(logical_node_index);
+        if (it == retained_forward_preactivation_values.end()) {
             throw std::runtime_error(
-                "StampedExecutionPlan has no retained forward matmul epilogue auxiliary value for logical node " +
+                "StampedExecutionPlan has no retained forward pre-activation for logical node " +
                 std::to_string(logical_node_index) + ".");
         }
         return it->second;
     }
 
-    [[nodiscard]] const std::unordered_map<uint32_t, Tensor>& retainedForwardEpilogueAuxValues() const {
-        return retained_forward_epilogue_aux_values;
+    [[nodiscard]] const std::unordered_map<uint32_t, Tensor>& retainedForwardPreactivationValues() const {
+        return retained_forward_preactivation_values;
     }
 
-    [[nodiscard]] Tensor retainedForwardEpilogueAux(const std::vector<uint8_t>& conditional_branch_path,
+    [[nodiscard]] Tensor retainedForwardPreactivation(const std::vector<uint8_t>& conditional_branch_path,
                                                     uint32_t logical_node_index) const;
 
     // Return the exact boolean predicate tensor produced by the real forward
@@ -775,8 +835,10 @@ class StampedExecutionPlan {
     Stream stream;
     std::vector<StampedOutputMaterialization> output_materializations;
     std::unordered_map<uint32_t, Tensor> retained_forward_values;
-    std::unordered_map<uint32_t, Tensor> retained_forward_epilogue_aux_values;
+    std::unordered_map<uint32_t, Tensor> retained_forward_preactivation_values;
     bool uses_stream_plan_temporaries = false;
+    std::vector<Tensor> poisoned_before_run;
+    std::vector<PoisonedRaggedTail> poisoned_tails_before_run;
     const detail::StampedExecutionSchedule execution_schedule;
 };
 

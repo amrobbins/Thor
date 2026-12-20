@@ -5,7 +5,7 @@
 #include "DeepLearning/Api/Initializers/Glorot.h"
 #include "DeepLearning/Api/Initializers/Initializer.h"
 #include "DeepLearning/Api/Layers/Activations/Activation.h"
-#include "DeepLearning/Api/Layers/Activations/Gelu.h"
+#include "DeepLearning/Api/Layers/Activations/Swish.h"
 #include "DeepLearning/Api/Layers/Learning/LayerEpilogue.h"
 #include "DeepLearning/Api/Layers/Learning/TrainableLayer.h"
 #include "DeepLearning/Api/Tensor/RaggedTensor.h"
@@ -21,6 +21,11 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace ThorImplementation {
+// The layer's engine for the convolutions the N-d direct kernels cover (DirectConvNdStage.h).
+enum class ConvNdLayerChoice;
+}  // namespace ThorImplementation
 
 namespace Thor {
 
@@ -71,8 +76,14 @@ class Convolution1d : public TrainableLayer {
     //     kernels, up to 32 taps and where the stride and the dilation share no factor
     //     (DirectConv1d::denseDepthwiseCovers).
     // Every other dense convolution (channel mixing, groups, a stride and a dilation with a common factor, more than 32
-    // taps at a stride or a width that changes) is cuDNN's.
+    // taps at a stride or a width that changes) is cuDNN's, or contestsDirectKernel()'s.
     bool usesDirectKernel() const { return directKernelEpilogue().has_value(); }
+    // Whether the layer, placed, times Thor's N-d direct kernels (DIRECT_CONVND at rank 1: groups of up to 16 input and
+    // 16 output channels, a dense convolution of that few among them) against cuDNN on its own operands and runs each
+    // direction on the faster (ConvNdLayerContest.h), which may be cuDNN's forward with the kernels' backward: a dense
+    // layer that is not usesDirectKernel()'s and that those kernels cover (directConvNdLayerCovers), by the rule. By
+    // the layers' setting (THOR_DIRECT_CONVND_LAYERS) such a layer runs one engine untimed instead, and this is false.
+    bool contestsDirectKernel() const;
     // Whether the layer is a ragged channel-mixing convolution that runs as one GEMM on the packed values and a fold
     // (RaggedExpression::mixConv1d): every group count but depthwise on a ragged input in FP16, BF16 or FP32, within
     // the fold's limits, where the direct kernels do not take it (they take one channel in and out). With groups the
@@ -84,6 +95,9 @@ class Convolution1d : public TrainableLayer {
     // weights[ci, k * C_out + co]. The bias and a pointwise activation run in the fold; another activation runs after
     // it. FP32 storage computes on TF32 tensor cores, as a convolution's FP32 compute may.
     // Ragged same padding needs this or the direct kernels.
+    // Its stage, stamped, runs the N-d family's ragged kernels in place of the GEMM and the fold wherever they take the
+    // direction (Utilities/Expression/RaggedMixConv1dDirect.h: groups of up to 16 channels either way; a training
+    // layer's where its activation's result gives its derivative), on the same weights in the same layout.
     bool usesMixingGemm() const;
     // The weights parameter's shape: [C_out, C_in / groups, R], or [C_in, R * C_out / groups] where usesMixingGemm().
     std::vector<uint64_t> getWeightsShape() const;
@@ -195,6 +209,9 @@ class Convolution1d : public TrainableLayer {
     // value "z" (kDirectConv1dEpilogueInput); z alone when there is neither. std::nullopt when the layer stays on the
     // library.
     std::optional<ThorImplementation::Expression> directKernelEpilogue() const;
+    // The N-d direct kernels' epilogue for a dense layer that is not directKernelEpilogue()'s, as that one's, and what
+    // the layer runs on (directConvNdLayerChoice). std::nullopt, and CUDNN, where the kernels do not cover the layer.
+    std::optional<ThorImplementation::Expression> directConvNdEpilogue(ThorImplementation::ConvNdLayerChoice* choice = nullptr) const;
     // The activation as an expression of the convolution's value "z", where it is pointwise in z alone (it then runs in
     // the direct kernel or the fold); z itself without an activation. std::nullopt otherwise.
     std::optional<ThorImplementation::Expression> pointwiseActivationEpilogue() const;

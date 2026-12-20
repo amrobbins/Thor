@@ -102,8 +102,10 @@ inline DynamicExpression makeExpression(Kind kind,
             Tensor partialCorrectCounts(
                 predictions.getPlacement(),
                 raggedAccuracyStatisticsWorkspaceDescriptor(maxTotalValues, workspaceClasses));
-            Tensor correctStatistic(predictions.getPlacement(), TensorDescriptor(DataType::FP32, {1}));
-            Tensor tokenStatistic(predictions.getPlacement(), TensorDescriptor(DataType::FP32, {1}));
+            Tensor correctStatistic =
+                metricStatisticTensorForOutput(outputs, Thor::METRIC_AGGREGATION_NUMERATOR_NAME, predictions.getPlacement());
+            Tensor tokenStatistic =
+                metricStatisticTensorForOutput(outputs, Thor::METRIC_AGGREGATION_DENOMINATOR_NAME, predictions.getPlacement());
             const Expression correct =
                 Expression::input("__thor_ragged_accuracy_correct", DataType::FP32, DataType::FP32);
             const Expression tokens =

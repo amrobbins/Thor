@@ -4,9 +4,10 @@
 // (Utilities/TensorOperations/GpuAttention/CudnnAttention.{h,cpp}). It holds the compiled payloads, the runtime
 // forward state a training forward keeps for its backward, the retained forward values, and the stamped stages.
 // Compiling (EquationCompiler::compileAttention, compileAttentionBackward), the stamped stages' definitions, their
-// runtime logical-work accounting, the stamp functions and the payloads' answers are AttentionStage.cpp. The attention shape and FLOP rules, and FusedEquation::stampAttention /
-// stampAttentionBackward, are still in FusedEquation.cpp (see FusedEquationInternal.h).
+// runtime logical-work accounting, the shape and FLOP rules, the stamp functions (FusedEquation::stampAttention /
+// stampAttentionBackward among them) and the payloads' answers are AttentionStage.cpp.
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -18,13 +19,17 @@
 #include "Utilities/Common/Stream.h"
 #include "Utilities/Expression/CompiledStagePayload.h"
 #include "Utilities/Expression/Expression.h"
+#include "Utilities/Expression/StageIoDiagnostic.h"
 #include "Utilities/Expression/StampedStage.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
 #include "Utilities/TensorOperations/Ragged/RaggedPartitionRequirement.h"
 
 namespace ThorImplementation {
 
-struct CompiledAttention : public CompiledStagePayload {
+// What an attention forward and its backward share: the attention computed, its layouts and its runtime inputs. A
+// forward stage and the backward stage that reads its retained state must agree on all of it (operator==); a backward
+// stage's forward view (FLOP and shape answers) is this part copied, with the forward's own fields set.
+struct CompiledAttentionConfig {
     AttentionTensorLayout q_layout = AttentionTensorLayout::BHSD;
     AttentionTensorLayout k_layout = AttentionTensorLayout::BHSD;
     AttentionTensorLayout v_layout = AttentionTensorLayout::BHSD;
@@ -37,13 +42,26 @@ struct CompiledAttention : public CompiledStagePayload {
     bool use_bias = false;
     bool use_padding_mask = false;
     bool use_ragged_offsets = false;
+    // In ragged attention a side with a row partition takes it as a stage input; a dense side ([B,S,H,D]) does not,
+    // and the stage builds its uniform partition when stamped.
+    bool query_row_partition_is_input = false;
+    bool key_value_row_partition_is_input = false;
     uint64_t ragged_query_max_sequence_length = 0;
     uint64_t ragged_kv_max_sequence_length = 0;
     bool use_paged_kv_cache = false;
     int64_t paged_kv_max_sequence_length = 0;
     float dropout_probability = 0.0f;
-    bool use_fp8_forward_scaling = false;
     DataType compute_dtype = DataType::FP32;
+
+    bool operator==(const CompiledAttentionConfig&) const = default;
+
+    [[nodiscard]] size_t raggedOffsetsInputCount() const {
+        return (query_row_partition_is_input ? 1u : 0u) + (key_value_row_partition_is_input ? 1u : 0u);
+    }
+};
+
+struct CompiledAttention : public CompiledStagePayload, public CompiledAttentionConfig {
+    bool use_fp8_forward_scaling = false;
     DataType output_dtype = DataType::FP16;
     std::string debug_name = "thor_expr_attention";
 
@@ -64,26 +82,8 @@ struct CompiledAttention : public CompiledStagePayload {
     [[nodiscard]] uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const override;
 };
 
-struct CompiledAttentionBackward : public CompiledStagePayload {
-    AttentionTensorLayout q_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout k_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout v_layout = AttentionTensorLayout::BHSD;
-    AttentionTensorLayout o_layout = AttentionTensorLayout::BHSD;
-    AttentionMaskKind mask_kind = AttentionMaskKind::None;
-    int64_t diagonal_left_bound = 0;
-    int64_t diagonal_right_bound = 0;
-    std::optional<float> attention_scale = std::nullopt;
-    bool use_alibi_mask = false;
+struct CompiledAttentionBackward : public CompiledStagePayload, public CompiledAttentionConfig {
     bool deterministic_backward = false;
-    bool use_bias = false;
-    bool use_padding_mask = false;
-    bool use_ragged_offsets = false;
-    uint64_t ragged_query_max_sequence_length = 0;
-    uint64_t ragged_kv_max_sequence_length = 0;
-    bool use_paged_kv_cache = false;
-    int64_t paged_kv_max_sequence_length = 0;
-    float dropout_probability = 0.0f;
-    DataType compute_dtype = DataType::FP32;
     DataType dQ_dtype = DataType::FP16;
     DataType dK_dtype = DataType::FP16;
     DataType dV_dtype = DataType::FP16;
@@ -220,6 +220,36 @@ class StampedAttention final : public StampedStage {
                      const Stream& stream,
                      std::shared_ptr<AttentionForwardState> forward_state = nullptr);
 
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "attention";
+        auto& r = diagnostic.reads;
+        detail::addStageTensor(r, "q", q);
+        detail::addStageTensor(r, "k", k);
+        detail::addStageTensor(r, "v", v);
+        detail::addStageTensor(r, "bias", bias);
+        detail::addStageTensor(r, "seq_len_q", seq_len_q);
+        detail::addStageTensor(r, "seq_len_kv", seq_len_kv);
+        detail::addStageTensor(r, "q_offsets", q_ragged_offsets);
+        detail::addStageTensor(r, "kv_offsets", kv_ragged_offsets);
+        detail::addStageTensor(r, "page_table_k", page_table_k);
+        detail::addStageTensor(r, "page_table_v", page_table_v);
+        detail::addStageTensor(r, "dropout_seed", dropout_seed);
+        detail::addStageTensor(r, "dropout_offset", dropout_offset);
+        detail::addStageTensor(r, "descale_q", descale_q);
+        detail::addStageTensor(r, "descale_k", descale_k);
+        detail::addStageTensor(r, "descale_v", descale_v);
+        detail::addStageTensor(r, "descale_s", descale_s);
+        detail::addStageTensor(r, "scale_s", scale_s);
+        detail::addStageTensor(r, "scale_o", scale_o);
+        detail::addStageTensor(diagnostic.writes, "output", output);
+        if (forward_state != nullptr && forward_state->retain_for_backward)
+            detail::addStageTensor(diagnostic.writes, "stats", forward_state->stats);
+        detail::addStageTensor(diagnostic.writes, "amax_s", amax_s);
+        detail::addStageTensor(diagnostic.writes, "amax_o", amax_o);
+        return diagnostic;
+    }
+
    private:
     const std::shared_ptr<CompiledAttention> compiled_attention;
     const Tensor q;
@@ -314,6 +344,40 @@ class StampedAttentionBackward final : public StampedStage {
                              const std::optional<Tensor>& dBiasScratch,
                              const Stream& stream,
                              std::shared_ptr<AttentionForwardState> saved_forward_state = nullptr);
+
+    [[nodiscard]] StageIoDiagnostic ioDiagnostic() const override {
+        StageIoDiagnostic diagnostic;
+        diagnostic.detail = "attention backward";
+        auto& r = diagnostic.reads;
+        detail::addStageTensor(r, "q", q);
+        detail::addStageTensor(r, "k", k);
+        detail::addStageTensor(r, "v", v);
+        detail::addStageTensor(r, "bias", bias);
+        detail::addStageTensor(r, "seq_len_q", seq_len_q);
+        detail::addStageTensor(r, "seq_len_kv", seq_len_kv);
+        detail::addStageTensor(r, "q_offsets", q_ragged_offsets);
+        detail::addStageTensor(r, "kv_offsets", kv_ragged_offsets);
+        detail::addStageTensor(r, "dropout_seed", dropout_seed);
+        detail::addStageTensor(r, "dropout_offset", dropout_offset);
+        detail::addStageTensor(r, "dO", dO);
+        if (saved_forward_state != nullptr) {
+            detail::addStageTensor(r, "o", saved_forward_state->output);
+            detail::addStageTensor(r, "stats", saved_forward_state->stats);
+        }
+        auto& w = diagnostic.writes;
+        detail::addStageTensor(w, "dQ", dQ);
+        detail::addStageTensor(w, "dK", dK);
+        detail::addStageTensor(w, "dV", dV);
+        detail::addStageTensor(w, "dBias", dBiasScratch);
+        for (const Tensor& output : outputs) {
+            const bool listed = std::any_of(w.begin(), w.end(), [&](const StageTensorDiagnostic& written) {
+                return output.isInitialized() && written.address == reinterpret_cast<uintptr_t>(output.getMemPtr<void>());
+            });
+            if (!listed)
+                detail::addStageTensor(w, "output", output);
+        }
+        return diagnostic;
+    }
 
    private:
     const std::shared_ptr<CompiledAttentionBackward> compiled_attention_backward;

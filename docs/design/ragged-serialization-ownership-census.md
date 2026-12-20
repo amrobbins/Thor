@@ -3,7 +3,10 @@
 Status: `SERIALIZATION-OWNERSHIP-1A` census against the ThorKernels601 baseline. Historical: since the serialization
 reset (ThorKernels2070), `RaggedTensor`, `ragged_network_inputs` and `ragged_network_outputs` are version 1.0.0 and
 only the current grammar is read (no `offsets_tensor_id` / offsets NetworkOutput / packed-dimension records). The
-version numbers and compatibility statements below describe the old tree.
+version numbers and compatibility statements below describe the old tree. Since the ragged record dedup
+(`plans/Thor_Ragged_Record_Dedup_Plan_2026-12-18.md`), layers that have moved write each graph tensor once and one
+`row_partition` per distinct partition instead of nested `RaggedTensor` records; the layer lists below predate it,
+and the `reconstructInput` helper this census describes has been removed.
 
 This document records the current production artifact paths. It does **not** define or implement a new ragged schema.
 

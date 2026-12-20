@@ -48,6 +48,33 @@ The required **physical execution** invariants are:
   managed `[B+1]` device offsets;
 - runtime host partition state is never serialized as model state.
 
+A layer's saved record names each graph tensor once, in the layer's own slot (`feature_input`, `inputs`, `left`, …,
+as an ordinary `Tensor` record), sets `use_ragged`, and when ragged writes each distinct row partition once, as its
+token's record: `row_partition`, or `<side>_row_partition` where a layer has several. A layer whose applications
+may each lie on a partition of their own (FullyConnected, Embedding) writes `row_partitions`, each distinct
+partition once in first-use order, and `application_row_partitions`, each application's index into it; everything of
+application i (input, output, residual, epilogue auxiliaries) lies on its partition. Attention and
+ScaledDotProductAttention use the same `row_partitions` table, with a ragged query side's index under
+`query_row_partition` (query, output, residual) and a ragged key/value side's under `key_value_row_partition` (key,
+value); self-attention lists its one partition once. The ragged-capable losses and metrics use the one-partition
+form: their operands' values stay in their own slots (`predictions_tensor`, `labels_tensor`, `variance_tensor`, …;
+a metric's `predictions` / `labels` / `values` / `weights`), with `use_ragged` always written and `row_partition` when
+ragged. Layers that are always ragged (RaggedCustomLoss, RaggedLossShaper, CtcLoss's labels, and the ragged
+utilities below) write their row partitions and no `use_ragged`. SegmentedSoftmax, SegmentedLogSoftmax,
+SegmentedReduction, RaggedToPaddedDense and RaggedRowLengths write `feature_input` and its `row_partition`;
+SegmentedBroadcast and PaddedDenseToRagged write the dense `feature_input`, the partition's values as `partition_input`,
+and its `row_partition`, which their ragged `feature_output` keeps. RaggedGather writes `source_input` and
+`indices_input` with a `row_partitions` table and `source_row_partition` / `indices_row_partition`; its output keeps
+the indices' partition. A layer that creates a partition (RaggedSequenceSlice, RaggedSequenceConcatenate) writes its
+input partitions (`input_row_partition`, or a `row_partitions` table with `input_row_partitions`) and its output as
+`feature_output` plus the new token under `output_row_partition`, both layer-owned. A layer-owned tensor (an output
+or a created token) is read back from a record that must be exactly its tensor record, with an identity of its own.
+A CustomLayer's interfaces already name each tensor once; the `max_values_per_row` of its compiled ragged build plan
+belongs to that plan, not to a tensor record. `M` is the ragged values'
+leading extent, so it is not written again; which slots lie on which partition is the layer's own rule. A dense
+record names no row partition. `RaggedTensor`'s own record and the network-boundary records are not layer records
+and keep their fields (`plans/Thor_Ragged_Record_Dedup_Plan_2026-12-18.md`).
+
 Nested ragged ranks are outside this contract. A future nested/jagged tensor
 abstraction must not silently change the meaning of the existing rank-1 type.
 
@@ -111,7 +138,7 @@ Status meanings:
 | `RaggedRowLengths` | Structural | Materializes row lengths from canonical offsets as dense metadata | Python `test_ragged_add_and_row_lengths.py`, `TrainingRunsResult.Save*Ragged*` |
 | `SegmentedReduction` | Supported | `SUM`, `MEAN`, `MIN`, `MAX` reduce each row to dense per-row output | `SegmentedReductionApi.*`, `RaggedExpression.*Segment*` |
 | `SegmentedBroadcast` | Supported | Dense per-row -> ragged per-token broadcast using only the partition input's offsets; exact partition preservation; broadcast values FP16/BF16/FP32 only, with FP64 intentionally unsupported | `SegmentedPrimitiveApi.*`, Python `test_segmented_primitives.py`, `RaggedExpression.SegmentSumAndMeanAutodiffLowerThroughSegmentedBroadcast` |
-| `CustomLayer` | Restricted | Named ragged inputs must share one canonical partition; output is partition-preserving; conditional/full-batch semantics remain restricted | `RaggedCustomLayer.*` |
+| `CustomLayer` | Supported | A ragged expression: the build gets `RaggedExpression` inputs, which may sit on different partitions, beside dense inputs; each ragged output is on one input's partition, other outputs are dense. The batch may enter the build only through its inputs; batch-validity and full-batch semantics are not available | `CustomLayerRaggedExpression.*`, `CustomLayerApi.Ragged*` |
 | `Attention` | Supported | Ragged Q/ragged KV and both mixed dense/ragged Q/KV quadrants are public; ragged additive score-bias backward remains backend-limited; a ragged-query custom epilogue must be pointwise (it runs on the packed values) | `AttentionApi.*Ragged*`, `CudnnMixedRaggedAttention.*`, `RaggedTransformerCompleteness.*` |
 | `ScaledDotProductAttention` | Supported | Query and key/value domains may be dense or ragged independently; key/value must share a domain and exact partition when ragged; mixed/ragged execution uses BSHD and a private uniform partition for the dense side; output is ragged iff query is ragged; ragged additive-bias backward remains backend-limited | `AttentionApi.Sdpa*Ragged*` |
 | causal `Convolution1d` | Restricted | Rank-1 `[N,C]`, stride 1, causal padding (and same padding for channel-mixing and depthwise convolutions), finite placement-time `max_values_per_row`; grouped/depthwise convolutions and the backward are supported. Channel mixing (every group count but depthwise) runs as a GEMM on the packed values and a fold, with weights `[C_in, R*C_out/groups]`; with groups the GEMM is by group (one cuBLASLt batch over column blocks of the packed rows). Depthwise runs on the direct kernels. Both take filters of up to 4096 taps and dilations of up to 2^20, and a depthwise convolution takes a pointwise activation; what neither takes is refused at build. There is no padded ragged path | `RaggedConvolution1dPublicIntegration.*` |

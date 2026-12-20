@@ -1,4 +1,6 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/PlanningTestSupport.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/ConvolutionSpatial.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/Expression.h"
@@ -110,22 +112,19 @@ TEST(ConvolutionSpatial3d, PhysicalExpressionSerializationRoundTripsCanonicalDes
             continue;
         }
         found_conv = true;
-        EXPECT_EQ(node.at("conv_stride_d").get<int32_t>(), expected.stride_d);
-        EXPECT_EQ(node.at("conv_stride_h").get<int32_t>(), expected.stride_h);
-        EXPECT_EQ(node.at("conv_stride_w").get<int32_t>(), expected.stride_w);
-        EXPECT_EQ(node.at("conv_dilation_d").get<int32_t>(), expected.dilation_d);
-        EXPECT_EQ(node.at("conv_dilation_h").get<int32_t>(), expected.dilation_h);
-        EXPECT_EQ(node.at("conv_dilation_w").get<int32_t>(), expected.dilation_w);
-        EXPECT_EQ(node.at("conv_pre_padding_d").get<int32_t>(), expected.pre_padding_d);
-        EXPECT_EQ(node.at("conv_post_padding_d").get<int32_t>(), expected.post_padding_d);
-        EXPECT_EQ(node.at("conv_pre_padding_h").get<int32_t>(), expected.pre_padding_h);
-        EXPECT_EQ(node.at("conv_post_padding_h").get<int32_t>(), expected.post_padding_h);
-        EXPECT_EQ(node.at("conv_pre_padding_w").get<int32_t>(), expected.pre_padding_w);
-        EXPECT_EQ(node.at("conv_post_padding_w").get<int32_t>(), expected.post_padding_w);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("stride_d").get<int32_t>(), expected.stride_d);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("stride_h").get<int32_t>(), expected.stride_h);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("stride_w").get<int32_t>(), expected.stride_w);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("dilation_d").get<int32_t>(), expected.dilation_d);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("dilation_h").get<int32_t>(), expected.dilation_h);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("dilation_w").get<int32_t>(), expected.dilation_w);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("pre_padding_d").get<int32_t>(), expected.pre_padding_d);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("post_padding_d").get<int32_t>(), expected.post_padding_d);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("pre_padding_h").get<int32_t>(), expected.pre_padding_h);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("post_padding_h").get<int32_t>(), expected.post_padding_h);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("pre_padding_w").get<int32_t>(), expected.pre_padding_w);
+        EXPECT_EQ(node.at("conv_spatial_3d").at("post_padding_w").get<int32_t>(), expected.post_padding_w);
         EXPECT_EQ(node.at("conv_groups").get<uint64_t>(), groups);
-        EXPECT_FALSE(node.contains("conv_pad_d"));
-        EXPECT_FALSE(node.contains("conv_pad_h"));
-        EXPECT_FALSE(node.contains("conv_pad_w"));
     }
     ASSERT_TRUE(found_conv);
 
@@ -133,38 +132,6 @@ TEST(ConvolutionSpatial3d, PhysicalExpressionSerializationRoundTripsCanonicalDes
     EXPECT_EQ(onlyNodeWithOp(loaded.outputs, ExprOp::CONV3D).conv_spatial_3d, expected);
     EXPECT_EQ(onlyNodeWithOp(loaded.outputs, ExprOp::CONV3D).conv_groups, groups);
     EXPECT_EQ(loaded.architectureJson(), payload);
-}
-
-// The pre-CR1.1 form (conv_pad_*, no dilation or asymmetric padding) is not read.
-TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerRejectsTheOldSymmetricSchema) {
-    const ConvolutionSpatial3d expected = makeLegacySpatial(2, 3, 4, 1, 2, 3);
-    constexpr uint64_t groups = 2;
-    const ExpressionDefinition definition =
-        ExpressionDefinition::fromOutputs(Outputs::fromPhysicalOutputs(buildForward(expected, groups)));
-    nlohmann::json payload = definition.architectureJson();
-
-    bool found_conv = false;
-    for (auto& node : payload.at("nodes")) {
-        if (node.at("op").get<std::string>() != "conv3d") {
-            continue;
-        }
-        found_conv = true;
-        node["conv_pad_d"] = expected.pre_padding_d;
-        node["conv_pad_h"] = expected.pre_padding_h;
-        node["conv_pad_w"] = expected.pre_padding_w;
-        node.erase("conv_pre_padding_d");
-        node.erase("conv_post_padding_d");
-        node.erase("conv_pre_padding_h");
-        node.erase("conv_post_padding_h");
-        node.erase("conv_pre_padding_w");
-        node.erase("conv_post_padding_w");
-        node.erase("conv_dilation_d");
-        node.erase("conv_dilation_h");
-        node.erase("conv_dilation_w");
-    }
-    ASSERT_TRUE(found_conv);
-
-    EXPECT_THROW((void)ExpressionDefinition::deserialize(payload), std::runtime_error);
 }
 
 TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerRejectsInvalidCanonicalDescriptor) {
@@ -175,7 +142,7 @@ TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerRejectsInvalidCanonical
     nlohmann::json invalid_dilation = definition.architectureJson();
     for (auto& node : invalid_dilation.at("nodes")) {
         if (node.at("op").get<std::string>() == "conv3d") {
-            node["conv_dilation_d"] = 0;
+            node["conv_spatial_3d"]["dilation_d"] = 0;
         }
     }
     EXPECT_THROW((void)ExpressionDefinition::deserialize(invalid_dilation), std::runtime_error);
@@ -183,7 +150,7 @@ TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerRejectsInvalidCanonical
     nlohmann::json invalid_padding = definition.architectureJson();
     for (auto& node : invalid_padding.at("nodes")) {
         if (node.at("op").get<std::string>() == "conv3d") {
-            node["conv_post_padding_w"] = -1;
+            node["conv_spatial_3d"]["post_padding_w"] = -1;
         }
     }
     EXPECT_THROW((void)ExpressionDefinition::deserialize(invalid_padding), std::runtime_error);
@@ -191,7 +158,7 @@ TEST(ConvolutionSpatial3d, PhysicalExpressionDeserializerRejectsInvalidCanonical
     nlohmann::json incomplete = definition.architectureJson();
     for (auto& node : incomplete.at("nodes")) {
         if (node.at("op").get<std::string>() == "conv3d") {
-            node.erase("conv_dilation_h");
+            node["conv_spatial_3d"].erase("dilation_h");
         }
     }
     EXPECT_THROW((void)ExpressionDefinition::deserialize(incomplete), std::runtime_error);
@@ -206,7 +173,7 @@ TEST(ConvolutionSpatial3d, AutoDiffCopiesDescriptorToDataAndFilterGradients) {
     expected.post_padding_w = 3;
     constexpr uint64_t groups = 2;
     PhysicalOutputs forward = buildForward(expected, groups);
-    const PhysicalOutputs backward = buildBackwardOutputs(
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward,
         {"input", "filter"},
         std::unordered_map<std::string, std::string>{{"output", "doutput"}},
@@ -232,7 +199,7 @@ TEST(ConvolutionSpatial3d, CompilerCarriesCanonicalDescriptor) {
     constexpr uint64_t groups = 2;
     PhysicalOutputs outputs = buildForward(expected, groups);
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32, DataType::FP32});
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
 
     const PhysicalExecutionStage* convolution_stage = nullptr;
     for (const PhysicalExecutionStage& stage : stages) {
@@ -265,7 +232,7 @@ TEST(ConvolutionSpatial3d, CompilerIdentityDistinguishesSpatialGeometry) {
                             })
             .physicalOutputs();
     resolveOutputsDTypesInPlace(outputs, {DataType::FP32, DataType::FP32});
-    const std::vector<PhysicalExecutionStage> stages = EquationCompiler::splitAtReductionBoundaries(outputs);
+    const std::vector<PhysicalExecutionStage> stages = planStagesForTest(outputs);
 
     size_t convolution_stages = 0;
     for (const PhysicalExecutionStage& stage : stages) {

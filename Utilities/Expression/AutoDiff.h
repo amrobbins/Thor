@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "Utilities/Expression/Expression.h"
@@ -34,15 +36,14 @@ using GradientAccumulationTargets = std::unordered_set<std::string>;
 // A backward expression records every non-root primal value that must be
 // supplied from the real forward execution. Requirement identity is the
 // branch-local physical forward node plus kind: one node may legitimately need
-// both NodeOutput and MatmulEpilogueAux, but repeated requests for the same
+// both NodeOutput and Preactivation, but repeated requests for the same
 // (conditional_branch_path, forward_node_index, kind) reuse one retained
 // artifact/binding.
 enum class ForwardValueRequirementKind : uint8_t {
     NodeOutput = 0,
-    // The pre-activation the node's own forward operation stores beside its output: a fused GELU matmul's
-    // (cuBLASLt GELU_AUX), or a direct Conv1D fold's (ExprNode::direct_conv1d_fold) for an epilogue whose derivative
-    // its output does not give.
-    MatmulEpilogueAux = 1,
+    // The pre-activation a direct Conv1D fold (ExprNode::direct_conv1d_fold) or a DIRECT_CONVND stores beside its
+    // output, for an epilogue whose derivative its output does not give.
+    Preactivation = 1,
     // Graph-level conditional backward must consume the exact predicate value
     // produced by the matching real forward rather than re-evaluating the
     // predicate expression. conditional_branch_path identifies the conditional
@@ -58,7 +59,7 @@ struct ForwardValueRequirement {
     // Empty for an ordinary flat forward expression or for the predicate of a
     // root conditional. For graph-level conditionals, each element identifies
     // the selected child at one nesting level: 0 = then, 1 = else. For
-    // NodeOutput/MatmulEpilogueAux the path identifies the branch-local forward
+    // NodeOutput/Preactivation the path identifies the branch-local forward
     // expression containing forward_node_index. For ConditionalPredicate it
     // identifies the conditional whose already-materialized predicate output is
     // required.
@@ -82,46 +83,24 @@ struct EmbeddingTableGradientRoute {
     std::optional<uint64_t> padding_index;  // the lookup's: that table row gets no gradient
 };
 
+// The gradient targets of a backward request, normalized. Empty: every tensor input that can carry a gradient, that is
+// all but structural metadata (inputs whose values reach a Structure operand: row partitions, attention's sequence
+// lengths, ragged offsets and page tables, RoPE's effective length) and inputs that are read but have no Value / Scale path
+// to an output (indices, seeds, conditions); an input nothing reads is kept. Otherwise the names as given, refusing a
+// duplicate, an unknown name, a runtime scalar and structural metadata.
+[[nodiscard]] std::vector<std::string> normalizeBackwardWrtNames(const PhysicalOutputs& forward_outputs,
+                                                                 const std::vector<std::string>& wrt_names);
+
+// For each node of expr, whether a gradient of one of `wrt_names` flows through it: an INPUT bound to one of them, or a
+// node with an operand whose role is Value or Scale (ExprOperandRole, exprOperandRole) through which one flows.
+[[nodiscard]] std::vector<bool> computeGradientReach(const PhysicalExpression& expr, const std::vector<std::string>& wrt_names);
+
 struct BackwardBuildResult {
     PhysicalOutputs outputs;
     std::vector<ForwardValueRequirement> forward_value_requirements;
     // Filled only by buildBackwardOutputsWithEmbeddingTableGradientRoutes(), in wrt order.
     std::vector<EmbeddingTableGradientRoute> embedding_table_gradient_routes;
 };
-
-// PhysicalOutputs-only entry points are intentionally limited to VJPs whose
-// computed-primal dependencies are already known to the caller. If AutoDiff
-// discovers a retained-forward requirement that is not satisfied by an explicit
-// saved_forward_value_input_names binding, these entry points fail immediately.
-// Callers that need AutoDiff to discover retained real-forward state must use
-// buildBackwardOutputsWithForwardValueRequirements().
-
-PhysicalOutputs buildBackwardOutputs(
-    const PhysicalOutputs& forward_outputs,
-    const std::vector<std::string>& wrt_names = {},
-    const std::optional<std::string>& upstream_input_name = std::nullopt,
-    const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims = std::nullopt,
-    bool accumulate_grad_outputs = false);
-
-PhysicalOutputs buildBackwardOutputs(
-    const PhysicalOutputs& forward_outputs,
-    const std::vector<std::string>& wrt_names,
-    const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-    const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims = std::nullopt,
-    bool accumulate_grad_outputs = false);
-
-// As above, but records the runtime dtype of each upstream gradient seed.  The map
-// is keyed by forward-output name, matching upstream_input_names_by_output.  This
-// lets autodiff deliberately lower widened FP32 gradients before low-precision
-// matrix-gradient GEMMs without guessing from the forward node's output dtype.
-PhysicalOutputs buildBackwardOutputs(
-    const PhysicalOutputs& forward_outputs,
-    const std::vector<std::string>& wrt_names,
-    const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-    const std::unordered_map<std::string, DataType>& upstream_input_dtypes_by_output,
-    const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims = std::nullopt,
-    bool accumulate_grad_outputs = false,
-    const SavedForwardValueInputNames& saved_forward_value_input_names = {});
 
 // Build a backward graph and return every computed primal value that must be
 // supplied from the real forward execution. forwardValue() turns each required
@@ -149,11 +128,15 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const GradientAccumulationTargets& accumulate_wrt_names,
     const SavedForwardValueInputNames& saved_forward_value_input_names = {});
 
+// One upstream gradient input per forward output that receives one (upstream_input_names_by_output, keyed by forward
+// output; a partial map is fine). upstream_input_dtypes_by_output, when given, records each seed's runtime dtype for
+// every output in the names map, so autodiff can deliberately lower widened FP32 gradients before low-precision
+// matrix-gradient GEMMs rather than guess from the forward node's output dtype.
 BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const PhysicalOutputs& forward_outputs,
     const std::vector<std::string>& wrt_names,
     const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-    const std::unordered_map<std::string, DataType>& upstream_input_dtypes_by_output,
+    const std::optional<std::unordered_map<std::string, DataType>>& upstream_input_dtypes_by_output,
     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims = std::nullopt,
     bool accumulate_grad_outputs = false,
     const SavedForwardValueInputNames& saved_forward_value_input_names = {});
@@ -162,7 +145,7 @@ BackwardBuildResult buildBackwardOutputsWithForwardValueRequirements(
     const PhysicalOutputs& forward_outputs,
     const std::vector<std::string>& wrt_names,
     const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-    const std::unordered_map<std::string, DataType>& upstream_input_dtypes_by_output,
+    const std::optional<std::unordered_map<std::string, DataType>>& upstream_input_dtypes_by_output,
     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
     const GradientAccumulationTargets& accumulate_wrt_names,
     const SavedForwardValueInputNames& saved_forward_value_input_names = {});
@@ -181,14 +164,6 @@ BackwardBuildResult buildBackwardOutputsWithEmbeddingTableGradientRoutes(
     const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims,
     const GradientAccumulationTargets& accumulate_wrt_names);
 
-PhysicalOutputs buildBackwardOutputs(
-    const PhysicalOutputs& forward_outputs,
-    const std::vector<std::string>& wrt_names,
-    const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
-    const std::unordered_map<std::string, uint32_t>& upstream_node_indices_by_output,
-    const std::optional<std::unordered_map<std::string, std::vector<uint64_t>>>& forward_input_dims = std::nullopt,
-    bool accumulate_grad_outputs = false);
-
 // Builds the initial backward equation template used by FusedEquation::compileBackward when
 // forward input dimensions are not known yet. Shape-sensitive backward aliases may be
 // placeholders in this template; FusedEquation rebuilds the real backward graph with
@@ -204,5 +179,25 @@ PhysicalOutputs buildDeferredShapeBackwardOutputsTemplate(
     const std::vector<std::string>& wrt_names,
     const std::unordered_map<std::string, std::string>& upstream_input_names_by_output,
     bool accumulate_grad_outputs = false);
+
+// The (input, output) pairs of a forward whose input's gradient is that output's incoming gradient, unchanged: the
+// output is the input plus or minus terms that do not read it, and nothing else reads the input. On the path from the
+// output down to the input every step passes the gradient on as it is: ADD (either side), SUB (left side), a GEMM's
+// added operand C (beta 1, not transposed), RESHAPE, a ragged extent marker's values, CAST; and no node on it computes
+// (forward or backward) in a dtype other than FP32 or the input's own, or is read by anything else. A caller whose gradient tensors for the two have the
+// same descriptor can hand the output's incoming gradient upstream as the input's (CustomLayer's identity-gradient
+// sharing). Conditional forwards and inputs that are not tensors give nothing.
+[[nodiscard]] std::vector<std::pair<std::string, std::string>> identityGradientInputOutputPairs(const PhysicalOutputs& forward);
+// Every (input, output) pair where the output reads the input: an empty string where the gradient passes through
+// unchanged (identityGradientInputOutputPairs), else why not (diagnostics).
+[[nodiscard]] std::map<std::pair<std::string, std::string>, std::string> identityGradientPathRefusals(const PhysicalOutputs& forward);
+// The (input, input) pairs of a forward whose two gradients are one value: from each input, read once, up through steps
+// that hand the gradient down unchanged (ADD either side, SUB left side, a GEMM's added operand C at beta 1 not
+// transposed, a ragged extent marker's values, CAST to FP32 or the input's dtype), every node on the way read once, the
+// two walks reach the same node (they meet at an ADD, one operand each), so both inputs receive that node's gradient.
+// No RESHAPE on either walk: with the same descriptor, two inputs broadcast to the meeting node the same way (summed
+// back over the same axes) only when neither reshapes. A caller whose gradient tensors for the two have one descriptor
+// can hand both upstream layers one tensor (CustomLayer's equal-gradient sharing). Conditional forwards give nothing.
+[[nodiscard]] std::vector<std::pair<std::string, std::string>> equalGradientInputPairs(const PhysicalOutputs& forward);
 
 }  // namespace ThorImplementation

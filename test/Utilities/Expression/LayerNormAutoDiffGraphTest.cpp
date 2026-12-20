@@ -1,4 +1,5 @@
 #include "Utilities/Expression/AutoDiff.h"
+#include "test/Utilities/Expression/AutoDiffTestSupport.h"
 #include "Utilities/Expression/Expression.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
 
@@ -36,7 +37,7 @@ PhysicalOutputs backwardForLayerNorm(const std::vector<std::string>& targets,
     }
     resolveOutputsDTypesInPlace(forward, forward_dtypes);
 
-    PhysicalOutputs backward = buildBackwardOutputs(
+    PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward, targets,
         std::unordered_map<std::string, std::string>{{"y", "dy"}},
         std::unordered_map<std::string, DataType>{{"y", DataType::FP32}},
@@ -76,7 +77,7 @@ TEST(LayerNormAutoDiffGraph, FilledConstantRemainsANondifferentiableLeafWhenSeed
     }).physicalOutputs();
     resolveOutputsDTypesInPlace(forward, {DataType::FP32});
 
-    const PhysicalOutputs backward = buildBackwardOutputs(
+    const PhysicalOutputs backward = buildSelfContainedBackwardOutputs(
         forward, {"x"},
         std::unordered_map<std::string, std::string>{{"y", "dy"}, {"constant", "dconstant"}},
         std::unordered_map<std::string, DataType>{{"y", DataType::FP32}, {"constant", DataType::FP32}},

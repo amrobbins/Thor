@@ -68,6 +68,8 @@ struct DirectConv1dModule {
     LoadedCudaModule module;
     CUfunction function = nullptr;
     uint32_t registers_per_thread = 0;
+    uint32_t untrimmed_registers_per_thread = 0;  // before a register trim; 0: not trimmed
+    uint32_t local_bytes_per_thread = 0;
     uint32_t natural_blocks_per_sm = 0;
     uint32_t sm_count = 0;
 
@@ -84,6 +86,9 @@ struct NoResidentBlocks : std::runtime_error {
 };
 
 std::atomic<uint64_t> modules_compiled{0};
+
+// 0: the environment's; else 1 + what a test set.
+std::atomic<uint32_t> register_trim_for_tests{0};
 
 // Modules by source, GPU, kernel name, tensor inputs and block size. Weak: a module lives while a kernel uses it, so
 // equal layers share one compile and a process does not keep modules nobody runs.
@@ -122,17 +127,45 @@ void dumpKernel(const std::string& kernel_name, const std::string& key, const st
     writeKernelDump(stem + ".cu", source.data(), source.size());
 }
 
+// more: further key=value lines (a register trim's, below).
 void dumpOccupancy(const std::string& kernel_name,
                    const std::string& key,
                    int registers,
                    int blocks_per_sm,
                    int sm_count,
-                   uint32_t threads_per_block) {
+                   uint32_t threads_per_block,
+                   const std::string& more = {}) {
     const std::string stem = kernelDumpStem(kernel_name, key);
     if (stem.empty()) return;
     const std::string text = "registers=" + std::to_string(registers) + "\nblocks_per_sm=" + std::to_string(blocks_per_sm) +
-                             "\nsm_count=" + std::to_string(sm_count) + "\nthreads_per_block=" + std::to_string(threads_per_block) + "\n";
+                             "\nsm_count=" + std::to_string(sm_count) + "\nthreads_per_block=" + std::to_string(threads_per_block) + "\n" +
+                             more;
     writeKernelDump(stem + ".occupancy", text.data(), text.size());
+}
+
+// A cubin loaded, with what the device says of its kernel in blocks of threads_per_block: the module, and the blocks of
+// it an SM holds (0 or less: none fits).
+std::shared_ptr<DirectConv1dModule> loadedModule(const std::vector<char>& cubin,
+                                                 const std::string& kernel_name,
+                                                 int device_num,
+                                                 uint32_t threads_per_block,
+                                                 int& blocks_per_sm) {
+    auto loaded = std::make_shared<DirectConv1dModule>();
+    {
+        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
+        ScopedGpuModuleLoadMeasurement module_load_measurement;
+        loaded->module = LoadedCudaModule::load(cubin, device_num);
+        loaded->function = loaded->module.function(kernel_name.c_str());
+    }
+    int registers = 0;
+    CU_CHECK(cuFuncGetAttribute(&registers, CU_FUNC_ATTRIBUTE_NUM_REGS, loaded->function));
+    loaded->registers_per_thread = static_cast<uint32_t>(registers);
+    int local_bytes = 0;
+    CU_CHECK(cuFuncGetAttribute(&local_bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, loaded->function));
+    loaded->local_bytes_per_thread = static_cast<uint32_t>(local_bytes);
+    blocks_per_sm = 0;
+    CU_CHECK(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, loaded->function, static_cast<int>(threads_per_block), 0));
+    return loaded;
 }
 
 std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
@@ -140,9 +173,14 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
                                                      uint32_t tensor_inputs,
                                                      int device_num,
                                                      uint32_t threads_per_block,
+                                                     bool register_trim,
                                                      bool& compiled) {
+    // The register trim is part of what a module is: a kernel compiled with it does not get the module of one compiled
+    // without, and a process that changes the setting does not get the other's.
+    const uint32_t trim = register_trim ? directConvRegisterTrim() : 0;
     std::string key = std::to_string(device_num) + '/' + std::to_string(tensor_inputs) + '/' + std::to_string(threads_per_block) +
                       '/' + kernel_name + '/';
+    if (trim != 0) key += "trim " + std::to_string(trim) + '/';
     key += source;
     compiled = false;
     {
@@ -155,7 +193,6 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
 
     // Compiled outside the lock: other layers' compiles go on meanwhile. Two threads compiling one source at once both
     // compile; the second keeps the first's module.
-    auto loaded = std::make_shared<DirectConv1dModule>();
     ScopedGpu scoped(device_num);
     CUDA_CHECK(cudaFree(nullptr));
     // No fast math: the taps are summed in the order the source writes them.
@@ -163,20 +200,65 @@ std::shared_ptr<const DirectConv1dModule> loadModule(const std::string& source,
     const std::vector<char> ltoir = EquationCompiler::compileToLtoIr(source, kernel_name, sig);
     const std::vector<char> cubin = EquationCompiler::linkToCubin(ltoir, sig);
     dumpKernel(kernel_name, key, source, cubin);
-    {
-        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
-        ScopedGpuModuleLoadMeasurement module_load_measurement;
-        loaded->module = LoadedCudaModule::load(cubin, device_num);
-        loaded->function = loaded->module.function(kernel_name.c_str());
-    }
-    int registers = 0;
-    CU_CHECK(cuFuncGetAttribute(&registers, CU_FUNC_ATTRIBUTE_NUM_REGS, loaded->function));
-    loaded->registers_per_thread = static_cast<uint32_t>(registers);
     int blocks_per_sm = 0;
-    CU_CHECK(cuOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, loaded->function, static_cast<int>(threads_per_block), 0));
+    std::shared_ptr<DirectConv1dModule> loaded = loadedModule(cubin, kernel_name, device_num, threads_per_block, blocks_per_sm);
+    // What the source compiled to, whatever a trim makes of it below.
+    const int registers = static_cast<int>(loaded->registers_per_thread);
+    const int untrimmed_blocks_per_sm = blocks_per_sm;
     cudaDeviceProp properties{};
     CUDA_CHECK(cudaGetDeviceProperties(&properties, device_num));
-    dumpOccupancy(kernel_name, key, registers, blocks_per_sm, properties.multiProcessorCount, threads_per_block);
+
+    // The register trim (DirectConv1d.h): a second link with the registers of the step below as the most, for a kernel
+    // within reach of one, kept where the device holds more blocks of it and it took no stack to speak of. The first
+    // module's dump says what the model made of it and what the second came to, and a kept second module is dumped
+    // beside it, under a name of its own.
+    std::string trim_lines;
+    if (trim != 0 && blocks_per_sm > 0) {
+        const DirectConvRegisterFile file{static_cast<uint32_t>(properties.regsPerMultiprocessor),
+                                          static_cast<uint32_t>(properties.warpSize)};
+        // The most blocks of this size an SM holds whatever a kernel's registers: the device's most blocks, or what
+        // its threads allow where that is fewer. A kernel at it gains nothing from fewer registers.
+        const uint32_t warp = static_cast<uint32_t>(properties.warpSize);
+        const uint32_t block_threads = warp == 0 ? 0 : (threads_per_block + warp - 1U) / warp * warp;
+        uint32_t block_limit = block_threads == 0 ? 0 : static_cast<uint32_t>(properties.maxThreadsPerMultiProcessor) / block_threads;
+        if (const uint32_t most = static_cast<uint32_t>(properties.maxBlocksPerMultiProcessor); most != 0 && (block_limit == 0 || most < block_limit))
+            block_limit = most;
+        trim_lines = "model_blocks_per_sm=" +
+                     std::to_string(directConvBlocksByRegisters(file, loaded->registers_per_thread, threads_per_block)) +
+                     "\nblock_limit=" + std::to_string(block_limit) + "\n";
+        const uint32_t cap = directConvRegisterTrimTarget(file, loaded->registers_per_thread, threads_per_block,
+                                                          static_cast<uint32_t>(blocks_per_sm), block_limit, trim);
+        if (cap != 0) {
+            trim_lines += "trim_cap=" + std::to_string(cap) + "\n";
+            try {
+                const std::vector<char> capped_cubin = EquationCompiler::linkToCubin(ltoir, sig, cap);
+                int capped_blocks_per_sm = 0;
+                std::shared_ptr<DirectConv1dModule> capped =
+                    loadedModule(capped_cubin, kernel_name, device_num, threads_per_block, capped_blocks_per_sm);
+                const bool kept = directConvRegisterTrimKeeps(blocks_per_sm, capped_blocks_per_sm, loaded->local_bytes_per_thread,
+                                                              capped->local_bytes_per_thread);
+                trim_lines += "trim_registers=" + std::to_string(capped->registers_per_thread) +
+                              "\ntrim_blocks_per_sm=" + std::to_string(capped_blocks_per_sm) +
+                              "\ntrim_local_bytes=" + std::to_string(capped->local_bytes_per_thread) + "\ntrim_kept=" + (kept ? "1" : "0") +
+                              "\n";
+                if (kept) {
+                    const std::string capped_key = key + "/most " + std::to_string(cap) + " registers";
+                    dumpKernel(kernel_name, capped_key, source, capped_cubin);
+                    dumpOccupancy(kernel_name, capped_key, static_cast<int>(capped->registers_per_thread), capped_blocks_per_sm,
+                                  properties.multiProcessorCount, threads_per_block,
+                                  "trimmed_from_registers=" + std::to_string(registers) + "\ntrimmed_from_blocks_per_sm=" +
+                                      std::to_string(untrimmed_blocks_per_sm) + "\n");
+                    capped->untrimmed_registers_per_thread = loaded->registers_per_thread;
+                    loaded = std::move(capped);
+                    blocks_per_sm = capped_blocks_per_sm;
+                }
+            } catch (const std::exception&) {
+                // A link that does not fit the kernel in so few registers: the first module stays.
+                trim_lines += "trim_failed=1\n";
+            }
+        }
+    }
+    dumpOccupancy(kernel_name, key, registers, untrimmed_blocks_per_sm, properties.multiProcessorCount, threads_per_block, trim_lines);
     if (blocks_per_sm <= 0 || properties.multiProcessorCount <= 0)
         throw NoResidentBlocks("Direct conv1d: the occupancy query returned no resident blocks (" + std::to_string(registers) +
                                " registers a thread, blocks of " + std::to_string(threads_per_block) + ").");
@@ -201,13 +283,16 @@ DirectConv1dKernel compileKernel(const std::string& source,
                                  const std::string& kernel_name,
                                  uint32_t tensor_inputs,
                                  int device_num,
-                                 uint32_t threads_per_block = RaggedDirectConv1dForward::kThreadsPerBlock) {
+                                 uint32_t threads_per_block = RaggedDirectConv1dForward::kThreadsPerBlock,
+                                 bool register_trim = false) {
     const auto start = std::chrono::steady_clock::now();
     DirectConv1dKernel kernel;
     kernel.threads_per_block = threads_per_block;
-    kernel.module = loadModule(source, kernel_name, tensor_inputs, device_num, threads_per_block, kernel.compiled);
+    kernel.module = loadModule(source, kernel_name, tensor_inputs, device_num, threads_per_block, register_trim, kernel.compiled);
     kernel.function = kernel.module->function;
     kernel.registers_per_thread = kernel.module->registers_per_thread;
+    kernel.untrimmed_registers_per_thread = kernel.module->untrimmed_registers_per_thread;
+    kernel.local_bytes_per_thread = kernel.module->local_bytes_per_thread;
     kernel.sm_count = kernel.module->sm_count;
     kernel.natural_blocks_per_sm = kernel.blocks_per_sm = kernel.module->natural_blocks_per_sm;
     kernel.resident_blocks = static_cast<uint64_t>(kernel.blocks_per_sm) * kernel.sm_count;
@@ -477,8 +562,9 @@ DirectConv1dKernel compileDirectKernel(const std::string& source,
                                        const std::string& kernel_name,
                                        uint32_t tensor_inputs,
                                        int device_num,
-                                       uint32_t threads_per_block) {
-    return compileKernel(source, kernel_name, tensor_inputs, device_num, threads_per_block);
+                                       uint32_t threads_per_block,
+                                       bool register_trim) {
+    return compileKernel(source, kernel_name, tensor_inputs, device_num, threads_per_block, register_trim);
 }
 
 void releaseDirectKernel(DirectConv1dKernel& kernel) { unloadKernel(kernel); }
@@ -1786,5 +1872,18 @@ void DenseDirectConv1dBackward::launchFinish(const void* scratch_pointer, void* 
 }
 
 uint64_t directConv1dModulesCompiled() { return modules_compiled.load(std::memory_order_relaxed); }
+
+uint32_t directConvRegisterTrim() {
+    const uint32_t set = register_trim_for_tests.load();
+    if (set != 0) return set - 1U;
+    static const uint32_t from_environment = parseDirectConvRegisterTrim(std::getenv("THOR_DIRECT_CONV_REGISTER_TRIM"));
+    return from_environment;
+}
+
+void setDirectConvRegisterTrimForTests(std::optional<uint32_t> reach) {
+    if (reach.has_value() && reach.value() > kDirectConvRegisterTrimMaxReach)
+        throw std::invalid_argument("A direct kernel's register trim reaches 0 ... 16.");
+    register_trim_for_tests.store(reach.has_value() ? 1U + reach.value() : 0U);
+}
 
 }  // namespace ThorImplementation

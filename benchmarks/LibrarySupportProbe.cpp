@@ -20,14 +20,19 @@
 // prints only the cases whose status changed, and then the gaps that are open to close and any regressions.
 // Keep one baseline per GPU architecture (the libraries differ by architecture): benchmarks/library_support/sm<NN>.csv.
 //
-// Sections (--sections=cublaslt,attention; default all):
+// Sections (--sections=cublaslt,attention; default those two):
 //   cublaslt   raw cuBLASLt (not Thor's wrapper): the data-type table Thor admits (CublasKernelRequirement.h) against
 //              what cuBLASLt runs; FP8 in every layout; FP8 odd M / odd N / odd K / padded leading dimensions (Thor
 //              refuses an odd K and an odd Thor N, which is cuBLASLt's M); epilogues (bias, ReLU, GELU, GELU aux, dReLU,
-//              dGELU, bias gradient), run and checked, per data type (for FP8 in NN too, the layout Thor runs them in).
+//              dGELU, bias gradient), run and checked, per data type (for FP8 in NN too, the layout Thor runs them in);
+//              FP8 under the scale shapes that are not tensorwide (128-element 1-d blocks of K with FP32 scales, an
+//              outer vector, 128 x 128 blocks, MXFP8's 32 with UE8M0 scales), and the 1-d blocks' scale layouts.
 //   attention  cuDNN SDPA through Thor's CudnnScaledDotProductAttention with the support-surface guards bypassed: each
 //              guard in CudnnAttentionDescriptor::validateForward / validateBackward, FP16 / BF16 and FP8, forward and
 //              backward, checked against a CPU reference (masks, ALiBi, additive bias and dBias, padding, paged KV, GQA).
+//   cublaslt_time  not in the default: GEMMs timed, 256 elements of each checked (TF32, BF16, FP8 tensorwide, FP8 under
+//              32-element UE8M0 scales as Thor quantizes), every algorithm the heuristic returns, at 1024^3, 4096^3
+//              and a layer's forward and weight-gradient shapes.
 // Not covered yet: cuDNN convolution engines that give wrong answers, cuDNN norm limits, ragged attention
 // (row partitions) with bias backward or paged KV. See LibrarySupportProbe.md.
 //
@@ -36,6 +41,7 @@
 //   --verbose prints the library's full message for every rejected case.
 
 #include "DeepLearning/Implementation/Tensor/Tensor.h"
+#include "Utilities/Common/Rounding.h"
 #include "Utilities/Common/Stream.h"
 #include "Utilities/TensorOperations/GpuAttention/CudnnAttention.h"
 #include "Utilities/TensorOperations/GpuMatrixMultiply/CublasKernelRequirement.h"
@@ -44,9 +50,10 @@
 #include <cublasLt.h>
 #include <cuda_runtime.h>
 #include <cudnn.h>
-#include <cudnn_frontend.h>
+#include "Utilities/Common/CudnnFrontendInclude.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -496,6 +503,36 @@ struct GemmCase {
     int padB = 0;  // extra rows in B's leading dimension
     int padD = 0;  // extra rows in C's and D's leading dimension
     std::optional<cublasLtEpilogue_t> epilogue;
+    // FP8 inputs under a scale shape other than the tensorwide one (cublasLtMatmulMatrixScale_t, for A and for B): a
+    // scale an outer vector (a row of A, a column of B), a 128-element block of K, a 128 x 128 block, or MXFP8's 32
+    // elements of K with UE8M0 scales. Thor's direction of 20 Dec 2026 is 128-element 1-d blocks with FP32 scales
+    // (VEC128_32F): these cases say what the device's cuBLASLt takes of it, and how the scales are laid out.
+    std::optional<cublasLtMatmulMatrixScale_t> scaleMode;   // A's, and B's where scaleModeB is not given
+    std::optional<cublasLtMatmulMatrixScale_t> scaleModeB;
+    enum class Scales {
+        UNIT,         // every scale 1: accepted or not, whatever the layout
+        POWERS_OF_2,  // a scale a block, each a power of 2
+        ANY_FP32,     // a scale a block, not powers of 2
+        FROM_DATA,    // UE8M0 only: values whose magnitude changes by the block, quantized by Thor's rule
+                      // (thor::rounding::ue8m0ScaleOf of each block's amax), as a Thor kernel will store them
+    };
+    Scales scales = Scales::UNIT;
+    // Where the scales are not all 1, their layout. Scale (outer i, block b of K) at i + outers * b, which is what
+    // cuBLAS's documentation words as "M-major" ("elements along the M dimension are contiguous in memory"); at
+    // i * blocks + b; or in the tiles cuBLAS documents for the 32-element UE8M0 scales, which the run of zip 2323
+    // showed to be the layout (thor::rounding::ue8m0ScaleOffset). The reference takes the scales by (i, b), so of a
+    // case's rows the one that reads ok is the layout.
+    enum class ScaleLayout { OUTER_CONTIGUOUS, BLOCK_CONTIGUOUS, TILED };
+    ScaleLayout scaleLayout = ScaleLayout::OUTER_CONTIGUOUS;
+    // What lies outside the matrix in a tiled array of scales: 0xFF (UE8M0's NaN) in place of the documented zeros, in
+    // the blocks of K past the matrix's (K_PADDING: outer indices of the matrix, blocks to the tiles' padded count),
+    // in the outer indices past the matrix's (OUTER_PADDING: to the next multiple of 128, every block), or both. The
+    // run of zip 2324 had both: wrong where K is not whole tiles of 128, ok where it is.
+    enum class Garbage { NONE, K_PADDING, OUTER_PADDING, BOTH };
+    Garbage scalesGarbage = Garbage::NONE;
+    // Timed: every algorithm the heuristic returns is run, the best of ten runs each, and the row says the fastest and
+    // the heuristic's first. For shapes whose CPU reference would take minutes: 256 elements of D are checked.
+    bool timeOnly = false;
     std::string label;
 };
 
@@ -523,6 +560,9 @@ std::string thorGemmVerdict(const GemmCase& c) {
     const bool tableAdmits =
         isSupportedCublasLtOperationType(c.compute, CUDA_R_32F, toCuda(c.a), toCuda(c.b), toCuda(c.c), toCuda(c.d));
     if (!tableAdmits)
+        return "guarded";
+    // Thor's FP8 GEMMs are tensorwide today.
+    if (c.scaleMode.has_value())
         return "guarded";
     const bool fp8 = isFp8(c.a) || isFp8(c.b) || isFp8(c.d);
     if (c.epilogue.has_value() && fp8 && !((c.d == DataType::BF16 || c.d == DataType::FP16) && c.c == c.d))
@@ -559,7 +599,8 @@ double geluTanhGradient(double x) {
 
 class CublasLtProbe {
    public:
-    CublasLtProbe(const DeviceData& data, Report& report) : data(data), report(report) {
+    CublasLtProbe(const DeviceData& data, Report& report, std::string section = "cublaslt")
+        : data(data), report(report), section(std::move(section)) {
         checkLt(cublasLtCreate(&handle), "cublasLtCreate");
         workspace = data.zeros(DataType::UINT8, {kWorkspaceBytes});
         one = data.upload({1.0f}, DataType::FP32);
@@ -568,7 +609,7 @@ class CublasLtProbe {
 
     void run(const GemmCase& c) {
         ProbeRow row;
-        row.section = "cublaslt";
+        row.section = section;
         row.name = gemmCaseName(c);
         row.thor = thorGemmVerdict(c);
         if (!report.selected(row.name))
@@ -623,10 +664,48 @@ class CublasLtProbe {
 
         // Small values: INT8 inputs in {-1, 0, 1} keep an INT8 result inside its range; FP8 results stay inside E4M3's.
         const bool integerInputs = c.a == DataType::INT8;
-        const std::vector<float> hostA =
-            data.quantize(randomValues(static_cast<size_t>(ldA) * colsA, -1.0f, 1.0f, 17, integerInputs), c.a);
-        const std::vector<float> hostB =
-            data.quantize(randomValues(static_cast<size_t>(ldB) * colsB, -1.0f, 1.0f, 29, integerInputs), c.b);
+        std::vector<float> rawA = randomValues(static_cast<size_t>(ldA) * colsA, -1.0f, 1.0f, 17, integerInputs);
+        std::vector<float> rawB = randomValues(static_cast<size_t>(ldB) * colsB, -1.0f, 1.0f, 29, integerInputs);
+        // Scales::FROM_DATA: each block of 32 along K takes a magnitude of its own (2^-4 to 2^4) and is then quantized
+        // as a Thor kernel will: its amax, the scale thor::rounding::ue8m0ScaleOf gives it, and its values times the
+        // scale's reciprocal, which is what the FP8 matrix stores. unscaled* keep the values before that.
+        const bool fromData = c.scales == GemmCase::Scales::FROM_DATA;
+        const int dataBlocks = (c.k + thor::rounding::kUe8m0BlockElements - 1) / thor::rounding::kUe8m0BlockElements;
+        std::vector<unsigned char> dataScalesA, dataScalesB;  // the scale of (outer, block) at outer * dataBlocks + block
+        std::vector<float> unscaledA, unscaledB;
+        if (fromData) {
+            if (c.scaleMode != CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 || c.scaleModeB.has_value() || c.padA != 0 || c.padB != 0)
+                throw std::logic_error("scales from the data are the 32-element UE8M0 ones, of matrices that are not padded");
+            const auto quantizeByBlock = [&](std::vector<float>& values, DataType type, int outers, bool kIsRows, int ld, int salt,
+                                             std::vector<unsigned char>& scales) {
+                const float largest = type == DataType::FP8_E5M2 ? thor::rounding::kE5m2Largest : thor::rounding::kE4m3Largest;
+                const auto at = [&](int outer, int l) { return kIsRows ? l + static_cast<size_t>(outer) * ld : outer + static_cast<size_t>(l) * ld; };
+                std::vector<float> unscaled = values;
+                scales.assign(static_cast<size_t>(outers) * dataBlocks, 0);
+                for (int outer = 0; outer < outers; ++outer) {
+                    for (int block = 0; block < dataBlocks; ++block) {
+                        const int first = block * thor::rounding::kUe8m0BlockElements;
+                        const int end = std::min(c.k, first + thor::rounding::kUe8m0BlockElements);
+                        const float magnitude = std::ldexp(1.0f, (outer * 5 + block * 7 + salt) % 9 - 4);
+                        float amax = 0.0f;
+                        for (int l = first; l < end; ++l) {
+                            unscaled[at(outer, l)] *= magnitude;
+                            amax = thor::rounding::amaxWith(amax, unscaled[at(outer, l)]);
+                        }
+                        const unsigned char scale = thor::rounding::ue8m0ScaleOf(amax, largest);
+                        scales[static_cast<size_t>(outer) * dataBlocks + block] = scale;
+                        for (int l = first; l < end; ++l)
+                            values[at(outer, l)] = unscaled[at(outer, l)] * thor::rounding::ue8m0Reciprocal(scale);
+                    }
+                }
+                return unscaled;
+            };
+            // A's element (i, l) and B's (l, j), column-major as stored.
+            unscaledA = quantizeByBlock(rawA, c.a, c.m, /*kIsRows=*/c.opA != CUBLAS_OP_N, ldA, 0, dataScalesA);
+            unscaledB = quantizeByBlock(rawB, c.b, c.n, /*kIsRows=*/c.opB == CUBLAS_OP_N, ldB, 3, dataScalesB);
+        }
+        const std::vector<float> hostA = data.quantize(rawA, c.a);
+        const std::vector<float> hostB = data.quantize(rawB, c.b);
         Tensor A = data.upload(hostA, c.a);
         Tensor B = data.upload(hostB, c.b);
         Tensor C = data.zeros(c.c, {static_cast<uint64_t>(ldD) * c.n});
@@ -668,7 +747,105 @@ class CublasLtProbe {
         setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_TRANSA, c.opA, "TRANSA");
         setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_TRANSB, c.opB, "TRANSB");
         const void* scale = one.getMemPtr();
-        if (isFp8(c.a) || isFp8(c.b)) {
+        // A's scale of (outer i, element l of K) and B's of (l, outer j), as the reference takes them: 1 tensorwide.
+        std::function<float(int, int)> scaleOfA = [](int, int) { return 1.0f; };
+        std::function<float(int, int)> scaleOfB = [](int, int) { return 1.0f; };
+        Tensor scalesA, scalesB;
+        if (c.scaleMode.has_value()) {
+            const cublasLtMatmulMatrixScale_t modeA = c.scaleMode.value();
+            const cublasLtMatmulMatrixScale_t modeB = c.scaleModeB.value_or(modeA);
+            // A scale an (outer, block of K): blocks of 128 elements (FP32 scales) or of 32 (UE8M0 scales, 2^(byte -
+            // 127)), or one block of the whole K for an outer vector. A 128 x 128 block runs with unit scales only,
+            // more of them than any layout of it reads.
+            const auto blockElements = [&](cublasLtMatmulMatrixScale_t mode) {
+                if (mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F)
+                    return 128;
+                return mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 ? 32 : c.k;
+            };
+            const auto perOuter = [](cublasLtMatmulMatrixScale_t mode) {
+                return mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F || mode == CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F ||
+                       mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+            };
+            const GemmCase::Scales kind = c.scales;
+            // The scale of (outer, block): by a pattern, or the one the block's data took.
+            const auto valueOf = [&, kind](int outer, int block, int salt) {
+                const int pick = (outer * 7 + block * 3 + salt) % 4;
+                if (kind == GemmCase::Scales::POWERS_OF_2)
+                    return std::ldexp(1.0f, pick - 1);  // 0.5, 1, 2, 4
+                if (kind == GemmCase::Scales::ANY_FP32)
+                    return 0.6f + 0.37f * static_cast<float>(pick);
+                if (kind == GemmCase::Scales::FROM_DATA)
+                    return thor::rounding::ue8m0Value((salt == 0 ? dataScalesA : dataScalesB)[static_cast<size_t>(outer) * dataBlocks + block]);
+                return 1.0f;
+            };
+            const auto scalesFor = [&](cublasLtMatmulMatrixScale_t mode, int outers, int salt) {
+                const bool ue8m0 = mode == CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+                if (ue8m0 && c.scales == GemmCase::Scales::ANY_FP32)
+                    throw std::logic_error("a UE8M0 scale is a power of 2");
+                if (!perOuter(mode)) {
+                    if (c.scales != GemmCase::Scales::UNIT)
+                        throw std::logic_error("the probe gives this scale shape unit scales only");
+                    const size_t count = static_cast<size_t>(std::max(c.m, c.n) + 128) * static_cast<size_t>(c.k + 128);
+                    return data.upload(std::vector<float>(count, 1.0f), DataType::FP32);
+                }
+                const int blocks = (c.k + blockElements(mode) - 1) / blockElements(mode);
+                // UE8M0 scales in their tiles take the tiles' bytes (thor::rounding::ue8m0ScaleBytes) and no more; in a
+                // plain layout, and for unit scales, more room than any layout reads. What lies outside the matrix is
+                // zero, as documented for the tiles, or 0xFF where the case says; but for unit scales, which are 1
+                // throughout (as the run of zip 2322 had them).
+                const size_t roomy = static_cast<size_t>(std::max(c.m, c.n) + 128) * static_cast<size_t>(c.k + 128);
+                size_t count = static_cast<size_t>(outers) * blocks;
+                if (ue8m0)
+                    count = c.scaleLayout == GemmCase::ScaleLayout::TILED && c.scales != GemmCase::Scales::UNIT
+                                ? static_cast<size_t>(thor::rounding::ue8m0ScaleBytes(outers, c.k))
+                                : std::max(static_cast<size_t>(thor::rounding::ue8m0ScaleBytes(outers, c.k)), roomy);
+                const float unit = ue8m0 ? 127.0f : 1.0f;
+                std::vector<float> host(count, c.scales == GemmCase::Scales::UNIT ? unit : 0.0f);
+                if (c.scaleLayout == GemmCase::ScaleLayout::TILED && c.scalesGarbage != GemmCase::Garbage::NONE) {
+                    const unsigned long long padded = thor::rounding::ue8m0PaddedBlocks(c.k);
+                    const int paddedOuters = (outers + 127) / 128 * 128;
+                    const bool kGarbage = c.scalesGarbage == GemmCase::Garbage::K_PADDING || c.scalesGarbage == GemmCase::Garbage::BOTH;
+                    const bool outerGarbage =
+                        c.scalesGarbage == GemmCase::Garbage::OUTER_PADDING || c.scalesGarbage == GemmCase::Garbage::BOTH;
+                    for (int outer = 0; outer < paddedOuters; ++outer)
+                        for (unsigned long long block = 0; block < padded; ++block)
+                            if ((outer < outers && block >= static_cast<unsigned long long>(blocks) && kGarbage) ||
+                                (outer >= outers && outerGarbage))
+                                host.at(thor::rounding::ue8m0ScaleOffset(outer, block, padded)) = 255.0f;
+                }
+                for (int outer = 0; outer < outers; ++outer) {
+                    for (int block = 0; block < blocks; ++block) {
+                        size_t at = outer + static_cast<size_t>(outers) * block;
+                        if (c.scaleLayout == GemmCase::ScaleLayout::BLOCK_CONTIGUOUS)
+                            at = static_cast<size_t>(outer) * blocks + block;
+                        if (c.scaleLayout == GemmCase::ScaleLayout::TILED) {
+                            if (!ue8m0)
+                                throw std::logic_error("the tiles are the UE8M0 scales' layout");
+                            at = thor::rounding::ue8m0ScaleOffset(outer, block, thor::rounding::ue8m0PaddedBlocks(c.k));
+                        }
+                        const float value = valueOf(outer, block, salt);
+                        host.at(at) = ue8m0 ? 127.0f + static_cast<float>(std::ilogb(value)) : value;
+                    }
+                }
+                return data.upload(host, ue8m0 ? DataType::UINT8 : DataType::FP32);
+            };
+            scalesA = scalesFor(modeA, c.m, 0);
+            scalesB = scalesFor(modeB, c.n, 1);
+            if (perOuter(modeA)) {
+                const int elements = blockElements(modeA);
+                scaleOfA = [=](int i, int l) { return valueOf(i, l / elements, 0); };
+            }
+            if (perOuter(modeB)) {
+                const int elements = blockElements(modeB);
+                scaleOfB = [=](int l, int j) { return valueOf(j, l / elements, 1); };
+            }
+            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, modeA, "A_SCALE_MODE");
+            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, modeB, "B_SCALE_MODE");
+            const void* pointerA = scalesA.getMemPtr();
+            const void* pointerB = scalesB.getMemPtr();
+            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, pointerA, "A_SCALE");
+            setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, pointerB, "B_SCALE");
+        } else if (isFp8(c.a) || isFp8(c.b)) {
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, scale, "A_SCALE");
             setAttribute(lt.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, scale, "B_SCALE");
         }
@@ -731,8 +908,63 @@ class CublasLtProbe {
                 "cublasLtMatmul");
         checkCuda(cudaStreamSynchronize(data.getStream().getStream()), "cublasLtMatmul execution");
 
+        if (c.timeOnly) {
+            // The first run above is the warm-up. Each algorithm: the best of ten runs, each to its completion.
+            double best = 0.0, first = 0.0;
+            int bestIndex = -1;
+            for (int a = 0; a < returned; ++a) {
+                double fastest = 0.0;
+                bool ran = true;
+                for (int repeat = 0; repeat < 11 && ran; ++repeat) {
+                    const auto start = std::chrono::steady_clock::now();
+                    ran = cublasLtMatmul(handle, lt.desc, &alpha, A.getMemPtr(), lt.a, B.getMemPtr(), lt.b, &beta, C.getMemPtr(), lt.c,
+                                         D.getMemPtr(), lt.d, &results[a].algo, workspace.getMemPtr(), results[a].workspaceSize,
+                                         data.getStream().getStream()) == CUBLAS_STATUS_SUCCESS;
+                    checkCuda(cudaStreamSynchronize(data.getStream().getStream()), "cublasLtMatmul execution");
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                    if (repeat > 0 && (fastest == 0.0 || ms < fastest))
+                        fastest = ms;
+                }
+                if (!ran)
+                    continue;
+                if (a == 0)
+                    first = fastest;
+                if (bestIndex < 0 || fastest < best) {
+                    best = fastest;
+                    bestIndex = a;
+                }
+            }
+            if (bestIndex < 0)
+                throw LtFailure("no returned algorithm ran a second time", CUBLAS_STATUS_NOT_SUPPORTED);
+            // The last run's D (every algorithm writes the same product) at 256 of its elements, against the CPU's.
+            const std::vector<float> got = data.download(D);
+            std::vector<float> gotAt, wantAt;
+            for (int sample = 0; sample < 256; ++sample) {
+                const int i = static_cast<int>((static_cast<uint64_t>(sample) * 2654435761ull) % static_cast<uint64_t>(c.m));
+                const int j = static_cast<int>((static_cast<uint64_t>(sample) * 40503ull + 7) % static_cast<uint64_t>(c.n));
+                double sum = 0.0;
+                for (int l = 0; l < c.k; ++l) {
+                    const size_t atA = c.opA == CUBLAS_OP_N ? i + static_cast<size_t>(l) * ldA : l + static_cast<size_t>(i) * ldA;
+                    const size_t atB = c.opB == CUBLAS_OP_N ? l + static_cast<size_t>(j) * ldB : j + static_cast<size_t>(l) * ldB;
+                    sum += static_cast<double>(hostA[atA]) * static_cast<double>(scaleOfA(i, l)) * static_cast<double>(hostB[atB]) *
+                           static_cast<double>(scaleOfB(l, j));
+                }
+                gotAt.push_back(got[i + static_cast<size_t>(j) * ldD]);
+                wantAt.push_back(static_cast<float>(sum));
+            }
+            row.error = normalizedError(gotAt, data.quantize(wantAt, c.d));
+            char text[200];
+            std::snprintf(text, sizeof(text), "best %.3f ms (algorithm %d of %d); the heuristic's first %.3f ms; 256 of D %.3g", best,
+                          bestIndex + 1, returned, first, row.error);
+            row.status = row.error <= 2e-2 ? "ok" : "wrong";
+            row.reason = text;
+            return;
+        }
+
         // Reference: the product, then the epilogue.
         std::vector<float> want(static_cast<size_t>(ldD) * c.n, 0.0f);
+        // Scales::FROM_DATA: how far the product of the quantized values is from the product of the values.
+        double quantizationWorst = 0.0, unquantizedLargest = 1.0;
         std::vector<double> bgrad(c.m, 0.0);
         std::vector<float> wantAux;
         if (epilogue == CUBLASLT_EPILOGUE_GELU_AUX_BIAS)
@@ -740,10 +972,18 @@ class CublasLtProbe {
         for (int j = 0; j < c.n; ++j) {
             for (int i = 0; i < c.m; ++i) {
                 double sum = 0.0;
+                double unquantized = 0.0;
                 for (int l = 0; l < c.k; ++l) {
-                    const float a = c.opA == CUBLAS_OP_N ? hostA[i + static_cast<size_t>(l) * ldA] : hostA[l + static_cast<size_t>(i) * ldA];
-                    const float b = c.opB == CUBLAS_OP_N ? hostB[l + static_cast<size_t>(j) * ldB] : hostB[j + static_cast<size_t>(l) * ldB];
-                    sum += static_cast<double>(a) * static_cast<double>(b);
+                    const size_t atA = c.opA == CUBLAS_OP_N ? i + static_cast<size_t>(l) * ldA : l + static_cast<size_t>(i) * ldA;
+                    const size_t atB = c.opB == CUBLAS_OP_N ? l + static_cast<size_t>(j) * ldB : j + static_cast<size_t>(l) * ldB;
+                    sum += static_cast<double>(hostA[atA]) * static_cast<double>(scaleOfA(i, l)) * static_cast<double>(hostB[atB]) *
+                           static_cast<double>(scaleOfB(l, j));
+                    if (fromData)
+                        unquantized += static_cast<double>(unscaledA[atA]) * static_cast<double>(unscaledB[atB]);
+                }
+                if (fromData) {
+                    quantizationWorst = std::max(quantizationWorst, std::fabs(sum - unquantized));
+                    unquantizedLargest = std::max(unquantizedLargest, std::fabs(unquantized));
                 }
                 const size_t at = i + static_cast<size_t>(j) * ldD;
                 double value = sum;
@@ -785,6 +1025,8 @@ class CublasLtProbe {
         };
         double worst = normalizedError(validRows(data.download(D)), validRows(data.quantize(want, c.d)));
         parts << "D " << worst;
+        if (fromData)
+            parts << "; quantization " << quantizationWorst / unquantizedLargest;
         if (!wantAux.empty()) {
             const double auxError = normalizedError(validRows(data.download(aux)), validRows(data.quantize(wantAux, vectorType)));
             parts << "; aux " << auxError;
@@ -798,12 +1040,13 @@ class CublasLtProbe {
         }
         row.error = worst;
         row.status = worst <= tolerance ? "ok" : "wrong";
-        if (row.status == "wrong" || c.epilogue.has_value())
+        if (row.status == "wrong" || c.epilogue.has_value() || c.scaleMode.has_value())
             row.reason = parts.str() + "; " + std::to_string(returned) + " algorithm(s)";
     }
 
     const DeviceData& data;
     Report& report;
+    const std::string section;
     cublasLtHandle_t handle = nullptr;
     Tensor workspace;
     Tensor one;
@@ -928,6 +1171,264 @@ void runCublasLtSection(const DeviceData& data, Report& report) {
                 probe.run(g);
             }
         }
+    }
+
+    // FP8 under the scale shapes that are not tensorwide (Thor's direction of 20 Dec 2026: 128-element 1-d blocks of
+    // K with FP32 scales, which cuBLAS documents for compute capability 9.0 only, into FP16 / BF16 / FP32 and not into
+    // FP8). For each of Thor's layout (TN) and NN: whether the device's cuBLASLt takes the shape at all (unit scales),
+    // into which outputs, with a K that is not whole blocks; then scales that are powers of 2 and scales that are not,
+    // each in the two layouts the scales' array may have. The other shapes with unit scales, for the record of what
+    // this architecture has: an outer vector, 128 x 128 blocks for one operand (documented as unsupported for both),
+    // and MXFP8's 32 elements with UE8M0 scales, which is where a power-of-2 scale a 128 block goes on Blackwell.
+    for (const auto& [opA, opB] : std::vector<std::pair<cublasOperation_t, cublasOperation_t>>{{CUBLAS_OP_T, CUBLAS_OP_N},
+                                                                                              {CUBLAS_OP_N, CUBLAS_OP_N}}) {
+        const auto scaled = [&, opA = opA, opB = opB](DataType d, int k, cublasLtMatmulMatrixScale_t mode, const char* name) {
+            GemmCase g = gemm(e4m3, e4m3, d == e4m3 ? bf16 : d, d, CUBLAS_COMPUTE_32F);
+            g.opA = opA;
+            g.opB = opB;
+            g.k = k;
+            g.scaleMode = mode;
+            g.label = std::string("scales=") + name;
+            return g;
+        };
+        const cublasLtMatmulMatrixScale_t vec128 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC128_32F;
+        const cublasLtMatmulMatrixScale_t blk128 = CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F;
+        for (DataType d : {bf16, f32, f16, e4m3})
+            probe.run(scaled(d, 256, vec128, "vec128 unit"));
+        for (const int k : {128, 320, 64})
+            probe.run(scaled(bf16, k, vec128, "vec128 unit"));
+        for (const bool blockContiguous : {false, true}) {
+            for (const GemmCase::Scales scales : {GemmCase::Scales::POWERS_OF_2, GemmCase::Scales::ANY_FP32}) {
+                for (const int k : {256, 320}) {
+                    GemmCase g = scaled(bf16, k, vec128, "vec128");
+                    g.scales = scales;
+                    g.scaleLayout = blockContiguous ? GemmCase::ScaleLayout::BLOCK_CONTIGUOUS : GemmCase::ScaleLayout::OUTER_CONTIGUOUS;
+                    g.label += scales == GemmCase::Scales::POWERS_OF_2 ? " pow2" : " fp32";
+                    g.label += blockContiguous ? " at[outer][block]" : " at[block][outer]";
+                    probe.run(g);
+                }
+            }
+        }
+        probe.run(scaled(bf16, 256, CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F, "outer_vec unit"));
+        {
+            GemmCase g = scaled(bf16, 256, CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F, "outer_vec fp32");
+            g.scales = GemmCase::Scales::ANY_FP32;
+            probe.run(g);
+        }
+        {
+            GemmCase g = scaled(bf16, 256, vec128, "vec128(A),blk128x128(B) unit");
+            g.scaleModeB = blk128;
+            g.n = 128;
+            probe.run(g);
+            g = scaled(bf16, 256, blk128, "blk128x128(A),vec128(B) unit");
+            g.scaleModeB = vec128;
+            g.m = 128;
+            probe.run(g);
+        }
+        // MXFP8's shape, the one the RTX 5090 (compute capability 12.0) took in the run of zip 2322, where it refused
+        // the 128-element blocks: 32 elements of K with a UE8M0 scale. Unit scales over the shapes (K of whole tiles
+        // of 128, of whole blocks, and of neither; M and N past one tile of 128; M and N that are multiples of 4
+        // only), the outputs and the input formats; then scales that are not all 1, in the documented tiles and in the
+        // two plain layouts.
+        const cublasLtMatmulMatrixScale_t vec32 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        probe.run(scaled(bf16, 256, vec32, "vec32_ue8m0 unit"));
+        for (const int k : {32, 96, 320, 80, 48})
+            probe.run(scaled(bf16, k, vec32, "vec32_ue8m0 unit"));
+        for (const auto& [m, n] : std::vector<std::pair<int, int>>{{160, 144}, {68, 52}}) {
+            GemmCase g = scaled(bf16, 256, vec32, "vec32_ue8m0 unit");
+            g.m = m;
+            g.n = n;
+            probe.run(g);
+        }
+        for (DataType d : {f32, f16, e4m3})
+            probe.run(scaled(d, 256, vec32, "vec32_ue8m0 unit"));
+        for (const auto& [a, b] : std::vector<std::pair<DataType, DataType>>{{e5m2, e5m2}, {e4m3, e5m2}}) {
+            GemmCase g = scaled(bf16, 256, vec32, "vec32_ue8m0 unit");
+            g.a = a;
+            g.b = b;
+            probe.run(g);
+        }
+        for (const auto& [layout, name] : std::vector<std::pair<GemmCase::ScaleLayout, const char*>>{
+                 {GemmCase::ScaleLayout::TILED, " tiled"},
+                 {GemmCase::ScaleLayout::BLOCK_CONTIGUOUS, " at[outer][block]"},
+                 {GemmCase::ScaleLayout::OUTER_CONTIGUOUS, " at[block][outer]"}}) {
+            for (const auto& [m, n, k] : std::vector<std::tuple<int, int, int>>{{64, 48, 64}, {160, 144, 256}, {160, 144, 320}}) {
+                GemmCase g = scaled(bf16, k, vec32, "vec32_ue8m0 pow2");
+                g.m = m;
+                g.n = n;
+                g.scales = GemmCase::Scales::POWERS_OF_2;
+                g.scaleLayout = layout;
+                g.label += name;
+                probe.run(g);
+            }
+        }
+        // What the run of zip 2323 left open. Which of M and N it was that 68 x 52 was refused for, and at which
+        // multiple each is taken (64 x 48, 160 x 144 ran): M of 68, 72, 80, 96 with N of 48; N of 52, 56, 40, 80 with M
+        // of 64. E5M2 x E4M3 (E4M3 x E5M2 ran, E5M2 x E5M2 did not). Scales in the tiles with 0xFF, not zero, outside
+        // the matrix, which is how a kernel that writes only its own blocks' scales leaves them.
+        for (const auto& [m, n] : std::vector<std::pair<int, int>>{{68, 48}, {72, 48}, {80, 48}, {96, 48}, {64, 52}, {64, 56}, {64, 40}, {64, 80}}) {
+            GemmCase g = scaled(bf16, 256, vec32, "vec32_ue8m0 unit");
+            g.m = m;
+            g.n = n;
+            probe.run(g);
+        }
+        {
+            GemmCase g = scaled(bf16, 256, vec32, "vec32_ue8m0 unit");
+            g.a = e5m2;
+            probe.run(g);
+        }
+        for (const auto& [m, n, k] : std::vector<std::tuple<int, int, int>>{{64, 48, 64}, {160, 144, 320}, {160, 144, 80}}) {
+            GemmCase g = scaled(bf16, k, vec32, "vec32_ue8m0 pow2 tiled garbage-outside");
+            g.m = m;
+            g.n = n;
+            g.scales = GemmCase::Scales::POWERS_OF_2;
+            g.scaleLayout = GemmCase::ScaleLayout::TILED;
+            g.scalesGarbage = GemmCase::Garbage::BOTH;
+            probe.run(g);
+        }
+        // Thor's own rule: data whose magnitude changes by the block, quantized as a Thor kernel will store it
+        // (thor::rounding::ue8m0ScaleOf, ue8m0Reciprocal, ue8m0ScaleOffset), read by the GEMM. `D` is against the
+        // product of what was stored; `quantization` is how far that is from the product of the values.
+        for (const auto& [m, n, k] : std::vector<std::tuple<int, int, int>>{{64, 48, 64}, {160, 144, 256}, {160, 144, 320}, {160, 144, 80}}) {
+            for (DataType d : {bf16, f32}) {
+                GemmCase g = scaled(d, k, vec32, "vec32_ue8m0 thor-quantized");
+                g.m = m;
+                g.n = n;
+                g.scales = GemmCase::Scales::FROM_DATA;
+                g.scaleLayout = GemmCase::ScaleLayout::TILED;
+                g.scalesGarbage = GemmCase::Garbage::BOTH;
+                probe.run(g);
+            }
+        }
+        // Which of the scales outside the matrix the GEMM reads (zip 2324: 0xFF in both kinds went wrong where K is
+        // not whole tiles): 0xFF in one kind only, the other kind zero, where K is not whole tiles (320, 80) and where
+        // it is (256).
+        for (const auto& [garbage, name] : std::vector<std::pair<GemmCase::Garbage, const char*>>{
+                 {GemmCase::Garbage::K_PADDING, " garbage=k-padding"}, {GemmCase::Garbage::OUTER_PADDING, " garbage=outer-padding"}}) {
+            for (const int k : {320, 80, 256}) {
+                GemmCase g = scaled(bf16, k, vec32, "vec32_ue8m0 thor-quantized");
+                g.m = 160;
+                g.n = 144;
+                g.scales = GemmCase::Scales::FROM_DATA;
+                g.scaleLayout = GemmCase::ScaleLayout::TILED;
+                g.scalesGarbage = garbage;
+                g.label += name;
+                probe.run(g);
+            }
+        }
+        // The dimension rule (zip 2324: in TN an M of 68 was refused and 72 taken, in NN 72 refused and 80 taken; an N
+        // of 52 taken in both). These rows were written for the reading "every leading dimension a multiple of 16
+        // bytes", and say what it predicts. The run of zip 2325 refused the four with a padded leading dimension
+        // that it predicted ok, so the rule is on the row count itself, not the leading dimension: the rows of each
+        // matrix as it is stored, times its element size, a multiple of 16 bytes (D: M; A: M or, transposed, K; B: K
+        // or, transposed, N). Every row of that run fits it.
+        {
+            GemmCase g = scaled(f32, 256, vec32, "vec32_ue8m0 unit predict=tn-ok,nn-refused");
+            g.m = 68;  // FP32 D: 272 bytes a column
+            probe.run(g);
+            g = scaled(bf16, 256, vec32, "vec32_ue8m0 unit predict=tn-ok,nn-refused");
+            g.m = 68;
+            g.padD = 4;  // D's leading dimension 72
+            probe.run(g);
+            g = scaled(bf16, 256, vec32, "vec32_ue8m0 unit predict=ok");
+            g.m = 72;
+            g.padD = 8;  // D's leading dimension 80, A's 72 in NN
+            if (opA == CUBLAS_OP_N)
+                g.padA = 8;  // A's leading dimension 80
+            probe.run(g);
+            g = scaled(bf16, 40, vec32, "vec32_ue8m0 unit predict=refused");  // A's (and in TN B's) leading dimension 40
+            probe.run(g);
+            g = scaled(bf16, 40, vec32, "vec32_ue8m0 unit predict=ok");
+            if (opA != CUBLAS_OP_N)
+                g.padA = 8;
+            g.padB = 8;  // leading dimensions 48
+            probe.run(g);
+            for (const int n : {50, 49, 1, 2}) {
+                g = scaled(bf16, 256, vec32, "vec32_ue8m0 unit predict=ok");
+                g.n = n;
+                probe.run(g);
+            }
+        }
+    }
+
+    // The other two layouts, NT and TT, which the column-wise copies of a training step use if they are stored as their
+    // tensor is (not transposed): K strided in B (NT: and in A). Unit scales; Thor-quantized data; a dimension rule
+    // row for N (B's leading dimension in NT and TT: predicted refused at 52, taken at 48 and 64).
+    for (const auto& [opA, opB] : std::vector<std::pair<cublasOperation_t, cublasOperation_t>>{{CUBLAS_OP_N, CUBLAS_OP_T},
+                                                                                              {CUBLAS_OP_T, CUBLAS_OP_T}}) {
+        const cublasLtMatmulMatrixScale_t vec32 = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        const auto scaled = [&, opA = opA, opB = opB](DataType d, int k, const char* name) {
+            GemmCase g = gemm(e4m3, e4m3, d, d, CUBLAS_COMPUTE_32F);
+            g.opA = opA;
+            g.opB = opB;
+            g.k = k;
+            g.scaleMode = vec32;
+            g.label = std::string("scales=") + name;
+            return g;
+        };
+        probe.run(scaled(bf16, 256, "vec32_ue8m0 unit"));
+        probe.run(scaled(f32, 256, "vec32_ue8m0 unit"));
+        for (const auto& [m, n, k] : std::vector<std::tuple<int, int, int>>{{64, 48, 64}, {160, 144, 256}, {160, 144, 320}}) {
+            GemmCase g = scaled(bf16, k, "vec32_ue8m0 thor-quantized");
+            g.m = m;
+            g.n = n;
+            g.scales = GemmCase::Scales::FROM_DATA;
+            g.scaleLayout = GemmCase::ScaleLayout::TILED;
+            probe.run(g);
+        }
+        for (const int n : {52, 64}) {
+            GemmCase g = scaled(bf16, 256, "vec32_ue8m0 unit");
+            g.n = n;
+            g.label += n == 52 ? " predict=refused" : " predict=ok";
+            probe.run(g);
+        }
+        // K, the rows of a training step's tensors in the weight gradient's GEMM, where the tensors are stored as they
+        // are (NT): K is then the row count of no matrix the GEMM is handed, so by the rule of zip 2325's rows (a
+        // matrix's row count times its element size is a multiple of 16 bytes) it is free, a partial batch's count
+        // included. In TT K is A's row count.
+        for (const int k : {40, 250}) {
+            GemmCase g = scaled(bf16, k, "vec32_ue8m0 thor-quantized k-rule");
+            g.scales = GemmCase::Scales::FROM_DATA;
+            g.scaleLayout = GemmCase::ScaleLayout::TILED;
+            g.label += opA == CUBLAS_OP_N ? " predict=ok" : " predict=refused";
+            probe.run(g);
+        }
+    }
+}
+
+// What an FP8 GEMM under 32-element UE8M0 scales costs beside the GEMMs Thor runs today, at Thor's layout (TN): timed,
+// and 256 elements of each result checked (--sections=cublaslt_time; not in the default sections, so a baseline holds
+// no times).
+void runCublasLtTimeSection(const DeviceData& data, Report& report) {
+    CublasLtProbe probe(data, report, "cublaslt_time");
+    const DataType f32 = DataType::FP32, bf16 = DataType::BF16, e4m3 = DataType::FP8_E4M3;
+    // cuBLASLt's M x N x K. The cubes; then a layer of 1024 features in and 4096 out over 8192 rows as Thor hands it
+    // over (cuBLASLt's M is Thor's features out, its N Thor's rows): its forward, K the features in, and its weight
+    // gradient, K the rows.
+    for (const auto& [m, n, k] : std::vector<std::tuple<int, int, int>>{{1024, 1024, 1024}, {4096, 4096, 4096}, {4096, 8192, 1024}, {4096, 1024, 8192}}) {
+        const auto timed = [m = m, n = n, k = k](DataType in, DataType out, cublasComputeType_t compute, const char* label) {
+            GemmCase g;
+            g.a = in;
+            g.b = in;
+            g.c = out;
+            g.d = out;
+            g.compute = compute;
+            g.m = m;
+            g.n = n;
+            g.k = k;
+            g.timeOnly = true;
+            g.label = label;
+            return g;
+        };
+        probe.run(timed(f32, f32, CUBLAS_COMPUTE_32F_FAST_TF32, "timed"));
+        probe.run(timed(bf16, bf16, CUBLAS_COMPUTE_32F, "timed"));
+        probe.run(timed(e4m3, bf16, CUBLAS_COMPUTE_32F, "timed scales=tensorwide"));
+        GemmCase g = timed(e4m3, bf16, CUBLAS_COMPUTE_32F, "timed scales=vec32_ue8m0 thor-quantized");
+        g.scaleMode = CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+        g.scales = GemmCase::Scales::FROM_DATA;
+        g.scaleLayout = GemmCase::ScaleLayout::TILED;
+        g.scalesGarbage = GemmCase::Garbage::BOTH;
+        probe.run(g);
     }
 }
 
@@ -1560,7 +2061,7 @@ std::vector<AttentionCase> attentionCases() {
         add(b);
     }
 
-    // FP8 (Thor: forward only; no bias, dropout, ALiBi, sliding window, paged KV, head dim > 128, or Sq = 1).
+    // FP8 (Thor: forward only; no bias, dropout, paged KV, head dim > 128, or Sq = 1).
     for (DataType dt : {e4m3, e5m2}) {
         const std::string p = dtypeName(dt) + " ";
         AttentionCase c = base(p + "fwd", "allowed");
@@ -1571,10 +2072,18 @@ std::vector<AttentionCase> attentionCases() {
         g.kvHeads = 2;
         g.mask = AttentionMaskKind::CausalTopLeft;
         add(g);
+        // Bottom-right at Skv > Sq, where it differs from top-left.
         AttentionCase br = c;
-        br.name = p + "causal_br fwd";
+        br.name = p + "causal_br kv32 fwd";
         br.mask = AttentionMaskKind::CausalBottomRight;
+        br.kvLength = 32;
         add(br);
+        AttentionCase slidingBr = c;
+        slidingBr.name = p + "sliding_br kv32 fwd";
+        slidingBr.mask = AttentionMaskKind::SlidingWindowBottomRight;
+        slidingBr.leftBound = 4;
+        slidingBr.kvLength = 32;
+        add(slidingBr);
         AttentionCase d128 = c;
         d128.name = p + "d128 fwd";
         d128.qkDim = d128.vDim = 128;
@@ -1615,13 +2124,11 @@ std::vector<AttentionCase> attentionCases() {
         drop.dropout = true;
         add(drop);
         AttentionCase alibi = c;
-        alibi.thor = "guarded";
         alibi.name = p + "alibi causal fwd";
         alibi.alibi = true;
         alibi.mask = AttentionMaskKind::CausalTopLeft;
         add(alibi);
         AttentionCase sliding = c;
-        sliding.thor = "guarded";
         sliding.name = p + "sliding_tl fwd";
         sliding.mask = AttentionMaskKind::SlidingWindowTopLeft;
         sliding.leftBound = 4;
@@ -1732,6 +2239,8 @@ int main(int argc, char** argv) {
         };
         if (wants("cublaslt"))
             runCublasLtSection(data, report);
+        if (wants("cublaslt_time"))
+            runCublasLtTimeSection(data, report);
         if (wants("attention"))
             runAttentionSection(data, report, options.gpuNum);
 

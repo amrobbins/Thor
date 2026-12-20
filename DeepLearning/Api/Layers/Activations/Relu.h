@@ -19,7 +19,7 @@ class Relu : public Activation {
     }
 
     ThorImplementation::Expression toExpression(const ThorImplementation::Expression& input) const override {
-        return input.max(ThorImplementation::Expression(0.0));
+        return input.relu();
     }
 
     std::string getLayerType() const override { return "Relu"; }

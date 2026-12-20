@@ -64,17 +64,16 @@ json Concatenate::architectureJson() const {
     j["concatenation_axis"] = concatenationAxis;
     j["use_ragged"] = getUseRagged();
 
+    // Ragged: the inputs' values and the output lie on the inputs' one row partition (featureInputs holds its token
+    // last, which is not an input).
+    json inputs = json::array();
     if (getUseRagged()) {
-        json raggedInputs = json::array();
-        for (const RaggedTensor &input : raggedFeatureInputs)
-            raggedInputs.push_back(SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(input));
-        j["ragged_inputs"] = raggedInputs;
-        j["ragged_output"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureOutput.value());
+        for (const RaggedTensor &input : raggedFeatureInputs) inputs.push_back(input.getValues().architectureJson());
+        SegmentedPrimitiveDetail::writeRowPartition(j, "row_partition", raggedFeatureOutput.value());
     } else {
-        json inputs = json::array();
         for (const Tensor &input : featureInputs) inputs.push_back(input.architectureJson());
-        j["inputs"] = inputs;
     }
+    j["inputs"] = inputs;
 
     json outputs = json::array();
     for (const Tensor &output : featureOutputs) outputs.push_back(output.architectureJson());
@@ -95,33 +94,31 @@ void Concatenate::deserialize(const json &j, Network *network) {
     if (!j.at("outputs").is_array() || j.at("outputs").size() != 1)
         throw runtime_error("Concatenate serialized outputs must hold exactly one tensor.");
 
+    const json& inputsJson = j.at("inputs");
+    if (!inputsJson.is_array() || inputsJson.size() < 2)
+        throw runtime_error("Concatenate serialized inputs must hold two or more tensors.");
+    vector<Tensor> inputs;
+    for (const json &input : inputsJson) inputs.push_back(SegmentedPrimitiveDetail::readGraphTensor(input, network, "Concatenate"));
+    const Tensor outputValues = SegmentedPrimitiveDetail::readOwnedTensor(j.at("outputs").at(0), "Concatenate");
+
     if (j.at("use_ragged").get<bool>()) {
-        const json& inputJson = j.at("ragged_inputs");
-        if (!inputJson.is_array() || inputJson.size() < 2 || j.contains("inputs"))
-            throw runtime_error("Concatenate malformed ragged input/output arrays.");
-        for (const json &input : inputJson)
-            concatenate.raggedFeatureInputs.push_back(SegmentedPrimitiveDetail::reconstructInput(input, network, "Concatenate"));
-        for (const RaggedTensor &input : concatenate.raggedFeatureInputs)
-            concatenate.featureInputs.push_back(input.getValues());
-        concatenate.featureInputs.push_back(concatenate.raggedFeatureInputs.front().getRowPartitionToken());
+        const Tensor token = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "Concatenate");
+        for (const Tensor &input : inputs)
+            concatenate.raggedFeatureInputs.push_back(SegmentedPrimitiveDetail::onRowPartition(input, token, "Concatenate"));
+        concatenate.featureInputs = inputs;
+        concatenate.featureInputs.push_back(token);
 
         // The output keeps the inputs' shared row partition and owns its values.
-        Tensor outputValues = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("outputs").at(0), j.at("ragged_output"), concatenate.raggedFeatureInputs.front(), "Concatenate");
+        if (outputValues.getDimensions().empty() ||
+            outputValues.getDimensions().front() != concatenate.raggedFeatureInputs.front().getMaxValuesPerRow())
+            throw runtime_error("Concatenate ragged output must have the inputs' M.");
         concatenate.featureOutputs = {outputValues};
         concatenate.raggedFeatureOutput = concatenate.raggedFeatureInputs.front().withValues(outputValues);
         validateLogicalConcatGeometry(concatenate.raggedFeatureInputs, outputValues, concatenate.concatenationAxis);
     } else {
-        if (j.contains("ragged_inputs") || j.contains("ragged_output"))
-            throw runtime_error("Concatenate dense record has ragged references.");
-        for (const json &input : j.at("inputs")) {
-            Tensor tensor = network->getApiTensorByOriginalId(input.at("id").get<uint64_t>());
-            SegmentedPrimitiveDetail::requireTensorReference(input, tensor, "Concatenate");
-            concatenate.featureInputs.push_back(tensor);
-        }
-        if (concatenate.featureInputs.size() < 2)
-            throw runtime_error("Concatenate serialized inputs must hold two or more tensors.");
-        concatenate.featureOutputs = {Tensor::deserialize(j.at("outputs").at(0))};
+        SegmentedPrimitiveDetail::requireNoRowPartition(j, {"row_partition"}, "Concatenate");
+        concatenate.featureInputs = inputs;
+        concatenate.featureOutputs = {outputValues};
     }
 
     for (const Tensor &input : concatenate.featureInputs)

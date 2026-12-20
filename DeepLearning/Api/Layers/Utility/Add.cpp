@@ -222,18 +222,16 @@ uint64_t Add::getFirstInstanceMemRequirementInBytes(
 json Add::architectureJson() const {
     THOR_THROW_IF_FALSE(initialized);
     THOR_THROW_IF_FALSE(featureOutputs.size() == 1);
+    // Ragged: left, right and the output all lie on the operands' one row partition.
     json j{{"factory", Layer::Factory::Layer.value()},
            {"version", getLayerVersion()},
            {"layer_type", "add"},
+           {"left", featureInputs[0].architectureJson()},
+           {"right", featureInputs[1].architectureJson()},
            {"feature_output", featureOutputs.front().architectureJson()},
            {"use_ragged", raggedLeft.has_value()}};
     if (raggedLeft.has_value()) {
-        j["ragged_left"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedLeft.value());
-        j["ragged_right"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedRight.value());
-        j["ragged_output"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedOutput.value());
-    } else {
-        j["left"] = featureInputs[0].architectureJson();
-        j["right"] = featureInputs[1].architectureJson();
+        SegmentedPrimitiveDetail::writeRowPartition(j, "row_partition", raggedLeft.value());
     }
     return j;
 }
@@ -247,13 +245,15 @@ void Add::deserialize(const json& j, Network* network) {
     }
 
     Add add;
+    const Tensor left = SegmentedPrimitiveDetail::readGraphTensor(j.at("left"), network, "Add");
+    const Tensor right = SegmentedPrimitiveDetail::readGraphTensor(j.at("right"), network, "Add");
     if (j.at("use_ragged").get<bool>()) {
-        add.raggedLeft = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_left"), network, "Add");
-        add.raggedRight = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_right"), network, "Add");
+        const Tensor token = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "Add");
+        add.raggedLeft = SegmentedPrimitiveDetail::onRowPartition(left, token, "Add");
+        add.raggedRight = SegmentedPrimitiveDetail::onRowPartition(right, token, "Add");
         requireCompatibleRagged(add.raggedLeft.value(), add.raggedRight.value());
         // The output keeps the operands' row partition and owns its values.
-        Tensor outputValues = SegmentedPrimitiveDetail::reconstructPreservedOutputValues(
-            j.at("feature_output"), j.at("ragged_output"), add.raggedLeft.value(), "Add");
+        Tensor outputValues = SegmentedPrimitiveDetail::readOwnedTensor(j.at("feature_output"), "Add");
         if (outputValues.getDimensions() != add.raggedLeft->getValuesDimensions() ||
             outputValues.getDataType() != add.raggedLeft->getValuesDataType() ||
             outputValues.getOriginalId() == add.raggedLeft->getValues().getOriginalId() ||
@@ -264,10 +264,7 @@ void Add::deserialize(const json& j, Network* network) {
         add.featureInputs = {add.raggedLeft->getValues(), add.raggedRight->getValues(), add.raggedLeft->getRowPartitionToken()};
         add.featureOutputs = {outputValues};
     } else {
-        Tensor left = network->getApiTensorByOriginalId(j.at("left").at("id").get<uint64_t>());
-        Tensor right = network->getApiTensorByOriginalId(j.at("right").at("id").get<uint64_t>());
-        SegmentedPrimitiveDetail::requireTensorReference(j.at("left"), left, "Add");
-        SegmentedPrimitiveDetail::requireTensorReference(j.at("right"), right, "Add");
+        SegmentedPrimitiveDetail::requireNoRowPartition(j, {"row_partition"}, "Add");
         requireCompatibleDense(left, right);
         add.featureInputs = {left, right};
         add.featureOutputs = {Tensor::deserialize(j.at("feature_output"))};

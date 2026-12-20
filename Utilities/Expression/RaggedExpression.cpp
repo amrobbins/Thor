@@ -429,6 +429,125 @@ RaggedExpression RaggedExpression::foldTapPlanes(const std::optional<Expression>
                       descriptorWithValuesDescriptor(descriptor, TensorDescriptor(values_dtype, {descriptor.getMaxTotalValues(), output_channels})));
 }
 
+std::pair<uint64_t, uint64_t> RaggedExpression::attentionHeadsAndDim(const char* operand) const {
+    validateInitialized("scaledDotProductAttention");
+    requireDeviceOffsets("scaledDotProductAttention");
+    const std::vector<uint64_t> trailing = descriptor.getTrailingDimensions();
+    if (trailing.size() != 2 || trailing[0] == 0 || trailing[1] == 0) {
+        throw std::invalid_argument(raggedOpErrorPrefix("scaledDotProductAttention") + operand +
+                                    " values must be packed tokens [T, H, D] with non-zero H and D.");
+    }
+    return {trailing[0], trailing[1]};
+}
+
+uint64_t RaggedExpression::attentionMaxSequenceLength() const {
+    return descriptor.hasMaxValuesPerRow() ? descriptor.getMaxValuesPerRow() : descriptor.getMaxTotalValues();
+}
+
+// ragged_q / ragged_kv: the ragged sides (q, and k with v); the other side's operands are dense. Attention takes a ragged
+// operand's values unmarked: it reads the active tokens through the partition it is given, and a marker would put one
+// on the operand's gradient too, which an op that made the values (a RoPE, say) can't take back.
+Expression RaggedExpression::attentionByRow(const Expression& q,
+                                            const Expression& k,
+                                            const Expression& v,
+                                            const RaggedExpression* ragged_q,
+                                            const RaggedExpression* ragged_kv,
+                                            AttentionOptions options,
+                                            const AttentionExtraOperands& extra) {
+    const std::string prefix = raggedOpErrorPrefix("scaledDotProductAttention");
+    if (options.ragged_query_max_sequence_length != 0 || options.ragged_kv_max_sequence_length != 0 ||
+        options.use_padding_mask) {
+        throw std::invalid_argument(prefix +
+                                    "the row partitions give the sequence lengths; leave options' ragged max-sequence lengths "
+                                    "and padding mask unset.");
+    }
+    if (extra.dropout_seed.has_value() != extra.dropout_offset.has_value()) {
+        throw std::invalid_argument(prefix + "dropout takes both a seed and an offset, or neither.");
+    }
+    if (ragged_q != nullptr && ragged_kv != nullptr && ragged_q->getBatchSize() != ragged_kv->getBatchSize()) {
+        throw std::invalid_argument(prefix + "q's and k's row partitions have different batch sizes.");
+    }
+    options.q_layout = AttentionTensorLayout::BSHD;
+    options.k_layout = AttentionTensorLayout::BSHD;
+    options.v_layout = AttentionTensorLayout::BSHD;
+    options.o_layout = AttentionTensorLayout::BSHD;
+    options.ragged_query_max_sequence_length = ragged_q != nullptr ? ragged_q->attentionMaxSequenceLength() : 0;
+    options.ragged_kv_max_sequence_length = ragged_kv != nullptr ? ragged_kv->attentionMaxSequenceLength() : 0;
+    return Expression::attentionWithOptionalMetadata(q,
+                                                     k,
+                                                     v,
+                                                     extra.score_bias.has_value() ? &extra.score_bias.value() : nullptr,
+                                                     nullptr,
+                                                     nullptr,
+                                                     ragged_q != nullptr ? &ragged_q->offsets : nullptr,
+                                                     ragged_kv != nullptr ? &ragged_kv->offsets : nullptr,
+                                                     nullptr,
+                                                     nullptr,
+                                                     extra.dropout_seed.has_value() ? &extra.dropout_seed.value() : nullptr,
+                                                     extra.dropout_offset.has_value() ? &extra.dropout_offset.value() : nullptr,
+                                                     std::move(options));
+}
+
+RaggedExpression RaggedExpression::scaledDotProductAttention(const RaggedExpression& q,
+                                                             const RaggedExpression& k,
+                                                             const RaggedExpression& v,
+                                                             AttentionOptions options,
+                                                             const AttentionExtraOperands& extra) {
+    const std::string prefix = raggedOpErrorPrefix("scaledDotProductAttention");
+    const auto [q_heads, q_dim] = q.attentionHeadsAndDim("q");
+    const auto [k_heads, k_dim] = k.attentionHeadsAndDim("k");
+    const auto [v_heads, v_dim] = v.attentionHeadsAndDim("v");
+    requireSameOffsetsObject(k, v, "scaledDotProductAttention");
+    if (k.descriptor.getRowPartition() != v.descriptor.getRowPartition()) {
+        throw std::invalid_argument(prefix + "k and v must share one row partition.");
+    }
+    if (k_heads != v_heads || q_heads % k_heads != 0 || q_dim != k_dim) {
+        throw std::invalid_argument(prefix + "q's heads must be a multiple of k's, k's and v's heads equal, and q's and k's D equal.");
+    }
+    const DataType output_dtype = options.output_dtype.value_or(q.getValuesDataType());
+    options.output_dtype = output_dtype;
+    Expression output = attentionByRow(q.values, k.values, v.values, &q, &k, options, extra);
+    return q.withValues(std::move(output),
+                        descriptorWithValuesDescriptor(
+                            q.descriptor, TensorDescriptor(output_dtype, {q.getMaxTotalValues(), q_heads, v_dim})));
+}
+
+RaggedExpression RaggedExpression::scaledDotProductAttention(const RaggedExpression& q,
+                                                             const Expression& k,
+                                                             const Expression& v,
+                                                             uint64_t value_head_dim,
+                                                             AttentionOptions options,
+                                                             const AttentionExtraOperands& extra) {
+    const auto [q_heads, q_dim] = q.attentionHeadsAndDim("q");
+    (void)q_dim;
+    if (value_head_dim == 0) {
+        throw std::invalid_argument(raggedOpErrorPrefix("scaledDotProductAttention") + "value_head_dim must be non-zero.");
+    }
+    const DataType output_dtype = options.output_dtype.value_or(q.getValuesDataType());
+    options.output_dtype = output_dtype;
+    Expression output = attentionByRow(q.values, k, v, &q, nullptr, options, extra);
+    return q.withValues(std::move(output),
+                        descriptorWithValuesDescriptor(
+                            q.descriptor, TensorDescriptor(output_dtype, {q.getMaxTotalValues(), q_heads, value_head_dim})));
+}
+
+Expression RaggedExpression::scaledDotProductAttention(const Expression& q,
+                                                       const RaggedExpression& k,
+                                                       const RaggedExpression& v,
+                                                       AttentionOptions options,
+                                                       const AttentionExtraOperands& extra) {
+    const std::string prefix = raggedOpErrorPrefix("scaledDotProductAttention");
+    const auto [k_heads, k_dim] = k.attentionHeadsAndDim("k");
+    const auto [v_heads, v_dim] = v.attentionHeadsAndDim("v");
+    (void)k_dim;
+    (void)v_dim;
+    requireSameOffsetsObject(k, v, "scaledDotProductAttention");
+    if (k.descriptor.getRowPartition() != v.descriptor.getRowPartition() || k_heads != v_heads) {
+        throw std::invalid_argument(prefix + "k and v must share one row partition and their head count.");
+    }
+    return attentionByRow(q, k.values, v.values, nullptr, &k, std::move(options), extra);
+}
+
 RaggedExpression RaggedExpression::columnGroupMatmul(const Expression& group_matrices,
                                                      uint32_t groups,
                                                      uint64_t output_columns,

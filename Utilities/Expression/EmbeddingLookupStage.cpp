@@ -2,6 +2,7 @@
 
 #include <stdexcept>
 
+#include "Utilities/Expression/CudaSourceEmitterInternal.h"
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/EquationCompilerInternal.h"
 #include "Utilities/Expression/ExprShapeRules.h"
@@ -27,12 +28,18 @@ StampedEmbeddingLookup::StampedEmbeddingLookup(std::shared_ptr<CompiledEmbedding
     if (!compiled_embedding_lookup) {
         throw std::runtime_error("StampedEmbeddingLookup constructed with null compiled payload.");
     }
+    // The epilogue's inputs broadcast to the output by their own dims, known here.
+    EmbeddingForwardEpilogue epilogue = compiled_embedding_lookup->epilogue;
+    epilogue.extra_input_dims.clear();
+    for (const Tensor& input : this->epilogue_inputs) {
+        epilogue.extra_input_dims.push_back(input.getDimensions());
+    }
     prepared_forward = prepareEmbeddingForward(
         indices,
         weights,
         output,
         compiled_embedding_lookup->has_padding_index ? std::optional<uint64_t>(compiled_embedding_lookup->padding_index) : std::nullopt,
-        compiled_embedding_lookup->epilogue);
+        epilogue);
 }
 
 void StampedEmbeddingLookup::runOn(Stream& run_stream) const {
@@ -87,15 +94,46 @@ uint64_t CompiledEmbeddingLookup::stageLogicalBytes(StageLogicalByteTally& tally
     return tally.total;
 }
 
+// The lookup's dims, broadcast with the epilogue's inputs by the same shape rules as the unfused graph.
 std::vector<uint64_t> CompiledEmbeddingLookup::stageOutputDims(const CompiledExecutionStage& stage,
                                                                size_t output_idx,
                                                                const std::vector<std::vector<uint64_t>>& stage_input_dims) const {
-    (void)stage;
-    (void)output_idx;
     if (stage_input_dims.size() < 2) {
         throw std::runtime_error("resolveOutputDimsForStageOutput EmbeddingLookup stage expected at least indices and weights shapes.");
     }
-    return inferEmbeddingLookupOutputDims(stage_input_dims[0], stage_input_dims[1]);
+    (void)stage;
+    (void)output_idx;
+    const PhysicalExpression& expr = stage_expr;
+    if (!epilogue.enabled() || expr.nodes.empty()) {
+        return inferEmbeddingLookupOutputDims(stage_input_dims[0], stage_input_dims[1]);
+    }
+    std::vector<std::vector<uint64_t>> node_dims(expr.nodes.size());
+    for (uint32_t i = 0; i < expr.nodes.size(); ++i) {
+        const ExprNode& node = expr.nodes[i];
+        if (node.op == ExprOp::INPUT) {
+            if (node.input_slot >= stage_input_dims.size()) {
+                throw std::runtime_error("EmbeddingLookup stage input slot is out of range.");
+            }
+            node_dims[i] = stage_input_dims[node.input_slot];
+        } else if (node.op == ExprOp::SCALAR_FP) {
+            node_dims[i] = {};
+        } else if (isEmbeddingLookupOp(node.op)) {
+            node_dims[i] = inferEmbeddingLookupOutputDims(node_dims.at(node.lhs), node_dims.at(node.rhs));
+        } else {
+            node_dims[i] = inferNodeOutputDims(expr, i, node_dims);
+        }
+    }
+    return node_dims.at(expr.output_node);
+}
+
+std::vector<EmbeddingForwardLaunchReport> StampedExecutionPlan::embeddingLookupLaunchReportsForDiagnostics() const {
+    std::vector<EmbeddingForwardLaunchReport> reports;
+    for (const StampedExecutionStage& step : steps) {
+        if (StampedEmbeddingLookup* const lookup = step.stageAs<StampedEmbeddingLookup>(); lookup != nullptr) {
+            reports.push_back(lookup->launchReport());
+        }
+    }
+    return reports;
 }
 
 void FusedEquation::StampContext::stampEmbeddingLookupStage(const CompiledExecutionStage& stage,
@@ -122,19 +160,22 @@ void FusedEquation::StampContext::stampEmbeddingLookupStage(const CompiledExecut
     }
     const CompiledStageOutput& stageOutput = stage.outputs[0];
     const std::vector<uint64_t> output_dims = resolveOutputDimsForStageOutput(stage, 0, stageInputs);
-    auto preallocated_it = preallocated_final_outputs_by_name.find(stageOutput.name);
+    const std::optional<Tensor> preallocated = preallocatedForStageOutput(stageOutput, output_dims);
     Tensor outputTensor;
-    if (preallocated_it != preallocated_final_outputs_by_name.end()) {
-        outputTensor = preallocated_it->second;
+    if (preallocated.has_value()) {
+        outputTensor = preallocated.value();
     } else {
         outputTensor = Tensor(weightsTensor.getPlacement(), TensorDescriptor(stage.embedding_lookup->output_dtype, output_dims));
     }
-    for (const Tensor& epilogueTensor : epilogueInputs) {
-        if (epilogueTensor.getDimensions() != output_dims) {
-            throw std::runtime_error("EmbeddingLookup fused epilogue tensor inputs must have exactly the output dimensions.");
-        }
-        if (epilogueTensor.getDataType() != stage.embedding_lookup->output_dtype) {
-            throw std::runtime_error("EmbeddingLookup fused epilogue tensor inputs must match the output dtype.");
+    // Each epilogue input is read in its own dtype and broadcast to the output (prepareEmbeddingForward checks the dims).
+    const std::vector<DataType>& epilogue_dtypes = stage.embedding_lookup->epilogue.extra_input_dtypes;
+    if (epilogueInputs.size() != epilogue_dtypes.size()) {
+        throw std::runtime_error("EmbeddingLookup fused epilogue received the wrong number of tensor inputs.");
+    }
+    for (size_t i = 0; i < epilogueInputs.size(); ++i) {
+        if (epilogueInputs[i].getDataType() != epilogue_dtypes[i]) {
+            throw std::runtime_error("EmbeddingLookup fused epilogue tensor input " + std::to_string(i) +
+                                     " does not have its compiled dtype.");
         }
     }
     std::shared_ptr<StampedEmbeddingLookup> stampedEmbeddingLookup =
@@ -173,14 +214,6 @@ static uint32_t findLocalEmbeddingLookupNode(const PhysicalExpression& expr) {
     return found;
 }
 
-static std::string embeddingScalarLiteral(double value) {
-    std::ostringstream out;
-    out.setf(std::ios::scientific);
-    out.precision(17);
-    out << "ValueT(" << value << "f)";
-    return out.str();
-}
-
 static std::string compileEmbeddingEpilogueExpression(const PhysicalExpression& expr,
                                                       uint32_t local_idx,
                                                       uint32_t local_embedding_idx,
@@ -200,9 +233,11 @@ static std::string compileEmbeddingEpilogueExpression(const PhysicalExpression& 
         if (node.input_slot < 2) {
             throw std::runtime_error("Embedding epilogue may not reference raw indices or weights inputs.");
         }
-        result = "arg" + std::to_string(node.input_slot - 2) + "[linear]";
+        // Read in FP32 (the epilogue's arithmetic), at the input's element for this output element.
+        const std::string arg = std::to_string(node.input_slot - 2);
+        result = "static_cast<float>(arg" + arg + "[THOR_EMBEDDING_ARG" + arg + "_INDEX])";
     } else if (node.op == ExprOp::SCALAR_FP) {
-        result = embeddingScalarLiteral(node.scalar_fp);
+        result = emitScalarFpLiteral(node.scalar_fp);
     } else if (node.op == ExprOp::NEG) {
         result = "(-" + compileEmbeddingEpilogueExpression(expr, node.lhs, local_embedding_idx, visiting) + ")";
     } else if (node.op == ExprOp::ADD || node.op == ExprOp::SUB || node.op == ExprOp::MUL || node.op == ExprOp::DIV) {
@@ -275,6 +310,7 @@ shared_ptr<CompiledEmbeddingLookup> EquationCompiler::compileEmbeddingLookup(con
         throw std::runtime_error("EmbeddingLookup root fusion currently requires lookup, epilogue, and output dtypes to match weights dtype.");
     }
 
+    compiled->stage_expr = expr;
     if (expr.output_node != embedding_node_idx) {
         EmbeddingForwardEpilogue epilogue;
         std::unordered_set<uint32_t> visiting;
@@ -289,8 +325,8 @@ shared_ptr<CompiledEmbeddingLookup> EquationCompiler::compileEmbeddingLookup(con
                     if (!node.input_tensor_dtype.has_value()) {
                         throw std::runtime_error("Embedding epilogue input is missing dtype metadata.");
                     }
-                    if (node.input_tensor_dtype.value() != compiled->output_dtype) {
-                        throw std::runtime_error("Embedding epilogue tensor inputs must match output dtype.");
+                    if (!isEmbeddingEpilogueInputDType(node.input_tensor_dtype.value())) {
+                        throw std::runtime_error("Embedding epilogue tensor inputs must be fp16, bf16 or fp32.");
                     }
                     epilogue.extra_input_dtypes.push_back(node.input_tensor_dtype.value());
                     found = true;

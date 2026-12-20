@@ -156,23 +156,21 @@ TEST(LayerNormLogicalRagged, SemanticSchemaAndMemory) {
     EXPECT_ANY_THROW((void)layer.getOutputTensorBytes(0));
     const json record = layer.architectureJson();
     ASSERT_EQ(record.at("version"), "1.0.0");
-    for (auto key : {"ragged_inputs", "ragged_outputs"}) {
-        const json& r = record.at(key).at(0);
-        EXPECT_FALSE(r.contains("geometry_mode"));
-        EXPECT_FALSE(r.contains("batch_size"));
-        EXPECT_FALSE(r.contains("max_total_values"));
-    }
+    // Each tensor once, and the one row partition once.
+    EXPECT_FALSE(record.contains("ragged_inputs"));
+    EXPECT_FALSE(record.contains("ragged_outputs"));
+    EXPECT_EQ(record.at("row_partition"), input.getRowPartitionToken().architectureJson());
     shared_ptr<thor_file::TarReader> reader;
     auto reject = [&](const json& data) { EXPECT_ANY_THROW(LayerNorm::deserialize(reader, data, &network)); };
     json bad = record; bad["version"] = "1.1.0"; reject(bad);
     bad = record; bad["use_ragged"] = false; reject(bad);
     bad = record; bad["extra_runtime_batch_size"] = 7; reject(bad);
-    bad = record; bad["ragged_inputs"][0]["batch_size"] = 2; reject(bad);
-    bad = record; bad["ragged_outputs"][0]["max_total_values"] = 28; reject(bad);
-    bad = record; bad["ragged_inputs"][0]["max_values_per_row"] = 5; reject(bad);
-    bad = record; bad["ragged_inputs"][0]["values"]["dimensions"] = vector<uint64_t>{5,3}; reject(bad);
-    bad = record; bad["ragged_outputs"][0]["offsets"]["id"] = input.getValues().getOriginalId(); reject(bad);
-    bad = record; bad["ragged_outputs"][0]["values"]["data_type"] = DataType::FP16; reject(bad);
+    bad = record; bad.erase("row_partition"); reject(bad);
+    bad = record; bad["row_partition"]["id"] = input.getValues().getOriginalId(); reject(bad);
+    bad = record; bad["row_partition"]["batch_size"] = 2; reject(bad);
+    bad = record; bad["inputs"][0]["dimensions"] = vector<uint64_t>{5,3}; reject(bad);
+    bad = record; bad["outputs"][0]["data_type"] = DataType::FP16; reject(bad);
+    bad = record; bad["outputs"][0]["dimensions"] = vector<uint64_t>{5,3}; reject(bad);  // not the input's M
     bad = record; bad["inputs"][0]["data_type"] = DataType::FP16; reject(bad);
     bad = record; bad["outputs"][0]["dimensions"] = vector<uint64_t>{4,4}; reject(bad);
     bad = record; bad["normalized_shape"] = vector<uint64_t>{4}; reject(bad);

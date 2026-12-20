@@ -107,12 +107,10 @@ void SoftTargetCrossEntropy::buildSupportLayersAndAddToNetwork() {
 
 json SoftTargetCrossEntropy::architectureJson() const {
     json j = Loss::architectureJson();
-    if (isRagged()) {
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
-    }
     j["loss_shape"] = lossShape;
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -122,9 +120,10 @@ void SoftTargetCrossEntropy::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "soft_target_cross_entropy")
         throw runtime_error("Layer type mismatch in SoftTargetCrossEntropy::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor predictions = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "SoftTargetCrossEntropy");
-        RaggedTensor labels = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "SoftTargetCrossEntropy");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "SoftTargetCrossEntropy")) {
+        RaggedTensor predictions = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "SoftTargetCrossEntropy");
+        RaggedTensor labels = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "SoftTargetCrossEntropy");
         SoftTargetCrossEntropy::Builder builder;
         builder.network(*network)
             .predictions(predictions)

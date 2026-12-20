@@ -12,34 +12,6 @@
 namespace ThorImplementation {
 
 class CudaKernelExpression;
-enum class LogicalDependencyKind : uint8_t {
-    Lhs = 0,
-    Rhs,
-    Aux,
-    Alpha,
-    Beta,
-    MatmulEpilogueAux,
-    RopeEffectiveSequenceLength,
-    RopePositionIds,
-    AttentionSeqLenQ,
-    AttentionSeqLenKv,
-    AttentionRaggedOffsetQ,
-    AttentionRaggedOffsetKv,
-    AttentionPageTableK,
-    AttentionPageTableV,
-    AttentionDropoutSeed,
-    AttentionDropoutOffset,
-    AttentionDescaleQ,
-    AttentionDescaleK,
-    AttentionDescaleV,
-    AttentionDescaleS,
-    AttentionScaleS,
-    AttentionScaleO,
-    AttentionAmaxS,
-    AttentionAmaxO,
-    Count,
-};
-
 struct LogicalDependency {
     LogicalDependencyKind kind = LogicalDependencyKind::Lhs;
     uint32_t ordinal = 0;

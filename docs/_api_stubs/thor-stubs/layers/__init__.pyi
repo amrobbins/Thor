@@ -7,6 +7,7 @@ from thor._thor.layers import (
     RaggedNetworkInput as RaggedNetworkInput,
     TypeConverter as TypeConverter
 )
+import thor._thor.physical
 import thor.activations
 import thor.initializers
 import thor.optimizers
@@ -110,6 +111,24 @@ class CustomLayerBuildContext:
 
     def param(self, name: str, output_dtype: object | None = None, compute_dtype: object | None = None) -> thor.physical.Expression: ...
 
+class CustomLayerRaggedBuildContext:
+    def ragged(self, name: str) -> thor._thor.physical.RaggedExpression:
+        """A ragged input, as a thor.physical.RaggedExpression."""
+
+    def input(self, name: str, output_dtype: object | None = None, compute_dtype: object | None = None) -> thor.physical.Expression:
+        """A dense input ([B, ...]), as a thor.physical.Expression."""
+
+    def param(self, name: str, output_dtype: object | None = None, compute_dtype: object | None = None) -> thor.physical.Expression:
+        """A parameter, as a thor.physical.Expression (its dtype by default)."""
+
+    def is_ragged(self, name: str) -> bool: ...
+
+    def has_input(self, name: str) -> bool: ...
+
+    def has_parameter(self, name: str) -> bool: ...
+
+    def has_param(self, name: str) -> bool: ...
+
 class CustomLayer(TrainableLayer):
     def __init__(self, network: thor.Network, inputs: object, output_names: object | None = None, build: object | None = None, parameters: object | None = None, optimizer: thor.optimizers.Optimizer | None = None, activation: thor.activations.Activation | None = None, output_specs: object | None = None, uses_batch_validity: bool = False, requires_full_batch: bool = False) -> None:
         """
@@ -134,7 +153,11 @@ class CustomLayer(TrainableLayer):
         Convenience forms:
         - inputs=<thor.Tensor or thor.RaggedTensor> defaults to {"feature_input": tensor}
         - output_names omitted defaults to ["feature_output"]
-        - ragged inputs produce partition-preserving thor.RaggedTensor outputs; all named ragged inputs must share one logical row partition
+        - with any thor.RaggedTensor input the layer is a ragged expression: build(context) runs at construction and gets a
+          CustomLayerRaggedBuildContext; context.ragged(name) is a thor.physical.RaggedExpression (inputs may sit on different
+          row partitions), context.input/param are dense. It returns dict[str, RaggedExpression | Expression]: a RaggedExpression
+          output is a thor.RaggedTensor on its inputs' partition, an Expression output a dense thor.Tensor. output_names and
+          output_specs are optional and, when given, must agree with what build returns.
         - activation=<thor.activations.Activation> stitches that activation onto each returned expression before compilation
         - uses_batch_validity=True declares runtime batch-validity use; Thor currently exposes it as
           ``thor.BATCH_VALIDITY_MASK_NAME`` through ``context.input(...)``
@@ -298,9 +321,10 @@ class Attention(CustomLayer):
           cuDNN rejects ALiBi with a positive right bound.
         * Additive score bias via ``score_bias_input`` with logical API shape
           ``[1|num_heads, 1|Sq, 1|Skv]`` and dtype equal to ``compute_data_type``.  Forward
-          supports sequence broadcast.  Backward materializes sequence-broadcast bias to
-          dense score space before cuDNN backward, then reduces dBias back to the public
-          bias shape.  Ragged + additive-bias backward is rejected.
+          supports sequence broadcast.  A bias with ``Skv`` extent 1 is constant along
+          each softmax row, so it is dropped (it changes nothing; its gradient is zero).
+          Backward materializes a ``Sq``-broadcast bias to dense score space before cuDNN
+          backward, then reduces dBias back to the public bias shape.  Ragged + additive-bias backward is rejected.
         * Output-projection epilogues support the primary projected output plus named
           auxiliary tensors. Auxiliary tensors must already match the public Attention
           output shape, storage dtype, and placement; Thor does not insert conversions.
@@ -450,7 +474,9 @@ class BatchNormalization(TrainableLayer):
     network : thor.Network
         Network the layer should be added to.
     feature_input : thor.Tensor
-        Input feature tensor for this layer.
+        Input feature tensor for this layer, channels-last: [C], [H, W, C] or
+        [D, H, W, C] per example. Each channel (the last axis) is normalized over
+        the batch and every spatial position.
     exponential_running_average_factor : float
         Steady-state factor for updating the running mean and variance:
         running = running * (1 - factor) + batch_statistic * factor. Training starts
@@ -557,7 +583,9 @@ class Convolution1d(TrainableLayer):
     channel count.
     Depthwise convolutions (``groups`` equal to the input and output channels) on
     ragged inputs, and on dense inputs at stride 1 with ``"causal"`` or ``"same"``
-    padding, in fp16, bf16 or fp32 with a pointwise
+    padding or, up to 32 taps, at any stride that shares no factor with the
+    dilation and any padding of at most the dilated filter's reach, in fp16, bf16
+    or fp32 with a pointwise
     activation and epilogue, run on Thor's direct kernels: one launch per
     direction, the bias and activation in the same launch, and no library plan
     selection at placement (``get_uses_direct_kernel()``).
@@ -574,7 +602,13 @@ class Convolution1d(TrainableLayer):
     ``[ci, k * num_output_channels + co]``). A dense layer's weights are channels
     last, ``[num_output_channels, filter_width, input_channels / groups]``; a ragged
     depthwise layer's are ``[channels, 1, filter_width]``.
-    Other convolutions run on cuDNN.
+    The other dense convolutions Thor's kernels hold (groups of up to 16 input and
+    16 output channels, a dense convolution of that few among them, and the
+    depthwise ones not named above) run each direction on whichever of those
+    kernels and cuDNN is the faster on the layer's own shapes, timed once when the
+    layer is placed (``get_contests_direct_kernel()``): a training layer may run
+    cuDNN's forward with the kernels' backward. Every other convolution runs on
+    cuDNN.
     ``compute_data_type=thor.DataType.fp32`` requests strict FP32 convolution
     math. ``thor.DataType.tf32`` explicitly permits TensorFloat-32 execution
     for FP32 input, weight, and output storage.
@@ -594,6 +628,8 @@ class Convolution1d(TrainableLayer):
 
     def get_uses_direct_kernel(self) -> bool: ...
 
+    def get_contests_direct_kernel(self) -> bool: ...
+
     def get_uses_mixing_gemm(self) -> bool: ...
 
     def get_compute_data_type(self) -> thor.DataType: ...
@@ -602,9 +638,22 @@ class Convolution2d(TrainableLayer):
     """
     2D convolution layer.
 
-    Builds a trainable 2D convolutional layer with optional activation,
-    dropout, and batch normalization. This layer applies a bank of
+    Builds a trainable 2D convolutional layer with an optional activation
+    and epilogue. This layer applies a bank of
     learnable filters over the spatial dimensions of the input tensor.
+
+    Depthwise convolutions (``groups`` equal to the input and output channels)
+    in fp16, bf16 or fp32 with a pointwise activation and epilogue, whose
+    forward and gradients Thor's direct kernels hold (11 x 11 and larger
+    do), at any stride and dilation with at most the dilated filter's reach
+    of zeros before a row, run on those kernels: one stage per direction, the
+    bias and activation in the forward's launch, and no library plan selection
+    at placement (``get_uses_direct_kernel()``). The other convolutions those
+    kernels hold (groups of a few channels, a dense convolution of a few among
+    them) run each direction on whichever of the kernels and cuDNN is the
+    faster on the layer's own shapes, timed once when the layer is placed
+    (``get_contests_direct_kernel()``): a training layer may run cuDNN's forward
+    with the kernels' backward. Every other convolution runs on cuDNN.
 
     Parameters
     ----------
@@ -637,7 +686,7 @@ class Convolution2d(TrainableLayer):
         ``(top, bottom, left, right)`` zero-padding.
     has_bias : bool, default True
         Whether to learn an additive bias per output channel.
-    activation : thor.Activation or None, default thor.activations.Gelu()
+    activation : thor.Activation or None, default thor.activations.Swish()
         Activation to apply after the convolution
         Pass ``None`` to not use any activation and keep the layer
         purely linear.
@@ -689,12 +738,16 @@ class Convolution2d(TrainableLayer):
 
     def get_compute_data_type(self) -> thor.DataType: ...
 
+    def get_uses_direct_kernel(self) -> bool: ...
+
+    def get_contests_direct_kernel(self) -> bool: ...
+
 class Convolution3d(TrainableLayer):
     """
     3D convolution layer.
 
     Builds a trainable 3D convolutional layer with optional activation.
-    Omitted activation defaults to ``thor.activations.Gelu()``; pass
+    Omitted activation defaults to ``thor.activations.Swish()``; pass
     ``None`` to keep the layer linear.
     The layout is channels-last: the feature input is [D, H, W, C] per
     example ([N, D, H, W, C] once placed), the output [D_out, H_out, W_out,
@@ -710,6 +763,19 @@ class Convolution3d(TrainableLayer):
     ``compute_data_type=thor.DataType.fp32`` requests strict FP32 convolution
     math. ``thor.DataType.tf32`` explicitly permits TensorFloat-32 execution
     for FP32 input, weight, and output storage.
+
+    Depthwise convolutions (``groups`` equal to the input and output channels)
+    in fp16, bf16 or fp32 with a pointwise activation and epilogue, whose
+    forward and gradients Thor's direct kernels hold (3 x 3 x 3 and 5 x 5 x 5
+    do), at any stride and dilation with at most the dilated filter's reach
+    of zeros before a row, run on those kernels: one stage per direction, the
+    bias and activation in the forward's launch, and no library plan selection
+    at placement (``get_uses_direct_kernel()``). The other convolutions those
+    kernels hold (groups of a few channels, a dense convolution of a few among
+    them) run each direction on whichever of the kernels and cuDNN is the
+    faster on the layer's own shapes, timed once when the layer is placed
+    (``get_contests_direct_kernel()``): a training layer may run cuDNN's forward
+    with the kernels' backward. Every other convolution runs on cuDNN.
     """
 
     def __init__(self, network: thor.Network, feature_input: thor.Tensor, num_output_channels: int, filter_depth: int, filter_height: int, filter_width: int, depth_stride: int = 1, vertical_stride: int = 1, horizontal_stride: int = 1, has_bias: bool = True, activation: object | None = '__thor_default_activation__', weights_initializer: thor.initializers.Initializer | None = None, biases_initializer: thor.initializers.Initializer | None = None, epilogue: object | None = None, epilogue_inputs: object | None = None, groups: int = 1, compute_data_type: thor.DataType = thor.DataType.fp32, padding: object = 'valid', dilation: object = 1) -> None: ...
@@ -731,6 +797,10 @@ class Convolution3d(TrainableLayer):
         """Return the output tensor produced by this layer."""
 
     def get_compute_data_type(self) -> thor.DataType: ...
+
+    def get_uses_direct_kernel(self) -> bool: ...
+
+    def get_contests_direct_kernel(self) -> bool: ...
 
 class Flatten(Layer):
     def __init__(self, network: thor.Network, feature_input: object, num_output_dimensions: int) -> None:
@@ -1104,9 +1174,10 @@ class ScaledDotProductAttention(CustomLayer):
       Positive right bounds with ALiBi are rejected because cuDNN rejects that graph.
     * ``bias_input`` is score-space additive bias with API shape
       ``[1|Hq, 1|Sq, 1|Skv]`` and dtype equal to ``compute_data_type``.  Forward
-      supports sequence broadcast.  Backward materializes sequence-broadcast bias to
-      dense score space before cuDNN backward and reduces dBias back to the public
-      bias shape.  Ragged + additive-bias backward is rejected.
+      supports sequence broadcast.  A bias with ``Skv`` extent 1 is constant along
+      each softmax row, so it is dropped (it changes nothing; its gradient is zero).
+      Backward materializes a ``Sq``-broadcast bias to dense score space before cuDNN
+      backward and reduces dBias back to the public bias shape.  Ragged + additive-bias backward is rejected.
     * Dense/padded attention may use ``sequence_lengths`` or the explicit
       ``query_sequence_lengths``/``key_value_sequence_lengths`` pair.
     * Query and key/value domains may be dense or ragged independently. Key and value
@@ -1128,9 +1199,10 @@ class ScaledDotProductAttention(CustomLayer):
     * Q/K/V/O must all be the same FP8 format, either E4M3 or E5M2.  QK and V head
       dimensions must be multiples of 16 and no larger than 128 on the validated
       production surface.
-    * FP8 backward is not supported.  FP8 additive bias, dropout, ALiBi, ragged,
-      paged KV, bottom-right/decode masks, sliding-window masks, and decode-style
-      ``Sq=1, Skv>1`` are rejected on the validated public surface.
+    * FP8 backward is not supported.  FP8 additive bias, dropout, ragged, paged KV,
+      and decode-style ``Sq=1, Skv>1`` are rejected on the validated public surface.
+      ALiBi and the causal and sliding-window masks (top-left and bottom-right) are
+      supported.
     * FP8 padding masks / sequence lengths are supported for forward; canonical RaggedTensor
       inputs remain disabled for FP8.
 

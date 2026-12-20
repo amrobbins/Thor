@@ -21,7 +21,7 @@ struct CompiledStagePayload {
     virtual ~CompiledStagePayload() = default;
 
     // The dtype of stage.outputs[output_idx]; the stage has checked the index. Defined beside the stage's other
-    // per-kind answers (FusedEquation.cpp).
+    // per-kind answers, in its family's source (FusedEquation.cpp for the fused kernel).
     [[nodiscard]] virtual DataType stageOutputDType(const CompiledExecutionStage& stage, size_t output_idx) const = 0;
 
     // The dims of stage.outputs[output_idx] for these input dims; the caller has checked the index.
@@ -43,7 +43,7 @@ struct CompiledStagePayload {
     [[nodiscard]] virtual uint64_t stageFlops(const CompiledExecutionStage& stage,
                                               const std::vector<std::vector<uint64_t>>& stage_input_dims) const = 0;
 
-    // The logical tensor bytes of a dedicated (not fused) stage, counted into tally (FusedEquation.cpp), which holds
+    // The logical tensor bytes of a dedicated (not fused) stage, counted into tally (StageCostAccounting.cpp), which holds
     // the stage, its input dims and dtypes. By default the stage's tensor operands are reads and its outputs are
     // writes; a stage that reads less, or whose count needs the runtime extent (then 0 here), says so.
     [[nodiscard]] virtual uint64_t stageLogicalBytes(StageLogicalByteTally& tally) const;

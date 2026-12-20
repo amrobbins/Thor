@@ -132,9 +132,9 @@ json RaggedRowLengths::architectureJson() const {
     return json{{"factory", Layer::Factory::Layer.value()},
                 {"version", "1.0.0"},
                 {"layer_type", "ragged_row_lengths"},
-                {"ragged_feature_input",
-                 SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(raggedFeatureInput)},
-                {"offsets_input", featureInput->architectureJson()},
+                // The ragged input's values; its row partition, which is this layer's graph input.
+                {"feature_input", raggedFeatureInput.getValues().architectureJson()},
+                {"row_partition", raggedFeatureInput.getRowPartitionToken().architectureJson()},
                 {"feature_output", featureOutput->architectureJson()}};
 }
 
@@ -150,12 +150,11 @@ void RaggedRowLengths::deserialize(const json& j, Network* network) {
         throw std::runtime_error("RaggedRowLengths layer record has unexpected or missing fields.");
     }
 
-    RaggedTensor ragged = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_feature_input"), network, "RaggedRowLengths");
-    // offsets_input is the ragged input's partition token, recorded as the layer's graph input.
-    Tensor offsets = ragged.getRowPartitionToken();
-    SegmentedPrimitiveDetail::requireTensorReference(j.at("offsets_input"), offsets, "RaggedRowLengths");
+    const Tensor offsets = SegmentedPrimitiveDetail::readRowPartition(j.at("row_partition"), network, "RaggedRowLengths");
+    const RaggedTensor ragged =
+        SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("feature_input"), offsets, network, "RaggedRowLengths");
 
-    Tensor output = Tensor::deserialize(j.at("feature_output"));
+    const Tensor output = SegmentedPrimitiveDetail::readOwnedTensor(j.at("feature_output"), "RaggedRowLengths");
     if (output.getDataType() != DataType::INT32 || output.getDimensions() != std::vector<uint64_t>{1}) {
         throw std::runtime_error("RaggedRowLengths serialized output must be INT32 logical [1].");
     }

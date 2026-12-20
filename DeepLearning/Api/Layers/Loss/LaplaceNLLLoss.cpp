@@ -271,12 +271,9 @@ json LaplaceNLLLoss::architectureJson() const {
     j["scale_tensor"] = scaleTensor.architectureJson();
     j["log_scale"] = logScale;
     j["eps"] = eps;
-    if (isRagged()) {
-        j["ragged_predictions"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedPredictionsTensor);
-        j["ragged_labels"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedLabelsTensor);
-        j["ragged_scale"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedScaleTensor);
-        if (raggedRawLossTensor.has_value()) j["ragged_raw_loss"] = SegmentedPrimitiveDetail::architectureJsonForLayerRaggedReference(*raggedRawLossTensor);
-    }
+    // Ragged: the predictions, the labels and every other operand, in their own *_tensor slots, and the raw
+    // loss (loss_shaper_input_tensor) lie on the predictions' row partition.
+    SegmentedPrimitiveDetail::writeUseRaggedAndRowPartition(j, raggedPredictionsTensor);
     return j;
 }
 
@@ -286,10 +283,11 @@ void LaplaceNLLLoss::deserialize(const json& j, Network* network) {
     if (j.at("layer_type").get<std::string>() != "laplace_nll_loss")
         throw runtime_error("Layer type mismatch in LaplaceNLLLoss::deserialize: " + j.at("layer_type").get<std::string>());
 
-    if (j.contains("ragged_predictions")) {
-        RaggedTensor location = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_predictions"), network, "LaplaceNLLLoss");
-        RaggedTensor target = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_labels"), network, "LaplaceNLLLoss");
-        RaggedTensor scale = SegmentedPrimitiveDetail::reconstructInput(j.at("ragged_scale"), network, "LaplaceNLLLoss");
+    if (const std::optional<Tensor> partition =
+            SegmentedPrimitiveDetail::readUseRaggedAndRowPartition(j, network, "LaplaceNLLLoss")) {
+        RaggedTensor location = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("predictions_tensor"), *partition, network, "LaplaceNLLLoss");
+        RaggedTensor target = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("labels_tensor"), *partition, network, "LaplaceNLLLoss");
+        RaggedTensor scale = SegmentedPrimitiveDetail::readGraphTensorOnRowPartition(j.at("scale_tensor"), *partition, network, "LaplaceNLLLoss");
         Builder builder;
         builder.network(*network)
             .location(location)

@@ -542,6 +542,41 @@ TEST(CudnnAttentionDescriptor, RejectsAlibiSlidingWindowTopLeftPositiveRightBoun
     EXPECT_THROW(descriptor.validateForward(), std::invalid_argument);
 }
 
+// FP8 forward: ALiBi and every diagonal mask are on the validated surface (they run and match the reference on sm_120,
+// cuDNN 9.29).
+TEST(CudnnAttentionDescriptor, Fp8ForwardAllowsAlibiAndEveryDiagonalMask) {
+    ScopedEnvironmentVariable surface("THOR_EXPERIMENTAL_CUDNN_ATTENTION_SUPPORT_SURFACE", nullptr);
+    for (DataType dataType : {DataType::FP8_E4M3, DataType::FP8_E5M2}) {
+        Fp8AttentionProbeCase base;
+        base.name = "validated_surface";
+        base.dataType = dataType;
+
+        Fp8AttentionProbeCase alibiCase = base;
+        alibiCase.maskKind = AttentionMaskKind::CausalTopLeft;
+        CudnnAttentionDescriptor alibi = makeFp8ProbeDescriptor(alibiCase);
+        alibi.useAlibiMask = true;
+        EXPECT_NO_THROW(alibi.validateForward());
+
+        Fp8AttentionProbeCase bottomRightCase = base;
+        bottomRightCase.maskKind = AttentionMaskKind::CausalBottomRight;
+        bottomRightCase.keyValueLength = 32;
+        EXPECT_NO_THROW(makeFp8ProbeDescriptor(bottomRightCase).validateForward());
+
+        Fp8AttentionProbeCase slidingCase = base;
+        slidingCase.maskKind = AttentionMaskKind::SlidingWindowTopLeft;
+        CudnnAttentionDescriptor sliding = makeFp8ProbeDescriptor(slidingCase);
+        sliding.diagonalLeftBound = 4;
+        EXPECT_NO_THROW(sliding.validateForward());
+
+        Fp8AttentionProbeCase slidingBottomRightCase = base;
+        slidingBottomRightCase.maskKind = AttentionMaskKind::SlidingWindowBottomRight;
+        slidingBottomRightCase.keyValueLength = 32;
+        CudnnAttentionDescriptor slidingBottomRight = makeFp8ProbeDescriptor(slidingBottomRightCase);
+        slidingBottomRight.diagonalLeftBound = 4;
+        EXPECT_NO_THROW(slidingBottomRight.validateForward());
+    }
+}
+
 TEST(CudnnAttentionDescriptor, RejectsInvalidAdditiveBiasBroadcastShape) {
     CudnnAttentionDescriptor descriptor = makeDescriptor();
     descriptor.useBias = true;

@@ -1,8 +1,10 @@
 // The CUDA source emitter's shared utilities: literals, index types, chunk and packet helpers, broadcast offset math,
 // required-node walks, dtype checks, storage types, transpose word helpers, FP8 lane helpers, and the headers emitted
 // into kernels. The emitter's files are listed in CudaSourceEmitterInternal.h.
+#include "Utilities/Common/DeviceMathSource.h"
 #include "Utilities/Expression/CudaSourceEmitter.h"
 #include "Utilities/Expression/CudaSourceEmitterInternal.h"
+#include "Utilities/Expression/ExprTraversal.h"
 #include <optional>
 #include "Utilities/Expression/EquationCompiler.h"
 #include "Utilities/Expression/ExpressionDTypeResolution.h"
@@ -31,6 +33,17 @@ using DataType = ThorImplementation::DataType;
 namespace ThorImplementation {
 
 std::string emitScalarFpLiteral(double x) {
+    // Non-finite values have no literal spelling (the stream prints "inf" / "nan"), and a finite double past the
+    // float range would be an out-of-range float literal: both are written as their bit patterns through the device
+    // intrinsic __int_as_float, which NVRTC always has. That is not a constant expression, which is fine: the only
+    // static tables emitted (RoPE frequencies) are finite. Parenthesized so a caller's leading '-' or operator binds
+    // to the whole value.
+    if (std::isnan(x)) {
+        return "(__int_as_float(0x7fffffff))";
+    }
+    if (std::isinf(static_cast<float>(x))) {
+        return x > 0.0 ? "(__int_as_float(0x7f800000))" : "(-__int_as_float(0x7f800000))";
+    }
     auto formatFloating = [](double v, int precision) -> std::string {
         std::ostringstream oss;
         oss << std::setprecision(precision) << std::defaultfloat << v;
@@ -318,6 +331,47 @@ bool groupsSupportUInt32IndexMath(const std::vector<SpecializedBroadcastGroup>& 
         groups.begin(), groups.end(), [](const SpecializedBroadcastGroup& group) { return groupSupportsUInt32IndexMath(group); });
 }
 
+void emitKernelSignature(std::ostringstream& ss,
+                         const PhysicalExpression& expr,
+                         const std::vector<DataType>& input_dtypes,
+                         const std::vector<std::string>& output_types,
+                         const std::string& kernel_name,
+                         KernelPointerAliasing aliasing,
+                         const std::string& trailing_params) {
+    if (input_dtypes.size() != expr.inputs.size()) {
+        throw runtime_error("emitKernelSignature: one dtype per input slot is required.");
+    }
+    const char* pointer = aliasing == KernelPointerAliasing::Restrict ? "* __restrict__ " : "* ";
+    std::vector<std::string> params;
+    params.reserve(input_dtypes.size() + output_types.size() + 1);
+    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
+        const std::string type = scalarStorageType(input_dtypes[i]);
+        params.push_back(expr.inputs[i].kind == NamedInput::Kind::RuntimeScalarFp32 ? type + " in" + std::to_string(i)
+                                                                                    : "const " + type + pointer + "in" + std::to_string(i));
+    }
+    for (uint32_t i = 0; i < output_types.size(); ++i) {
+        params.push_back(output_types[i] + pointer + "out" + std::to_string(i));
+    }
+    if (!trailing_params.empty()) {
+        params.push_back(trailing_params);
+    }
+    ss << "extern \"C\" __global__\n";
+    ss << "void " << kernel_name << "(";
+    for (size_t i = 0; i < params.size(); ++i) {
+        ss << (i == 0 ? "" : ", ") << params[i];
+    }
+    ss << ") {\n";
+}
+
+std::vector<std::string> scalarStorageTypes(const std::vector<DataType>& dtypes) {
+    std::vector<std::string> types;
+    types.reserve(dtypes.size());
+    for (DataType dtype : dtypes) {
+        types.push_back(scalarStorageType(dtype));
+    }
+    return types;
+}
+
 bool CudaSourceEmitter::specializedBroadcastUsesUInt32IndexMath(const std::vector<SpecializedBroadcastGroup>& groups) {
     return groupsSupportUInt32IndexMath(groups);
 }
@@ -380,54 +434,27 @@ void emitSpecializedBroadcastOffsetMath(std::ostringstream& ss,
 }
 
 void collectRequiredNodes(const PhysicalExpression& expr, uint32_t node_idx, std::unordered_set<uint32_t>& required) {
-    if (!required.insert(node_idx).second) {
-        return;
-    }
-
-    const ExprNode& node = expr.nodes[node_idx];
-    if (Expression::isLeafOp(node.op)) {
-        return;
-    }
-
-    collectRequiredNodes(expr, node.lhs, required);
-    if (node.op == ExprOp::ROPE && node.rope_effective_sequence_length_node != UINT32_MAX) {
-        collectRequiredNodes(expr, node.rope_effective_sequence_length_node, required);
-    }
-    if (node.op == ExprOp::ROPE && node.rope_position_ids_node != UINT32_MAX) {
-        collectRequiredNodes(expr, node.rope_position_ids_node, required);
-    }
-    if ((Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) &&
-        node.op != ExprOp::RAGGED_VALUEWISE_EXTENT) {
-        collectRequiredNodes(expr, node.rhs, required);
-    }
-    if (Expression::isTernaryOp(node.op)) {
-        collectRequiredNodes(expr, node.aux, required);
-    }
+    visitReachable(
+        expr, node_idx, required, [](uint32_t) {}, DescendEverywhere{}, [](const ExprNode& consumer, LogicalDependencyKind kind, uint32_t) {
+            return isFusableOperandKind(kind) && !isRaggedMarkerPartition(consumer, kind);
+        });
 }
 
+// Leaves out what only a STRIDED_VIEW_BACKWARD's source or a RoPE's position ids reach: their emitters evaluate those in
+// their own index domain.
 void collectRequiredNodesExcludingIndexAwareChildren(const PhysicalExpression& expr,
                                                      uint32_t node_idx,
                                                      std::unordered_set<uint32_t>& required) {
-    if (!required.insert(node_idx).second) {
-        return;
-    }
-
-    const ExprNode& node = expr.nodes[node_idx];
-    if (Expression::isLeafOp(node.op) || node.op == ExprOp::STRIDED_VIEW_BACKWARD) {
-        return;
-    }
-
-    collectRequiredNodesExcludingIndexAwareChildren(expr, node.lhs, required);
-    if (node.op == ExprOp::ROPE && node.rope_effective_sequence_length_node != UINT32_MAX) {
-        collectRequiredNodesExcludingIndexAwareChildren(expr, node.rope_effective_sequence_length_node, required);
-    }
-    if ((Expression::isBinaryOp(node.op) || Expression::isTernaryOp(node.op)) &&
-        node.op != ExprOp::RAGGED_VALUEWISE_EXTENT) {
-        collectRequiredNodesExcludingIndexAwareChildren(expr, node.rhs, required);
-    }
-    if (Expression::isTernaryOp(node.op)) {
-        collectRequiredNodesExcludingIndexAwareChildren(expr, node.aux, required);
-    }
+    visitReachable(
+        expr,
+        node_idx,
+        required,
+        [](uint32_t) {},
+        [&](uint32_t idx) { return expr.nodes[idx].op != ExprOp::STRIDED_VIEW_BACKWARD; },
+        [](const ExprNode& consumer, LogicalDependencyKind kind, uint32_t) {
+            return isFusableOperandKind(kind) && !isRaggedMarkerPartition(consumer, kind) &&
+                   kind != LogicalDependencyKind::RopePositionIds;
+        });
 }
 
 std::vector<uint32_t> orderedRequiredNodesForGroup(const CompiledExecutionStage& stage,
@@ -856,51 +883,6 @@ static unsigned int stochasticRoundTargets(const PhysicalExpression& expr) {
     return targets;
 }
 
-static void emitDigammaHelperDefinition(std::ostringstream& ss) {
-    ss << R"(__device__ __forceinline__ float thor_digammaf(float x) {
-  constexpr float pi = 3.14159265358979323846264338327950288f;
-
-  if (isnan(x)) {
-    return x;
-  }
-  if (isinf(x)) {
-    return x > 0.0f ? x : nanf("");
-  }
-
-  float result = 0.0f;
-  if (x <= 0.0f) {
-    const float floored = floorf(x);
-    if (x == floored) {
-      return nanf("");
-    }
-    result -= pi / tanf(pi * x);
-    x = 1.0f - x;
-  }
-
-  while (x < 8.0f) {
-    result -= 1.0f / x;
-    x += 1.0f;
-  }
-
-  const float inv = 1.0f / x;
-  const float inv2 = inv * inv;
-  const float inv4 = inv2 * inv2;
-  const float inv6 = inv4 * inv2;
-  const float inv8 = inv4 * inv4;
-  const float inv10 = inv8 * inv2;
-
-  result += logf(x) - 0.5f * inv;
-  result -= inv2 * (1.0f / 12.0f);
-  result += inv4 * (1.0f / 120.0f);
-  result -= inv6 * (1.0f / 252.0f);
-  result += inv8 * (1.0f / 240.0f);
-  result -= inv10 * (1.0f / 132.0f);
-  return result;
-}
-
-)";
-}
-
 void emitCudaFp16Header(std::ostringstream& ss) {
     // Runtime JIT uses NVRTC's CUDA 13.3 bundled headers, passed via
     // --use-bundled-headers by EquationCompiler.  Use the public CUDA Math API
@@ -943,6 +925,15 @@ __device__ __forceinline__ __nv_fp8x2_e5m2 thor_fp8x2_e5m2_from_lanes(__nv_fp8_e
 }
 
 )";
+}
+
+// "thor/Math.h" (Utilities/Common/DeviceMath.h), for a source whose expression calls Thor's device math functions:
+// NORMCDF, SIGMOID and DIGAMMA. The packed-pair writers, which write their own headers, call it too.
+void emitDeviceMathIncludeIfUsed(const PhysicalExpression& expr, std::ostringstream& ss) {
+    if (expressionUsesOp(expr, ExprOp::NORMCDF) || expressionUsesOp(expr, ExprOp::SIGMOID) ||
+        expressionUsesOp(expr, ExprOp::DIGAMMA)) {
+        ss << thor::math::jitInclude();
+    }
 }
 
 void emitRequiredHeaders(const PhysicalExpression& expr, std::ostringstream& ss) {
@@ -1002,13 +993,10 @@ void emitRequiredHeaders(const PhysicalExpression& expr, std::ostringstream& ss)
             emitFp8E5M2SatfiniteHelpers(ss);
         }
     }
-    // CUDA 13.3 NVRTC bundled headers do not expose the legacy top-level
-    // <math_functions.h> header.  NVRTC/libdevice still provide the device
-    // math builtins used below (tgammaf, lgammaf, floorf, tanf, logf, nanf,
-    // isnan, isinf), so do not emit that legacy include for JIT sources.
-    if (expressionUsesOp(expr, ExprOp::DIGAMMA)) {
-        emitDigammaHelperDefinition(ss);
-    }
+    // CUDA 13.3 NVRTC bundled headers do not expose the legacy top-level <math_functions.h> header. NVRTC/libdevice
+    // still provide the device math builtins (tgammaf, lgammaf, floorf, tanf, logf, nanf, isnan, isinf), so do not
+    // emit that legacy include for JIT sources.
+    emitDeviceMathIncludeIfUsed(expr, ss);
     if (expressionUsesStochasticRound(expr)) {
         ss << stochasticRoundDeviceSource(stochasticRoundTargets(expr));
     }
@@ -1033,7 +1021,7 @@ std::vector<DataType> collectInputSlotDTypes(const PhysicalExpression& expr) {
     std::vector<uint8_t> seen(expr.numInputs(), 0);
 
     for (const ExprNode& node : expr.nodes) {
-        if (node.op != ExprOp::INPUT && node.op != ExprOp::RUNTIME_SCALAR && node.op != ExprOp::TENSOR_RUNTIME_SCALAR) {
+        if (!isInputOp(node.op)) {
             continue;
         }
 
@@ -1155,6 +1143,84 @@ std::string chunkScalarTypeForBytes(uint32_t bytes) {
         default:
             throw runtime_error("Unsupported wide flat chunk size: " + to_string(bytes));
     }
+}
+
+PacketAccesses buildFlatPacketAccesses(const PhysicalExpression& expr,
+                                       const std::vector<DataType>& input_dtypes,
+                                       const std::vector<DataType>& output_dtypes,
+                                       const std::unordered_set<uint32_t>& skipped_slots,
+                                       uint32_t packet_scalars) {
+    PacketAccesses accesses;
+    accesses.input_chunk_types.resize(input_dtypes.size());
+    accesses.output_chunk_types.resize(output_dtypes.size());
+    for (uint32_t i = 0; i < input_dtypes.size(); ++i) {
+        if (expr.inputs[i].kind != NamedInput::Kind::Tensor || skipped_slots.contains(i)) {
+            continue;
+        }
+        const uint32_t chunk_bytes = dataTypeStorageBytes(input_dtypes[i]) * packet_scalars;
+        accesses.input_chunk_types[i] = chunkScalarTypeForBytes(chunk_bytes);
+        accesses.inputs.push_back(PacketTensorAccess{.chunk_var = "in" + std::to_string(i) + "_chunk",
+                                                     .chunk_type = accesses.input_chunk_types[i],
+                                                     .scalar_type = scalarStorageType(input_dtypes[i]),
+                                                     .pointer_expr = "in" + std::to_string(i),
+                                                     .base_expr = "scalar_base"});
+        accesses.addresses.emplace_back("in" + std::to_string(i), chunk_bytes);
+    }
+    for (uint32_t i = 0; i < output_dtypes.size(); ++i) {
+        const uint32_t chunk_bytes = dataTypeStorageBytes(output_dtypes[i]) * packet_scalars;
+        accesses.output_chunk_types[i] = chunkScalarTypeForBytes(chunk_bytes);
+        accesses.outputs.push_back(PacketTensorAccess{.chunk_var = "out" + std::to_string(i) + "_chunk",
+                                                      .chunk_type = accesses.output_chunk_types[i],
+                                                      .scalar_type = scalarStorageType(output_dtypes[i]),
+                                                      .pointer_expr = "out" + std::to_string(i),
+                                                      .base_expr = "scalar_base"});
+        accesses.addresses.emplace_back("out" + std::to_string(i), chunk_bytes);
+    }
+    return accesses;
+}
+
+PacketAccesses buildBroadcastGroupPacketAccesses(std::ostringstream& ss,
+                                                 const SpecializedBroadcastGroup& group,
+                                                 const std::vector<DataType>& input_dtypes,
+                                                 const std::vector<DataType>& output_dtypes,
+                                                 uint32_t packet_scalars,
+                                                 const std::string& indent) {
+    PacketAccesses accesses;
+    accesses.input_chunk_types.resize(input_dtypes.size());
+    accesses.output_chunk_types.resize(output_dtypes.size());
+    for (size_t used_i = 0; used_i < group.used_input_slots.size(); ++used_i) {
+        const uint32_t input_slot = group.used_input_slots[used_i];
+        const DataType input_dtype = input_dtypes.at(input_slot);
+        const uint64_t inner_stride = specializedBroadcastInnermostInputStride(group, used_i);
+        if (group.used_input_load_kinds[used_i] == SpecializedInputLoadKind::NativeVector) {
+            if (inner_stride != 1ULL) {
+                throw runtime_error("native-vector broadcast packet input lost unit innermost stride.");
+            }
+            const uint32_t chunk_bytes = dataTypeStorageBytes(input_dtype) * packet_scalars;
+            const std::string slot = std::to_string(input_slot);
+            accesses.input_chunk_types[input_slot] = chunkScalarTypeForBytes(chunk_bytes);
+            accesses.inputs.push_back(PacketTensorAccess{.chunk_var = "in" + slot + "_packet",
+                                                         .chunk_type = accesses.input_chunk_types[input_slot],
+                                                         .scalar_type = scalarStorageType(input_dtype),
+                                                         .pointer_expr = "in" + slot,
+                                                         .base_expr = "in" + slot + "_offset_base"});
+            accesses.addresses.emplace_back("in" + slot + " + in" + slot + "_offset_base", chunk_bytes);
+        } else if (inner_stride == 0ULL) {
+            ss << indent << "const " << scalarStorageType(input_dtype) << " in" << input_slot << "_packet_scalar = in" << input_slot
+               << "[in" << input_slot << "_offset_base];\n";
+        }
+    }
+    for (uint32_t out_idx : group.output_indices) {
+        const uint32_t chunk_bytes = dataTypeStorageBytes(output_dtypes.at(out_idx)) * packet_scalars;
+        accesses.output_chunk_types[out_idx] = chunkScalarTypeForBytes(chunk_bytes);
+        accesses.outputs.push_back(PacketTensorAccess{.chunk_var = "out" + std::to_string(out_idx) + "_packet",
+                                                      .chunk_type = accesses.output_chunk_types[out_idx],
+                                                      .scalar_type = scalarStorageType(output_dtypes.at(out_idx)),
+                                                      .pointer_expr = "out" + std::to_string(out_idx),
+                                                      .base_expr = "scalar_base"});
+        accesses.addresses.emplace_back("out" + std::to_string(out_idx) + " + scalar_base", chunk_bytes);
+    }
+    return accesses;
 }
 
 }  // namespace ThorImplementation

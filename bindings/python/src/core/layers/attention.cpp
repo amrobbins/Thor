@@ -465,9 +465,10 @@ Supported features for FP16/BF16:
   cuDNN rejects ALiBi with a positive right bound.
 * Additive score bias via ``score_bias_input`` with logical API shape
   ``[1|num_heads, 1|Sq, 1|Skv]`` and dtype equal to ``compute_data_type``.  Forward
-  supports sequence broadcast.  Backward materializes sequence-broadcast bias to
-  dense score space before cuDNN backward, then reduces dBias back to the public
-  bias shape.  Ragged + additive-bias backward is rejected.
+  supports sequence broadcast.  A bias with ``Skv`` extent 1 is constant along
+  each softmax row, so it is dropped (it changes nothing; its gradient is zero).
+  Backward materializes a ``Sq``-broadcast bias to dense score space before cuDNN
+  backward, then reduces dBias back to the public bias shape.  Ragged + additive-bias backward is rejected.
 * Output-projection epilogues support the primary projected output plus named
   auxiliary tensors. Auxiliary tensors must already match the public Attention
   output shape, storage dtype, and placement; Thor does not insert conversions.

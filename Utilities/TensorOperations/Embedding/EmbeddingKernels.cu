@@ -64,6 +64,11 @@ struct PreparedEmbeddingForward {
     DataType weights_dtype = DataType::FP32;
     EmbeddingForwardEpilogue epilogue;
     std::optional<RaggedRuntimeExtent> ragged_runtime_extent;
+    // The kernel's name for diagnostics (describePreparedEmbeddingForward), and, for a generated row-packets kernel,
+    // the packet both the table and the output must be aligned to (checked at each launch).
+    std::string path;
+    uint32_t packet_bytes = 0;
+    uint32_t lanes_log2 = 0;
 };
 
 namespace {
@@ -321,13 +326,92 @@ std::string generatedEmbeddingValueIncludes(DataType dtype) {
 }
 
 std::string generatedEmbeddingExtraArgs(const EmbeddingForwardEpilogue& epilogue, DataType valueDtype) {
+    (void)valueDtype;
     std::ostringstream src;
     for (size_t i = 0; i < epilogue.extra_input_dtypes.size(); ++i) {
-        if (epilogue.extra_input_dtypes[i] != valueDtype) {
-            throw std::runtime_error("EmbeddingLookup epilogue tensor inputs must match the embedding output dtype in this backend slice.");
-        }
-        src << ",\n    const " << generatedEmbeddingValueTypeName(valueDtype) << "* __restrict__ arg" << i;
+        src << ",\n    const " << generatedEmbeddingValueTypeName(epilogue.extra_input_dtypes[i]) << "* __restrict__ arg" << i;
     }
+    return src.str();
+}
+
+// Operand element for output element `linear`, an operand broadcast to the output numpy-style (right-aligned; an axis
+// of size 1 repeats). The dims are constants of the generated source, so the divisions fold.
+std::string embeddingBroadcastIndexExpression(const std::vector<uint64_t>& outputDims,
+                                              std::vector<uint64_t> operandDims,
+                                              const std::string& what,
+                                              const std::string& linear = "linear") {
+    while (operandDims.size() > outputDims.size() && operandDims.front() == 1) {
+        operandDims.erase(operandDims.begin());
+    }
+    if (operandDims.size() > outputDims.size()) {
+        throw std::invalid_argument("Embedding epilogue " + what + " has more axes than the output.");
+    }
+    const size_t rank = outputDims.size();
+    std::vector<uint64_t> aligned(rank, 1);
+    std::copy(operandDims.begin(), operandDims.end(), aligned.begin() + static_cast<std::ptrdiff_t>(rank - operandDims.size()));
+    for (size_t k = 0; k < rank; ++k) {
+        if (aligned[k] != outputDims[k] && aligned[k] != 1) {
+            throw std::invalid_argument("Embedding epilogue " + what + " does not broadcast to the output dimensions.");
+        }
+    }
+    if (aligned == outputDims) {
+        return "(" + linear + ")";
+    }
+    // Repeated along leading axes only: the operand is the output's trailing block.
+    size_t first_kept = rank;
+    while (first_kept > 0 && aligned[first_kept - 1] == outputDims[first_kept - 1]) {
+        --first_kept;
+    }
+    if (std::all_of(aligned.begin(), aligned.begin() + static_cast<std::ptrdiff_t>(first_kept), [](uint64_t d) { return d == 1; })) {
+        uint64_t block = 1;
+        for (size_t k = first_kept; k < rank; ++k) {
+            block *= outputDims[k];
+        }
+        return block == 1 ? std::string("0ull") : "(" + linear + " % " + std::to_string(block) + "ull)";
+    }
+    std::ostringstream index;
+    index << "(0ull";
+    uint64_t output_stride = 1;
+    uint64_t operand_stride = 1;
+    for (size_t k = rank; k-- > 0;) {
+        if (aligned[k] != 1) {
+            index << " + ((" << linear << " / " << output_stride << "ull) % " << outputDims[k] << "ull) * " << operand_stride << "ull";
+            operand_stride *= aligned[k];
+        }
+        output_stride *= outputDims[k];
+    }
+    index << ")";
+    return index.str();
+}
+
+// Each extra input's THOR_EMBEDDING_ARG<i>_INDEX for this output (prepareEmbeddingForwardImpl).
+std::string embeddingArgumentIndexDefinitions(const EmbeddingForwardEpilogue& epilogue, const std::vector<uint64_t>& outputDims) {
+    std::ostringstream src;
+    for (size_t i = 0; i < epilogue.extra_input_dtypes.size(); ++i) {
+        const std::vector<uint64_t>& dims = i < epilogue.extra_input_dims.size() && !epilogue.extra_input_dims[i].empty()
+                                                ? epilogue.extra_input_dims[i]
+                                                : outputDims;
+        src << "#define THOR_EMBEDDING_ARG" << i << "_INDEX "
+            << embeddingBroadcastIndexExpression(outputDims, dims, "input " + std::to_string(i)) << "\n";
+    }
+    return src.str();
+}
+
+// The include for each value dtype the kernel names, and the epilogue's argument index definitions.
+std::string generatedEmbeddingPrologue(DataType valueDtype, const EmbeddingForwardEpilogue& epilogue) {
+    std::ostringstream src;
+    std::vector<DataType> dtypes = {valueDtype};
+    for (DataType dtype : epilogue.extra_input_dtypes) {
+        if (std::find(dtypes.begin(), dtypes.end(), dtype) == dtypes.end()) {
+            dtypes.push_back(dtype);
+        }
+    }
+    for (DataType dtype : dtypes) {
+        src << generatedEmbeddingValueIncludes(dtype);
+    }
+    src << epilogue.argument_index_definitions;
+    // The lookup's token for output token `token`: itself unless the output repeats the lookup (prepare defines it).
+    src << "#ifndef THOR_EMBEDDING_LOOKUP_TOKEN\n#define THOR_EMBEDDING_LOOKUP_TOKEN (token)\n#endif\n";
     return src.str();
 }
 
@@ -376,7 +460,7 @@ std::string generatedEmbeddingExactCommonPrefix(DataType indexDtype,
                                                 const std::optional<RaggedRuntimeExtent>& runtimeExtent,
                                                 const EmbeddingForwardEpilogue& epilogue) {
     std::ostringstream src;
-    src << generatedEmbeddingValueIncludes(valueDtype);
+    src << generatedEmbeddingPrologue(valueDtype, epilogue);
     src << R"cuda(
 extern "C" __global__ void embedding_lookup(
     const )cuda"
@@ -431,7 +515,7 @@ std::string generatedEmbeddingExactUncheckedNoPaddingSource(DataType indexDtype,
     if (!epilogue.enabled()) {
         src << R"cuda(
     for (unsigned long long token = globalWarp; token < NUM_INDICES; token += totalWarps) {
-        const unsigned long long row = static_cast<unsigned long long>(indices[token]);
+        const unsigned long long row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
         const ValueT* __restrict__ rowBase = weights + row * EMBEDDING_DIM;
         ValueT* __restrict__ outBase = output + token * EMBEDDING_DIM;
 
@@ -448,7 +532,7 @@ std::string generatedEmbeddingExactUncheckedNoPaddingSource(DataType indexDtype,
     } else {
         src << R"cuda(
     for (unsigned long long token = globalWarp; token < NUM_INDICES; token += totalWarps) {
-        const unsigned long long row = static_cast<unsigned long long>(indices[token]);
+        const unsigned long long row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
         const ValueT* __restrict__ rowBase = weights + row * EMBEDDING_DIM;
         ValueT* __restrict__ outBase = output + token * EMBEDDING_DIM;
 
@@ -460,7 +544,7 @@ std::string generatedEmbeddingExactUncheckedNoPaddingSource(DataType indexDtype,
             #pragma unroll
             for (unsigned int i = 0; i < ELEMENTS_PER_LANE; ++i) {
                 const unsigned long long linear = linearBase + i;
-                ValueT v = tmp.value[i];
+                const float v = static_cast<float>(tmp.value[i]);
                 out.value[i] = static_cast<ValueT>()cuda"
             << generatedEmbeddingEpilogueValue(epilogue) << R"cuda();
             }
@@ -500,7 +584,7 @@ std::string generatedEmbeddingExactPaddingSource(DataType indexDtype,
     if (!epilogue.enabled()) {
         src << R"cuda(
     for (unsigned long long token = globalWarp; token < NUM_INDICES; token += totalWarps) {
-        const unsigned long long row = static_cast<unsigned long long>(indices[token]);
+        const unsigned long long row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
         ValueT* __restrict__ outBase = output + token * EMBEDDING_DIM;
 
         if (row == PADDING_INDEX || row >= VOCABULARY_SIZE) {
@@ -526,7 +610,7 @@ std::string generatedEmbeddingExactPaddingSource(DataType indexDtype,
     } else {
         src << R"cuda(
     for (unsigned long long token = globalWarp; token < NUM_INDICES; token += totalWarps) {
-        const unsigned long long row = static_cast<unsigned long long>(indices[token]);
+        const unsigned long long row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
         const bool zeroRow = (row == PADDING_INDEX || row >= VOCABULARY_SIZE);
         ValueT* __restrict__ outBase = output + token * EMBEDDING_DIM;
 
@@ -537,7 +621,7 @@ std::string generatedEmbeddingExactPaddingSource(DataType indexDtype,
             #pragma unroll
             for (unsigned int i = 0; i < ELEMENTS_PER_LANE; ++i) {
                 const unsigned long long linear = linearBase + i;
-                ValueT v = zeroRow ? ValueT{} : weights[row * EMBEDDING_DIM + laneBase + i];
+                const float v = zeroRow ? 0.0f : static_cast<float>(weights[row * EMBEDDING_DIM + laneBase + i]);
                 out.value[i] = static_cast<ValueT>()cuda"
             << generatedEmbeddingEpilogueValue(epilogue) << R"cuda();
             }
@@ -618,7 +702,7 @@ std::string generatedEmbeddingTinyCommonPrefix(DataType indexDtype,
     }
 
     std::ostringstream src;
-    src << generatedEmbeddingValueIncludes(valueDtype);
+    src << generatedEmbeddingPrologue(valueDtype, epilogue);
     src << R"cuda(
 extern "C" __global__ void embedding_lookup(
     const )cuda"
@@ -686,7 +770,7 @@ std::string generatedEmbeddingTinyUncheckedNoPaddingSource(
     for (unsigned long long token = globalGroup; token < NUM_INDICES; token += totalGroups) {
         unsigned long long row = 0ull;
         if (logicalLane == 0u) {
-            row = static_cast<unsigned long long>(indices[token]);
+            row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
         }
         row = __shfl_sync(groupMask, row, groupInWarp * GROUP_SIZE);
 
@@ -710,7 +794,7 @@ std::string generatedEmbeddingTinyUncheckedNoPaddingSource(
     for (unsigned long long token = globalGroup; token < NUM_INDICES; token += totalGroups) {
         unsigned long long row = 0ull;
         if (logicalLane == 0u) {
-            row = static_cast<unsigned long long>(indices[token]);
+            row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
         }
         row = __shfl_sync(groupMask, row, groupInWarp * GROUP_SIZE);
 
@@ -722,7 +806,7 @@ std::string generatedEmbeddingTinyUncheckedNoPaddingSource(
             #pragma unroll
             for (unsigned int i = 0; i < ELEMENTS_PER_LANE; ++i) {
                 const unsigned long long linear = linearBase + i;
-                ValueT v = tmp.value[i];
+                const float v = static_cast<float>(tmp.value[i]);
                 out.value[i] = static_cast<ValueT>()cuda"
             << generatedEmbeddingEpilogueValue(epilogue) << R"cuda();
             }
@@ -732,7 +816,7 @@ std::string generatedEmbeddingTinyUncheckedNoPaddingSource(
                 const unsigned long long dim = laneBase + i;
                 if (dim < EMBEDDING_DIM) {
                     const unsigned long long linear = token * EMBEDDING_DIM + dim;
-                    ValueT v = weights[row * EMBEDDING_DIM + dim];
+                    const float v = static_cast<float>(weights[row * EMBEDDING_DIM + dim]);
                     output[linear] = static_cast<ValueT>()cuda"
             << generatedEmbeddingEpilogueValue(epilogue) << R"cuda();
                 }
@@ -773,7 +857,7 @@ std::string generatedEmbeddingTinyPaddingSource(DataType indexDtype,
     for (unsigned long long token = globalGroup; token < NUM_INDICES; token += totalGroups) {
         unsigned long long row = 0ull;
         if (logicalLane == 0u) {
-            row = static_cast<unsigned long long>(indices[token]);
+            row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
         }
         row = __shfl_sync(groupMask, row, groupInWarp * GROUP_SIZE);
 
@@ -810,7 +894,7 @@ std::string generatedEmbeddingTinyPaddingSource(DataType indexDtype,
     for (unsigned long long token = globalGroup; token < NUM_INDICES; token += totalGroups) {
         unsigned long long row = 0ull;
         if (logicalLane == 0u) {
-            row = static_cast<unsigned long long>(indices[token]);
+            row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
         }
         row = __shfl_sync(groupMask, row, groupInWarp * GROUP_SIZE);
 
@@ -823,7 +907,7 @@ std::string generatedEmbeddingTinyPaddingSource(DataType indexDtype,
             #pragma unroll
             for (unsigned int i = 0; i < ELEMENTS_PER_LANE; ++i) {
                 const unsigned long long linear = linearBase + i;
-                ValueT v = zeroRow ? ValueT{} : weights[row * EMBEDDING_DIM + laneBase + i];
+                const float v = zeroRow ? 0.0f : static_cast<float>(weights[row * EMBEDDING_DIM + laneBase + i]);
                 out.value[i] = static_cast<ValueT>()cuda"
             << generatedEmbeddingEpilogueValue(epilogue) << R"cuda();
             }
@@ -833,7 +917,7 @@ std::string generatedEmbeddingTinyPaddingSource(DataType indexDtype,
                 const unsigned long long dim = laneBase + i;
                 if (dim < EMBEDDING_DIM) {
                     const unsigned long long linear = token * EMBEDDING_DIM + dim;
-                    ValueT v = zeroRow ? ValueT{} : weights[row * EMBEDDING_DIM + dim];
+                    const float v = zeroRow ? 0.0f : static_cast<float>(weights[row * EMBEDDING_DIM + dim]);
                     outBase[dim] = static_cast<ValueT>()cuda"
             << generatedEmbeddingEpilogueValue(epilogue) << R"cuda();
                 }
@@ -931,34 +1015,17 @@ void insertGeneratedEmbeddingKernel(const std::string& key, const std::shared_pt
     generated_embedding_kernel_cache[key] = compiled;
 }
 
-std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingExactKernel(DataType indexDtype,
-                                                                               DataType valueDtype,
-                                                                               uint32_t elementsPerLane,
-                                                                               bool hasPaddingIndex,
-                                                                               uint64_t numIndices,
-                                                                               uint64_t vocabularySize,
-                                                                               uint64_t embeddingDim,
-                                                                               uint64_t paddingIndex,
-                                                                               int deviceNum,
-                                                                               const std::optional<RaggedRuntimeExtent>& runtimeExtent,
-                                                                               const EmbeddingForwardEpilogue& epilogue) {
+// One generated lookup kernel, compiled once per (source, device): the source holds every shape and dtype it uses.
+std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingKernel(const std::string& source,
+                                                                          const char* family,
+                                                                          int deviceNum,
+                                                                          const std::optional<RaggedRuntimeExtent>& runtimeExtent,
+                                                                          const EmbeddingForwardEpilogue& epilogue) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, deviceNum));
 
-    const std::string source = generatedEmbeddingExactSource(
-        indexDtype,
-        valueDtype,
-        elementsPerLane,
-        hasPaddingIndex,
-        numIndices,
-        vocabularySize,
-        embeddingDim,
-        paddingIndex,
-        runtimeExtent,
-        epilogue);
-
     std::ostringstream key;
-    key << "embedding_lookup_generated_exact:v6\n";
+    key << "embedding_lookup_generated_" << family << ":v7\n";
     key << "sm=" << prop.major << prop.minor << "\n";
     key << "device=" << deviceNum << "\n";
     key << source;
@@ -991,6 +1058,30 @@ std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingExactKernel(D
     return compiled;
 }
 
+std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingExactKernel(DataType indexDtype,
+                                                                               DataType valueDtype,
+                                                                               uint32_t elementsPerLane,
+                                                                               bool hasPaddingIndex,
+                                                                               uint64_t numIndices,
+                                                                               uint64_t vocabularySize,
+                                                                               uint64_t embeddingDim,
+                                                                               uint64_t paddingIndex,
+                                                                               int deviceNum,
+                                                                               const std::optional<RaggedRuntimeExtent>& runtimeExtent,
+                                                                               const EmbeddingForwardEpilogue& epilogue) {
+    const std::string source = generatedEmbeddingExactSource(indexDtype,
+                                                             valueDtype,
+                                                             elementsPerLane,
+                                                             hasPaddingIndex,
+                                                             numIndices,
+                                                             vocabularySize,
+                                                             embeddingDim,
+                                                             paddingIndex,
+                                                             runtimeExtent,
+                                                             epilogue);
+    return compileGeneratedEmbeddingKernel(source, "exact", deviceNum, runtimeExtent, epilogue);
+}
+
 std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingTinyKernel(DataType indexDtype,
                                                                               DataType valueDtype,
                                                                               bool hasPaddingIndex,
@@ -1001,52 +1092,151 @@ std::shared_ptr<GeneratedEmbeddingKernel> compileGeneratedEmbeddingTinyKernel(Da
                                                                               int deviceNum,
                                                                               const std::optional<RaggedRuntimeExtent>& runtimeExtent,
                                                                               const EmbeddingForwardEpilogue& epilogue) {
-    cudaDeviceProp prop{};
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, deviceNum));
-
     const std::string source = generatedEmbeddingTinySource(
-        indexDtype,
-        valueDtype,
-        hasPaddingIndex,
-        numIndices,
-        vocabularySize,
-        embeddingDim,
-        paddingIndex,
-        runtimeExtent,
-        epilogue);
+        indexDtype, valueDtype, hasPaddingIndex, numIndices, vocabularySize, embeddingDim, paddingIndex, runtimeExtent, epilogue);
+    return compileGeneratedEmbeddingKernel(source, "tiny", deviceNum, runtimeExtent, epilogue);
+}
 
-    std::ostringstream key;
-    key << "embedding_lookup_generated_tiny:v4\n";
-    key << "sm=" << prop.major << prop.minor << "\n";
-    key << "device=" << deviceNum << "\n";
-    key << source;
+// A lookup with an epilogue on a row whose width is not a whole number of warp chunks (over 32 elements: 48, 100, 300,
+// 1000, ...): the row-packets copy (copyEmbeddingRowPackets) generated with the epilogue. A token gets 1 << LANES_LOG2
+// lanes; lane l takes packets l, l + lanes, ... of the row, each PACKET_BYTES (the largest power of two up to 16 that
+// divides the row's bytes and both base addresses), and applies the epilogue to its elements in registers. A row at
+// or past the vocabulary, or the padding row, reads as zeros. Output tokens map to the lookup's through
+// THOR_EMBEDDING_LOOKUP_TOKEN.
+std::string generatedEmbeddingRowPacketsEpilogueSource(DataType indexDtype,
+                                                       DataType valueDtype,
+                                                       bool hasPaddingIndex,
+                                                       uint64_t numTokens,
+                                                       uint64_t vocabularySize,
+                                                       uint64_t embeddingDim,
+                                                       uint64_t paddingIndex,
+                                                       uint32_t packetBytes,
+                                                       uint32_t lanesLog2,
+                                                       const std::optional<RaggedRuntimeExtent>& runtimeExtent,
+                                                       const EmbeddingForwardEpilogue& epilogue) {
+    std::ostringstream src;
+    src << generatedEmbeddingPrologue(valueDtype, epilogue);
+    src << R"cuda(
+extern "C" __global__ void embedding_lookup(
+    const )cuda"
+        << generatedEmbeddingIndexTypeName(indexDtype) << R"cuda(* __restrict__ indices,
+    const )cuda"
+        << generatedEmbeddingValueTypeName(valueDtype) << R"cuda(* __restrict__ weights,
+    )cuda"
+        << generatedEmbeddingValueTypeName(valueDtype) << R"cuda(* __restrict__ output)cuda"
+        << generatedEmbeddingActiveExtentArg(runtimeExtent) << generatedEmbeddingExtraArgs(epilogue, valueDtype) << R"cuda() {
+    using ValueT = )cuda"
+        << generatedEmbeddingValueTypeName(valueDtype) << R"cuda(;
+    constexpr unsigned int THREADS_PER_BLOCK = 256u;
+    constexpr unsigned int PACKET_BYTES = )cuda"
+        << packetBytes << R"cuda(u;
+    constexpr unsigned int PACKET_ELEMENTS = PACKET_BYTES / sizeof(ValueT);
+    constexpr unsigned int LANES_LOG2 = )cuda"
+        << lanesLog2 << R"cuda(u;
+    constexpr unsigned long long EMBEDDING_DIM = )cuda"
+        << embeddingDim << R"cuda(ull;
+    constexpr unsigned long long PACKETS_PER_ROW = EMBEDDING_DIM / PACKET_ELEMENTS;
+    constexpr unsigned long long VOCABULARY_SIZE = )cuda"
+        << vocabularySize << R"cuda(ull;
+    constexpr unsigned long long PADDING_INDEX = )cuda"
+        << paddingIndex << R"cuda(ull;
+    (void)PADDING_INDEX;
+)cuda"
+        << generatedEmbeddingNumIndicesDeclaration(numTokens, runtimeExtent) << R"cuda(
+    struct alignas(PACKET_BYTES) Packet {
+        ValueT value[PACKET_ELEMENTS];
+    };
 
-    const std::string cacheKey = key.str();
-    if (auto hit = lookupGeneratedEmbeddingKernel(cacheKey)) {
-        return hit;
+    const unsigned long long thread = static_cast<unsigned long long>(blockIdx.x) * THREADS_PER_BLOCK + threadIdx.x;
+    const unsigned long long lanes = 1ull << LANES_LOG2;
+    const unsigned long long lane = thread & (lanes - 1ull);
+    const unsigned long long tokenStride = (static_cast<unsigned long long>(gridDim.x) * THREADS_PER_BLOCK) >> LANES_LOG2;
+    for (unsigned long long token = thread >> LANES_LOG2; token < NUM_INDICES; token += tokenStride) {
+        const unsigned long long row = static_cast<unsigned long long>(indices[THOR_EMBEDDING_LOOKUP_TOKEN]);
+)cuda";
+    src << (hasPaddingIndex ? "        const bool zeroRow = row >= VOCABULARY_SIZE || row == PADDING_INDEX;\n"
+                            : "        const bool zeroRow = row >= VOCABULARY_SIZE;\n");
+    src << R"cuda(        const Packet* __restrict__ rowBase = reinterpret_cast<const Packet*>(weights + (zeroRow ? 0ull : row) * EMBEDDING_DIM);
+        Packet* __restrict__ outBase = reinterpret_cast<Packet*>(output + token * EMBEDDING_DIM);
+        for (unsigned long long packet = lane; packet < PACKETS_PER_ROW; packet += lanes) {
+            const Packet tmp = zeroRow ? Packet{} : rowBase[packet];
+            Packet out;
+            #pragma unroll
+            for (unsigned int i = 0; i < PACKET_ELEMENTS; ++i) {
+                const unsigned long long linear = token * EMBEDDING_DIM + packet * PACKET_ELEMENTS + i;
+                const float v = static_cast<float>(tmp.value[i]);
+                out.value[i] = static_cast<ValueT>()cuda"
+        << generatedEmbeddingEpilogueValue(epilogue) << R"cuda();
+            }
+            outBase[packet] = out;
+        }
     }
+}
+)cuda";
+    return src.str();
+}
 
-    ScopedGpu scopedGpu(deviceNum);
-    ensureCudaContextCurrentForGeneratedEmbedding(deviceNum);
-
-    std::vector<char> cubin = compileGeneratedEmbeddingSourceToCubin(
-        source,
-        "embedding_lookup",
-        deviceNum,
-        static_cast<uint32_t>(3 + (runtimeExtent.has_value() ? 1 : 0) + epilogue.extra_input_dtypes.size()));
-
-    auto compiled = std::make_shared<GeneratedEmbeddingKernel>();
-    compiled->cache_key = cacheKey;
-    compiled->device_num = deviceNum;
-    {
-        // Lazy loading allocates at cuModuleGetFunction, so the census measures both.
-        ThorImplementation::ScopedGpuModuleLoadMeasurement moduleLoadMeasurement;
-        compiled->module = LoadedCudaModule::load(cubin, deviceNum);
-        compiled->kernel = compiled->module.function("embedding_lookup");
+// A lookup with an epilogue that the row-shaped kernels do not cover: a row width that is not a whole number of warp
+// chunks (over 32), or an output larger than the lookup (an epilogue input with an axis the lookup repeats along). One
+// thread per output element: the lookup element is the output element broadcast back (THOR_EMBEDDING_LOOKUP_INDEX).
+std::string generatedEmbeddingElementwiseEpilogueSource(DataType indexDtype,
+                                                        DataType valueDtype,
+                                                        bool hasPaddingIndex,
+                                                        uint64_t vocabularySize,
+                                                        uint64_t embeddingDim,
+                                                        uint64_t paddingIndex,
+                                                        const std::vector<uint64_t>& lookupDims,
+                                                        const std::vector<uint64_t>& outputDims,
+                                                        const EmbeddingForwardEpilogue& epilogue) {
+    uint64_t outputElements = 1;
+    for (uint64_t d : outputDims) {
+        outputElements *= d;
     }
-
-    insertGeneratedEmbeddingKernel(cacheKey, compiled);
-    return compiled;
+    std::ostringstream src;
+    src << generatedEmbeddingPrologue(valueDtype, epilogue);
+    src << "#define THOR_EMBEDDING_LOOKUP_INDEX " << embeddingBroadcastIndexExpression(outputDims, lookupDims, "lookup") << "\n";
+    src << R"cuda(
+extern "C" __global__ void embedding_lookup(
+    const )cuda"
+        << generatedEmbeddingIndexTypeName(indexDtype) << R"cuda(* __restrict__ indices,
+    const )cuda"
+        << generatedEmbeddingValueTypeName(valueDtype) << R"cuda(* __restrict__ weights,
+    )cuda"
+        << generatedEmbeddingValueTypeName(valueDtype) << R"cuda(* __restrict__ output)cuda"
+        << generatedEmbeddingExtraArgs(epilogue, valueDtype) << R"cuda() {
+    using ValueT = )cuda"
+        << generatedEmbeddingValueTypeName(valueDtype) << R"cuda(;
+    constexpr unsigned long long EMBEDDING_DIM = )cuda"
+        << embeddingDim << R"cuda(ull;
+    constexpr unsigned long long VOCABULARY_SIZE = )cuda"
+        << vocabularySize << R"cuda(ull;
+    constexpr unsigned long long PADDING_INDEX = )cuda"
+        << paddingIndex << R"cuda(ull;
+    constexpr unsigned long long OUTPUT_ELEMENTS = )cuda"
+        << outputElements << R"cuda(ull;
+    (void)VOCABULARY_SIZE;
+    (void)PADDING_INDEX;
+    const unsigned long long stride = static_cast<unsigned long long>(gridDim.x) * blockDim.x;
+    for (unsigned long long linear = static_cast<unsigned long long>(blockIdx.x) * blockDim.x + threadIdx.x; linear < OUTPUT_ELEMENTS;
+         linear += stride) {
+        const unsigned long long element = THOR_EMBEDDING_LOOKUP_INDEX;
+        const unsigned long long token = element / EMBEDDING_DIM;
+        const unsigned long long row = static_cast<unsigned long long>(indices[token]);
+        const unsigned long long dim = element - token * EMBEDDING_DIM;
+)cuda";
+    if (hasPaddingIndex) {
+        src << R"cuda(        const bool zeroRow = row == PADDING_INDEX || row >= VOCABULARY_SIZE;
+        const float v = zeroRow ? 0.0f : static_cast<float>(weights[row * EMBEDDING_DIM + dim]);
+)cuda";
+    } else {
+        src << R"cuda(        const float v = static_cast<float>(weights[row * EMBEDDING_DIM + dim]);
+)cuda";
+    }
+    src << "        output[linear] = static_cast<ValueT>(" << generatedEmbeddingEpilogueValue(epilogue) << R"cuda();
+    }
+}
+)cuda";
+    return src.str();
 }
 
 void launchPreparedGeneratedEmbeddingForward(const PreparedEmbeddingForward& prepared,
@@ -1064,6 +1254,10 @@ void launchPreparedGeneratedEmbeddingForward(const PreparedEmbeddingForward& pre
     void* indicesPtr = const_cast<void*>(indices.getMemPtr<void>());
     void* weightsPtr = const_cast<void*>(weights.getMemPtr<void>());
     void* outputPtr = output.getMemPtr<void>();
+    if (prepared.packet_bytes != 0 && ((reinterpret_cast<uintptr_t>(weightsPtr) | reinterpret_cast<uintptr_t>(outputPtr)) %
+                                       prepared.packet_bytes) != 0) {
+        throw std::runtime_error("EmbeddingLookup row-packets kernel launched on tensors not aligned to its packets.");
+    }
     void* activeValueCountPtr = nullptr;
     std::array<void*, 16> epiloguePtrs{};
     std::array<void*, 20> kernelArgs{};
@@ -1255,7 +1449,10 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardTinyTyped(const
     prepared->padding_index = paddingIndex.value_or(0);
     prepared->has_padding_index = HasPaddingIndex;
     prepared->elements_per_lane = 0;
-    prepared->grid_blocks = gridForTinyEmbedding(numIndices, groupSize);
+    prepared->path = "tiny_g" + std::to_string(groupSize) + (epilogue.enabled() ? "_epilogue" : "");
+    // Output tokens: the lookup's, or more where an epilogue input repeats the lookup (THOR_EMBEDDING_LOOKUP_TOKEN).
+    const uint64_t numTokens = output.getTotalNumElements() / embeddingDim;
+    prepared->grid_blocks = gridForTinyEmbedding(numTokens, groupSize);
     prepared->device_num = output.getPlacement().getDeviceNum();
     prepared->index_dtype = indices.getDataType();
     prepared->weights_dtype = weights.getDataType();
@@ -1266,7 +1463,7 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardTinyTyped(const
         prepared->generated_kernel = compileGeneratedEmbeddingTinyKernel(indices.getDataType(),
                                                                          weights.getDataType(),
                                                                          HasPaddingIndex,
-                                                                         numIndices,
+                                                                         numTokens,
                                                                          vocabularySize,
                                                                          embeddingDim,
                                                                          prepared->padding_index,
@@ -1305,7 +1502,9 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardWarpExactTyped(
     prepared->padding_index = paddingIndex.value_or(0);
     prepared->has_padding_index = HasPaddingIndex;
     prepared->elements_per_lane = ElementsPerLane;
-    prepared->grid_blocks = gridForWarps(numIndices);
+    prepared->path = "exact_e" + std::to_string(ElementsPerLane) + (epilogue.enabled() ? "_epilogue" : "");
+    const uint64_t numTokens = output.getTotalNumElements() / embeddingDim;
+    prepared->grid_blocks = gridForWarps(numTokens);
     prepared->device_num = output.getPlacement().getDeviceNum();
     prepared->index_dtype = indices.getDataType();
     prepared->weights_dtype = weights.getDataType();
@@ -1317,7 +1516,7 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardWarpExactTyped(
                                                                           weights.getDataType(),
                                                                           ElementsPerLane,
                                                                           HasPaddingIndex,
-                                                                          numIndices,
+                                                                          numTokens,
                                                                           vocabularySize,
                                                                           embeddingDim,
                                                                           prepared->padding_index,
@@ -1358,6 +1557,7 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardRowPacketsTyped
     prepared->index_dtype = indices.getDataType();
     prepared->weights_dtype = weights.getDataType();
     prepared->ragged_runtime_extent = runtimeExtent;
+    prepared->path = "row_packets";
     return prepared;
 }
 
@@ -1374,6 +1574,103 @@ uint32_t selectExactElementsPerLane(uint64_t embeddingDim, uint32_t maxElementsP
 }
 
 template <typename IndexT, typename ValueT, bool HasPaddingIndex>
+std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardRowPacketsEpilogueTyped(
+    const Tensor& indices,
+    const Tensor& weights,
+    const Tensor& output,
+    std::optional<uint64_t> paddingIndex,
+    const std::optional<RaggedRuntimeExtent>& runtimeExtent,
+    const EmbeddingForwardEpilogue& epilogue) {
+    static_assert(!std::is_signed_v<IndexT>, "Embedding indices are unsigned-only.");
+    const std::vector<uint64_t> weightDims = weights.getDimensions();
+    const uint64_t embeddingDim = weightDims[1];
+    const uint64_t numTokens = output.getTotalNumElements() / embeddingDim;
+
+    auto prepared = std::make_shared<PreparedEmbeddingForward>();
+    prepared->launch = &launchPreparedGeneratedEmbeddingForward;
+    prepared->num_indices = indices.getTotalNumElements();
+    prepared->vocabulary_size = weightDims[0];
+    prepared->embedding_dim = embeddingDim;
+    prepared->padding_index = paddingIndex.value_or(0);
+    prepared->has_padding_index = HasPaddingIndex;
+    prepared->packet_bytes = embeddingRowPacketBytes(embeddingDim * sizeof(ValueT), weights.getMemPtr(), output.getMemPtr());
+    prepared->elements_per_lane = prepared->packet_bytes / static_cast<uint32_t>(sizeof(ValueT));
+    prepared->lanes_log2 = embeddingRowLanesLog2(embeddingDim / prepared->elements_per_lane);
+    prepared->grid_blocks = gridForRowPackets(numTokens, prepared->lanes_log2);
+    prepared->device_num = output.getPlacement().getDeviceNum();
+    prepared->index_dtype = indices.getDataType();
+    prepared->weights_dtype = weights.getDataType();
+    prepared->epilogue = epilogue;
+    prepared->ragged_runtime_extent = runtimeExtent;
+    prepared->path = "row_packets_epilogue_p" + std::to_string(prepared->packet_bytes);
+
+    if (prepared->num_indices != 0) {
+        const std::string source = generatedEmbeddingRowPacketsEpilogueSource(indices.getDataType(),
+                                                                              weights.getDataType(),
+                                                                              HasPaddingIndex,
+                                                                              numTokens,
+                                                                              weightDims[0],
+                                                                              embeddingDim,
+                                                                              prepared->padding_index,
+                                                                              prepared->packet_bytes,
+                                                                              prepared->lanes_log2,
+                                                                              runtimeExtent,
+                                                                              epilogue);
+        prepared->generated_kernel =
+            compileGeneratedEmbeddingKernel(source, "row_packets_epilogue", prepared->device_num, runtimeExtent, epilogue);
+        if (runtimeExtent.has_value()) {
+            prepared->grid_blocks = gridForGeneratedRaggedEmbeddingOccupancy(*prepared->generated_kernel);
+        }
+    }
+    return prepared;
+}
+
+template <typename IndexT, typename ValueT, bool HasPaddingIndex>
+std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardElementwiseEpilogueTyped(const Tensor& indices,
+                                                                                         const Tensor& weights,
+                                                                                         const Tensor& output,
+                                                                                         std::optional<uint64_t> paddingIndex,
+                                                                                         const EmbeddingForwardEpilogue& epilogue) {
+    static_assert(!std::is_signed_v<IndexT>, "Embedding indices are unsigned-only.");
+    const uint64_t numIndices = indices.getTotalNumElements();
+    const std::vector<uint64_t> weightDims = weights.getDimensions();
+    std::vector<uint64_t> lookupDims = indices.getDimensions();
+    lookupDims.push_back(weightDims[1]);
+    const uint64_t outputElements = output.getTotalNumElements();
+
+    auto prepared = std::make_shared<PreparedEmbeddingForward>();
+    prepared->launch = &launchPreparedGeneratedEmbeddingForward;
+    prepared->num_indices = numIndices;
+    prepared->vocabulary_size = weightDims[0];
+    prepared->embedding_dim = weightDims[1];
+    prepared->padding_index = paddingIndex.value_or(0);
+    prepared->has_padding_index = HasPaddingIndex;
+    prepared->elements_per_lane = 1;
+    prepared->grid_blocks = static_cast<uint32_t>(
+        std::min<uint64_t>(std::max<uint64_t>((outputElements + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, 1), MAX_GRID_BLOCKS));
+    prepared->device_num = output.getPlacement().getDeviceNum();
+    prepared->index_dtype = indices.getDataType();
+    prepared->weights_dtype = weights.getDataType();
+    prepared->epilogue = epilogue;
+    prepared->path = "elementwise_epilogue";
+
+    if (numIndices != 0) {
+        const std::string source = generatedEmbeddingElementwiseEpilogueSource(indices.getDataType(),
+                                                                               weights.getDataType(),
+                                                                               HasPaddingIndex,
+                                                                               weightDims[0],
+                                                                               weightDims[1],
+                                                                               prepared->padding_index,
+                                                                               lookupDims,
+                                                                               output.getDimensions(),
+                                                                               epilogue);
+        prepared->generated_kernel =
+            compileGeneratedEmbeddingKernel(source, "elementwise_epilogue", prepared->device_num, std::nullopt, epilogue);
+    }
+    return prepared;
+}
+
+template <typename IndexT, typename ValueT, bool HasPaddingIndex>
 std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardTypedWithPaddingMode(const Tensor& indices,
                                                                                       const Tensor& weights,
                                                                                       const Tensor& output,
@@ -1384,6 +1681,28 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardTypedWithPaddin
     constexpr uint32_t maxElementsPerLane = MAX_COALESCED_BYTES_PER_LANE / sizeof(ValueT);
     static_assert(maxElementsPerLane >= 1, "Embedding value dtype is too wide for the coalesced lane copy size.");
     static_assert(maxElementsPerLane <= 8, "Embedding forward intentionally caps lane copies to 16 bytes.");
+
+    // An epilogue runs in the row kernels whenever every output row is a whole lookup row (the output's last axis is
+    // the row's; leading axes may repeat the lookup, THOR_EMBEDDING_LOOKUP_TOKEN): tiny and exact widths below, any
+    // other width in the generated row-packets kernel. Only an output that repeats the lookup within a row (a width-1
+    // table broadcast along the last axis) runs one thread per output element.
+    if (epilogue.enabled()) {
+        std::vector<uint64_t> lookupDims = indices.getDimensions();
+        lookupDims.push_back(embeddingDim);
+        const std::vector<uint64_t> outputDims = output.getDimensions();
+        const bool rowsAreLookupRows = !outputDims.empty() && outputDims.back() == embeddingDim;
+        if (runtimeExtent.has_value() && outputDims != lookupDims) {
+            throw std::runtime_error("A ragged EmbeddingLookup epilogue requires the lookup's own output dimensions.");
+        }
+        if (!rowsAreLookupRows) {
+            return prepareEmbeddingForwardElementwiseEpilogueTyped<IndexT, ValueT, HasPaddingIndex>(
+                indices, weights, output, paddingIndex, epilogue);
+        }
+        if (embeddingDim > WARP_SIZE_EMBEDDING && selectExactElementsPerLane(embeddingDim, maxElementsPerLane) == 0) {
+            return prepareEmbeddingForwardRowPacketsEpilogueTyped<IndexT, ValueT, HasPaddingIndex>(
+                indices, weights, output, paddingIndex, runtimeExtent, epilogue);
+        }
+    }
 
     if (embeddingDim <= WARP_SIZE_EMBEDDING) {
         return prepareEmbeddingForwardTinyTyped<IndexT, ValueT, HasPaddingIndex>(
@@ -1416,9 +1735,6 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardTypedWithPaddin
             return prepareEmbeddingForwardWarpExactTyped<IndexT, ValueT, 1, HasPaddingIndex>(
                 indices, weights, output, paddingIndex, runtimeExtent, epilogue);
         case 0:
-            if (epilogue.enabled()) {
-                throw std::runtime_error("EmbeddingLookup root fusion currently requires an exact generated embedding row width.");
-            }
             return prepareEmbeddingForwardRowPacketsTyped<IndexT, ValueT, HasPaddingIndex>(
                 indices, weights, output, paddingIndex, runtimeExtent);
         default:
@@ -1461,7 +1777,7 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardValueDtype(cons
     }
 }
 
-void validateEmbeddingForwardInputs(const Tensor& indices, const Tensor& weights, const Tensor& output) {
+void validateEmbeddingForwardInputs(const Tensor& indices, const Tensor& weights, const Tensor& output, const EmbeddingForwardEpilogue& epilogue) {
     if (indices.getPlacement().getMemDevice() != TensorPlacement::MemDevices::GPU ||
         weights.getPlacement().getMemDevice() != TensorPlacement::MemDevices::GPU ||
         output.getPlacement().getMemDevice() != TensorPlacement::MemDevices::GPU) {
@@ -1487,7 +1803,11 @@ void validateEmbeddingForwardInputs(const Tensor& indices, const Tensor& weights
     std::vector<uint64_t> expectedOutputDims = indices.getDimensions();
     expectedOutputDims.push_back(weightDims[1]);
     if (output.getDimensions() != expectedOutputDims) {
-        throw std::invalid_argument("Embedding output dimensions must equal indices dimensions with embedding_dim appended.");
+        if (!epilogue.enabled()) {
+            throw std::invalid_argument("Embedding output dimensions must equal indices dimensions with embedding_dim appended.");
+        }
+        // With an epilogue the output is the lookup broadcast with the epilogue's inputs.
+        (void)embeddingBroadcastIndexExpression(output.getDimensions(), expectedOutputDims, "lookup");
     }
     validateDenseContiguous(indices, "indices");
     validateDenseContiguous(weights, "weights");
@@ -1505,10 +1825,14 @@ void validateEmbeddingForwardEpilogue(const EmbeddingForwardEpilogue& epilogue, 
         throw std::invalid_argument("Embedding epilogue supports at most 16 extra tensor inputs.");
     }
     for (DataType dtype : epilogue.extra_input_dtypes) {
-        if (dtype != output.getDataType()) {
-            throw std::invalid_argument("Embedding epilogue tensor input dtypes must match the output dtype.");
+        if (!isSupportedEmbeddingValueDtype(dtype)) {
+            throw std::invalid_argument("Embedding epilogue tensor inputs must be fp16, bf16, or fp32. Got " + dataTypeName(dtype) + ".");
         }
     }
+    if (!epilogue.extra_input_dims.empty() && epilogue.extra_input_dims.size() != epilogue.extra_input_dtypes.size()) {
+        throw std::invalid_argument("Embedding epilogue input dims must name every extra input or none.");
+    }
+    (void)output;
 }
 
 void validateEmbeddingRaggedRuntimeExtent(const Tensor& indices, const RaggedRuntimeExtent& runtimeExtent) {
@@ -1539,21 +1863,35 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardImpl(const Tens
                                                                       std::optional<uint64_t> paddingIndex,
                                                                       const std::optional<RaggedRuntimeExtent>& runtimeExtent,
                                                                       const EmbeddingForwardEpilogue& epilogue) {
-    validateEmbeddingForwardInputs(indices, weights, output);
     validateEmbeddingForwardEpilogue(epilogue, output);
+    validateEmbeddingForwardInputs(indices, weights, output, epilogue);
     if (runtimeExtent.has_value()) {
         validateEmbeddingRaggedRuntimeExtent(indices, runtimeExtent.value());
+    }
+    EmbeddingForwardEpilogue prepared_epilogue = epilogue;
+    prepared_epilogue.argument_index_definitions = embeddingArgumentIndexDefinitions(epilogue, output.getDimensions());
+    {
+        // An output larger than the lookup (an epilogue input repeats it along leading axes): output token `token` reads
+        // the lookup's token broadcast back to the indices' dims.
+        const std::vector<uint64_t>& outputDims = output.getDimensions();
+        const uint64_t embeddingDim = weights.getDimensions().at(1);
+        if (epilogue.enabled() && !outputDims.empty() && outputDims.back() == embeddingDim) {
+            const std::vector<uint64_t> outputTokenDims(outputDims.begin(), outputDims.end() - 1);
+            prepared_epilogue.argument_index_definitions += "#define THOR_EMBEDDING_LOOKUP_TOKEN " +
+                                                            embeddingBroadcastIndexExpression(outputTokenDims, indices.getDimensions(), "lookup", "token") +
+                                                            "\n";
+        }
     }
 
     switch (indices.getDataType()) {
         case DataType::UINT8:
-            return prepareEmbeddingForwardValueDtype<uint8_t>(indices, weights, output, paddingIndex, runtimeExtent, epilogue);
+            return prepareEmbeddingForwardValueDtype<uint8_t>(indices, weights, output, paddingIndex, runtimeExtent, prepared_epilogue);
         case DataType::UINT16:
-            return prepareEmbeddingForwardValueDtype<uint16_t>(indices, weights, output, paddingIndex, runtimeExtent, epilogue);
+            return prepareEmbeddingForwardValueDtype<uint16_t>(indices, weights, output, paddingIndex, runtimeExtent, prepared_epilogue);
         case DataType::UINT32:
-            return prepareEmbeddingForwardValueDtype<uint32_t>(indices, weights, output, paddingIndex, runtimeExtent, epilogue);
+            return prepareEmbeddingForwardValueDtype<uint32_t>(indices, weights, output, paddingIndex, runtimeExtent, prepared_epilogue);
         case DataType::UINT64:
-            return prepareEmbeddingForwardValueDtype<uint64_t>(indices, weights, output, paddingIndex, runtimeExtent, epilogue);
+            return prepareEmbeddingForwardValueDtype<uint64_t>(indices, weights, output, paddingIndex, runtimeExtent, prepared_epilogue);
         default:
             THOR_UNREACHABLE();
     }
@@ -1576,6 +1914,24 @@ std::shared_ptr<PreparedEmbeddingForward> prepareEmbeddingForwardRagged(const Te
                                                                         const RaggedRuntimeExtent& runtimeExtent,
                                                                         const EmbeddingForwardEpilogue& epilogue) {
     return prepareEmbeddingForwardImpl(indices, weights, output, paddingIndex, runtimeExtent, epilogue);
+}
+
+EmbeddingForwardLaunchReport describePreparedEmbeddingForward(const PreparedEmbeddingForward& prepared) {
+    EmbeddingForwardLaunchReport report;
+    report.path = prepared.path;
+    report.grid_x = prepared.grid_blocks;
+    report.block_x = THREADS_PER_BLOCK;
+    report.elements_per_lane = prepared.elements_per_lane;
+    report.packet_bytes = prepared.packet_bytes;
+    report.generated = prepared.generated_kernel != nullptr;
+    report.epilogue = prepared.epilogue.enabled();
+    if (prepared.generated_kernel != nullptr) {
+        ScopedGpu scopedGpu(prepared.device_num);
+        CU_CHECK(cuFuncGetAttribute(&report.registers_per_thread, CU_FUNC_ATTRIBUTE_NUM_REGS, prepared.generated_kernel->kernel));
+        CU_CHECK(cuFuncGetAttribute(&report.local_bytes_per_thread, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, prepared.generated_kernel->kernel));
+        CU_CHECK(cuFuncGetAttribute(&report.static_shared_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, prepared.generated_kernel->kernel));
+    }
+    return report;
 }
 
 void launchPreparedEmbeddingForward(const PreparedEmbeddingForward& prepared,
